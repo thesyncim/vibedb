@@ -78,6 +78,15 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 	simpleTerminated := program.simple && simpleSelectorStatic && simpleSelector.kind == kindNull
 	simpleFallbackDead := false
 	runtimeArms := 0
+	mergeResultDomain := func(pos int, resDom scalarCaseDomain, msg string) error {
+		merged, ok := unifyCaseDomain(domain, resDom)
+		if !ok {
+			return sqlast.NewFeatureNotSupportedError(s.text, pos, msg)
+		}
+		domain = merged
+		return nil
+	}
+	const errArmTypes = "CASE result arms have irreconcilable static SQL types; cast them to one exact type"
 	for i := range expr.Whens {
 		authored := &expr.Whens[i]
 		arm := statementScalarCaseArm{
@@ -108,27 +117,22 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 				return 0, err
 			}
 			arm.matchPos = authored.Match.Pos
-			if merged, ok := unifyCaseDomain(simpleDomain, arm.matchDom); ok {
-				simpleDomain = merged
-			} else {
+			merged, ok := unifyCaseDomain(simpleDomain, arm.matchDom)
+			if !ok {
 				return 0, sqlast.NewFeatureNotSupportedError(
 					s.text, authored.Match.Pos,
 					"simple CASE selector and WHEN value have irreconcilable static SQL types",
 				)
 			}
+			simpleDomain = merged
 			if !reachable {
 				arm.resultDom, err = r.probeCaseRangeDomain(s, authored.Result)
 				if err != nil {
 					return 0, err
 				}
 				arm.resultPos = authored.Result.Pos
-				if merged, ok := unifyCaseDomain(domain, arm.resultDom); ok {
-					domain = merged
-				} else {
-					return 0, sqlast.NewFeatureNotSupportedError(
-						s.text, authored.Result.Pos,
-						"CASE result arms have irreconcilable static SQL types; cast them to one exact type",
-					)
+				if err := mergeResultDomain(authored.Result.Pos, arm.resultDom, errArmTypes); err != nil {
+					return 0, err
 				}
 				continue
 			}
@@ -165,13 +169,8 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 					return 0, err
 				}
 				arm.resultPos = authored.Result.Pos
-				if merged, ok := unifyCaseDomain(domain, arm.resultDom); ok {
-					domain = merged
-				} else {
-					return 0, sqlast.NewFeatureNotSupportedError(
-						s.text, authored.Result.Pos,
-						"CASE result arms have irreconcilable static SQL types; cast them to one exact type",
-					)
+				if err := mergeResultDomain(authored.Result.Pos, arm.resultDom, errArmTypes); err != nil {
+					return 0, err
 				}
 				continue
 			}
@@ -184,13 +183,8 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 			return 0, err
 		}
 		arm.resultDom = r.nodeDomain(arm.result.root)
-		if merged, ok := unifyCaseDomain(domain, arm.resultDom); ok {
-			domain = merged
-		} else {
-			return 0, sqlast.NewFeatureNotSupportedError(
-				s.text, authored.Result.Pos,
-				"CASE result arms have irreconcilable static SQL types; cast them to one exact type",
-			)
+		if err := mergeResultDomain(authored.Result.Pos, arm.resultDom, errArmTypes); err != nil {
+			return 0, err
 		}
 		r.caseArms[int(armStart)+runtimeArms] = arm
 		runtimeArms++
@@ -241,33 +235,25 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		return b
 	}
-	for i := int32(0); i < int32(len(expr.Whens)); i++ {
-		armRoot := r.caseArms[armStart+i].result.root
-		if armRoot >= 0 && int(armRoot) < len(r.nodes) {
-			if r.nodes[armRoot].isInterval {
-				hasInterval = true
-			}
-			if r.nodes[armRoot].isTimestamp {
-				k := r.nodes[armRoot].timestampKind
-				if k == sqlast.TimestampTypeNone {
-					k = sqlast.TimestampTypeWithTZ
-				}
-				hasTimestamp = mergeTS(hasTimestamp, k)
-			}
+	recordCaseTiming := func(childRoot int32) {
+		if childRoot < 0 || int(childRoot) >= len(r.nodes) {
+			return
 		}
-	}
-	if program.fallback.root >= 0 && int(program.fallback.root) < len(r.nodes) {
-		if r.nodes[program.fallback.root].isInterval {
+		if r.nodes[childRoot].isInterval {
 			hasInterval = true
 		}
-		if r.nodes[program.fallback.root].isTimestamp {
-			k := r.nodes[program.fallback.root].timestampKind
+		if r.nodes[childRoot].isTimestamp {
+			k := r.nodes[childRoot].timestampKind
 			if k == sqlast.TimestampTypeNone {
 				k = sqlast.TimestampTypeWithTZ
 			}
 			hasTimestamp = mergeTS(hasTimestamp, k)
 		}
 	}
+	for i := int32(0); i < int32(len(expr.Whens)); i++ {
+		recordCaseTiming(r.caseArms[armStart+i].result.root)
+	}
+	recordCaseTiming(program.fallback.root)
 	r.nodes[root].isInterval = hasInterval
 	r.nodes[root].isTimestamp = hasTimestamp != sqlast.TimestampTypeNone
 	r.nodes[root].timestampKind = hasTimestamp
@@ -419,7 +405,11 @@ func staticScalarCasePredicate(expr *sqlast.Expr) (tri, bool) {
 			return triUnknown, false
 		}
 		return notTri(value), true
-	case sqlast.ExprAnd:
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		shortCircuit, identity := triFalse, triTrue
+		if expr.Kind == sqlast.ExprOr {
+			shortCircuit, identity = triTrue, triFalse
+		}
 		unknown, dynamic := false, false
 		for _, child := range expr.Kids {
 			value, known := staticScalarCasePredicate(child)
@@ -427,8 +417,8 @@ func staticScalarCasePredicate(expr *sqlast.Expr) (tri, bool) {
 				dynamic = true
 				continue
 			}
-			if value == triFalse {
-				return triFalse, true
+			if value == shortCircuit {
+				return shortCircuit, true
 			}
 			unknown = unknown || value == triUnknown
 		}
@@ -438,27 +428,7 @@ func staticScalarCasePredicate(expr *sqlast.Expr) (tri, bool) {
 		if unknown {
 			return triUnknown, true
 		}
-		return triTrue, true
-	case sqlast.ExprOr:
-		unknown, dynamic := false, false
-		for _, child := range expr.Kids {
-			value, known := staticScalarCasePredicate(child)
-			if !known {
-				dynamic = true
-				continue
-			}
-			if value == triTrue {
-				return triTrue, true
-			}
-			unknown = unknown || value == triUnknown
-		}
-		if dynamic {
-			return triUnknown, false
-		}
-		if unknown {
-			return triUnknown, true
-		}
-		return triFalse, true
+		return identity, true
 	default:
 		return triUnknown, false
 	}

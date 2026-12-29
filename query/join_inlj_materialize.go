@@ -553,43 +553,10 @@ func (j *statementRelationJoin) materializeOperandWithProvider(
 			}
 			op.exec.Options = parent.Options
 			op.exec.Options.JoinIndexSource = nil
-			op.exec.Options.ResultRows = -1
-			op.exec.Options.ResultBytes = frame.intermediate.remaining()
-			if op.exec.Options.ResultBytes == 0 {
-				return &IntermediateBudgetError{
-					Resource: "joined physical relation result",
-					Bytes:    saturatedBytes(frame.intermediate.used, 1),
-					Limit:    frame.intermediate.limit,
-				}
-			}
-			if err := op.query.RunInto(&op.exec, nestedSource); err != nil {
-				var resultErr *ResultBudgetError
-				if errorsAsResultBudget(err, &resultErr, op.exec.Options.ResultBytes) {
-					return &IntermediateBudgetError{
-						Resource: "joined physical relation result",
-						Bytes:    saturatedBytes(frame.intermediate.used, resultErr.Bytes),
-						Limit:    frame.intermediate.limit,
-					}
-				}
+			if err := runJoinedPhysicalQuery(op, nestedSource, parent, frame); err != nil {
 				return err
 			}
-			cursor := op.cursor.cursor(&op.exec.Result)
-			resultBytes := op.exec.Result.resultBytesUsed
-			if err := frame.intermediate.reserve("joined operand result", resultBytes); err != nil {
-				return err
-			}
-			charge, err := op.spool.materialize(
-				cursor, op.columns, frame, parent.Options.Cancel,
-				"joined operand spool",
-			)
-			frame.intermediate.release(resultBytes)
-			op.exec.clearBorrowedViews()
-			if err != nil {
-				return err
-			}
-			op.active = charge
-			op.bound = &op.spool
-			return nil
+			return finalizeJoinedOperand(op, op.cursor.cursor(&op.exec.Result), frame, parent.Options.Cancel)
 		}
 	}
 	return j.materializeOperand(owner, parent, src, args, frame, index)

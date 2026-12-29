@@ -34,9 +34,9 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		return arenaStringValue(arena, start), nil
 	case "graph_cost", "graph_edges", "graph_path", "graph_distance", "graph_node_count", "graph_reachable":
 		return r.graphValue(name, argIdx, arena, intermediate, intermediateCharge)
-	case "nextval":
+	case "nextval", "currval":
 		if argc != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: nextval requires 1 argument", ErrScalarType)
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
 		}
 		if r.values[argIdx[0]].isNull() {
 			return nullScalarValue(), nil
@@ -46,28 +46,14 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 			return statementScalarValue{}, err
 		}
 		if r.sequences == nil {
-			return statementScalarValue{}, fmt.Errorf("%w: nextval requires an active database sequence catalog", ErrScalarType)
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires an active database sequence catalog", ErrScalarType, name)
 		}
-		v, err := r.sequences.NextVal(seqName)
-		if err != nil {
-			return statementScalarValue{}, err
+		var v int64
+		if name == "nextval" {
+			v, err = r.sequences.NextVal(seqName)
+		} else {
+			v, err = r.sequences.CurrVal(seqName)
 		}
-		return statementScalarValue{value: arenaIntScalar(arena, v)}, nil
-	case "currval":
-		if argc != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: currval requires 1 argument", ErrScalarType)
-		}
-		if r.values[argIdx[0]].isNull() {
-			return nullScalarValue(), nil
-		}
-		seqName, err := requireStringArg(name, r.values[argIdx[0]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if r.sequences == nil {
-			return statementScalarValue{}, fmt.Errorf("%w: currval requires an active database sequence catalog", ErrScalarType)
-		}
-		v, err := r.sequences.CurrVal(seqName)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -452,25 +438,15 @@ func (r *statementScalar) evalMiscFunc(
 		wrote := false
 		var shape sqlArrayShape
 		if err := shape.walk(raw, 0, cancel, func(elem vibejson.RawValue) error {
+			var elemBytes []byte
 			if elem.IsNull() {
 				if !hasNullStr {
 					return nil
 				}
-				add := int64(len(nullStr))
-				if wrote {
-					add = saturatedBytes(add, int64(len(delim)))
-				}
-				if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
-					return err
-				}
-				if wrote {
-					*arena = append(*arena, delim...)
-				}
-				*arena = append(*arena, nullStr...)
-				wrote = true
-				return nil
+				elemBytes = byteview.Bytes(nullStr)
+			} else {
+				elemBytes = elem.Bytes()
 			}
-			elemBytes := elem.Bytes()
 			add := int64(len(elemBytes))
 			if wrote {
 				add = saturatedBytes(add, int64(len(delim)))
@@ -481,7 +457,7 @@ func (r *statementScalar) evalMiscFunc(
 			if wrote {
 				*arena = append(*arena, delim...)
 			}
-			if elem.Kind() == document.String {
+			if !elem.IsNull() && elem.Kind() == document.String {
 				var ok bool
 				var decErr error
 				*arena, ok, decErr = elem.AppendText(*arena)

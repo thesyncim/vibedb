@@ -36,53 +36,14 @@ func (s *Statement) OptimizeJoinsWithFilterStatus(
 	if s == nil || resolve == nil {
 		return nil
 	}
-	if s.nested != nil {
-		if s.nested.window != nil && s.nested.window.input != nil {
-			if err := s.nested.window.input.OptimizeJoinsWithFilterStatus(resolve); err != nil {
-				return err
-			}
-		}
-		if s.nested.set != nil {
-			for i := range s.nested.set.leaves {
-				if s.nested.set.leaves[i].stmt != nil {
-					if err := s.nested.set.leaves[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		if s.nested.derived != nil && s.nested.derived.stmt != nil {
-			if err := s.nested.derived.stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
-				return err
-			}
-		}
-		if s.nested.ctes != nil && s.nested.ownsCTEs {
-			for i := range s.nested.ctes.defs {
-				if s.nested.ctes.defs[i].stmt != nil {
-					if err := s.nested.ctes.defs[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		for i := range s.nested.subqueries {
-			if s.nested.subqueries[i].stmt != nil {
-				if err := s.nested.subqueries[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
-					return err
-				}
-			}
-		}
-		if j := s.nested.relationJoin; j != nil {
-			for i := range j.operands {
-				if j.operands[i].stmt != nil {
-					if err := j.operands[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
-						return err
-					}
-				}
-			}
-			j.optimizeInnerJoinPrefix(s.tree, s.correlation, resolve)
-			return nil
-		}
+	if err := s.forEachNestedStatement(func(st *Statement) error {
+		return st.OptimizeJoinsWithFilterStatus(resolve)
+	}); err != nil {
+		return err
+	}
+	if s.nested != nil && s.nested.relationJoin != nil {
+		s.nested.relationJoin.optimizeInnerJoinPrefix(s.tree, s.correlation, resolve)
+		return nil
 	}
 	return s.optimizeLegacyTwoWayJoin(resolve)
 }

@@ -197,52 +197,52 @@ func markDirectorySize(entries int) (int, error) {
 	return want, nil
 }
 
-func (b *markBinding) growGroups(entries int, work *heapWorkBudget) error {
-	want, err := markDirectorySize(entries)
-	if err != nil || want <= len(b.groupBuckets) {
+func growMarkBuckets[T any](
+	entries []T,
+	wantEntries int,
+	buckets *[]int32,
+	mask *uint32,
+	reserved *int64,
+	resource string,
+	work *heapWorkBudget,
+	link func(e *T, b []int32, mask uint32, i int32),
+) error {
+	want, err := markDirectorySize(wantEntries)
+	if err != nil || want <= len(*buckets) {
 		return err
 	}
 	if work != nil {
-		required := saturatedProduct(int64(want), 4*2)
-		if err := work.admitHighWater("correlated mark group directory", required, &b.groupReserved); err != nil {
+		if err := work.admitHighWater(resource, saturatedProduct(int64(want), 4*2), reserved); err != nil {
 			return err
 		}
 	}
-	b.groupBuckets = resize(b.groupBuckets, want)
-	for i := range b.groupBuckets {
-		b.groupBuckets[i] = markEmpty
+	b := resize(*buckets, want)
+	for i := range b {
+		b[i] = markEmpty
 	}
-	b.groupMask = uint32(want - 1)
-	for i := len(b.groups) - 1; i >= 0; i-- {
-		slot := uint32(b.groups[i].hash) & b.groupMask
-		b.groups[i].next = b.groupBuckets[slot]
-		b.groupBuckets[slot] = int32(i)
+	m := uint32(want - 1)
+	for i := len(entries) - 1; i >= 0; i-- {
+		link(&entries[i], b, m, int32(i))
 	}
+	*buckets = b
+	*mask = m
 	return nil
 }
 
+func (b *markBinding) growGroups(entries int, work *heapWorkBudget) error {
+	return growMarkBuckets(b.groups, entries, &b.groupBuckets, &b.groupMask, &b.groupReserved, "correlated mark group directory", work, func(g *markGroup, buckets []int32, mask uint32, i int32) {
+		slot := uint32(g.hash) & mask
+		g.next = buckets[slot]
+		buckets[slot] = i
+	})
+}
+
 func (b *markBinding) growValues(entries int, work *heapWorkBudget) error {
-	want, err := markDirectorySize(entries)
-	if err != nil || want <= len(b.valueBuckets) {
-		return err
-	}
-	if work != nil {
-		required := saturatedProduct(int64(want), 4*2)
-		if err := work.admitHighWater("correlated mark value directory", required, &b.valueReserved); err != nil {
-			return err
-		}
-	}
-	b.valueBuckets = resize(b.valueBuckets, want)
-	for i := range b.valueBuckets {
-		b.valueBuckets[i] = markEmpty
-	}
-	b.valueMask = uint32(want - 1)
-	for i := len(b.values) - 1; i >= 0; i-- {
-		slot := uint32(b.values[i].hash) & b.valueMask
-		b.values[i].next = b.valueBuckets[slot]
-		b.valueBuckets[slot] = int32(i)
-	}
-	return nil
+	return growMarkBuckets(b.values, entries, &b.valueBuckets, &b.valueMask, &b.valueReserved, "correlated mark value directory", work, func(v *markValue, buckets []int32, mask uint32, i int32) {
+		slot := uint32(v.hash) & mask
+		v.next = buckets[slot]
+		buckets[slot] = i
+	})
 }
 
 func buildMarkIndex(
@@ -269,44 +269,56 @@ func buildMarkIndex(
 	return vibejson.BuildIndex(src, *entries)
 }
 
+// reserveBudgetedText grows a byte arena under an explicit high-water admission
+// callback, returning (newArena, true, nil) when it reallocated so callers that
+// hold direct slice views can rebase them.
+func reserveBudgetedText(
+	buf []byte,
+	additional int,
+	overflowMsg string,
+	admit func(bytes int64) error,
+) ([]byte, bool, error) {
+	if additional < 0 || len(buf) > int(^uint(0)>>1)-additional {
+		return buf, false, fmt.Errorf("%s", overflowMsg)
+	}
+	required := len(buf) + additional
+	if required <= cap(buf) {
+		if admit != nil {
+			if err := admit(int64(required)); err != nil {
+				return buf, false, err
+			}
+		}
+		return buf, false, nil
+	}
+	nextCapacity := max(required, 64)
+	if current := cap(buf); current <= int(^uint(0)>>1)/2 {
+		nextCapacity = max(nextCapacity, current*2)
+	}
+	if admit != nil {
+		if err := admit(saturatedBytes(int64(cap(buf)), int64(nextCapacity))); err != nil {
+			return buf, false, err
+		}
+	}
+	next := make([]byte, len(buf), nextCapacity)
+	copy(next, buf)
+	return next, true, nil
+}
+
 // reserveText makes the next retained-value append fit within controlled
 // capacity so growing under our budget admits the exact old+new peak, copies
 // once, and leaves the final arena reusable by a warm execution. Retained
 // markCells address b.text by offset and length, so no rebasing is needed.
 func (b *markBinding) reserveText(additional int, work *heapWorkBudget) error {
-	if additional < 0 || len(b.text) > int(^uint(0)>>1)-additional {
-		return fmt.Errorf("query: correlated mark retained values exceed the address space")
-	}
-	required := len(b.text) + additional
-	if required <= cap(b.text) {
-		if work == nil {
-			return nil
-		}
-		return work.admitHighWater(
-			"correlated mark retained values", int64(required), &b.textReserved,
-		)
-	}
-
-	nextCapacity := required
-	if nextCapacity < 64 {
-		nextCapacity = 64
-	}
-	if current := cap(b.text); current <= int(^uint(0)>>1)/2 {
-		if doubled := current * 2; doubled > nextCapacity {
-			nextCapacity = doubled
-		}
-	}
-	peak := saturatedBytes(int64(cap(b.text)), int64(nextCapacity))
+	var admit func(int64) error
 	if work != nil {
-		if err := work.admitHighWater(
-			"correlated mark retained values", peak, &b.textReserved,
-		); err != nil {
-			return err
+		admit = func(n int64) error {
+			return work.admitHighWater("correlated mark retained values", n, &b.textReserved)
 		}
 	}
-
-	next := make([]byte, len(b.text), nextCapacity)
-	copy(next, b.text)
+	next, _, err := reserveBudgetedText(b.text, additional, "query: correlated mark retained values exceed the address space", admit)
+	if err != nil {
+		return err
+	}
 	b.text = next
 	return nil
 }
@@ -519,23 +531,23 @@ func (p *plan) validateHeapMarkDependencies(catalog heapCatalog) error {
 	return nil
 }
 
-func (p *plan) bindMarks(
+func (p *plan) bindMarksWith(
 	w *Workspace,
-	outer store.Snapshot,
-	catalog heapCatalog,
-	work *heapWorkBudget,
+	outerEmpty bool,
+	validate func() error,
+	collect func(b *markBinding, collection string) error,
 ) error {
 	if len(p.marks) == 0 {
 		w.eval.bindMarks(nil)
 		return nil
 	}
-	if err := p.validateHeapMarkDependencies(catalog); err != nil {
+	if err := validate(); err != nil {
 		return err
 	}
 	for len(w.marks) < len(p.marks) {
 		w.marks = append(w.marks, markBinding{})
 	}
-	if outer.Len() == 0 {
+	if outerEmpty {
 		w.eval.bindMarks(nil)
 		return nil
 	}
@@ -543,7 +555,6 @@ func (p *plan) bindMarks(
 		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
-		inner, _ := catalog.Table(p.marks[i].collection)
 		b := &w.marks[p.marks[i].slot]
 		b.reset()
 		b.plan = p.marks[i]
@@ -551,16 +562,27 @@ func (p *plan) bindMarks(
 		clear(b.keyKinds)
 		b.ensureSeed()
 		b.scan.cancel = w.cancel
-		// Slots are statement-global, so the mark's inner scan aliases the
-		// outer binding: bindMatches already parsed its ==> nodes against
-		// this same inner snapshot.
 		b.scan.eval.bindMatches(w.matchQueries)
-		if err := b.collectHeap(inner, work); err != nil {
+		if err := collect(b, p.marks[i].collection); err != nil {
 			return err
 		}
 	}
 	w.eval.bindMarks(w.marks[:len(p.marks)])
 	return nil
+}
+
+func (p *plan) bindMarks(
+	w *Workspace,
+	outer store.Snapshot,
+	catalog heapCatalog,
+	work *heapWorkBudget,
+) error {
+	return p.bindMarksWith(w, outer.Len() == 0,
+		func() error { return p.validateHeapMarkDependencies(catalog) },
+		func(b *markBinding, collection string) error {
+			inner, _ := catalog.Table(collection)
+			return b.collectHeap(inner, work)
+		})
 }
 
 func (b *markBinding) collectHeap(inner store.Snapshot, work *heapWorkBudget) error {
@@ -659,43 +681,15 @@ func (p *plan) bindFileMarks(
 	catalog durable.DatabaseSnapshot,
 	work *heapWorkBudget,
 ) error {
-	if len(p.marks) == 0 {
-		w.eval.bindMarks(nil)
-		return nil
-	}
-	if err := p.validateFileMarkDependencies(catalog); err != nil {
-		return err
-	}
-	for len(w.marks) < len(p.marks) {
-		w.marks = append(w.marks, markBinding{})
-	}
-	if outer == nil || outer.Len() == 0 {
-		w.eval.bindMarks(nil)
-		return nil
-	}
-	for i := range p.marks {
-		if err := w.cancel.checkpoint(i); err != nil {
-			return err
-		}
-		inner, _ := catalog.Table(p.marks[i].collection)
-		b := &w.marks[p.marks[i].slot]
-		b.reset()
-		b.plan = p.marks[i]
-		b.keyKinds = resize(b.keyKinds, len(b.plan.innerKeys))
-		clear(b.keyKinds)
-		b.ensureSeed()
-		b.scan.cancel = w.cancel
-		// Statement-global ==> slots: the mark's inner scan aliases the
-		// binding bindFileMatches parsed against this same inner snapshot.
-		b.scan.eval.bindMatches(w.matchQueries)
-		if inner != nil {
-			if err := b.collectFile(inner, work); err != nil {
-				return err
+	return p.bindMarksWith(w, outer == nil || outer.Len() == 0,
+		func() error { return p.validateFileMarkDependencies(catalog) },
+		func(b *markBinding, collection string) error {
+			inner, _ := catalog.Table(collection)
+			if inner == nil {
+				return nil
 			}
-		}
-	}
-	w.eval.bindMarks(w.marks[:len(p.marks)])
-	return nil
+			return b.collectFile(inner, work)
+		})
 }
 
 func (b *markBinding) collectFile(inner *durable.Snapshot, work *heapWorkBudget) error {

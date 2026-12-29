@@ -620,6 +620,51 @@ func (j *statementRelationJoin) runStageINLJ(
 	return charge, pairs, probes, cancel.err()
 }
 
+func (j *statementRelationJoin) emitINLJUsing(
+	stage *relationJoinStage,
+	op *relationJoinOperand,
+	left, right *relationSpool,
+	out *relationSpool,
+	lrow, rrow int,
+	hasScratch bool,
+	scratchScalar scalar,
+	scratchOnLeft bool,
+	cancel *CancelFlag,
+	frame *statementFrame,
+	resource string,
+) error {
+	st := j.inlj
+	if hasScratch {
+		st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
+		st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(scratchScalar)
+		if scratchOnLeft {
+			left, lrow = &st.rightScratch, 0
+		} else {
+			right, rrow = &st.rightScratch, 0
+		}
+	} else if scratchOnLeft {
+		lrow = -1
+	} else {
+		rrow = -1
+	}
+	for u := range stage.using {
+		val, uErr := j.usingValue(stage, left, right, u, lrow, rrow)
+		if uErr != nil {
+			return uErr
+		}
+		if relationJoinOwnsDecodedText(val) {
+			ownedText, tErr := op.spool.appendOwnedBytesGrow(byteview.Bytes(val.sval), cancel, frame, resource, &op.active)
+			if tErr != nil {
+				return tErr
+			}
+			val.sval = byteview.String(ownedText)
+		}
+		ord := stage.using[u].ordinal
+		out.columns[ord].cells = append(out.columns[ord].cells, out.cellFromOwnedScalar(val))
+	}
+	return nil
+}
+
 func (j *statementRelationJoin) emitStageINLJPair(
 	stage *relationJoinStage,
 	op *relationJoinOperand,
@@ -667,41 +712,17 @@ func (j *statementRelationJoin) emitStageINLJPair(
 		dst := stage.rightOutOffsets[0]
 		out.columns[dst].owner = &op.spool
 		out.columns[dst].cells = append(out.columns[dst].cells, rightCell)
-	} else {
-		for col := 0; col < stage.leftColumns; col++ {
-			out.columns[col].owner = left.colOwner(col)
-			out.columns[col].cells = append(out.columns[col].cells, left.columns[col].cells[lrow])
-		}
-		out.columns[stage.rightOffset].owner = &op.spool
-		out.columns[stage.rightOffset].cells = append(out.columns[stage.rightOffset].cells, rightCell)
-		if hasUsing {
-			st := j.inlj
-			if hasRight {
-				st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
-				st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(rightScalar)
-			}
-			rrowIdx := -1
-			if hasRight {
-				rrowIdx = 0
-			}
-			for u := range stage.using {
-				val, uErr := j.usingValue(stage, left, &st.rightScratch, u, lrow, rrowIdx)
-				if uErr != nil {
-					return pairs, uErr
-				}
-				if relationJoinOwnsDecodedText(val) {
-					ownedText, tErr := op.spool.appendOwnedBytesGrow(
-						byteview.Bytes(val.sval), cancel, frame,
-						"index nested-loop join USING text", &op.active,
-					)
-					if tErr != nil {
-						return pairs, tErr
-					}
-					val.sval = byteview.String(ownedText)
-				}
-				ord := stage.using[u].ordinal
-				out.columns[ord].cells = append(out.columns[ord].cells, out.cellFromOwnedScalar(val))
-			}
+		return next, nil
+	}
+	for col := 0; col < stage.leftColumns; col++ {
+		out.columns[col].owner = left.colOwner(col)
+		out.columns[col].cells = append(out.columns[col].cells, left.columns[col].cells[lrow])
+	}
+	out.columns[stage.rightOffset].owner = &op.spool
+	out.columns[stage.rightOffset].cells = append(out.columns[stage.rightOffset].cells, rightCell)
+	if hasUsing {
+		if err := j.emitINLJUsing(stage, op, left, &j.inlj.rightScratch, out, lrow, 0, hasRight, rightScalar, false, cancel, frame, "index nested-loop join USING text"); err != nil {
+			return pairs, err
 		}
 	}
 	return next, nil

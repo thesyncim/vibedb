@@ -581,16 +581,6 @@ func (entities *EntityColumns) LookupAndLateMatSemiJoinTopK(
 	return entities.LateMatSemiJoinTopK(rows, q, sc)
 }
 
-// EntityColumnsBytes reports the compact hot-column footprint (excluding Payload).
-func (e *EntityColumns) HotBytes() int {
-	total := len(e.EntityID)*8 + len(e.TenantID)*4 + len(e.Kind)*2 + len(e.AttrBits)*8 +
-		len(e.AttrKVOffs)*4 + len(e.AttrKVData)*8 +
-		(len(e.DisabledValid)+len(e.DisabledTrue)+len(e.HiddenValid)+len(e.HiddenTrue)+
-			len(e.DeletedValid)+len(e.DeletedTrue)+len(e.LastEventAtValid)+len(e.CreatedAtValid))*8 +
-		(len(e.LastEventAt)+len(e.CreatedAt))*8
-	return total
-}
-
 // SetBit sets row's bit in a uint64 bitset slice.
 func SetBit(bm []uint64, row int) {
 	bm[row>>6] |= uint64(1) << (uint(row) & 63)

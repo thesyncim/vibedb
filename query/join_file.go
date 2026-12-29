@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 	"reflect"
 
 	"github.com/thesyncim/vibedb/store"
@@ -313,15 +312,19 @@ func (p *plan) durableBatchRowFixedBytes(rows int) int64 {
 // joinBinding.reset applies to every other borrowed view: a retained key string
 // views keyText, and leaving stale ones reachable through the retained capacity
 // would pin an arena the next execution is about to overwrite in place.
-func (f *fileJoinSide) reset() {
-	f.snapshot = nil
-	f.index.Reset(nil)
+func (f *fileJoinSide) resetBatch() {
 	f.data = f.data[:0]
 	f.ends = f.ends[:0]
 	clear(f.keys)
 	f.keys = f.keys[:0]
 	f.keyText = f.keyText[:0]
 	f.batchRows = 0
+}
+
+func (f *fileJoinSide) reset() {
+	f.snapshot = nil
+	f.index.Reset(nil)
+	f.resetBatch()
 }
 
 // bindFileJoins is bindJoins for a durable driving side: it resolves every
@@ -341,52 +344,12 @@ func (p *plan) bindFileJoins(
 	workBudget *heapWorkBudget,
 	stats *ExecStats,
 ) error {
-	if err := w.cancel.err(); err != nil {
-		return err
-	}
-	if len(p.joins) == 0 {
-		w.eval.bindTo(nil)
-		w.scanUsed = 0
-		return nil
-	}
-	if limit <= 0 {
-		limit = joinMembershipMax
-	}
-	for len(w.joins) < len(p.joins) {
-		w.joins = append(w.joins, joinBinding{})
-	}
-	defer func() { w.eval.bindTo(w.joins[:len(p.joins)]) }()
-	w.storeIndexes = outer.AppendIndexes(w.storeIndexes[:0])
-	for i := range p.joins {
-		if err := w.cancel.checkpoint(i); err != nil {
-			return err
-		}
-		j := &p.joins[i]
-		b := &w.joins[j.slot]
-		// The inner plan's ==> slots are statement-global: the inner scan
-		// aliases the binding bindFileMatches parsed against this same
-		// inner snapshot. Bind before collecting, or membership rows
-		// evaluate unbound slots as non-matches.
-		b.scan.eval.bindMatches(w.matchQueries)
-		if err := j.bindFile(
-			b, catalog, limit, int(outer.Len()), ratio, workBudget, w.cancel, stats,
-		); err != nil {
-			return err
-		}
-		if b.mode == joinBindSet {
-			if err := b.buildNeedles(
-				p.valuePaths[j.outerPath].indexPath(),
-				w.storeIndexes,
-				workBudget,
-			); err != nil {
-				if !errors.Is(err, ErrWorkBudget) {
-					return err
-				}
-				b.needles = b.needles[:0]
-			}
-		}
-	}
-	return nil
+	return p.bindJoinsWith(w, limit, workBudget,
+		func() []store.IndexInfo { return outer.AppendIndexes(w.storeIndexes[:0]) },
+		func(j *planJoin, b *joinBinding, limit int) error {
+			b.scan.eval.bindMatches(w.matchQueries)
+			return j.bindFile(b, catalog, limit, int(outer.Len()), ratio, workBudget, w.cancel, stats)
+		})
 }
 
 // bindFile runs one clause's durable inner side and installs the strategy it
@@ -442,21 +405,8 @@ func (j *planJoin) bindFile(
 	overflowed, err := j.collectFile(
 		b, inner, limit, outerRows, ratio, stoppable, workBudget,
 	)
-	if err != nil {
-		if !stoppable || !errors.Is(err, ErrWorkBudget) {
-			return err
-		}
-		b.discardJoinAttempt()
-		workBudget.rollback(workMark)
-		overflowed = true
-		b.filtering = false
-		b.bloom.disable()
-	}
 	b.file.snapshot = inner
-	b.plan = j.inner
-	j.installStrategy(b, overflowed, stats)
-	j.recordSQLInnerKinds(b)
-	return b.scan.cancel.err()
+	return j.finishBindCollect(b, stoppable, overflowed, workBudget, workMark, stats, err)
 }
 
 // runFileJoinedBatched executes a joined plan over a durable driving snapshot.
@@ -639,15 +589,9 @@ func (j *planJoin) collectFile(
 	workBudget *heapWorkBudget,
 ) (bool, error) {
 	scan := &b.scan
-	if err := scan.cancel.err(); err != nil {
+	if err := b.initCollectScan(workBudget); err != nil {
 		return false, err
 	}
-	scan.heapWorkParent = workBudget
-	scan.heapWorkTextReserved = 0
-	scan.eval.setWork(workBudget)
-	scan.candidateUsed = 0
-	scan.storeMaskUsed = 0
-	scan.text = scan.text[:0]
 	f := &b.file
 
 	// The inner side plans its candidates through the same durable entry point
@@ -688,11 +632,9 @@ func (j *planJoin) collectFile(
 	// here exactly as it does on the heap.
 	candidates := 0
 	if masks != nil {
-		for i, mask := range masks {
-			if err := scan.cancel.checkpoint(i); err != nil {
-				return false, err
-			}
-			candidates += bits.OnesCount64(mask.Bits)
+		candidates, err = popcountMasks(masks, scan.cancel)
+		if err != nil {
+			return false, err
 		}
 	} else {
 		candidates = int(inner.Len())
@@ -701,13 +643,7 @@ func (j *planJoin) collectFile(
 	b.outerRows = outerRows
 	b.ratio = joinFileEffectiveRatio(ratio)
 	b.filtering = stoppable && joinBloomWorthwhile(candidates, outerRows, limit, b.ratio)
-
-	f.data = f.data[:0]
-	f.ends = f.ends[:0]
-	clear(f.keys)
-	f.keys = f.keys[:0]
-	f.keyText = f.keyText[:0]
-	f.batchRows = 0
+	f.resetBatch()
 	// Batch capacities coexist with candidate planning and retained join
 	// membership. Charge their high-water growth directly to the statement
 	// account before each append; a child budget would either hide that sum or
@@ -836,57 +772,17 @@ func (j *planJoin) drainFile(
 		if err := scan.cancel.checkpoint(at); err != nil {
 			return false, err
 		}
-		if b.overflowed {
-			// Past the threshold the set is not grown further, but the scan is
-			// still running because a filter is being built out of it, and a
-			// filter that saw only some of the keys would produce false
-			// negatives — the one error a Bloom filter must never have.
-			b.bloom.insert(hashJoinKey(f.keys[row]))
-			continue
+		var derr error
+		stop, derr = j.collectDrainRow(b, ctx, f.keys, row, limit, stoppable, workBudget)
+		if derr != nil {
+			return false, derr
 		}
-		if j.innerPath == joinPrimaryKey {
-			if err := b.appendString(f.keys[row], workBudget); err != nil {
-				return false, err
-			}
-		} else {
-			value := ctx.values[j.innerPath][row]
-			if value.kind == kindNull {
-				continue
-			}
-			if err := b.appendValue(value, workBudget); err != nil {
-				return false, err
-			}
-		}
-		if !stoppable || len(b.lits) <= limit {
-			continue
-		}
-		if !b.filtering {
-			stop = true
+		if stop {
 			break
-		}
-		if workBudget != nil {
-			if err := workBudget.resetJoinBloom(&b.bloom, b.candidates); err != nil {
-				return false, err
-			}
-		} else {
-			b.bloom.reset(b.candidates)
-		}
-		b.overflowed = true
-		for i := range b.lits {
-			if err := scan.cancel.checkpoint(i); err != nil {
-				return false, err
-			}
-			b.bloom.insert(hashJoinKey(b.lits[i].sval))
 		}
 	}
 	b.scanned += f.batchRows
-
-	f.data = f.data[:0]
-	f.ends = f.ends[:0]
-	clear(f.keys)
-	f.keys = f.keys[:0]
-	f.keyText = f.keyText[:0]
-	f.batchRows = 0
+	f.resetBatch()
 	// The next batch refills the decoded-string arena in place, so nothing may
 	// still be viewing it. appendString and appendValue have already copied
 	// everything kept into b's own storage, and the filter keeps hashes.
@@ -966,21 +862,5 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 		}
 		raw = dec[vrtOff:]
 	}
-	cols := pr.sized(len(b.plan.valuePaths))
-	pr.inner.text = pr.inner.text[:0]
-	document := vibejson.RawValue{Src: raw}
-	for i := range b.plan.valuePaths {
-		if cancelErr := b.scan.cancel.checkpoint(i); cancelErr != nil {
-			if pr.err == nil {
-				pr.err = cancelErr
-			}
-			return false
-		}
-		value, found, pointerErr := document.PointerCompiled(b.plan.valuePaths[i].pointer)
-		if pointerErr != nil || !found {
-			value = vibejson.RawValue{}
-		}
-		cols[i][0] = classifyRawInto(value, &pr.inner.text)
-	}
-	return b.plan.where.eval(cols, 0, &pr.inner)
+	return b.evalProbeDoc(vibejson.RawValue{Src: raw}, pr)
 }

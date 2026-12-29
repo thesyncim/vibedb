@@ -1,8 +1,6 @@
 package query
 
 import (
-	"math"
-
 	"github.com/thesyncim/vibedb/internal/colview"
 )
 
@@ -78,42 +76,69 @@ func (s *DynamicTopKScanner) Scan(dst []uint32, col colview.ColView, zm *ZoneMap
 	}
 }
 
-// ScanInt64 returns the top k rowIDs of col ordered according to spec,
-// overwriting dst[:0] with zero heap allocations once scanner/dst are warm.
-func (s *DynamicTopKScanner) ScanInt64(dst []uint32, col colview.ColView, zm *ZoneMapIndex, k int, spec OrderSpec) ([]uint32, TopKStats, error) {
+func (s *DynamicTopKScanner) prepareTopKScan(col colview.ColView, zm *ZoneMapIndex, kind colview.ColKind, k int) (order []uint32, stats TopKStats, effK int, done bool, err error) {
 	if err := validateTopKInputs(col, zm); err != nil {
-		return dst[:0], TopKStats{}, err
+		return nil, TopKStats{}, 0, true, err
 	}
-	if col.Kind != colview.ColInt64 {
-		return dst[:0], TopKStats{}, ErrTopKInvalidZoneMap
+	if col.Kind != kind {
+		return nil, TopKStats{}, 0, true, ErrTopKInvalidZoneMap
 	}
-	blocks := zm.Blocks
-	stats := TopKStats{TotalBlocks: len(blocks)}
+	stats = TopKStats{TotalBlocks: len(zm.Blocks)}
 	if k <= 0 || col.RowCount == 0 {
-		stats.BlocksSkipped = len(blocks)
-		stats.EarlyStopped = len(blocks) > 0 && k <= 0
-		return dst[:0], stats, nil
+		stats.BlocksSkipped = len(zm.Blocks)
+		stats.EarlyStopped = len(zm.Blocks) > 0 && k <= 0
+		return nil, stats, 0, true, nil
 	}
 	if k > col.RowCount {
 		k = col.RowCount
 	}
-	order := s.initOrder(len(blocks))
-	heapifyBlocksInt(order, blocks, spec)
+	return s.initOrder(len(zm.Blocks)), stats, k, false, nil
+}
 
-	if cap(s.intHeap) < k {
-		s.intHeap = make([]topKIntEntry, 0, k)
-	} else {
-		s.intHeap = s.intHeap[:0]
+type topKNumScanOps[E any, T any] struct {
+	heap     []E
+	vals     []T
+	make     func(key T, rowID uint32, valid bool) E
+	isValid  func(e E) bool
+	outranks func(a, b E, spec OrderSpec) bool
+	canBeat  func(z BlockZoneMap, cut E, spec OrderSpec) bool
+	heapify  func(order []uint32, blocks []BlockZoneMap, spec OrderSpec)
+	siftBlk  func(order []uint32, i int, blocks []BlockZoneMap, spec OrderSpec)
+	siftUp   func(h []E, i int, spec OrderSpec)
+	siftDown func(h []E, i int, spec OrderSpec)
+	drain    func(dst []uint32, h []E, spec OrderSpec) []uint32
+	skipZero bool
+}
+
+func scanTopKNumeric[E any, T any](
+	s *DynamicTopKScanner,
+	dst []uint32,
+	col colview.ColView,
+	zm *ZoneMapIndex,
+	kind colview.ColKind,
+	k int,
+	spec OrderSpec,
+	ops topKNumScanOps[E, T],
+) ([]uint32, []E, TopKStats, error) {
+	order, stats, k, done, err := s.prepareTopKScan(col, zm, kind, k)
+	if done {
+		return dst[:0], ops.heap, stats, err
 	}
-	h := s.intHeap
-	vals := col.Ints[:col.RowCount]
+	blocks := zm.Blocks
+	ops.heapify(order, blocks, spec)
+
+	h := ops.heap
+	if cap(h) < k {
+		h = make([]E, 0, k)
+	} else {
+		h = h[:0]
+	}
 	nulls := col.Nulls
 	hasNullBM := len(nulls) > 0
 
 	for len(order) > 0 {
-		bIdx := order[0]
-		z := blocks[bIdx]
-		if len(h) == k && !intBlockCanBeat(z, h[0], spec) {
+		z := blocks[order[0]]
+		if len(h) == k && !ops.canBeat(z, h[0], spec) {
 			stats.BlocksSkipped += len(order)
 			stats.EarlyStopped = true
 			break
@@ -122,281 +147,118 @@ func (s *DynamicTopKScanner) ScanInt64(dst []uint32, col colview.ColView, zm *Zo
 		order[0] = order[last]
 		order = order[:last]
 		if len(order) > 1 {
-			siftDownBlockInt(order, 0, blocks, spec)
+			ops.siftBlk(order, 0, blocks, spec)
 		}
 		stats.BlocksVisited++
-		start := int(z.Start)
-		end := int(z.End)
+		start, end := int(z.Start), int(z.End)
 		stats.RowsScanned += end - start
 
 		if !hasNullBM || !z.HasNull {
 			r := start
-			if len(h) < k {
-				for ; r < end && len(h) < k; r++ {
-					h = append(h, topKIntEntry{key: vals[r], rowID: uint32(r), valid: true})
-					siftUpInt(h, len(h)-1, spec)
-					stats.RowsAccepted++
-				}
+			for ; r < end && len(h) < k; r++ {
+				h = append(h, ops.make(ops.vals[r], uint32(r), true))
+				ops.siftUp(h, len(h)-1, spec)
+				stats.RowsAccepted++
 			}
 			if r < end {
 				cut := h[0]
-				cutKey, cutRow, cutValid := cut.key, cut.rowID, cut.valid
-				if !cutValid && !spec.NullsLast {
-					// All k slots hold NULLs under NULLS FIRST; no non-null row can beat them.
+				if !ops.isValid(cut) && !spec.NullsLast {
 					continue
 				}
-				if spec.Desc && spec.TieBreakAsc {
-					for ; r < end; r++ {
-						v := vals[r]
-						if cutValid {
-							if v < cutKey || (v == cutKey && uint32(r) >= cutRow) {
-								continue
-							}
-						}
-						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
-						siftDownInt(h, 0, spec)
-						cut = h[0]
-						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
-						stats.RowsAccepted++
+				for ; r < end; r++ {
+					cand := ops.make(ops.vals[r], uint32(r), true)
+					if (!ops.skipZero || ops.isValid(cut)) && !ops.outranks(cand, cut, spec) {
+						continue
 					}
-				} else if spec.Desc {
-					for ; r < end; r++ {
-						v := vals[r]
-						if cutValid {
-							if v < cutKey || (v == cutKey && uint32(r) <= cutRow) {
-								continue
-							}
-						}
-						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
-						siftDownInt(h, 0, spec)
-						cut = h[0]
-						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
-						stats.RowsAccepted++
-					}
-				} else if spec.TieBreakAsc {
-					for ; r < end; r++ {
-						v := vals[r]
-						if cutValid {
-							if v > cutKey || (v == cutKey && uint32(r) >= cutRow) {
-								continue
-							}
-						}
-						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
-						siftDownInt(h, 0, spec)
-						cut = h[0]
-						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
-						stats.RowsAccepted++
-					}
-				} else {
-					for ; r < end; r++ {
-						v := vals[r]
-						if cutValid {
-							if v > cutKey || (v == cutKey && uint32(r) <= cutRow) {
-								continue
-							}
-						}
-						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
-						siftDownInt(h, 0, spec)
-						cut = h[0]
-						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
-						stats.RowsAccepted++
-					}
+					h[0] = cand
+					ops.siftDown(h, 0, spec)
+					cut = h[0]
+					stats.RowsAccepted++
 				}
 			}
 		} else {
 			for r := start; r < end; r++ {
 				isNull := colview.IsNullBit(nulls, r)
-				var v int64
+				var v T
 				if !isNull {
-					v = vals[r]
+					v = ops.vals[r]
 				}
-				cand := topKIntEntry{key: v, rowID: uint32(r), valid: !isNull}
+				cand := ops.make(v, uint32(r), !isNull)
 				if len(h) == k {
-					if !intOutranks(cand, h[0], spec) {
+					if !ops.outranks(cand, h[0], spec) {
 						continue
 					}
 					h[0] = cand
-					siftDownInt(h, 0, spec)
-					stats.RowsAccepted++
+					ops.siftDown(h, 0, spec)
 				} else {
 					h = append(h, cand)
-					siftUpInt(h, len(h)-1, spec)
-					stats.RowsAccepted++
+					ops.siftUp(h, len(h)-1, spec)
 				}
+				stats.RowsAccepted++
 			}
 		}
 	}
+	return ops.drain(dst, h, spec), h, stats, nil
+}
 
+// ScanInt64 returns the top k rowIDs of col ordered according to spec,
+// overwriting dst[:0] with zero heap allocations once scanner/dst are warm.
+func (s *DynamicTopKScanner) ScanInt64(dst []uint32, col colview.ColView, zm *ZoneMapIndex, k int, spec OrderSpec) ([]uint32, TopKStats, error) {
+	out, h, stats, err := scanTopKNumeric(s, dst, col, zm, colview.ColInt64, k, spec, topKNumScanOps[topKIntEntry, int64]{
+		heap: s.intHeap,
+		vals: col.Ints[:min(len(col.Ints), col.RowCount)],
+		make: func(key int64, rowID uint32, valid bool) topKIntEntry {
+			return topKIntEntry{key: key, rowID: rowID, valid: valid}
+		},
+		isValid:  func(e topKIntEntry) bool { return e.valid },
+		outranks: intOutranks,
+		canBeat:  intBlockCanBeat,
+		heapify:  heapifyBlocksInt,
+		siftBlk:  siftDownBlockInt,
+		siftUp:   siftUpInt,
+		siftDown: siftDownInt,
+		drain:    drainIntRowIDs,
+		skipZero: true,
+	})
 	s.intHeap = h
-	dst = drainIntRowIDs(dst, h, spec)
-	return dst, stats, nil
+	return out, stats, err
 }
 
 // ScanFloat64 returns the top k rowIDs of col ordered according to spec with
 // exact PostgreSQL NaN > +Inf semantics and zero warm allocations.
 func (s *DynamicTopKScanner) ScanFloat64(dst []uint32, col colview.ColView, zm *ZoneMapIndex, k int, spec OrderSpec) ([]uint32, TopKStats, error) {
-	if err := validateTopKInputs(col, zm); err != nil {
-		return dst[:0], TopKStats{}, err
-	}
-	if col.Kind != colview.ColFloat64 {
-		return dst[:0], TopKStats{}, ErrTopKInvalidZoneMap
-	}
-	blocks := zm.Blocks
-	stats := TopKStats{TotalBlocks: len(blocks)}
-	if k <= 0 || col.RowCount == 0 {
-		stats.BlocksSkipped = len(blocks)
-		stats.EarlyStopped = len(blocks) > 0 && k <= 0
-		return dst[:0], stats, nil
-	}
-	if k > col.RowCount {
-		k = col.RowCount
-	}
-	order := s.initOrder(len(blocks))
-	heapifyBlocksFlt(order, blocks, spec)
-
-	if cap(s.fltHeap) < k {
-		s.fltHeap = make([]topKFltEntry, 0, k)
-	} else {
-		s.fltHeap = s.fltHeap[:0]
-	}
-	h := s.fltHeap
-	vals := col.Floats[:col.RowCount]
-	nulls := col.Nulls
-	hasNullBM := len(nulls) > 0
-
-	for len(order) > 0 {
-		bIdx := order[0]
-		z := blocks[bIdx]
-		if len(h) == k && !fltBlockCanBeat(z, h[0], spec) {
-			stats.BlocksSkipped += len(order)
-			stats.EarlyStopped = true
-			break
-		}
-		last := len(order) - 1
-		order[0] = order[last]
-		order = order[:last]
-		if len(order) > 1 {
-			siftDownBlockFlt(order, 0, blocks, spec)
-		}
-		stats.BlocksVisited++
-		start := int(z.Start)
-		end := int(z.End)
-		stats.RowsScanned += end - start
-
-		noNull := !hasNullBM || !z.HasNull
-		if noNull {
-			r := start
-			if len(h) < k {
-				for ; r < end && len(h) < k; r++ {
-					h = append(h, topKFltEntry{key: vals[r], rowID: uint32(r), valid: true})
-					siftUpFlt(h, len(h)-1, spec)
-					stats.RowsAccepted++
-				}
-			}
-			if r < end {
-				cut := h[0]
-				cutKey, cutRow, cutValid := cut.key, cut.rowID, cut.valid
-				cutNaN := cutValid && math.IsNaN(cutKey)
-				if !cutValid && !spec.NullsLast {
-					continue
-				}
-				for ; r < end; r++ {
-					v := vals[r]
-					if cutValid && !cutNaN {
-						if spec.Desc {
-							if v < cutKey {
-								continue
-							}
-							if v == cutKey {
-								if spec.TieBreakAsc {
-									if uint32(r) >= cutRow {
-										continue
-									}
-								} else if uint32(r) <= cutRow {
-									continue
-								}
-							}
-						} else {
-							if v > cutKey {
-								continue
-							}
-							if v == cutKey {
-								if spec.TieBreakAsc {
-									if uint32(r) >= cutRow {
-										continue
-									}
-								} else if uint32(r) <= cutRow {
-									continue
-								}
-							}
-						}
-					}
-					cand := topKFltEntry{key: v, rowID: uint32(r), valid: true}
-					if !fltOutranks(cand, cut, spec) {
-						continue
-					}
-					h[0] = cand
-					siftDownFlt(h, 0, spec)
-					cut = h[0]
-					cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
-					cutNaN = cutValid && math.IsNaN(cutKey)
-					stats.RowsAccepted++
-				}
-			}
-		} else {
-			for r := start; r < end; r++ {
-				isNull := colview.IsNullBit(nulls, r)
-				var v float64
-				if !isNull {
-					v = vals[r]
-				}
-				cand := topKFltEntry{key: v, rowID: uint32(r), valid: !isNull}
-				if len(h) == k {
-					if !fltOutranks(cand, h[0], spec) {
-						continue
-					}
-					h[0] = cand
-					siftDownFlt(h, 0, spec)
-					stats.RowsAccepted++
-				} else {
-					h = append(h, cand)
-					siftUpFlt(h, len(h)-1, spec)
-					stats.RowsAccepted++
-				}
-			}
-		}
-	}
-
+	out, h, stats, err := scanTopKNumeric(s, dst, col, zm, colview.ColFloat64, k, spec, topKNumScanOps[topKFltEntry, float64]{
+		heap: s.fltHeap,
+		vals: col.Floats[:min(len(col.Floats), col.RowCount)],
+		make: func(key float64, rowID uint32, valid bool) topKFltEntry {
+			return topKFltEntry{key: key, rowID: rowID, valid: valid}
+		},
+		isValid:  func(e topKFltEntry) bool { return e.valid },
+		outranks: fltOutranks,
+		canBeat:  fltBlockCanBeat,
+		heapify:  heapifyBlocksFlt,
+		siftBlk:  siftDownBlockFlt,
+		siftUp:   siftUpFlt,
+		siftDown: siftDownFlt,
+		drain:    drainFltRowIDs,
+	})
 	s.fltHeap = h
-	dst = drainFltRowIDs(dst, h, spec)
-	return dst, stats, nil
+	return out, stats, err
 }
 
 // ScanDictText returns the top k rowIDs of a ColDictText column ordered
 // lexicographically according to spec with zero warm allocations.
 func (s *DynamicTopKScanner) ScanDictText(dst []uint32, col colview.ColView, zm *ZoneMapIndex, k int, spec OrderSpec) ([]uint32, TopKStats, error) {
-	if err := validateTopKInputs(col, zm); err != nil {
-		return dst[:0], TopKStats{}, err
-	}
-	if col.Kind != colview.ColDictText {
-		return dst[:0], TopKStats{}, ErrTopKInvalidZoneMap
+	order, stats, k, done, err := s.prepareTopKScan(col, zm, colview.ColDictText, k)
+	if done {
+		return dst[:0], stats, err
 	}
 	blocks := zm.Blocks
-	stats := TopKStats{TotalBlocks: len(blocks)}
-	if k <= 0 || col.RowCount == 0 {
-		stats.BlocksSkipped = len(blocks)
-		stats.EarlyStopped = len(blocks) > 0 && k <= 0
-		return dst[:0], stats, nil
-	}
-	if k > col.RowCount {
-		k = col.RowCount
-	}
 	dict := col.Dict
 	dictSorted := zm.DictSorted && len(dict) == len(zm.Dict)
 	if !dictSorted && len(dict) > 0 && len(zm.Dict) == 0 {
 		dictSorted = isDictLexSorted(dict)
 	}
-	order := s.initOrder(len(blocks))
 	heapifyBlocksTxt(order, blocks, spec, dictSorted)
 
 	if cap(s.txtHeap) < k {
@@ -410,8 +272,7 @@ func (s *DynamicTopKScanner) ScanDictText(dst []uint32, col colview.ColView, zm 
 	hasNullBM := len(nulls) > 0
 
 	for len(order) > 0 {
-		bIdx := order[0]
-		z := blocks[bIdx]
+		z := blocks[order[0]]
 		if len(h) == k && !txtBlockCanBeat(z, h[0], spec, dictSorted) {
 			stats.BlocksSkipped += len(order)
 			stats.EarlyStopped = true
@@ -424,8 +285,7 @@ func (s *DynamicTopKScanner) ScanDictText(dst []uint32, col colview.ColView, zm 
 			siftDownBlockTxt(order, 0, blocks, spec, dictSorted)
 		}
 		stats.BlocksVisited++
-		start := int(z.Start)
-		end := int(z.End)
+		start, end := int(z.Start), int(z.End)
 		stats.RowsScanned += end - start
 
 		noNull := !hasNullBM || !z.HasNull
@@ -449,18 +309,16 @@ func (s *DynamicTopKScanner) ScanDictText(dst []uint32, col colview.ColView, zm 
 				}
 				h[0] = cand
 				siftDownTxt(h, 0, spec, dictSorted)
-				stats.RowsAccepted++
 			} else {
 				h = append(h, cand)
 				siftUpTxt(h, len(h)-1, spec, dictSorted)
-				stats.RowsAccepted++
 			}
+			stats.RowsAccepted++
 		}
 	}
 
 	s.txtHeap = h
-	dst = drainTxtRowIDs(dst, h, spec, dictSorted)
-	return dst, stats, nil
+	return drainTxtRowIDs(dst, h, spec, dictSorted), stats, nil
 }
 
 // ScanAndMaterialize runs dynamic Top-K over orderCol and late-materializes

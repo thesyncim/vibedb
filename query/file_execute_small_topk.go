@@ -436,14 +436,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	for i := range p.valuePaths {
 		s.topKRowVals[i] = s.topKRowSlots[i : i+1 : i+1]
 	}
-	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
-	s.work.heapWorkTextReserved = 0
-	s.work.cancel = e.Options.Cancel
-	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
-	s.work.eval.bindTo(nil)
-	s.work.eval.bindMarks(nil)
-	s.work.eval.bindMatches(e.Workspace.matchQueries)
-	s.work.eval.bindCorrelations(e.Workspace.correlations)
+	s.bindWork(e)
 	defer func() {
 		clear(s.topKRowSlots)
 		if !directResult {
@@ -452,11 +445,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		s.topKOutCells = s.topKOutCells[:0]
 		s.topKOutSpans = s.topKOutSpans[:0]
 		s.span = nil
-		s.p, s.e = nil, nil
-		s.work.heapWorkParent = nil
-		s.work.eval.setWork(nil)
-		s.work.eval.bindCorrelations(nil)
-		s.work.cancel = nil
+		s.unbindWork()
 	}()
 
 	var lower, upper []byte

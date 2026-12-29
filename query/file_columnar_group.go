@@ -119,6 +119,37 @@ func (g *columnarGroupTable) matchRow(entry *columnarGroupEntry, b *columnbatch.
 	return true
 }
 
+func (g *columnarGroupTable) probeBucket(hash uint64, match func(e *columnarGroupEntry) bool) (slot uint64, existing int) {
+	if len(g.buckets) == 0 {
+		g.ensureCapacity(64)
+	} else if (len(g.entries)+1)*2 > len(g.buckets) {
+		g.ensureCapacity(len(g.buckets) * 2)
+	}
+	mask := uint64(len(g.buckets) - 1)
+	slot = hash & mask
+	for {
+		idx := g.buckets[slot]
+		if idx == 0 {
+			return slot, -1
+		}
+		if e := &g.entries[idx-1]; e.hash == hash && match(e) {
+			return slot, int(idx - 1)
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+func (g *columnarGroupTable) insertEntry(slot, hash uint64, keyStart, aggStart int) int {
+	entryIdx := len(g.entries)
+	g.entries = append(g.entries, columnarGroupEntry{
+		hash:     hash,
+		keyStart: keyStart,
+		aggStart: aggStart,
+	})
+	g.buckets[slot] = int32(entryIdx + 1)
+	return entryIdx
+}
+
 func (g *columnarGroupTable) findOrInsert(
 	hash uint64,
 	b *columnbatch.Batch,
@@ -127,26 +158,13 @@ func (g *columnarGroupTable) findOrInsert(
 	planCols []planColumn,
 	row int,
 ) (int, bool) {
-	if len(g.buckets) == 0 {
-		g.ensureCapacity(64)
-	} else if (len(g.entries)+1)*2 > len(g.buckets) {
-		g.ensureCapacity(len(g.buckets) * 2)
-	}
-	mask := uint64(len(g.buckets) - 1)
-	slot := hash & mask
-	for {
-		idx := g.buckets[slot]
-		if idx == 0 {
-			break
-		}
-		e := &g.entries[idx-1]
-		if e.hash == hash && g.matchRow(e, b, groupCols, valToBatch, row) {
-			return int(idx - 1), true
-		}
-		slot = (slot + 1) & mask
+	slot, existing := g.probeBucket(hash, func(e *columnarGroupEntry) bool {
+		return g.matchRow(e, b, groupCols, valToBatch, row)
+	})
+	if existing >= 0 {
+		return existing, true
 	}
 
-	entryIdx := len(g.entries)
 	keyStart := len(g.keys)
 	arenaStart := len(g.arena)
 	for _, vc := range groupCols {
@@ -194,13 +212,7 @@ func (g *columnarGroupTable) findOrInsert(
 	for _, pc := range planCols {
 		g.aggs = append(g.aggs, columnarAggState{kind: pc.agg})
 	}
-	g.entries = append(g.entries, columnarGroupEntry{
-		hash:     hash,
-		keyStart: keyStart,
-		aggStart: aggStart,
-	})
-	g.buckets[slot] = int32(entryIdx + 1)
-	return entryIdx, true
+	return g.insertEntry(slot, hash, keyStart, aggStart), true
 }
 
 type columnarAggOpCode uint8
@@ -270,28 +282,13 @@ func buildColumnarAggOps(dst []columnarAggOp, planCols []planColumn, valToBatch,
 
 func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColType, scale int8, planCols []planColumn) int {
 	h := columnbatch.MixHash64(0, uint64(v))
-	if len(g.buckets) == 0 {
-		g.ensureCapacity(64)
-	} else if (len(g.entries)+1)*2 > len(g.buckets) {
-		g.ensureCapacity(len(g.buckets) * 2)
+	slot, existing := g.probeBucket(h, func(e *columnarGroupEntry) bool {
+		kv := &g.keys[e.keyStart]
+		return !kv.isNull && kv.i64 == v
+	})
+	if existing >= 0 {
+		return existing
 	}
-	mask := uint64(len(g.buckets) - 1)
-	slot := h & mask
-	for {
-		idx := g.buckets[slot]
-		if idx == 0 {
-			break
-		}
-		e := &g.entries[idx-1]
-		if e.hash == h {
-			kv := &g.keys[e.keyStart]
-			if !kv.isNull && kv.i64 == v {
-				return int(idx - 1)
-			}
-		}
-		slot = (slot + 1) & mask
-	}
-	entryIdx := len(g.entries)
 	keyStart := len(g.keys)
 	g.keys = append(g.keys, columnarGroupKeyVal{typ: colType, scale: scale, i64: v})
 	g.keyStrs = append(g.keyStrs, germanString{})
@@ -299,13 +296,7 @@ func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColT
 	for _, pc := range planCols {
 		g.aggs = append(g.aggs, columnarAggState{kind: pc.agg})
 	}
-	g.entries = append(g.entries, columnarGroupEntry{
-		hash:     h,
-		keyStart: keyStart,
-		aggStart: aggStart,
-	})
-	g.buckets[slot] = int32(entryIdx + 1)
-	return entryIdx
+	return g.insertEntry(slot, h, keyStart, aggStart)
 }
 
 func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []columnarGroupKeyVal, srcKeyStrs []germanString, srcArena []byte) bool {
@@ -352,26 +343,9 @@ func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGro
 	numAggs := len(planCols)
 	srcKeys := src.keys[se.keyStart : se.keyStart+numGroupCols]
 	srcKeyStrs := src.keyStrs[se.keyStart : se.keyStart+numGroupCols]
-	if len(g.buckets) == 0 {
-		g.ensureCapacity(64)
-	} else if (len(g.entries)+1)*2 > len(g.buckets) {
-		g.ensureCapacity(len(g.buckets) * 2)
-	}
-	mask := uint64(len(g.buckets) - 1)
-	slot := se.hash & mask
-	foundIdx := -1
-	for {
-		idx := g.buckets[slot]
-		if idx == 0 {
-			break
-		}
-		de := &g.entries[idx-1]
-		if de.hash == se.hash && g.matchKeyVals(de, srcKeys, srcKeyStrs, src.arena) {
-			foundIdx = int(idx - 1)
-			break
-		}
-		slot = (slot + 1) & mask
-	}
+	slot, foundIdx := g.probeBucket(se.hash, func(de *columnarGroupEntry) bool {
+		return g.matchKeyVals(de, srcKeys, srcKeyStrs, src.arena)
+	})
 	if foundIdx >= 0 {
 		dstAggs := g.aggs[g.entries[foundIdx].aggStart:]
 		srcAggs := src.aggs[se.aggStart:]
@@ -385,7 +359,6 @@ func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGro
 		}
 		return true
 	}
-	entryIdx := len(g.entries)
 	keyStart := len(g.keys)
 	arenaStart := len(g.arena)
 	for k := range srcKeys {
@@ -407,12 +380,7 @@ func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGro
 	}
 	aggStart := len(g.aggs)
 	g.aggs = append(g.aggs, src.aggs[se.aggStart:se.aggStart+numAggs]...)
-	g.entries = append(g.entries, columnarGroupEntry{
-		hash:     se.hash,
-		keyStart: keyStart,
-		aggStart: aggStart,
-	})
-	g.buckets[slot] = int32(entryIdx + 1)
+	g.insertEntry(slot, se.hash, keyStart, aggStart)
 	return true
 }
 

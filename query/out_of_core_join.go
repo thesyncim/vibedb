@@ -112,6 +112,83 @@ func (ht *oocJoinHT) probe(key, probeVal int64, emit func(k, buildVal, probeVal 
 	return hits
 }
 
+func oocForEachKVBlock(f *OOCSpillFile, jsc *oocJoinScratch, fn func(keys, vals []int64) error) error {
+	if err := f.resetReader(&jsc.rd); err != nil {
+		return err
+	}
+	for {
+		cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
+		if errors.Is(rerr, io.EOF) {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+		if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
+			return err
+		}
+		if err := fn(jsc.tk, jsc.tv); err != nil {
+			return err
+		}
+	}
+}
+
+func oocNewPartBufs(fanout, partRows int) (bBufs, pBufs []oocKVPartBuf) {
+	bBufs = make([]oocKVPartBuf, fanout)
+	pBufs = make([]oocKVPartBuf, fanout)
+	keySlab := make([]int64, fanout*partRows)
+	valSlab := make([]int64, fanout*partRows)
+	for i := range fanout {
+		off := i * partRows
+		bBufs[i].keys = keySlab[off : off : off+partRows]
+		bBufs[i].vals = valSlab[off : off : off+partRows]
+	}
+	return bBufs, pBufs
+}
+
+func oocRemovePartFiles(bufs []oocKVPartBuf) {
+	for i := range bufs {
+		if bufs[i].file != nil {
+			_ = bufs[i].file.Remove()
+			bufs[i].file = nil
+		}
+	}
+}
+
+func oocFlushAndReusePartBufs(store *OOCSpillStore, bBufs, pBufs []oocKVPartBuf, jsc *oocJoinScratch) error {
+	for i := range bBufs {
+		if err := bBufs[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+			return err
+		}
+		if pBufs != nil {
+			pBufs[i].keys = bBufs[i].keys[:0]
+			pBufs[i].vals = bBufs[i].vals[:0]
+		}
+		bBufs[i].keys, bBufs[i].vals = nil, nil
+	}
+	return nil
+}
+
+func oocJoinPartFiles(store *OOCSpillStore, bBufs, pBufs []oocKVPartBuf, level int, emit func(key, buildVal, probeVal int64), st *OOCExecStats, jsc *oocJoinScratch) error {
+	for i := range bBufs {
+		bf, pf := bBufs[i].file, pBufs[i].file
+		bBufs[i].file, pBufs[i].file = nil, nil
+		if bf == nil || pf == nil {
+			if bf != nil {
+				_ = bf.Remove()
+			}
+			if pf != nil {
+				_ = pf.Remove()
+			}
+			continue
+		}
+		if err := store.joinPartition(bf, pf, level, emit, st, jsc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // HashJoin executes an exact inner equi-join over buildStream and probeStream.
 // When buildStream fits inside budget it executes zero-spill in RAM; otherwise
 // it performs Grace/radix partitioning with recursive skew sub-partitioning
@@ -133,10 +210,7 @@ func (store *OOCSpillStore) HashJoin(
 	}()
 
 	// Try in-RAM fast path strictly capped at 80% of budget (leaving headroom).
-	maxFastRows := int((budget.Limit() * 4 / 5) / 36)
-	if maxFastRows < 16 {
-		maxFastRows = 16
-	}
+	maxFastRows := max(16, int((budget.Limit()*4/5)/36))
 	fastCapBytes := oocJoinHTBytes(maxFastRows)
 	var reserved int64
 	releaseReserved := func() {
@@ -149,32 +223,20 @@ func (store *OOCSpillStore) HashJoin(
 
 	bKeys := make([]int64, 0, min(maxFastRows, 1024))
 	bVals := make([]int64, 0, min(maxFastRows, 1024))
-	// Reserve up-front for initial slice; grow reservations strictly inside budget.
-	chunkStep := 256
+	const chunkStep = 256
 	spilled := false
 	fanout, partRows := oocChooseFanout(budget.Limit())
-	var buildParts []*OOCSpillFile
-	var probeParts []*OOCSpillFile
-	cleanupParts := func() {
-		for _, f := range buildParts {
-			if f != nil {
-				_ = f.Remove()
-			}
-		}
-		for _, f := range probeParts {
-			if f != nil {
-				_ = f.Remove()
-			}
-		}
-		buildParts = nil
-		probeParts = nil
-	}
-	defer cleanupParts()
-
 	var jsc oocJoinScratch
-	var bBufs []oocKVPartBuf
-	var pBufs []oocKVPartBuf
+	var bBufs, pBufs []oocKVPartBuf
 	var partReserve int64
+	defer func() {
+		if partReserve > 0 {
+			budget.Release(partReserve)
+		}
+		oocRemovePartFiles(bBufs)
+		oocRemovePartFiles(pBufs)
+	}()
+
 	initSpill := func() error {
 		budget.RecordSpill()
 		st.Spilled = true
@@ -182,23 +244,12 @@ func (store *OOCSpillStore) HashJoin(
 		// Release the in-RAM build reservation before reserving radix write
 		// buffers so live tracked bytes never momentarily overshoot budget.Limit().
 		releaseReserved()
-		partReserve = int64(fanout) * int64(partRows) * 16
-		if partReserve > budget.Limit()/2 {
-			partReserve = budget.Limit() / 2
-		}
+		partReserve = min(int64(fanout)*int64(partRows)*16, budget.Limit()/2)
 		if !budget.Reserve(partReserve) {
+			partReserve = 0
 			return ErrOOCBudgetExceeded
 		}
-		bBufs = make([]oocKVPartBuf, fanout)
-		pBufs = make([]oocKVPartBuf, fanout)
-		keySlab := make([]int64, fanout*partRows)
-		valSlab := make([]int64, fanout*partRows)
-		for i := range fanout {
-			off := i * partRows
-			bBufs[i].keys = keySlab[off : off : off+partRows]
-			bBufs[i].vals = valSlab[off : off : off+partRows]
-		}
-		// Spill already-buffered build rows!
+		bBufs, pBufs = oocNewPartBufs(fanout, partRows)
 		mask := uint64(fanout - 1)
 		for i := range bKeys {
 			p := oocRadixHash(bKeys[i], 0) & mask
@@ -206,14 +257,31 @@ func (store *OOCSpillStore) HashJoin(
 				return err
 			}
 		}
-		bKeys = nil
-		bVals = nil
+		bKeys, bVals = nil, nil
 		return nil
 	}
 
 	var spillErr error
 	err = buildStream(func(row OOCRowKV) bool {
 		st.RowsIn++
+		if !spilled {
+			if len(bKeys) >= maxFastRows {
+				if e := initSpill(); e != nil {
+					spillErr = e
+					return false
+				}
+			} else if len(bKeys)%chunkStep == 0 {
+				need := oocJoinHTBytes(len(bKeys) + chunkStep)
+				if need > fastCapBytes || !budget.Reserve(need-reserved) {
+					if e := initSpill(); e != nil {
+						spillErr = e
+						return false
+					}
+				} else {
+					reserved = need
+				}
+			}
+		}
 		if spilled {
 			p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
 			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
@@ -222,48 +290,14 @@ func (store *OOCSpillStore) HashJoin(
 			}
 			return true
 		}
-		if len(bKeys) >= maxFastRows {
-			if e := initSpill(); e != nil {
-				spillErr = e
-				return false
-			}
-			p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
-				spillErr = e
-				return false
-			}
-			return true
-		}
-		if len(bKeys)%chunkStep == 0 {
-			need := oocJoinHTBytes(len(bKeys) + chunkStep)
-			if need > fastCapBytes || !budget.Reserve(need-reserved) {
-				if e := initSpill(); e != nil {
-					spillErr = e
-					return false
-				}
-				p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-				if e := bBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
-					spillErr = e
-					return false
-				}
-				return true
-			}
-			reserved = need
-		}
 		bKeys = append(bKeys, row.Key)
 		bVals = append(bVals, row.Val)
 		return true
 	})
 	if err != nil {
-		if partReserve > 0 {
-			budget.Release(partReserve)
-		}
 		return st, err
 	}
 	if spillErr != nil {
-		if partReserve > 0 {
-			budget.Release(partReserve)
-		}
 		return st, spillErr
 	}
 
@@ -275,9 +309,6 @@ func (store *OOCSpillStore) HashJoin(
 			if need > reserved {
 				if !budget.Reserve(need - reserved) {
 					if e := initSpill(); e != nil {
-						if partReserve > 0 {
-							budget.Release(partReserve)
-						}
 						return st, e
 					}
 					goto spilledProbe
@@ -297,28 +328,16 @@ func (store *OOCSpillStore) HashJoin(
 	}
 
 spilledProbe:
-	// Flush remaining build partition buffers and reuse their slab for probe buffers.
-	buildParts = make([]*OOCSpillFile, fanout)
-	for i := range fanout {
-		if err := bBufs[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
-			budget.Release(partReserve)
-			return st, err
-		}
-		buildParts[i] = bBufs[i].file
-		pBufs[i].keys = bBufs[i].keys[:0]
-		pBufs[i].vals = bBufs[i].vals[:0]
-		bBufs[i].keys, bBufs[i].vals = nil, nil
+	if err := oocFlushAndReusePartBufs(store, bBufs, pBufs, &jsc); err != nil {
+		return st, err
 	}
-	bBufs = nil
-
-	// Partition probe stream into matching fanout buckets.
 	mask := uint64(fanout - 1)
 	var pErr error
 	err = probeStream(func(row OOCRowKV) bool {
 		st.RowsIn++
 		p := oocRadixHash(row.Key, 0) & mask
-		if buildParts[p] == nil {
-			return true // free prune: empty build partition!
+		if bBufs[p].file == nil {
+			return true
 		}
 		if e := pBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 			pErr = e
@@ -327,46 +346,17 @@ spilledProbe:
 		return true
 	})
 	if err != nil {
-		budget.Release(partReserve)
 		return st, err
 	}
 	if pErr != nil {
-		budget.Release(partReserve)
 		return st, pErr
 	}
-	probeParts = make([]*OOCSpillFile, fanout)
-	for i := range fanout {
-		if err := pBufs[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
-			budget.Release(partReserve)
-			return st, err
-		}
-		probeParts[i] = pBufs[i].file
-		pBufs[i].keys, pBufs[i].vals = nil, nil
+	if err := oocFlushAndReusePartBufs(store, pBufs, nil, &jsc); err != nil {
+		return st, err
 	}
-	pBufs = nil
 	budget.Release(partReserve)
 	partReserve = 0
-
-	// Join each partition recursively (with skew sub-partitioning & BNL fallback).
-	for i := range fanout {
-		bf := buildParts[i]
-		pf := probeParts[i]
-		buildParts[i] = nil
-		probeParts[i] = nil
-		if bf == nil || pf == nil {
-			if bf != nil {
-				_ = bf.Remove()
-			}
-			if pf != nil {
-				_ = pf.Remove()
-			}
-			continue
-		}
-		if err := store.joinPartition(bf, pf, 1, emit, &st, &jsc); err != nil {
-			return st, err
-		}
-	}
-	return st, nil
+	return st, oocJoinPartFiles(store, bBufs, pBufs, 1, emit, &st, &jsc)
 }
 
 func (store *OOCSpillStore) joinPartition(
@@ -394,52 +384,26 @@ func (store *OOCSpillStore) joinPartition(
 	// Fast case: build partition fits inside budget -> load & probe in RAM.
 	if bRows > 0 && need <= budget.Limit()-budget.Used() && budget.Reserve(need) {
 		defer budget.Release(need)
-		bKeys := jsc.bKeys[:0]
-		bVals := jsc.bVals[:0]
+		bKeys, bVals := jsc.bKeys[:0], jsc.bVals[:0]
 		if cap(bKeys) < bRows {
 			bKeys = make([]int64, 0, bRows)
 			bVals = make([]int64, 0, bRows)
 		}
-		if err := bf.resetReader(&jsc.rd); err != nil {
+		if err := oocForEachKVBlock(bf, jsc, func(tk, tv []int64) error {
+			bKeys = append(bKeys, tk...)
+			bVals = append(bVals, tv...)
+			return nil
+		}); err != nil {
 			return err
 		}
-		for {
-			cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			if rerr != nil {
-				return rerr
-			}
-			if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
-				return err
-			}
-			bKeys = append(bKeys, jsc.tk...)
-			bVals = append(bVals, jsc.tv...)
-		}
-		jsc.bKeys = bKeys
-		jsc.bVals = bVals
+		jsc.bKeys, jsc.bVals = bKeys, bVals
 		jsc.ht.build(bKeys, bVals)
-
-		if err := pf.resetReader(&jsc.rd); err != nil {
-			return err
-		}
-		for {
-			cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
-			if errors.Is(rerr, io.EOF) {
-				break
+		return oocForEachKVBlock(pf, jsc, func(tk, tv []int64) error {
+			for i := range tk {
+				st.RowsOut += jsc.ht.probe(tk[i], tv[i], emit)
 			}
-			if rerr != nil {
-				return rerr
-			}
-			if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
-				return err
-			}
-			for i := range jsc.tk {
-				st.RowsOut += jsc.ht.probe(jsc.tk[i], jsc.tv[i], emit)
-			}
-		}
-		return nil
+			return nil
+		})
 	}
 
 	// Detect extreme single-key skew or max radix depth -> bounded-RAM BNL join!
@@ -450,134 +414,59 @@ func (store *OOCSpillStore) joinPartition(
 	// Recursive radix sub-partitioning with independent hash seed at `level`.
 	budget.RecordSpill()
 	fanout, partRows := oocChooseFanout(budget.Limit())
-	partReserve := int64(fanout) * int64(partRows) * 16
-	if partReserve > budget.Limit()/2 {
-		partReserve = budget.Limit() / 2
-	}
+	partReserve := min(int64(fanout)*int64(partRows)*16, budget.Limit()/2)
 	if !budget.Reserve(partReserve) {
 		return store.blockNestedLoopJoin(bf, pf, emit, st, jsc)
 	}
-	subB := make([]oocKVPartBuf, fanout)
-	subP := make([]oocKVPartBuf, fanout)
-	keySlab := make([]int64, fanout*partRows)
-	valSlab := make([]int64, fanout*partRows)
-	for i := range fanout {
-		off := i * partRows
-		subB[i].keys = keySlab[off : off : off+partRows]
-		subB[i].vals = valSlab[off : off : off+partRows]
-	}
-	cleanupSub := func() {
-		for i := range subB {
-			if subB[i].file != nil {
-				_ = subB[i].file.Remove()
-			}
+	subB, subP := oocNewPartBufs(fanout, partRows)
+	defer func() {
+		if partReserve > 0 {
+			budget.Release(partReserve)
 		}
-		for i := range subP {
-			if subP[i].file != nil {
-				_ = subP[i].file.Remove()
-			}
-		}
-	}
-	defer cleanupSub()
+		oocRemovePartFiles(subB)
+		oocRemovePartFiles(subP)
+	}()
 
 	mask := uint64(fanout - 1)
-
-	if err := bf.resetReader(&jsc.rd); err != nil {
-		budget.Release(partReserve)
-		return err
-	}
-	for {
-		cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			budget.Release(partReserve)
-			return rerr
-		}
-		if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
-			budget.Release(partReserve)
-			return err
-		}
-		for i := range jsc.tk {
-			p := oocRadixHash(jsc.tk[i], level) & mask
-			if err := subB[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
-				budget.Release(partReserve)
+	if err := oocForEachKVBlock(bf, jsc, func(tk, tv []int64) error {
+		for i := range tk {
+			p := oocRadixHash(tk[i], level) & mask
+			if err := subB[p].add(store, tk[i], tv[i], partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				return err
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	for i := range fanout {
-		if err := subB[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
-			budget.Release(partReserve)
-			return err
-		}
-		subP[i].keys = subB[i].keys[:0]
-		subP[i].vals = subB[i].vals[:0]
-		subB[i].keys, subB[i].vals = nil, nil
+	if err := oocFlushAndReusePartBufs(store, subB, subP, jsc); err != nil {
+		return err
 	}
-	// Release original build file early before reading probe!
 	_ = bf.Remove()
 	bf = nil
 
-	if err := pf.resetReader(&jsc.rd); err != nil {
-		budget.Release(partReserve)
-		return err
-	}
-	for {
-		cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			budget.Release(partReserve)
-			return rerr
-		}
-		if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
-			budget.Release(partReserve)
-			return err
-		}
-		for i := range jsc.tk {
-			p := oocRadixHash(jsc.tk[i], level) & mask
+	if err := oocForEachKVBlock(pf, jsc, func(tk, tv []int64) error {
+		for i := range tk {
+			p := oocRadixHash(tk[i], level) & mask
 			if subB[p].file == nil {
 				continue
 			}
-			if err := subP[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
-				budget.Release(partReserve)
+			if err := subP[p].add(store, tk[i], tv[i], partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				return err
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	for i := range fanout {
-		if err := subP[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
-			budget.Release(partReserve)
-			return err
-		}
-		subP[i].keys, subP[i].vals = nil, nil
+	if err := oocFlushAndReusePartBufs(store, subP, nil, jsc); err != nil {
+		return err
 	}
 	_ = pf.Remove()
 	pf = nil
 	budget.Release(partReserve)
-
-	for i := range fanout {
-		sbf := subB[i].file
-		spf := subP[i].file
-		subB[i].file = nil
-		subP[i].file = nil
-		if sbf == nil || spf == nil {
-			if sbf != nil {
-				_ = sbf.Remove()
-			}
-			if spf != nil {
-				_ = spf.Remove()
-			}
-			continue
-		}
-		if err := store.joinPartition(sbf, spf, level+1, emit, st, jsc); err != nil {
-			return err
-		}
-	}
-	return nil
+	partReserve = 0
+	return oocJoinPartFiles(store, subB, subP, level+1, emit, st, jsc)
 }
 
 func (bf *OOCSpillFile) isSingleKey(jsc *oocJoinScratch) bool {

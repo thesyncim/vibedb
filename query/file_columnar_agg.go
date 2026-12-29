@@ -175,10 +175,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
-		stats.Workers = 1
-		stats.ColumnarScan = true
-		stats.ColumnarProjectedCols = len(projCols)
-		e.Stats = stats
+		e.finishFileColumnarStats(stats, 1, len(projCols), 0, 0, 0)
 		return true, nil
 	}
 
@@ -194,13 +191,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		for i := range p.columns {
 			r.Columns[i].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
 		}
-		stats.Workers = 1
-		stats.RowsScanned = 0
-		stats.Batches = 0
-		stats.PeakBatchRows = 0
-		stats.ColumnarScan = true
-		stats.ColumnarProjectedCols = 0
-		e.Stats = stats
+		e.finishFileColumnarStats(stats, 1, 0, 0, 0, 0)
 		return true, nil
 	}
 
@@ -268,13 +259,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		return true, err
 	}
 
-	stats.Workers = workers
-	stats.RowsScanned = rowsScanned
-	stats.Batches = batches
-	stats.PeakBatchRows = peakRows
-	stats.ColumnarScan = true
-	stats.ColumnarProjectedCols = len(projCols)
-	e.Stats = stats
+	e.finishFileColumnarStats(stats, workers, len(projCols), rowsScanned, batches, peakRows)
 	return true, nil
 }
 

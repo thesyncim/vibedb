@@ -26,6 +26,29 @@ func selectionShape(selected []int, rows int) (dense, strictlyAscending bool) {
 	return len(selected) == rows, true
 }
 
+func visitSelectedRows(selected []int, dense bool, rowCount int, cancel *CancelFlag, fn func(row int) error) error {
+	if dense {
+		for row := 0; row < rowCount; row++ {
+			if err := cancel.checkpoint(row); err != nil {
+				return err
+			}
+			if err := fn(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i, row := range selected {
+		if err := cancel.checkpoint(i); err != nil {
+			return err
+		}
+		if err := fn(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // accumulateColumnBatch reduces all single-row aggregates in p over selected
 // using internal/columnbatch SIMD kernels (SumInt64, MinMaxInt64, CountNonNull)
 // for dense int64 columns, with exact overflow fallback to arbitrary-precision
@@ -84,46 +107,24 @@ func (p *plan) accumulateColumnBatch(
 			}
 			if hasDense {
 				d := &denseCols[col.value]
-				if dense {
-					for row := 0; row < rowCount; row++ {
-						if err := cancel.checkpoint(row); err != nil {
-							return err
-						}
-						if !d.isNull(row) {
-							accs[c].count++
-						}
+				if err := visitSelectedRows(selected, dense, rowCount, cancel, func(row int) error {
+					if !d.isNull(row) {
+						accs[c].count++
 					}
-				} else {
-					for i, row := range selected {
-						if err := cancel.checkpoint(i); err != nil {
-							return err
-						}
-						if !d.isNull(row) {
-							accs[c].count++
-						}
-					}
+					return nil
+				}); err != nil {
+					return err
 				}
 				continue
 			}
 			vals := ctx.values[col.value]
-			if dense {
-				for row := 0; row < rowCount; row++ {
-					if err := cancel.checkpoint(row); err != nil {
-						return err
-					}
-					if vals[row].kind != kindNull {
-						accs[c].count++
-					}
+			if err := visitSelectedRows(selected, dense, rowCount, cancel, func(row int) error {
+				if vals[row].kind != kindNull {
+					accs[c].count++
 				}
-			} else {
-				for i, row := range selected {
-					if err := cancel.checkpoint(i); err != nil {
-						return err
-					}
-					if vals[row].kind != kindNull {
-						accs[c].count++
-					}
-				}
+				return nil
+			}); err != nil {
+				return err
 			}
 
 		case aggSum, aggAvg, aggMin, aggMax:
@@ -156,32 +157,14 @@ func (p *plan) accumulateColumnBatch(
 					continue
 				}
 			}
-			if dense {
-				for row := 0; row < rowCount; row++ {
-					if err := cancel.checkpoint(row); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
+			if err := visitSelectedRows(selected, dense, rowCount, cancel, func(row int) error {
+				value := nc.scalarAt(row)
+				if value.kind != kindNumber {
+					return nil
 				}
-			} else {
-				for i, row := range selected {
-					if err := cancel.checkpoint(i); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
-				}
+				return accs[c].accumulateNumber(col.agg, value, budget)
+			}); err != nil {
+				return err
 			}
 		}
 	}
@@ -207,29 +190,12 @@ func (acc *aggAcc) foldTextExtremes(
 	}
 	vals := ctx.values[col.value]
 	order := ExtremeOrderOf(col.argType)
-	fold := func(i, row int) error {
-		if err := cancel.checkpoint(i); err != nil {
-			return err
-		}
+	return visitSelectedRows(selected, dense, rowCount, cancel, func(row int) error {
 		if vals[row].kind != kindString {
 			return nil
 		}
 		return acc.foldExtreme(col.agg, order, vals[row], 1, budget)
-	}
-	if dense {
-		for row := 0; row < rowCount; row++ {
-			if err := fold(row, row); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for i, row := range selected {
-		if err := fold(i, row); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 // takeBatchRows consumes the selected rows of [lo, hi). Callers skip empty
@@ -286,30 +252,34 @@ func (d *denseIntColumn) countNonNull(
 // sumFloatColumn folds a float8 SUM or AVG over a batch in row order, in
 // double precision (aggAcc.accumulateFloat).
 func (acc *aggAcc) sumFloatColumn(nc *numColumn, selected []int, dense bool, rowCount int, cancel *CancelFlag) error {
-	if dense {
-		for row := 0; row < rowCount; row++ {
-			if err := cancel.checkpoint(row); err != nil {
-				return err
-			}
-			if value := nc.scalarAt(row); value.kind == kindNumber {
-				if err := acc.accumulateFloat(value); err != nil {
-					return err
-				}
-			}
+	return visitSelectedRows(selected, dense, rowCount, cancel, func(row int) error {
+		if value := nc.scalarAt(row); value.kind == kindNumber {
+			return acc.accumulateFloat(value)
 		}
 		return nil
-	}
-	for i, row := range selected {
-		if err := cancel.checkpoint(i); err != nil {
-			return err
+	})
+}
+
+func nextNumColumnBatch(
+	nc *numColumn,
+	lo int,
+	selected []int,
+	dense bool,
+	cbCol *columnbatch.Column,
+	cbSel *[]uint16,
+) (sel []uint16, rest []int, skip, ok bool) {
+	hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
+	if !dense {
+		if selected[0] >= hi {
+			return nil, selected, true, true
 		}
-		if value := nc.scalarAt(row); value.kind == kindNumber {
-			if err := acc.accumulateFloat(value); err != nil {
-				return err
-			}
+		sel, rest, ok = takeBatchRows(selected, lo, hi, cbSel)
+		if !ok {
+			return nil, selected, false, false
 		}
 	}
-	return nil
+	nc.viewChunk(cbCol, lo, hi)
+	return sel, rest, false, true
 }
 
 func (acc *aggAcc) sumInt64ColumnBatch(
@@ -325,19 +295,14 @@ func (acc *aggAcc) sumInt64ColumnBatch(
 		if err := cancel.err(); err != nil {
 			return true, err
 		}
-		hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-		var sel []uint16
-		if !dense {
-			if selected[0] >= hi {
-				continue
-			}
-			var ok bool
-			sel, selected, ok = takeBatchRows(selected, lo, hi, cbSel)
-			if !ok {
-				return false, nil
-			}
+		sel, rest, skip, ok := nextNumColumnBatch(nc, lo, selected, dense, &cbCol, cbSel)
+		if !ok {
+			return false, nil
 		}
-		nc.viewChunk(&cbCol, lo, hi)
+		selected = rest
+		if skip {
+			continue
+		}
 		sum, count, overflow := columnbatch.SumInt64(&cbCol, sel)
 		if overflow {
 			if err := acc.accumulateInt64ChunkExact(&cbCol, sel, budget); err != nil {
@@ -411,39 +376,30 @@ func (a *aggAcc) accumulateInt64ChunkExact(
 	if err != nil {
 		return err
 	}
-	if sel == nil {
-		for i, v := range vals {
-			if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-				continue
-			}
-			val := scalar{
-				kind:  kindNumber,
-				isInt: true,
-				ival:  v,
-				num:   strconv.AppendInt(intBuf[:0], v, 10),
-			}
-			if err := n.sum.add(val, &a.lease, b); err != nil {
-				return err
-			}
-			n.n++
+	add := func(i int) error {
+		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+			return nil
 		}
-		return nil
-	}
-	for _, r := range sel {
-		if hasNulls && (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-			continue
-		}
-		v := vals[r]
-		val := scalar{
-			kind:  kindNumber,
-			isInt: true,
-			ival:  v,
-			num:   strconv.AppendInt(intBuf[:0], v, 10),
-		}
+		v := vals[i]
+		val := scalar{kind: kindNumber, isInt: true, ival: v, num: strconv.AppendInt(intBuf[:0], v, 10)}
 		if err := n.sum.add(val, &a.lease, b); err != nil {
 			return err
 		}
 		n.n++
+		return nil
+	}
+	if sel == nil {
+		for i := range vals {
+			if err := add(i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, r := range sel {
+		if err := add(int(r)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -464,19 +420,14 @@ func (acc *aggAcc) minMaxInt64ColumnBatch(
 		if err := cancel.err(); err != nil {
 			return true, err
 		}
-		hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-		var sel []uint16
-		if !dense {
-			if selected[0] >= hi {
-				continue
-			}
-			var ok bool
-			sel, selected, ok = takeBatchRows(selected, lo, hi, cbSel)
-			if !ok {
-				return false, nil
-			}
+		sel, rest, skip, ok := nextNumColumnBatch(nc, lo, selected, dense, &cbCol, cbSel)
+		if !ok {
+			return false, nil
 		}
-		nc.viewChunk(&cbCol, lo, hi)
+		selected = rest
+		if skip {
+			continue
+		}
 		cMin, cMax, count := columnbatch.MinMaxInt64(&cbCol, sel)
 		if count == 0 {
 			continue

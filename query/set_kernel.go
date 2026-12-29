@@ -524,16 +524,23 @@ func (w *setWorkspace) plan(
 	return cancel.err()
 }
 
-func (w *setWorkspace) findOrInsert(
+func (w *setWorkspace) probeEntry(
 	hash uint64,
 	source setRowSide,
 	relation *relationSpool,
 	row int,
 	left, right *relationSpool,
 	columns int,
+	insert bool,
 	cancel *CancelFlag,
 ) (*setHashEntry, bool, error) {
-	if len(w.slots) == 0 || uint64(len(w.entries)) >= uint64(math.MaxUint32) {
+	if len(w.slots) == 0 {
+		if insert {
+			return nil, false, errSetSize
+		}
+		return nil, false, cancel.err()
+	}
+	if insert && uint64(len(w.entries)) >= uint64(math.MaxUint32) {
 		return nil, false, errSetSize
 	}
 	h2 := byte(hash & 0x7f)
@@ -554,9 +561,7 @@ func (w *setWorkspace) findOrInsert(
 				if entry.source == setRowRight {
 					candidate = right
 				}
-				equal, err := candidate.setRowsEqual(
-					entry.row, relation, row, columns, cancel,
-				)
+				equal, err := candidate.setRowsEqual(entry.row, relation, row, columns, cancel)
 				if err != nil {
 					return nil, false, err
 				}
@@ -566,11 +571,12 @@ func (w *setWorkspace) findOrInsert(
 			}
 		}
 		if empty := swissMatchEmpty(grp); empty != 0 {
+			if !insert {
+				return nil, false, nil
+			}
 			idx := base + bits.TrailingZeros16(empty)
 			index := len(w.entries)
-			w.entries = append(w.entries, setHashEntry{
-				hash: hash, row: row, source: source,
-			})
+			w.entries = append(w.entries, setHashEntry{hash: hash, row: row, source: source})
 			w.ctrl[idx] = h2
 			if idx < swissGroupWidth {
 				w.ctrl[len(w.slots)+idx] = h2
@@ -582,6 +588,18 @@ func (w *setWorkspace) findOrInsert(
 		step++
 	}
 	return nil, false, errSetSize
+}
+
+func (w *setWorkspace) findOrInsert(
+	hash uint64,
+	source setRowSide,
+	relation *relationSpool,
+	row int,
+	left, right *relationSpool,
+	columns int,
+	cancel *CancelFlag,
+) (*setHashEntry, bool, error) {
+	return w.probeEntry(hash, source, relation, row, left, right, columns, true, cancel)
 }
 
 func (w *setWorkspace) appendUnionDistinct(
@@ -650,45 +668,7 @@ func (w *setWorkspace) find(
 	columns int,
 	cancel *CancelFlag,
 ) (*setHashEntry, bool, error) {
-	if len(w.slots) == 0 {
-		return nil, false, cancel.err()
-	}
-	h2 := byte(hash & 0x7f)
-	g := (hash >> 7) & w.groupMask
-	numGroups := int(w.groupMask + 1)
-	step := uint64(1)
-	for probes := 0; probes < numGroups; probes++ {
-		if err := cancel.checkpoint(probes); err != nil {
-			return nil, false, err
-		}
-		base := int(g * swissGroupWidth)
-		grp := (*[16]byte)(w.ctrl[base:])
-		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-			cand := base + bits.TrailingZeros16(matches)
-			entry := &w.entries[w.slots[cand]-1]
-			if entry.hash == hash {
-				candidate := left
-				if entry.source == setRowRight {
-					candidate = right
-				}
-				equal, err := candidate.setRowsEqual(
-					entry.row, relation, row, columns, cancel,
-				)
-				if err != nil {
-					return nil, false, err
-				}
-				if equal {
-					return entry, true, nil
-				}
-			}
-		}
-		if swissMatchEmpty(grp) != 0 {
-			return nil, false, nil
-		}
-		g = (g + step) & w.groupMask
-		step++
-	}
-	return nil, false, errSetSize
+	return w.probeEntry(hash, setRowLeft, relation, row, left, right, columns, false, cancel)
 }
 
 var swissEmptyCtrlGroup = [swissGroupWidth]byte{

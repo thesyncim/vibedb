@@ -344,12 +344,19 @@ func siftDownCursor(cs []disjPostCursor, i int) {
 	}
 }
 
-func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q DisjunctiveQuery, maxK int, tenantID uint64, cutoff uint32, sc *DisjunctiveScratch) uint32 {
-	// Start from the term range with the fewest total postings.
+func (idx *DisjunctiveORTopKIndex) runRangeAND(
+	inv *recencyTermIndex,
+	ranges []disjTermRange,
+	universe int,
+	sc *DisjunctiveScratch,
+	canVisit func(id uint32) bool,
+	onPosting func(),
+	onMatch func(id uint32),
+) {
 	best := 0
-	bestCnt := idx.titleIdx.rangePostingCount(ranges[0].lo, ranges[0].hi)
+	bestCnt := inv.rangePostingCount(ranges[0].lo, ranges[0].hi)
 	for i := 1; i < len(ranges); i++ {
-		if c := idx.titleIdx.rangePostingCount(ranges[i].lo, ranges[i].hi); c < bestCnt {
+		if c := inv.rangePostingCount(ranges[i].lo, ranges[i].hi); c < bestCnt {
 			best = i
 			bestCnt = c
 		}
@@ -357,58 +364,69 @@ func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q Disjunc
 	if best != 0 {
 		ranges[0], ranges[best] = ranges[best], ranges[0]
 	}
-	sc.prepareAND(idx.numEntities)
+	sc.prepareAND(universe)
 	for ti := ranges[0].lo; ti < ranges[0].hi; ti++ {
-		for _, r := range idx.titleIdx.termPostings(ti) {
-			if r >= cutoff {
+		for _, id := range inv.termPostings(ti) {
+			if !canVisit(id) {
 				break
 			}
-			if sc.RecordStats {
-				sc.Stats.TitlePostingsSeen++
+			if onPosting != nil {
+				onPosting()
 			}
-			if sc.andStepStamp.Mark(r) {
-				sc.andSeen[r] = sc.andEpoch
-				sc.andCount[r] = 1
-				sc.andCands = append(sc.andCands, r)
+			if sc.andStepStamp.Mark(id) {
+				sc.andSeen[id] = sc.andEpoch
+				sc.andCount[id] = 1
+				sc.andCands = append(sc.andCands, id)
 			}
 		}
 	}
 	if len(sc.andCands) == 0 {
-		return cutoff
+		return
 	}
 	want := uint32(len(ranges))
 	for i := 1; i < len(ranges); i++ {
-		sc.andStepStamp.Reset(idx.numEntities)
+		sc.andStepStamp.Reset(universe)
 		needPrev := uint32(i)
 		found := 0
 		for ti := ranges[i].lo; ti < ranges[i].hi; ti++ {
-			for _, r := range idx.titleIdx.termPostings(ti) {
-				if r >= cutoff {
+			for _, id := range inv.termPostings(ti) {
+				if !canVisit(id) {
 					break
 				}
-				if sc.RecordStats {
-					sc.Stats.TitlePostingsSeen++
+				if onPosting != nil {
+					onPosting()
 				}
-				if sc.andSeen[r] == sc.andEpoch && sc.andCount[r] == needPrev && sc.andStepStamp.Mark(r) {
-					sc.andCount[r] = needPrev + 1
+				if sc.andSeen[id] == sc.andEpoch && sc.andCount[id] == needPrev && sc.andStepStamp.Mark(id) {
+					sc.andCount[id] = needPrev + 1
 					found++
 					if needPrev+1 == want {
-						cutoff = sc.tryAcceptEntity(idx, r, maxK, tenantID, q.RequiredFlags, q.ForbiddenFlags, q.ResidualFn, cutoff)
+						onMatch(id)
 					}
 				}
 			}
 		}
 		if found == 0 {
-			return cutoff
+			return
 		}
 	}
+}
+
+func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q DisjunctiveQuery, maxK int, tenantID uint64, cutoff uint32, sc *DisjunctiveScratch) uint32 {
+	var onPosting func()
+	if sc.RecordStats {
+		onPosting = func() { sc.Stats.TitlePostingsSeen++ }
+	}
+	idx.runRangeAND(&idx.titleIdx, ranges, idx.numEntities, sc,
+		func(r uint32) bool { return r < cutoff },
+		onPosting,
+		func(r uint32) {
+			cutoff = sc.tryAcceptEntity(idx, r, maxK, tenantID, q.RequiredFlags, q.ForbiddenFlags, q.ResidualFn, cutoff)
+		},
+	)
 	return cutoff
 }
 
-func (idx *DisjunctiveORTopKIndex) expandProfile(pi uint32, q DisjunctiveQuery, maxK int, tenantID uint64, cutoff uint32, sc *DisjunctiveScratch) uint32 {
-	if !sc.profileSeen.Mark(pi) {
-		return cutoff
-	}
+func (idx *DisjunctiveORTopKIndex) expandProfileMembers(pi uint32, q DisjunctiveQuery, maxK int, tenantID uint64, cutoff uint32, sc *DisjunctiveScratch) uint32 {
 	if sc.RecordStats {
 		sc.Stats.ProfilesExpanded++
 	}
@@ -428,6 +446,13 @@ func (idx *DisjunctiveORTopKIndex) expandProfile(pi uint32, q DisjunctiveQuery, 
 	return cutoff
 }
 
+func (idx *DisjunctiveORTopKIndex) expandProfile(pi uint32, q DisjunctiveQuery, maxK int, tenantID uint64, cutoff uint32, sc *DisjunctiveScratch) uint32 {
+	if !sc.profileSeen.Mark(pi) {
+		return cutoff
+	}
+	return idx.expandProfileMembers(pi, q, maxK, tenantID, cutoff, sc)
+}
+
 func (idx *DisjunctiveORTopKIndex) runProfileBranch(q DisjunctiveQuery, maxK int, tenantID uint64, cutoff uint32, sc *DisjunctiveScratch) uint32 {
 	if idx.profileIdx.numTerms() == 0 || idx.numProfiles == 0 {
 		return cutoff
@@ -445,27 +470,11 @@ func (idx *DisjunctiveORTopKIndex) runProfileBranch(q DisjunctiveQuery, maxK int
 		// sorted ascending by profileMinRank, so no profileSeen lookup is needed and
 		// we stop the instant profileMinRank[pi] >= cutoff.
 		if matched == 1 {
-			ti := ranges[0].lo
-			for _, pi := range idx.profileIdx.termPostings(ti) {
+			for _, pi := range idx.profileIdx.termPostings(ranges[0].lo) {
 				if idx.profileMinRank[pi] >= cutoff {
 					break
 				}
-				if sc.RecordStats {
-					sc.Stats.ProfilesExpanded++
-				}
-				ms := idx.profileMembers[idx.profileMemberOffs[pi]:idx.profileMemberOffs[pi+1]]
-				for _, r := range ms {
-					if r >= cutoff {
-						if sc.RecordStats {
-							sc.Stats.MemberPrunedEarly++
-						}
-						break
-					}
-					if sc.RecordStats {
-						sc.Stats.MemberEdgesSeen++
-					}
-					cutoff = sc.tryAcceptEntity(idx, r, maxK, tenantID, q.RequiredFlags, q.ForbiddenFlags, q.ResidualFn, cutoff)
-				}
+				cutoff = idx.expandProfileMembers(pi, q, maxK, tenantID, cutoff, sc)
 			}
 			return cutoff
 		}
@@ -481,57 +490,13 @@ func (idx *DisjunctiveORTopKIndex) runProfileBranch(q DisjunctiveQuery, maxK int
 		}
 		return cutoff
 	}
-	// Multi-term AND on profiles: require every term to match the same profile.
-	best := 0
-	bestCnt := idx.profileIdx.rangePostingCount(ranges[0].lo, ranges[0].hi)
-	for i := 1; i < len(ranges); i++ {
-		if c := idx.profileIdx.rangePostingCount(ranges[i].lo, ranges[i].hi); c < bestCnt {
-			best = i
-			bestCnt = c
-		}
-	}
-	if best != 0 {
-		ranges[0], ranges[best] = ranges[best], ranges[0]
-	}
-	sc.prepareAND(idx.numProfiles)
-	for ti := ranges[0].lo; ti < ranges[0].hi; ti++ {
-		for _, pi := range idx.profileIdx.termPostings(ti) {
-			if idx.profileMinRank[pi] >= cutoff {
-				break
-			}
-			if sc.andStepStamp.Mark(pi) {
-				sc.andSeen[pi] = sc.andEpoch
-				sc.andCount[pi] = 1
-				sc.andCands = append(sc.andCands, pi)
-			}
-		}
-	}
-	if len(sc.andCands) == 0 {
-		return cutoff
-	}
-	want := uint32(len(ranges))
-	for i := 1; i < len(ranges); i++ {
-		sc.andStepStamp.Reset(idx.numProfiles)
-		needPrev := uint32(i)
-		found := 0
-		for ti := ranges[i].lo; ti < ranges[i].hi; ti++ {
-			for _, pi := range idx.profileIdx.termPostings(ti) {
-				if idx.profileMinRank[pi] >= cutoff {
-					break
-				}
-				if sc.andSeen[pi] == sc.andEpoch && sc.andCount[pi] == needPrev && sc.andStepStamp.Mark(pi) {
-					sc.andCount[pi] = needPrev + 1
-					found++
-					if needPrev+1 == want {
-						cutoff = idx.expandProfile(pi, q, maxK, tenantID, cutoff, sc)
-					}
-				}
-			}
-		}
-		if found == 0 {
-			return cutoff
-		}
-	}
+	idx.runRangeAND(&idx.profileIdx, ranges, idx.numProfiles, sc,
+		func(pi uint32) bool { return idx.profileMinRank[pi] < cutoff },
+		nil,
+		func(pi uint32) {
+			cutoff = idx.expandProfile(pi, q, maxK, tenantID, cutoff, sc)
+		},
+	)
 	return cutoff
 }
 

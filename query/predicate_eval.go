@@ -528,6 +528,33 @@ func jsonArrayHasString(arr vibejson.Node, target string) bool {
 	}
 }
 
+func decodeArrayElemScalar(el vibejson.Node, scratch *[]byte) (scalar, bool) {
+	switch el.Kind() {
+	case document.Bool:
+		bv, _ := el.Bool()
+		return scalar{kind: kindBool, bval: bv}, true
+	case document.String:
+		if raw, clean := el.StringBytes(); clean {
+			return scalar{kind: kindString, sval: byteview.String(raw)}, true
+		}
+		if *scratch == nil {
+			*scratch = make([]byte, 0, 64)
+		}
+		*scratch, _ = el.AppendText((*scratch)[:0])
+		return scalar{kind: kindString, sval: byteview.String(*scratch)}, true
+	case document.Number:
+		raw := el.Raw().Bytes()
+		s := scalar{kind: kindNumber, num: raw}
+		if iv, err := strconv.ParseInt(byteview.String(raw), 10, 64); err == nil {
+			s.isInt = true
+			s.ival = iv
+		}
+		return s, true
+	default:
+		return scalar{}, false
+	}
+}
+
 func evalArrayQuant(root vibejson.Node, left scalar, op Op, isAll bool) bool {
 	if root.Kind() != document.Array {
 		return false
@@ -542,34 +569,8 @@ func evalArrayQuant(root vibejson.Node, left scalar, op Op, isAll bool) bool {
 		if !hasNext {
 			return isAll
 		}
-		var right scalar
-		switch el.Kind() {
-		case document.Null:
-			if isAll {
-				return false
-			}
-			continue
-		case document.Bool:
-			bv, _ := el.Bool()
-			right = scalar{kind: kindBool, bval: bv}
-		case document.String:
-			if raw, clean := el.StringBytes(); clean {
-				right = scalar{kind: kindString, sval: byteview.String(raw)}
-			} else {
-				if scratch == nil {
-					scratch = make([]byte, 0, 64)
-				}
-				scratch, _ = el.AppendText(scratch[:0])
-				right = scalar{kind: kindString, sval: byteview.String(scratch)}
-			}
-		case document.Number:
-			raw := el.Raw().Bytes()
-			right = scalar{kind: kindNumber, num: raw}
-			if iv, err := strconv.ParseInt(byteview.String(raw), 10, 64); err == nil {
-				right.isInt = true
-				right.ival = iv
-			}
-		default:
+		right, ok := decodeArrayElemScalar(el, &scratch)
+		if !ok {
 			if isAll {
 				return false
 			}

@@ -611,44 +611,16 @@ func (l *statementLateral) runStage(
 		return 0, 0, err
 	}
 	var payload int64
-	pairs, err = l.walkStage(
-		join, stage, left, nil, rootArgs, parent.Options.Cancel,
-		pairLimit, &payload,
-	)
+	pairs, err = l.walkStage(join, stage, left, nil, rootArgs, parent.Options.Cancel, pairLimit, &payload)
 	if err != nil {
 		return 0, 0, err
 	}
-	charge = relationSpoolRetainedBytes(pairs, stage.outputColumns, payload)
-	if charge == math.MaxInt64 {
-		return 0, 0, &IntermediateBudgetError{
-			Resource: "LATERAL APPLY relation", Bytes: math.MaxInt64,
-			Limit: frame.intermediate.limit,
-		}
-	}
-	if err := frame.intermediate.reserve("LATERAL APPLY relation", charge); err != nil {
+	charge, err = beginTwoPassJoinStage("LATERAL APPLY relation", stage, out, parent, frame, pairs, payload)
+	if err != nil {
 		return 0, 0, err
 	}
-	if err := parent.Options.Cancel.err(); err != nil {
-		frame.intermediate.release(charge)
-		return 0, 0, err
-	}
-	if err := out.begin(pairs, stage.outputColumns, payload); err != nil {
-		frame.intermediate.release(charge)
-		return 0, 0, err
-	}
-	filled, err := l.walkStage(
-		join, stage, left, out, rootArgs, parent.Options.Cancel,
-		pairLimit, nil,
-	)
-	if err != nil || filled != pairs {
-		out.reset()
-		frame.intermediate.release(charge)
-		if err != nil {
-			return 0, 0, err
-		}
-		return 0, 0, fmt.Errorf("query: LATERAL APPLY changed during publication")
-	}
-	return charge, pairs, nil
+	filled, err := l.walkStage(join, stage, left, out, rootArgs, parent.Options.Cancel, pairLimit, nil)
+	return finishTwoPassJoinStage("LATERAL APPLY relation", out, frame, charge, pairs, filled, err)
 }
 
 func (l *statementLateral) walkStage(

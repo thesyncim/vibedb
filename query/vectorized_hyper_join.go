@@ -167,61 +167,39 @@ func (t *hyperJoinTable) probeBatch(
 			}
 			leftOut = leftOut[:need]
 			rightOut = rightOut[:need]
-			if probeRowIDs == nil {
-				for i, k := range chunk {
-					h := hyperHashInt64(k, seed)
-					tag := uint8((h >> 32) & 0x7f)
-					g := h & gMask
-					for {
-						cw := ctrls[g]
-						m := hyperMatchTag8(cw, tag)
-						slotBase := int(g * hyperGroupWidth)
-						for m != 0 {
-							lane := bits.TrailingZeros64(m) >> 3
-							m &= m - 1
-							ent := entries[slots[slotBase+lane]-1]
-							if ent.key == k {
-								leftOut[outN] = ent.rowID
+			var srcR []uint32
+			if probeRowIDs != nil {
+				srcR = probeRowIDs[base:end]
+			}
+			for i, k := range chunk {
+				h := hyperHashInt64(k, seed)
+				tag := uint8((h >> 32) & 0x7f)
+				g := h & gMask
+				for {
+					cw := ctrls[g]
+					m := hyperMatchTag8(cw, tag)
+					slotBase := int(g * hyperGroupWidth)
+					for m != 0 {
+						lane := bits.TrailingZeros64(m) >> 3
+						m &= m - 1
+						ent := entries[slots[slotBase+lane]-1]
+						if ent.key == k {
+							leftOut[outN] = ent.rowID
+							if srcR == nil {
 								rightOut[outN] = uint32(base + i)
-								outN++
-								goto doneUniqueNil
-							}
-						}
-						if cw&hyperCtrlEmpty != 0 {
-							break
-						}
-						g = (g + 1) & gMask
-					}
-				doneUniqueNil:
-				}
-			} else {
-				srcR := probeRowIDs[base:end]
-				for i, k := range chunk {
-					h := hyperHashInt64(k, seed)
-					tag := uint8((h >> 32) & 0x7f)
-					g := h & gMask
-					for {
-						cw := ctrls[g]
-						m := hyperMatchTag8(cw, tag)
-						slotBase := int(g * hyperGroupWidth)
-						for m != 0 {
-							lane := bits.TrailingZeros64(m) >> 3
-							m &= m - 1
-							ent := entries[slots[slotBase+lane]-1]
-							if ent.key == k {
-								leftOut[outN] = ent.rowID
+							} else {
 								rightOut[outN] = srcR[i]
-								outN++
-								goto doneUniqueIDs
 							}
+							outN++
+							goto doneUnique
 						}
-						if cw&hyperCtrlEmpty != 0 {
-							break
-						}
-						g = (g + 1) & gMask
 					}
-				doneUniqueIDs:
+					if cw&hyperCtrlEmpty != 0 {
+						break
+					}
+					g = (g + 1) & gMask
 				}
+			doneUnique:
 			}
 		}
 		return leftOut[:outN], rightOut[:outN]

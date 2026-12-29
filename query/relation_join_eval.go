@@ -449,7 +449,7 @@ func (j *statementRelationJoin) resetTransientBuffers() {
 	}
 }
 
-func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
+func (j *statementRelationJoin) clearExecution(frame *statementFrame) {
 	if j == nil {
 		return
 	}
@@ -457,18 +457,32 @@ func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
 		op := &j.operands[i]
 		op.exec.clearBorrowedViews()
 		if op.stmt != nil {
-			op.stmt.releaseRelations(frame)
+			if frame != nil {
+				op.stmt.releaseRelations(frame)
+			} else {
+				op.stmt.discardRelations()
+			}
 		}
-		if op.cte != nil && op.cte.mode() != cteSharedMaterialized {
+		if op.cte != nil && (frame == nil || op.cte.mode() != cteSharedMaterialized) {
 			op.cte.spool.reset()
 			op.cte.activeBytes = 0
 		}
 		if op.lateral != nil {
-			op.lateral.releaseExecution(frame)
+			if frame != nil {
+				op.lateral.releaseExecution(frame)
+			} else {
+				op.lateral.discardExecution()
+			}
 		}
-		op.fn.release(frame)
+		if frame != nil {
+			op.fn.release(frame)
+		} else {
+			op.fn.discard()
+		}
 		op.spool.reset()
-		frame.intermediate.release(op.active)
+		if frame != nil {
+			frame.intermediate.release(op.active)
+		}
 		op.active = 0
 		op.bound = nil
 		op.dimChunk = nil
@@ -478,46 +492,17 @@ func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
 	}
 	for i := range j.spools {
 		j.spools[i].reset()
-		frame.intermediate.release(j.activeBytes[i])
+		if frame != nil {
+			frame.intermediate.release(j.activeBytes[i])
+		}
 		j.activeBytes[i] = 0
 	}
 	j.resetTransientBuffers()
 	j.final = nil
 }
 
-func (j *statementRelationJoin) discardExecution() {
-	if j == nil {
-		return
-	}
-	for i := range j.operands {
-		op := &j.operands[i]
-		op.exec.clearBorrowedViews()
-		if op.stmt != nil {
-			op.stmt.discardRelations()
-		}
-		if op.cte != nil {
-			op.cte.spool.reset()
-			op.cte.activeBytes = 0
-		}
-		if op.lateral != nil {
-			op.lateral.discardExecution()
-		}
-		op.fn.discard()
-		op.spool.reset()
-		op.active = 0
-		op.bound = nil
-		op.dimChunk = nil
-		op.dimGen = 0
-		op.dimLen = 0
-		op.dimValid = false
-	}
-	for i := range j.spools {
-		j.spools[i].reset()
-		j.activeBytes[i] = 0
-	}
-	j.resetTransientBuffers()
-	j.final = nil
-}
+func (j *statementRelationJoin) releaseExecution(frame *statementFrame) { j.clearExecution(frame) }
+func (j *statementRelationJoin) discardExecution()                      { j.clearExecution(nil) }
 
 func (j *statementRelationJoin) release() {
 	if j == nil {

@@ -1,8 +1,6 @@
 package query
 
 import (
-	"fmt"
-
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -109,49 +107,29 @@ func (b *joinBinding) reserveText(
 	additional int,
 	workBudget *heapWorkBudget,
 ) error {
-	if additional < 0 || len(b.text) > int(^uint(0)>>1)-additional {
-		return fmt.Errorf("query: join membership text exceeds the address space")
-	}
-	required := len(b.text) + additional
-	if required <= cap(b.text) {
-		if workBudget == nil {
-			return nil
-		}
-		return workBudget.admitJoinText(int64(required), &b.textReserved)
-	}
-
-	nextCapacity := required
-	if nextCapacity < 64 {
-		nextCapacity = 64
-	}
-	if current := cap(b.text); current <= int(^uint(0)>>1)/2 {
-		if doubled := current * 2; doubled > nextCapacity {
-			nextCapacity = doubled
-		}
-	}
-	peak := saturatedBytes(int64(cap(b.text)), int64(nextCapacity))
+	var admit func(int64) error
 	if workBudget != nil {
-		if err := workBudget.admitJoinText(peak, &b.textReserved); err != nil {
-			return err
-		}
+		admit = func(n int64) error { return workBudget.admitJoinText(n, &b.textReserved) }
 	}
-
-	next := make([]byte, len(b.text), nextCapacity)
-	copy(next, b.text)
-	cursor := 0
-	for i := range b.lits {
-		n := joinValuePayloadBytes(b.lits[i])
-		end := cursor + n
-		switch b.lits[i].kind {
-		case kindNumber:
-			b.lits[i].num = next[cursor:end:end]
-			b.lits[i].raw = b.lits[i].num
-		case kindString:
-			b.lits[i].sval = byteview.String(next[cursor:end:end])
-		case kindContainer:
-			b.lits[i].raw = next[cursor:end:end]
+	next, grew, err := reserveBudgetedText(b.text, additional, "query: join membership text exceeds the address space", admit)
+	if err != nil {
+		return err
+	}
+	if grew {
+		cursor := 0
+		for i := range b.lits {
+			end := cursor + joinValuePayloadBytes(b.lits[i])
+			switch b.lits[i].kind {
+			case kindNumber:
+				b.lits[i].num = next[cursor:end:end]
+				b.lits[i].raw = b.lits[i].num
+			case kindString:
+				b.lits[i].sval = byteview.String(next[cursor:end:end])
+			case kindContainer:
+				b.lits[i].raw = next[cursor:end:end]
+			}
+			cursor = end
 		}
-		cursor = end
 	}
 	b.text = next
 	return nil
@@ -474,36 +452,7 @@ func (b *joinBinding) sqlComparisonError(
 // rather than per probe, which is why a filter naming several paths is the
 // shape most worth revisiting if this ever becomes the bottleneck; the common
 // single-field filter pays exactly one scan either way.
-func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
-	if err := b.scan.cancel.err(); err != nil {
-		if pr.err == nil {
-			pr.err = err
-		}
-		return false
-	}
-	if cell.kind != kindString {
-		return false // table keys are strings; nothing else can name one
-	}
-	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
-		// The filter holds every key that survived the inner filter, so a
-		// rejection here is certain and needs nothing behind it. This is the
-		// case worth avoiding: the outer key usually exists in the inner
-		// table and it is the inner predicate that rejects it, which
-		// without the filter costs a lookup, a decode, and an evaluation to
-		// learn.
-		return false
-	}
-	pr.probes++
-	raw, ok := b.snapshot.GetRaw(byteview.Bytes(cell.sval))
-	if err := b.scan.cancel.err(); err != nil {
-		if pr.err == nil {
-			pr.err = err
-		}
-		return false
-	}
-	if !ok {
-		return false
-	}
+func (b *joinBinding) evalProbeDoc(raw vibejson.RawValue, pr *joinProbe) bool {
 	if b.plan.where == nil {
 		return true
 	}
@@ -523,6 +472,33 @@ func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
 		cols[i][0] = classifyRawInto(value, &pr.inner.text)
 	}
 	return b.plan.where.eval(cols, 0, &pr.inner)
+}
+
+func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
+	if err := b.scan.cancel.err(); err != nil {
+		if pr.err == nil {
+			pr.err = err
+		}
+		return false
+	}
+	if cell.kind != kindString {
+		return false // table keys are strings; nothing else can name one
+	}
+	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
+		return false
+	}
+	pr.probes++
+	raw, ok := b.snapshot.GetRaw(byteview.Bytes(cell.sval))
+	if err := b.scan.cancel.err(); err != nil {
+		if pr.err == nil {
+			pr.err = err
+		}
+		return false
+	}
+	if !ok {
+		return false
+	}
+	return b.evalProbeDoc(raw, pr)
 }
 
 // memberOf is [compiledPredicate.member] over a caller-supplied set: the same

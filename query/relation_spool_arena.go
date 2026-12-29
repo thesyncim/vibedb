@@ -129,10 +129,7 @@ func (s *relationSpool) allocGrowSlowSpan(need, initialHint int, maxBudgetExtra 
 	return uint32(idx), 0, slab[:need:need]
 }
 
-func (s *relationSpool) begin(rows, columns int, payload int64) error {
-	if payload > int64(math.MaxInt) {
-		return fmt.Errorf("query: relation spool payload exceeds address space")
-	}
+func (s *relationSpool) resetColumns(rows, columns int) {
 	s.acquirePooled()
 	if cap(s.columns) < columns {
 		s.columns = make([]spoolColumn, columns)
@@ -152,8 +149,15 @@ func (s *relationSpool) begin(rows, columns int, payload int64) error {
 	}
 	s.extScalars = s.extScalars[:0]
 	s.extStrings = s.extStrings[:0]
-	need := int(payload)
 	s.resetSlabs()
+}
+
+func (s *relationSpool) begin(rows, columns int, payload int64) error {
+	if payload > int64(math.MaxInt) {
+		return fmt.Errorf("query: relation spool payload exceeds address space")
+	}
+	s.resetColumns(rows, columns)
+	need := int(payload)
 	if need > 0 {
 		if len(s.slabs) == 0 || cap(s.slabs[0]) < need {
 			// Reuse any already-warmed slab that fits before allocating.
@@ -188,76 +192,21 @@ func (s *relationSpool) beginGrow(rows, columns int) error {
 	if rows < 0 || columns < 0 {
 		return fmt.Errorf("query: invalid relation spool dimensions %d x %d", rows, columns)
 	}
-	s.acquirePooled()
-	if cap(s.columns) < columns {
-		s.columns = make([]spoolColumn, columns)
-	} else {
-		s.columns = s.columns[:columns]
-	}
-	for i := range s.columns {
-		if cap(s.columns[i].cells) < rows {
-			s.columns[i].cells = make([]spoolCell, rows)
-		} else {
-			s.columns[i].cells = s.columns[i].cells[:rows]
-		}
-		s.columns[i].owner = nil
-	}
-	if len(s.extScalars) != 0 {
-		clear(s.extScalars)
-	}
-	s.extScalars = s.extScalars[:0]
-	s.extStrings = s.extStrings[:0]
-	s.resetSlabs()
+	s.resetColumns(rows, columns)
 	s.rows = 0
 	s.plannedData = 0
 	return nil
 }
 
-func (s *relationSpool) ownCellGrow(
+func (s *relationSpool) finalizeOwnedCell(
 	cell Cell,
+	slabID, off uint32,
+	raw []byte,
+	escapedKnown, escaped bool,
 	cancel *CancelFlag,
-	frame *statementFrame,
-	resource string,
-	charge *int64,
+	copyDecoded func(src []byte) (uint32, uint32, []byte, error),
 ) (spoolCell, error) {
-	slabID, off, rawLen := spoolSlabNone, uint32(0), uint32(0)
-	var raw []byte
-	escapedKnown := false
-	escaped := false
-
-	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
-		// absent marker: no raw bytes
-	} else if len(cell.raw) != 0 {
-		var err error
-		slabID, off, raw, err = s.appendOwnedBytesGrowSpan(cell.raw, cancel, frame, resource, charge)
-		if err != nil {
-			return spoolCell{}, err
-		}
-		rawLen = uint32(len(raw))
-	} else if cell.kind == TypeNumber {
-		need := encodedCellJSONBytes(cell)
-		if err := frame.reserveSpoolPayload(resource, charge, s.dataLen, need); err != nil {
-			return spoolCell{}, err
-		}
-		var dst []byte
-		slabID, off, dst = s.allocGrowSpan(need, frame)
-		written := cell.AppendJSON(dst[:0])
-		if len(written) != need {
-			return spoolCell{}, s.sizingError(0)
-		}
-		raw = written[:need:need]
-		rawLen = uint32(need)
-	} else if cell.kind == TypeString {
-		text, _ := cell.Text()
-		var err error
-		slabID, off, raw, escaped, err = s.appendJSONStringGrowSpan(text, cancel, frame, resource, charge)
-		if err != nil {
-			return spoolCell{}, err
-		}
-		rawLen = uint32(len(raw))
-		escapedKnown = true
-	}
-
+	rawLen := uint32(len(raw))
 	hasRaw := rawLen != 0
 	switch cell.kind {
 	case TypeNull:
@@ -299,7 +248,7 @@ func (s *relationSpool) ownCellGrow(
 		if len(text) == 0 {
 			return sc, nil
 		}
-		dSlab, dOff, decoded, err := s.appendOwnedBytesGrowSpan(byteview.Bytes(text), cancel, frame, resource, charge)
+		dSlab, dOff, decoded, err := copyDecoded(byteview.Bytes(text))
 		if err != nil {
 			return spoolCell{}, err
 		}
@@ -308,6 +257,72 @@ func (s *relationSpool) ownCellGrow(
 	default:
 		return s.makeCell(kindContainer, hasRaw, slabID, off, rawLen), nil
 	}
+}
+
+func (s *relationSpool) ownCellWith(
+	cell Cell,
+	cancel *CancelFlag,
+	copyBytes func(src []byte) (uint32, uint32, []byte, error),
+	allocNum func(need int) (uint32, uint32, []byte, error),
+	appendStr func(text string) (uint32, uint32, []byte, bool, error),
+) (spoolCell, error) {
+	slabID, off := spoolSlabNone, uint32(0)
+	var raw []byte
+	escapedKnown, escaped := false, false
+	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
+		// absent marker
+	} else if len(cell.raw) != 0 {
+		var err error
+		slabID, off, raw, err = copyBytes(cell.raw)
+		if err != nil {
+			return spoolCell{}, err
+		}
+	} else if cell.kind == TypeNumber {
+		need := encodedCellJSONBytes(cell)
+		var dst []byte
+		var err error
+		slabID, off, dst, err = allocNum(need)
+		if err != nil {
+			return spoolCell{}, err
+		}
+		written := cell.AppendJSON(dst[:0])
+		if len(written) != need {
+			return spoolCell{}, s.sizingError(0)
+		}
+		raw = written[:need:need]
+	} else if cell.kind == TypeString {
+		text, _ := cell.Text()
+		var err error
+		slabID, off, raw, escaped, err = appendStr(text)
+		if err != nil {
+			return spoolCell{}, err
+		}
+		escapedKnown = true
+	}
+	return s.finalizeOwnedCell(cell, slabID, off, raw, escapedKnown, escaped, cancel, copyBytes)
+}
+
+func (s *relationSpool) ownCellGrow(
+	cell Cell,
+	cancel *CancelFlag,
+	frame *statementFrame,
+	resource string,
+	charge *int64,
+) (spoolCell, error) {
+	return s.ownCellWith(cell, cancel,
+		func(src []byte) (uint32, uint32, []byte, error) {
+			return s.appendOwnedBytesGrowSpan(src, cancel, frame, resource, charge)
+		},
+		func(need int) (uint32, uint32, []byte, error) {
+			if err := frame.reserveSpoolPayload(resource, charge, s.dataLen, need); err != nil {
+				return spoolSlabNone, 0, nil, err
+			}
+			slabID, off, dst := s.allocGrowSpan(need, frame)
+			return slabID, off, dst, nil
+		},
+		func(text string) (uint32, uint32, []byte, bool, error) {
+			return s.appendJSONStringGrowSpan(text, cancel, frame, resource, charge)
+		})
 }
 
 func copyBytesCancelable(dst, src []byte, cancel *CancelFlag) error {
@@ -328,61 +343,48 @@ func copyBytesCancelable(dst, src []byte, cancel *CancelFlag) error {
 	return cancel.err()
 }
 
-func encodeJSONStringInto(dst []byte, text string, escaped bool, cancel *CancelFlag) error {
-	dst[0] = '"'
-	if !escaped {
-		if err := copyBytesCancelable(dst[1:1+len(text)], byteview.Bytes(text), cancel); err != nil {
-			return err
-		}
-		dst[1+len(text)] = '"'
-		return nil
-	}
+func encodeJSONStringEscaped(dst []byte, text string, cancel *CancelFlag) (int, bool, error) {
 	const hex = "0123456789abcdef"
+	dst[0] = '"'
 	pos := 1
 	runStart := 0
+	escaped := false
 	for i := 0; i < len(text); i++ {
-		if err := cancel.checkpoint(i); err != nil {
-			return err
+		if cancel != nil {
+			if err := cancel.checkpoint(i); err != nil {
+				return 0, false, err
+			}
 		}
 		b := text[i]
 		if b >= 0x20 && b != '"' && b != '\\' {
 			continue
 		}
+		escaped = true
 		if i > runStart {
 			pos += copy(dst[pos:], text[runStart:i])
 		}
 		switch b {
 		case '"', '\\':
-			dst[pos] = '\\'
-			dst[pos+1] = b
+			dst[pos], dst[pos+1] = '\\', b
 			pos += 2
 		case '\b':
-			dst[pos] = '\\'
-			dst[pos+1] = 'b'
+			dst[pos], dst[pos+1] = '\\', 'b'
 			pos += 2
 		case '\f':
-			dst[pos] = '\\'
-			dst[pos+1] = 'f'
+			dst[pos], dst[pos+1] = '\\', 'f'
 			pos += 2
 		case '\n':
-			dst[pos] = '\\'
-			dst[pos+1] = 'n'
+			dst[pos], dst[pos+1] = '\\', 'n'
 			pos += 2
 		case '\r':
-			dst[pos] = '\\'
-			dst[pos+1] = 'r'
+			dst[pos], dst[pos+1] = '\\', 'r'
 			pos += 2
 		case '\t':
-			dst[pos] = '\\'
-			dst[pos+1] = 't'
+			dst[pos], dst[pos+1] = '\\', 't'
 			pos += 2
 		default:
-			dst[pos] = '\\'
-			dst[pos+1] = 'u'
-			dst[pos+2] = '0'
-			dst[pos+3] = '0'
-			dst[pos+4] = hex[b>>4]
-			dst[pos+5] = hex[b&0x0f]
+			dst[pos], dst[pos+1], dst[pos+2], dst[pos+3] = '\\', 'u', '0', '0'
+			dst[pos+4], dst[pos+5] = hex[b>>4], hex[b&0x0f]
 			pos += 6
 		}
 		runStart = i + 1
@@ -391,7 +393,23 @@ func encodeJSONStringInto(dst []byte, text string, escaped bool, cancel *CancelF
 		pos += copy(dst[pos:], text[runStart:])
 	}
 	dst[pos] = '"'
-	return cancel.err()
+	if cancel != nil {
+		return pos + 1, escaped, cancel.err()
+	}
+	return pos + 1, escaped, nil
+}
+
+func encodeJSONStringInto(dst []byte, text string, escaped bool, cancel *CancelFlag) error {
+	if !escaped {
+		dst[0] = '"'
+		if err := copyBytesCancelable(dst[1:1+len(text)], byteview.Bytes(text), cancel); err != nil {
+			return err
+		}
+		dst[1+len(text)] = '"'
+		return nil
+	}
+	_, _, err := encodeJSONStringEscaped(dst, text, cancel)
+	return err
 }
 
 func (s *relationSpool) appendOwnedBytesGrow(
@@ -430,61 +448,8 @@ func (s *relationSpool) appendOwnedBytesGrowSpan(
 }
 
 func encodeJSONStringSinglePass(dst []byte, text string) (int, bool) {
-	const hex = "0123456789abcdef"
-	dst[0] = '"'
-	pos := 1
-	runStart := 0
-	escaped := false
-	for i := 0; i < len(text); i++ {
-		b := text[i]
-		if b >= 0x20 && b != '"' && b != '\\' {
-			continue
-		}
-		escaped = true
-		if i > runStart {
-			pos += copy(dst[pos:], text[runStart:i])
-		}
-		switch b {
-		case '"', '\\':
-			dst[pos] = '\\'
-			dst[pos+1] = b
-			pos += 2
-		case '\b':
-			dst[pos] = '\\'
-			dst[pos+1] = 'b'
-			pos += 2
-		case '\f':
-			dst[pos] = '\\'
-			dst[pos+1] = 'f'
-			pos += 2
-		case '\n':
-			dst[pos] = '\\'
-			dst[pos+1] = 'n'
-			pos += 2
-		case '\r':
-			dst[pos] = '\\'
-			dst[pos+1] = 'r'
-			pos += 2
-		case '\t':
-			dst[pos] = '\\'
-			dst[pos+1] = 't'
-			pos += 2
-		default:
-			dst[pos] = '\\'
-			dst[pos+1] = 'u'
-			dst[pos+2] = '0'
-			dst[pos+3] = '0'
-			dst[pos+4] = hex[b>>4]
-			dst[pos+5] = hex[b&0x0f]
-			pos += 6
-		}
-		runStart = i + 1
-	}
-	if len(text) > runStart {
-		pos += copy(dst[pos:], text[runStart:])
-	}
-	dst[pos] = '"'
-	return pos + 1, escaped
+	n, esc, _ := encodeJSONStringEscaped(dst, text, nil)
+	return n, esc
 }
 
 func (s *relationSpool) appendJSONStringGrowSpan(
@@ -529,96 +494,14 @@ func (s *relationSpool) appendJSONStringGrowSpan(
 }
 
 func (s *relationSpool) ownCell(cell Cell, cancel *CancelFlag) (spoolCell, error) {
-	slabID, off, rawLen := spoolSlabNone, uint32(0), uint32(0)
-	var raw []byte
-	escapedKnown := false
-	escaped := false
-
-	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
-		// absent marker
-	} else if len(cell.raw) != 0 {
-		var err error
-		slabID, off, raw, err = s.appendOwnedBytesSpan(cell.raw, cancel)
-		if err != nil {
-			return spoolCell{}, err
-		}
-		rawLen = uint32(len(raw))
-	} else if cell.kind == TypeNumber {
-		need := encodedCellJSONBytes(cell)
-		var dst []byte
-		var err error
-		slabID, off, dst, err = s.allocPlannedSpan(need)
-		if err != nil {
-			return spoolCell{}, err
-		}
-		written := cell.AppendJSON(dst[:0])
-		if len(written) != need {
-			return spoolCell{}, s.sizingError(0)
-		}
-		raw = written[:need:need]
-		rawLen = uint32(need)
-	} else if cell.kind == TypeString {
-		text, _ := cell.Text()
-		var err error
-		slabID, off, raw, escaped, err = s.appendJSONStringSpan(text, cancel)
-		if err != nil {
-			return spoolCell{}, err
-		}
-		rawLen = uint32(len(raw))
-		escapedKnown = true
-	}
-
-	hasRaw := rawLen != 0
-	switch cell.kind {
-	case TypeNull:
-		// A zero hasRaw flag is the child's absent-path marker.
-		return s.makeCell(kindNull, hasRaw, slabID, off, rawLen), nil
-	case TypeBool:
-		sc := s.makeCell(kindBool, hasRaw, slabID, off, rawLen)
-		if value, _ := cell.Bool(); value {
-			sc.flags |= spoolFlagBoolTrue
-		}
-		return sc, nil
-	case TypeNumber:
-		sc := s.makeCell(kindNumber, hasRaw, slabID, off, rawLen)
-		if integer, ok := cell.Int64(); ok {
-			sc.flags |= spoolFlagIsInt
-			sc.ival = integer
-		} else if packed, ok := packCompactDecimal(raw); ok {
-			sc.flags |= spoolFlagCompactDec
-			sc.ival = packed
-		}
-		return sc, nil
-	case TypeString:
-		if !escapedKnown {
-			if cancel == nil {
-				escaped = bytes.IndexByte(raw, '\\') >= 0
-			} else {
-				var err error
-				escaped, err = relationJSONStringEscapedCancelable(raw, cancel)
-				if err != nil {
-					return spoolCell{}, err
-				}
-			}
-		}
-		sc := s.makeCell(kindString, hasRaw, slabID, off, rawLen)
-		if len(raw) >= 2 && !escaped {
-			sc.flags |= spoolFlagSameSval
-			return sc, nil
-		}
-		text, _ := cell.Text()
-		if len(text) == 0 {
-			return sc, nil
-		}
-		dSlab, dOff, decoded, err := s.appendOwnedBytesSpan(byteview.Bytes(text), cancel)
-		if err != nil {
-			return spoolCell{}, err
-		}
-		sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))
-		return sc, nil
-	default:
-		return s.makeCell(kindContainer, hasRaw, slabID, off, rawLen), nil
-	}
+	return s.ownCellWith(cell, cancel,
+		func(src []byte) (uint32, uint32, []byte, error) {
+			return s.appendOwnedBytesSpan(src, cancel)
+		},
+		s.allocPlannedSpan,
+		func(text string) (uint32, uint32, []byte, bool, error) {
+			return s.appendJSONStringSpan(text, cancel)
+		})
 }
 
 func (s *relationSpool) ensureData(additional int) error {

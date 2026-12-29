@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -33,26 +34,7 @@ func (p *plan) runDirectSnapshotAggregate(dst *Result, snapshot store.Snapshot, 
 			return false, nil
 		}
 	}
-
-	w.accs = resize(w.accs, len(p.columns))
-	resetAggs(w.accs)
-	for c := range p.columns {
-		w.accs[c].count = snapshot.Len()
-	}
-
-	rows := 1
-	if p.hasLimit && p.limit == 0 {
-		rows = 0
-	}
-	if err := dst.prepare(p, rows); err != nil {
-		return true, err
-	}
-	if rows != 0 {
-		if err := p.fillAggregateCells(dst, 0, w.accs, nil, w); err != nil {
-			return true, err
-		}
-	}
-	return true, nil
+	return true, p.emitDirectCountResult(dst, snapshot.Len(), w)
 }
 
 func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot store.Snapshot, w *Workspace, tableStats planner.TableStatistic) (bool, error) {
@@ -81,6 +63,10 @@ func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot stor
 		}
 		count += bits.OnesCount64(mask.Bits)
 	}
+	return true, p.emitDirectCountResult(dst, count, w)
+}
+
+func (p *plan) emitDirectCountResult(dst *Result, count int, w *Workspace) error {
 	w.accs = resize(w.accs, len(p.columns))
 	resetAggs(w.accs)
 	for i := range w.accs {
@@ -91,114 +77,56 @@ func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot stor
 		rows = 0
 	}
 	if err := dst.prepare(p, rows); err != nil {
-		return true, err
+		return err
 	}
 	if rows != 0 {
-		if err := p.fillAggregateCells(dst, 0, w.accs, nil, w); err != nil {
-			return true, err
-		}
+		return p.fillAggregateCells(dst, 0, w.accs, nil, w)
 	}
-	return true, nil
+	return nil
 }
 
-// runDirectSnapshotScalarCount answers the common unindexed COUNT(*) equality
-// without materialising scalar columns. AppendField already has the shape-
-// routed field extractor; comparing its raw cells directly avoids the second
-// full-row classification pass and the predicate evaluator.
+func (p *plan) runDirectScalarCount(dst *Result, rows int, kind heapWorkSource, w *Workspace, gather func(dst []vibejson.RawValue, name string) []vibejson.RawValue) (bool, error) {
+	if err := w.cancel.err(); err != nil {
+		return true, err
+	}
+	path, lit, ok := p.scalarCountPath()
+	if !ok {
+		return false, nil
+	}
+	if p.hasLimit && p.limit == 0 {
+		return true, dst.prepare(p, 0)
+	}
+	if err := w.activeHeapWorkBudget().admitRows(p, rows, kind, 1); err != nil {
+		return true, err
+	}
+	w.raws = resize(w.raws, 1)
+	w.raws[0] = gather(w.raws[0][:0], path.name)
+	if err := w.cancel.err(); err != nil {
+		return true, err
+	}
+	w.text = w.text[:0]
+	count := 0
+	for row, raw := range w.raws[0] {
+		if err := w.cancel.checkpoint(row); err != nil {
+			return true, err
+		}
+		if rawEqualsScalar(raw, lit, &w.text) {
+			count++
+		}
+	}
+	return true, p.emitDirectCountResult(dst, count, w)
+}
+
 func (p *plan) runDirectSnapshotScalarCount(dst *Result, snapshot store.Snapshot, w *Workspace) (bool, error) {
-	if err := w.cancel.err(); err != nil {
-		return true, err
-	}
-	path, lit, ok := p.scalarCountPath()
-	if !ok {
-		return false, nil
-	}
-	if p.hasLimit && p.limit == 0 {
-		return true, dst.prepare(p, 0)
-	}
-	if err := w.activeHeapWorkBudget().admitRows(
-		p, snapshot.Len(), heapWorkSnapshot, 1,
-	); err != nil {
-		return true, err
-	}
-	w.raws = resize(w.raws, 1)
-	w.raws[0] = snapshot.AppendField(
-		w.raws[0][:0], path.name, &w.ctx.cache,
-	)
-	if err := w.cancel.err(); err != nil {
-		return true, err
-	}
-	w.text = w.text[:0]
-	count := 0
-	for row, raw := range w.raws[0] {
-		if err := w.cancel.checkpoint(row); err != nil {
-			return true, err
-		}
-		if rawEqualsScalar(raw, lit, &w.text) {
-			count++
-		}
-	}
-	w.accs = resize(w.accs, len(p.columns))
-	resetAggs(w.accs)
-	for i := range w.accs {
-		w.accs[i].count = count
-	}
-	if err := dst.prepare(p, 1); err != nil {
-		return true, err
-	}
-	if err := p.fillAggregateCells(dst, 0, w.accs, nil, w); err != nil {
-		return true, err
-	}
-	return true, nil
+	return p.runDirectScalarCount(dst, snapshot.Len(), heapWorkSnapshot, w, func(d []vibejson.RawValue, name string) []vibejson.RawValue {
+		return snapshot.AppendField(d, name, &w.ctx.cache)
+	})
 }
 
-// runDirectSegmentScalarCount is the in-memory Segment counterpart of the
-// snapshot lane. It is only called when candidateRows found no persistent
-// posting bound; an available posting remains the cheaper path and preserves
-// the existing sparse execution strategy.
 func (p *plan) runDirectSegmentScalarCount(dst *Result, segment *store.Segment, w *Workspace) (bool, error) {
-	if err := w.cancel.err(); err != nil {
-		return true, err
-	}
-	path, lit, ok := p.scalarCountPath()
-	if !ok {
-		return false, nil
-	}
-	if p.hasLimit && p.limit == 0 {
-		return true, dst.prepare(p, 0)
-	}
-	if err := w.activeHeapWorkBudget().admitRows(
-		p, segment.Len(), heapWorkSegment, 1,
-	); err != nil {
-		return true, err
-	}
-	w.raws = resize(w.raws, 1)
-	w.raws[0] = w.ctx.cache.AppendField(w.raws[0][:0], segment, path.name)
-	if err := w.cancel.err(); err != nil {
-		return true, err
-	}
-	w.text = w.text[:0]
-	count := 0
-	for row, raw := range w.raws[0] {
-		if err := w.cancel.checkpoint(row); err != nil {
-			return true, err
-		}
-		if rawEqualsScalar(raw, lit, &w.text) {
-			count++
-		}
-	}
-	w.accs = resize(w.accs, len(p.columns))
-	resetAggs(w.accs)
-	for i := range w.accs {
-		w.accs[i].count = count
-	}
-	if err := dst.prepare(p, 1); err != nil {
-		return true, err
-	}
-	if err := p.fillAggregateCells(dst, 0, w.accs, nil, w); err != nil {
-		return true, err
-	}
-	return true, nil
+	return p.runDirectScalarCount(dst, segment.Len(), heapWorkSegment, w, func(d []vibejson.RawValue, name string) []vibejson.RawValue {
+		return w.ctx.cache.AppendField(d, segment, name)
+	})
 }
 
 // runDirectSnapshotStringCountGroups lowers a categorical COUNT GROUP BY to

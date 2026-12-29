@@ -196,42 +196,37 @@ func (g germanString) EqualSameArena(other germanString, arena []byte) bool {
 	)
 }
 
-// EqualBytes reports whether g (in arena) equals raw.
-func (g germanString) EqualBytes(raw, arena []byte) bool {
-	if g.length != uint32(len(raw)) {
-		return false
-	}
-	n := int(g.length)
-	if n == 0 {
-		return true
-	}
+func (g germanString) matchBytes(b, arena []byte) bool {
+	n := len(b)
 	if n >= germanPrefixBytes {
-		if g.PrefixUint32LE() != binary.LittleEndian.Uint32(raw[:4]) {
+		if g.PrefixUint32LE() != binary.LittleEndian.Uint32(b[:4]) {
 			return false
 		}
 		if n == germanPrefixBytes {
 			return true
 		}
-		if n == germanInlineLimit {
-			return g.TailUint64LE() == binary.LittleEndian.Uint64(raw[4:12])
-		}
-		if n < germanInlineLimit {
+		if g.length <= germanInlineLimit {
 			for i := germanPrefixBytes; i < n; i++ {
-				if g.tail[i-germanPrefixBytes] != raw[i] {
+				if g.tail[i-germanPrefixBytes] != b[i] {
 					return false
 				}
 			}
 			return true
 		}
 		off := int(g.Offset())
-		return bytes.Equal(arena[off+germanPrefixBytes:off+n], raw[germanPrefixBytes:])
+		return bytes.Equal(arena[off+germanPrefixBytes:off+n], b[germanPrefixBytes:])
 	}
 	for i := range n {
-		if g.prefix[i] != raw[i] {
+		if g.prefix[i] != b[i] {
 			return false
 		}
 	}
 	return true
+}
+
+// EqualBytes reports whether g (in arena) equals raw.
+func (g germanString) EqualBytes(raw, arena []byte) bool {
+	return g.length == uint32(len(raw)) && (len(raw) == 0 || g.matchBytes(raw, arena))
 }
 
 // Compare orders g (in arenaA) against other (in arenaB) identically to
@@ -409,37 +404,7 @@ func (g germanString) Hash(arena []byte) uint64 {
 // HasPrefixBytes reports whether g begins with pfx, rejecting mismatches via
 // the inline 4-byte prefix before touching arena.
 func (g germanString) HasPrefixBytes(pfx, arena []byte) bool {
-	n := len(pfx)
-	if n == 0 {
-		return true
-	}
-	if uint32(n) > g.length {
-		return false
-	}
-	if n >= germanPrefixBytes {
-		if g.PrefixUint32LE() != binary.LittleEndian.Uint32(pfx[:4]) {
-			return false
-		}
-		if n == germanPrefixBytes {
-			return true
-		}
-		if g.length <= germanInlineLimit {
-			for i := germanPrefixBytes; i < n; i++ {
-				if g.tail[i-germanPrefixBytes] != pfx[i] {
-					return false
-				}
-			}
-			return true
-		}
-		off := int(g.Offset())
-		return bytes.Equal(arena[off+germanPrefixBytes:off+n], pfx[germanPrefixBytes:])
-	}
-	for i := range n {
-		if g.prefix[i] != pfx[i] {
-			return false
-		}
-	}
-	return true
+	return len(pfx) == 0 || (uint32(len(pfx)) <= g.length && g.matchBytes(pfx, arena))
 }
 
 // HasSuffixBytes reports whether g ends with sfx without arena access for

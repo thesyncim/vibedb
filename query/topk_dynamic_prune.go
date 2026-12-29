@@ -148,74 +148,62 @@ func BuildZoneMapIndexInto(dst *ZoneMapIndex, col colview.ColView, blockSize int
 	return nil
 }
 
-func (dst *ZoneMapIndex) indexInts(col colview.ColView) {
+func indexZoneMapNumeric[T int64 | float64](
+	dst *ZoneMapIndex,
+	vals []T,
+	nulls []uint64,
+	isNaN func(T) bool,
+	setBounds func(z *BlockZoneMap, minV, maxV T),
+) {
 	nRows, blockSize := dst.RowCount, dst.BlockSize
-	hasNullBitmap := len(col.Nulls) > 0
-	vals := col.Ints[:nRows]
+	hasNullBitmap := len(nulls) > 0
+	vals = vals[:nRows]
 	for b := range dst.Blocks {
 		start := b * blockSize
 		end := min(start+blockSize, nRows)
 		z := BlockZoneMap{Start: uint32(start), End: uint32(end)}
+		var minV, maxV T
 		first := true
 		for r := start; r < end; r++ {
-			if hasNullBitmap && colview.IsNullBit(col.Nulls, r) {
+			if hasNullBitmap && colview.IsNullBit(nulls, r) {
 				z.HasNull = true
 				continue
 			}
 			v := vals[r]
 			z.NonNullCount++
+			if isNaN != nil && isNaN(v) {
+				z.HasNaN = true
+				continue
+			}
 			if first {
-				z.MinInt = v
-				z.MaxInt = v
+				minV, maxV = v, v
 				z.HasNonNaN = true
 				first = false
 				continue
 			}
-			if v < z.MinInt {
-				z.MinInt = v
-			} else if v > z.MaxInt {
-				z.MaxInt = v
+			if v < minV {
+				minV = v
+			} else if v > maxV {
+				maxV = v
 			}
+		}
+		if z.HasNonNaN {
+			setBounds(&z, minV, maxV)
 		}
 		dst.Blocks[b] = z
 	}
 }
 
+func (dst *ZoneMapIndex) indexInts(col colview.ColView) {
+	indexZoneMapNumeric(dst, col.Ints, col.Nulls, nil, func(z *BlockZoneMap, lo, hi int64) {
+		z.MinInt, z.MaxInt = lo, hi
+	})
+}
+
 func (dst *ZoneMapIndex) indexFloats(col colview.ColView) {
-	nRows, blockSize := dst.RowCount, dst.BlockSize
-	hasNullBitmap := len(col.Nulls) > 0
-	vals := col.Floats[:nRows]
-	for b := range dst.Blocks {
-		start := b * blockSize
-		end := min(start+blockSize, nRows)
-		z := BlockZoneMap{Start: uint32(start), End: uint32(end)}
-		first := true
-		for r := start; r < end; r++ {
-			if hasNullBitmap && colview.IsNullBit(col.Nulls, r) {
-				z.HasNull = true
-				continue
-			}
-			v := vals[r]
-			z.NonNullCount++
-			if math.IsNaN(v) {
-				z.HasNaN = true
-				continue
-			}
-			if first {
-				z.MinFlt = v
-				z.MaxFlt = v
-				z.HasNonNaN = true
-				first = false
-				continue
-			}
-			if v < z.MinFlt {
-				z.MinFlt = v
-			} else if v > z.MaxFlt {
-				z.MaxFlt = v
-			}
-		}
-		dst.Blocks[b] = z
-	}
+	indexZoneMapNumeric(dst, col.Floats, col.Nulls, math.IsNaN, func(z *BlockZoneMap, lo, hi float64) {
+		z.MinFlt, z.MaxFlt = lo, hi
+	})
 }
 
 func (dst *ZoneMapIndex) indexText(col colview.ColView) error {

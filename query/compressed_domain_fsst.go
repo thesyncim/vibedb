@@ -541,6 +541,52 @@ func (f *CDEFSSTColumn) prepareFirstCodeTable(target []byte, isPrefix bool, scra
 	}
 }
 
+func (f *CDEFSSTColumn) scanFirstCode(
+	target []byte,
+	isPrefix bool,
+	scratch *CDEFSSTFilterScratch,
+	match func(enc []byte) (bool, error),
+	onMatch func(row int),
+) error {
+	f.prepareFirstCodeTable(target, isPrefix, scratch)
+	t0 := target[0]
+	data, offsets := f.Data, f.Offsets
+	hasNulls := len(f.Nulls) != 0
+	for r := range f.RowCount() {
+		if hasNulls && f.isNull(r) {
+			continue
+		}
+		lo, hi := offsets[r], offsets[r+1]
+		if hi == lo {
+			scratch.FirstCodeRejected++
+			continue
+		}
+		c0 := data[lo]
+		if scratch.firstCodeOK[c0] == 0 {
+			scratch.FirstCodeRejected++
+			continue
+		}
+		if c0 == cdeFSSTEscapeCode {
+			if lo+1 >= hi {
+				return ErrCDEInvalidInput
+			}
+			if data[lo+1] != t0 {
+				scratch.FirstCodeRejected++
+				continue
+			}
+		}
+		scratch.SymbolChecked++
+		matched, err := match(data[lo:hi])
+		if err != nil {
+			return err
+		}
+		if matched {
+			onMatch(r)
+		}
+	}
+	return nil
+}
+
 // FilterEqCount counts rows equal to needle directly in FSST symbol space —
 // zero decompression buffer, zero heap allocs. Guaranteed zero false negatives
 // and zero false positives even on non-canonical FSST encodings.
@@ -554,56 +600,22 @@ func (f *CDEFSSTColumn) FilterEqCount(needle []byte, scratch *CDEFSSTFilterScrat
 	if nRows == 0 {
 		return 0, nil
 	}
+	var cnt uint64
 	if len(needle) == 0 {
-		var cnt uint64
 		for r := range nRows {
-			if f.isNull(r) {
-				continue
-			}
-			if f.Offsets[r] == f.Offsets[r+1] {
+			if !f.isNull(r) && f.Offsets[r] == f.Offsets[r+1] {
 				cnt++
 			}
 		}
 		return cnt, nil
 	}
-	f.prepareFirstCodeTable(needle, false, scratch)
-	nLen := len(needle)
-	n0 := needle[0]
-	data := f.Data
-	offsets := f.Offsets
-	sc := f.SymCount
-	hasNulls := len(f.Nulls) != 0
-	var cnt uint64
-	for r := range nRows {
-		if hasNulls && f.isNull(r) {
-			continue
-		}
-		lo := offsets[r]
-		hi := offsets[r+1]
-		if hi == lo {
-			scratch.FirstCodeRejected++
-			continue
-		}
-		c0 := data[lo]
-		if scratch.firstCodeOK[c0] == 0 {
-			scratch.FirstCodeRejected++
-			continue
-		}
-		if c0 == cdeFSSTEscapeCode {
-			if lo+1 >= hi {
-				return 0, ErrCDEInvalidInput
-			}
-			if data[lo+1] != n0 {
-				scratch.FirstCodeRejected++
-				continue
-			}
-		}
-		scratch.SymbolChecked++
-		if matched, err := f.matchRowEq(data[lo:hi], needle, nLen, sc); err != nil {
-			return 0, err
-		} else if matched {
-			cnt++
-		}
+	nLen, sc := len(needle), f.SymCount
+	err := f.scanFirstCode(needle, false, scratch,
+		func(enc []byte) (bool, error) { return f.matchRowEq(enc, needle, nLen, sc) },
+		func(int) { cnt++ },
+	)
+	if err != nil {
+		return 0, err
 	}
 	return cnt, nil
 }
@@ -623,57 +635,24 @@ func (f *CDEFSSTColumn) FilterEqIndicesInto(dst []uint32, needle []byte, scratch
 	}
 	if len(needle) == 0 {
 		for r := range nRows {
-			if f.isNull(r) {
-				continue
-			}
-			if f.Offsets[r] == f.Offsets[r+1] {
+			if !f.isNull(r) && f.Offsets[r] == f.Offsets[r+1] {
 				out = append(out, uint32(r))
 			}
 		}
 		return out, nil
 	}
-	f.prepareFirstCodeTable(needle, false, scratch)
-	nLen := len(needle)
-	n0 := needle[0]
-	data := f.Data
-	offsets := f.Offsets
-	sc := f.SymCount
-	hasNulls := len(f.Nulls) != 0
-	for r := range nRows {
-		if hasNulls && f.isNull(r) {
-			continue
-		}
-		lo := offsets[r]
-		hi := offsets[r+1]
-		if hi == lo {
-			scratch.FirstCodeRejected++
-			continue
-		}
-		c0 := data[lo]
-		if scratch.firstCodeOK[c0] == 0 {
-			scratch.FirstCodeRejected++
-			continue
-		}
-		if c0 == cdeFSSTEscapeCode {
-			if lo+1 >= hi {
-				return out[:0], ErrCDEInvalidInput
-			}
-			if data[lo+1] != n0 {
-				scratch.FirstCodeRejected++
-				continue
-			}
-		}
-		scratch.SymbolChecked++
-		if matched, err := f.matchRowEq(data[lo:hi], needle, nLen, sc); err != nil {
-			return out[:0], err
-		} else if matched {
-			out = append(out, uint32(r))
-		}
+	nLen, sc := len(needle), f.SymCount
+	err := f.scanFirstCode(needle, false, scratch,
+		func(enc []byte) (bool, error) { return f.matchRowEq(enc, needle, nLen, sc) },
+		func(r int) { out = append(out, uint32(r)) },
+	)
+	if err != nil {
+		return out[:0], err
 	}
 	return out, nil
 }
 
-func (f *CDEFSSTColumn) matchRowEq(enc, needle []byte, nLen int, sc uint16) (bool, error) {
+func (f *CDEFSSTColumn) matchRow(enc, needle []byte, nLen int, sc uint16, prefix bool) (bool, error) {
 	pos := 0
 	for p := 0; p < len(enc); {
 		c := enc[p]
@@ -681,10 +660,13 @@ func (f *CDEFSSTColumn) matchRowEq(enc, needle []byte, nLen int, sc uint16) (boo
 			if p+1 >= len(enc) {
 				return false, ErrCDEInvalidInput
 			}
-			if pos >= nLen || enc[p+1] != needle[pos] {
+			if (!prefix && pos >= nLen) || enc[p+1] != needle[pos] {
 				return false, nil
 			}
 			pos++
+			if prefix && pos == nLen {
+				return true, nil
+			}
 			p += 2
 			continue
 		}
@@ -692,13 +674,21 @@ func (f *CDEFSSTColumn) matchRowEq(enc, needle []byte, nLen int, sc uint16) (boo
 			return false, ErrCDEInvalidInput
 		}
 		sl := int(f.SymLen[c])
+		rem := nLen - pos
+		if prefix && sl >= rem {
+			return bytes.Equal(f.SymBytes[c][:rem], needle[pos:nLen]), nil
+		}
 		if pos+sl > nLen || !bytes.Equal(f.SymBytes[c][:sl], needle[pos:pos+sl]) {
 			return false, nil
 		}
 		pos += sl
 		p++
 	}
-	return pos == nLen, nil
+	return !prefix && pos == nLen, nil
+}
+
+func (f *CDEFSSTColumn) matchRowEq(enc, needle []byte, nLen int, sc uint16) (bool, error) {
+	return f.matchRow(enc, needle, nLen, sc, false)
 }
 
 // FilterPrefixCount counts non-null rows starting with prefix directly in FSST
@@ -713,11 +703,11 @@ func (f *CDEFSSTColumn) FilterPrefixCount(prefix []byte, scratch *CDEFSSTFilterS
 	if nRows == 0 {
 		return 0, nil
 	}
+	var cnt uint64
 	if len(prefix) == 0 {
 		if len(f.Nulls) == 0 {
 			return uint64(nRows), nil
 		}
-		var cnt uint64
 		for r := range nRows {
 			if !f.isNull(r) {
 				cnt++
@@ -725,79 +715,17 @@ func (f *CDEFSSTColumn) FilterPrefixCount(prefix []byte, scratch *CDEFSSTFilterS
 		}
 		return cnt, nil
 	}
-	f.prepareFirstCodeTable(prefix, true, scratch)
-	pLen := len(prefix)
-	p0 := prefix[0]
-	data := f.Data
-	offsets := f.Offsets
-	sc := f.SymCount
-	hasNulls := len(f.Nulls) != 0
-	var cnt uint64
-	for r := range nRows {
-		if hasNulls && f.isNull(r) {
-			continue
-		}
-		lo := offsets[r]
-		hi := offsets[r+1]
-		if hi == lo {
-			scratch.FirstCodeRejected++
-			continue
-		}
-		c0 := data[lo]
-		if scratch.firstCodeOK[c0] == 0 {
-			scratch.FirstCodeRejected++
-			continue
-		}
-		if c0 == cdeFSSTEscapeCode {
-			if lo+1 >= hi {
-				return 0, ErrCDEInvalidInput
-			}
-			if data[lo+1] != p0 {
-				scratch.FirstCodeRejected++
-				continue
-			}
-		}
-		scratch.SymbolChecked++
-		if matched, err := f.matchRowPrefix(data[lo:hi], prefix, pLen, sc); err != nil {
-			return 0, err
-		} else if matched {
-			cnt++
-		}
+	pLen, sc := len(prefix), f.SymCount
+	err := f.scanFirstCode(prefix, true, scratch,
+		func(enc []byte) (bool, error) { return f.matchRowPrefix(enc, prefix, pLen, sc) },
+		func(int) { cnt++ },
+	)
+	if err != nil {
+		return 0, err
 	}
 	return cnt, nil
 }
 
 func (f *CDEFSSTColumn) matchRowPrefix(enc, prefix []byte, pLen int, sc uint16) (bool, error) {
-	pos := 0
-	for p := 0; p < len(enc); {
-		c := enc[p]
-		if c == cdeFSSTEscapeCode {
-			if p+1 >= len(enc) {
-				return false, ErrCDEInvalidInput
-			}
-			if enc[p+1] != prefix[pos] {
-				return false, nil
-			}
-			pos++
-			if pos == pLen {
-				return true, nil
-			}
-			p += 2
-			continue
-		}
-		if uint16(c) >= sc {
-			return false, ErrCDEInvalidInput
-		}
-		sl := int(f.SymLen[c])
-		rem := pLen - pos
-		if sl >= rem {
-			return bytes.Equal(f.SymBytes[c][:rem], prefix[pos:pLen]), nil
-		}
-		if !bytes.Equal(f.SymBytes[c][:sl], prefix[pos:pos+sl]) {
-			return false, nil
-		}
-		pos += sl
-		p++
-	}
-	return false, nil
+	return f.matchRow(enc, prefix, pLen, sc, true)
 }

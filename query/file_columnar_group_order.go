@@ -121,33 +121,22 @@ func (a *columnarAggState) compare(b *columnarAggState, dir Direction) (int, boo
 		default:
 			return 0, false
 		}
-	case aggMin:
+	case aggMin, aggMax:
 		if !a.hasExtreme || !b.hasExtreme {
 			return compareOrderedNulls(!a.hasExtreme, !b.hasExtreme, dir), true
 		}
 		if a.colType != b.colType || a.scale != b.scale {
 			return 0, false
 		}
-		switch a.colType {
-		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-			return compareOrderedInt64(a.minI64, b.minI64, dir), true
-		case columnbatch.TypeFloat64:
-			return compareOrderedFloat64(a.minF64, b.minF64, dir), true
-		default:
-			return 0, false
-		}
-	case aggMax:
-		if !a.hasExtreme || !b.hasExtreme {
-			return compareOrderedNulls(!a.hasExtreme, !b.hasExtreme, dir), true
-		}
-		if a.colType != b.colType || a.scale != b.scale {
-			return 0, false
+		ai, bi, af, bf := a.minI64, b.minI64, a.minF64, b.minF64
+		if a.kind == aggMax {
+			ai, bi, af, bf = a.maxI64, b.maxI64, a.maxF64, b.maxF64
 		}
 		switch a.colType {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-			return compareOrderedInt64(a.maxI64, b.maxI64, dir), true
+			return compareOrderedInt64(ai, bi, dir), true
 		case columnbatch.TypeFloat64:
-			return compareOrderedFloat64(a.maxF64, b.maxF64, dir), true
+			return compareOrderedFloat64(af, bf, dir), true
 		default:
 			return 0, false
 		}
@@ -196,22 +185,11 @@ func (p *plan) materializeGroupPartsPostOrder(
 	sc *fileColumnarScratch,
 	parts []columnarGroupTable,
 ) (bool, error) {
-	if p.groupPostHasLimit && p.groupPostLimit == 0 {
-		r := &e.Result
-		if err := r.prepare(p, 0); err != nil {
-			return true, err
-		}
-		r.applyGroupPostHeaders(p.groupPostHeaders)
-		r.RowCount = 0
-		e.Workspace.setColumnarGroupOrdered(p)
-		return true, nil
-	}
-
 	totalGroups := 0
 	for pi := range parts {
 		totalGroups += len(parts[pi].entries)
 	}
-	if totalGroups == 0 {
+	if (p.groupPostHasLimit && p.groupPostLimit == 0) || totalGroups == 0 {
 		r := &e.Result
 		if err := r.prepare(p, 0); err != nil {
 			return true, err
@@ -236,68 +214,21 @@ func (p *plan) materializeGroupPartsPostOrder(
 	}
 
 	order := sc.partOrder[:0]
-	topK := -1
-	if p.groupPostHasLimit && p.groupPostOffset <= columnarMaxTopNLimit && p.groupPostLimit <= columnarMaxTopNLimit-p.groupPostOffset {
-		if k := p.groupPostOffset + p.groupPostLimit; k > 0 && k < totalGroups {
-			topK = k
+	if cap(order) < totalGroups {
+		order = make([]uint64, 0, totalGroups)
+	}
+	for pi := range parts {
+		pHigh := uint64(pi) << 32
+		for ei := range parts[pi].entries {
+			order = append(order, pHigh|uint64(ei))
 		}
 	}
-
-	if topK > 0 {
-		if cap(order) < topK {
-			order = make([]uint64, 0, topK)
-		}
-		for pi := range parts {
-			pHigh := uint64(pi) << 32
-			for ei := range parts[pi].entries {
-				ref := pHigh | uint64(ei)
-				if len(order) < topK {
-					idx := len(order)
-					order = append(order, ref)
-					for idx > 0 {
-						parent := (idx - 1) >> 1
-						if cmpRefs(order[idx], order[parent]) > 0 {
-							order[idx], order[parent] = order[parent], order[idx]
-							idx = parent
-						} else {
-							break
-						}
-					}
-				} else if cmpRefs(ref, order[0]) < 0 {
-					order[0] = ref
-					n := len(order)
-					idx := 0
-					for {
-						left := (idx << 1) + 1
-						if left >= n {
-							break
-						}
-						worst := left
-						if right := left + 1; right < n && cmpRefs(order[right], order[left]) > 0 {
-							worst = right
-						}
-						if cmpRefs(order[worst], order[idx]) > 0 {
-							order[idx], order[worst] = order[worst], order[idx]
-							idx = worst
-						} else {
-							break
-						}
-					}
-				}
-				if !cmpOK {
-					sc.partOrder = order
-					return false, nil
-				}
-			}
-		}
-	} else {
-		if cap(order) < totalGroups {
-			order = make([]uint64, 0, totalGroups)
-		}
-		for pi := range parts {
-			pHigh := uint64(pi) << 32
-			for ei := range parts[pi].entries {
-				order = append(order, pHigh|uint64(ei))
+	if p.groupPostHasLimit && p.groupPostOffset <= columnarMaxTopNLimit && p.groupPostLimit <= columnarMaxTopNLimit-p.groupPostOffset {
+		if k := p.groupPostOffset + p.groupPostLimit; k > 0 && k < len(order) {
+			order = topNFunc(order, k, cmpRefs)
+			sc.partOrder = order
+			if !cmpOK {
+				return false, nil
 			}
 		}
 	}
@@ -310,10 +241,7 @@ func (p *plan) materializeGroupPartsPostOrder(
 		}
 	}
 
-	start := p.groupPostOffset
-	if start > len(order) {
-		start = len(order)
-	}
+	start := min(p.groupPostOffset, len(order))
 	end := len(order)
 	if p.groupPostHasLimit && p.groupPostLimit < end-start {
 		end = start + p.groupPostLimit
@@ -326,19 +254,8 @@ func (p *plan) materializeGroupPartsPostOrder(
 	r.applyGroupPostHeaders(p.groupPostHeaders)
 	for rowOut := 0; rowOut < outRows; rowOut++ {
 		ref := order[start+rowOut]
-		pt := &parts[int(ref>>32)]
-		entry := &pt.entries[int(uint32(ref))]
-		for ci, pc := range p.columns {
-			if pc.agg == aggNone && pc.slot >= 0 {
-				idx := entry.keyStart + pc.slot
-				r.Columns[ci].Cells[rowOut] = pt.keyCell(idx, r)
-			} else {
-				cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
-				if err != nil {
-					return true, err
-				}
-				r.Columns[ci].Cells[rowOut] = cell
-			}
+		if err := p.emitColumnarGroupRow(e, r, &parts[int(ref>>32)], int(uint32(ref)), rowOut); err != nil {
+			return true, err
 		}
 	}
 	r.RowCount = outRows

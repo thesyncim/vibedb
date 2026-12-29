@@ -1,9 +1,5 @@
 package query
 
-import (
-	"github.com/thesyncim/vibejson/x/byteview"
-)
-
 // tryRunRightStage0INLJ handles a leading RIGHT OUTER JOIN by iterating the
 // preserved right operand and probing the indexed physical left operand.
 func (j *statementRelationJoin) tryRunRightStage0INLJ(
@@ -263,32 +259,8 @@ func (j *statementRelationJoin) emitRightStage0INLJPair(
 		out.columns[stage.rightOffset+col].cells = append(out.columns[stage.rightOffset+col].cells, right.columns[col].cells[rrow])
 	}
 	if hasUsing {
-		st := j.inlj
-		if hasLeft {
-			st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
-			st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(leftScalar)
-		}
-		lrowIdx := -1
-		if hasLeft {
-			lrowIdx = 0
-		}
-		for u := range stage.using {
-			val, uErr := j.usingValue(stage, &st.rightScratch, right, u, lrowIdx, rrow)
-			if uErr != nil {
-				return pairs, uErr
-			}
-			if relationJoinOwnsDecodedText(val) {
-				ownedText, tErr := leftOp.spool.appendOwnedBytesGrow(
-					byteview.Bytes(val.sval), cancel, frame,
-					"index nested-loop right join USING text", &leftOp.active,
-				)
-				if tErr != nil {
-					return pairs, tErr
-				}
-				val.sval = byteview.String(ownedText)
-			}
-			ord := stage.using[u].ordinal
-			out.columns[ord].cells = append(out.columns[ord].cells, out.cellFromOwnedScalar(val))
+		if err := j.emitINLJUsing(stage, leftOp, &j.inlj.rightScratch, right, out, 0, rrow, hasLeft, leftScalar, true, cancel, frame, "index nested-loop right join USING text"); err != nil {
+			return pairs, err
 		}
 	}
 	return next, nil

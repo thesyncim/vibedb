@@ -2,7 +2,6 @@ package query
 
 import (
 	"bytes"
-	"math/bits"
 )
 
 // SwissBytesAgg is a 100% pointer-free (noscan) 16-way SwissTable for
@@ -148,81 +147,51 @@ func (t *SwissBytesAgg) findOrInsertGroup(key []byte, hasVal bool, val int64) (g
 		t.allocIndex(1)
 	}
 	h := swissHashBytes(key, t.seed)
-	h2 := byte(h & 0x7f)
-	g := (h >> 7) & t.groupMask
-	step := uint64(1)
-	for {
-		base := int(g * swissGroupWidth)
-		grp := (*[16]byte)(t.ctrl[base:])
-		if swissUseSparseSWAR {
-			m0, m1 := swissMatchH2Sparse(grp, h2)
-			for ; m0 != 0; m0 &= m0 - 1 {
-				cand := base + (bits.TrailingZeros64(m0) >> 3)
-				gid = t.slots[cand]
-				if bytes.Equal(t.keyAt(gid), key) {
-					return gid, false, nil
-				}
-			}
-			for ; m1 != 0; m1 &= m1 - 1 {
-				cand := base + 8 + (bits.TrailingZeros64(m1) >> 3)
-				gid = t.slots[cand]
-				if bytes.Equal(t.keyAt(gid), key) {
-					return gid, false, nil
-				}
-			}
-		} else {
-			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-				cand := base + bits.TrailingZeros16(matches)
-				gid = t.slots[cand]
-				if bytes.Equal(t.keyAt(gid), key) {
-					return gid, false, nil
-				}
-			}
-		}
-		if lane, ok := swissFirstEmpty(grp); ok {
-			if t.groups >= t.maxLoad {
-				t.growIndex()
-				return t.findOrInsertGroup(key, hasVal, val)
-			}
-			arenaOff := len(t.keyArena)
-			if uint64(arenaOff)+uint64(len(key)) > uint64(^uint32(0)) {
-				return 0, false, ErrSwissKeyArenaFull
-			}
-			gid = uint32(t.groups)
-			idx := base + lane
-			t.ctrl[idx] = h2
-			if idx < swissGroupWidth {
-				t.ctrl[t.cap+idx] = h2
-			}
-			t.slots[idx] = gid
-			t.keyArena = append(t.keyArena, key...)
-			t.keyMeta = append(t.keyMeta, uint32(arenaOff), uint32(len(key)))
-			t.counts = append(t.counts, 1)
-			if hasVal {
-				t.sums = append(t.sums, val)
-				if t.trackMM {
-					t.mins = append(t.mins, val)
-					t.maxs = append(t.maxs, val)
-				}
-				if t.valCounts != nil && len(t.valCounts) == int(gid) {
-					t.valCounts = append(t.valCounts, 1)
-				}
-			} else {
-				t.sums = append(t.sums, 0)
-				if t.trackMM {
-					t.mins = append(t.mins, 0)
-					t.maxs = append(t.maxs, 0)
-				}
-				if t.valCounts != nil && len(t.valCounts) == int(gid) {
-					t.valCounts = append(t.valCounts, 0)
-				}
-			}
-			t.groups++
-			return gid, true, nil
-		}
-		g = (g + step) & t.groupMask
-		step++
+	cand, empty, found := swissProbe(t.ctrl, t.groupMask, h, true, func(c int) bool {
+		return bytes.Equal(t.keyAt(t.slots[c]), key)
+	})
+	if found {
+		return t.slots[cand], false, nil
 	}
+	if t.groups >= t.maxLoad {
+		t.growIndex()
+		return t.findOrInsertGroup(key, hasVal, val)
+	}
+	arenaOff := len(t.keyArena)
+	if uint64(arenaOff)+uint64(len(key)) > uint64(^uint32(0)) {
+		return 0, false, ErrSwissKeyArenaFull
+	}
+	gid = uint32(t.groups)
+	h2 := byte(h & 0x7f)
+	t.ctrl[empty] = h2
+	if empty < swissGroupWidth {
+		t.ctrl[t.cap+empty] = h2
+	}
+	t.slots[empty] = gid
+	t.keyArena = append(t.keyArena, key...)
+	t.keyMeta = append(t.keyMeta, uint32(arenaOff), uint32(len(key)))
+	t.counts = append(t.counts, 1)
+	if hasVal {
+		t.sums = append(t.sums, val)
+		if t.trackMM {
+			t.mins = append(t.mins, val)
+			t.maxs = append(t.maxs, val)
+		}
+		if t.valCounts != nil && len(t.valCounts) == int(gid) {
+			t.valCounts = append(t.valCounts, 1)
+		}
+	} else {
+		t.sums = append(t.sums, 0)
+		if t.trackMM {
+			t.mins = append(t.mins, 0)
+			t.maxs = append(t.maxs, 0)
+		}
+		if t.valCounts != nil && len(t.valCounts) == int(gid) {
+			t.valCounts = append(t.valCounts, 0)
+		}
+	}
+	t.groups++
+	return gid, true, nil
 }
 
 // AddBytesKey inserts key if absent (for DISTINCT / COUNT(*)) and increments
@@ -236,23 +205,19 @@ func (t *SwissBytesAgg) AddBytesKey(key []byte) (uint32, bool, error) {
 	return gid, false, nil
 }
 
-// AddBytes inserts or updates one non-NULL (key, val) observation.
-func (t *SwissBytesAgg) AddBytes(key []byte, val int64) error {
-	gid, inserted, err := t.findOrInsertGroup(key, true, val)
-	if err != nil || inserted {
-		return err
-	}
+func (t *SwissBytesAgg) updateGroupVal(gid uint32, val int64) {
 	t.counts[gid]++
-	if len(t.valCounts) == t.groups {
-		if t.valCounts[gid] == 0 {
-			t.sums[gid] = val
-			if t.trackMM {
-				t.mins[gid] = val
-				t.maxs[gid] = val
-			}
-			t.valCounts[gid] = 1
-			return nil
+	hasVC := len(t.valCounts) == t.groups
+	if hasVC && t.valCounts[gid] == 0 {
+		t.sums[gid] = val
+		if t.trackMM {
+			t.mins[gid] = val
+			t.maxs[gid] = val
 		}
+		t.valCounts[gid] = 1
+		return
+	}
+	if hasVC {
 		t.valCounts[gid]++
 	}
 	t.sums[gid] += val
@@ -264,6 +229,15 @@ func (t *SwissBytesAgg) AddBytes(key []byte, val int64) error {
 			t.maxs[gid] = val
 		}
 	}
+}
+
+// AddBytes inserts or updates one non-NULL (key, val) observation.
+func (t *SwissBytesAgg) AddBytes(key []byte, val int64) error {
+	gid, inserted, err := t.findOrInsertGroup(key, true, val)
+	if err != nil || inserted {
+		return err
+	}
+	t.updateGroupVal(gid, val)
 	return nil
 }
 
@@ -354,80 +328,22 @@ func (t *SwissBytesAgg) AddFlatBytesBatchNullable(data []byte, ends []uint32, va
 	if valNulls != nil {
 		t.ensureValCounts()
 	}
-	keyOf := func(row int) []byte {
+	apply := func(row int) error {
+		valNull := vals == nil || swissRowIsNull(valNulls, row)
+		if swissRowIsNull(keyNulls, row) {
+			swissAddNullAgg(&t.hasNull, &t.nullAgg, vals, row, valNull)
+			return nil
+		}
 		var start uint32
 		if row > 0 {
 			start = ends[row-1]
 		}
-		return data[start:ends[row]]
-	}
-	apply := func(row int) error {
-		keyNull := keyNulls != nil && (keyNulls[row>>6]>>(uint(row)&63))&1 != 0
-		valNull := vals == nil || (valNulls != nil && (valNulls[row>>6]>>(uint(row)&63))&1 != 0)
-		if keyNull {
-			t.hasNull = true
-			t.nullAgg.Count++
-			if !valNull {
-				v := vals[row]
-				if t.nullAgg.ValCount == 0 {
-					t.nullAgg.Sum = v
-					t.nullAgg.Min = v
-					t.nullAgg.Max = v
-				} else {
-					t.nullAgg.Sum += v
-					if v < t.nullAgg.Min {
-						t.nullAgg.Min = v
-					}
-					if v > t.nullAgg.Max {
-						t.nullAgg.Max = v
-					}
-				}
-				t.nullAgg.ValCount++
-			}
-			return nil
-		}
-		k := keyOf(row)
+		k := data[start:ends[row]]
 		if valNull {
 			_, _, err := t.AddBytesKey(k)
 			return err
 		}
-		v := vals[row]
-		gid, inserted, err := t.findOrInsertGroup(k, true, v)
-		if err != nil || inserted {
-			return err
-		}
-		t.counts[gid]++
-		if len(t.valCounts) == t.groups {
-			if t.valCounts[gid] == 0 {
-				t.sums[gid] = v
-				if t.trackMM {
-					t.mins[gid] = v
-					t.maxs[gid] = v
-				}
-			} else {
-				t.sums[gid] += v
-				if t.trackMM {
-					if v < t.mins[gid] {
-						t.mins[gid] = v
-					}
-					if v > t.maxs[gid] {
-						t.maxs[gid] = v
-					}
-				}
-			}
-			t.valCounts[gid]++
-			return nil
-		}
-		t.sums[gid] += v
-		if t.trackMM {
-			if v < t.mins[gid] {
-				t.mins[gid] = v
-			}
-			if v > t.maxs[gid] {
-				t.maxs[gid] = v
-			}
-		}
-		return nil
+		return t.AddBytes(k, vals[row])
 	}
 	if sel != nil {
 		for _, row := range sel {
@@ -467,43 +383,13 @@ func (t *SwissBytesAgg) LookupBytes(key []byte) (SwissAgg, bool) {
 		return SwissAgg{}, false
 	}
 	h := swissHashBytes(key, t.seed)
-	h2 := byte(h & 0x7f)
-	g := (h >> 7) & t.groupMask
-	step := uint64(1)
-	for {
-		base := int(g * swissGroupWidth)
-		grp := (*[16]byte)(t.ctrl[base:])
-		if swissUseSparseSWAR {
-			m0, m1 := swissMatchH2Sparse(grp, h2)
-			for ; m0 != 0; m0 &= m0 - 1 {
-				cand := base + (bits.TrailingZeros64(m0) >> 3)
-				gid := t.slots[cand]
-				if bytes.Equal(t.keyAt(gid), key) {
-					return t.aggAt(gid), true
-				}
-			}
-			for ; m1 != 0; m1 &= m1 - 1 {
-				cand := base + 8 + (bits.TrailingZeros64(m1) >> 3)
-				gid := t.slots[cand]
-				if bytes.Equal(t.keyAt(gid), key) {
-					return t.aggAt(gid), true
-				}
-			}
-		} else {
-			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-				cand := base + bits.TrailingZeros16(matches)
-				gid := t.slots[cand]
-				if bytes.Equal(t.keyAt(gid), key) {
-					return t.aggAt(gid), true
-				}
-			}
-		}
-		if swissHasEmpty(grp) {
-			return SwissAgg{}, false
-		}
-		g = (g + step) & t.groupMask
-		step++
+	cand, _, found := swissProbe(t.ctrl, t.groupMask, h, false, func(c int) bool {
+		return bytes.Equal(t.keyAt(t.slots[c]), key)
+	})
+	if !found {
+		return SwissAgg{}, false
 	}
+	return t.aggAt(t.slots[cand]), true
 }
 
 // LookupNull returns the NULL group's aggregate and whether any NULL key was seen.

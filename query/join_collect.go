@@ -14,12 +14,7 @@ import (
 // joinBatchRows at a time rather than as one column per path — but it never
 // stops early. A partial build is not a cheaper build, it is a wrong answer:
 // the rows it did not see are pairs the query will not return.
-func (j *planJoin) buildSide(
-	b *joinBinding,
-	inner store.Snapshot,
-	budget *joinPairBudget,
-	workBudget *heapWorkBudget,
-) error {
+func (b *joinBinding) initCollectScan(workBudget *heapWorkBudget) error {
 	scan := &b.scan
 	if err := scan.cancel.err(); err != nil {
 		return err
@@ -30,6 +25,82 @@ func (j *planJoin) buildSide(
 	scan.candidateUsed = 0
 	scan.storeMaskUsed = 0
 	scan.text = scan.text[:0]
+	return nil
+}
+
+func popcountMasks(masks []store.Mask, cancel *CancelFlag) (int, error) {
+	candidates := 0
+	for i, mask := range masks {
+		if err := cancel.checkpoint(i); err != nil {
+			return 0, err
+		}
+		candidates += bits.OnesCount64(mask.Bits)
+	}
+	return candidates, nil
+}
+
+func (b *joinBinding) seedBloom(workBudget *heapWorkBudget) error {
+	if workBudget != nil {
+		if err := workBudget.resetJoinBloom(&b.bloom, b.candidates); err != nil {
+			return err
+		}
+	} else {
+		b.bloom.reset(b.candidates)
+	}
+	b.overflowed = true
+	for i := range b.lits {
+		if err := b.scan.cancel.checkpoint(i); err != nil {
+			return err
+		}
+		b.bloom.insert(hashJoinKey(b.lits[i].sval))
+	}
+	return nil
+}
+
+func (j *planJoin) collectDrainRow(
+	b *joinBinding,
+	ctx *execCtx,
+	keys []string,
+	row, limit int,
+	stoppable bool,
+	workBudget *heapWorkBudget,
+) (stop bool, err error) {
+	if b.overflowed {
+		b.bloom.insert(hashJoinKey(keys[row]))
+		return false, nil
+	}
+	if j.innerPath == joinPrimaryKey {
+		if err := b.appendString(keys[row], workBudget); err != nil {
+			return false, err
+		}
+	} else {
+		value := ctx.values[j.innerPath][row]
+		if value.kind == kindNull {
+			return false, nil
+		}
+		if err := b.appendValue(value, workBudget); err != nil {
+			return false, err
+		}
+	}
+	if !stoppable || len(b.lits) <= limit {
+		return false, nil
+	}
+	if !b.filtering {
+		return true, nil
+	}
+	return false, b.seedBloom(workBudget)
+}
+
+func (j *planJoin) buildSide(
+	b *joinBinding,
+	inner store.Snapshot,
+	budget *joinPairBudget,
+	workBudget *heapWorkBudget,
+) error {
+	scan := &b.scan
+	if err := b.initCollectScan(workBudget); err != nil {
+		return err
+	}
 
 	chunks := inner.Chunks()
 	if workBudget != nil {
@@ -54,12 +125,9 @@ func (j *planJoin) buildSide(
 		b.masks = inner.AppendLiveMasks(b.masks[:0])
 		masks = b.masks
 	}
-	candidates := 0
-	for i, mask := range masks {
-		if err := scan.cancel.checkpoint(i); err != nil {
-			return err
-		}
-		candidates += bits.OnesCount64(mask.Bits)
+	candidates, err := popcountMasks(masks, scan.cancel)
+	if err != nil {
+		return err
 	}
 	if workBudget != nil {
 		if err := workBudget.admitJoinBatch(
@@ -184,16 +252,9 @@ func (j *planJoin) collect(
 	workBudget *heapWorkBudget,
 ) (bool, error) {
 	scan := &b.scan
-	if err := scan.cancel.err(); err != nil {
+	if err := b.initCollectScan(workBudget); err != nil {
 		return false, err
 	}
-	scan.heapWorkParent = workBudget
-	scan.heapWorkTextReserved = 0
-	scan.eval.setWork(workBudget)
-	scan.candidateUsed = 0
-	scan.storeMaskUsed = 0
-	scan.text = scan.text[:0]
-
 	chunks := inner.Chunks()
 	if workBudget != nil {
 		if err := workBudget.admitJoinCandidates(
@@ -225,12 +286,9 @@ func (j *planJoin) collect(
 	// read: one bit per row, already materialized as words. Counting them is a
 	// popcount per chunk, and it is the input the filter decision needs — an
 	// exact cardinality rather than an estimate of one.
-	candidates := 0
-	for i, mask := range masks {
-		if err := scan.cancel.checkpoint(i); err != nil {
-			return false, err
-		}
-		candidates += bits.OnesCount64(mask.Bits)
+	candidates, err := popcountMasks(masks, scan.cancel)
+	if err != nil {
+		return false, err
 	}
 	b.candidates = candidates
 	b.outerRows = outerRows
@@ -356,50 +414,9 @@ func (j *planJoin) drain(
 		if err := scan.cancel.checkpoint(at); err != nil {
 			return false, err
 		}
-		if b.overflowed {
-			// Past the threshold the set is not grown any further, but the scan
-			// is still running because a filter is being built out of it, and a
-			// filter that saw only some of the keys would produce false
-			// negatives — the one error a Bloom filter must never have, because
-			// nothing downstream re-checks a rejection.
-			b.bloom.insert(hashJoinKey(b.keys[row]))
-			continue
-		}
-		if j.innerPath == joinPrimaryKey {
-			if err := b.appendString(b.keys[row], workBudget); err != nil {
-				return false, err
-			}
-		} else {
-			value := ctx.values[j.innerPath][row]
-			if value.kind == kindNull {
-				continue
-			}
-			if err := b.appendValue(value, workBudget); err != nil {
-				return false, err
-			}
-		}
-		if !stoppable || len(b.lits) <= limit {
-			continue
-		}
-		if !b.filtering {
-			return true, nil
-		}
-		// The threshold is crossed and a filter is wanted. Seed it from the
-		// alternatives already collected before they are released, so the
-		// filter covers the whole inner side and not just its tail.
-		if workBudget != nil {
-			if err := workBudget.resetJoinBloom(&b.bloom, b.candidates); err != nil {
-				return false, err
-			}
-		} else {
-			b.bloom.reset(b.candidates)
-		}
-		b.overflowed = true
-		for i := range b.lits {
-			if err := scan.cancel.checkpoint(i); err != nil {
-				return false, err
-			}
-			b.bloom.insert(hashJoinKey(b.lits[i].sval))
+		stop, err := j.collectDrainRow(b, ctx, b.keys, row, limit, stoppable, workBudget)
+		if stop || err != nil {
+			return stop, err
 		}
 	}
 	b.scanned += len(b.rows)

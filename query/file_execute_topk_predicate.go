@@ -67,24 +67,46 @@ func (rb *rangeBoundVal) mergeUpper(cand *compiledPredicate, val scalar, inc boo
 	}
 }
 
+func (rb rangeBoundVal) toIndexRange(w *Workspace) (store.IndexRange, bool) {
+	if rb.lower == nil && rb.upper == nil {
+		return store.IndexRange{}, false
+	}
+	var span store.IndexRange
+	if rb.lower != nil {
+		needle, present, bindable := rb.lower.comparisonNeedle(w)
+		if !bindable || !present {
+			return store.IndexRange{}, false
+		}
+		span.Lower, span.HasLower, span.LowerInclusive = needle, true, rb.lowerInc
+	}
+	if rb.upper != nil {
+		needle, present, bindable := rb.upper.comparisonNeedle(w)
+		if !bindable || !present {
+			return store.IndexRange{}, false
+		}
+		span.Upper, span.HasUpper, span.UpperInclusive = needle, true, rb.upperInc
+	}
+	return span, span.HasLower || span.HasUpper
+}
+
 func (p *compiledPredicate) collectRangeBoundsVal(
 	path string,
 	paths []compiledPath,
 	w *Workspace,
 	allowEq bool,
-	depth int,
+	depth, maxDepth int,
 ) (rangeBoundVal, bool) {
 	var rb rangeBoundVal
 	if p == nil {
 		return rb, true
 	}
-	if depth >= maxRangeBoundNoAllocDepth {
+	if maxDepth > 0 && depth >= maxDepth {
 		return rb, false
 	}
 	switch p.kind {
 	case predAnd:
 		for _, kid := range p.kids {
-			krb, ok := kid.collectRangeBoundsVal(path, paths, w, allowEq, depth+1)
+			krb, ok := kid.collectRangeBoundsVal(path, paths, w, allowEq, depth+1, maxDepth)
 			if !ok {
 				return rangeBoundVal{}, false
 			}
@@ -99,7 +121,7 @@ func (p *compiledPredicate) collectRangeBoundsVal(
 	case predOr:
 		if len(p.kids) < 2 {
 			if len(p.kids) == 1 {
-				return p.kids[0].collectRangeBoundsVal(path, paths, w, allowEq, depth+1)
+				return p.kids[0].collectRangeBoundsVal(path, paths, w, allowEq, depth+1, maxDepth)
 			}
 			return rb, true
 		}
@@ -110,7 +132,7 @@ func (p *compiledPredicate) collectRangeBoundsVal(
 			hasLo, hasHi     = true, true
 		)
 		for _, kid := range p.kids {
-			krb, ok := kid.collectRangeBoundsVal(path, paths, w, true, depth+1)
+			krb, ok := kid.collectRangeBoundsVal(path, paths, w, true, depth+1, maxDepth)
 			if !ok {
 				return rangeBoundVal{}, false
 			}
@@ -157,8 +179,7 @@ func (p *compiledPredicate) collectRangeBoundsVal(
 		if p.indexPath(paths) != path {
 			return rb, true
 		}
-		isRange := orderedRangeOp(p.op)
-		if !isRange && !(allowEq && p.op == Eq) {
+		if !orderedRangeOp(p.op) && !(allowEq && p.op == Eq) {
 			return rb, true
 		}
 		if _, present, bindable := p.comparisonNeedle(w); !bindable || !present {
@@ -188,33 +209,11 @@ func (p *compiledPredicate) findRangeBoundsNoAlloc(
 	paths []compiledPath,
 	w *Workspace,
 ) (store.IndexRange, bool) {
-	rb, ok := p.collectRangeBoundsVal(path, paths, w, false, 0)
+	rb, ok := p.collectRangeBoundsVal(path, paths, w, false, 0, maxRangeBoundNoAllocDepth)
 	if !ok {
 		return p.findRangeBounds(path, paths, w)
 	}
-	if rb.lower == nil && rb.upper == nil {
-		return store.IndexRange{}, false
-	}
-	var span store.IndexRange
-	if rb.lower != nil {
-		needle, present, bindable := rb.lower.comparisonNeedle(w)
-		if !bindable || !present {
-			return store.IndexRange{}, false
-		}
-		span.Lower = needle
-		span.HasLower = true
-		span.LowerInclusive = rb.lowerInc
-	}
-	if rb.upper != nil {
-		needle, present, bindable := rb.upper.comparisonNeedle(w)
-		if !bindable || !present {
-			return store.IndexRange{}, false
-		}
-		span.Upper = needle
-		span.HasUpper = true
-		span.UpperInclusive = rb.upperInc
-	}
-	return span, span.HasLower || span.HasUpper
+	return rb.toIndexRange(w)
 }
 
 func (s *fileSmallScan) compileTopKPred(pred *compiledPredicate) int {

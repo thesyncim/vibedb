@@ -5,6 +5,57 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+func (s *Statement) forEachNestedStatement(visit func(*Statement) error) error {
+	if s.nested == nil {
+		return nil
+	}
+	if s.nested.window != nil && s.nested.window.input != nil {
+		if err := visit(s.nested.window.input); err != nil {
+			return err
+		}
+	}
+	if s.nested.set != nil {
+		for i := range s.nested.set.leaves {
+			if st := s.nested.set.leaves[i].stmt; st != nil {
+				if err := visit(st); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if s.nested.derived != nil && s.nested.derived.stmt != nil {
+		if err := visit(s.nested.derived.stmt); err != nil {
+			return err
+		}
+	}
+	if s.nested.ctes != nil && s.nested.ownsCTEs {
+		for i := range s.nested.ctes.defs {
+			if st := s.nested.ctes.defs[i].stmt; st != nil {
+				if err := visit(st); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for i := range s.nested.subqueries {
+		if st := s.nested.subqueries[i].stmt; st != nil {
+			if err := visit(st); err != nil {
+				return err
+			}
+		}
+	}
+	if j := s.nested.relationJoin; j != nil {
+		for i := range j.operands {
+			if st := j.operands[i].stmt; st != nil {
+				if err := visit(st); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // ConfigureJoinIndexes supplies immutable per-table index metadata (Primary
 // Keys and Ready Exact Secondary Indexes) to a prepared Statement so the
 // planner can select Index Nested-Loop Join (INLJ) on both generalized N-way
@@ -16,53 +67,14 @@ func (s *Statement) ConfigureJoinIndexes(
 	if s == nil || resolve == nil {
 		return nil
 	}
-	if s.nested != nil {
-		if s.nested.window != nil && s.nested.window.input != nil {
-			if err := s.nested.window.input.ConfigureJoinIndexes(resolve); err != nil {
-				return err
-			}
-		}
-		if s.nested.set != nil {
-			for i := range s.nested.set.leaves {
-				if s.nested.set.leaves[i].stmt != nil {
-					if err := s.nested.set.leaves[i].stmt.ConfigureJoinIndexes(resolve); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		if s.nested.derived != nil && s.nested.derived.stmt != nil {
-			if err := s.nested.derived.stmt.ConfigureJoinIndexes(resolve); err != nil {
-				return err
-			}
-		}
-		if s.nested.ctes != nil && s.nested.ownsCTEs {
-			for i := range s.nested.ctes.defs {
-				if s.nested.ctes.defs[i].stmt != nil {
-					if err := s.nested.ctes.defs[i].stmt.ConfigureJoinIndexes(resolve); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		for i := range s.nested.subqueries {
-			if s.nested.subqueries[i].stmt != nil {
-				if err := s.nested.subqueries[i].stmt.ConfigureJoinIndexes(resolve); err != nil {
-					return err
-				}
-			}
-		}
-		if j := s.nested.relationJoin; j != nil {
-			for i := range j.operands {
-				if j.operands[i].stmt != nil {
-					if err := j.operands[i].stmt.ConfigureJoinIndexes(resolve); err != nil {
-						return err
-					}
-				}
-			}
-			j.configureINLJ(s, resolve)
-			return nil
-		}
+	if err := s.forEachNestedStatement(func(st *Statement) error {
+		return st.ConfigureJoinIndexes(resolve)
+	}); err != nil {
+		return err
+	}
+	if s.nested != nil && s.nested.relationJoin != nil {
+		s.nested.relationJoin.configureINLJ(s, resolve)
+		return nil
 	}
 	return s.tryPromoteTwoWayINLJ(resolve)
 }

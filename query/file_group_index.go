@@ -79,9 +79,7 @@ func (t *fileGroupIndex) lookupBytesSlot(
 	return t.lookupStringSlot(string(key), hash, groups)
 }
 
-func (t *fileGroupIndex) lookupSlabBytesSlot(
-	key []byte, hash uint32, descs []noscanGroupDesc, keyData []byte,
-) (id int, pos uint, ok bool) {
+func (t *fileGroupIndex) lookupSlot(hash uint32, match func(groupID uint32) bool) (id int, pos uint, ok bool) {
 	slots := t.slots
 	if len(slots) == 0 {
 		return 0, 0, false
@@ -97,12 +95,24 @@ func (t *fileGroupIndex) lookupSlabBytesSlot(
 	for {
 		base := g * swissGroupWidth
 		grp := (*[16]byte)(ctrl[base:])
-		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-			cand := base + uint(bits.TrailingZeros16(matches))
-			s := slots[cand]
-			if s.hash == hash {
-				d := descs[s.groupID]
-				if string(key) == string(keyData[d.keyOff:d.keyOff+d.keyLen]) {
+		if swissUseSparseSWAR {
+			m0, m1 := swissMatchH2Sparse(grp, h2)
+			for ; m0 != 0; m0 &= m0 - 1 {
+				cand := base + uint(bits.TrailingZeros64(m0)>>3)
+				if s := slots[cand]; s.hash == hash && match(s.groupID) {
+					return int(s.groupID), cand, true
+				}
+			}
+			for ; m1 != 0; m1 &= m1 - 1 {
+				cand := base + 8 + uint(bits.TrailingZeros64(m1)>>3)
+				if s := slots[cand]; s.hash == hash && match(s.groupID) {
+					return int(s.groupID), cand, true
+				}
+			}
+		} else {
+			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+				cand := base + uint(bits.TrailingZeros16(matches))
+				if s := slots[cand]; s.hash == hash && match(s.groupID) {
 					return int(s.groupID), cand, true
 				}
 			}
@@ -113,6 +123,15 @@ func (t *fileGroupIndex) lookupSlabBytesSlot(
 		g = (g + step) & mask
 		step++
 	}
+}
+
+func (t *fileGroupIndex) lookupSlabBytesSlot(
+	key []byte, hash uint32, descs []noscanGroupDesc, keyData []byte,
+) (id int, pos uint, ok bool) {
+	return t.lookupSlot(hash, func(groupID uint32) bool {
+		d := descs[groupID]
+		return string(key) == string(keyData[d.keyOff:d.keyOff+d.keyLen])
+	})
 }
 
 func (t *fileGroupIndex) lookupString(key string, groups []fileGroup) (int, bool) {
@@ -136,52 +155,9 @@ func (t *fileGroupIndex) lookupStringHash(
 func (t *fileGroupIndex) lookupStringSlot(
 	key string, hash uint32, groups []fileGroup,
 ) (id int, pos uint, ok bool) {
-	slots := t.slots
-	if len(slots) == 0 {
-		return 0, 0, false
-	}
-	mask := t.groupMask
-	g := uint(hash>>7) & mask
-	if t.count == 0 {
-		return 0, g * swissGroupWidth, false
-	}
-	h2 := byte(hash & 0x7f)
-	ctrl := t.ctrl
-	step := uint(1)
-	for {
-		base := g * swissGroupWidth
-		grp := (*[16]byte)(ctrl[base:])
-		if swissUseSparseSWAR {
-			m0, m1 := swissMatchH2Sparse(grp, h2)
-			for ; m0 != 0; m0 &= m0 - 1 {
-				cand := base + uint(bits.TrailingZeros64(m0)>>3)
-				s := slots[cand]
-				if s.hash == hash && key == groups[s.groupID].key {
-					return int(s.groupID), cand, true
-				}
-			}
-			for ; m1 != 0; m1 &= m1 - 1 {
-				cand := base + 8 + uint(bits.TrailingZeros64(m1)>>3)
-				s := slots[cand]
-				if s.hash == hash && key == groups[s.groupID].key {
-					return int(s.groupID), cand, true
-				}
-			}
-		} else {
-			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-				cand := base + uint(bits.TrailingZeros16(matches))
-				s := slots[cand]
-				if s.hash == hash && key == groups[s.groupID].key {
-					return int(s.groupID), cand, true
-				}
-			}
-		}
-		if lane, ok := swissFirstEmpty(grp); ok {
-			return 0, base + uint(lane), false
-		}
-		g = (g + step) & mask
-		step++
-	}
+	return t.lookupSlot(hash, func(groupID uint32) bool {
+		return key == groups[groupID].key
+	})
 }
 
 // insertAt inserts a key known to be absent at the empty slot pos returned by

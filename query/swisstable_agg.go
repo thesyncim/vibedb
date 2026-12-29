@@ -362,6 +362,51 @@ func (t *SwissInt64Agg) grow() {
 	}
 }
 
+// swissProbe probes ctrl for a matching h2 slot starting at h. On a hit, it
+// returns (cand, -1, true). On a miss where insert is true, it returns
+// (-1, emptySlot, false) with the first empty slot found along the probe chain;
+// if insert is false, it stops at the first group containing an empty lane.
+func swissProbe(ctrl []byte, groupMask, h uint64, insert bool, match func(cand int) bool) (cand, empty int, found bool) {
+	h2 := byte(h & 0x7f)
+	g := (h >> 7) & groupMask
+	step := uint64(1)
+	for {
+		base := int(g * swissGroupWidth)
+		grp := (*[16]byte)(ctrl[base:])
+		if swissUseSparseSWAR {
+			m0, m1 := swissMatchH2Sparse(grp, h2)
+			for ; m0 != 0; m0 &= m0 - 1 {
+				c := base + (bits.TrailingZeros64(m0) >> 3)
+				if match(c) {
+					return c, -1, true
+				}
+			}
+			for ; m1 != 0; m1 &= m1 - 1 {
+				c := base + 8 + (bits.TrailingZeros64(m1) >> 3)
+				if match(c) {
+					return c, -1, true
+				}
+			}
+		} else {
+			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+				c := base + bits.TrailingZeros16(matches)
+				if match(c) {
+					return c, -1, true
+				}
+			}
+		}
+		if insert {
+			if lane, ok := swissFirstEmpty(grp); ok {
+				return -1, base + lane, false
+			}
+		} else if swissHasEmpty(grp) {
+			return -1, -1, false
+		}
+		g = (g + step) & groupMask
+		step++
+	}
+}
+
 func (t *SwissInt64Agg) findOrInsertSlot(k int64) (idx int, inserted bool) {
 	if t.hyperMode {
 		t.flushHyper()
@@ -370,51 +415,24 @@ func (t *SwissInt64Agg) findOrInsertSlot(k int64) (idx int, inserted bool) {
 		t.alloc(1)
 	}
 	h := swissHashInt64(k, t.seed)
-	h2 := byte(h & 0x7f)
-	g := (h >> 7) & t.groupMask
-	step := uint64(1)
-	for {
-		base := int(g * swissGroupWidth)
-		grp := (*[16]byte)(t.ctrl[base:])
-		if swissUseSparseSWAR {
-			m0, m1 := swissMatchH2Sparse(grp, h2)
-			for ; m0 != 0; m0 &= m0 - 1 {
-				cand := base + (bits.TrailingZeros64(m0) >> 3)
-				if t.keys[cand] == k {
-					return cand, false
-				}
-			}
-			for ; m1 != 0; m1 &= m1 - 1 {
-				cand := base + 8 + (bits.TrailingZeros64(m1) >> 3)
-				if t.keys[cand] == k {
-					return cand, false
-				}
-			}
-		} else {
-			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-				cand := base + bits.TrailingZeros16(matches)
-				if t.keys[cand] == k {
-					return cand, false
-				}
-			}
-		}
-		if lane, ok := swissFirstEmpty(grp); ok {
-			if t.len >= t.maxLoad {
-				t.grow()
-				return t.findOrInsertSlot(k)
-			}
-			idx = base + lane
-			t.ctrl[idx] = h2
-			if idx < swissGroupWidth {
-				t.ctrl[t.cap+idx] = h2
-			}
-			t.keys[idx] = k
-			t.len++
-			return idx, true
-		}
-		g = (g + step) & t.groupMask
-		step++
+	cand, empty, found := swissProbe(t.ctrl, t.groupMask, h, true, func(c int) bool {
+		return t.keys[c] == k
+	})
+	if found {
+		return cand, false
 	}
+	if t.len >= t.maxLoad {
+		t.grow()
+		return t.findOrInsertSlot(k)
+	}
+	h2 := byte(h & 0x7f)
+	t.ctrl[empty] = h2
+	if empty < swissGroupWidth {
+		t.ctrl[t.cap+empty] = h2
+	}
+	t.keys[empty] = k
+	t.len++
+	return empty, true
 }
 
 // AddInt64Key inserts key if absent (for DISTINCT / COUNT(*)) and increments
@@ -501,40 +519,13 @@ func (t *SwissInt64Agg) LookupInt64(key int64) (SwissAgg, bool) {
 		return SwissAgg{}, false
 	}
 	h := swissHashInt64(key, t.seed)
-	h2 := byte(h & 0x7f)
-	g := (h >> 7) & t.groupMask
-	step := uint64(1)
-	for {
-		base := int(g * swissGroupWidth)
-		grp := (*[16]byte)(t.ctrl[base:])
-		if swissUseSparseSWAR {
-			m0, m1 := swissMatchH2Sparse(grp, h2)
-			for ; m0 != 0; m0 &= m0 - 1 {
-				cand := base + (bits.TrailingZeros64(m0) >> 3)
-				if t.keys[cand] == key {
-					return t.aggAt(cand), true
-				}
-			}
-			for ; m1 != 0; m1 &= m1 - 1 {
-				cand := base + 8 + (bits.TrailingZeros64(m1) >> 3)
-				if t.keys[cand] == key {
-					return t.aggAt(cand), true
-				}
-			}
-		} else {
-			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-				cand := base + bits.TrailingZeros16(matches)
-				if t.keys[cand] == key {
-					return t.aggAt(cand), true
-				}
-			}
-		}
-		if swissHasEmpty(grp) {
-			return SwissAgg{}, false
-		}
-		g = (g + step) & t.groupMask
-		step++
+	cand, _, found := swissProbe(t.ctrl, t.groupMask, h, false, func(c int) bool {
+		return t.keys[c] == key
+	})
+	if !found {
+		return SwissAgg{}, false
 	}
+	return t.aggAt(cand), true
 }
 
 // LookupNull returns the NULL group's aggregate and whether any NULL key was seen.

@@ -217,22 +217,17 @@ func (w *Workspace) resetJoinBindings() {
 // outer is the driving table's own view, consulted only for its declared
 // index catalog: whether the outer join path carries a ready exact index is
 // what decides if building needles for the collected set can pay for itself.
-func (p *plan) bindJoins(
+func (p *plan) bindJoinsWith(
 	w *Workspace,
-	outer store.Snapshot,
-	catalog heapCatalog,
-	limit, ratio int,
-	pairBudget *joinPairBudget,
+	limit int,
 	workBudget *heapWorkBudget,
-	stats *ExecStats,
+	indexes func() []store.IndexInfo,
+	bindOne func(j *planJoin, b *joinBinding, limit int) error,
 ) error {
 	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	if len(p.joins) == 0 {
-		// A plan with no joins still clears the evaluator's bindings, so a
-		// Workspace reused across a joined and an unjoined query cannot leave
-		// the second one aliasing the first one's collected sets.
 		w.eval.bindTo(nil)
 		w.scanUsed = 0
 		return nil
@@ -243,42 +238,67 @@ func (p *plan) bindJoins(
 	for len(w.joins) < len(p.joins) {
 		w.joins = append(w.joins, joinBinding{})
 	}
-	// The calling goroutine's own evaluator is pointed at the bindings here;
-	// the filter phase's workers are pointed at the same ones when their share
-	// is assigned. Everything either of them writes lands in its own probe
-	// scratch, which is what makes one set of bindings safe to share.
 	defer func() { w.eval.bindTo(w.joins[:len(p.joins)]) }()
-	w.storeIndexes = outer.AppendIndexes(w.storeIndexes[:0])
+	w.storeIndexes = indexes()
 	for i := range p.joins {
 		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		j := &p.joins[i]
 		b := &w.joins[j.slot]
-		if err := j.bind(
-			b, catalog, limit, outer.Len(), ratio,
-			pairBudget, workBudget, w.cancel, stats, w.matchQueries,
-		); err != nil {
+		if err := bindOne(j, b, limit); err != nil {
 			return err
 		}
 		if b.mode == joinBindSet {
-			if err := b.buildNeedles(
-				p.valuePaths[j.outerPath].indexPath(),
-				w.storeIndexes,
-				workBudget,
-			); err != nil {
+			if err := b.buildNeedles(p.valuePaths[j.outerPath].indexPath(), w.storeIndexes, workBudget); err != nil {
 				if !errors.Is(err, ErrWorkBudget) {
 					return err
 				}
-				// Needles only push the finished membership into the outer
-				// exact index. The membership itself is authoritative, so a
-				// tight budget declines this optional acceleration rather than
-				// rejecting a query that can scan and recheck it.
 				b.needles = b.needles[:0]
 			}
 		}
 	}
 	return nil
+}
+
+func (j *planJoin) finishBindCollect(
+	b *joinBinding,
+	stoppable, overflowed bool,
+	workBudget *heapWorkBudget,
+	workMark int64,
+	stats *ExecStats,
+	err error,
+) error {
+	if err != nil {
+		if !stoppable || !errors.Is(err, ErrWorkBudget) {
+			return err
+		}
+		b.discardJoinAttempt()
+		workBudget.rollback(workMark)
+		overflowed = true
+		b.filtering = false
+		b.bloom.disable()
+	}
+	b.plan = j.inner
+	j.installStrategy(b, overflowed, stats)
+	j.recordSQLInnerKinds(b)
+	return b.scan.cancel.err()
+}
+
+func (p *plan) bindJoins(
+	w *Workspace,
+	outer store.Snapshot,
+	catalog heapCatalog,
+	limit, ratio int,
+	pairBudget *joinPairBudget,
+	workBudget *heapWorkBudget,
+	stats *ExecStats,
+) error {
+	return p.bindJoinsWith(w, limit, workBudget,
+		func() []store.IndexInfo { return outer.AppendIndexes(w.storeIndexes[:0]) },
+		func(j *planJoin, b *joinBinding, limit int) error {
+			return j.bind(b, catalog, limit, outer.Len(), ratio, pairBudget, workBudget, w.cancel, stats, w.matchQueries)
+		})
 }
 
 // bind runs one join clause's inner side and installs the strategy it measured.
@@ -343,25 +363,8 @@ func (j *planJoin) bind(
 	overflowed, err := j.collect(
 		b, inner, limit, outerRows, ratio, stoppable, workBudget,
 	)
-	if err != nil {
-		if !stoppable || !errors.Is(err, ErrWorkBudget) {
-			return err
-		}
-		// A primary-key semi-join can always trade the build-side scan for an
-		// exact lookup per outer row. A memory admission failure therefore
-		// selects that lower-memory strategy rather than rejecting a query
-		// whose semantics do not require materializing the inner side.
-		b.discardJoinAttempt()
-		workBudget.rollback(workMark)
-		overflowed = true
-		b.filtering = false
-		b.bloom.disable()
-	}
 	b.snapshot = inner
-	b.plan = j.inner
-	j.installStrategy(b, overflowed, stats)
-	j.recordSQLInnerKinds(b)
-	return b.scan.cancel.err()
+	return j.finishBindCollect(b, stoppable, overflowed, workBudget, workMark, stats, err)
 }
 
 // discardJoinAttempt makes an adaptive primary-key build's storage unreachable

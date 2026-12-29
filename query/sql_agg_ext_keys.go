@@ -287,86 +287,8 @@ func cellExactInt64(c Cell) (int64, bool) {
 	return decimalToExactInt64(&d)
 }
 
-// findOrInsertSingleCell probes or inserts a single Cell key directly without
-// formatting strings or int64s into JSON scratch on cache hits.
-func (t *extKeyTable) findOrInsertSingleCell(
-	c Cell,
-	scratch *[]byte,
-	budget *intermediateBudget,
-	charged *int64,
-	resource string,
-) (int32, bool, error) {
-	if !t.tableCharged {
-		if err := t.ensureTableReady(budget, charged, resource); err != nil {
-			return 0, false, err
-		}
-	}
-	switch c.kind {
-	case TypeString:
-		s := c.text
-		h := maphash.String(t.seed, s) ^ 0x3c6ef372fe94f82b
-		wantLen := uint32(1 + len(s))
-		return t.probeOrInsert(
-			h, int(wantLen),
-			func(idx int32) bool {
-				off := t.keyOff[idx]
-				return t.keyLen[idx] == wantLen &&
-					t.keyArena[off] == extKeyTagString &&
-					byteview.String(t.keyArena[off+1:off+wantLen]) == s
-			},
-			func(dst []byte) []byte { return append(append(dst, extKeyTagString), s...) },
-			budget, charged, resource,
-		)
-
-	case TypeNumber:
-		if iv, ok := cellExactInt64(c); ok {
-			h := mixGroupInt64(t.intSeed, iv)
-			return t.probeOrInsert(
-				h, 9,
-				func(idx int32) bool {
-					off := t.keyOff[idx]
-					return t.keyLen[idx] == 9 &&
-						t.keyArena[off] == extKeyTagInt64 &&
-						binary.LittleEndian.Uint64(t.keyArena[off+1:off+9]) == uint64(iv)
-				},
-				func(dst []byte) []byte {
-					return binary.LittleEndian.AppendUint64(append(dst, extKeyTagInt64), uint64(iv))
-				},
-				budget, charged, resource,
-			)
-		}
-		kb := (*scratch)[:0]
-		kb = append(kb, extKeyTagNumber)
-		kb = appendCellNumberKey(kb, c)
-		*scratch = kb
-		return t.findOrInsert(kb, budget, charged, resource)
-
-	case TypeNull:
-		var k [1]byte
-		k[0] = extKeyTagNull
-		return t.findOrInsert(k[:], budget, charged, resource)
-
-	case TypeBool:
-		var k [1]byte
-		if c.flag&cellTrue != 0 {
-			k[0] = extKeyTagTrue
-		} else {
-			k[0] = extKeyTagFalse
-		}
-		return t.findOrInsert(k[:], budget, charged, resource)
-
-	default:
-		kb := (*scratch)[:0]
-		kb = append(kb, extKeyTagJSON)
-		kb = c.AppendJSON(kb)
-		*scratch = kb
-		return t.findOrInsert(kb, budget, charged, resource)
-	}
-}
-
-// findOrInsertDistinctCell deduplicates (gIdx, specIdx, cell) directly without
-// JSON-formatting int64s or strings on cache hits.
-func (t *extKeyTable) findOrInsertDistinctCell(
+func (t *extKeyTable) findOrInsertCell(
+	hasPrefix bool,
 	gIdx uint32,
 	specIdx uint16,
 	c Cell,
@@ -380,12 +302,41 @@ func (t *extKeyTable) findOrInsertDistinctCell(
 			return 0, false, err
 		}
 	}
-	prefixMix := mixGroupInt64(t.intSeed, int64(uint64(gIdx)|(uint64(specIdx)<<32)))
+	prefixLen := 0
+	var prefixMix uint64
+	if hasPrefix {
+		prefixLen = 6
+		prefixMix = mixGroupInt64(t.intSeed, int64(uint64(gIdx)|(uint64(specIdx)<<32)))
+	}
+	prefixOK := func(b []byte) bool {
+		return !hasPrefix || (binary.LittleEndian.Uint32(b[0:4]) == gIdx && binary.LittleEndian.Uint16(b[4:6]) == specIdx)
+	}
+	appendPrefix := func(dst []byte) []byte {
+		if hasPrefix {
+			dst = binary.LittleEndian.AppendUint32(dst, gIdx)
+			dst = binary.LittleEndian.AppendUint16(dst, specIdx)
+		}
+		return dst
+	}
+	fallback := func(tag byte, appendVal func([]byte) []byte) (int32, bool, error) {
+		kb := appendPrefix((*scratch)[:0])
+		kb = append(kb, tag)
+		if appendVal != nil {
+			kb = appendVal(kb)
+		}
+		*scratch = kb
+		return t.findOrInsert(kb, budget, charged, resource)
+	}
 	switch c.kind {
 	case TypeString:
 		s := c.text
-		h := prefixMix ^ maphash.String(t.seed, s)
-		wantLen := uint32(7 + len(s))
+		h := maphash.String(t.seed, s)
+		if hasPrefix {
+			h ^= prefixMix
+		} else {
+			h ^= 0x3c6ef372fe94f82b
+		}
+		wantLen := uint32(prefixLen + 1 + len(s))
 		return t.probeOrInsert(
 			h, int(wantLen),
 			func(idx int32) bool {
@@ -394,71 +345,87 @@ func (t *extKeyTable) findOrInsertDistinctCell(
 				}
 				off := t.keyOff[idx]
 				b := t.keyArena[off : off+wantLen]
-				return b[6] == extKeyTagString &&
-					binary.LittleEndian.Uint32(b[0:4]) == gIdx &&
-					binary.LittleEndian.Uint16(b[4:6]) == specIdx &&
-					byteview.String(b[7:]) == s
+				return b[prefixLen] == extKeyTagString && prefixOK(b) && byteview.String(b[prefixLen+1:]) == s
 			},
 			func(dst []byte) []byte {
-				dst = binary.LittleEndian.AppendUint32(dst, gIdx)
-				dst = binary.LittleEndian.AppendUint16(dst, specIdx)
-				return append(append(dst, extKeyTagString), s...)
+				return append(append(appendPrefix(dst), extKeyTagString), s...)
 			},
 			budget, charged, resource,
 		)
-
 	case TypeNumber:
 		if iv, ok := cellExactInt64(c); ok {
-			h := mixGroupInt64(prefixMix^bits.RotateLeft64(uint64(specIdx), 17), iv)
+			seed := t.intSeed
+			if hasPrefix {
+				seed = prefixMix ^ bits.RotateLeft64(uint64(specIdx), 17)
+			}
+			h := mixGroupInt64(seed, iv)
+			wantLen := uint32(prefixLen + 9)
 			return t.probeOrInsert(
-				h, 15,
+				h, int(wantLen),
 				func(idx int32) bool {
-					if t.keyLen[idx] != 15 {
+					if t.keyLen[idx] != wantLen {
 						return false
 					}
 					off := t.keyOff[idx]
-					b := t.keyArena[off : off+15]
-					return b[6] == extKeyTagInt64 &&
-						binary.LittleEndian.Uint32(b[0:4]) == gIdx &&
-						binary.LittleEndian.Uint16(b[4:6]) == specIdx &&
-						binary.LittleEndian.Uint64(b[7:15]) == uint64(iv)
+					b := t.keyArena[off : off+wantLen]
+					return b[prefixLen] == extKeyTagInt64 && prefixOK(b) &&
+						binary.LittleEndian.Uint64(b[prefixLen+1:prefixLen+9]) == uint64(iv)
 				},
 				func(dst []byte) []byte {
-					dst = binary.LittleEndian.AppendUint32(dst, gIdx)
-					dst = binary.LittleEndian.AppendUint16(dst, specIdx)
-					return binary.LittleEndian.AppendUint64(append(dst, extKeyTagInt64), uint64(iv))
+					return binary.LittleEndian.AppendUint64(append(appendPrefix(dst), extKeyTagInt64), uint64(iv))
 				},
 				budget, charged, resource,
 			)
 		}
-		dk := (*scratch)[:0]
-		dk = binary.LittleEndian.AppendUint32(dk, gIdx)
-		dk = binary.LittleEndian.AppendUint16(dk, specIdx)
-		dk = append(dk, extKeyTagNumber)
-		dk = appendCellNumberKey(dk, c)
-		*scratch = dk
-		return t.findOrInsert(dk, budget, charged, resource)
-
-	case TypeBool:
-		var dk [7]byte
-		binary.LittleEndian.PutUint32(dk[0:4], gIdx)
-		binary.LittleEndian.PutUint16(dk[4:6], specIdx)
-		if c.flag&cellTrue != 0 {
-			dk[6] = extKeyTagTrue
-		} else {
-			dk[6] = extKeyTagFalse
+		return fallback(extKeyTagNumber, func(dst []byte) []byte { return appendCellNumberKey(dst, c) })
+	case TypeNull:
+		if !hasPrefix {
+			var k [1]byte
+			k[0] = extKeyTagNull
+			return t.findOrInsert(k[:], budget, charged, resource)
 		}
-		return t.findOrInsert(dk[:], budget, charged, resource)
-
+		return fallback(extKeyTagJSON, c.AppendJSON)
+	case TypeBool:
+		tag := byte(extKeyTagFalse)
+		if c.flag&cellTrue != 0 {
+			tag = extKeyTagTrue
+		}
+		var buf [7]byte
+		if hasPrefix {
+			binary.LittleEndian.PutUint32(buf[0:4], gIdx)
+			binary.LittleEndian.PutUint16(buf[4:6], specIdx)
+		}
+		buf[prefixLen] = tag
+		return t.findOrInsert(buf[:prefixLen+1], budget, charged, resource)
 	default:
-		dk := (*scratch)[:0]
-		dk = binary.LittleEndian.AppendUint32(dk, gIdx)
-		dk = binary.LittleEndian.AppendUint16(dk, specIdx)
-		dk = append(dk, extKeyTagJSON)
-		dk = c.AppendJSON(dk)
-		*scratch = dk
-		return t.findOrInsert(dk, budget, charged, resource)
+		return fallback(extKeyTagJSON, c.AppendJSON)
 	}
+}
+
+// findOrInsertSingleCell probes or inserts a single Cell key directly without
+// formatting strings or int64s into JSON scratch on cache hits.
+func (t *extKeyTable) findOrInsertSingleCell(
+	c Cell,
+	scratch *[]byte,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) (int32, bool, error) {
+	return t.findOrInsertCell(false, 0, 0, c, scratch, budget, charged, resource)
+}
+
+// findOrInsertDistinctCell deduplicates (gIdx, specIdx, cell) directly without
+// JSON-formatting int64s or strings on cache hits.
+func (t *extKeyTable) findOrInsertDistinctCell(
+	gIdx uint32,
+	specIdx uint16,
+	c Cell,
+	scratch *[]byte,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) (int32, bool, error) {
+	return t.findOrInsertCell(true, gIdx, specIdx, c, scratch, budget, charged, resource)
 }
 
 func appendExtKeyCell(dst []byte, c Cell) []byte {

@@ -580,63 +580,7 @@ func skipFlatValue(raw []byte, i int) (end int, ok bool) {
 	}
 }
 
-// flatScanSingleKey extracts a top-level object member without allocating or
-// constructing a generic JSON pointer seeker. Escaped keys, non-objects, deep
-// nesting, or malformed syntax return ok=false so callers fall back to
-// vibejson.CompiledPointer.GetRawTrusted. Duplicate keys obey last-wins.
-func flatScanSingleKey(raw []byte, key string) (val vibejson.RawValue, found bool, ok bool) {
-	i := skipFlatWS(raw, 0)
-	if i >= len(raw) || raw[i] != '{' {
-		return vibejson.RawValue{}, false, false
-	}
-	i = skipFlatWS(raw, i+1)
-	if i < len(raw) && raw[i] == '}' {
-		return vibejson.RawValue{}, false, true
-	}
-	for i < len(raw) {
-		if raw[i] != '"' {
-			return vibejson.RawValue{}, false, false
-		}
-		kStart := i + 1
-		kEnd, escaped, strOK := skipFlatString(raw, i)
-		if !strOK || escaped {
-			return vibejson.RawValue{}, false, false
-		}
-		kBytes := raw[kStart : kEnd-1]
-		i = skipFlatWS(raw, kEnd)
-		if i >= len(raw) || raw[i] != ':' {
-			return vibejson.RawValue{}, false, false
-		}
-		vStart := skipFlatWS(raw, i+1)
-		vEnd, valOK := skipFlatValue(raw, vStart)
-		if !valOK {
-			return vibejson.RawValue{}, false, false
-		}
-		if len(kBytes) == len(key) && string(kBytes) == key {
-			val = vibejson.RawValue{Src: raw[vStart:vEnd]}
-			found = true
-		}
-		i = skipFlatWS(raw, vEnd)
-		if i >= len(raw) {
-			return vibejson.RawValue{}, false, false
-		}
-		if raw[i] == ',' {
-			i = skipFlatWS(raw, i+1)
-			continue
-		}
-		if raw[i] == '}' {
-			return val, found, true
-		}
-		return vibejson.RawValue{}, false, false
-	}
-	return vibejson.RawValue{}, false, false
-}
-
-// flatScanMultiKeys extracts multiple top-level object members in a single
-// linear pass. Duplicate keys obey last-wins; escaped keys or non-objects
-// return false for exact fallback to vibejson.CompiledPointer.GetRawTrusted.
-func flatScanMultiKeys(raw []byte, keys []string, out []vibejson.RawValue) bool {
-	clear(out)
+func flatScanObject(raw []byte, visit func(kBytes []byte, v vibejson.RawValue)) bool {
 	i := skipFlatWS(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
 		return false
@@ -654,7 +598,6 @@ func flatScanMultiKeys(raw []byte, keys []string, out []vibejson.RawValue) bool 
 		if !strOK || escaped {
 			return false
 		}
-		kBytes := raw[kStart : kEnd-1]
 		i = skipFlatWS(raw, kEnd)
 		if i >= len(raw) || raw[i] != ':' {
 			return false
@@ -664,11 +607,7 @@ func flatScanMultiKeys(raw []byte, keys []string, out []vibejson.RawValue) bool 
 		if !valOK {
 			return false
 		}
-		for s, key := range keys {
-			if len(kBytes) == len(key) && string(kBytes) == key {
-				out[s] = vibejson.RawValue{Src: raw[vStart:vEnd]}
-			}
-		}
+		visit(raw[kStart:kEnd-1], vibejson.RawValue{Src: raw[vStart:vEnd]})
 		i = skipFlatWS(raw, vEnd)
 		if i >= len(raw) {
 			return false
@@ -677,12 +616,39 @@ func flatScanMultiKeys(raw []byte, keys []string, out []vibejson.RawValue) bool 
 			i = skipFlatWS(raw, i+1)
 			continue
 		}
-		if raw[i] == '}' {
-			return true
-		}
-		return false
+		return raw[i] == '}'
 	}
 	return false
+}
+
+// flatScanSingleKey extracts a top-level object member without allocating or
+// constructing a generic JSON pointer seeker. Escaped keys, non-objects, deep
+// nesting, or malformed syntax return ok=false so callers fall back to
+// vibejson.CompiledPointer.GetRawTrusted. Duplicate keys obey last-wins.
+func flatScanSingleKey(raw []byte, key string) (val vibejson.RawValue, found bool, ok bool) {
+	ok = flatScanObject(raw, func(kBytes []byte, v vibejson.RawValue) {
+		if len(kBytes) == len(key) && string(kBytes) == key {
+			val, found = v, true
+		}
+	})
+	if !ok {
+		return vibejson.RawValue{}, false, false
+	}
+	return val, found, true
+}
+
+// flatScanMultiKeys extracts multiple top-level object members in a single
+// linear pass. Duplicate keys obey last-wins; escaped keys or non-objects
+// return false for exact fallback to vibejson.CompiledPointer.GetRawTrusted.
+func flatScanMultiKeys(raw []byte, keys []string, out []vibejson.RawValue) bool {
+	clear(out)
+	return flatScanObject(raw, func(kBytes []byte, v vibejson.RawValue) {
+		for s, key := range keys {
+			if len(kBytes) == len(key) && string(kBytes) == key {
+				out[s] = v
+			}
+		}
+	})
 }
 
 func (p *plan) unbindRelationRoots(ctx *execCtx) {

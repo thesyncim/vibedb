@@ -325,16 +325,12 @@ func (s *Statement) pathCompareForm(e *sqlast.Expr) (leafForm, error) {
 	}, nil
 }
 
-func (s *Statement) likeForm(e *sqlast.Expr, args []any) (leafForm, error) {
+func (s *Statement) stringPatternForm(e *sqlast.Expr, args []any, what string, build func(spec, pat string) Predicate) (leafForm, error) {
+	spec := s.spec(e.Path)
 	if s.prepareMode && e.Value.Kind == sqlast.OperandParam {
 		// Prepare lowers parameterized statements once with int64(0) stand-ins
-		// so shape errors surface early. LIKE has a string-only RHS, so use an
-		// empty string for this shape pass and validate the real binding below.
-		pred := Like(s.spec(e.Path), "")
-		if e.Insensitive {
-			pred = ILike(s.spec(e.Path), "")
-		}
-		return leafForm{pred: pred, guard: isString(s.spec(e.Path))}, nil
+		// so shape errors surface early; validate the real binding at execute time.
+		return leafForm{pred: build(spec, ""), guard: isString(spec)}, nil
 	}
 	value, known, err := s.operand(e.Value, args)
 	if err != nil {
@@ -350,50 +346,27 @@ func (s *Statement) likeForm(e *sqlast.Expr, args []any) (leafForm, error) {
 	case string:
 		pattern = v
 	default:
-		return leafForm{}, fmt.Errorf(
-			"%w: LIKE pattern must be a string, got %T",
-			ErrParameterType, value,
-		)
+		return leafForm{}, fmt.Errorf("%w: %s must be a string, got %T", ErrParameterType, what, value)
 	}
-	pred := Like(s.spec(e.Path), pattern)
-	if e.Insensitive {
-		pred = ILike(s.spec(e.Path), pattern)
-	}
-	return leafForm{pred: pred, guard: isString(s.spec(e.Path))}, nil
+	return leafForm{pred: build(spec, pattern), guard: isString(spec)}, nil
+}
+
+func (s *Statement) likeForm(e *sqlast.Expr, args []any) (leafForm, error) {
+	return s.stringPatternForm(e, args, "LIKE pattern", func(spec, pat string) Predicate {
+		if e.Insensitive {
+			return ILike(spec, pat)
+		}
+		return Like(spec, pat)
+	})
 }
 
 func (s *Statement) regexForm(e *sqlast.Expr, args []any) (leafForm, error) {
-	if s.prepareMode && e.Value.Kind == sqlast.OperandParam {
-		pred := Regex(s.spec(e.Path), "")
+	return s.stringPatternForm(e, args, "regex pattern", func(spec, pat string) Predicate {
 		if e.Insensitive {
-			pred = IRegex(s.spec(e.Path), "")
+			return IRegex(spec, pat)
 		}
-		return leafForm{pred: pred, guard: isString(s.spec(e.Path))}, nil
-	}
-	value, known, err := s.operand(e.Value, args)
-	if err != nil {
-		return leafForm{}, err
-	}
-	if !known {
-		return leafForm{noTrue: true, noFalse: true}, nil
-	}
-	var pattern string
-	switch v := value.(type) {
-	case *string:
-		pattern = *v
-	case string:
-		pattern = v
-	default:
-		return leafForm{}, fmt.Errorf(
-			"%w: regex pattern must be a string, got %T",
-			ErrParameterType, value,
-		)
-	}
-	pred := Regex(s.spec(e.Path), pattern)
-	if e.Insensitive {
-		pred = IRegex(s.spec(e.Path), pattern)
-	}
-	return leafForm{pred: pred, guard: isString(s.spec(e.Path))}, nil
+		return Regex(spec, pat)
+	})
 }
 
 func (s *Statement) containsForm(e *sqlast.Expr, args []any) (leafForm, error) {
@@ -603,35 +576,7 @@ func (s *Statement) arrayQuantForm(e *sqlast.Expr, args []any) (leafForm, error)
 // index dictionary, so bindMatches parses it once per execution. The
 // isString guard keeps non-text rows out exactly like LIKE.
 func (s *Statement) matchForm(e *sqlast.Expr, args []any) (leafForm, error) {
-	if s.prepareMode && e.Value.Kind == sqlast.OperandParam {
-		return leafForm{
-			pred:  Match(s.spec(e.Path), ""),
-			guard: isString(s.spec(e.Path)),
-		}, nil
-	}
-	value, known, err := s.operand(e.Value, args)
-	if err != nil {
-		return leafForm{}, err
-	}
-	if !known {
-		return leafForm{noTrue: true, noFalse: true}, nil
-	}
-	var tinql string
-	switch v := value.(type) {
-	case *string:
-		tinql = *v
-	case string:
-		tinql = v
-	default:
-		return leafForm{}, fmt.Errorf(
-			"%w: ==> query must be a string, got %T",
-			ErrParameterType, value,
-		)
-	}
-	return leafForm{
-		pred:  Match(s.spec(e.Path), tinql),
-		guard: isString(s.spec(e.Path)),
-	}, nil
+	return s.stringPatternForm(e, args, "==> query", Match)
 }
 
 func (s *Statement) subqueryCompareForm(e *sqlast.Expr) (leafForm, error) {

@@ -144,40 +144,25 @@ func (s *decimalSum) addSum(other *decimalSum, lease *aggregateLease, budget *ag
 	if !other.set {
 		return nil
 	}
+	if !other.big {
+		return s.addCompact(other.smallCoeff, other.smallScale, other.digits, lease, budget)
+	}
 	need := aggregateAccBaseBytes + 8*int64(max(s.digits, other.digits)+96)
 	if err := lease.reserve(budget, need); err != nil {
 		return err
 	}
 	if !s.set {
-		s.set = true
-		s.big = other.big
-		s.smallCoeff = other.smallCoeff
-		s.smallScale = other.smallScale
-		s.digits = other.digits
-		if other.big {
-			s.coeff.Set(&other.coeff)
-			s.scale.Set(&other.scale)
-			s.parse = append(s.parse[:0], other.parse...)
-		}
+		s.set, s.big, s.digits = true, true, other.digits
+		s.coeff.Set(&other.coeff)
+		s.scale.Set(&other.scale)
+		s.parse = append(s.parse[:0], other.parse...)
 		return nil
-	}
-	if !s.big && !other.big && s.smallScale == other.smallScale {
-		if sum, ok := checkedAddInt64(s.smallCoeff, other.smallCoeff); ok {
-			s.smallCoeff = sum
-			s.digits = intDigits64(sum)
-			return nil
-		}
 	}
 	if !s.big {
 		s.promote()
 	}
-	if other.big {
-		s.termCoeff.Set(&other.coeff)
-		s.termScale.Set(&other.scale)
-	} else {
-		s.termCoeff.SetInt64(other.smallCoeff)
-		s.termScale.SetInt64(other.smallScale)
-	}
+	s.termCoeff.Set(&other.coeff)
+	s.termScale.Set(&other.scale)
 	return s.addBigTerm(lease, budget)
 }
 

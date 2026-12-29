@@ -230,23 +230,15 @@ func evalCompressedPreds(
 		switch p.Kind {
 		case PredInt64Range:
 			if hasVerified {
-				matched, handled, err = sc.verified.FilterInt64Range(
-					p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = sc.verified.FilterInt64Range(p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			} else {
-				matched, handled, err = columnbatch.FilterEncodedInt64Range(
-					stripe, p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = columnbatch.FilterEncodedInt64Range(stripe, p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			}
 		case PredFloat64Range:
 			if hasVerified {
-				matched, handled, err = sc.verified.FilterFloat64Range(
-					p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = sc.verified.FilterFloat64Range(p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			} else {
-				matched, handled, err = columnbatch.FilterEncodedFloat64Range(
-					stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = columnbatch.FilterEncodedFloat64Range(stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			}
 			if err == nil && handled && (p.StrictLo || p.StrictHi) {
 				// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
@@ -260,33 +252,21 @@ func evalCompressedPreds(
 			}
 		case PredBytesEq:
 			if hasVerified {
-				matched, handled, err = sc.verified.FilterDictEq(
-					p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = sc.verified.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 				if err == nil && !handled {
-					matched, handled, err = sc.verified.MatchTextEq(
-						p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
-					)
+					matched, handled, err = sc.verified.MatchTextEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 				}
 			} else {
-				matched, handled, err = columnbatch.FilterEncodedDictEq(
-					stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = columnbatch.FilterEncodedDictEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 				if err == nil && !handled {
-					matched, handled, err = columnbatch.MatchEncodedTextEq(
-						stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
-					)
+					matched, handled, err = columnbatch.MatchEncodedTextEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 				}
 			}
 		case PredBytesRange:
 			if hasVerified {
-				matched, handled, err = sc.verified.FilterDictRange(
-					p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = sc.verified.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			} else {
-				matched, handled, err = columnbatch.FilterEncodedDictRange(
-					stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = columnbatch.FilterEncodedDictRange(stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 			}
 			if err == nil && handled && (p.StrictLo || p.StrictHi) {
 				hasSel = sc.mergeSelection(matched, hasSel)
@@ -300,21 +280,14 @@ func evalCompressedPreds(
 		case PredBytesLike:
 			rowLo, rowHi := 0, rows
 			if hasSel && len(sc.sel) > 0 {
-				rowLo = int(sc.sel[0])
-				rowHi = int(sc.sel[len(sc.sel)-1]) + 1
+				rowLo, rowHi = int(sc.sel[0]), int(sc.sel[len(sc.sel)-1])+1
 			}
 			if hasVerified {
-				matched, handled, err = sc.verified.MatchTextLikeRange(
-					p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = sc.verified.MatchTextLikeRange(p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
 			} else if hasSel && len(sc.sel) > 0 {
-				matched, handled, err = columnbatch.MatchEncodedTextLikeRange(
-					stripe, p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = columnbatch.MatchEncodedTextLikeRange(stripe, p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
 			} else {
-				matched, handled, err = columnbatch.MatchEncodedTextLike(
-					stripe, p.Col, p.Pattern, p.CaseInsensitive, sc.predSel, &sc.opScratch,
-				)
+				matched, handled, err = columnbatch.MatchEncodedTextLike(stripe, p.Col, p.Pattern, p.CaseInsensitive, sc.predSel, &sc.opScratch)
 			}
 		case PredBoolEq, PredBytesTokens:
 			handled = false
@@ -450,6 +423,82 @@ func evalResidualRow(b *columnbatch.Batch, row int, cols []int, preds []Compress
 	return true
 }
 
+func appendTypedRangePred(preds []CompressedPredicate, col int, ct columnbatch.ColType, isInt bool, iv int64, fv float64, op Op) (out []CompressedPredicate, unhandled, alwaysFalse bool) {
+	if ct == columnbatch.TypeFloat64 || !isInt {
+		if math.IsNaN(fv) {
+			return preds, true, false
+		}
+		preds, unhandled = appendFloat64CmpPred(preds, col, op, fv)
+		return preds, unhandled, false
+	}
+	return appendInt64CmpPred(preds, col, op, iv)
+}
+
+func appendSingleNumEq(preds []CompressedPredicate, col int, ct columnbatch.ColType, isInt bool, iv int64, fv float64) ([]CompressedPredicate, bool) {
+	if ct == columnbatch.TypeFloat64 || !isInt {
+		if math.IsNaN(fv) {
+			return preds, false
+		}
+		return append(preds, CompressedPredicate{Kind: PredFloat64Range, Col: col, LoF64: fv, HiF64: fv, HasLo: true, HasHi: true}), true
+	}
+	return append(preds, CompressedPredicate{Kind: PredInt64Range, Col: col, LoI64: iv, HiI64: iv, HasLo: true, HasHi: true}), true
+}
+
+func appendInHull(preds []CompressedPredicate, col int, ct columnbatch.ColType, lits []scalar) []CompressedPredicate {
+	if lits[0].kind == kindNumber {
+		if ct == columnbatch.TypeFloat64 || !lits[0].isInt {
+			var lo, hi float64
+			for i := range lits {
+				if lits[i].kind != kindNumber {
+					return preds
+				}
+				f, fok := lits[i].float64OfNumber()
+				if !fok || math.IsNaN(f) {
+					return preds
+				}
+				if i == 0 || f < lo {
+					lo = f
+				}
+				if i == 0 || f > hi {
+					hi = f
+				}
+			}
+			return append(preds, CompressedPredicate{Kind: PredFloat64Range, Col: col, LoF64: lo, HiF64: hi, HasLo: true, HasHi: true})
+		}
+		var lo, hi int64
+		for i := range lits {
+			if lits[i].kind != kindNumber || !lits[i].isInt {
+				return preds
+			}
+			v := lits[i].ival
+			if i == 0 || v < lo {
+				lo = v
+			}
+			if i == 0 || v > hi {
+				hi = v
+			}
+		}
+		return append(preds, CompressedPredicate{Kind: PredInt64Range, Col: col, LoI64: lo, HiI64: hi, HasLo: true, HasHi: true})
+	}
+	if lits[0].kind == kindString {
+		var lo, hi []byte
+		for i := range lits {
+			if lits[i].kind != kindString {
+				return preds
+			}
+			b := byteview.Bytes(lits[i].sval)
+			if i == 0 || bytes.Compare(b, lo) < 0 {
+				lo = b
+			}
+			if i == 0 || bytes.Compare(b, hi) > 0 {
+				hi = b
+			}
+		}
+		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, LoBytes: lo, HiBytes: hi, HasLo: true, HasHi: true})
+	}
+	return preds
+}
+
 // extractCompressedPredicates extracts conjunctive (AND) filter predicates
 // from a compiled query plan into CompressedPredicate descriptors for WSK1/VTT1
 // block skip pruning and Lane 1 zero-decompression stripe operators.
@@ -511,40 +560,24 @@ func extractCompressedPredicates(
 			}
 			switch n.lit.kind {
 			case kindNumber:
-				if ct == columnbatch.TypeFloat64 || !n.lit.isInt {
-					f, fok := n.lit.float64OfNumber()
-					if !fok || math.IsNaN(f) {
-						hasUnhandled = true
-						return
-					}
-					var uh bool
-					preds, uh = appendFloat64CmpPred(preds, ci, n.op, f)
-					if uh {
-						hasUnhandled = true
-					}
+				fv, fok := n.lit.float64OfNumber()
+				if (ct == columnbatch.TypeFloat64 || !n.lit.isInt) && (!fok || math.IsNaN(fv)) {
+					hasUnhandled = true
 					return
 				}
 				var uh, af bool
-				preds, uh, af = appendInt64CmpPred(preds, ci, n.op, n.lit.ival)
-				if af {
-					alwaysFalse = true
-				} else if uh {
-					hasUnhandled = true
-				}
+				preds, uh, af = appendTypedRangePred(preds, ci, ct, n.lit.isInt, n.lit.ival, fv, n.op)
+				alwaysFalse = alwaysFalse || af
+				hasUnhandled = hasUnhandled || uh
 			case kindString:
 				var uh bool
 				preds, uh = appendBytesCmpPred(preds, ci, n.op, byteview.Bytes(n.lit.sval))
-				if uh {
-					hasUnhandled = true
-				}
+				hasUnhandled = hasUnhandled || uh
 			case kindBool:
 				if n.op == Eq {
 					preds = append(preds, CompressedPredicate{Kind: PredBoolEq, Col: ci, BoolVal: n.lit.bval})
-					// FilterEncoded does not have a dedicated bool operator yet; skip pruning uses it cleanly.
-					hasUnhandled = true
-				} else {
-					hasUnhandled = true
 				}
+				hasUnhandled = true
 			default:
 				hasUnhandled = true
 			}
@@ -571,13 +604,12 @@ func extractCompressedPredicates(
 				lit := n.lits[0]
 				switch lit.kind {
 				case kindNumber:
-					if ct == columnbatch.TypeFloat64 || !lit.isInt {
-						if f, fok := lit.float64OfNumber(); fok && !math.IsNaN(f) {
-							preds = append(preds, CompressedPredicate{Kind: PredFloat64Range, Col: ci, LoF64: f, HiF64: f, HasLo: true, HasHi: true})
-							return
-						}
-					} else {
-						preds = append(preds, CompressedPredicate{Kind: PredInt64Range, Col: ci, LoI64: lit.ival, HiI64: lit.ival, HasLo: true, HasHi: true})
+					fv, fok := lit.float64OfNumber()
+					if !fok && (ct == columnbatch.TypeFloat64 || !lit.isInt) {
+						break
+					}
+					if next, ok := appendSingleNumEq(preds, ci, ct, lit.isInt, lit.ival, fv); ok {
+						preds = next
 						return
 					}
 				case kindString:
@@ -587,70 +619,7 @@ func extractCompressedPredicates(
 			}
 			// Multi-element IN: push min/max hull for sound block skip pruning & range narrowing; keep exact IN check in residual.
 			hasUnhandled = true
-			if n.lits[0].kind == kindNumber {
-				if ct == columnbatch.TypeFloat64 || !n.lits[0].isInt {
-					var lo, hi float64
-					valid := true
-					for i := range n.lits {
-						if n.lits[i].kind != kindNumber {
-							valid = false
-							break
-						}
-						f, fok := n.lits[i].float64OfNumber()
-						if !fok || math.IsNaN(f) {
-							valid = false
-							break
-						}
-						if i == 0 || f < lo {
-							lo = f
-						}
-						if i == 0 || f > hi {
-							hi = f
-						}
-					}
-					if valid {
-						preds = append(preds, CompressedPredicate{Kind: PredFloat64Range, Col: ci, LoF64: lo, HiF64: hi, HasLo: true, HasHi: true})
-					}
-				} else {
-					var lo, hi int64
-					valid := true
-					for i := range n.lits {
-						if n.lits[i].kind != kindNumber || !n.lits[i].isInt {
-							valid = false
-							break
-						}
-						v := n.lits[i].ival
-						if i == 0 || v < lo {
-							lo = v
-						}
-						if i == 0 || v > hi {
-							hi = v
-						}
-					}
-					if valid {
-						preds = append(preds, CompressedPredicate{Kind: PredInt64Range, Col: ci, LoI64: lo, HiI64: hi, HasLo: true, HasHi: true})
-					}
-				}
-			} else if n.lits[0].kind == kindString {
-				var lo, hi []byte
-				valid := true
-				for i := range n.lits {
-					if n.lits[i].kind != kindString {
-						valid = false
-						break
-					}
-					b := byteview.Bytes(n.lits[i].sval)
-					if i == 0 || bytes.Compare(b, lo) < 0 {
-						lo = b
-					}
-					if i == 0 || bytes.Compare(b, hi) > 0 {
-						hi = b
-					}
-				}
-				if valid {
-					preds = append(preds, CompressedPredicate{Kind: PredBytesRange, Col: ci, LoBytes: lo, HiBytes: hi, HasLo: true, HasHi: true})
-				}
-			}
+			preds = appendInHull(preds, ci, ct, n.lits)
 		default:
 			hasUnhandled = true
 		}
@@ -780,37 +749,24 @@ func extractASTCompressedPreds(
 				return
 			}
 			if isInt, iv, fv, nok := resolveNum(e.Value); nok {
-				if ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal {
-					if !isInt {
-						hasUnhandled = true
-						return
-					}
-					var uh, af bool
-					preds, uh, af = appendInt64CmpPred(preds, ci, qOp, iv)
-					if af {
-						alwaysFalse = true
-					} else if uh {
-						hasUnhandled = true
-					}
+				if (ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && !isInt {
+					hasUnhandled = true
 					return
 				}
-				if ct == columnbatch.TypeFloat64 {
-					var uh bool
-					preds, uh = appendFloat64CmpPred(preds, ci, qOp, fv)
-					if uh {
-						hasUnhandled = true
-					}
+				if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeDecimal && ct != columnbatch.TypeFloat64 {
+					hasUnhandled = true
 					return
 				}
-				hasUnhandled = true
+				var uh, af bool
+				preds, uh, af = appendTypedRangePred(preds, ci, ct, isInt, iv, fv, qOp)
+				alwaysFalse = alwaysFalse || af
+				hasUnhandled = hasUnhandled || uh
 				return
 			}
 			if s, sok := resolveStr(e.Value); sok && ct == columnbatch.TypeBytes {
 				var uh bool
 				preds, uh = appendBytesCmpPred(preds, ci, qOp, byteview.Bytes(s))
-				if uh {
-					hasUnhandled = true
-				}
+				hasUnhandled = hasUnhandled || uh
 				return
 			}
 			hasUnhandled = true
@@ -874,12 +830,8 @@ func extractASTCompressedPreds(
 				return
 			}
 			if isInt, iv, fv, nok := resolveNum(e.List[0]); nok {
-				if (ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && isInt {
-					preds = append(preds, CompressedPredicate{Kind: PredInt64Range, Col: ci, LoI64: iv, HiI64: iv, HasLo: true, HasHi: true})
-					return
-				}
-				if ct == columnbatch.TypeFloat64 {
-					preds = append(preds, CompressedPredicate{Kind: PredFloat64Range, Col: ci, LoF64: fv, HiF64: fv, HasLo: true, HasHi: true})
+				if ((ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && isInt) || ct == columnbatch.TypeFloat64 {
+					preds, _ = appendSingleNumEq(preds, ci, ct, isInt, iv, fv)
 					return
 				}
 			} else if s, sok := resolveStr(e.List[0]); sok && ct == columnbatch.TypeBytes {

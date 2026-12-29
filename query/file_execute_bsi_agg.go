@@ -43,6 +43,31 @@ func (p *plan) tryRunFileBSI(e *Exec, snapshot *durable.Snapshot, stats ExecStat
 	return false, nil
 }
 
+func bsiOrderFlags(dir Direction) (desc, nullsFirst, ok bool) {
+	switch dir {
+	case Asc:
+		return false, false, true
+	case AscNullsFirst:
+		return false, true, true
+	case Desc:
+		return true, true, true
+	case DescNullsLast:
+		return true, false, true
+	default:
+		return false, false, false
+	}
+}
+
+func (e *Exec) finishBSIEngine(sc *fileBSIScratch, defaultEngine ExplainEngine, stats ExecStats) {
+	if sc.usedVCCFD {
+		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
+	} else {
+		e.Options.EngineStats.SetEngine(defaultEngine)
+	}
+	stats.Workers = 1
+	e.Stats = stats
+}
+
 func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, stats ExecStats) (bool, error) {
 	if p.hasLimit && p.limit == 0 {
 		e.Stats = stats
@@ -168,18 +193,15 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 			} else {
 				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(sumVal)}
 			}
-		case aggMin:
-			mv, ok, err := colViews[c].Min(maskV, &sc.dict.BSI)
-			if err != nil {
-				return true, err
-			}
-			if !ok {
-				cell = Cell{kind: TypeNull, raw: nullBytes}
+		case aggMin, aggMax:
+			var mv int64
+			var ok bool
+			var err error
+			if col.agg == aggMin {
+				mv, ok, err = colViews[c].Min(maskV, &sc.dict.BSI)
 			} else {
-				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(mv)}
+				mv, ok, err = colViews[c].Max(maskV, &sc.dict.BSI)
 			}
-		case aggMax:
-			mv, ok, err := colViews[c].Max(maskV, &sc.dict.BSI)
 			if err != nil {
 				return true, err
 			}
@@ -194,13 +216,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 		}
 		e.Result.Columns[c].Cells[0] = cell
 	}
-	if sc.usedVCCFD {
-		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
-	} else {
-		e.Options.EngineStats.SetEngine(ExplainEngineBSI1)
-	}
-	stats.Workers = 1
-	e.Stats = stats
+	e.finishBSIEngine(sc, ExplainEngineBSI1, stats)
 	return true, nil
 }
 
@@ -226,16 +242,8 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 		if p.order[0].slot != 0 {
 			return false, nil
 		}
-		switch p.order[0].dir {
-		case Asc:
-			descOrder, nullsFirst = false, false
-		case AscNullsFirst:
-			descOrder, nullsFirst = false, true
-		case Desc:
-			descOrder, nullsFirst = true, true
-		case DescNullsLast:
-			descOrder, nullsFirst = true, false
-		default:
+		var ok bool
+		if descOrder, nullsFirst, ok = bsiOrderFlags(p.order[0].dir); !ok {
 			return false, nil
 		}
 	}
@@ -430,13 +438,7 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 			e.Result.Columns[c].Cells[r] = cell
 		}
 	}
-	if sc.usedVCCFD {
-		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
-	} else {
-		e.Options.EngineStats.SetEngine(ExplainEngineVBD1)
-	}
-	stats.Workers = 1
-	e.Stats = stats
+	e.finishBSIEngine(sc, ExplainEngineVBD1, stats)
 	return true, nil
 }
 
@@ -456,17 +458,8 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 	if !ok {
 		return false, nil
 	}
-	var desc, nullsFirst bool
-	switch ord.dir {
-	case Asc:
-		desc, nullsFirst = false, false
-	case AscNullsFirst:
-		desc, nullsFirst = false, true
-	case Desc:
-		desc, nullsFirst = true, true
-	case DescNullsLast:
-		desc, nullsFirst = true, false
-	default:
+	desc, nullsFirst, ok := bsiOrderFlags(ord.dir)
+	if !ok {
 		return false, nil
 	}
 	if p.limit == 0 {
@@ -500,12 +493,6 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 		}
 		e.Result.Columns[0].Cells[r] = cell
 	}
-	if sc.usedVCCFD {
-		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
-	} else {
-		e.Options.EngineStats.SetEngine(ExplainEngineBSI1)
-	}
-	stats.Workers = 1
-	e.Stats = stats
+	e.finishBSIEngine(sc, ExplainEngineBSI1, stats)
 	return true, nil
 }

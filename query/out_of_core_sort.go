@@ -196,288 +196,32 @@ func (lt *oocLoserTree) winner() int {
 	return lt.tree[0]
 }
 
-// ExternalSortInt64 sorts an arbitrary-size stream of OOCRowKV ascending by
-// (Key, Val) strictly inside store.Budget(), using a zero-spill fast path for
-// single runs and multi-pass k-way loser-tree merge over VQS1 runs otherwise.
-func (store *OOCSpillStore) ExternalSortInt64(
+type oocExternalSortSpec[T any] struct {
+	kind         uint8
+	blockRows    int
+	maxFanIn     int
+	fixedRunRows int // >0 for fixed-width rows (ExternalSortInt64)
+	initBufCap   int
+	rowEstBytes  func(T) int64
+	compare      func(a, b T) int
+	encode       func(dst []byte, rows []T) []byte
+	decode       func(src []byte, count uint32, dst *[]T) error
+	mergeLess    func(a, b T) bool
+}
+
+func (store *OOCSpillStore) externalSortGeneric(
+	spec oocExternalSortSpec[OOCRowKV],
 	stream func(yield func(OOCRowKV) bool) error,
 	emit func(OOCRowKV),
 ) (st OOCExecStats, err error) {
-	budget := store.budget
-	st.BudgetLimit = budget.Limit()
-	rawBefore := store.rawBytes.Load()
-	diskBefore := store.storedBytes.Load()
-	defer func() {
-		st.SpillBytesRaw = store.rawBytes.Load() - rawBefore
-		st.SpillBytesDisk = store.storedBytes.Load() - diskBefore
-		st.PeakBudgetUsed = budget.Peak()
-		st.ActiveFiles = store.Stats().ActiveFiles
-	}()
-
-	runRows := max(128, int((budget.Limit()*3/4)/16))
-	runBytes := int64(runRows) * 16
-	if !budget.Reserve(runBytes) {
-		return st, ErrOOCBudgetExceeded
-	}
-	runHeld := true
-	releaseRun := func() {
-		if runHeld {
-			budget.Release(runBytes)
-			runHeld = false
-		}
-	}
-	defer releaseRun()
-
-	buf := make([]OOCRowKV, 0, runRows)
-	var runs []*OOCSpillFile
-	defer func() {
-		for _, f := range runs {
-			if f != nil {
-				_ = f.Remove()
-			}
-		}
-	}()
-
-	sortBuf := func() {
-		slices.SortFunc(buf, func(a, b OOCRowKV) int {
-			if a.Key != b.Key {
-				if a.Key < b.Key {
-					return -1
-				}
-				return 1
-			}
-			if a.Val < b.Val {
-				return -1
-			}
-			if a.Val > b.Val {
-				return 1
-			}
-			return 0
-		})
-	}
-	var ws oocSpillWriteScratch
-	var runKS, runVS []int64
-	var runRaw []byte
-	flushRun := func() error {
-		if len(buf) == 0 {
-			return nil
-		}
-		budget.RecordSpill()
-		st.Spilled = true
-		sortBuf()
-		f, err := store.CreateFile()
-		if err != nil {
-			return err
-		}
-		const blockRows = 4096
-		for s := 0; s < len(buf); s += blockRows {
-			e := min(s+blockRows, len(buf))
-			n := e - s
-			runKS = runKS[:0]
-			runVS = runVS[:0]
-			for i := s; i < e; i++ {
-				runKS = append(runKS, buf[i].Key)
-				runVS = append(runVS, buf[i].Val)
-			}
-			runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
-			if err := f.writeBlockScratch(vqs1KindSortI64, uint32(n), runRaw, &ws); err != nil {
-				_ = f.Remove()
-				return err
-			}
-		}
-		runs = append(runs, f)
-		buf = buf[:0]
-		return nil
-	}
-
-	var spErr error
-	err = stream(func(row OOCRowKV) bool {
-		st.RowsIn++
-		buf = append(buf, row)
-		if len(buf) >= runRows {
-			if e := flushRun(); e != nil {
-				spErr = e
-				return false
-			}
-		}
-		return true
-	})
-	if err != nil {
-		return st, err
-	}
-	if spErr != nil {
-		return st, spErr
-	}
-
-	// Single-run zero-spill fast path.
-	if !st.Spilled {
-		sortBuf()
-		for _, r := range buf {
-			emit(r)
-			st.RowsOut++
-		}
-		return st, nil
-	}
-
-	if err := flushRun(); err != nil {
-		return st, err
-	}
-	buf = nil
-	releaseRun()
-
-	// Multi-pass k-way loser-tree merge strictly within budget.
-	maxFanIn := max(2, min(64, int(budget.Limit()/(oocDefaultBlockBytes))))
-	for len(runs) > maxFanIn {
-		st.MergePasses++
-		group := runs[:maxFanIn]
-		runs = runs[maxFanIn:]
-		outFile, err := store.CreateFile()
-		if err != nil {
-			for _, f := range group {
-				_ = f.Remove()
-			}
-			return st, err
-		}
-		const blockRows = 4096
-		runKS = runKS[:0]
-		runVS = runVS[:0]
-		var wErr error
-		mErr := store.mergeKVRuns(group, func(r OOCRowKV) {
-			if wErr != nil {
-				return
-			}
-			runKS = append(runKS, r.Key)
-			runVS = append(runVS, r.Val)
-			if len(runKS) >= blockRows {
-				runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
-				wErr = outFile.writeBlockScratch(vqs1KindSortI64, uint32(len(runKS)), runRaw, &ws)
-				runKS = runKS[:0]
-				runVS = runVS[:0]
-			}
-		})
-		for _, f := range group {
-			_ = f.Remove()
-		}
-		if mErr != nil || wErr != nil {
-			_ = outFile.Remove()
-			if mErr != nil {
-				return st, mErr
-			}
-			return st, wErr
-		}
-		if len(runKS) > 0 {
-			runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
-			if err := outFile.writeBlockScratch(vqs1KindSortI64, uint32(len(runKS)), runRaw, &ws); err != nil {
-				_ = outFile.Remove()
-				return st, err
-			}
-		}
-		runs = append(runs, outFile)
-	}
-
-	st.MergePasses++
-	mErr := store.mergeKVRuns(runs, func(r OOCRowKV) {
-		emit(r)
-		st.RowsOut++
-	})
-	for i, f := range runs {
-		if f != nil {
-			_ = f.Remove()
-			runs[i] = nil
-		}
-	}
-	return st, mErr
+	return externalSortImpl(store, spec, stream, emit)
 }
 
-func (store *OOCSpillStore) mergeKVRuns(runs []*OOCSpillFile, emit func(OOCRowKV)) error {
-	k := len(runs)
-	if k == 0 {
-		return nil
-	}
-	type runCursor struct {
-		rd   oocBlockReader
-		keys []int64
-		vals []int64
-		pos  int
-		done bool
-	}
-	mem := int64(k) * 64 << 10
-	if mem > store.budget.Limit() {
-		mem = store.budget.Limit()
-	}
-	if !store.budget.Reserve(mem) {
-		return ErrOOCBudgetExceeded
-	}
-	defer store.budget.Release(mem)
-
-	cursors := make([]runCursor, k)
-	active := make([]bool, k)
-	refill := func(i int) error {
-		c := &cursors[i]
-		cnt, data, err := c.rd.ReadNext(vqs1KindSortI64)
-		if errors.Is(err, io.EOF) {
-			c.done = true
-			active[i] = false
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := oocDecodeKVColumnar(data, cnt, &c.keys, &c.vals); err != nil {
-			return err
-		}
-		c.pos = 0
-		active[i] = len(c.keys) > 0
-		c.done = !active[i]
-		return nil
-	}
-	for i, f := range runs {
-		if err := f.resetReader(&cursors[i].rd); err != nil {
-			return err
-		}
-		if err := refill(i); err != nil {
-			return err
-		}
-	}
-
-	// Standard Knuth loser tree over current head of each active run.
-	lt := newOOCLoserTree(k, func(i, j int) bool {
-		ci, cj := &cursors[i], &cursors[j]
-		ki, kj := ci.keys[ci.pos], cj.keys[cj.pos]
-		if ki != kj {
-			return ki < kj
-		}
-		return ci.vals[ci.pos] < cj.vals[cj.pos]
-	})
-	lt.init(active)
-
-	for {
-		w := lt.winner()
-		if w < 0 {
-			return nil
-		}
-		c := &cursors[w]
-		emit(OOCRowKV{Key: c.keys[c.pos], Val: c.vals[c.pos]})
-		c.pos++
-		if c.pos >= len(c.keys) {
-			if err := refill(w); err != nil {
-				return err
-			}
-			if c.done {
-				lt.adjust(w, false)
-				continue
-			}
-		}
-		lt.adjust(w, true)
-	}
-}
-
-// ExternalSortGermanStrings sorts an arbitrary-size stream of prefix-normalized
-// German strings strictly inside store.Budget(), using VQS1 runs and a k-way
-// loser-tree streaming merge.
-func (store *OOCSpillStore) ExternalSortGermanStrings(
-	stream func(yield func(OOCGermanRow) bool) error,
-	emit func(OOCGermanRow),
+func externalSortImpl[T any](
+	store *OOCSpillStore,
+	spec oocExternalSortSpec[T],
+	stream func(yield func(T) bool) error,
+	emit func(T),
 ) (st OOCExecStats, err error) {
 	budget := store.budget
 	st.BudgetLimit = budget.Limit()
@@ -491,6 +235,9 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 	}()
 
 	runLimitBytes := (budget.Limit() * 3) / 4
+	if spec.fixedRunRows > 0 {
+		runLimitBytes = int64(spec.fixedRunRows) * 16
+	}
 	if !budget.Reserve(runLimitBytes) {
 		return st, ErrOOCBudgetExceeded
 	}
@@ -503,7 +250,7 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 	}
 	defer releaseRun()
 
-	buf := make([]OOCGermanRow, 0, 1024)
+	buf := make([]T, 0, spec.initBufCap)
 	var bufBytes int64
 	var runs []*OOCSpillFile
 	defer func() {
@@ -516,25 +263,30 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 
 	var ws oocSpillWriteScratch
 	var runRaw []byte
+	writeChunked := func(f *OOCSpillFile, rows []T) error {
+		for s := 0; s < len(rows); s += spec.blockRows {
+			e := min(s+spec.blockRows, len(rows))
+			runRaw = spec.encode(runRaw[:0], rows[s:e])
+			if err := f.writeBlockScratch(spec.kind, uint32(e-s), runRaw, &ws); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	flushRun := func() error {
 		if len(buf) == 0 {
 			return nil
 		}
 		budget.RecordSpill()
 		st.Spilled = true
-		slices.SortFunc(buf, compareOOCGermanRow)
+		slices.SortFunc(buf, spec.compare)
 		f, err := store.CreateFile()
 		if err != nil {
 			return err
 		}
-		const blockRows = 2048
-		for s := 0; s < len(buf); s += blockRows {
-			e := min(s+blockRows, len(buf))
-			runRaw = oocEncodeGStrColumnar(runRaw[:0], buf[s:e])
-			if err := f.writeBlockScratch(vqs1KindSortGStr, uint32(e-s), runRaw, &ws); err != nil {
-				_ = f.Remove()
-				return err
-			}
+		if err := writeChunked(f, buf); err != nil {
+			_ = f.Remove()
+			return err
 		}
 		runs = append(runs, f)
 		buf = buf[:0]
@@ -543,9 +295,19 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 	}
 
 	var spErr error
-	err = stream(func(row OOCGermanRow) bool {
+	err = stream(func(row T) bool {
 		st.RowsIn++
-		est := int64(32 + len(row.Key))
+		if spec.fixedRunRows > 0 {
+			buf = append(buf, row)
+			if len(buf) >= spec.fixedRunRows {
+				if e := flushRun(); e != nil {
+					spErr = e
+					return false
+				}
+			}
+			return true
+		}
+		est := spec.rowEstBytes(row)
 		if len(buf) > 0 && bufBytes+est > runLimitBytes {
 			if e := flushRun(); e != nil {
 				spErr = e
@@ -563,8 +325,9 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 		return st, spErr
 	}
 
+	// Single-run zero-spill fast path.
 	if !st.Spilled {
-		slices.SortFunc(buf, compareOOCGermanRow)
+		slices.SortFunc(buf, spec.compare)
 		for _, r := range buf {
 			emit(r)
 			st.RowsOut++
@@ -578,7 +341,8 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 	buf = nil
 	releaseRun()
 
-	maxFanIn := max(2, min(48, int(budget.Limit()/oocDefaultBlockBytes)))
+	// Multi-pass k-way loser-tree merge strictly within budget.
+	maxFanIn := max(2, min(spec.maxFanIn, int(budget.Limit()/oocDefaultBlockBytes)))
 	for len(runs) > maxFanIn {
 		st.MergePasses++
 		group := runs[:maxFanIn]
@@ -590,16 +354,16 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 			}
 			return st, err
 		}
-		var chunk []OOCGermanRow
+		var chunk []T
 		var wErr error
-		mErr := store.mergeGStrRuns(group, func(r OOCGermanRow) {
+		mErr := mergeRunsImpl(store, group, spec.kind, spec.decode, spec.mergeLess, func(r T) {
 			if wErr != nil {
 				return
 			}
 			chunk = append(chunk, r)
-			if len(chunk) >= 2048 {
-				runRaw = oocEncodeGStrColumnar(runRaw[:0], chunk)
-				wErr = outFile.writeBlockScratch(vqs1KindSortGStr, uint32(len(chunk)), runRaw, &ws)
+			if len(chunk) >= spec.blockRows {
+				runRaw = spec.encode(runRaw[:0], chunk)
+				wErr = outFile.writeBlockScratch(spec.kind, uint32(len(chunk)), runRaw, &ws)
 				chunk = chunk[:0]
 			}
 		})
@@ -614,8 +378,8 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 			return st, wErr
 		}
 		if len(chunk) > 0 {
-			runRaw = oocEncodeGStrColumnar(runRaw[:0], chunk)
-			if err := outFile.writeBlockScratch(vqs1KindSortGStr, uint32(len(chunk)), runRaw, &ws); err != nil {
+			runRaw = spec.encode(runRaw[:0], chunk)
+			if err := outFile.writeBlockScratch(spec.kind, uint32(len(chunk)), runRaw, &ws); err != nil {
 				_ = outFile.Remove()
 				return st, err
 			}
@@ -624,7 +388,7 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 	}
 
 	st.MergePasses++
-	mErr := store.mergeGStrRuns(runs, func(r OOCGermanRow) {
+	mErr := mergeRunsImpl(store, runs, spec.kind, spec.decode, spec.mergeLess, func(r T) {
 		emit(r)
 		st.RowsOut++
 	})
@@ -637,31 +401,35 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 	return st, mErr
 }
 
-func (store *OOCSpillStore) mergeGStrRuns(runs []*OOCSpillFile, emit func(OOCGermanRow)) error {
+func mergeRunsImpl[T any](
+	store *OOCSpillStore,
+	runs []*OOCSpillFile,
+	kind uint8,
+	decode func(src []byte, count uint32, dst *[]T) error,
+	less func(a, b T) bool,
+	emit func(T),
+) error {
 	k := len(runs)
 	if k == 0 {
 		return nil
 	}
-	type gCursor struct {
+	type runCursor struct {
 		rd   oocBlockReader
-		rows []OOCGermanRow
+		rows []T
 		pos  int
 		done bool
 	}
-	mem := int64(k) * 64 << 10
-	if mem > store.budget.Limit() {
-		mem = store.budget.Limit()
-	}
+	mem := min(int64(k)*64<<10, store.budget.Limit())
 	if !store.budget.Reserve(mem) {
 		return ErrOOCBudgetExceeded
 	}
 	defer store.budget.Release(mem)
 
-	cursors := make([]gCursor, k)
+	cursors := make([]runCursor, k)
 	active := make([]bool, k)
 	refill := func(i int) error {
 		c := &cursors[i]
-		cnt, data, err := c.rd.ReadNext(vqs1KindSortGStr)
+		cnt, data, err := c.rd.ReadNext(kind)
 		if errors.Is(err, io.EOF) {
 			c.done = true
 			active[i] = false
@@ -670,7 +438,7 @@ func (store *OOCSpillStore) mergeGStrRuns(runs []*OOCSpillFile, emit func(OOCGer
 		if err != nil {
 			return err
 		}
-		if err := oocDecodeGStrColumnar(data, cnt, &c.rows); err != nil {
+		if err := decode(data, cnt, &c.rows); err != nil {
 			return err
 		}
 		c.pos = 0
@@ -686,8 +454,10 @@ func (store *OOCSpillStore) mergeGStrRuns(runs []*OOCSpillFile, emit func(OOCGer
 			return err
 		}
 	}
+
 	lt := newOOCLoserTree(k, func(i, j int) bool {
-		return compareOOCGermanRow(cursors[i].rows[cursors[i].pos], cursors[j].rows[cursors[j].pos]) < 0
+		ci, cj := &cursors[i], &cursors[j]
+		return less(ci.rows[ci.pos], cj.rows[cj.pos])
 	})
 	lt.init(active)
 	for {
@@ -709,4 +479,90 @@ func (store *OOCSpillStore) mergeGStrRuns(runs []*OOCSpillFile, emit func(OOCGer
 		}
 		lt.adjust(w, true)
 	}
+}
+
+func compareOOCRowKV(a, b OOCRowKV) int {
+	if a.Key != b.Key {
+		if a.Key < b.Key {
+			return -1
+		}
+		return 1
+	}
+	if a.Val < b.Val {
+		return -1
+	}
+	if a.Val > b.Val {
+		return 1
+	}
+	return 0
+}
+
+// ExternalSortInt64 sorts an arbitrary-size stream of OOCRowKV ascending by
+// (Key, Val) strictly inside store.Budget(), using a zero-spill fast path for
+// single runs and multi-pass k-way loser-tree merge over VQS1 runs otherwise.
+func (store *OOCSpillStore) ExternalSortInt64(
+	stream func(yield func(OOCRowKV) bool) error,
+	emit func(OOCRowKV),
+) (OOCExecStats, error) {
+	runRows := max(128, int((store.budget.Limit()*3/4)/16))
+	var ks, vs []int64
+	return store.externalSortGeneric(oocExternalSortSpec[OOCRowKV]{
+		kind:         vqs1KindSortI64,
+		blockRows:    4096,
+		maxFanIn:     64,
+		fixedRunRows: runRows,
+		initBufCap:   runRows,
+		compare:      compareOOCRowKV,
+		mergeLess: func(a, b OOCRowKV) bool {
+			if a.Key != b.Key {
+				return a.Key < b.Key
+			}
+			return a.Val < b.Val
+		},
+		encode: func(dst []byte, rows []OOCRowKV) []byte {
+			ks = ks[:0]
+			vs = vs[:0]
+			for _, r := range rows {
+				ks = append(ks, r.Key)
+				vs = append(vs, r.Val)
+			}
+			return oocEncodeKVColumnar(dst, ks, vs)
+		},
+		decode: func(src []byte, count uint32, dst *[]OOCRowKV) error {
+			if err := oocDecodeKVColumnar(src, count, &ks, &vs); err != nil {
+				return err
+			}
+			out := (*dst)[:0]
+			if cap(out) < len(ks) {
+				out = make([]OOCRowKV, len(ks))
+			} else {
+				out = out[:len(ks)]
+			}
+			for i := range ks {
+				out[i] = OOCRowKV{Key: ks[i], Val: vs[i]}
+			}
+			*dst = out
+			return nil
+		},
+	}, stream, emit)
+}
+
+// ExternalSortGermanStrings sorts an arbitrary-size stream of prefix-normalized
+// German strings strictly inside store.Budget(), using VQS1 runs and a k-way
+// loser-tree streaming merge.
+func (store *OOCSpillStore) ExternalSortGermanStrings(
+	stream func(yield func(OOCGermanRow) bool) error,
+	emit func(OOCGermanRow),
+) (OOCExecStats, error) {
+	return externalSortImpl(store, oocExternalSortSpec[OOCGermanRow]{
+		kind:        vqs1KindSortGStr,
+		blockRows:   2048,
+		maxFanIn:    48,
+		initBufCap:  1024,
+		rowEstBytes: func(row OOCGermanRow) int64 { return int64(32 + len(row.Key)) },
+		compare:     compareOOCGermanRow,
+		mergeLess:   func(a, b OOCGermanRow) bool { return compareOOCGermanRow(a, b) < 0 },
+		encode:      oocEncodeGStrColumnar,
+		decode:      oocDecodeGStrColumnar,
+	}, stream, emit)
 }

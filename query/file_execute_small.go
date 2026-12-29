@@ -138,28 +138,71 @@ func (s *fileSmallScan) orderedScratch() *durable.OrderedTopKScratch {
 	return s.orderedTopK
 }
 
-func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRangeSource, masks []store.Mask, opts normalizedFileOptions, stats *ExecStats, ordered bool) (bool, error) {
+func (e *Exec) ensureSmallScan() *fileSmallScan {
 	if e.file.small == nil {
 		e.file.small = &fileSmallScan{}
 		e.file.small.row = e.file.small.appendRow
 	}
-	s := e.file.small
-	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, *stats, opts, ordered,
-		ordered && span != nil && span.predicatePath != "" && span.predicatePath == span.orderedPath, 0
+	return e.file.small
+}
+
+func (s *fileSmallScan) bindWork(e *Exec) {
 	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
 	s.work.heapWorkTextReserved = 0
-	s.projectionTextReserved = 0
-	s.projectionLateTextReserved = 0
-	s.projectionFallbackReserved = 0
 	s.work.cancel = e.Options.Cancel
 	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
 	s.work.eval.bindTo(nil)
 	s.work.eval.bindMarks(nil)
-	// ==> rechecks read the bound queries: without this every predMatch
-	// evaluates false on the small lane, which is exactly where pruned
-	// candidate sets land.
 	s.work.eval.bindMatches(e.Workspace.matchQueries)
 	s.work.eval.bindCorrelations(e.Workspace.correlations)
+}
+
+func (s *fileSmallScan) unbindWork() {
+	s.p, s.e = nil, nil
+	s.work.heapWorkParent = nil
+	s.work.eval.setWork(nil)
+	s.work.eval.bindCorrelations(nil)
+	s.work.cancel = nil
+}
+
+func (s *fileSmallScan) clearStats() {
+	s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+}
+
+func (s *fileSmallScan) scanRawSpan(snapshot *durable.Snapshot, span *FileRangeSource, masks []store.Mask, overflow *[]byte) error {
+	var err error
+	if span != nil && masks != nil {
+		*overflow, err = snapshot.RangeMasksBoundsRawBuffer(masks, span.lower, span.upper, (*overflow)[:0], span.lowerExclusive, s.row)
+	} else if span != nil {
+		*overflow, err = snapshot.RangeBoundsRawBuffer(span.lower, span.upper, (*overflow)[:0], span.lowerExclusive, s.row)
+	} else {
+		*overflow, err = snapshot.RangeMasksRawBuffer(masks, (*overflow)[:0], s.row)
+	}
+	return err
+}
+
+func validateSmallRawPaths(p *plan) bool {
+	for _, path := range p.valuePaths {
+		if _, ok := rawTopLevelPathName(path); !ok {
+			return false
+		}
+	}
+	for _, path := range p.numPaths {
+		if _, ok := rawTopLevelPathName(path); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRangeSource, masks []store.Mask, opts normalizedFileOptions, stats *ExecStats, ordered bool) (bool, error) {
+	s := e.ensureSmallScan()
+	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, *stats, opts, ordered,
+		ordered && span != nil && span.predicatePath != "" && span.predicatePath == span.orderedPath, 0
+	s.projectionTextReserved = 0
+	s.projectionLateTextReserved = 0
+	s.projectionFallbackReserved = 0
+	s.bindWork(e)
 	s.batch = takeFileBatch(s.slots[:], 0, 0)
 	defer func() {
 		clear(s.arena.heads) // borrowed batch values must not retain old arenas
@@ -168,11 +211,7 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 		clear(s.projectionSlots)
 		s.projectionFallback = s.projectionFallback[:0]
 		*stats = s.stats
-		s.p, s.e = nil, nil
-		s.work.heapWorkParent = nil
-		s.work.eval.setWork(nil)
-		s.work.eval.bindCorrelations(nil)
-		s.work.cancel = nil
+		s.unbindWork()
 	}()
 	if err := e.Result.prepare(p, 0); err != nil {
 		return true, err
@@ -186,18 +225,11 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 			return true, runErr
 		}
 	}
-	var err error
-	if span != nil && masks != nil {
-		e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(masks, span.lower, span.upper, e.file.overflow[:0], span.lowerExclusive, s.row)
-	} else if span != nil {
-		e.file.overflow, err = snapshot.RangeBoundsRawBuffer(span.lower, span.upper, e.file.overflow[:0], span.lowerExclusive, s.row)
-	} else {
-		e.file.overflow, err = snapshot.RangeMasksRawBuffer(masks, e.file.overflow[:0], s.row)
-	}
+	err := s.scanRawSpan(snapshot, span, masks, &e.file.overflow)
 	if errors.Is(err, errFileSmallDeclined) {
 		// No batch has been evaluated on this lane before its complete candidate
 		// set fits, so falling back cannot hide predicate errors or partial output.
-		s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+		s.clearStats()
 		return false, nil
 	}
 	if errors.Is(err, errFileExecutionStopped) {
@@ -225,12 +257,9 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 			return err
 		}
 	}
-	if e.file.small == nil {
-		e.file.small = &fileSmallScan{}
-		e.file.small.row = e.file.small.appendRow
-	}
+	s := e.ensureSmallScan()
 	if p.grouped || p.hasAggregate {
-		docs := &e.file.small.docs
+		docs := &s.docs
 		docs.Reset()
 		if _, err := docs.Append(raw); err != nil {
 			return err
@@ -238,20 +267,9 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 		e.Stats = ExecStats{}
 		return p.runSegmentInto(&e.Result, docs, &e.Workspace, e.Options.Workers, e.pointMatchesBound)
 	}
-	s := e.file.small
 	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, ExecStats{}, normalizedFileOptions{}, false, false, 0
-	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
-	s.work.heapWorkTextReserved = 0
 	s.projectionFallbackReserved = 0
-	s.work.cancel = e.Options.Cancel
-	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
-	s.work.eval.bindTo(nil)
-	s.work.eval.bindMarks(nil)
-	// ==> rechecks read the bound queries: without this every predMatch
-	// evaluates false on the small lane, which is exactly where pruned
-	// candidate sets land.
-	s.work.eval.bindMatches(e.Workspace.matchQueries)
-	s.work.eval.bindCorrelations(e.Workspace.correlations)
+	s.bindWork(e)
 	s.batch = takeFileBatch(s.slots[:], 0, 0)
 	defer func() {
 		s.batch.docs.Reset() // it borrows raw
@@ -261,11 +279,7 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 		clear(s.projectionSlots)
 		s.projectionFallback = s.projectionFallback[:0]
 		e.Stats = s.stats
-		s.p, s.e = nil, nil
-		s.work.heapWorkParent = nil
-		s.work.eval.setWork(nil)
-		s.work.eval.bindCorrelations(nil)
-		s.work.cancel = nil
+		s.unbindWork()
 	}()
 	if err := e.Result.prepare(p, 0); err != nil {
 		return err
@@ -405,6 +419,29 @@ func (s *fileSmallScan) flush() error {
 	return nil
 }
 
+func (p *plan) appendFileRawBudgetedRow(result *Result, rowCells []Cell, payload *int64) (stopped bool, err error) {
+	rowPayload := int64(0)
+	for _, cell := range rowCells {
+		add := resultCellPayloadBytes(cell)
+		if add < 0 || rowPayload > int64(^uint64(0)>>1)-add {
+			return false, result.resultByteBudgetError(result.RowCount+1, int64(^uint64(0)>>1))
+		}
+		rowPayload += add
+	}
+	nextPayload := saturatedBytes(*payload, rowPayload)
+	required, err := result.checkResultBudget(len(p.columns), result.RowCount+1, nextPayload)
+	if err != nil {
+		return false, err
+	}
+	result.resultBytesUsed = required
+	for col, cell := range rowCells {
+		result.Columns[col].Cells = append(result.Columns[col].Cells, result.ownFileCell(cell))
+	}
+	*payload = nextPayload
+	result.RowCount++
+	return result.RowCount == p.limit, nil
+}
+
 // appendFileRawOrderedResult materializes a validated primary-order batch
 // straight from classified columns into the retained Result. All documents are
 // parsed before the first cell is published, so a complex JSON shape can still
@@ -429,45 +466,28 @@ func (p *plan) appendFileRawOrderedResult(
 	if err != nil {
 		return 0, true, false, err
 	}
+	rowCells := resize((*cells)[:0], len(p.columns))
+	*cells = rowCells
+	defer clear(rowCells)
 	for at, row := range selected {
 		if err := w.cancel.checkpoint(at); err != nil {
 			return retained, true, false, err
 		}
-		rowPayload := int64(0)
 		rowRetained := int64(fileRowStructBytes)
 		for col := range p.columns {
 			value := scalar{}
 			if p.columns[col].value >= 0 {
 				value = ctx.values[p.columns[col].value][row]
 			}
-			add := resultCellPayloadBytes(cellFromScalar(value))
-			if add < 0 || rowPayload > int64(^uint64(0)>>1)-add {
-				return retained, true, false,
-					result.resultByteBudgetError(result.RowCount+1, int64(^uint64(0)>>1))
-			}
-			rowPayload += add
+			rowCells[col] = cellFromScalar(value)
 			rowRetained = saturatedBytes(rowRetained, scalarBytes(value))
 		}
-		nextPayload := saturatedBytes(*payload, rowPayload)
-		required, err := result.checkResultBudget(
-			len(p.columns), result.RowCount+1, nextPayload,
-		)
+		stopped, err = p.appendFileRawBudgetedRow(result, rowCells, payload)
 		if err != nil {
 			return retained, true, false, err
 		}
-		result.resultBytesUsed = required
-		for col := range p.columns {
-			value := scalar{}
-			if p.columns[col].value >= 0 {
-				value = ctx.values[p.columns[col].value][row]
-			}
-			cell := result.ownFileCell(cellFromScalar(value))
-			result.Columns[col].Cells = append(result.Columns[col].Cells, cell)
-		}
-		*payload = nextPayload
 		retained = saturatedBytes(retained, rowRetained)
-		result.RowCount++
-		if result.RowCount == p.limit {
+		if stopped {
 			return retained, true, true, nil
 		}
 	}
@@ -517,41 +537,23 @@ func (p *plan) appendFileRawCoveredResult(
 		if err := w.cancel.checkpoint(row); err != nil {
 			return retained, true, false, err
 		}
-		rowPayload := int64(0)
+		prevPayload := *payload
 		for col, column := range p.columns {
 			value := scalar{kind: kindNull}
 			if column.value >= 0 {
 				value = classifyRawInto(w.raws[column.value][row], &w.text)
 			}
-			cell := cellFromScalar(value)
-			add := resultCellPayloadBytes(cell)
-			if add < 0 || rowPayload > int64(^uint64(0)>>1)-add {
-				return retained, true, false,
-					result.resultByteBudgetError(result.RowCount+1, int64(^uint64(0)>>1))
-			}
-			rowPayload += add
-			rowCells[col] = cell
+			rowCells[col] = cellFromScalar(value)
 		}
-		nextPayload := saturatedBytes(*payload, rowPayload)
-		required, err := result.checkResultBudget(
-			len(p.columns), result.RowCount+1, nextPayload,
-		)
+		stopped, err = p.appendFileRawBudgetedRow(result, rowCells, payload)
 		if err != nil {
 			return retained, true, false, err
 		}
-		result.resultBytesUsed = required
-		for col, cell := range rowCells {
-			result.Columns[col].Cells = append(
-				result.Columns[col].Cells, result.ownFileCell(cell),
-			)
-		}
-		*payload = nextPayload
 		retained = saturatedBytes(
 			retained,
-			int64(fileRowStructBytes+len(p.columns)*scalarStructBytes)+rowPayload,
+			int64(fileRowStructBytes+len(p.columns)*scalarStructBytes)+(*payload-prevPayload),
 		)
-		result.RowCount++
-		if result.RowCount == p.limit {
+		if stopped {
 			return retained, true, true, nil
 		}
 	}
@@ -803,30 +805,12 @@ func (p *plan) runFileSmallAgg(
 	if opts.batchRows > 0 && stats.CandidateRows > uint64(opts.batchRows) {
 		return false, nil
 	}
-	for _, path := range p.valuePaths {
-		if _, ok := rawTopLevelPathName(path); !ok {
-			return false, nil
-		}
+	if !validateSmallRawPaths(p) {
+		return false, nil
 	}
-	for _, path := range p.numPaths {
-		if _, ok := rawTopLevelPathName(path); !ok {
-			return false, nil
-		}
-	}
-	if e.file.small == nil {
-		e.file.small = &fileSmallScan{}
-		e.file.small.row = e.file.small.appendRow
-	}
-	s := e.file.small
+	s := e.ensureSmallScan()
 	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, *stats, opts, false, false, 0
-	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
-	s.work.heapWorkTextReserved = 0
-	s.work.cancel = e.Options.Cancel
-	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
-	s.work.eval.bindTo(nil)
-	s.work.eval.bindMarks(nil)
-	s.work.eval.bindMatches(e.Workspace.matchQueries)
-	s.work.eval.bindCorrelations(e.Workspace.correlations)
+	s.bindWork(e)
 	s.batch = takeFileBatch(s.slots[:], 0, 0)
 	slot := &s.slots[0]
 	slot.byKey.reset()
@@ -852,26 +836,15 @@ func (p *plan) runFileSmallAgg(
 		}
 		s.batch.advance()
 		*stats = s.stats
-		s.p, s.e = nil, nil
-		s.work.heapWorkParent = nil
-		s.work.eval.setWork(nil)
-		s.work.eval.bindCorrelations(nil)
-		s.work.cancel = nil
+		s.unbindWork()
 	}()
 	if p.hasLimit && p.limit == 0 && p.singleRow {
 		s.stats.Workers = 1
 		return true, e.Result.prepare(p, 0)
 	}
-	var err error
-	if span != nil && masks != nil {
-		e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(masks, span.lower, span.upper, e.file.overflow[:0], span.lowerExclusive, s.row)
-	} else if span != nil {
-		e.file.overflow, err = snapshot.RangeBoundsRawBuffer(span.lower, span.upper, e.file.overflow[:0], span.lowerExclusive, s.row)
-	} else {
-		e.file.overflow, err = snapshot.RangeMasksRawBuffer(masks, e.file.overflow[:0], s.row)
-	}
+	err := s.scanRawSpan(snapshot, span, masks, &e.file.overflow)
 	if errors.Is(err, errFileSmallDeclined) {
-		s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+		s.clearStats()
 		return false, nil
 	}
 	if err != nil {

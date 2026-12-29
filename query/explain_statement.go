@@ -448,40 +448,7 @@ func (predicate *compiledPredicate) explainSummary() string {
 	if predicate == nil {
 		return ""
 	}
-	switch predicate.kind {
-	case predCmp:
-		return "comparison"
-	case predCmpPath:
-		return "path-comparison"
-	case predCmpBound, predCmpPathBound:
-		return "correlation-comparison"
-	case predCorrelationKnown:
-		return "correlation-known"
-	case predContains:
-		return "contains"
-	case predJSONExists:
-		return "json-exists"
-	case predMatch:
-		return "match"
-	case predExists:
-		return "exists"
-	case predIsNull:
-		return "is-null"
-	case predAnd:
-		return "and"
-	case predOr:
-		return "or"
-	case predNot:
-		return "not"
-	case predIn:
-		return "in"
-	case predInBound, predSQLInBound:
-		return "join-match"
-	case predAntiBound, predSQLAntiBound:
-		return "join-anti-match"
-	default:
-		return "unknown"
-	}
+	return explainPredicateKind(predicate.kind)
 }
 
 func (predicate *compiledPredicate) explainTree(paths []compiledPath) *explainPredicate {

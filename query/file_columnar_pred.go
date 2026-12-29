@@ -327,6 +327,40 @@ func filterBoolCol(col *columnbatch.Column, want bool, selIn, selOut []uint16) [
 	return out
 }
 
+func filterBytesMatch(col *columnbatch.Column, match func([]byte) bool, selIn, selOut []uint16) []uint16 {
+	out := selOut[:0]
+	if col.HasDict() && len(col.DictRefs) <= columnbatch.MaxDictFilterEntries &&
+		(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
+		arena := col.Arena
+		var matchBits [32]uint64
+		matchCount := 0
+		var singleCode uint32
+		for d, ref := range col.DictRefs {
+			off, length := columnbatch.UnpackRef(ref)
+			if match(arena[off : off+length]) {
+				matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
+				matchCount++
+				singleCode = uint32(d)
+			}
+		}
+		return columnbatch.FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
+	}
+	if selIn == nil {
+		for i := 0; i < col.Rows; i++ {
+			if !col.IsNull(i) && match(col.Bytes(i)) {
+				out = append(out, uint16(i))
+			}
+		}
+		return out
+	}
+	for _, r := range selIn {
+		if i := int(r); !col.IsNull(i) && match(col.Bytes(i)) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func filterBytesCmp(op Op, col *columnbatch.Column, target []byte, selIn, selOut []uint16) []uint16 {
 	out := selOut[:0]
 	if col == nil || col.Rows == 0 {
@@ -353,43 +387,7 @@ func filterBytesCmp(op Op, col *columnbatch.Column, target []byte, selIn, selOut
 			return false
 		}
 	}
-	if col.HasDict() && len(col.DictRefs) <= columnbatch.MaxDictFilterEntries &&
-		(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
-		arena := col.Arena
-		var matchBits [32]uint64
-		matchCount := 0
-		var singleCode uint32
-		for d, ref := range col.DictRefs {
-			off, length := columnbatch.UnpackRef(ref)
-			if match(arena[off : off+length]) {
-				matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
-				matchCount++
-				singleCode = uint32(d)
-			}
-		}
-		return columnbatch.FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
-	}
-	if selIn == nil {
-		for i := 0; i < col.Rows; i++ {
-			if col.IsNull(i) {
-				continue
-			}
-			if match(col.Bytes(i)) {
-				out = append(out, uint16(i))
-			}
-		}
-		return out
-	}
-	for _, r := range selIn {
-		i := int(r)
-		if col.IsNull(i) {
-			continue
-		}
-		if match(col.Bytes(i)) {
-			out = append(out, r)
-		}
-	}
-	return out
+	return filterBytesMatch(col, match, selIn, selOut)
 }
 
 func filterInt64WithFloat(op Op, col *columnbatch.Column, target float64, selIn, selOut []uint16) ([]uint16, bool) {
@@ -494,37 +492,7 @@ func filterColumnarIn(col *columnbatch.Column, lits []scalar, selIn, selOut []ui
 			}
 			return false
 		}
-		if col.HasDict() && len(col.DictRefs) <= columnbatch.MaxDictFilterEntries &&
-			(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
-			arena := col.Arena
-			var matchBits [32]uint64
-			matchCount := 0
-			var singleCode uint32
-			for d, ref := range col.DictRefs {
-				off, length := columnbatch.UnpackRef(ref)
-				if match(arena[off : off+length]) {
-					matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
-					matchCount++
-					singleCode = uint32(d)
-				}
-			}
-			return columnbatch.FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut), true
-		}
-		if selIn == nil {
-			for i := 0; i < col.Rows; i++ {
-				if !col.IsNull(i) && match(col.Bytes(i)) {
-					out = append(out, uint16(i))
-				}
-			}
-			return out, true
-		}
-		for _, r := range selIn {
-			i := int(r)
-			if !col.IsNull(i) && match(col.Bytes(i)) {
-				out = append(out, r)
-			}
-		}
-		return out, true
+		return filterBytesMatch(col, match, selIn, selOut), true
 	default:
 		return nil, false
 	}

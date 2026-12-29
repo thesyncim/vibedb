@@ -247,13 +247,17 @@ func (s *recursiveSpool) appendCell(cell Cell, cancel *CancelFlag) (recursiveCel
 		text, _ := cell.Text()
 		stored.rawOffset = len(s.data)
 		stored.storeFlags |= recursiveCellHasRaw
-		var escaped bool
-		var err error
-		s.data, escaped, err = appendRecursiveJSONString(s.data, text, cancel)
+		need, escaped, err := relationEncodedStringBytesCancelable(text, cancel)
 		if err != nil {
 			return recursiveCell{}, err
 		}
-		stored.rawLength = len(s.data) - stored.rawOffset
+		s.data = growByteSlice(s.data, need)
+		written, _, err := encodeJSONStringEscaped(s.data[stored.rawOffset:stored.rawOffset+need], text, cancel)
+		if err != nil {
+			return recursiveCell{}, err
+		}
+		stored.rawLength = written
+		s.data = s.data[:stored.rawOffset+written]
 		if escaped {
 			stored.textOffset = len(s.data)
 			stored.textLength = len(text)
@@ -264,49 +268,6 @@ func (s *recursiveSpool) appendCell(cell Cell, cancel *CancelFlag) (recursiveCel
 	default:
 		return recursiveCell{}, ErrRecursiveConfig
 	}
-}
-
-func appendRecursiveJSONString(
-	dst []byte,
-	text string,
-	cancel *CancelFlag,
-) ([]byte, bool, error) {
-	dst = append(dst, '"')
-	escaped := false
-	const hex = "0123456789abcdef"
-	for i := 0; i < len(text); i++ {
-		if err := cancel.checkpoint(i); err != nil {
-			return dst, escaped, err
-		}
-		switch b := text[i]; b {
-		case '"', '\\':
-			dst = append(dst, '\\', b)
-			escaped = true
-		case '\b':
-			dst = append(dst, '\\', 'b')
-			escaped = true
-		case '\f':
-			dst = append(dst, '\\', 'f')
-			escaped = true
-		case '\n':
-			dst = append(dst, '\\', 'n')
-			escaped = true
-		case '\r':
-			dst = append(dst, '\\', 'r')
-			escaped = true
-		case '\t':
-			dst = append(dst, '\\', 't')
-			escaped = true
-		default:
-			if b < 0x20 {
-				dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0xf])
-				escaped = true
-			} else {
-				dst = append(dst, b)
-			}
-		}
-	}
-	return append(dst, '"'), escaped, cancel.err()
 }
 
 func (s *recursiveSpool) rollbackLastRow() {
@@ -396,12 +357,26 @@ func (s *recursiveSpool) stored(row, column int) recursiveCell {
 	return s.cells[row*s.columns+column]
 }
 
+func (s *recursiveSpool) rawAt(stored recursiveCell) []byte {
+	if stored.storeFlags&recursiveCellHasRaw == 0 {
+		return nil
+	}
+	return s.data[stored.rawOffset : stored.rawOffset+stored.rawLength : stored.rawOffset+stored.rawLength]
+}
+
+func (s *recursiveSpool) textAt(stored recursiveCell, raw []byte) string {
+	if stored.storeFlags&recursiveCellHasText != 0 {
+		return byteview.String(s.data[stored.textOffset : stored.textOffset+stored.textLength : stored.textOffset+stored.textLength])
+	}
+	if len(raw) >= 2 {
+		return byteview.String(raw[1 : len(raw)-1 : len(raw)-1])
+	}
+	return ""
+}
+
 func (s *recursiveSpool) cell(row, column int) Cell {
 	stored := s.stored(row, column)
-	raw := []byte(nil)
-	if stored.storeFlags&recursiveCellHasRaw != 0 {
-		raw = s.data[stored.rawOffset : stored.rawOffset+stored.rawLength : stored.rawOffset+stored.rawLength]
-	}
+	raw := s.rawAt(stored)
 	switch stored.kind {
 	case TypeNull:
 		if stored.cellFlags&cellMissing != 0 {
@@ -420,19 +395,9 @@ func (s *recursiveSpool) cell(row, column int) Cell {
 		}
 		return Cell{kind: TypeBool, flag: stored.cellFlags & cellTrue, raw: raw}
 	case TypeNumber:
-		return Cell{
-			kind: TypeNumber, flag: stored.cellFlags, word: stored.word, raw: raw,
-		}
+		return Cell{kind: TypeNumber, flag: stored.cellFlags, word: stored.word, raw: raw}
 	case TypeString:
-		text := ""
-		if stored.storeFlags&recursiveCellHasText != 0 {
-			text = byteview.String(
-				s.data[stored.textOffset : stored.textOffset+stored.textLength : stored.textOffset+stored.textLength],
-			)
-		} else if len(raw) >= 2 {
-			text = byteview.String(raw[1 : len(raw)-1 : len(raw)-1])
-		}
-		return Cell{kind: TypeString, text: text, raw: raw}
+		return Cell{kind: TypeString, text: s.textAt(stored, raw), raw: raw}
 	default:
 		return Cell{kind: TypeJSON, raw: raw}
 	}
@@ -440,10 +405,7 @@ func (s *recursiveSpool) cell(row, column int) Cell {
 
 func (s *recursiveSpool) scalar(row, column int) scalar {
 	stored := s.stored(row, column)
-	raw := []byte(nil)
-	if stored.storeFlags&recursiveCellHasRaw != 0 {
-		raw = s.data[stored.rawOffset : stored.rawOffset+stored.rawLength : stored.rawOffset+stored.rawLength]
-	}
+	raw := s.rawAt(stored)
 	switch stored.kind {
 	case TypeNull:
 		if stored.cellFlags&cellMissing != 0 {
@@ -456,21 +418,9 @@ func (s *recursiveSpool) scalar(row, column int) scalar {
 	case TypeBool:
 		return scalar{kind: kindBool, bval: stored.cellFlags&cellTrue != 0, raw: raw}
 	case TypeNumber:
-		return scalar{
-			kind: kindNumber, num: raw, raw: raw,
-			isInt: stored.cellFlags&cellInteger != 0,
-			ival:  int64(stored.word),
-		}
+		return scalar{kind: kindNumber, num: raw, raw: raw, isInt: stored.cellFlags&cellInteger != 0, ival: int64(stored.word)}
 	case TypeString:
-		text := ""
-		if stored.storeFlags&recursiveCellHasText != 0 {
-			text = byteview.String(
-				s.data[stored.textOffset : stored.textOffset+stored.textLength : stored.textOffset+stored.textLength],
-			)
-		} else if len(raw) >= 2 {
-			text = byteview.String(raw[1 : len(raw)-1 : len(raw)-1])
-		}
-		return scalar{kind: kindString, sval: text, raw: raw}
+		return scalar{kind: kindString, sval: s.textAt(stored, raw), raw: raw}
 	default:
 		return scalar{kind: kindContainer, raw: raw}
 	}

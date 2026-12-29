@@ -199,35 +199,31 @@ func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog heapCa
 // recursing into join and mark inner plans with theirs. indexes parallels
 // queries: the generation-pinned build each slot parsed against, retained
 // for index-pruned candidate masks.
-func (p *plan) bindMatchTree(snapshot store.Snapshot, catalog heapCatalog, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
-	if err := p.where.bindMatches(p, snapshot, queries, indexes, shards, patterns); err != nil {
-		return err
-	}
+func (p *plan) bindMatchSubplans(bind func(collection string, inner *plan) error) error {
 	for i := range p.joins {
-		inner, ok := catalog.Table(p.joins[i].collection)
-		if !ok {
-			return fmt.Errorf(
-				"query: join: table %q is not in the database snapshot",
-				p.joins[i].collection,
-			)
-		}
-		if err := p.joins[i].inner.bindMatchTree(inner, catalog, queries, indexes, shards, patterns); err != nil {
+		if err := bind(p.joins[i].collection, p.joins[i].inner); err != nil {
 			return err
 		}
 	}
 	for i := range p.marks {
-		inner, ok := catalog.Table(p.marks[i].collection)
-		if !ok {
-			return fmt.Errorf(
-				"query: correlated subquery: table %q is not in the database snapshot",
-				p.marks[i].collection,
-			)
-		}
-		if err := p.marks[i].inner.bindMatchTree(inner, catalog, queries, indexes, shards, patterns); err != nil {
+		if err := bind(p.marks[i].collection, p.marks[i].inner); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (p *plan) bindMatchTree(snapshot store.Snapshot, catalog heapCatalog, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
+	if err := p.where.bindMatches(p, snapshot, queries, indexes, shards, patterns); err != nil {
+		return err
+	}
+	return p.bindMatchSubplans(func(collection string, inner *plan) error {
+		snap, ok := catalog.Table(collection)
+		if !ok {
+			return fmt.Errorf("query: table %q is not in the database snapshot", collection)
+		}
+		return inner.bindMatchTree(snap, catalog, queries, indexes, shards, patterns)
+	})
 }
 
 // bindMatches resolves every ==> node under pd: the canonical index path

@@ -65,15 +65,18 @@ func (p *plan) runDirectFileIndexedCount(
 	if !exact {
 		return directFileIndexStats{}, false, nil
 	}
+	makeStats := func(rows uint64, chunks int) directFileIndexStats {
+		return directFileIndexStats{
+			rows: rows, rechecks: rechecks, certificates: certificates,
+			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
+			chunks: chunks, bounded: true,
+		}
+	}
 	var rows uint64
 	chunks := 0
 	for i, mask := range masks {
 		if err := e.Options.Cancel.checkpoint(i); err != nil {
-			return directFileIndexStats{
-				rows: rows, rechecks: rechecks, certificates: certificates,
-				lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
-				chunks: chunks, bounded: true,
-			}, true, err
+			return makeStats(rows, chunks), true, err
 		}
 		count := bits.OnesCount64(mask.Bits)
 		if count == 0 {
@@ -83,11 +86,7 @@ func (p *plan) runDirectFileIndexedCount(
 		chunks++
 	}
 	if rows > uint64(^uint(0)>>1) {
-		return directFileIndexStats{
-			rows: rows, rechecks: rechecks, certificates: certificates,
-			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
-			chunks: chunks, bounded: true,
-		}, true, store.ErrTooLarge
+		return makeStats(rows, chunks), true, store.ErrTooLarge
 	}
 	e.file.accs = resize(e.file.accs, len(p.columns))
 	resetAggs(e.file.accs)
@@ -95,24 +94,12 @@ func (p *plan) runDirectFileIndexedCount(
 		e.file.accs[i].count = int(rows)
 	}
 	if err := e.Result.prepare(p, 1); err != nil {
-		return directFileIndexStats{
-			rows: rows, rechecks: rechecks, certificates: certificates,
-			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
-			chunks: chunks, bounded: true,
-		}, true, err
+		return makeStats(rows, chunks), true, err
 	}
 	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
-		return directFileIndexStats{
-			rows: rows, rechecks: rechecks, certificates: certificates,
-			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
-			chunks: chunks, bounded: true,
-		}, true, err
+		return makeStats(rows, chunks), true, err
 	}
-	return directFileIndexStats{
-		rows: rows, rechecks: rechecks, certificates: certificates,
-		lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
-		chunks: chunks, bounded: true,
-	}, true, nil
+	return makeStats(rows, chunks), true, nil
 }
 
 // runDirectFileAggregate recognizes unfiltered COUNT(*).
@@ -167,17 +154,30 @@ func durableIntegerOrder(op Op) (durable.IntegerOrder, bool) {
 }
 
 func (e *Exec) packedFilterReader(snapshot *durable.Snapshot) (*tableaccess.DurableReader, tableaccess.PackedFilterReader) {
-	if len(e.file.spans) < 1 {
-		e.file.spans = resize(e.file.spans, 1)
-	}
-	r := e.file.spans[0]
-	if r == nil {
-		r = &fileSpanReader{reader: tableaccess.NewDurableReader(nil), resume: make(chan bool, 1)}
-		r.sink = r.reduce
-		e.file.spans[0] = r
-	}
+	r := (*plan)(nil).fileSpanReader0(e)
 	r.reader.Reset(snapshot)
 	return r.reader, r.reader
+}
+
+func (p *plan) fillExtremaAccs(e *Exec, found bool, minVal, maxVal int64) error {
+	e.file.accs = resize(e.file.accs, len(p.columns))
+	resetAggs(e.file.accs)
+	if !found {
+		return nil
+	}
+	for i, col := range p.columns {
+		if err := e.file.accs[i].lease.reserve(&e.Workspace.aggregateBudget, aggregateAccBaseBytes); err != nil {
+			return err
+		}
+		v := minVal
+		if col.agg == aggMax {
+			v = maxVal
+		}
+		e.file.accs[i].flags = aggFlagInlineExtreme
+		e.file.accs[i].smallCoeff = v
+		e.file.accs[i].numN = 1
+	}
+	return nil
 }
 
 // tryRunFastColumnFilterPacked executes single-column COUNT(*) predicates
@@ -225,22 +225,8 @@ func (p *plan) tryRunFastColumnFilterPacked(
 				res.Scanned, snapshot.Len(),
 			)
 		}
-		e.file.accs = resize(e.file.accs, len(p.columns))
-		resetAggs(e.file.accs)
-		for i, col := range p.columns {
-			if !res.Found {
-				continue
-			}
-			if err := e.file.accs[i].lease.reserve(&e.Workspace.aggregateBudget, aggregateAccBaseBytes); err != nil {
-				return stats, true, err
-			}
-			v := res.Min
-			if col.agg == aggMax {
-				v = res.Max
-			}
-			e.file.accs[i].flags = aggFlagInlineExtreme
-			e.file.accs[i].smallCoeff = v
-			e.file.accs[i].numN = 1
+		if err := p.fillExtremaAccs(e, res.Found, res.Min, res.Max); err != nil {
+			return stats, true, err
 		}
 		if err := e.Result.prepare(p, 1); err != nil {
 			return stats, true, err
@@ -253,8 +239,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 		stats.CoveringColumns = 1
 		return stats, true, nil
 	}
-	if path, lower, upper, upperUnbounded, ok := p.scalarCountIntegerIntervalPath(); ok {
-		storagePath := path.indexPath()
+	runPackedCount := func(storagePath string, run func(pr tableaccess.PackedFilterReader) (tableaccess.PackedFilterResult, error), label string) (ExecStats, bool, error) {
 		if storagePath == "" || storagePath == "/" {
 			return stats, false, nil
 		}
@@ -264,14 +249,8 @@ func (p *plan) tryRunFastColumnFilterPacked(
 		if snapshot.Len() > uint64(^uint(0)>>1) {
 			return stats, true, store.ErrTooLarge
 		}
-		filter, err := e.file.tokenIntegerIntervalFilterFor(storagePath, durable.IntegerInterval{
-			Lower: lower, Upper: upper, UpperUnbounded: upperUnbounded,
-		})
-		if err != nil {
-			return stats, true, err
-		}
 		dr, pr := e.packedFilterReader(snapshot)
-		res, err := pr.CountIntegerInterval(filter)
+		res, err := run(pr)
 		dr.Reset(nil)
 		if err != nil {
 			return stats, true, err
@@ -279,13 +258,25 @@ func (p *plan) tryRunFastColumnFilterPacked(
 		if !res.Supported {
 			return stats, false, nil
 		}
-		if res.Scanned != int(snapshot.Len()) || res.Matched < 0 || res.Matched > res.Scanned {
+		if res.Scanned != int(snapshot.Len()) || res.Matched < 0 || res.Matched > res.Scanned || res.Fallback < 0 || res.Fallback > res.Scanned {
 			return stats, true, fmt.Errorf(
-				"query: durable integer interval filter returned invalid progress: scanned=%d matched=%d rows=%d",
-				res.Scanned, res.Matched, snapshot.Len(),
+				"query: durable %s returned invalid progress: scanned=%d fallback=%d matched=%d rows=%d",
+				label, res.Scanned, res.Fallback, res.Matched, snapshot.Len(),
 			)
 		}
 		return p.finishPackedCount(e, stats, res)
+	}
+	if path, lower, upper, upperUnbounded, ok := p.scalarCountIntegerIntervalPath(); ok {
+		storagePath := path.indexPath()
+		return runPackedCount(storagePath, func(pr tableaccess.PackedFilterReader) (tableaccess.PackedFilterResult, error) {
+			filter, err := e.file.tokenIntegerIntervalFilterFor(storagePath, durable.IntegerInterval{
+				Lower: lower, Upper: upper, UpperUnbounded: upperUnbounded,
+			})
+			if err != nil {
+				return tableaccess.PackedFilterResult{}, err
+			}
+			return pr.CountIntegerInterval(filter)
+		}, "integer interval filter")
 	}
 	if path, lit, queryOp, ok := p.scalarCountIntegerOrderPath(); ok {
 		op, ok := durableIntegerOrder(queryOp)
@@ -293,65 +284,24 @@ func (p *plan) tryRunFastColumnFilterPacked(
 			return stats, false, nil
 		}
 		storagePath := path.indexPath()
-		if storagePath == "" || storagePath == "/" {
-			return stats, false, nil
-		}
-		if p.hasLimit && p.limit == 0 {
-			return stats, true, e.Result.prepare(p, 0)
-		}
-		if snapshot.Len() > uint64(^uint(0)>>1) {
-			return stats, true, store.ErrTooLarge
-		}
-		filter, err := e.file.tokenIntegerOrderFilterFor(storagePath, lit.ival, op)
-		if err != nil {
-			return stats, true, err
-		}
-		dr, pr := e.packedFilterReader(snapshot)
-		res, err := pr.CountIntegerOrder(filter)
-		dr.Reset(nil)
-		if err != nil {
-			return stats, true, err
-		}
-		if !res.Supported {
-			return stats, false, nil
-		}
-		if res.Scanned != int(snapshot.Len()) || res.Matched < 0 || res.Matched > res.Scanned {
-			return stats, true, fmt.Errorf(
-				"query: durable integer filter returned invalid progress: scanned=%d matched=%d rows=%d",
-				res.Scanned, res.Matched, snapshot.Len(),
-			)
-		}
-		return p.finishPackedCount(e, stats, res)
+		return runPackedCount(storagePath, func(pr tableaccess.PackedFilterReader) (tableaccess.PackedFilterResult, error) {
+			filter, err := e.file.tokenIntegerOrderFilterFor(storagePath, lit.ival, op)
+			if err != nil {
+				return tableaccess.PackedFilterResult{}, err
+			}
+			return pr.CountIntegerOrder(filter)
+		}, "integer filter")
 	}
 	if path, lit, ok := p.scalarCountEqualityPath(); ok &&
 		(lit.kind == kindString || lit.kind == kindBool || lit.kind == kindNumber) {
-		if p.hasLimit && p.limit == 0 {
-			return stats, true, e.Result.prepare(p, 0)
-		}
-		if snapshot.Len() > uint64(^uint(0)>>1) {
-			return stats, true, store.ErrTooLarge
-		}
-		filter, err := e.file.tokenEqFilterFor(path.indexPath(), p.where.needle.Src)
-		if err != nil {
-			return stats, true, err
-		}
-		dr, pr := e.packedFilterReader(snapshot)
-		res, err := pr.CountEq(filter)
-		dr.Reset(nil)
-		if err != nil {
-			return stats, true, err
-		}
-		if !res.Supported {
-			return stats, false, nil
-		}
-		if res.Scanned != int(snapshot.Len()) || res.Fallback < 0 || res.Fallback > res.Scanned ||
-			res.Matched < 0 || res.Matched > res.Scanned {
-			return stats, true, fmt.Errorf(
-				"query: durable token filter returned invalid progress: scanned=%d fallback=%d matched=%d rows=%d",
-				res.Scanned, res.Fallback, res.Matched, snapshot.Len(),
-			)
-		}
-		return p.finishPackedCount(e, stats, res)
+		storagePath := path.indexPath()
+		return runPackedCount(storagePath, func(pr tableaccess.PackedFilterReader) (tableaccess.PackedFilterResult, error) {
+			filter, err := e.file.tokenEqFilterFor(storagePath, p.where.needle.Src)
+			if err != nil {
+				return tableaccess.PackedFilterResult{}, err
+			}
+			return pr.CountEq(filter)
+		}, "token filter")
 	}
 	return stats, false, nil
 }
@@ -711,25 +661,9 @@ func (p *plan) tryRunFastColumnFilter(
 	if !ok {
 		return Result{}, ExecStats{}, false, nil
 	}
-	if len(e.file.spans) < 1 {
-		e.file.spans = resize(e.file.spans, 1)
-	}
-	r := e.file.spans[0]
-	if r == nil {
-		r = &fileSpanReader{reader: tableaccess.NewDurableReader(nil), resume: make(chan bool, 1)}
-		r.sink = r.reduce
-		e.file.spans[0] = r
-	}
 	f := &e.file.fastFilter
 	f.reset(fp)
-	r.cancel.flag = e.Options.Cancel
-	r.reader.Reset(snapshot)
-	r.reader.Narrow.Skip = skipFilter
-	r.reader.MaxBytes = int(n.batchBytes)
-	err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, f.sink)
-	r.reader.Reset(nil)
-	r.reader.Narrow.Skip = nil
-	r.cancel.flag = nil
+	err := p.scanFileVecSpan(e, snapshot, columns, skipFilter, n, f.sink)
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
@@ -739,26 +673,14 @@ func (p *plan) tryRunFastColumnFilter(
 	if err := e.Workspace.cancel.err(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
-	e.file.accs = resize(e.file.accs, len(p.columns))
-	resetAggs(e.file.accs)
 	if fp.kind == fastFilterExtrema {
-		for i, col := range p.columns {
-			if !f.found {
-				continue
-			}
-			if err := e.file.accs[i].lease.reserve(&e.Workspace.aggregateBudget, aggregateAccBaseBytes); err != nil {
-				return Result{}, ExecStats{}, true, err
-			}
-			v := f.minVal
-			if col.agg == aggMax {
-				v = f.maxVal
-			}
-			e.file.accs[i].flags = aggFlagInlineExtreme
-			e.file.accs[i].smallCoeff = v
-			e.file.accs[i].numN = 1
+		if err := p.fillExtremaAccs(e, f.found, f.minVal, f.maxVal); err != nil {
+			return Result{}, ExecStats{}, true, err
 		}
 		stats.CoveringColumns = 1
 	} else {
+		e.file.accs = resize(e.file.accs, len(p.columns))
+		resetAggs(e.file.accs)
 		for i := range e.file.accs {
 			e.file.accs[i].count = int(f.matched)
 		}

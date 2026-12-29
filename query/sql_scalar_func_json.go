@@ -260,14 +260,10 @@ func (r *statementScalar) evalJSONFunc(
 			}
 			return statementScalarValue{value: scalar{kind: kindString, sval: byteview.String(cur.Bytes())}}, nil
 		}
-		curBytes := cur.Bytes()
-		if err := intermediate.reserveScalarArena(intermediateCharge, arena, int64(len(curBytes)), "scalar json_extract_path workspace"); err != nil {
+		if err := appendArenaRaw(arena, cur.Bytes(), intermediate, intermediateCharge, "scalar json_extract_path workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
-		growScalarArena(arena, len(curBytes))
-		start := len(*arena)
-		*arena = append(*arena, curBytes...)
-		return arenaJSONValueBounded(arena, start, intermediate, intermediateCharge, "scalar json_extract_path workspace")
+		return arenaJSONValueBounded(arena, len(*arena)-len(cur.Bytes()), intermediate, intermediateCharge, "scalar json_extract_path workspace")
 	case "json_strip_nulls", "jsonb_strip_nulls":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
@@ -551,6 +547,27 @@ func scalarJSONSetValue(
 	return scalarJSONBytesBounded(v, arena, intermediate, charge, resource)
 }
 
+func appendArenaRaw(arena *[]byte, src []byte, intermediate *intermediateBudget, charge *int64, resource string) error {
+	if err := intermediate.reserveScalarArena(charge, arena, int64(len(src)), resource); err != nil {
+		return err
+	}
+	*arena = append(*arena, src...)
+	return nil
+}
+
+func appendJSONObjectKeyPrefix(arena *[]byte, k string, first *bool, intermediate *intermediateBudget, charge *int64, resource string) error {
+	if err := intermediate.reserveScalarArena(charge, arena, saturatedBytes(jsonStringEncodedLen(k), 2), resource); err != nil {
+		return err
+	}
+	if !*first {
+		*arena = append(*arena, ',')
+	}
+	*first = false
+	*arena = appendJSONString(*arena, k)
+	*arena = append(*arena, ':')
+	return nil
+}
+
 func appendJSONSetPath(
 	arena *[]byte,
 	target vibejson.RawValue,
@@ -563,81 +580,53 @@ func appendJSONSetPath(
 ) error {
 	const resource = "scalar jsonb_set workspace"
 	if len(path) == 0 {
-		if err := intermediate.reserveScalarArena(charge, arena, int64(len(newVal)), resource); err != nil {
-			return err
-		}
-		*arena = append(*arena, newVal...)
-		return nil
+		return appendArenaRaw(arena, newVal, intermediate, charge, resource)
 	}
 	key := path[0]
+	writeTarget := func(v vibejson.RawValue) error {
+		if len(path) == 1 {
+			return appendArenaRaw(arena, newVal, intermediate, charge, resource)
+		}
+		return appendJSONSetPath(arena, v, path[1:], newVal, createMissing, intermediate, charge, cancel)
+	}
 	switch target.Kind() {
 	case document.Object:
 		if err := intermediate.reserveScalarArena(charge, arena, 2, resource); err != nil {
 			return err
 		}
 		*arena = append(*arena, '{')
-		first := true
-		found := false
-		count := 0
+		first, found, count := true, false, 0
 		err := vibejson.EachObject(target.Bytes(), func(k string, v vibejson.RawValue) error {
 			if err := cancel.checkpoint(count); err != nil {
 				return err
 			}
 			count++
-			keyBytes := saturatedBytes(jsonStringEncodedLen(k), 2)
-			if err := intermediate.reserveScalarArena(charge, arena, keyBytes, resource); err != nil {
+			if err := appendJSONObjectKeyPrefix(arena, k, &first, intermediate, charge, resource); err != nil {
 				return err
 			}
-			if !first {
-				*arena = append(*arena, ',')
-			}
-			first = false
-			*arena = appendJSONString(*arena, k)
-			*arena = append(*arena, ':')
 			if k == key {
 				found = true
-				if len(path) == 1 {
-					if err := intermediate.reserveScalarArena(charge, arena, int64(len(newVal)), resource); err != nil {
-						return err
-					}
-					*arena = append(*arena, newVal...)
-					return nil
-				}
-				return appendJSONSetPath(arena, v, path[1:], newVal, createMissing, intermediate, charge, cancel)
+				return writeTarget(v)
 			}
-			vb := v.Bytes()
-			if err := intermediate.reserveScalarArena(charge, arena, int64(len(vb)), resource); err != nil {
-				return err
-			}
-			*arena = append(*arena, vb...)
-			return nil
+			return appendArenaRaw(arena, v.Bytes(), intermediate, charge, resource)
 		})
 		if err != nil {
 			return err
 		}
 		if !found && createMissing && len(path) == 1 {
-			add := saturatedBytes(saturatedBytes(jsonStringEncodedLen(key), 2), int64(len(newVal)))
-			if err := intermediate.reserveScalarArena(charge, arena, add, resource); err != nil {
+			if err := appendJSONObjectKeyPrefix(arena, key, &first, intermediate, charge, resource); err != nil {
 				return err
 			}
-			if !first {
-				*arena = append(*arena, ',')
+			if err := appendArenaRaw(arena, newVal, intermediate, charge, resource); err != nil {
+				return err
 			}
-			*arena = appendJSONString(*arena, key)
-			*arena = append(*arena, ':')
-			*arena = append(*arena, newVal...)
 		}
 		*arena = append(*arena, '}')
 		return nil
 	case document.Array:
 		idx, ok := parseASCIIInt(key)
 		if !ok {
-			tb := target.Bytes()
-			if err := intermediate.reserveScalarArena(charge, arena, int64(len(tb)), resource); err != nil {
-				return err
-			}
-			*arena = append(*arena, tb...)
-			return nil
+			return appendArenaRaw(arena, target.Bytes(), intermediate, charge, resource)
 		}
 		arrLen := 0
 		if err := vibejson.EachArray(target.Bytes(), func(_ int, _ vibejson.RawValue) error {
@@ -649,93 +638,60 @@ func appendJSONSetPath(
 		if idx < 0 {
 			idx = arrLen + idx
 		}
-		if idx < 0 || idx >= arrLen {
-			if !createMissing || len(path) != 1 {
-				tb := target.Bytes()
-				if err := intermediate.reserveScalarArena(charge, arena, int64(len(tb)), resource); err != nil {
-					return err
-				}
-				*arena = append(*arena, tb...)
-				return nil
-			}
-			if err := intermediate.reserveScalarArena(charge, arena, saturatedBytes(int64(len(newVal)), 3), resource); err != nil {
-				return err
-			}
-			*arena = append(*arena, '[')
-			first := true
-			if idx < 0 {
-				*arena = append(*arena, newVal...)
-				first = false
-			}
-			if err := vibejson.EachArray(target.Bytes(), func(i int, v vibejson.RawValue) error {
-				if err := cancel.checkpoint(i); err != nil {
-					return err
-				}
-				vb := v.Bytes()
-				if err := intermediate.reserveScalarArena(charge, arena, saturatedBytes(int64(len(vb)), 1), resource); err != nil {
-					return err
-				}
-				if !first {
-					*arena = append(*arena, ',')
-				}
-				first = false
-				*arena = append(*arena, vb...)
-				return nil
-			}); err != nil {
-				return err
-			}
-			if idx >= arrLen {
-				if !first {
-					*arena = append(*arena, ',')
-				}
-				*arena = append(*arena, newVal...)
-			}
-			*arena = append(*arena, ']')
-			return nil
+		outOfBounds := idx < 0 || idx >= arrLen
+		if outOfBounds && (!createMissing || len(path) != 1) {
+			return appendArenaRaw(arena, target.Bytes(), intermediate, charge, resource)
 		}
 		if err := intermediate.reserveScalarArena(charge, arena, 2, resource); err != nil {
 			return err
 		}
 		*arena = append(*arena, '[')
-		err := vibejson.EachArray(target.Bytes(), func(i int, v vibejson.RawValue) error {
+		first := true
+		emitSep := func() error {
+			if first {
+				first = false
+				return nil
+			}
+			if err := intermediate.reserveScalarArena(charge, arena, 1, resource); err != nil {
+				return err
+			}
+			*arena = append(*arena, ',')
+			return nil
+		}
+		if outOfBounds && idx < 0 {
+			if err := emitSep(); err != nil {
+				return err
+			}
+			if err := appendArenaRaw(arena, newVal, intermediate, charge, resource); err != nil {
+				return err
+			}
+		}
+		if err := vibejson.EachArray(target.Bytes(), func(i int, v vibejson.RawValue) error {
 			if err := cancel.checkpoint(i); err != nil {
 				return err
 			}
-			if i > 0 {
-				if err := intermediate.reserveScalarArena(charge, arena, 1, resource); err != nil {
-					return err
-				}
-				*arena = append(*arena, ',')
-			}
-			if i == idx {
-				if len(path) == 1 {
-					if err := intermediate.reserveScalarArena(charge, arena, int64(len(newVal)), resource); err != nil {
-						return err
-					}
-					*arena = append(*arena, newVal...)
-					return nil
-				}
-				return appendJSONSetPath(arena, v, path[1:], newVal, createMissing, intermediate, charge, cancel)
-			}
-			vb := v.Bytes()
-			if err := intermediate.reserveScalarArena(charge, arena, int64(len(vb)), resource); err != nil {
+			if err := emitSep(); err != nil {
 				return err
 			}
-			*arena = append(*arena, vb...)
-			return nil
-		})
-		if err != nil {
+			if !outOfBounds && i == idx {
+				return writeTarget(v)
+			}
+			return appendArenaRaw(arena, v.Bytes(), intermediate, charge, resource)
+		}); err != nil {
 			return err
+		}
+		if outOfBounds && idx >= arrLen {
+			if err := emitSep(); err != nil {
+				return err
+			}
+			if err := appendArenaRaw(arena, newVal, intermediate, charge, resource); err != nil {
+				return err
+			}
 		}
 		*arena = append(*arena, ']')
 		return nil
 	default:
-		tb := target.Bytes()
-		if err := intermediate.reserveScalarArena(charge, arena, int64(len(tb)), resource); err != nil {
-			return err
-		}
-		*arena = append(*arena, tb...)
-		return nil
+		return appendArenaRaw(arena, target.Bytes(), intermediate, charge, resource)
 	}
 }
 
@@ -753,8 +709,7 @@ func appendStripJSONNulls(
 			return err
 		}
 		*arena = append(*arena, '{')
-		first := true
-		count := 0
+		first, count := true, 0
 		err := vibejson.EachObject(raw.Bytes(), func(k string, v vibejson.RawValue) error {
 			if err := cancel.checkpoint(count); err != nil {
 				return err
@@ -763,16 +718,9 @@ func appendStripJSONNulls(
 			if v.IsNull() {
 				return nil
 			}
-			add := saturatedBytes(jsonStringEncodedLen(k), 2)
-			if err := intermediate.reserveScalarArena(charge, arena, add, resource); err != nil {
+			if err := appendJSONObjectKeyPrefix(arena, k, &first, intermediate, charge, resource); err != nil {
 				return err
 			}
-			if !first {
-				*arena = append(*arena, ',')
-			}
-			first = false
-			*arena = appendJSONString(*arena, k)
-			*arena = append(*arena, ':')
 			return appendStripJSONNulls(arena, v, intermediate, charge, cancel)
 		})
 		if err != nil {
@@ -803,12 +751,7 @@ func appendStripJSONNulls(
 		*arena = append(*arena, ']')
 		return nil
 	default:
-		rb := raw.Bytes()
-		if err := intermediate.reserveScalarArena(charge, arena, int64(len(rb)), resource); err != nil {
-			return err
-		}
-		*arena = append(*arena, rb...)
-		return nil
+		return appendArenaRaw(arena, raw.Bytes(), intermediate, charge, resource)
 	}
 }
 

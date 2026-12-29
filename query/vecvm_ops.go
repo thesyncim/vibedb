@@ -226,48 +226,10 @@ func vecFilterCmpI64Sel(op VecCmpOp, col []int64, nulls []uint64, offset int, ta
 	k := 0
 	if selIn != nil {
 		if nulls == nil {
-			switch op {
-			case VecCmpGT:
-				for _, r := range selIn {
-					if col[r] > target {
-						out[k] = r
-						k++
-					}
-				}
-			case VecCmpGE:
-				for _, r := range selIn {
-					if col[r] >= target {
-						out[k] = r
-						k++
-					}
-				}
-			case VecCmpLT:
-				for _, r := range selIn {
-					if col[r] < target {
-						out[k] = r
-						k++
-					}
-				}
-			case VecCmpLE:
-				for _, r := range selIn {
-					if col[r] <= target {
-						out[k] = r
-						k++
-					}
-				}
-			case VecCmpEQ:
-				for _, r := range selIn {
-					if col[r] == target {
-						out[k] = r
-						k++
-					}
-				}
-			case VecCmpNE:
-				for _, r := range selIn {
-					if col[r] != target {
-						out[k] = r
-						k++
-					}
+			for _, r := range selIn {
+				if vecCmpI64(op, col[r], target) {
+					out[k] = r
+					k++
 				}
 			}
 			return k
@@ -280,58 +242,14 @@ func vecFilterCmpI64Sel(op VecCmpOp, col []int64, nulls []uint64, offset int, ta
 		}
 		return k
 	}
-
 	if nulls == nil {
 		i := 0
-		switch op {
-		case VecCmpGT:
-			for ; i+8 <= n; i += 8 {
-				m := vecBoolU64(col[i] > target) | (vecBoolU64(col[i+1] > target) << 1) |
-					(vecBoolU64(col[i+2] > target) << 2) | (vecBoolU64(col[i+3] > target) << 3) |
-					(vecBoolU64(col[i+4] > target) << 4) | (vecBoolU64(col[i+5] > target) << 5) |
-					(vecBoolU64(col[i+6] > target) << 6) | (vecBoolU64(col[i+7] > target) << 7)
-				k = vecEmitMask8(out, k, i, m)
-			}
-		case VecCmpGE:
-			for ; i+8 <= n; i += 8 {
-				m := vecBoolU64(col[i] >= target) | (vecBoolU64(col[i+1] >= target) << 1) |
-					(vecBoolU64(col[i+2] >= target) << 2) | (vecBoolU64(col[i+3] >= target) << 3) |
-					(vecBoolU64(col[i+4] >= target) << 4) | (vecBoolU64(col[i+5] >= target) << 5) |
-					(vecBoolU64(col[i+6] >= target) << 6) | (vecBoolU64(col[i+7] >= target) << 7)
-				k = vecEmitMask8(out, k, i, m)
-			}
-		case VecCmpLT:
-			for ; i+8 <= n; i += 8 {
-				m := vecBoolU64(col[i] < target) | (vecBoolU64(col[i+1] < target) << 1) |
-					(vecBoolU64(col[i+2] < target) << 2) | (vecBoolU64(col[i+3] < target) << 3) |
-					(vecBoolU64(col[i+4] < target) << 4) | (vecBoolU64(col[i+5] < target) << 5) |
-					(vecBoolU64(col[i+6] < target) << 6) | (vecBoolU64(col[i+7] < target) << 7)
-				k = vecEmitMask8(out, k, i, m)
-			}
-		case VecCmpLE:
-			for ; i+8 <= n; i += 8 {
-				m := vecBoolU64(col[i] <= target) | (vecBoolU64(col[i+1] <= target) << 1) |
-					(vecBoolU64(col[i+2] <= target) << 2) | (vecBoolU64(col[i+3] <= target) << 3) |
-					(vecBoolU64(col[i+4] <= target) << 4) | (vecBoolU64(col[i+5] <= target) << 5) |
-					(vecBoolU64(col[i+6] <= target) << 6) | (vecBoolU64(col[i+7] <= target) << 7)
-				k = vecEmitMask8(out, k, i, m)
-			}
-		case VecCmpEQ:
-			for ; i+8 <= n; i += 8 {
-				m := vecBoolU64(col[i] == target) | (vecBoolU64(col[i+1] == target) << 1) |
-					(vecBoolU64(col[i+2] == target) << 2) | (vecBoolU64(col[i+3] == target) << 3) |
-					(vecBoolU64(col[i+4] == target) << 4) | (vecBoolU64(col[i+5] == target) << 5) |
-					(vecBoolU64(col[i+6] == target) << 6) | (vecBoolU64(col[i+7] == target) << 7)
-				k = vecEmitMask8(out, k, i, m)
-			}
-		case VecCmpNE:
-			for ; i+8 <= n; i += 8 {
-				m := vecBoolU64(col[i] != target) | (vecBoolU64(col[i+1] != target) << 1) |
-					(vecBoolU64(col[i+2] != target) << 2) | (vecBoolU64(col[i+3] != target) << 3) |
-					(vecBoolU64(col[i+4] != target) << 4) | (vecBoolU64(col[i+5] != target) << 5) |
-					(vecBoolU64(col[i+6] != target) << 6) | (vecBoolU64(col[i+7] != target) << 7)
-				k = vecEmitMask8(out, k, i, m)
-			}
+		for ; i+8 <= n; i += 8 {
+			m := vecBoolU64(vecCmpI64(op, col[i], target)) | (vecBoolU64(vecCmpI64(op, col[i+1], target)) << 1) |
+				(vecBoolU64(vecCmpI64(op, col[i+2], target)) << 2) | (vecBoolU64(vecCmpI64(op, col[i+3], target)) << 3) |
+				(vecBoolU64(vecCmpI64(op, col[i+4], target)) << 4) | (vecBoolU64(vecCmpI64(op, col[i+5], target)) << 5) |
+				(vecBoolU64(vecCmpI64(op, col[i+6], target)) << 6) | (vecBoolU64(vecCmpI64(op, col[i+7], target)) << 7)
+			k = vecEmitMask8(out, k, i, m)
 		}
 		for ; i < n; i++ {
 			if vecCmpI64(op, col[i], target) {
@@ -341,7 +259,6 @@ func vecFilterCmpI64Sel(op VecCmpOp, col []int64, nulls []uint64, offset int, ta
 		}
 		return k
 	}
-
 	for i := range n {
 		if !vecIsNull(nulls, offset+i) && vecCmpI64(op, col[i], target) {
 			out[k] = uint16(i)
@@ -454,48 +371,10 @@ func vecFilterAndSumI64(op VecCmpOp, fcol, scol []int64, fnulls, snulls []uint64
 	fcol, scol = fcol[:n], scol[:n]
 	if selIn != nil {
 		if fnulls == nil && snulls == nil {
-			switch op {
-			case VecCmpGT:
-				for _, r := range selIn {
-					if fcol[r] > target {
-						sum += scol[r]
-						count++
-					}
-				}
-			case VecCmpGE:
-				for _, r := range selIn {
-					if fcol[r] >= target {
-						sum += scol[r]
-						count++
-					}
-				}
-			case VecCmpLT:
-				for _, r := range selIn {
-					if fcol[r] < target {
-						sum += scol[r]
-						count++
-					}
-				}
-			case VecCmpLE:
-				for _, r := range selIn {
-					if fcol[r] <= target {
-						sum += scol[r]
-						count++
-					}
-				}
-			case VecCmpEQ:
-				for _, r := range selIn {
-					if fcol[r] == target {
-						sum += scol[r]
-						count++
-					}
-				}
-			case VecCmpNE:
-				for _, r := range selIn {
-					if fcol[r] != target {
-						sum += scol[r]
-						count++
-					}
+			for _, r := range selIn {
+				if vecCmpI64(op, fcol[r], target) {
+					sum += scol[r]
+					count++
 				}
 			}
 			return sum, count
@@ -515,229 +394,17 @@ func vecFilterAndSumI64(op VecCmpOp, fcol, scol []int64, fnulls, snulls []uint64
 	if fnulls == nil && snulls == nil {
 		var s0, s1, s2, s3, c0, c1, c2, c3 int64
 		i := 0
-		switch op {
-		case VecCmpGT:
-			for ; i+8 <= n; i += 8 {
-				f := fcol[i : i+8]
-				s := scol[i : i+8]
-				m0, m1 := vecBoolI64(f[0] > target), vecBoolI64(f[1] > target)
-				m2, m3 := vecBoolI64(f[2] > target), vecBoolI64(f[3] > target)
-				s0 += s[0] & -m0
-				s1 += s[1] & -m1
-				s2 += s[2] & -m2
-				s3 += s[3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-				m4, m5 := vecBoolI64(f[4] > target), vecBoolI64(f[5] > target)
-				m6, m7 := vecBoolI64(f[6] > target), vecBoolI64(f[7] > target)
-				s0 += s[4] & -m4
-				s1 += s[5] & -m5
-				s2 += s[6] & -m6
-				s3 += s[7] & -m7
-				c0 += m4
-				c1 += m5
-				c2 += m6
-				c3 += m7
-			}
-			for ; i+4 <= n; i += 4 {
-				m0, m1 := vecBoolI64(fcol[i] > target), vecBoolI64(fcol[i+1] > target)
-				m2, m3 := vecBoolI64(fcol[i+2] > target), vecBoolI64(fcol[i+3] > target)
-				s0 += scol[i] & -m0
-				s1 += scol[i+1] & -m1
-				s2 += scol[i+2] & -m2
-				s3 += scol[i+3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-			}
-		case VecCmpGE:
-			for ; i+8 <= n; i += 8 {
-				f := fcol[i : i+8]
-				s := scol[i : i+8]
-				m0, m1 := vecBoolI64(f[0] >= target), vecBoolI64(f[1] >= target)
-				m2, m3 := vecBoolI64(f[2] >= target), vecBoolI64(f[3] >= target)
-				s0 += s[0] & -m0
-				s1 += s[1] & -m1
-				s2 += s[2] & -m2
-				s3 += s[3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-				m4, m5 := vecBoolI64(f[4] >= target), vecBoolI64(f[5] >= target)
-				m6, m7 := vecBoolI64(f[6] >= target), vecBoolI64(f[7] >= target)
-				s0 += s[4] & -m4
-				s1 += s[5] & -m5
-				s2 += s[6] & -m6
-				s3 += s[7] & -m7
-				c0 += m4
-				c1 += m5
-				c2 += m6
-				c3 += m7
-			}
-			for ; i+4 <= n; i += 4 {
-				m0, m1 := vecBoolI64(fcol[i] >= target), vecBoolI64(fcol[i+1] >= target)
-				m2, m3 := vecBoolI64(fcol[i+2] >= target), vecBoolI64(fcol[i+3] >= target)
-				s0 += scol[i] & -m0
-				s1 += scol[i+1] & -m1
-				s2 += scol[i+2] & -m2
-				s3 += scol[i+3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-			}
-		case VecCmpLT:
-			for ; i+8 <= n; i += 8 {
-				f := fcol[i : i+8]
-				s := scol[i : i+8]
-				m0, m1 := vecBoolI64(f[0] < target), vecBoolI64(f[1] < target)
-				m2, m3 := vecBoolI64(f[2] < target), vecBoolI64(f[3] < target)
-				s0 += s[0] & -m0
-				s1 += s[1] & -m1
-				s2 += s[2] & -m2
-				s3 += s[3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-				m4, m5 := vecBoolI64(f[4] < target), vecBoolI64(f[5] < target)
-				m6, m7 := vecBoolI64(f[6] < target), vecBoolI64(f[7] < target)
-				s0 += s[4] & -m4
-				s1 += s[5] & -m5
-				s2 += s[6] & -m6
-				s3 += s[7] & -m7
-				c0 += m4
-				c1 += m5
-				c2 += m6
-				c3 += m7
-			}
-			for ; i+4 <= n; i += 4 {
-				m0, m1 := vecBoolI64(fcol[i] < target), vecBoolI64(fcol[i+1] < target)
-				m2, m3 := vecBoolI64(fcol[i+2] < target), vecBoolI64(fcol[i+3] < target)
-				s0 += scol[i] & -m0
-				s1 += scol[i+1] & -m1
-				s2 += scol[i+2] & -m2
-				s3 += scol[i+3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-			}
-		case VecCmpLE:
-			for ; i+8 <= n; i += 8 {
-				f := fcol[i : i+8]
-				s := scol[i : i+8]
-				m0, m1 := vecBoolI64(f[0] <= target), vecBoolI64(f[1] <= target)
-				m2, m3 := vecBoolI64(f[2] <= target), vecBoolI64(f[3] <= target)
-				s0 += s[0] & -m0
-				s1 += s[1] & -m1
-				s2 += s[2] & -m2
-				s3 += s[3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-				m4, m5 := vecBoolI64(f[4] <= target), vecBoolI64(f[5] <= target)
-				m6, m7 := vecBoolI64(f[6] <= target), vecBoolI64(f[7] <= target)
-				s0 += s[4] & -m4
-				s1 += s[5] & -m5
-				s2 += s[6] & -m6
-				s3 += s[7] & -m7
-				c0 += m4
-				c1 += m5
-				c2 += m6
-				c3 += m7
-			}
-			for ; i+4 <= n; i += 4 {
-				m0, m1 := vecBoolI64(fcol[i] <= target), vecBoolI64(fcol[i+1] <= target)
-				m2, m3 := vecBoolI64(fcol[i+2] <= target), vecBoolI64(fcol[i+3] <= target)
-				s0 += scol[i] & -m0
-				s1 += scol[i+1] & -m1
-				s2 += scol[i+2] & -m2
-				s3 += scol[i+3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-			}
-		case VecCmpEQ:
-			for ; i+8 <= n; i += 8 {
-				f := fcol[i : i+8]
-				s := scol[i : i+8]
-				m0, m1 := vecBoolI64(f[0] == target), vecBoolI64(f[1] == target)
-				m2, m3 := vecBoolI64(f[2] == target), vecBoolI64(f[3] == target)
-				s0 += s[0] & -m0
-				s1 += s[1] & -m1
-				s2 += s[2] & -m2
-				s3 += s[3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-				m4, m5 := vecBoolI64(f[4] == target), vecBoolI64(f[5] == target)
-				m6, m7 := vecBoolI64(f[6] == target), vecBoolI64(f[7] == target)
-				s0 += s[4] & -m4
-				s1 += s[5] & -m5
-				s2 += s[6] & -m6
-				s3 += s[7] & -m7
-				c0 += m4
-				c1 += m5
-				c2 += m6
-				c3 += m7
-			}
-			for ; i+4 <= n; i += 4 {
-				m0, m1 := vecBoolI64(fcol[i] == target), vecBoolI64(fcol[i+1] == target)
-				m2, m3 := vecBoolI64(fcol[i+2] == target), vecBoolI64(fcol[i+3] == target)
-				s0 += scol[i] & -m0
-				s1 += scol[i+1] & -m1
-				s2 += scol[i+2] & -m2
-				s3 += scol[i+3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-			}
-		case VecCmpNE:
-			for ; i+8 <= n; i += 8 {
-				f := fcol[i : i+8]
-				s := scol[i : i+8]
-				m0, m1 := vecBoolI64(f[0] != target), vecBoolI64(f[1] != target)
-				m2, m3 := vecBoolI64(f[2] != target), vecBoolI64(f[3] != target)
-				s0 += s[0] & -m0
-				s1 += s[1] & -m1
-				s2 += s[2] & -m2
-				s3 += s[3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-				m4, m5 := vecBoolI64(f[4] != target), vecBoolI64(f[5] != target)
-				m6, m7 := vecBoolI64(f[6] != target), vecBoolI64(f[7] != target)
-				s0 += s[4] & -m4
-				s1 += s[5] & -m5
-				s2 += s[6] & -m6
-				s3 += s[7] & -m7
-				c0 += m4
-				c1 += m5
-				c2 += m6
-				c3 += m7
-			}
-			for ; i+4 <= n; i += 4 {
-				m0, m1 := vecBoolI64(fcol[i] != target), vecBoolI64(fcol[i+1] != target)
-				m2, m3 := vecBoolI64(fcol[i+2] != target), vecBoolI64(fcol[i+3] != target)
-				s0 += scol[i] & -m0
-				s1 += scol[i+1] & -m1
-				s2 += scol[i+2] & -m2
-				s3 += scol[i+3] & -m3
-				c0 += m0
-				c1 += m1
-				c2 += m2
-				c3 += m3
-			}
+		for ; i+4 <= n; i += 4 {
+			m0, m1 := vecBoolI64(vecCmpI64(op, fcol[i], target)), vecBoolI64(vecCmpI64(op, fcol[i+1], target))
+			m2, m3 := vecBoolI64(vecCmpI64(op, fcol[i+2], target)), vecBoolI64(vecCmpI64(op, fcol[i+3], target))
+			s0 += scol[i] & -m0
+			s1 += scol[i+1] & -m1
+			s2 += scol[i+2] & -m2
+			s3 += scol[i+3] & -m3
+			c0 += m0
+			c1 += m1
+			c2 += m2
+			c3 += m3
 		}
 		sum = (s0 + s1) + (s2 + s3)
 		count = (c0 + c1) + (c2 + c3)

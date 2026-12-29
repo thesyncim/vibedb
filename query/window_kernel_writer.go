@@ -84,30 +84,26 @@ func (w *windowOutputWriter) allocSpan(need int) (slabID, off uint32, dst []byte
 	return w.dst.allocGrowHintSpan(need, w.initialCap, w.remainingBudget())
 }
 
-func (w *windowOutputWriter) writePayloadCell(
+func (w *windowOutputWriter) writePayloadRaw(
 	column, row int,
 	kind scalarKind,
 	flags uint8,
 	ival int64,
-	rawSrc, extSrc []byte,
-	cancelCopy bool,
+	rawLen int,
+	extSrc []byte,
+	fillRaw func(raw []byte) error,
 ) error {
 	s := w.dst
 	if w.local != nil {
 		b := w.local
-		need := len(rawSrc) + len(extSrc)
-		if uint64(len(b.payload))+uint64(need) > math.MaxUint32 {
+		if uint64(len(b.payload))+uint64(rawLen)+uint64(len(extSrc)) > math.MaxUint32 {
 			return errWindowSize
 		}
 		off := uint32(len(b.payload))
-		b.payload = growByteSlice(b.payload, len(rawSrc))
-		raw := b.payload[off : off+uint32(len(rawSrc))]
-		if cancelCopy {
-			if err := copyBytesCancelable(raw, rawSrc, w.cancel); err != nil {
-				return err
-			}
-		} else {
-			copy(raw, rawSrc)
+		b.payload = growByteSlice(b.payload, rawLen)
+		raw := b.payload[off : off+uint32(rawLen)]
+		if err := fillRaw(raw); err != nil {
+			return err
 		}
 		patch := windowLocalPatch{
 			row:    uint32(row),
@@ -135,17 +131,12 @@ func (w *windowOutputWriter) writePayloadCell(
 		b.patches = append(b.patches, patch)
 		return nil
 	}
-	need := int64(len(rawSrc)) + int64(len(extSrc))
-	if err := w.reservePayload(need); err != nil {
+	if err := w.reservePayload(int64(rawLen) + int64(len(extSrc))); err != nil {
 		return err
 	}
-	slabID, off, raw := w.allocSpan(len(rawSrc))
-	if cancelCopy {
-		if err := copyBytesCancelable(raw, rawSrc, w.cancel); err != nil {
-			return err
-		}
-	} else {
-		copy(raw, rawSrc)
+	slabID, off, raw := w.allocSpan(rawLen)
+	if err := fillRaw(raw); err != nil {
+		return err
 	}
 	sc := s.makeCell(kind, len(raw) != 0, slabID, off, uint32(len(raw)))
 	sc.flags |= flags
@@ -160,6 +151,23 @@ func (w *windowOutputWriter) writePayloadCell(
 	}
 	s.columns[column].cells[row] = sc
 	return nil
+}
+
+func (w *windowOutputWriter) writePayloadCell(
+	column, row int,
+	kind scalarKind,
+	flags uint8,
+	ival int64,
+	rawSrc, extSrc []byte,
+	cancelCopy bool,
+) error {
+	return w.writePayloadRaw(column, row, kind, flags, ival, len(rawSrc), extSrc, func(raw []byte) error {
+		if cancelCopy {
+			return copyBytesCancelable(raw, rawSrc, w.cancel)
+		}
+		copy(raw, rawSrc)
+		return nil
+	})
 }
 
 func (w *windowOutputWriter) writeEncodedString(column, row int, text string) error {
@@ -181,61 +189,9 @@ func (w *windowOutputWriter) writeEncodedString(column, row int, text string) er
 	if !escaped && encoded >= 2 {
 		flags |= spoolFlagSameSval
 	}
-	s := w.dst
-	if w.local != nil {
-		b := w.local
-		if uint64(len(b.payload))+uint64(encoded)+uint64(len(extSrc)) > math.MaxUint32 {
-			return errWindowSize
-		}
-		off := uint32(len(b.payload))
-		b.payload = growByteSlice(b.payload, encoded)
-		raw := b.payload[off : off+uint32(encoded)]
-		if err := encodeJSONStringInto(raw, text, escaped, w.cancel); err != nil {
-			return err
-		}
-		patch := windowLocalPatch{
-			row:    uint32(row),
-			off:    off,
-			length: uint32(len(raw)),
-			column: uint16(column),
-			kind:   kindString,
-			flags:  flags,
-		}
-		if len(extSrc) != 0 {
-			dOff := uint32(len(b.payload))
-			b.payload = growByteSlice(b.payload, len(extSrc))
-			decoded := b.payload[dOff : dOff+uint32(len(extSrc))]
-			if err := copyBytesCancelable(decoded, extSrc, w.cancel); err != nil {
-				return err
-			}
-			patch.flags |= windowLocalPatchHasExt
-			b.ext = append(b.ext, windowLocalExtPatch{
-				patchIdx: uint32(len(b.patches)),
-				dOff:     dOff,
-				dLen:     uint32(len(decoded)),
-			})
-		}
-		b.patches = append(b.patches, patch)
-		return nil
-	}
-	if err := w.reservePayload(int64(encoded) + int64(len(extSrc))); err != nil {
-		return err
-	}
-	slabID, off, raw := w.allocSpan(encoded)
-	if err := encodeJSONStringInto(raw, text, escaped, w.cancel); err != nil {
-		return err
-	}
-	sc := s.makeCell(kindString, len(raw) != 0, slabID, off, uint32(len(raw)))
-	sc.flags |= flags
-	if len(extSrc) != 0 {
-		dSlab, dOff, decoded := w.allocSpan(len(extSrc))
-		if err := copyBytesCancelable(decoded, extSrc, w.cancel); err != nil {
-			return err
-		}
-		sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))
-	}
-	s.columns[column].cells[row] = sc
-	return nil
+	return w.writePayloadRaw(column, row, kindString, flags, 0, encoded, extSrc, func(raw []byte) error {
+		return encodeJSONStringInto(raw, text, escaped, w.cancel)
+	})
 }
 
 func (w *windowOutputWriter) put(column, row int, cell Cell) error {

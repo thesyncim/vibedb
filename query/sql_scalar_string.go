@@ -434,31 +434,43 @@ func substrSlice(s string, startF float64, hasLen bool, nF float64) string {
 	return s[byteStart:byteEnd]
 }
 
-func leftSlice(s string, nF float64) string {
+func edgeSlice(s string, nF float64, fromRight bool) string {
 	if s == "" {
 		return ""
 	}
-	if isASCII(s) {
-		n := clampFloatToInt(nF)
-		if n < 0 {
-			n = len(s) + n
-		}
-		if n <= 0 {
-			return ""
-		}
-		if n >= len(s) {
-			return s
-		}
-		return s[:n]
-	}
+	ascii := isASCII(s)
 	n := clampFloatToInt(nF)
 	if n < 0 {
-		n = utf8.RuneCountInString(s) + n
+		if ascii {
+			n += len(s)
+		} else {
+			n += utf8.RuneCountInString(s)
+		}
 	}
 	if n <= 0 {
 		return ""
 	}
+	if ascii {
+		if n >= len(s) {
+			return s
+		}
+		if fromRight {
+			return s[len(s)-n:]
+		}
+		return s[:n]
+	}
 	count := 0
+	if fromRight {
+		for i := len(s); i > 0; {
+			if count == n {
+				return s[i:]
+			}
+			_, size := utf8.DecodeLastRuneInString(s[:i])
+			i -= size
+			count++
+		}
+		return s
+	}
 	for i := 0; i < len(s); {
 		if count == n {
 			return s[:i]
@@ -470,41 +482,8 @@ func leftSlice(s string, nF float64) string {
 	return s
 }
 
-func rightSlice(s string, nF float64) string {
-	if s == "" {
-		return ""
-	}
-	if isASCII(s) {
-		n := clampFloatToInt(nF)
-		if n < 0 {
-			n = len(s) + n
-		}
-		if n <= 0 {
-			return ""
-		}
-		if n >= len(s) {
-			return s
-		}
-		return s[len(s)-n:]
-	}
-	n := clampFloatToInt(nF)
-	if n < 0 {
-		n = utf8.RuneCountInString(s) + n
-	}
-	if n <= 0 {
-		return ""
-	}
-	count := 0
-	for i := len(s); i > 0; {
-		if count == n {
-			return s[i:]
-		}
-		_, size := utf8.DecodeLastRuneInString(s[:i])
-		i -= size
-		count++
-	}
-	return s
-}
+func leftSlice(s string, nF float64) string  { return edgeSlice(s, nF, false) }
+func rightSlice(s string, nF float64) string { return edgeSlice(s, nF, true) }
 
 func splitPartSlice(s, delim string, field int) string {
 	if delim == "" {

@@ -371,16 +371,10 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 			return caseDomainNumeric
 		}
 	case statementScalarCast:
-		switch node.cast {
-		case sqlast.ScalarCastText:
-			return caseDomainText
-		case sqlast.ScalarCastBoolean:
-			return caseDomainBoolean
-		case sqlast.ScalarCastNumeric:
-			return caseDomainNumeric
-		default:
-			return caseDomainJSON
+		if node.cast == sqlast.ScalarCastText || node.cast == sqlast.ScalarCastBoolean || node.cast == sqlast.ScalarCastNumeric {
+			return castCaseDomain(node)
 		}
+		return caseDomainJSON
 	case statementScalarCaseNode:
 		return r.cases[node.caseIndex].domain
 	case statementScalarConditionalNode:

@@ -22,6 +22,61 @@ import (
 // END. A row the filter rejects therefore never evaluates the argument, which
 // is PostgreSQL's evaluation order, and the outer FILTER keeps the row out of
 // the reduction. The caller's resolved tree is immutable.
+func rewritePredicateChildren(
+	out *sqlast.Expr,
+	expr *sqlast.Expr,
+	scalarFn func(*sqlast.ScalarExpr) (*sqlast.ScalarExpr, error),
+	predFn func(*sqlast.Expr) (*sqlast.Expr, error),
+) error {
+	var err error
+	if out.ScalarLeft, err = scalarFn(expr.ScalarLeft); err != nil {
+		return err
+	}
+	if out.ScalarRight, err = scalarFn(expr.ScalarRight); err != nil {
+		return err
+	}
+	if len(expr.Kids) != 0 {
+		out.Kids = make([]*sqlast.Expr, len(expr.Kids))
+		for i, kid := range expr.Kids {
+			if out.Kids[i], err = predFn(kid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func rewriteScalarTail(
+	out *sqlast.ScalarExpr,
+	expr *sqlast.ScalarExpr,
+	scalarFn func(*sqlast.ScalarExpr) (*sqlast.ScalarExpr, error),
+	predFn func(*sqlast.Expr) (*sqlast.Expr, error),
+) error {
+	var err error
+	if out.Right, err = scalarFn(expr.Right); err != nil {
+		return err
+	}
+	if out.Else, err = scalarFn(expr.Else); err != nil {
+		return err
+	}
+	if len(expr.Whens) != 0 {
+		out.Whens = append([]sqlast.ScalarWhen(nil), expr.Whens...)
+		for i := range out.Whens {
+			arm := &out.Whens[i]
+			if arm.Predicate, err = predFn(arm.Predicate); err != nil {
+				return err
+			}
+			if arm.Match, err = scalarFn(arm.Match); err != nil {
+				return err
+			}
+			if arm.Result, err = scalarFn(arm.Result); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func stageAggregateArguments(
 	text string,
 	tree *sqlast.SelectStmt,
@@ -112,20 +167,8 @@ func stageAggregateArguments(
 		}
 		out := *expr
 		out.Path, out.RightPath = mapPath(expr.Path), mapPath(expr.RightPath)
-		var err error
-		if out.ScalarLeft, err = scalar(expr.ScalarLeft); err != nil {
+		if err := rewritePredicateChildren(&out, expr, scalar, predicate); err != nil {
 			return nil, err
-		}
-		if out.ScalarRight, err = scalar(expr.ScalarRight); err != nil {
-			return nil, err
-		}
-		if len(expr.Kids) != 0 {
-			out.Kids = make([]*sqlast.Expr, len(expr.Kids))
-			for i, kid := range expr.Kids {
-				if out.Kids[i], err = predicate(kid); err != nil {
-					return nil, err
-				}
-			}
 		}
 		return &out, nil
 	}
@@ -155,27 +198,8 @@ func stageAggregateArguments(
 				return nil, err
 			}
 		}
-		var err error
-		if out.Right, err = scalar(expr.Right); err != nil {
+		if err := rewriteScalarTail(&out, expr, scalar, predicate); err != nil {
 			return nil, err
-		}
-		if out.Else, err = scalar(expr.Else); err != nil {
-			return nil, err
-		}
-		if len(expr.Whens) != 0 {
-			out.Whens = append([]sqlast.ScalarWhen(nil), expr.Whens...)
-			for i := range out.Whens {
-				arm := &out.Whens[i]
-				if arm.Predicate, err = predicate(arm.Predicate); err != nil {
-					return nil, err
-				}
-				if arm.Match, err = scalar(arm.Match); err != nil {
-					return nil, err
-				}
-				if arm.Result, err = scalar(arm.Result); err != nil {
-					return nil, err
-				}
-			}
 		}
 		return &out, nil
 	}

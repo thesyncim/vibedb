@@ -60,6 +60,46 @@ func (b *joinBuild) probePairsMorsel(
 	return b.probePairsMorselYield(dst, keys, start, end, kind, useBloom, sc, nil)
 }
 
+func (b *joinBuild) finishPairsChunk(
+	dst []joinProbePair,
+	base, chunkLen int,
+	kind joinProbeKind,
+	admitted []uint32,
+	sc *joinProbeScratch,
+	localOf func(uint32) uint32,
+	appendMatch func(dst []joinProbePair, probeIdx, ai uint32) ([]joinProbePair, int),
+) []joinProbePair {
+	if kind == joinProbeInner {
+		for _, ai := range admitted {
+			probeIdx := uint32(base) + localOf(ai)
+			var found int
+			dst, found = appendMatch(dst, probeIdx, ai)
+			sc.stats.Probed++
+			sc.stats.Matched += uint64(found)
+		}
+		return dst
+	}
+	cursor := 0
+	for j := range chunkLen {
+		probeIdx := uint32(base + j)
+		if cursor < len(admitted) {
+			ai := admitted[cursor]
+			if localOf(ai) == uint32(j) {
+				cursor++
+				var found int
+				dst, found = appendMatch(dst, probeIdx, ai)
+				sc.stats.Probed++
+				if found > 0 {
+					sc.stats.Matched += uint64(found)
+					continue
+				}
+			}
+		}
+		dst = append(dst, makeJoinProbeUnmatched(probeIdx))
+	}
+	return dst
+}
+
 // probePairsMorselYield is like probePairsMorsel and checks yield at each
 // joinProbeChunkSize boundary when yield is non-nil.
 func (b *joinBuild) probePairsMorselYield(
@@ -81,34 +121,12 @@ func (b *joinBuild) probePairsMorselYield(
 		chunkLen := min(base+joinProbeChunkSize, end) - base
 		nn := b.prepareScalarChunk(keys, base, chunkLen, sc)
 		admitted := b.admitChunk(bloomOn, &bloomSkipLeft, nn, sc, &pr)
-		if kind == joinProbeInner {
-			for _, ai := range admitted {
-				probeIdx := uint32(base) + sc.nonNullIdx[ai]
-				var found int
-				dst, found = b.appendMatchesPairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
-				sc.stats.Probed++
-				sc.stats.Matched += uint64(found)
-			}
-			continue
-		}
-		cursor := 0
-		for j := range chunkLen {
-			probeIdx := uint32(base + j)
-			if cursor < len(admitted) {
-				ai := admitted[cursor]
-				if sc.nonNullIdx[ai] == uint32(j) {
-					cursor++
-					var found int
-					dst, found = b.appendMatchesPairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
-					sc.stats.Probed++
-					if found > 0 {
-						sc.stats.Matched += uint64(found)
-						continue
-					}
-				}
-			}
-			dst = append(dst, makeJoinProbeUnmatched(probeIdx))
-		}
+		dst = b.finishPairsChunk(dst, base, chunkLen, kind, admitted, sc,
+			func(ai uint32) uint32 { return sc.nonNullIdx[ai] },
+			func(out []joinProbePair, probeIdx, ai uint32) ([]joinProbePair, int) {
+				return b.appendMatchesPairHash(out, probeIdx, keys[probeIdx], sc.hashes[ai])
+			},
+		)
 	}
 	sc.stats.Tested += pr.tested
 	sc.stats.Admitted += pr.admitted
@@ -216,35 +234,16 @@ func (b *joinBuild) probeInt64PairsMorsel(
 		chunkLen := hi - base
 		hashInt64Chunk(seed, keys[base:hi], sc.hashes[:chunkLen])
 		admitted := b.admitChunk(bloomOn, &bloomSkipLeft, chunkLen, sc, &pr)
-		if kind == joinProbeInner {
-			if b.allInt64 {
-				dst = b.appendAllInt64Matches(dst, keys, base, admitted, sc)
-				continue
-			}
-			for _, localIdx := range admitted {
-				probeIdx := uint32(base) + localIdx
-				var found int
-				dst, found = b.appendMatchesInt64PairHash(dst, probeIdx, keys[probeIdx], sc.hashes[localIdx])
-				sc.stats.Probed++
-				sc.stats.Matched += uint64(found)
-			}
+		if kind == joinProbeInner && b.allInt64 {
+			dst = b.appendAllInt64Matches(dst, keys, base, admitted, sc)
 			continue
 		}
-		cursor := 0
-		for j := range chunkLen {
-			probeIdx := uint32(base + j)
-			if cursor < len(admitted) && admitted[cursor] == uint32(j) {
-				cursor++
-				var found int
-				dst, found = b.appendMatchesInt64PairHash(dst, probeIdx, keys[probeIdx], sc.hashes[j])
-				sc.stats.Probed++
-				if found > 0 {
-					sc.stats.Matched += uint64(found)
-					continue
-				}
-			}
-			dst = append(dst, makeJoinProbeUnmatched(probeIdx))
-		}
+		dst = b.finishPairsChunk(dst, base, chunkLen, kind, admitted, sc,
+			func(ai uint32) uint32 { return ai },
+			func(out []joinProbePair, probeIdx, ai uint32) ([]joinProbePair, int) {
+				return b.appendMatchesInt64PairHash(out, probeIdx, keys[probeIdx], sc.hashes[ai])
+			},
+		)
 	}
 	sc.stats.Tested += pr.tested
 	sc.stats.Admitted += pr.admitted
