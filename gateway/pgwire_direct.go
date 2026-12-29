@@ -48,7 +48,7 @@ func (p *postgresStatement) WriteDirectPGv3(
 	args []any,
 	flush func([]byte) error,
 ) (written []byte, rows int64, handled bool, err error) {
-	if p == nil || p.session == nil || p.local || p.explain || p.txDDLLocal || len(p.virtualCatalogDeps) != 0 {
+	if p == nil || p.session == nil || p.local || p.explain || p.txDDLLocal || p.hasSettingFunc || len(p.virtualCatalogDeps) != 0 {
 		return dst, 0, false, nil
 	}
 	s := p.session

@@ -548,10 +548,14 @@ func (s *Session) HasTempIndex(indexName, tableName string) bool {
 // DiscardTemp destroys all session temporary tables and owned sequences
 // (backing DISCARD ALL).
 func (s *Session) DiscardTemp() {
-	if s == nil || s.conn == nil || s.conn.temps == nil {
+	if s == nil || s.conn == nil {
 		return
 	}
-	s.conn.temps.discardAll()
+	if s.conn.temps != nil {
+		s.conn.temps.discardAll()
+	}
+	s.conn.portals.Reset()
+	s.conn.resetSQLPrepares()
 	s.conn.syncTriggerFuncRefs()
 }
 

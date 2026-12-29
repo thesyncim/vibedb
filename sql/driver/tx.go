@@ -622,7 +622,7 @@ func (t *tx) finish() {
 	}
 	if t.conn != nil {
 		connection := t.conn
-		connection.portals.Reset()
+		connection.portals.RollbackTo(0)
 		connection.syncTriggerFuncRefs()
 		if len(t.rowLocks) > 0 && connection.db != nil {
 			connection.db.rowLocks.releaseOwner(t)

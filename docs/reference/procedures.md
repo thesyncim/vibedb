@@ -12,15 +12,15 @@ JSON quotes.
 
 ## Check the limits first
 
-- Procedures live in the `public` schema. Each name supports a single
-  signature with up to eight parameters (a ninth fails with `42601`), and
-  transaction control remains with the caller.
+- Procedures live in the `public` schema. Each name supports overloading by
+  argument signature and up to 100 parameters (matching PostgreSQL; a 101st
+  fails with `42601`), and transaction control remains with the caller.
 - SQL-language procedures can write rows, while PL/pgSQL procedures add
-  output parameters, cursors, and exception handlers. Dynamic `EXECUTE`
-  commands accept a single query or DML statement, excluding DDL.
-- Anonymous `DO` blocks run locally only and cannot write tables, accept
-  arguments, or return rows; attempting a table write inside one returns
-  `0A000`.
+  output parameters, cursors, record field assignment, and exception
+  handlers. Dynamic `EXECUTE` commands accept a single query, DML statement,
+  or DDL statement.
+- Anonymous `DO` blocks can write tables (including on RF3, rolling back all
+  writes on error), but cannot accept arguments or return rows.
 - [RF3 deployments](#deploy-a-procedure-to-rf3) require autocommit for
   procedure DDL. When copying a file-backed database directory, include
   `procedures.json`.
@@ -146,10 +146,12 @@ removal before running. The following constraints apply:
 
 ## Run an anonymous block
 
-In memory or file-backed sessions, `DO` executes an anonymous block without
-registering a procedure. It accepts either a single-quoted or dollar-quoted
-body and defaults to `LANGUAGE plpgsql` (the only language supported for
-`DO`), placed either before or after the body.
+In memory, file-backed, and RF3 gateway sessions, `DO` executes an anonymous
+block without registering a procedure. It accepts either a single-quoted or
+dollar-quoted body and defaults to `LANGUAGE plpgsql` (the only language
+supported for `DO`), placed either before or after the body. `DO` blocks can
+execute DML and dynamic DDL statements; an unhandled error rolls back all
+writes performed by the block.
 
 PL/pgSQL procedures and `DO` blocks support local variables, scalar
 expressions, `PERFORM`, scalar `SELECT ... INTO`, conditionals, loops,
@@ -207,9 +209,9 @@ updates its label to `teal`; row `11` is new, so its insert succeeds.
 ## Dynamic SQL in procedures
 
 `EXECUTE` runs a text variable or expression that builds a single `SELECT`,
-`INSERT`, `UPDATE`, or `DELETE` statement. Construct statements from trusted
-SQL fragments and pass user data through `USING`—positional parameters
-inside the command string refer to the `USING` list—rather than
+`INSERT`, `UPDATE`, `DELETE`, or DDL statement. Construct statements from
+trusted SQL fragments and pass user data through `USING`—positional
+parameters inside the command string refer to the `USING` list—rather than
 concatenating untrusted input into the SQL text.
 
 ```sql
@@ -244,7 +246,7 @@ Literal command strings and `CASE` expressions with literal branches can be
 prepared ahead of time, and a prepared call caches at most one runtime
 command. On gateways with role checks enabled, runtime commands are
 prepared under the current caller on every invocation. Dynamic commands
-cannot execute multiple statements or DDL.
+cannot execute multiple statements in one call.
 
 ## Cursors, records and output parameters
 
@@ -287,8 +289,8 @@ A `RECORD` variable adopts its field names from the most recent query (alias
 computed columns when referencing them by name) and can be assigned by
 `SELECT INTO`, `RETURNING INTO`, `EXECUTE INTO`, or `FETCH INTO`. Access
 fields as `r.qty`; referencing a missing field raises `42703`, and reading
-an unassigned record raises `55000`. Records must be assigned as whole query
-results—assigning individual fields is unsupported.
+an unassigned record raises `55000`. Individual fields on an assigned record
+can be updated with `r.field := expr`.
 
 ### Move through a cursor
 

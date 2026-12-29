@@ -58,6 +58,9 @@ type procedureRecord struct {
 	// PutIfAbsentOrEqual would otherwise treat the loser as a successful retry.
 	Mutation [16]byte
 	Spec     *sqlfunc.FuncSpec
+	// Overloads holds additional definitions sharing Name with distinct input
+	// signatures. Omitted when empty so existing promotion witnesses stay identical.
+	Overloads []sqlfunc.FuncSpec `json:"overloads,omitempty"`
 }
 
 func decodeProcedure(name string, raw []byte) (*sqlfunc.FuncSpec, error) {
@@ -69,7 +72,37 @@ func decodeProcedure(name string, raw []byte) (*sqlfunc.FuncSpec, error) {
 		rec.Spec != nil && (rec.Spec.Name != name || rec.Spec.ReturnType != "void" || rec.Spec.Schema != "") {
 		return nil, ErrReplicatedCatalog
 	}
+	if rec.Spec == nil && len(rec.Overloads) != 0 {
+		return nil, ErrReplicatedCatalog
+	}
 	return rec.Spec, nil
+}
+
+func decodeProcedureSpecs(name string, raw []byte) ([]sqlfunc.FuncSpec, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var rec procedureRecord
+	if vibejson.Unmarshal(raw, &rec) != nil || rec.Version != 1 || rec.Name != name || rec.Mutation == [16]byte{} ||
+		rec.Spec != nil && (rec.Spec.Name != name || rec.Spec.ReturnType != "void" || rec.Spec.Schema != "") {
+		return nil, ErrReplicatedCatalog
+	}
+	if rec.Spec == nil {
+		if len(rec.Overloads) != 0 {
+			return nil, ErrReplicatedCatalog
+		}
+		return nil, nil
+	}
+	for i := range rec.Overloads {
+		s := &rec.Overloads[i]
+		if s.Name != name || s.ReturnType != "void" || s.Schema != "" {
+			return nil, ErrReplicatedCatalog
+		}
+	}
+	specs := make([]sqlfunc.FuncSpec, 1, 1+len(rec.Overloads))
+	specs[0] = *rec.Spec
+	specs = append(specs, rec.Overloads...)
+	return specs, nil
 }
 
 // resolveProcedure avoids decoding an unchanged definition on prepared CALL.
@@ -99,21 +132,54 @@ func (b *PostgreSQLBackend) resolveProcedure(ctx context.Context, schema, name s
 	return raw, spec, nil
 }
 
+// resolveProcedureSpecs returns all overloads sharing name. When cached
+// matches the authoritative raw bytes, it returns (raw, nil, nil).
+func (b *PostgreSQLBackend) resolveProcedureSpecs(ctx context.Context, schema, name string, cached []byte) ([]byte, []sqlfunc.FuncSpec, error) {
+	name, err := driver.ProcedureName(schema, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if b.ProcedureStore == nil {
+		return nil, nil, sqlStateError{"0A000", "distributed procedure catalog is not configured"}
+	}
+	raw, err := b.ProcedureStore.LoadProcedure(ctx, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(cached) > 0 && bytes.Equal(raw, cached) {
+		return raw, nil, nil
+	}
+	specs, err := decodeProcedureSpecs(name, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(specs) == 0 {
+		return nil, nil, sqlStateError{"42883", "procedure " + name + " does not exist"}
+	}
+	return raw, specs, nil
+}
+
 func (b *PostgreSQLBackend) changeProcedure(ctx context.Context, name string, tree *sqlast.Statement) error {
 	for i := 0; i < 8; i++ {
 		raw, err := b.ProcedureStore.LoadProcedure(ctx, name)
 		if err != nil {
 			return err
 		}
-		old, err := decodeProcedure(name, raw)
+		existing, err := decodeProcedureSpecs(name, raw)
 		if err != nil {
 			return err
 		}
-		spec, err := driver.ChangeProcedureDefinition(tree, old)
-		if err != nil || spec == old {
+		nextSpecs, changed, err := driver.ChangeProcedureOverloads(tree, existing)
+		if err != nil || !changed {
 			return err
 		}
-		rec := procedureRecord{Version: 1, Name: name, Spec: spec}
+		rec := procedureRecord{Version: 1, Name: name}
+		if len(nextSpecs) > 0 {
+			rec.Spec = &nextSpecs[0]
+			if len(nextSpecs) > 1 {
+				rec.Overloads = nextSpecs[1:]
+			}
+		}
 		if _, err = rand.Read(rec.Mutation[:]); err != nil {
 			return err
 		}

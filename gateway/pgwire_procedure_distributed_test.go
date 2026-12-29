@@ -286,3 +286,64 @@ func TestDistributedProcedurePreparedRefresh(t *testing.T) {
 		t.Fatal("prepared CALL executed a dropped definition")
 	}
 }
+
+func TestDistributedProcedureOverloadsAnd100Params(t *testing.T) {
+	h := newDistributedPGWireTestHarness(t)
+	var store procedureTestStore
+	owner := procedureTestClient(t, h, &store)
+	caller := procedureTestClient(t, h, &store)
+
+	procedureTestExec(t, owner, `CREATE PROCEDURE ov_log(v INTEGER) LANGUAGE plpgsql AS $$
+	BEGIN IF v = 7 THEN INSERT INTO messages(id,n) VALUES('int_7', v); ELSE INSERT INTO messages(id,n) VALUES('int_42', v); END IF; END; $$`, "CREATE PROCEDURE", 'I')
+	procedureTestExec(t, owner, `CREATE PROCEDURE ov_log(v TEXT) LANGUAGE plpgsql AS $$
+	BEGIN INSERT INTO messages(id,n) VALUES(v, 99); END; $$`, "CREATE PROCEDURE", 'I')
+
+	procedureTestExec(t, caller, "CALL ov_log(7)", "CALL", 'I')
+	procedureTestExec(t, caller, fmt.Sprintf("CALL ov_log('%s')", h.leftKey), "CALL", 'I')
+	rows := wireRows(t, owner.query(t, "SELECT id, n FROM messages ORDER BY id"))
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 overloaded CALL rows, got %v", rows)
+	}
+
+	// Prepared CALL with placeholder disambiguated by bound parameter type.
+	ctx := t.Context()
+	s, err := procedureTestBackend(h.executor, h.coord, &store).NewSession(ctx, pgwire.SessionIdentity{User: "alice", Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	st, err := s.Prepare(ctx, "CALL ov_log(?)")
+	if err != nil {
+		t.Fatalf("prepare overloaded CALL: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Exec(ctx, []any{int64(42)}); err != nil {
+		t.Fatalf("exec int overload: %v", err)
+	}
+	if _, err := st.Exec(ctx, []any{h.rightKey}); err != nil {
+		t.Fatalf("exec text overload: %v", err)
+	}
+
+	// 100-param procedure across gateways.
+	params := make([]string, 100)
+	vals := make([]string, 100)
+	for i := range 100 {
+		params[i] = fmt.Sprintf("p%d INTEGER", i)
+		vals[i] = fmt.Sprintf("%d", i+1)
+	}
+	var create100, call100 string
+	for i, p := range params {
+		if i > 0 {
+			create100 += ", "
+			call100 += ", "
+		}
+		create100 += p
+		call100 += vals[i]
+	}
+	procedureTestExec(t, owner, "CREATE PROCEDURE wide100("+create100+") LANGUAGE plpgsql AS $$ BEGIN INSERT INTO messages(id,n) VALUES('wide', p0 + p49 + p99); END; $$", "CREATE PROCEDURE", 'I')
+	procedureTestExec(t, caller, "CALL wide100("+call100+")", "CALL", 'I')
+	got := wireRows(t, owner.query(t, "SELECT n FROM messages WHERE id = 'wide'"))
+	if len(got) != 1 || got[0][0] != "151" {
+		t.Fatalf("wide100 result = %v, want [[151]]", got)
+	}
+}

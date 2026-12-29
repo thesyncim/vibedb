@@ -186,3 +186,28 @@ wait:
 		t.Fatal("DROP did not complete")
 	}
 }
+
+func TestLiveRF3CrossSessionTriggerDependency2BP01(t *testing.T) {
+	c := newLiveRF3AlterCluster(t, "CREATE TABLE items(id TEXT PRIMARY KEY, qty INTEGER)", "CREATE TABLE orders(id TEXT PRIMARY KEY, qty INTEGER)")
+	sessA := openSQLDiagnosticWireSession(t, c.server)
+	sessB := openSQLDiagnosticWireSession(t, c.server)
+	q := func(s sqlDiagnosticWireSession, text string) map[byte][][]byte {
+		t.Helper()
+		return wireQueryWithTimeout(t, s, text, 30*time.Second)
+	}
+	wireRequireOK(t, q(sessA, `CREATE FUNCTION fn_dep() RETURNS trigger LANGUAGE plpgsql AS $$
+	BEGIN IF NEW.qty < 0 THEN RAISE EXCEPTION 'neg'; END IF; RETURN NEW; END; $$`), 'I')
+	wireRequireOK(t, q(sessA, `CREATE TRIGGER trg_dep BEFORE INSERT OR UPDATE ON items FOR EACH ROW EXECUTE FUNCTION fn_dep()`), 'I')
+
+	for _, ddl := range []string{
+		"DROP FUNCTION fn_dep()",
+		"CREATE OR REPLACE FUNCTION fn_dep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.qty < 1 THEN RAISE EXCEPTION 'pos'; END IF; RETURN NEW; END; $$",
+		"ALTER TABLE items DROP COLUMN qty",
+	} {
+		if fields := sqlDiagnosticErrorFields(t, q(sessB, ddl)); fields['C'] != "2BP01" {
+			t.Fatalf("cross-session %q: got %v, want 2BP01", ddl, fields)
+		}
+	}
+	wireRequireOK(t, q(sessA, "DROP TRIGGER trg_dep ON items"), 'I')
+	wireRequireOK(t, q(sessB, "DROP FUNCTION fn_dep()"), 'I')
+}

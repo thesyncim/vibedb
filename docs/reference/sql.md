@@ -253,7 +253,7 @@ with `42601`). `current_time`, `current_timestamp`, `localtime`, and
 | Requirement | Embedded SQL behavior |
 | --- | --- |
 | Identify a row | Primary keys may span up to eight columns (a ninth returns `42601`). An RF3 cluster table must declare a key of one to four columns, because the key also decides which shard stores the row; other declarations return `0A000`. Use `UNIQUE` constraints for additional keys. |
-| Validate a value | `NOT NULL`, `DEFAULT`, and `CHECK` report `23502` on missing required values and `23514` on failed checks. `CHECK` expressions cannot use words like `'today'` as dates; write explicit dates instead. |
+| Validate a value | `NOT NULL`, `DEFAULT`, and `CHECK` report `23502` on missing required values and `23514` on failed checks. `CHECK` expressions reject mutable date keywords like `'today'` (requiring explicit dates). |
 | Reference a parent | `FOREIGN KEY ... REFERENCES` supports `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, and `SET DEFAULT` for both updates and deletes, reporting `23503` over PostgreSQL wire. Multi-table actions roll back together, including to a savepoint. |
 | Exclude overlapping date ranges | Bitemporal `DATERANGE` exclusion using `EXCLUDE USING gist` reports `23P01` on conflict. |
 | Generate a key | `GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY` and serial columns draw from sequences. Supplying a value to a `GENERATED ALWAYS` column returns `428C9` unless `OVERRIDING SYSTEM VALUE` is specified. |
@@ -637,17 +637,17 @@ FROM deliveries AS d WHERE t.id = d.item_id
 RETURNING t.id, t.available, d.delta AS received;
 ```
 
-Use `RETURNING t.*` for target columns; bare `RETURNING *` and source stars
-are unsupported on joins. For joined deletes, name target columns explicitly
-or use `t.*`. Row-store tables without primary keys retain distinct
+Use `RETURNING t.*` for target columns or `FROM`/`USING` wildcards for
+joined sources. Row-store tables without primary keys retain distinct
 identities for duplicate rows, modifying each target row at most once per
 statement (when source values differ, ensure at most one source matches each
 target).
 
-On a cluster, `INSERT`, `UPDATE`, or `DELETE` inside `WITH` and any
-`RETURNING` clause referencing a `FROM` table's column fail with `0A000`
-before writing anything. In all modes, data-modifying CTEs nested below the
-top level or placed inside a view return `0A000`, matching PostgreSQL.
+On a cluster, `INSERT`, `UPDATE`, or `DELETE` inside `WITH` fails with
+`0A000` before writing anything, while joined DML `RETURNING` may project
+columns from `FROM`/`USING` sources. In all modes, data-modifying CTEs nested
+below the top level or placed inside a view return `0A000`, matching
+PostgreSQL.
 
 Embedded SQL supports `UPDATE ... FROM`, `DELETE ... USING`, data-modifying
 CTEs, `ORDER BY ... LIMIT`, and `RETURNING`. `MERGE INTO` accepts
@@ -745,9 +745,11 @@ sort keys.
 
 Combine queries with `UNION`, `INTERSECT`, or `EXCEPT` (each with `ALL` or
 `DISTINCT`), and paginate single or combined results using
-`OFFSET n ROWS FETCH NEXT m ROWS ONLY` (`FETCH FIRST ROW ONLY` returns at
-most one row). Use either `LIMIT` or `FETCH` on a given query; combining
-both, or specifying `WITH TIES`, fails with `42601`.
+`OFFSET n ROWS FETCH NEXT m ROWS ONLY` or `FETCH FIRST n ROWS WITH TIES`
+(`FETCH FIRST ROW ONLY` returns at most one row; `WITH TIES` requires
+`ORDER BY`, and on RF3 multi-shard plans it falls back to coordinator
+evaluation). Use either `LIMIT` or `FETCH` on a given query; combining both
+fails with `42601`.
 
 `WITH RECURSIVE` stops at 1 GiB of rows and supports both relation-backed
 and tableless anchors (such as `SELECT 1`):
@@ -877,15 +879,15 @@ queries).
   values fail before any row changes with `22P02`, `22007`, `22008`, or
   `22003`. Explicitly typed text stays text (`n < '5'::text` raises
   `42883`), while untyped JSON paths leave literals unchanged.
-- Comparing `INTERVAL` or `JSONB` values, or ordering `TIMETZ` values with
-  `<`, `<=`, `>`, or `>=`, fails with `0A000` because their stored spellings
-  do not preserve semantic order (for instance, `'1 day'` equals
-  `'24:00:00'`). This restriction applies to `IN`, `BETWEEN`,
-  `IS DISTINCT FROM`, `CASE`, `NULLIF`, `GREATEST`, `LEAST`, join
-  conditions, reads, writes, and `JSONB` values extracted with `->` or
-  `[ ]`. `JSON` columns have no comparison operators and report `42883`, as
-  in PostgreSQL; extract a field with `->>` or test containment with `@>`.
-- Test nulls with `IS NULL` (literal `x = NULL` fails with `42601`) and
+- `INTERVAL`, `JSONB`, and `TIMETZ` use PostgreSQL-exact semantic equality
+  and ordering (for instance, `'1 day'` equals `'24:00:00'`), and
+  `INTERVAL +/- INTERVAL` arithmetic is supported. On RF3 clusters,
+  pushdown shortcuts decline these types so coordinator evaluation preserves
+  semantic parity. `JSON` columns have no comparison operators and report
+  `42883`, as in PostgreSQL; extract a field with `->>` or test containment
+  with `@>`.
+- Test nulls with `IS NULL` (and `x = NULL` follows PostgreSQL three-valued
+  logic, evaluating to unknown rather than failing with `42601`) and
   absence with `IS MISSING`. `IS DISTINCT FROM`, `IS TRUE`, `IS FALSE`,
   `IS UNKNOWN`, and their `IS NOT` counterparts are also supported,
   including after parenthesized boolean expressions (for example,
@@ -907,9 +909,9 @@ false (including in select lists, `CASE`, and boolean expressions).
 Correlated `EXISTS` and aggregate subqueries in `WHERE` execute as
 per-row checks when they cannot be rewritten as a simple equality
 semi-join; expect per-row execution under `OR`, non-equality correlations,
-or joins / `unnest` on either side. Correlations across set operations and
-references more than one query level out are unsupported for scalar and
-`EXISTS` subqueries.
+or joins / `unnest` on either side. Multi-level correlated scalar and
+`EXISTS` subqueries are supported; correlations across set operations remain
+unsupported.
 
 ### Aggregates and windows
 
@@ -1123,15 +1125,15 @@ embedded driver, PostgreSQL wire, and RF3.
 ## Procedures and anonymous blocks
 
 [Stored procedures](procedures.md) group writes that must succeed or fail
-atomically. Each name supports one signature with up to eight parameters;
-local `DO` blocks evaluate expressions without modifying tables, and
+atomically. Each name supports overloading and up to 100 parameters (matching
+`CREATE FUNCTION`); `DO` blocks can write tables (including on RF3), and
 transaction control stays with the caller.
 
 ### Dynamic SQL in procedures
 
 Pass values via [`USING`](procedures.md#dynamic-sql-in-procedures). Each
-dynamic command runs a single `SELECT`, `INSERT`, `UPDATE`, or `DELETE`;
-DDL and multi-statement batches are unsupported.
+dynamic command runs a single `SELECT`, `INSERT`, `UPDATE`, `DELETE`, or DDL
+statement; multi-statement batches are unsupported.
 
 ### Cursors, records and output parameters
 
@@ -1191,8 +1193,6 @@ and the grammar also accepts standalone `VALUES` and `TABLE`.
 | --- | --- |
 | `REPLACE` | Specify the key and action using [ON CONFLICT](#insert-and-upsert). |
 | Server file-path `COPY` (`0A000`) | Stream over the PostgreSQL connection with `COPY ... FROM STDIN` or `TO STDOUT`. |
-| SQL-level `PREPARE` and `EXECUTE` (`0A000`) | Prepare through the client API (PL/pgSQL dynamic SQL uses its own `EXECUTE`). Go sessions also reject `DEALLOCATE`. |
-| Standalone `DECLARE ... CURSOR` (`0A000`) | Open a [procedure cursor](#returning-multiple-result-sets) and fetch within its transaction. |
 | `SET search_path` to another schema, or `client_encoding` other than UTF8 (`22023`) | Use the `public` schema and UTF-8 encoding. |
 | General trigger programs | Review [supported trigger actions](#row-validation-triggers). |
 

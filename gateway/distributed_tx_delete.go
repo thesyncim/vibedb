@@ -53,7 +53,7 @@ func (s *DistributedTxSession) execDeleteRows(
 				deletedDocs = append(deletedDocs, doc)
 			}
 			if wantReturning {
-				returningDocs = append(returningDocs, doc)
+				returningDocs = append(returningDocs, formatReturningDocument(doc, row.returningValues))
 			}
 		}
 		affected++
@@ -105,7 +105,7 @@ func (s *DistributedTxSession) execDeleteRows(
 	if mutationNeedsSelect(dml, del.OrderBy, del.Limit) {
 		matched, err := s.selectDistributedMutationCandidates(
 			ctx, snap, table, pkPointers, text, del.Pos,
-			del.Filter, del.OrderBy, del.Limit, args,
+			del.Filter, del.OrderBy, del.Limit, del.ReturningSources, args,
 		)
 		if err != nil {
 			return driver.Result{}, nil, err

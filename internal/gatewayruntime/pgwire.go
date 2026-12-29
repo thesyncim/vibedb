@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"net"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -30,7 +31,33 @@ const (
 	defaultPGDatabase       = "vibedb"
 	defaultPGMaxConnections = 16
 	maxPGMaxConnections     = 4096
+	alpnPostgreSQL          = "postgresql"
 )
+
+// clonePGTLSConfigWithALPN clones cfg and advertises ALPN "postgresql"
+// (including on configs returned dynamically by GetConfigForClient) so direct
+// TLS startup (PostgreSQL 17/18 sslnegotiation=direct) negotiates cleanly
+// without mutating the caller's tls.Config.
+func clonePGTLSConfigWithALPN(cfg *tls.Config) *tls.Config {
+	cloned := ensurePGALPN(cfg.Clone())
+	if prev := cloned.GetConfigForClient; prev != nil {
+		cloned.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			c, err := prev(hello)
+			if err != nil || c == nil {
+				return c, err
+			}
+			return ensurePGALPN(c.Clone()), nil
+		}
+	}
+	return cloned
+}
+
+func ensurePGALPN(cfg *tls.Config) *tls.Config {
+	if !slices.Contains(cfg.NextProtos, alpnPostgreSQL) {
+		cfg.NextProtos = append(slices.Clone(cfg.NextProtos), alpnPostgreSQL)
+	}
+	return cfg
+}
 
 // PGUserCredential binds one PostgreSQL SCRAM-SHA-256 user to a verifier and
 // an explicit least-privilege SQL capability subset.

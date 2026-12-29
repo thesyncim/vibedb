@@ -90,6 +90,12 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if s, handled, err := c.preparePortalStmt(origSrc); handled {
 		return s, err
 	}
+	if s, handled, err := c.prepareSQLPrepareStmt(ctx, origSrc); handled {
+		return s, err
+	}
+	if s, handled, err := c.prepareSQLCursorStmt(ctx, origSrc); handled {
+		return s, err
+	}
 	src, paramOrder, paramInputs, rewriteErr := rewriteDriverNumberedParameters(origSrc)
 	if rewriteErr != nil {
 		return nil, rewriteErr
@@ -285,10 +291,15 @@ func (c *conn) preparePortalStmt(origSrc string) (*stmt, bool, error) {
 		return nil, true, err
 	}
 	kind := sqlast.KindFetch
-	if parsed.IsClose {
+	switch {
+	case parsed.IsClose:
 		kind = sqlast.KindCloseCursor
-	} else if _, err := parsed.Columns(&c.portals); err != nil {
-		return nil, true, err
+	case parsed.IsMove:
+		kind = sqlast.KindMove
+	default:
+		if _, err := parsed.Columns(&c.portals); err != nil {
+			return nil, true, err
+		}
 	}
 	portalCopy := parsed
 	return &stmt{conn: c, text: strings.Clone(origSrc), tree: &sqlast.Statement{Kind: kind}, portal: &portalCopy}, true, nil

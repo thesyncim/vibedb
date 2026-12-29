@@ -70,6 +70,75 @@ func TestReplicatedProcedureCatalog(t *testing.T) {
 	}
 }
 
+func TestReplicatedProcedureOverloads(t *testing.T) {
+	authority, _, snap := newCatalogAuthorityFixture(t)
+	peer := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(snap), 0x74)
+	var a, b PostgreSQLBackend
+	a.UseSchemaJobs(authority, nil)
+	b.UseSchemaJobs(peer, nil)
+	ctx := t.Context()
+	tryChange := func(backend *PostgreSQLBackend, text string) error {
+		t.Helper()
+		tree, err := sqlast.ParseStatement(text)
+		if err != nil {
+			return err
+		}
+		jobCtx, job, err := backend.jobs.Begin(ctx, "admin", "procedure/ov", tree.Kind.String())
+		if err != nil {
+			return err
+		}
+		return job.Complete(jobCtx, backend.changeProcedure(jobCtx, "ov", tree))
+	}
+	assertState := func(err error, want string) {
+		t.Helper()
+		var se interface{ SQLState() string }
+		if !errors.As(err, &se) || se.SQLState() != want {
+			t.Fatalf("err = %v, want SQLSTATE %s", err, want)
+		}
+	}
+
+	if err := tryChange(&a, "CREATE PROCEDURE ov(v INTEGER, OUT r INTEGER) LANGUAGE plpgsql AS $$ BEGIN r := v; END; $$"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryChange(&b, "CREATE PROCEDURE ov(v TEXT, OUT r TEXT) LANGUAGE plpgsql AS $$ BEGIN r := v; END; $$"); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate signature (OUT-only ignored) -> 42723.
+	assertState(tryChange(&a, "CREATE PROCEDURE ov(v INTEGER, OUT other TEXT) LANGUAGE plpgsql AS $$ BEGIN other := 'x'; END; $$"), "42723")
+	// Replace only INTEGER overload.
+	if err := tryChange(&b, "CREATE OR REPLACE PROCEDURE ov(v INTEGER, OUT r INTEGER) LANGUAGE plpgsql AS $$ BEGIN r := v + 1; END; $$"); err != nil {
+		t.Fatal(err)
+	}
+	_, specs, err := a.resolveProcedureSpecs(ctx, "", "ov", nil)
+	if err != nil || len(specs) != 2 {
+		t.Fatalf("specs=%d err=%v", len(specs), err)
+	}
+	// Ambiguous drop without arity -> 42725.
+	assertState(tryChange(&a, "DROP PROCEDURE ov"), "42725")
+	// Missing signature -> 42883; IF EXISTS is a no-op.
+	assertState(tryChange(&a, "DROP PROCEDURE ov(BIGINT)"), "42883")
+	if err := tryChange(&a, "DROP PROCEDURE IF EXISTS ov(BIGINT)"); err != nil {
+		t.Fatal(err)
+	}
+	// Drop INTEGER overload; TEXT overload survives and "overloads" key is omitted.
+	if err := tryChange(&a, "DROP PROCEDURE ov(INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	raw, specs, err := b.resolveProcedureSpecs(ctx, "", "ov", nil)
+	if err != nil || len(specs) != 1 || specs[0].Params[0].Type != "TEXT" {
+		t.Fatalf("after drop int: specs=%+v err=%v", specs, err)
+	}
+	if bytes.Contains(raw, []byte(`"overloads"`)) {
+		t.Fatalf("expected overloads omitted for single remaining procedure, got %s", raw)
+	}
+	// Drop last overload leaves a tombstone.
+	if err := tryChange(&b, "DROP PROCEDURE ov(TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = a.resolveProcedureSpecs(ctx, "", "ov", raw)
+	assertState(err, "42883")
+}
+
 // Isolate definition decoding from transport and the invocation's DML.
 func BenchmarkProcedureCatalogLookup(b *testing.B) {
 	store := new(procedureTestStore)

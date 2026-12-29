@@ -266,3 +266,58 @@ func TestDeallocateStatements(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLPrepareAndCursorWire(t *testing.T) {
+	c := connectSQLCatalog(t)
+	requireWireOK(t, c.query(`CREATE TABLE wire_xl02 (id INTEGER PRIMARY KEY, label TEXT)`))
+	requireWireOK(t, c.query(`INSERT INTO wire_xl02 (id, label) VALUES (1, 'a'), (2, 'b'), (3, 'c')`))
+
+	// SQL-level PREPARE / EXECUTE / DEALLOCATE.
+	mp := c.query(`PREPARE w_get (int) AS SELECT id, label FROM wire_xl02 WHERE id = $1`)
+	requireWireOK(t, mp)
+	if tag := commandTagOf(t, mp); tag != "PREPARE" {
+		t.Fatalf("PREPARE tag = %q, want PREPARE", tag)
+	}
+	me := c.query(`EXECUTE w_get(2)`)
+	requireWireOK(t, me)
+	if got := rowsOf(t, me); len(got) != 1 || string(got[0][0]) != "2" || string(got[0][1]) != `"b"` {
+		t.Fatalf("EXECUTE rows = %q, want [[2 \"b\"]]", got)
+	}
+	md := c.query(`DEALLOCATE w_get`)
+	requireWireOK(t, md)
+	if tag := commandTagOf(t, md); tag != "DEALLOCATE" {
+		t.Fatalf("DEALLOCATE tag = %q, want DEALLOCATE", tag)
+	}
+	expectError(t, c.query(`EXECUTE w_get(2)`), sqlstateInvalidStatementName)
+
+	// Non-HOLD DECLARE outside tx fails with 25P01 (not wrapped in implicit tx).
+	expectError(t, c.query(`DECLARE w_bad CURSOR FOR SELECT id FROM wire_xl02`), sqlstateNoActiveTransaction)
+
+	// WITH HOLD DECLARE / MOVE / FETCH / COMMIT / FETCH / CLOSE.
+	requireWireOK(t, c.query(`BEGIN`))
+	mdc := c.query(`DECLARE w_cur SCROLL CURSOR WITH HOLD FOR SELECT id FROM wire_xl02 ORDER BY id`)
+	requireWireOK(t, mdc)
+	if tag := commandTagOf(t, mdc); tag != "DECLARE CURSOR" {
+		t.Fatalf("DECLARE tag = %q, want DECLARE CURSOR", tag)
+	}
+	mm := c.query(`MOVE FORWARD 1 FROM w_cur`)
+	requireWireOK(t, mm)
+	if tag := commandTagOf(t, mm); tag != "MOVE 1" {
+		t.Fatalf("MOVE tag = %q, want MOVE 1", tag)
+	}
+	requireWireOK(t, c.query(`COMMIT`))
+
+	mf := c.query(`FETCH ALL FROM w_cur`)
+	requireWireOK(t, mf)
+	if got := rowsOf(t, mf); len(got) != 2 || string(got[0][0]) != "2" || string(got[1][0]) != "3" {
+		t.Fatalf("FETCH ALL after commit = %v, want [[2] [3]]", got)
+	}
+	if tag := commandTagOf(t, mf); tag != "FETCH 2" {
+		t.Fatalf("FETCH tag = %q, want FETCH 2", tag)
+	}
+	mc := c.query(`CLOSE w_cur`)
+	requireWireOK(t, mc)
+	if tag := commandTagOf(t, mc); tag != "CLOSE CURSOR" {
+		t.Fatalf("CLOSE tag = %q, want CLOSE CURSOR", tag)
+	}
+}

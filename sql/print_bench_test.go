@@ -54,7 +54,7 @@ func TestSOTAAppendSelectAndUnsupportedZeroAllocs(t *testing.T) {
 		{"ANALYZE", kwAnalyze, false},
 		{"copy", kwNone, true},
 		{"REPLACE", kwReplace, true},
-		{"deallocate", kwNone, true},
+		{"deallocate", kwNone, false},
 		{"unknown_word", kwNone, false},
 	} {
 		tok := token{kind: tokIdent, kw: tc.kw, text: tc.text}

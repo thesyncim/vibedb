@@ -497,9 +497,6 @@ var unsupportedStatementReasons = [...]struct {
 	reason  string
 }{
 	{"COPY", "COPY is not a SQL statement here: database/sql has no copy channel; the PostgreSQL wire endpoint implements COPY FROM STDIN and COPY TO STDOUT"},
-	{"MOVE", "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals"},
-	{"FETCH", "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals"},
-	{"DECLARE", "cursors are not supported: use the adapter's streaming rows or pgwire portals"},
 	{"LOCK", "there is no SQL lock manager: immutable readers never block writers"},
 	{"VACUUM", "storage maintenance is the owning application's, not a client's"},
 	{"REINDEX", "storage maintenance is the owning application's, not a client's"},
@@ -508,9 +505,6 @@ var unsupportedStatementReasons = [...]struct {
 	{"NOTIFY", "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel"},
 	{"UNLISTEN", "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel"},
 	{"REPLACE", "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE"},
-	{"PREPARE", "SQL-level PREPARE is not supported: use the adapter's prepared-statement API"},
-	{"EXECUTE", "SQL-level EXECUTE is not supported: use the adapter's prepared-statement API"},
-	{"DEALLOCATE", "SQL-level DEALLOCATE is not supported: close the adapter's prepared statement"},
 }
 
 func unsupportedStatementReason(tok token) (string, bool) {

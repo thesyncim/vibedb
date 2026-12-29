@@ -338,7 +338,7 @@ func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
 	}
 	kind := stmt.runtime.Kind()
 	// A routine can depend on session state and touch more than one key.
-	if runtimeKindIsDDL(kind) || kind == sqlast.KindCloseCursor || kind == sqlast.KindCall || kind == sqlast.KindDo || kind == sqlast.KindMerge || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
+	if runtimeKindIsDDL(kind) || kind == sqlast.KindCloseCursor || kind == sqlast.KindDeclareCursor || kind == sqlast.KindMove || kind == sqlast.KindPrepare || kind == sqlast.KindExecute || kind == sqlast.KindDeallocate || kind == sqlast.KindCall || kind == sqlast.KindDo || kind == sqlast.KindMerge || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
 		return false
 	}
 	return true

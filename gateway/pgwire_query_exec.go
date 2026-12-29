@@ -112,7 +112,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		return s.queryLocalInto(ctx, p, args, rows)
 	}
 	isLocking := p.tree != nil && p.tree.LockMode != sqlast.RowLockNone
-	if (!p.explain || p.analyze) && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && (s.backend.Write == nil || isLocking))) {
+	if (!p.explain || p.analyze) && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && (s.backend.Write == nil || isLocking || (s.settings != nil && p.hasSettingFunc)))) {
 		streaming, err = s.queryDistributedTxInto(ctx, p, args, rows, isLocking)
 		return err
 	}

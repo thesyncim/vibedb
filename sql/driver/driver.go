@@ -317,6 +317,7 @@ type conn struct {
 	constantFunction      func(name string) bool // made once, see bindComputedOperands
 	clock                 statementClock
 	portals               PortalRegistry
+	sqlPrepares           sqlPrepareRegistry
 	triggerScratch        []byte
 	triggerFrame          *triggerVMFrame
 	triggerDepth          int
@@ -807,6 +808,7 @@ func (c *conn) Close() error {
 		c.memory = nil
 	}
 	c.portals.release()
+	c.resetSQLPrepares()
 	c.temps = nil
 	c.releaseClusterState()
 	c.activeRole = ""

@@ -49,6 +49,9 @@ func (s *postgresSession) ensureTempSession(ctx context.Context) (*driver.Sessio
 	if s.intermediate > 0 {
 		_ = ts.SetIntermediateLimit(s.intermediate)
 	}
+	if s.settings != nil {
+		ts.SetSettingProvider(s.settings)
+	}
 	if s.state == driver.SessionInTransaction {
 		if err := ts.Begin(ctx, driver.TxOptions{ReadOnly: s.txBeganReadOnly}); err != nil {
 			_ = ts.Close()

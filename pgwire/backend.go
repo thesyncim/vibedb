@@ -306,6 +306,12 @@ type BackendSessionTempDiscarder interface {
 	DiscardTemp()
 }
 
+// BackendSQLDeallocator is optionally implemented by a BackendSession that
+// maintains session-scoped SQL-level prepared statements created via PREPARE.
+type BackendSQLDeallocator interface {
+	DeallocateSQL(name string, all bool) (found bool, err error)
+}
+
 // BackendStatementRetainedBytes is the optional ownership contract for a
 // prepared backend statement. The returned count covers only storage owned by
 // that statement; pgwire still charges its fixed preparation allowance and
@@ -617,6 +623,10 @@ type embeddedSession struct{ *sqldriver.Session }
 
 func (session *embeddedSession) DiscardTemp() {
 	session.Session.DiscardTemp()
+}
+
+func (session *embeddedSession) DeallocateSQL(name string, all bool) (bool, error) {
+	return session.Session.DeallocateSQL(name, all)
 }
 
 func (session *embeddedSession) Prepare(ctx context.Context, sql string) (BackendStatement, error) {

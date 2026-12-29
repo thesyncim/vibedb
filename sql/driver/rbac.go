@@ -340,7 +340,8 @@ func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 	case sqlast.KindSavepoint, sqlast.KindReleaseSavepoint, sqlast.KindRollbackToSavepoint,
 		sqlast.KindSetRole, sqlast.KindResetRole, sqlast.KindSetConfig, sqlast.KindAlterSetting,
 		sqlast.KindComment, sqlast.KindAlterOwner,
-		sqlast.KindCall, sqlast.KindDo, sqlast.KindFetch, sqlast.KindCloseCursor:
+		sqlast.KindCall, sqlast.KindDo, sqlast.KindFetch, sqlast.KindCloseCursor,
+		sqlast.KindDeclareCursor, sqlast.KindMove, sqlast.KindPrepare, sqlast.KindExecute, sqlast.KindDeallocate:
 		// These read no table themselves, or their execution checks the role.
 	default:
 		// Schema and role changes, and any kind this check does not know.

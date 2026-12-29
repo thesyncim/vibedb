@@ -105,7 +105,13 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 		into := p.block.IntoTargets(index)
 		write := tree.Kind == ast.KindInsert || tree.Kind == ast.KindUpdate || tree.Kind == ast.KindDelete
 		_, singleNode := any(host).(*procedureCall)
-		ddl := singleNode && isDynamicDDL(tree.Kind) && into.Count == 0 && into.Cursor == 0
+		canDDL := singleNode
+		if !canDDL {
+			if cap, ok := any(host).(interface{ SupportsDynamicDDL() bool }); ok {
+				canDDL = cap.SupportsDynamicDDL()
+			}
+		}
+		ddl := canDDL && isDynamicDDL(tree.Kind) && into.Count == 0 && into.Cursor == 0
 		if tree.Explain || write && into.Cursor != 0 || !write && !ddl && tree.Kind != ast.KindSelect || tree.ReturnsRows() != (into.Count > 0 || into.Cursor != 0) || tree.Params() != len(order) {
 			return &wasmFuncError{"0A000", "EXECUTE requires a single mutation or a result-producing statement with INTO and numbered parameters"}
 		}

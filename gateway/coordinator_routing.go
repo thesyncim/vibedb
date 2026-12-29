@@ -341,7 +341,7 @@ func coordinatorMapPredicate(e *sqlast.Expr, base int, path func(*sqlast.PathExp
 		return nil
 	}
 	mapped := path(e.Path)
-	if mapped == nil {
+	if mapped == nil || requiresSemanticComparison(e.Path.Type) {
 		return nil
 	}
 	clone := *e
@@ -412,6 +412,10 @@ func coordinatorImpliedConstantPredicates(
 			continue
 		}
 		for _, k := range s.From[i].On.Keys {
+			if (k.Left != nil && requiresSemanticComparison(k.Left.Type)) ||
+				(k.Right != nil && requiresSemanticComparison(k.Right.Type)) {
+				continue
+			}
 			l, okL := internCol(k.Left)
 			r, okR := internCol(k.Right)
 			if okL && okR && l != r {
@@ -434,7 +438,7 @@ func coordinatorImpliedConstantPredicates(
 			return
 		}
 		if key, val, ok := sqlast.NullSafeEqualityPathOperand(e); ok {
-			if val.Kind == sqlast.OperandNull {
+			if val.Kind == sqlast.OperandNull || requiresSemanticComparison(key.Type) {
 				return
 			}
 			id, ok := internCol(key)
@@ -452,6 +456,10 @@ func coordinatorImpliedConstantPredicates(
 		}
 		if e.Kind != sqlast.ExprCompare || e.Op != sqlast.OpEq || e.Negated ||
 			e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+			return
+		}
+		if (e.Path != nil && requiresSemanticComparison(e.Path.Type)) ||
+			(e.RightPath != nil && requiresSemanticComparison(e.RightPath.Type)) {
 			return
 		}
 		if e.RightPath != nil {

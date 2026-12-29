@@ -79,3 +79,39 @@ func TestLiveRF3ProcedureDynamic(t *testing.T) {
 		t.Fatalf("unprivileged write committed: %v", rows)
 	}
 }
+
+func TestLiveRF3ProcedureDynamicDDL(t *testing.T) {
+	c := newLiveRF3AlterCluster(t, "CREATE TABLE items(id TEXT PRIMARY KEY,qty INTEGER)", "CREATE TABLE orders(id TEXT PRIMARY KEY,qty INTEGER)")
+	sess := openSQLDiagnosticWireSession(t, c.server)
+	peer := openSQLDiagnosticWireSession(t, c.server)
+	q := func(s sqlDiagnosticWireSession, text string) map[byte][][]byte {
+		t.Helper()
+		return wireQueryWithTimeout(t, s, text, 30*time.Second)
+	}
+	ok := func(s sqlDiagnosticWireSession, text string) { t.Helper(); wireRequireOK(t, q(s, text), 'I') }
+
+	ok(sess, `CREATE PROCEDURE run_dyn_ddl(ddl TEXT, fail BOOLEAN) LANGUAGE plpgsql AS $$
+	BEGIN
+	  EXECUTE ddl;
+	  IF fail THEN RAISE EXCEPTION 'undo ddl'; END IF;
+	END; $$`)
+
+	// Rollback on exception leaves no new column.
+	if fields := sqlDiagnosticErrorFields(t, q(sess, "CALL run_dyn_ddl('ALTER TABLE items ADD COLUMN note TEXT', true)")); fields['C'] != "P0001" {
+		t.Fatalf("expected P0001, got %v", fields)
+	}
+	if fields := sqlDiagnosticErrorFields(t, q(peer, "SELECT note FROM items")); fields['C'] != "42703" {
+		t.Fatalf("rolled-back dynamic DDL leaked column: %v", fields)
+	}
+
+	// Autocommit CALL executes coordinated ALTER TABLE ADD COLUMN visible to peer.
+	ok(sess, "CALL run_dyn_ddl('ALTER TABLE items ADD COLUMN note TEXT', false)")
+	ok(peer, "INSERT INTO items(id, qty, note) VALUES ('a', 7, 'ok')")
+	if rows := wireRows(t, q(peer, "SELECT note FROM items WHERE id = 'a'")); len(rows) != 1 || rows[0][0] != `"ok"` {
+		t.Fatalf("items.note rows = %v", rows)
+	}
+
+	// CREATE INDEX and DROP INDEX via dynamic DDL.
+	ok(sess, "CALL run_dyn_ddl('CREATE INDEX idx_items_note ON items (note)', false)")
+	ok(sess, "CALL run_dyn_ddl('DROP INDEX idx_items_note ON items', false)")
+}

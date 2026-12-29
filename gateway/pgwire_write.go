@@ -267,7 +267,7 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 	s := p.session
 	w.exec.Options = query.ExecOptions{
 		Clock:  p.session.clock.current,
-		Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Sequences: s.sequenceSession(), Extensions: s.queryExtensions(),
+		Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Sequences: s.sequenceSession(), Extensions: s.queryExtensions(), Settings: s.settings,
 	}
 	cursor, err := p.returning.RunInto(&w.exec, src, nil)
 	if err != nil {

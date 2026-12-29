@@ -460,6 +460,7 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 		IntermediateBytes: s.intermediate,
 		SpillBytes:        s.tempFileLimit,
 		Extensions:        s.queryExtensions(),
+		Settings:          s.settings,
 	}}
 	if args, err = coerceStatementArgs(ctx, args, p.plan.columnTypes); err != nil {
 		return err
@@ -592,6 +593,7 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 		IntermediateBytes: s.intermediate,
 		SpillBytes:        s.tempFileLimit,
 		Extensions:        s.queryExtensions(),
+		Settings:          s.settings,
 	}
 
 	// 1. Inside an active interactive distributed transaction: stage directly into s.distTx.

@@ -537,12 +537,35 @@ func (s *stmt) prepareCallForArgs(ctx context.Context, args []any) error {
 }
 
 func resolveProcedureOverload(name string, overloads []Procedure, ops []ast.Operand, args []any) (*Procedure, bool, error) {
+	idx, deferred, err := resolveProcedureOverloadIdx(name, len(overloads), func(i int) []sqlfunc.ParamSpec {
+		return overloads[i].spec.Params
+	}, ops, args)
+	if err != nil || deferred {
+		return nil, deferred, err
+	}
+	return &overloads[idx], false, nil
+}
+
+// ResolveProcedureSpecOverload picks the best-matching overload among specs
+// sharing name. When bound args are nil and placeholders leave a tie, it
+// returns (nil, true, nil) so callers can defer resolution until execution.
+func ResolveProcedureSpecOverload(name string, specs []sqlfunc.FuncSpec, ops []ast.Operand, args []any) (*sqlfunc.FuncSpec, bool, error) {
+	idx, deferred, err := resolveProcedureOverloadIdx(name, len(specs), func(i int) []sqlfunc.ParamSpec {
+		return specs[i].Params
+	}, ops, args)
+	if err != nil || deferred {
+		return nil, deferred, err
+	}
+	return &specs[idx], false, nil
+}
+
+func resolveProcedureOverloadIdx(name string, count int, paramsAt func(int) []sqlfunc.ParamSpec, ops []ast.Operand, args []any) (int, bool, error) {
 	bestIdx := -1
 	bestScore := -1
 	tied := false
 	anyDeferred := false
-	for i := range overloads {
-		params := overloads[i].spec.Params
+	for i := range count {
+		params := paramsAt(i)
 		if len(params) != len(ops) {
 			continue
 		}
@@ -574,15 +597,15 @@ func resolveProcedureOverload(name string, overloads []Procedure, ops []ast.Oper
 		}
 	}
 	if bestIdx < 0 {
-		return nil, false, missingProcedure(name)
+		return -1, false, missingProcedure(name)
 	}
 	if tied {
 		if args == nil && anyDeferred {
-			return nil, true, nil
+			return -1, true, nil
 		}
-		return nil, false, &wasmFuncError{"42725", "procedure " + name + " is not unique"}
+		return -1, false, &wasmFuncError{"42725", "procedure " + name + " is not unique"}
 	}
-	return &overloads[bestIdx], false, nil
+	return bestIdx, false, nil
 }
 
 func scoreProcedureFloat(typ string) int {
@@ -917,6 +940,64 @@ func ChangeProcedureDefinition(tree *ast.Statement, old *sqlfunc.FuncSpec) (*sql
 		return nil, nil
 	}
 	return &result.spec, nil
+}
+
+// ChangeProcedureOverloads applies one CREATE/DROP PROCEDURE statement to the
+// existing overloads sharing a canonical procedure name. It returns the updated
+// overload slice (empty when the last overload is dropped) and whether it changed.
+func ChangeProcedureOverloads(tree *ast.Statement, existing []sqlfunc.FuncSpec) ([]sqlfunc.FuncSpec, bool, error) {
+	name, err := procedureDDLName(tree)
+	if err != nil {
+		return nil, false, err
+	}
+	var old *sqlfunc.FuncSpec
+	oldIdx := -1
+	if tree.Kind == ast.KindCreateProcedure {
+		var params []sqlfunc.ParamSpec
+		for _, param := range tree.CreateFunction.Params {
+			params = append(params, sqlfunc.ParamSpec{Name: param.Name, Type: param.Type, Mode: param.Mode})
+		}
+		sig := procedureSignature(name, params)
+		for i := range existing {
+			if procedureSignature(name, existing[i].Params) == sig {
+				oldIdx = i
+				old = &existing[i]
+				break
+			}
+		}
+	} else if tree.DropFunction.HasArity {
+		sig := procedureDropSignature(name, tree.DropFunction.Types)
+		for i := range existing {
+			if procedureSignature(name, existing[i].Params) == sig {
+				oldIdx = i
+				old = &existing[i]
+				break
+			}
+		}
+	} else if len(existing) > 1 {
+		return nil, false, &wasmFuncError{"42725", "procedure name " + name + " is not unique"}
+	} else if len(existing) == 1 {
+		oldIdx = 0
+		old = &existing[0]
+	}
+	def, changed, err := applyProcedureDDL(tree, name, old)
+	if err != nil || !changed {
+		return existing, false, err
+	}
+	if def == nil {
+		next := make([]sqlfunc.FuncSpec, 0, len(existing)-1)
+		next = append(next, existing[:oldIdx]...)
+		next = append(next, existing[oldIdx+1:]...)
+		return next, true, nil
+	}
+	next := make([]sqlfunc.FuncSpec, len(existing), max(len(existing), oldIdx+1))
+	copy(next, existing)
+	if oldIdx >= 0 {
+		next[oldIdx] = def.spec
+	} else {
+		next = append(next, def.spec)
+	}
+	return next, true, nil
 }
 
 func applyProcedureDDL(tree *ast.Statement, name string, old *sqlfunc.FuncSpec) (*Procedure, bool, error) {

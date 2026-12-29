@@ -56,6 +56,25 @@ type coordinatorLocalFilter struct {
 	params []shardservice.Param
 }
 
+// requiresSemanticComparison reports SQL types whose PostgreSQL equality,
+// ordering, grouping, or join-key hashing differs from raw byte/JSON/int
+// representations (INTERVAL, TIMETZ, JSONB). Pushdown shortcuts must decline
+// these types so PG-10 semantic parity is preserved on RF3.
+func requiresSemanticComparison(t sqlast.SQLType) bool {
+	return t == sqlast.SQLTypeInterval || t == sqlast.SQLTypeTimeTZ || t == sqlast.SQLTypeJSONB
+}
+
+func scalarRequiresSemanticComparison(sc *sqlast.ScalarExpr) bool {
+	if sc == nil {
+		return false
+	}
+	if sc.Path != nil && requiresSemanticComparison(sc.Path.Type) {
+		return true
+	}
+	return sc.Kind == sqlast.ScalarCast &&
+		(sc.CastHint == sqlast.ScalarCastHintInterval || sc.CastHint == sqlast.ScalarCastHintJSONB)
+}
+
 // coordinatorEquivContradictory uses planner.EquivClasses to detect
 // unsatisfiable conjunctive equality chains across INNER-joined sources
 // (e.g. a.k = 1 AND b.k = 2 AND a.k = b.k).
@@ -98,6 +117,10 @@ func coordinatorEquivContradictory(stmt *sqlast.SelectStmt, args []any) bool {
 			continue
 		}
 		for _, k := range stmt.From[i].On.Keys {
+			if (k.Left != nil && requiresSemanticComparison(k.Left.Type)) ||
+				(k.Right != nil && requiresSemanticComparison(k.Right.Type)) {
+				continue
+			}
 			l, okL := internCol(k.Left)
 			r, okR := internCol(k.Right)
 			if okL && okR {
@@ -117,7 +140,7 @@ func coordinatorEquivContradictory(stmt *sqlast.SelectStmt, args []any) bool {
 			return
 		}
 		if key, val, ok := sqlast.NullSafeEqualityPathOperand(e); ok {
-			if val.Kind == sqlast.OperandNull {
+			if val.Kind == sqlast.OperandNull || requiresSemanticComparison(key.Type) {
 				return
 			}
 			id, ok := internCol(key)
@@ -130,6 +153,10 @@ func coordinatorEquivContradictory(stmt *sqlast.SelectStmt, args []any) bool {
 			return
 		}
 		if e.Kind != sqlast.ExprCompare || e.Op != sqlast.OpEq || e.Negated || e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+			return
+		}
+		if (e.Path != nil && requiresSemanticComparison(e.Path.Type)) ||
+			(e.RightPath != nil && requiresSemanticComparison(e.RightPath.Type)) {
 			return
 		}
 		if e.RightPath != nil {
@@ -602,7 +629,7 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) ([]coord
 
 		switch e.Kind {
 		case sqlast.ExprCompare:
-			if e.Negated {
+			if e.Negated || requiresSemanticComparison(e.Path.Type) {
 				markUnpushed(e)
 				return
 			}
@@ -630,7 +657,7 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) ([]coord
 				clause = col + " IS NULL"
 			}
 		case sqlast.ExprIn:
-			if e.Negated || len(e.List) == 0 {
+			if e.Negated || len(e.List) == 0 || requiresSemanticComparison(e.Path.Type) {
 				markUnpushed(e)
 				return
 			}
@@ -693,7 +720,8 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) ([]coord
 					if k.Left == nil || k.Right == nil ||
 						k.Left.MergedUsing != 0 || k.Right.MergedUsing != 0 ||
 						len(k.Left.Segments) != 1 || len(k.Right.Segments) != 1 ||
-						k.Left.Segments[0].IsIndex || k.Right.Segments[0].IsIndex {
+						k.Left.Segments[0].IsIndex || k.Right.Segments[0].IsIndex ||
+						requiresSemanticComparison(k.Left.Type) || requiresSemanticComparison(k.Right.Type) {
 						continue
 					}
 					if param, ok := getConst(k.Left.Source, k.Left.Segments[0].Key); ok {
