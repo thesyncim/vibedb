@@ -98,8 +98,8 @@ pgwire/pgerror.go
 query/exec.go
 query/portal_disk_unix.go
 sql/driver/insert_select_exec.go
+sql/driver/read_reuse_host.go
 sql/driver/replicated_point_read_session.go
-sql/driver/replicated_read_executor.go
 sql/driver/tx_spill_trim_darwin.go
 sql/driver/tx_spill_unix.go
 sql/driver/write.go

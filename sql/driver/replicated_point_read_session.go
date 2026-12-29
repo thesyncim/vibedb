@@ -309,6 +309,11 @@ type replicatedPointSessionProof struct {
 	validator replicatedSQLMutationValidator
 }
 
+const replicatedReadReuseFixedBytes = int64(unsafe.Sizeof(ReplicatedReadSession{})) +
+	int64(unsafe.Sizeof(replicatedReadReuseCache{})) +
+	int64(readReusePreparedSize) +
+	int64(readReuseCatalogLayoutIdentitySize) + 1024
+
 func (p *replicatedPointSessionProof) validatorBytes() int64 {
 	v := &p.validator
 	return int64(cap(v.keyScratch)) + int64(cap(v.decodeScratch)) +
