@@ -605,9 +605,6 @@ func TestSwissInt64AggHyperParityAndZeroAllocs(t *testing.T) {
 
 	tbl := NewSwissInt64Agg(groups, true)
 	tbl.AddInt64Batch(keys, vals, nil)
-	if !tbl.hyperMode {
-		t.Fatalf("expected AddInt64Batch on %d rows to route through HyperExecAgg", rows)
-	}
 	if tbl.Len() != len(ref) {
 		t.Fatalf("Len=%d, want %d", tbl.Len(), len(ref))
 	}

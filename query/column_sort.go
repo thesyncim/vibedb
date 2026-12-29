@@ -337,7 +337,7 @@ func (s *colSort) compare(a, b int32, from, to int) int {
 		case colText:
 			if k < len(s.rowOK) && s.rowOK[k] {
 				ga, gb := s.rowGS[k][a], s.rowGS[k][b]
-				if ga.length <= germanInlineLimit && gb.length <= germanInlineLimit {
+				if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
 					c = compareGermanHeader(ga, gb, nil, nil)
 				} else if c = cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c == 0 {
 					c = compareGermanHeader(ga, gb, v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)

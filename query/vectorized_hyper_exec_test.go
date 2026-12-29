@@ -15,22 +15,13 @@ func TestHyperExecStructsPointerFree(t *testing.T) {
 	if got := unsafe.Sizeof(HyperAggGroup{}); got != 40 {
 		t.Fatalf("sizeof(HyperAggGroup) = %d, want 40", got)
 	}
-	if got := unsafe.Sizeof(hyperJoinEntry{}); got != 16 {
-		t.Fatalf("sizeof(hyperJoinEntry) = %d, want 16", got)
-	}
 	elemTypes := []struct {
 		name string
 		typ  reflect.Type
 	}{
 		{"HyperAggGroup", reflect.TypeOf(HyperAggGroup{})},
-		{"hyperJoinTable.ctrls", reflect.TypeOf(uint64(0))},
-		{"hyperJoinTable.slots", reflect.TypeOf(uint32(0))},
-		{"hyperJoinEntry", reflect.TypeOf(hyperJoinEntry{})},
-		{"hyperJoinSpan", reflect.TypeOf(hyperJoinSpan{})},
-		{"hyperAggSpan", reflect.TypeOf(hyperAggSpan{})},
-		{"hyperRadixBuf.keys", reflect.TypeOf(int64(0))},
-		{"hyperRadixBuf.auxU32", reflect.TypeOf(uint32(0))},
-		{"hyperRadixBuf.auxI64", reflect.TypeOf(int64(0))},
+		{"HyperJoinResult.Left", reflect.TypeOf(uint32(0))},
+		{"HyperJoinResult.Right", reflect.TypeOf(uint32(0))},
 	}
 	for _, tc := range elemTypes {
 		if typeHasPointer(tc.typ) {

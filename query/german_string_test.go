@@ -135,9 +135,10 @@ func TestGermanStringRoundTripAndInlineBoundary(t *testing.T) {
 			if got := gs.ArenaBytes(arena); got != nil {
 				t.Fatalf("inline ArenaBytes returned non-nil slice %q", got)
 			}
-			buf := gs.inlineBytes()
-			if !bytes.Equal(buf[:gs.Len()], raw) {
-				t.Fatalf("inlineBytes mismatch: got %x want %x", buf[:gs.Len()], raw)
+			var buf [germanInlineLimit]byte
+			gotInline := gs.AppendTo(buf[:0], nil)
+			if !bytes.Equal(gotInline, raw) {
+				t.Fatalf("inlineBytes mismatch: got %x want %x", gotInline, raw)
 			}
 		} else {
 			if gs.Tag() != uint32(i+1) {
