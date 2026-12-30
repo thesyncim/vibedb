@@ -1,6 +1,7 @@
 package query
 
 import (
+	"math"
 	"slices"
 	"sync"
 
@@ -65,17 +66,289 @@ func (j *compressedJoin) canRunInt64HashJoin(sc *CompressedExecScratch) bool {
 	return true
 }
 
+type i64HashAggPlan struct {
+	targetSide   uint8 // 0 = fact, 1 = dim
+	targetCol    int
+	targetSlot   int // slot in dimDecoded for targetSide == 1
+	hasCountStar bool
+	hasSumOrAvg  bool
+	hasMinMax    bool
+	slotVals     []int64
+	dimValMin    int64
+	dimValMax    int64
+	ready        bool
+}
+
+func (j *compressedJoin) matchI64HashAggPlan() (i64HashAggPlan, bool) {
+	if !exprjit.NativeJITSupported() {
+		return i64HashAggPlan{}, false
+	}
+	if j.spec.JoinMode != columnbatch.JoinInner || j.spec.Grouped || !j.aggregate || j.countOnly {
+		return i64HashAggPlan{}, false
+	}
+	if len(j.spec.FactPreds) != 0 || len(j.spec.Outputs) == 0 {
+		return i64HashAggPlan{}, false
+	}
+	var ap i64HashAggPlan
+	haveTarget := false
+	for _, out := range j.spec.Outputs {
+		switch out.Kind {
+		case JoinOutputCountStar:
+			ap.hasCountStar = true
+		case JoinOutputCountCol, JoinOutputSum, JoinOutputAvg, JoinOutputMin, JoinOutputMax:
+			if !haveTarget {
+				haveTarget = true
+				ap.targetSide = out.Side
+				ap.targetCol = out.Col
+			} else if ap.targetSide != out.Side || ap.targetCol != out.Col {
+				return i64HashAggPlan{}, false
+			}
+			if out.Kind == JoinOutputSum || out.Kind == JoinOutputAvg {
+				ap.hasSumOrAvg = true
+			}
+			if out.Kind == JoinOutputMin || out.Kind == JoinOutputMax {
+				ap.hasMinMax = true
+			}
+		default:
+			return i64HashAggPlan{}, false
+		}
+	}
+	if !haveTarget {
+		return i64HashAggPlan{}, false
+	}
+	if ap.targetSide == 1 {
+		ap.targetSlot = joinColPos(j.coord.dimCols, ap.targetCol)
+		if ap.targetSlot < 0 {
+			return i64HashAggPlan{}, false
+		}
+		for bi := range j.coord.dimBlocks {
+			if j.coord.dimVerified[bi].ColType(ap.targetCol) != columnbatch.TypeInt64 {
+				return i64HashAggPlan{}, false
+			}
+		}
+	}
+	return ap, true
+}
+
+func (j *compressedJoin) initI64HashAggPlan(ap *i64HashAggPlan) bool {
+	coord := j.coord
+	if coord.i64UseBitset || !coord.i64DimUnique || coord.i64DimNonNull == 0 || len(coord.i64SlotKeys) == 0 {
+		return false
+	}
+	if ap.targetSide == 0 {
+		ap.ready = true
+		return true
+	}
+	capSz := len(coord.i64SlotKeys)
+	if len(coord.i64SlotFirst) != capSz {
+		return false
+	}
+	slotVals := make([]int64, capSz)
+	first := true
+	for s := range capSz {
+		if (coord.i64SlotOcc[s>>6]>>(uint(s)&63))&1 == 0 {
+			continue
+		}
+		eIdx := coord.i64SlotFirst[s]
+		if eIdx < 0 || int(eIdx) >= len(coord.i64Entries) {
+			return false
+		}
+		ent := coord.i64Entries[eIdx]
+		if ent.next != -1 {
+			return false
+		}
+		db := &coord.dimBlocks[ent.dimBlock]
+		col := &coord.dimDecoded[db.decodedOff+int(ent.buildRow)/columnbatch.MaxBatchRows].Cols[ap.targetSlot]
+		local := int(ent.buildRow) % columnbatch.MaxBatchRows
+		if col.Type != columnbatch.TypeInt64 || col.IsNull(local) {
+			// OpHashProbeSlotI64 has no per-slot NULL bitmap; fall back cleanly.
+			return false
+		}
+		v := col.I64[local]
+		slotVals[s] = v
+		if first {
+			ap.dimValMin, ap.dimValMax = v, v
+			first = false
+		} else if v < ap.dimValMin {
+			ap.dimValMin = v
+		} else if v > ap.dimValMax {
+			ap.dimValMax = v
+		}
+	}
+	if first {
+		return false
+	}
+	ap.slotVals = slotVals
+	ap.ready = true
+	return true
+}
+
+func (j *compressedJoin) tryProbeFORAgg(
+	sc *CompressedExecScratch,
+	vs *columnbatch.VerifiedStripe,
+	rows int,
+	ap *i64HashAggPlan,
+) (bool, error) {
+	if !ap.ready || !j.coord.i64DimUnique || !exprjit.NativeJITSupported() {
+		return false, nil
+	}
+	keyFV, ok := vs.RawFORCol(j.spec.FactCol)
+	if !ok || !isValidFORALPWidth(keyFV.BitWidth) {
+		return false, nil
+	}
+	in := colI64JoinInputPool.Get()
+	defer colI64JoinInputPool.Put(in)
+	in.RowCount = rows
+	in.CompressedCols[0] = keyFV.Packed
+	in.CompressedBase[0] = keyFV.Base
+	if keyFV.HasNulls {
+		sc.jitNullBuf[0] = columnbatch.DecodeNullWordsInto(sc.jitNullBuf[0], keyFV.NullData, rows)
+		if len(sc.jitNullBuf[0]) < columnbatch.NullWords(rows) {
+			return false, nil
+		}
+		in.ColNulls[0] = sc.jitNullBuf[0]
+	}
+	j.bindI64ProbeTables(in)
+	sink := exprjit.SinkSumI64
+	if ap.hasMinMax {
+		sink = exprjit.SinkMinMaxSumCount
+	}
+
+	var nodesBuf [6]exprjit.Node
+	var prog exprjit.Program
+	if ap.targetSide == 1 {
+		if ap.hasSumOrAvg && rows > 0 {
+			maxAbs := max(absUint64I64(ap.dimValMin), absUint64I64(ap.dimValMax))
+			if maxAbs > uint64(math.MaxInt64)/uint64(rows) {
+				return false, nil
+			}
+		}
+		in.ProbeSlotVals[0] = ap.slotVals
+		nodesBuf[0] = exprjit.ColRefFOR(0, uint64(keyFV.BitWidth), 0)
+		nodesBuf[1] = exprjit.BloomProbe(0, 0)
+		nodesBuf[2] = exprjit.HashProbeSlotI64(0, 0)
+		prog = exprjit.Program{
+			NumCols:    1,
+			FilterNode: 1,
+			ValueNode:  2,
+			GroupCol:   -1,
+			Sink:       sink,
+			Nodes:      nodesBuf[:3],
+		}
+	} else {
+		if vs.ColType(ap.targetCol) != columnbatch.TypeInt64 {
+			return false, nil
+		}
+		valFV := keyFV
+		valColSlot := uint8(0)
+		numCols := 1
+		if ap.targetCol != j.spec.FactCol {
+			var vok bool
+			valFV, vok = vs.RawFORCol(ap.targetCol)
+			if !vok || !isValidFORALPWidth(valFV.BitWidth) {
+				return false, nil
+			}
+			valColSlot = 1
+			numCols = 2
+			in.CompressedCols[1] = valFV.Packed
+			in.CompressedBase[1] = valFV.Base
+			if valFV.HasNulls {
+				sc.jitNullBuf[1] = columnbatch.DecodeNullWordsInto(sc.jitNullBuf[1], valFV.NullData, rows)
+				if len(sc.jitNullBuf[1]) < columnbatch.NullWords(rows) {
+					return false, nil
+				}
+				in.ColNulls[1] = sc.jitNullBuf[1]
+			}
+		}
+		if ap.hasCountStar && valFV.HasNulls {
+			return false, nil
+		}
+		if ap.hasSumOrAvg && !forRangeSafeSum(valFV.Base, valFV.BitWidth, rows) {
+			return false, nil
+		}
+		nodesBuf[0] = exprjit.ColRefFOR(0, uint64(keyFV.BitWidth), 0)
+		nodesBuf[1] = exprjit.BloomProbe(0, 0)
+		nodesBuf[2] = exprjit.HashProbeSlotExists(0, 0)
+		nodesBuf[3] = exprjit.Binary(exprjit.OpAnd, 1, 2)
+		valIdx := 0
+		nNodes := 4
+		if valColSlot != 0 {
+			nodesBuf[4] = exprjit.ColRefFOR(valColSlot, uint64(valFV.BitWidth), 0)
+			valIdx = 4
+			nNodes = 5
+		}
+		prog = exprjit.Program{
+			NumCols:    numCols,
+			FilterNode: 3,
+			ValueNode:  valIdx,
+			GroupCol:   -1,
+			Sink:       sink,
+			Nodes:      nodesBuf[:nNodes],
+		}
+	}
+
+	var res exprjit.EvalResult
+	if err := getVCSBInstantJIT().Eval(&prog, in, &res); err != nil {
+		return false, nil
+	}
+	w := &sc.join
+	if ap.hasSumOrAvg && res.Count > 0 {
+		for k, out := range j.spec.Outputs {
+			if out.Kind == JoinOutputSum || out.Kind == JoinOutputAvg {
+				if _, ok := checkedAddInt64(w.single[k].sumI64, res.Sum); !ok {
+					return false, errColumnarNeedFallback
+				}
+			}
+		}
+	}
+	cnt := int64(res.Count)
+	w.pairs += res.Count
+	for k, out := range j.spec.Outputs {
+		st := &w.single[k]
+		st.count += cnt
+		if out.Kind == JoinOutputCountStar || out.Kind == JoinOutputCountCol {
+			continue
+		}
+		st.colType = columnbatch.TypeInt64
+		if out.Kind == JoinOutputSum || out.Kind == JoinOutputAvg {
+			st.sumI64 += res.Sum
+		} else if res.HasMin {
+			mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, res.Min, res.Max)
+		}
+	}
+	return true, nil
+}
+
 func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cursor, bool, error) {
-	if !j.buildInt64DimIndex(&sc.cSc) {
+	ap, hasAggPlan := j.matchI64HashAggPlan()
+	if !j.buildInt64DimIndexOpt(&sc.cSc, !hasAggPlan) {
 		return Cursor{}, false, nil
 	}
 	if j.coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
 		return e.finalizeEmptyJoinResult(sc, *j.spec, j.aggregate)
 	}
+	if hasAggPlan {
+		hasAggPlan = j.initI64HashAggPlan(&ap)
+	}
 	buildValidations := sc.cSc.stripeValidations
 	buildValidationBytes := sc.cSc.stripeValidationBytes
 	j.prepareWorkers(sc)
-	stats, err := scanWideBlocksParallel(j.spec.FactSnaps, len(j.workers), j.spec.FactPreds, j.workers, j.probeInt64Stripe)
+	var aggPtr *i64HashAggPlan
+	if hasAggPlan {
+		aggPtr = &ap
+	}
+	stats, err := scanWideBlocksParallel(j.spec.FactSnaps, len(j.workers), j.spec.FactPreds, j.workers,
+		func(worker, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+			if aggPtr != nil && !hasSel && len(residual) == 0 {
+				if err := j.cancel.err(); err != nil {
+					return err
+				}
+				if ok, jerr := j.tryProbeFORAgg(j.workers[worker], vs, rows, aggPtr); jerr != nil || ok {
+					return jerr
+				}
+			}
+			return j.probeInt64Stripe(worker, rows, vs, sel, hasSel, residual)
+		})
 	if err != nil {
 		return joinFailure(err)
 	}
@@ -108,6 +381,10 @@ func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 const maxI64BitsetSpan = 4_194_304 // 512 KiB max L2-resident exact bitset
 
 func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
+	return j.buildInt64DimIndexOpt(sc, true)
+}
+
+func (j *compressedJoin) buildInt64DimIndexOpt(sc *CompressedExecScratch, allowBitset bool) bool {
 	coord := j.coord
 	coord.i64UseBitset = false
 	coord.i64DimUnique = true
@@ -185,7 +462,7 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 		}
 		dimMinU := uint64(coord.i64DimMin)
 		dimSpan := uint64(coord.i64DimMax) - dimMinU
-		if dimSpan <= maxI64BitsetSpan {
+		if allowBitset && dimSpan <= maxI64BitsetSpan {
 			words := int((dimSpan >> 6) + 1)
 			coord.i64Bitset = resize(coord.i64Bitset, words)
 			clear(coord.i64Bitset)

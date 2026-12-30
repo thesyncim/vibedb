@@ -221,6 +221,59 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 			e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
 			return true, nil
 		}
+		if mspec, ok := p.matchCompressedStripeMultiAgg(sc, projCols); ok {
+			cs, scanErr := scanWideBlocksForMultiAggJIT(snaps, workers, preds, cScs,
+				func(wIdx int, blockRows int, stripe []byte, mSc *compressedMultiAggScratch) error {
+					ww := &ws[wIdx]
+					if err := e.Workspace.cancel.err(); err != nil {
+						return err
+					}
+					if err := openStripeOnce(&ww.cSc, stripe); err != nil {
+						return err
+					}
+					vs := &ww.cSc.verified
+					if matched, ok, jerr := tryEvalCompressedStripeMultiAggJIT(&mspec, vs, blockRows, ww, mSc); jerr != nil {
+						return jerr
+					} else if ok {
+						ww.jitHits++
+						ww.rowsMatched += matched
+						return nil
+					}
+					ww.jitDeclines++
+					sel, hasSel, residual, matched, merr := evalStripePreds(vs, blockRows, preds, &ww.cSc)
+					if merr != nil || (hasSel && len(sel) == 0) {
+						return merr
+					}
+					ww.rowsMatched += matched
+					dst := ww.cSc.ensureDecodeBatch()
+					where := p.columnarResidual(hasUnhandled, residual)
+					var err error
+					ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+						func(b *columnbatch.Batch, sel16 []uint16) error {
+							return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
+						})
+					return err
+				})
+			if scanErr != nil {
+				return columnarScanErr(scanErr)
+			}
+			for w := range workers {
+				cs.RowsMatched += ws[w].rowsMatched
+				cs.StripeValidations += ws[w].cSc.stripeValidations
+				cs.StripeValidationBytes += ws[w].cSc.stripeValidationBytes
+				cs.JITHits += ws[w].jitHits
+				cs.JITDeclines += ws[w].jitDeclines
+			}
+			_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
+			if !p.mergeColumnarWorkerAggs(sc, ws, workers) {
+				return false, nil
+			}
+			if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
+				return true, err
+			}
+			e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
+			return true, nil
+		}
 	}
 	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
 		func(wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
