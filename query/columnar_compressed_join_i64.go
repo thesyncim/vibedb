@@ -110,6 +110,8 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 	coord := j.coord
 	coord.i64DimUnique = true
 	coord.i64DimNonNull = 0
+	coord.i64DimMin = 0
+	coord.i64DimMax = 0
 	coord.i64Entries = coord.i64Entries[:0]
 	if len(coord.dimBlocks) == 0 {
 		coord.i64SlotKeys = coord.i64SlotKeys[:0]
@@ -146,11 +148,21 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 	clear(coord.i64Bloom)
 	coord.i64BloomMask = uint32(numBlocks - 1)
 	slotMask := uint64(capSz - 1)
-	dimCols := [1]int{j.spec.DimCol}
 	keyBatch := sc.ensureI64FactKeys()
+	if len(keyBatch.Cols) == 0 {
+		keyBatch.Cols = make([]columnbatch.Column, 1)
+	}
 
 	insertKey := func(k int64, dimIdx, row uint32) {
 		coord.i64DimNonNull++
+		if coord.i64DimNonNull == 1 {
+			coord.i64DimMin = k
+			coord.i64DimMax = k
+		} else if k < coord.i64DimMin {
+			coord.i64DimMin = k
+		} else if k > coord.i64DimMax {
+			coord.i64DimMax = k
+		}
 		h := exprjit.HashMix64(uint64(k))
 		s := h & slotMask
 		for (coord.i64SlotOcc[s>>6]>>(s&63))&1 != 0 {
@@ -197,24 +209,29 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 			continue
 		}
 		stripe := coord.dimArena[db.stripeOff : db.stripeOff+db.stripeLen]
+		if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
+			return false
+		}
+		if sc.verified.ColType(j.spec.DimCol) != columnbatch.TypeInt64 {
+			return false
+		}
 		for start := 0; start < db.rows; start += columnbatch.MaxBatchRows {
 			n := min(columnbatch.MaxBatchRows, db.rows-start)
-			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(keyBatch, stripe, start, n, dimCols[:], &sc.opScratch); err != nil {
+			vals, nulls, hasNulls, err := sc.verified.DecodeInt64RangeInto(j.spec.DimCol, start, n, keyBatch.Cols[0].I64, keyBatch.Cols[0].Nulls, &sc.opScratch)
+			if err != nil {
 				return false
 			}
-			col := &keyBatch.Cols[0]
-			if col.Type != columnbatch.TypeInt64 {
-				return false
-			}
+			keyBatch.Cols[0].I64 = vals
+			keyBatch.Cols[0].Nulls = nulls
 			for local := range n {
 				row := start + local
 				if db.selOff >= 0 && !coord.dimSelMap[db.selOff+row] {
 					continue
 				}
-				if col.IsNull(local) {
+				if hasNulls && (nulls[local>>6]>>(uint(local)&63))&1 != 0 {
 					continue
 				}
-				insertKey(col.I64[local], uint32(bi), uint32(row))
+				insertKey(vals[local], uint32(bi), uint32(row))
 			}
 		}
 	}
@@ -286,6 +303,105 @@ func (j *compressedJoin) tryProbeFORCount(sc *CompressedExecScratch, vs *columnb
 	return res.Count, true
 }
 
+func (j *compressedJoin) tryProbeDoDCount(
+	sc *CompressedExecScratch,
+	vs *columnbatch.VerifiedStripe,
+	mode columnbatch.JoinMode,
+	countProg *exprjit.CompiledProgram,
+) (uint64, bool) {
+	if countProg == nil {
+		return 0, false
+	}
+	dv, ok := vs.RawDoDCol(j.spec.FactCol)
+	if !ok {
+		return 0, false
+	}
+	keyBatch := sc.ensureI64FactKeys()
+	if len(keyBatch.Cols) == 0 {
+		keyBatch.Cols = make([]columnbatch.Column, 1)
+	}
+	if cap(keyBatch.Cols[0].I64) < columnbatch.MaxBatchRows {
+		keyBatch.Cols[0].I64 = make([]int64, columnbatch.MaxBatchRows)
+	}
+	buf := keyBatch.Cols[0].I64[:columnbatch.MaxBatchRows]
+	in := colI64JoinInputPool.Get()
+	defer colI64JoinInputPool.Put(in)
+	j.bindI64ProbeTables(in)
+	in.ColNulls[0] = nil
+
+	coord := j.coord
+	isAnti := mode == columnbatch.JoinAnti
+	var tmp [64]int64
+	var totalCount uint64
+	var nonNullEvaluated uint64
+	var matchedCount uint64
+	pos := 0
+	flush := func() bool {
+		if pos == 0 {
+			return true
+		}
+		in.RowCount = pos
+		in.Cols[0] = buf[:pos]
+		var res exprjit.EvalResult
+		if err := countProg.Eval(in, &res); err != nil {
+			return false
+		}
+		matchedCount += res.Count
+		pos = 0
+		return true
+	}
+
+	for b := range dv.NumBlocks {
+		_, blockRows, minVal, maxVal, allNull, err := dv.BlockHeader(b)
+		if err != nil {
+			return 0, false
+		}
+		if allNull || maxVal < coord.i64DimMin || minVal > coord.i64DimMax {
+			if isAnti {
+				totalCount += uint64(blockRows)
+			}
+			continue
+		}
+		if pos+blockRows > len(buf) {
+			if !flush() {
+				return 0, false
+			}
+		}
+		nw := dv.BlockNullWord(b)
+		if nw == 0 {
+			if err := dv.DecodeBlockInto(b, buf[pos:pos+blockRows]); err != nil {
+				return 0, false
+			}
+			pos += blockRows
+			if isAnti {
+				nonNullEvaluated += uint64(blockRows)
+			}
+		} else {
+			if err := dv.DecodeBlockInto(b, tmp[:blockRows]); err != nil {
+				return 0, false
+			}
+			for k := range blockRows {
+				if (nw>>uint(k))&1 == 0 {
+					buf[pos] = tmp[k]
+					pos++
+					if isAnti {
+						nonNullEvaluated++
+					}
+				} else if isAnti {
+					totalCount++
+				}
+			}
+		}
+	}
+	if !flush() {
+		return 0, false
+	}
+	if isAnti {
+		return totalCount + (nonNullEvaluated - matchedCount), true
+	}
+	return matchedCount, true
+}
+
 func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 	if err := j.cancel.err(); err != nil {
 		return err
@@ -351,11 +467,25 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 	if filterProg == nil || countProg == nil {
 		return errColumnarNeedFallback
 	}
+
+	// Fast path B: EncDoD mini-block min/max pruning + word-at-a-time decode + native Bloom/Hash COUNT(*).
+	if countOnly && !hasSel && (mode == columnbatch.JoinSemi || mode == columnbatch.JoinAnti || (mode == columnbatch.JoinInner && j.coord.i64DimUnique)) {
+		if cnt, ok := j.tryProbeDoDCount(sc, &sc.verified, mode, countProg); ok {
+			w.pairs += cnt
+			for k := range w.single {
+				w.single[k].count += int64(cnt)
+			}
+			return nil
+		}
+	}
+
 	in := colI64JoinInputPool.Get()
 	defer colI64JoinInputPool.Put(in)
 	j.bindI64ProbeTables(in)
 	keyBatch := sc.ensureI64FactKeys()
-	factCols := [1]int{j.spec.FactCol}
+	if len(keyBatch.Cols) == 0 {
+		keyBatch.Cols = make([]columnbatch.Column, 1)
+	}
 	if cap(w.i64ProbeOut) < columnbatch.MaxBatchRows {
 		w.i64ProbeOut = make([]uint32, columnbatch.MaxBatchRows)
 	}
@@ -364,14 +494,16 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 
 	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 		n := min(columnbatch.MaxBatchRows, rows-start)
-		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(keyBatch, stripe, start, n, factCols[:], &sc.opScratch); err != nil {
+		vals, nulls, hasNulls, err := sc.verified.DecodeInt64RangeInto(j.spec.FactCol, start, n, keyBatch.Cols[0].I64, keyBatch.Cols[0].Nulls, &sc.opScratch)
+		if err != nil {
 			return err
 		}
-		col := &keyBatch.Cols[0]
+		keyBatch.Cols[0].I64 = vals
+		keyBatch.Cols[0].Nulls = nulls
 		in.RowCount = n
-		in.Cols[0] = col.I64[:n]
-		if col.HasNulls() {
-			in.ColNulls[0] = col.Nulls[:columnbatch.NullWords(n)]
+		in.Cols[0] = vals[:n]
+		if hasNulls {
+			in.ColNulls[0] = nulls[:columnbatch.NullWords(n)]
 		} else {
 			in.ColNulls[0] = nil
 		}
@@ -434,7 +566,7 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 				}
 				continue
 			}
-			slot, found := j.lookupI64Slot(col.I64[li])
+			slot, found := j.lookupI64Slot(vals[li])
 			if !found {
 				continue
 			}

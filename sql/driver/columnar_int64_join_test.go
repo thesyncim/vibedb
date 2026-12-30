@@ -250,3 +250,251 @@ func BenchmarkColumnarInt64Join65k(b *testing.B) {
 		_ = p.Close()
 	}
 }
+
+func copyWideInt64Table(tb testing.TB, sess *Session, tbl string, cols []string, rows int, batches []CopyColumnBatch) {
+	tb.Helper()
+	ctx := context.Background()
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		tb.Fatalf("begin %s: %v", tbl, err)
+	}
+	bw, ok, err := sess.BeginCopyBulk(ctx, tbl, cols)
+	if err != nil || !ok || bw == nil {
+		_ = sess.Rollback(ctx)
+		tb.Fatalf("BeginCopyBulk %s: ok=%v err=%v", tbl, ok, err)
+	}
+	const chunk = 4096
+	for start := 0; start < rows; start += chunk {
+		n := min(chunk, rows-start)
+		sub := make([]CopyColumnBatch, len(batches))
+		for c, b := range batches {
+			nulls, nc := copyTestNulls(n, func(i int) bool {
+				idx := start + i
+				return len(b.Nulls) > idx>>6 && (b.Nulls[idx>>6]>>uint(idx&63))&1 != 0
+			})
+			sub[c] = CopyColumnBatch{
+				Kind:      b.Kind,
+				Ints:      b.Ints[start : start+n],
+				Nulls:     nulls,
+				NullCount: nc,
+			}
+		}
+		if err := bw.WriteBatch(sub, n); err != nil {
+			bw.Close()
+			_ = sess.Rollback(ctx)
+			tb.Fatalf("WriteBatch %s [%d..%d): %v", tbl, start, start+n, err)
+		}
+	}
+	bw.Close()
+	if err := sess.Commit(ctx); err != nil {
+		tb.Fatalf("commit %s: %v", tbl, err)
+	}
+}
+
+func TestColumnarInt64JoinWideDoDParity(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "coljoin_dod.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	const (
+		nDim  = 512
+		nFact = 16_384
+	)
+	dimU := make([]int64, nDim)
+	for i := range nDim {
+		dimU[i] = 100_000 + int64(i)*100 // [100_000, 151_100]
+	}
+	dimDID := make([]int64, nDim)
+	dimDK := make([]int64, nDim)
+	dimDW := make([]int64, nDim)
+	dimDNulls, dimDNC := copyTestNulls(nDim, func(i int) bool { return i%17 == 0 })
+	for i := range nDim {
+		dimDID[i] = int64(i + 1)
+		dimDK[i] = 100_000 + int64((i%128)*100)
+		dimDW[i] = int64(i + 10)
+	}
+
+	factID := make([]int64, nFact)
+	factK := make([]int64, nFact)
+	factGrp := make([]int64, nFact)
+	factNulls, factNC := copyTestNulls(nFact, func(i int) bool {
+		// Entire mini-block 2 (rows 128..191) is NULL, plus sparse NULLs.
+		return (i >= 128 && i < 192) || i%43 == 0
+	})
+	for i := range nFact {
+		factID[i] = int64(i + 1)
+		factGrp[i] = int64(i % 4)
+		switch {
+		case i < 2048:
+			// Strictly below dimMin (100_000) -> mini-block min/max skip.
+			factK[i] = 1_000 + int64(i)*10
+		case i >= 2048 && i < 8192:
+			// Overlapping [100_000, 151_100] with constant-stride misses (EncDoD).
+			if i%100 < 5 {
+				factK[i] = 100_000 + int64((i%nDim)*100)
+			} else {
+				factK[i] = 100_000 + int64(i)*10 + 1
+			}
+		default:
+			// Strictly above dimMax (151_100) -> mini-block min/max skip.
+			factK[i] = 500_000 + int64(i)*100 + 1
+		}
+	}
+
+	noNullDim, _ := copyTestNulls(nDim, func(int) bool { return false })
+	noNullFact, _ := copyTestNulls(nFact, func(int) bool { return false })
+	for _, suf := range []struct {
+		tag  string
+		opts string
+	}{{"c", " USING columnar"}, {"r", ""}} {
+		for _, ddl := range []string{
+			fmt.Sprintf(`CREATE TABLE wdim_u_%s (k BIGINT PRIMARY KEY)%s`, suf.tag, suf.opts),
+			fmt.Sprintf(`CREATE TABLE wdim_d_%s (id BIGINT PRIMARY KEY, k BIGINT, w BIGINT)%s`, suf.tag, suf.opts),
+			fmt.Sprintf(`CREATE TABLE wfact_%s (id BIGINT PRIMARY KEY, k BIGINT, grp BIGINT)%s`, suf.tag, suf.opts),
+		} {
+			if _, err := sess.Exec(ctx, ddl); err != nil {
+				t.Fatalf("ddl %s: %v", ddl, err)
+			}
+		}
+		copyWideInt64Table(t, sess, "wdim_u_"+suf.tag, []string{"k"}, nDim, []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: dimU, Nulls: noNullDim},
+		})
+		copyWideInt64Table(t, sess, "wdim_d_"+suf.tag, []string{"id", "k", "w"}, nDim, []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: dimDID, Nulls: noNullDim},
+			{Kind: CopyColumnInt64, Ints: dimDK, Nulls: dimDNulls, NullCount: dimDNC},
+			{Kind: CopyColumnInt64, Ints: dimDW, Nulls: noNullDim},
+		})
+		copyWideInt64Table(t, sess, "wfact_"+suf.tag, []string{"id", "k", "grp"}, nFact, []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: factID, Nulls: noNullFact},
+			{Kind: CopyColumnInt64, Ints: factK, Nulls: factNulls, NullCount: factNC},
+			{Kind: CopyColumnInt64, Ints: factGrp, Nulls: noNullFact},
+		})
+	}
+
+	cases := []struct {
+		name string
+		tmpl string
+	}{
+		{"InnerUniqueCount", `SELECT COUNT(*) FROM wfact_%s f JOIN wdim_u_%s d ON d.k = f.k`},
+		{"InnerDupCount", `SELECT COUNT(*) FROM wfact_%s f JOIN wdim_d_%s d ON d.k = f.k`},
+		{"InnerFiltered", `SELECT COUNT(*) FROM wfact_%s f JOIN wdim_u_%s d ON d.k = f.k WHERE f.grp >= 2`},
+		{"ExistsUnique", `SELECT COUNT(*) FROM wfact_%s f WHERE EXISTS (SELECT 1 FROM wdim_u_%s d WHERE d.k = f.k)`},
+		{"ExistsDup", `SELECT COUNT(*) FROM wfact_%s f WHERE EXISTS (SELECT 1 FROM wdim_d_%s d WHERE d.k = f.k)`},
+		{"ExistsFiltered", `SELECT COUNT(*) FROM wfact_%s f WHERE f.grp = 1 AND EXISTS (SELECT 1 FROM wdim_u_%s d WHERE d.k = f.k)`},
+		{"NotExistsUnique", `SELECT COUNT(*) FROM wfact_%s f WHERE NOT EXISTS (SELECT 1 FROM wdim_u_%s d WHERE d.k = f.k)`},
+		{"NotExistsDupNullable", `SELECT COUNT(*) FROM wfact_%s f WHERE NOT EXISTS (SELECT 1 FROM wdim_d_%s d WHERE d.k = f.k)`},
+		{"InUnique", `SELECT COUNT(*) FROM wfact_%s WHERE k IN (SELECT k FROM wdim_u_%s)`},
+		{"InDupNullable", `SELECT COUNT(*) FROM wfact_%s WHERE k IN (SELECT k FROM wdim_d_%s)`},
+		{"NotInNull3VL", `SELECT COUNT(*) FROM wfact_%s WHERE k NOT IN (SELECT k FROM wdim_d_%s)`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sqlC := fmt.Sprintf(tc.tmpl, "c", "c")
+			sqlR := fmt.Sprintf(tc.tmpl, "r", "r")
+			got := queryAllRowsStr(t, sess, sqlC)
+			want := queryAllRowsStr(t, sess, sqlR)
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("parity mismatch:\n sql=%s\n got=%v\nwant=%v", sqlC, got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkColumnarInt64JoinWide65k(b *testing.B) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(b.TempDir(), "coljoin_wide_bench.vdb"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+
+	const (
+		nDim  = 4_096
+		nFact = 65_536
+	)
+	for _, ddl := range []string{
+		`CREATE TABLE wbdim (k BIGINT PRIMARY KEY) USING columnar`,
+		`CREATE TABLE wbfact1 (id BIGINT PRIMARY KEY, k BIGINT NOT NULL) USING columnar`,
+		`CREATE TABLE wbfact10 (id BIGINT PRIMARY KEY, k BIGINT NOT NULL) USING columnar`,
+	} {
+		if _, err := sess.Exec(ctx, ddl); err != nil {
+			b.Fatal(err)
+		}
+	}
+	dimK := make([]int64, nDim)
+	for i := range nDim {
+		dimK[i] = int64(i * 100)
+	}
+	noNullDim, _ := copyTestNulls(nDim, func(int) bool { return false })
+	copyWideInt64Table(b, sess, "wbdim", []string{"k"}, nDim, []CopyColumnBatch{
+		{Kind: CopyColumnInt64, Ints: dimK, Nulls: noNullDim},
+	})
+	noNullFact, _ := copyTestNulls(nFact, func(int) bool { return false })
+	for _, pct := range []int{1, 10} {
+		ids := make([]int64, nFact)
+		ks := make([]int64, nFact)
+		for i := range nFact {
+			ids[i] = int64(i + 1)
+			if i%100 < pct {
+				ks[i] = int64((i % nDim) * 100)
+			} else {
+				ks[i] = int64(nDim*100 + i*100 + 1)
+			}
+		}
+		copyWideInt64Table(b, sess, fmt.Sprintf("wbfact%d", pct), []string{"id", "k"}, nFact, []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: ids, Nulls: noNullFact},
+			{Kind: CopyColumnInt64, Ints: ks, Nulls: noNullFact},
+		})
+	}
+
+	benches := []struct {
+		name string
+		sql  string
+	}{
+		{"Exists_1pct", `SELECT COUNT(*) FROM wbfact1 WHERE EXISTS (SELECT 1 FROM wbdim WHERE wbdim.k = wbfact1.k)`},
+		{"Exists_10pct", `SELECT COUNT(*) FROM wbfact10 WHERE EXISTS (SELECT 1 FROM wbdim WHERE wbdim.k = wbfact10.k)`},
+		{"NotExists_1pct", `SELECT COUNT(*) FROM wbfact1 WHERE NOT EXISTS (SELECT 1 FROM wbdim WHERE wbdim.k = wbfact1.k)`},
+		{"In_1pct", `SELECT COUNT(*) FROM wbfact1 WHERE k IN (SELECT k FROM wbdim)`},
+		{"Inner_1pct", `SELECT COUNT(*) FROM wbfact1 JOIN wbdim ON wbdim.k = wbfact1.k`},
+		{"Inner_10pct", `SELECT COUNT(*) FROM wbfact10 JOIN wbdim ON wbdim.k = wbfact10.k`},
+	}
+	for _, tc := range benches {
+		p, err := sess.Prepare(ctx, tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			rows, err := p.Query(ctx, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			rows.Next()
+			_ = rows.Cell(0)
+			rows.Close()
+			b.ResetTimer()
+			b.ReportAllocs()
+			for range b.N {
+				rows, err := p.Query(ctx, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				rows.Next()
+				_ = rows.Cell(0)
+				rows.Close()
+			}
+		})
+		_ = p.Close()
+	}
+}

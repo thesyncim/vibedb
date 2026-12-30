@@ -54,6 +54,8 @@ type joinExecScratch struct {
 	i64Entries    []colJoinDimEntry
 	i64Bloom      []uint32
 	i64BloomMask  uint32
+	i64DimMin     int64
+	i64DimMax     int64
 	i64DimUnique  bool
 	i64DimNonNull int
 
