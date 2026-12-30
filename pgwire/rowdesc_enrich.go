@@ -142,7 +142,7 @@ func builtinResultType(name string, argc int) (columnType, bool) {
 		return typeBool, true
 	case "gen_random_uuid":
 		return typeUUID, true
-	case "pi", "random", "cosine_distance", "inner_product", "l1_distance", "l2_distance",
+	case "date_part", "pi", "random", "cosine_distance", "inner_product", "l1_distance", "l2_distance",
 		"vector_norm", "similarity", "word_similarity", "sinh", "cosh", "tanh", "asinh",
 		"acosh", "atanh", "sind", "cosd", "tand", "asind", "acosd", "atand", "atan2d",
 		"gamma", "lgamma", "erf", "erfc":

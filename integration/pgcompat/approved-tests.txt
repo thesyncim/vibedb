@@ -18,4 +18,5 @@ oid
 prepared_xacts
 select_having
 select_implicit
+time
 varchar

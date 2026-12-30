@@ -58,8 +58,13 @@ func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
 	if ct, ok := sqlColumnTypeByName(col.SQLType); ok {
 		return ct, true
 	}
-	if sqldriver.ColumnSQLType(col) == sqlast.SQLTypeNumeric {
+	switch sqldriver.ColumnSQLType(col) {
+	case sqlast.SQLTypeNumeric:
 		return typeNumeric, true // NUMERIC(p,s)
+	case sqlast.SQLTypeTime:
+		return typeTime, true // TIME(p)
+	case sqlast.SQLTypeTimeTZ:
+		return typeTimetz, true // TIMETZ(p)
 	}
 	if t := col.SQLType; len(t) >= 9 && eqFoldASCIIUpper(t[:7], "BPCHAR(") && t[len(t)-1] == ')' {
 		return typeBPChar, true

@@ -136,10 +136,15 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 				continue
 			}
 		}
-		if now.IsZero() && (col.kind == typedDate || col.kind == typedTime || col.kind == typedTimeTZ) {
-			now = time.Now()
+		var out []byte
+		if col.kind == typedDate || col.kind == typedTime || col.kind == typedTimeTZ {
+			if now.IsZero() {
+				now = time.Now()
+			}
+			out, err = appendCanonicalDateTime(outScratch[:0], col, string(text), now)
+		} else {
+			out, err = appendCanonicalTypedText(outScratch[:0], col, byteview.String(text), now)
 		}
-		out, err := appendCanonicalTypedText(outScratch[:0], col, byteview.String(text), now)
 		if err != nil {
 			releasePooledJSONIndex(poolBuf)
 			scratch.release()
@@ -171,6 +176,31 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 	return owned, nil
 }
 
+// appendCanonicalDateTime parses DATE/TIME/TIMETZ inputs (kept separate from
+// appendCanonicalTypedText so escape analysis around time.LoadLocation does not
+// spill coerceTypedColumnsAtInto's stack textScratch to the heap).
+func appendCanonicalDateTime(dst []byte, col *typedColumn, text string, now time.Time) ([]byte, error) {
+	switch col.kind {
+	case typedDate:
+		d, err := pginput.ParseDate(text, now)
+		if err != nil {
+			return dst, col.inputError(err)
+		}
+		return pginput.AppendDate(dst, d), nil
+	case typedTime, typedTimeTZ:
+		withZone := col.kind == typedTimeTZ
+		us, zone, err := pginput.ParseTime(text, withZone, now)
+		if err != nil {
+			return dst, col.inputError(err)
+		}
+		if col.dim > 0 {
+			us = pginput.RoundTimeMicros(us, col.dim-1)
+		}
+		return pginput.AppendTime(dst, us, zone, withZone), nil
+	}
+	return append(dst, text...), nil
+}
+
 // appendCanonicalTypedText parses text with the column type's input function
 // and appends its output form.
 func appendCanonicalTypedText(dst []byte, col *typedColumn, text string, now time.Time) ([]byte, error) {
@@ -185,19 +215,6 @@ func appendCanonicalTypedText(dst []byte, col *typedColumn, text string, now tim
 			return dst, col.syntaxError()
 		}
 		return append(dst, canonical...), nil
-	case typedDate:
-		d, err := pginput.ParseDate(text, now)
-		if err != nil {
-			return dst, col.inputError(err)
-		}
-		return pginput.AppendDate(dst, d), nil
-	case typedTime, typedTimeTZ:
-		withZone := col.kind == typedTimeTZ
-		us, zone, err := pginput.ParseTime(text, withZone, now)
-		if err != nil {
-			return dst, col.inputError(err)
-		}
-		return pginput.AppendTime(dst, us, zone, withZone), nil
 	case typedInterval:
 		iv, err := pginput.ParseInterval(text)
 		if err != nil {

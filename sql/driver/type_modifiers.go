@@ -24,8 +24,9 @@ func (c *typedColumn) numericPrecisionScale() (precision, scale int) {
 }
 
 // modifiedSQLType splits a stored type that can carry a length or a precision:
-// VARCHAR(n), BPCHAR(n), NUMERIC and NUMERIC(p,s), as the parser records them.
-// The modifier of a plain NUMERIC is zero.
+// VARCHAR(n), BPCHAR(n), TIME(p), TIMETZ(p), NUMERIC and NUMERIC(p,s), as the
+// parser records them. The modifier of a plain NUMERIC/TIME/TIMETZ is zero.
+// For TIME(p)/TIMETZ(p), dim is p+1 so zero means unconstrained.
 func modifiedSQLType(sqlType string) (typedColumnKind, int) {
 	if eqFoldASCII(sqlType, "NUMERIC") {
 		return typedNumeric, 0
@@ -36,6 +37,15 @@ func modifiedSQLType(sqlType string) (typedColumnKind, int) {
 	}
 	args := sqlType[open+1 : len(sqlType)-1]
 	switch {
+	case eqFoldASCII(sqlType[:open], "TIME"), eqFoldASCII(sqlType[:open], "TIMETZ"):
+		p, err := strconv.Atoi(args)
+		if err != nil || p < 0 || p > 6 {
+			return typedNone, 0
+		}
+		if open == len("TIMETZ") {
+			return typedTimeTZ, p + 1
+		}
+		return typedTime, p + 1
 	case eqFoldASCII(sqlType[:open], "VARCHAR"), eqFoldASCII(sqlType[:open], "BPCHAR"):
 		n, err := strconv.Atoi(args)
 		if err != nil || n <= 0 {
@@ -66,6 +76,11 @@ func typeModifier(sqlType string) int64 {
 	switch kind {
 	case typedVarchar, typedBPChar:
 		return int64(dim) + 4
+	case typedTime, typedTimeTZ:
+		if dim == 0 {
+			return -1
+		}
+		return int64(dim - 1)
 	case typedNumeric:
 		if dim == 0 {
 			return -1
