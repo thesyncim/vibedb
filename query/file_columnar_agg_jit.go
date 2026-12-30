@@ -252,17 +252,26 @@ func (b *vcsbExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, boo
 		return -1, false
 	}
 	if b.comp.isALP[idx] {
-		return b.push(exprjit.ColRefALP(uint8(idx), uint64(b.comp.forBW[idx]), b.comp.forBase[idx]))
+		b.in.CompressedBase[idx] = b.comp.forBase[idx]
+		return b.push(exprjit.ColRefALP(uint8(idx), uint64(b.comp.forBW[idx]), 0))
 	}
-	ni, ok := b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
-	if ok && b.comp.forBase[idx] != 0 {
+	if b.rawColNodeIdx[idx] < 0 {
+		b.in.CompressedBase[idx] = b.comp.forBase[idx]
+		return b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
+	}
+	// A folded literal comparison already emitted a zero-base raw ColRefFOR node
+	// for this column; keep CompressedBase[idx] == 0 so it is not double-added.
+	ni := b.rawColNodeIdx[idx]
+	var ok bool
+	if b.comp.forBase[idx] != 0 {
 		pn, okP := b.paramVal(false, b.comp.forBase[idx], 0)
 		if !okP {
 			return -1, false
 		}
 		ni, ok = b.push(exprjit.Binary(exprjit.OpAdd, ni, pn))
+		return ni, ok
 	}
-	return ni, ok
+	return ni, true
 }
 
 func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
@@ -328,6 +337,7 @@ func (b *vcsbExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 	// eliminating the per-row vector ADD inside the WHERE loop.
 	if b.comp != nil && vp >= 0 && vp < len(b.valToBatch) && lit.kind == kindNumber && lit.isInt {
 		if idx := slices.Index(b.slots[:b.nCols], b.valToBatch[vp]); idx >= 0 && idx < len(b.comp.isALP) &&
+			b.colNodeIdx[idx] < 0 &&
 			b.types[idx] == columnbatch.TypeInt64 && !b.comp.isALP[idx] && b.comp.forBase[idx] != 0 {
 			if adj, okSub := checkedSubInt64(lit.ival, b.comp.forBase[idx]); okSub {
 				if jOp, okOp := exprjitCmpOp(op, false); okOp {
