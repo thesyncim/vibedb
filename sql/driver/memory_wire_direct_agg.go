@@ -1,0 +1,386 @@
+package driver
+
+import (
+	"context"
+	"math"
+	"math/bits"
+
+	"github.com/thesyncim/vibecodec/pipe"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/pgv3enc"
+)
+
+func addI64Exact(a, b int64) (int64, bool) { r := a + b; return r, ((r ^ a) & (r ^ b)) >= 0 }
+func subI64Exact(a, b int64) (int64, bool) { r := a - b; return r, ((a ^ b) & (a ^ r)) >= 0 }
+func absU64(v int64) uint64 {
+	if v < 0 {
+		return 0 - uint64(v)
+	}
+	return uint64(v)
+}
+
+func mulI64Exact(a, b int64) (int64, bool) {
+	hi, lo := bits.Mul64(absU64(a), absU64(b))
+	if hi != 0 {
+		return 0, false
+	}
+	if (a < 0) != (b < 0) {
+		return -int64(lo), lo <= 1<<63
+	}
+	return int64(lo), lo <= math.MaxInt64
+}
+
+func mulIntervalExact(aLo, aHi, bLo, bHi int64) (int64, int64, bool) {
+	c0, ok0 := mulI64Exact(aLo, bLo)
+	c1, ok1 := mulI64Exact(aLo, bHi)
+	c2, ok2 := mulI64Exact(aHi, bLo)
+	c3, ok3 := mulI64Exact(aHi, bHi)
+	return min(c0, c1, c2, c3), max(c0, c1, c2, c3), ok0 && ok1 && ok2 && ok3
+}
+
+func sumFitsInt64(lo, hi int64, rows int) bool {
+	if rows <= 0 {
+		return true
+	}
+	h, l := bits.Mul64(max(absU64(lo), absU64(hi)), uint64(rows))
+	return h == 0 && l <= math.MaxInt64
+}
+
+func (d *memoryColumns) resolveDirectColSlots(cols []sqlast.ResultColumn, buf []int) ([]int, bool) {
+	slots := buf[:0]
+	if len(cols) > len(buf) {
+		slots = make([]int, 0, len(cols))
+	}
+	for i := range cols {
+		s := d.colSlot(cols[i].Path)
+		if s < 0 {
+			return nil, false
+		}
+		slots = append(slots, s)
+	}
+	return slots, true
+}
+
+func (d *memoryColumns) singleIntAggSlot(cols []sqlast.ResultColumn, keySlot int) (int, bool) {
+	valSlot := -1
+	for i := range cols {
+		col := &cols[i]
+		switch col.Agg {
+		case sqlast.AggNone:
+			if keySlot < 0 || d.colSlot(col.Path) != keySlot {
+				return -1, false
+			}
+		case sqlast.AggCount:
+			if col.Path != nil && !d.isIntCol(d.colSlot(col.Path)) {
+				return -1, false
+			}
+		case sqlast.AggSum, sqlast.AggMin, sqlast.AggMax, sqlast.AggAvg:
+			s := d.colSlot(col.Path)
+			if !d.isIntCol(s) {
+				return -1, false
+			}
+			if valSlot < 0 {
+				valSlot = s
+			} else if valSlot != s {
+				return -1, false
+			}
+		default:
+			return -1, false
+		}
+	}
+	return valSlot, true
+}
+
+func appendPGDirectAgg(dst []byte, agg sqlast.AggKind, cnt uint64, sum, minV, maxV int64, oid int32, fmtCode int16) ([]byte, bool) {
+	switch agg {
+	case sqlast.AggCount:
+		return appendPGDirectInt64(dst, int64(cnt), oid, fmtCode)
+	case sqlast.AggSum:
+		return appendPGDirectInt64(dst, sum, oid, fmtCode)
+	case sqlast.AggMin:
+		return appendPGDirectInt64(dst, minV, oid, fmtCode)
+	case sqlast.AggMax:
+		return appendPGDirectInt64(dst, maxV, oid, fmtCode)
+	case sqlast.AggAvg:
+		return appendPGDirectFloat64(dst, float64(sum)/float64(cnt), oid, fmtCode)
+	default:
+		return dst, false
+	}
+}
+
+func (d *memoryColumns) ensureAggDummyCol(exec *MemoryFastExecutor, numCols int) (int, bool) {
+	if numCols != 0 {
+		return numCols, true
+	}
+	col := d.primary
+	if !d.isIntCol(col) {
+		col = d.firstCodeCol()
+	}
+	if col < 0 {
+		return 0, false
+	}
+	exec.wireCols[0] = col
+	return 1, true
+}
+
+func (p *Prepared) writeMemoryDirectAgg(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, exec *MemoryFastExecutor) ([]byte, int64, bool, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return dst[:baseLen], 0, true, p.fail(err)
+	}
+	width := len(sel.Columns)
+
+	// Unfiltered SELECT COUNT(*) is O(1).
+	if width == 1 && sel.Where == nil && sel.Columns[0].Agg == sqlast.AggCount && sel.Columns[0].Path == nil {
+		dst, start := pgv3enc.BeginDataRow(dst, 1)
+		var ok bool
+		dst, ok = appendPGDirectInt64(dst, int64(tbl.rows.count), colOIDs[0], pgDirectFormatFor(formats, 0))
+		if !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+	}
+
+	if exec == nil {
+		return dst[:baseLen], 0, false, nil
+	}
+	// Support single integer aggregate column (plus any number of COUNT(*)/COUNT(intCol)).
+	hasScalar := false
+	for i := range width {
+		if sel.Columns[i].Scalar != nil {
+			hasScalar = true
+			break
+		}
+	}
+	if !hasScalar {
+		if valSlot, ok := d.singleIntAggSlot(sel.Columns, -1); ok {
+			return writeMemoryDirectSingleIntAgg(dst, baseLen, tbl, d, sel, colOIDs, formats, args, exec, valSlot)
+		}
+	}
+
+	// Fused multi-column / computed-expression SinkMultiAgg path.
+	return writeMemoryDirectMultiAgg(dst, baseLen, tbl, d, sel, colOIDs, formats, args, exec)
+}
+
+func appendPGDirectAggOrNull(dst []byte, agg sqlast.AggKind, cnt uint64, sum, minV, maxV int64, oid int32, fmtCode int16) ([]byte, bool) {
+	if agg != sqlast.AggCount && cnt == 0 {
+		return pgv3enc.AppendNull(dst), true
+	}
+	return appendPGDirectAgg(dst, agg, cnt, sum, minV, maxV, oid, fmtCode)
+}
+
+func evalAndWriteDirectAggRow(dst []byte, baseLen int, tbl *tempTable, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, exec *MemoryFastExecutor, numCols, nBitsets int, multi bool) ([]byte, int64, bool, error) {
+	var nulls [exprjit.MaxCols][]uint64
+	var res exprjit.EvalResult
+	if err := exec.evalExprWithArgs(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, nBitsets, &res); err != nil {
+		return dst[:baseLen], 0, false, nil
+	}
+	width := len(sel.Columns)
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range width {
+		var ok bool
+		if multi {
+			agg, _, _, _ := colAggSpec(&sel.Columns[i])
+			ar := &res.AggResults[i]
+			dst, ok = appendPGDirectAggOrNull(dst, agg, ar.Count, ar.SumI64, ar.MinI64, ar.MaxI64, colOIDs[i], pgDirectFormatFor(formats, i))
+		} else {
+			dst, ok = appendPGDirectAggOrNull(dst, sel.Columns[i].Agg, res.Count, res.Sum, res.Min, res.Max, colOIDs[i], pgDirectFormatFor(formats, i))
+		}
+		if !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+}
+
+func writeMemoryDirectSingleIntAgg(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, exec *MemoryFastExecutor, valSlot int) ([]byte, int64, bool, error) {
+	width := len(sel.Columns)
+	filtNode, numCols, nBitsets, ok := d.compileFilterExpr(sel.Where, args, tbl.rows.first, tbl.rows.count, exec)
+	if !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	var sink exprjit.SinkKind
+	valNode := -1
+	if valSlot < 0 {
+		if matchAll, isConst := constBoolFilterResult(exec, numCols, filtNode); isConst {
+			cnt := uint64(0)
+			if matchAll {
+				cnt = uint64(tbl.rows.count)
+			}
+			dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+			for i := range width {
+				if dst, ok = appendPGDirectAgg(dst, sel.Columns[i].Agg, cnt, 0, 0, 0, colOIDs[i], pgDirectFormatFor(formats, i)); !ok {
+					return dst[:baseLen], 0, false, nil
+				}
+			}
+			return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+		}
+		sink = exprjit.SinkCount
+		if numCols, ok = d.ensureAggDummyCol(exec, numCols); !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+	} else {
+		sink = exprjit.SinkSumI64
+		for i := range width {
+			if sel.Columns[i].Agg == sqlast.AggMin || sel.Columns[i].Agg == sqlast.AggMax {
+				sink = exprjit.SinkMinMaxSumCount
+				break
+			}
+		}
+		found := -1
+		for i := range numCols {
+			if exec.wireCols[i] == valSlot {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			if numCols >= exprjit.MaxCols {
+				return dst[:baseLen], 0, false, nil
+			}
+			found = numCols
+			exec.wireCols[numCols] = valSlot
+			numCols++
+		}
+		valNode = len(exec.optNodes)
+		if valNode >= exprjit.MaxOps {
+			return dst[:baseLen], 0, false, nil
+		}
+		exec.optNodes = append(exec.optNodes, exprjit.ColRef(uint8(found)))
+	}
+	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: valNode, Sink: sink}
+	return evalAndWriteDirectAggRow(dst, baseLen, tbl, sel, colOIDs, formats, exec, numCols, nBitsets, false)
+}
+
+func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, exec *MemoryFastExecutor) ([]byte, int64, bool, error) {
+	width := len(sel.Columns)
+	if width > exprjit.MaxAggs {
+		return dst[:baseLen], 0, false, nil
+	}
+	b := d.newExprBuilder(args, tbl.rows.first, tbl.rows.count, exec)
+	filtNode := -1
+	if sel.Where != nil {
+		fn, ok := b.lowerPred(sel.Where)
+		if !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+		filtNode = int(fn)
+	}
+	for i := range width {
+		agg, path, scalar, isAgg := colAggSpec(&sel.Columns[i])
+		if !isAgg {
+			return dst[:baseLen], 0, false, nil
+		}
+		var spec exprjit.AggSpec
+		if agg == sqlast.AggCount && path == nil && scalar == nil {
+			spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
+		} else {
+			var vIdx int32
+			var lo, hi int64
+			var ok bool
+			if scalar != nil {
+				vIdx, lo, hi, ok = b.lowerScalarInt(scalar)
+			} else if slot := d.colSlot(path); agg == sqlast.AggCount {
+				vIdx, ok = b.colNode(slot, true)
+			} else if lo, hi, ok = d.intColBounds(slot, tbl.rows.first, tbl.rows.count); ok {
+				vIdx, ok = b.colNode(slot, false)
+			}
+			if !ok {
+				return dst[:baseLen], 0, false, nil
+			}
+			switch agg {
+			case sqlast.AggCount:
+				spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: vIdx}
+			case sqlast.AggSum, sqlast.AggAvg:
+				if !sumFitsInt64(lo, hi, tbl.rows.count) {
+					return dst[:baseLen], 0, false, nil
+				}
+				spec = exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: vIdx}
+			case sqlast.AggMin:
+				spec = exprjit.AggSpec{Op: exprjit.AggMinI64, ValueNode: vIdx}
+			case sqlast.AggMax:
+				spec = exprjit.AggSpec{Op: exprjit.AggMaxI64, ValueNode: vIdx}
+			default:
+				return dst[:baseLen], 0, false, nil
+			}
+		}
+		exec.wireAggs[i] = spec
+	}
+	var ok bool
+	if b.numCols, ok = d.ensureAggDummyCol(exec, b.numCols); !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	exec.optNodes = b.nodes
+	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: b.numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkMultiAgg, Aggs: exec.wireAggs[:width]}
+	return evalAndWriteDirectAggRow(dst, baseLen, tbl, sel, colOIDs, formats, exec, b.numCols, b.nBitsets, true)
+}
+
+func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return dst[:baseLen], 0, true, p.fail(err)
+	}
+	keySlot := d.colSlot(sel.GroupBy[0])
+	if keySlot < 0 || (keySlot == d.primary && d.keys != nil) {
+		return dst[:baseLen], 0, false, nil
+	}
+	valSlot, ok := d.singleIntAggSlot(sel.Columns, keySlot)
+	if !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	if valSlot < 0 {
+		valSlot = keySlot
+	}
+	var groups []pipe.GroupAgg
+	var err error
+	if sel.Where != nil {
+		filterIdxs, fok := d.evalDirectFilterIndices(sel.Where, args, tbl, exec)
+		if !fok {
+			return dst[:baseLen], 0, false, nil
+		}
+		groups, err = exec.GroupByRadixFilteredInto(tbl, keySlot, valSlot, filterIdxs)
+	} else {
+		groups, err = exec.GroupByRadixInto(tbl, keySlot, valSlot, nil, nil)
+	}
+	if err != nil {
+		return dst[:baseLen], 0, false, nil
+	}
+	width := len(sel.Columns)
+	keyDict := d.fields[keySlot].text
+	flushedAny := false
+	for outRow := range len(groups) {
+		var rows int64
+		var handled, stop bool
+		if dst, rows, handled, stop, err = maybeFlushPGDirect(dst, baseLen, outRow, anyFallible, &flushedAny, flush); stop {
+			return dst, rows, handled, err
+		}
+		g := &groups[outRow]
+		var start int
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
+		for i := range width {
+			oid, fmtCode, col := colOIDs[i], pgDirectFormatFor(formats, i), &sel.Columns[i]
+			var ok bool
+			if col.Agg == sqlast.AggNone {
+				if keyDict != nil {
+					if int(uint64(g.Key)) >= len(keyDict.values) {
+						return dst[:baseLen], 0, false, nil
+					}
+					s, _ := keyDict.values[uint64(g.Key)].Text()
+					dst, ok = appendPGDirectText(dst, byteview.Bytes(s), oid, fmtCode)
+				} else {
+					dst, ok = appendPGDirectInt64(dst, g.Key, oid, fmtCode)
+				}
+			} else {
+				dst, ok = appendPGDirectAgg(dst, col.Agg, uint64(g.Count), g.Sum, g.Min, g.Max, oid, fmtCode)
+			}
+			if !ok {
+				return rollbackPGDirect(dst, baseLen, start, outRow, flushedAny)
+			}
+		}
+		if len(dst)-start-1 > pgDirectMaxDataRowBytes {
+			return dst[:baseLen], 0, false, nil
+		}
+		dst = pgv3enc.FinishDataRow(dst, start)
+	}
+	return dst, int64(len(groups)), true, nil
+}

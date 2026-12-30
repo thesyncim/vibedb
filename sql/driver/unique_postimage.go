@@ -51,6 +51,33 @@ func (s *uniquePostimageScratch) resetForPool() bool {
 	return true
 }
 
+func compileUniqueIndexesInto(indexes []indexMeta, buf []compiledUniqueIndex) ([]compiledUniqueIndex, error) {
+	uniqueCount := 0
+	for i := range indexes {
+		if indexes[i].Unique {
+			uniqueCount++
+		}
+	}
+	if uniqueCount == 0 {
+		return nil, nil
+	}
+	compiled := buf[:0]
+	if uniqueCount > len(buf) {
+		compiled = make([]compiledUniqueIndex, 0, uniqueCount)
+	}
+	for i := range indexes {
+		if !indexes[i].Unique {
+			continue
+		}
+		c, err := indexes[i].compileUniqueIndex()
+		if err != nil {
+			return nil, err
+		}
+		compiled = append(compiled, c)
+	}
+	return compiled, nil
+}
+
 // validateUniquePostimages proves that replacing every affected key with the
 // supplied final documents leaves each logical unique index injective. It
 // checks statement-local siblings first, then probes the immutable pre-write
@@ -64,31 +91,10 @@ func validateUniquePostimages(
 	postimages []seedDocument,
 	affectedKeys []string,
 ) error {
-	uniqueCount := 0
-	for i := range indexes {
-		if indexes[i].Unique {
-			uniqueCount++
-		}
-	}
-	if uniqueCount == 0 {
-		return nil
-	}
 	var idxBuf [8]compiledUniqueIndex
-	var compiled []compiledUniqueIndex
-	if uniqueCount <= len(idxBuf) {
-		compiled = idxBuf[:0]
-	} else {
-		compiled = make([]compiledUniqueIndex, 0, uniqueCount)
-	}
-	for i := range indexes {
-		if !indexes[i].Unique {
-			continue
-		}
-		c, err := indexes[i].compileUniqueIndex()
-		if err != nil {
-			return err
-		}
-		compiled = append(compiled, c)
+	compiled, err := compileUniqueIndexesInto(indexes, idxBuf[:])
+	if err != nil || len(compiled) == 0 {
+		return err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -98,7 +104,6 @@ func validateUniquePostimages(
 	var workspace *durable.IndexWorkspace
 	var masks []store.Mask
 	var raw []byte
-	var err error
 	if snapshot != nil {
 		sc = uniquePostimageScratchPool.Get()
 		defer uniquePostimageScratchPool.Put(sc)
@@ -107,72 +112,10 @@ func validateUniquePostimages(
 		raw = sc.raw[:0]
 	}
 
-	// Fast path for single-row INSERT/UPDATE (the dominant OLTP path):
-	// avoid finalByKey, affected, owners, representatives, and oldCounts maps
-	// and encode tuples into stack buffers with zero heap allocations.
+	// Fast path for single-row INSERT/UPDATE (the dominant OLTP path).
 	if len(postimages) == 1 &&
 		(len(affectedKeys) == 0 || (len(affectedKeys) == 1 && affectedKeys[0] == postimages[0].key)) {
-		key := postimages[0].key
-		document := postimages[0].document
-		var tupleBuf [128]byte
-		var oldTupleBuf [128]byte
-		var oldLoaded, oldFound bool
-		for _, index := range compiled {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], document, index)
-			if err != nil {
-				return err
-			}
-			if !present || snapshot == nil {
-				continue
-			}
-			if !oldLoaded {
-				raw, oldFound, err = snapshot.AppendDocument(raw[:0], byteview.Bytes(key))
-				sc.raw = raw
-				if err != nil {
-					return err
-				}
-				oldLoaded = true
-			}
-			oldCount := 0
-			if oldFound {
-				oldTuple, oldPresent, tupleErr := appendUniqueTupleKey(oldTupleBuf[:0], raw, index)
-				if tupleErr != nil {
-					return tupleErr
-				}
-				if oldPresent && bytes.Equal(oldTuple, tuple) {
-					oldCount = 1
-				}
-			}
-			probe, probePresent, probeErr := uniqueProbeValues(
-				document, index, &sc.values, &sc.entries,
-			)
-			if probeErr != nil {
-				return probeErr
-			}
-			if !probePresent {
-				continue
-			}
-			masks, err = snapshot.AppendIndexMasksInto(
-				masks[:0], workspace, index.name, probe...,
-			)
-			sc.masks = masks
-			if err != nil {
-				return fmt.Errorf(
-					"vibedb: probe unique index %q: %w", index.name, err,
-				)
-			}
-			matches := 0
-			for _, mask := range masks {
-				matches += bits.OnesCount64(mask.Bits)
-			}
-			if matches > oldCount {
-				return uniqueConstraintError(index.name, key)
-			}
-		}
-		return nil
+		return validateUniquePostimagesSingle(ctx, compiled, snapshot, postimages[0].key, postimages[0].document, sc)
 	}
 
 	if len(postimages) <= 16 && len(affectedKeys) <= 16 {
@@ -186,12 +129,70 @@ func validateUniquePostimages(
 	if sc == nil {
 		sc = uniquePostimageScratchPool.Get()
 		defer uniquePostimageScratchPool.Put(sc)
-		workspace = &sc.workspace
-		masks = sc.masks[:0]
-		raw = sc.raw[:0]
 	}
+	return validateUniquePostimagesLarge(ctx, compiled, snapshot, postimages, affectedKeys, sc)
+}
+
+func validateUniquePostimagesSingle(
+	ctx context.Context,
+	compiled []compiledUniqueIndex,
+	snapshot *durable.Snapshot,
+	key string,
+	document []byte,
+	sc *uniquePostimageScratch,
+) error {
+	var tupleBuf [128]byte
+	var oldTupleBuf [128]byte
+	var oldLoaded, oldFound bool
+	var rep [1]uniquePostimageRep
+	for _, index := range compiled {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], document, index)
+		if err != nil {
+			return err
+		}
+		if !present || snapshot == nil {
+			continue
+		}
+		if !oldLoaded {
+			var raw []byte
+			raw, oldFound, err = snapshot.AppendDocument(sc.raw[:0], byteview.Bytes(key))
+			sc.raw = raw
+			if err != nil {
+				return err
+			}
+			oldLoaded = true
+		}
+		oldCount := 0
+		if oldFound {
+			oldTuple, oldPresent, tupleErr := appendUniqueTupleKey(oldTupleBuf[:0], sc.raw, index)
+			if tupleErr != nil {
+				return tupleErr
+			}
+			if oldPresent && bytes.Equal(oldTuple, tuple) {
+				oldCount = 1
+			}
+		}
+		rep[0] = uniquePostimageRep{key: key, document: document, oldCount: oldCount}
+		if err := probeUniquePostimageReps(ctx, snapshot, index, rep[:], &sc.masks, &sc.workspace, &sc.values, &sc.entries); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateUniquePostimagesLarge(
+	ctx context.Context,
+	compiled []compiledUniqueIndex,
+	snapshot *durable.Snapshot,
+	postimages []seedDocument,
+	affectedKeys []string,
+	sc *uniquePostimageScratch,
+) error {
+	raw := sc.raw[:0]
 	defer func() {
-		sc.masks = masks
 		sc.raw = raw
 	}()
 	finalIdx := &sc.finalIdx
@@ -283,36 +284,8 @@ func validateUniquePostimages(
 		if iterErr != nil {
 			return iterErr
 		}
-
-		for i := range reps {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-			representative := &reps[i]
-			probe, present, probeErr := uniqueProbeValues(
-				representative.document, index, &sc.values, &sc.entries,
-			)
-			if probeErr != nil {
-				return probeErr
-			}
-			if !present {
-				continue
-			}
-			masks, err = snapshot.AppendIndexMasksInto(
-				masks[:0], workspace, index.name, probe...,
-			)
-			if err != nil {
-				return fmt.Errorf(
-					"vibedb: probe unique index %q: %w", index.name, err,
-				)
-			}
-			matches := 0
-			for _, mask := range masks {
-				matches += bits.OnesCount64(mask.Bits)
-			}
-			if matches > representative.oldCount {
-				return uniqueConstraintError(index.name, representative.key)
-			}
+		if err := probeUniquePostimageReps(ctx, snapshot, index, reps, &sc.masks, &sc.workspace, &sc.values, &sc.entries); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -323,19 +296,13 @@ type uniqueInlineTupleSpan struct {
 	len uint32
 }
 
-func validateUniquePostimagesSmall(
-	ctx context.Context,
-	compiled []compiledUniqueIndex,
-	snapshot *durable.Snapshot,
+func collectUniqueSmallInputs(
 	postimages []seedDocument,
 	affectedKeys []string,
-	raw []byte,
-	masks *[]store.Mask,
-	workspace *durable.IndexWorkspace,
-	sc *uniquePostimageScratch,
-) error {
-	var tupleBuf [128]byte
-	var finalBuf [16]seedDocument
+	hasSnapshot bool,
+	finalBuf *[16]seedDocument,
+	affectedBuf *[16]string,
+) ([]seedDocument, []string) {
 	finalCount := 0
 	for i := range postimages {
 		k := postimages[i].key
@@ -353,10 +320,8 @@ func validateUniquePostimagesSmall(
 		}
 	}
 	finalDocs := finalBuf[:finalCount]
-
-	var affectedBuf [16]string
 	affectedCount := 0
-	if snapshot != nil {
+	if hasSnapshot {
 		if len(affectedKeys) == 0 {
 			for i := range finalDocs {
 				affectedBuf[i] = finalDocs[i].key
@@ -378,7 +343,33 @@ func validateUniquePostimagesSmall(
 			}
 		}
 	}
-	affected := affectedBuf[:affectedCount]
+	return finalDocs, affectedBuf[:affectedCount]
+}
+
+func findUniqueInlineTuple(spans []uniqueInlineTupleSpan, arena []byte, tuple []byte) int {
+	for j, sp := range spans {
+		if bytes.Equal(arena[sp.off:sp.off+sp.len], tuple) {
+			return j
+		}
+	}
+	return -1
+}
+
+func validateUniquePostimagesSmall(
+	ctx context.Context,
+	compiled []compiledUniqueIndex,
+	snapshot *durable.Snapshot,
+	postimages []seedDocument,
+	affectedKeys []string,
+	raw []byte,
+	masks *[]store.Mask,
+	workspace *durable.IndexWorkspace,
+	sc *uniquePostimageScratch,
+) error {
+	var tupleBuf [128]byte
+	var finalBuf [16]seedDocument
+	var affectedBuf [16]string
+	finalDocs, affected := collectUniqueSmallInputs(postimages, affectedKeys, snapshot != nil, &finalBuf, &affectedBuf)
 
 	var arenaBuf [512]byte
 	var spanBuf [16]uniqueInlineTupleSpan
@@ -401,21 +392,11 @@ func validateUniquePostimagesSmall(
 			if !present {
 				continue
 			}
-			dupIdx := -1
-			for j := range repCount {
-				sp := spanBuf[j]
-				var existing []byte
-				if usingOverflow {
-					existing = overflowArena[sp.off : sp.off+sp.len]
-				} else {
-					existing = arena[sp.off : sp.off+sp.len]
-				}
-				if bytes.Equal(existing, tuple) {
-					dupIdx = j
-					break
-				}
+			activeArena := arena
+			if usingOverflow {
+				activeArena = overflowArena
 			}
-			if dupIdx >= 0 {
+			if dupIdx := findUniqueInlineTuple(spanBuf[:repCount], activeArena, tuple); dupIdx >= 0 {
 				if repBuf[dupIdx].key != doc.key {
 					return uniqueConstraintError(index.name, doc.key)
 				}
@@ -441,6 +422,10 @@ func validateUniquePostimagesSmall(
 		if snapshot == nil || repCount == 0 {
 			continue
 		}
+		activeArena := arena
+		if usingOverflow {
+			activeArena = overflowArena
+		}
 		for _, key := range affected {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
@@ -461,18 +446,8 @@ func validateUniquePostimagesSmall(
 			if !present {
 				continue
 			}
-			for j := range repCount {
-				sp := spanBuf[j]
-				var existing []byte
-				if usingOverflow {
-					existing = overflowArena[sp.off : sp.off+sp.len]
-				} else {
-					existing = arena[sp.off : sp.off+sp.len]
-				}
-				if bytes.Equal(existing, tuple) {
-					repBuf[j].oldCount++
-					break
-				}
+			if j := findUniqueInlineTuple(spanBuf[:repCount], activeArena, tuple); j >= 0 {
+				repBuf[j].oldCount++
 			}
 		}
 		if err := probeUniquePostimageReps(ctx, snapshot, index, repBuf[:repCount], masks, workspace, &sc.values, &sc.entries); err != nil {
