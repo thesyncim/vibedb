@@ -242,6 +242,82 @@ func TestCompactPrimaryMultiShapeFSSTHintAndBulkCache(t *testing.T) {
 	}
 }
 
+func TestBulkShapeHintsCopyMergeAndWideShapes(t *testing.T) {
+	storeID := [16]byte{0x44, 0x55}
+	src := NewUnifiedPrimaryLeafBuilder()
+	src.SetBulkFSSTHints(true)
+	defer src.SetBulkFSSTHints(false)
+
+	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+	// Encode 12 distinct shapes (exceeding the previous 4-slot limit).
+	for sh := range 12 {
+		recs := make([]CommonPrimaryLeafRecord, 48)
+		for i := range recs {
+			recs[i] = CommonPrimaryLeafRecord{
+				Key: fmt.Appendf(nil, "s%02d-k%04d", sh, i),
+				Value: CommonPrimaryLeafValue{
+					Inline: fmt.Appendf(nil, `{"f%02d":"https://cdn.example.com/resource/path/%06d/avatar.jpg","n":%d}`, sh, i, i),
+				},
+				Slot: uint8(i),
+			}
+		}
+		if _, err := EncodeBestCompactPrimaryStripe(
+			dst,
+			CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: BucketID(sh + 1)},
+			storeID, recs, src,
+		); err != nil {
+			t.Fatalf("shape %d encode: %v", sh, err)
+		}
+	}
+	cached := 0
+	for si := range src.compact.bulkShapeHints {
+		if len(src.compact.bulkShapeHints[si].Template) > 0 {
+			cached++
+		}
+	}
+	if cached != 12 {
+		t.Fatalf("cached shapes = %d, want 12", cached)
+	}
+
+	worker := NewUnifiedPrimaryLeafBuilder()
+	worker.CopyBulkFSSTHintsFrom(src)
+	// Add a 13th shape on worker and merge back into src.
+	recs13 := make([]CommonPrimaryLeafRecord, 48)
+	for i := range recs13 {
+		recs13[i] = CommonPrimaryLeafRecord{
+			Key: fmt.Appendf(nil, "s12-k%04d", i),
+			Value: CommonPrimaryLeafValue{
+				Inline: fmt.Appendf(nil, `{"f12":"https://cdn.example.com/resource/path/%06d/extra.jpg","m":%d}`, i, i),
+			},
+			Slot: uint8(i),
+		}
+	}
+	if _, err := EncodeBestCompactPrimaryStripe(
+		dst,
+		CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 13},
+		storeID, recs13, worker,
+	); err != nil {
+		t.Fatalf("shape 12 encode on worker: %v", err)
+	}
+	src.MergeBulkFSSTHintsFrom(worker)
+	cachedAfter := 0
+	for si := range src.compact.bulkShapeHints {
+		if len(src.compact.bulkShapeHints[si].Template) > 0 {
+			cachedAfter++
+		}
+	}
+	if cachedAfter != 13 {
+		t.Fatalf("cached shapes after merge = %d, want 13", cachedAfter)
+	}
+	// Reset clears everything cleanly.
+	src.SetBulkFSSTHints(false)
+	for si := range src.compact.bulkShapeHints {
+		if len(src.compact.bulkShapeHints[si].Template) != 0 || src.compact.bulkShapeHints[si].SkipMask != 0 {
+			t.Fatalf("slot %d not cleared", si)
+		}
+	}
+}
+
 func TestTryEncodeFSSTBoundedAndDictEarlyExit(t *testing.T) {
 	rows := make([][]byte, 128)
 	for i := range rows {
@@ -267,5 +343,137 @@ func TestTryEncodeFSSTBoundedAndDictEarlyExit(t *testing.T) {
 	}
 	if len(cs.dict[0]) != 0 {
 		t.Fatalf("expected cleared dict on bailout, got %d entries", len(cs.dict[0]))
+	}
+}
+
+func TestBulkUnionFirstStripePayloadParityAndHints(t *testing.T) {
+	storeID := [16]byte{0x77, 0x88}
+	// Construct sparse multi-shape object records (>= 4 singleton object shapes)
+	// so union encoding strictly beats standard encoding.
+	makeSparse := func(base, n int) []CommonPrimaryLeafRecord {
+		recs := make([]CommonPrimaryLeafRecord, n)
+		for i := range n {
+			k := fmt.Appendf(nil, "u%08d", base+i)
+			var extra string
+			if i%5 == 0 {
+				extra = fmt.Sprintf(`,"opt_%02d":"val_%04d"`, i%13, base+i)
+			}
+			var v []byte
+			if i < 6 {
+				// Guarantee >= 6 distinct singleton shapes per leaf (sorted keys).
+				v = fmt.Appendf(nil, `{"a":"https://cdn.example.com/u/%08d.jpg","id":%d%s,"s%d":"unique-field-%04d","tag":"t%d"}`,
+					base+i, base+i, extra, i, base+i, i%4)
+			} else {
+				v = fmt.Appendf(nil, `{"a":"https://cdn.example.com/u/%08d.jpg","id":%d%s,"tag":"t%d"}`,
+					base+i, base+i, extra, i%4)
+			}
+			recs[i] = CommonPrimaryLeafRecord{
+				Key:   k,
+				Value: CommonPrimaryLeafValue{Inline: v},
+				Slot:  uint8(i),
+			}
+		}
+		return recs
+	}
+
+	builder := NewUnifiedPrimaryLeafBuilder()
+	builder.SetBulkFSSTHints(true)
+	defer builder.SetBulkFSSTHints(false)
+	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+
+	// Leaf 1 learns bulkUnionPreferred = true via the regular path.
+	recs1 := makeSparse(0, 80)
+	p1, err := EncodeBestCompactPrimaryStripe(dst, CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 1}, storeID, recs1, builder)
+	if err != nil {
+		t.Fatalf("leaf 1 encode: %v", err)
+	}
+	p1Copy := append([]byte(nil), p1...)
+	if !builder.compact.bulkUnionPreferred {
+		t.Fatal("expected leaf 1 to enable bulkUnionPreferred on sparse multi-shape leaf")
+	}
+
+	// Copy hints to a worker builder and encode Leaf 2 via buildUnionFirstStripePayload.
+	worker := NewUnifiedPrimaryLeafBuilder()
+	worker.CopyBulkFSSTHintsFrom(builder)
+	if !worker.compact.bulkUnionPreferred || worker.compact.bulkUnionRecheck == 0 {
+		t.Fatal("expected CopyBulkFSSTHintsFrom to propagate bulkUnionPreferred")
+	}
+	beforeRecheck := worker.compact.bulkUnionRecheck
+	recs2 := makeSparse(1000, 80)
+	p2, err := EncodeBestCompactPrimaryStripe(dst, CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 2}, storeID, recs2, worker)
+	if err != nil {
+		t.Fatalf("leaf 2 union-first encode: %v", err)
+	}
+	p2Copy := append([]byte(nil), p2...)
+	if worker.compact.bulkUnionRecheck != beforeRecheck-1 {
+		t.Fatalf("expected union-first fast path to decrement bulkUnionRecheck: before=%d after=%d", beforeRecheck, worker.compact.bulkUnionRecheck)
+	}
+
+	// Verify both leaves decode identically to source rows.
+	var got []byte
+	for _, tc := range []struct {
+		page   []byte
+		bucket BucketID
+		recs   []CommonPrimaryLeafRecord
+	}{
+		{p1Copy, 1, recs1},
+		{p2Copy, 2, recs2},
+	} {
+		h, _, err := OpenPage(tc.page)
+		if err != nil {
+			t.Fatalf("open bucket %d: %v", tc.bucket, err)
+		}
+		if h.PayloadLength == 0 || tc.page[PageHeaderSize+11]&compactPrimaryHasUnion == 0 {
+			t.Fatalf("bucket %d missing compactPrimaryHasUnion flag", tc.bucket)
+		}
+		v, ok := AdmittedCachedCompactPrimaryStripePage(h, tc.page, storeID, tc.bucket)
+		if !ok || v.Len() != len(tc.recs) {
+			t.Fatalf("admit bucket %d: ok=%v len=%d", tc.bucket, ok, v.Len())
+		}
+		for i := range tc.recs {
+			var decOK bool
+			got, decOK = v.AppendValue(got[:0], i)
+			if !decOK || string(got) != string(tc.recs[i].Value.Inline) {
+				t.Fatalf("bucket %d row %d mismatch:\ngot =%s\nwant=%s", tc.bucket, i, got, tc.recs[i].Value.Inline)
+			}
+		}
+	}
+
+	// Also verify buildUnionFirstStripePayload preserves explicit non-identity slots
+	// and matches standard decoding under MergeBulkFSSTHintsFrom.
+	slotted := makeSparse(2000, 32)
+	for i := range slotted {
+		slotted[i].Slot = uint8((i*7 + 3) % len(slotted))
+	}
+	p3, err := EncodeBestCompactPrimaryStripe(dst, CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 3}, storeID, slotted, worker)
+	if err != nil {
+		t.Fatalf("slotted union-first encode: %v", err)
+	}
+	p3Copy := append([]byte(nil), p3...)
+	h3, _, err := OpenPage(p3Copy)
+	if err != nil {
+		t.Fatalf("open slotted: %v", err)
+	}
+	v3, ok := AdmittedCachedCompactPrimaryStripePage(h3, p3Copy, storeID, 3)
+	if !ok || v3.Len() != len(slotted) {
+		t.Fatalf("admit slotted: ok=%v len=%d", ok, v3.Len())
+	}
+	scratch := NewPrimaryLeafMutationScratch(CommonPrimaryLeafMaxExtentBytes)
+	rendered, err := v3.RenderRecordsWithScratch(scratch)
+	if err != nil || len(rendered) != len(slotted) {
+		t.Fatalf("render slotted: err=%v len=%d", err, len(rendered))
+	}
+	for i := range slotted {
+		if string(rendered[i].Value.Inline) != string(slotted[i].Value.Inline) {
+			t.Fatalf("slotted row %d value mismatch", i)
+		}
+		if rendered[i].Slot != slotted[i].Slot {
+			t.Fatalf("slotted row %d slot=%d, want %d", i, rendered[i].Slot, slotted[i].Slot)
+		}
+	}
+	builder.MergeBulkFSSTHintsFrom(worker)
+	builder.SetBulkFSSTHints(false)
+	if builder.compact.bulkUnionPreferred || builder.compact.bulkUnionRecheck != 0 {
+		t.Fatal("SetBulkFSSTHints(false) did not clear union-first state")
 	}
 }

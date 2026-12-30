@@ -28,6 +28,8 @@ type primaryFoldLane struct {
 	replacements []storeio.CommonPrimaryUnifiedReplacement
 	index        []vibejson.IndexEntry
 	documents    []byte // the canonical forms of the rows of one leaf
+
+	appendRecords []storeio.CommonPrimaryLeafRecord
 }
 
 // primaryFoldedLeaf is a leaf's checkpoint image.
@@ -289,9 +291,13 @@ func (crew *primaryFoldCrew) finish() {
 	for i := range crew.lanes {
 		lane := &crew.lanes[i]
 		lane.builder.SetTypedDocument(nil)
+		lane.builder.SetBulkFSSTHints(false)
+		lane.builder.SetBulkCanonical(false)
 		lane.stripe = storeio.CompactPrimaryStripeView{}
 		clear(lane.changes[:cap(lane.changes)])
 		clear(lane.replacements[:cap(lane.replacements)])
+		clear(lane.appendRecords[:cap(lane.appendRecords)])
+		lane.appendRecords = lane.appendRecords[:0]
 	}
 	crew.table, crew.base, crew.visible, crew.pending = nil, nil, nil, nil
 	primaryFoldCrews.put(crew)

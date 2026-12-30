@@ -60,7 +60,8 @@ func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (stats IngestSta
 		return nil
 	}
 
-	c.ingestDeferFlush = c.redoOwned
+	deferFlush := c.redoOwned || c.syncDeferral.Deferred()
+	c.ingestDeferFlush = deferFlush
 	defer c.finishIngestLocked(ws, &err)
 
 	pos := 0
@@ -138,7 +139,7 @@ func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (stats IngestSta
 			pos = savedPos
 			ws.stats = savedStats
 			ws.prevMax = append(ws.prevMax[:0], savedPrevMax...)
-			pressure := errors.Is(commitErr, storeio.ErrCheckpointRequired) && c.redoOwned && !flushed
+			pressure := (errors.Is(commitErr, storeio.ErrCheckpointRequired) || errors.Is(commitErr, storeio.ErrPageCachePinned)) && deferFlush && !flushed
 			anchors := errors.Is(commitErr, ErrPrimaryMacroSplitRequired) && ws.limit > 8
 			if pressure {
 				if err := c.flushPublishedPhysicalLocked(); err != nil {

@@ -214,3 +214,66 @@ func TestAddPrimaryKeyRejectsDuplicatesWithoutKeySet(t *testing.T) {
 		})
 	}
 }
+
+// TestBulkLoadSpilledTransaction verifies that a transaction spilling past 256
+// rows inside BeginBulkLoad/EndBulkLoad skips .txstage sealing and makes every
+// row durable on EndBulkLoad.
+func TestBulkLoadSpilledTransaction(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bulk_spill.vdb")
+	db, err := sql.Open("vibedb", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type bulkLoader interface {
+		BeginBulkLoad(context.Context) error
+		EndBulkLoad(context.Context) error
+	}
+	if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).BeginBulkLoad(ctx) }); err != nil {
+		t.Fatalf("BeginBulkLoad: %v", err)
+	}
+	if _, err := sqlConn.ExecContext(ctx, `CREATE TABLE items (id BIGINT NOT NULL, v TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := sqlConn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO items (id, v) VALUES (?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rows = 2000
+	for i := range rows {
+		if _, err := stmt.ExecContext(ctx, i, fmt.Sprintf("bulk-value-%06d", i)); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit spilled tx in bulk load: %v", err)
+	}
+	if _, err := os.Stat(path + stagedCommitSuffix); !os.IsNotExist(err) {
+		t.Fatalf("expected no .txstage during bulk load, stat err=%v", err)
+	}
+	if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).EndBulkLoad(ctx) }); err != nil {
+		t.Fatalf("EndBulkLoad: %v", err)
+	}
+	_ = sqlConn.Close()
+	_ = db.Close()
+
+	reopened, err := sql.Open("vibedb", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var got int
+	if err := reopened.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&got); err != nil || got != rows {
+		t.Fatalf("reopened COUNT(*) = %d, err=%v, want %d", got, err, rows)
+	}
+}

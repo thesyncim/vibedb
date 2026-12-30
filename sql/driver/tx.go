@@ -36,13 +36,15 @@ type txDMLWork struct {
 	batch, keys []byte
 }
 
+const maxRetainedTxBatchBuf = 4 << 20
+
 // recycle empties the buffers for the next statement and drops each one that
 // grew past its bound. The rows of insert's batches are bounded already.
 func (w *txDMLWork) recycle() {
 	if cap(w.staged) > 512 {
 		w.staged = nil
 	}
-	if w.batch = w.batch[:0]; cap(w.batch) > maxRetainedFlatInsertBuf {
+	if w.batch = w.batch[:0]; cap(w.batch) > maxRetainedTxBatchBuf {
 		w.batch = nil
 	}
 	if w.keys = w.keys[:0]; cap(w.keys) > 64<<10 {
@@ -123,8 +125,10 @@ type txTable struct {
 	copyHoleLens   []uint16
 	copyHoleLensOK bool
 	copyHoleCount  int
-	copySlab       *txCopyBulkSlab
-	copyWide       *wideColumnarCopyWriter
+	copySlab           *txCopyBulkSlab
+	copyWide           *wideColumnarCopyWriter
+	canonicalStaged    bool
+	nonCanonicalStaged bool
 }
 
 // tx owns one coherent generation-leased cut. Read Committed replaces its base
@@ -245,8 +249,9 @@ type tx struct {
 	primaryMutationGuard *primaryMutationGuard
 	rowLocks             []rowLockKey
 	waiterIdx            int32 // 1-based slot in rowLockTable.waiters; 0 = not waiting
-	ddl                  *txDDLState
-	local                localSettings
+	ddl                   *txDDLState
+	local                 localSettings
+	canonicalInsertActive bool
 }
 
 var (

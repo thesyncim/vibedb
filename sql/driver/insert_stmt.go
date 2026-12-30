@@ -282,6 +282,7 @@ func (t *tx) insertRows(ctx context.Context, m *txStatement, args []any, returni
 	v.primary, v.primaries, v.maxKeyBytes = state.primary, state.incarnation.primaries, m.limits.MaxKeyBytes
 	v.rawValidated = c.argsRawValidated
 	v.documents, v.keys = &work.batch, &work.keys
+	v.allDirectFlat = true
 	defer w.end()
 	access := state.accessFor(t)
 	source, rules, err := w.source(c, access, access, m.limits, m.actionMeta != nil)
@@ -330,7 +331,24 @@ func (t *tx) insertRows(ctx context.Context, m *txStatement, args []any, returni
 		w.returning = returningRows{conn: c, statement: returning}
 		*last = append(*last, &w.returning)
 	}
+	canCanonical := w.selected == nil && !tree.HasConflictAction() &&
+		!m.triggers.beforeDynamic && !m.triggers.afterRows && !m.triggers.afterStatement &&
+		!state.nonCanonicalStaged
+	prevCanonical := t.canonicalInsertActive
+	if canCanonical {
+		t.canonicalInsertActive = true
+	} else {
+		state.nonCanonicalStaged = true
+	}
 	rows, err := w.write.Run(ctx, source, dml.Target{Whole: true, Txn: (*txAccess)(t), Writer: access, Rules: rules, After: w.after})
+	t.canonicalInsertActive = prevCanonical
+	if canCanonical {
+		if v.allDirectFlat {
+			state.canonicalStaged = true
+		} else {
+			state.nonCanonicalStaged = true
+		}
+	}
 	if err != nil {
 		return nil, conflictError(err)
 	}

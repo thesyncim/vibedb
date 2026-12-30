@@ -12,7 +12,15 @@ import (
 	"github.com/thesyncim/vibejson/x/scanner"
 )
 
-const maxInlineFlatInsertFields = 16
+const maxInlineFlatInsertFields = 32
+
+type flatJSONMode uint8
+
+const (
+	flatJSONNone flatJSONMode = iota
+	flatJSONText
+	flatJSONBinary
+)
 
 type flatInsertField struct {
 	key         string
@@ -21,6 +29,7 @@ type flatInsertField struct {
 	hasSchema   bool
 	schemaTypes store.SchemaType
 	typedKind   typedColumnKind
+	jsonMode    flatJSONMode
 	float       bool        // a float8 column; typedKind is typedNone
 	textLimit   int         // the n of a VARCHAR(n) column
 	numeric     typedColumn // a NUMERIC(p,s) column; typedKind is typedNumeric
@@ -171,7 +180,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	if meta == nil || e.insert == nil || e.insert.Source != nil {
 		return
 	}
-	if len(e.insert.Columns) == 0 || meta.hasJSONColumns() || meta.hasArrayColumns() || meta.hasGeneratedColumns() {
+	if len(e.insert.Columns) == 0 || meta.hasArrayColumns() || meta.hasGeneratedColumns() {
 		return
 	}
 	if schema != nil {
@@ -185,10 +194,10 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	if cc == nil || cc.triggers {
 		return
 	}
-	// Reject typed columns other than integers and timestamps (dates, times, intervals, UUIDs, bytea, vectors).
+	// Reject typed columns other than integers, timestamps, UUIDs, text, bool, and numeric.
 	for i := range cc.typed {
 		k := cc.typed[i].kind
-		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ && k != typedVarchar && k != typedText && k != typedBool && k != typedNumeric {
+		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ && k != typedUUID && k != typedVarchar && k != typedText && k != typedBool && k != typedNumeric {
 			return
 		}
 	}
@@ -259,10 +268,28 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 				break
 			}
 		}
+		var jsonMode flatJSONMode
+		if meta.Schema != nil {
+			for j := range meta.Schema.Fields {
+				sf := &meta.Schema.Fields[j]
+				if !isJSONSQLType(sf.SQLType) {
+					continue
+				}
+				if sfKey, ok := unescapeTopLevelPointerKey(sf.Path); ok && sfKey == key {
+					if sf.SQLType == "JSONB" {
+						jsonMode = flatJSONBinary
+					} else {
+						jsonMode = flatJSONText
+					}
+					break
+				}
+			}
+		}
 		plan.fields = append(plan.fields, flatInsertField{
 			key:       key,
 			ordinal:   i,
 			typedKind: tk,
+			jsonMode:  jsonMode,
 			float:     float,
 			textLimit: textLimit,
 			numeric:   numeric,
@@ -281,6 +308,9 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 		}
 		if present {
 			continue
+		}
+		if meta.isJSONColumn(df.key) {
+			return
 		}
 		for j := range cc.typed {
 			if cc.typed[j].key == df.key && cc.typed[j].kind != typedText && cc.typed[j].kind != typedBool {
@@ -406,10 +436,81 @@ func appendFlatBool(dst []byte, v bool, f *flatInsertField) ([]byte, bool) {
 	return append(dst, "false"...), true
 }
 
+func appendFlatJSON(dst, raw []byte, f *flatInsertField) ([]byte, bool) {
+	if len(raw) < 2 || (raw[0] != '{' && raw[0] != '[') {
+		return dst, false
+	}
+	if f.hasSchema {
+		if raw[0] == '{' && f.schemaTypes&store.SchemaObject == 0 {
+			return dst, false
+		}
+		if raw[0] == '[' && f.schemaTypes&store.SchemaArray == 0 {
+			return dst, false
+		}
+	}
+	if !isCanonicalJSONB(raw, 64) {
+		return dst, false
+	}
+	return append(dst, raw...), true
+}
+
+func isCanonicalUUID(raw []byte) bool {
+	if len(raw) != 36 || raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
+		return false
+	}
+	for i, c := range raw {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func appendFlatUUID(dst, raw []byte, f *flatInsertField) ([]byte, bool) {
+	if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
+		return dst, false
+	}
+	if !isCanonicalUUID(raw) {
+		return dst, false
+	}
+	dst = append(dst, '"')
+	dst = append(dst, raw...)
+	return append(dst, '"'), true
+}
+
 // appendFlatTypedValue validates op against f's typed integer width and schema
 // type and appends its canonical JSON spelling to dst. Any non-trivial case
 // returns ok=false so the caller takes the full EncodeInto + Prepare path.
 func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatInsertField) ([]byte, bool) {
+	if f.jsonMode != flatJSONNone {
+		switch op.Kind {
+		case sqlast.OperandNull:
+			return appendFlatNull(dst, f)
+		case sqlast.OperandString:
+			return appendFlatJSON(dst, byteview.Bytes(op.Text), f)
+		case sqlast.OperandParam:
+			if op.Ordinal >= len(args) {
+				return dst, false
+			}
+			switch v := args[op.Ordinal].(type) {
+			case nil:
+				return appendFlatNull(dst, f)
+			case string:
+				return appendFlatJSON(dst, byteview.Bytes(v), f)
+			case *string:
+				if v == nil {
+					return dst, false
+				}
+				return appendFlatJSON(dst, byteview.Bytes(*v), f)
+			case []byte:
+				return appendFlatJSON(dst, v, f)
+			}
+		}
+		return dst, false
+	}
 	switch op.Kind {
 	case sqlast.OperandNull:
 		return appendFlatNull(dst, f)
@@ -479,6 +580,8 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 			return appendFlatFloat(dst, *v, f)
 		case string:
 			return appendFlatString(dst, v, f)
+		case []byte:
+			return appendFlatString(dst, byteview.String(v), f)
 		case *string:
 			if v == nil {
 				return dst, false
@@ -554,6 +657,9 @@ func appendStoredFloat(dst []byte, v float64) (out []byte, ok bool) {
 }
 
 func appendFlatString(dst []byte, v string, f *flatInsertField) ([]byte, bool) {
+	if f.typedKind == typedUUID {
+		return appendFlatUUID(dst, byteview.Bytes(v), f)
+	}
 	if f.typedKind == typedTimestamp || f.typedKind == typedTimestampTZ {
 		if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
 			return dst, false

@@ -120,6 +120,9 @@ func (t *tx) stageKnown(
 	document []byte,
 	remove, existed bool,
 ) error {
+	if !t.canonicalInsertActive {
+		state.nonCanonicalStaged = true
+	}
 	if err := t.spillFailure(); err != nil {
 		return err
 	}

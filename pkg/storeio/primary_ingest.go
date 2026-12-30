@@ -44,10 +44,10 @@ func FitCompactPrimaryStripePrefix(
 		}
 		return PageHeaderSize + len(payload) + PageTrailerSize, nil
 	}
-	// A leaf filled to within 1/32 of the extent is accepted: the search
+	// A leaf filled to within 1/16 of the extent is accepted: the search
 	// interpolates on the measured bytes per row (secant steps), so it
-	// usually settles in two or three encodes instead of a full bisection.
-	const accept = limit - limit/32
+	// usually settles in one or two encodes instead of a full bisection.
+	const accept = limit - limit/16
 	hi := len(records)
 	count, failed := 0, hi+1
 	probe := hint
@@ -67,13 +67,13 @@ func FitCompactPrimaryStripePrefix(
 		} else {
 			failed = probe
 		}
-		// Interpolate toward a 1/64 margin under the extent, then keep
+		// Interpolate toward a 1/32 margin under the extent, then keep
 		// strictly inside the open bracket.
 		next := probe
 		if n <= limit {
-			next = int(uint64(probe) * uint64(limit-limit/64) / uint64(max(n, 1)))
+			next = int(uint64(probe) * uint64(limit-limit/32) / uint64(max(n, 1)))
 		} else {
-			next = int(uint64(probe) * uint64(limit-limit/64) / uint64(limit+limit/8))
+			next = int(uint64(probe) * uint64(limit-limit/32) / uint64(limit+limit/8))
 		}
 		if next <= count || next >= failed {
 			next = count + (failed-count)/2
