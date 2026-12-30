@@ -19,37 +19,22 @@ import (
 // vibeexpr/pginput validation.
 func parsePGInputErrorInfoCancelable(src string, check func() error) (fixedResult, bool, error) {
 	s := newScanner(src, check)
-	if !eqUpperASCII(s.word(), "SELECT") {
-		return fixedResult{}, false, nil
-	}
-	if !s.symbol('*') {
-		return fixedResult{}, false, nil
-	}
-	if !eqUpperASCII(s.word(), "FROM") {
+	if !eqUpperASCII(s.word(), "SELECT") || !s.symbol('*') || !eqUpperASCII(s.word(), "FROM") {
 		return fixedResult{}, false, nil
 	}
 	word := s.word()
 	if eqUpperASCII(word, "PG_CATALOG") && s.symbol('.') {
 		word = s.word()
 	}
-	if !eqUpperASCII(word, "PG_INPUT_ERROR_INFO") {
-		return fixedResult{}, false, nil
-	}
-	if !s.symbol('(') {
+	if !eqUpperASCII(word, "PG_INPUT_ERROR_INFO") || !s.symbol('(') {
 		return fixedResult{}, false, nil
 	}
 	val, ok := s.quoted()
-	if !ok {
-		return fixedResult{}, false, nil
-	}
-	if !s.symbol(',') {
+	if !ok || !s.symbol(',') {
 		return fixedResult{}, false, nil
 	}
 	typ, ok := s.quoted()
-	if !ok {
-		return fixedResult{}, false, nil
-	}
-	if !s.symbol(')') || !s.atEnd() {
+	if !ok || !s.symbol(')') || !s.atEnd() {
 		return fixedResult{}, false, nil
 	}
 	if s.cancelErr != nil {
@@ -125,25 +110,29 @@ func validatePGOID(raw string) (val uint32, code string) {
 
 func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool) {
 	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(typ)), "pg_catalog.")
-	checkInt := func(bits int, name string) (string, string, bool, bool) {
-		_, err := pginput.Integer(val, bits, nil)
+	outRange := func(v, name string) (string, string, bool, bool) {
+		return fmt.Sprintf("value %q is out of range for type %s", v, name), "22003", true, true
+	}
+	badSyntax := func(v, name string) (string, string, bool, bool) {
+		return fmt.Sprintf("invalid input syntax for type %s: %q", name, v), "22P02", true, true
+	}
+	checkInt := func(v string, bits int, name string) (string, string, bool, bool) {
+		_, err := pginput.Integer(v, bits, nil)
 		if err == nil {
 			return "", "", false, true
 		}
 		if errors.Is(err, pginput.ErrIntegerRange) {
-			return fmt.Sprintf("value %q is out of range for type %s", val, name), "22003", true, true
+			return outRange(v, name)
 		}
-		return fmt.Sprintf("invalid input syntax for type %s: %q", name, val), "22P02", true, true
+		return badSyntax(v, name)
 	}
 	checkFloat := func(bits int, name string) (string, string, bool, bool) {
 		if ok, err := pginput.Float(val, bits, nil); err == nil && ok {
 			return "", "", false, true
-		} else if err == nil {
-			if _, ferr := strconv.ParseFloat(strings.TrimSpace(val), bits); errors.Is(ferr, strconv.ErrRange) {
-				return fmt.Sprintf("%q is out of range for type %s", val, name), "22003", true, true
-			}
+		} else if err == nil && floatTextOutOfRange(val, bits) {
+			return fmt.Sprintf("%q is out of range for type %s", val, name), "22003", true, true
 		}
-		return fmt.Sprintf("invalid input syntax for type %s: %q", name, val), "22P02", true, true
+		return badSyntax(val, name)
 	}
 	checkWidth := func(label string) (string, string, bool, bool) {
 		open := strings.IndexByte(norm, '(')
@@ -161,39 +150,37 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 		if _, ok := pginput.Boolean(val); ok {
 			return "", "", false, true
 		}
-		return fmt.Sprintf("invalid input syntax for type boolean: %q", val), "22P02", true, true
+		return badSyntax(val, "boolean")
 	case "int2", "smallint":
-		return checkInt(16, "smallint")
+		return checkInt(val, 16, "smallint")
 	case "int4", "int", "integer":
-		return checkInt(32, "integer")
+		return checkInt(val, 32, "integer")
 	case "int8", "bigint":
-		return checkInt(64, "bigint")
+		return checkInt(val, 64, "bigint")
 	case "oid":
 		if _, errCode := validatePGOID(val); errCode == "" {
 			return "", "", false, true
 		} else if errCode == "22003" {
-			return fmt.Sprintf("value %q is out of range for type oid", val), "22003", true, true
+			return outRange(val, "oid")
 		}
-		return fmt.Sprintf("invalid input syntax for type oid: %q", val), "22P02", true, true
+		return badSyntax(val, "oid")
 	case "int2vector":
 		for _, tok := range strings.Fields(val) {
-			if _, err := pginput.Integer(tok, 16, nil); errors.Is(err, pginput.ErrIntegerRange) {
-				return fmt.Sprintf("value %q is out of range for type smallint", tok), "22003", true, true
-			} else if err != nil {
-				return fmt.Sprintf("invalid input syntax for type smallint: %q", tok), "22P02", true, true
+			if m, c, has, _ := checkInt(tok, 16, "smallint"); has {
+				return m, c, true, true
 			}
 		}
 		return "", "", false, true
 	case "oidvector":
 		for _, tok := range strings.Fields(val) {
 			if _, errCode := validatePGOID(tok); errCode == "22003" {
-				return fmt.Sprintf("value %q is out of range for type oid", tok), "22003", true, true
+				return outRange(tok, "oid")
 			} else if errCode != "" {
 				trimmed := strings.TrimLeft(tok, "0123456789")
 				if trimmed == "" {
 					trimmed = tok
 				}
-				return fmt.Sprintf("invalid input syntax for type oid: %q", trimmed), "22P02", true, true
+				return badSyntax(trimmed, "oid")
 			}
 		}
 		return "", "", false, true
@@ -202,14 +189,13 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 		if pginput.UUID(val, &u) {
 			return "", "", false, true
 		}
-		return fmt.Sprintf("invalid input syntax for type uuid: %q", val), "22P02", true, true
+		return badSyntax(val, "uuid")
 	case "float4", "real":
 		return checkFloat(32, "real")
 	case "float8", "double precision":
 		return checkFloat(64, "double precision")
 	case "time", "time without time zone", "timetz", "time with time zone":
-		withZone := norm == "timetz" || norm == "time with time zone"
-		label := "time"
+		withZone, label := norm == "timetz" || norm == "time with time zone", "time"
 		if withZone {
 			label = "time with time zone"
 		}

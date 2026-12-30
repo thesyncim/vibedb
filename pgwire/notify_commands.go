@@ -359,48 +359,41 @@ func (s *scanner) parseChannelIdent() (string, error) {
 	return asciiLowerIfUpper(raw), nil
 }
 
-func parseNotifyCmd(src, kw string, allowStar, allowPayload bool, check func() error) (cmd *notifyCommand, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.cancelErr != nil {
-			cmd, err = nil, s.cancelErr
+func parseNotifyCmd(src, kw string, allowStar, allowPayload bool, check func() error) (*notifyCommand, error) {
+	return scanWithCancel(src, check, func(s *scanner) (*notifyCommand, error) {
+		if !strings.EqualFold(s.word(), kw) {
+			return nil, newError(sqlstateSyntaxError, "expected "+kw)
 		}
-	}()
-	if !strings.EqualFold(s.word(), kw) {
-		return nil, newError(sqlstateSyntaxError, "expected "+kw)
-	}
-	if allowStar && s.symbol('*') {
+		if allowStar && s.symbol('*') {
+			if !s.atEnd() {
+				return nil, newError(sqlstateSyntaxError, "malformed "+kw+" command")
+			}
+			return &notifyCommand{all: true}, nil
+		}
+		ch, err := s.parseChannelIdent()
+		if err != nil {
+			return nil, err
+		}
+		payload := ""
+		if allowPayload && s.symbol(',') {
+			p, ok := s.quoted()
+			if !ok {
+				return nil, newError(sqlstateSyntaxError, "NOTIFY payload must be a string literal")
+			}
+			payload = p
+		}
 		if !s.atEnd() {
 			return nil, newError(sqlstateSyntaxError, "malformed "+kw+" command")
 		}
-		return &notifyCommand{all: true}, nil
-	}
-	ch, err := s.parseChannelIdent()
-	if err != nil {
-		return nil, err
-	}
-	payload := ""
-	if allowPayload && s.symbol(',') {
-		p, ok := s.quoted()
-		if !ok {
-			if s.cancelErr != nil {
-				return nil, s.cancelErr
+		if allowPayload {
+			if err := validateNotifyPayload(payload); err != nil {
+				return nil, err
 			}
-			return nil, newError(sqlstateSyntaxError, "NOTIFY payload must be a string literal")
-		}
-		payload = p
-	}
-	if !s.atEnd() {
-		return nil, newError(sqlstateSyntaxError, "malformed "+kw+" command")
-	}
-	if allowPayload {
-		if err := validateNotifyPayload(payload); err != nil {
+		} else if err := validateNotifyChannel(ch); err != nil {
 			return nil, err
 		}
-	} else if err := validateNotifyChannel(ch); err != nil {
-		return nil, err
-	}
-	return &notifyCommand{channel: ch, payload: payload}, nil
+		return &notifyCommand{channel: ch, payload: payload}, nil
+	})
 }
 
 func parseListenCancelable(src string, check func() error) (*notifyCommand, error) {

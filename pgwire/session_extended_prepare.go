@@ -490,6 +490,12 @@ func (s *session) prepareSelectShim(p *prepared, text string) (bool, error) {
 		p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
 		return true, nil
 	}
+	if fixed, ok, err := parseFloatSendCancelable(text, s.cancelCheck); err != nil {
+		return false, s.backendError(err, text)
+	} else if ok {
+		p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
+		return true, nil
+	}
 	if fixed, ok, err := s.preparedStatementsInTxShim(text, s.cancelCheck); err != nil {
 		return false, asPGErrorIn(err, text)
 	} else if ok {

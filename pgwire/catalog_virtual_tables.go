@@ -303,16 +303,20 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 		if err != nil {
 			return nil, false, nil
 		}
-		var views []sqldriver.ViewInfo
-		if lister, ok := s.sql.(rowDescViewLister); ok {
-			if v, vErr := lister.Views(s.operationContext()); vErr == nil {
-				views = v
-			}
-		}
+		views := s.listViews()
 		meta := s.server.catalogMetaSnapshot()
 		allCols, table = buildVirtualCatalogTableWithMeta(q.table, s.database, s.user, tables, views, meta)
 	}
 	return filterSortProjectFixedRows(allCols, table.materialize(), &q)
+}
+
+func (s *session) listViews() []sqldriver.ViewInfo {
+	if lister, ok := s.sql.(rowDescViewLister); ok {
+		if v, vErr := lister.Views(s.operationContext()); vErr == nil {
+			return v
+		}
+	}
+	return nil
 }
 
 func filterSortProjectFixedRows(allCols []column, allRows fixedRows, q *virtualCatalogQuery) (*fixedResult, bool, error) {

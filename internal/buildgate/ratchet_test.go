@@ -20,9 +20,9 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted after Wave 4 Lane A (storeio safety/alignment hardening,
-	// decomposition, micro-file consolidation, and hot struct packing).
-	maxProdLibLOC = 474_101
+	// files. Ratcheted after Wave 4 Lane B (portal KeepAlive fix, PG 18.6
+	// float parity, and pgwire/query decomposition).
+	maxProdLibLOC = 474_086
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).

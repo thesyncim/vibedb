@@ -384,12 +384,7 @@ func (s *session) catalogShim(
 	if !s.ensureCatalogOIDs(tables) {
 		return nil, false, nil
 	}
-	var views []sqldriver.ViewInfo
-	if lister, ok := s.sql.(rowDescViewLister); ok {
-		if v, vErr := lister.Views(s.operationContext()); vErr == nil {
-			views = v
-		}
-	}
+	views := s.listViews()
 	var roles []sqldriver.RoleInfo
 	if lister, ok := s.sql.(BackendRoleLister); ok {
 		if r, rErr := lister.Roles(s.operationContext()); rErr == nil {
