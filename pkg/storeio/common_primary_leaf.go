@@ -1,50 +1,34 @@
 package storeio
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/bits"
 
-	"github.com/thesyncim/vibekit/binaryblit"
+	"github.com/thesyncim/vibecodec/primaryleaf"
 )
 
 // This is the common-page form of the adaptive ordered primary leaf.
 // PagePrimaryLeaf is its only durable discriminator. The payload does not carry
 // a second magic, version, identity, generation, or class: common framing and
 // the selecting PageRef already bind them.
-//
-// Stable hash slots and lexical ranks are independent. Normal slots use two
-// bounded keyed-hash groups. Narrow stash misses are rejected by a compact
-// filter; Wide uses a 50%-loaded exact-confirmation directory. Record
-// boundaries are succinct and the record heap is physically lexical.
 const (
-	CommonPrimaryLeafNarrowBytes = 4 << 10
-	CommonPrimaryLeafWideBytes   = 8 << 10
-	// CommonPrimaryLeafMaxExtentBytes is the largest physical extent a common
-	// primary leaf or its owned raw mutation workspace may occupy.
-	CommonPrimaryLeafMaxExtentBytes = 64 << 10
+	CommonPrimaryLeafNarrowBytes    = primaryleaf.CommonPrimaryLeafNarrowBytes
+	CommonPrimaryLeafWideBytes      = primaryleaf.CommonPrimaryLeafWideBytes
+	CommonPrimaryLeafMaxExtentBytes = primaryleaf.CommonPrimaryLeafMaxExtentBytes
 
-	CommonPrimaryLeafNormalSlots = 192
-	CommonPrimaryLeafWideSlots   = 256
-	CommonPrimaryLeafMaxKeyBytes = 256
+	CommonPrimaryLeafNormalSlots = primaryleaf.CommonPrimaryLeafNormalSlots
+	CommonPrimaryLeafWideSlots   = primaryleaf.CommonPrimaryLeafWideSlots
+	CommonPrimaryLeafMaxKeyBytes = primaryleaf.CommonPrimaryLeafMaxKeyBytes
 
 	// Overflow values carry the complete durable PageRef used by the existing
-	// overflow chain. The first overflow page carries Total; inventing a
-	// shorter, lossy leaf descriptor would make recovery or validation depend
-	// on unchecked ambient state.
+	// overflow chain.
 	CommonPrimaryLeafOverflowBytes = PageRefSize
 
-	CommonPrimaryLeafLeafLogicalIDBase     = PrimaryLeafLogicalIDBase
-	CommonPrimaryLeafLeafLogicalIDLimit    = PrimaryLeafLogicalIDLimit
-	CommonPrimaryLeafFirstDynamicLogicalID = PrimaryFirstDynamicLogicalID
+	CommonPrimaryLeafLeafLogicalIDBase     = primaryleaf.CommonPrimaryLeafLeafLogicalIDBase
+	CommonPrimaryLeafLeafLogicalIDLimit    = primaryleaf.CommonPrimaryLeafLeafLogicalIDLimit
+	CommonPrimaryLeafFirstDynamicLogicalID = primaryleaf.CommonPrimaryLeafFirstDynamicLogicalID
 
-	commonPrimaryLeafPayloadHeader = 3
-	commonPrimaryLeafGroupSize     = 16
-	commonPrimaryLeafGroupCount    = CommonPrimaryLeafNormalSlots /
-		commonPrimaryLeafGroupSize
-	commonPrimaryLeafLowerBits    = 8
-	commonPrimaryLeafWideHash     = 128
+	commonPrimaryLeafGroupSize    = 16
 	commonPrimaryLeafEscapeLength = 127
 	commonPrimaryLeafPageKind     = PagePrimaryLeaf
 )
@@ -69,54 +53,58 @@ var (
 	ErrCommonPrimaryLeafNeedsWide = errors.New(
 		"vibedb: common primary leaf needs wide class",
 	)
+	// ErrPrimaryLeafStampUnsupported refuses a stamped record in a leaf class
+	// that stores no stamps.
+	ErrPrimaryLeafStampUnsupported = errors.New("storeio: primary leaf class stores no row stamps")
 )
+
+func mapPrimaryLeafErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, primaryleaf.ErrCommonPrimaryLeafFull):
+		return ErrCommonPrimaryLeafFull
+	case errors.Is(err, primaryleaf.ErrCommonPrimaryLeafNeedsWide):
+		return ErrCommonPrimaryLeafNeedsWide
+	case errors.Is(err, primaryleaf.ErrCommonPrimaryLeafNotFound):
+		return ErrCommonPrimaryLeafNotFound
+	case errors.Is(err, primaryleaf.ErrCommonPrimaryLeafCorrupt):
+		return fmt.Errorf("%w: %v", ErrCommonPrimaryLeafCorrupt, err)
+	case errors.Is(err, primaryleaf.ErrPrimaryLeafStampUnsupported):
+		return ErrPrimaryLeafStampUnsupported
+	case errors.Is(err, primaryleaf.ErrInvalidWrite):
+		return fmt.Errorf("%w: %v", ErrInvalidWrite, err)
+	default:
+		return err
+	}
+}
 
 // CommonPrimaryLeafClass is the encoded class byte. Production durable primary
 // leaves use CommonPrimaryLeafCompact. The other classes remain decodable
 // development or internal raw-envelope geometries used by placement and
 // structural mutation.
-type CommonPrimaryLeafClass uint8
+type CommonPrimaryLeafClass = primaryleaf.CommonPrimaryLeafClass
 
 const (
 	// CommonPrimaryLeafWide is the succinct raw-envelope geometry used by
 	// placement and structural mutation.
-	CommonPrimaryLeafWide CommonPrimaryLeafClass = 2
+	CommonPrimaryLeafWide = primaryleaf.CommonPrimaryLeafWide
+	// CommonPrimaryLeafCompact is the production compact-stripe format. It
+	// replaces class 5 as the only durable primary-leaf grammar emitted by the
+	// current writer.
+	CommonPrimaryLeafCompact = primaryleaf.CommonPrimaryLeafCompact
+	// CommonPrimaryLeafColumnar is the native "VCSB" typed columnar leaf format.
+	CommonPrimaryLeafColumnar = primaryleaf.CommonPrimaryLeafColumnar
 )
-
-func (class CommonPrimaryLeafClass) slots() int {
-	if class == CommonPrimaryLeafWide {
-		return CommonPrimaryLeafWideSlots
-	}
-	return 0
-}
-
-func (class CommonPrimaryLeafClass) stashSlots() int {
-	if class.slots() == 0 {
-		return 0
-	}
-	return class.slots() - CommonPrimaryLeafNormalSlots
-}
 
 // CommonPrimaryLeafBounds are the selecting state-root bounds needed
 // to admit physical PageRefs embedded in overflow records.
-type CommonPrimaryLeafBounds struct {
-	FileEnd           uint64
-	NextLogicalID     uint64
-	AllocationQuantum uint32
-}
+type CommonPrimaryLeafBounds = primaryleaf.CommonPrimaryLeafBounds
 
 // CommonPrimaryLeafHeader is a leaf's stable identity: the store it belongs to,
-// the generation that sealed it, and the BucketID it holds. PageSize is carried
-// here too because a leaf's physical extent is independent of its slot class.
-type CommonPrimaryLeafHeader struct {
-	StoreID    [16]byte
-	Generation uint64
-	Bucket     BucketID
-	// PageSize is independent of the stable-slot class. Tiny values can use a
-	// 4 KiB extent while representative inline JSON can use 32 or 64 KiB
-	// without changing BucketID, slots, postings, or lookup geometry.
-	PageSize uint32
-}
+// the generation that sealed it, and the BucketID it holds.
+type CommonPrimaryLeafHeader = primaryleaf.CommonPrimaryLeafHeader
 
 // CommonPrimaryLeafValue has exactly one representation. Inline
 // borrows caller/page memory. Overflow is the complete first-page reference.
@@ -133,31 +121,31 @@ func (v CommonPrimaryLeafValue) IsOverflow() bool {
 
 // DecodePrimaryOverflowRef decodes the borrowed 32-byte out-of-line value
 // descriptor a raw or posting-row scan yields for an overflow record into its
-// chain-head PageRef. It returns the zero PageRef for a wrong-length input; the
-// selecting snapshot bounds still gate the reference when the chain is opened.
+// chain-head PageRef.
 func DecodePrimaryOverflowRef(raw []byte) PageRef {
-	if len(raw) != PageRefSize {
-		return PageRef{}
-	}
-	return decodePageRef(raw)
+	return fromFramePageRef(primaryleaf.DecodePrimaryOverflowRef(raw))
 }
 
-// CommonPrimaryLeafRecord is one key/value together with its stable slot. It is
-// the build-and-mutate spelling: the slot is authoritative so an update or
-// delete lands on the same physical slot the key already occupies. Key and
-// Value.Inline are borrowed until the encoder returns.
-//
-// The row's version (see RowStamp) is split across StampLogical, which sits in
-// the padding after Slot, and StampWall at the end, so the record stays 96
-// bytes; Stamp and SetStamp read and write it as one value. Only the compact
-// stripe stores stamps; every other leaf class refuses a stamped record rather
-// than drop its version.
+// CommonPrimaryLeafRecord is one key/value together with its stable slot.
 type CommonPrimaryLeafRecord struct {
 	Slot         uint8
 	StampLogical int32
 	Key          []byte
 	Value        CommonPrimaryLeafValue
 	StampWall    int64
+}
+
+func toPrimaryLeafRecord(r CommonPrimaryLeafRecord) primaryleaf.CommonPrimaryLeafRecord {
+	return primaryleaf.CommonPrimaryLeafRecord{
+		Slot:         r.Slot,
+		StampLogical: r.StampLogical,
+		Key:          r.Key,
+		Value: primaryleaf.CommonPrimaryLeafValue{
+			Inline:   r.Value.Inline,
+			Overflow: toFramePageRef(r.Value.Overflow),
+		},
+		StampWall: r.StampWall,
+	}
 }
 
 // Stamp returns the record's row version, zero when unversioned.
@@ -171,19 +159,8 @@ func (r *CommonPrimaryLeafRecord) SetStamp(stamp RowStamp) {
 }
 
 // RowStamp is the version of one stored row: the hybrid-logical commit clock
-// of the replicated entry that last wrote it. The zero stamp means the row
-// carries no version. A stamped compact stripe stores every row's stamp as
-// fixed-width deltas from the leaf's smallest wall time and logical counter,
-// so a leaf of rows written together costs a few bits per row and one row's
-// stamp is read in O(1) without decoding its neighbours.
-type RowStamp struct {
-	Wall    int64
-	Logical int32
-}
-
-// ErrPrimaryLeafStampUnsupported refuses a stamped record in a leaf class
-// that stores no stamps.
-var ErrPrimaryLeafStampUnsupported = errors.New("storeio: primary leaf class stores no row stamps")
+// of the replicated entry that last wrote it.
+type RowStamp = primaryleaf.RowStamp
 
 // stampedPrimaryRecords reports whether any record carries a stamp.
 func stampedPrimaryRecords(records []CommonPrimaryLeafRecord) bool {
@@ -195,13 +172,6 @@ func stampedPrimaryRecords(records []CommonPrimaryLeafRecord) bool {
 	return false
 }
 
-// IsZero reports whether s is the absent stamp.
-func (s RowStamp) IsZero() bool { return s.Wall == 0 && s.Logical == 0 }
-
-// valid reports whether s is a storable stamp: zero, or a non-negative wall
-// time and logical counter with at least one of them set.
-func (s RowStamp) valid() bool { return s.Wall >= 0 && s.Logical >= 0 }
-
 // CommonPrimaryLeafRow is one key/value pair yielded by iteration, without the
 // stable slot readers do not need. Both fields borrow the page image.
 type CommonPrimaryLeafRow struct {
@@ -209,110 +179,22 @@ type CommonPrimaryLeafRow struct {
 	Value CommonPrimaryLeafValue
 }
 
-type commonPrimaryLeafLayout struct {
-	controlStart     int
-	normalRankStart  int
-	stashBitmap      int
-	stashBitmapLen   int
-	stashRankStart   int
-	stashTagStart    int
-	stashTagLen      int
-	stashHashStart   int
-	stashHashLen     int
-	filterStart      int
-	filterLen        int
-	keyLengthStart   int
-	overflowStart    int
-	lowStart         int
-	highStart        int
-	highBytes        int
-	checkpointStart  int
-	checkpointCount  int
-	checkpointStride int
-	checkpointWidth  int
-	heapStart        int
-}
-
-func commonPrimaryLeafLayoutFor(
-	class CommonPrimaryLeafClass, live, extent int,
-) commonPrimaryLeafLayout {
-	if class.slots() == 0 || live < 0 || live > class.slots() ||
-		extent < CommonPrimaryLeafNarrowBytes ||
-		extent > 64<<10 || extent&(extent-1) != 0 {
-		return commonPrimaryLeafLayout{}
-	}
-	stashSlots := class.stashSlots()
-	boundaries := live + 1
-	layout := commonPrimaryLeafLayout{
-		controlStart:     commonPrimaryLeafPayloadHeader,
-		keyLengthStart:   0,
-		overflowStart:    0,
-		lowStart:         0,
-		highBytes:        (boundaries + extent/(1<<commonPrimaryLeafLowerBits) + 7) / 8,
-		checkpointStride: 16,
-		checkpointWidth:  2,
-	}
-	if extent == CommonPrimaryLeafNarrowBytes {
-		// 4 KiB offsets have at most four high bits. Adding a maximum lexical
-		// rank of 240 still fits one byte, halving the select table.
-		layout.checkpointWidth = 1
-	}
-	layout.stashBitmapLen = (stashSlots + 7) / 8
-	layout.stashHashLen = commonPrimaryLeafWideHash
-	layout.checkpointStride = 8
-	layout.checkpointCount = (boundaries + layout.checkpointStride - 1) /
-		layout.checkpointStride
-	layout.normalRankStart = layout.controlStart + CommonPrimaryLeafNormalSlots
-	layout.stashBitmap = layout.normalRankStart + CommonPrimaryLeafNormalSlots
-	layout.stashRankStart = layout.stashBitmap + layout.stashBitmapLen
-	layout.stashTagStart = layout.stashRankStart + stashSlots
-	layout.stashHashStart = layout.stashTagStart + layout.stashTagLen
-	layout.filterStart = layout.stashHashStart + layout.stashHashLen
-	layout.keyLengthStart = layout.filterStart + layout.filterLen
-	layout.overflowStart = layout.keyLengthStart + (live*7+7)/8
-	layout.lowStart = layout.overflowStart + (live+7)/8
-	layout.highStart = layout.lowStart + boundaries
-	layout.checkpointStart = layout.highStart + layout.highBytes
-	layout.heapStart = layout.checkpointStart +
-		layout.checkpointCount*layout.checkpointWidth
-	return layout
-}
-
 // CommonPrimaryLeafStructuralBytes includes common framing and exact
 // persistent leaf metadata, but excludes live keys, values, and physical slack.
 func CommonPrimaryLeafStructuralBytes(
 	class CommonPrimaryLeafClass, live, extent int,
 ) int {
-	if class == CommonPrimaryLeafCompact {
-		return PageHeaderSize + compactPrimaryHeaderBytes + PageTrailerSize
-	}
-	layout := commonPrimaryLeafLayoutFor(class, live, extent)
-	if layout.heapStart == 0 {
-		return 0
-	}
-	return PageHeaderSize + layout.heapStart + PageTrailerSize
+	return primaryleaf.CommonPrimaryLeafStructuralBytes(class, live, extent)
 }
 
 // CommonPrimaryLeafLogicalID derives the collision-free leaf identity
 // shared by the tablet router and secondary posting coordinates.
 func CommonPrimaryLeafLogicalID(bucket BucketID) (uint64, bool) {
-	if uint32(bucket) >= PrimaryBucketIDLimit {
-		return 0, false
-	}
-	return CommonPrimaryLeafLeafLogicalIDBase + uint64(bucket), true
-}
-
-type commonPrimaryLeafPlacer struct {
-	homes    [CommonPrimaryLeafWideSlots][2]uint8
-	owner    [CommonPrimaryLeafNormalSlots]int16
-	assigned [CommonPrimaryLeafWideSlots]uint8
-	visited  [commonPrimaryLeafGroupCount]uint16
+	return primaryleaf.CommonPrimaryLeafLogicalID(bucket)
 }
 
 // PlaceCommonPrimaryLeafRecords assigns each record its stable slot for the
-// given class and seed, writing the slot back into records in place. It is the
-// deterministic placement check used by planners and structural splits, and it
-// fails closed when the records cannot be placed within the class.
+// given class and seed, writing the slot back into records in place.
 func PlaceCommonPrimaryLeafRecords(
 	class CommonPrimaryLeafClass,
 	seed [16]byte,
@@ -322,173 +204,45 @@ func PlaceCommonPrimaryLeafRecords(
 	return err
 }
 
-// Placement processes the records in order. A failed augmenting search
-// changes no assignments, so a full stash also proves the maximum prefix.
-// Only the planner can publish that prefix. Whole-leaf callers leave all
-// input slots intact on failure.
-func placeCommonPrimaryPrefix(class CommonPrimaryLeafClass, seed [16]byte, records []CommonPrimaryLeafRecord, allowPrefix bool) (int, error) {
-	limit := class.slots()
+func placeCommonPrimaryPrefix(
+	class CommonPrimaryLeafClass,
+	seed [16]byte,
+	records []CommonPrimaryLeafRecord,
+	allowPrefix bool,
+) (int, error) {
+	limit := class.Slots()
 	if limit == 0 || seed == ([16]byte{}) || len(records) > limit {
 		return 0, fmt.Errorf("%w: placement class/count", ErrInvalidWrite)
 	}
-	var p commonPrimaryLeafPlacer
-	for i := range p.owner {
-		p.owner[i] = -1
+	var scratch [CommonPrimaryLeafWideSlots]primaryleaf.CommonPrimaryLeafRecord
+	converted := scratch[:len(records)]
+	for i := range records {
+		converted[i] = toPrimaryLeafRecord(records[i])
 	}
-	nextStash := CommonPrimaryLeafNormalSlots
-	count := len(records)
-	for index := range records {
-		key := records[index].Key
-		if len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
-			return 0, fmt.Errorf("%w: placement key", ErrInvalidWrite)
-		}
-		// Once all normal slots are occupied, no displacement can succeed.
-		if index < nextStash {
-			hash := commonPrimaryLeafHash(seed, key)
-			p.homes[index] = [2]uint8{commonPrimaryLeafCandidate(hash, 0), commonPrimaryLeafCandidate(hash, commonPrimaryLeafGroupSize)}
-			clear(p.visited[:])
-			if p.place(index) {
-				continue
-			}
-		}
-		if nextStash >= limit {
-			if allowPrefix {
-				count = index
-				break
-			}
-			return 0, ErrCommonPrimaryLeafFull
-		}
-		p.assigned[index] = uint8(nextStash)
-		nextStash++
+	count, err := primaryleaf.PlaceCommonPrimaryPrefix(class, seed, converted, allowPrefix)
+	if err != nil {
+		return 0, mapPrimaryLeafErr(err)
 	}
 	for i := range count {
-		records[i].Slot = p.assigned[i]
+		records[i].Slot = converted[i].Slot
 	}
 	return count, nil
 }
 
-func (p *commonPrimaryLeafPlacer) place(index int) bool {
-	// Each group has 16 slots. Rotate the unvisited bits into candidate
-	// order, then skip already explored slots in one trailing-zero count.
-	// Recursive searches share the mask, so reload it after every miss.
-	for _, home := range p.homes[index] {
-		group := home / commonPrimaryLeafGroupSize
-		for p.visited[group] != 0xffff {
-			available := bits.RotateLeft16(^p.visited[group], -int(home))
-			pos := (home + uint8(bits.TrailingZeros16(available))) & (commonPrimaryLeafGroupSize - 1)
-			slot := group*commonPrimaryLeafGroupSize + pos
-			p.visited[group] |= 1 << pos
-			previous := p.owner[slot]
-			if previous < 0 || p.place(int(previous)) {
-				p.owner[slot] = int16(index)
-				p.assigned[index] = slot
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func commonPrimaryLeafGroups(hash uint64) (uint8, uint8) {
-	first := uint8(hash) % commonPrimaryLeafGroupCount
-	second := uint8(hash>>8) % commonPrimaryLeafGroupCount
-	if second == first {
-		second = (second + 1) % commonPrimaryLeafGroupCount
-	}
-	return first, second
+	return primaryleaf.LeafGroups(hash)
 }
 
 func commonPrimaryLeafCandidate(hash uint64, ordinal int) uint8 {
-	first, second := commonPrimaryLeafGroups(hash)
-	group := first
-	home := uint8(hash>>16) & (commonPrimaryLeafGroupSize - 1)
-	if ordinal >= commonPrimaryLeafGroupSize {
-		group = second
-		home = uint8(hash>>20) & (commonPrimaryLeafGroupSize - 1)
-		ordinal -= commonPrimaryLeafGroupSize
-	}
-	return group*commonPrimaryLeafGroupSize +
-		(home+uint8(ordinal))&(commonPrimaryLeafGroupSize-1)
-}
-
-func commonPrimaryLeafNormalCandidate(hash uint64, slot uint8) bool {
-	if int(slot) >= CommonPrimaryLeafNormalSlots {
-		return false
-	}
-	first, second := commonPrimaryLeafGroups(hash)
-	group := slot / commonPrimaryLeafGroupSize
-	return group == first || group == second
+	return primaryleaf.LeafCandidate(hash, ordinal)
 }
 
 func commonPrimaryLeafHash(seed [16]byte, key []byte) uint64 {
-	if len(key) != 8 {
-		return KeyHashBytes(seed, key)
-	}
-	k0 := binary.LittleEndian.Uint64(seed[0:8])
-	k1 := binary.LittleEndian.Uint64(seed[8:16])
-	v0 := k0 ^ 0x736f6d6570736575
-	v1 := k1 ^ 0x646f72616e646f6d
-	v2 := k0 ^ 0x6c7967656e657261
-	v3 := k1 ^ 0x7465646279746573
-	message := binary.LittleEndian.Uint64(key)
-	v3 ^= message
-	commonPrimaryLeafSipFront(&v0, &v1, &v2, &v3)
-	commonPrimaryLeafSipBack(&v0, &v1, &v2, &v3)
-	v0 ^= message
-	last := uint64(8) << 56
-	v3 ^= last
-	commonPrimaryLeafSipFront(&v0, &v1, &v2, &v3)
-	commonPrimaryLeafSipBack(&v0, &v1, &v2, &v3)
-	v0 ^= last
-	v2 ^= 0xff
-	for range 3 {
-		commonPrimaryLeafSipFront(&v0, &v1, &v2, &v3)
-		commonPrimaryLeafSipBack(&v0, &v1, &v2, &v3)
-	}
-	return v0 ^ v1 ^ v2 ^ v3
+	return primaryleaf.LeafHash(seed, key)
 }
 
-func commonPrimaryLeafSipFront(v0, v1, v2, v3 *uint64) {
-	*v0 += *v1
-	*v1 = bits.RotateLeft64(*v1, 13)
-	*v1 ^= *v0
-	*v0 = bits.RotateLeft64(*v0, 32)
-	*v2 += *v3
-	*v3 = bits.RotateLeft64(*v3, 16)
-	*v3 ^= *v2
-}
-
-func commonPrimaryLeafSipBack(v0, v1, v2, v3 *uint64) {
-	*v0 += *v3
-	*v3 = bits.RotateLeft64(*v3, 21)
-	*v3 ^= *v0
-	*v2 += *v1
-	*v1 = bits.RotateLeft64(*v1, 17)
-	*v1 ^= *v2
-	*v2 = bits.RotateLeft64(*v2, 32)
-}
-
-func commonPrimaryLeafValidateBounds(
-	bounds CommonPrimaryLeafBounds,
-) bool {
-	if !validPhysicalPageSize(bounds.AllocationQuantum) ||
-		bounds.NextLogicalID < CommonPrimaryLeafFirstDynamicLogicalID {
-		return false
-	}
-	layout, err := MutableStoreLayout(bounds.AllocationQuantum)
-	return err == nil && bounds.FileEnd >= layout.DataStart &&
-		bounds.FileEnd <= maxSuperblockFileOffset &&
-		bounds.FileEnd%uint64(bounds.AllocationQuantum) == 0
-}
-
-func commonPrimaryLeafRefInBounds(ref PageRef, bounds CommonPrimaryLeafBounds, minLen, maxLen uint32, kind PageKind, maxGen uint64) bool {
-	return ref.Offset%uint64(bounds.AllocationQuantum) == 0 &&
-		ref.Offset <= maxSuperblockFileOffset &&
-		ref.fitsIn(bounds.FileEnd) &&
-		ref.Generation != 0 && ref.Generation < uint64(1)<<48 &&
-		ref.Generation <= maxGen && ref.Kind == kind &&
-		ref.Length >= minLen && ref.Length <= maxLen &&
-		validPageExtentSize(kind, ref.Length)
+func commonPrimaryLeafValidateBounds(bounds CommonPrimaryLeafBounds) bool {
+	return primaryleaf.ValidateBounds(bounds)
 }
 
 func commonPrimaryLeafValidateOverflow(
@@ -496,15 +250,7 @@ func commonPrimaryLeafValidateOverflow(
 	leafLogicalID, leafGeneration uint64,
 	bounds CommonPrimaryLeafBounds,
 ) bool {
-	if !commonPrimaryLeafValidateBounds(bounds) {
-		return false
-	}
-	layout, _ := MutableStoreLayout(bounds.AllocationQuantum)
-	return ref.Offset >= layout.DataStart &&
-		ref.LogicalID >= CommonPrimaryLeafFirstDynamicLogicalID &&
-		ref.LogicalID < bounds.NextLogicalID && ref.LogicalID != leafLogicalID &&
-		ref.Length%bounds.AllocationQuantum == 0 &&
-		commonPrimaryLeafRefInBounds(ref, bounds, bounds.AllocationQuantum, ^uint32(0), PageOverflow, leafGeneration)
+	return primaryleaf.ValidateOverflow(toFramePageRef(ref), leafLogicalID, leafGeneration, bounds)
 }
 
 func commonPrimaryLeafValidateExpectedRef(
@@ -513,16 +259,9 @@ func commonPrimaryLeafValidateExpectedRef(
 	selectingGeneration uint64,
 	bounds CommonPrimaryLeafBounds,
 ) bool {
-	logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
-	if !ok || selectingGeneration == 0 ||
-		selectingGeneration >= uint64(1)<<48 ||
-		!commonPrimaryLeafValidateBounds(bounds) {
-		return false
-	}
-	return ref.Offset != 0 && ref.LogicalID == logicalID &&
-		commonPrimaryLeafRefInBounds(ref, bounds, CommonPrimaryLeafNarrowBytes, CommonPrimaryLeafMaxExtentBytes, commonPrimaryLeafPageKind, selectingGeneration)
+	return primaryleaf.ValidateExpectedRef(toFramePageRef(ref), bucket, selectingGeneration, bounds)
 }
 
 func commonPrimaryLeafOverlaps(dst, src []byte) bool {
-	return binaryblit.BytesOverlap(dst, src)
+	return primaryleaf.BytesOverlap(dst, src)
 }

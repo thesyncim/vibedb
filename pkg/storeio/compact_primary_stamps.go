@@ -183,7 +183,7 @@ func appendCompactPrimaryStamps(
 	builder *UnifiedPrimaryLeafBuilder,
 	rowCount int,
 ) ([]byte, bool, error) {
-	if builder.graphRecords != nil || rowCount == 0 {
+	if builder.ensurePlanner().GraphRecords != nil || rowCount == 0 {
 		return payload, false, nil
 	}
 	records := builder.records[:rowCount]

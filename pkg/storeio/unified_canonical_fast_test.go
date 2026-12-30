@@ -42,14 +42,14 @@ func checkFastCanonicalMatchesSlow(t testing.TB, src []byte) {
 	if !bytes.Equal(fastIdx.Bytes(), slowIdx.Bytes()) {
 		t.Fatalf("span index bytes mismatch for %q", src)
 	}
-	if len(fastIdx.spans) != len(slowIdx.spans) {
+	if len(fastIdx.Spans()) != len(slowIdx.Spans()) {
 		t.Fatalf("spans len mismatch for %q: fast=%d slow=%d\n  fast=%v\n  slow=%v",
-			src, len(fastIdx.spans), len(slowIdx.spans), fastIdx.spans, slowIdx.spans)
+			src, len(fastIdx.Spans()), len(slowIdx.Spans()), fastIdx.Spans(), slowIdx.Spans())
 	}
-	for i := range fastIdx.spans {
-		if fastIdx.spans[i] != slowIdx.spans[i] {
+	for i := range fastIdx.Spans() {
+		if fastIdx.Spans()[i] != slowIdx.Spans()[i] {
 			t.Fatalf("span[%d] mismatch for %q: fast=%+v slow=%+v",
-				i, src, fastIdx.spans[i], slowIdx.spans[i])
+				i, src, fastIdx.Spans()[i], slowIdx.Spans()[i])
 		}
 	}
 }

@@ -68,7 +68,7 @@ func PrimaryLeafClassPayload(payload []byte) CommonPrimaryLeafClass {
 	if string(payload[:4]) == columnarPrimaryMagic {
 		return CommonPrimaryLeafColumnar
 	}
-	if len(payload) < commonPrimaryLeafPayloadHeader {
+	if len(payload) < 3 {
 		return 0
 	}
 	return CommonPrimaryLeafClass(payload[2] & 0x7f)

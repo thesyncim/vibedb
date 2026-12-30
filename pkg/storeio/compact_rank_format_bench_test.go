@@ -122,7 +122,7 @@ func BenchmarkCompactRankFormat(b *testing.B) {
 					replacement = append(replacement, canonical[end:]...)
 					certificate := unifiedScalarCanonicalIndex(b, replacement)
 					scalar, _, supported, err := view.PatchStableCanonicalReplacementScalarPatch(records[row].Key, 0, certificate, make([]byte, 0, 512))
-					if err != nil || !supported || !scalar.valid() {
+					if err != nil || !supported || !scalar.Valid() {
 						b.Fatalf("patch admission: %v %v", supported, err)
 					}
 					replacements := []CommonPrimaryUnifiedReplacement{{Key: records[row].Key, Value: replacement, ScalarPatch: scalar}}

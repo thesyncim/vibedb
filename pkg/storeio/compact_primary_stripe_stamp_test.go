@@ -334,9 +334,9 @@ func TestCompactPrimaryStripeStampPatchMatchesFullPlanner(t *testing.T) {
 					certificate, _, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(
 						records[c.rank].Key, uint8(c.rank), unifiedScalarCanonicalIndex(t, value), nil,
 					)
-					if err != nil || !resolved || !certificate.valid() || certificate.exact() == c.value {
+					if err != nil || !resolved || !certificate.Valid() || certificate.Exact() == c.value {
 						t.Fatalf("certificate: valid=%v exact=%v resolved=%v err=%v",
-							certificate.valid(), certificate.exact(), resolved, err)
+							certificate.Valid(), certificate.Exact(), resolved, err)
 					}
 					replacement.ScalarPatch = certificate
 				}

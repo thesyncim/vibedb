@@ -647,7 +647,7 @@ func resolveColumnPaths(
 	clear(paths)
 	if entries[0].Kind() != document.Object {
 		for i := range resolvers {
-			if paths[i], ok = resolvers[i].columnPathAt(src, entries, 0, 0, 0, len(template.static), keyScratch); !ok {
+			if paths[i], ok = columnPathAt(&resolvers[i], src, entries, 0, 0, 0, len(template.static), keyScratch); !ok {
 				return false
 			}
 		}
@@ -665,14 +665,14 @@ func resolveColumnPaths(
 			return false
 		}
 		for i := range resolvers {
-			if !bytes.Equal(key, resolvers[i].segment(0)) {
+			if !bytes.Equal(key, resolvers[i].Segment(0)) {
 				continue
 			}
 			var free []byte
 			if entries[child].Flags()&document.TapeFlagEscaped == 0 {
 				free = keyScratch // key does not occupy it
 			}
-			if paths[i], ok = resolvers[i].columnPathAt(src, entries, value, 1, hole, len(template.static), free); !ok {
+			if paths[i], ok = columnPathAt(&resolvers[i], src, entries, value, 1, hole, len(template.static), free); !ok {
 				return false
 			}
 		}
@@ -694,12 +694,13 @@ func resolveColumnPaths(
 // entries[at], whose first hole is hole. A later duplicate member replaces an
 // earlier one, as in reading the document. It fails, leaving the shape's rows
 // to the document reader, where that would report an error.
-func (r *UnifiedHoleResolver) columnPathAt(
+func columnPathAt(
+	r *UnifiedHoleResolver,
 	src []byte, entries []vibejson.IndexEntry, at, seg, hole, static int, keyScratch []byte,
 ) (path columnPath, ok bool) {
 	e := &entries[at]
 	kind := e.Kind()
-	if seg == len(r.segments) {
+	if seg == r.SegmentCount() {
 		if kind != document.Array && kind != document.Object {
 			return columnPath{kind: columnPathScalar, hole: hole, holes: 1}, e.Next == 1
 		}
@@ -716,7 +717,7 @@ func (r *UnifiedHoleResolver) columnPathAt(
 	switch kind {
 	case document.Object:
 	case document.Array:
-		if index = r.segmentIndex(seg); index < 0 {
+		if index = r.SegmentIndex(seg); index < 0 {
 			return path, false
 		}
 	default:
@@ -733,14 +734,14 @@ func (r *UnifiedHoleResolver) columnPathAt(
 			if !ok {
 				return path, false
 			}
-			match = bytes.Equal(key, r.segment(seg))
+			match = bytes.Equal(key, r.Segment(seg))
 			value++
 		}
 		if value >= len(entries) {
 			return path, false
 		}
 		if match {
-			if path, ok = r.columnPathAt(src, entries, value, seg+1, hole, static, keyScratch); !ok {
+			if path, ok = columnPathAt(r, src, entries, value, seg+1, hole, static, keyScratch); !ok {
 				return path, false
 			}
 		}

@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -110,8 +111,11 @@ func TestCompactIntegerGroupsBoundedResolverNeverGrows(t *testing.T) {
 				t.Fatalf("group resolver allocations=%v", allocs)
 			}
 			for _, resolver := range []*UnifiedHoleResolver{group, sum} {
-				if resolver != nil && (cap(resolver.filled) != 0 || cap(resolver.entries) != 0 || cap(resolver.keyScratch) != 0) {
-					t.Fatal("group resolver grew retained arenas")
+				if resolver != nil {
+					rv := reflect.ValueOf(resolver).Elem()
+					if rv.FieldByName("filled").Cap() != 0 || rv.FieldByName("entries").Cap() != 0 || rv.FieldByName("keyScratch").Cap() != 0 {
+						t.Fatal("group resolver grew retained arenas")
+					}
 				}
 			}
 		})

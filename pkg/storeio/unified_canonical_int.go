@@ -1,12 +1,10 @@
 package storeio
 
-import (
-	"github.com/thesyncim/vibecodec/compactstream"
-)
+import "github.com/thesyncim/vibecodec/primaryleaf"
 
 // CanonicalIntMaxDigits is the digit cap that makes the int64 fit proof
 // one-directional.
-const CanonicalIntMaxDigits = compactstream.CanonicalIntMaxDigits
+const CanonicalIntMaxDigits = primaryleaf.CanonicalIntMaxDigits
 
 const canonicalDecimalPairs = "" +
 	"00010203040506070809" +
@@ -20,37 +18,37 @@ const canonicalDecimalPairs = "" +
 	"80818283848586878889" +
 	"90919293949596979899"
 
-// CanonicalIntValue delegates to github.com/thesyncim/vibecodec/compactstream.
+// CanonicalIntValue delegates to github.com/thesyncim/vibecodec/primaryleaf.
 func CanonicalIntValue(spelling []byte) (int64, bool) {
-	return compactstream.CanonicalIntValue(spelling)
+	return primaryleaf.CanonicalIntValue(spelling)
 }
 
-// exactDecimalInt64Value delegates to github.com/thesyncim/vibecodec/compactstream.
+// exactDecimalInt64Value delegates to github.com/thesyncim/vibecodec/primaryleaf.
 func exactDecimalInt64Value(spelling []byte) (int64, bool) {
-	return compactstream.ExactDecimalInt64Value(spelling)
+	return primaryleaf.ExactDecimalInt64Value(spelling)
 }
 
-// AppendCanonicalInt delegates to github.com/thesyncim/vibecodec/compactstream.
+// AppendCanonicalInt delegates to github.com/thesyncim/vibecodec/primaryleaf.
 func AppendCanonicalInt(dst []byte, v int64) []byte {
-	return compactstream.AppendCanonicalInt(dst, v)
+	return primaryleaf.AppendCanonicalInt(dst, v)
 }
 
-// appendCanonicalUint6 delegates to github.com/thesyncim/vibecodec/compactstream.
+// appendCanonicalUint6 delegates to github.com/thesyncim/vibecodec/primaryleaf.
 func appendCanonicalUint6(dst []byte, v uint64) []byte {
-	return compactstream.AppendCanonicalUint6(dst, v)
+	return primaryleaf.AppendCanonicalUint6(dst, v)
 }
 
-// appendFixedUint8 delegates to github.com/thesyncim/vibecodec/compactstream.
+// appendFixedUint8 delegates to github.com/thesyncim/vibecodec/primaryleaf.
 func appendFixedUint8(dst []byte, v uint32) []byte {
-	return compactstream.AppendFixedUint8(dst, v)
+	return primaryleaf.AppendFixedUint8(dst, v)
 }
 
-// AppendZigzagVarint delegates to github.com/thesyncim/vibecodec/compactstream.
+// AppendZigzagVarint delegates to github.com/thesyncim/vibecodec/primaryleaf.
 func AppendZigzagVarint(dst []byte, v int64) []byte {
-	return compactstream.AppendZigzagVarint(dst, v)
+	return primaryleaf.AppendZigzagVarint(dst, v)
 }
 
-// DecodeZigzagVarint delegates to github.com/thesyncim/vibecodec/compactstream.
+// DecodeZigzagVarint delegates to github.com/thesyncim/vibecodec/primaryleaf.
 func DecodeZigzagVarint(b []byte) (v int64, n int) {
-	return compactstream.DecodeZigzagVarint(b)
+	return primaryleaf.DecodeZigzagVarint(b)
 }

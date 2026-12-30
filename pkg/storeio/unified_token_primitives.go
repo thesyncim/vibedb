@@ -1,32 +1,17 @@
 package storeio
 
-import "github.com/thesyncim/vibejson/x/canonical"
+import "github.com/thesyncim/vibecodec/primaryleaf"
 
 // UnifiedTokenSpan names one exact canonical JSON scalar spelling in a
 // unified-leaf row. Spans are ordered, non-overlapping byte ranges. The bytes
 // between them form the row's structural template; the spans themselves are
 // encoded as typed, dictionary, or literal tokens.
-type UnifiedTokenSpan = canonical.TokenSpan
+type UnifiedTokenSpan = primaryleaf.UnifiedTokenSpan
 
 // unifiedDictionaryCandidate is the unified leaf planner's transient
 // dictionary census record.
-type unifiedDictionaryCandidate struct {
-	value  string
-	count  int
-	saving int
-}
+type unifiedDictionaryCandidate = primaryleaf.DictionaryCandidate
 
 func unifiedTokenUvarintLen(value uint32) int {
-	switch {
-	case value < 1<<7:
-		return 1
-	case value < 1<<14:
-		return 2
-	case value < 1<<21:
-		return 3
-	case value < 1<<28:
-		return 4
-	default:
-		return 5
-	}
+	return primaryleaf.TokenUvarintLen(value)
 }

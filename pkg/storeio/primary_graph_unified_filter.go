@@ -138,7 +138,7 @@ func newUnifiedEqFilter(path, needle []byte, numbersByValue bool) (*UnifiedEqFil
 	if err := f.resolver.SetPath(path); err != nil {
 		return nil, err
 	}
-	index, err := f.resolver.buildIndex(needle)
+	index, err := f.resolver.BuildIndex(needle)
 	if err != nil {
 		return nil, fmt.Errorf("%w: unified filter needle: %w", ErrInvalidWrite, err)
 	}

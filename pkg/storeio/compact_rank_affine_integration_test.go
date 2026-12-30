@@ -32,7 +32,7 @@ func compactRankAffineFixture(t testing.TB, step int64) (CompactPrimaryStripeVie
 	}
 	for shape := 0; shape < view.shapeCount; shape++ {
 		entry, _ := view.shapeEntry(shape)
-		hole := resolver.resolveCompactTemplate(entry.template)
+		hole := resolveCompactTemplate(&resolver, entry.template)
 		stream, ok := compactProjectionStreamAt(entry, hole, view.rows)
 		if !ok || stream.kind != compactStreamRankAffine || !stream.rankAffineIsNumber() {
 			t.Fatalf("shape %d did not select native rank integer: kind=%d ok=%v", shape, stream.kind, ok)
@@ -201,7 +201,7 @@ func TestCompactRankAffinePatchBreakAndRestore(t *testing.T) {
 		}
 		certificate := unifiedScalarCanonicalIndex(t, canonical)
 		patch, _, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(records[rank].Key, 0, certificate, make([]byte, 0, 512))
-		if err != nil || !resolved || !patch.valid() || patch.exact() {
+		if err != nil || !resolved || !patch.Valid() || patch.Exact() {
 			t.Fatalf("patch admission %v %v %v", resolved, patch, err)
 		}
 		generation := uint64(at + 2)
@@ -284,7 +284,7 @@ func TestCompactRankAffinePatchRestoresBareWidthBoundary(t *testing.T) {
 			if !ok {
 				continue
 			}
-			hole := resolver.resolveCompactTemplate(entry.template)
+			hole := resolveCompactTemplate(&resolver, entry.template)
 			stream, ok := compactProjectionStreamAt(entry, hole, view.rows)
 			if ok && stream.kind == compactStreamRankAffine && stream.rankAffineIsNumber() {
 				return shape, stream
@@ -319,8 +319,8 @@ func TestCompactRankAffinePatchRestoresBareWidthBoundary(t *testing.T) {
 	patch, _, resolved, err := changedView.PatchStableCanonicalReplacementScalarPatch(
 		changedRecords[patchRow].Key, 0, certificate, nil,
 	)
-	if err != nil || !resolved || !patch.valid() || patch.exact() {
-		t.Fatalf("restore scalar certificate valid=%v exact=%v resolved=%v err=%v", patch.valid(), patch.exact(), resolved, err)
+	if err != nil || !resolved || !patch.Valid() || patch.Exact() {
+		t.Fatalf("restore scalar certificate valid=%v exact=%v resolved=%v err=%v", patch.Valid(), patch.Exact(), resolved, err)
 	}
 	fast, ok, err := changedView.PatchCompactPrimaryStripeReplacements(
 		make([]byte, CommonPrimaryLeafMaxExtentBytes), 3,

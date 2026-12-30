@@ -9,38 +9,32 @@ import (
 )
 
 type compactPrimaryBuildScratch struct {
-	payload           []byte
-	shapeOrder        []uint16
-	shapeEnds         []uint16
-	shapeCodes        []byte
-	streamValues      [][]byte
-	counts            []uint16
-	overflow          []byte
-	stream            compactStreamScratch
-	patchHeap         []byte
-	patchEnds         []uint32
-	patchValues       [][]byte
-	patchMods         []compactPrimaryReplacementPatch
-	patchGroups       []compactPrimaryStreamPatch
-	patchStreams      []byte
-	shapeDeltas       []int
-	stamp             compactPrimaryStampScratch
-	shapeRemap        []int32
-	shapeRaw          []bool
-	rawDocs           []byte
-	rawEnds           []uint32
-	union             compactPrimaryUnionScratch
-	vcc               vccShapeScratch
-	enableVCC1        bool
-	bulkFSSTEnabled   bool
-	bulkCanonical     bool
-	bulkFSSTHints     [][]byte
-	bulkShapeHints    [4]bulkShapeFSSTCache
-	bulkShapeOn       bool
-	bulkShapeHoles    int
-	bulkShapeStatic   int
-	bulkShapeSegLens  []uint16
-	bulkShapeHoleLens []uint16
+	payload         []byte
+	shapeOrder      []uint16
+	shapeEnds       []uint16
+	shapeCodes      []byte
+	streamValues    [][]byte
+	counts          []uint16
+	overflow        []byte
+	stream          compactStreamScratch
+	patchHeap       []byte
+	patchEnds       []uint32
+	patchValues     [][]byte
+	patchMods       []compactPrimaryReplacementPatch
+	patchGroups     []compactPrimaryStreamPatch
+	patchStreams    []byte
+	shapeDeltas     []int
+	stamp           compactPrimaryStampScratch
+	shapeRemap      []int32
+	shapeRaw        []bool
+	rawDocs         []byte
+	rawEnds         []uint32
+	union           compactPrimaryUnionScratch
+	vcc             vccShapeScratch
+	enableVCC1      bool
+	bulkFSSTEnabled bool
+	bulkFSSTHints   [][]byte
+	bulkShapeHints  [4]bulkShapeFSSTCache
 }
 
 // SetBulkFixedSchema supplies precomputed static-segment and per-row hole
@@ -51,19 +45,7 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkFixedSchema(holes, staticBytes int, s
 	if b == nil {
 		return
 	}
-	if holes <= 0 || len(segLens) != holes+1 {
-		b.compact.bulkShapeOn = false
-		b.compact.bulkShapeHoles = 0
-		b.compact.bulkShapeStatic = 0
-		b.compact.bulkShapeSegLens = nil
-		b.compact.bulkShapeHoleLens = nil
-		return
-	}
-	b.compact.bulkShapeOn = true
-	b.compact.bulkShapeHoles = holes
-	b.compact.bulkShapeStatic = staticBytes
-	b.compact.bulkShapeSegLens = segLens
-	b.compact.bulkShapeHoleLens = holeLens
+	b.ensurePlanner().SetBulkFixedSchema(holes, staticBytes, segLens, holeLens)
 }
 
 // SetBulkCanonical marks incoming rows as already validated canonical JSON
@@ -74,7 +56,7 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkCanonical(enabled bool) {
 	if b == nil {
 		return
 	}
-	b.compact.bulkCanonical = enabled
+	b.ensurePlanner().SetBulkCanonical(enabled)
 }
 
 type bulkShapeFSSTCache struct {
@@ -248,7 +230,7 @@ func buildPreparedCompactPrimaryStripePayloadWithDict(
 	builder *UnifiedPrimaryLeafBuilder,
 	dict *TableDict,
 ) ([]byte, error) {
-	if builder == nil || builder.graphRecords != nil ||
+	if builder == nil || builder.ensurePlanner().GraphRecords != nil ||
 		len(records) > len(builder.records) ||
 		len(records) > CompactPrimaryStripeMaxRows {
 		return nil, fmt.Errorf("%w: prepared compact stripe input", ErrInvalidWrite)
@@ -260,8 +242,8 @@ func buildPreparedCompactPrimaryGraphStripePayload(
 	records []PrimaryGraphRecord,
 	builder *UnifiedPrimaryLeafBuilder,
 ) ([]byte, error) {
-	if builder == nil || builder.graphRecords == nil ||
-		len(records) > len(builder.graphRecords) ||
+	if builder == nil || builder.ensurePlanner().GraphRecords == nil ||
+		len(records) > len(builder.planner.GraphRecords) ||
 		len(records) > CompactPrimaryStripeMaxRows {
 		return nil, fmt.Errorf("%w: prepared compact graph stripe input", ErrInvalidWrite)
 	}
@@ -361,7 +343,7 @@ func (scratch *compactPrimaryBuildScratch) planSingletonRawRemap(
 ) (outShapeCount int, remapped bool) {
 	scratch.shapeRemap = scratch.shapeRemap[:0]
 	scratch.shapeRaw = scratch.shapeRaw[:0]
-	if builder.opaqueValues || builder.vrt1Shape != 0 || shapeCount <= 1 {
+	if builder.planner.OpaqueValues || builder.hasVRT1Shape() || shapeCount <= 1 {
 		return shapeCount, false
 	}
 	existingRaw, eligible, saved := -1, 0, 0
@@ -369,15 +351,15 @@ func (scratch *compactPrimaryBuildScratch) planSingletonRawRemap(
 		if counts[shape] == 0 {
 			continue
 		}
-		plan := &builder.shapes[shape]
-		if plan.holes == 1 && plan.staticBytes == 0 {
+		plan := &builder.planner.Shapes[shape]
+		if plan.Holes == 1 && plan.StaticBytes == 0 {
 			existingRaw = shape
 			continue
 		}
 		if counts[shape] != 1 {
 			continue
 		}
-		if dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) + 2*restarts + compactStreamHeader*plan.holes; dedicated > 2 {
+		if dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.Holes+1)*4) + 2*restarts + compactStreamHeader*plan.Holes; dedicated > 2 {
 			eligible++
 			saved += dedicated - 2
 		}
@@ -398,10 +380,10 @@ func (scratch *compactPrimaryBuildScratch) planSingletonRawRemap(
 			scratch.shapeRemap[shape] = -1
 			continue
 		}
-		plan := &builder.shapes[shape]
-		isRaw := plan.holes == 1 && plan.staticBytes == 0
+		plan := &builder.planner.Shapes[shape]
+		isRaw := plan.Holes == 1 && plan.StaticBytes == 0
 		if !isRaw && counts[shape] == 1 {
-			dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) + 2*restarts + compactStreamHeader*plan.holes
+			dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.Holes+1)*4) + 2*restarts + compactStreamHeader*plan.Holes
 			isRaw = dedicated > 2
 		}
 		if isRaw {
@@ -437,14 +419,14 @@ func (scratch *compactPrimaryBuildScratch) encodeRawRemappedShape(
 	scratch.rawEnds = slices.Grow(scratch.rawEnds[:0], len(shapeRows))[:0]
 	for _, encodedRow := range shapeRows {
 		rowIndex := int(encodedRow)
-		row := &builder.rows[rowIndex]
-		origPlan := &builder.shapes[row.shape]
-		if origPlan.template != nil {
+		row := &builder.planner.Rows[rowIndex]
+		origPlan := &builder.planner.Shapes[row.Shape]
+		if origPlan.Template != nil {
 			scratch.rawDocs = appendCanonicalFromTemplate(
-				scratch.rawDocs, origPlan.template, builder.heap, builder.spans[row.spanStart:row.spanEnd],
+				scratch.rawDocs, origPlan.Template, builder.planner.Heap, builder.planner.Spans[row.SpanStart:row.SpanEnd],
 			)
-		} else if origPlan.holes == 1 && origPlan.staticBytes == 0 {
-			span := builder.spans[row.spanStart]
+		} else if origPlan.Holes == 1 && origPlan.StaticBytes == 0 {
+			span := builder.planner.Spans[row.SpanStart]
 			scratch.rawDocs = append(scratch.rawDocs, builder.canonicalOf(rowIndex)[span.Start:span.End]...)
 		} else {
 			scratch.rawDocs = append(scratch.rawDocs, builder.canonicalOf(rowIndex)...)
@@ -505,7 +487,7 @@ func (scratch *compactPrimaryBuildScratch) findShapeFSSTHints(
 func fillShapeHoleValues(values [][]byte, builder *UnifiedPrimaryLeafBuilder, shapeRows []uint16, hole int) {
 	for ordinal, encodedRow := range shapeRows {
 		rowIndex := int(encodedRow)
-		span := builder.spans[int(builder.rows[rowIndex].spanStart)+hole]
+		span := builder.planner.Spans[int(builder.planner.Rows[rowIndex].SpanStart)+hole]
 		values[ordinal] = builder.canonicalOf(rowIndex)[span.Start:span.End]
 	}
 }
@@ -520,12 +502,12 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 	hasStructural, hasTableDict, hasVCC1 *bool,
 ) ([]byte, error) {
 	binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
-	binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
+	binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.Holes))
 
 	templateStart := len(payload)
 	payload = appendCompactPrimaryTemplate(payload, builder, plan)
 	templateBytes := len(payload) - templateStart
-	if templateBytes != plan.entryBytes {
+	if templateBytes != plan.EntryBytes {
 		return nil, fmt.Errorf("%w: compact stripe template drift", ErrInvalidWrite)
 	}
 	payload = maybeCompactDictTemplate(payload, entryStart, templateStart, compactShapeDictTpl, dict, hasTableDict)
@@ -534,8 +516,8 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 
 	streamsStart := len(payload)
 	for _, encodedRow := range shapeRows {
-		row := &builder.rows[int(encodedRow)]
-		if int(row.spanEnd-row.spanStart) != plan.holes {
+		row := &builder.planner.Rows[int(encodedRow)]
+		if int(row.SpanEnd-row.SpanStart) != plan.Holes {
 			return nil, fmt.Errorf("%w: compact stripe hole count", ErrInvalidWrite)
 		}
 	}
@@ -546,10 +528,10 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 	var hintActive bool
 	var bulkSlot *bulkShapeFSSTCache
 	if payload[entryStart+6] == 0 {
-		hintStreamRaw, hintRows, hintActive, bulkSlot = scratch.findShapeFSSTHints(payload[templateStart:streamsStart], outShape, plan.holes)
+		hintStreamRaw, hintRows, hintActive, bulkSlot = scratch.findShapeFSSTHints(payload[templateStart:streamsStart], outShape, plan.Holes)
 	}
 	var err error
-	for hole := range plan.holes {
+	for hole := range plan.Holes {
 		scratch.stream.fsstHintBody = nil
 		scratch.stream.skipFSST = false
 		if builder.merge.from != nil {
@@ -626,14 +608,14 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 ) ([]byte, error) {
 	shapeCount, overflowCount := 0, 0
 	for row := range rowCount {
-		if shape := int(builder.rows[row].shape); shape >= 0 {
+		if shape := int(builder.planner.Rows[row].Shape); shape >= 0 {
 			shapeCount = max(shapeCount, shape+1)
 		}
 		if _, overflow := builder.overflowAt(row); overflow {
 			overflowCount++
 		}
 	}
-	if shapeCount > rowCount || shapeCount > len(builder.shapes) || shapeCount > int(^uint16(0)) {
+	if shapeCount > rowCount || shapeCount > len(builder.planner.Shapes) || shapeCount > int(^uint16(0)) {
 		return nil, fmt.Errorf("%w: compact stripe shapes", ErrInvalidWrite)
 	}
 	hasOverflow := overflowCount != 0
@@ -641,7 +623,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	scratch.counts = slices.Grow(scratch.counts[:0], shapeCount)[:shapeCount]
 	clear(scratch.counts)
 	for row := range rowCount {
-		shape := int(builder.rows[row].shape)
+		shape := int(builder.planner.Rows[row].Shape)
 		if shape < 0 {
 			if _, overflow := builder.overflowAt(row); !overflow {
 				return nil, fmt.Errorf("%w: compact stripe row shape", ErrInvalidWrite)
@@ -669,7 +651,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		scratch.counts, scratch.shapeEnds, scratch.shapeOrder, scratch.shapeCodes,
 		rowCount, outShapeCount, shapeWidth,
 		func(row int) int {
-			if shape := int(builder.rows[row].shape); shape >= 0 && remapped {
+			if shape := int(builder.planner.Rows[row].Shape); shape >= 0 && remapped {
 				return int(scratch.shapeRemap[shape])
 			} else {
 				return shape
@@ -778,10 +760,10 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		} else {
 			origShape := outShape
 			if remapped {
-				origShape = int(builder.rows[shapeRows[0]].shape)
+				origShape = int(builder.planner.Rows[shapeRows[0]].Shape)
 			}
 			payload, err = scratch.encodeStandardShape(
-				payload, builder, &builder.shapes[origShape], dict,
+				payload, builder, &builder.planner.Shapes[origShape], dict,
 				shapeRows, rowCount, entryStart, outShape, shapeDataStart,
 				&hasStructural, &hasTableDict, &hasVCC1,
 			)
@@ -818,7 +800,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		payload[11] |= compactPrimaryHasVCC1
 	}
 	scratch.payload = payload
-	if !builder.opaqueValues && builder.vrt1Shape == 0 && shapeCount > 1 && !hasVCC1 {
+	if !builder.planner.OpaqueValues && !builder.hasVRT1Shape() && shapeCount > 1 && !hasVCC1 {
 		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload, dict); uErr != nil {
 			return nil, uErr
 		} else if used {
@@ -864,18 +846,18 @@ func appendCompactPrimaryTemplate(
 	builder *UnifiedPrimaryLeafBuilder,
 	shape *unifiedPrimaryLeafShape,
 ) []byte {
-	if shape.template != nil {
-		return append(dst, shape.template...)
+	if shape.Template != nil {
+		return append(dst, shape.Template...)
 	}
 	start := len(dst)
-	hdrLen := 8 + (shape.holes+1)*4
+	hdrLen := 8 + (shape.Holes+1)*4
 	dst = slices.Grow(dst, hdrLen)[:start+hdrLen]
 	clear(dst[start : start+hdrLen])
-	binary.LittleEndian.PutUint16(dst[start:], uint16(shape.holes))
-	binary.LittleEndian.PutUint32(dst[start+4:], uint32(shape.staticBytes))
-	row := shape.firstRow
+	binary.LittleEndian.PutUint16(dst[start:], uint16(shape.Holes))
+	binary.LittleEndian.PutUint32(dst[start+4:], uint32(shape.StaticBytes))
+	row := shape.FirstRow
 	canonical := builder.canonicalOf(row)
-	spans := builder.spans[builder.rows[row].spanStart:builder.rows[row].spanEnd]
+	spans := builder.planner.Spans[builder.planner.Rows[row].SpanStart:builder.planner.Rows[row].SpanEnd]
 	previous, written := uint32(0), 0
 	for segment := 0; segment <= len(spans); segment++ {
 		end := uint32(len(canonical))

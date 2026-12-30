@@ -23,16 +23,8 @@ func (b *UnifiedPrimaryLeafBuilder) CompactPatchCapacityBytes() uint64 {
 	if b == nil {
 		return 0
 	}
-	bytes := uint64(unsafe.Sizeof(*b)) + b.ws.CapacityBytes()
-	bytes += uint64(cap(b.indexStore)) * uint64(unsafe.Sizeof(vibejson.IndexEntry{}))
-	bytes += uint64(cap(b.heap))
-	bytes += uint64(cap(b.spans)) * uint64(unsafe.Sizeof(UnifiedTokenSpan{}))
-	bytes += uint64(cap(b.rows)) * uint64(unsafe.Sizeof(unifiedPrimaryLeafRow{}))
-	bytes += uint64(cap(b.shapes)) * uint64(unsafe.Sizeof(unifiedPrimaryLeafShape{}))
-	bytes += uint64(cap(b.shapeRows)) * uint64(unsafe.Sizeof(int32(0)))
-	bytes += uint64(cap(b.shapeSavings)) * uint64(unsafe.Sizeof(int64(0)))
-	bytes += uint64(cap(b.dictionary)) * uint64(unsafe.Sizeof(unifiedDictionaryCandidate{}))
-	bytes += uint64(cap(b.patchValues)) * uint64(unsafe.Sizeof(unifiedPrimaryPatchValueDelta{}))
+	bytes := uint64(unsafe.Sizeof(*b)) + b.planner.CapacityBytes()
+	bytes += uint64(cap(b.plannerRecords)) * uint64(unsafe.Sizeof(b.plannerRecords[0]))
 	bytes += uint64(cap(b.compactSummaryPointers)) *
 		uint64(unsafe.Sizeof(vibejson.CompiledPointer{}))
 	bytes += uint64(cap(b.compactSummaryMin)+cap(b.compactSummaryMax)) *

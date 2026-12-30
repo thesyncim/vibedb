@@ -77,10 +77,10 @@ func (w *UnionRawStreamWorkspace) ExtractRawUnionStreams(
 	w.masks = w.masks[:0]
 	maskBytes := (u.rows + 7) / 8
 	for i := range cols {
-		if len(f.resolvers[i].segments) != 1 {
+		if f.resolvers[i].SegmentCount() != 1 {
 			return 0, nil, false
 		}
-		target := f.resolvers[i].segment(0)
+		target := f.resolvers[i].Segment(0)
 		ms, ok := w.extractUnionCol(&u, target, maskBytes)
 		if !ok {
 			return 0, nil, false
@@ -238,10 +238,10 @@ func (w *UnionRawStreamWorkspace) ExtractRawMultiShapeStreams(
 			w.shapeRow[s] = u.rows
 			maskBytes := (u.rows + 7) / 8
 			for i := range cols {
-				if len(f.resolvers[i].segments) != 1 {
+				if f.resolvers[i].SegmentCount() != 1 {
 					return RawMultiShapeBatch{}, false
 				}
-				ms, ok := w.extractUnionCol(&u, f.resolvers[i].segment(0), maskBytes)
+				ms, ok := w.extractUnionCol(&u, f.resolvers[i].Segment(0), maskBytes)
 				if !ok {
 					return RawMultiShapeBatch{}, false
 				}

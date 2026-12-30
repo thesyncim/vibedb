@@ -76,10 +76,10 @@ func checkCanonicalAgainstLibrary(t *testing.T, ws *CanonicalWorkspace, src []by
 	wantSpans := appendHoleSpans(
 		make([]UnifiedTokenSpan, 0, len(canonIndex.Entries)), canonIndex,
 	)
-	if !slices.Equal(certificate.spans, wantSpans) {
+	if !slices.Equal(certificate.Spans(), wantSpans) {
 		t.Fatalf(
 			"rendered span certificate diverges:\n src  %q\n got  %#v\n want %#v",
-			src, certificate.spans, wantSpans,
+			src, certificate.Spans(), wantSpans,
 		)
 	}
 	indexedCertificate, ok := CanonicalSpanIndexOf(
@@ -87,10 +87,10 @@ func checkCanonicalAgainstLibrary(t *testing.T, ws *CanonicalWorkspace, src []by
 		make([]UnifiedTokenSpan, 0, len(canonIndex.Entries)),
 	)
 	if !ok || !bytes.Equal(indexedCertificate.Bytes(), want) ||
-		!slices.Equal(indexedCertificate.spans, wantSpans) {
+		!slices.Equal(indexedCertificate.Spans(), wantSpans) {
 		t.Fatalf(
 			"indexed canonical certificate = ok %v, bytes %q, spans %#v; want %q/%#v",
-			ok, indexedCertificate.Bytes(), indexedCertificate.spans,
+			ok, indexedCertificate.Bytes(), indexedCertificate.Spans(),
 			want, wantSpans,
 		)
 	}

@@ -35,7 +35,7 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 	for replacementIndex := range replacements {
 		replacement := &replacements[replacementIndex]
 		if len(replacement.Key) == 0 || len(replacement.Value) == 0 ||
-			!replacement.ScalarPatch.valid() || hasDuplicateReplacementKey(replacements, replacementIndex) {
+			!replacement.ScalarPatch.Valid() || hasDuplicateReplacementKey(replacements, replacementIndex) {
 			return 0, false, nil
 		}
 		rank, found := v.FindKey(replacement.Key)
@@ -45,10 +45,10 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 		if slotOK, _ := v.verifyReplacementSlot(rank, replacement.Slot, false); !slotOK {
 			return 0, false, nil
 		}
-		if replacement.Stamp.IsZero() == v.stamped || !replacement.Stamp.valid() {
+		if replacement.Stamp.IsZero() == v.stamped || !replacement.Stamp.Valid() {
 			return 0, false, nil
 		}
-		if replacement.ScalarPatch.exact() {
+		if replacement.ScalarPatch.Exact() {
 			base, decoded := v.AppendValue(nil, rank)
 			if !decoded || !bytes.Equal(base, replacement.Value) {
 				return 0, false, nil
@@ -62,9 +62,9 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 				"%w: scalar batch shape", ErrCommonPrimaryLeafCorrupt,
 			)
 		}
-		hole := int(replacement.ScalarPatch.bodyOffset)
-		start := int(replacement.ScalarPatch.canonicalOffset)
-		end := start + int(replacement.ScalarPatch.canonicalLength)
+		hole := int(replacement.ScalarPatch.BodyOffset())
+		start := int(replacement.ScalarPatch.CanonicalOffset())
+		end := start + int(replacement.ScalarPatch.CanonicalLength())
 		if hole < 0 || hole >= entry.template.holes || start < 0 ||
 			end <= start || end > len(replacement.Value) {
 			return 0, false, nil
@@ -78,7 +78,7 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 				"%w: scalar batch source stream", ErrCommonPrimaryLeafCorrupt,
 			)
 		}
-		if replacement.ScalarPatch.oldBodyLength() <= 0 ||
+		if replacement.ScalarPatch.OldBodyLength() <= 0 ||
 			!target.matchesShapeRows(entry.rows, v.rows) ||
 			!compactIntegerStream(target) {
 			return 0, false, nil
@@ -117,7 +117,7 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	slot uint8,
 	patch CommonPrimaryUnifiedScalarPatch,
 ) (shape, hole int, ok bool, err error) {
-	if v == nil || v.hasUnion || len(key) == 0 || !patch.valid() {
+	if v == nil || v.hasUnion || len(key) == 0 || !patch.Valid() {
 		return 0, 0, false, nil
 	}
 	rank, found := v.FindKey(key)
@@ -127,7 +127,7 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	if slotOK, _ := v.verifyReplacementSlot(rank, slot, false); !slotOK {
 		return 0, 0, false, nil
 	}
-	if patch.exact() {
+	if patch.Exact() {
 		return -1, -1, true, nil
 	}
 	shape = v.rowShape(rank)
@@ -137,7 +137,7 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 			"%w: scalar replacement shape", ErrCommonPrimaryLeafCorrupt,
 		)
 	}
-	hole = int(patch.bodyOffset)
+	hole = int(patch.BodyOffset())
 	if hole < 0 || hole >= entry.template.holes {
 		return 0, 0, false, nil
 	}

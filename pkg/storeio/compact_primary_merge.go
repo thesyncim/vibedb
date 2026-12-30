@@ -7,7 +7,10 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/primaryleaf"
 )
+
+const unifiedRowInWholeHeap = -2
 
 // CompactPrimaryChange is one put or delete merged into an encoded leaf.
 type CompactPrimaryChange struct {
@@ -137,18 +140,19 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 	if len(m.source) > min(maxRows, CompactPrimaryStripeMaxRows) {
 		return ErrCommonPrimaryLeafFull
 	}
-	b.records = m.records
-	b.graphRecords, b.graphPlaced, b.unplaced = nil, false, true
-	b.heap = b.heap[:0]
-	b.rows = slices.Grow(b.rows[:0], len(m.source))[:0]
-	b.shapes = b.shapes[:0]
+	p := b.ensurePlanner()
+	b.syncPlannerRecords(m.records)
+	p.GraphRecords, p.GraphPlaced, p.Unplaced = nil, false, true
+	p.Heap = p.Heap[:0]
+	p.Rows = slices.Grow(p.Rows[:0], len(m.source))[:0]
+	p.Shapes = p.Shapes[:0]
 	if b.beginColumns(base, header) {
 		if kept, err := b.loadColumns(base); kept || err != nil {
 			m.from = base
 			return err
 		}
 		m.columns = m.columns[:0]
-		b.heap, b.rows, b.shapes = b.heap[:0], b.rows[:0], b.shapes[:0]
+		p.Heap, p.Rows, p.Shapes = p.Heap[:0], p.Rows[:0], p.Shapes[:0]
 	}
 	if base.hasUnion {
 		return b.loadMergeUnion(base, m)
@@ -158,22 +162,23 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 	}
 	for at, source := range m.source {
 		if source < 0 {
-			if err := b.extractRow(at, len(m.source)); err != nil {
+			if err := b.extractMergeRow(at, len(m.source)); err != nil {
 				return err
 			}
 			continue
 		}
 		if base.IsOverflow(int(source)) {
-			b.rows = append(b.rows, unifiedPrimaryLeafRow{heapOff: -1, shape: -1})
+			p.Rows = append(p.Rows, unifiedPrimaryLeafRow{HeapOff: -1, Shape: -1})
 			continue
 		}
 		stored := int(m.shapeOf[source])
 		if m.raw[stored] {
 			// The row is its only value. Growing the heap leaves the bytes of
 			// this slice as they are.
-			span := b.spans[int(m.first[stored])+int(m.ordinal[source])]
-			b.records[at].Value.Inline = b.heap[span.Start:span.End:span.End]
-			if err := b.extractRow(at, len(m.source)); err != nil {
+			span := p.Spans[int(m.first[stored])+int(m.ordinal[source])]
+			b.records[at].Value.Inline = p.Heap[span.Start:span.End:span.End]
+			b.plannerRecords[at].Value.Inline = b.records[at].Value.Inline
+			if err := b.extractMergeRow(at, len(m.source)); err != nil {
 				return err
 			}
 			continue
@@ -184,40 +189,155 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 			}
 		}
 		shape := m.mapped[stored]
-		holes := int32(b.shapes[shape].holes)
+		holes := int32(p.Shapes[shape].Holes)
 		start := m.first[stored] + int32(m.ordinal[source])*holes
-		b.rows = append(b.rows, unifiedPrimaryLeafRow{
-			length: math.MaxInt32, spanStart: start, spanEnd: start + holes, shape: shape,
+		p.Rows = append(p.Rows, unifiedPrimaryLeafRow{
+			Length: math.MaxInt32, SpanStart: start, SpanEnd: start + holes, Shape: shape,
 		})
 	}
 	// The spans of a stored row address the whole heap, which stops growing here.
 	for at, source := range m.source {
-		if source >= 0 && b.rows[at].shape >= 0 && !m.raw[m.shapeOf[source]] {
-			b.rows[at].length = int32(len(b.heap))
+		if source >= 0 && p.Rows[at].Shape >= 0 && !m.raw[m.shapeOf[source]] {
+			p.Rows[at].Length = int32(len(p.Heap))
 		}
 	}
 	// If the merged row set has enough singleton shapes to qualify for a sparse
 	// union template, re-extract whole canonical rows so the output matches
 	// EncodeBestCompactPrimaryStripe byte for byte.
-	if !b.opaqueValues && len(b.shapes) >= 2 && b.hasSparseSingletons(len(m.source)) {
-		b.heap = b.heap[:0]
-		b.rows = b.rows[:0]
-		b.shapes = b.shapes[:0]
+	if !p.OpaqueValues && len(p.Shapes) >= 2 && b.hasSparseSingletons(len(m.source)) {
+		p.Heap = p.Heap[:0]
+		p.Rows = p.Rows[:0]
+		p.Shapes = p.Shapes[:0]
 		return b.loadMergeUnion(base, m)
 	}
 	return nil
 }
 
+func (b *UnifiedPrimaryLeafBuilder) extractMergeRow(at, count int) error {
+	p := b.ensurePlanner()
+	key := p.KeyAt(at)
+	inline := p.InlineValueAt(at)
+	_, overflow := p.OverflowAt(at)
+	if len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
+		return fmt.Errorf("%w: unified leaf key", ErrInvalidWrite)
+	}
+	if at != 0 && bytes.Compare(p.KeyAt(at-1), key) >= 0 {
+		return fmt.Errorf("%w: unified leaf keys not lexical", ErrInvalidWrite)
+	}
+	if overflow {
+		p.Rows = append(p.Rows, unifiedPrimaryLeafRow{HeapOff: -1, Shape: -1})
+		return nil
+	}
+	if len(inline) == 0 {
+		return fmt.Errorf("%w: unified leaf empty value", ErrInvalidWrite)
+	}
+	heapOff := -1
+	if p.TypedDocument != nil && !p.OpaqueValues && primaryleaf.IsVRT1Row(inline) {
+		start := len(p.Heap)
+		if heap, err := p.TypedDocument(p.Heap, inline); err == nil {
+			p.Heap, heapOff = heap, start
+			inline = heap[start:len(heap):len(heap)]
+		}
+	}
+	if p.OpaqueValues || primaryleaf.IsVRT1Row(inline) {
+		if len(inline) > math.MaxInt32 {
+			return fmt.Errorf("%w: opaque unified leaf value", ErrInvalidWrite)
+		}
+		row := unifiedPrimaryLeafRow{
+			HeapOff: -1, Length: int32(len(inline)),
+			SpanStart: int32(len(p.Spans)), TokensNoDict: math.MaxInt32,
+		}
+		p.Spans = append(p.Spans, UnifiedTokenSpan{Start: 0, End: uint32(len(inline))})
+		row.SpanEnd = int32(len(p.Spans))
+		p.Rows = append(p.Rows, row)
+		rowAt := len(p.Rows) - 1
+		shapeIdx := -1
+		if p.OpaqueValues {
+			if len(p.Shapes) == 0 {
+				p.Shapes = append(p.Shapes, unifiedPrimaryLeafShape{FirstRow: rowAt, Holes: 1, EntryBytes: 8 + 2*4})
+			}
+			shapeIdx = 0
+		} else {
+			for s := range p.Shapes {
+				if p.Shapes[s].Holes == 1 && p.Shapes[s].StaticBytes == 0 && p.Shapes[s].Template == nil {
+					shapeIdx = s
+					break
+				}
+			}
+			if shapeIdx < 0 {
+				shapeIdx = len(p.Shapes)
+				p.Shapes = append(p.Shapes, unifiedPrimaryLeafShape{FirstRow: rowAt, Holes: 1, EntryBytes: 8 + 2*4})
+			}
+		}
+		p.Rows[rowAt].Shape = int32(shapeIdx)
+		return nil
+	}
+	index, err := p.BuildIndex(inline)
+	if err != nil {
+		return err
+	}
+	canonicalInput := primaryleaf.IndexIsCanonicalValidatedTape(index, &p.WS)
+	row := unifiedPrimaryLeafRow{HeapOff: int32(heapOff)}
+	if canonicalInput {
+		row.Length = int32(len(inline))
+	} else {
+		off := len(p.Heap)
+		p.Heap, err = AppendCanonicalIndexed(p.Heap, index, &p.WS)
+		if err != nil {
+			return err
+		}
+		row.HeapOff = int32(off)
+		row.Length = int32(len(p.Heap) - off)
+		index, err = p.BuildIndex(p.Heap[off:len(p.Heap):len(p.Heap)])
+		if err != nil {
+			return err
+		}
+	}
+	if len(p.Spans) == 0 && cap(p.Spans) < count {
+		width := min(32, (len(index.Entries)+1)/2)
+		p.Spans = slices.Grow(p.Spans, count*width)
+	}
+	row.SpanStart = int32(len(p.Spans))
+	p.Spans = primaryleaf.AppendHoleSpans(p.Spans, index)
+	row.SpanEnd = int32(len(p.Spans))
+	canon := inline
+	if row.HeapOff >= 0 {
+		canon = p.Heap[row.HeapOff : int(row.HeapOff)+int(row.Length)]
+	}
+	tokens := 0
+	staticBytes := int(row.Length)
+	for _, span := range p.Spans[row.SpanStart:row.SpanEnd] {
+		cost, _ := primaryleaf.ScalarPatchValueClass(canon[span.Start:span.End])
+		tokens += cost
+		staticBytes -= int(span.End - span.Start)
+	}
+	row.TokensNoDict = int32(tokens)
+	p.Rows = append(p.Rows, row)
+	rowAt := len(p.Rows) - 1
+	shape := p.FindShape(rowAt)
+	if shape < 0 {
+		holes := int(row.SpanEnd - row.SpanStart)
+		p.Shapes = append(p.Shapes, unifiedPrimaryLeafShape{
+			FirstRow: rowAt, Holes: holes, StaticBytes: staticBytes,
+			EntryBytes: 8 + (holes+1)*4 + staticBytes,
+		})
+		shape = len(p.Shapes) - 1
+	}
+	p.Rows[rowAt].Shape = int32(shape)
+	return nil
+}
+
 func (b *UnifiedPrimaryLeafBuilder) hasSparseSingletons(rowCount int) bool {
-	if len(b.shapes) < 2 {
+	p := b.planner
+	if len(p.Shapes) < 2 {
 		return false
 	}
 	m := &b.merge
 	m.rowShapes = slices.Grow(m.rowShapes[:0], rowCount)[:rowCount]
 	for row := range rowCount {
-		m.rowShapes[row] = b.rows[row].shape
+		m.rowShapes[row] = p.Rows[row].Shape
 	}
-	return compactprimary.HasSparseSingletons(len(b.shapes), m.rowShapes)
+	return compactprimary.HasSparseSingletons(len(p.Shapes), m.rowShapes)
 }
 
 // loadMergeUnion reconstructs surviving rows of a union-backed leaf so
@@ -245,17 +365,10 @@ func (b *UnifiedPrimaryLeafBuilder) loadMergeUnion(base *CompactPrimaryStripeVie
 		end = m.rawEnds[at]
 		m.records[at].Value = CommonPrimaryLeafValue{Inline: m.rawDocs[start:end:end]}
 	}
-	b.records = m.records
-	b.spans = b.spans[:0]
-	b.rows = b.rows[:0]
-	b.shapes = b.shapes[:0]
-	b.heap = b.heap[:0]
-	for at := range m.source {
-		if err := b.extractRow(at, len(m.source)); err != nil {
-			return err
-		}
-	}
-	return nil
+	p := b.ensurePlanner()
+	b.syncPlannerRecords(m.records)
+	p.GraphRecords, p.GraphPlaced, p.Unplaced = nil, false, true
+	return mapPrimaryLeafErr(p.ExtractRows(len(m.source)))
 }
 
 // order merges the base keys with the changes and lists the rows that remain.
@@ -344,7 +457,7 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 			return ErrCommonPrimaryLeafCorrupt
 		}
 		m.first[shape], m.mapped[shape] = int32(total), 0
-		m.raw[shape] = !b.opaqueValues && entry.template.holes == 1 && len(entry.template.static) == 0
+		m.raw[shape] = !b.planner.OpaqueValues && entry.template.holes == 1 && len(entry.template.static) == 0
 		total += entry.rows * entry.template.holes
 	}
 	for row := range base.rows {
@@ -358,7 +471,7 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 		m.shapeOf[row], m.ordinal[row] = uint16(shape), uint16(m.mapped[shape])
 		m.mapped[shape]++
 	}
-	b.spans = slices.Grow(b.spans[:0], total)[:total]
+	b.planner.Spans = slices.Grow(b.planner.Spans[:0], total)[:total]
 	for shape := range base.shapeCount {
 		entry, _ := base.shapeEntry(shape)
 		if int(m.mapped[shape]) != entry.rows {
@@ -373,7 +486,7 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 				return ErrCommonPrimaryLeafCorrupt
 			}
 			streamRaw = streamRaw[stream.encoded:]
-			spans := b.spans[int(m.first[shape])+hole:]
+			spans := b.planner.Spans[int(m.first[shape])+hole:]
 			if err := b.decodeMergeColumn(base, entry.streamRaw, &stream, shape, hole, entry.rows, holes, spans); err != nil {
 				return err
 			}
@@ -391,8 +504,8 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
 	geom := base.cpShapeGeometry()
 	cs := stream.toCodec()
 	var err error
-	b.heap, err = compactprimary.DecodeMergeColumn(
-		b.heap, &geom, shapeStreamRaw, base.dict.rawTableDict(), &cs, shape, hole, rows, 1, m.cpSpans,
+	b.planner.Heap, err = compactprimary.DecodeMergeColumn(
+		b.planner.Heap, &geom, shapeStreamRaw, base.dict.rawTableDict(), &cs, shape, hole, rows, 1, m.cpSpans,
 	)
 	if err != nil {
 		return ErrCommonPrimaryLeafCorrupt
@@ -418,18 +531,19 @@ func (b *UnifiedPrimaryLeafBuilder) adoptShape(base *CompactPrimaryStripeView, s
 	if !ok {
 		return ErrCommonPrimaryLeafCorrupt
 	}
+	p := b.planner
 	adopted := unifiedPrimaryLeafShape{
-		firstRow: at, holes: entry.template.holes, staticBytes: len(entry.template.static),
-		entryBytes: len(entry.template.raw), template: entry.template.raw,
+		FirstRow: at, Holes: entry.template.holes, StaticBytes: len(entry.template.static),
+		EntryBytes: len(entry.template.raw), Template: entry.template.raw,
 	}
-	for s := range b.shapes {
-		if b.shapes[s].template == nil && b.rowMatchesTemplate(b.shapes[s].firstRow, &adopted) {
+	for s := range p.Shapes {
+		if p.Shapes[s].Template == nil && b.rowMatchesTemplate(p.Shapes[s].FirstRow, &adopted) {
 			b.merge.mapped[stored] = int32(s)
 			return nil
 		}
 	}
-	b.shapes = append(b.shapes, adopted)
-	b.merge.mapped[stored] = int32(len(b.shapes) - 1)
+	p.Shapes = append(p.Shapes, adopted)
+	b.merge.mapped[stored] = int32(len(p.Shapes) - 1)
 	return nil
 }
 
