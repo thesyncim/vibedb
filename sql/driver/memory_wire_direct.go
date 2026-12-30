@@ -274,6 +274,114 @@ func (p *Prepared) writeMemoryDirectPoint(ctx context.Context, dst []byte, baseL
 	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
+func evalMemoryTopKFiltered(
+	tbl *tempTable, d *memoryColumns, where *sqlast.Expr, args []any,
+	orderSlot int, desc bool, nKeep int, exec *MemoryFastExecutor,
+) (matched []uint32, empty, ok bool) {
+	b := d.newExprBuilder(args, tbl.rows.first, tbl.rows.count, exec)
+	filtRoot, okW := b.lowerPred(where)
+	if !okW {
+		exec.optNodes = b.nodes[:0]
+		return nil, false, false
+	}
+	exec.optNodes = b.nodes
+	if matchAll, isConst := constBoolFilterResult(exec, b.numCols, int(filtRoot)); isConst {
+		if !matchAll {
+			return nil, true, true
+		}
+		var err error
+		matched, ok, err = exec.EvalTopKIndicesInto(tbl, orderSlot, desc, nKeep, nil, false)
+		return matched, len(matched) == 0, ok && err == nil
+	}
+	// Route to 1-pass DynamicTopKExecutor when orderSlot is already decoded for
+	// WHERE (DictWhere: 1.42x faster) or when StrView16 keys are used (StrPK:
+	// parity). Otherwise keep compressed zero-decomp SinkFilterIndices +
+	// topKSelectI64Sel (1.44x faster on 100k compressed non-order filters).
+	orderInWhere := false
+	for i := range b.numCols {
+		if b.colMap[i] == orderSlot {
+			orderInWhere = true
+			break
+		}
+	}
+	if !b.usesStrKeys && !orderInWhere && !b.usesFloat {
+		numCols := b.numCols
+		if numCols == 0 {
+			if numCols, ok = d.ensureAggDummyCol(exec, 0); !ok {
+				return nil, false, false
+			}
+		}
+		exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: int(filtRoot), ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+		var nulls [exprjit.MaxCols][]uint64
+		filterIdxs, cnt, err := exec.evalFilterIndicesWithArgs(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, b.nBitsets)
+		if err != nil {
+			return nil, false, false
+		}
+		if cnt == 0 {
+			return nil, true, true
+		}
+		k := min(nKeep, int(cnt))
+		exec.topKIdx = growSlice(exec.topKIdx, k)
+		exec.topKScores = growSlice(exec.topKScores, k)
+		exec.topKOut = growSlice(exec.topKOut, k)
+		scores, okD := tbl.rows.decodeInt64ColumnInto(orderSlot, exec.topKKeys)
+		if !okD {
+			return nil, false, false
+		}
+		exec.topKKeys = scores
+		matched = topKSelectI64Sel(filterIdxs[:cnt], scores[:tbl.rows.count], k, desc, exec.topKIdx[:k], exec.topKScores[:k], exec.topKOut[:k])
+		return matched, len(matched) == 0, true
+	}
+	ordNode, okO := b.colNode(orderSlot, false)
+	if !okO || b.nParams >= exprjit.MaxParams || len(b.nodes) > exprjit.MaxOps-3 {
+		exec.optNodes = b.nodes[:0]
+		return nil, false, false
+	}
+	exec.optNodes = b.nodes
+	prog := exprjit.Program{
+		Nodes: exec.optNodes, NumCols: b.numCols,
+		FilterNode: int(filtRoot), ValueNode: int(ordNode), GroupCol: -1,
+		Sink: exprjit.SinkTopKI64, FloatMode: exprjit.FloatStrict,
+	}
+	tk, err := exec.ensureTopK(nKeep, desc)
+	if err != nil {
+		return nil, false, false
+	}
+	in := durableWhereInputPool.Get()
+	defer durableWhereInputPool.Put(in)
+	in.RowCount = tbl.rows.count
+	in.ParamsI64 = exec.wireParams
+	in.ParamsF64 = b.f64Params
+	for s := range b.nBitsets {
+		in.Bitsets[s], in.BitsetSlotsBits[s] = exec.wireBitsets[s][:], exec.wireBitsetBits[s]
+	}
+	for c := range b.numCols {
+		buf, okD := tbl.rows.decodeInt64ColumnInto(b.colMap[c], exec.cols[c])
+		if !okD {
+			return nil, false, false
+		}
+		exec.cols[c], in.Cols[c] = buf, buf
+	}
+	if b.usesStrKeys {
+		ms := memoryF64ScratchPool.Get()
+		defer memoryF64ScratchPool.Put(ms)
+		if !b.populateStrKeys(ms, in) {
+			return nil, false, false
+		}
+	}
+	exec.topKIdx = growSlice(exec.topKIdx, nKeep)
+	exec.topKScores = growSlice(exec.topKScores, nKeep)
+	cnt, _, err := tk.EvalTopKI64(&prog, in, exec.topKIdx[:nKeep], exec.topKScores[:nKeep])
+	if err != nil {
+		return nil, false, false
+	}
+	if cnt == 0 {
+		return nil, true, true
+	}
+	exec.topKOut = finishTopKI64(exec.topKIdx[:cnt], exec.topKScores[:cnt], 0, desc, exec.topKOut)
+	return exec.topKOut, false, true
+}
+
 func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, orderSlot int, desc bool, limit int, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
@@ -288,48 +396,13 @@ func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLe
 	}
 	var matched []uint32
 	if sel.Where != nil {
-		// Run native JIT SinkFilterIndices + zero-copy heap selection over sel
-		// to avoid vibeexpr v0.6.1's evalSingleRowScore interpreter fallback on
-		// filtered DynamicTopKExecutor queries (3.5x slower on 100k rows).
-		filterIdxs, okW := d.evalDirectFilterIndices(sel.Where, args, tbl, exec)
-		if !okW {
+		var empty bool
+		matched, empty, ok = evalMemoryTopKFiltered(tbl, d, sel.Where, args, orderSlot, desc, min(limit, tbl.rows.count), exec)
+		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
-		if len(filterIdxs) == 0 {
+		if empty {
 			return dst, 0, true, nil
-		}
-		nKeep := min(limit, len(filterIdxs))
-		exec.topKIdx = growSlice(exec.topKIdx, nKeep)
-		exec.topKScores = growSlice(exec.topKScores, nKeep)
-		exec.topKOut = growSlice(exec.topKOut, nKeep)
-		if len(filterIdxs) < tbl.rows.count>>2 {
-			exec.topKKeys = growSlice(exec.topKKeys, len(filterIdxs))
-			first := tbl.rows.first
-			for i, r := range filterIdxs {
-				exec.topKKeys[i] = d.integer(orderSlot, int(r), first)
-			}
-			tk, err := exec.ensureTopK(nKeep, desc)
-			if err != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			var in exprjit.EvalInput
-			in.RowCount, in.Cols[0] = len(filterIdxs), exec.topKKeys[:len(filterIdxs)]
-			cnt, _, err := tk.EvalTopKI64(&memoryTopKProg, &in, exec.topKIdx[:nKeep], exec.topKScores[:nKeep])
-			if err != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			sortTopKI64InPlace(exec.topKIdx[:cnt], exec.topKScores[:cnt], desc)
-			for i, idx := range exec.topKIdx[:cnt] {
-				exec.topKOut[i] = filterIdxs[idx]
-			}
-			matched = exec.topKOut[:cnt]
-		} else {
-			scores, okD := tbl.rows.decodeInt64ColumnInto(orderSlot, exec.topKKeys)
-			if !okD {
-				return dst[:baseLen], 0, false, nil
-			}
-			exec.topKKeys = scores
-			matched = topKSelectI64Sel(filterIdxs, scores[:tbl.rows.count], nKeep, desc, exec.topKIdx[:nKeep], exec.topKScores[:nKeep], exec.topKOut[:nKeep])
 		}
 	} else {
 		var err error

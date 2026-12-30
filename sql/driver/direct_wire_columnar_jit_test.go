@@ -2736,3 +2736,96 @@ func BenchmarkDurableColumnarMultiMorselStrViewTopK(b *testing.B) {
 		{"IsNull_IdDesc", `SELECT id, qty, price FROM orders9b WHERE status IS NULL ORDER BY id DESC LIMIT 20`},
 	})
 }
+
+func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	runZeroAllocs := func(t *testing.T, p *Prepared, oids []int32, fmts []int16, args []any, name string) {
+		t.Helper()
+		buf := make([]byte, 0, 8192)
+		eval := func() {
+			var h bool
+			var err error
+			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, args, nil)
+			if err != nil || !h {
+				t.Fatalf("%s alloc: h=%v err=%v", name, h, err)
+			}
+		}
+		runtime.GC()
+		allocs := testing.AllocsPerRun(50, eval)
+		if allocs != 0 {
+			runtime.GC()
+			allocs = testing.AllocsPerRun(50, eval)
+		}
+		if allocs != 0 {
+			t.Fatalf("%s warm allocs = %.2f, want 0", name, allocs)
+		}
+	}
+
+	// Non-StrView16 filtered Top-K routes to 1-pass DynamicTopKExecutor
+	// (sc.whereProg == nil && sc.topK.hasFilter), including nullable 3VL WHERE.
+	dbN, sessN := setupColumnarWave9BOrdersDB(t, 40_000, true, true)
+	defer dbN.Close()
+	defer sessN.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	binFmt := []int16{1}
+	dynCases := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"NullableNumeric_Desc", `SELECT id, region, qty FROM orders9b WHERE qty >= 5 AND NOT (region = 2) ORDER BY id DESC LIMIT 20`, nil},
+		{"NullableNumeric_IsNull_Asc", `SELECT id, region, bucket FROM orders9b WHERE qty IS NULL AND bucket > -2 ORDER BY id ASC LIMIT 16`, nil},
+		{"NullableNumeric_Param_Offset", `SELECT id, region, qty FROM orders9b WHERE qty >= $1 AND region <= $2 ORDER BY id DESC LIMIT 12 OFFSET 4`, []any{int64(8), int64(5)}},
+	}
+	for _, tc := range dynCases {
+		t.Run("Dynamic/"+tc.name, func(t *testing.T) {
+			p := runWave9BParityCase(t, sessN, tc.sql, oids, binFmt, tc.args, true)
+			defer p.Close()
+			sc := p.statement.directColumnarScan()
+			if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg != nil {
+				t.Fatalf("%s: expected 1-pass DynamicTopKExecutor route (hasFilter=true, whereProg=nil), got %+v", tc.name, sc)
+			}
+			runZeroAllocs(t, p, oids, binFmt, tc.args, tc.name)
+		})
+	}
+
+	// Decimal filtered Top-K also routes to 1-pass DynamicTopKExecutor.
+	dbD, sessD := setupBoolDecimalDB(t, 40_000, true)
+	defer dbD.Close()
+	defer sessD.Close()
+	decOIDs := []int32{pgDirectOIDInt8, pgDirectOIDNumeric}
+	txtFmt := []int16{0}
+	t.Run("Dynamic/Decimal_BoolWhere_3VL", func(t *testing.T) {
+		q := `SELECT id, amount FROM bd WHERE is_active = true AND grp >= 2 ORDER BY id DESC LIMIT 10`
+		p, err := sessD.Prepare(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		want, _ := encodeQueryAnyRef(t, sessD, q, decOIDs, txtFmt)
+		got, _, h, err := p.WriteDirectPGv3(ctx, nil, decOIDs, txtFmt, nil, nil)
+		if err != nil || !h {
+			t.Fatalf("WriteDirectPGv3: h=%v err=%v", h, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("decimal Top-K wire mismatch: got %d bytes, want %d bytes", len(got), len(want))
+		}
+		sc := p.statement.directColumnarScan()
+		if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg != nil {
+			t.Fatalf("expected 1-pass DynamicTopKExecutor route for decimal Top-K")
+		}
+		runZeroAllocs(t, p, decOIDs, txtFmt, nil, "Decimal_BoolWhere_3VL")
+	})
+
+	// StrView16 filtered Top-K keeps SinkFilterIndices + topKSelect*Sel route.
+	t.Run("StrView_KeepFilterSelect", func(t *testing.T) {
+		q := `SELECT id, region, qty FROM orders9b WHERE status = 'paid' ORDER BY id DESC LIMIT 16`
+		p := runWave9BParityCase(t, sessN, q, oids, binFmt, nil, true)
+		defer p.Close()
+		sc := p.statement.directColumnarScan()
+		if sc == nil || sc.topK == nil || sc.topK.hasFilter || sc.whereProg == nil {
+			t.Fatalf("expected SinkFilterIndices + topKSelect route for StrView16 filtered Top-K")
+		}
+		runZeroAllocs(t, p, oids, binFmt, nil, "StrView_KeepFilterSelect")
+	})
+}

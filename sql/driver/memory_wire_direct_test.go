@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"testing"
 )
 
@@ -1655,5 +1656,65 @@ func BenchmarkMemoryDirectWave11(b *testing.B) {
 			}
 		})
 		p.Close()
+	}
+}
+
+func TestMemoryDirectUnifiedTopKParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	setupMemoryWave11Tables(t, s, 40_000)
+	i8x2 := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+	txtI8 := []int32{pgDirectOIDText, pgDirectOIDInt8}
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+		fmts []int16
+	}{
+		{"Unfiltered_Desc", "SELECT id, qty FROM mw11 ORDER BY qty DESC LIMIT 20", i8x2, binFmt},
+		{"Unfiltered_Asc", "SELECT id, qty FROM mw11 ORDER BY qty ASC LIMIT 20", i8x2, binFmt},
+		{"OrderInWhere_Dict_Desc", "SELECT id, qty FROM mw11 WHERE status = 'paid' AND qty > 5 ORDER BY qty DESC LIMIT 20", i8x2, binFmt},
+		{"OrderInWhere_Dict_Asc", "SELECT id, qty FROM mw11 WHERE status = 'paid' AND qty < 40 ORDER BY qty ASC LIMIT 20", i8x2, binFmt},
+		{"NonOrderCompressed_Desc", "SELECT id, qty FROM mw11 WHERE grp >= 2 AND grp <= 5 ORDER BY qty DESC LIMIT 20", i8x2, binFmt},
+		{"ConstFalse_Where", "SELECT id, qty FROM mw11 WHERE status IS NULL ORDER BY qty DESC LIMIT 20", i8x2, binFmt},
+		{"ConstTrue_Where", "SELECT id, qty FROM mw11 WHERE status IS NOT NULL ORDER BY qty DESC LIMIT 20", i8x2, binFmt},
+		{"StrPK_Like_Desc", "SELECT pk, qty FROM mw11_str WHERE pk LIKE 'ord-00%' ORDER BY qty DESC LIMIT 16", txtI8, txtFmt},
+	}
+	buf := make([]byte, 0, 8192)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, nil)
+			got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch: got %d bytes, want %d bytes", len(got), len(want))
+			}
+			buf = got
+			eval := func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+				if werr != nil || !h {
+					t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, werr)
+				}
+			}
+			runtime.GC()
+			allocs := testing.AllocsPerRun(50, eval)
+			if allocs != 0 {
+				runtime.GC()
+				allocs = testing.AllocsPerRun(50, eval)
+			}
+			if allocs != 0 {
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+			}
+		})
 	}
 }
