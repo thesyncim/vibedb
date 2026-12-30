@@ -264,13 +264,13 @@ Implemented in
 | Offset | Bytes | Type | Field / constraint |
 | ---: | ---: | --- | --- |
 | 0 | 4 | ASCII | Magic `"VZT1"` (`0x56 0x5a 0x54 0x31`, LE u32 `0x31545a56`) |
-| 4 | 1 | `u8` | Version, must equal `1` |
+| 4 | 1 | `u8` | Version, must equal `2` |
 | 5 | 1 | `u8` | Flags: `0x01` `HasSelMask`, `0x02` `HasBloom`, `0x04` `HasBWV1`, `0x08` `CWPTPayload`, `0x10` `FinalChunk` |
 | 6 | 2 | `u16` | `colCount` |
 | 8 | 4 | `u32` | `rowCount` |
 | 12 | 4 | `u32` | `keepRows` (`popcount(selMask)` if `HasSelMask`, else `rowCount`) |
 | 16 | 4 | `u32` | `chunkSeq` (strictly `0, 1, 2, ...` inside `VZT1StreamWriter`/`VZT1StreamReader`) |
-| 20 | 4 | `u32` | `metaLen` (pushdown sub-sections + `colCount * 20` descriptors) |
+| 20 | 4 | `u32` | `metaLen` (pushdown sub-sections + `colCount * 8` descriptors) |
 | 24 | 4 | `u32` | `payloadLen` (contiguous null masks + column payloads) |
 | 28 | 4 | `u32` | `headerCRC`: Castagnoli CRC32C over `[0, 28)` |
 
@@ -282,7 +282,15 @@ Pushdown sub-sections inside `metaLen` (ordered by flag bit):
 3. `VZT1FlagHasBWV1`: `bwv1Len(u32)` followed by `bwv1Len` bytes validated via
    `storeio.OpenBWV1View`.
 
-Per-column descriptors (`20` bytes each): `encoding(u8) | subKind(u8) | colFlags(u8) | reserved(u8=0) | nullOff(u32) | nullLen(u32) | dataOff(u32) | dataLen(u32)`.
+Per-column descriptors (`8` bytes each): `encoding(u8) | subKind(u8) | colFlags(u8) | reserved(u8=0) | end(u32)`.
+`end` is the exclusive cumulative end offset of `[nullMask || data]` relative
+to the payload base; column `i` starts at `0` for `i == 0` or the previous
+column's `end`. When `VZT1ColFlagHasNullMask` is set, the first
+`ceil(rowCount/8)` bytes of the column span hold the LSB-first null bitmap and
+the remaining bytes hold raw column payload data. Decoders require
+`0 <= prevEnd <= end <= payloadLen` in checked 64-bit arithmetic,
+`maskBytes <= end - prevEnd`, and `lastEnd == payloadLen` (or
+`payloadLen == 0` when `colCount == 0`). Zero-length columns may repeat `end`.
 Encoding tags `0..10` share values with `storeio.RawStreamKind`; raw typed
 tags are `0x80` `VZT1EncRawI64`, `0x81` `VZT1EncRawF64`, `0x82` `VZT1EncRawU32`,
 `0x83` `VZT1EncRawBool`, `0x84` `VZT1EncRawBytes`, and `0x85` `VZT1EncCWPTFrame`.
