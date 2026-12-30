@@ -48,12 +48,13 @@ func (w *ColumnBlockWorkspace) loadUnion(
 			var nulls []uint64
 			var denseCount int
 			var missing bool
-			dst.data, dst.spans, nulls, _, denseCount, missing, ok = compactprimary.ProjectUnionKVColumn(
-				&kv, u.rows, start, end, target, w.keys[:0], dst.data, dst.spans, dst.nulls,
+			dst.data, dst.unionSpans, nulls, _, denseCount, missing, ok = compactprimary.ProjectUnionKVColumn(
+				&kv, u.rows, start, end, target, w.keys[:0], dst.data, dst.unionSpans, dst.nulls,
 			)
 			if !ok {
 				return false
 			}
+			copyUnionSpans(dst)
 			if nulls != nil {
 				dst.nulls = nulls
 			}
@@ -63,18 +64,26 @@ func (w *ColumnBlockWorkspace) loadUnion(
 		var nulls []uint64
 		var denseCount int
 		var missing bool
-		dst.data, dst.spans, nulls, denseCount, missing, ok = compactprimary.ProjectUnionColumnDense(
-			&u.inner, &loc, start, end, dst.data, dst.spans, dst.nulls,
+		dst.data, dst.unionSpans, nulls, denseCount, missing, ok = compactprimary.ProjectUnionColumnDense(
+			&u.inner, &loc, start, end, dst.data, dst.unionSpans, dst.nulls,
 		)
 		if !ok {
 			return false
 		}
+		copyUnionSpans(dst)
 		if nulls != nil {
 			dst.nulls = nulls
 		}
 		w.blocks[i] = finishUnionBlock(dst, nulls, denseCount, missing)
 	}
 	return true
+}
+
+func copyUnionSpans(dst *columnBlockScratch) {
+	dst.spans = columnGrow(dst.spans, len(dst.unionSpans))
+	for i, s := range dst.unionSpans {
+		dst.spans[i] = ColumnSpan{Start: s.Start, End: s.End}
+	}
 }
 
 func finishUnionBlock(dst *columnBlockScratch, nulls []uint64, denseCount int, missing bool) ColumnBlock {

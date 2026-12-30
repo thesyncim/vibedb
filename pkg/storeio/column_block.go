@@ -45,7 +45,7 @@ type ColumnShape struct {
 }
 
 // ColumnSpan is one value's position in ColumnBlock.Data.
-type ColumnSpan = compactprimary.ColumnSpan
+type ColumnSpan struct{ Start, End uint32 }
 
 // ColumnBlock is one projected column over the selected rows of one leaf.
 // Values are dense over the rows that have one, in row order. Everything is
@@ -116,8 +116,9 @@ type columnBlockScratch struct {
 	ints    []int64
 	entries [][]byte
 	data    []byte
-	spans   []ColumnSpan
-	parts   []int // next value of each shape's run
+	spans      []ColumnSpan
+	unionSpans []compactprimary.ColumnSpan
+	parts      []int // next value of each shape's run
 }
 
 // columnPath locates one projected path in a shape's template: absent, one
@@ -175,7 +176,7 @@ func (w *ColumnBlockWorkspace) Bytes() int64 {
 	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
 		for i := range columns {
 			c := &columns[i]
-			n += int64(cap(c.nulls)+cap(c.ints)+cap(c.spans)+cap(c.parts))*8 +
+			n += int64(cap(c.nulls)+cap(c.ints)+cap(c.spans)+cap(c.unionSpans)+cap(c.parts))*8 +
 				int64(cap(c.entries))*24 + int64(cap(c.data)+cap(c.isNull))
 		}
 	}
@@ -228,6 +229,7 @@ func (c *columnBlockScratch) scrub() {
 	clear(c.entries[:cap(c.entries)])
 	clear(c.data[:cap(c.data)])
 	clear(c.spans[:cap(c.spans)])
+	clear(c.unionSpans[:cap(c.unionSpans)])
 	clear(c.parts[:cap(c.parts)])
 }
 
