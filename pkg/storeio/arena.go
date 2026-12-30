@@ -17,8 +17,6 @@ func allocateArena(size int) ([]byte, error) { return arenapool.Allocate(size) }
 
 func releaseArena(arena []byte) error { return arenapool.Release(arena) }
 
-func releaseArenaDirectUnmap(arena []byte) error { return arenapool.ReleaseDirectUnmap(arena) }
-
 // DrainPooledArenas unmaps every idle pooled arena in the process-wide pool.
 func DrainPooledArenas() error { return arenapool.Drain() }
 

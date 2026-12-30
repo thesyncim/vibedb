@@ -11,6 +11,22 @@ import (
 	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
+func (t *fileGroupIndex) lookupBytes(key []byte, groups []fileGroup) (int, bool) {
+	if t.count == 0 {
+		return 0, false
+	}
+	id, _, ok := t.lookupBytesSlot(key, keyhash.Bytes(key), groups)
+	return id, ok
+}
+
+func (t *fileGroupIndex) lookupString(key string, groups []fileGroup) (int, bool) {
+	if t.count == 0 {
+		return 0, false
+	}
+	id, _, ok := t.lookupStringSlot(key, keyhash.String(key), groups)
+	return id, ok
+}
+
 func TestFileGroupIndexBasicAndEdgeCases(t *testing.T) {
 	var idx fileGroupIndex
 	if idx.len() != 0 {

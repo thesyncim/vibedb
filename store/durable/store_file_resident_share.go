@@ -44,16 +44,6 @@ func (c *Table) residentGrantFloor() int64 {
 	return max(floor, 0)
 }
 
-func (c *Table) currentResidentGrant() int64 {
-	if c == nil {
-		return 0
-	}
-	residentHoldersMu.Lock()
-	grant := c.residentGrant
-	residentHoldersMu.Unlock()
-	return grant
-}
-
 // registerResidentHolder tracks c under its page-cache share and binds the
 // share's clean-page reclaimer so memory-watermark trips and tight peer opens
 // can reclaim clean resident RSS and release excess page-cache share grants

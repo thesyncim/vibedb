@@ -13,6 +13,16 @@ import (
 	"github.com/thesyncim/vibekit/resourceguard"
 )
 
+func (c *Table) currentResidentGrant() int64 {
+	if c == nil {
+		return 0
+	}
+	residentHoldersMu.Lock()
+	grant := c.residentGrant
+	residentHoldersMu.Unlock()
+	return grant
+}
+
 func residentShareTestLedger(t *testing.T, bound uint64) *nodemem.Ledger {
 	t.Helper()
 	ledger := nodemem.NewLedger(nodemem.PlanFor(bound))

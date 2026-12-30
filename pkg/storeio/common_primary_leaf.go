@@ -242,14 +242,6 @@ func commonPrimaryLeafHash(seed [16]byte, key []byte) uint64 {
 	return primaryleaf.LeafHash(seed, key)
 }
 
-func commonPrimaryLeafValidateOverflow(
-	ref PageRef,
-	leafLogicalID, leafGeneration uint64,
-	bounds CommonPrimaryLeafBounds,
-) bool {
-	return primaryleaf.ValidateOverflow(toFramePageRef(ref), leafLogicalID, leafGeneration, bounds)
-}
-
 func commonPrimaryLeafValidateExpectedRef(
 	ref PageRef,
 	bucket BucketID,

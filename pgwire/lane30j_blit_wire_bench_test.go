@@ -5,8 +5,20 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"testing"
 )
+
+func (w *writer) commandCompleteBytes(tag []byte) {
+	w.begin(msgCommandComplete)
+	if w.err == nil {
+		n := len(w.out)
+		w.out = slices.Grow(w.out, len(tag)+1)[:n+len(tag)+1]
+		copy(w.out[n:], tag)
+		w.out[n+len(tag)] = 0
+	}
+	w.end()
+}
 
 func TestLane30JBlitEdgeLengthsParity(t *testing.T) {
 	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 1000}

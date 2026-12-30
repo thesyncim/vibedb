@@ -245,12 +245,6 @@ func (f *RecursiveFixpoint) Release() {
 	f.adapter = recursiveProgramAdapter{}
 }
 
-func (f *RecursiveFixpoint) resultCellsCap() int   { return f.inner.ResultCellsCap() }
-func (f *RecursiveFixpoint) resultDataCap() int    { return f.inner.ResultDataCap() }
-func (f *RecursiveFixpoint) resultEndsCap() int    { return f.inner.ResultEndsCap() }
-func (f *RecursiveFixpoint) workingCellsCap() int  { return f.inner.WorkingCellsCap() }
-func (f *RecursiveFixpoint) identitySlotsCap() int { return f.inner.IdentitySlotsCap() }
-
 // RecursiveAppender admits rows during one synchronous Anchor or Step call.
 type RecursiveAppender struct {
 	inner   *fixpoint.RecursiveAppender

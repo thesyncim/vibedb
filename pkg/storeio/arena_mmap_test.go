@@ -7,7 +7,11 @@ import (
 	"os"
 	"syscall"
 	"testing"
+
+	"github.com/thesyncim/vibemem/arenapool"
 )
+
+func releaseArenaDirectUnmap(arena []byte) error { return arenapool.ReleaseDirectUnmap(arena) }
 
 // rawAllocateArena and rawReleaseArena are the arena map/unmap pair without
 // accounting.

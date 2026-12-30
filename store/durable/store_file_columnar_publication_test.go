@@ -14,6 +14,14 @@ import (
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
+func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
+	if columnarKeysSorted(keys) {
+		return keys, columnarOrder{}
+	}
+	var scratch columnarSortScratch
+	return sortDedupeColumnarKeysWithScratch(keys, &scratch)
+}
+
 func TestFileColumnarBulkBatchesAppendReopenVerify(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "bulk_append.vdb")

@@ -317,17 +317,6 @@ func (w *writer) commandComplete(tag string) {
 	w.end()
 }
 
-func (w *writer) commandCompleteBytes(tag []byte) {
-	w.begin(msgCommandComplete)
-	if w.err == nil {
-		n := len(w.out)
-		w.out = slices.Grow(w.out, len(tag)+1)[:n+len(tag)+1]
-		copy(w.out[n:], tag)
-		w.out[n+len(tag)] = 0
-	}
-	w.end()
-}
-
 func (w *writer) commandCompleteCount(prefix string, count int64) {
 	w.begin(msgCommandComplete)
 	if w.err == nil {
