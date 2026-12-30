@@ -235,6 +235,7 @@ func tryEvalCompressedStripeAggJIT(
 	}
 	for i := range spec.nCols {
 		s.in.CompressedCols[i] = nil
+		s.in.CompressedBase[i] = 0
 		s.in.ColNulls[i] = nil
 		s.in.ALPScale[i] = 0
 	}
