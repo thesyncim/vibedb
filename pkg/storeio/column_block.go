@@ -111,11 +111,11 @@ type ColumnBlockWorkspace struct {
 }
 
 type columnBlockScratch struct {
-	nulls   []uint64
-	isNull  []bool
-	ints    []int64
-	entries [][]byte
-	data    []byte
+	nulls      []uint64
+	isNull     []bool
+	ints       []int64
+	entries    [][]byte
+	data       []byte
 	spans      []ColumnSpan
 	unionSpans []compactprimary.ColumnSpan
 	parts      []int // next value of each shape's run
