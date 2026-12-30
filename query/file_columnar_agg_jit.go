@@ -200,16 +200,17 @@ var vcsbColNodeIdxInit = [exprjit.MaxCols]int32{
 }
 
 type vcsbExprBuilder struct {
-	valToBatch []int
-	slots      []int
-	types      []columnbatch.ColType
-	nodes      []exprjit.Node
-	colNodeIdx [exprjit.MaxCols]int32
-	in         *exprjit.EvalInput
-	comp       *compressedColMeta
-	nI64P      int
-	nF64P      int
-	nCols      int
+	valToBatch    []int
+	slots         []int
+	types         []columnbatch.ColType
+	nodes         []exprjit.Node
+	colNodeIdx    [exprjit.MaxCols]int32
+	rawColNodeIdx [4]int32
+	in            *exprjit.EvalInput
+	comp          *compressedColMeta
+	nI64P         int
+	nF64P         int
+	nCols         int
 }
 
 func (b *vcsbExprBuilder) push(n exprjit.Node) (int32, bool) {
@@ -323,6 +324,31 @@ func (b *vcsbExprBuilder) paramLit(isF64 bool, lit scalar) (int32, bool) {
 }
 
 func (b *vcsbExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
+	// Fold FOR base into the literal when comparing against a pure FOR int64 column,
+	// eliminating the per-row vector ADD inside the WHERE loop.
+	if b.comp != nil && vp >= 0 && vp < len(b.valToBatch) && lit.kind == kindNumber && lit.isInt {
+		if idx := slices.Index(b.slots[:b.nCols], b.valToBatch[vp]); idx >= 0 && idx < len(b.comp.isALP) &&
+			b.types[idx] == columnbatch.TypeInt64 && !b.comp.isALP[idx] && b.comp.forBase[idx] != 0 {
+			if adj, okSub := checkedSubInt64(lit.ival, b.comp.forBase[idx]); okSub {
+				if jOp, okOp := exprjitCmpOp(op, false); okOp {
+					rn := b.rawColNodeIdx[idx]
+					if rn < 0 {
+						var okR bool
+						rn, okR = b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
+						if !okR {
+							return -1, false
+						}
+						b.rawColNodeIdx[idx] = rn
+					}
+					pn, okP := b.paramVal(false, adj, 0)
+					if !okP {
+						return -1, false
+					}
+					return b.push(exprjit.Binary(jOp, rn, pn))
+				}
+			}
+		}
+	}
 	cn, t, ok := b.colRef(vp)
 	isF64 := t == columnbatch.TypeFloat64
 	jOp, okOp := exprjitCmpOp(op, isF64)
@@ -481,7 +507,7 @@ func (b *vcsbExprBuilder) emitColRefCached(idx int, t columnbatch.ColType) (int3
 func newVCSBExprBuilder(valToBatch []int, slots []int, types []columnbatch.ColType, nCols int, nodesBuf []exprjit.Node, in *exprjit.EvalInput) vcsbExprBuilder {
 	return vcsbExprBuilder{
 		valToBatch: valToBatch, slots: slots, types: types, nCols: nCols,
-		nodes: nodesBuf[:0], colNodeIdx: vcsbColNodeIdxInit, in: in,
+		nodes: nodesBuf[:0], colNodeIdx: vcsbColNodeIdxInit, rawColNodeIdx: [4]int32{-1, -1, -1, -1}, in: in,
 	}
 }
 

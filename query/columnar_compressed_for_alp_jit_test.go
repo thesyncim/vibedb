@@ -382,6 +382,8 @@ func TestCompressedAggExactALPPromotionAndFORBaseHoist(t *testing.T) {
 		`SELECT SUM(neg_for), MIN(neg_for), MAX(neg_for) FROM t WHERE k2 = 99`,
 		`SELECT SUM(alp_f2), MIN(alp_f2), MAX(alp_f2) FROM t WHERE k2 >= 2`,
 		`SELECT SUM(alp_f2), MIN(alp_f2), MAX(alp_f2) FROM t WHERE k2 = 99`,
+		`SELECT SUM(neg_for), MIN(neg_for), MAX(neg_for) FROM t WHERE neg_for >= -4900`,
+		`SELECT SUM(neg_for) FROM t WHERE k2 >= 0 AND k2 <= 3`,
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := PrepareStatement(sql)

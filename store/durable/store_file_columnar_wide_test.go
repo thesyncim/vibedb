@@ -213,6 +213,28 @@ func TestWideColumnar65536ReopenVerifyAndSkip(t *testing.T) {
 		if allocs != 0 {
 			t.Fatalf("warm overflow MaterializeStripeInto allocs = %.2f, want 0", allocs)
 		}
+		var appBuf []byte
+		if err := snap.ScanColumnarRawStripesInto(&rawSc, func(v *ColumnarRawBlockView) error {
+			var err error
+			appBuf, err = v.AppendStripeInto(appBuf)
+			return err
+		}); err != nil {
+			t.Fatalf("AppendStripeInto warmup: %v", err)
+		}
+		if string(appBuf) != string(stripeBuf) {
+			t.Fatalf("AppendStripeInto bytes mismatch: got %d want %d", len(appBuf), len(stripeBuf))
+		}
+		appAllocs := testing.AllocsPerRun(50, func() {
+			appBuf = appBuf[:0]
+			_ = snap.ScanColumnarRawStripesInto(&rawSc, func(v *ColumnarRawBlockView) error {
+				var err error
+				appBuf, err = v.AppendStripeInto(appBuf)
+				return err
+			})
+		})
+		if appAllocs != 0 {
+			t.Fatalf("warm overflow AppendStripeInto allocs = %.2f, want 0", appAllocs)
+		}
 	}
 }
 

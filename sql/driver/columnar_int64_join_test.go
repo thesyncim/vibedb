@@ -498,3 +498,82 @@ func BenchmarkColumnarInt64JoinWide65k(b *testing.B) {
 		_ = p.Close()
 	}
 }
+
+func TestColumnarInt64JoinBitsetAndUnboundedParity(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "coljoin_bs_unb.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// Unbounded 64-bit domain (span >> 4M, forces Hash+Bloom + inline range prefilter)
+	// plus bounded domain with duplicates & NULLs (forces bitset fallback on dup INNER JOIN).
+	const (
+		nDim  = 256
+		nFact = 8_192
+		hiOff = int64(1) << 45
+	)
+	noNullD, _ := copyTestNulls(nDim, func(int) bool { return false })
+	noNullF, _ := copyTestNulls(nFact, func(int) bool { return false })
+	unbDim := make([]int64, nDim)
+	for i := range nDim {
+		if i == 0 {
+			unbDim[i] = -hiOff
+		} else {
+			unbDim[i] = hiOff + int64(i)*1000
+		}
+	}
+	unbFactID := make([]int64, nFact)
+	unbFactK := make([]int64, nFact)
+	unbFactNulls, unbFactNC := copyTestNulls(nFact, func(i int) bool { return i%53 == 0 })
+	for i := range nFact {
+		unbFactID[i] = int64(i + 1)
+		switch i % 20 {
+		case 0:
+			unbFactK[i] = -hiOff
+		case 1:
+			unbFactK[i] = hiOff + int64((i%nDim)*1000)
+		case 2:
+			unbFactK[i] = 0 // strictly inside (-hiOff, +hiOff) but miss
+		default:
+			unbFactK[i] = hiOff + 500_000 + int64(i)*17
+		}
+	}
+	for _, suf := range []struct{ tag, opts string }{{"c", " USING columnar"}, {"r", ""}} {
+		for _, ddl := range []string{
+			fmt.Sprintf(`CREATE TABLE udim_%s (k BIGINT PRIMARY KEY)%s`, suf.tag, suf.opts),
+			fmt.Sprintf(`CREATE TABLE ufact_%s (id BIGINT PRIMARY KEY, k BIGINT)%s`, suf.tag, suf.opts),
+		} {
+			if _, err := sess.Exec(ctx, ddl); err != nil {
+				t.Fatalf("ddl %s: %v", ddl, err)
+			}
+		}
+		copyWideInt64Table(t, sess, "udim_"+suf.tag, []string{"k"}, nDim, []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: unbDim, Nulls: noNullD},
+		})
+		copyWideInt64Table(t, sess, "ufact_"+suf.tag, []string{"id", "k"}, nFact, []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: unbFactID, Nulls: noNullF},
+			{Kind: CopyColumnInt64, Ints: unbFactK, Nulls: unbFactNulls, NullCount: unbFactNC},
+		})
+	}
+	for _, tc := range []struct{ name, tmpl string }{
+		{"UnboundedExists", `SELECT COUNT(*) FROM ufact_%s f WHERE EXISTS (SELECT 1 FROM udim_%s d WHERE d.k = f.k)`},
+		{"UnboundedNotExists", `SELECT COUNT(*) FROM ufact_%s f WHERE NOT EXISTS (SELECT 1 FROM udim_%s d WHERE d.k = f.k)`},
+		{"UnboundedIn", `SELECT COUNT(*) FROM ufact_%s WHERE k IN (SELECT k FROM udim_%s)`},
+		{"UnboundedInner", `SELECT COUNT(*) FROM ufact_%s f JOIN udim_%s d ON d.k = f.k`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := queryAllRowsStr(t, sess, fmt.Sprintf(tc.tmpl, "c", "c"))
+			want := queryAllRowsStr(t, sess, fmt.Sprintf(tc.tmpl, "r", "r"))
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("%s mismatch: got=%v want=%v", tc.name, got, want)
+			}
+		})
+	}
+}

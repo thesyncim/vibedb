@@ -58,8 +58,19 @@ func (v *ColumnarRawBlockView) MaterializeStripeInto(dst []byte) ([]byte, error)
 	if !v.wide.HasStripeOverflow() {
 		return v.wide.InlineStripe(), nil
 	}
-	return v.table.readColumnarOverflowChainInto(
+	return v.table.appendColumnarOverflowChain(
 		dst[:0], v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), v.state,
+	)
+}
+
+// AppendStripeInto appends the raw VCSB stripe bytes onto dst without an
+// intermediate staging buffer (0 allocs warm when dst has capacity).
+func (v *ColumnarRawBlockView) AppendStripeInto(dst []byte) ([]byte, error) {
+	if !v.wide.HasStripeOverflow() {
+		return append(dst, v.wide.InlineStripe()...), nil
+	}
+	return v.table.appendColumnarOverflowChain(
+		dst, v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), v.state,
 	)
 }
 
@@ -215,13 +226,25 @@ func (c *Table) readColumnarOverflowChainInto(
 	expectTotal uint32,
 	state *fileStoreState,
 ) ([]byte, error) {
+	return c.appendColumnarOverflowChain(dst[:0], head, expectTotal, state)
+}
+
+func (c *Table) appendColumnarOverflowChain(
+	dst []byte,
+	head storeio.PageRef,
+	expectTotal uint32,
+	state *fileStoreState,
+) ([]byte, error) {
 	if head == (storeio.PageRef{}) || head.Kind != storeio.PageOverflow || expectTotal == 0 {
 		return dst, ErrOverflowChainCorrupt
 	}
-	if cap(dst) < int(expectTotal) {
-		dst = make([]byte, 0, int(expectTotal))
+	base := len(dst)
+	if cap(dst)-base < int(expectTotal) {
+		newCap := max(cap(dst)*2, base+int(expectTotal))
+		grown := make([]byte, base, newCap)
+		copy(grown, dst)
+		dst = grown
 	}
-	dst = dst[:0]
 	quantum := uint32(c.options.PageSize)
 	fileEnd := state.fileEnd
 	nextLogicalID := state.root.NextLogicalID
@@ -230,31 +253,31 @@ func (c *Table) readColumnarOverflowChainInto(
 	want := uint64(expectTotal)
 	for pages := 0; ref != (storeio.PageRef{}); pages++ {
 		if pages > 0 && uint64(pages) > want {
-			return dst, ErrOverflowChainCorrupt
+			return dst[:base], ErrOverflowChainCorrupt
 		}
 		lease, err := c.cache.Acquire(ref)
 		if err != nil {
-			return dst, err
+			return dst[:base], err
 		}
 		hdr, nextDst, rerr := storeio.ReadAdmittedCachedOverflowPage(
 			dst, lease.Header(), lease.Payload(), fileEnd, nextLogicalID, quantum,
 		)
 		lease.Release()
 		if rerr != nil {
-			return dst, rerr
+			return dst[:base], rerr
 		}
 		if hdr.Total != want || hdr.Offset != have {
-			return dst, ErrOverflowChainCorrupt
+			return dst[:base], ErrOverflowChainCorrupt
 		}
 		dst = nextDst
-		have = uint64(len(dst))
+		have = uint64(len(dst) - base)
 		if have > want {
-			return dst, ErrOverflowChainCorrupt
+			return dst[:base], ErrOverflowChainCorrupt
 		}
 		ref = hdr.Next
 	}
 	if have != want {
-		return dst, ErrOverflowChainCorrupt
+		return dst[:base], ErrOverflowChainCorrupt
 	}
 	return dst, nil
 }

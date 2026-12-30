@@ -325,12 +325,11 @@ func ScanCompressedFiltered(
 	return stats, err
 }
 
-func recordAndMaterializeBlock(
+func recordBlockMeta(
 	st *CompressedExecStats,
-	sc *CompressedExecScratch,
 	v *durable.ColumnarRawBlockView,
 	preds []CompressedPredicate,
-) (stripe []byte, skip bool, err error) {
+) (skip bool) {
 	st.BlocksTotal++
 	rows := uint64(v.Rows())
 	st.RowsTotal += rows
@@ -341,7 +340,7 @@ func recordAndMaterializeBlock(
 			st.BlocksSkippedMinMax++
 		}
 		st.RowsSkipped += rows
-		return nil, true, nil
+		return true
 	}
 	st.BlocksScanned++
 	st.RowsScanned += rows
@@ -349,6 +348,18 @@ func recordAndMaterializeBlock(
 		st.OverflowBlocksRead++
 	} else {
 		st.InlineBlocksRead++
+	}
+	return false
+}
+
+func recordAndMaterializeBlock(
+	st *CompressedExecStats,
+	sc *CompressedExecScratch,
+	v *durable.ColumnarRawBlockView,
+	preds []CompressedPredicate,
+) (stripe []byte, skip bool, err error) {
+	if recordBlockMeta(st, v, preds) {
+		return nil, true, nil
 	}
 	stripe, err = v.MaterializeStripeInto(sc.stripeBuf)
 	if err != nil {
@@ -548,13 +559,20 @@ func scanWideBlocksParallel(
 		return firstErr
 	}
 	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		stripe, skip, merr := recordAndMaterializeBlock(&totalStats, coord, v, preds)
-		if merr != nil || skip {
-			return merr
+		if recordBlockMeta(&totalStats, v, preds) {
+			return nil
 		}
-		if len(stripe) > budget {
+		estBytes := int(v.StripeTotalBytes())
+		if estBytes > budget {
 			if ferr := flush(); ferr != nil {
 				return ferr
+			}
+			stripe, merr := v.MaterializeStripeInto(coord.stripeBuf)
+			if merr != nil {
+				return merr
+			}
+			if v.HasStripeOverflow() {
+				coord.stripeBuf = stripe
 			}
 			rows := v.Rows()
 			if perr := openStripeOnce(coord, stripe); perr != nil {
@@ -568,12 +586,16 @@ func scanWideBlocksParallel(
 			totalStats.RowsMatched += matched
 			return fn(0, rows, vs, sel, hasSel, residual)
 		}
-		if len(bRows) > 0 && len(parArena)+len(stripe) > budget {
+		if len(bRows) > 0 && len(parArena)+estBytes > budget {
 			if ferr := flush(); ferr != nil {
 				return ferr
 			}
 		}
-		parArena = append(parArena, stripe...)
+		var merr error
+		parArena, merr = v.AppendStripeInto(parArena)
+		if merr != nil {
+			return merr
+		}
 		parOffs = append(parOffs, uint64(len(parArena)))
 		bRows = append(bRows, v.Rows())
 		return nil
