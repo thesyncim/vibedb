@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -102,18 +103,28 @@ func (gs *vcsbGroupMultiAggScratch) clearTouched(touched []uint32, nAggs int, ag
 }
 
 type vcsbGroupMultiAggSpec struct {
-	nGroupCols   int
-	groupColIdx  [2]int
-	colAggSlot   [exprjit.MaxAggs]int
-	colValIdx    [exprjit.MaxAggs]int
-	aggOps       [exprjit.MaxAggs]exprjit.AggOp
-	nAggs        int
-	presenceSlot int
-	hasSumF64    bool
+	nGroupCols     int
+	groupColIdx    [2]int
+	groupDictViews [2][]exprjit.StringView16
+	groupDictArena [2][]byte
+	colAggSlot     [exprjit.MaxAggs]int
+	colValIdx      [exprjit.MaxAggs]int
+	aggOps         [exprjit.MaxAggs]exprjit.AggOp
+	nAggs          int
+	presenceSlot   int
+	hasSumF64      bool
+	nonGroupMask   uint32
+}
+
+func (spec *vcsbGroupMultiAggSpec) compareGroupKey(slot int, a, b int64) int {
+	if views := spec.groupDictViews[slot]; views != nil {
+		return vcsbStrViewCompare(views[a], views[b], spec.groupDictArena[slot])
+	}
+	return cmp.Compare(a, b)
 }
 
 func (p *plan) matchColumnarGroupMultiAgg() bool {
-	if p == nil || !p.grouped || len(p.groupPostOrder) != 0 ||
+	if p == nil || !p.grouped ||
 		len(p.columns) == 0 || len(p.columns) > exprjit.MaxAggs {
 		return false
 	}
@@ -121,9 +132,17 @@ func (p *plan) matchColumnarGroupMultiAgg() bool {
 	if nGrp != 1 && nGrp != 2 {
 		return false
 	}
-	for _, o := range p.order {
-		if o.slot < 0 || o.slot >= nGrp {
-			return false
+	if len(p.groupPostOrder) > 0 {
+		for _, ord := range p.groupPostOrder {
+			if ord.colIdx < 0 || ord.colIdx >= len(p.columns) {
+				return false
+			}
+		}
+	} else {
+		for _, o := range p.order {
+			if o.slot < 0 || o.slot >= nGrp {
+				return false
+			}
 		}
 	}
 	for _, pc := range p.columns {
@@ -149,8 +168,12 @@ func (p *plan) matchColumnarGroupMultiAgg() bool {
 
 func collectVCSBGroupMultiAggCols(
 	p *plan, sc *fileColumnarScratch, projCols []int,
-	s *vcsbJITScratch, nCols *int, spec *vcsbGroupMultiAggSpec,
+	s *vcsbJITScratch, nCols *int, nWhereCols int, spec *vcsbGroupMultiAggSpec,
 ) bool {
+	spec.nonGroupMask = 0
+	for i := range nWhereCols {
+		spec.nonGroupMask |= uint32(1) << uint(i)
+	}
 	spec.nGroupCols = len(p.groupCols)
 	for gi, vp := range p.groupCols {
 		if vp < 0 || vp >= len(sc.valToBatch) {
@@ -191,6 +214,7 @@ func collectVCSBGroupMultiAggCols(
 			if !ok {
 				return false
 			}
+			spec.nonGroupMask |= uint32(1) << uint(idx)
 			spec.colValIdx[ci] = idx
 			spec.colAggSlot[ci] = spec.nAggs
 			spec.nAggs++
@@ -203,6 +227,7 @@ func collectVCSBGroupMultiAggCols(
 			if !ok {
 				return false
 			}
+			spec.nonGroupMask |= uint32(1) << uint(idx)
 			spec.colValIdx[ci] = idx
 			spec.colAggSlot[ci] = spec.nAggs
 			spec.nAggs++
@@ -213,12 +238,65 @@ func collectVCSBGroupMultiAggCols(
 	return spec.nAggs > 0
 }
 
+func bindVCSBCachedGroupCols(
+	p *plan, s *vcsbJITScratch, cols []*vcsbCachedCol, spec *vcsbGroupMultiAggSpec,
+) bool {
+	var groupMask uint32
+	for gi := range spec.nGroupCols {
+		groupMask |= uint32(1) << uint(spec.groupColIdx[gi])
+	}
+	for i, c := range cols {
+		bit := uint32(1) << uint(i)
+		switch c.colType {
+		case columnbatch.TypeInt64:
+			s.types[i] = columnbatch.TypeInt64
+			s.in.Cols[i] = c.vals
+			if c.hasNulls {
+				s.in.ColNulls[i] = c.nulls
+			} else {
+				s.in.ColNoNullMask |= bit
+			}
+		case columnbatch.TypeFloat64:
+			if c.hasNaN {
+				return false
+			}
+			s.types[i] = columnbatch.TypeFloat64
+			s.in.F64Cols[i] = c.f64
+			if c.hasNulls {
+				s.in.ColNulls[i] = c.nulls
+			} else {
+				s.in.ColNoNullMask |= bit
+			}
+		case columnbatch.TypeBytes:
+			if groupMask&bit == 0 || spec.nonGroupMask&bit != 0 || c.hasNulls || len(p.groupOrders) != 0 {
+				return false
+			}
+			codes, views, ok := c.ensureGroupDict()
+			if !ok {
+				return false
+			}
+			s.types[i] = columnbatch.TypeInt64
+			s.in.Cols[i] = codes
+			s.in.ColNoNullMask |= bit
+			for gi := range spec.nGroupCols {
+				if spec.groupColIdx[gi] == i {
+					spec.groupDictViews[gi] = views
+					spec.groupDictArena[gi] = c.strArena
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func validateVCSBGroupMultiAggCols(
 	p *plan, spec *vcsbGroupMultiAggSpec, types []columnbatch.ColType, cols []*vcsbCachedCol,
 ) (anyAggNulls bool, ok bool) {
 	for gi := range spec.nGroupCols {
 		c := cols[spec.groupColIdx[gi]]
-		if c.colType != columnbatch.TypeInt64 || c.hasNulls {
+		if (c.colType != columnbatch.TypeInt64 && c.colType != columnbatch.TypeBytes) || c.hasNulls {
 			return false, false
 		}
 	}
@@ -295,72 +373,169 @@ func scanDenseGroupBound(keys []int64, denseCap int) (maxKey int, dense bool) {
 	return maxKey, true
 }
 
+func compareVCSBGroupPostAgg(
+	kind aggKind, t columnbatch.ColType,
+	cntA, cntB uint64, valA, valB int64, dir Direction,
+) int {
+	switch kind {
+	case aggCount:
+		return compareOrderedInt64(int64(cntA), int64(cntB), dir)
+	case aggSum, aggMin, aggMax:
+		if cntA == 0 || cntB == 0 {
+			return compareOrderedNulls(cntA == 0, cntB == 0, dir)
+		}
+		if t == columnbatch.TypeFloat64 {
+			return compareOrderedFloat64(math.Float64frombits(uint64(valA)), math.Float64frombits(uint64(valB)), dir)
+		}
+		return compareOrderedInt64(valA, valB, dir)
+	case aggAvg:
+		if cntA == 0 || cntB == 0 {
+			return compareOrderedNulls(cntA == 0, cntB == 0, dir)
+		}
+		if t == columnbatch.TypeFloat64 {
+			return compareOrderedFloat64(
+				math.Float64frombits(uint64(valA))/float64(cntA),
+				math.Float64frombits(uint64(valB))/float64(cntB),
+				dir,
+			)
+		}
+		return compareOrderedRatioI64(valA, int64(cntA), valB, int64(cntB), dir)
+	default:
+		return 0
+	}
+}
+
+func (p *plan) hasVCSBSumF64Overflow(
+	gs *vcsbGroupMultiAggScratch, spec *vcsbGroupMultiAggSpec,
+	types []columnbatch.ColType, order []int32, checkRows int,
+) bool {
+	if !spec.hasSumF64 {
+		return false
+	}
+	for ci, pc := range p.columns {
+		if (pc.agg != aggSum && pc.agg != aggAvg) || types[spec.colValIdx[ci]] != columnbatch.TypeFloat64 {
+			continue
+		}
+		ai := spec.colAggSlot[ci]
+		counts := gs.hashAggCounts[ai]
+		vals := gs.hashAggVals[ai]
+		for row := range checkRows {
+			sl := order[row]
+			if counts[sl] > 0 && math.IsInf(math.Float64frombits(uint64(vals[sl])), 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *plan) emitVCSBGroupMultiAgg(
 	e *Exec, gs *vcsbGroupMultiAggScratch, spec *vcsbGroupMultiAggSpec,
 	types []columnbatch.ColType, isDense bool,
 ) (bool, error) {
 	order := gs.order
-	if !isDense && len(p.order) > 0 && len(order) > 1 {
-		keys1 := gs.hashKeys
-		keys2 := gs.hashKeys2
-		slices.SortFunc(order, func(a, b int32) int {
-			for _, o := range p.order {
+	postOrdered := len(p.groupPostOrder) > 0
+	keys1 := gs.hashKeys
+	keys2 := gs.hashKeys2
+	keyOf := func(sl int32, slot int) int64 {
+		if isDense {
+			return int64(sl)
+		}
+		if slot == 0 {
+			return keys1[sl]
+		}
+		return keys2[sl]
+	}
+
+	if postOrdered && p.hasVCSBSumF64Overflow(gs, spec, types, order, len(order)) {
+		return false, nil
+	}
+
+	start := 0
+	outRows := len(order)
+	if postOrdered {
+		cmpPost := func(a, b int32) int {
+			for _, ord := range p.groupPostOrder {
+				pc := p.columns[ord.colIdx]
 				var c int
-				if o.slot == 0 {
-					c = cmp.Compare(keys1[a], keys1[b])
+				if pc.agg == aggNone {
+					c = applyOrderDir(spec.compareGroupKey(pc.slot, keyOf(a, pc.slot), keyOf(b, pc.slot)), ord.dir)
 				} else {
-					c = cmp.Compare(keys2[a], keys2[b])
+					ai := spec.colAggSlot[ord.colIdx]
+					var t columnbatch.ColType
+					var va, vb int64
+					if pc.agg != aggCount {
+						t = types[spec.colValIdx[ord.colIdx]]
+						vals := gs.hashAggVals[ai]
+						va, vb = vals[a], vals[b]
+					}
+					counts := gs.hashAggCounts[ai]
+					c = compareVCSBGroupPostAgg(pc.agg, t, counts[a], counts[b], va, vb, ord.dir)
 				}
 				if c != 0 {
-					return applyOrderDir(c, o.dir)
+					return c
 				}
 			}
 			return cmp.Compare(a, b)
-		})
-	}
-	outRows := len(order)
-	if p.hasLimit && p.limit < outRows {
-		outRows = p.limit
-	}
-	if spec.hasSumF64 {
-		for ci, pc := range p.columns {
-			if pc.agg != aggSum && pc.agg != aggAvg {
-				continue
-			}
-			if types[spec.colValIdx[ci]] != columnbatch.TypeFloat64 {
-				continue
-			}
-			ai := spec.colAggSlot[ci]
-			counts := gs.hashAggCounts[ai]
-			vals := gs.hashAggVals[ai]
-			for row := range outRows {
-				sl := order[row]
-				if counts[sl] > 0 && math.IsInf(math.Float64frombits(uint64(vals[sl])), 0) {
-					return false, nil
-				}
+		}
+		if p.groupPostHasLimit && p.groupPostOffset <= columnarMaxTopNLimit && p.groupPostLimit <= columnarMaxTopNLimit-p.groupPostOffset {
+			if k := p.groupPostOffset + p.groupPostLimit; k > 0 && k < len(order) {
+				order = topNFunc(order, k, cmpPost)
+				gs.order = order
 			}
 		}
+		if len(order) > 1 {
+			slices.SortFunc(order, cmpPost)
+		}
+		start = min(p.groupPostOffset, len(order))
+		end := len(order)
+		if p.groupPostHasLimit && p.groupPostLimit < end-start {
+			end = start + p.groupPostLimit
+		}
+		outRows = end - start
+	} else {
+		if (!isDense || spec.groupDictViews[0] != nil) && len(p.order) > 0 && len(order) > 1 {
+			slices.SortFunc(order, func(a, b int32) int {
+				for _, o := range p.order {
+					c := spec.compareGroupKey(o.slot, keyOf(a, o.slot), keyOf(b, o.slot))
+					if c != 0 {
+						return applyOrderDir(c, o.dir)
+					}
+				}
+				return cmp.Compare(a, b)
+			})
+		}
+		if p.hasLimit && p.limit < outRows {
+			outRows = p.limit
+		}
+		if p.hasVCSBSumF64Overflow(gs, spec, types, order, outRows) {
+			return false, nil
+		}
 	}
+
 	r := &e.Result
 	if err := r.prepare(p, outRows); err != nil {
 		return true, err
 	}
+	if postOrdered {
+		r.applyGroupPostHeaders(p.groupPostHeaders)
+	}
+	var inlineBuf [exprjit.StringView16MaxInline]byte
 	for ci, pc := range p.columns {
 		cells := r.Columns[ci].Cells
 		if pc.agg == aggNone {
-			if isDense {
+			slot := pc.slot
+			if views := spec.groupDictViews[slot]; views != nil {
+				arena := spec.groupDictArena[slot]
 				for row := range outRows {
-					cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(int64(order[row]))}
-				}
-			} else if pc.slot == 0 {
-				keys := gs.hashKeys
-				for row := range outRows {
-					cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(keys[order[row]])}
+					k := keyOf(order[start+row], slot)
+					copied := r.fileData.appendBytes(vcsbStrViewBytes(views[k], arena, &inlineBuf))
+					cells[row] = Cell{kind: TypeString, text: byteview.String(copied)}
 				}
 			} else {
-				keys2 := gs.hashKeys2
 				for row := range outRows {
-					cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(keys2[order[row]])}
+					k := keyOf(order[start+row], slot)
+					cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(k)}
 				}
 			}
 			continue
@@ -369,14 +544,14 @@ func (p *plan) emitVCSBGroupMultiAgg(
 		counts := gs.hashAggCounts[ai]
 		if pc.agg == aggCount {
 			for row := range outRows {
-				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: counts[order[row]]}
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: counts[order[start+row]]}
 			}
 			continue
 		}
 		vals := gs.hashAggVals[ai]
 		t := types[spec.colValIdx[ci]]
 		for row := range outRows {
-			sl := order[row]
+			sl := order[start+row]
 			cnt := counts[sl]
 			if cnt == 0 {
 				cells[row] = nullCell()
@@ -402,6 +577,9 @@ func (p *plan) emitVCSBGroupMultiAgg(
 		}
 	}
 	r.RowCount = outRows
+	if postOrdered {
+		e.Workspace.setColumnarGroupOrdered(p)
+	}
 	return true, nil
 }
 
@@ -437,7 +615,7 @@ func (p *plan) runVCSBDenseGroupMultiAgg(
 	}
 
 	order := gs.order[:0]
-	desc := len(p.order) == 1 && p.order[0].dir.descending()
+	desc := len(p.groupPostOrder) == 0 && len(p.order) == 1 && p.order[0].dir.descending() && spec.groupDictViews[0] == nil
 	checkAll := spec.presenceSlot < 0
 	var pres []uint64
 	if !checkAll {
@@ -559,7 +737,18 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	if !p.matchColumnarGroupMultiAgg() {
 		return false, nil
 	}
-	if p.hasLimit && p.limit == 0 {
+	if len(p.groupPostOrder) > 0 && p.groupPostHasLimit && p.groupPostLimit == 0 {
+		r := &e.Result
+		if err := r.prepare(p, 0); err != nil {
+			return true, err
+		}
+		r.applyGroupPostHeaders(p.groupPostHeaders)
+		r.RowCount = 0
+		e.Workspace.setColumnarGroupOrdered(p)
+		e.finishFileColumnarStats(stats, 1, len(projCols), 0, 0, 0)
+		return true, nil
+	}
+	if len(p.groupPostOrder) == 0 && p.hasLimit && p.limit == 0 {
 		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
@@ -578,7 +767,8 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	if p.where != nil && !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
 		return false, nil
 	}
-	if !collectVCSBGroupMultiAggCols(p, sc, projCols, s, &nCols, &spec) {
+	nWhereCols := nCols
+	if !collectVCSBGroupMultiAggCols(p, sc, projCols, s, &nCols, nWhereCols, &spec) {
 		return false, nil
 	}
 	if !resolveVCSBPhysCols(s.slots[:nCols], projCols, physBuf[:nCols]) {
@@ -589,14 +779,18 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 		return false, nil
 	}
 	defer releaseVCSBCols(cols[:nCols])
-	if !bindVCSBCachedCols(s, cols[:nCols]) {
+	if !bindVCSBCachedGroupCols(p, s, cols[:nCols], &spec) {
 		return false, nil
 	}
 	anyAggNulls, ok := validateVCSBGroupMultiAggCols(p, &spec, s.types[:nCols], cols[:nCols])
 	if !ok {
 		return false, nil
 	}
-	s.in.RowCount = vcsbColRowCount(cols[0], s.types[0])
+	if s.types[0] == columnbatch.TypeFloat64 {
+		s.in.RowCount = len(s.in.F64Cols[0])
+	} else {
+		s.in.RowCount = len(s.in.Cols[0])
+	}
 	if s.in.RowCount == 0 {
 		return false, nil
 	}
@@ -613,11 +807,27 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	if !buildVCSBGroupAggSpecs(p, &b, &spec, s.types[:nCols], aggSpecs[:]) {
 		return false, nil
 	}
+	if len(b.nodes) == 0 {
+		// vibeexpr.Verify requires at least one IR node even for unfiltered
+		// COUNT(*)-only GROUP BY queries; emit one unreferenced ColRef(0).
+		if _, ok := b.push(exprjit.ColRef(0)); !ok {
+			return false, nil
+		}
+	}
 
 	useDense := false
 	denseLimit := 0
 	if spec.nGroupCols == 1 {
-		if maxKey, ok := scanDenseGroupBound(cols[spec.groupColIdx[0]].vals, vcsbDenseGroupCap); ok {
+		var maxKey int
+		var denseOK bool
+		if views := spec.groupDictViews[0]; views != nil {
+			if len(views) > 0 && len(views) <= vcsbDenseGroupCap {
+				maxKey, denseOK = len(views)-1, true
+			}
+		} else {
+			maxKey, denseOK = scanDenseGroupBound(cols[spec.groupColIdx[0]].vals, vcsbDenseGroupCap)
+		}
+		if denseOK {
 			if !anyAggNulls || spec.presenceSlot >= 0 {
 				useDense, denseLimit = true, maxKey+1
 			} else if spec.nAggs < exprjit.MaxAggs {

@@ -1,6 +1,8 @@
 package query
 
 import (
+	"bytes"
+	"cmp"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -12,28 +14,35 @@ import (
 )
 
 const (
-	vcsbCacheSlots      = 8
-	vcsbCacheMaxRows    = 262144
-	vcsbDenseGroupCap   = 1024
-	vcsbMaxStrArenaSize = 16 << 20
+	vcsbCacheSlots           = 8
+	vcsbCacheMaxRows         = 262144
+	vcsbDenseGroupCap        = 1024
+	vcsbMaxStrArenaSize      = 16 << 20
+	vcsbGroupDictMaxDistinct = 65536
 )
 
 type vcsbCachedCol struct {
-	ref      atomic.Int64
-	physCol  int
-	colType  columnbatch.ColType
-	valsOff  *exprjit.OffHeapInt64Slice
-	f64Off   *exprjit.OffHeapFloat64Slice
-	nullsOff *exprjit.OffHeapUint64Slice
-	vals     []int64
-	f64      []float64
-	strViews []exprjit.StringView16
-	strArena []byte
-	nulls    []uint64
-	hasNulls bool
-	safeSum  bool
-	hasNaN   bool
-	hasInf   bool
+	ref          atomic.Int64
+	physCol      int
+	colType      columnbatch.ColType
+	valsOff      *exprjit.OffHeapInt64Slice
+	f64Off       *exprjit.OffHeapFloat64Slice
+	nullsOff     *exprjit.OffHeapUint64Slice
+	vals         []int64
+	f64          []float64
+	strViews     []exprjit.StringView16
+	strArena     []byte
+	nulls        []uint64
+	hasNulls     bool
+	safeSum      bool
+	hasNaN       bool
+	hasInf       bool
+	dictOnce     sync.Once
+	dictCodesOff *exprjit.OffHeapInt64Slice
+	dictCodes    []int64
+	dictViews    []exprjit.StringView16
+	dictOK       bool
+	dictTooHigh  bool
 }
 
 func (c *vcsbCachedCol) retain() {
@@ -46,14 +55,148 @@ func (c *vcsbCachedCol) release() {
 	if c != nil && c.ref.Add(-1) == 0 {
 		if c.valsOff != nil {
 			c.valsOff.Release()
+			c.valsOff = nil
 		}
 		if c.f64Off != nil {
 			c.f64Off.Release()
+			c.f64Off = nil
 		}
 		if c.nullsOff != nil {
 			c.nullsOff.Release()
+			c.nullsOff = nil
 		}
+		if c.dictCodesOff != nil {
+			c.dictCodesOff.Release()
+			c.dictCodesOff = nil
+		}
+		c.dictCodes = nil
+		c.dictViews = nil
+		c.dictOK = false
 	}
+}
+
+func vcsbStrViewBytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.StringView16MaxInline]byte) []byte {
+	n := int(sv.Len)
+	if n > exprjit.StringView16MaxInline {
+		off := int(sv.Tail)
+		return arena[off : off+n]
+	}
+	if n > 0 {
+		buf[0] = byte(sv.Prefix >> 24)
+	}
+	if n > 1 {
+		buf[1] = byte(sv.Prefix >> 16)
+	}
+	if n > 2 {
+		buf[2] = byte(sv.Prefix >> 8)
+	}
+	if n > 3 {
+		buf[3] = byte(sv.Prefix)
+	}
+	for i := 4; i < n; i++ {
+		buf[i] = byte(sv.Tail >> uint((11-i)*8))
+	}
+	return buf[:n]
+}
+
+func vcsbStrViewCompare(a, b exprjit.StringView16, arena []byte) int {
+	if a.Prefix != b.Prefix {
+		return cmp.Compare(a.Prefix, b.Prefix)
+	}
+	if a.Len <= exprjit.StringView16MaxInline && b.Len <= exprjit.StringView16MaxInline {
+		if a.Tail != b.Tail {
+			return cmp.Compare(a.Tail, b.Tail)
+		}
+		return cmp.Compare(a.Len, b.Len)
+	}
+	var bufA, bufB [exprjit.StringView16MaxInline]byte
+	return bytes.Compare(vcsbStrViewBytes(a, arena, &bufA), vcsbStrViewBytes(b, arena, &bufB))
+}
+
+func (c *vcsbCachedCol) ensureGroupDict() (codes []int64, views []exprjit.StringView16, ok bool) {
+	if c == nil || c.colType != columnbatch.TypeBytes || c.hasNulls || len(c.strViews) == 0 {
+		return nil, nil, false
+	}
+	c.dictOnce.Do(func() {
+		c.buildGroupDict()
+	})
+	if !c.dictOK || c.dictTooHigh {
+		return nil, nil, false
+	}
+	return c.dictCodes, c.dictViews, true
+}
+
+func (c *vcsbCachedCol) buildGroupDict() {
+	n := len(c.strViews)
+	if n == 0 || c.hasNulls {
+		return
+	}
+	var codesOff *exprjit.OffHeapInt64Slice
+	var codes []int64
+	if oh, err := exprjit.NewOffHeapInt64Slice(nil, n); err == nil {
+		_ = oh.SetLen(n)
+		codesOff, codes = oh, oh.Data()
+	} else {
+		codes = make([]int64, n)
+	}
+	var inlineMap map[exprjit.StringView16]int64
+	var oolMap map[string]int64
+	views := make([]exprjit.StringView16, 0, min(n, 64))
+	arena := c.strArena
+	for r, sv := range c.strViews {
+		if sv.Len <= exprjit.StringView16MaxInline {
+			if inlineMap == nil {
+				inlineMap = make(map[exprjit.StringView16]int64, min(n, 64))
+			}
+			if code, exists := inlineMap[sv]; exists {
+				codes[r] = code
+				continue
+			}
+			if len(views) >= vcsbGroupDictMaxDistinct {
+				if codesOff != nil {
+					codesOff.Release()
+				}
+				c.dictTooHigh = true
+				return
+			}
+			code := int64(len(views))
+			inlineMap[sv] = code
+			views = append(views, sv)
+			codes[r] = code
+			continue
+		}
+		if oolMap == nil {
+			oolMap = make(map[string]int64, min(n, 64))
+		}
+		off := uint64(sv.Tail)
+		end := off + uint64(sv.Len)
+		if end > uint64(len(arena)) {
+			if codesOff != nil {
+				codesOff.Release()
+			}
+			return
+		}
+		raw := arena[off:end]
+		if code, exists := oolMap[string(raw)]; exists {
+			codes[r] = code
+			continue
+		}
+		if len(views) >= vcsbGroupDictMaxDistinct {
+			if codesOff != nil {
+				codesOff.Release()
+			}
+			c.dictTooHigh = true
+			return
+		}
+		code := int64(len(views))
+		oolMap[string(raw)] = code
+		views = append(views, sv)
+		codes[r] = code
+	}
+	c.dictCodesOff = codesOff
+	c.dictCodes = codes
+	c.dictViews = views
+	c.dictOK = true
 }
 
 func releaseVCSBCols(cols []*vcsbCachedCol) {
