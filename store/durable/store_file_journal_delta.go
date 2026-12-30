@@ -263,14 +263,6 @@ func (c *Table) bufferedJournalDeltaPhysicalDrainReason(
 	return reason
 }
 
-// bufferedJournalDeltaPhysicalDrainNeeded is the boolean form used by callers
-// and tests that do not need to distinguish finite staging from journal room.
-func (c *Table) bufferedJournalDeltaPhysicalDrainNeeded(
-	pendingBytes int,
-) bool {
-	return c.bufferedJournalDeltaPhysicalDrainReason(pendingBytes) != 0
-}
-
 // drainBufferedJournalDeltaResourcesLocked releases an older staged root when
 // finite committer/cache resources are the only reason the current logical cut
 // cannot remain journal-only. The caller restarts delta planning after success:

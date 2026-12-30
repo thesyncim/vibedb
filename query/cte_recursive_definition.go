@@ -79,21 +79,6 @@ func publishRecursiveDefinition(definition *statementCTE, descriptor *RecursiveC
 	return prepared, nil
 }
 
-func (term *RecursiveCTEStatementTerm) rangeFits(bound int) bool {
-	if term == nil || term.statement == nil || term.paramBase < 0 || bound < 0 || term.paramBase > bound {
-		return false
-	}
-	return term.statement.NumParams() <= bound-term.paramBase
-}
-
-func (left *RecursiveCTEStatementTerm) rangesOverlap(right *RecursiveCTEStatementTerm) bool {
-	leftParams, rightParams := left.statement.NumParams(), right.statement.NumParams()
-	if leftParams == 0 || rightParams == 0 {
-		return false
-	}
-	return left.paramBase < right.paramBase+rightParams && right.paramBase < left.paramBase+leftParams
-}
-
 func (d *statementRecursiveDefinition) materializeInto(parent *Exec, source Source, consumer *Statement, frame *statementFrame, destination *relationSpool, resource string) (charge int64, err error) {
 	if d == nil || d.definition == nil || d.descriptor == nil ||
 		d.definition.recursiveDefinition != d || d.definition.references != d.references ||

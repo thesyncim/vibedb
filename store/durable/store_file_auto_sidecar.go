@@ -260,24 +260,6 @@ func (c *Table) drainAutoSidecarWorker(flushPending bool) {
 	<-doneCh
 }
 
-// waitAutoSidecarIdle waits for any currently queued/running async refresh to
-// settle (used by tests verifying asynchronous Flush refresh).
-func (c *Table) waitAutoSidecarIdle() {
-	if c == nil {
-		return
-	}
-	v, ok := autoSidecarWorkers.Load(c)
-	if !ok {
-		return
-	}
-	w := v.(*autoSidecarWorker)
-	w.mu.Lock()
-	for w.started && !w.closing && (w.dirty || w.running) {
-		w.idle.Wait()
-	}
-	w.mu.Unlock()
-}
-
 // AutoSidecarBundle returns the wait-free RCU-published SidecarBundle currently
 
 // SetAttachedBSI stores an opaque snapshot-pinned BSI bundle on c (wait-free

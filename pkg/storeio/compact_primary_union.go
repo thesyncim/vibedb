@@ -1,8 +1,6 @@
 package storeio
 
 import (
-	"errors"
-
 	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
@@ -93,18 +91,6 @@ func (u *compactPrimaryUnionView) nextKey(keyCursor int) (quoted []byte, next in
 
 func (u *compactPrimaryUnionView) denseOrdinal(row, varIdx int) int {
 	return u.inner.DenseOrdinal(row, varIdx)
-}
-
-func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) error {
-	raw, ok := v.shapeRawSlice(shape)
-	if !ok {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	err := compactprimary.ValidateUnionShape(raw, expectedRows, v.payload[11], v.dict.rawTableDict())
-	if errors.Is(err, compactprimary.ErrCorrupt) && !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
-		return errors.Join(ErrCommonPrimaryLeafCorrupt, err)
-	}
-	return err
 }
 
 func (kv *unionKVView) rowRange(row int) (start, count int, ok bool) {

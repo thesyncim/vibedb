@@ -369,19 +369,6 @@ func (c *conn) bindPointPredicateKeys(
 	return c.pointKeys, nil
 }
 
-// primaryScalarKey is the one storage-key encoding used by both document
-// derivation and point predicates. orderedkey's type tags keep strings, bools,
-// and numbers disjoint, and its exact-decimal encoding makes 1, 1.0, and 1e0
-// identify one row without a float64 conversion or a decode-after-encode pass.
-func primaryScalarKey(value any) (string, error) {
-	var scratch [128]byte
-	key, err := appendPrimaryScalarKey(scratch[:0], value)
-	if err != nil {
-		return "", err
-	}
-	return string(key), nil
-}
-
 func boundedPrimaryScalarKey(
 	value any,
 	maxKeyBytes int,

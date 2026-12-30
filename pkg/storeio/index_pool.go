@@ -25,12 +25,6 @@ type indexPool struct {
 	available atomic.Int64
 }
 
-func newIndexPool(count int) *indexPool {
-	p := &indexPool{}
-	initIndexPool(p, count)
-	return p
-}
-
 func initIndexPool(p *indexPool, count int) {
 	if count <= len(p.inline) {
 		p.indexes = p.inline[:count]

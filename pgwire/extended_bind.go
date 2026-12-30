@@ -302,18 +302,6 @@ const (
 	oidUnknown = 705
 )
 
-func bindParameter(
-	raw []byte,
-	format int16,
-	oid int32,
-	role sqldriver.ParamKind,
-	inferred sqldriver.ParamType,
-	slot *boundValueSlot,
-	decodeStore *[]byte,
-) (any, error) {
-	return bindParameterWithJSONContainer(raw, format, oid, role, inferred, false, slot, decodeStore)
-}
-
 func bindParameterWithJSONContainer(
 	raw []byte,
 	format int16,

@@ -537,10 +537,6 @@ func sqlNullLiteralForCTEColumn(tsKind sqlast.TimestampTypeKind) string {
 	}
 }
 
-func sqlLiteralForCTEValue(v sqldriver.Value) string {
-	return sqlLiteralForCTEValueTyped(v, sqlast.TimestampTypeNone)
-}
-
 func sqlLiteralForCTEValueTyped(v sqldriver.Value, tsKind sqlast.TimestampTypeKind) string {
 	if v == nil {
 		return sqlNullLiteralForCTEColumn(tsKind)

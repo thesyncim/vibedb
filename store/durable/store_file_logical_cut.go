@@ -93,18 +93,6 @@ func (c *Table) packedLogicalCutEnabled() bool {
 		!c.packedLogicalCutDisabled.Load()
 }
 
-func (c *Table) logicalViewOf(
-	state *fileStoreState, cut uint64,
-) (fileLogicalView, bool) {
-	if state == nil {
-		return fileLogicalView{}, true
-	}
-	if !c.packedLogicalCutEnabled() {
-		return state.physicalView(), true
-	}
-	return state.logicalViewOfPacked(cut)
-}
-
 func (s *fileStoreState) physicalView() fileLogicalView {
 	if s == nil {
 		return fileLogicalView{}

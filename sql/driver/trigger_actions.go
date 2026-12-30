@@ -461,13 +461,6 @@ func rewriteTriggerRowInto(dst []byte, m *tableMeta, doc []byte, update bool, ma
 func (m *tableMeta) rewriteTriggerRow(doc []byte, update bool, maxBytes int) ([]byte, error) {
 	return rewriteTriggerRowInto(nil, m, doc, update, maxBytes)
 }
-func (m *tableMeta) fireAfterTriggers(doc []byte, update bool, emit triggerEmitter) error {
-	event := ast.TriggerInsert
-	if update {
-		event = ast.TriggerUpdate
-	}
-	return m.fireAfterImages(doc, nil, event, emit)
-}
 
 // HasRowActions reports whether the statement needs the transactional row
 // hooks in addition to the generic constraint checker.

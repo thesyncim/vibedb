@@ -164,14 +164,6 @@ func buildSequenceCatalogTable(
 	}
 }
 
-func buildVirtualCatalogRows(
-	tableName, database, user string,
-	tables []sqldriver.TableInfo,
-	views []sqldriver.ViewInfo,
-) ([]column, fixedRows) {
-	return buildVirtualCatalogRowsWithMeta(tableName, database, user, tables, views, nil)
-}
-
 func buildVirtualCatalogRowsWithMeta(
 	tableName, database, user string,
 	tables []sqldriver.TableInfo,

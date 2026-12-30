@@ -502,10 +502,6 @@ func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compact
 func (s *compactStreamScratch) encodeFront(slot int, values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeFront(slot, values))
 }
-func (s *compactStreamScratch) encodePrefixIntShape(slot int, values [][]byte, ranks []uint16, leafRows int) (compactStreamEncoding, bool) {
-	enc, ok := s.syncInner().EncodePrefixIntShape(slot, values, ranks, leafRows)
-	return compactStreamEncodingFromCodec(enc), ok
-}
 func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().FinishDictionary(values))
 }
@@ -555,10 +551,6 @@ func newCompactSeqState(next int) compactStreamSequentialState {
 func (s *compactStreamSequentialState) appendArithmeticPrefixKey(dst []byte, v *compactStreamView, row int) ([]byte, bool) {
 	cv := v.toCodec()
 	return s.inner.AppendArithmeticPrefixKey(dst, &cv, row)
-}
-func (s *compactStreamSequentialState) appendDictionary(dst []byte, v *compactStreamView, row int, bounds []uint16) ([]byte, bool) {
-	cv := v.toCodec()
-	return s.inner.AppendDictionary(dst, &cv, row, bounds)
 }
 func (s *compactStreamSequentialState) appendFrontKey(dst []byte, v *compactStreamView, row int, previous []byte) ([]byte, bool) {
 	cv := v.toCodec()

@@ -1405,7 +1405,8 @@ func TestCompactPrimaryScanDecoderDictionaryPlanBounds(t *testing.T) {
 			// 96 after narrowing count, dictCount, and encoded to int32 (0 B pad).
 			{"stream view", unsafe.Sizeof(compactStreamView{}), 96},
 			{"stream plan", unsafe.Sizeof(compactPrimaryScanStream{}), 4},
-			{"scan decoder", size, 49_640},
+			// 53_768 delegating compactStreamSequentialState to compactstream.SeqState (down from 55_840 pre-#2743).
+			{"scan decoder", size, 53_768},
 			{"fixed hole", unsafe.Sizeof(scanSkeletonHole{}), 56},
 			{"fast scan", unsafe.Sizeof(CompactPrimaryScanFast{}), 124_544},
 		} {
@@ -1414,8 +1415,8 @@ func TestCompactPrimaryScanDecoderDictionaryPlanBounds(t *testing.T) {
 			}
 		}
 	}
-	if size > 49<<10 {
-		t.Fatalf("scan decoder bytes=%d exceed bounded 49 KiB footprint", size)
+	if size > 53<<10 {
+		t.Fatalf("scan decoder bytes=%d exceed bounded 53 KiB footprint", size)
 	}
 	for _, high := range []bool{false, true} {
 		rows := 4096

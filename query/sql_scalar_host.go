@@ -874,38 +874,6 @@ func cachedPGRegexp(pat, flags string) (*regexp.Regexp, error) {
 	}
 	return cr.Regexp(), nil
 }
-
-func appendLower(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
-	var qi qcell.IntermediateBudget
-	var qCharge int64
-	out, err := sqlscalar.AppendLower(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
-	if qCharge != 0 && intermediate != nil {
-		if rErr := intermediate.reserve("scalar lower", qCharge); rErr != nil {
-			return "", rErr
-		}
-		*charge = saturatedBytes(*charge, qCharge)
-	}
-	return out, mapWindowErr(err)
-}
-
-func appendUpper(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
-	var qi qcell.IntermediateBudget
-	var qCharge int64
-	out, err := sqlscalar.AppendUpper(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
-	if qCharge != 0 && intermediate != nil {
-		if rErr := intermediate.reserve("scalar upper", qCharge); rErr != nil {
-			return "", rErr
-		}
-		*charge = saturatedBytes(*charge, qCharge)
-	}
-	return out, mapWindowErr(err)
-}
-
-func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
-	var qc qcell.CancelFlag
-	ok, err := sqlscalar.PGInputIsValid(text, target, bindQCancel(&qc, cancel))
-	return ok, mapWindowErr(err)
-}
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""

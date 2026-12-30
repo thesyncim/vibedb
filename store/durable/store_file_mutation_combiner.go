@@ -288,11 +288,6 @@ func (c *Table) submitPrimaryMutation(
 	return created, deleted, err
 }
 
-func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
-	group, _ := c.drainPrimaryMutationGroupLocked(nil)
-	return group
-}
-
 func (c *Table) validatePrimaryMutationPayload(
 	request *primaryMutationRequest,
 ) error {

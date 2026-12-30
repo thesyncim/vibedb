@@ -556,19 +556,6 @@ func validateUniqueIndexesWithSnapshot(
 	return nil
 }
 
-func validateStagedUniqueIndexesAgainstSnapshot(
-	ctx context.Context,
-	state *txTable,
-	indexes []indexMeta,
-	snap *durable.Snapshot,
-	postimages []seedDocument,
-	affectedKeys []string,
-) error {
-	return validateUnbackedUniqueIndexesAgainstSnapshot(
-		ctx, state.incarnation, state.limits.MaxKeyBytes, indexes, snap, postimages, affectedKeys,
-	)
-}
-
 func validateUnbackedUniqueIndexesAgainstSnapshot(
 	ctx context.Context,
 	tbl *table,

@@ -7,12 +7,16 @@ import (
 	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibedb-ext/qcell"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
+	"github.com/thesyncim/vibedb-ext/windowkernel"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/keyhash"
+	"github.com/thesyncim/vibekit/joinbloom"
+	"io"
 	"math"
 	"math/bits"
+	"os"
 	"strconv"
 )
 
@@ -307,4 +311,151 @@ func (owner *Statement) installRecursiveDefinition(definition *statementCTE, des
 		return nil, fmt.Errorf("query: recursive definition %q has no base table: %w", descriptor.name, errStatementRecursiveDefinition)
 	}
 	return publishRecursiveDefinition(definition, descriptor, anchor, recursive, anchor.statement, recursive.statement, baseTable, params)
+}
+
+func (s *spillManager) writer(file *os.File) io.Writer {
+	if s.limit < 0 && s.cancel == nil {
+		return file
+	}
+	return mappedSpillWriter{w: s.ensureManager().Writer(file)}
+}
+
+func (s *spillManager) create(pattern string) (*os.File, error) {
+	if err := s.cancel.err(); err != nil {
+		return nil, err
+	}
+	f, err := s.ensureManager().Create(pattern)
+	s.syncFromManager()
+	return f, mapFilespillErr(err)
+}
+
+func newStatementFrame(options ExecOptions) (*statementFrame, error) {
+	frame := new(statementFrame)
+	if err := frame.begin(options); err != nil {
+		return nil, err
+	}
+	return frame, nil
+}
+
+func parseFastJSONInt64(raw []byte) (int64, bool) {
+	n := len(raw)
+	if n == 0 || (raw[0] == '0' && n > 1) || (raw[0] == '-' && (n == 1 || raw[1] == '0' || n > 19)) || (raw[0] != '-' && n > 18) {
+		return 0, false
+	}
+	return int64Spelling(byteview.String(raw))
+}
+
+func (term *RecursiveCTEStatementTerm) rangeFits(bound int) bool {
+	if term == nil || term.statement == nil || term.paramBase < 0 || bound < 0 || term.paramBase > bound {
+		return false
+	}
+	return term.statement.NumParams() <= bound-term.paramBase
+}
+
+func (left *RecursiveCTEStatementTerm) rangesOverlap(right *RecursiveCTEStatementTerm) bool {
+	leftParams, rightParams := left.statement.NumParams(), right.statement.NumParams()
+	if leftParams == 0 || rightParams == 0 {
+		return false
+	}
+	return left.paramBase < right.paramBase+rightParams && right.paramBase < left.paramBase+leftParams
+}
+
+func appendExtSingleKeyCell(dst []byte, c Cell) []byte {
+	if c.IsNull() {
+		return append(dst, 0)
+	}
+	return appendExtKeyPayload(append(dst, 1), c)
+}
+
+func (input *relationSpool) compareWindowOrderCells(left, right spoolCell, key windowOrderKey) int {
+	return windowkernel.CompareOrderValues(
+		toQScalar(input.scalarOf(left)),
+		toQScalar(input.scalarOf(right)),
+		windowkernel.OrderKey{
+			Column:     key.column,
+			Descending: key.descending,
+			Nulls:      key.nulls,
+		},
+	)
+}
+
+func (r *statementSetSQL) paramRepresentation(index int) OutputRepresentation {
+	if r == nil || index < 0 || index >= len(r.paramTypes) {
+		return OutputJSON
+	}
+	return r.paramTypes[index]
+}
+
+func compareScaledInt64(lm int64, ls int, rm int64, rs int) (int, bool) {
+	if ls == rs {
+		return cmp.Compare(lm, rm), true
+	}
+	if ls < rs {
+		p := compactDecPow10[rs-ls]
+		limit := math.MaxInt64 / p
+		if lm > limit || lm < -limit {
+			return 0, false
+		}
+		return cmp.Compare(lm*p, rm), true
+	}
+	p := compactDecPow10[ls-rs]
+	limit := math.MaxInt64 / p
+	if rm > limit || rm < -limit {
+		return 0, false
+	}
+	return cmp.Compare(lm, rm*p), true
+}
+
+func (s *relationSpool) stringBytesOf(c spoolCell) []byte {
+	if c.flags&spoolFlagSameSval != 0 && c.rawLen >= 2 {
+		raw := s.sliceAt(c.slabID, c.rawOff, c.rawLen)
+		return raw[1 : len(raw)-1]
+	}
+	if c.ival >= 0 {
+		sp := s.extStrings[c.ival]
+		return s.sliceAt(sp.slabID, sp.off, sp.length)
+	}
+	return nil
+}
+
+func appendLower(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
+	var qi qcell.IntermediateBudget
+	var qCharge int64
+	out, err := sqlscalar.AppendLower(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
+	if qCharge != 0 && intermediate != nil {
+		if rErr := intermediate.reserve("scalar lower", qCharge); rErr != nil {
+			return "", rErr
+		}
+		*charge = saturatedBytes(*charge, qCharge)
+	}
+	return out, mapWindowErr(err)
+}
+
+func appendUpper(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
+	var qi qcell.IntermediateBudget
+	var qCharge int64
+	out, err := sqlscalar.AppendUpper(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
+	if qCharge != 0 && intermediate != nil {
+		if rErr := intermediate.reserve("scalar upper", qCharge); rErr != nil {
+			return "", rErr
+		}
+		*charge = saturatedBytes(*charge, qCharge)
+	}
+	return out, mapWindowErr(err)
+}
+
+func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
+	var qc qcell.CancelFlag
+	ok, err := sqlscalar.PGInputIsValid(text, target, bindQCancel(&qc, cancel))
+	return ok, mapWindowErr(err)
+}
+
+func (b *joinBloom) admitsBatch(hashes []uint64, admitted []bool, pr *joinProbe) int {
+	var t joinbloom.ProbeTallies
+	hits := b.filter.AdmitsBatch(hashes, admitted, &t)
+	if pr != nil {
+		pr.tested += t.Tested
+		pr.admitted += t.Admitted
+	}
+	return hits
 }

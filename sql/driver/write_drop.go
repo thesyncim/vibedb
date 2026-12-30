@@ -10,19 +10,6 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// dropTableLockedContext publishes the namespace removal before attempting
-// physical cleanup. That ordering is the essential durability rule: a crash
-// after the catalog rename may leave an unreachable table file, but a crash
-// after deleting the file must never leave the catalog claiming the table
-// still exists. Existing snapshots are retained in retired until their
-// table can close, so DROP remains safe with cursors that outlive it.
-func (d *database) dropTableLockedContext(
-	ctx context.Context,
-	statement *query.DMLStatement,
-) (sqldriver.Result, error) {
-	return d.dropTableLockedContextJob(ctx, statement, 0)
-}
-
 func (d *database) prepareDropTableRetireLocked(name string, t *table, kind string) (retire, detached bool, err error) {
 	retire = t.collection != nil || t.file != nil
 	if retire {

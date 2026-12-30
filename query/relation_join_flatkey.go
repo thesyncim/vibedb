@@ -156,14 +156,6 @@ func findFlatObjectKeyLastWins(raw []byte, key string) (resolved []byte, found b
 	}
 }
 
-func parseFastJSONInt64(raw []byte) (int64, bool) {
-	n := len(raw)
-	if n == 0 || (raw[0] == '0' && n > 1) || (raw[0] == '-' && (n == 1 || raw[1] == '0' || n > 19)) || (raw[0] != '-' && n > 18) {
-		return 0, false
-	}
-	return int64Spelling(byteview.String(raw))
-}
-
 const (
 	relationJoinHashInit uint64 = 0x9e3779b97f4a7c15
 	relationJoinHashMix  uint64 = 0x517cc1b727220a95

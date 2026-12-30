@@ -189,14 +189,6 @@ func buildCatalogShapes() []catalogShape {
 	}
 }
 
-// recognizeCatalogQuery matches one failed statement against every shape.
-// It runs only after a parse failure, so its cost is one walk of a small
-// table on a path that has already lost; it allocates nothing on a miss.
-func recognizeCatalogQuery(text string) (*catalogShape, string, bool) {
-	shape, capture, ok, _ := recognizeCatalogQueryCancelable(text, nil)
-	return shape, capture, ok
-}
-
 func recognizeCatalogQueryCancelable(
 	text string,
 	check func() error,

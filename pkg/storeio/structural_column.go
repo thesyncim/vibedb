@@ -330,27 +330,6 @@ var (
 	fsstNextEscapeImpl          = structuralfsst.NextEscape
 )
 
-// tryEncodeStructuralVRT1 delegates VRT1 byte-plane transposition encoding to
-// github.com/thesyncim/vibecodec/structural.TryEncodeVRT1.
-func (s *compactStreamScratch) tryEncodeStructuralVRT1(values [][]byte, limit int) (compactStreamEncoding, bool) {
-	if s.structural == nil {
-		s.structural = new(StructuralScratch)
-	}
-	dst, rows, ok := structural.TryEncodeVRT1(
-		s.structuralBuf[:0], values, limit, s.skipFSST, &s.structural.inner, s.structuralRows,
-	)
-	s.structuralBuf = dst
-	s.structuralRows = rows
-	if !ok {
-		return compactStreamEncoding{}, false
-	}
-	return compactStreamEncoding{
-		kind:  compactStreamStructural,
-		count: len(values),
-		data:  dst,
-	}, true
-}
-
 // TimestampNanos delegates to github.com/thesyncim/vibecodec/structural.
 func (c *StructuralColumn) TimestampNanos(row int) (int64, error) {
 	n, err := c.inner.TimestampNanos(row)

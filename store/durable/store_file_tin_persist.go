@@ -461,19 +461,6 @@ func (c *Table) openTinBaseWithOptions(
 	return build.seal(c.tinBases.adopt(f, "")), nil
 }
 
-// openTinSnapshotBuild opens a streaming "vdbT" sidecar file without
-// hydrating any posting lists into Go heap, verifying both the sidecar
-// metadata CRC32C and every embedded "tinF" stream's full-file CRC32C. The
-// caller owns the returned *os.File; openTinBase hands it to the
-// reference-counted build.
-func openTinSnapshotBuild(
-	path string,
-	expectedStoreID [16]byte,
-	expectedPaths []tinDefSpec,
-) (*tinSnapshotBuild, *os.File, error) {
-	return openTinSnapshotBuildWithOptions(path, expectedStoreID, expectedPaths, tin.OpenSealedOptions{})
-}
-
 // openTinSnapshotBuildWithOptions opens a streaming "vdbT" sidecar file with
 // explicit SealedReader open options. Sidecar metadata CRC32C, StoreID,
 // generation, path specs, ordinal tables, and stream bounds are always

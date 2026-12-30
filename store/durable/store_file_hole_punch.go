@@ -153,13 +153,3 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	}
 	return current, nil
 }
-
-// punchFileStoreExtent performs at most one successful deallocation operation
-// for one durable free identity.
-func (c *Table) punchFileStoreExtent(extent storeio.FreeExtent) bool {
-	if c == nil || c.holePunchDisabled {
-		return false
-	}
-	c.holePunchScheduler.SetPunchFunc(c.holePunch)
-	return c.holePunchScheduler.PunchExtent(c.file, extent)
-}

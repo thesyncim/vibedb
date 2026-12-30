@@ -50,17 +50,6 @@ func (v *CompactPrimaryStripeView) projectionVCCFieldAt(
 	return compactprimary.ProjectionVCCFieldAt(view, row, vcc, valueScratch, field)
 }
 
-// compactProjectionStreamAt resolves one scalar hole in a compact shape.
-func compactProjectionStreamAt(
-	entry compactPrimaryShapeView, hole, leafRows int,
-) (compactStreamView, bool) {
-	stream, ok := compactprimary.ProjectionStreamAt(entry.toCodec(), hole, leafRows)
-	if !ok {
-		return compactStreamView{}, false
-	}
-	return compactStreamViewFromCodec(stream, entry.dict), true
-}
-
 // prepareProjectionShape resolves all requested paths and records their
 // compact streams before a row callback can publish a result.
 func (v *CompactPrimaryStripeView) prepareProjectionShape(

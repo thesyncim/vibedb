@@ -48,14 +48,6 @@ func newStmtStatsRegistry(maxEntries int) *stmtStatsRegistry {
 	return &stmtStatsRegistry{reg: reg}
 }
 
-func normalizeSQLForStats(dst []byte, raw string) (int64, []byte) {
-	return pgstat.NormalizeSQL(dst, raw)
-}
-
-func hashNormalizedSQL(raw string) (int64, bool) {
-	return pgstat.HashNormalizedSQL(raw)
-}
-
 func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Duration, rows int64) {
 	if r == nil || r.reg == nil {
 		return

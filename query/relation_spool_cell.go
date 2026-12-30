@@ -2,8 +2,6 @@ package query
 
 import (
 	"bytes"
-	"cmp"
-	"math"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -289,38 +287,6 @@ func packCompactDecimal(raw []byte) (int64, bool) {
 		m = -m
 	}
 	return (m << 4) | int64(scale), true
-}
-
-func compareScaledInt64(lm int64, ls int, rm int64, rs int) (int, bool) {
-	if ls == rs {
-		return cmp.Compare(lm, rm), true
-	}
-	if ls < rs {
-		p := compactDecPow10[rs-ls]
-		limit := math.MaxInt64 / p
-		if lm > limit || lm < -limit {
-			return 0, false
-		}
-		return cmp.Compare(lm*p, rm), true
-	}
-	p := compactDecPow10[ls-rs]
-	limit := math.MaxInt64 / p
-	if rm > limit || rm < -limit {
-		return 0, false
-	}
-	return cmp.Compare(lm, rm*p), true
-}
-
-func (s *relationSpool) stringBytesOf(c spoolCell) []byte {
-	if c.flags&spoolFlagSameSval != 0 && c.rawLen >= 2 {
-		raw := s.sliceAt(c.slabID, c.rawOff, c.rawLen)
-		return raw[1 : len(raw)-1]
-	}
-	if c.ival >= 0 {
-		sp := s.extStrings[c.ival]
-		return s.sliceAt(sp.slabID, sp.off, sp.length)
-	}
-	return nil
 }
 
 // ownedBytesOf returns the exact planned byte payload required to copy c into

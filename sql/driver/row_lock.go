@@ -183,13 +183,6 @@ func (rl *rowLockTable) getOrCreateSlotLocked(keyBytes []byte) (uint32, *rowLock
 	return slot, &rl.slots[slot]
 }
 
-func (rl *rowLockTable) lenLocked() int {
-	if rl.index == nil {
-		return 0
-	}
-	return rl.index.Len()
-}
-
 func (rl *rowLockTable) reclaimSlotLocked(keyBytes []byte, slot uint32) {
 	rl.index.Delete(keyBytes)
 	e := &rl.slots[slot]

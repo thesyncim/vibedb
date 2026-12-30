@@ -163,23 +163,6 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 	return true, nil
 }
 
-// drainLeaf drains [startRow, limit) of a zero-overflow compact leaf. On
-// fallback the first unhandled row is still pending. A callback error consumes
-// its row, so a caller can resume at the returned position in either case.
-// When shapeBlock and shapeSeen are non-nil, they are read and kept exact for
-// the returned row (or set to -1 on fallback/error) so mixed overlay scans do
-// not re-scan the restart block on every span.
-func (f *CompactPrimaryScanFast) drainLeaf(
-	d *CompactPrimaryScanDecoder,
-	dst []byte,
-	v *CompactPrimaryStripeView,
-	bucket BucketID,
-	startRow, limit int,
-	fn func(key, value []byte) error,
-) ([]byte, int, bool, error) {
-	return f.drainLeafWithBlock(d, dst, v, bucket, startRow, limit, nil, nil, fn)
-}
-
 func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 	d *CompactPrimaryScanDecoder,
 	dst []byte,

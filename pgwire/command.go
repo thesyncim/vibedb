@@ -100,14 +100,6 @@ func unsupportedStatementReason(upper string) string {
 	}
 }
 
-// classify reports what kind of statement src is, from its leading keyword.
-// The second result is a specific refusal or syntax-error message when one is
-// available.
-func classify(src string) (statementKind, string) {
-	kind, reason, _ := classifyCancelable(src, nil)
-	return kind, reason
-}
-
 func eqUpperASCII(s, upper string) bool { return eqFoldASCIIUpper(s, upper) }
 
 func classifyWord(word string, s *scanner) (statementKind, string) {

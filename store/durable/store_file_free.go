@@ -141,15 +141,6 @@ func (c *Table) restoreFencedExtents(state *fileStoreState, before int) error {
 	return nil
 }
 
-// refreshReusable brings the in-memory free set up to date before a commit
-// begins: it replays the durable log once per open, then folds in whatever the
-// reclaimer can now prove no reader and no recovery root can still reach.
-func (c *Table) refreshReusable(state *fileStoreState) error {
-	return c.refreshReusableFor(
-		state, c.options.maxTransactionPages, c.freeFoldLimit,
-	)
-}
-
 // refreshReusableFor applies the reservation geometry of the operation about
 // to begin. Point mutations neither reserve the batch retirement headroom nor
 // let reclamation dirty more free-image segments than their smaller fold can

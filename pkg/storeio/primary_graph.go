@@ -502,18 +502,6 @@ type PrimaryGraphLeafSpan struct {
 	Ordinal bool
 }
 
-// planCompactPrimaryLeaves packs records into the largest compact stripe that
-// fits the configured row and extent bounds. There is no fallback format.
-func planCompactPrimaryLeaves(
-	storeID [16]byte,
-	records []PrimaryGraphRecord,
-	maxRows, maxExtent int,
-) ([]primaryLeafPlan, error) {
-	return planCompactPrimaryLeavesSummarized(
-		storeID, records, maxRows, maxExtent, nil,
-	)
-}
-
 func planCompactPrimaryLeavesSummarized(
 	storeID [16]byte,
 	records []PrimaryGraphRecord,

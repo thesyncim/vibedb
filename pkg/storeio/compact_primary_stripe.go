@@ -626,13 +626,6 @@ func (v *CompactPrimaryStripeView) frontLowerBound(key []byte) (int, bool) {
 	return v.frontLowerBoundFast(key, nil)
 }
 
-func (v *CompactPrimaryStripeView) findAlphabetKey(key []byte) (int, bool) {
-	if rank, found, handled := v.findAlphabetKeyFast(key, nil); handled {
-		return rank, found
-	}
-	return v.findRestartKey(key)
-}
-
 func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {
 	k := v.cpKeyIndex()
 	return k.FindRestartKey(key)

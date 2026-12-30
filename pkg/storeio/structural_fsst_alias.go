@@ -98,16 +98,6 @@ func (t *fsstTable) syncFromInner() {
 	}
 }
 
-func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxBytes int, sc *fsstScratch) ([]byte, bool) {
-	if sc == nil {
-		return structuralfsst.EncodeBoundedInto(dst, rows, maxBytes, nil)
-	}
-	sc.inner.SetHintBody(sc.hintBody)
-	out, ok := structuralfsst.EncodeBoundedInto(dst, rows, maxBytes, &sc.inner)
-	sc.inner.SetHintBody(nil)
-	return out, ok
-}
-
 func (d *fsstDecoder) decodedLen(src []byte) int {
 	n := 0
 	for p := 0; p < len(src); {

@@ -654,14 +654,6 @@ func (s *session) execBinaryInlineFrames(in, dst []byte, maxFrames int) ([]byte,
 	return dst, pos
 }
 
-// tryBinaryExecInline executes one complete VDB1 binOpExecInt64 read-only
-// SELECT directly on the reactor goroutine into dst with zero allocations and
-// zero bufio overhead.
-func (s *session) tryBinaryExecInline(in, dst []byte) (out []byte, consumed int, ok bool) {
-	out, consumed = s.execBinaryInlineFrames(in, dst, 1)
-	return out, consumed, consumed > 0
-}
-
 // tryBinaryDMLInline executes one or more back-to-back VDB1 DML frames
 // (binOpExecInt64 for UPDATE/DELETE or binOpExecTypedInsert) directly from raw
 // socket bytes on a detached sticky worker goroutine with zero rxRing,

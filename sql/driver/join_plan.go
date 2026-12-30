@@ -228,17 +228,6 @@ func exprContainsJoin(e *sqlast.Expr) bool {
 	return false
 }
 
-// joinTableNames remains as a test/debug compatibility helper. Execution uses
-// physicalDependency directly so positions are never discarded.
-func joinTableNames(statement *sqlast.SelectStmt) []string {
-	dependencies := selectPhysicalDependencies(statement)
-	names := make([]string, len(dependencies))
-	for i := range dependencies {
-		names[i] = dependencies[i].name
-	}
-	return names
-}
-
 // Memory tables have exact row counts even without ANALYZE. Supplying
 // them lets the planner promote WHERE equalities in a comma join to hash
 // keys before any intermediate rows are built.

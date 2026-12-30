@@ -148,16 +148,6 @@ type shimColumn struct {
 	typ   columnType
 }
 
-// parseFixedSelect recognizes a SELECT with no FROM whose every item is a
-// literal or one of the niladic expressions above, and returns its result.
-//
-// The second result reports whether the statement was one of those. A false
-// means "not mine", not "invalid": the caller hands it to the SQL front end,
-// which is the thing that knows how to reject it accurately.
-func (fn shimFunctions) parseFixedSelect(src string) (fixedResult, bool, error) {
-	return fn.parseFixedSelectCancelable(src, nil)
-}
-
 func (fn shimFunctions) parseFixedSelectCancelable(
 	src string,
 	check func() error,

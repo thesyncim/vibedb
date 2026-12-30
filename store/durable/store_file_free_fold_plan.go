@@ -144,27 +144,6 @@ func (c *Table) planFreeFoldFor(
 	return plan, nil
 }
 
-// planFreeFoldWithRepack preserves the cheap incremental plan when its carried
-// and rebuilt slots fit the segment index, and falls back to one compact
-// whole-image repartition when skew makes that layout exceed the format bound.
-//
-// A half-capacity free set can still occupy nearly every index slot: some
-// segments may be full while many others contain one extent. If the full
-// segments split, carrying the tiny segments verbatim can overflow the index
-// even though repacking the same complete set would use roughly half as many
-// pages. The fallback sets dirty-all before rebuilding the image, which makes
-// loadDirtySegments read every clean nonresident segment. buildFoldImage also
-// re-adds reusable, fenced, and newly retired extents, so compaction cannot
-// silently omit space merely because the incremental plan had carried it.
-func (c *Table) planFreeFoldWithRepack(
-	live []storeio.FreeExtent, bounds storeio.FreeLogBounds,
-	state *fileStoreState,
-) (freeFoldPlan, []storeio.FreeExtent, error) {
-	return c.planFreeFoldWithRepackFor(
-		live, bounds, state, c.freeFoldLimit,
-	)
-}
-
 func (c *Table) planFreeFoldWithRepackFor(
 	live []storeio.FreeExtent, bounds storeio.FreeLogBounds,
 	state *fileStoreState,

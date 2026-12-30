@@ -29,8 +29,8 @@ func (s *scanner) canceledAt(at int) bool {
 	return false
 }
 
-func (s *scanner) skip()                     { s.Skip() }
-func (s *scanner) word() string              { return s.Word() }
+func (s *scanner) skip()                 { s.Skip() }
+func (s *scanner) word() string          { return s.Word() }
 func (s *scanner) parameterName() string { return s.ParameterName() }
 func (s *scanner) parameterNamePart() (string, bool) {
 	if s.Pos < len(s.Src) && s.Src[s.Pos] == '"' {

@@ -279,14 +279,6 @@ func columnarKeysSorted(keys [][]byte) bool {
 	return true
 }
 
-func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
-	if columnarKeysSorted(keys) {
-		return keys, columnarOrder{}
-	}
-	var scratch columnarSortScratch
-	return sortDedupeColumnarKeysWithScratch(keys, &scratch)
-}
-
 func sortDedupeColumnarKeysPooled(keys [][]byte) ([][]byte, columnarOrder, *columnarSortScratch) {
 	if columnarKeysSorted(keys) {
 		return keys, columnarOrder{}, nil

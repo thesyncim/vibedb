@@ -55,19 +55,6 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 	return t.stageKnown(state, key, document, remove, existed)
 }
 
-// applyStagedMutations is the transaction statement's two-phase publication.
-// Resolve every potentially fallible snapshot lookup before changing pending;
-// once that pass succeeds, stageKnown only updates transaction-owned memory.
-func (t *tx) applyStagedMutations(
-	state *txTable,
-	staged []stagedTxMutation,
-) error {
-	if err := t.resolveStagedMutations(state, staged); err != nil {
-		return err
-	}
-	return t.applyResolvedMutations(state, staged)
-}
-
 func (t *tx) resolveStagedMutations(
 	state *txTable,
 	staged []stagedTxMutation,

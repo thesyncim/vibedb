@@ -1,7 +1,6 @@
 package storeio
 
 import (
-
 	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"

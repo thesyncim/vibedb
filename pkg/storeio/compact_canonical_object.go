@@ -23,15 +23,3 @@ func ScanJSONString(src []byte, pos, end int, rejectControl bool) (next int, has
 func SkipJSONValue(src []byte, pos, end int, allowWS bool) int {
 	return compactprimary.SkipJSONValue(src, pos, end, allowWS)
 }
-
-func scanCanonicalObjectMembers(src []byte, out []unionMember) ([]unionMember, bool) {
-	var tmp [32]compactprimary.UnionMember
-	ms, ok := compactprimary.ScanCanonicalObjectMembers(src, tmp[:0])
-	if !ok {
-		return out, false
-	}
-	for _, m := range ms {
-		out = append(out, unionMember{keyStart: m.KeyStart, keyEnd: m.KeyEnd, valStart: m.ValStart, valEnd: m.ValEnd})
-	}
-	return out, true
-}

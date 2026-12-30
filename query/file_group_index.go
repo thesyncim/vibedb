@@ -4,7 +4,6 @@ import (
 	"math"
 	"math/bits"
 	"reflect"
-
 )
 
 const fileGroupIndexInitCap = 64
