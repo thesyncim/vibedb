@@ -231,7 +231,8 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 	}
 
 	for r := range rows {
-		doc := append(w.docBuf[:0], '{')
+		docStart := len(docArena)
+		docArena = append(docArena, '{')
 		var pkBytes []byte
 		var pkInt int64
 		var pkFloat float64
@@ -244,13 +245,13 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			}
 			cb := &cols[cm.inputIdx]
 			if wroteField {
-				doc = append(doc, ',')
+				docArena = append(docArena, ',')
 			}
-			doc = append(doc, cm.quotedKey...)
-			holeStart := len(doc)
+			docArena = append(docArena, cm.quotedKey...)
+			holeStart := len(docArena)
 			wroteField = true
 			if cb.NullCount > 0 && cb.IsNull(r) {
-				doc = append(doc, "null"...)
+				docArena = append(docArena, "null"...)
 				if trackHoles {
 					holeLens = append(holeLens, 4)
 				}
@@ -261,11 +262,11 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				v := cb.Ints[r]
 				if cm.typed.kind == typedFloat4 {
 					var ferr error
-					if doc, ferr = appendStoredFloat4(doc, float64(v), &cm.typed); ferr != nil {
+					if docArena, ferr = appendStoredFloat4(docArena, float64(v), &cm.typed); ferr != nil {
 						return ferr
 					}
 				} else {
-					doc = strconv.AppendInt(doc, v, 10)
+					docArena = strconv.AppendInt(docArena, v, 10)
 				}
 				if cm.isPK {
 					pkInt = v
@@ -274,12 +275,12 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				v := cb.Floats[r]
 				if cm.typed.kind == typedFloat4 {
 					var ferr error
-					if doc, ferr = appendStoredFloat4(doc, v, &cm.typed); ferr != nil {
+					if docArena, ferr = appendStoredFloat4(docArena, v, &cm.typed); ferr != nil {
 						return ferr
 					}
 				} else {
 					var ok bool
-					if doc, ok = appendStoredFloat(doc, v); !ok {
+					if docArena, ok = appendStoredFloat(docArena, v); !ok {
 						return errors.New("non-finite float value is not supported")
 					}
 				}
@@ -288,14 +289,14 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 			case CopyColumnBool:
 				b := cb.Bools[r]
-				doc = strconv.AppendBool(doc, b)
+				docArena = appendJSONBool(docArena, b)
 				if cm.isPK {
 					pkBool = b
 				}
 			case CopyColumnBytes:
 				var rawPK []byte
 				var err error
-				doc, w.valBuf, rawPK, err = appendCopyBytesJSON(doc, w.valBuf, cb.BytesAt(r), &cm.typed, w.now)
+				docArena, w.valBuf, rawPK, err = appendCopyBytesJSON(docArena, w.valBuf, cb.BytesAt(r), &cm.typed, w.now)
 				if err != nil {
 					return err
 				}
@@ -304,7 +305,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 			}
 			if trackHoles {
-				hl := len(doc) - holeStart
+				hl := len(docArena) - holeStart
 				if hl > 0xFFFF {
 					trackHoles = false
 					w.state.copyHoleLensOK = false
@@ -313,16 +314,17 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 			}
 		}
-		doc = append(doc, '}')
-		w.docBuf = doc
-		if w.limits.MaxDocumentBytes > 0 && len(doc) > w.limits.MaxDocumentBytes {
+		docArena = append(docArena, '}')
+		if w.limits.MaxDocumentBytes > 0 && len(docArena)-docStart > w.limits.MaxDocumentBytes {
 			return durable.ErrDocumentTooLarge
 		}
-		kb, err := w.appendEncodedPK(w.keyBuf[:0], pkInt, pkFloat, pkBool, pkBytes)
+		keyStart := len(keyArena)
+		var err error
+		keyArena, err = w.appendEncodedPK(keyArena, pkInt, pkFloat, pkBool, pkBytes)
 		if err != nil {
 			return err
 		}
-		w.keyBuf = kb
+		kb := keyArena[keyStart:]
 
 		if w.hasMaxKey && bytes.Compare(kb, w.maxKey) <= 0 {
 			w.allAscending = false
@@ -350,8 +352,6 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
 			}
 		}
-		keyArena = append(keyArena, kb...)
-		docArena = append(docArena, doc...)
 		keyOffs = append(keyOffs, uint32(len(keyArena)))
 		docOffs = append(docOffs, uint32(len(docArena)))
 	}
@@ -366,18 +366,31 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 	return w.stageBatch(keyArena, docArena, keyOffs, docOffs, holeLens, trackHoles, rows)
 }
 
+func (w *CopyBulkWriter) updateKeyBoundsRow(kb []byte) {
+	if !w.hasMaxKey {
+		w.minKey = append(w.minKey[:0], kb...)
+		w.maxKey = append(w.maxKey[:0], kb...)
+		w.hasMaxKey = true
+	} else if bytes.Compare(kb, w.minKey) < 0 {
+		w.minKey = append(w.minKey[:0], kb...)
+	} else if bytes.Compare(kb, w.maxKey) > 0 {
+		w.maxKey = append(w.maxKey[:0], kb...)
+	}
+}
+
 func (w *CopyBulkWriter) updateKeyBounds(keyArena []byte, keyOffs []uint32, rows int) {
-	for r := range rows {
-		kb := keyArena[keyOffs[r]:keyOffs[r+1]]
-		if !w.hasMaxKey {
-			w.minKey = append(w.minKey[:0], kb...)
-			w.maxKey = append(w.maxKey[:0], kb...)
-			w.hasMaxKey = true
-		} else if bytes.Compare(kb, w.minKey) < 0 {
-			w.minKey = append(w.minKey[:0], kb...)
-		} else if bytes.Compare(kb, w.maxKey) > 0 {
-			w.maxKey = append(w.maxKey[:0], kb...)
+	if rows == 0 {
+		return
+	}
+	if w.batchAsc {
+		w.updateKeyBoundsRow(keyArena[keyOffs[0]:keyOffs[1]])
+		if rows > 1 {
+			w.updateKeyBoundsRow(keyArena[keyOffs[rows-1]:keyOffs[rows]])
 		}
+		return
+	}
+	for r := range rows {
+		w.updateKeyBoundsRow(keyArena[keyOffs[r]:keyOffs[r+1]])
 	}
 }
 

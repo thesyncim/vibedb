@@ -189,13 +189,17 @@ func (c *txConflictClock) recordSeeds(seeds []seedDocument) {
 	c.recordBinary(seedBinaryKeys(seeds))
 }
 
-func (c *txConflictClock) recordTransaction(state *txTable) {
-	// Publication is terminal under db.mu. If this writer is the sole
-	// observer, no other transaction can consult its key history.
+func (c *txConflictClock) finishIfSoleObserver(state *txTable) {
 	if state.conflicts == c && len(c.clock.Active) == 1 && c.clock.Active[state.conflictRevision] == 1 {
 		c.finish(state.conflictRevision)
 		state.conflicts = nil
 	}
+}
+
+func (c *txConflictClock) recordTransaction(state *txTable) {
+	// Publication is terminal under db.mu. If this writer is the sole
+	// observer, no other transaction can consult its key history.
+	c.finishIfSoleObserver(state)
 	if state.writes.count() == 0 {
 		return
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
@@ -581,10 +582,12 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 		return nil, false, nil
 	}
 
-	// Validate assignments and encode scalar values into a stack/scratch buffer.
+	// Validate assignments and encode scalar values into the connection's reusable scratch buffer.
 	var patches [compositePKMaxUpdateAssign]singlePassJSONPatch
-	var valBuf [512]byte
-	vals := valBuf[:0]
+	vals := c.insertKeyRaw[:0]
+	defer func() {
+		c.insertKeyRaw = memlife.ReuseBytes(vals, maxRetainedFlatInsertBuf)
+	}()
 	var valStart [compositePKMaxUpdateAssign]int
 	var valEnd [compositePKMaxUpdateAssign]int
 	var singleIntVal int64

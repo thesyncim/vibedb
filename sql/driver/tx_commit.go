@@ -156,10 +156,7 @@ func (t *tx) Commit() (err error) {
 		bs.owner.bulkStreamActive.Store(false)
 		if err == nil {
 			cc := &dirty[0].table.conflicts
-			if dirty[0].state.conflicts == cc && len(cc.clock.Active) == 1 && cc.clock.Active[dirty[0].state.conflictRevision] == 1 {
-				cc.finish(dirty[0].state.conflictRevision)
-				dirty[0].state.conflicts = nil
-			}
+			cc.finishIfSoleObserver(dirty[0].state)
 			cc.recordWriteIfNoActive()
 			t.conn.db.runTxTableCommitHooksLocked(dirty[0].name, dirty[0].table, dirty[0].state)
 		}
@@ -446,10 +443,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 	if collectionMutationPublished(collection, beforeGeneration, err) {
 		if state.copySlab != nil {
 			cc := &table.conflicts
-			if state.conflicts == cc && len(cc.clock.Active) == 1 && cc.clock.Active[state.conflictRevision] == 1 {
-				cc.finish(state.conflictRevision)
-				state.conflicts = nil
-			}
+			cc.finishIfSoleObserver(state)
 			if !cc.recordWriteIfNoActive() {
 				cc.recordBinary(&copySlabBinaryKeys{slab: state.copySlab})
 			}

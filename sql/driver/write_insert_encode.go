@@ -278,6 +278,101 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 	return dst, nil
 }
 
+// appendFlatValidJSONString validates UTF-8 and appends value as an HTML-safe
+// quoted JSON string to dst in a single scan when value contains no special
+// or non-ASCII bytes.
+func appendFlatValidJSONString(dst []byte, value string) ([]byte, bool) {
+	raw := byteview.Bytes(value)
+	if scanner.IndexHTMLStringSpecial(raw, 0) == len(raw) {
+		dst = append(dst, '"')
+		dst = append(dst, value...)
+		return append(dst, '"'), true
+	}
+	if !utf8.ValidString(value) {
+		return dst, false
+	}
+	return vibejson.AppendStringHTML(dst, value), true
+}
+
+// encodeFlatInsertDocumentDirectInto emits canonical flat INSERT JSON directly
+// into a caller-supplied warm buffer in a single pass, avoiding the capacity
+// pre-pass and vibejson encoder pool. Returns ok=false (with dst restored) on
+// any error or document overflow so the caller takes the full two-pass path
+// with identical error reporting and priority.
+func encodeFlatInsertDocumentDirectInto(
+	dst []byte, ordinals []uint32, insert *sqlast.InsertStmt, row *sqlast.InsertRow,
+	args []any, maxDocumentBytes int, rawValidated bool, meta *tableMeta,
+) ([]byte, bool) {
+	start := len(dst)
+	dst = append(dst, '{')
+	wrote := 0
+	for _, ordinal := range ordinals {
+		op := &row.Values[ordinal]
+		if op.Kind == sqlast.OperandDefault {
+			continue
+		}
+		if wrote != 0 {
+			dst = append(dst, ',')
+		}
+		wrote++
+		colKey := insert.Columns[ordinal].Segments[0].Key
+		dst = appendJSONString(dst, colKey)
+		dst = append(dst, ':')
+		value, err := flatInsertOperand(op, args, meta, colKey)
+		if err != nil {
+			return dst[:start], false
+		}
+		s := classifyFlatScalar(value)
+		switch s.kind {
+		case flatScalarNull:
+			dst = append(dst, "null"...)
+		case flatScalarBool:
+			dst = appendJSONBool(dst, s.num != 0)
+		case flatScalarInt:
+			dst = strconv.AppendInt(dst, s.num, 10)
+		case flatScalarUint:
+			dst = strconv.AppendUint(dst, uint64(s.num), 10)
+		case flatScalarFloat:
+			var ok bool
+			if dst, ok = vibejsonsimd.AppendFloat64(dst, s.f64); !ok {
+				return dst[:start], false
+			}
+		case flatScalarString:
+			var ok bool
+			if dst, ok = appendFlatValidJSONString(dst, s.str); !ok {
+				return dst[:start], false
+			}
+		case flatScalarNumber:
+			raw := byteview.Bytes(s.str)
+			if !vibejson.ValidNumber(raw) {
+				return dst[:start], false
+			}
+			dst = append(dst, raw...)
+		case flatScalarRaw:
+			var raw []byte
+			if rawValidated {
+				raw = s.raw.TrimSpace().Src
+			} else {
+				var ok bool
+				if raw, ok = flatInsertRawValueBytes(s.raw); !ok {
+					return dst[:start], false
+				}
+			}
+			dst = append(dst, raw...)
+		default:
+			return dst[:start], false
+		}
+		if len(dst)-start > maxDocumentBytes {
+			return dst[:start], false
+		}
+	}
+	dst = append(dst, '}')
+	if len(dst)-start > maxDocumentBytes {
+		return dst[:start], false
+	}
+	return dst, true
+}
+
 func encodeFlatInsertDocumentInto(
 	dst []byte, ordinals []uint32, keyJSONBytes uint64, insert *sqlast.InsertStmt, row *sqlast.InsertRow,
 	args []any, maxDocumentBytes int, rawValidated bool, meta *tableMeta,
@@ -287,6 +382,11 @@ func encodeFlatInsertDocumentInto(
 	}
 	if maxDocumentBytes < 0 {
 		return dst, durable.ErrDocumentTooLarge
+	}
+	if dst != nil {
+		if encoded, ok := encodeFlatInsertDocumentDirectInto(dst, ordinals, insert, row, args, maxDocumentBytes, rawValidated, meta); ok {
+			return encoded, nil
+		}
 	}
 	maxBytes := uint64(maxDocumentBytes)
 	encodedBytes := uint64(2)                      // opening and closing object braces

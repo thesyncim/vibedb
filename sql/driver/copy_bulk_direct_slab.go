@@ -144,23 +144,17 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 		}
 	}
 
-	s.pkInts = append(s.pkInts, pkSlice...)
 	batchAllAbove := !s.hasMinMax || bMin > s.maxPK
 	batchAllBelow := s.hasMinMax && bMax < s.minPK
 
-	if !s.hasMinMax {
-		s.minPK, s.maxPK = bMin, bMax
-		s.hasMinMax = true
-		if !batchAsc {
-			s.allAsc = false
-			s.sorted = false
-		} else {
-			s.prevPK = bMax
+	// When all batches arrive in strictly ascending order, PKs live directly
+	// in each chunk's PK column and s.pkInts stays empty (zero duplicate copy
+	// or doubling growth). Out-of-order batches materialize s.pkInts on demand.
+	if !s.allAsc || !batchAllAbove || !batchAsc {
+		if len(s.pkInts) == 0 && s.rows > 0 {
+			s.ensurePKIntsLocked()
 		}
-	} else if batchAllAbove && batchAsc {
-		s.maxPK = bMax
-		s.prevPK = bMax
-	} else {
+		s.pkInts = append(s.pkInts, pkSlice...)
 		s.allAsc = false
 		s.sorted = false
 		if !batchAllAbove && !batchAllBelow {
@@ -170,12 +164,25 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 				return err
 			}
 		}
-		if bMin < s.minPK {
-			s.minPK = bMin
+		if !s.hasMinMax {
+			s.minPK, s.maxPK = bMin, bMax
+			s.hasMinMax = true
+		} else {
+			if bMin < s.minPK {
+				s.minPK = bMin
+			}
+			if bMax > s.maxPK {
+				s.maxPK = bMax
+			}
 		}
-		if bMax > s.maxPK {
+	} else {
+		if !s.hasMinMax {
+			s.minPK, s.maxPK = bMin, bMax
+			s.hasMinMax = true
+		} else {
 			s.maxPK = bMax
 		}
+		s.prevPK = bMax
 	}
 
 	// Stage batch columns into chunked column-major slabs (reusing pooled chunk
@@ -229,7 +236,7 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 		case CopyColumnBytes:
 			offs := slices.Grow(dst.offsets[:0], rows+1)[:rows+1]
 			offs[0] = 0
-			data := slices.Grow(dst.data[:0], len(cb.Data)+rows*2)[:0]
+			data := slices.Grow(dst.data[:0], estimateCopyBytesJSONLen(len(cb.Data), rows, dst.nullCount, cm.typed.kind))[:0]
 			for r := range rows {
 				if dst.nullCount > 0 && isNullBit(dst.nulls, r) {
 					offs[r+1] = uint32(len(data))
@@ -374,11 +381,41 @@ func (s *txCopyBulkSlab) release() {
 	copySlabPool.Put(s)
 }
 
-// Retain small COPY batches, including scratch for out-of-order windows.
-// Count hidden columns too, since the next COPY may use a narrower schema.
+// estimateCopyBytesJSONLen estimates the formatted canonical JSON byte size
+// for a CopyColumnBytes batch so fixed-format types (such as TIMESTAMPTZ, which
+// expands from 22 to 29 bytes) avoid mid-chunk buffer reallocations.
+func estimateCopyBytesJSONLen(rawLen, rows, nullCount int, kind typedColumnKind) int {
+	est := rawLen + rows*2
+	nonNull := rows - nullCount
+	if nonNull <= 0 {
+		return est
+	}
+	var perRow int
+	switch kind {
+	case typedTimestampTZ:
+		perRow = 29 // "2026-01-15T00:00:01.000000Z"
+	case typedTimestamp:
+		perRow = 28 // "2026-01-15T00:00:01.000000"
+	case typedUUID:
+		perRow = 38 // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+	case typedDate:
+		perRow = 12 // "2026-01-15"
+	default:
+		return est
+	}
+	return max(est, nonNull*perRow)
+}
+
+// Retain bulk COPY slabs up to 32 chunks / 16 MiB (covering 100k-row loads),
+// including scratch for out-of-order windows. Count hidden columns too, since
+// the next COPY may use a narrower schema.
 func (s *txCopyBulkSlab) resetForPool() bool {
-	const maxRows = 16 * copySlabChunkRows
-	if cap(s.chunks) > 16 || cap(s.spareChunks) > 16 || len(s.chunks)+len(s.spareChunks) > 16 || cap(s.winScratch) > 256 {
+	const (
+		maxChunks = 32
+		maxRows   = maxChunks * copySlabChunkRows
+		maxBytes  = 16 << 20
+	)
+	if cap(s.chunks) > maxChunks || cap(s.spareChunks) > maxChunks || len(s.chunks)+len(s.spareChunks) > maxChunks || cap(s.winScratch) > 256 {
 		return false
 	}
 	s.limits = durable.Options{}
@@ -392,7 +429,7 @@ func (s *txCopyBulkSlab) resetForPool() bool {
 	s.valBuf = memlife.ReuseBytes(s.valBuf, 64<<10)
 	s.docBuf = memlife.ReuseBytes(s.docBuf, 64<<10)
 	s.keyBuf = memlife.ReuseBytes(s.keyBuf, 64<<10)
-	budget := 8<<20 - copySlabBytes(s.winScratch)
+	budget := maxBytes - copySlabBytes(s.winScratch)
 	for _, chunks := range [][]copySlabChunk{s.chunks, s.spareChunks} {
 		for _, chunk := range chunks {
 			if cap(chunk.cols) > 256 {
@@ -408,7 +445,7 @@ func (s *txCopyBulkSlab) resetForPool() bool {
 		return false
 	}
 	s.spareChunks = append(s.spareChunks, s.chunks...)
-	s.chunks = memlife.ResetSlice(s.chunks, 16)
+	s.chunks = memlife.ResetSlice(s.chunks, maxChunks)
 	clear(s.spareChunks[len(s.spareChunks):cap(s.spareChunks)])
 	return true
 }
@@ -557,12 +594,31 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 	}, nil
 }
 
+func (s *txCopyBulkSlab) ensurePKIntsLocked() {
+	if len(s.pkInts) >= s.rows {
+		return
+	}
+	s.pkInts = slices.Grow(s.pkInts[:0], s.rows)
+	for ci := range s.chunks {
+		ch := &s.chunks[ci]
+		s.pkInts = append(s.pkInts, ch.cols[s.pkHole].ints[:ch.rows]...)
+	}
+}
+
+func (s *txCopyBulkSlab) pkAt(absRow int) int64 {
+	if s.allAsc {
+		ci, off := s.locateRow(absRow)
+		return s.chunks[ci].cols[s.pkHole].ints[off]
+	}
+	return s.pkInts[absRow]
+}
+
 func (s *txCopyBulkSlab) keyAt(dst []byte, absRow int) []byte {
 	idx := absRow
 	if !s.allAsc {
 		idx = int(s.order[absRow])
 	}
-	return orderedkey.AppendInt64Ascending(dst, s.pkInts[idx])
+	return orderedkey.AppendInt64Ascending(dst, s.pkAt(idx))
 }
 
 func (s *txCopyBulkSlab) window(rowStart, maxCount int, dst []storeio.TypedIngestColumn) []storeio.TypedIngestColumn {
@@ -736,7 +792,7 @@ type copySlabBinaryKeys struct {
 func (k *copySlabBinaryKeys) Len() int { return k.slab.rows }
 
 func (k *copySlabBinaryKeys) Key(index int) []byte {
-	k.buf = storeio.AppendOrderedInt64Key(k.buf[:0], k.slab.pkInts[index])
+	k.buf = storeio.AppendOrderedInt64Key(k.buf[:0], k.slab.pkAt(index))
 	return k.buf
 }
 
@@ -771,39 +827,30 @@ func (state *txTable) materializeCopyBulkSlab() error {
 		}
 		ci, off := s.locateRow(logical)
 		ch := &s.chunks[ci]
-		doc := s.docBuf[:0]
-		doc = append(doc, '{')
+		docArena = append(docArena, '{')
 		for h := range holes {
 			if h > 0 {
-				doc = append(doc, ',')
+				docArena = append(docArena, ',')
 			}
-			doc = append(doc, s.quotedKeys[h]...)
+			docArena = append(docArena, s.quotedKeys[h]...)
 			col := &ch.cols[h]
 			if col.nullCount > 0 && isNullBit(col.nulls, off) {
-				doc = append(doc, "null"...)
+				docArena = append(docArena, "null"...)
 				continue
 			}
 			switch col.kind {
 			case CopyColumnInt64:
-				doc = strconv.AppendInt(doc, col.ints[off], 10)
+				docArena = strconv.AppendInt(docArena, col.ints[off], 10)
 			case CopyColumnFloat64:
-				doc, _ = appendStoredFloat(doc, col.floats[off])
+				docArena, _ = appendStoredFloat(docArena, col.floats[off])
 			case CopyColumnBool:
-				if col.bools[off] {
-					doc = append(doc, "true"...)
-				} else {
-					doc = append(doc, "false"...)
-				}
+				docArena = appendJSONBool(docArena, col.bools[off])
 			case CopyColumnBytes:
-				doc = append(doc, col.data[col.offsets[off]:col.offsets[off+1]]...)
+				docArena = append(docArena, col.data[col.offsets[off]:col.offsets[off+1]]...)
 			}
 		}
-		doc = append(doc, '}')
-		s.docBuf = doc
-		kb := storeio.AppendOrderedInt64Key(s.keyBuf[:0], s.pkInts[logical])
-		s.keyBuf = kb
-		keyArena = append(keyArena, kb...)
-		docArena = append(docArena, doc...)
+		docArena = append(docArena, '}')
+		keyArena = orderedkey.AppendInt64Ascending(keyArena, ch.cols[s.pkHole].ints[off])
 		keyOffs = append(keyOffs, uint32(len(keyArena)))
 		docOffs = append(docOffs, uint32(len(docArena)))
 	}
