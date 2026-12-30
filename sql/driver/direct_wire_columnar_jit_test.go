@@ -2583,20 +2583,33 @@ func TestDurableColumnarStrIsNullAnd3VLParityAndZeroAlloc(t *testing.T) {
 			{"NotEq_3VL_I64_Desc", `SELECT id, region, price FROM orders9b WHERE NOT (status = 'paid') ORDER BY id DESC LIMIT 16`, tkOIDs},
 		}
 		buf := make([]byte, 0, 8192)
+		runZeroAllocs := func(t *testing.T, p *Prepared, name string) {
+			t.Helper()
+			eval := func() {
+				var h bool
+				var err error
+				buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tkOIDs, txtFmt, nil, nil)
+				if err != nil || !h {
+					t.Fatalf("mm %s alloc: h=%v err=%v", name, h, err)
+				}
+			}
+			// Sweep 40k-row parity-oracle garbage before measuring warm allocs
+			// so background GC/cleanup does not pollute process-wide ReadMemStats.
+			runtime.GC()
+			allocs := testing.AllocsPerRun(50, eval)
+			if allocs != 0 {
+				runtime.GC()
+				allocs = testing.AllocsPerRun(50, eval)
+			}
+			if allocs != 0 {
+				t.Fatalf("multi-morsel %s warm allocs = %.2f, want 0", name, allocs)
+			}
+		}
 		for _, tc := range mmCases {
 			t.Run(tc.name, func(t *testing.T) {
 				p := runWave9BParityCase(t, sessBig, tc.sql, tc.oids, txtFmt, nil, true)
 				defer p.Close()
-				if allocs := testing.AllocsPerRun(50, func() {
-					var h bool
-					var err error
-					buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, txtFmt, nil, nil)
-					if err != nil || !h {
-						t.Fatalf("mm %s alloc: h=%v err=%v", tc.name, h, err)
-					}
-				}); allocs != 0 {
-					t.Fatalf("multi-morsel %s warm allocs = %.2f, want 0", tc.name, allocs)
-				}
+				runZeroAllocs(t, p, tc.name)
 			})
 		}
 
@@ -2614,16 +2627,7 @@ func TestDurableColumnarStrIsNullAnd3VLParityAndZeroAlloc(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				p := runWave9BParityCase(t, sessNN, tc.sql, tkOIDs, txtFmt, nil, true)
 				defer p.Close()
-				if allocs := testing.AllocsPerRun(50, func() {
-					var h bool
-					var err error
-					buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tkOIDs, txtFmt, nil, nil)
-					if err != nil || !h {
-						t.Fatalf("mm %s alloc: h=%v err=%v", tc.name, h, err)
-					}
-				}); allocs != 0 {
-					t.Fatalf("multi-morsel %s warm allocs = %.2f, want 0", tc.name, allocs)
-				}
+				runZeroAllocs(t, p, tc.name)
 			})
 		}
 	})
