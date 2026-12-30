@@ -1,44 +1,29 @@
 package storeio
 
 import (
-	"errors"
 	"fmt"
-	"sync"
 
-	"github.com/thesyncim/vibemem/genlease"
+	"github.com/thesyncim/vibemem/genmigrate"
 )
 
 // ErrGenerationMigrationStarved reports that bounded reconciliation exhausted
 // its configured round budget while dirty work remained.
-var ErrGenerationMigrationStarved = genlease.ErrReconcileStarved
+var ErrGenerationMigrationStarved = genmigrate.ErrStarved
 
 // GenerationMigrationReconcileStats summarizes work performed by Reconcile.
-type GenerationMigrationReconcileStats = genlease.ReconcileStats
+type GenerationMigrationReconcileStats = genmigrate.ReconcileStats
 
-// GenerationMigrationDirtySet wraps genlease.DirtySet with canonical
-// publication-descriptor decoding and storeio error mapping. mu serializes
-// multi-key ObservePublication calls against Drain without heap-allocating
-// iterator closures.
+// GenerationMigrationDirtySet wraps genmigrate.DirtySet with storeio's
+// canonical publication-descriptor decoding and error mapping.
 type GenerationMigrationDirtySet struct {
-	mu    sync.Mutex
-	inner *genlease.DirtySet
-}
-
-func mapDirtyErr(err error) error {
-	if errors.Is(err, genlease.ErrDirtySetFull) {
-		return ErrQueueFull
-	}
-	if errors.Is(err, genlease.ErrInvalidArgument) {
-		return fmt.Errorf("%w: %v", ErrInvalidWrite, err)
-	}
-	return err
+	inner *genmigrate.DirtySet
 }
 
 // NewGenerationMigrationDirtySet allocates a bounded coalescing dirty set.
 func NewGenerationMigrationDirtySet(capacity int) (*GenerationMigrationDirtySet, error) {
-	ds, err := genlease.NewDirtySet(capacity)
+	ds, err := genmigrate.NewDirtySet(capacity)
 	if err != nil {
-		return nil, mapDirtyErr(err)
+		return nil, mapGenMigrateErr(err)
 	}
 	return &GenerationMigrationDirtySet{inner: ds}, nil
 }
@@ -48,10 +33,7 @@ func (s *GenerationMigrationDirtySet) Mark(id uint64, generation uint64) error {
 	if s == nil {
 		return fmt.Errorf("%w: migration dirty mark", ErrInvalidWrite)
 	}
-	s.mu.Lock()
-	err := s.inner.Mark(id, generation)
-	s.mu.Unlock()
-	return mapDirtyErr(err)
+	return mapGenMigrateErr(s.inner.Mark(id, generation))
 }
 
 // MarkTopology conservatively requests a complete rooted revalidation.
@@ -59,10 +41,7 @@ func (s *GenerationMigrationDirtySet) MarkTopology(generation uint64) error {
 	if s == nil {
 		return fmt.Errorf("%w: migration topology mark", ErrInvalidWrite)
 	}
-	s.mu.Lock()
-	err := s.inner.MarkTopology(generation)
-	s.mu.Unlock()
-	return mapDirtyErr(err)
+	return mapGenMigrateErr(s.inner.MarkTopology(generation))
 }
 
 // ObservePublication returns a required committer observer mapping each
@@ -70,38 +49,14 @@ func (s *GenerationMigrationDirtySet) MarkTopology(generation uint64) error {
 func (s *GenerationMigrationDirtySet) ObservePublication(
 	route func(key []byte) (uint64, bool),
 ) func(uint64, []byte) error {
-	return func(generation uint64, descriptor []byte) error {
-		if s == nil || route == nil || generation == 0 {
+	if s == nil {
+		return func(uint64, []byte) error {
 			return fmt.Errorf("%w: migration publication observer", ErrInvalidWrite)
 		}
-		view, err := OpenPublicationDescriptor(descriptor)
-		if err != nil {
-			return err
-		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		mutations := 0
-		for {
-			mutation, ok, err := view.Next()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			mutations++
-			id, ok := route(mutation.Key)
-			if !ok {
-				return fmt.Errorf("%w: migration publication route", ErrInvalidWrite)
-			}
-			if err := s.inner.Mark(id, generation); err != nil {
-				return mapDirtyErr(err)
-			}
-		}
-		if mutations == 0 {
-			return mapDirtyErr(s.inner.MarkTopology(generation))
-		}
-		return nil
+	}
+	observe := s.inner.ObservePublication(decodePublicationKeys, route)
+	return func(generation uint64, descriptor []byte) error {
+		return mapGenMigrateErr(observe(generation, descriptor))
 	}
 }
 
@@ -110,10 +65,7 @@ func (s *GenerationMigrationDirtySet) Drain(dst []uint64) ([]uint64, uint64, boo
 	if s == nil {
 		return dst, 0, false
 	}
-	s.mu.Lock()
-	ids, generation, topology := s.inner.Drain(dst)
-	s.mu.Unlock()
-	return ids, generation, topology
+	return s.inner.Drain(dst)
 }
 
 // Capacity returns the fixed entry capacity of the dirty set.
@@ -131,47 +83,9 @@ func (s *GenerationMigrationDirtySet) Reconcile(
 	recopy func(id uint64) error,
 	revalidateTopology func() error,
 ) (GenerationMigrationReconcileStats, error) {
-	var stats GenerationMigrationReconcileStats
-	if s == nil || maxRounds < 1 || cap(scratch) < s.Capacity() ||
-		recopy == nil || revalidateTopology == nil {
-		return stats, fmt.Errorf("%w: migration reconcile", ErrInvalidWrite)
+	if s == nil {
+		return GenerationMigrationReconcileStats{}, fmt.Errorf("%w: migration reconcile", ErrInvalidWrite)
 	}
-	for round := 0; round < maxRounds; round++ {
-		ids, generation, topology := s.Drain(scratch[:0])
-		if generation > stats.ObservedGeneration {
-			stats.ObservedGeneration = generation
-		}
-		if len(ids) == 0 && !topology {
-			return stats, nil
-		}
-		stats.Rounds++
-		if topology {
-			if err := revalidateTopology(); err != nil {
-				return stats, err
-			}
-			stats.TopologyRevalidations++
-		}
-		for _, id := range ids {
-			if err := recopy(id); err != nil {
-				return stats, err
-			}
-			stats.Recopied++
-		}
-	}
-	ids, _, topology := s.Drain(scratch[:0])
-	if len(ids) != 0 || topology {
-		gen := max(stats.ObservedGeneration, 1)
-		for _, id := range ids {
-			if err := s.Mark(id, gen); err != nil {
-				return stats, errors.Join(ErrGenerationMigrationStarved, err)
-			}
-		}
-		if topology {
-			if err := s.MarkTopology(gen); err != nil {
-				return stats, errors.Join(ErrGenerationMigrationStarved, err)
-			}
-		}
-		return stats, ErrGenerationMigrationStarved
-	}
-	return stats, nil
+	stats, err := s.inner.Reconcile(maxRounds, scratch, recopy, revalidateTopology)
+	return stats, mapGenMigrateErr(err)
 }

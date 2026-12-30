@@ -1,6 +1,10 @@
 package storeio
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/thesyncim/vibemem/genmigrate"
+)
 
 type StagedPageCatalog struct {
 	Head   PageRef
@@ -19,70 +23,57 @@ func StageCanonicalPageCatalog(
 	catalog *CanonicalPageCatalog,
 	pageSize uint32,
 ) (StagedPageCatalog, error) {
-	var staged StagedPageCatalog
-	if sink == nil || catalog == nil || pageSize == 0 ||
-		int(pageSize) > sink.MaxBuildPageBytes() {
-		return staged, fmt.Errorf("%w: staged page catalog", ErrInvalidWrite)
+	if catalog == nil {
+		return StagedPageCatalog{}, fmt.Errorf("%w: staged page catalog", ErrInvalidWrite)
 	}
-	if catalog.CanonicalSize() == 0 {
-		return staged, nil
-	}
-	count, ok := catalog.SegmentCountFor(pageSize)
-	if !ok || count < 1 || count > int(^uint16(0)) {
-		return staged, fmt.Errorf("%w: staged page catalog geometry", ErrInvalidWrite)
-	}
-	if contiguous, ok := sink.(interface{ EnsureContiguousBuildBytes(uint64) error }); ok {
-		if err := contiguous.EnsureContiguousBuildBytes(uint64(count) * uint64(pageSize)); err != nil {
-			return staged, err
-		}
-	}
-	initialNextID := sink.BuildNextLogicalID()
-	var head PageRef
-	for ordinal := 0; ordinal < count; ordinal++ {
-		page, err := sink.AllocatePage(PageCatalogSegment, pageSize, 0)
-		if err != nil {
-			return staged, err
-		}
-		ref := page.Ref()
-		if ordinal == 0 {
-			head = ref
-		} else if ref != catalogSegmentRef(head, pageSize, uint64(ordinal)) {
-			return staged, fmt.Errorf("%w: non-contiguous staged page catalog", ErrInvalidWrite)
-		}
-		var next PageRef
-		if ordinal+1 < count {
-			next = catalogSegmentRef(head, pageSize, uint64(ordinal+1))
-		}
-		finalFileEnd := max(
-			sink.BuildFileEnd(), head.Offset+uint64(count)*uint64(pageSize),
-		)
-		finalNextID := max(
-			sink.BuildNextLogicalID()+uint64(count-ordinal-1),
-			initialNextID+uint64(count),
-		)
-		bounds := PageCatalogBounds{
-			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
-			PageSize: pageSize, DataStart: head.Offset,
-			FileEnd: finalFileEnd, NextLogicalID: finalNextID,
-			TotalBytes:     uint32(catalog.CanonicalSize()),
-			ExpectedDigest: catalog.Digest(),
-		}
-		if _, err := EncodePageCatalogSegment(
-			page.Bytes(),
-			PageCatalogSegmentHeader{
-				StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
-				LogicalID: ref.LogicalID, Ordinal: uint16(ordinal), Next: next,
+	var digest [32]byte
+	srcDigest := catalog.Digest()
+	copy(digest[:], srcDigest[:])
+	staged, err := genmigrate.StageCatalog(
+		wrapGMBuildSink(sink),
+		genmigrate.CatalogSpec{
+			CanonicalSize: catalog.CanonicalSize(),
+			Digest:        digest,
+			SegmentCount:  catalog.SegmentCountFor,
+			EncodeSegment: func(dst []byte, header genmigrate.CatalogSegmentHeader, bounds genmigrate.CatalogBounds) (int, error) {
+				var expected [PageCatalogDigestSize]byte
+				copy(expected[:], bounds.ExpectedDigest[:])
+				encoded, err := EncodePageCatalogSegment(
+					dst,
+					PageCatalogSegmentHeader{
+						StoreID:    header.StoreID,
+						Generation: header.Generation,
+						LogicalID:  header.LogicalID,
+						Ordinal:    header.Ordinal,
+						Next:       fromGMPageRef(header.Next),
+					},
+					catalog,
+					PageCatalogBounds{
+						StoreID:        bounds.StoreID,
+						Generation:     bounds.Generation,
+						PageSize:       bounds.PageSize,
+						DataStart:      bounds.DataStart,
+						FileEnd:        bounds.FileEnd,
+						NextLogicalID:  bounds.NextLogicalID,
+						TotalBytes:     bounds.TotalBytes,
+						ExpectedDigest: expected,
+					},
+				)
+				return len(encoded), err
 			},
-			catalog, bounds,
-		); err != nil {
-			return staged, err
-		}
-		if err := page.Stage(); err != nil {
-			return staged, err
-		}
+		},
+		generationMigrationConfig,
+		pageSize,
+	)
+	if err != nil {
+		return StagedPageCatalog{}, mapGenMigrateErr(err)
 	}
+	var outDigest [PageCatalogDigestSize]byte
+	copy(outDigest[:], staged.Digest[:])
 	return StagedPageCatalog{
-		Head: head, Digest: catalog.Digest(),
-		Bytes: uint32(catalog.CanonicalSize()), Pages: uint16(count),
+		Head:   fromGMPageRef(staged.Head),
+		Digest: outDigest,
+		Bytes:  staged.Bytes,
+		Pages:  staged.Pages,
 	}, nil
 }

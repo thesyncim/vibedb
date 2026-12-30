@@ -1,16 +1,17 @@
 package storeio
 
 import (
-	"fmt"
 	"os"
+
+	"github.com/thesyncim/vibemem/genmigrate"
 )
 
 func AppendGenerationMigrationStagingRetirements(
 	dst []FreeExtent, file *os.File, manifest GenerationMigrationManifest,
 	scratch []byte, retiredGeneration uint64,
 ) ([]FreeExtent, error) {
-	if retiredGeneration == 0 {
-		return dst, fmt.Errorf("%w: abandoned migration retirement", ErrInvalidWrite)
-	}
-	return appendStagingChainExtents(dst, file, manifest, scratch, "abandoned migration retirement", 0, retiredGeneration)
+	out, err := genmigrate.AppendStagingRetirements(
+		dst, file, toGMManifest(manifest), scratch, retiredGeneration, generationMigrationConfig,
+	)
+	return out, mapGenMigrateErr(err)
 }
