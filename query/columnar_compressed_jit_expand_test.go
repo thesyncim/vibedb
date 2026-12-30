@@ -1462,8 +1462,14 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 	if !exprjit.NativeJITSupported() {
 		t.Skip("native JIT disabled or unsupported")
 	}
-	t.Logf("i64JoinMultiAggNativeOK=%v denseGroupNativeOK=%v hashGroupNativeOK=%v",
-		i64JoinMultiAggNativeOK(), i64JoinGroupMultiAggNativeOK(true), i64JoinGroupMultiAggNativeOK(false))
+	multiAggOK := i64JoinMultiAggNativeOK()
+	denseGrpOK := i64JoinGroupMultiAggNativeOK(true)
+	hashGrpOK := i64JoinGroupMultiAggNativeOK(false)
+	t.Logf("i64JoinMultiAggNativeOK=%v denseGroupNativeOK=%v hashGroupNativeOK=%v", multiAggOK, denseGrpOK, hashGrpOK)
+	if !multiAggOK || !denseGrpOK || !hashGrpOK {
+		t.Fatalf("expected all native join multi-agg paths enabled on vibeexpr v0.6.2: multiAgg=%v denseGroup=%v hashGroup=%v",
+			multiAggOK, denseGrpOK, hashGrpOK)
+	}
 
 	// Cross-verify AMD64 machine code emitters directly even on ARM64 hosts.
 	t.Run("CrossVerifyAMD64Emitters", func(t *testing.T) {
@@ -1557,13 +1563,6 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 				}
 				code, err := tc.fn(vp)
 				if err != nil {
-					if tc.name == "SinkHashGroupMultiAgg_FOR_ALP_Dim_Filtered" {
-						// vibeexpr v0.6.1 VerifyAMD64HashCode allows at most 2 backward
-						// branches (outer row loop + hash-group probe loop); the
-						// probeI64JoinGroupNative(false) guard routes this to SinkFilterIndices.
-						t.Logf("expected vibeexpr v0.6.1 limitation: %v", err)
-						return
-					}
 					t.Fatalf("EmitAMD64: %v", err)
 				}
 				if len(code) == 0 {
@@ -1933,22 +1932,23 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 		}
 	})
 
-	// Regression test: exercise evalI64JoinGroupedNative directly across 6 stripes
-	// on all arches (native EmitAMD64GroupMultiAgg on AMD64, EvalInterpreted on ARM64)
-	// so pooled HashAggVals reuse is always verified for AggSumI64.
-	t.Run("GroupedDenseNativeMultiStripeParity", func(t *testing.T) {
+	// Regression tests: exercise evalI64JoinGroupedNative directly across 6 stripes
+	// on both AMD64 and ARM64 (vibeexpr v0.6.2 emits native kernels on both) so
+	// pooled hash-group buffer clearing is verified across multi-stripe reuse.
+	runGroupedNativeMultiStripe := func(t *testing.T, dense bool, groupCol int, preds []CompressedPredicate) {
+		t.Helper()
 		factSnap, dimSnap := buildJoinI64RichTables(t, 6*4096, 2048, 4096, false, false, true, false, true, true, false, false)
 		spec := CompressedJoinSpec{
 			JoinMode:  columnbatch.JoinInner,
 			FactSnaps: []*durable.Snapshot{factSnap},
 			FactCol:   1,
-			FactPreds: []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 200, HasLo: true, HasHi: true}},
+			FactPreds: preds,
 			DimSnaps:  []*durable.Snapshot{dimSnap},
 			DimCol:    1,
 			Grouped:   true,
 			GroupSide: 0,
-			GroupCol:  5,
-			Outputs:   groupedOut(5),
+			GroupCol:  groupCol,
+			Outputs:   groupedOut(groupCol),
 			Workers:   1,
 		}
 		var e Exec
@@ -1974,6 +1974,26 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 		}
 		defer ap.release()
 		join.prepareWorkers(sc)
+
+		// Pre-poison pooled hash-group buffers so stripe 0 proves every reused slice is cleared.
+		if !dense {
+			poison := i64JoinAggScratchPool.Get()
+			const poisonCap = 8192
+			poison.hashKeys = resize(poison.hashKeys, poisonCap)
+			poison.hashCounts = resize(poison.hashCounts, poisonCap)
+			poison.hashTouched = resize(poison.hashTouched, poisonCap)
+			fillSlice(poison.hashKeys, math.MaxInt64/4)
+			fillSlice(poison.hashCounts, 0x5555)
+			fillSlice(poison.hashTouched, 7)
+			for ai := range exprjit.MaxAggs {
+				poison.hashAggCnts[ai] = resize(poison.hashAggCnts[ai], poisonCap)
+				poison.hashAggVals[ai] = resize(poison.hashAggVals[ai], poisonCap)
+				fillSlice(poison.hashAggCnts[ai], 99)
+				fillSlice(poison.hashAggVals[ai], math.MaxInt64/8)
+			}
+			i64JoinAggScratchPool.Put(poison)
+		}
+
 		hits := 0
 		if _, err := scanJoinI64BlocksParallel(spec.FactSnaps, 1, spec.FactPreds, join.workers,
 			func(worker, rows int, vs *columnbatch.VerifiedStripe) (bool, error) {
@@ -1981,7 +2001,7 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 				if !gok {
 					return false, nil
 				}
-				ok, jerr := join.evalI64JoinGroupedNative(join.workers[worker], vs, rows, &ap, grpFV, true)
+				ok, jerr := join.evalI64JoinGroupedNative(join.workers[worker], vs, rows, &ap, grpFV, dense)
 				if ok {
 					hits++
 				}
@@ -1990,7 +2010,7 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		if hits != 6 {
-			t.Fatalf("expected 6 evalI64JoinGroupedNative hits, got %d", hits)
+			t.Fatalf("expected 6 evalI64JoinGroupedNative hits (dense=%v), got %d", dense, hits)
 		}
 		if err := join.merge(&e); err != nil {
 			t.Fatal(err)
@@ -1999,9 +2019,24 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 		got := formatJoinRowsSorted(&e)
 		want := refJoinI64Rich(t, factSnap, dimSnap, spec)
 		if fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Fatalf("GroupedDenseNativeMultiStripeParity mismatch:\n got[:3]=%v\nwant[:3]=%v",
-				got[:min(3, len(got))], want[:min(3, len(want))])
+			t.Fatalf("GroupedNativeMultiStripeParity (dense=%v) mismatch:\n got[:3]=%v\nwant[:3]=%v",
+				dense, got[:min(3, len(got))], want[:min(3, len(want))])
 		}
+	}
+
+	t.Run("GroupedDenseNativeMultiStripeParity", func(t *testing.T) {
+		runGroupedNativeMultiStripe(t, true, 5, []CompressedPredicate{
+			{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 200, HasLo: true, HasHi: true},
+		})
+	})
+
+	t.Run("GroupedHashNativeMultiStripeParity", func(t *testing.T) {
+		if !i64JoinGroupMultiAggNativeOK(false) {
+			t.Fatal("expected i64JoinGroupMultiAggNativeOK(false)=true with vibeexpr v0.6.2")
+		}
+		runGroupedNativeMultiStripe(t, false, 6, []CompressedPredicate{
+			{Kind: PredInt64In, Col: 5, I64In: []int64{100, 101, 102, 107, 112}},
+		})
 	})
 }
 

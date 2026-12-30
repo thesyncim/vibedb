@@ -754,6 +754,54 @@ func (j *compressedJoin) checkDimTargetOverflow(t *i64JoinTarget, rows int) bool
 	return maxAbs <= uint64(math.MaxInt64)/uint64(rows)
 }
 
+func emitJoinProbeFilter(nodes []exprjit.Node, nNodes *int, predNode, keyNode int32, includeHashExists bool) (int32, bool) {
+	filterNode, ok := pushJITNode(nodes, nNodes, exprjit.BloomProbe(0, keyNode))
+	if !ok {
+		return -1, false
+	}
+	if includeHashExists {
+		hp, hok := pushJITNode(nodes, nNodes, exprjit.HashProbeSlotExists(0, keyNode))
+		if !hok {
+			return -1, false
+		}
+		bh, bhok := pushJITNode(nodes, nNodes, exprjit.Binary(exprjit.OpAnd, filterNode, hp))
+		if !bhok {
+			return -1, false
+		}
+		filterNode = bh
+	}
+	if predNode >= 0 {
+		fn, fok := pushJITNode(nodes, nNodes, exprjit.Binary(exprjit.OpAnd, predNode, filterNode))
+		if !fok {
+			return -1, false
+		}
+		filterNode = fn
+	}
+	return filterNode, true
+}
+
+func joinAggOp(kind CompressedJoinAggKind, isF64 bool) exprjit.AggOp {
+	switch kind {
+	case JoinOutputCountCol:
+		return exprjit.AggCount
+	case JoinOutputSum, JoinOutputAvg:
+		if isF64 {
+			return exprjit.AggSumF64
+		}
+		return exprjit.AggSumI64
+	case JoinOutputMin:
+		if isF64 {
+			return exprjit.AggMinF64
+		}
+		return exprjit.AggMinI64
+	default:
+		if isF64 {
+			return exprjit.AggMaxF64
+		}
+		return exprjit.AggMaxI64
+	}
+}
+
 func (j *compressedJoin) tryProbeFORAgg(
 	sc *CompressedExecScratch,
 	vs *columnbatch.VerifiedStripe,
@@ -860,12 +908,14 @@ func (j *compressedJoin) tryProbeFORAgg(
 		return j.evalI64JoinSingleTarget(sc, s, ap, predNode, keyNode, nCols, nNodes, targetSlot[0], targetType[0], targetBW[0], targetIsALP[0])
 	}
 
-	// Fast path B: fused single-pass native SinkMultiAgg across all fact+dim targets (AMD64 now, ARM64 when supported).
+	// Fast path B: fused single-pass native SinkMultiAgg across all fact+dim targets (AMD64 & ARM64 in vibeexpr v0.6.2).
 	if i64JoinMultiAggNativeOK() {
-		return j.evalI64JoinMultiAgg(sc, s, ap, predNode, keyNode, nCols, nNodes, &targetSlot, &targetType, &targetBW, &targetHasNull, &targetIsALP, &colNode)
+		if ok, err := j.evalI64JoinMultiAgg(sc, s, ap, predNode, keyNode, nCols, nNodes, &targetSlot, &targetType, &targetBW, &targetHasNull, &targetIsALP, &colNode); err != nil || ok {
+			return ok, err
+		}
 	}
 
-	// Fast path C: single native SinkFilterIndices pass + sparse FOR/ALP/dim accumulation (ARM64 v0.6.1).
+	// Fast path C: single native SinkFilterIndices pass + sparse FOR/ALP/dim accumulation (fallback for unsupported shapes).
 	return j.evalI64JoinFilterIndices(sc, vs, rows, s, ap, keyFV, predNode, keyNode, nCols, nNodes)
 }
 
@@ -881,42 +931,18 @@ func (j *compressedJoin) evalI64JoinSingleTarget(
 	tIsALP bool,
 ) (bool, error) {
 	t := &ap.targetsBuf[0]
-	bp, ok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.BloomProbe(0, keyNode))
+	filterNode, ok := emitJoinProbeFilter(s.nodesBuf[:], &nNodes, predNode, keyNode, t.side != 1)
 	if !ok {
 		return false, nil
 	}
-	var filterNode, valNode int32
+	var valNode int32
 	if t.side == 1 {
-		filterNode = bp
-		if predNode >= 0 {
-			fn, fok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, predNode, bp))
-			if !fok {
-				return false, nil
-			}
-			filterNode = fn
-		}
 		vn, vok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.HashProbeSlotI64(uint8(t.probeSlot), keyNode))
 		if !vok {
 			return false, nil
 		}
 		valNode = vn
 	} else {
-		hp, hok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.HashProbeSlotExists(0, keyNode))
-		if !hok {
-			return false, nil
-		}
-		bh, bhok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, bp, hp))
-		if !bhok {
-			return false, nil
-		}
-		filterNode = bh
-		if predNode >= 0 {
-			fn, fok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, predNode, bh))
-			if !fok {
-				return false, nil
-			}
-			filterNode = fn
-		}
 		if tSlot == 0 {
 			valNode = keyNode
 		} else if tIsALP {
@@ -1004,19 +1030,9 @@ func (j *compressedJoin) evalI64JoinMultiAgg(
 	targetIsALP *[exprjit.MaxAggs]bool,
 	colNode *[exprjit.MaxCols]int32,
 ) (bool, error) {
-	bp, bok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.BloomProbe(0, keyNode))
-	hp, hok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.HashProbeSlotExists(0, keyNode))
-	bh, bhok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, bp, hp))
-	if !bok || !hok || !bhok {
+	filterNode, fok := emitJoinProbeFilter(s.nodesBuf[:], &nNodes, predNode, keyNode, true)
+	if !fok {
 		return false, nil
-	}
-	filterNode := bh
-	if predNode >= 0 {
-		fn, fok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, predNode, bh))
-		if !fok {
-			return false, nil
-		}
-		filterNode = fn
 	}
 	var tNode [exprjit.MaxAggs]int32
 	for ti := range ap.nTargets {
@@ -1053,30 +1069,7 @@ func (j *compressedJoin) evalI64JoinMultiAgg(
 			continue
 		}
 		isF64 := targetType[ti] == columnbatch.TypeFloat64
-		var op exprjit.AggOp
-		switch out.Kind {
-		case JoinOutputCountCol:
-			op = exprjit.AggCount
-		case JoinOutputSum, JoinOutputAvg:
-			if isF64 {
-				op = exprjit.AggSumF64
-			} else {
-				op = exprjit.AggSumI64
-			}
-		case JoinOutputMin:
-			if isF64 {
-				op = exprjit.AggMinF64
-			} else {
-				op = exprjit.AggMinI64
-			}
-		case JoinOutputMax:
-			if isF64 {
-				op = exprjit.AggMaxF64
-			} else {
-				op = exprjit.AggMaxI64
-			}
-		}
-		s.aggsBuf[k] = exprjit.AggSpec{Op: op, ValueNode: tNode[ti]}
+		s.aggsBuf[k] = exprjit.AggSpec{Op: joinAggOp(out.Kind, isF64), ValueNode: tNode[ti]}
 	}
 	prog := exprjit.Program{
 		NumCols:    nCols,
@@ -1155,7 +1148,7 @@ func (j *compressedJoin) evalI64JoinMultiAgg(
 // evalI64JoinFilterIndices runs ONE native SinkFilterIndices pass over
 // OpAnd(factPred, OpAnd(BloomProbe, HashProbeSlotExists)), then reads ONLY
 // the matching rows directly out of compressed FOR/ALP packed bytes and dim
-// probe slots. Eliminates 3x-4x redundant Bloom/Hash/FactPred passes on ARM64.
+// probe slots as a safe fallback for unsupported multi-agg shapes.
 func (j *compressedJoin) evalI64JoinFilterIndices(
 	sc *CompressedExecScratch,
 	vs *columnbatch.VerifiedStripe,
@@ -1207,19 +1200,9 @@ func (j *compressedJoin) evalI64JoinFilterIndices(
 		}
 	}
 
-	bp, bok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.BloomProbe(0, keyNode))
-	hp, hok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.HashProbeSlotExists(0, keyNode))
-	bh, bhok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, bp, hp))
-	if !bok || !hok || !bhok {
+	filterNode, fok := emitJoinProbeFilter(s.nodesBuf[:], &nNodes, predNode, keyNode, true)
+	if !fok {
 		return false, nil
-	}
-	filterNode := bh
-	if predNode >= 0 {
-		fn, fok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, predNode, bh))
-		if !fok {
-			return false, nil
-		}
-		filterNode = fn
 	}
 	s.hitBuf = resize(s.hitBuf, rows)
 	s.in.OutIndices = s.hitBuf[:rows]
@@ -1457,19 +1440,9 @@ func (j *compressedJoin) evalI64JoinGroupedNative(
 		return true, nil
 	}
 
-	bp, bok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.BloomProbe(0, keyNode))
-	hp, hok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.HashProbeSlotExists(0, keyNode))
-	bh, bhok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, bp, hp))
-	if !bok || !hok || !bhok {
+	filterNode, fok := emitJoinProbeFilter(s.nodesBuf[:], &nNodes, predNode, keyNode, true)
+	if !fok {
 		return false, nil
-	}
-	filterNode := bh
-	if predNode >= 0 {
-		fn, fok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, predNode, bh))
-		if !fok {
-			return false, nil
-		}
-		filterNode = fn
 	}
 
 	nOut := len(j.spec.Outputs)
@@ -1488,30 +1461,7 @@ func (j *compressedJoin) evalI64JoinGroupedNative(
 		}
 		ti := ap.outTarget[k]
 		isF64 := targetType[ti] == columnbatch.TypeFloat64
-		var op exprjit.AggOp
-		switch out.Kind {
-		case JoinOutputCountCol:
-			op = exprjit.AggCount
-		case JoinOutputSum, JoinOutputAvg:
-			if isF64 {
-				op = exprjit.AggSumF64
-			} else {
-				op = exprjit.AggSumI64
-			}
-		case JoinOutputMin:
-			if isF64 {
-				op = exprjit.AggMinF64
-			} else {
-				op = exprjit.AggMinI64
-			}
-		case JoinOutputMax:
-			if isF64 {
-				op = exprjit.AggMaxF64
-			} else {
-				op = exprjit.AggMaxI64
-			}
-		}
-		s.aggsBuf[nAggs] = exprjit.AggSpec{Op: op, ValueNode: targetNode[ti]}
+		s.aggsBuf[nAggs] = exprjit.AggSpec{Op: joinAggOp(out.Kind, isF64), ValueNode: targetNode[ti]}
 		nAggs++
 	}
 
@@ -1527,8 +1477,10 @@ func (j *compressedJoin) evalI64JoinGroupedNative(
 		}
 		s.hashKeys = resize(s.hashKeys, tableCap)
 		s.hashCounts = resize(s.hashCounts, tableCap)
-		clear(s.hashCounts[:tableCap])
 		s.hashTouched = resize(s.hashTouched, tableCap)
+		clear(s.hashKeys[:tableCap])
+		clear(s.hashCounts[:tableCap])
+		clear(s.hashTouched[:tableCap])
 		s.in.HashKeys = s.hashKeys[:tableCap]
 		s.in.HashCounts = s.hashCounts[:tableCap]
 		s.in.HashTouched = s.hashTouched[:tableCap]
@@ -1721,8 +1673,8 @@ func (j *compressedJoin) checkOrMergeI64GroupSlot(
 }
 
 // evalI64JoinGroupedFilterIndices executes FactPreds + BloomProbe + HashProbeSlotExists
-// natively via SinkFilterIndices (used on ARM64 vibeexpr v0.6.1 and nullable GROUP BY keys),
-// then accumulates only the matching rows into w.groups.
+// natively via SinkFilterIndices (used for nullable GROUP BY keys, hash overflow,
+// and unsupported shapes), then accumulates only the matching rows into w.groups.
 func (j *compressedJoin) evalI64JoinGroupedFilterIndices(
 	sc *CompressedExecScratch,
 	vs *columnbatch.VerifiedStripe,
@@ -1804,19 +1756,9 @@ func (j *compressedJoin) evalI64JoinGroupedFilterIndices(
 		return true, nil
 	}
 
-	bp, bok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.BloomProbe(0, keyNode))
-	hp, hok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.HashProbeSlotExists(0, keyNode))
-	bh, bhok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, bp, hp))
-	if !bok || !hok || !bhok {
+	filterNode, fok := emitJoinProbeFilter(s.nodesBuf[:], &nNodes, predNode, keyNode, true)
+	if !fok {
 		return false, nil
-	}
-	filterNode := bh
-	if predNode >= 0 {
-		fn, fok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, predNode, bh))
-		if !fok {
-			return false, nil
-		}
-		filterNode = fn
 	}
 
 	s.hitBuf = resize(s.hitBuf, rows)
@@ -1988,10 +1930,6 @@ func scanJoinI64SnapBlocksParallel(
 		workerScratches[w].stripeValidationBytes = 0
 	}
 	coord := workerScratches[0]
-	parArena := coord.parArena[:0]
-	parOffs := append(coord.parOffs[:0], 0)
-	bRows := coord.parRows[:0]
-	var matchedBuf [64]uint64
 	runOne := func(wIdx, rows int, vs *columnbatch.VerifiedStripe, wSc *CompressedExecScratch) (uint64, error) {
 		if ok, jerr := tryJIT(wIdx, rows, vs); jerr != nil || ok {
 			return 0, jerr
@@ -2002,6 +1940,27 @@ func scanJoinI64SnapBlocksParallel(
 		}
 		return matched, fallback(wIdx, rows, vs, sel, hasSel, residual)
 	}
+	if maxWorkers <= 1 {
+		err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
+			stripe, skip, merr := recordAndMaterializeBlock(&totalStats, coord, v, preds)
+			if merr != nil || skip {
+				return merr
+			}
+			if perr := openStripeOnce(coord, stripe); perr != nil {
+				return perr
+			}
+			m, perr := runOne(0, v.Rows(), &coord.verified, coord)
+			totalStats.RowsMatched += m
+			return perr
+		})
+		totalStats.StripeValidations += coord.stripeValidations
+		totalStats.StripeValidationBytes += coord.stripeValidationBytes
+		return totalStats, err
+	}
+	parArena := coord.parArena[:0]
+	parOffs := append(coord.parOffs[:0], 0)
+	bRows := coord.parRows[:0]
+	var matchedBuf [64]uint64
 	flush := func() error {
 		nBlocks := len(bRows)
 		if nBlocks == 0 {
@@ -2519,19 +2478,9 @@ func (j *compressedJoin) tryProbeFORCountWithPreds(
 	if alwaysFalse {
 		return 0, true
 	}
-	bi, bok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.BloomProbe(0, keyNode))
-	hi, hok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.HashProbeSlotExists(0, keyNode))
-	bh, bhok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, bi, hi))
-	if !bok || !hok || !bhok {
+	filterNode, fok := emitJoinProbeFilter(s.nodesBuf[:], &nNodes, predNode, keyNode, true)
+	if !fok {
 		return 0, false
-	}
-	filterNode := bh
-	if predNode >= 0 {
-		fn, fok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.Binary(exprjit.OpAnd, predNode, bh))
-		if !fok {
-			return 0, false
-		}
-		filterNode = fn
 	}
 	prog := exprjit.Program{
 		NumCols:    nCols,
