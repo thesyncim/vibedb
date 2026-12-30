@@ -176,17 +176,17 @@ type complexParentRowDecoder struct {
 	pkArena      []byte
 	tsvBuf       []byte
 	scope        string
-	pkOff        uint32
-	pkLen        uint32
-	deleted      bool
 	t1           int64
-	ok1          bool
 	t2           int64
-	ok2          bool
 	boolMask     uint64
 	flatDec      complexSpanKVDecoder
+	pkOff        uint32
+	pkLen        uint32
 	kvStart      uint32
 	kvEnd        uint32
+	deleted      bool
+	ok1          bool
+	ok2          bool
 	hasComplexJS bool
 }
 
@@ -450,28 +450,32 @@ func (d *complexMemberRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 	return c, nil
 }
 
-func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
-	pTok, mTok, aTok complexTableToken,
-	pSnap, mSnap, aSnap *durable.Snapshot,
-) (*complexSnapIndex, error) {
-	_ = mMeta
-	_ = aMeta
-	type rawParent struct {
-		scope     string
-		pkOff     uint32
-		pkLen     uint32
-		deleted   bool
-		sortValid bool
-		sortTS    int64
-		boolMask  uint64
-		kvStart   uint32
-		kvEnd     uint32
-		tsvStart  uint32
-		tsvCount  uint32
-	}
-	var tsvArena []byte
-	var tsvSpans []complexByteSpan
+type complexRawParent struct {
+	scope     string
+	sortTS    int64
+	boolMask  uint64
+	pkOff     uint32
+	pkLen     uint32
+	kvStart   uint32
+	kvEnd     uint32
+	tsvStart  uint32
+	tsvCount  uint32
+	deleted   bool
+	sortValid bool
+}
 
+func appendComplexPosting(tbl *bytemap.Table[[]uint32], key []byte, rk uint32, dedupTail bool) {
+	if ptr, ok := tbl.GetPtr(key); ok {
+		pl := *ptr
+		if !dedupTail || len(pl) == 0 || pl[len(pl)-1] != rk {
+			*ptr = append(pl, rk)
+		}
+		return
+	}
+	tbl.Put(key, []uint32{rk})
+}
+
+func (plan *complexRouterPlan) collectComplexBoolCols(pMeta *tableMeta) []string {
 	var boolNames []string
 	if pMeta != nil && pMeta.Schema != nil {
 		for _, f := range pMeta.Schema.Fields {
@@ -495,12 +499,91 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 	if len(boolNames) > 64 {
 		boolNames = boolNames[:64]
 	}
+	return boolNames
+}
 
-	var rows []rawParent
-	hasComplexJS := false
-	var tsv pgfts.TSVector
-	var scratch []byte
+func (plan *complexRouterPlan) loadComplexAcctTerms(aSnap *durable.Snapshot, tsv *pgfts.TSVector, scratch, keyBuf []byte) (*bytemap.Table[complexByteSpan], []byte, []complexByteSpan, []byte, []byte, error) {
+	if aSnap == nil || plan.acctKeyCol == "" || plan.acctTSVCol == "" {
+		return nil, nil, nil, scratch, keyBuf, nil
+	}
+	acctTerms := bytemap.NewTable[complexByteSpan](0)
+	var acctTermArena []byte
+	var acctTermSpans []complexByteSpan
+	aDec := complexAcctRowDecoder{plan: plan}
 	var err error
+	scratch, err = aSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
+		aDec.reset()
+		if err := vibejson.Unmarshal(val, &aDec); err != nil {
+			return err
+		}
+		var start, count uint32
+		acctTermArena, acctTermSpans, start, count = appendTSVSpans(tsv, aDec.tsvBuf, acctTermArena, acctTermSpans)
+		if count > 0 {
+			keyBuf = appendComplexPairKey(keyBuf, aDec.scope, aDec.acctKey)
+			acctTerms.Put(keyBuf, complexByteSpan{off: start, len: count})
+		}
+		return nil
+	})
+	return acctTerms, acctTermArena, acctTermSpans, scratch, keyBuf, err
+}
+
+func (plan *complexRouterPlan) indexComplexMembers(mSnap *durable.Snapshot, idx *complexSnapIndex, pkToRank *bytemap.Table[uint32], acctTerms *bytemap.Table[complexByteSpan], acctTermArena []byte, acctTermSpans []complexByteSpan, scratch, keyBuf []byte) error {
+	var memIntern bytemap.Table[complexInternedStr]
+	mDec := complexMemberRowDecoder{plan: plan}
+	_, err := mSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
+		mDec.reset()
+		if err := vibejson.Unmarshal(val, &mDec); err != nil {
+			return err
+		}
+		if mDec.deleted {
+			return nil
+		}
+		sc, pk, mk := mDec.scopeBuf, mDec.pkBuf, mDec.memBuf
+		keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(pk))
+		rk, ok := pkToRank.Get(keyBuf)
+		if !ok || idx.deleted[rk] {
+			return nil
+		}
+		if !idx.hasMinMem[rk] || string(mk) < idx.minMember[rk] {
+			interned, found := memIntern.Get(mk)
+			if !found {
+				s := string(mk)
+				interned = complexInternedStr{s: s, v: s}
+				memIntern.Put(mk, interned)
+			}
+			idx.minMember[rk], idx.minMemVals[rk], idx.hasMinMem[rk] = interned.s, interned.v, true
+		}
+		keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(mk))
+		appendComplexPosting(idx.memberLists, keyBuf, rk, false)
+		if acctTerms != nil {
+			if rng, found := acctTerms.Get(keyBuf); found {
+				for ti := rng.off; ti < rng.off+rng.len; ti++ {
+					sp := acctTermSpans[ti]
+					keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(acctTermArena[sp.off:sp.off+sp.len]))
+					appendComplexPosting(idx.acctTSVList, keyBuf, rk, false)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, tbl := range [2]*bytemap.Table[[]uint32]{idx.memberLists, idx.acctTSVList} {
+		tbl.Iterate(func(k []byte, pl []uint32) bool {
+			tbl.Put(k, sortUniqueUint32(pl))
+			return true
+		})
+	}
+	return nil
+}
+
+func (plan *complexRouterPlan) scanComplexParents(pSnap *durable.Snapshot, boolNames []string, tsv *pgfts.TSVector) ([]complexRawParent, complexParentRowDecoder, []byte, []complexByteSpan, []byte, bool, error) {
+	var tsvArena []byte
+	var tsvSpans []complexByteSpan
+	var rows []complexRawParent
+	hasComplexJS := false
+	var scratch []byte
 	var boolIdx bytemap.Table[int]
 	boolIdx.Reserve(len(boolNames))
 	for bi, bn := range boolNames {
@@ -512,6 +595,7 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 		boolIdx:     &boolIdx,
 		scopeIntern: &scopeIntern,
 	}
+	var err error
 	scratch, err = pSnap.RangeRawBuffer(scratch, func(_, val []byte) error {
 		pDec.reset()
 		if err := vibejson.Unmarshal(val, &pDec); err != nil {
@@ -520,7 +604,7 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 		if pDec.hasComplexJS {
 			hasComplexJS = true
 		}
-		rp := rawParent{
+		rp := complexRawParent{
 			scope:    pDec.scope,
 			pkOff:    pDec.pkOff,
 			pkLen:    pDec.pkLen,
@@ -540,17 +624,29 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 			rp.sortValid = true
 			rp.sortTS = pDec.t2
 		}
-		tsvArena, tsvSpans, rp.tsvStart, rp.tsvCount = appendTSVSpans(&tsv, pDec.tsvBuf, tsvArena, tsvSpans)
+		tsvArena, tsvSpans, rp.tsvStart, rp.tsvCount = appendTSVSpans(tsv, pDec.tsvBuf, tsvArena, tsvSpans)
 		rows = append(rows, rp)
 		return nil
 	})
+	return rows, pDec, tsvArena, tsvSpans, scratch, hasComplexJS, err
+}
+
+func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
+	pTok, mTok, aTok complexTableToken,
+	pSnap, mSnap, aSnap *durable.Snapshot,
+) (*complexSnapIndex, error) {
+	_ = mMeta
+	_ = aMeta
+	boolNames := plan.collectComplexBoolCols(pMeta)
+	var tsv pgfts.TSVector
+	rows, pDec, tsvArena, tsvSpans, scratch, hasComplexJS, err := plan.scanComplexParents(pSnap, boolNames, &tsv)
 	if err != nil {
 		return nil, err
 	}
 
 	pkArena := string(pDec.pkArena)
 	// Sort once by exact ORDER BY GREATEST(ts1, ts2) DESC NULLS LAST, pk ASC.
-	slices.SortFunc(rows, func(a, b rawParent) int {
+	slices.SortFunc(rows, func(a, b complexRawParent) int {
 		if a.sortValid != b.sortValid {
 			if a.sortValid {
 				return -1
@@ -609,17 +705,6 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 	var keyBuf []byte
 	pubColIdx := idx.boolColIdx(plan.publicBoolCol)
 
-	appendPosting := func(tbl *bytemap.Table[[]uint32], key []byte, rk uint32, dedupTail bool) {
-		if ptr, ok := tbl.GetPtr(key); ok {
-			pl := *ptr
-			if !dedupTail || len(pl) == 0 || pl[len(pl)-1] != rk {
-				*ptr = append(pl, rk)
-			}
-			return
-		}
-		tbl.Put(key, []uint32{rk})
-	}
-
 	for r := range n {
 		rp := &rows[r]
 		rk := uint32(r)
@@ -635,7 +720,7 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 			}
 		}
 		if pubColIdx >= 0 && !rp.deleted && rp.boolMask&(uint64(1)<<uint(pubColIdx)) != 0 {
-			appendPosting(idx.publicLists, byteview.Bytes(rp.scope), rk, false)
+			appendComplexPosting(idx.publicLists, byteview.Bytes(rp.scope), rk, false)
 		}
 		idx.attrOffs[r] = uint32(len(idx.attrKV))
 		if rp.kvEnd > rp.kvStart {
@@ -645,89 +730,19 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 			for ti := rp.tsvStart; ti < rp.tsvStart+rp.tsvCount; ti++ {
 				sp := tsvSpans[ti]
 				keyBuf = appendComplexPairKey(keyBuf, rp.scope, byteview.String(tsvArena[sp.off:sp.off+sp.len]))
-				appendPosting(idx.parentTSVList, keyBuf, rk, true)
+				appendComplexPosting(idx.parentTSVList, keyBuf, rk, true)
 			}
 		}
 	}
 	idx.attrOffs[n] = uint32(len(idx.attrKV))
 
-	// Load optional account table tsvector lexemes (acctKey -> terms).
-	var acctTerms *bytemap.Table[complexByteSpan]
-	var acctTermArena []byte
-	var acctTermSpans []complexByteSpan
-	if aSnap != nil && plan.acctKeyCol != "" && plan.acctTSVCol != "" {
-		acctTerms = bytemap.NewTable[complexByteSpan](0)
-		aDec := complexAcctRowDecoder{plan: plan}
-		scratch, err = aSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
-			aDec.reset()
-			if err := vibejson.Unmarshal(val, &aDec); err != nil {
-				return err
-			}
-			var start, count uint32
-			acctTermArena, acctTermSpans, start, count = appendTSVSpans(&tsv, aDec.tsvBuf, acctTermArena, acctTermSpans)
-			if count > 0 {
-				keyBuf = appendComplexPairKey(keyBuf, aDec.scope, aDec.acctKey)
-				acctTerms.Put(keyBuf, complexByteSpan{off: start, len: count})
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Scan child membership rows and populate rank-sorted lists + minMember.
-	var memIntern bytemap.Table[complexInternedStr]
-	mDec := complexMemberRowDecoder{plan: plan}
-	_, err = mSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
-		mDec.reset()
-		if err := vibejson.Unmarshal(val, &mDec); err != nil {
-			return err
-		}
-		if mDec.deleted {
-			return nil
-		}
-		sc, pk, mk := mDec.scopeBuf, mDec.pkBuf, mDec.memBuf
-		keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(pk))
-		rk, ok := pkToRank.Get(keyBuf)
-		if !ok || idx.deleted[rk] {
-			return nil
-		}
-		if !idx.hasMinMem[rk] || string(mk) < idx.minMember[rk] {
-			interned, found := memIntern.Get(mk)
-			if !found {
-				s := string(mk)
-				interned = complexInternedStr{s: s, v: s}
-				memIntern.Put(mk, interned)
-			}
-			idx.minMember[rk] = interned.s
-			idx.minMemVals[rk] = interned.v
-			idx.hasMinMem[rk] = true
-		}
-		keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(mk))
-		appendPosting(idx.memberLists, keyBuf, rk, false)
-		if acctTerms != nil {
-			if rng, found := acctTerms.Get(keyBuf); found {
-				for ti := rng.off; ti < rng.off+rng.len; ti++ {
-					sp := acctTermSpans[ti]
-					keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(acctTermArena[sp.off:sp.off+sp.len]))
-					appendPosting(idx.acctTSVList, keyBuf, rk, false)
-				}
-			}
-		}
-		return nil
-	})
+	acctTerms, acctTermArena, acctTermSpans, scratch, keyBuf, err := plan.loadComplexAcctTerms(aSnap, &tsv, scratch, keyBuf)
 	if err != nil {
 		return nil, err
 	}
-	idx.memberLists.Iterate(func(k []byte, pl []uint32) bool {
-		idx.memberLists.Put(k, sortUniqueUint32(pl))
-		return true
-	})
-	idx.acctTSVList.Iterate(func(k []byte, pl []uint32) bool {
-		idx.acctTSVList.Put(k, sortUniqueUint32(pl))
-		return true
-	})
+	if err := plan.indexComplexMembers(mSnap, idx, pkToRank, acctTerms, acctTermArena, acctTermSpans, scratch, keyBuf); err != nil {
+		return nil, err
+	}
 	return idx, nil
 }
 

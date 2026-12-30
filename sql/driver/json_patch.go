@@ -307,93 +307,67 @@ func patchJSONObject(document []byte, patches []jsonObjectPatch, maxDocumentByte
 	return patchJSONObjectInto(nil, document, patches, maxDocumentBytes)
 }
 
-// dst must be independent of document and every patch value.
-func patchJSONObjectInto(
-	dst []byte,
-	document []byte,
-	patches []jsonObjectPatch,
-	maxDocumentBytes int,
-) ([]byte, error) {
-	idx, poolBuf, err := buildPooledJSONIndex(document)
-	if err != nil {
-		return nil, err
-	}
-	defer releasePooledJSONIndex(poolBuf)
-	root := idx.Root()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, errors.New("vibedb: expected JSON object document")
-	}
-	if len(patches) == 0 {
-		if maxDocumentBytes > 0 && len(document) > maxDocumentBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-		cp := make([]byte, len(document))
-		copy(cp, document)
-		return cp, nil
-	}
+const jsonPatchLinearLimit = 16
 
-	// Deduplicate patches so the last patch for any column wins.
-	const linearPatchLimit = 16
-	var hashSlotsBuf [64]int32
-	var hashSlots []int32
-	var hashMask uint32
-	fnv64 := func(b []byte) uint64 {
-		var h uint64 = 14695981039346656037
-		for _, c := range b {
-			h ^= uint64(c)
-			h *= 1099511628211
-		}
-		return h
+func fnv64JSONKey(b []byte) uint64 {
+	var h uint64 = 14695981039346656037
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
 	}
-	if len(patches) <= linearPatchLimit {
+	return h
+}
+
+func probeJSONPatchSlot(patches []jsonObjectPatch, hashSlots []int32, hashMask uint32, key []byte) (slot uint32, cur int32) {
+	slot = uint32(fnv64JSONKey(key)) & hashMask
+	for {
+		cur = hashSlots[slot]
+		if cur < 0 || string(key) == patches[cur].column {
+			return slot, cur
+		}
+		slot = (slot + 1) & hashMask
+	}
+}
+
+func dedupJSONPatches(patches []jsonObjectPatch, hashSlotsBuf *[64]int32) ([]int32, uint32) {
+	if len(patches) <= jsonPatchLinearLimit {
 		for i := range patches {
-			patches[i].lastMember = -1
-			patches[i].lastOldValLen = 0
+			patches[i].lastMember, patches[i].lastOldValLen = -1, 0
 			for prev := 0; prev < i; prev++ {
 				if patches[prev].lastMember != -2 && patches[prev].column == patches[i].column {
 					patches[prev].lastMember = -2
 				}
 			}
 		}
-	} else {
-		need := 1
-		for need < len(patches)*2 {
-			need <<= 1
-		}
-		if need <= len(hashSlotsBuf) {
-			hashSlots = hashSlotsBuf[:need]
-		} else {
-			hashSlots = make([]int32, need)
-		}
-		for i := range hashSlots {
-			hashSlots[i] = -1
-		}
-		hashMask = uint32(need - 1)
-		for i := range patches {
-			patches[i].lastMember = -1
-			patches[i].lastOldValLen = 0
-			col := patches[i].column
-			slot := uint32(fnv64(byteview.Bytes(col))) & hashMask
-			for {
-				cur := hashSlots[slot]
-				if cur < 0 {
-					hashSlots[slot] = int32(i)
-					break
-				}
-				if patches[cur].column == col {
-					patches[cur].lastMember = -2
-					hashSlots[slot] = int32(i)
-					break
-				}
-				slot = (slot + 1) & hashMask
-			}
-		}
+		return nil, 0
 	}
+	need := 1
+	for need < len(patches)*2 {
+		need <<= 1
+	}
+	var hashSlots []int32
+	if need <= len(hashSlotsBuf) {
+		hashSlots = hashSlotsBuf[:need]
+	} else {
+		hashSlots = make([]int32, need)
+	}
+	for i := range hashSlots {
+		hashSlots[i] = -1
+	}
+	hashMask := uint32(need - 1)
+	for i := range patches {
+		patches[i].lastMember, patches[i].lastOldValLen = -1, 0
+		slot, cur := probeJSONPatchSlot(patches, hashSlots, hashMask, byteview.Bytes(patches[i].column))
+		if cur >= 0 {
+			patches[cur].lastMember = -2
+		}
+		hashSlots[slot] = int32(i)
+	}
+	return hashSlots, hashMask
+}
 
-	// Pass 1: find the last member index for every patched key while summing
-	// exact compact base size so we avoid a separate ObjectIter pass.
-	memberCount, _ := root.ObjectLen()
+func scanJSONPatchTargets(root vibejson.Node, patches []jsonObjectPatch, hashSlots []int32, hashMask uint32) (int64, error) {
+	iter, _ := root.ObjectIter()
 	var baseBytes int64
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
@@ -408,40 +382,84 @@ func patchJSONObjectInto(
 		var textErr error
 		keyBytes, keyText, textErr = decodeJSONObjectKey(key, keyText)
 		if textErr != nil {
-			return nil, fmt.Errorf("vibedb: decode object key: %w", textErr)
+			return 0, fmt.Errorf("vibedb: decode object key: %w", textErr)
 		}
 		if hashSlots == nil {
 			for i := range patches {
 				if patches[i].lastMember != -2 && string(keyBytes) == patches[i].column {
-					patches[i].lastMember = member
-					patches[i].lastOldValLen = valLen
+					patches[i].lastMember, patches[i].lastOldValLen = member, valLen
 					break
 				}
 			}
-		} else {
-			slot := uint32(fnv64(keyBytes)) & hashMask
-			for {
-				cur := hashSlots[slot]
-				if cur < 0 {
-					break
-				}
-				if string(keyBytes) == patches[cur].column {
-					patches[cur].lastMember = member
-					patches[cur].lastOldValLen = valLen
-					break
-				}
-				slot = (slot + 1) & hashMask
-			}
+		} else if _, cur := probeJSONPatchSlot(patches, hashSlots, hashMask, keyBytes); cur >= 0 {
+			patches[cur].lastMember, patches[cur].lastOldValLen = member, valLen
 		}
 	}
+	return baseBytes, nil
+}
 
+func lookupJSONPatchReplacement(member int, patches []jsonObjectPatch, replDense, replHashKeys, replHashVals []int32, replHashMask uint32) int {
+	if replDense != nil {
+		return int(replDense[member])
+	}
+	if replHashKeys != nil {
+		slot := (uint32(member) * 2654435761) & replHashMask
+		for {
+			mk := replHashKeys[slot]
+			if mk < 0 {
+				return -1
+			}
+			if int(mk) == member {
+				return int(replHashVals[slot])
+			}
+			slot = (slot + 1) & replHashMask
+		}
+	}
+	for i := range patches {
+		if patches[i].lastMember == member {
+			return i
+		}
+	}
+	return -1
+}
+
+// dst must be independent of document and every patch value.
+func patchJSONObjectInto(
+	dst []byte,
+	document []byte,
+	patches []jsonObjectPatch,
+	maxDocumentBytes int,
+) ([]byte, error) {
+	idx, poolBuf, err := buildPooledJSONIndex(document)
+	if err != nil {
+		return nil, err
+	}
+	defer releasePooledJSONIndex(poolBuf)
+	root := idx.Root()
+	if _, ok := root.ObjectIter(); !ok {
+		return nil, errors.New("vibedb: expected JSON object document")
+	}
+	if len(patches) == 0 {
+		if maxDocumentBytes > 0 && len(document) > maxDocumentBytes {
+			return nil, durable.ErrDocumentTooLarge
+		}
+		cp := make([]byte, len(document))
+		copy(cp, document)
+		return cp, nil
+	}
+
+	var hashSlotsBuf [64]int32
+	hashSlots, hashMask := dedupJSONPatches(patches, &hashSlotsBuf)
+	baseBytes, err := scanJSONPatchTargets(root, patches, hashSlots, hashMask)
+	if err != nil {
+		return nil, err
+	}
+
+	memberCount, _ := root.ObjectLen()
 	var replDenseBuf [64]int32
-	var replDense []int32
-	var replHashKeys []int32
-	var replHashVals []int32
+	var replDense, replHashKeys, replHashVals []int32
 	var replHashMask uint32
-	useReplMap := len(patches) > linearPatchLimit
-	if useReplMap {
+	if len(patches) > jsonPatchLinearLimit {
 		if memberCount <= 4096 {
 			if memberCount <= len(replDenseBuf) {
 				replDense = replDenseBuf[:memberCount]
@@ -488,22 +506,20 @@ func patchJSONObjectInto(
 			}
 		}
 	}
-	outputMembers := memberCount + missing
-	if outputMembers > 1 {
+	if outputMembers := memberCount + missing; outputMembers > 1 {
 		netBytes += int64(outputMembers - 1) // commas
 	}
 	if maxDocumentBytes > 0 && netBytes > int64(maxDocumentBytes) {
 		return nil, durable.ErrDocumentTooLarge
 	}
-	updatedBytes := int(netBytes)
 
 	out := dst[:0]
-	if cap(out) < updatedBytes {
-		out = make([]byte, 0, updatedBytes)
+	if cap(out) < int(netBytes) {
+		out = make([]byte, 0, int(netBytes))
 	}
 	out = append(out, '{')
 	wrote := 0
-	iter, _ = root.ObjectIter()
+	iter, _ := root.ObjectIter()
 	for member := 0; ; member++ {
 		key, value, hasNext := iter.NextRaw()
 		if !hasNext {
@@ -514,36 +530,9 @@ func patchJSONObjectInto(
 		}
 		out = key.AppendJSON(out)
 		out = append(out, ':')
-		replaced := false
-		if replDense != nil {
-			if idx := replDense[member]; idx >= 0 {
-				out = append(out, patches[idx].value...)
-				replaced = true
-			}
-		} else if replHashKeys != nil {
-			slot := (uint32(member) * 2654435761) & replHashMask
-			for {
-				mk := replHashKeys[slot]
-				if mk < 0 {
-					break
-				}
-				if int(mk) == member {
-					out = append(out, patches[replHashVals[slot]].value...)
-					replaced = true
-					break
-				}
-				slot = (slot + 1) & replHashMask
-			}
+		if patchIdx := lookupJSONPatchReplacement(member, patches, replDense, replHashKeys, replHashVals, replHashMask); patchIdx >= 0 {
+			out = append(out, patches[patchIdx].value...)
 		} else {
-			for i := range patches {
-				if patches[i].lastMember == member {
-					out = append(out, patches[i].value...)
-					replaced = true
-					break
-				}
-			}
-		}
-		if !replaced {
 			out = value.AppendJSON(out)
 		}
 		wrote++
@@ -560,6 +549,5 @@ func patchJSONObjectInto(
 		out = append(out, patches[i].value...)
 		wrote++
 	}
-	out = append(out, '}')
-	return out, nil
+	return append(out, '}'), nil
 }
