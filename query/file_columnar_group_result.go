@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/memlife"
 	"math"
@@ -38,10 +39,14 @@ func (d *columnarDenseGroupScratch) reset() {
 	d.seen = d.seen[:0]
 }
 
+var vcsbRadixGroupPool = exprjit.NewRadixGroupAggPool(exprjit.RadixGroupAggConfig{})
+
 type columnarDenseInt64GroupSpec struct {
 	groupValPath int
 	sumNumPath   int
 	hasSum       bool
+	hasMinMax    bool
+	hasAvg       bool
 	orderByGroup bool
 	orderDesc    bool
 }
@@ -75,15 +80,23 @@ func (p *plan) matchColumnarDenseInt64Group() (columnarDenseInt64GroupSpec, bool
 			if pc.value >= 0 {
 				return columnarDenseInt64GroupSpec{}, false
 			}
-		case aggSum:
+		case aggSum, aggAvg, aggMin, aggMax:
 			if pc.num < 0 || pc.num >= len(p.numPaths) {
 				return columnarDenseInt64GroupSpec{}, false
 			}
-			if !spec.hasSum {
-				spec.hasSum = true
+			if !spec.hasSum && !spec.hasMinMax {
 				spec.sumNumPath = pc.num
 			} else if spec.sumNumPath != pc.num {
 				return columnarDenseInt64GroupSpec{}, false
+			}
+			if pc.agg == aggSum || pc.agg == aggAvg {
+				spec.hasSum = true
+			}
+			if pc.agg == aggAvg {
+				spec.hasAvg = true
+			}
+			if pc.agg == aggMin || pc.agg == aggMax {
+				spec.hasMinMax = true
 			}
 		default:
 			return columnarDenseInt64GroupSpec{}, false
@@ -237,7 +250,8 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 	}
 	gPhys := projCols[gSlot]
 	vPhys := -1
-	if spec.hasSum {
+	needVal := spec.hasSum || spec.hasMinMax
+	if needVal {
 		vSlot := sc.numToBatch[spec.sumNumPath]
 		if vSlot < 0 || vSlot >= len(projCols) {
 			return false, nil
@@ -253,29 +267,98 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 	if vCol != gCol {
 		defer vCol.release()
 	}
-	if gCol.hasNulls || (spec.hasSum && vCol.hasNulls) {
+	if gCol.hasNulls || (needVal && vCol.hasNulls) {
 		return false, nil
 	}
 
-	d := columnarDenseGroupPool.Get()
-	d.reset()
-	var okAcc bool
-	if !spec.hasSum || vCol.safeSum {
-		okAcc = d.accumulateSafe(gCol.vals, vCol.vals, spec.hasSum)
-	} else {
-		okAcc = d.accumulateChecked(gCol.vals, vCol.vals, spec.hasSum)
-	}
-	if !okAcc {
+	if !spec.hasMinMax && !spec.hasAvg {
+		d := columnarDenseGroupPool.Get()
+		d.reset()
+		var okAcc bool
+		if !spec.hasSum || vCol.safeSum {
+			okAcc = d.accumulateSafe(gCol.vals, vCol.vals, spec.hasSum)
+		} else {
+			okAcc = d.accumulateChecked(gCol.vals, vCol.vals, spec.hasSum)
+		}
+		if okAcc {
+			err := p.emitColumnarDenseGroups(e, d, spec)
+			columnarDenseGroupPool.Put(d)
+			if err != nil {
+				return true, err
+			}
+			e.finishFileColumnarStats(stats, 1, len(projCols), uint64(len(gCol.vals)), batches, peakRows)
+			return true, nil
+		}
 		columnarDenseGroupPool.Put(d)
+	}
+	if needVal && !vCol.safeSum {
 		return false, nil
 	}
-	err := p.emitColumnarDenseGroups(e, d, spec)
-	columnarDenseGroupPool.Put(d)
+	rx := vcsbRadixGroupPool.Get()
+	defer vcsbRadixGroupPool.Put(rx)
+	vals := gCol.vals
+	if needVal {
+		vals = vCol.vals
+	}
+	res, err := rx.Execute(gCol.vals, vals, nil, nil)
 	if err != nil {
+		return false, nil
+	}
+	if err := p.emitColumnarRadixGroups(e, res, spec); err != nil {
 		return true, err
 	}
 	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(len(gCol.vals)), batches, peakRows)
 	return true, nil
+}
+
+func (p *plan) emitColumnarRadixGroups(e *Exec, res exprjit.RadixGroupAggResult, spec columnarDenseInt64GroupSpec) error {
+	nGroups := len(res.Keys)
+	order := make([]int32, nGroups)
+	for i := range order {
+		order[i] = int32(i)
+	}
+	if spec.orderByGroup && nGroups > 1 {
+		if spec.orderDesc {
+			slices.SortFunc(order, func(a, b int32) int { return cmp.Compare(res.Keys[b], res.Keys[a]) })
+		} else {
+			slices.SortFunc(order, func(a, b int32) int { return cmp.Compare(res.Keys[a], res.Keys[b]) })
+		}
+	}
+	outRows := nGroups
+	if p.hasLimit && p.limit < outRows {
+		outRows = p.limit
+	}
+	r := &e.Result
+	if err := r.prepare(p, outRows); err != nil {
+		return err
+	}
+	for ci, pc := range p.columns {
+		cells := r.Columns[ci].Cells
+		for row := range outRows {
+			idx := order[row]
+			switch pc.agg {
+			case aggNone:
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(res.Keys[idx])}
+			case aggCount:
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: res.Counts[idx]}
+			case aggSum:
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(res.Sums[idx])}
+			case aggMin:
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(res.Mins[idx])}
+			case aggMax:
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(res.Maxs[idx])}
+			case aggAvg:
+				acc := aggAcc{smallCoeff: res.Sums[idx], numN: int(res.Counts[idx])}
+				cell, err := e.Workspace.exactAverageCell(&acc)
+				if err != nil {
+					return err
+				}
+				cells[row] = r.ownFileCell(cell)
+			}
+		}
+	}
+	r.RowCount = outRows
+	return nil
 }
 
 func tryProcessColumnarDenseBatchInto(

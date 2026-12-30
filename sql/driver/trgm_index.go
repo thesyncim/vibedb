@@ -194,19 +194,7 @@ func (d *database) rebuildTrgmEntryLocked(e *trgmIndexEntry, t *table) error {
 	e.docIDDead = e.docIDDead[:0]
 	e.keyToDocID = bytemap.NewTable[uint64](0)
 	e.idx = trgm.New(trgm.Config{CaseSensitive: e.meta.CaseSensitive, Unaccent: e.meta.Unaccent})
-	if t == nil || t.collection == nil {
-		return nil
-	}
-	limits, err := t.mutationLimits()
-	if err != nil {
-		return err
-	}
-	snap, err := t.collection.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snap.Close()
-	if err := t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	if err := t.forEachSnapshotRaw(func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
 		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)

@@ -367,33 +367,6 @@ func parseArrayParamScalars(
 	return out, hasNull, false, nil
 }
 
-// evalArrayQuantScalars evaluates `left <op> ANY/ALL(scalars)` using exact
-// PostgreSQL three-valued SQL logic.
-func evalArrayQuantScalars(left scalar, vals []scalar, hasNull, isNull bool, op Op, isAll bool) tri {
-	if isNull {
-		return triUnknown
-	}
-	if len(vals) == 0 && !hasNull {
-		return boolTri(isAll)
-	}
-	if left.kind == kindNull {
-		return triUnknown
-	}
-	for _, right := range vals {
-		matched := evalCmp(left, op, right)
-		if isAll && !matched {
-			return triFalse
-		}
-		if !isAll && matched {
-			return triTrue
-		}
-	}
-	if hasNull {
-		return triUnknown
-	}
-	return boolTri(isAll)
-}
-
 // evalArrayQuantTri evaluates `left <op> ANY/ALL(root)` over a JSON array node
 // using exact PostgreSQL three-valued SQL logic.
 func evalArrayQuantTri(root vibejson.Node, left scalar, op Op, isAll bool) tri {

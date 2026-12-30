@@ -60,15 +60,3 @@ func compactProjectionFieldAt(
 ) (scratch []byte, ok bool) {
 	return compactprimary.ProjectionFieldAt(v, row, valueScratch, field, state)
 }
-
-// projectionFieldAt resolves one selected stream row via compactProjectionFieldAt.
-func (v *compactStreamView) projectionFieldAt(
-	row int, valueScratch []byte,
-	field *UnifiedProjectionField, state *compactProjectionSequentialState,
-) (scratch []byte, ok bool) {
-	if v == nil {
-		return valueScratch, false
-	}
-	cs := v.toCodec()
-	return compactProjectionFieldAt(&cs, row, valueScratch, field, state)
-}

@@ -157,30 +157,3 @@ func encodeVJWBatchRecordInto(
 	writeRecoveryRecordTrailer(buf, bodyEnd, generation, checksum)
 	return raw, compressor, padded, true
 }
-
-// decodeRecoveryCompressedBatchRecord validates and decodes one VJW compressed
-// batch or delta-batch record at the start of src via vibecodec/vjw1.
-func decodeRecoveryCompressedBatchRecord(
-	src []byte,
-	sectorSize uint32,
-	expectedSequence uint64,
-	wireKind uint16,
-	scratch []RecoveryBatchEntry,
-	vjwSc *vjwDecodeScratch,
-	discard bool,
-) (RecoveryRecord, int, error) {
-	var sc *vjw1.Scratch
-	var local vjw1.Scratch
-	if vjwSc != nil {
-		local = vjw1.Scratch{Raw: vjwSc.raw, Arena: vjwSc.arena}
-		sc = &local
-	}
-	rec, n, err := vjw1.DecodeCompressedBatchRecord(
-		src, sectorSize, expectedSequence, wireKind, scratch, sc, discard,
-	)
-	if vjwSc != nil {
-		vjwSc.raw = local.Raw
-		vjwSc.arena = local.Arena
-	}
-	return rec, n, mapVJW1Err(err)
-}

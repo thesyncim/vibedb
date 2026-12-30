@@ -379,20 +379,8 @@ func (d *database) validateDropHNSWIndexLocked(drop *sqlast.DropIndexStmt) (bool
 // tryDropHNSWIndexLocked checks if drop targets an HNSW index.
 // Returns (handled, err). When handled is true, the caller skips durable table rebuild.
 func (d *database) tryDropHNSWIndexLocked(drop *sqlast.DropIndexStmt) (bool, error) {
-	if drop == nil || d.hnsw == nil {
-		return false, nil
-	}
-	d.hnsw.mu.RLock()
-	entry, ok := d.hnsw.findLocked(drop.Name)
-	d.hnsw.mu.RUnlock()
-	if !ok {
-		return false, nil
-	}
-	if drop.Table != "" && entry.meta.Table != drop.Table {
-		if drop.IfExists {
-			return true, nil
-		}
-		return true, fmt.Errorf("%w: %q on table %q", ErrIndexNotFound, drop.Name, drop.Table)
+	if handled, err := d.validateDropHNSWIndexLocked(drop); !handled || err != nil {
+		return handled, err
 	}
 	removed := d.hnsw.removeEntryLocked(drop.Name)
 	if removed == nil {

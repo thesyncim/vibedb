@@ -334,8 +334,9 @@ func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		if got := unsafe.Sizeof(Predicate{}); got != 136 {
 			t.Fatalf("Predicate size = %d, want unchanged 136", got)
 		}
-		if got := unsafe.Sizeof(compiledPredicate{}); got != 360 {
-			t.Fatalf("compiledPredicate size = %d, want unchanged 360", got)
+		// 352 after packing op and insensitive beside kind and sem (-8 B).
+		if got := unsafe.Sizeof(compiledPredicate{}); got != 352 {
+			t.Fatalf("compiledPredicate size = %d, want unchanged 352", got)
 		}
 		if got := unsafe.Sizeof(scalar{}); got != 88 {
 			t.Fatalf("scalar size = %d, want unchanged 88", got)
@@ -380,8 +381,9 @@ func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		if got := unsafe.Sizeof(Predicate{}); got != 72 {
 			t.Fatalf("Predicate size = %d, want unchanged 72", got)
 		}
-		if got := unsafe.Sizeof(compiledPredicate{}); got != 184 {
-			t.Fatalf("compiledPredicate size = %d, want unchanged 184", got)
+		// 180 after packing op and insensitive beside kind and sem (-4 B).
+		if got := unsafe.Sizeof(compiledPredicate{}); got != 180 {
+			t.Fatalf("compiledPredicate size = %d, want unchanged 180", got)
 		}
 		if got := unsafe.Sizeof(scalar{}); got != 48 {
 			t.Fatalf("scalar size = %d, want unchanged 48", got)

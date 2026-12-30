@@ -33,21 +33,3 @@ func (a *byteSlabArena) appendString(s string) string {
 func (a *byteSlabArena) appendJSONString(s string) []byte {
 	return a.AppendJSONString(s)
 }
-
-// jsonStringEncodedLen returns the exact byte length produced by appendJSONString(dst, s).
-func jsonStringEncodedLen(s string) int64 {
-	var extra int64 = 2 // opening and closing quotes
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x20 && c != '"' && c != '\\' {
-			continue
-		}
-		switch c {
-		case '"', '\\', '\n', '\r', '\t':
-			extra++
-		default:
-			extra += 5 // \u00XX is 6 bytes vs 1 original byte
-		}
-	}
-	return saturatedBytes(int64(len(s)), extra)
-}

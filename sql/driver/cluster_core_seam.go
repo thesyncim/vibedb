@@ -465,10 +465,6 @@ func (s *relationDigestScratch) writeRaw(text string) {
 	}
 }
 
-func (s *relationDigestScratch) writeText(text string) {
-	s.writeName(text)
-}
-
 func (s *relationDigestScratch) finish() [sha256.Size]byte {
 	var out [sha256.Size]byte
 	copy(out[:], s.Sum(s.fields[:0]))

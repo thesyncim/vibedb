@@ -3,6 +3,7 @@ package pgwire
 import (
 	"context"
 	"errors"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"math"
 	"time"
 
@@ -455,7 +456,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 }
 
 func parseNumericPipelineKey(s string) directPipelineKey {
-	s = trimASCII(s)
+	s = pgv3enc.TrimASCII(s)
 	if len(s) == 0 {
 		return directPipelineKey{kind: directPipelineKeyKindNumber, str: s}
 	}

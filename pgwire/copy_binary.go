@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"math"
 	"strings"
 
@@ -349,7 +350,7 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		return append(dst, 0, 0, 0, 1, 0), scratch, nil
 	case copyBinBytea:
 		raw := copyCellRawBytes(cell)
-		if isHexBytea(raw) {
+		if pgv3enc.IsHexBytea(raw) {
 			n := hex.DecodedLen(len(raw) - 2)
 			dst = appendUint32(dst, uint32(n))
 			dst, _ = hex.AppendDecode(dst, raw[2:])
@@ -366,24 +367,24 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		dst = binary.BigEndian.AppendUint32(dst, 16)
 		return append(dst, u[:]...), scratch, nil
 	case copyBinDate:
-		y, m, d, okD := parseISODateStrict(trimASCIIBytes(copyCellRawBytes(cell)))
+		y, m, d, okD := pgv3enc.ParseISODateStrict(pgv3enc.TrimASCIIBytes(copyCellRawBytes(cell)))
 		if !okD {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid date value for COPY binary output")
 		}
-		days := daysFromCivil(y, m, d) - pgEpochDays
+		days := pgv3enc.DaysFromCivil(y, m, d) - pgEpochDays
 		dst = binary.BigEndian.AppendUint32(dst, 4)
 		return binary.BigEndian.AppendUint32(dst, uint32(int32(days))), scratch, nil
 	case copyBinTimestamp, copyBinTimestamptz:
 		raw := copyCellRawBytes(cell)
 		var us int64
-		if at, frac, okISO := isoTimestamp(raw); okISO {
+		if at, frac, okISO := pgv3enc.ParseISOTimestamp(raw); okISO {
 			us = at.Micros(frac)
 		} else {
-			y, m, d, h, mi, se, micros, offset, okPG := parsePGTimestampText(trimASCIIBytes(raw))
+			y, m, d, h, mi, se, micros, offset, okPG := pgv3enc.ParsePGTimestampText(pgv3enc.TrimASCIIBytes(raw))
 			if !okPG {
 				return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid timestamp value for COPY binary output")
 			}
-			sec := daysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se) - int64(offset)
+			sec := pgv3enc.DaysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se) - int64(offset)
 			us = (sec-pgEpochDays*86400)*1_000_000 + int64(micros)
 		}
 		dst = binary.BigEndian.AppendUint32(dst, 8)

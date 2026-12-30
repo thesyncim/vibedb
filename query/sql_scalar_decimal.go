@@ -121,9 +121,3 @@ func (d *sqlScalarDecimal) appendBigDecimal(dst []byte, value *big.Int) []byte {
 func (d *sqlScalarDecimal) mulPow10(value *big.Int, shift int64) error {
 	return d.inner.MulPow10(value, shift)
 }
-
-// roundToInt64 implements PostgreSQL's numeric-to-integer rounding via
-// scalardec scratch receivers.
-func (d *sqlScalarDecimal) roundToInt64(raw []byte, halfEven bool) (int64, bool) {
-	return sqlscalar.RoundNumberToInt64(raw)
-}

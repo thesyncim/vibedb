@@ -136,34 +136,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 		if err != nil {
 			return nil, err
 		}
-		cancelFlag := s.conn.exec.Options.Cancel
-		var materializedBytes int64
-		var rowsCopied int
-		checkRow := func(keyLen, docLen int) error {
-			if rowsCopied&63 == 0 {
-				if err := contextCheckpoint(ctx); err != nil {
-					return err
-				}
-				if cancelFlag != nil && cancelFlag.Canceled() {
-					return query.ErrCanceled
-				}
-			}
-			rowsCopied++
-			if budgetLimit < 0 {
-				return nil
-			}
-			rowBytes := insertSelectSaturatedAdd(int64(keyLen)+int64(docLen), 64)
-			next := insertSelectSaturatedAdd(materializedBytes, rowBytes)
-			if next > budgetLimit {
-				return &query.IntermediateBudgetError{
-					Resource: pgCatalogJoinIntermediateResource,
-					Bytes:    next,
-					Limit:    budgetLimit,
-				}
-			}
-			materializedBytes = next
-			return nil
-		}
+		checkRow := newJoinRowBudgetChecker(ctx, s.conn.exec.Options.Cancel, budgetLimit, pgCatalogJoinIntermediateResource)
 		copyRow := func(col *store.Table, key, doc []byte) error {
 			if err := checkRow(len(key), len(doc)); err != nil {
 				return err

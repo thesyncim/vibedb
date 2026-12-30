@@ -208,20 +208,8 @@ func (d *database) rebuildSparseEntryLocked(e *sparseIndexEntry, t *table) error
 		return err
 	}
 	e.idx = idx
-	if t == nil || t.collection == nil {
-		return nil
-	}
-	limits, err := t.mutationLimits()
-	if err != nil {
-		return err
-	}
-	snap, err := t.collection.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snap.Close()
 	detectedDim := e.meta.Dim
-	if err := t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	if err := t.forEachSnapshotRaw(func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
 		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)

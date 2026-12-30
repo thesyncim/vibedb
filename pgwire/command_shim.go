@@ -3,6 +3,7 @@ package pgwire
 import (
 	"context"
 	"fmt"
+	"github.com/thesyncim/vibekit/pgscan"
 	"math"
 	"strconv"
 )
@@ -113,9 +114,10 @@ type fixedResult struct {
 	// pg_cancel_backend, pg_terminate_backend) MUST use eval so Parse/Describe
 	// and malformed queries never trigger side effects and repeated Executions
 	// of a prepared statement re-run the function.
-	eval func() fixedRows
-	cols []column
-	rows fixedRows
+	eval    func() fixedRows
+	cols    []column
+	rows    fixedRows
+	notices []string
 	// tag is the CommandComplete tag, which for a fixed result is always one of
 	// PostgreSQL's own command tags so a client's tag parsing keeps working.
 	tag string
@@ -312,7 +314,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		// continues as a word, a fraction or an exponent (0x10, 1_000, 1.5,
 		// 1e3, 1abc) belongs to the SQL lexer, which spells it exactly as
 		// PostgreSQL does.
-		if s.pos < len(s.src) && (isWordByte(s.src[s.pos]) || s.src[s.pos] == '.') {
+		if s.pos < len(s.src) && (pgscan.IsWordByte(s.src[s.pos]) || s.src[s.pos] == '.') {
 			return shimColumn{}, false
 		}
 		v, typ := integerLiteral(n)
@@ -332,6 +334,26 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	}
 	if col, ok := fn.userShimColumn(word); ok {
 		return col, true
+	}
+	if eqUpperASCII(word, "NOT") && s.symbol('(') {
+		inner, ok := fn.parseShimItem(s)
+		if !ok || inner.typ.oid != oidBool || !s.symbol(')') {
+			return shimColumn{}, false
+		}
+		if inner.eval != nil {
+			ev := inner.eval
+			return shimColumn{name: "?column?", typ: typeBool, eval: func() catalogCell {
+				c := ev()
+				if !c.valid {
+					return c
+				}
+				return cellVal(boolWord(c.val != "t", "t", "f"))
+			}}, true
+		}
+		if !inner.value.valid {
+			return shimColumn{name: "?column?", typ: typeBool}, true
+		}
+		return shimColumn{name: "?column?", value: cellVal(boolWord(inner.value.val != "t", "t", "f")), typ: typeBool}, true
 	}
 	switch {
 	case eqUpperASCII(word, "NULL"):
@@ -430,6 +452,10 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		return shimColumn{name: "current_database", value: cellVal(fn.database), typ: typeText}, true
 	case eqUpperASCII(word, "CURRENT_SCHEMA"):
 		return shimColumn{name: "current_schema", value: cellVal("public"), typ: typeText}, true
+	case eqUpperASCII(word, "GETDATABASEENCODING"):
+		return shimColumn{name: "getdatabaseencoding", value: cellVal("UTF8"), typ: typeText}, true
+	case eqUpperASCII(word, "PG_NUMA_AVAILABLE"):
+		return shimColumn{name: "pg_numa_available", value: cellVal("f"), typ: typeBool}, true
 	case eqUpperASCII(word, "PG_BACKEND_PID"):
 		return shimColumn{name: "pg_backend_pid", value: cellVal(strconv.Itoa(int(fn.pid))), typ: typeInt8}, true
 	case eqUpperASCII(word, "PG_NOTIFICATION_QUEUE_USAGE"):

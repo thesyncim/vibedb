@@ -194,13 +194,3 @@ func pageCatalogSegmentCountFor(total, pageSize uint32) uint16 {
 	}
 	return uint16((uint64(total) + uint64(capacity) - 1) / uint64(capacity))
 }
-
-func catalogSegmentRef(head PageRef, pageSize uint32, ordinal uint64) PageRef {
-	return PageRef{
-		Offset:     head.Offset + ordinal*uint64(pageSize),
-		LogicalID:  head.LogicalID + ordinal,
-		Generation: head.Generation,
-		Length:     pageSize,
-		Kind:       PageCatalogSegment,
-	}
-}

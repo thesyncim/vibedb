@@ -3,6 +3,7 @@ package pgwire
 import (
 	"cmp"
 	_ "embed"
+	"github.com/thesyncim/vibekit/pgscan"
 	"slices"
 	"strconv"
 	"strings"
@@ -201,7 +202,7 @@ func recognizeCatalogQueryCancelable(
 	check func() error,
 ) (*catalogShape, string, bool, error) {
 	var err error
-	text, err = trimSpaceCancelable(text, check)
+	text, err = pgscan.TrimSpaceCancelable(text, check)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -241,7 +242,7 @@ func matchCatalogShapeCancelable(
 	rest := text[len(segments[0]):]
 	capture := ""
 	for _, segment := range segments[1:] {
-		next, err := indexStringCancelable(rest, segment, check)
+		next, err := pgscan.IndexStringCancelable(rest, segment, check)
 		if err != nil {
 			return "", false, err
 		}

@@ -238,10 +238,6 @@ func canonicalIntRenderedLen(value int64) int {
 	return primaryleaf.CanonicalIntRenderedLen(value)
 }
 
-func zigzagVarintLen(v int64) int {
-	return primaryleaf.ZigzagVarintLen(v)
-}
-
 // extract canonicalizes every record of one window and derives its holes and
 // shape.
 func (b *UnifiedPrimaryLeafBuilder) extract(records []CommonPrimaryLeafRecord) error {

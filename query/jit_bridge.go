@@ -64,6 +64,14 @@ func (e *TieredExprExecutor) Stats() exprjit.InstantJITStats {
 	return e.instant.Stats()
 }
 
+// Cache returns the shared W^X CodeCache owned by the executor, or nil.
+func (e *TieredExprExecutor) Cache() *exprjit.CodeCache {
+	if e == nil {
+		return nil
+	}
+	return e.cache
+}
+
 func (e *TieredExprExecutor) IsCompiled(p *exprjit.Program) bool {
 	if e == nil || p == nil || e.instant == nil || e.closed.Load() {
 		return false

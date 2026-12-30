@@ -3,6 +3,7 @@ package pgwire
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"math"
 	"slices"
 	"strconv"
@@ -17,7 +18,7 @@ import (
 )
 
 func trimSpaceExact(s string) string {
-	t := trimASCII(s)
+	t := pgv3enc.TrimASCII(s)
 	if len(t) > 0 && (t[0] >= 0x80 || t[len(t)-1] >= 0x80) {
 		return strings.TrimSpace(t)
 	}

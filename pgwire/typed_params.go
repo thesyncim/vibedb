@@ -50,7 +50,7 @@ func (m *frontendMessage) paramDecodeReserve(stmt *prepared) int {
 			need = len(raw)
 		case oidNumeric:
 			if format == formatBinary {
-				need = binaryNumericMaxLen(raw)
+				need = pgv3enc.BinaryNumericMaxLen(raw)
 			}
 		case oidDate:
 			need = 10 // "YYYY-MM-DD"
@@ -75,13 +75,6 @@ func (m *frontendMessage) paramDecodeReserve(stmt *prepared) int {
 		total += need
 	}
 	return total
-}
-
-// binaryNumericMaxLen returns an O(1) upper bound on the ASCII decimal length
-// decoded from a PostgreSQL binary numeric header. Malformed headers return 0
-// because decode rejects them before appending to decodeStore.
-func binaryNumericMaxLen(raw []byte) int {
-	return pgv3enc.BinaryNumericMaxLen(raw)
 }
 
 // bindBinaryNumeric decodes PostgreSQL's binary numeric format into an exact
@@ -157,12 +150,12 @@ func bindBinaryDate(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any,
 // bindTextDate validates a text-format PostgreSQL date parameter and
 // canonicalizes it to ISO "YYYY-MM-DD".
 func bindTextDate(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
-	trimmed := trimASCIIBytes(raw)
-	if isPGInfinity(trimmed) {
+	trimmed := pgv3enc.TrimASCIIBytes(raw)
+	if pgv3enc.IsPGInfinity(trimmed) {
 		return nil, newError(sqlstateNumericValueOutOfRange,
 			"a date parameter is infinite")
 	}
-	if y, _, _, ok := parseISODateStrict(trimmed); ok {
+	if y, _, _, ok := pgv3enc.ParseISODateStrict(trimmed); ok {
 		if y < 1 || y > 9999 {
 			return nil, newError(sqlstateNumericValueOutOfRange,
 				"date parameter year is out of supported range")
@@ -170,13 +163,13 @@ func bindTextDate(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, e
 		slot.text = byteview.String(trimmed)
 		return &slot.text, nil
 	}
-	if y, m, d, _, _, _, _, _, ok := parsePGTimestampText(trimmed); ok {
+	if y, m, d, _, _, _, _, _, ok := pgv3enc.ParsePGTimestampText(trimmed); ok {
 		if y < 1 || y > 9999 {
 			return nil, newError(sqlstateNumericValueOutOfRange,
 				"date parameter year is out of supported range")
 		}
 		start := len(*decodeStore)
-		return storeDecodedText(slot, decodeStore, appendISODate(*decodeStore, y, m, d), start), nil
+		return storeDecodedText(slot, decodeStore, pgv3enc.AppendISODate(*decodeStore, y, m, d), start), nil
 	}
 	return nil, newError(sqlstateInvalidTextRepresentation,
 		"invalid input syntax for type date")
@@ -200,7 +193,7 @@ func bindBinaryTime(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any,
 // bindTextTime validates a text-format PostgreSQL time parameter and stores its
 // canonical representation matching bindBinaryTime.
 func bindTextTime(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
-	us, ok := parsePGTimeText(trimASCIIBytes(raw))
+	us, ok := pgv3enc.ParsePGTimeText(pgv3enc.TrimASCIIBytes(raw))
 	if !ok {
 		return nil, newError(sqlstateInvalidTextRepresentation,
 			"invalid input syntax for type time")
@@ -215,7 +208,7 @@ func storeCanonicalTime(us int64, slot *boundValueSlot, decodeStore *[]byte) any
 	minute := int((totalSec % 3600) / 60)
 	second := int(totalSec % 60)
 	start := len(*decodeStore)
-	return storeDecodedText(slot, decodeStore, appendISOTime(*decodeStore, hour, minute, second, frac), start)
+	return storeDecodedText(slot, decodeStore, pgv3enc.AppendISOTime(*decodeStore, hour, minute, second, frac), start)
 }
 
 // bindBinaryTimestamp decodes PostgreSQL's 8-byte big-endian int64
@@ -241,16 +234,16 @@ func bindBinaryTimestamp(raw []byte, withTZ bool, slot *boundValueSlot, decodeSt
 // timestamptz parameter and canonicalizes it to match bindBinaryTimestamp and
 // pgwire/typed_results.go without heap allocations.
 func bindTextTimestamp(raw []byte, withTZ bool, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
-	trimmed := trimASCIIBytes(raw)
+	trimmed := pgv3enc.TrimASCIIBytes(raw)
 	name := "timestamp"
 	if withTZ {
 		name = "timestamptz"
 	}
-	if isPGInfinity(trimmed) {
+	if pgv3enc.IsPGInfinity(trimmed) {
 		return nil, newError(sqlstateNumericValueOutOfRange,
 			"a "+name+" parameter is infinite")
 	}
-	y, m, d, h, mi, se, micros, offsetSec, ok := parsePGTimestampText(trimmed)
+	y, m, d, h, mi, se, micros, offsetSec, ok := pgv3enc.ParsePGTimestampText(trimmed)
 	if !ok {
 		return nil, newError(sqlstateInvalidTextRepresentation,
 			"invalid input syntax for type "+name)
@@ -281,21 +274,17 @@ func storeCanonicalTimestampParts(
 	decodeStore *[]byte,
 ) any {
 	start := len(*decodeStore)
-	decoded := appendISODate(*decodeStore, y, m, d)
+	decoded := pgv3enc.AppendISODate(*decodeStore, y, m, d)
 	if withTZ {
 		decoded = append(decoded, 'T')
 	} else {
 		decoded = append(decoded, ' ')
 	}
-	decoded = appendISOTime(decoded, h, mi, se, micros)
+	decoded = pgv3enc.AppendISOTime(decoded, h, mi, se, micros)
 	if withTZ {
 		decoded = append(decoded, 'Z')
 	}
 	return storeDecodedText(slot, decodeStore, decoded, start)
-}
-
-func parsePGTimestampText(s []byte) (y, m, d, h, mi, se, micros, offsetSec int, ok bool) {
-	return pgv3enc.ParsePGTimestampText(s)
 }
 
 func formatUUIDIntoSlot(u [16]byte, slot *boundValueSlot, decodeStore *[]byte) any {
@@ -320,7 +309,7 @@ func bindTextUUID(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, e
 		return nil, newError(sqlstateInvalidTextRepresentation,
 			"invalid input syntax for type uuid")
 	}
-	if isCanonicalLowerUUID(raw) {
+	if pgv3enc.IsCanonicalLowerUUID(raw) {
 		slot.text = byteview.String(raw)
 		return &slot.text, nil
 	}
@@ -374,42 +363,6 @@ func bindTextByteaEscape(raw []byte, slot *boundValueSlot, decodeStore *[]byte) 
 	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
-func appendISODate(dst []byte, year, month, day int) []byte {
-	return pgv3enc.AppendISODate(dst, year, month, day)
-}
-
-func appendISOTime(dst []byte, hour, minute, second, micros int) []byte {
-	return pgv3enc.AppendISOTime(dst, hour, minute, second, micros)
-}
-
-func parseISODateStrict(s []byte) (year, month, day int, ok bool) {
-	return pgv3enc.ParseISODateStrict(s)
-}
-
-func daysInMonth(year, month int) int {
-	return pgv3enc.DaysInMonth(year, month)
-}
-
-func parsePGTimeText(s []byte) (int64, bool) {
-	return pgv3enc.ParsePGTimeText(s)
-}
-
 func parsePGUUIDText(raw []byte, out *[16]byte) bool {
 	return pginput.UUID(byteview.String(pgv3enc.TrimASCIIBytes(raw)), out)
-}
-
-func isCanonicalLowerUUID(raw []byte) bool {
-	return pgv3enc.IsCanonicalLowerUUID(raw)
-}
-
-func trimASCII[S ~[]byte | ~string](raw S) S {
-	return pgv3enc.TrimASCII(raw)
-}
-
-func trimASCIIBytes(raw []byte) []byte {
-	return pgv3enc.TrimASCIIBytes(raw)
-}
-
-func isPGInfinity(trimmed []byte) bool {
-	return pgv3enc.IsPGInfinity(trimmed)
 }

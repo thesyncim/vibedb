@@ -1,6 +1,7 @@
 package query
 
 import (
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"math"
 	"strconv"
 	"strings"
@@ -263,8 +264,8 @@ func TestTypedZeroAllocScalarEvalParityAndZeroAllocs(t *testing.T) {
 	}
 	var fmtBuf [64]byte
 	for _, tc := range fmtCases {
-		if got := formatPGType(tc.oid, tc.typmod); got != tc.want {
-			t.Fatalf("formatPGType(%d, %d) = %q, want %q", tc.oid, tc.typmod, got, tc.want)
+		if got := sqlscalar.FormatPGType(tc.oid, tc.typmod); got != tc.want {
+			t.Fatalf("sqlscalar.FormatPGType(%d, %d) = %q, want %q", tc.oid, tc.typmod, got, tc.want)
 		}
 		if got := string(appendFormatPGType(fmtBuf[:0], tc.oid, tc.typmod)); got != tc.want {
 			t.Fatalf("appendFormatPGType(%d, %d) = %q, want %q", tc.oid, tc.typmod, got, tc.want)

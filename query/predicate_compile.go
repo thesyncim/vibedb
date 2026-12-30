@@ -19,9 +19,9 @@ import (
 type compiledPredicate struct {
 	kind        predKind
 	sem         semanticOrder
-	col         int
 	op          Op
 	insensitive bool
+	col         int
 	lit         scalar
 	needle      vibejson.Index
 	pattern     string

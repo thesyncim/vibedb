@@ -305,7 +305,3 @@ func (b *UnifiedPrimaryLeafBuilder) keepFSST(stored *compactStreamView, hole int
 	)
 	return compactStreamEncodingFromCodec(enc), ok
 }
-
-func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
-	compactprimary.OverwriteBits(dst, bit, width, value)
-}

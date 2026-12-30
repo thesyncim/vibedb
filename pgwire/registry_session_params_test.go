@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"strings"
 	"testing"
 
@@ -88,8 +89,8 @@ func TestRegistrySessionParamsSOTAParityAndZeroAllocs(t *testing.T) {
 		{"on", true}, {"ON", true}, {"true", true}, {" True ", true}, {"'yes'", true}, {"1", true},
 		{"off", false}, {"false", false}, {"0", false}, {"", false},
 	} {
-		if got := parseBoolGUC(tc.in); got != tc.want {
-			t.Fatalf("parseBoolGUC(%q) = %v, want %v", tc.in, got, tc.want)
+		if got := pgv3enc.ParseBoolGUC(tc.in); got != tc.want {
+			t.Fatalf("pgv3enc.ParseBoolGUC(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
 	for _, tc := range []struct {
@@ -115,8 +116,8 @@ func TestRegistrySessionParamsSOTAParityAndZeroAllocs(t *testing.T) {
 		{"infinity", true}, {"INFINITY", true}, {"-Infinity", true}, {"+infinity", true},
 		{"nan", false}, {"inf", false}, {"", false},
 	} {
-		if got := isPGInfinity([]byte(tc.in)); got != tc.want {
-			t.Fatalf("isPGInfinity(%q) = %v, want %v", tc.in, got, tc.want)
+		if got := pgv3enc.IsPGInfinity([]byte(tc.in)); got != tc.want {
+			t.Fatalf("pgv3enc.IsPGInfinity(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
 	for _, tc := range []struct {
@@ -158,8 +159,8 @@ func TestRegistrySessionParamsSOTAParityAndZeroAllocs(t *testing.T) {
 		{"inferred_param_oid_mixed", func() { _ = inferredColumnParamOID(sqldriver.ColumnInfo{SQLType: "Integer"}, true) }},
 		{"canonical_vcat_short_upper", func() { _, _ = canonicalVirtualCatalogName("PG_TABLES") }},
 		{"canonical_vcat_full_upper", func() { _, _ = canonicalVirtualCatalogName("INFORMATION_SCHEMA.TABLES") }},
-		{"parse_bool_guc", func() { _ = parseBoolGUC("True") }},
-		{"is_pg_infinity", func() { _ = isPGInfinity([]byte("-Infinity")) }},
+		{"parse_bool_guc", func() { _ = pgv3enc.ParseBoolGUC("True") }},
+		{"is_pg_infinity", func() { _ = pgv3enc.IsPGInfinity([]byte("-Infinity")) }},
 	}
 	for _, g := range gates {
 		if allocs := testing.AllocsPerRun(100, g.fn); allocs != 0 {

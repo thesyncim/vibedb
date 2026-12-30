@@ -9,7 +9,6 @@ import (
 	ext "github.com/thesyncim/vibedb-ext"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibetin/pgfts"
 )
@@ -362,7 +361,7 @@ func tryParseTSRankWeights(v statementScalarValue) ([4]float32, bool) {
 	if v.Value.Kind == kindContainer {
 		raw = v.Value.Raw
 	} else if v.Value.Kind == kindString {
-		s := trimSQLSpace(v.Value.SVal)
+		s := sqlscalar.TrimSQLSpace(v.Value.SVal)
 		if len(s) >= 2 && (s[0] == '{' || s[0] == '[') && (s[len(s)-1] == '}' || s[len(s)-1] == ']') {
 			raw = byteview.Bytes(s)
 		}
@@ -436,52 +435,4 @@ func (r *statementScalar) evalTSVectorConcat(
 	start := len(*arena)
 	*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
 	return arenaStringValue(arena, start), nil
-}
-
-// evalScalarOverlaps evaluates PostgreSQL's `&&` operator for both DATERANGE
-// values and JSON/SQL arrays with zero heap allocations.
-func evalScalarOverlaps(left, right statementScalarValue) (statementScalarValue, error) {
-	if (left.Value.Kind == kindNull) || (right.Value.Kind == kindNull) {
-		return nullScalarValue(), nil
-	}
-	// 1. DATERANGE overlap when both sides are range strings.
-	if left.Value.Kind == kindString && right.Value.Kind == kindString {
-		a, errA := ext.ParseDateRange(byteview.Bytes(left.Value.SVal))
-		if errA == nil {
-			b, errB := ext.ParseDateRange(byteview.Bytes(right.Value.SVal))
-			if errB == nil {
-				return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: a.Overlaps(b)}}, nil
-			}
-		}
-	}
-	// 2. JSON array overlap (any common element).
-	lRaw := left.Value.Raw
-	if len(lRaw) == 0 && (left.Direct || left.Exact) {
-		lRaw = left.Cell.Raw
-	}
-	rRaw := right.Value.Raw
-	if len(rRaw) == 0 && (right.Direct || right.Exact) {
-		rRaw = right.Cell.Raw
-	}
-	if len(lRaw) >= 2 && lRaw[0] == '[' && len(rRaw) >= 2 && rRaw[0] == '[' {
-		overlap := false
-		_ = vibejson.EachArray(lRaw, func(_ int, le vibejson.RawValue) error {
-			if overlap {
-				return nil
-			}
-			_ = vibejson.EachArray(rRaw, func(_ int, re vibejson.RawValue) error {
-				if !overlap && bytes.Equal(bytes.TrimSpace(le.Src), bytes.TrimSpace(re.Src)) {
-					overlap = true
-				}
-				return nil
-			})
-			return nil
-		})
-		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: overlap}}, nil
-	}
-	return statementScalarValue{}, &ScalarTypeError{
-		Operation: "overlaps",
-		Left:      valueTypeOfScalar(fromSScalar(left.Value)),
-		Right:     valueTypeOfScalar(fromSScalar(right.Value)),
-	}
 }

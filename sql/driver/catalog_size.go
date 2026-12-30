@@ -265,13 +265,6 @@ func (s *catalogSizer) fields(base int, values ...string) error {
 	return s.add(total)
 }
 
-// checkCatalogSize computes a conservative upper bound for canonical encoding
-// without allocating.
-func checkCatalogSize(catalog catalogFile) error {
-	_, err := catalogSizeUpperBound(catalog)
-	return err
-}
-
 func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	if err := validateCatalogSizePreconditions(catalog); err != nil {
 		return maxCatalogBytes + 1, err

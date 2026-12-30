@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -56,6 +57,9 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 		return asPGError(err)
 	}
 	defer stmt.Close()
+	if cmd.query != "" && len(stmt.Columns()) == 0 {
+		return newError(sqlstateFeatureNotSupported, "COPY query must have a RETURNING clause")
+	}
 
 	var rows BackendRows
 	if err := stmt.QueryInto(ctx, nil, &rows); err != nil {
@@ -215,7 +219,7 @@ func copyCellTextBytes(cell query.Cell, kind copyBinaryKind, scratch []byte) ([]
 	case query.TypeString:
 		val, _ := cell.TextBytes()
 		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
-			if formatted, ok := appendTimestampText(scratch[:0], val, kind == copyBinTimestamptz); ok {
+			if formatted, ok := pgv3enc.AppendTimestampText(scratch[:0], val, kind == copyBinTimestamptz); ok {
 				return formatted, formatted
 			}
 		}

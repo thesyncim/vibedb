@@ -158,11 +158,6 @@ func (d *fsstDecoder) decode(dst, src []byte) []byte {
 	return structuralfsst.DecodeWithTables(dst, src, &d.syms, &d.lens)
 }
 
-func parseFSSTDecoderHeader(body []byte, rowCount int) (symHdr, lens []byte, symCnt int, offsets rawOffsetIndex, data []byte, handled bool, err error) {
-	symHdr, lens, symCnt, off, data, handled, err := structuralfsst.ParseDecoderHeader(body, rowCount)
-	return symHdr, lens, symCnt, fromFSSTOffsets(off), data, handled, mapStructuralFSSTErr(err)
-}
-
 func lookupOrCacheFSSTDecoderInto(body []byte, rowCount int, dst *fsstCachedDecoder) (*fsstCachedDecoder, rawOffsetIndex, []byte, bool, error) {
 	var tmp structuralfsst.CachedDecoder
 	dec, off, data, handled, err := structuralfsst.LookupOrCacheDecoderInto(body, rowCount, &tmp)

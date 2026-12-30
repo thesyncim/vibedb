@@ -289,34 +289,7 @@ func (c *conn) snapshotTables(ctx context.Context, deps []physicalDependency, in
 	case budgetLimit == 0:
 		budgetLimit = query.DefaultIntermediateBytes
 	}
-	cancelFlag := c.exec.Options.Cancel
-	var materializedBytes int64
-	rowsCopied := 0
-	checkRow := func(keyLen, docLen int) error {
-		if rowsCopied&63 == 0 {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-			if cancelFlag != nil && cancelFlag.Canceled() {
-				return query.ErrCanceled
-			}
-		}
-		rowsCopied++
-		if budgetLimit < 0 {
-			return nil
-		}
-		rowBytes := insertSelectSaturatedAdd(int64(keyLen)+int64(docLen), 64)
-		next := insertSelectSaturatedAdd(materializedBytes, rowBytes)
-		if next > budgetLimit {
-			return &query.IntermediateBudgetError{
-				Resource: "temporary table join materialization",
-				Bytes:    next,
-				Limit:    budgetLimit,
-			}
-		}
-		materializedBytes = next
-		return nil
-	}
+	checkRow := newJoinRowBudgetChecker(ctx, c.exec.Options.Cancel, budgetLimit, "temporary table join materialization")
 
 	if c.tx != nil {
 		if err := c.tx.refreshStatementCut(ctx, permDeps[0].name, permDeps, nil); err != nil {
@@ -440,4 +413,29 @@ func (c *conn) snapshotTables(ctx context.Context, deps []physicalDependency, in
 		tables = append(tables, ns)
 	}
 	return tables, nil
+}
+
+func newJoinRowBudgetChecker(ctx context.Context, cancelFlag *query.CancelFlag, budgetLimit int64, resource string) func(keyLen, docLen int) error {
+	var materializedBytes int64
+	rowsCopied := 0
+	return func(keyLen, docLen int) error {
+		if rowsCopied&63 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			if cancelFlag != nil && cancelFlag.Canceled() {
+				return query.ErrCanceled
+			}
+		}
+		rowsCopied++
+		if budgetLimit < 0 {
+			return nil
+		}
+		next := insertSelectSaturatedAdd(materializedBytes, insertSelectSaturatedAdd(int64(keyLen)+int64(docLen), 64))
+		if next > budgetLimit {
+			return &query.IntermediateBudgetError{Resource: resource, Bytes: next, Limit: budgetLimit}
+		}
+		materializedBytes = next
+		return nil
+	}
 }

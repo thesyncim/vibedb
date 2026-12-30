@@ -123,8 +123,7 @@ func (w *txWriteSet) truncate(n int) error {
 	w.unique = nil
 	return w.Truncate(n)
 }
-func (w *txWriteSet) lenDelta() int64   { return w.LenDelta() }
-func (w *txWriteSet) releaseOversized() { w.ReleaseOversized() }
+func (w *txWriteSet) lenDelta() int64 { return w.LenDelta() }
 func (w *txWriteSet) reset(allocate bool) {
 	w.unique, w.listed = nil, 0
 	w.Reset(allocate)

@@ -93,27 +93,18 @@ type Statement struct {
 	// them after unknown outputs have already been finalized. It is nil on the
 	// ordinary path and cleared before preparation returns.
 	parameterTypeHints []ParameterType
-	// preserveDocumentUnknown is a prepare-only INSERT-source context. Whole JSON
-	// document lineage is marked after the relation graph exists, so nested
-	// derived/CTE/set preparation must not finalize its unknown placeholders to
-	// SQL text before that mark can reach them. It is false for ordinary SQL and
-	// cleared before preparation returns.
-	preserveDocumentUnknown bool
-	tableColumns            *tableBatchColumnIndex
-	usesTableBatches        bool
-	requiresCatalog         bool
-	drivingPredicate        *sqlast.Expr
+	tableColumns       *tableBatchColumnIndex
+	drivingPredicate   *sqlast.Expr
 	// correlation is immutable, cold metadata installed only on a LATERAL child.
 	// Live slot values belong to the child Exec.Workspace, never to Statement.
-	correlation    *statementCorrelationPlan
-	extAgg         *statementExtAgg
-	distinctOn     *statementDistinctOn
-	tablePlan      *tableBatchPlan
-	sotaPlan       *SOTAStatementPlan
-	columns        *colPlan           // nil when the statement needs the row executor
-	columnTree     *sqlast.SelectStmt // what columns compile from, or nil
-	directPoint    directPointProgram
-	hasDirectPoint bool
+	correlation *statementCorrelationPlan
+	extAgg      *statementExtAgg
+	distinctOn  *statementDistinctOn
+	tablePlan   *tableBatchPlan
+	sotaPlan    *SOTAStatementPlan
+	columns     *colPlan           // nil when the statement needs the row executor
+	columnTree  *sqlast.SelectStmt // what columns compile from, or nil
+	directPoint directPointProgram
 
 	// c and q are this statement's own compiler and the Query it compiles
 	// into. They are values rather than pointers so a Statement is one
@@ -131,13 +122,6 @@ type Statement struct {
 	specBuf []byte
 	specs   []pathSpec
 
-	// joinFilter marks that lowering is currently building a join clause's own
-	// filter, where a path is spelled relative to the joined table rather
-	// than qualified by its alias. It is a mode flag rather than a parameter
-	// threaded through every leaf because the alternative is one more argument
-	// on eight functions to carry a fact that is constant for a whole subtree.
-	joinFilter bool
-
 	// stack is the operand stack the predicate lowering builds n-ary And and
 	// Or nodes on. It needs stack discipline because the lowering recurses
 	// through both, exactly like the parser's own kid stack: one flat buffer
@@ -152,40 +136,35 @@ type Statement struct {
 	// offset and limit are resolved per bind, because either may be a
 	// placeholder. hasLimit distinguishes "LIMIT 0", which selects no rows,
 	// from "no LIMIT".
-	offset   int
-	limit    int
-	hasLimit bool
+	offset int
+	limit  int
 
-	// driverLimit records that LIMIT could not be pushed into the plan and the
-	// cursor must apply it. That happens whenever rows are dropped after
-	// execution — a HAVING filter — because a plan-side limit would cut the
-	// result before the filter had a chance to reject anything.
-	driverLimit bool
-
-	// subqueryLimit is an internal semantic cap: EXISTS needs at most one row,
-	// and a scalar subquery needs at most two to distinguish its valid
-	// cardinalities from an error. It is zero for every top-level statement.
-	subqueryLimit uint8
-
-	// cached marks that q holds a plan every execution may reuse, and lowerErr
-	// the failure that prevented one. Only a statement with neither
-	// placeholders nor subqueries can cache: its literals are fixed, so the
-	// plan lowered at prepare is the plan every execution wants.
-	cached   bool
+	// lowerErr records the failure that prevented q from holding a cached plan.
 	lowerErr error
 
 	// args is the argument vector the last bind used, retained only so a
 	// prepare-time validation pass has somewhere to put its placeholder
 	// stand-ins without allocating.
-	args              []any
-	prepareMode       bool
-	swapLegacyJoin    bool
-	provenJoinDomains bool
+	args []any
 
 	// nested is allocated only for a statement that actually contains a
 	// subquery. Keeping one pointer here instead of three slice words makes
 	// ordinary prepared statements pay the smallest representable space cost.
 	nested *nestedStatements
+
+	// Packed single-byte flags and limits (12 bytes vs 6 padded slots).
+	preserveDocumentUnknown bool
+	usesTableBatches        bool
+	requiresCatalog         bool
+	hasDirectPoint          bool
+	joinFilter              bool
+	hasLimit                bool
+	driverLimit             bool
+	subqueryLimit           uint8
+	cached                  bool
+	prepareMode             bool
+	swapLegacyJoin          bool
+	provenJoinDomains       bool
 }
 
 // ParameterType is an analysis-time SQL input domain for one placeholder.

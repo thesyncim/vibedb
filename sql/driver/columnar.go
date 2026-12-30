@@ -149,6 +149,22 @@ func (t *table) deleteKeysAtomic(keys []string) (int, error) {
 	return len(keys), nil
 }
 
+func (t *table) forEachSnapshotRaw(fn func(key, doc []byte) error) error {
+	if t == nil || t.collection == nil {
+		return nil
+	}
+	limits, err := t.mutationLimits()
+	if err != nil {
+		return err
+	}
+	snap, err := t.collection.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+	return t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, fn)
+}
+
 func (t *table) rangeSnapshotRaw(
 	snapshot *durable.Snapshot,
 	maxKeyBytes int,

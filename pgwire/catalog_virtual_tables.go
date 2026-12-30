@@ -296,6 +296,8 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 		meta := s.server.catalogMetaSnapshot()
 		seqs := s.probeSequenceLastValues(meta)
 		allCols, table = buildSequenceCatalogTable(q.table, s.database, s.user, seqs)
+	case "pg_catalog.pg_shmem_allocations_numa", "pg_shmem_allocations_numa":
+		return nil, true, newError(sqlstateFeatureNotSupported, "libnuma initialization failed or NUMA is not supported on this platform")
 	default:
 		tables, err := s.sql.Tables(s.operationContext())
 		if err != nil {
@@ -469,6 +471,7 @@ func normalizeVirtualCatalogTable(tok string) string {
 		"vibedb_jobs", "pg_catalog.pg_stat_activity", "pg_stat_activity",
 		"pg_catalog.pg_stat_statements", "pg_stat_statements",
 		"pg_catalog.pg_prepared_statements", "pg_prepared_statements",
+		"pg_catalog.pg_shmem_allocations_numa", "pg_shmem_allocations_numa",
 		"pg_catalog.pg_settings", "pg_settings",
 		"pg_catalog.pg_db_role_setting", "pg_db_role_setting")
 }

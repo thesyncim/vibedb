@@ -470,43 +470,22 @@ func evalJSONKeyExists(root vibejson.Node, keys []scalar, allKeys bool) bool {
 	if len(keys) == 0 {
 		return allKeys
 	}
-	switch root.Kind() {
-	case document.Object:
-		if len(keys) == 1 {
-			return jsonObjectHasKey(root, keys[0].sval)
-		}
-		if allKeys {
-			for _, k := range keys {
-				if !jsonObjectHasKey(root, k.sval) {
-					return false
-				}
-			}
-			return true
-		}
-		for _, k := range keys {
-			if jsonObjectHasKey(root, k.sval) {
-				return true
-			}
-		}
-		return false
-	case document.Array:
-		if allKeys {
-			for _, k := range keys {
-				if !jsonArrayHasString(root, k.sval) {
-					return false
-				}
-			}
-			return true
-		}
-		for _, k := range keys {
-			if jsonArrayHasString(root, k.sval) {
-				return true
-			}
-		}
-		return false
-	default:
+	kind := root.Kind()
+	if kind != document.Object && kind != document.Array {
 		return false
 	}
+	for _, k := range keys {
+		var found bool
+		if kind == document.Object {
+			found = jsonObjectHasKey(root, k.sval)
+		} else {
+			found = jsonArrayHasString(root, k.sval)
+		}
+		if found != allKeys {
+			return !allKeys
+		}
+	}
+	return allKeys
 }
 
 func jsonObjectHasKey(obj vibejson.Node, target string) bool {
@@ -714,31 +693,7 @@ func foldASCII(b byte) byte {
 }
 
 func likeMatchBytes(pattern string, text []byte, insensitive bool) bool {
-	pi, ti, star, starText := 0, 0, -1, -1
-	for ti < len(text) {
-		kind, r, next, ok := likeToken(pattern, pi)
-		tr, tsz := utf8.DecodeRune(text[ti:])
-		switch {
-		case ok && kind == '%':
-			star, starText, pi = next, ti, next
-		case ok && (kind == '_' || (kind == 'c' && runeEqual(r, tr, insensitive))):
-			pi, ti = next, ti+tsz
-		case star >= 0:
-			_, ssz := utf8.DecodeRune(text[starText:])
-			starText += ssz
-			ti, pi = starText, star
-		default:
-			return false
-		}
-	}
-	for pi < len(pattern) {
-		kind, _, next, ok := likeToken(pattern, pi)
-		if !ok || kind != '%' {
-			return false
-		}
-		pi = next
-	}
-	return true
+	return likeMatch(pattern, byteview.String(text), insensitive)
 }
 
 // member reports whether cell equals one of a membership's sorted, deduplicated

@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibekit/pgscan"
 	"strings"
 	"time"
 
@@ -188,7 +189,7 @@ func (s *session) prepare(
 	text string,
 	declaredOIDs []int32,
 ) (*prepared, error) {
-	valid, err := validUTF8Cancelable(text, s.cancelCheck)
+	valid, err := pgscan.ValidUTF8Cancelable(text, s.cancelCheck)
 	if err != nil {
 		return nil, s.backendError(err, text)
 	}
@@ -548,6 +549,10 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 	}
 	p.lowered = lowered
 	parameterTypes := declaredOccurrenceTypes(declaredOIDs, order)
+	if fixed, ok := s.tryDoNotice(text); ok {
+		p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
+		return p, nil
+	}
 	var runtime BackendStatement
 	if s.sql.State() == sqldriver.SessionInTransaction && s.hasVirtualStatsHook() && hasVirtualStatRef(lowered) {
 		runtime, err = s.prepareVirtualStats(s.operationContext(), lowered, parameterTypes)

@@ -29,10 +29,10 @@ func (s *ImageSplit) WriteArchiveSpill(f *os.File, h RecoveryJournalHeader, buf 
 		return ErrJournalGap
 	}
 	prefix := s.archiveHeader(buf[:0], h, len(s.windows))
-	return s.writeArchiveRange(f, prefix, buf, n, s.windows)
+	return writeArchiveRange(s, f, prefix, buf, n, s.windows)
 }
 
-func (s *ImageSplit) writeArchiveRange[W io.Writer](f W, prefix, buf []byte, n int, windows []splitWindow) error {
+func writeArchiveRange[W io.Writer](s *ImageSplit, f W, prefix, buf []byte, n int, windows []splitWindow) error {
 	digest := sha256.New()
 	digest.Write(prefix)
 	if _, err := f.Write(prefix); err != nil {
