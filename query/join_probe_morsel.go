@@ -2,7 +2,99 @@ package query
 
 import (
 	"hash/maphash"
+	"sync"
+
+	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibemem/memlife"
 )
+
+var (
+	nativeSemiJoinOnce sync.Once
+	nativeSemiJoinCC   *exprjit.CodeCache
+	nativeSemiJoinProg *exprjit.CompiledProgram
+	nativeSemiJoinPool = memlife.NewPool(
+		func() *exprjit.EvalInput { return &exprjit.EvalInput{} },
+		func(in *exprjit.EvalInput) bool {
+			*in = exprjit.EvalInput{}
+			return true
+		},
+	)
+)
+
+func getNativeSemiJoinProg() *exprjit.CompiledProgram {
+	nativeSemiJoinOnce.Do(func() {
+		if !exprjit.NativeJITSupported() {
+			return
+		}
+		nativeSemiJoinCC = exprjit.NewCodeCache(0)
+		cp, err := nativeSemiJoinCC.Compile(&exprjit.Program{
+			NumCols: 1, FilterNode: 3, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices,
+			Nodes: []exprjit.Node{
+				exprjit.ColRef(0),
+				exprjit.BloomProbe(0, 0),
+				exprjit.HashProbeSlotExists(0, 0),
+				exprjit.Binary(exprjit.OpAnd, 1, 2),
+			},
+		})
+		if err == nil && cp.IsNative() {
+			nativeSemiJoinProg = cp
+		}
+	})
+	return nativeSemiJoinProg
+}
+
+func (b *joinBuild) probeInt64SemiNative(
+	dst []uint32,
+	keys []int64,
+	start, end int,
+	sc *joinProbeScratch,
+) ([]uint32, bool) {
+	cp := getNativeSemiJoinProg()
+	aux := b.ensureNativeSemiTables()
+	if cp == nil || aux == nil {
+		return dst, false
+	}
+	in := nativeSemiJoinPool.Get()
+	defer nativeSemiJoinPool.Put(in)
+	in.ProbeSlotKeys[0] = aux.nativeKeys
+	in.ProbeSlotOccupied[0] = aux.nativeOcc
+	in.BloomBlocks[0] = aux.nativeBloom
+	in.BloomBlockMask[0] = aux.nativeBloomMask
+	if start == 0 && len(dst) == 0 && cap(dst) >= end {
+		in.RowCount = end
+		in.Cols[0] = keys[:end]
+		in.OutIndices = dst[:end]
+		var res exprjit.EvalResult
+		if err := cp.Eval(in, &res); err != nil {
+			return dst, false
+		}
+		sc.stats.Tested += uint64(end)
+		sc.stats.Admitted += uint64(res.Count)
+		sc.stats.Probed += uint64(res.Count)
+		sc.stats.Matched += uint64(res.Count)
+		return dst[:res.Count], true
+	}
+	outBuf := sc.admittedIdx[:]
+	for base := start; base < end; base += joinProbeChunkSize {
+		hi := min(base+joinProbeChunkSize, end)
+		n := hi - base
+		in.RowCount = n
+		in.Cols[0] = keys[base:hi]
+		in.OutIndices = outBuf[:n]
+		var res exprjit.EvalResult
+		if err := cp.Eval(in, &res); err != nil {
+			return dst, false
+		}
+		for i := range int(res.Count) {
+			dst = append(dst, uint32(base)+outBuf[i])
+		}
+		sc.stats.Tested += uint64(n)
+		sc.stats.Admitted += uint64(res.Count)
+		sc.stats.Probed += uint64(res.Count)
+		sc.stats.Matched += uint64(res.Count)
+	}
+	return dst, true
+}
 
 func (b *joinBuild) admitChunk(
 	bloomOn bool,
@@ -346,6 +438,13 @@ func (b *joinBuild) probeInt64RowsMorsel(
 	useBloom bool,
 	sc *joinProbeScratch,
 ) []uint32 {
+	if kind == joinProbeSemi && b.allInt64 && b.sem == semanticDefault && useBloom &&
+		len(b.int64Keys) >= 64 && exprjit.NativeJITSupported() &&
+		(b.nativeSemiReady() || (end-start) >= max(256, len(b.int64Keys)*4)) {
+		if out, ok := b.probeInt64SemiNative(dst, keys, start, end, sc); ok {
+			return out
+		}
+	}
 	bloomOn := useBloom && b.bloom.active()
 	bloomSkipLeft := 0
 	var pr joinProbe

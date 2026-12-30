@@ -45,19 +45,21 @@ func (ps *columnarPredScratch) release() {
 // fileColumnarWorker holds per-worker reusable scratch for parallel columnar
 // scans, aggregations, and top-N heaps so warm executions avoid reallocations.
 type fileColumnarWorker struct {
-	pred        columnarPredScratch
-	hashes      []uint64
-	aggs        []columnarAggState
-	groups      columnarGroupTable
-	topN        columnarTopNHeap
-	aggOps      []columnarAggOp
-	cSc         CompressedExecScratch
-	sel16Buf    []uint16
-	fallbackSeg store.Segment
-	rowJSON     []byte
-	rowsScanned uint64
-	batches     uint64
-	peakRows    int
+	pred          columnarPredScratch
+	hashes        []uint64
+	aggs          []columnarAggState
+	groups        columnarGroupTable
+	topN          columnarTopNHeap
+	aggOps        []columnarAggOp
+	cSc           CompressedExecScratch
+	sel16Buf      []uint16
+	fallbackSeg   store.Segment
+	rowJSON       []byte
+	rowsScanned   uint64
+	rowsMatched   uint64
+	batches       uint64
+	peakRows      int
+	jitMissStreak uint8
 }
 
 func (w *fileColumnarWorker) release() {
@@ -496,8 +498,10 @@ func resetSliceCap[T any](s []T, n int) []T {
 func resetColumnarWorkerStats(ws []fileColumnarWorker) {
 	for w := range ws {
 		ws[w].rowsScanned = 0
+		ws[w].rowsMatched = 0
 		ws[w].batches = 0
 		ws[w].peakRows = 0
+		ws[w].jitMissStreak = 0
 	}
 }
 

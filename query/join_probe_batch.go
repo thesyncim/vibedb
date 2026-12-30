@@ -1,5 +1,7 @@
 package query
 
+import exprjit "github.com/thesyncim/vibeexpr"
+
 type joinProbeTask struct {
 	build      *joinBuild
 	scalarKeys []scalar
@@ -99,6 +101,10 @@ func (b *joinBuild) runProbeBatchPairs(dst []joinProbePair, scalarKeys []scalar,
 }
 
 func (b *joinBuild) runProbeBatchRows(dst []uint32, scalarKeys []scalar, intKeys []int64, useInt bool, kind joinProbeKind, opts joinProbeOptions, arena *joinProbeArena) ([]uint32, joinProbeStats) {
+	if useInt && kind == joinProbeSemi && !opts.DisableBloom && b.allInt64 && b.sem == semanticDefault &&
+		len(b.int64Keys) >= 64 && len(intKeys) >= max(256, len(b.int64Keys)*4) && exprjit.NativeJITSupported() {
+		b.ensureNativeSemiTables()
+	}
 	return runProbeBatch(b, dst, scalarKeys, intKeys, useInt, kind, opts, arena, false,
 		func(dst []uint32, n int) []uint32 {
 			if kind != joinProbeAnti {
