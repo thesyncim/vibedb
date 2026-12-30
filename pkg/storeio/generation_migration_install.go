@@ -1,6 +1,10 @@
 package storeio
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/thesyncim/vibemem/genmigrate"
+)
 
 // PublishStagedStateConditional is the short writer-exclusive installation
 // boundary for an already fsynced, unreachable generation. It preserves every
@@ -16,29 +20,39 @@ func PublishStagedStateConditional(
 	free InlineFreeDelta,
 	descriptor []byte,
 ) error {
-	if tx == nil || !tx.active || len(descriptor) == 0 ||
-		current.Generation == 0 || target.Generation != current.Generation+1 ||
-		target.StoreID != current.StoreID || target.StoreID != tx.StoreID() ||
-		target.Generation != tx.Generation() ||
-		target.NextLogicalID != tx.NextLogicalID() ||
-		target.PrimaryRoot == (PageRef{}) ||
-		current.MigrationManifestOffset == 0 ||
-		current.MigrationInstalledGeneration != 0 ||
-		target.MigrationInstalledGeneration != target.Generation ||
-		!stagedStateLogicalFieldsEqual(current, target) {
+	if tx == nil {
 		return fmt.Errorf("%w: staged state install", ErrInvalidWrite)
 	}
-	view, err := OpenPublicationDescriptor(descriptor)
-	if err != nil {
-		return err
-	}
-	if _, ok, err := view.Next(); err != nil || ok {
-		return fmt.Errorf("%w: staged install descriptor", ErrInvalidWrite)
-	}
-	if err := tx.SetPublicationDescriptor(descriptor); err != nil {
-		return err
-	}
-	return tx.PublishInlineConditional(target, free, current.Generation)
+	err := genmigrate.PublishStagedStateConditional(genmigrate.InstallRequest{
+		Active:          tx.active,
+		TxStoreID:       tx.StoreID(),
+		TxGeneration:    tx.Generation(),
+		TxNextLogicalID: tx.NextLogicalID(),
+		Current: genmigrate.InstallState{
+			StoreID:                      current.StoreID,
+			Generation:                   current.Generation,
+			NextLogicalID:                current.NextLogicalID,
+			PrimaryRoot:                  toGMPageRef(current.PrimaryRoot),
+			MigrationManifestOffset:      current.MigrationManifestOffset,
+			MigrationInstalledGeneration: current.MigrationInstalledGeneration,
+		},
+		Target: genmigrate.InstallState{
+			StoreID:                      target.StoreID,
+			Generation:                   target.Generation,
+			NextLogicalID:                target.NextLogicalID,
+			PrimaryRoot:                  toGMPageRef(target.PrimaryRoot),
+			MigrationManifestOffset:      target.MigrationManifestOffset,
+			MigrationInstalledGeneration: target.MigrationInstalledGeneration,
+		},
+		LogicalFieldsEqual: stagedStateLogicalFieldsEqual(current, target),
+		Descriptor:         descriptor,
+		ValidateDescriptor: decodePublicationKeys,
+		SetDescriptor:      tx.SetPublicationDescriptor,
+		PublishConditional: func(expectedCurrentGeneration uint64) error {
+			return tx.PublishInlineConditional(target, free, expectedCurrentGeneration)
+		},
+	})
+	return mapGenMigrateErr(err)
 }
 
 func stagedStateLogicalFieldsEqual(a, b StateRoot) bool {

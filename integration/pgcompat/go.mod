@@ -16,7 +16,7 @@ require (
 	github.com/thesyncim/vibedb-ext v0.10.0 // indirect
 	github.com/thesyncim/vibeexpr v0.5.0 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
-	github.com/thesyncim/vibemem v0.4.0 // indirect
+	github.com/thesyncim/vibemem v0.5.0 // indirect
 	github.com/thesyncim/vibetin v0.4.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
