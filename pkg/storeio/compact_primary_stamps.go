@@ -163,21 +163,6 @@ func (s *compactPrimaryStampView) entry(i int) RowStamp {
 	}
 }
 
-func (s *compactPrimaryStampView) validateEntries() bool {
-	if s.entries == 0 {
-		return true
-	}
-	prev := s.entry(0)
-	for i := 1; i < int(s.entries); i++ {
-		cur := s.entry(i)
-		if compareRowStamps(prev, cur) >= 0 {
-			return false
-		}
-		prev = cur
-	}
-	return true
-}
-
 func appendCompactPrimaryStamps(
 	payload []byte,
 	builder *UnifiedPrimaryLeafBuilder,

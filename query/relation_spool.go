@@ -138,23 +138,6 @@ func (s *relationSpool) dataCapacity() int {
 	return s.dataCap
 }
 
-func (s *relationSpool) firstDataBytePtr() *byte {
-	if s == nil {
-		return nil
-	}
-	for i := range s.slabs {
-		if len(s.slabs[i]) != 0 {
-			return &s.slabs[i][0]
-		}
-	}
-	for i := range s.largeSlabs {
-		if len(s.largeSlabs[i]) != 0 {
-			return &s.largeSlabs[i][0]
-		}
-	}
-	return nil
-}
-
 func (s *relationSpool) resetSlabs() {
 	for i := range s.slabs {
 		s.slabs[i] = s.slabs[i][:0]

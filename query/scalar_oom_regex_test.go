@@ -10,8 +10,23 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
+	"github.com/thesyncim/vibedb-ext/qcell"
 	"github.com/thesyncim/vibekit/nodemem"
 )
+
+func appendRegexpReplace(arena *[]byte, cr *compiledPGRegexp, src, repl string, global bool, intermediate *intermediateBudget, charge *int64, cancel *CancelFlag) (string, error) {
+	var qi qcell.IntermediateBudget
+	var qc qcell.CancelFlag
+	var qCharge int64
+	out, err := sqlscalar.AppendRegexpReplace(arena, cr, src, repl, global, bindQIntBudget(&qi, intermediate), &qCharge, bindQCancel(&qc, cancel))
+	if qCharge != 0 && intermediate != nil {
+		if rErr := intermediate.reserve("scalar regexp_replace", qCharge); rErr != nil {
+			return "", rErr
+		}
+		*charge = saturatedBytes(*charge, qCharge)
+	}
+	return out, mapWindowErr(err)
+}
 
 func TestScalarEvalArenaOOMBombs(t *testing.T) {
 	dupKeys := strings.Builder{}
