@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibemem/memlife"
@@ -110,7 +111,7 @@ func coerceDurableFloatArg(raw any) (float64, bool) {
 
 type durableWhereBuilder struct {
 	s         *stmt
-	cSchema   *durableColumnarSchema
+	cSchema   *query.ColumnarSchema
 	scanCols  []int
 	nodes     []exprjit.Node
 	exprPhys  []int
@@ -118,14 +119,6 @@ type durableWhereBuilder struct {
 	nParamI64 uint8
 	nParamF64 uint8
 	usesFloat bool
-}
-
-// durableColumnarSchema aliases table.columnarSchema's concrete type without importing store internals.
-type durableColumnarSchema = struct {
-	Columns []string
-	Types   []columnbatch.ColType
-	Scales  []int8
-	byName  map[string]int
 }
 
 func (b *durableWhereBuilder) push(n exprjit.Node) (int32, bool) {
@@ -141,7 +134,7 @@ func (b *durableWhereBuilder) colNode(path *sqlast.PathExpr) (int32, columnbatch
 	if !ok {
 		return -1, 0, false
 	}
-	phys := slices.Index(b.cSchema.Columns, name)
+	phys := b.cSchema.IndexOf(name)
 	if phys < 0 || phys >= len(b.cSchema.Types) {
 		return -1, 0, false
 	}
@@ -202,7 +195,7 @@ func (b *durableWhereBuilder) operandNode(op *sqlast.Operand, isFloat bool) (int
 		b.params = append(b.params, durableParamBind{argIdx: argIdx, slot: sl, isFloat: true})
 		return b.push(exprjit.ParamF64(int(sl)))
 	}
-	if b.nParamI64 >= 8 {
+	if b.nParamI64 >= exprjit.MaxParams {
 		return -1, false
 	}
 	sl := b.nParamI64
@@ -392,7 +385,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if sel.Where != nil {
 		wb := durableWhereBuilder{
 			s:        s,
-			cSchema:  &durableColumnarSchema{Columns: cSchema.Columns, Types: cSchema.Types},
+			cSchema:  cSchema,
 			scanCols: scanCols,
 		}
 		root, ok := wb.lower(sel.Where)
@@ -421,17 +414,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	for i, phys := range projPhys {
 		projPos[i] = slices.Index(scanCols, phys)
 	}
-	cc := &sc.cache
-	cc.loaded, cc.eligible, cc.desc, cc.allInt8NoNull = false, false, false, false
-	cc.gen, cc.rows, cc.scanCols, cc.projPos = 0, 0, scanCols, projPos
-	if cap(cc.cols) < len(scanCols) {
-		cc.cols = make([]directColumnarCol, len(scanCols))
-	} else {
-		cc.cols = cc.cols[:len(scanCols)]
-	}
-	for i, idx := range scanCols {
-		cc.cols[i].reset(cSchema.Types[idx])
-	}
+	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
 	sc.limit, sc.table = sel.Limit, t.collection
 }
 
@@ -539,6 +522,26 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	}
 	flushedAny := false
 	out := dst[:baseLen]
+	if rowMax, okText := cc.allInt8TextMeta(colOIDs, formats); okText && sel == nil {
+		width := len(colOIDs)
+		for k := range totalRows {
+			if k&1023 == 0 {
+				if err := contextCheckpoint(ctx); err != nil {
+					return out[:0], int64(k), true, err
+				}
+			}
+			out = cc.appendInt8TextRow(out, k, width, rowMax)
+			var stop bool
+			var fErr error
+			if out, _, _, stop, fErr = maybeFlushPGDirect(out, baseLen, k+1, anyFallible, &flushedAny, flush); stop {
+				if fErr != nil {
+					return out[:0], int64(k + 1), true, fErr
+				}
+				return out, 0, false, nil
+			}
+		}
+		return out, int64(totalRows), true, nil
+	}
 	for k := range totalRows {
 		if k&1023 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {

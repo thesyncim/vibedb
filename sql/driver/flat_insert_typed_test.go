@@ -3,12 +3,16 @@ package driver
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibeexpr/pginput"
+	"github.com/thesyncim/vibejson/x/scanner"
 )
 
 func TestFlatInsertDirectPlanEligibilityAndParity(t *testing.T) {
@@ -505,4 +509,160 @@ func BenchmarkFlatInsertDirectTypedRow(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestFlatInsertDirectPlanFloat4RoundingAndSimpleInsertValidation(t *testing.T) {
+	c := insertRowsConstraints(t, `CREATE TABLE flt4 (id BIGINT PRIMARY KEY, r REAL, f4 FLOAT4)`)
+	vals := []struct {
+		v    int64
+		want string
+	}{
+		{0, "0"},
+		{42, "42"},
+		{999999, "999999"},
+		{-999999, "-999999"},
+		{1000000, "1e+06"},
+		{-1000000, "-1e+06"},
+		{16777216, "1.6777216e+07"},
+		{16777217, "1.6777216e+07"},
+		{-16777217, "-1.6777216e+07"},
+		{9223372036854775807, "9.223372e+18"},
+	}
+
+	var parser sqlast.Parser
+	var paramStmt sqlast.Statement
+	if err := parser.ParseStatement(&paramStmt, `INSERT INTO flt4 (id, r, f4) VALUES (?, ?, ?)`); err != nil {
+		t.Fatal(err)
+	}
+	var layout query.InsertFlatLayout
+	paramEnc := NewFlatInsertEncoder(&layout, paramStmt.Insert, c)
+	rows := c.InsertRows(1, paramStmt.Insert.Overriding, ExprEnv{}, 1<<16, nil)
+	var paramPlan FlatInsertPlan
+	buf1 := make([]byte, 0, 128)
+	buf2 := make([]byte, 0, 128)
+
+	for _, tc := range vals {
+		wantNum := string(pginput.AppendFloat4(nil, float32(tc.v)))
+		if wantNum != tc.want {
+			t.Fatalf("pginput.AppendFloat4(float32(%d)) = %q, want %q", tc.v, wantNum, tc.want)
+		}
+		wantDoc := fmt.Sprintf(`{"f4":%s,"id":1,"r":%s}`, tc.want, tc.want)
+
+		// Parameterized int64 path
+		args := []any{int64(1), tc.v, tc.v}
+		var got []byte
+		var err error
+		buf1, got, err = rows.PrepareFlatInto(buf1[:0], &paramEnc, &paramPlan, &paramStmt.Insert.Rows[0], args, true)
+		if err != nil {
+			t.Fatalf("param v=%d: %v", tc.v, err)
+		}
+		buf2, err = paramEnc.EncodeInto(buf2[:0], &paramStmt.Insert.Rows[0], args, 1<<16)
+		if err != nil {
+			t.Fatalf("param EncodeInto v=%d: %v", tc.v, err)
+		}
+		want, err := rows.Prepare(buf2, true)
+		if err != nil {
+			t.Fatalf("param Prepare v=%d: %v", tc.v, err)
+		}
+		if !bytes.Equal(got, want) || string(got) != wantDoc {
+			t.Fatalf("param v=%d: got=%s want=%s expected=%s", tc.v, got, want, wantDoc)
+		}
+
+		// Literal SQL path (use a fresh parser so paramStmt's arena-backed Values slice is not overwritten)
+		var litParser sqlast.Parser
+		litSQL := fmt.Sprintf(`INSERT INTO flt4 (id, r, f4) VALUES (1, %d, %d)`, tc.v, tc.v)
+		var litStmt sqlast.Statement
+		if err := litParser.ParseStatement(&litStmt, litSQL); err != nil {
+			t.Fatal(err)
+		}
+		litEnc := NewFlatInsertEncoder(&layout, litStmt.Insert, c)
+		var litPlan FlatInsertPlan
+		buf1, got, err = rows.PrepareFlatInto(buf1[:0], &litEnc, &litPlan, &litStmt.Insert.Rows[0], nil, true)
+		if err != nil {
+			t.Fatalf("lit v=%d: %v", tc.v, err)
+		}
+		buf2, err = litEnc.EncodeInto(buf2[:0], &litStmt.Insert.Rows[0], nil, 1<<16)
+		if err != nil {
+			t.Fatalf("lit EncodeInto v=%d: %v", tc.v, err)
+		}
+		want, err = rows.Prepare(buf2, true)
+		if err != nil {
+			t.Fatalf("lit Prepare v=%d: %v", tc.v, err)
+		}
+		if !bytes.Equal(got, want) || string(got) != wantDoc {
+			t.Fatalf("lit v=%d: got=%s want=%s expected=%s", tc.v, got, want, wantDoc)
+		}
+	}
+
+	// Verify matchSimpleInsertFields enforces integer ranges, float4 plain range, varchar limits, and clean JSON text.
+	simpleCases := []struct {
+		sqlType string
+		lit     simpleInsertLiteral
+		want    bool
+	}{
+		{"SMALLINT", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 32767}, true},
+		{"SMALLINT", simpleInsertLiteral{kind: simpleInsertLitInt, i64: -32768}, true},
+		{"SMALLINT", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 32768}, false},
+		{"SMALLINT", simpleInsertLiteral{kind: simpleInsertLitInt, i64: -32769}, false},
+		{"INTEGER", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 2147483647}, true},
+		{"INTEGER", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 2147483648}, false},
+		{"INT", simpleInsertLiteral{kind: simpleInsertLitInt, i64: -2147483648}, true},
+		{"INT", simpleInsertLiteral{kind: simpleInsertLitInt, i64: -2147483649}, false},
+		{"BIGINT", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 9223372036854775807}, true},
+		{"REAL", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 999999}, true},
+		{"REAL", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 1000000}, false},
+		{"FLOAT4", simpleInsertLiteral{kind: simpleInsertLitInt, i64: 16777217}, false},
+		{"VARCHAR(5)", simpleInsertLiteral{kind: simpleInsertLitText, text: "abcde"}, true},
+		{"VARCHAR(5)", simpleInsertLiteral{kind: simpleInsertLitText, text: "abcdef"}, false},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "plain_ok_123"}, true},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "a<b"}, false},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "a>b"}, false},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "a&b"}, false},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "a\"b"}, false},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "a\\b"}, false},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "a\nb"}, false},
+		{"TEXT", simpleInsertLiteral{kind: simpleInsertLitText, text: "café"}, false},
+	}
+	for _, tc := range simpleCases {
+		fields := []schemaFieldMeta{{Path: "/c", SQLType: tc.sqlType}}
+		spec := simpleInsertSpec{nCols: 1}
+		spec.cols[0] = "c"
+		spec.values[0] = tc.lit
+		if got := matchSimpleInsertFields(fields, &spec); got != tc.want {
+			t.Fatalf("matchSimpleInsertFields(%s, %+v) = %v, want %v", tc.sqlType, tc.lit, got, tc.want)
+		}
+	}
+
+	// Verify isCleanJSONText matches scanner.IndexHTMLStringSpecial across all 256 byte values.
+	for b := range 256 {
+		raw := []byte{'a', 'b', 'c', byte(b), 'x', 'y', 'z'}
+		want := scanner.IndexHTMLStringSpecial(raw, 0) == len(raw)
+		if got := isCleanJSONText(raw); got != want {
+			t.Fatalf("isCleanJSONText(byte 0x%02x) = %v, want %v", b, got, want)
+		}
+		if got := isCleanJSONText(string(raw)); got != want {
+			t.Fatalf("isCleanJSONText(string byte 0x%02x) = %v, want %v", b, got, want)
+		}
+	}
+}
+
+func BenchmarkIsCleanJSONText(b *testing.B) {
+	for _, n := range []int{8, 16, 32, 64, 256} {
+		s := strings.Repeat("a", n)
+		raw := []byte(s)
+		b.Run(fmt.Sprintf("len=%d/isCleanJSONText", n), func(b *testing.B) {
+			for b.Loop() {
+				if !isCleanJSONText(s) {
+					b.Fatal("bad")
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("len=%d/ScannerSIMD", n), func(b *testing.B) {
+			for b.Loop() {
+				if scanner.IndexHTMLStringSpecial(raw, 0) != len(raw) {
+					b.Fatal("bad")
+				}
+			}
+		})
+	}
 }

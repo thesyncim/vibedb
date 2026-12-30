@@ -289,7 +289,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			float:     float,
 			textLimit: textLimit,
 			numeric:   numeric,
-			keyClean:  isCleanJSONString(key),
+			keyClean:  isCleanJSONText(key),
 		})
 	}
 	// Merge omitted static defaults.
@@ -318,7 +318,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			key:        df.key,
 			ordinal:    -1,
 			staticJSON: df.staticJSON,
-			keyClean:   isCleanJSONString(df.key),
+			keyClean:   isCleanJSONText(df.key),
 		})
 	}
 	// Attach top-level schema constraints from the authoritative compiled
@@ -403,9 +403,17 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	plan.ok = true
 }
 
-func isCleanJSONString(s string) bool {
-	raw := byteview.Bytes(s)
-	return scanner.IndexHTMLStringSpecial(raw, 0) == len(raw)
+// isCleanJSONText reports whether s holds only bytes safe to embed verbatim
+// inside an HTML-safe RFC 8259 JSON string (no escaping or UTF-8 check needed).
+func isCleanJSONText[T string | []byte](s T) bool {
+	switch v := any(s).(type) {
+	case string:
+		raw := byteview.Bytes(v)
+		return scanner.IndexHTMLStringSpecial(raw, 0) == len(raw)
+	case []byte:
+		return scanner.IndexHTMLStringSpecial(v, 0) == len(v)
+	}
+	return false
 }
 
 func staticJSONMatchesSchema(raw []byte, types store.SchemaType) bool {
@@ -589,7 +597,7 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 		if !ok || f.float {
 			return dst, false
 		}
-		if !typedIntFits(f.typedKind, v) {
+		if !typedIntFits(f.typedKind, v) || f.typedKind == typedFloat4 && !isPlainFloat4Int(v) {
 			return dst, false
 		}
 		if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
@@ -656,7 +664,7 @@ func appendFlatInt(dst []byte, v int64, f *flatInsertField) ([]byte, bool) {
 		var digits [20]byte
 		return appendFlatNumeric(dst, strconv.AppendInt(digits[:0], v, 10), f)
 	}
-	if !typedIntFits(f.typedKind, v) || f.float && !isPlainFloatInt(v) {
+	if !typedIntFits(f.typedKind, v) || f.float && !isPlainFloatInt(v) || f.typedKind == typedFloat4 && !isPlainFloat4Int(v) {
 		return dst, false
 	}
 	if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
@@ -728,7 +736,7 @@ func appendFlatString(dst []byte, v string, f *flatInsertField) ([]byte, bool) {
 	if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
 		return dst, false
 	}
-	if !isCleanJSONString(v) {
+	if !isCleanJSONText(v) {
 		return dst, false
 	}
 	dst = append(dst, '"')
@@ -750,12 +758,19 @@ func appendFlatCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
 	return append(out, '"'), true
 }
 
+// isPlainFloat4Int reports whether float4out spells integer v with plain digits.
+// All integers with |v| < 1_000_000 are both exact in float32 (1e6 < 2^24) and
+// formatted with 'f' rather than 'e' by pginput.AppendFloat4.
+func isPlainFloat4Int(v int64) bool { return v > -1_000_000 && v < 1_000_000 }
+
 func typedIntFits(kind typedColumnKind, v int64) bool {
 	switch kind {
 	case typedInt2:
 		return v >= -32768 && v <= 32767
 	case typedInt4:
 		return v >= -2147483648 && v <= 2147483647
+	case typedFloat4:
+		return v >= -(1<<24) && v <= (1<<24)
 	default:
 		return true
 	}

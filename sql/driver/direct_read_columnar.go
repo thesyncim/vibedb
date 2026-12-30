@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/pgv3enc"
@@ -120,23 +121,27 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 	} else {
 		cc = &directColumnarCache{}
 	}
-	cc.loaded, cc.eligible, cc.desc, cc.allInt8NoNull = false, false, desc, false
-	cc.gen, cc.rows, cc.pkIdx, cc.pkPos = 0, 0, pkIdx, pkPos
-	cc.scanCols, cc.projPos = scanCols, projPos
-	if cap(cc.cols) < len(scanCols) {
-		cc.cols = make([]directColumnarCol, len(scanCols))
-	} else {
-		cc.cols = cc.cols[:len(scanCols)]
-	}
-	for i, idx := range scanCols {
-		cc.cols[i].reset(cSchema.Types[idx])
-	}
+	cc.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, desc)
 
 	d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
 	if d.bounds == nil {
 		d.initPointValue(true)
 	}
 	d.table = t.collection
+}
+
+func (c *directColumnarCache) initPlan(cSchema *query.ColumnarSchema, scanCols, projPos []int, pkIdx, pkPos int, desc bool) {
+	c.loaded, c.eligible, c.desc, c.allInt8NoNull = false, false, desc, false
+	c.gen, c.rows, c.pkIdx, c.pkPos = 0, 0, pkIdx, pkPos
+	c.scanCols, c.projPos = scanCols, projPos
+	if cap(c.cols) < len(scanCols) {
+		c.cols = make([]directColumnarCol, len(scanCols))
+	} else {
+		c.cols = c.cols[:len(scanCols)]
+	}
+	for i, idx := range scanCols {
+		c.cols[i].reset(cSchema.Types[idx])
+	}
 }
 
 func (c *directColumnarCache) resetCols() {
@@ -564,6 +569,37 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 	return pgv3enc.FinishDataRow(out, rowStart), true
 }
 
+func (c *directColumnarCache) allInt8TextMeta(oids []int32, formats []int16) (int, bool) {
+	width := len(oids)
+	if !c.allInt8NoNull || width == 0 || width > 8 || len(formats) > 1 || (len(formats) == 1 && formats[0] != 0) {
+		return 0, false
+	}
+	for i := range width {
+		if oids[i] != pgDirectOIDInt8 {
+			return 0, false
+		}
+	}
+	return 7 + width*24, true
+}
+
+func (c *directColumnarCache) appendInt8TextRow(dst []byte, row, width, rowMax int) []byte {
+	if cap(dst)-len(dst) < rowMax {
+		next := make([]byte, len(dst), max(cap(dst)*2, len(dst)+rowMax))
+		copy(next, dst)
+		dst = next
+	}
+	pos := len(dst)
+	buf := dst[:pos+rowMax]
+	buf[pos] = 'D'
+	binary.BigEndian.PutUint16(buf[pos+5:pos+7], uint16(width))
+	cur := pos + 7
+	for i := range width {
+		cur = writeDirectInt64TextAt(buf, cur, c.cols[c.projPos[i]].ints[row])
+	}
+	binary.BigEndian.PutUint32(buf[pos+1:pos+5], uint32(cur-pos-1))
+	return buf[:cur]
+}
+
 func (c *directColumnarCache) encodeRows(
 	dst []byte,
 	start int,
@@ -589,61 +625,37 @@ func (c *directColumnarCache) encodeRows(
 	}
 
 	// Zero-overhead fast path: non-null BIGINT columns with uniform text format.
-	if c.allInt8NoNull && width <= 8 && len(formats) <= 1 && (len(formats) == 0 || formats[0] == 0) {
-		allInt8OID := true
-		for i := range width {
-			if oids[i] != pgDirectOIDInt8 {
-				allInt8OID = false
-				break
-			}
-		}
-		if allInt8OID {
-			rowMax := 7 + width*24
-			if !desc && width == 3 && cap(dst)-start >= nRows*rowMax && nRows*rowMax <= maxBytes {
-				buf := dst[:start+nRows*rowMax]
-				pos := start
-				c0 := cols[projPos[0]].ints[lo:hi]
-				c1 := cols[projPos[1]].ints[lo:hi]
-				c2 := cols[projPos[2]].ints[lo:hi]
-				for k := range nRows {
-					rowStart := pos
-					buf[pos] = 'D'
-					buf[pos+5], buf[pos+6] = 0, 3
-					pos += 7
-					pos = writeDirectInt64TextAt(buf, pos, c0[k])
-					pos = writeDirectInt64TextAt(buf, pos, c1[k])
-					pos = writeDirectInt64TextAt(buf, pos, c2[k])
-					binary.BigEndian.PutUint32(buf[rowStart+1:rowStart+5], uint32(pos-rowStart-1))
-				}
-				return buf[:pos], int64(nRows), true
-			}
-			out := dst[:start]
+	if rowMax, okText := c.allInt8TextMeta(oids, formats); okText {
+		if !desc && width == 3 && cap(dst)-start >= nRows*rowMax && nRows*rowMax <= maxBytes {
+			buf := dst[:start+nRows*rowMax]
+			pos := start
+			c0 := cols[projPos[0]].ints[lo:hi]
+			c1 := cols[projPos[1]].ints[lo:hi]
+			c2 := cols[projPos[2]].ints[lo:hi]
 			for k := range nRows {
-				row := lo + k
-				if desc {
-					row = hi - 1 - k
-				}
-				if cap(out)-len(out) < rowMax {
-					next := make([]byte, len(out), max(cap(out)*2, len(out)+rowMax))
-					copy(next, out)
-					out = next
-				}
-				pos := len(out)
-				buf := out[:pos+rowMax]
+				rowStart := pos
 				buf[pos] = 'D'
-				binary.BigEndian.PutUint16(buf[pos+5:pos+7], uint16(width))
-				cur := pos + 7
-				for i := range width {
-					cur = writeDirectInt64TextAt(buf, cur, cols[projPos[i]].ints[row])
-				}
-				binary.BigEndian.PutUint32(buf[pos+1:pos+5], uint32(cur-pos-1))
-				if cur-start > limit {
-					return dst[:start], 0, false
-				}
-				out = buf[:cur]
+				buf[pos+5], buf[pos+6] = 0, 3
+				pos += 7
+				pos = writeDirectInt64TextAt(buf, pos, c0[k])
+				pos = writeDirectInt64TextAt(buf, pos, c1[k])
+				pos = writeDirectInt64TextAt(buf, pos, c2[k])
+				binary.BigEndian.PutUint32(buf[rowStart+1:rowStart+5], uint32(pos-rowStart-1))
 			}
-			return out, int64(nRows), true
+			return buf[:pos], int64(nRows), true
 		}
+		out := dst[:start]
+		for k := range nRows {
+			row := lo + k
+			if desc {
+				row = hi - 1 - k
+			}
+			out = c.appendInt8TextRow(out, row, width, rowMax)
+			if len(out)-start > limit {
+				return dst[:start], 0, false
+			}
+		}
+		return out, int64(nRows), true
 	}
 
 	out := dst
