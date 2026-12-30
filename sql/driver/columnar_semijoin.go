@@ -237,7 +237,7 @@ func (s *stmt) buildColumnarOutputs(sel *sqlast.SelectStmt, tbls [2]*table, grou
 				return nil, false
 			}
 			ct := tbls[out.Side].columnarCols[out.Col].Type
-			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeFloat64 {
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeDecimal && ct != columnbatch.TypeFloat64 {
 				return nil, false
 			}
 			switch rc.Agg {

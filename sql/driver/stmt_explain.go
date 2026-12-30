@@ -41,11 +41,17 @@ func (s *stmt) analyzeRows(ctx context.Context, args []any) (*rows, error) {
 		return nil, err
 	}
 	stats := s.conn.exec.Stats
+	var compressedStats *query.CompressedExecStats
+	if stats.ColumnarScan {
+		cs := s.conn.exec.ColumnarCompressedStats()
+		compressedStats = &cs
+	}
 	plan, err := s.query.ExplainAnalyze(options, query.ExplainAnalysis{
 		ElapsedNanoseconds: time.Since(started).Nanoseconds(),
 		Rows:               returned,
 		ActualAccessPath:   s.analyzeAccessPath(options.PrimaryPoint, pointSource, stats),
 		Stats:              stats,
+		CompressedStats:    compressedStats,
 	})
 	if err != nil {
 		return nil, err

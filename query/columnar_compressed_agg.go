@@ -154,6 +154,11 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 		if handled, err := p.tryRunFileColumnarFilterAggJIT(e, snaps[0], projCols, sc, stats); handled || err != nil {
 			return handled, err
 		}
+		if !sc.singleSnapWide && p.where != nil {
+			if handled, err := p.tryRunFileColumnarMultiAggJIT(e, snaps[0], projCols, sc, stats); handled || err != nil {
+				return handled, err
+			}
+		}
 	}
 
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
@@ -192,8 +197,18 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 						return merr
 					}
 					ww.rowsMatched += matched
+					if !hasUnhandled && len(residual) == 0 {
+						okDirect, derr := p.tryEvalCompressedDirectScalarAgg(sc, vs, blockRows, projCols, sel, hasSel, ww)
+						if derr != nil {
+							return derr
+						}
+						if okDirect {
+							return nil
+						}
+					}
 					dst := ww.cSc.ensureDecodeBatch()
 					where := p.columnarResidual(hasUnhandled, residual)
+					ww.fullColsDecoded += uint64(len(projCols))
 					var err error
 					ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
 						func(b *columnbatch.Batch, sel16 []uint16) error {
@@ -210,7 +225,12 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 				cs.StripeValidationBytes += ws[w].cSc.stripeValidationBytes
 				cs.JITHits += ws[w].jitHits
 				cs.JITDeclines += ws[w].jitDeclines
+				cs.DirectEncodedAggStripes += ws[w].directEncodedAggStripes
+				cs.NumericValuesUnpacked += ws[w].numericUnpacked
+				cs.FullColumnsDecoded += ws[w].fullColsDecoded
+				cs.DictEntriesEvaluated += ws[w].dictEntriesEval
 			}
+			cs.OutputGroups = 1
 			_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 			if !p.mergeColumnarWorkerAggs(sc, ws, workers) {
 				return false, nil
@@ -290,11 +310,22 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 				for ci := range p.columns {
 					ww.aggs[ci].count += matched
 				}
+				ww.directEncodedAggStripes++
 				ww.batches++
 				return nil
 			}
+			if !hasUnhandled && len(residual) == 0 {
+				okDirect, derr := p.tryEvalCompressedDirectScalarAgg(sc, vs, blockRows, projCols, sel, hasSel, ww)
+				if derr != nil {
+					return derr
+				}
+				if okDirect {
+					return nil
+				}
+			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
+			ww.fullColsDecoded += uint64(len(projCols))
 			var err error
 			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
@@ -305,6 +336,13 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	if scanErr != nil {
 		return columnarScanErr(scanErr)
 	}
+	for w := range workers {
+		cs.DirectEncodedAggStripes += ws[w].directEncodedAggStripes
+		cs.NumericValuesUnpacked += ws[w].numericUnpacked
+		cs.FullColumnsDecoded += ws[w].fullColsDecoded
+		cs.DictEntriesEvaluated += ws[w].dictEntriesEval
+	}
+	cs.OutputGroups = 1
 
 	_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 	if !p.mergeColumnarWorkerAggs(sc, ws, workers) {
@@ -350,10 +388,21 @@ func (p *plan) runMultiColumnarGroupedAgg(
 				return err
 			}
 			if p.tryEvalCompressedDenseFORGroupAgg(sc, vs, blockRows, projCols, sel, hasSel, hasUnhandled, residual, ww) {
+				ww.directEncodedAggStripes++
 				return nil
+			}
+			if !hasUnhandled && len(residual) == 0 {
+				okDict, derr := p.tryEvalCompressedEncodedDictGroupAgg(sc, vs, blockRows, projCols, sel, hasSel, ww)
+				if derr != nil {
+					return derr
+				}
+				if okDict {
+					return nil
+				}
 			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
+			ww.fullColsDecoded += uint64(len(projCols))
 			var err error
 			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
@@ -364,6 +413,12 @@ func (p *plan) runMultiColumnarGroupedAgg(
 	if scanErr != nil {
 		return columnarScanErr(scanErr)
 	}
+	for w := range workers {
+		cs.DirectEncodedAggStripes += ws[w].directEncodedAggStripes
+		cs.NumericValuesUnpacked += ws[w].numericUnpacked
+		cs.FullColumnsDecoded += ws[w].fullColsDecoded
+		cs.DictEntriesEvaluated += ws[w].dictEntriesEval
+	}
 
 	_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 
@@ -371,6 +426,7 @@ func (p *plan) runMultiColumnarGroupedAgg(
 	if !handled || err != nil {
 		return handled, err
 	}
+	cs.OutputGroups = uint64(e.Result.RowCount)
 	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
 	return true, nil
 }

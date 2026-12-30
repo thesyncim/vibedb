@@ -319,6 +319,75 @@ func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColT
 	return g.insertEntry(slot, h, keyStart, g.initAggStates(planCols))
 }
 
+const columnarHashNull uint64 = 0x243f6a8885a308d3
+
+// findOrInsertEncodedKey inserts or locates a single-column encoded group key
+// using the exact same hash and equality semantics as HashColumn64/findOrInsert.
+func (g *columnarGroupTable) findOrInsertEncodedKey(
+	kv columnarGroupKeyVal,
+	raw []byte,
+	planCols []planColumn,
+) (int, bool) {
+	var h uint64
+	if kv.isNull {
+		h = columnbatch.MixHash64(0, columnarHashNull)
+	} else {
+		switch kv.typ {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			h = columnbatch.MixHash64(0, uint64(kv.i64))
+		case columnbatch.TypeFloat64:
+			h = columnbatch.MixHash64(0, canonicalJoinFloat64Bits(kv.f64))
+		case columnbatch.TypeBool:
+			if kv.bval {
+				h = columnbatch.MixHash64(0, 2)
+			} else {
+				h = columnbatch.MixHash64(0, 1)
+			}
+		case columnbatch.TypeBytes:
+			h = columnbatch.MixHash64(0, columnbatch.CanonicalHash64(raw))
+		default:
+			return -1, false
+		}
+	}
+	slot, existing := g.probeBucket(h, func(e *columnarGroupEntry) bool {
+		ek := &g.keys[e.keyStart]
+		if ek.isNull != kv.isNull {
+			return false
+		}
+		if kv.isNull {
+			return true
+		}
+		if ek.typ != kv.typ {
+			return false
+		}
+		if kv.typ == columnbatch.TypeBytes {
+			return g.keyStrs[e.keyStart].EqualBytes(raw, g.arena)
+		}
+		return ek.equalScalar(&kv, false)
+	})
+	if existing >= 0 {
+		return existing, true
+	}
+	keyStart := len(g.keys)
+	arenaStart := len(g.arena)
+	var gs germanString
+	if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+		var ok bool
+		gs, ok = makeGermanString(raw, &g.arena, 0)
+		if !ok {
+			g.arena = g.arena[:arenaStart]
+			return -1, false
+		}
+		kv.strLen = len(raw)
+		if !gs.IsInline() {
+			kv.strOff = int(gs.Offset())
+		}
+	}
+	g.keys = append(g.keys, kv)
+	g.keyStrs = append(g.keyStrs, gs)
+	return g.insertEntry(slot, h, keyStart, g.initAggStates(planCols)), true
+}
+
 func (a *columnarGroupKeyVal) equalScalar(b *columnarGroupKeyVal, checkScale bool) bool {
 	switch a.typ {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:

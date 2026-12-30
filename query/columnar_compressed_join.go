@@ -70,27 +70,42 @@ type joinExecScratch struct {
 	rowCells  []Cell
 	rowSlices [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
-	matched       []columnbatch.JoinPair
-	matchedDim    []uint32
-	sortIdx       []int
-	sortMatched   []columnbatch.JoinPair
-	sortDim       []uint32
-	arena         []byte
-	single        []columnarAggState
-	groups        []joinGroupEntry
-	groupAggs     []columnarAggState
-	groupTab      []uint32
-	projVals      []columnarGroupKeyVal
-	dimKeysBytes  [][]byte
-	dimKeysI64    []int64
-	dimBuildRows  []uint32
-	probeSel      []uint32
-	i64ProbeOut   []uint32
-	probeDict     columnbatch.DictLikeView
-	probeCodeFreq []uint64
-	probeFreqView columnbatch.DictFreqView
-	pairs         uint64
-	freqFastPath  uint64
+	matched         []columnbatch.JoinPair
+	matchedDim      []uint32
+	sortIdx         []int
+	sortMatched     []columnbatch.JoinPair
+	sortDim         []uint32
+	arena           []byte
+	single          []columnarAggState
+	groups          []joinGroupEntry
+	groupAggs       []columnarAggState
+	groupTab        []uint32
+	projVals        []columnarGroupKeyVal
+	dimKeysBytes    [][]byte
+	dimKeysI64      []int64
+	dimBuildRows    []uint32
+	probeSel        []uint32
+	i64ProbeOut     []uint32
+	probeDict       columnbatch.DictLikeView
+	probeCodeFreq   []uint64
+	probeFreqView   columnbatch.DictFreqView
+	wMatchedRows    []uint32
+	wMatchedWeights []uint64
+	wGroupCodes     []uint32
+	wGroupNulls     []uint8
+	wLocalAggs      []columnarAggState
+	wLocalTouched   []uint32
+	wLocalSeen      []uint32
+	wLocalGen       uint32
+	wMeasureI64     []int64
+	wMeasureF64     []float64
+	wMeasureNulls   []uint8
+	wMeasureCodes   []uint32
+	dictEntriesEval uint64
+	numericUnpacked uint64
+	fullColsDecoded uint64
+	pairs           uint64
+	freqFastPath    uint64
 }
 
 // probeOpenTable finds or reserves a slot in a 1-based power-of-two open-addressed
@@ -303,6 +318,8 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	var stats CompressedExecStats
 	var err error
 	switch {
+	case usedFreq && join.freqWeighted:
+		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqWeighted)
 	case usedFreq && join.freqGrouped:
 		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqGrouped)
 	case usedFreq:
@@ -324,12 +341,24 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		joinBuilds = 1
 	}
 	var totalPairs, totalFreqFast uint64
+	var totalDictEval, totalNumUnpacked, totalFullCols uint64
 	for _, worker := range join.workers {
 		totalPairs += worker.join.pairs
 		totalFreqFast += worker.join.freqFastPath
+		totalDictEval += worker.join.dictEntriesEval
+		totalNumUnpacked += worker.join.numericUnpacked
+		totalFullCols += worker.join.fullColsDecoded
 	}
 	stats.JoinFreqFastPath = totalFreqFast
 	stats.JoinPairsEmitted = totalPairs
+	stats.DictEntriesEvaluated += totalDictEval
+	stats.NumericValuesUnpacked += totalNumUnpacked
+	stats.FullColumnsDecoded += totalFullCols
+	if spec.Grouped {
+		stats.OutputGroups = uint64(len(join.coord.mergedGroups))
+	} else if join.aggregate {
+		stats.OutputGroups = 1
+	}
 	stats.StripeValidations += buildValidations
 	stats.StripeValidationBytes += buildValidationBytes
 	sc.compressedStats = stats
@@ -370,6 +399,7 @@ type compressedJoin struct {
 	countOnly       bool
 	freqEligible    bool
 	freqGrouped     bool
+	freqWeighted    bool
 	hasFreqCountCol bool
 	freqCountSide   uint8
 	freqCountCol    int
@@ -388,6 +418,7 @@ func (j *compressedJoin) planColumns() {
 	j.countOnly = !spec.Grouped
 	j.freqEligible = false
 	j.freqGrouped = false
+	j.freqWeighted = false
 	j.hasFreqCountCol = false
 	j.groupSlot = -1
 	if spec.Grouped {
@@ -399,6 +430,7 @@ func (j *compressedJoin) planColumns() {
 	hasNonKeyCount := false
 	allFreqKinds := true
 	mixedCountCol := false
+	weightedOK := !spec.Grouped || spec.GroupSide == 0 || j.isJoinKeyCol(spec.GroupSide, spec.GroupCol)
 	for i, out := range spec.Outputs {
 		j.aggregate = j.aggregate || out.Kind != JoinOutputGroupKey
 		if out.Kind != JoinOutputCountStar {
@@ -412,6 +444,9 @@ func (j *compressedJoin) planColumns() {
 			if !spec.Grouped || !j.isJoinKeyCol(out.Side, out.Col) {
 				allFreqKinds = false
 			}
+			if !spec.Grouped || out.Side != spec.GroupSide || out.Col != spec.GroupCol {
+				weightedOK = false
+			}
 		case JoinOutputCountStar:
 			hasStarOrKeyCount = true
 		case JoinOutputCountCol:
@@ -419,7 +454,13 @@ func (j *compressedJoin) planColumns() {
 				hasStarOrKeyCount = true
 			} else if spec.Grouped {
 				allFreqKinds = false
+				if out.Side != 0 {
+					weightedOK = false
+				}
 			} else {
+				if out.Side != 0 {
+					weightedOK = false
+				}
 				if !hasNonKeyCount {
 					hasNonKeyCount = true
 					j.freqCountSide = out.Side
@@ -428,8 +469,14 @@ func (j *compressedJoin) planColumns() {
 					mixedCountCol = true
 				}
 			}
+		case JoinOutputSum, JoinOutputAvg, JoinOutputMin, JoinOutputMax:
+			allFreqKinds = false
+			if out.Side != 0 {
+				weightedOK = false
+			}
 		default:
 			allFreqKinds = false
+			weightedOK = false
 		}
 	}
 	if allFreqKinds {
@@ -444,6 +491,11 @@ func (j *compressedJoin) planColumns() {
 			j.freqEligible = true
 			j.hasFreqCountCol = true
 		}
+	}
+	if !j.freqEligible && weightedOK && len(spec.Outputs) > 0 {
+		j.freqEligible = true
+		j.freqWeighted = true
+		j.hasFreqCountCol = false
 	}
 	for i := range spec.DimPreds {
 		addJoinCol(&sc.dimCols, spec.DimPreds[i].Col)
