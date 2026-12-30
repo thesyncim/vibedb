@@ -189,6 +189,7 @@ type compressedColMeta struct {
 	forBase [4]int64
 	forBW   [4]uint8
 	isALP   [4]bool
+	alpFac  [4]uint8
 }
 
 type vcsbExprBuilder struct {

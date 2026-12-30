@@ -56,6 +56,26 @@ func absUint64I64(v int64) uint64 {
 	return uint64(v)
 }
 
+var exactPow10 = [10]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000}
+
+func alpRangeSafeInt53Sum(base int64, bw uint8, fac uint8, rows int) bool {
+	if rows <= 0 || fac >= uint8(len(exactPow10)) {
+		return false
+	}
+	span := (uint64(1) << bw) - 1
+	if base > 0 && uint64(base) > uint64(math.MaxInt64)-span {
+		return false
+	}
+	hi := base + int64(span)
+	maxAbs := max(absUint64I64(base), absUint64I64(hi))
+	scale := exactPow10[fac]
+	// Guarantee |sum(m_i) * scale| <= 2^53 so int64 summation + final
+	// float64 conversion is bit-for-bit identical to IEEE-754 FloatStrict.
+	const maxExactInt53 = uint64(1) << 53
+	limit := maxExactInt53 / uint64(rows) / scale
+	return maxAbs <= limit
+}
+
 func forRangeSafeSum(base int64, bw uint8, rows int) bool {
 	if rows <= 0 {
 		return true
@@ -145,7 +165,7 @@ func bindStripeColFORALP(
 			return false, false
 		}
 		s.types[slot] = ct
-		meta.forBase[slot], meta.forBW[slot], meta.isALP[slot] = av.Base, av.BitWidth, true
+		meta.forBase[slot], meta.forBW[slot], meta.isALP[slot], meta.alpFac[slot] = av.Base, av.BitWidth, true, av.Fac
 		s.in.CompressedCols[slot] = av.Packed
 		s.in.ALPScale[slot] = av.Scale
 		if av.HasNulls {
@@ -217,17 +237,49 @@ func tryEvalCompressedStripeAggJIT(
 		filtNode = int(fn)
 	}
 	valueNode, sink := -1, exprjit.SinkCount
+	promotedALP := false
+	hoistedFORBase := false
+	var hoistedBase int64
+	var promotedScale float64
 	if spec.hasVal {
 		vn := b.colNodeIdx[spec.valIdx]
-		if vn < 0 {
+		valBase := s.compMeta.forBase[spec.valIdx]
+		valBW := s.compMeta.forBW[spec.valIdx]
+		valFac := s.compMeta.alpFac[spec.valIdx]
+		if vn < 0 && valType == columnbatch.TypeFloat64 && s.compMeta.isALP[spec.valIdx] &&
+			alpRangeSafeInt53Sum(valBase, valBW, valFac, blockRows) {
 			var okV bool
-			if vn, okV = b.emitColRef(spec.valIdx, valType); !okV {
+			vn, okV = b.push(exprjit.ColRefFOR(uint8(spec.valIdx), uint64(valBW), 0))
+			if !okV {
 				s.nI64P, s.nF64P = b.nI64P, b.nF64P
 				return 0, false
 			}
+			promotedALP = true
+			hoistedBase = valBase
+			promotedScale = s.in.ALPScale[spec.valIdx]
+			sink = columnarAggJITSink(columnbatch.TypeInt64, spec.hasMinMax)
+		} else if vn < 0 && valType == columnbatch.TypeInt64 && valBase != 0 &&
+			forRangeSafeSum(valBase, valBW, blockRows) {
+			var okV bool
+			vn, okV = b.push(exprjit.ColRefFOR(uint8(spec.valIdx), uint64(valBW), 0))
+			if !okV {
+				s.nI64P, s.nF64P = b.nI64P, b.nF64P
+				return 0, false
+			}
+			hoistedFORBase = true
+			hoistedBase = valBase
+			sink = columnarAggJITSink(columnbatch.TypeInt64, spec.hasMinMax)
+		} else {
+			if vn < 0 {
+				var okV bool
+				if vn, okV = b.emitColRef(spec.valIdx, valType); !okV {
+					s.nI64P, s.nF64P = b.nI64P, b.nF64P
+					return 0, false
+				}
+			}
+			sink = columnarAggJITSink(valType, spec.hasMinMax)
 		}
 		valueNode = int(vn)
-		sink = columnarAggJITSink(valType, spec.hasMinMax)
 	}
 	s.nI64P, s.nF64P = b.nI64P, b.nF64P
 	prog := exprjit.Program{
@@ -240,6 +292,24 @@ func tryEvalCompressedStripeAggJIT(
 	}
 	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return 0, false
+	}
+	if promotedALP {
+		if s.res.Count > 0 {
+			sumI64 := s.res.Sum + int64(s.res.Count)*hoistedBase
+			s.res.SumF64 = float64(sumI64) * promotedScale
+			if spec.hasMinMax {
+				s.res.MinF64 = float64(s.res.Min+hoistedBase) * promotedScale
+				s.res.MaxF64 = float64(s.res.Max+hoistedBase) * promotedScale
+			}
+		} else {
+			s.res.SumF64, s.res.MinF64, s.res.MaxF64 = 0, 0, 0
+		}
+	} else if hoistedFORBase && s.res.Count > 0 {
+		s.res.Sum += int64(s.res.Count) * hoistedBase
+		if spec.hasMinMax {
+			s.res.Min += hoistedBase
+			s.res.Max += hoistedBase
+		}
 	}
 	if spec.hasVal && valType == columnbatch.TypeFloat64 && math.IsInf(s.res.SumF64, 0) {
 		return 0, false
