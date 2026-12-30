@@ -86,7 +86,7 @@ func (s *Segment) templateRowSpanRaw(i int, template *DocumentTemplate, ordinal 
 		runtime.KeepAlive(m)
 		return src, 0
 	}
-	span = decodeTemplateSpan(source, (srcEnd+1)&^1, kind, spanIndex)
+	span = decodeTemplateSpan(source, storeMappedCompactTapeOffset(srcEnd), kind, spanIndex)
 	runtime.KeepAlive(m)
 	return src, span
 }

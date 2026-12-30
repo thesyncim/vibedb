@@ -23,20 +23,20 @@ func (b *Builder) compactDocuments(state *State) error {
 	var templates []DocumentTemplate
 	var rowLayouts storeRowLayoutBuf
 	var dataBytes int
+	var layout storeOwnedDocRefLayout
 	var err error
 	// Value-dictionary references are source offsets and compose with templates.
 	// Wildcard postings still verify their classic remainder through Root, so
 	// those builds retain classic nested tapes until that verifier is native.
 	if !b.options.Postings {
-		templates, rowLayouts, dataBytes, err = buildStoreDocumentTemplates(state.Chunks, b.count)
+		templates, rowLayouts, dataBytes, layout, err = buildStoreDocumentTemplatesWithLayout(state.Chunks, b.count, len(b.shapes))
 	} else {
-		dataBytes, err = storeOwnedDocumentDataBytes(state.Chunks)
+		dataBytes, layout, err = storeOwnedDocumentDataBytes(state.Chunks, len(b.shapes))
 	}
 	defer rowLayouts.release()
 	if err != nil {
 		return err
 	}
-	layout := storeSelectOwnedDocRefLayout(state.Chunks, len(b.shapes))
 	owned, err := newStoreOwnedDocuments(b.count, dataBytes, layout)
 	if err != nil {
 		return fmt.Errorf("vibedb: compact Builder documents: %w", err)
@@ -52,9 +52,13 @@ func (b *Builder) compactDocuments(state *State) error {
 			index := docs.DocAt(i)
 			ref := docs.ShapeTapeRefAt(i)
 			rowIndex := int(rowBase) + i
+			var rl storeOwnedRowLayout
+			if rowLayouts.len() != 0 {
+				rl = rowLayouts.get(rowIndex)
+			}
 			narrowKind, narrowWidth := uint8(0), uint64(0)
 			if rowLayouts.len() != 0 {
-				narrowKind = rowLayouts.get(rowIndex).kind()
+				narrowKind = rl.kind()
 				if ref.Narrow {
 					narrowWidth = storeOwnedNarrowStorageWidth(narrowKind)
 				}
@@ -64,14 +68,14 @@ func (b *Builder) compactDocuments(state *State) error {
 			rootStart, rootEnd := ref.Start, ref.End
 			templateID, templated := uint32(0), false
 			if rowLayouts.len() != 0 {
-				templateID, templated = rowLayouts.get(rowIndex).template()
+				templateID, templated = rl.template()
 			}
 			start := position
 			position += copy(data[position:], index.Src)
 			kind, count, shapeID := uint8(persistDocClassic), len(index.Entries), storeMappedNoShape
 			switch {
 			case templated:
-				kind = rowLayouts.get(rowIndex).kind()
+				kind = rl.kind()
 				shapeID = templateID
 				rootStart, rootEnd = index.Entries[0].Start, index.Entries[0].End
 				position = writeTemplateRow(data, position, kind, &templates[templateID], index.Entries)
@@ -161,44 +165,51 @@ func newStoreOwnedDocuments(count, dataBytes int, layout storeOwnedDocRefLayout)
 	return owned, nil
 }
 
-func storeSelectOwnedDocRefLayout(chunks storeChunkVector, shapeCount int) storeOwnedDocRefLayout {
-	if shapeCount >= int(storeOwnedNoShape) {
-		return storeOwnedDocRefGeneral
+type storeDocRefLayoutTracker struct {
+	canWide    bool
+	canCompact bool
+}
+
+func newStoreDocRefLayoutTracker(shapeCount int) storeDocRefLayoutTracker {
+	if shapeCount < 0 || shapeCount >= int(storeOwnedNoShape) {
+		return storeDocRefLayoutTracker{}
 	}
-	canWide, canCompact := true, true
-	chunks.Each(func(_ uint32, chunk *Chunk) bool {
-		for i := 0; i < chunk.Docs.Len(); i++ {
-			ref := chunk.Docs.ShapeTapeRefAt(i)
-			if ref.Rec != nil && (ref.Start > ShapeNarrowMaxEnd || ref.End > ShapeNarrowMaxEnd) {
-				canWide = false
-				canCompact = false
-				return false
-			}
-			if canCompact {
-				index := chunk.Docs.DocAt(i)
-				if uint64(len(index.Src)) > uint64(^uint32(0)) || len(index.Entries) > int(^uint16(0)) {
-					canCompact = false
-				}
-			}
-		}
-		return true
-	})
-	if canCompact {
+	return storeDocRefLayoutTracker{canWide: true, canCompact: true}
+}
+
+func (t *storeDocRefLayoutTracker) observe(index vibejson.Index, ref ShapeTapeRef) {
+	if !t.canWide {
+		return
+	}
+	if ref.Rec != nil && (ref.Start > ShapeNarrowMaxEnd || ref.End > ShapeNarrowMaxEnd) {
+		t.canWide = false
+		t.canCompact = false
+		return
+	}
+	if t.canCompact && (uint64(len(index.Src)) > uint64(^uint32(0)) || len(index.Entries) > int(^uint16(0))) {
+		t.canCompact = false
+	}
+}
+
+func (t storeDocRefLayoutTracker) layout() storeOwnedDocRefLayout {
+	if t.canCompact {
 		return storeOwnedDocRefCompact
 	}
-	if canWide {
+	if t.canWide {
 		return storeOwnedDocRefWide
 	}
 	return storeOwnedDocRefGeneral
 }
 
-func storeOwnedDocumentDataBytes(chunks storeChunkVector) (int, error) {
+func storeOwnedDocumentDataBytes(chunks storeChunkVector, shapeCount int) (int, storeOwnedDocRefLayout, error) {
 	var total uint64
 	valid := true
+	tracker := newStoreDocRefLayoutTracker(shapeCount)
 	chunks.Each(func(_ uint32, chunk *Chunk) bool {
 		for i := 0; i < chunk.Docs.Len(); i++ {
 			index := chunk.Docs.DocAt(i)
 			ref := chunk.Docs.ShapeTapeRefAt(i)
+			tracker.observe(index, ref)
 			narrowKind, narrowWidth := chunk.Docs.ownedNarrowStorage(i, ref)
 			var ok bool
 			total, ok = storeOwnedDocumentEnd(total, index, ref, narrowKind, narrowWidth)
@@ -210,9 +221,9 @@ func storeOwnedDocumentDataBytes(chunks storeChunkVector) (int, error) {
 		return true
 	})
 	if !valid {
-		return 0, ErrCheckpointTooLarge
+		return 0, storeOwnedDocRefGeneral, ErrCheckpointTooLarge
 	}
-	return int(total), nil
+	return int(total), tracker.layout(), nil
 }
 
 func writeTemplateRow(data []byte, position int, kind uint8, template *DocumentTemplate, entries []vibejson.IndexEntry) int {

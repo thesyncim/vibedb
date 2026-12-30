@@ -576,13 +576,8 @@ type heapKeyOp struct {
 	remove bool
 }
 
-type heapChunkStageSet struct {
-	ids    []uint32
-	stages []heapChunkStage
-}
-
-func (s *heapChunkStageSet) find(id uint32) int {
-	for i, sid := range s.ids {
+func findChunkStage(ids []uint32, id uint32) int {
+	for i, sid := range ids {
 		if sid == id {
 			return i
 		}
@@ -590,22 +585,28 @@ func (s *heapChunkStageSet) find(id uint32) int {
 	return -1
 }
 
-func (s *heapChunkStageSet) getOrAdd(id uint32, old *Chunk, newChunk bool) *heapChunkStage {
-	if idx := s.find(id); idx >= 0 {
-		return &s.stages[idx]
+// addChunkStage returns updated slices by value so Go's escape analysis can
+// keep planWriteBatchLocked's fixed stack buffers on the stack instead of
+// spilling them through a pointer-receiver append.
+func addChunkStage(
+	ids []uint32, stages []heapChunkStage,
+	id uint32, old *Chunk, newChunk bool,
+) ([]uint32, []heapChunkStage, int) {
+	if idx := findChunkStage(ids, id); idx >= 0 {
+		return ids, stages, idx
 	}
 	var live uint64
 	if old != nil {
 		live = old.Live
 	}
-	s.ids = append(s.ids, id)
-	s.stages = append(s.stages, heapChunkStage{
+	ids = append(ids, id)
+	stages = append(stages, heapChunkStage{
 		id:       id,
 		old:      old,
 		live:     live,
 		newChunk: newChunk,
 	})
-	return &s.stages[len(s.stages)-1]
+	return ids, stages, len(stages) - 1
 }
 
 func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) {
@@ -620,7 +621,8 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 
 	var stageIDsBuf [8]uint32
 	var stagesBuf [4]heapChunkStage
-	stageSet := heapChunkStageSet{ids: stageIDsBuf[:0], stages: stagesBuf[:0]}
+	stageIDs := stageIDsBuf[:0]
+	stages := stagesBuf[:0]
 	var keyOpsBuf [16]heapKeyOp
 	keyOps := keyOpsBuf[:0]
 
@@ -637,7 +639,9 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 			if !found {
 				continue
 			}
-			stage := stageSet.getOrAdd(loc.Chunk, old, false)
+			var idx int
+			stageIDs, stages, idx = addChunkStage(stageIDs, stages, loc.Chunk, old, false)
+			stage := &stages[idx]
 			bit := uint64(1) << loc.Slot
 			stage.live &^= bit
 			stage.replace &^= bit
@@ -653,7 +657,9 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 			continue
 		}
 		if found {
-			stage := stageSet.getOrAdd(loc.Chunk, old, false)
+			var idx int
+			stageIDs, stages, idx = addChunkStage(stageIDs, stages, loc.Chunk, old, false)
+			stage := &stages[idx]
 			bit := uint64(1) << loc.Slot
 			stage.changed |= bit
 			stage.replace |= bit
@@ -664,7 +670,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 		var (
 			chunkID uint32
 			slot    int
-			stage   *heapChunkStage
+			idx     int
 		)
 		if ids := free.ids(); len(ids) == 0 {
 			if nextChunkID == ^uint32(0) {
@@ -672,21 +678,22 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 			}
 			chunkID = nextChunkID
 			nextChunkID++
-			stage = stageSet.getOrAdd(chunkID, nil, true)
+			stageIDs, stages, idx = addChunkStage(stageIDs, stages, chunkID, nil, true)
 			slot = 0
 		} else {
 			chunkID = ids[len(ids)-1]
-			if idx := stageSet.find(chunkID); idx >= 0 {
-				stage = &stageSet.stages[idx]
+			if existing := findChunkStage(stageIDs, chunkID); existing >= 0 {
+				idx = existing
 			} else {
-				stage = stageSet.getOrAdd(chunkID, state.Chunks.Get(chunkID), false)
+				stageIDs, stages, idx = addChunkStage(stageIDs, stages, chunkID, state.Chunks.Get(chunkID), false)
 			}
-			freeMask := ^stage.live & limitMask
+			freeMask := ^stages[idx].live & limitMask
 			if freeMask == 0 {
 				panic("vibedb: full table chunk in free set")
 			}
 			slot = bits.TrailingZeros64(freeMask)
 		}
+		stage := &stages[idx]
 		bit := uint64(1) << uint(slot)
 		stage.live |= bit
 		stage.changed |= bit
@@ -706,7 +713,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 		working.Count++
 	}
 
-	if len(stageSet.stages) == 0 {
+	if len(stages) == 0 {
 		// Every entry was a delete-miss; publish nothing for this participant.
 		return heapTxnPublish{}, nil
 	}
@@ -716,8 +723,8 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	}
 	schema := c.options.Schema
 	postings := c.options.Postings
-	for i := range stageSet.stages {
-		stage := &stageSet.stages[i]
+	for i := range stages {
+		stage := &stages[i]
 		nextChunk, err := buildStoreChunkMulti(
 			working.StateOptions, schema, postings, stage, batch, &c.putScratch,
 		)

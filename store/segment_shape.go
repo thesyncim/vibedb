@@ -65,17 +65,34 @@ func (n ShapeNarrowValue) widen() vibejson.IndexEntry {
 // slice is either empty or aligned with docs (commitDoc's invariant), so the
 // single bounds test covers both.
 func (s *Segment) ShapeTapeRefAt(i int) ShapeTapeRef {
-	if s.mappedDocs != nil {
-		_, _, _, start, end, shapeID, kind, enriched := s.mappedDocs.docRef(s.mappedBase + uint64(i))
+	m := s.mappedDocs
+	if m != nil {
+		row := s.mappedBase + uint64(i)
+		if m.compactRefs != nil {
+			r := &m.compactRefs[row]
+			kind := r.kind
+			if kind == persistDocClassic || storeOwnedDocIsTemplate(kind) {
+				runtime.KeepAlive(m)
+				return ShapeTapeRef{}
+			}
+			ref := ShapeTapeRef{
+				Rec:      s.mappedShapes[r.meta],
+				Narrow:   kind == persistDocNarrow || storeOwnedDocIsNarrow(kind),
+				enriched: r.flags&1 != 0,
+			}
+			runtime.KeepAlive(m)
+			return ref
+		}
+		_, _, _, start, end, shapeID, kind, enriched := m.docRef(row)
 		if shapeID == storeMappedNoShape || storeOwnedDocIsTemplate(kind) {
-			runtime.KeepAlive(s.mappedDocs)
+			runtime.KeepAlive(m)
 			return ShapeTapeRef{}
 		}
 		ref := ShapeTapeRef{
 			Rec: s.mappedShapes[shapeID], Start: start, End: end,
 			Narrow: kind == persistDocNarrow || storeOwnedDocIsNarrow(kind), enriched: enriched,
 		}
-		runtime.KeepAlive(s.mappedDocs)
+		runtime.KeepAlive(m)
 		return ref
 	}
 	if uint(i) < uint(len(s.tapeRefs)) {

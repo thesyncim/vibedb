@@ -200,6 +200,11 @@ func (tb *templateBuilder) admit(candidateID uint16, index vibejson.Index, row i
 // both end aligned to eight bytes, so promotion cannot change the alignment of
 // intervening rows; the asserted saving is an exact multiple of eight.
 func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]DocumentTemplate, storeRowLayoutBuf, int, error) {
+	templates, layouts, total, _, err := buildStoreDocumentTemplatesWithLayout(chunks, count, -1)
+	return templates, layouts, total, err
+}
+
+func buildStoreDocumentTemplatesWithLayout(chunks storeChunkVector, count, shapeCount int) ([]DocumentTemplate, storeRowLayoutBuf, int, storeOwnedDocRefLayout, error) {
 	tb := templateBuilder{
 		layouts:    newStoreRowLayoutBuf(count),
 		buckets:    make([]uint16, 128),
@@ -207,12 +212,14 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 		templates:  make([]DocumentTemplate, 0, 16),
 		recent:     [4]uint16{storeDocumentCandidateNone, storeDocumentCandidateNone, storeDocumentCandidateNone, storeDocumentCandidateNone},
 	}
+	tracker := newStoreDocRefLayoutTracker(shapeCount)
 	row := 0
 	valid := true
 	chunks.Each(func(_ uint32, chunk *Chunk) bool {
 		for i := 0; i < chunk.Docs.Len(); i++ {
 			index := chunk.Docs.DocAt(i)
 			ref := chunk.Docs.ShapeTapeRefAt(i)
+			tracker.observe(index, ref)
 			narrowKind, narrowWidth := chunk.Docs.ownedNarrowStorage(i, ref)
 			if ref.Narrow {
 				tb.layouts.set(row, storeMakeOwnedRowLayout(narrowKind, 0, false))
@@ -322,9 +329,9 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 	})
 	if !valid || tb.total > uint64(math.MaxInt) {
 		tb.layouts.release()
-		return nil, storeRowLayoutBuf{}, 0, ErrCheckpointTooLarge
+		return nil, storeRowLayoutBuf{}, 0, storeOwnedDocRefGeneral, ErrCheckpointTooLarge
 	}
-	return tb.templates, tb.layouts, int(tb.total), nil
+	return tb.templates, tb.layouts, int(tb.total), tracker.layout(), nil
 }
 
 func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef, narrowKind uint8, narrowWidth uint64) (uint64, bool) {
