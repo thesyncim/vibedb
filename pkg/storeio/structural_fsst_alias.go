@@ -159,67 +159,6 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxBytes int, sc *fsstScrat
 	return out, ok
 }
 
-func (c *StructuralColumn) parseFSSTMode(body []byte, validate bool) error {
-	var dec structuralfsst.Decoder
-	if err := dec.ParseMode(body, c.rows, validate); err != nil {
-		return mapStructuralFSSTErr(err)
-	}
-	c.fsst.symCnt = dec.SymCount()
-	c.fsst.syms = *dec.Syms()
-	c.fsst.lens = *dec.Lens()
-	c.fsst.offsets = fromFSSTOffsets(dec.Offsets())
-	c.fsst.data = dec.Data()
-	return nil
-}
-
-// validateFSST checks the offset directory and verifies that every code and
-// escape is valid within its own row.
-func (idx rawOffsetIndex) validateFSST(data []byte, symCnt int) error {
-	if err := idx.validate(len(data)); err != nil {
-		return err
-	}
-	if symCnt == fsstMaxSymbols {
-		for row := range idx.rows {
-			s, e, err := idx.rowSpan(row, len(data))
-			if err != nil {
-				return err
-			}
-			for p := s; p < e; {
-				esc := p + fsstNextEscapeImpl(data[p:e])
-				if esc >= e {
-					break
-				}
-				if esc+1 >= e {
-					return ErrStructuralCorrupt
-				}
-				p = esc + 2
-			}
-		}
-		return nil
-	}
-	for row := range idx.rows {
-		s, e, err := idx.rowSpan(row, len(data))
-		if err != nil {
-			return err
-		}
-		for p := s; p < e; {
-			code := data[p]
-			if code == fsstEscapeCode {
-				if p+1 >= e {
-					return ErrStructuralCorrupt
-				}
-				p += 2
-				continue
-			}
-			if int(code) >= symCnt {
-				return ErrStructuralCorrupt
-			}
-			p++
-		}
-	}
-	return nil
-}
-
 func (d *fsstDecoder) decodedLen(src []byte) int {
 	n := 0
 	for p := 0; p < len(src); {
