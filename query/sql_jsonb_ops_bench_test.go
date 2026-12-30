@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb-ext/qcell"
 )
 
 func buildBenchJSONObject(n int, prefix string) string {
@@ -31,8 +33,8 @@ func BenchmarkJSONBOpsConcat(b *testing.B) {
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
-			left := statementScalarValue{value: scalar{kind: kindContainer, raw: []byte(tc.left)}, cell: Cell{raw: []byte(tc.left)}, direct: true}
-			right := statementScalarValue{value: scalar{kind: kindContainer, raw: []byte(tc.right)}, cell: Cell{raw: []byte(tc.right)}, direct: true}
+			left := statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: []byte(tc.left)}), Cell: qcell.RawCell(qcell.KindContainer, []byte(tc.left)), Direct: true}
+			right := statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: []byte(tc.right)}), Cell: qcell.RawCell(qcell.KindContainer, []byte(tc.right)), Direct: true}
 			var arena []byte
 			var charge int64
 			b.ReportAllocs()
@@ -53,11 +55,11 @@ func BenchmarkJSONBOpsDelete(b *testing.B) {
 	objLargeRaw := []byte(buildBenchJSONObject(32, "k"))
 	keysSmallRaw := []byte(`["k1","k3","k5"]`)
 	keysLargeRaw := []byte(`["k1","k3","k5","k7","k9","k11","k13","k15","k17","k19","k21","k23"]`)
-	objSmall := statementScalarValue{value: scalar{kind: kindContainer, raw: objSmallRaw}, cell: Cell{raw: objSmallRaw}, direct: true}
-	objLarge := statementScalarValue{value: scalar{kind: kindContainer, raw: objLargeRaw}, cell: Cell{raw: objLargeRaw}, direct: true}
-	singleKey := statementScalarValue{value: scalar{kind: kindString, sval: "k3"}}
-	keysSmall := statementScalarValue{value: scalar{kind: kindContainer, raw: keysSmallRaw}, cell: Cell{raw: keysSmallRaw}, direct: true}
-	keysLarge := statementScalarValue{value: scalar{kind: kindContainer, raw: keysLargeRaw}, cell: Cell{raw: keysLargeRaw}, direct: true}
+	objSmall := statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: objSmallRaw}), Cell: qcell.RawCell(qcell.KindContainer, objSmallRaw), Direct: true}
+	objLarge := statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: objLargeRaw}), Cell: qcell.RawCell(qcell.KindContainer, objLargeRaw), Direct: true}
+	singleKey := statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: "k3"})}
+	keysSmall := statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: keysSmallRaw}), Cell: qcell.RawCell(qcell.KindContainer, keysSmallRaw), Direct: true}
+	keysLarge := statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: keysLargeRaw}), Cell: qcell.RawCell(qcell.KindContainer, keysLargeRaw), Direct: true}
 	cases := []struct {
 		name  string
 		left  statementScalarValue

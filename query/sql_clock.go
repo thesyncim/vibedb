@@ -2,9 +2,9 @@ package query
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
+
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 )
 
 // Clock is the time the SQL date/time value functions report for one
@@ -37,27 +37,12 @@ type Clock struct {
 // ErrNotReplayable reports an expression that reads local state (a clock,
 // randomness, a sequence) under [ExecOptions.Replay]. The result would
 // differ between the replicas that evaluate it.
-var ErrNotReplayable = errors.New("query: expression depends on local state during replicated apply")
+var ErrNotReplayable = sqlscalar.ErrNotReplayable
 
 // replayError refuses, under Replay, a function whose result the execution's
 // clock does not determine.
 func (r *statementScalar) replayError(name string) error {
-	set := true
-	switch name {
-	case "now", "transaction_timestamp", "current_timestamp", "localtimestamp",
-		"current_time", "localtime", "current_date":
-		set = r.clock.Transaction != 0
-	case "statement_timestamp":
-		set = r.clock.Statement != 0
-	case "clock_timestamp":
-		set = r.clock.Submitted != 0
-	case "gen_random_uuid", "nextval", "currval", "lastval", "setval", "current_setting", "set_config":
-		set = false
-	}
-	if set {
-		return nil
-	}
-	return fmt.Errorf("%w: %s()", ErrNotReplayable, name)
+	return r.state.ReplayError(name)
 }
 
 // resolved fills unset fields: an unset statement time is now, and an unset

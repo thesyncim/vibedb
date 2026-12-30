@@ -6,20 +6,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
-// scalarCaseDomain is the SQL type-domain CASE resolves at prepare. Dynamic is
-// a schemaless dependency or placeholder; Null is neutral during unification.
-// JSON is distinct from Dynamic even though both expose TypeAny metadata.
-type scalarCaseDomain uint8
-
-const (
-	caseDomainDynamic scalarCaseDomain = iota
-	caseDomainNull
-	caseDomainBoolean
-	caseDomainNumeric
-	caseDomainText
-	caseDomainJSON
-)
-
 // inferTypedCaseParameterTypes records only the PostgreSQL type-resolution
 // contexts introduced by a type 'string' expression. Direct unknown
 // placeholders in a CASE comparison or result inherit the selected BOOL/TEXT
@@ -33,8 +19,8 @@ func (s *Statement) inferTypedCaseParameterTypes(
 	if s == nil || expr == nil || program == nil {
 		return nil
 	}
-	if program.simple && typedSimpleCaseComparison(expr) {
-		paramType := caseDomainParameterType(program.simpleDom)
+	if program.Simple && typedSimpleCaseComparison(expr) {
+		paramType := caseDomainParameterType(program.SimpleDom)
 		if paramType != ParameterTypeUnspecified {
 			if err := s.mergeDirectCaseComparisonParameterType(expr.Left, paramType, true); err != nil {
 				return err
@@ -49,7 +35,7 @@ func (s *Statement) inferTypedCaseParameterTypes(
 	if !typedCaseResults(expr) {
 		return nil
 	}
-	paramType := caseDomainParameterType(program.domain)
+	paramType := caseDomainParameterType(program.Domain)
 	if paramType == ParameterTypeUnspecified {
 		return nil
 	}
@@ -176,7 +162,7 @@ func (s *Statement) validateTypedCaseResultDomains(expr *sqlast.ScalarExpr) erro
 		if !ok {
 			return &ScalarTypeError{
 				Pos: typedCaseResultPosition(result), Operation: "CASE common type",
-				Left: candidate.valueType(), Right: domain.valueType(),
+				Left: caseDomainValueType(candidate), Right: caseDomainValueType(domain),
 			}
 		}
 		candidate = merged
@@ -296,33 +282,33 @@ func aggregateDomain(agg sqlast.AggKind, path *sqlast.PathExpr) scalarCaseDomain
 }
 
 func (r *statementScalar) nodeSemanticOrder(root int32) semanticOrder {
-	if root < 0 || int(root) >= len(r.nodes) {
+	if root < 0 || int(root) >= len(r.state.Nodes) {
 		return semanticDefault
 	}
-	node := &r.nodes[root]
-	if o := semanticOrderOf(node.sqlType); o != semanticDefault {
+	node := &r.state.Nodes[root]
+	if o := semanticOrderOf(node.SQLType); o != semanticDefault {
 		return o
 	}
-	if node.isJSONB {
+	if node.IsJSONB {
 		return semanticJSONB
 	}
-	if node.isInterval {
+	if node.IsInterval {
 		return semanticInterval
 	}
 	return semanticDefault
 }
 
 func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
-	if root < 0 || int(root) >= len(r.nodes) {
+	if root < 0 || int(root) >= len(r.state.Nodes) {
 		return caseDomainDynamic
 	}
-	node := &r.nodes[root]
-	switch node.kind {
+	node := &r.state.Nodes[root]
+	switch node.Kind {
 	case statementScalarDependency:
-		dep := &r.deps[node.dependency]
+		dep := &r.deps[node.Dependency]
 		return aggregateDomain(dep.agg, dep.path)
 	case statementScalarLiteral:
-		switch node.operand.Kind {
+		switch node.Operand.Kind {
 		case sqlast.OperandBool:
 			return caseDomainBoolean
 		case sqlast.OperandNumber:
@@ -335,34 +321,34 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 	case statementScalarNull:
 		return caseDomainNull
 	case statementScalarUnary:
-		if node.isInterval {
+		if node.IsInterval {
 			return caseDomainText
 		}
 		return caseDomainNumeric
 	case statementScalarBinary:
-		switch node.op {
+		switch node.Op {
 		case sqlast.ScalarConcat:
-			if node.isJSON {
+			if node.IsJSON {
 				return caseDomainJSON
 			}
 			return caseDomainText
 		case sqlast.ScalarSubtract:
-			if node.isJSON {
+			if node.IsJSON {
 				return caseDomainJSON
 			}
-			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
-			if (ld == caseDomainText && rd == caseDomainText) || node.isTimestamp || r.nodes[node.right].isInterval {
+			ld, rd := r.nodeDomain(node.Left), r.nodeDomain(node.Right)
+			if (ld == caseDomainText && rd == caseDomainText) || node.IsTimestamp || r.state.Nodes[node.Right].IsInterval {
 				return caseDomainText
 			}
 			return caseDomainNumeric
 		case sqlast.ScalarAdd:
-			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
-			if ld == caseDomainText || rd == caseDomainText || node.isTimestamp || node.isInterval {
+			ld, rd := r.nodeDomain(node.Left), r.nodeDomain(node.Right)
+			if ld == caseDomainText || rd == caseDomainText || node.IsTimestamp || node.IsInterval {
 				return caseDomainText
 			}
 			return caseDomainNumeric
 		case sqlast.ScalarMultiply, sqlast.ScalarDivide:
-			if node.isInterval {
+			if node.IsInterval {
 				return caseDomainText
 			}
 			return caseDomainNumeric
@@ -371,7 +357,7 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 		case sqlast.ScalarSubscript:
 			return caseDomainDynamic
 		case sqlast.ScalarModulo:
-			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
+			ld, rd := r.nodeDomain(node.Left), r.nodeDomain(node.Right)
 			if ld == caseDomainText || rd == caseDomainText {
 				return caseDomainBoolean
 			}
@@ -383,17 +369,17 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 			return caseDomainNumeric
 		}
 	case statementScalarCast:
-		if node.cast == sqlast.ScalarCastText || node.cast == sqlast.ScalarCastBoolean || node.cast == sqlast.ScalarCastNumeric {
+		if node.Cast == sqlast.ScalarCastText || node.Cast == sqlast.ScalarCastBoolean || node.Cast == sqlast.ScalarCastNumeric {
 			return castCaseDomain(node)
 		}
 		return caseDomainJSON
 	case statementScalarCaseNode:
-		return r.cases[node.caseIndex].domain
+		return r.state.Cases[node.CaseIndex].Domain
 	case statementScalarConditionalNode:
-		if node.op.NullSafeComparison() {
+		if node.Op.NullSafeComparison() {
 			return caseDomainBoolean
 		}
-		return r.conditionals[node.conditionalIndex].domain
+		return r.conditionals[node.ConditionalIndex].domain
 	case statementScalarScore:
 		return caseDomainNumeric
 	case statementScalarPredicateNode:
@@ -436,7 +422,7 @@ func scalarValueDomain(value scalar) scalarCaseDomain {
 	}
 }
 
-func (d scalarCaseDomain) valueType() ValueType {
+func caseDomainValueType(d scalarCaseDomain) ValueType {
 	switch d {
 	case caseDomainNull:
 		return TypeNull
@@ -453,14 +439,14 @@ func (d scalarCaseDomain) valueType() ValueType {
 	}
 }
 
-func (d scalarCaseDomain) schemaType() ValueType {
+func caseDomainSchemaType(d scalarCaseDomain) ValueType {
 	if d == caseDomainJSON {
 		return TypeAny
 	}
-	return d.valueType()
+	return caseDomainValueType(d)
 }
 
-func (d scalarCaseDomain) representation() OutputRepresentation {
+func caseDomainRepresentation(d scalarCaseDomain) OutputRepresentation {
 	switch d {
 	case caseDomainBoolean:
 		return OutputSQLBool

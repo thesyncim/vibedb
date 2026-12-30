@@ -8,6 +8,7 @@ import (
 
 	ext "github.com/thesyncim/vibedb-ext"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibetin/pgfts"
@@ -71,16 +72,16 @@ func pgftsScalarFuncValueType(name string) (ValueType, bool) {
 // isTSVectorScalarNode reports whether node idx produces a PostgreSQL tsvector
 // value so `tsv1 || tsv2` routes to pgfts.ConcatInto instead of raw text concat.
 func (r *statementScalar) isTSVectorScalarNode(idx int32) bool {
-	if idx < 0 || int(idx) >= len(r.nodes) {
+	if idx < 0 || int(idx) >= len(r.state.Nodes) {
 		return false
 	}
-	node := &r.nodes[idx]
-	switch node.kind {
+	node := &r.state.Nodes[idx]
+	switch node.Kind {
 	case statementScalarFunc:
-		return node.funcName == "to_tsvector" || node.funcName == "setweight" || node.funcName == "strip"
+		return node.FuncName == "to_tsvector" || node.FuncName == "setweight" || node.FuncName == "strip"
 	case statementScalarBinary:
-		if node.op == sqlast.ScalarConcat {
-			return r.isTSVectorScalarNode(node.left) || r.isTSVectorScalarNode(node.right)
+		if node.Op == sqlast.ScalarConcat {
+			return r.isTSVectorScalarNode(node.Left) || r.isTSVectorScalarNode(node.Right)
 		}
 	}
 	return false
@@ -95,7 +96,7 @@ func (r *statementScalar) evalPGFTSFunc(
 ) (statementScalarValue, error) {
 	// All PG FTS functions are STRICT (return NULL if any argument is NULL).
 	for _, idx := range argIdx {
-		if r.values[idx].isNull() {
+		if r.state.Values[idx].Value.Kind == kindNull {
 			return nullScalarValue(), nil
 		}
 	}
@@ -108,16 +109,16 @@ func (r *statementScalar) evalPGFTSFunc(
 		var docBytes []byte
 		switch argc {
 		case 1:
-			a := scalarValueToExtArg(r.values[argIdx[0]])
+			a := scalarValueToExtArg(r.state.Values[argIdx[0]])
 			docBytes = a.Bytes
 		case 2:
-			cfgArg := scalarValueToExtArg(r.values[argIdx[0]])
+			cfgArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
 			var err error
 			cfg, err = pgfts.ParseConfig(byteview.String(cfgArg.Bytes))
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-			docBytes = scalarValueToExtArg(r.values[argIdx[1]]).Bytes
+			docBytes = scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
 		default:
 			return statementScalarValue{}, fmt.Errorf("%w: to_tsvector expects 1 or 2 arguments, got %d", ErrScalarType, argc)
 		}
@@ -130,8 +131,8 @@ func (r *statementScalar) evalPGFTSFunc(
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: setweight expects 2 arguments, got %d", ErrScalarType, argc)
 		}
-		tsvArg := scalarValueToExtArg(r.values[argIdx[0]])
-		wArg := scalarValueToExtArg(r.values[argIdx[1]])
+		tsvArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
+		wArg := scalarValueToExtArg(r.state.Values[argIdx[1]])
 		if len(wArg.Bytes) == 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: setweight label must be 'A', 'B', 'C', or 'D'", ErrScalarType)
 		}
@@ -151,7 +152,7 @@ func (r *statementScalar) evalPGFTSFunc(
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: strip expects 1 argument, got %d", ErrScalarType, argc)
 		}
-		tsvArg := scalarValueToExtArg(r.values[argIdx[0]])
+		tsvArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
 		if err := parseTSVectorOrTextInto(&sc.tsvA, tsvArg.Bytes); err != nil {
 			return statementScalarValue{}, err
 		}
@@ -166,7 +167,7 @@ func (r *statementScalar) evalPGFTSFunc(
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: tsvector_to_array expects 1 argument, got %d", ErrScalarType, argc)
 		}
-		if err := parseTSVectorOrTextInto(&sc.tsvA, scalarValueToExtArg(r.values[argIdx[0]]).Bytes); err != nil {
+		if err := parseTSVectorOrTextInto(&sc.tsvA, scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
@@ -184,10 +185,10 @@ func (r *statementScalar) evalPGFTSFunc(
 		var cfgBytes, qBytes []byte
 		switch argc {
 		case 1:
-			qBytes = scalarValueToExtArg(r.values[argIdx[0]]).Bytes
+			qBytes = scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes
 		case 2:
-			cfgBytes = scalarValueToExtArg(r.values[argIdx[0]]).Bytes
-			qBytes = scalarValueToExtArg(r.values[argIdx[1]]).Bytes
+			cfgBytes = scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes
+			qBytes = scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
 		default:
 			return statementScalarValue{}, fmt.Errorf("%w: %s expects 1 or 2 arguments, got %d", ErrScalarType, name, argc)
 		}
@@ -242,7 +243,7 @@ func (r *statementScalar) evalPGFTSFunc(
 		tsvPos := 0
 		if argc >= 3 {
 			// Check if arg 0 is a weights array (e.g. '{0.1,0.2,0.4,1.0}' or [0.1,0.2,0.4,1.0]).
-			if w, ok := tryParseTSRankWeights(r.values[argIdx[0]]); ok {
+			if w, ok := tryParseTSRankWeights(r.state.Values[argIdx[0]]); ok {
 				weights = w
 				tsvPos = 1
 			}
@@ -252,7 +253,7 @@ func (r *statementScalar) evalPGFTSFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: %s missing tsquery argument", ErrScalarType, name)
 		}
 		if tsqPos+1 < argc {
-			nArg := scalarValueToExtArg(r.values[argIdx[tsqPos+1]])
+			nArg := scalarValueToExtArg(r.state.Values[argIdx[tsqPos+1]])
 			switch nArg.Kind {
 			case ext.KindInt64:
 				if nArg.Int64 >= 0 {
@@ -266,8 +267,8 @@ func (r *statementScalar) evalPGFTSFunc(
 				return statementScalarValue{}, fmt.Errorf("%w: %s normalization argument must be an integer", ErrScalarType, name)
 			}
 		}
-		tsvArg := scalarValueToExtArg(r.values[argIdx[tsvPos]])
-		tsqArg := scalarValueToExtArg(r.values[argIdx[tsqPos]])
+		tsvArg := scalarValueToExtArg(r.state.Values[argIdx[tsvPos]])
+		tsqArg := scalarValueToExtArg(r.state.Values[argIdx[tsqPos]])
 		if err := parseTSVectorOrTextInto(&sc.tsvA, tsvArg.Bytes); err != nil {
 			return statementScalarValue{}, err
 		}
@@ -284,7 +285,7 @@ func (r *statementScalar) evalPGFTSFunc(
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			f = 0
 		}
-		return statementScalarValue{value: arenaFloatScalar(arena, f)}, nil
+		return statementScalarValue{Value: arenaFloatScalar(arena, f)}, nil
 
 	case "ts_headline":
 		if argc < 2 || argc > 4 {
@@ -295,31 +296,31 @@ func (r *statementScalar) evalPGFTSFunc(
 		docPos := 0
 		if argc == 4 {
 			var err error
-			cfg, err = pgfts.ParseConfig(byteview.String(scalarValueToExtArg(r.values[argIdx[0]]).Bytes))
+			cfg, err = pgfts.ParseConfig(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes))
 			if err != nil {
 				return statementScalarValue{}, err
 			}
 			docPos = 1
-			opts, err = pgfts.ParseHeadlineOptions(byteview.String(scalarValueToExtArg(r.values[argIdx[3]]).Bytes))
+			opts, err = pgfts.ParseHeadlineOptions(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[3]]).Bytes))
 			if err != nil {
 				return statementScalarValue{}, err
 			}
 		} else if argc == 3 {
 			// Disambiguate ts_headline(config, doc, tsq) vs ts_headline(doc, tsq, opts).
-			first := byteview.String(scalarValueToExtArg(r.values[argIdx[0]]).Bytes)
+			first := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes)
 			if parsedCfg, err := pgfts.ParseConfig(first); err == nil {
 				cfg = parsedCfg
 				docPos = 1
 			} else {
-				parsedOpts, oErr := pgfts.ParseHeadlineOptions(byteview.String(scalarValueToExtArg(r.values[argIdx[2]]).Bytes))
+				parsedOpts, oErr := pgfts.ParseHeadlineOptions(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[2]]).Bytes))
 				if oErr != nil {
 					return statementScalarValue{}, oErr
 				}
 				opts = parsedOpts
 			}
 		}
-		docStr := byteview.String(scalarValueToExtArg(r.values[argIdx[docPos]]).Bytes)
-		tsqBytes := scalarValueToExtArg(r.values[argIdx[docPos+1]]).Bytes
+		docStr := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[docPos]]).Bytes)
+		tsqBytes := scalarValueToExtArg(r.state.Values[argIdx[docPos+1]]).Bytes
 		if err := sc.parseCachedTSQuery(tsqBytes); err != nil {
 			return statementScalarValue{}, err
 		}
@@ -358,10 +359,10 @@ func (sc *pgftsEvalScratch) parseCachedTSQuery(raw []byte) error {
 
 func tryParseTSRankWeights(v statementScalarValue) ([4]float32, bool) {
 	var raw []byte
-	if v.value.kind == kindContainer {
-		raw = v.value.raw
-	} else if v.value.kind == kindString {
-		s := trimSQLSpace(v.value.sval)
+	if v.Value.Kind == kindContainer {
+		raw = v.Value.Raw
+	} else if v.Value.Kind == kindString {
+		s := trimSQLSpace(v.Value.SVal)
 		if len(s) >= 2 && (s[0] == '{' || s[0] == '[') && (s[len(s)-1] == '}' || s[len(s)-1] == ']') {
 			raw = byteview.Bytes(s)
 		}
@@ -398,7 +399,7 @@ func tryParseTSRankWeights(v statementScalarValue) ([4]float32, bool) {
 // evalTSMatch evaluates PostgreSQL's `tsvector @@ tsquery` match operator at
 // 0 B/op, 0 allocs/op on warm row loops.
 func (r *statementScalar) evalTSMatch(left, right statementScalarValue) (statementScalarValue, error) {
-	if left.isNull() || right.isNull() {
+	if (left.Value.Kind == kindNull) || (right.Value.Kind == kindNull) {
 		return nullScalarValue(), nil
 	}
 	sc := r.ensurePGFTSScratch()
@@ -410,7 +411,7 @@ func (r *statementScalar) evalTSMatch(left, right statementScalarValue) (stateme
 	if err := sc.parseCachedTSQuery(rArg.Bytes); err != nil {
 		return statementScalarValue{}, err
 	}
-	return statementScalarValue{value: scalar{kind: kindBool, bval: pgfts.Match(&sc.tsvA, &sc.tsq)}}, nil
+	return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: pgfts.Match(&sc.tsvA, &sc.tsq)}}, nil
 }
 
 // evalTSVectorConcat evaluates PostgreSQL's `tsvector || tsvector` position-shifting
@@ -419,7 +420,7 @@ func (r *statementScalar) evalTSVectorConcat(
 	left, right statementScalarValue,
 	arena *[]byte,
 ) (statementScalarValue, error) {
-	if left.isNull() || right.isNull() {
+	if (left.Value.Kind == kindNull) || (right.Value.Kind == kindNull) {
 		return nullScalarValue(), nil
 	}
 	sc := r.ensurePGFTSScratch()
@@ -440,27 +441,27 @@ func (r *statementScalar) evalTSVectorConcat(
 // evalScalarOverlaps evaluates PostgreSQL's `&&` operator for both DATERANGE
 // values and JSON/SQL arrays with zero heap allocations.
 func evalScalarOverlaps(left, right statementScalarValue) (statementScalarValue, error) {
-	if left.isNull() || right.isNull() {
+	if (left.Value.Kind == kindNull) || (right.Value.Kind == kindNull) {
 		return nullScalarValue(), nil
 	}
 	// 1. DATERANGE overlap when both sides are range strings.
-	if left.value.kind == kindString && right.value.kind == kindString {
-		a, errA := ext.ParseDateRange(byteview.Bytes(left.value.sval))
+	if left.Value.Kind == kindString && right.Value.Kind == kindString {
+		a, errA := ext.ParseDateRange(byteview.Bytes(left.Value.SVal))
 		if errA == nil {
-			b, errB := ext.ParseDateRange(byteview.Bytes(right.value.sval))
+			b, errB := ext.ParseDateRange(byteview.Bytes(right.Value.SVal))
 			if errB == nil {
-				return statementScalarValue{value: scalar{kind: kindBool, bval: a.Overlaps(b)}}, nil
+				return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: a.Overlaps(b)}}, nil
 			}
 		}
 	}
 	// 2. JSON array overlap (any common element).
-	lRaw := left.value.raw
-	if len(lRaw) == 0 && (left.direct || left.exact) {
-		lRaw = left.cell.raw
+	lRaw := left.Value.Raw
+	if len(lRaw) == 0 && (left.Direct || left.Exact) {
+		lRaw = left.Cell.Raw
 	}
-	rRaw := right.value.raw
-	if len(rRaw) == 0 && (right.direct || right.exact) {
-		rRaw = right.cell.raw
+	rRaw := right.Value.Raw
+	if len(rRaw) == 0 && (right.Direct || right.Exact) {
+		rRaw = right.Cell.Raw
 	}
 	if len(lRaw) >= 2 && lRaw[0] == '[' && len(rRaw) >= 2 && rRaw[0] == '[' {
 		overlap := false
@@ -476,11 +477,11 @@ func evalScalarOverlaps(left, right statementScalarValue) (statementScalarValue,
 			})
 			return nil
 		})
-		return statementScalarValue{value: scalar{kind: kindBool, bval: overlap}}, nil
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: overlap}}, nil
 	}
 	return statementScalarValue{}, &ScalarTypeError{
 		Operation: "overlaps",
-		Left:      valueTypeOfScalar(left.value),
-		Right:     valueTypeOfScalar(right.value),
+		Left:      valueTypeOfScalar(fromSScalar(left.Value)),
+		Right:     valueTypeOfScalar(fromSScalar(right.Value)),
 	}
 }

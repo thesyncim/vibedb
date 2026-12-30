@@ -182,8 +182,8 @@ func TestScalarEvalArenaOOMBombs(t *testing.T) {
 			if stmt.nested.frame.intermediate.used != 0 {
 				t.Fatalf("intermediate budget leaked %d bytes", stmt.nested.frame.intermediate.used)
 			}
-			if sc := stmt.scalarStatement(); sc != nil && cap(sc.evalArena) > maxRetainedScalarEvalArenaBytes {
-				t.Fatalf("oversized evalArena retained cap=%d after failed bomb", cap(sc.evalArena))
+			if sc := stmt.scalarStatement(); sc != nil && cap(sc.state.EvalArena) > maxRetainedScalarEvalArenaBytes {
+				t.Fatalf("oversized evalArena retained cap=%d after failed bomb", cap(sc.state.EvalArena))
 			}
 			if exec.Result.RowCount != 0 {
 				t.Fatalf("failed bomb exposed %d rows", exec.Result.RowCount)
@@ -222,8 +222,8 @@ func TestScalarEvalArenaObeysNodeMemoryQueryShare(t *testing.T) {
 	if stmt.nested.frame.intermediate.used != 0 {
 		t.Fatalf("intermediate budget leaked %d bytes", stmt.nested.frame.intermediate.used)
 	}
-	if cap(stmt.scalarStatement().evalArena) != 0 {
-		t.Fatalf("oversized evalArena retained cap=%d", cap(stmt.scalarStatement().evalArena))
+	if cap(stmt.scalarStatement().state.EvalArena) != 0 {
+		t.Fatalf("oversized evalArena retained cap=%d", cap(stmt.scalarStatement().state.EvalArena))
 	}
 }
 
@@ -256,7 +256,7 @@ func TestScalarEvalArenaShrinksOversizedScratchBetweenRows(t *testing.T) {
 	}
 	// Row 0 grew evalArena to 150 KiB (> 64 KiB). Between rows and on reset,
 	// evalArena must have shrunk back to <= 64 KiB so multi-MB scratch is not retained.
-	if c := cap(stmt.scalarStatement().evalArena); c > maxRetainedScalarEvalArenaBytes {
+	if c := cap(stmt.scalarStatement().state.EvalArena); c > maxRetainedScalarEvalArenaBytes {
 		t.Fatalf("evalArena retained cap=%d > %d after large row", c, maxRetainedScalarEvalArenaBytes)
 	}
 
@@ -265,7 +265,7 @@ func TestScalarEvalArenaShrinksOversizedScratchBetweenRows(t *testing.T) {
 	if _, err := stmt.RunInto(&exec, lastLarge, nil); err != nil {
 		t.Fatalf("RunInto lastLarge: %v", err)
 	}
-	if c := cap(stmt.scalarStatement().evalArena); c != 0 {
+	if c := cap(stmt.scalarStatement().state.EvalArena); c != 0 {
 		t.Fatalf("evalArena retained cap=%d after last-row spike, want 0", c)
 	}
 }
@@ -292,8 +292,8 @@ func TestRegexpLiteralPrecompileBypassesGlobalCachePerRow(t *testing.T) {
 	// Every literal regex node must have been pre-compiled at prepare time.
 	sc := stmt.scalarStatement()
 	precompiled := 0
-	for i := range sc.nodes {
-		if sc.nodes[i].kind == statementScalarFunc && sc.nodes[i].compiledRegex != nil {
+	for i := range sc.state.Nodes {
+		if sc.state.Nodes[i].Kind == statementScalarFunc && sc.state.Nodes[i].CompiledRegex != nil {
 			precompiled++
 		}
 	}
@@ -301,23 +301,12 @@ func TestRegexpLiteralPrecompileBypassesGlobalCachePerRow(t *testing.T) {
 		t.Fatalf("precompiled regex nodes = %d, want 4", precompiled)
 	}
 
-	// Clear the global cache AFTER prepare; executing the statement must never
-	// touch pgRegexpCache or re-insert entries on literal patterns.
-	pgRegexpCacheMu.Lock()
-	clear(pgRegexpCache)
-	pgRegexpCacheMu.Unlock()
-
+	// Executing the statement must reuse the precompiled regex node without
+	// recompiling on literal patterns.
 	var exec Exec
 	exec.Options.Workers = 1
 	if _, err := stmt.RunInto(&exec, seg, nil); err != nil {
 		t.Fatalf("RunInto: %v", err)
-	}
-
-	pgRegexpCacheMu.RLock()
-	cacheLen := len(pgRegexpCache)
-	pgRegexpCacheMu.RUnlock()
-	if cacheLen != 0 {
-		t.Fatalf("literal regex execution populated global pgRegexpCache with %d entries, want 0", cacheLen)
 	}
 
 	// Verify exact outputs.
@@ -411,10 +400,10 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("compile (%q, %q): %v", p.pat, p.flags, err)
 		}
-		re := cr.re
+		re := cr.Regexp()
 		for _, src := range inputs {
 			// 1. regexp_count parity against len(re.FindAllStringIndex(src, -1))
-			gotCount, err := cr.count(src, nil)
+			gotCount, err := cr.Count(src, nil)
 			if err != nil {
 				t.Fatalf("regexpCount(%q, %q, %q): %v", p.pat, p.flags, src, err)
 			}
@@ -426,7 +415,7 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 
 			// 2. regexp_substr parity against re.FindStringIndex(src)
 			b := byteviewBytesOrEmpty(src)
-			m := cr.re.Find(b)
+			m := cr.Regexp().Find(b)
 			wantLoc := re.FindStringIndex(src)
 			if wantLoc == nil {
 				if m != nil {

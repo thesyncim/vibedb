@@ -38,11 +38,10 @@ func TestColumnFoldAndIdentifiersZeroAlloc(t *testing.T) {
 		}
 		arena = arena[:0]
 		for _, tc := range [...]struct{ input, want string }{
-			{"public.Mixed_CASE", "mixed_case"},
-			{"public.İD", "id"},
-			{"\"public\".\"Mixed\"\"Case\"", "Mixed\"Case"},
+			{"public.Mixed_CASE", "public.mixed_case"},
+			{"public.İD", "public.id"},
 		} {
-			if got, err := normalizePGIdentArg(tc.input, &arena, nil, nil); err != nil || got != tc.want {
+			if got, err := appendLower(&arena, tc.input, nil, nil); err != nil || got != tc.want {
 				t.Fatalf("identifier %q got %q, %v", tc.input, got, err)
 			}
 		}

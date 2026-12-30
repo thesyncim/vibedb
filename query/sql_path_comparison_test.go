@@ -381,8 +381,11 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 1144 after tin.TextScratch dropped unused slots []uint32 (-24B).
 		// 1128 after byteSlabArena moved cold largeSlabs + handles behind
 		// lazy *byteSlabExtra (-16B).
-		if got := unsafe.Sizeof(statementScalar{}); got != 1128 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1128", got)
+		// 680 after adopting vibedb-ext v0.11.0 sqlscalar: program slices,
+		// evalArena, decimal, clock, replay, and providers moved behind the
+		// cold *sqlscalar.State pointer (-448B).
+		if got := unsafe.Sizeof(statementScalar{}); got != 680 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 680", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -408,8 +411,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 604 after tin.TextScratch dropped unused slots []uint32 (-12B).
 		// 596 after byteSlabArena moved cold largeSlabs + handles behind
 		// lazy *byteSlabExtra (-8B).
-		if got := unsafe.Sizeof(statementScalar{}); got != 596 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 596", got)
+		// 400 after adopting vibedb-ext v0.11.0 sqlscalar (measured via
+		// GOOS=linux GOARCH=386 compile-time check, -196B).
+		if got := unsafe.Sizeof(statementScalar{}); got != 400 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 400", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)

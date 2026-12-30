@@ -403,11 +403,11 @@ func (s *Statement) havingColumn(e *sqlast.Expr) (int, error) {
 				return 0, fmt.Errorf("query: HAVING output is outside the scalar projection")
 			}
 			root := scalar.outputs[e.Column]
-			if root < 0 || int(root) >= len(scalar.nodes) ||
-				scalar.nodes[root].kind != statementScalarDependency {
+			if root < 0 || int(root) >= len(scalar.state.Nodes) ||
+				scalar.state.Nodes[root].Kind != statementScalarDependency {
 				return 0, fmt.Errorf("query: HAVING output has no scalar dependency")
 			}
-			dependency := scalar.nodes[root].dependency
+			dependency := scalar.state.Nodes[root].Dependency
 			if dependency < 0 || int(dependency) >= len(scalar.deps) {
 				return 0, fmt.Errorf("query: HAVING output has an invalid scalar dependency")
 			}

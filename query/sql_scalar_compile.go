@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibeexpr/pginput"
 )
 
@@ -18,10 +19,10 @@ func mergeTimestampKind(a, b sqlast.TimestampTypeKind) sqlast.TimestampTypeKind 
 }
 
 func (r *statementScalar) nodeTimestampKind(root int32) sqlast.TimestampTypeKind {
-	if root < 0 || int(root) >= len(r.nodes) || !r.nodes[root].isTimestamp {
+	if root < 0 || int(root) >= len(r.state.Nodes) || !r.state.Nodes[root].IsTimestamp {
 		return sqlast.TimestampTypeNone
 	}
-	if k := r.nodes[root].timestampKind; k != sqlast.TimestampTypeNone {
+	if k := r.state.Nodes[root].TimestampKind; k != sqlast.TimestampTypeNone {
 		return k
 	}
 	return sqlast.TimestampTypeWithTZ
@@ -50,13 +51,13 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				s.ParameterType(expr.Value.Ordinal),
 			)
 		}
-		r.nodes = append(r.nodes, statementScalarNode{
-			kind: statementScalarLiteral, operand: expr.Value, pos: expr.Pos,
-			representation: representation,
-			sqlType:        r.literalType(s, expr.Value),
+		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+			Kind: statementScalarLiteral, Operand: expr.Value, Pos: expr.Pos,
+			Representation: toScalarRep(representation),
+			SQLType:        literalType(s, expr.Value),
 		})
 	case sqlast.ScalarNull:
-		r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarNull, pos: expr.Pos})
+		r.state.Nodes = append(r.state.Nodes, statementScalarNode{Kind: statementScalarNull, Pos: expr.Pos})
 	case sqlast.ScalarUnary:
 		if expr.Op != sqlast.ScalarPositive && expr.Op != sqlast.ScalarNegative && expr.Op != sqlast.ScalarBitNot {
 			return 0, fmt.Errorf("query: invalid scalar unary operation %d", expr.Op)
@@ -65,17 +66,17 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if err != nil {
 			return 0, err
 		}
-		isInterval := r.nodes[left].isInterval
-		r.nodes = append(r.nodes, statementScalarNode{
-			kind: statementScalarUnary, op: expr.Op, left: left, right: -1, pos: expr.Pos,
-			isInterval: isInterval,
-			sqlType:    sqlast.NegateType(r.nodes[left].sqlType),
+		isInterval := r.state.Nodes[left].IsInterval
+		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+			Kind: statementScalarUnary, Op: expr.Op, Left: left, Right: -1, Pos: expr.Pos,
+			IsInterval: isInterval,
+			SQLType:    sqlast.NegateType(r.state.Nodes[left].SQLType),
 		})
 	case sqlast.ScalarBinary:
 		if expr.Op.Conditional() {
 			root, err := r.compileConditional(s, expr)
 			if err == nil {
-				r.nodes[root].sqlType = sqlast.ScalarType(expr)
+				r.state.Nodes[root].SQLType = sqlast.ScalarType(expr)
 			}
 			return root, err
 		}
@@ -102,35 +103,35 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		isJSON, isInterval := false, false
 		var tsKind sqlast.TimestampTypeKind
-		lNode, rNode := &r.nodes[left], &r.nodes[right]
-		bothInterval := (lNode.isInterval || lNode.sqlType == sqlast.SQLTypeInterval) &&
-			(rNode.isInterval || rNode.sqlType == sqlast.SQLTypeInterval)
+		lNode, rNode := &r.state.Nodes[left], &r.state.Nodes[right]
+		bothInterval := (lNode.IsInterval || lNode.SQLType == sqlast.SQLTypeInterval) &&
+			(rNode.IsInterval || rNode.SQLType == sqlast.SQLTypeInterval)
 		switch expr.Op {
 		case sqlast.ScalarConcat:
-			isJSON = lNode.isJSON || rNode.isJSON
+			isJSON = lNode.IsJSON || rNode.IsJSON
 		case sqlast.ScalarSubtract:
-			isJSON = lNode.isJSON
-			if lNode.isTimestamp && rNode.isInterval {
+			isJSON = lNode.IsJSON
+			if lNode.IsTimestamp && rNode.IsInterval {
 				tsKind = r.nodeTimestampKind(left)
 			} else if bothInterval {
 				isInterval = true
 			}
 		case sqlast.ScalarAdd:
-			if lNode.isTimestamp && rNode.isInterval {
+			if lNode.IsTimestamp && rNode.IsInterval {
 				tsKind = r.nodeTimestampKind(left)
-			} else if lNode.isInterval && rNode.isTimestamp {
+			} else if lNode.IsInterval && rNode.IsTimestamp {
 				tsKind = r.nodeTimestampKind(right)
 			} else if bothInterval {
 				isInterval = true
 			}
 		case sqlast.ScalarMultiply:
-			isInterval = lNode.isInterval || rNode.isInterval
+			isInterval = lNode.IsInterval || rNode.IsInterval
 		case sqlast.ScalarDivide:
-			isInterval = lNode.isInterval
+			isInterval = lNode.IsInterval
 		}
 		var sqlType sqlast.SQLType
 		if expr.Op.BitShift() {
-			if l := r.nodes[left].sqlType; l.IsInteger() {
+			if l := r.state.Nodes[left].SQLType; l.IsInteger() {
 				sqlType = l
 			} else {
 				sqlType = sqlast.SQLTypeInt8
@@ -138,14 +139,14 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		} else if isInterval {
 			sqlType = sqlast.SQLTypeInterval
 		} else if _, arithmetic := decimalOperation(expr.Op); arithmetic && tsKind == sqlast.TimestampTypeNone {
-			r.inferParameterOperand(left, right)
-			r.inferParameterOperand(right, left)
-			sqlType = sqlast.ArithmeticType(r.nodes[left].sqlType, r.nodes[right].sqlType)
+			inferParameterOperand(r, left, right)
+			inferParameterOperand(r, right, left)
+			sqlType = sqlast.ArithmeticType(r.state.Nodes[left].SQLType, r.state.Nodes[right].SQLType)
 		}
-		r.nodes = append(r.nodes, statementScalarNode{
-			kind: statementScalarBinary, op: expr.Op, left: left, right: right, pos: expr.Pos,
-			isJSON: isJSON, isInterval: isInterval, isTimestamp: tsKind != sqlast.TimestampTypeNone, timestampKind: tsKind,
-			sqlType: sqlType,
+		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+			Kind: statementScalarBinary, Op: expr.Op, Left: left, Right: right, Pos: expr.Pos,
+			IsJSON: isJSON, IsInterval: isInterval, IsTimestamp: tsKind != sqlast.TimestampTypeNone, TimestampKind: tsKind,
+			SQLType: sqlType,
 		})
 	case sqlast.ScalarCast:
 		if expr.Cast > sqlast.ScalarCastVector {
@@ -153,54 +154,54 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		if expr.TypedConstant && expr.Cast == sqlast.ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral && expr.Left.Value.Kind == sqlast.OperandNumber {
 			// The parser already validated width and normalized the integer.
-			r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarLiteral, cast: expr.Cast, operand: expr.Left.Value, pos: expr.Pos, representation: OutputSQLNumber, sqlType: sqlast.CastType(expr.Cast, expr.CastHint)})
+			r.state.Nodes = append(r.state.Nodes, statementScalarNode{Kind: statementScalarLiteral, Cast: expr.Cast, Operand: expr.Left.Value, Pos: expr.Pos, Representation: toScalarRep(OutputSQLNumber), SQLType: sqlast.CastType(expr.Cast, expr.CastHint)})
 			break
 		}
 		castTSKind := expr.CastHint.TimestampTypeKind()
 		node := statementScalarNode{
-			kind: statementScalarCast, cast: expr.Cast, left: -1, right: -1, pos: expr.Pos,
-			sqlType:       sqlast.CastType(expr.Cast, expr.CastHint),
-			isJSON:        expr.Cast == sqlast.ScalarCastJSON,
-			isJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
-			isQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
-			isOID:         expr.CastHint == sqlast.ScalarCastHintOID,
-			isName:        expr.CastHint == sqlast.ScalarCastHintName,
-			isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
-			isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
-			timestampKind: castTSKind,
-			typeMod:       expr.TypeMod,
+			Kind: statementScalarCast, Cast: expr.Cast, Left: -1, Right: -1, Pos: expr.Pos,
+			SQLType:       sqlast.CastType(expr.Cast, expr.CastHint),
+			IsJSON:        expr.Cast == sqlast.ScalarCastJSON,
+			IsJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
+			IsQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
+			IsOID:         expr.CastHint == sqlast.ScalarCastHintOID,
+			IsName:        expr.CastHint == sqlast.ScalarCastHintName,
+			IsInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
+			IsTimestamp:   castTSKind != sqlast.TimestampTypeNone,
+			TimestampKind: castTSKind,
+			TypeMod:       expr.TypeMod,
 		}
 		if expr.CastHint == sqlast.ScalarCastHintFloat4 || expr.CastHint == sqlast.ScalarCastHintFloat8 {
-			node.sqlType = sqlast.CastType(expr.Cast, expr.CastHint)
+			node.SQLType = sqlast.CastType(expr.Cast, expr.CastHint)
 		}
 		if operand, typed, ok, err := foldTextBooleanConstant(expr); err != nil {
 			return 0, err
 		} else if typed && ok {
-			node.kind, node.operand = statementScalarLiteral, operand
-			node.representation = OutputSQLText
+			node.Kind, node.Operand = statementScalarLiteral, operand
+			node.Representation = toScalarRep(OutputSQLText)
 			if expr.Cast == sqlast.ScalarCastBoolean {
-				node.representation = OutputSQLBool
+				node.Representation = toScalarRep(OutputSQLBool)
 			}
 		} else {
 			left, err := r.compileExpr(s, expr.Left)
 			if err != nil {
 				return 0, err
 			}
-			node.left = left
+			node.Left = left
 		}
-		r.nodes = append(r.nodes, node)
+		r.state.Nodes = append(r.state.Nodes, node)
 	case sqlast.ScalarCase:
 		root, err := r.compileCase(s, expr)
 		if err == nil {
-			r.nodes[root].sqlType = sqlast.ScalarType(expr)
+			r.state.Nodes[root].SQLType = sqlast.ScalarType(expr)
 		}
 		return root, err
 	case sqlast.ScalarScore:
 		// The ==> slot and the hidden text column resolve after ==> slots
 		// are numbered; until the score pass runs, dependency stays -1 so
 		// any evaluation before binding fails closed in evalNodes.
-		r.nodes = append(r.nodes, statementScalarNode{
-			kind: statementScalarScore, dependency: -1, left: -1, right: -1, pos: expr.Pos,
+		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+			Kind: statementScalarScore, Dependency: -1, Left: -1, Right: -1, Pos: expr.Pos,
 		})
 	case sqlast.ScalarFunc:
 		argNodes := make([]int32, len(expr.Whens))
@@ -227,15 +228,15 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 					if len(argNodes) >= 5 && i == len(argNodes)-1 {
 						break
 					}
-					col := &r.nodes[argNodes[i]]
-					if col.kind != statementScalarLiteral || col.operand.Kind != sqlast.OperandString || col.operand.Text == "" {
+					col := &r.state.Nodes[argNodes[i]]
+					if col.Kind != statementScalarLiteral || col.Operand.Kind != sqlast.OperandString || col.Operand.Text == "" {
 						return 0, fmt.Errorf("%w: graph columns must be nonempty string literals", ErrScalarType)
 					}
 				}
 			}
 			if len(argNodes) == want+1 {
-				node := &r.nodes[argNodes[0]]
-				if node.kind != statementScalarLiteral || node.operand.Kind != sqlast.OperandString || node.operand.Text == "" {
+				node := &r.state.Nodes[argNodes[0]]
+				if node.Kind != statementScalarLiteral || node.Operand.Kind != sqlast.OperandString || node.Operand.Text == "" {
 					return 0, fmt.Errorf("%w: a named graph requires a nonempty string literal", ErrScalarType)
 				}
 			}
@@ -253,7 +254,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			}
 		}
 		fnTSKind := timestampReturningFuncKind(expr.Value.Text)
-		if expr.Value.Text == "date_trunc" && len(argNodes) >= 2 && r.nodes[argNodes[1]].isTimestamp {
+		if expr.Value.Text == "date_trunc" && len(argNodes) >= 2 && r.state.Nodes[argNodes[1]].IsTimestamp {
 			fnTSKind = r.nodeTimestampKind(argNodes[1])
 		}
 		var funcType sqlast.SQLType
@@ -268,13 +269,13 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			// abs keeps its numeric argument's type (int2abs ... float8abs).
 			funcType = sqlast.ScalarType(expr)
 		}
-		r.nodes = append(r.nodes, statementScalarNode{
-			kind: statementScalarFunc, dependency: -1, left: -1, right: -1,
-			pos: expr.Pos, funcName: expr.Value.Text, funcArgs: argNodes,
-			compiledRegex: compiledRegex, sqlType: funcType,
-			isJSON:        isJSONFunc,
-			isTimestamp:   fnTSKind != sqlast.TimestampTypeNone,
-			timestampKind: fnTSKind,
+		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+			Kind: statementScalarFunc, Dependency: -1, Left: -1, Right: -1,
+			Pos: expr.Pos, FuncName: expr.Value.Text, FuncArgs: argNodes,
+			CompiledRegex: compiledRegex, SQLType: funcType,
+			IsJSON:        isJSONFunc,
+			IsTimestamp:   fnTSKind != sqlast.TimestampTypeNone,
+			TimestampKind: fnTSKind,
 		})
 	case sqlast.ScalarPredicate:
 		return r.compileScalarPredicate(s, expr)
@@ -283,7 +284,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 	default:
 		return 0, fmt.Errorf("query: invalid scalar expression kind %d", expr.Kind)
 	}
-	return int32(len(r.nodes) - 1), nil
+	return int32(len(r.state.Nodes) - 1), nil
 }
 
 func regexFuncArgPositions(funcName string, argc int) (patIdx, flagsIdx int, ok bool) {
@@ -307,20 +308,20 @@ func regexFuncArgPositions(funcName string, argc int) (patIdx, flagsIdx int, ok 
 }
 
 func (r *statementScalar) regexArgString(idx int32, bound bool) (string, bool) {
-	n := &r.nodes[idx]
-	if n.kind != statementScalarLiteral {
+	n := &r.state.Nodes[idx]
+	if n.Kind != statementScalarLiteral {
 		return "", false
 	}
 	if bound {
-		if !n.known || n.bound.kind != kindString {
+		if !n.Known || n.Bound.Kind != kindString {
 			return "", false
 		}
-		return n.bound.sval, true
+		return n.Bound.SVal, true
 	}
-	if n.operand.Kind != sqlast.OperandString {
+	if n.Operand.Kind != sqlast.OperandString {
 		return "", false
 	}
-	return n.operand.Text, true
+	return n.Operand.Text, true
 }
 
 func (r *statementScalar) precompileRegexFunc(funcName string, argNodes []int32, bound bool) *compiledPGRegexp {
@@ -447,22 +448,22 @@ func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlas
 	for i := range r.deps {
 		dep := &r.deps[i]
 		if dep.agg == agg && dep.spec == spec {
-			r.nodes = append(r.nodes, statementScalarNode{
-				kind: statementScalarDependency, dependency: int32(i), right: -1, pos: pos,
-				sqlType: sqlType, jsonStep: jsonStep, isInterval: isInterval,
+			r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+				Kind: statementScalarDependency, Dependency: int32(i), Right: -1, Pos: pos,
+				SQLType: sqlType, JSONStep: jsonStep, IsInterval: isInterval,
 			})
-			return int32(len(r.nodes) - 1)
+			return int32(len(r.state.Nodes) - 1)
 		}
 	}
 	r.deps = append(r.deps, statementScalarDependencySpec{path: path, agg: agg, spec: spec})
 	if agg != sqlast.AggNone {
 		r.hasAggregate = true
 	}
-	r.nodes = append(r.nodes, statementScalarNode{
-		kind: statementScalarDependency, dependency: int32(len(r.deps) - 1), right: -1, pos: pos,
-		sqlType: sqlType, jsonStep: jsonStep, isInterval: isInterval,
+	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+		Kind: statementScalarDependency, Dependency: int32(len(r.deps) - 1), Right: -1, Pos: pos,
+		SQLType: sqlType, JSONStep: jsonStep, IsInterval: isInterval,
 	})
-	return int32(len(r.nodes) - 1)
+	return int32(len(r.state.Nodes) - 1)
 }
 
 func (r *statementScalar) compileWhere(s *Statement, expr *sqlast.Expr) error {
@@ -481,7 +482,7 @@ func (r *statementScalar) compileWhere(s *Statement, expr *sqlast.Expr) error {
 		if err != nil {
 			return err
 		}
-		r.predRoots = append(r.predRoots, root)
+		r.state.PredRoots = append(r.state.PredRoots, root)
 	}
 	return nil
 }
@@ -527,13 +528,13 @@ func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int
 	if expr.Kind == sqlast.ExprExists {
 		return r.compilePredicate(s, existsTruth(expr))
 	}
-	node := statementScalarPredicate{kind: expr.Kind, op: expr.Op, left: -1, right: -1, negated: expr.Negated}
+	node := statementScalarPredicate{Kind: expr.Kind, Op: expr.Op, Left: -1, Right: -1, Negated: expr.Negated}
 	if handled, err := r.compilePredicateShared(s, expr, &node, false); handled {
 		if err != nil {
 			return 0, err
 		}
-		r.predicates = append(r.predicates, node)
-		return int32(len(r.predicates) - 1), nil
+		r.state.Predicates = append(r.state.Predicates, node)
+		return int32(len(r.state.Predicates) - 1), nil
 	}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
@@ -542,74 +543,79 @@ func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int
 			if err != nil {
 				return 0, err
 			}
-			node.kids = append(node.kids, index)
+			node.Kids = append(node.Kids, index)
 		}
 	default:
 		return 0, fmt.Errorf("query: invalid scalar predicate kind %d", expr.Kind)
 	}
-	r.predicates = append(r.predicates, node)
-	return int32(len(r.predicates) - 1), nil
+	r.state.Predicates = append(r.state.Predicates, node)
+	return int32(len(r.state.Predicates) - 1), nil
 }
 
 func (r *statementScalar) ownsWhere(expr *sqlast.Expr) bool {
 	return exprHasScalar(expr)
 }
 
-func (node *statementScalarNode) bindArrayParam(comp *compiler, args []any, checkRange bool) error {
+func bindArrayParam(node *statementScalarNode, comp *compiler, args []any, checkRange bool) error {
 	var rawArg any
-	switch node.operand.Kind {
+	switch node.Operand.Kind {
 	case sqlast.OperandParam:
-		if checkRange && (node.operand.Ordinal < 0 || node.operand.Ordinal >= len(args)) {
+		if checkRange && (node.Operand.Ordinal < 0 || node.Operand.Ordinal >= len(args)) {
 			return fmt.Errorf("query: ON placeholder ordinal is out of range")
 		}
-		rawArg = args[node.operand.Ordinal]
+		rawArg = args[node.Operand.Ordinal]
 	case sqlast.OperandString:
-		rawArg = node.operand.Text
+		rawArg = node.Operand.Text
 	case sqlast.OperandNull:
-		node.boundArray = node.boundArray[:0]
-		node.boundArrayHasNull = false
-		node.boundArrayIsNull = true
-		node.known = false
+		node.BoundArray = node.BoundArray[:0]
+		node.BoundArrayHasNull = false
+		node.BoundArrayIsNull = true
+		node.Known = false
 		return nil
 	default:
 		return fmt.Errorf("%w: ANY/ALL array operand must be an array parameter or literal", ErrParameterType)
 	}
-	parsed, hasNull, isNull, err := parseArrayParamScalars(node.boundArray, comp, rawArg)
+	tmp := make([]scalar, 0, len(node.BoundArray))
+	parsed, hasNull, isNull, err := parseArrayParamScalars(tmp, comp, rawArg)
 	if err != nil {
 		return err
 	}
-	node.boundArray = parsed
-	node.boundArrayHasNull = hasNull
-	node.boundArrayIsNull = isNull
-	node.known = !isNull
+	out := resizeSlice(node.BoundArray, len(parsed))
+	for i, v := range parsed {
+		out[i] = toSScalar(v)
+	}
+	node.BoundArray = out
+	node.BoundArrayHasNull = hasNull
+	node.BoundArrayIsNull = isNull
+	node.Known = !isNull
 	return nil
 }
 
 func (r *statementScalar) bindNodes(s *Statement, args []any, checkArrayRange bool) error {
-	for i := range r.nodes {
-		node := &r.nodes[i]
-		if node.kind == statementScalarFunc {
-			if node.compiledRegex == nil {
-				node.boundRegex = r.precompileRegexFunc(node.funcName, node.funcArgs, true)
+	for i := range r.state.Nodes {
+		node := &r.state.Nodes[i]
+		if node.Kind == statementScalarFunc {
+			if node.CompiledRegex == nil {
+				node.BoundRegex = r.precompileRegexFunc(node.FuncName, node.FuncArgs, true)
 			}
 			continue
 		}
-		if node.kind != statementScalarLiteral {
+		if node.Kind != statementScalarLiteral {
 			continue
 		}
-		if node.arrayParam {
-			if !checkArrayRange && s.prepareMode && node.operand.Kind == sqlast.OperandParam {
-				node.boundArray = node.boundArray[:0]
-				node.boundArrayHasNull = false
-				node.boundArrayIsNull = false
-				node.known = true
+		if node.ArrayParam {
+			if !checkArrayRange && s.prepareMode && node.Operand.Kind == sqlast.OperandParam {
+				node.BoundArray = node.BoundArray[:0]
+				node.BoundArrayHasNull = false
+				node.BoundArrayIsNull = false
+				node.Known = true
 				continue
 			}
 			var comp *compiler
 			if s != nil {
 				comp = &s.c
 			}
-			if err := node.bindArrayParam(comp, args, checkArrayRange); err != nil {
+			if err := bindArrayParam(node, comp, args, checkArrayRange); err != nil {
 				return err
 			}
 			continue
@@ -620,17 +626,17 @@ func (r *statementScalar) bindNodes(s *Statement, args []any, checkArrayRange bo
 			err   error
 		)
 		if s != nil {
-			value, known, err = s.operand(node.operand, args)
+			value, known, err = s.operand(node.Operand, args)
 		} else {
 			var tmp Statement
-			value, known, err = tmp.operand(node.operand, args)
+			value, known, err = tmp.operand(node.Operand, args)
 		}
 		if err != nil {
 			return err
 		}
-		node.known = known
+		node.Known = known
 		if !known {
-			node.bound = scalar{kind: kindNull}
+			node.Bound = sqlscalar.Scalar{Kind: kindNull}
 			continue
 		}
 		var lit literal
@@ -643,9 +649,9 @@ func (r *statementScalar) bindNodes(s *Statement, args []any, checkArrayRange bo
 		if err != nil {
 			return err
 		}
-		node.bound = classifyLiteral(lit)
-		if !checkArrayRange && node.operand.Kind == sqlast.OperandParam && node.sqlType.IsInteger() {
-			if err := node.coerceIntegerParameter(); err != nil {
+		node.Bound = toSScalar(classifyLiteral(lit))
+		if !checkArrayRange && node.Operand.Kind == sqlast.OperandParam && node.SQLType.IsInteger() {
+			if err := coerceIntegerParameter(node); err != nil {
 				return err
 			}
 		}
@@ -718,11 +724,11 @@ func (r *statementScalar) hasLiveDependency(candidate *statementScalarDependency
 }
 
 func (r *statementScalar) binaryCaseDomain(root int32, node *statementScalarNode, checkModuloSQLType bool) scalarCaseDomain {
-	if checkModuloSQLType && node.op == sqlast.ScalarModulo && node.sqlType.IsNumeric() {
+	if checkModuloSQLType && node.Op == sqlast.ScalarModulo && node.SQLType.IsNumeric() {
 		return caseDomainNumeric
 	}
 	d := r.nodeDomain(root)
-	switch node.op {
+	switch node.Op {
 	case sqlast.ScalarConcat, sqlast.ScalarSubtract:
 		if d == caseDomainJSON {
 			return caseDomainDynamic
@@ -734,7 +740,7 @@ func (r *statementScalar) binaryCaseDomain(root int32, node *statementScalarNode
 }
 
 func castCaseDomain(node *statementScalarNode) scalarCaseDomain {
-	switch node.cast {
+	switch node.Cast {
 	case sqlast.ScalarCastText, sqlast.ScalarCastVector:
 		return caseDomainText
 	case sqlast.ScalarCastBoolean:
@@ -747,21 +753,21 @@ func castCaseDomain(node *statementScalarNode) scalarCaseDomain {
 }
 
 func (r *statementScalar) nodeType(root int32) ValueType {
-	if root < 0 || int(root) >= len(r.nodes) {
+	if root < 0 || int(root) >= len(r.state.Nodes) {
 		return TypeAny
 	}
-	node := &r.nodes[root]
-	switch node.kind {
+	node := &r.state.Nodes[root]
+	switch node.Kind {
 	case statementScalarDependency:
-		if r.deps[node.dependency].agg != sqlast.AggNone {
+		if r.deps[node.Dependency].agg != sqlast.AggNone {
 			return TypeNumber
 		}
 		return TypeAny
 	case statementScalarLiteral:
-		if valueType, ok := outputRepresentationValueType(node.representation); ok {
+		if valueType, ok := outputRepresentationValueType(fromScalarRep(node.Representation)); ok {
 			return valueType
 		}
-		switch node.operand.Kind {
+		switch node.Operand.Kind {
 		case sqlast.OperandString:
 			return TypeString
 		case sqlast.OperandNumber:
@@ -778,20 +784,20 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 	case statementScalarUnary, statementScalarScore:
 		return TypeNumber
 	case statementScalarBinary:
-		return r.binaryCaseDomain(root, node, false).schemaType()
+		return caseDomainSchemaType(r.binaryCaseDomain(root, node, false))
 	case statementScalarCast:
-		return castCaseDomain(node).schemaType()
+		return caseDomainSchemaType(castCaseDomain(node))
 	case statementScalarCaseNode:
-		return r.cases[node.caseIndex].domain.schemaType()
+		return caseDomainSchemaType(r.state.Cases[node.CaseIndex].Domain)
 	case statementScalarConditionalNode:
-		if node.op.NullSafeComparison() {
+		if node.Op.NullSafeComparison() {
 			return TypeBool
 		}
-		return r.conditionals[node.conditionalIndex].domain.schemaType()
+		return caseDomainSchemaType(r.conditionals[node.ConditionalIndex].domain)
 	case statementScalarFunc:
-		return builtinScalarFuncValueType(node.funcName)
+		return builtinScalarFuncValueType(node.FuncName)
 	case statementScalarSubqueryNode:
-		return r.subqueries.entries[node.subqueryIndex].outType
+		return r.subqueries.entries[node.SubqueryIndex].outType
 	default:
 		return TypeAny
 	}
@@ -802,8 +808,8 @@ func (r *statementScalar) appendSchema(dst []OutputColumn, names []string) []Out
 		root := r.outputs[i]
 		tsKind := r.nodeTimestampKind(root)
 		representation := r.nodeRepresentation(root)
-		if representation == OutputSQLNumber && root >= 0 && int(root) < len(r.nodes) {
-			representation = numericRepresentation(r.nodes[root].sqlType)
+		if representation == OutputSQLNumber && root >= 0 && int(root) < len(r.state.Nodes) {
+			representation = numericRepresentation(r.state.Nodes[root].SQLType)
 		}
 		dst = append(dst, OutputColumn{
 			Header: names[i], Ordinal: uint32(i), Type: r.types[i],
@@ -825,37 +831,37 @@ func typedRepresentation(values OutputRepresentation, t sqlast.SQLType) OutputRe
 }
 
 func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
-	if root < 0 || int(root) >= len(r.nodes) {
+	if root < 0 || int(root) >= len(r.state.Nodes) {
 		return OutputJSON
 	}
-	node := &r.nodes[root]
-	switch node.kind {
+	node := &r.state.Nodes[root]
+	switch node.Kind {
 	case statementScalarLiteral:
-		return node.representation
+		return fromScalarRep(node.Representation)
 	case statementScalarDependency:
-		if r.deps[node.dependency].agg == sqlast.AggNone {
+		if r.deps[node.Dependency].agg == sqlast.AggNone {
 			return OutputJSON
 		}
-		return extremeRepresentation(node.sqlType)
+		return extremeRepresentation(node.SQLType)
 	case statementScalarUnary, statementScalarScore:
 		return OutputSQLNumber
 	case statementScalarBinary:
-		return r.binaryCaseDomain(root, node, true).representation()
+		return caseDomainRepresentation(r.binaryCaseDomain(root, node, true))
 	case statementScalarCast:
-		return castCaseDomain(node).representation()
+		return caseDomainRepresentation(castCaseDomain(node))
 	case statementScalarCaseNode:
-		return typedRepresentation(r.cases[node.caseIndex].domain.representation(), node.sqlType)
+		return typedRepresentation(caseDomainRepresentation(r.state.Cases[node.CaseIndex].Domain), node.SQLType)
 	case statementScalarConditionalNode:
-		if node.op.NullSafeComparison() {
+		if node.Op.NullSafeComparison() {
 			return OutputSQLBool
 		}
-		return typedRepresentation(r.conditionals[node.conditionalIndex].domain.representation(), node.sqlType)
+		return typedRepresentation(caseDomainRepresentation(r.conditionals[node.ConditionalIndex].domain), node.SQLType)
 	case statementScalarFunc:
-		return builtinScalarFuncRepresentation(node.funcName)
+		return builtinScalarFuncRepresentation(node.FuncName)
 	case statementScalarPredicateNode:
 		return OutputSQLBool
 	case statementScalarSubqueryNode:
-		return r.subqueries.entries[node.subqueryIndex].outRepr
+		return r.subqueries.entries[node.SubqueryIndex].outRepr
 	default:
 		return OutputJSON
 	}

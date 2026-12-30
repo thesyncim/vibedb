@@ -8,37 +8,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-type statementScalarRange struct {
-	start int32
-	end   int32
-	root  int32
-}
-
-type statementScalarCaseArm struct {
-	condition int32
-	match     statementScalarRange
-	result    statementScalarRange
-	matchDom  scalarCaseDomain
-	resultDom scalarCaseDomain
-	matchPos  int
-	resultPos int
-}
-
-type statementScalarCase struct {
-	simple      bool
-	sem         semanticOrder
-	selector    statementScalarRange
-	selectorDom scalarCaseDomain
-	selectorPos int
-	simpleDom   scalarCaseDomain
-	armStart    int32
-	armCount    int32
-	fallback    statementScalarRange
-	fallbackDom scalarCaseDomain
-	fallbackPos int
-	domain      scalarCaseDomain
-}
-
 func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
 	if len(expr.Whens) == 0 {
 		return 0, fmt.Errorf("query: scalar CASE has no WHEN arms")
@@ -46,38 +15,38 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 	if err := s.validateTypedCaseResultDomains(expr); err != nil {
 		return 0, err
 	}
-	root := int32(len(r.nodes))
-	caseIndex := int32(len(r.cases))
-	r.cases = append(r.cases, statementScalarCase{})
-	armStart := int32(len(r.caseArms))
-	r.caseArms = append(r.caseArms, make([]statementScalarCaseArm, len(expr.Whens))...)
-	r.nodes = append(r.nodes, statementScalarNode{
-		kind: statementScalarCaseNode, left: -1, right: -1,
-		caseIndex: caseIndex, skip: -1, pos: expr.Pos,
+	root := int32(len(r.state.Nodes))
+	caseIndex := int32(len(r.state.Cases))
+	r.state.Cases = append(r.state.Cases, statementScalarCase{})
+	armStart := int32(len(r.state.CaseArms))
+	r.state.CaseArms = append(r.state.CaseArms, make([]statementScalarCaseArm, len(expr.Whens))...)
+	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+		Kind: statementScalarCaseNode, Left: -1, Right: -1,
+		CaseIndex: caseIndex, Skip: -1, Pos: expr.Pos,
 	})
 	program := statementScalarCase{
-		simple: expr.Left != nil, armStart: armStart,
-		fallback: statementScalarRange{root: -1},
+		Simple: expr.Left != nil, ArmStart: armStart,
+		Fallback: statementScalarRange{Root: -1},
 	}
-	if program.simple {
+	if program.Simple {
 		var err error
-		program.selector, err = r.compileCaseRange(s, expr.Left)
+		program.Selector, err = r.compileCaseRange(s, expr.Left)
 		if err != nil {
 			return 0, err
 		}
-		program.selectorDom = r.nodeDomain(program.selector.root)
-		program.selectorPos = expr.Left.Pos
-		program.sem = r.nodeSemanticOrder(program.selector.root)
+		program.SelectorDom = r.nodeDomain(program.Selector.Root)
+		program.SelectorPos = expr.Left.Pos
+		program.Sem = r.nodeSemanticOrder(program.Selector.Root)
 	}
 	simpleSelector, simpleSelectorStatic := staticScalarCaseValue(expr.Left)
 
 	domain := caseDomainNull
-	simpleDomain := program.selectorDom
+	simpleDomain := program.SelectorDom
 	searchedTerminated := false
 	// A NULL selector cannot equal any WHEN value, including NULL. Preserve
 	// every arm's validation and semantic dependencies below, but retain only
 	// the fallback in the executable program.
-	simpleTerminated := program.simple && simpleSelectorStatic && simpleSelector.kind == kindNull
+	simpleTerminated := program.Simple && simpleSelectorStatic && simpleSelector.kind == kindNull
 	simpleFallbackDead := false
 	runtimeArms := 0
 	mergeResultDomain := func(pos int, resDom scalarCaseDomain, msg string) error {
@@ -92,38 +61,38 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 	for i := range expr.Whens {
 		authored := &expr.Whens[i]
 		arm := statementScalarCaseArm{
-			condition: -1, matchPos: authored.Pos, resultPos: authored.Result.Pos,
+			Condition: -1, MatchPos: authored.Pos, ResultPos: authored.Result.Pos,
 		}
 		var err error
 		reachable := false
-		if program.simple {
+		if program.Simple {
 			if authored.Match == nil || authored.Predicate != nil {
 				return 0, fmt.Errorf("query: malformed simple CASE arm")
 			}
 			match, matchStatic := staticScalarCaseValue(authored.Match)
 			reachable = !simpleTerminated
 			staticMatch := simpleSelectorStatic && matchStatic &&
-				program.sem == semanticDefault &&
+				program.Sem == semanticDefault &&
 				simpleSelector.kind != kindNull && match.kind != kindNull &&
 				compareScalar(simpleSelector, match) == 0
 			if simpleSelectorStatic && matchStatic && !staticMatch {
 				reachable = false
 			}
 			if reachable {
-				arm.match, err = r.compileCaseRange(s, authored.Match)
+				arm.Match, err = r.compileCaseRange(s, authored.Match)
 				if err == nil {
-					arm.matchDom = r.nodeDomain(arm.match.root)
+					arm.MatchDom = r.nodeDomain(arm.Match.Root)
 				}
 			} else {
-				arm.matchDom, err = r.probeCaseRangeDomain(s, authored.Match)
+				arm.MatchDom, err = r.probeCaseRangeDomain(s, authored.Match)
 			}
 			if err != nil {
 				return 0, err
 			}
-			arm.matchPos = authored.Match.Pos
-			merged, ok := unifyCaseDomain(simpleDomain, arm.matchDom)
+			arm.MatchPos = authored.Match.Pos
+			merged, ok := unifyCaseDomain(simpleDomain, arm.MatchDom)
 			if !ok {
-				if program.sem == semanticJSONB {
+				if program.Sem == semanticJSONB {
 					merged = caseDomainJSON
 				} else {
 					return 0, sqlast.NewFeatureNotSupportedError(s.text, authored.Match.Pos,
@@ -144,55 +113,55 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 				if err := r.probeCasePredicate(s, authored.Predicate); err != nil {
 					return 0, err
 				}
-			} else if arm.condition, err = r.compileCasePredicate(s, authored.Predicate); err != nil {
+			} else if arm.Condition, err = r.compileCasePredicate(s, authored.Predicate); err != nil {
 				return 0, err
 			}
 			if reachable && constant {
-				arm.condition = int32(len(r.predicates))
-				r.predicates = append(r.predicates, statementScalarPredicate{
-					kind: sqlast.ExprConstant, left: 1, right: -1, pos: authored.Predicate.Pos,
+				arm.Condition = int32(len(r.state.Predicates))
+				r.state.Predicates = append(r.state.Predicates, statementScalarPredicate{
+					Kind: sqlast.ExprConstant, Left: 1, Right: -1, Pos: authored.Predicate.Pos,
 				})
 				searchedTerminated = true
 			}
 		}
 		if !reachable {
-			if arm.resultDom, err = r.probeCaseRangeDomain(s, authored.Result); err != nil {
+			if arm.ResultDom, err = r.probeCaseRangeDomain(s, authored.Result); err != nil {
 				return 0, err
 			}
-			arm.resultPos = authored.Result.Pos
-			if err := mergeResultDomain(authored.Result.Pos, arm.resultDom, errArmTypes); err != nil {
+			arm.ResultPos = authored.Result.Pos
+			if err := mergeResultDomain(authored.Result.Pos, arm.ResultDom, errArmTypes); err != nil {
 				return 0, err
 			}
 			continue
 		}
-		if arm.result, err = r.compileCaseRange(s, authored.Result); err != nil {
+		if arm.Result, err = r.compileCaseRange(s, authored.Result); err != nil {
 			return 0, err
 		}
-		arm.resultDom = r.nodeDomain(arm.result.root)
-		if err := mergeResultDomain(authored.Result.Pos, arm.resultDom, errArmTypes); err != nil {
+		arm.ResultDom = r.nodeDomain(arm.Result.Root)
+		if err := mergeResultDomain(authored.Result.Pos, arm.ResultDom, errArmTypes); err != nil {
 			return 0, err
 		}
-		r.caseArms[int(armStart)+runtimeArms] = arm
+		r.state.CaseArms[int(armStart)+runtimeArms] = arm
 		runtimeArms++
 	}
-	program.armCount = int32(runtimeArms)
-	program.simpleDom = simpleDomain
+	program.ArmCount = int32(runtimeArms)
+	program.SimpleDom = simpleDomain
 
 	if expr.Else != nil {
 		var err error
-		if (searchedTerminated && !program.simple) || simpleFallbackDead {
-			program.fallbackDom, err = r.probeCaseRangeDomain(s, expr.Else)
+		if (searchedTerminated && !program.Simple) || simpleFallbackDead {
+			program.FallbackDom, err = r.probeCaseRangeDomain(s, expr.Else)
 		} else {
-			program.fallback, err = r.compileCaseRange(s, expr.Else)
+			program.Fallback, err = r.compileCaseRange(s, expr.Else)
 			if err == nil {
-				program.fallbackDom = r.nodeDomain(program.fallback.root)
+				program.FallbackDom = r.nodeDomain(program.Fallback.Root)
 			}
 		}
 		if err != nil {
 			return 0, err
 		}
-		program.fallbackPos = expr.Else.Pos
-		if merged, ok := unifyCaseDomain(domain, program.fallbackDom); ok {
+		program.FallbackPos = expr.Else.Pos
+		if merged, ok := unifyCaseDomain(domain, program.FallbackDom); ok {
 			domain = merged
 		} else {
 			return 0, sqlast.NewFeatureNotSupportedError(
@@ -201,31 +170,31 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 			)
 		}
 	} else {
-		program.fallbackDom = caseDomainNull
+		program.FallbackDom = caseDomainNull
 	}
-	program.domain = domain
+	program.Domain = domain
 	if err := s.inferTypedCaseParameterTypes(expr, &program); err != nil {
 		return 0, err
 	}
-	r.cases[caseIndex] = program
-	r.nodes[root].skip = int32(len(r.nodes))
-	r.nodes[root].isJSON = domain == caseDomainJSON
+	r.state.Cases[caseIndex] = program
+	r.state.Nodes[root].Skip = int32(len(r.state.Nodes))
+	r.state.Nodes[root].IsJSON = domain == caseDomainJSON
 	hasInterval := false
 	hasTimestamp := sqlast.TimestampTypeNone
 	for i := int32(0); i < int32(len(expr.Whens)); i++ {
-		child := r.caseArms[armStart+i].result.root
-		if child >= 0 && int(child) < len(r.nodes) {
-			hasInterval = hasInterval || r.nodes[child].isInterval
+		child := r.state.CaseArms[armStart+i].Result.Root
+		if child >= 0 && int(child) < len(r.state.Nodes) {
+			hasInterval = hasInterval || r.state.Nodes[child].IsInterval
 		}
 		hasTimestamp = mergeTimestampKind(hasTimestamp, r.nodeTimestampKind(child))
 	}
-	if child := program.fallback.root; child >= 0 && int(child) < len(r.nodes) {
-		hasInterval = hasInterval || r.nodes[child].isInterval
+	if child := program.Fallback.Root; child >= 0 && int(child) < len(r.state.Nodes) {
+		hasInterval = hasInterval || r.state.Nodes[child].IsInterval
 	}
-	hasTimestamp = mergeTimestampKind(hasTimestamp, r.nodeTimestampKind(program.fallback.root))
-	r.nodes[root].isInterval = hasInterval
-	r.nodes[root].isTimestamp = hasTimestamp != sqlast.TimestampTypeNone
-	r.nodes[root].timestampKind = hasTimestamp
+	hasTimestamp = mergeTimestampKind(hasTimestamp, r.nodeTimestampKind(program.Fallback.Root))
+	r.state.Nodes[root].IsInterval = hasInterval
+	r.state.Nodes[root].IsTimestamp = hasTimestamp != sqlast.TimestampTypeNone
+	r.state.Nodes[root].TimestampKind = hasTimestamp
 	return root, nil
 }
 
@@ -237,23 +206,23 @@ type scalarCaseCompileMark struct {
 
 func (r *statementScalar) caseCompileMark() scalarCaseCompileMark {
 	return scalarCaseCompileMark{
-		nodes: len(r.nodes), dependencies: len(r.deps),
-		predicates: len(r.predicates), cases: len(r.cases),
-		arms: len(r.caseArms), conditionals: len(r.conditionals), hasAggregate: r.hasAggregate,
+		nodes: len(r.state.Nodes), dependencies: len(r.deps),
+		predicates: len(r.state.Predicates), cases: len(r.state.Cases),
+		arms: len(r.state.CaseArms), conditionals: len(r.conditionals), hasAggregate: r.hasAggregate,
 	}
 }
 
 func (r *statementScalar) rewindCaseCompile(mark scalarCaseCompileMark) {
-	clear(r.nodes[mark.nodes:])
-	r.nodes = r.nodes[:mark.nodes]
+	clear(r.state.Nodes[mark.nodes:])
+	r.state.Nodes = r.state.Nodes[:mark.nodes]
 	clear(r.deps[mark.dependencies:])
 	r.deps = r.deps[:mark.dependencies]
-	clear(r.predicates[mark.predicates:])
-	r.predicates = r.predicates[:mark.predicates]
-	clear(r.cases[mark.cases:])
-	r.cases = r.cases[:mark.cases]
-	clear(r.caseArms[mark.arms:])
-	r.caseArms = r.caseArms[:mark.arms]
+	clear(r.state.Predicates[mark.predicates:])
+	r.state.Predicates = r.state.Predicates[:mark.predicates]
+	clear(r.state.Cases[mark.cases:])
+	r.state.Cases = r.state.Cases[:mark.cases]
+	clear(r.state.CaseArms[mark.arms:])
+	r.state.CaseArms = r.state.CaseArms[:mark.arms]
 	clear(r.conditionals[mark.conditionals:])
 	r.conditionals = r.conditionals[:mark.conditionals]
 	r.hasAggregate = mark.hasAggregate
@@ -273,7 +242,7 @@ func (r *statementScalar) probeCaseRangeDomain(
 		return 0, err
 	}
 	r.recordCaseSemanticDependencies(mark.dependencies)
-	return r.nodeDomain(program.root), nil
+	return r.nodeDomain(program.Root), nil
 }
 
 func (r *statementScalar) probeCasePredicate(
@@ -410,12 +379,12 @@ func (r *statementScalar) compileCaseRange(
 	if expr == nil {
 		return statementScalarRange{}, fmt.Errorf("query: nil scalar CASE branch")
 	}
-	start := int32(len(r.nodes))
+	start := int32(len(r.state.Nodes))
 	root, err := r.compileExpr(s, expr)
 	if err != nil {
 		return statementScalarRange{}, err
 	}
-	return statementScalarRange{start: start, end: int32(len(r.nodes)), root: root}, nil
+	return statementScalarRange{Start: start, End: int32(len(r.state.Nodes)), Root: root}, nil
 }
 
 func (r *statementScalar) compileScalarPredicate(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
@@ -423,18 +392,18 @@ func (r *statementScalar) compileScalarPredicate(s *Statement, expr *sqlast.Scal
 	if pred == nil {
 		return 0, fmt.Errorf("query: scalar predicate has no predicate expression")
 	}
-	root := int32(len(r.nodes))
-	r.nodes = append(r.nodes, statementScalarNode{
-		kind: statementScalarPredicateNode, left: -1, right: -1,
-		dependency: -1, caseIndex: -1, conditionalIndex: -1, skip: -1,
-		pos: expr.Pos,
+	root := int32(len(r.state.Nodes))
+	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+		Kind: statementScalarPredicateNode, Left: -1, Right: -1,
+		Dependency: -1, CaseIndex: -1, ConditionalIndex: -1, Skip: -1,
+		Pos: expr.Pos,
 	})
 	predIdx, err := r.compileCasePredicate(s, pred)
 	if err != nil {
 		return 0, err
 	}
-	r.nodes[root].left = predIdx
-	r.nodes[root].skip = int32(len(r.nodes))
+	r.state.Nodes[root].Left = predIdx
+	r.state.Nodes[root].Skip = int32(len(r.state.Nodes))
 	return root, nil
 }
 
@@ -479,12 +448,12 @@ func (r *statementScalar) compilePredicateShared(
 		} else {
 			right = r.compileCaseOperand(expr.Value)
 		}
-		node.left, node.right = left, right
-		node.insensitive, node.pos = expr.Insensitive, expr.Pos
+		node.Left, node.Right = left, right
+		node.Insensitive, node.Pos = expr.Insensitive, expr.Pos
 		if inCase {
-			node.end = int32(len(r.nodes))
-			node.leftDom, node.rightDom = r.nodeDomain(left), r.nodeDomain(right)
-			if err := r.checkCaseTextDomains(s, expr.Pos, node.leftDom, node.rightDom, "LIKE predicate requires string operands"); err != nil {
+			node.End = int32(len(r.state.Nodes))
+			node.LeftDom, node.RightDom = r.nodeDomain(left), r.nodeDomain(right)
+			if err := r.checkCaseTextDomains(s, expr.Pos, node.LeftDom, node.RightDom, "LIKE predicate requires string operands"); err != nil {
 				return true, err
 			}
 		}
@@ -495,40 +464,40 @@ func (r *statementScalar) compilePredicateShared(
 		}
 		return true, nil
 	case sqlast.ExprArrayQuant:
-		node.insensitive = expr.Insensitive
+		node.Insensitive = expr.Insensitive
 		if expr.ScalarLeft != nil {
 			left, err := r.compileExpr(s, expr.ScalarLeft)
 			if err != nil {
 				return true, err
 			}
-			node.left = left
+			node.Left = left
 		} else if inCase && expr.ScalarRight != nil {
 			left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 			if err != nil {
 				return true, err
 			}
-			node.left = left
+			node.Left = left
 		} else if inCase {
-			node.left = r.compileCaseOperand(expr.Value)
+			node.Left = r.compileCaseOperand(expr.Value)
 		}
 		if expr.ScalarRight != nil {
 			rhsIdx, err := r.compileExpr(s, expr.ScalarRight)
 			if err != nil {
 				return true, err
 			}
-			r.nodes[rhsIdx].arrayParam = r.nodes[rhsIdx].kind == statementScalarLiteral
-			node.right = rhsIdx
+			r.state.Nodes[rhsIdx].ArrayParam = r.state.Nodes[rhsIdx].Kind == statementScalarLiteral
+			node.Right = rhsIdx
 		} else if expr.Path != nil {
 			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
 			if err != nil {
 				return true, err
 			}
-			node.right = rhsIdx
+			node.Right = rhsIdx
 		} else {
 			return true, fmt.Errorf("query: malformed scalar ANY/ALL predicate")
 		}
 		if inCase {
-			node.end = int32(len(r.nodes))
+			node.End = int32(len(r.state.Nodes))
 		}
 		return true, nil
 	case sqlast.ExprScalarCompare:
@@ -540,12 +509,12 @@ func (r *statementScalar) compilePredicateShared(
 		if err != nil {
 			return true, err
 		}
-		node.left, node.right = left, right
-		node.sem = mergeSemanticOrder(r.nodeSemanticOrder(left), r.nodeSemanticOrder(right))
+		node.Left, node.Right = left, right
+		node.Sem = mergeSemanticOrder(r.nodeSemanticOrder(left), r.nodeSemanticOrder(right))
 		if inCase {
-			node.end = int32(len(r.nodes))
-			node.leftDom, node.rightDom = r.nodeDomain(left), r.nodeDomain(right)
-			if err := r.checkCaseDomainConflict(s, expr.Pos, node.sem, node.leftDom, node.rightDom, "searched CASE comparison has irreconcilable static SQL types"); err != nil {
+			node.End = int32(len(r.state.Nodes))
+			node.LeftDom, node.RightDom = r.nodeDomain(left), r.nodeDomain(right)
+			if err := r.checkCaseDomainConflict(s, expr.Pos, node.Sem, node.LeftDom, node.RightDom, "searched CASE comparison has irreconcilable static SQL types"); err != nil {
 				return true, err
 			}
 		}
@@ -555,10 +524,10 @@ func (r *statementScalar) compilePredicateShared(
 		if err != nil {
 			return true, err
 		}
-		node.left = left
+		node.Left = left
 		if inCase {
-			node.end = int32(len(r.nodes))
-			node.leftDom = r.nodeDomain(left)
+			node.End = int32(len(r.state.Nodes))
+			node.LeftDom = r.nodeDomain(left)
 		}
 		return true, nil
 	case sqlast.ExprScalarTruth:
@@ -574,10 +543,10 @@ func (r *statementScalar) compilePredicateShared(
 			return true, &ScalarTypeError{Pos: expr.Pos, Operation: "Boolean predicate", Left: r.nodeType(left), Right: TypeBool}
 		}
 		if inCase {
-			node.left, node.end, node.leftDom = left, int32(len(r.nodes)), domain
+			node.Left, node.End, node.LeftDom = left, int32(len(r.state.Nodes)), domain
 		} else {
-			r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarBooleanNode, left: left, pos: expr.Pos})
-			node.left = int32(len(r.nodes) - 1)
+			r.state.Nodes = append(r.state.Nodes, statementScalarNode{Kind: statementScalarBooleanNode, Left: left, Pos: expr.Pos})
+			node.Left = int32(len(r.state.Nodes) - 1)
 		}
 		return true, nil
 	}
@@ -589,8 +558,8 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		return 0, fmt.Errorf("query: nil searched CASE predicate")
 	}
 	node := statementScalarPredicate{
-		kind: expr.Kind, op: expr.Op, left: -1, right: -1,
-		negated: expr.Negated, pos: expr.Pos, start: int32(len(r.nodes)),
+		Kind: expr.Kind, Op: expr.Op, Left: -1, Right: -1,
+		Negated: expr.Negated, Pos: expr.Pos, Start: int32(len(r.state.Nodes)),
 	}
 	if expr.Kind == sqlast.ExprExists {
 		// EXISTS (subquery) is a boolean scalar evaluated per row.
@@ -600,8 +569,8 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		if err != nil {
 			return 0, err
 		}
-		r.predicates = append(r.predicates, node)
-		return int32(len(r.predicates) - 1), nil
+		r.state.Predicates = append(r.state.Predicates, node)
+		return int32(len(r.state.Predicates) - 1), nil
 	}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
@@ -614,40 +583,40 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			if err != nil {
 				return 0, err
 			}
-			node.kids = append(node.kids, index)
+			node.Kids = append(node.Kids, index)
 		}
 	case sqlast.ExprConstant:
 		if expr.Value.Kind != sqlast.OperandBool {
 			return 0, fmt.Errorf("query: searched CASE constant is not boolean")
 		}
-		node.left = 1
+		node.Left = 1
 		if !expr.Value.Bool {
-			node.left = 0
+			node.Left = 0
 		}
 	case sqlast.ExprCompare:
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
 		}
-		node.left = left
+		node.Left = left
 		if expr.RightPath != nil {
-			node.pathCompare = true
-			node.pos = expr.Value.Pos
-			node.right, err = r.compileDependency(s, expr.RightPath, sqlast.AggNone, expr.RightPath.Pos)
+			node.PathCompare = true
+			node.Pos = expr.Value.Pos
+			node.Right, err = r.compileDependency(s, expr.RightPath, sqlast.AggNone, expr.RightPath.Pos)
 		} else if expr.Subquery != nil {
 			return 0, sqlast.NewFeatureNotSupportedError(
 				s.text, expr.Pos, "subqueries in searched CASE WHEN require a correlated scalar-subquery stage",
 			)
 		} else {
-			node.right = r.compileCaseOperand(expr.Value)
+			node.Right = r.compileCaseOperand(expr.Value)
 		}
 		if err != nil {
 			return 0, err
 		}
-		node.end = int32(len(r.nodes))
-		node.sem = mergeSemanticOrder(r.nodeSemanticOrder(node.left), r.nodeSemanticOrder(node.right))
-		node.leftDom, node.rightDom = r.nodeDomain(node.left), r.nodeDomain(node.right)
-		if err := r.checkCaseDomainConflict(s, expr.Pos, node.sem, node.leftDom, node.rightDom, "searched CASE comparison has irreconcilable static SQL types"); err != nil {
+		node.End = int32(len(r.state.Nodes))
+		node.Sem = mergeSemanticOrder(r.nodeSemanticOrder(node.Left), r.nodeSemanticOrder(node.Right))
+		node.LeftDom, node.RightDom = r.nodeDomain(node.Left), r.nodeDomain(node.Right)
+		if err := r.checkCaseDomainConflict(s, expr.Pos, node.Sem, node.LeftDom, node.RightDom, "searched CASE comparison has irreconcilable static SQL types"); err != nil {
 			return 0, err
 		}
 	case sqlast.ExprIsNull, sqlast.ExprIsMissing:
@@ -655,7 +624,7 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		if err != nil {
 			return 0, err
 		}
-		node.left, node.end = left, int32(len(r.nodes))
+		node.Left, node.End = left, int32(len(r.state.Nodes))
 	case sqlast.ExprIn:
 		if expr.Subquery != nil {
 			return 0, sqlast.NewFeatureNotSupportedError(
@@ -666,17 +635,17 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		if err != nil {
 			return 0, err
 		}
-		node.left = left
-		node.sem = r.nodeSemanticOrder(left)
-		node.leftDom = r.nodeDomain(left)
+		node.Left = left
+		node.Sem = r.nodeSemanticOrder(left)
+		node.LeftDom = r.nodeDomain(left)
 		for i := range expr.List {
 			item := r.compileCaseOperand(expr.List[i])
-			if err := r.checkCaseDomainConflict(s, expr.Pos, node.sem, node.leftDom, r.nodeDomain(item), "IN comparison has irreconcilable static SQL types"); err != nil {
+			if err := r.checkCaseDomainConflict(s, expr.Pos, node.Sem, node.LeftDom, r.nodeDomain(item), "IN comparison has irreconcilable static SQL types"); err != nil {
 				return 0, err
 			}
-			node.kids = append(node.kids, item)
+			node.Kids = append(node.Kids, item)
 		}
-		node.end = int32(len(r.nodes))
+		node.End = int32(len(r.state.Nodes))
 	case sqlast.ExprBetween:
 		if len(expr.List) != 2 {
 			return 0, fmt.Errorf("query: malformed BETWEEN predicate with %d bounds", len(expr.List))
@@ -687,28 +656,28 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		}
 		low := r.compileCaseOperand(expr.List[0])
 		high := r.compileCaseOperand(expr.List[1])
-		node.left = left
-		node.sem = r.nodeSemanticOrder(left)
-		node.leftDom = r.nodeDomain(left)
-		if err := r.checkCaseDomainConflict(s, expr.Pos, node.sem, node.leftDom, r.nodeDomain(low), "BETWEEN comparison has irreconcilable static SQL types"); err != nil {
+		node.Left = left
+		node.Sem = r.nodeSemanticOrder(left)
+		node.LeftDom = r.nodeDomain(left)
+		if err := r.checkCaseDomainConflict(s, expr.Pos, node.Sem, node.LeftDom, r.nodeDomain(low), "BETWEEN comparison has irreconcilable static SQL types"); err != nil {
 			return 0, err
 		}
-		if err := r.checkCaseDomainConflict(s, expr.Pos, node.sem, node.leftDom, r.nodeDomain(high), "BETWEEN comparison has irreconcilable static SQL types"); err != nil {
+		if err := r.checkCaseDomainConflict(s, expr.Pos, node.Sem, node.LeftDom, r.nodeDomain(high), "BETWEEN comparison has irreconcilable static SQL types"); err != nil {
 			return 0, err
 		}
-		node.kids = append(node.kids, low, high)
-		node.end = int32(len(r.nodes))
+		node.Kids = append(node.Kids, low, high)
+		node.End = int32(len(r.state.Nodes))
 	case sqlast.ExprRegex:
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
 		}
-		node.left = left
-		node.right = r.compileCaseOperand(expr.Value)
-		node.insensitive = expr.Insensitive
-		node.end = int32(len(r.nodes))
-		node.leftDom, node.rightDom = r.nodeDomain(node.left), r.nodeDomain(node.right)
-		if err := r.checkCaseTextDomains(s, expr.Pos, node.leftDom, node.rightDom, "regular-expression match requires string operands"); err != nil {
+		node.Left = left
+		node.Right = r.compileCaseOperand(expr.Value)
+		node.Insensitive = expr.Insensitive
+		node.End = int32(len(r.state.Nodes))
+		node.LeftDom, node.RightDom = r.nodeDomain(node.Left), r.nodeDomain(node.Right)
+		if err := r.checkCaseTextDomains(s, expr.Pos, node.LeftDom, node.RightDom, "regular-expression match requires string operands"); err != nil {
 			return 0, err
 		}
 		if expr.Value.Kind == sqlast.OperandString {
@@ -721,11 +690,11 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		if err != nil {
 			return 0, err
 		}
-		node.left = left
-		node.insensitive = expr.Insensitive
+		node.Left = left
+		node.Insensitive = expr.Insensitive
 		if len(expr.List) > 0 {
 			for i := range expr.List {
-				node.kids = append(node.kids, r.compileCaseOperand(expr.List[i]))
+				node.Kids = append(node.Kids, r.compileCaseOperand(expr.List[i]))
 			}
 		} else {
 			rhs := expr.Value
@@ -735,23 +704,23 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 				}
 				rhs = sqlast.Operand{Kind: sqlast.OperandString, Text: rhs.Text, Pos: rhs.Pos}
 			}
-			node.right = r.compileCaseOperand(rhs)
+			node.Right = r.compileCaseOperand(rhs)
 		}
-		node.end = int32(len(r.nodes))
+		node.End = int32(len(r.state.Nodes))
 	default:
 		return 0, sqlast.NewFeatureNotSupportedError(
 			s.text, expr.Pos,
 			"this searched CASE predicate is not executable yet; use boolean comparisons, IS NULL, AND, OR, or NOT",
 		)
 	}
-	r.predicates = append(r.predicates, node)
-	return int32(len(r.predicates) - 1), nil
+	r.state.Predicates = append(r.state.Predicates, node)
+	return int32(len(r.state.Predicates) - 1), nil
 }
 
 func (r *statementScalar) compileCaseOperand(operand sqlast.Operand) int32 {
-	r.nodes = append(r.nodes, statementScalarNode{
-		kind: statementScalarLiteral, operand: operand, left: -1, right: -1,
-		pos: operand.Pos,
+	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+		Kind: statementScalarLiteral, Operand: operand, Left: -1, Right: -1,
+		Pos: operand.Pos,
 	})
-	return int32(len(r.nodes) - 1)
+	return int32(len(r.state.Nodes) - 1)
 }

@@ -26,7 +26,7 @@ func TestSQLScalarCaseSimpleStaticPrunesPathsAndUsesExactFirstMatch(t *testing.T
 		t.Fatal(err)
 	}
 	runtime := statement.scalarStatement()
-	if runtime == nil || len(runtime.cases) != 1 || runtime.cases[0].armCount != 1 {
+	if runtime == nil || len(runtime.state.Cases) != 1 || runtime.state.Cases[0].ArmCount != 1 {
 		t.Fatalf("simple CASE executable arms = %+v", runtime)
 	}
 	if len(runtime.deps) != 1 || !runtime.cardinality {
@@ -60,7 +60,7 @@ func TestSQLScalarCaseSimpleStaticPrunesPathsAndUsesExactFirstMatch(t *testing.T
 		t.Fatal(err)
 	}
 	orderedRuntime := ordered.scalarStatement()
-	if orderedRuntime == nil || orderedRuntime.cases[0].armCount != 2 ||
+	if orderedRuntime == nil || orderedRuntime.state.Cases[0].ArmCount != 2 ||
 		len(orderedRuntime.deps) != 1 || orderedRuntime.deps[0].spec != "candidate" {
 		t.Fatalf("ordered simple CASE executable shape = %+v", orderedRuntime)
 	}
@@ -95,7 +95,7 @@ func TestSQLScalarCaseSimpleStaticPrunesAggregateWorkPreservesCardinality(t *tes
 	}
 	runtime := statement.scalarStatement()
 	if runtime == nil || runtime.hasAggregate || !runtime.hasSemanticAggregate() ||
-		len(runtime.deps) != 0 || runtime.cases[0].armCount != 1 {
+		len(runtime.deps) != 0 || runtime.state.Cases[0].ArmCount != 1 {
 		t.Fatalf("dead aggregate remained executable: %+v", runtime)
 	}
 
@@ -125,7 +125,7 @@ func TestSQLScalarCaseSimpleStaticNullFirstMatchAndTypeSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := statement.scalarStatement()
-	if runtime == nil || runtime.cases[0].armCount != 0 || runtime.cases[0].fallback.root < 0 {
+	if runtime == nil || runtime.state.Cases[0].ArmCount != 0 || runtime.state.Cases[0].Fallback.Root < 0 {
 		t.Fatalf("NULL simple CASE executable shape = %+v", runtime)
 	}
 	var exec Exec
@@ -516,17 +516,17 @@ func (runtime *statementScalar) caseSlotsRetainValues() bool {
 	retains := func(values []statementScalarValue) bool {
 		for i := range values {
 			value := &values[i]
-			if value.direct || value.exact || value.value.kind != kindNull ||
-				value.value.bval || len(value.value.num) != 0 || value.value.isInt ||
-				value.value.ival != 0 || value.value.sval != "" || len(value.value.raw) != 0 ||
-				len(value.cell.raw) != 0 || value.cell.text != "" || value.cell.word != 0 ||
-				value.cell.kind != TypeAny || value.cell.flag != 0 {
+			if value.Direct || value.Exact || value.Value.Kind != kindNull ||
+				value.Value.BVal || len(value.Value.Num) != 0 || value.Value.IsInt ||
+				value.Value.IVal != 0 || value.Value.SVal != "" || len(value.Value.Raw) != 0 ||
+				len(value.Cell.Raw) != 0 || value.Cell.Text != "" || value.Cell.Word != 0 ||
+				value.Cell.Kind != 0 || value.Cell.Flag != 0 {
 				return true
 			}
 		}
 		return false
 	}
-	return retains(runtime.values) || retains(runtime.outputValues)
+	return retains(runtime.state.Values) || retains(runtime.state.OutputValues)
 }
 
 func BenchmarkSQLScalarCaseWarm(b *testing.B) {

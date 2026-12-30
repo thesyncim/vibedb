@@ -30,13 +30,13 @@ func TestSQLPostgreSQLTypedConstantsPrepareFoldMetadataAndValues(t *testing.T) {
 		}
 	}
 	runtime := statement.nested.scalar
-	if runtime == nil || len(runtime.nodes) != 4 {
+	if runtime == nil || len(runtime.state.Nodes) != 4 {
 		t.Fatalf("typed constants did not fold to one node each: %+v", runtime)
 	}
-	for i := range runtime.nodes {
-		if runtime.nodes[i].kind != statementScalarLiteral ||
-			runtime.nodes[i].representation == OutputJSON {
-			t.Fatalf("node[%d] retained row-time conversion: %+v", i, runtime.nodes[i])
+	for i := range runtime.state.Nodes {
+		if runtime.state.Nodes[i].Kind != statementScalarLiteral ||
+			fromScalarRep(runtime.state.Nodes[i].Representation) == OutputJSON {
+			t.Fatalf("node[%d] retained row-time conversion: %+v", i, runtime.state.Nodes[i])
 		}
 	}
 
@@ -326,9 +326,9 @@ func TestSQLPostgreSQLTypedBooleanCASETruthPrunesWithoutScalarCondition(t *testi
 		caseExpr.Whens[0].Predicate.Kind != sqlast.ExprConstant {
 		t.Fatalf("typed CASE truth AST = %+v", caseExpr)
 	}
-	for i := range statement.nested.scalar.nodes {
-		node := &statement.nested.scalar.nodes[i]
-		if node.representation == OutputSQLBool && node.cast == sqlast.ScalarCastBoolean {
+	for i := range statement.nested.scalar.state.Nodes {
+		node := &statement.nested.scalar.state.Nodes[i]
+		if fromScalarRep(node.Representation) == OutputSQLBool && node.Cast == sqlast.ScalarCastBoolean {
 			t.Fatalf("typed CASE truth retained row-time scalar node[%d] = %+v", i, node)
 		}
 	}

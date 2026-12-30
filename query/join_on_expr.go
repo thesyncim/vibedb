@@ -68,6 +68,7 @@ func (j *statementRelationJoin) prepareJoinOnScalarExpr(
 		stage.onScalars = new(joinOnScalarProgram)
 	}
 	prog := stage.onScalars
+	prog.scalar.ensureState()
 	prevDeps := len(prog.scalar.deps)
 	predIdx, err := prog.scalar.compileCasePredicate(j.owner, expr)
 	if err != nil {

@@ -129,7 +129,7 @@ func TestSQLScalarCastJSONIsIdempotentForExactStrings(t *testing.T) {
 }
 
 func TestSQLScalarCastJSONWorkspaceIsAdmittedBeforeArenaGrowth(t *testing.T) {
-	left := statementScalarValue{value: scalar{kind: kindString, sval: `{"a":1}`}}
+	left := statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: `{"a":1}`})}
 	budget := intermediateBudget{limit: 13}
 	var arena []byte
 	var charge int64
@@ -141,7 +141,7 @@ func TestSQLScalarCastJSONWorkspaceIsAdmittedBeforeArenaGrowth(t *testing.T) {
 
 	budget.limit = 14
 	value, err := castScalarJSON(9, left, false, &arena, &budget, &charge)
-	if err != nil || !value.exact || string(value.cell.raw) != `{"a":1}` ||
+	if err != nil || !value.Exact || string(value.Cell.Raw) != `{"a":1}` ||
 		budget.used != 14 || charge != 14 {
 		t.Fatalf("admitted JSON CAST = value=%+v used=%d charge=%d err=%v",
 			value, budget.used, charge, err)

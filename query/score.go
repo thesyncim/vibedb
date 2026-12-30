@@ -22,14 +22,14 @@ func (r *statementScalar) evalScore(result *Result, row int, node *statementScal
 	if r.scoreSlot == scoreSlotNullMatch {
 		start := len(*arena)
 		*arena = append(*arena, '0')
-		return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
+		return statementScalarValue{Value: toSScalar(classifyComputedNumber((*arena)[start:]))}, nil
 	}
 	if r.scoreSlot < 0 {
 		return statementScalarValue{}, fmt.Errorf("query: SCORE() evaluated before its ==> binding resolved")
 	}
 	if result.tinScoresActive {
 		if row < 0 || row >= len(result.tinScores) {
-			return statementScalarValue{}, &ScalarResultShapeError{Dependency: int(node.dependency), Rows: result.RowCount, Cells: len(result.tinScores)}
+			return statementScalarValue{}, &ScalarResultShapeError{Dependency: int(node.Dependency), Rows: result.RowCount, Cells: len(result.tinScores)}
 		}
 		score := result.tinScores[row]
 		if math.IsNaN(score) || math.IsInf(score, 0) {
@@ -37,15 +37,15 @@ func (r *statementScalar) evalScore(result *Result, row int, node *statementScal
 		}
 		start := len(*arena)
 		*arena = strconv.AppendFloat(*arena, score, 'f', -1, 64)
-		return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
+		return statementScalarValue{Value: toSScalar(classifyComputedNumber((*arena)[start:]))}, nil
 	}
-	if node.dependency < 0 || int(node.dependency) >= len(result.Columns) ||
+	if node.Dependency < 0 || int(node.Dependency) >= len(result.Columns) ||
 		r.scoreStats == nil {
 		return statementScalarValue{}, fmt.Errorf("query: SCORE() evaluated before its ==> binding resolved")
 	}
-	cells := result.Columns[node.dependency].Cells
+	cells := result.Columns[node.Dependency].Cells
 	if row < 0 || row >= len(cells) {
-		return statementScalarValue{}, &ScalarResultShapeError{Dependency: int(node.dependency), Rows: result.RowCount, Cells: len(cells)}
+		return statementScalarValue{}, &ScalarResultShapeError{Dependency: int(node.Dependency), Rows: result.RowCount, Cells: len(cells)}
 	}
 	var score float64
 	if text := scalarFromResultCell(cells[row], arena); text.kind == kindString && r.scoreQuery != nil {
@@ -57,7 +57,7 @@ func (r *statementScalar) evalScore(result *Result, row int, node *statementScal
 	}
 	start := len(*arena)
 	*arena = strconv.AppendFloat(*arena, score, 'f', -1, 64)
-	return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
+	return statementScalarValue{Value: toSScalar(classifyComputedNumber((*arena)[start:]))}, nil
 }
 
 // SCORE() preparation and per-execution binding.
@@ -101,10 +101,10 @@ func (s *Statement) bindScorePlan(p *plan) error {
 	// Two passes over the node program replace the index list.
 	scoreCount := 0
 	pos := 0
-	for i := range r.nodes {
-		if r.nodes[i].kind == statementScalarScore {
+	for i := range r.state.Nodes {
+		if r.state.Nodes[i].Kind == statementScalarScore {
 			if scoreCount == 0 {
-				pos = r.nodes[i].pos
+				pos = r.state.Nodes[i].Pos
 			}
 			scoreCount++
 		}
@@ -182,9 +182,9 @@ func (s *Statement) bindScorePlan(p *plan) error {
 			p.lateCols = append(p.lateCols, match.col)
 		}
 	}
-	for i := range r.nodes {
-		if r.nodes[i].kind == statementScalarScore {
-			r.nodes[i].dependency = int32(dep)
+	for i := range r.state.Nodes {
+		if r.state.Nodes[i].Kind == statementScalarScore {
+			r.state.Nodes[i].Dependency = int32(dep)
 		}
 	}
 	r.scoreSlot = match.slot
@@ -192,8 +192,8 @@ func (s *Statement) bindScorePlan(p *plan) error {
 	if r.ordered != nil && r.ordered.having != nil {
 		scoreDepOnly = -1
 	} else {
-		for i := range r.nodes {
-			if r.nodes[i].kind == statementScalarDependency && int(r.nodes[i].dependency) == dep {
+		for i := range r.state.Nodes {
+			if r.state.Nodes[i].Kind == statementScalarDependency && int(r.state.Nodes[i].Dependency) == dep {
 				scoreDepOnly = -1
 				break
 			}

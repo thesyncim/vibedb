@@ -15,9 +15,11 @@ func (r *statementScalar) execute(
 	if !options.Replay {
 		options.Clock = options.Clock.resolved()
 	}
-	r.clock, r.replay = options.Clock, options.Replay
-	r.sequences = options.Sequences
-	r.catalogFuncs = options.CatalogFuncs
+	r.state.Clock, r.state.Replay = toSClock(options.Clock), options.Replay
+	r.state.Sequences = options.Sequences
+	r.state.CatalogFuncs = options.CatalogFuncs
+	r.state.Settings = options.Settings
+	r.state.Host = r
 	if r.subqueries != nil {
 		r.subqueries.ctx = scalarSubqueryExecContext{
 			owner:   s,
@@ -41,9 +43,10 @@ func (r *statementScalar) execute(
 		st.trgmThresholdSet = options.TrgmSimilarityThresholdSet
 	}
 	defer func() {
-		r.sequences = nil
-		r.catalogFuncs = nil
-		r.clock, r.replay = Clock{}, false
+		r.state.Sequences = nil
+		r.state.CatalogFuncs = nil
+		r.state.Settings = nil
+		r.state.Clock, r.state.Replay = toSClock(Clock{}), false
 		if r.subqueries != nil {
 			r.subqueries.ctx = scalarSubqueryExecContext{}
 			r.releaseSubqueryRelations(frame)
@@ -57,6 +60,7 @@ func (r *statementScalar) execute(
 			r.extState.trgmThresholdSet = false
 		}
 		r.clearValues()
+		r.resetEvalArena()
 	}()
 	defer func() {
 		if err != nil {
@@ -118,7 +122,7 @@ func (r *statementScalar) execute(
 		}
 	}
 	inputBytes := result.resultBytesUsed
-	scratchBytes := scalarExecutionScratchBytes(len(r.nodes), len(r.outputs))
+	scratchBytes := scalarExecutionScratchBytes(len(r.state.Nodes), len(r.outputs))
 	if err := frame.intermediate.reserve("scalar dependency result", inputBytes); err != nil {
 		result.abortResult()
 		return Cursor{}, err
@@ -137,7 +141,7 @@ func (r *statementScalar) execute(
 	// output cardinality is known before any output slice grows and predicates
 	// are never evaluated twice. Reusing exec.Workspace.selected avoids growing
 	// statementScalar and shares the warmed scan buffer.
-	hasPredicate := r.predicateNodes > 0 || len(r.predRoots) > 0
+	hasPredicate := r.predicateNodes > 0 || len(r.state.PredRoots) > 0
 	var rows, startRow int
 	var sel []int
 	if hasPredicate {
@@ -158,7 +162,7 @@ func (r *statementScalar) execute(
 			r.resetEvalArena()
 			dynamicCharge := int64(0)
 			if err := r.evalNodes(
-				result, row, 0, r.predicateNodes, &r.evalArena,
+				result, row, 0, r.predicateNodes, &r.state.EvalArena,
 				&exec.Workspace.aggregateBudget, &frame.intermediate, &dynamicCharge,
 				options.Cancel,
 			); err != nil {
@@ -226,12 +230,12 @@ func (r *statementScalar) execute(
 			result.abortResult()
 			return Cursor{}, err
 		}
-		if err := r.evalOutputRow(result, row, len(r.nodes), &exec.Workspace.aggregateBudget, &frame.intermediate, options.Cancel); err != nil {
+		if err := r.evalOutputRow(result, row, len(r.state.Nodes), &exec.Workspace.aggregateBudget, &frame.intermediate, options.Cancel); err != nil {
 			result.abortResult()
 			return Cursor{}, err
 		}
 		for column := range r.outputs {
-			result.Columns[column].Cells[outRow] = r.outputValues[column].cell
+			result.Columns[column].Cells[outRow] = fromQCell(r.state.OutputValues[column].Cell)
 		}
 	}
 	for column := range r.outputs {
@@ -263,19 +267,19 @@ func (r *statementScalar) evalOutputRow(
 ) error {
 	r.resetEvalArena()
 	outputCharge := int64(0)
-	if err := r.evalNodes(result, row, r.predicateNodes, endNode, &r.evalArena,
+	if err := r.evalNodes(result, row, r.predicateNodes, endNode, &r.state.EvalArena,
 		budget, intermediate, &outputCharge, cancel); err != nil {
 		intermediate.release(outputCharge)
 		return err
 	}
-	r.outputValues = resize(r.outputValues, len(r.outputs))
+	r.state.OutputValues = resize(r.state.OutputValues, len(r.outputs))
 	for i, root := range r.outputs {
-		cell := r.resultCell(r.values[root], &r.resultArena)
+		cell := r.resultCell(r.state.Values[root], &r.resultArena)
 		if err := result.admitResultCell(cell); err != nil {
 			intermediate.release(outputCharge)
 			return err
 		}
-		r.outputValues[i].cell = cell
+		r.state.OutputValues[i].Cell = toQCell(cell)
 	}
 	intermediate.release(outputCharge)
 	return nil
@@ -322,7 +326,7 @@ func (r *statementScalar) executeOrdered(
 		r.resetEvalArena()
 		predicateCharge := int64(0)
 		if err := r.evalNodes(
-			result, row, 0, r.predicateNodes, &r.evalArena,
+			result, row, 0, r.predicateNodes, &r.state.EvalArena,
 			&exec.Workspace.aggregateBudget, &frame.intermediate, &predicateCharge,
 			options.Cancel,
 		); err != nil {
@@ -339,7 +343,7 @@ func (r *statementScalar) executeOrdered(
 			havingCharge := int64(0)
 			if err := r.evalNodes(
 				result, row, ordered.projectionEnd, ordered.havingEnd,
-				&r.evalArena, &exec.Workspace.aggregateBudget, &frame.intermediate,
+				&r.state.EvalArena, &exec.Workspace.aggregateBudget, &frame.intermediate,
 				&havingCharge, options.Cancel,
 			); err != nil {
 				frame.intermediate.release(havingCharge)
@@ -369,14 +373,14 @@ func (r *statementScalar) executeOrdered(
 				r.resetEvalArena()
 				temporaryCharge := int64(0)
 				if err := r.evalNodes(
-					result, row, int(term.start), int(term.end), &r.evalArena,
+					result, row, int(term.start), int(term.end), &r.state.EvalArena,
 					&exec.Workspace.aggregateBudget, &frame.intermediate, &temporaryCharge,
 					options.Cancel,
 				); err != nil {
 					frame.intermediate.release(temporaryCharge)
 					return Cursor{}, err
 				}
-				value := r.values[term.root].value
+				value := fromSScalar(r.state.Values[term.root].Value)
 				ownedBytes := scalarOwnedBytes(value)
 				if err := frame.intermediate.reserve("scalar ORDER BY values", ownedBytes); err != nil {
 					frame.intermediate.release(temporaryCharge)
@@ -483,7 +487,7 @@ func (r *statementScalar) executeOrdered(
 		}
 		base := outRow * len(r.outputs)
 		for column := range r.outputs {
-			ordered.cells[base+column] = r.outputValues[column].cell
+			ordered.cells[base+column] = fromQCell(r.state.OutputValues[column].Cell)
 		}
 	}
 

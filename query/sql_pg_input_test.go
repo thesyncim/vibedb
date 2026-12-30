@@ -35,12 +35,13 @@ func BenchmarkPGInputValidation(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var r statementScalar
-			r.values = []statementScalarValue{{value: scalar{kind: kindString, sval: tc.text}}, {value: scalar{kind: kindString, sval: tc.target}}}
-			node := statementScalarNode{funcName: tc.fn, funcArgs: []int32{0, 1}}
+			r.ensureState()
+			r.state.Values = []statementScalarValue{{Value: toSScalar(scalar{kind: kindString, sval: tc.text})}, {Value: toSScalar(scalar{kind: kindString, sval: tc.target})}}
+			node := statementScalarNode{FuncName: tc.fn, FuncArgs: []int32{0, 1}}
 			b.ReportAllocs()
 			for b.Loop() {
 				got, err := r.evalFunc(&node, nil, nil, nil, nil)
-				if err != nil || got.value.kind != kindBool || got.value.bval != tc.valid {
+				if err != nil || got.Value.Kind != kindBool || got.Value.BVal != tc.valid {
 					b.Fatal(got, err)
 				}
 			}

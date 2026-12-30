@@ -210,11 +210,11 @@ func (r *setSQLValuesRunner) applyTypedColumn(expr *sqlast.SetExpr, column int, 
 			if target != sqlast.ScalarCastBoolean {
 				return fmt.Errorf("query: VALUES typed column has unsupported target %d: %w", target, ErrSetTreePlan)
 			}
-			cast, err := castScalarBoolean(value.Pos, statementScalarValue{value: classifyLiteral(prepared.literal)})
+			cast, err := castScalarBoolean(value.Pos, statementScalarValue{Value: toSScalar(classifyLiteral(prepared.literal))})
 			if err != nil {
 				return err
 			}
-			prepared.literal = literal{kind: kindBool, bval: cast.value.bval}
+			prepared.literal = literal{kind: kindBool, bval: cast.Value.BVal}
 		case sqlast.OperandBool:
 			if targetType != TypeBool {
 				return &ScalarTypeError{Pos: value.Pos, Operation: "VALUES common type", Left: targetType, Right: TypeBool}
@@ -434,16 +434,16 @@ func (r *setSQLValuesRunner) resolveValue(
 		if value.ordinal >= 0 && value.ordinal < len(r.parameterCasts) &&
 			r.parameterCasts[value.ordinal].active {
 			metadata := r.parameterCasts[value.ordinal]
-			left := statementScalarValue{value: classifyLiteral(literalValue)}
+			left := statementScalarValue{Value: toSScalar(classifyLiteral(literalValue))}
 			switch metadata.target {
 			case sqlast.ScalarCastText:
-				return cellFromScalar(castScalarText(left).value), nil
+				return cellFromScalar(fromSScalar(castScalarText(left).Value)), nil
 			case sqlast.ScalarCastBoolean:
 				cast, castErr := castScalarBoolean(metadata.pos, left)
 				if castErr != nil {
 					return Cell{}, castErr
 				}
-				return cellFromScalar(cast.value), nil
+				return cellFromScalar(fromSScalar(cast.Value)), nil
 			default:
 				return Cell{}, fmt.Errorf(
 					"query: invalid VALUES parameter cast target %d", metadata.target,
