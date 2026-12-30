@@ -282,8 +282,13 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	sc.cSc.stripeValidationBytes = 0
 
 	// Eligible inner equi-JOINs (ungrouped COUNT(*), single-column COUNT(col),
-	// or grouped on the join key with COUNT(*)/COUNT(key)) build selected key
-	// frequencies once and emit zero pairs.
+	// grouped on the join key, or weighted fact-side GROUP BY + measures) build
+	// selected key frequencies once and emit zero pairs. If probing declines
+	// (e.g. non-dict EncDeltaFOR fact keys or overflow), reset and fall through
+	// to buildDimensions / runInt64HashJoin / probe.
+	var stats CompressedExecStats
+	var err error
+	var buildValidations, buildValidationBytes uint64
 	usedFreq := false
 	if spec.JoinMode == columnbatch.JoinInner && join.freqEligible {
 		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
@@ -291,9 +296,27 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			return joinFailure(ferr)
 		}
 		if okFreq {
-			usedFreq = true
 			if join.coord.freq.keyCount() == 0 {
 				return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+			}
+			buildValidations = sc.cSc.stripeValidations
+			buildValidationBytes = sc.cSc.stripeValidationBytes
+			join.prepareWorkers(sc)
+			switch {
+			case join.freqWeighted:
+				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqWeighted)
+			case join.freqGrouped:
+				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqGrouped)
+			default:
+				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreq)
+			}
+			if err == nil {
+				usedFreq = true
+			} else if errors.Is(err, errColumnarNeedFallback) {
+				join.coord.freq.reset()
+				err = nil
+			} else {
+				return joinFailure(err)
 			}
 		}
 	}
@@ -310,25 +333,13 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		if spec.JoinMode != columnbatch.JoinInner {
 			return Cursor{}, false, nil
 		}
-	}
-	buildValidations := sc.cSc.stripeValidations
-	buildValidationBytes := sc.cSc.stripeValidationBytes
-
-	join.prepareWorkers(sc)
-	var stats CompressedExecStats
-	var err error
-	switch {
-	case usedFreq && join.freqWeighted:
-		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqWeighted)
-	case usedFreq && join.freqGrouped:
-		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqGrouped)
-	case usedFreq:
-		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreq)
-	default:
+		buildValidations = sc.cSc.stripeValidations
+		buildValidationBytes = sc.cSc.stripeValidationBytes
+		join.prepareWorkers(sc)
 		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
-	}
-	if err != nil {
-		return joinFailure(err)
+		if err != nil {
+			return joinFailure(err)
+		}
 	}
 	if err := join.merge(e); err != nil {
 		return joinFailure(err)

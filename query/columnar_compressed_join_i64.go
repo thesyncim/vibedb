@@ -319,9 +319,21 @@ func (j *compressedJoin) tryProbeFORAgg(
 	return true, nil
 }
 
+func (j *compressedJoin) needsDimPayload() bool {
+	if j.spec.Grouped && j.spec.GroupSide == 1 {
+		return true
+	}
+	for _, out := range j.spec.Outputs {
+		if out.Kind != JoinOutputCountStar && out.Side == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cursor, bool, error) {
 	ap, hasAggPlan := j.matchI64HashAggPlan()
-	if !j.buildInt64DimIndexOpt(&sc.cSc, !hasAggPlan) {
+	if !j.buildInt64DimIndexOpt(&sc.cSc, !hasAggPlan && !j.needsDimPayload()) {
 		return Cursor{}, false, nil
 	}
 	if j.coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
@@ -462,7 +474,7 @@ func (j *compressedJoin) buildInt64DimIndexOpt(sc *CompressedExecScratch, allowB
 		}
 		dimMinU := uint64(coord.i64DimMin)
 		dimSpan := uint64(coord.i64DimMax) - dimMinU
-		if allowBitset && dimSpan <= maxI64BitsetSpan {
+		if allowBitset && !j.needsDimPayload() && dimSpan <= maxI64BitsetSpan {
 			words := int((dimSpan >> 6) + 1)
 			coord.i64Bitset = resize(coord.i64Bitset, words)
 			clear(coord.i64Bitset)
