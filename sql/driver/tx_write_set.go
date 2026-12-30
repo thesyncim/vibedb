@@ -7,8 +7,6 @@ import (
 	"github.com/thesyncim/vibedb-ext/txspill"
 )
 
-type txKeySpan = txspill.KeySpan
-
 const (
 	maxReusableMutations = txspill.MaxReusableMutations
 	maxReusableKeyBytes  = txspill.MaxReusableKeyBytes

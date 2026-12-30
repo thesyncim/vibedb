@@ -827,6 +827,287 @@ func BenchmarkMemoryDirectTopKAndFilteredGroupBy100k(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				var ok bool
+				var err error
+				dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+				if err != nil || !ok {
+					b.Fatalf("direct: ok=%v err=%v", ok, err)
+				}
+			}
+		})
+		b.Run(tc.name+"/StandardSQL", func(b *testing.B) {
+			var cur Cursor
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := p.QueryInto(ctx, nil, &cur); err != nil {
+					b.Fatal(err)
+				}
+				for cur.Next() {
+				}
+				_ = cur.Close()
+			}
+		})
+	}
+}
+
+func TestMemoryDirectExprAndMultiAggParity(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+
+	// Table with 80 distinct dictionary tags (>64 exercises OpBitsetSlot).
+	columnExec(t, s, "CREATE TABLE ex(id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, val BIGINT NOT NULL, tag TEXT NOT NULL)")
+	ins := runtimePrepare(t, s, "INSERT INTO ex(id,grp,val,tag) VALUES (?,?,?,?)")
+	rng := rand.New(rand.NewPCG(4242, 7777))
+	var rowArgs [4]any
+	for i := range 1000 {
+		rowArgs[0] = int64(i + 1)
+		rowArgs[1] = int64(i % 64)
+		rowArgs[2] = int64(rng.IntN(2000) - 500)
+		switch i % 8 {
+		case 0:
+			rowArgs[3] = "alpha"
+		case 1:
+			rowArgs[3] = "apricot"
+		case 2:
+			rowArgs[3] = "beta"
+		case 3:
+			rowArgs[3] = "gamma"
+		default:
+			rowArgs[3] = fmt.Sprintf("tag_%02d", i%80)
+		}
+		if _, err := ins.Exec(ctx, rowArgs[:]); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	i8 := []int32{pgDirectOIDInt8}
+	i8x4 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	i8x5 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	scanOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText}
+	aggAvgOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+		args []any
+	}{
+		{"DictEq", "SELECT id, grp, val, tag FROM ex WHERE tag = 'alpha'", scanOIDs, nil},
+		{"DictNe", "SELECT id, grp, val, tag FROM ex WHERE tag != 'alpha'", scanOIDs, nil},
+		{"DictLt", "SELECT id, grp, val, tag FROM ex WHERE tag < 'gamma'", scanOIDs, nil},
+		{"DictLe", "SELECT id, grp, val, tag FROM ex WHERE tag <= 'beta'", scanOIDs, nil},
+		{"DictGt", "SELECT id, grp, val, tag FROM ex WHERE tag > 'tag_70'", scanOIDs, nil},
+		{"DictGe", "SELECT id, grp, val, tag FROM ex WHERE tag >= 'tag_75'", scanOIDs, nil},
+		{"DictIn_Small", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag IN ('alpha', 'beta')", i8x4, nil},
+		{"DictNotIn_Small", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag NOT IN ('alpha', 'beta')", i8x4, nil},
+		{"DictIn_BitsetSlot", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag IN ('alpha', 'tag_05', 'tag_65', 'tag_72', 'tag_79')", i8x4, nil},
+		{"DictLike_Prefix", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag LIKE 'a%'", i8x4, nil},
+		{"DictLike_Mid", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag LIKE '%_7%'", i8x4, nil},
+		{"DictLike_Underscore", "SELECT COUNT(*) FROM ex WHERE tag LIKE 'b_ta'", i8, nil},
+		{"DictILike", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag ILIKE 'AL%'", i8x4, nil},
+		{"DictNotLike", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag NOT LIKE 'tag_%'", i8x4, nil},
+		{"DictAbsent_Eq_Agg", "SELECT COUNT(*) FROM ex WHERE tag = 'nonexistent'", i8, nil},
+		{"DictAbsent_Eq_Scan", "SELECT id, grp, val, tag FROM ex WHERE tag = 'nonexistent'", scanOIDs, nil},
+		{"DictAbsent_Ne_Agg", "SELECT COUNT(*) FROM ex WHERE tag != 'nonexistent'", i8, nil},
+		{"DictAbsent_Ne_Scan", "SELECT id, grp, val, tag FROM ex WHERE tag != 'nonexistent'", scanOIDs, nil},
+		{"DictAll_Like", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag LIKE '%'", i8x4, nil},
+		{"Dict_TopK", "SELECT id, grp, val, tag FROM ex WHERE tag LIKE 'a%' OR tag = 'tag_75' ORDER BY val DESC LIMIT 15", scanOIDs, nil},
+		{"IntIn_Dense", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE grp IN (1, 2, 5, 10, 40)", i8x4, nil},
+		{"IntNotIn_Dense", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE grp NOT IN (1, 2, 5, 10)", i8x4, nil},
+		{"IntIn_Sparse", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE id IN (1, 100, 500, 1000)", i8x4, nil},
+		{"IntNotIn_Sparse", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE id NOT IN (1, 100, 500, 1000)", i8x4, nil},
+		{"ColToCol_Cmp", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE val > grp", i8x4, nil},
+		{"ArithWhere", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE val * 2 - grp > 500", i8x4, nil},
+		{"ComputedAggs", "SELECT SUM(val * 2 + grp), MIN(val - grp), MAX(val * 3), AVG(val + 1) FROM ex WHERE grp >= 5", aggAvgOIDs, nil},
+		{"MultiCol_MultiAgg", "SELECT COUNT(*), SUM(val), SUM(grp), MIN(val), MAX(grp) FROM ex WHERE tag LIKE 'a%' OR tag = 'tag_70'", i8x5, nil},
+		{"Param_Reuse_Int", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE grp >= $1 AND val > $2", i8x4, []any{int64(10), int64(0)}},
+		{"Param_Reuse_Text", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag = $1", i8x4, []any{"alpha"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer func() { _ = p.Close() }()
+			wantBytes, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, nil, tc.args)
+			gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, tc.oids, nil, tc.args, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3(%s): handled=%v rows=%d/%d err=%v", tc.name, handled, gotRows, wantRows, err)
+			}
+			if !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("%s byte mismatch (got %dB want %dB)", tc.name, len(gotBytes), len(wantBytes))
+			}
+		})
+	}
+
+	// Filtered GROUP BY with dictionary predicate (order-independent row set check).
+	t.Run("DictIn_FilteredGroupBy", func(t *testing.T) {
+		p := runtimePrepare(t, s, "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag IN ('alpha', 'beta', 'tag_70', 'tag_75') GROUP BY grp")
+		defer func() { _ = p.Close() }()
+		wantBytes, wantRows := encodeStandardQueryPGv3(t, p, i8x5, nil, nil)
+		gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, i8x5, nil, nil, nil)
+		if err != nil || !handled || gotRows != wantRows {
+			t.Fatalf("handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+		}
+		wantSet, gotSet := map[string]int{}, map[string]int{}
+		for _, r := range parsePGv3DataRowSet(t, wantBytes) {
+			wantSet[r]++
+		}
+		for _, r := range parsePGv3DataRowSet(t, gotBytes) {
+			gotSet[r]++
+		}
+		if len(wantSet) != len(gotSet) {
+			t.Fatalf("group count mismatch: got=%d want=%d", len(gotSet), len(wantSet))
+		}
+		for k, wv := range wantSet {
+			if gotSet[k] != wv {
+				t.Fatalf("group mismatch %q: got=%d want=%d", k, gotSet[k], wv)
+			}
+		}
+	})
+
+	// Fail-closed: IN/NOT IN with NULL must bypass fast path cleanly.
+	for _, sql := range []string{
+		"SELECT COUNT(*) FROM ex WHERE grp IN (1, NULL)",
+		"SELECT COUNT(*) FROM ex WHERE grp NOT IN (1, NULL)",
+	} {
+		p := runtimePrepare(t, s, sql)
+		_, _, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, i8, nil, nil, nil)
+		_ = p.Close()
+		if err != nil || handled {
+			t.Fatalf("expected fail-closed for %q, got handled=%v err=%v", sql, handled, err)
+		}
+	}
+
+	// Fail-closed: interval-proven int64 overflow must bypass fast path cleanly.
+	columnExec(t, s, "CREATE TABLE big(id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
+	insBig := runtimePrepare(t, s, "INSERT INTO big(id,val) VALUES (?,?)")
+	if _, err := insBig.Exec(ctx, []any{int64(1), int64(1_000_000_000_000)}); err != nil {
+		t.Fatal(err)
+	}
+	pBig := runtimePrepare(t, s, "SELECT SUM(val * val) FROM big")
+	_, _, handled, err := pBig.WriteMemoryDirectPGv3(ctx, nil, i8, nil, nil, nil)
+	_ = pBig.Close()
+	if err != nil || handled {
+		t.Fatalf("expected overflow fail-closed, got handled=%v err=%v", handled, err)
+	}
+
+	// Parameterized $1 reuse across varying int & string args at 0 allocs/op warm.
+	pParamInt := runtimePrepare(t, s, "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE grp >= $1 AND val > $2")
+	defer func() { _ = pParamInt.Close() }()
+	pParamTxt := runtimePrepare(t, s, "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag = $1")
+	defer func() { _ = pParamTxt.Close() }()
+	dst := make([]byte, 0, 16384)
+	argsI := []any{int64(5), int64(10)}
+	argsT := []any{"alpha"}
+	for _, tc := range []struct {
+		name string
+		p    *Prepared
+		oids []int32
+		args []any
+	}{
+		{"ParamInt_Warm", pParamInt, i8x4, argsI},
+		{"ParamText_Warm", pParamTxt, i8x4, argsT},
+	} {
+		for range 2 {
+			if _, _, ok, err := tc.p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, tc.args, nil); err != nil || !ok {
+				t.Fatalf("warmup %s: ok=%v err=%v", tc.name, ok, err)
+			}
+		}
+		allocs := testing.AllocsPerRun(20, func() {
+			var ok bool
+			var err error
+			dst, _, ok, err = tc.p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, tc.args, nil)
+			if err != nil || !ok {
+				t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
+		}
+	}
+	// Verify changing parameter values yields exact oracle output.
+	for _, a := range [][]any{{int64(20), int64(-100)}, {int64(50), int64(500)}} {
+		wantBytes, _ := encodeStandardQueryPGv3(t, pParamInt, i8x4, nil, a)
+		gotBytes, _, ok, err := pParamInt.WriteMemoryDirectPGv3(ctx, dst[:0], i8x4, nil, a, nil)
+		if err != nil || !ok || !bytes.Equal(gotBytes, wantBytes) {
+			t.Fatalf("param int %v mismatch: ok=%v err=%v", a, ok, err)
+		}
+	}
+	for _, a := range [][]any{{"beta"}, {"tag_77"}, {"missing"}} {
+		wantBytes, _ := encodeStandardQueryPGv3(t, pParamTxt, i8x4, nil, a)
+		gotBytes, _, ok, err := pParamTxt.WriteMemoryDirectPGv3(ctx, dst[:0], i8x4, nil, a, nil)
+		if err != nil || !ok || !bytes.Equal(gotBytes, wantBytes) {
+			t.Fatalf("param txt %v mismatch: ok=%v err=%v", a, ok, err)
+		}
+	}
+
+	// Warm 0 allocs/op gates for new Wave 5 paths.
+	allocCases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"DictLike_Agg", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag LIKE 'a%'", i8x4},
+		{"DictIn_BitsetSlot_Agg", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag IN ('alpha', 'tag_05', 'tag_65', 'tag_72', 'tag_79')", i8x4},
+		{"DictIn_FilteredGroupBy", "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM ex WHERE tag IN ('alpha', 'beta', 'tag_70') GROUP BY grp", i8x5},
+		{"ArithWhere_ComputedSum", "SELECT SUM(val * 2 + grp), MIN(val - grp), MAX(val * 3), AVG(val + 1) FROM ex WHERE val * 2 - grp > 100", aggAvgOIDs},
+		{"MultiCol_MultiAgg", "SELECT COUNT(*), SUM(val), SUM(grp), MIN(val), MAX(grp) FROM ex WHERE tag LIKE 'a%'", i8x5},
+	}
+	for _, tc := range allocCases {
+		p := runtimePrepare(t, s, tc.sql)
+		for range 2 {
+			if _, _, ok, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil); err != nil || !ok {
+				_ = p.Close()
+				t.Fatalf("warmup %s: ok=%v err=%v", tc.name, ok, err)
+			}
+		}
+		allocs := testing.AllocsPerRun(20, func() {
+			var ok bool
+			var err error
+			dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+			if err != nil || !ok {
+				t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+			}
+		})
+		_ = p.Close()
+		if allocs != 0 {
+			t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
+		}
+	}
+}
+
+func BenchmarkMemoryDirectExprAndMultiAgg100k(b *testing.B) {
+	ctx := b.Context()
+	s := NewMemorySession()
+	b.Cleanup(func() { _ = s.Close() })
+	rng := rand.New(rand.NewPCG(3131, 4242))
+	populateMemoryBenchTable(b, s, "exb", 100_000, rng)
+
+	i8x4 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	i8x5 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"DictLike_Agg", "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM exb WHERE tag LIKE 'a%'", i8x4},
+		{"DictIn_FilteredGroupBy", "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM exb WHERE tag IN ('alpha', 'beta', 'gamma') GROUP BY grp", i8x5},
+		{"ArithWhere_ComputedSum", "SELECT SUM(val * 2 + grp) FROM exb WHERE val * 2 - grp > 500", []int32{pgDirectOIDInt8}},
+		{"MultiCol_MultiAgg", "SELECT COUNT(*), SUM(val), SUM(grp), MIN(val), MAX(grp) FROM exb WHERE tag LIKE 'a%'", i8x5},
+	}
+	dst := make([]byte, 0, 64*1024)
+	for _, tc := range cases {
+		p := runtimePrepare(b, s, tc.sql)
+		b.Cleanup(func() { _ = p.Close() })
+		b.Run(tc.name+"/WriteMemoryDirectPGv3", func(b *testing.B) {
+			if _, _, ok, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil); err != nil || !ok {
+				b.Fatalf("warmup: ok=%v err=%v", ok, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var ok bool
+				var err error
 				dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
 				if err != nil || !ok {
 					b.Fatalf("direct: ok=%v err=%v", ok, err)

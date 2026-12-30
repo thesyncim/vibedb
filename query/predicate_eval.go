@@ -610,6 +610,11 @@ func validateLikePattern(pattern string) error {
 // resumes at the first literal after the wildcard. Pattern and input are UTF-8
 // strings, so '_' and escaped literals operate on Unicode code points rather
 // than bytes.
+// MatchLike evaluates SQL LIKE/ILIKE pattern matching without per-row allocations.
+func MatchLike(pattern, text string, insensitive bool) bool {
+	return likeMatch(pattern, text, insensitive)
+}
+
 func likeMatch(pattern, text string, insensitive bool) bool {
 	pi, ti := 0, 0
 	star, starText := -1, -1
