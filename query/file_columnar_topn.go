@@ -475,97 +475,157 @@ var vcsbTopKCache struct {
 	m  map[vcsbTopKKey]*exprjit.DynamicTopKExecutor
 }
 
-func evalVCSBTopKI64(k int, minMode bool, scoreProg *exprjit.Program, in *exprjit.EvalInput, outIdx []int32, outScore []int64) (int, bool) {
+func getVCSBTopKExecutor(k int, minMode bool) *exprjit.DynamicTopKExecutor {
 	key := vcsbTopKKey{k: k, minMode: minMode}
 	vcsbTopKCache.mu.RLock()
 	ex := vcsbTopKCache.m[key]
-	if ex != nil {
-		nWin, _, err := ex.EvalTopKI64(scoreProg, in, outIdx, outScore)
-		vcsbTopKCache.mu.RUnlock()
-		return nWin, err == nil
-	}
 	vcsbTopKCache.mu.RUnlock()
-	vcsbTopKCache.mu.Lock()
-	if ex = vcsbTopKCache.m[key]; ex == nil {
-		var err error
-		if ex, err = exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
-			K: k, MinMode: minMode, Cache: getVCSBInstantJIT().cache,
-		}); err != nil {
-			vcsbTopKCache.mu.Unlock()
-			return 0, false
-		}
-		if vcsbTopKCache.m == nil {
-			vcsbTopKCache.m = make(map[vcsbTopKKey]*exprjit.DynamicTopKExecutor, 8)
-		}
-		if len(vcsbTopKCache.m) >= 16 {
-			for ok, old := range vcsbTopKCache.m {
-				_ = old.Close()
-				delete(vcsbTopKCache.m, ok)
-				break
-			}
-		}
-		vcsbTopKCache.m[key] = ex
+	if ex != nil {
+		return ex
 	}
-	nWin, _, err := ex.EvalTopKI64(scoreProg, in, outIdx, outScore)
-	vcsbTopKCache.mu.Unlock()
-	return nWin, err == nil
+	vcsbTopKCache.mu.Lock()
+	defer vcsbTopKCache.mu.Unlock()
+	if ex = vcsbTopKCache.m[key]; ex != nil {
+		return ex
+	}
+	var err error
+	if ex, err = exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+		K: k, MinMode: minMode, Cache: getVCSBInstantJIT().cache,
+	}); err != nil {
+		return nil
+	}
+	if vcsbTopKCache.m == nil {
+		vcsbTopKCache.m = make(map[vcsbTopKKey]*exprjit.DynamicTopKExecutor, 8)
+	}
+	if len(vcsbTopKCache.m) >= 64 {
+		for ok := range vcsbTopKCache.m {
+			delete(vcsbTopKCache.m, ok)
+			break
+		}
+	}
+	vcsbTopKCache.m[key] = ex
+	return ex
+}
+
+func sortTopKWinners[T cmp.Ordered](idxs []int32, scores []T, desc bool) {
+	for i := 1; i < len(idxs); i++ {
+		iv, sv, j := idxs[i], scores[i], i-1
+		for j >= 0 && ((desc && sv > scores[j]) || (!desc && sv < scores[j]) || (sv == scores[j] && iv < idxs[j])) {
+			idxs[j+1], scores[j+1] = idxs[j], scores[j]
+			j--
+		}
+		idxs[j+1], scores[j+1] = iv, sv
+	}
 }
 
 func (p *plan) tryRunFileColumnarTopNJIT(
 	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats,
 ) (bool, error) {
 	k := p.limit
-	if p.where != nil || len(p.order) != 1 || k < 1 || k > 1024 ||
-		snapshot.Len() < 1024 || snapshot.Len() > vcsbCacheMaxRows || len(projCols) == 0 || len(projCols) > 4 {
+	if len(p.order) != 1 || k < 1 || k > 1024 ||
+		snapshot.Len() < 1024 || snapshot.Len() > vcsbCacheMaxRows || len(projCols) == 0 || len(projCols) > 8 {
 		return false, nil
 	}
 	oSlot := sc.valToBatch[p.order[0].value]
 	if oSlot < 0 || oSlot >= len(projCols) {
 		return false, nil
 	}
-	var cols [4]*vcsbCachedCol
+	var cols [8]*vcsbCachedCol
 	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, projCols, cols[:len(projCols)])
-	if !hit || cols[oSlot].hasNulls {
-		if hit {
-			releaseVCSBCols(cols[:len(projCols)])
-		}
+	if !hit {
 		return false, nil
 	}
 	defer releaseVCSBCols(cols[:len(projCols)])
-	desc := p.order[0].dir.descending()
-	nodes := [1]exprjit.Node{exprjit.ColRef(0)}
-	scoreProg := exprjit.Program{Nodes: nodes[:], NumCols: 1, FilterNode: -1, ValueNode: 0, Sink: exprjit.SinkTopKI64}
-	var in exprjit.EvalInput
-	in.RowCount = len(cols[oSlot].vals)
-	in.Cols[0] = cols[oSlot].vals
-	outIdx := make([]int32, k)
-	outScore := make([]int64, k)
-	nWin, ok := evalVCSBTopKI64(k, !desc, &scoreProg, &in, outIdx, outScore)
+	oCol := cols[oSlot]
+	if oCol.hasNulls || (oCol.colType != columnbatch.TypeInt64 && oCol.colType != columnbatch.TypeFloat64) ||
+		(oCol.colType == columnbatch.TypeFloat64 && oCol.hasNaN) {
+		return false, nil
+	}
+	s := vcsbJITPool.Get()
+	defer vcsbJITPool.Put(s)
+	nExpr := 0
+	if p.where != nil && !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nExpr) {
+		return false, nil
+	}
+	if slices.Index(s.slots[:nExpr], oSlot) < 0 {
+		if nExpr >= len(s.slots) {
+			return false, nil
+		}
+		s.slots[nExpr] = oSlot
+		nExpr++
+	}
+	isF64 := oCol.colType == columnbatch.TypeFloat64
+	s.in.RowCount = len(oCol.vals)
+	if isF64 {
+		s.in.RowCount = len(oCol.f64)
+	}
+	for i := range nExpr {
+		sl := s.slots[i]
+		if sl < 0 || sl >= len(projCols) {
+			return false, nil
+		}
+		c := cols[sl]
+		if (c.colType != columnbatch.TypeInt64 && c.colType != columnbatch.TypeFloat64) ||
+			(c.colType == columnbatch.TypeFloat64 && c.hasNaN) {
+			return false, nil
+		}
+		s.types[i] = c.colType
+		if c.colType == columnbatch.TypeFloat64 {
+			s.in.F64Cols[i] = c.f64
+		} else {
+			s.in.Cols[i] = c.vals
+		}
+		if c.hasNulls {
+			s.in.ColNulls[i] = c.nulls
+		}
+	}
+	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nExpr], s.types[:nExpr], nExpr, s.nodesBuf[:], &s.in)
+	filtNode := -1
+	if p.where != nil {
+		fn, ok := b.lower(p.where)
+		if !ok {
+			return false, nil
+		}
+		filtNode = int(fn)
+	}
+	oNode, _, ok := b.colRef(p.order[0].value)
 	if !ok {
 		return false, nil
 	}
-	type winPair struct {
-		score int64
-		row   int32
+	sink := exprjit.SinkTopKI64
+	if isF64 {
+		sink = exprjit.SinkTopKF64
 	}
-	winners := make([]winPair, nWin)
-	for i := range nWin {
-		winners[i] = winPair{score: outScore[i], row: outIdx[i]}
+	desc := p.order[0].dir.descending()
+	ex := getVCSBTopKExecutor(k, !desc)
+	if ex == nil {
+		return false, nil
 	}
-	slices.SortFunc(winners, func(a, b winPair) int {
-		c := cmp.Compare(a.score, b.score)
-		if desc {
-			c = -c
+	scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), Sink: sink, FloatMode: exprjit.FloatStrict}
+	sc.topKIdx = growKeepCap(sc.topKIdx, k)
+	outIdx := sc.topKIdx[:k]
+	var nWin int
+	var err error
+	if isF64 {
+		sc.topKF64 = growKeepCap(sc.topKF64, k)
+		nWin, _, err = ex.EvalTopKF64(&scoreProg, &s.in, outIdx, sc.topKF64[:k])
+		if err != nil {
+			return false, nil
 		}
-		if c != 0 {
-			return c
+		sortTopKWinners(outIdx[:nWin], sc.topKF64[:nWin], desc)
+	} else {
+		sc.topKI64 = growKeepCap(sc.topKI64, k)
+		nWin, _, err = ex.EvalTopKI64(&scoreProg, &s.in, outIdx, sc.topKI64[:k])
+		if err != nil {
+			return false, nil
 		}
-		return cmp.Compare(a.row, b.row)
-	})
+		sortTopKWinners(outIdx[:nWin], sc.topKI64[:nWin], desc)
+	}
 	r := &e.Result
 	if err := r.prepare(p, nWin); err != nil {
 		return true, err
 	}
+	winners := outIdx[:nWin]
 	for ci, pc := range p.columns {
 		slot := sc.valToBatch[pc.value]
 		cells := r.Columns[ci].Cells
@@ -576,18 +636,29 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 			continue
 		}
 		c := cols[slot]
-		for rowOut, w := range winners {
-			ri := int(w.row)
+		for rowOut, wi := range winners {
+			ri := int(wi)
 			if c.hasNulls && (c.nulls[ri>>6]&(1<<uint(ri&63))) != 0 {
 				cells[rowOut] = nullCell()
-			} else {
+				continue
+			}
+			switch c.colType {
+			case columnbatch.TypeInt64:
 				cells[rowOut] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.vals[ri])}
+			case columnbatch.TypeFloat64:
+				cells[rowOut] = Cell{kind: TypeNumber, word: math.Float64bits(c.f64[ri])}
+			case columnbatch.TypeBytes:
+				raw, okB := exprjit.ViewBytes(c.strViews[ri], c.strArena)
+				if !okB {
+					return false, nil
+				}
+				cells[rowOut] = Cell{kind: TypeString, text: byteview.String(r.fileData.appendBytes(raw))}
 			}
 		}
 	}
 	r.RowCount = nWin
 	stats.ProjectedRows = uint64(nWin)
-	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(in.RowCount), batches, peakRows)
+	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(s.in.RowCount), batches, peakRows)
 	return true, nil
 }
 

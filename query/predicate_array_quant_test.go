@@ -4,9 +4,41 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/document"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
 )
+
+func evalArrayQuant(root vibejson.Node, left scalar, op Op, isAll bool) bool {
+	if root.Kind() != document.Array {
+		return false
+	}
+	it, ok := root.ArrayIter()
+	if !ok {
+		return isAll
+	}
+	var scratch []byte
+	for {
+		el, hasNext := it.Next()
+		if !hasNext {
+			return isAll
+		}
+		right, ok := decodeArrayElemScalar(el, &scratch)
+		if !ok {
+			if isAll {
+				return false
+			}
+			continue
+		}
+		matched := evalCmp(left, op, right)
+		if isAll && !matched {
+			return false
+		}
+		if !isAll && matched {
+			return true
+		}
+	}
+}
 
 func TestEvalArrayQuantZeroAlloc(t *testing.T) {
 	parsed, err := vibejson.ParseOptions(

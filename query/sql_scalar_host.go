@@ -793,25 +793,6 @@ func requireInt64Arg(name string, v statementScalarValue) (int64, error) {
 	return 0, &ScalarTypeError{Operation: name, Left: TypeNumber, Right: TypeNumber}
 }
 
-func requireNumberArg(name string, v statementScalarValue) (float64, error) {
-	if v.Direct || v.Exact {
-		if n, ok := v.Cell.Int64(); ok {
-			return float64(n), nil
-		}
-	}
-	if v.Value.Kind != kindNumber {
-		return 0, &ScalarTypeError{Operation: name, Left: valueTypeOfScalar(fromSScalar(v.Value)), Right: TypeNumber}
-	}
-	if v.Value.IsInt {
-		return float64(v.Value.IVal), nil
-	}
-	f, err := strconv.ParseFloat(byteview.String(v.Value.Num), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, sqlscalar.ErrScalarNumericRange
-	}
-	return f, nil
-}
-
 func growScalarArena(arena *[]byte, additional int) {
 	if additional <= 0 || cap(*arena)-len(*arena) >= additional {
 		return
@@ -879,32 +860,6 @@ func castScalarArray(pos int, value statementScalarValue, arena *[]byte, interme
 	return out, mapWindowErr(err)
 }
 
-func evalJSONBConcat(left, right statementScalarValue, arena *[]byte, intermediate *intermediateBudget, charge *int64) (statementScalarValue, error) {
-	var qi qcell.IntermediateBudget
-	var qCharge int64
-	out, err := sqlscalar.EvalJSONBConcat(left, right, arena, bindQIntBudget(&qi, intermediate), &qCharge)
-	if qCharge != 0 && intermediate != nil {
-		if rErr := intermediate.reserve("scalar jsonb concat", qCharge); rErr != nil {
-			return statementScalarValue{}, rErr
-		}
-		*charge = saturatedBytes(*charge, qCharge)
-	}
-	return out, mapWindowErr(err)
-}
-
-func evalJSONBDelete(pos int, left, right statementScalarValue, arena *[]byte, intermediate *intermediateBudget, charge *int64) (statementScalarValue, error) {
-	var qi qcell.IntermediateBudget
-	var qCharge int64
-	out, err := sqlscalar.EvalJSONBDelete(pos, left, right, arena, bindQIntBudget(&qi, intermediate), &qCharge)
-	if qCharge != 0 && intermediate != nil {
-		if rErr := intermediate.reserve("scalar jsonb delete", qCharge); rErr != nil {
-			return statementScalarValue{}, rErr
-		}
-		*charge = saturatedBytes(*charge, qCharge)
-	}
-	return out, mapWindowErr(err)
-}
-
 func regexFlags(insensitive bool) string {
 	if insensitive {
 		return "i"
@@ -918,46 +873,6 @@ func cachedPGRegexp(pat, flags string) (*regexp.Regexp, error) {
 		return nil, err
 	}
 	return cr.Regexp(), nil
-}
-
-func appendRegexpReplace(arena *[]byte, cr *compiledPGRegexp, src, repl string, global bool, intermediate *intermediateBudget, charge *int64, cancel *CancelFlag) (string, error) {
-	var qi qcell.IntermediateBudget
-	var qc qcell.CancelFlag
-	var qCharge int64
-	out, err := sqlscalar.AppendRegexpReplace(arena, cr, src, repl, global, bindQIntBudget(&qi, intermediate), &qCharge, bindQCancel(&qc, cancel))
-	if qCharge != 0 && intermediate != nil {
-		if rErr := intermediate.reserve("scalar regexp_replace", qCharge); rErr != nil {
-			return "", rErr
-		}
-		*charge = saturatedBytes(*charge, qCharge)
-	}
-	return out, mapWindowErr(err)
-}
-
-func appendLower(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
-	var qi qcell.IntermediateBudget
-	var qCharge int64
-	out, err := sqlscalar.AppendLower(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
-	if qCharge != 0 && intermediate != nil {
-		if rErr := intermediate.reserve("scalar lower", qCharge); rErr != nil {
-			return "", rErr
-		}
-		*charge = saturatedBytes(*charge, qCharge)
-	}
-	return out, mapWindowErr(err)
-}
-
-func appendUpper(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
-	var qi qcell.IntermediateBudget
-	var qCharge int64
-	out, err := sqlscalar.AppendUpper(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
-	if qCharge != 0 && intermediate != nil {
-		if rErr := intermediate.reserve("scalar upper", qCharge); rErr != nil {
-			return "", rErr
-		}
-		*charge = saturatedBytes(*charge, qCharge)
-	}
-	return out, mapWindowErr(err)
 }
 
 func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {

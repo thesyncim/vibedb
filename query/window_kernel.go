@@ -191,18 +191,6 @@ func fromQCell(c qcell.Cell) Cell {
 	}
 }
 
-func (input *relationSpool) compareWindowOrderCells(left, right spoolCell, key windowOrderKey) int {
-	return windowkernel.CompareOrderValues(
-		toQScalar(input.scalarOf(left)),
-		toQScalar(input.scalarOf(right)),
-		windowkernel.OrderKey{
-			Column:     key.column,
-			Descending: key.descending,
-			Nulls:      key.nulls,
-		},
-	)
-}
-
 func mapWindowErr(err error) error {
 	if err == nil {
 		return nil

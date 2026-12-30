@@ -52,7 +52,7 @@ type columnarDenseInt64GroupSpec struct {
 }
 
 func (p *plan) matchColumnarDenseInt64Group() (columnarDenseInt64GroupSpec, bool) {
-	if p == nil || !p.grouped || p.where != nil || len(p.groupCols) != 1 ||
+	if p == nil || !p.grouped || len(p.groupCols) != 1 ||
 		len(p.groupPostOrder) != 0 || len(p.columns) == 0 {
 		return columnarDenseInt64GroupSpec{}, false
 	}
@@ -267,8 +267,42 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 	if vCol != gCol {
 		defer vCol.release()
 	}
-	if gCol.hasNulls || (needVal && vCol.hasNulls) {
+	if gCol.colType != columnbatch.TypeInt64 || gCol.hasNulls ||
+		(needVal && (vCol.colType != columnbatch.TypeInt64 || vCol.hasNulls)) {
 		return false, nil
+	}
+	keys, vals := gCol.vals, gCol.vals
+	if needVal {
+		vals = vCol.vals
+	}
+	if p.where != nil {
+		cnt, ok := evalVCSBCachedWhereIndices(p, snapshot, projCols, sc, len(gCol.vals))
+		if !ok {
+			return false, nil
+		}
+		if cnt == 0 {
+			if err := e.Result.prepare(p, 0); err != nil {
+				return true, err
+			}
+			e.finishFileColumnarStats(stats, 1, len(projCols), uint64(len(gCol.vals)), batches, peakRows)
+			return true, nil
+		}
+		idxs := sc.strSelIdx[:cnt]
+		sc.gatherKeys = growKeepCap(sc.gatherKeys, cnt)
+		gk := sc.gatherKeys[:cnt]
+		if needVal {
+			sc.gatherVals = growKeepCap(sc.gatherVals, cnt)
+			gv := sc.gatherVals[:cnt]
+			for i, r := range idxs {
+				gk[i], gv[i] = gCol.vals[r], vCol.vals[r]
+			}
+			keys, vals = gk, gv
+		} else {
+			for i, r := range idxs {
+				gk[i] = gCol.vals[r]
+			}
+			keys, vals = gk, gk
+		}
 	}
 
 	if !spec.hasMinMax && !spec.hasAvg {
@@ -276,9 +310,9 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 		d.reset()
 		var okAcc bool
 		if !spec.hasSum || vCol.safeSum {
-			okAcc = d.accumulateSafe(gCol.vals, vCol.vals, spec.hasSum)
+			okAcc = d.accumulateSafe(keys, vals, spec.hasSum)
 		} else {
-			okAcc = d.accumulateChecked(gCol.vals, vCol.vals, spec.hasSum)
+			okAcc = d.accumulateChecked(keys, vals, spec.hasSum)
 		}
 		if okAcc {
 			err := p.emitColumnarDenseGroups(e, d, spec)
@@ -296,11 +330,7 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 	}
 	rx := vcsbRadixGroupPool.Get()
 	defer vcsbRadixGroupPool.Put(rx)
-	vals := gCol.vals
-	if needVal {
-		vals = vCol.vals
-	}
-	res, err := rx.Execute(gCol.vals, vals, nil, nil)
+	res, err := rx.Execute(keys, vals, nil, nil)
 	if err != nil {
 		return false, nil
 	}

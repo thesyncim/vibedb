@@ -2,11 +2,38 @@ package query
 
 import (
 	"bytes"
+	"github.com/thesyncim/vibedb-ext/qcell"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"strings"
 	"testing"
 	"unicode"
 )
+
+func appendLower(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
+	var qi qcell.IntermediateBudget
+	var qCharge int64
+	out, err := sqlscalar.AppendLower(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
+	if qCharge != 0 && intermediate != nil {
+		if rErr := intermediate.reserve("scalar lower", qCharge); rErr != nil {
+			return "", rErr
+		}
+		*charge = saturatedBytes(*charge, qCharge)
+	}
+	return out, mapWindowErr(err)
+}
+
+func appendUpper(arena *[]byte, s string, intermediate *intermediateBudget, charge *int64) (string, error) {
+	var qi qcell.IntermediateBudget
+	var qCharge int64
+	out, err := sqlscalar.AppendUpper(arena, s, bindQIntBudget(&qi, intermediate), &qCharge)
+	if qCharge != 0 && intermediate != nil {
+		if rErr := intermediate.reserve("scalar upper", qCharge); rErr != nil {
+			return "", rErr
+		}
+		*charge = saturatedBytes(*charge, qCharge)
+	}
+	return out, mapWindowErr(err)
+}
 
 func TestScalarFuncSWARASCIIParity(t *testing.T) {
 	inputs := []string{

@@ -553,37 +553,6 @@ func decodeArrayElemScalar(el vibejson.Node, scratch *[]byte) (scalar, bool) {
 	}
 }
 
-func evalArrayQuant(root vibejson.Node, left scalar, op Op, isAll bool) bool {
-	if root.Kind() != document.Array {
-		return false
-	}
-	it, ok := root.ArrayIter()
-	if !ok {
-		return isAll
-	}
-	var scratch []byte
-	for {
-		el, hasNext := it.Next()
-		if !hasNext {
-			return isAll
-		}
-		right, ok := decodeArrayElemScalar(el, &scratch)
-		if !ok {
-			if isAll {
-				return false
-			}
-			continue
-		}
-		matched := evalCmp(left, op, right)
-		if isAll && !matched {
-			return false
-		}
-		if !isAll && matched {
-			return true
-		}
-	}
-}
-
 // validateLikePattern checks the only malformed pattern this matcher cannot
 // interpret: a trailing escape. The default SQL LIKE escape is backslash; an
 // explicit ESCAPE clause is rejected by the SQL parser because this compact

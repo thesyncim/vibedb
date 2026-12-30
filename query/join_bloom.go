@@ -36,16 +36,6 @@ func (b *joinBloom) admits(hash uint64, pr *joinProbe) bool {
 	return ok
 }
 
-func (b *joinBloom) admitsBatch(hashes []uint64, admitted []bool, pr *joinProbe) int {
-	var t joinbloom.ProbeTallies
-	hits := b.filter.AdmitsBatch(hashes, admitted, &t)
-	if pr != nil {
-		pr.tested += t.Tested
-		pr.admitted += t.Admitted
-	}
-	return hits
-}
-
 func (b *joinBloom) selectAdmitted(hashes []uint64, dst []uint32, pr *joinProbe) []uint32 {
 	var t joinbloom.ProbeTallies
 	out := b.filter.SelectAdmitted(hashes, dst, &t)

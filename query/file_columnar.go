@@ -96,6 +96,12 @@ type fileColumnarScratch struct {
 	cWorkerScs      []*CompressedExecScratch
 	singleSnap      [1]*durable.Snapshot
 	sel16Buf        []uint16
+	strSelIdx       []uint32
+	topKIdx         []int32
+	topKI64         []int64
+	topKF64         []float64
+	gatherKeys      []int64
+	gatherVals      []int64
 	compressedStats CompressedExecStats
 	mergeWG         sync.WaitGroup
 	mergeOKs        [64]bool
@@ -134,6 +140,8 @@ func (s *fileColumnarScratch) release() {
 	s.cWorkerScs = nil
 	s.singleSnap[0] = nil
 	s.sel16Buf = nil
+	s.strSelIdx, s.topKIdx, s.topKI64, s.topKF64 = nil, nil, nil, nil
+	s.gatherKeys, s.gatherVals = nil, nil
 	s.compressedStats = CompressedExecStats{}
 	s.cachedNames = nil
 	s.fallbackSeg.Reset()

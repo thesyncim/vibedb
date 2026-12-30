@@ -2,10 +2,7 @@ package query
 
 import (
 	"bytes"
-	"cmp"
-	"math"
 
-	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -294,94 +291,6 @@ func packCompactDecimal(raw []byte) (int64, bool) {
 		m = -m
 	}
 	return (m << 4) | int64(scale), true
-}
-
-func compareScaledInt64(lm int64, ls int, rm int64, rs int) (int, bool) {
-	if ls == rs {
-		return cmp.Compare(lm, rm), true
-	}
-	if ls < rs {
-		p := compactDecPow10[rs-ls]
-		limit := math.MaxInt64 / p
-		if lm > limit || lm < -limit {
-			return 0, false
-		}
-		return cmp.Compare(lm*p, rm), true
-	}
-	p := compactDecPow10[ls-rs]
-	limit := math.MaxInt64 / p
-	if rm > limit || rm < -limit {
-		return 0, false
-	}
-	return cmp.Compare(lm, rm*p), true
-}
-
-func (s *relationSpool) stringBytesOf(c spoolCell) []byte {
-	if c.flags&spoolFlagSameSval != 0 && c.rawLen >= 2 {
-		raw := s.sliceAt(c.slabID, c.rawOff, c.rawLen)
-		return raw[1 : len(raw)-1]
-	}
-	if c.ival >= 0 {
-		sp := s.extStrings[c.ival]
-		return s.sliceAt(sp.slabID, sp.off, sp.length)
-	}
-	return nil
-}
-
-func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolCell) int {
-	if (lc.flags|rc.flags)&spoolFlagExternal != 0 {
-		return compareScalar(lo.scalarOf(lc), ro.scalarOf(rc))
-	}
-	lk, rk := lc.kind(), rc.kind()
-	if lk != rk {
-		return cmp.Compare(lk, rk)
-	}
-	switch lk {
-	case kindNull:
-		return 0
-	case kindBool:
-		lb, rb := lc.bval(), rc.bval()
-		if lb == rb {
-			return 0
-		}
-		if !lb {
-			return -1
-		}
-		return 1
-	case kindNumber:
-		const numFast = spoolFlagIsInt | spoolFlagCompactDec
-		lf, rf := lc.flags&numFast, rc.flags&numFast
-		if lf != 0 && rf != 0 {
-			if lf == rf && (lf == spoolFlagIsInt || (lc.ival&0x0f) == (rc.ival&0x0f)) {
-				return cmp.Compare(lc.ival, rc.ival)
-			}
-			var lm, rm int64
-			var ls, rs int
-			if lf&spoolFlagIsInt != 0 {
-				lm, ls = lc.ival, 0
-			} else {
-				lm, ls = lc.ival>>4, int(lc.ival&0x0f)
-			}
-			if rf&spoolFlagIsInt != 0 {
-				rm, rs = rc.ival, 0
-			} else {
-				rm, rs = rc.ival>>4, int(rc.ival&0x0f)
-			}
-			if c, ok := compareScaledInt64(lm, ls, rm, rs); ok {
-				return c
-			}
-		}
-		ls := lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen)
-		rs := ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen)
-		if bytes.Equal(ls, rs) {
-			return 0
-		}
-		return filterterm.CompareValidatedJSONNumbers(ls, rs)
-	case kindString:
-		return bytes.Compare(lo.stringBytesOf(lc), ro.stringBytesOf(rc))
-	default:
-		return bytes.Compare(lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen), ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen))
-	}
 }
 
 // ownedBytesOf returns the exact planned byte payload required to copy c into
