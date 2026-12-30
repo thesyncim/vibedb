@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
 	"github.com/thesyncim/vibecodec/primaryleaf"
 )
 
@@ -252,6 +253,7 @@ func appendUniquePatchGroup(groups []compactPrimaryStreamPatch, shape, hole uint
 }
 
 func (v *CompactPrimaryStripeView) hasUnreplannedVCC1(groups []compactPrimaryStreamPatch) bool {
+	rawDict := v.dict.rawTableDict()
 	for s := range v.shapeCount {
 		se, ok := v.shapeEntry(s)
 		if !ok {
@@ -259,12 +261,12 @@ func (v *CompactPrimaryStripeView) hasUnreplannedVCC1(groups []compactPrimaryStr
 		}
 		sr := se.streamRaw
 		for h := range se.template.holes {
-			st, adm := admittedCompactStreamWithDict(sr, v.dict)
+			st, adm := compactstream.AdmittedWithDict(sr, rawDict)
 			if !adm {
 				break
 			}
-			sr = sr[st.encoded:]
-			if st.kind != compactStreamCrossDelta && st.kind != compactStreamCrossFD {
+			sr = sr[st.Encoded():]
+			if st.Kind() != compactStreamCrossDelta && st.Kind() != compactStreamCrossFD {
 				continue
 			}
 			replanned := false
@@ -448,24 +450,25 @@ func (v *CompactPrimaryStripeView) expandVCC1PatchGroups(patch *compactPrimaryBu
 		}
 		var depOrRefMask uint16
 		sr := entry.streamRaw
+		rawDict := v.dict.rawTableDict()
 		for h := range entry.template.holes {
-			st, adm := admittedCompactStreamWithDict(sr, v.dict)
+			st, adm := compactstream.AdmittedWithDict(sr, rawDict)
 			if !adm {
 				return 0, compactPatchCorrupt("group stream")
 			}
-			if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+			if st.Kind() == compactStreamCrossDelta || st.Kind() == compactStreamCrossFD {
 				if h < vccMaxRefHoles {
 					depOrRefMask |= 1 << uint(h)
 				}
-				if len(st.data) < vccCrossMinHdr(st.kind) {
+				if len(st.Data()) < vccCrossMinHdr(st.Kind()) {
 					return 0, compactPatchCorrupt("group vcc1 stream")
 				}
-				refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+				refHole := int(binary.LittleEndian.Uint16(st.Data()[0:]))
 				if refHole < h && refHole < vccMaxRefHoles {
 					depOrRefMask |= 1 << uint(refHole)
 				}
 			}
-			sr = sr[st.encoded:]
+			sr = sr[st.Encoded():]
 		}
 		needsExpand := false
 		for _, mm := range patch.patchMods {
@@ -638,7 +641,9 @@ func (v *CompactPrimaryStripeView) assemblePatchedStripe(
 	if !logicalOK {
 		return nil, false, compactPatchCorrupt("logical identity")
 	}
-	payload, initErr := InitPage(dst[:extent], PageHeader{
+	// The copy loop and stamp section below fill payload[:newPayloadBytes]
+	// completely (verified by cursor == newPayloadBytes), so skip zeroing it.
+	payload, initErr := initPageAroundPayload(dst[:extent], PageHeader{
 		StoreID: v.header.StoreID, Generation: generation,
 		LogicalID: logicalID, PageSize: uint32(extent),
 		PayloadLength: uint32(newPayloadBytes), Kind: PagePrimaryLeaf,

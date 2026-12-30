@@ -3,6 +3,9 @@ package storeio
 import (
 	"encoding/binary"
 	"slices"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
 )
 
 func (v *CompactPrimaryStripeView) AppendKey(dst []byte, row int) ([]byte, bool) {
@@ -80,6 +83,7 @@ func (v *CompactPrimaryStripeView) valueLengthEntry(
 	length := 0
 	previous := uint32(0)
 	streamRaw := entry.streamRaw
+	rawDict := v.dict.rawTableDict()
 	for hole := range holes {
 		end := binary.LittleEndian.Uint32(ends[hole*4:])
 		if end < previous || uint64(end) > uint64(len(static)) {
@@ -91,21 +95,21 @@ func (v *CompactPrimaryStripeView) valueLengthEntry(
 		}
 		length += part
 		previous = end
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
+		stream, admitted := compactstream.AdmittedWithDict(streamRaw, rawDict)
 		if !admitted {
 			return 0, false
 		}
 		var ok bool
 		if hasVCC1 {
-			part, ok = vcc1HoleLength(stream, hole, row, ordinal, &refInt, &refDict, &refIntMask, &refDictMask)
+			part, ok = vcc1HoleLength(compactStreamViewFromCodec(stream, v.dict), hole, row, ordinal, &refInt, &refDict, &refIntMask, &refDictMask)
 		} else {
-			part, _, ok = stream.projectionValueLen(stream.shapeCoordinate(row, ordinal))
+			part, _, ok = compactprimary.ProjectionValueLen(&stream, stream.ShapeCoordinate(row, ordinal))
 		}
 		if !ok || length > int(^uint(0)>>1)-part {
 			return 0, false
 		}
 		length += part
-		streamRaw = streamRaw[stream.encoded:]
+		streamRaw = streamRaw[stream.Encoded():]
 	}
 	last := binary.LittleEndian.Uint32(ends[holes*4:])
 	if last < previous || uint64(last) > uint64(len(static)) {
@@ -142,20 +146,21 @@ func (v *CompactPrimaryStripeView) appendValueOrdinal(
 	}
 	start := len(dst)
 	streamRaw := entry.streamRaw
+	rawDict := v.dict.rawTableDict()
 	previous := uint32(0)
 	for hole := 0; hole < entry.template.holes; hole++ {
 		end := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
 		dst = append(dst, entry.template.static[previous:end]...)
 		previous = end
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
+		stream, admitted := compactstream.AdmittedWithDict(streamRaw, rawDict)
 		if !admitted {
 			return dst[:start], false
 		}
-		dst, ok = stream.appendValue(dst, stream.shapeCoordinate(row, ordinal))
+		dst, ok = stream.AppendValue(dst, stream.ShapeCoordinate(row, ordinal))
 		if !ok {
 			return dst[:start], false
 		}
-		streamRaw = streamRaw[stream.encoded:]
+		streamRaw = streamRaw[stream.Encoded():]
 	}
 	return append(dst, entry.template.static[previous:]...), true
 }
@@ -242,17 +247,14 @@ func (e compactPrimaryShapeView) streamAtHole(hole int) (compactStreamView, bool
 		return compactStreamView{}, false
 	}
 	streamRaw := e.streamRaw
-	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, e.dict)
-		if !admitted {
+	for at := 0; at < hole; at++ {
+		encoded, ok := compactstream.EncodedLen(streamRaw)
+		if !ok {
 			return compactStreamView{}, false
 		}
-		if at == hole {
-			return stream, true
-		}
-		streamRaw = streamRaw[stream.encoded:]
+		streamRaw = streamRaw[encoded:]
 	}
-	return compactStreamView{}, false
+	return admittedCompactStreamWithDict(streamRaw, e.dict)
 }
 
 func (v *CompactPrimaryStripeView) resolveShapeHoleStream(

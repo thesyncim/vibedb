@@ -16,7 +16,6 @@ type compactPrimaryBuildScratch struct {
 	shapeCodes         []byte
 	streamValues       [][]byte
 	counts             []uint16
-	overflow           []byte
 	stream             compactStreamScratch
 	patchHeap          []byte
 	patchEnds          []uint32
@@ -773,22 +772,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))
 	binary.LittleEndian.PutUint32(payload[28:], uint32(len(payload)-slotStart))
 	if hasOverflow {
-		bitmapBytes := (rowCount + 7) / 8
-		scratch.overflow = slices.Grow(scratch.overflow[:0], bitmapBytes)[:bitmapBytes]
-		clear(scratch.overflow)
-		for row := range rowCount {
-			if _, overflow := builder.overflowAt(row); overflow {
-				scratch.overflow[row>>3] |= byte(1) << uint(row&7)
-			}
-		}
-		payload = append(payload, scratch.overflow...)
-		for row := range rowCount {
-			if ref, overflow := builder.overflowAt(row); overflow {
-				start := len(payload)
-				payload = appendZeroBytes(payload, PageRefSize)
-				encodePageRef(payload[start:], ref)
-			}
-		}
+		payload = appendCompactPrimaryOverflow(payload, rowCount, builder.overflowAt)
 	}
 	payload = append(payload, shapeCodes...)
 	payload = appendShapeRankTable(payload, scratch.counts, shapeCodes, rowCount, outShapeCount, shapeWidth, restarts)

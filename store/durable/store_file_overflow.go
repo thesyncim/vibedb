@@ -509,7 +509,6 @@ func (c *Table) restagePrimaryOverflowChain(
 func (c *Table) stagePreparedPrimaryOverflowChain(
 	tx *storeio.WriteTransaction, total, generation uint64, lowEnd bool,
 ) (storeio.PageRef, error) {
-	quantum := uint32(c.options.PageSize)
 	if len(c.overflowPreparedScratch) == 0 ||
 		len(c.overflowPreparedScratch) != len(c.overflowOffsetScratch) {
 		return storeio.PageRef{}, storeio.ErrInvalidWrite
@@ -535,31 +534,43 @@ func (c *Table) stagePreparedPrimaryOverflowChain(
 	}
 	// Bounds are read after every allocation so a piece's Next reference resolves
 	// against the transaction's advanced FileEnd and NextLogicalID.
-	fileEnd := tx.FileEnd()
-	nextLogicalID := tx.NextLogicalID()
-	for i := range c.overflowChainScratch {
-		page := c.overflowChainScratch[i]
-		start := c.overflowOffsetScratch[i]
+	if err := c.encodeAndStageOverflowChain(
+		c.overflowChainScratch, c.overflowPreparedScratch, c.overflowOffsetScratch,
+		total, generation, tx.FileEnd(), tx.NextLogicalID(),
+	); err != nil {
+		return storeio.PageRef{}, err
+	}
+	return c.overflowChainScratch[0].Ref(), nil
+}
+
+func (c *Table) encodeAndStageOverflowChain(
+	pages []storeio.TransactionPage,
+	prepared []storeio.OverflowPreparedPiece,
+	offsets []int,
+	total, generation, fileEnd, nextLogicalID uint64,
+) error {
+	quantum := uint32(c.options.PageSize)
+	for i := range pages {
+		page := pages[i]
 		var next storeio.PageRef
-		if i+1 < len(c.overflowChainScratch) {
-			next = c.overflowChainScratch[i+1].Ref()
+		if i+1 < len(pages) {
+			next = pages[i+1].Ref()
 		}
 		header := storeio.OverflowPageHeader{
 			StoreID: c.storeID, Generation: generation,
 			LogicalID: page.Ref().LogicalID, PageSize: page.Ref().Length,
-			Total: total, Offset: uint64(start), Next: next,
+			Total: total, Offset: uint64(offsets[i]), Next: next,
 		}
 		if _, err := storeio.EncodePreparedOverflowPage(
-			page.Bytes(), header, c.overflowPreparedScratch[i], fileEnd, nextLogicalID,
-			quantum,
+			page.Bytes(), header, prepared[i], fileEnd, nextLogicalID, quantum,
 		); err != nil {
-			return storeio.PageRef{}, err
+			return err
 		}
 		if err := page.Stage(); err != nil {
-			return storeio.PageRef{}, err
+			return err
 		}
 	}
-	return c.overflowChainScratch[0].Ref(), nil
+	return nil
 }
 
 // stagePrimaryOverflowChainToSink is the online-migration counterpart of the

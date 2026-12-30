@@ -46,8 +46,7 @@ func (s *compactPrimaryBuildScratch) capacityBytes() uint64 {
 		return 0
 	}
 	bytes := uint64(cap(s.payload)) + uint64(cap(s.shapeCodes)) +
-		uint64(cap(s.overflow)) + uint64(cap(s.patchHeap)) +
-		uint64(cap(s.patchStreams))
+		uint64(cap(s.patchHeap)) + uint64(cap(s.patchStreams))
 	bytes += uint64(cap(s.shapeOrder)) * uint64(unsafe.Sizeof(uint16(0)))
 	bytes += uint64(cap(s.shapeEnds)) * uint64(unsafe.Sizeof(uint16(0)))
 	bytes += uint64(cap(s.counts)) * uint64(unsafe.Sizeof(uint16(0)))
