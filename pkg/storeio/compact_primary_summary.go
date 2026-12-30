@@ -1,9 +1,6 @@
 package storeio
 
 import (
-	"errors"
-	"fmt"
-
 	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -87,14 +84,6 @@ func appendPreparedCompactPrimarySummaries(
 ) ([]byte, error) {
 	st := b.summaryState()
 	return compactprimary.AppendPreparedSummaries(dst, &st, len(b.compactSummaryPointers), rowCount), nil
-}
-
-func validateCompactPrimarySummaries(raw []byte, count int) error {
-	err := compactprimary.ValidateSummaries(raw, count, ValidIndexTermKey)
-	if errors.Is(err, compactprimary.ErrCorrupt) {
-		return fmt.Errorf("%w: %v", ErrCommonPrimaryLeafCorrupt, err)
-	}
-	return err
 }
 
 func compactPrimarySummaryAt(raw []byte, index int) (minTerm, maxTerm []byte, valid bool) {

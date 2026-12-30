@@ -616,17 +616,6 @@ func matchDirectToTSVectorWithText(expr *sqlast.ScalarExpr, args []any) (pgfts.C
 	}
 }
 
-func encodeFlatInsertDocument(
-	ordinals []uint32,
-	keyJSONBytes uint64,
-	insert *sqlast.InsertStmt,
-	row *sqlast.InsertRow,
-	args []any,
-	maxDocumentBytes int,
-) ([]byte, error) {
-	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false, nil)
-}
-
 // Prepared numeric and string literals have stable string headers in the AST.
 // Borrow it during both the capacity pass and encoding instead of boxing it.
 func flatInsertOperand(op *sqlast.Operand, args []any, meta *tableMeta, column string) (any, error) {

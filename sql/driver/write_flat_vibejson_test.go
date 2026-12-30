@@ -16,6 +16,17 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+func encodeFlatInsertDocument(
+	ordinals []uint32,
+	keyJSONBytes uint64,
+	insert *sqlast.InsertStmt,
+	row *sqlast.InsertRow,
+	args []any,
+	maxDocumentBytes int,
+) ([]byte, error) {
+	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false, nil)
+}
+
 func TestFlatInsertJSONNullLiteral(t *testing.T) {
 	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "json.vdb")} {
 		t.Run(filepath.Base(path), func(t *testing.T) {

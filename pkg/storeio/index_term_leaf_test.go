@@ -11,7 +11,20 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibekit/crc32c"
+	"github.com/thesyncim/vibetin/termleaf"
 )
+
+func termPostingToTermLeaf(p TermPosting) IndexTermPosting {
+	return IndexTermPosting{
+		TileID:       p.TileID,
+		Rows:         p.Rows,
+		EncodedBytes: p.EncodedBytes,
+		Codec:        termleaf.PostingCodec(p.Codec),
+		Placement:    termleaf.PostingPlacement(p.Placement),
+		Inline:       p.Inline,
+		ComponentID:  termleaf.ComponentID(p.ComponentID),
+	}
+}
 
 var indexTermLeafChecksumZero [4]byte
 

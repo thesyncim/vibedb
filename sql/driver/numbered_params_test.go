@@ -16,6 +16,29 @@ import (
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
+func expandNamedValuesForOrder(args []sqldriver.NamedValue, order []int, expectedInputs int) ([]sqldriver.NamedValue, error) {
+	if len(args) != expectedInputs {
+		return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", expectedInputs, len(args))
+	}
+	if len(order) == 0 {
+		return args, nil
+	}
+	if err := validateOrderedNamedArgs(args); err != nil {
+		return nil, err
+	}
+	expanded := make([]sqldriver.NamedValue, len(order))
+	for i, paramNum := range order {
+		if paramNum < 1 || paramNum > len(args) {
+			return nil, fmt.Errorf("vibedb: parameter $%d out of range for %d arguments", paramNum, len(args))
+		}
+		expanded[i] = sqldriver.NamedValue{
+			Ordinal: i + 1,
+			Value:   normalizeDriverParamValue(args[paramNum-1].Value),
+		}
+	}
+	return expanded, nil
+}
+
 func TestRewriteDriverNumberedParametersDollarIdentGuard(t *testing.T) {
 	// Identifier-preceded '$' (a$b$) MUST NOT open a $b$ dollar-quoted string
 	// that would swallow subsequent $1 placeholders.

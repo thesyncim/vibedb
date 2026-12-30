@@ -184,15 +184,3 @@ func toTermPosting(p termleaf.Posting) termposting.Posting {
 		ComponentID:  termposting.ComponentID(p.ComponentID),
 	}
 }
-
-func termPostingToTermLeaf(p TermPosting) IndexTermPosting {
-	return IndexTermPosting{
-		TileID:       p.TileID,
-		Rows:         p.Rows,
-		EncodedBytes: p.EncodedBytes,
-		Codec:        termleaf.PostingCodec(p.Codec),
-		Placement:    termleaf.PostingPlacement(p.Placement),
-		Inline:       p.Inline,
-		ComponentID:  termleaf.ComponentID(p.ComponentID),
-	}
-}

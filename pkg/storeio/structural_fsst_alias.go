@@ -98,45 +98,8 @@ func (t *fsstTable) syncFromInner() {
 	}
 }
 
-func (t *fsstTable) parseFromBody(src []byte) bool {
-	if !t.inner.ParseFromBody(src) {
-		return false
-	}
-	t.syncFromInner()
-	return true
-}
-
 func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 	return t.inner.EncodeRow(dst, src)
-}
-
-func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
-	trained := sc.inner.TrainTable(sample)
-	sc.table.reset()
-	for i := range trained.Count() {
-		sc.table.add(fsstSymbol{val: trained.Val(i), len: trained.Len(i)})
-	}
-	return &sc.table
-}
-
-func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
-	if sc == nil {
-		return structuralfsst.TryEncodeInto(dst, rows, nil)
-	}
-	sc.inner.SetHintBody(sc.hintBody)
-	out, ok := structuralfsst.TryEncodeInto(dst, rows, &sc.inner)
-	sc.inner.SetHintBody(nil)
-	return out, ok
-}
-
-func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxBytes int, sc *fsstScratch) ([]byte, bool) {
-	if sc == nil {
-		return structuralfsst.EncodeBoundedInto(dst, rows, maxBytes, nil)
-	}
-	sc.inner.SetHintBody(sc.hintBody)
-	out, ok := structuralfsst.EncodeBoundedInto(dst, rows, maxBytes, &sc.inner)
-	sc.inner.SetHintBody(nil)
-	return out, ok
 }
 
 func (d *fsstDecoder) decodedLen(src []byte) int {

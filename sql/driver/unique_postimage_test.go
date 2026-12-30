@@ -13,6 +13,19 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+func validateStagedUniqueIndexesAgainstSnapshot(
+	ctx context.Context,
+	state *txTable,
+	indexes []indexMeta,
+	snap *durable.Snapshot,
+	postimages []seedDocument,
+	affectedKeys []string,
+) error {
+	return validateUnbackedUniqueIndexesAgainstSnapshot(
+		ctx, state.incarnation, state.limits.MaxKeyBytes, indexes, snap, postimages, affectedKeys,
+	)
+}
+
 func openSota9UniqueColl(t testing.TB, defs []store.IndexDefinition, rows int) *durable.Snapshot {
 	t.Helper()
 	f, err := os.Create(filepath.Join(t.TempDir(), "sota9.vdb"))

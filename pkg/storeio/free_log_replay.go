@@ -86,17 +86,6 @@ func fromFreeextPages(fp freeext.FreeLogPages) FreeLogPages {
 	return pages
 }
 
-func (cache *PageCache) replayExternalFreeLog(
-	head PageRef, bounds FreeLogBounds, dst []FreeExtent, limit, segmentBudget int,
-) ([]FreeExtent, FreeLogPages, error) {
-	var store freeext.PageStore
-	if cache != nil {
-		store = freeextCacheAdapter{c: cache}
-	}
-	out, fp, err := freeext.ReplayExternalFreeLog(store, toFreeextPageRef(head), bounds, dst, limit, segmentBudget)
-	return out, fromFreeextPages(fp), mapFreeextErr(err)
-}
-
 // ReplayInlineFreeLog reconstructs the complete durable free set rooted at the
 // state root's inline delta.
 func ReplayInlineFreeLog(

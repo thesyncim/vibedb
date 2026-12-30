@@ -4,10 +4,13 @@ import (
 	"encoding/binary"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/pgv3enc"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // directColumnarMaxCachedRows caps per-statement cached VCSB columns so huge
@@ -115,16 +118,9 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 	} else {
 		cc = &directColumnarCache{}
 	}
-	cc.loaded = false
-	cc.eligible = false
-	cc.desc = desc
-	cc.allInt8NoNull = false
-	cc.gen = 0
-	cc.rows = 0
-	cc.pkIdx = pkIdx
-	cc.pkPos = pkPos
-	cc.scanCols = scanCols
-	cc.projPos = projPos
+	cc.loaded, cc.eligible, cc.desc, cc.allInt8NoNull = false, false, desc, false
+	cc.gen, cc.rows, cc.pkIdx, cc.pkPos = 0, 0, pkIdx, pkPos
+	cc.scanCols, cc.projPos = scanCols, projPos
 	if cap(cc.cols) < len(scanCols) {
 		cc.cols = make([]directColumnarCol, len(scanCols))
 	} else {
@@ -381,6 +377,160 @@ func (d *directRead) appendColumnarRange(dst []byte, oids []int32, formats []int
 	return cc.encodeRows(dst, len(dst), lo, hi, cc.desc, oids, formats, directRangeBytes, false)
 }
 
+type wireBinCacheKey struct {
+	width   uint8
+	f64Mask uint32
+}
+
+var (
+	durableWireBinMu    sync.RWMutex
+	durableWireBinCache map[wireBinCacheKey]*exprjit.CompiledWireBinary
+	wireBinaryInputPool = memlife.NewPool(
+		func() *exprjit.WireBinaryInput { return &exprjit.WireBinaryInput{} },
+		func(in *exprjit.WireBinaryInput) bool {
+			*in = exprjit.WireBinaryInput{}
+			return true
+		},
+	)
+)
+
+func getCompiledWireBinary(width int, f64Mask uint32) *exprjit.CompiledWireBinary {
+	key := wireBinCacheKey{width: uint8(width), f64Mask: f64Mask}
+	durableWireBinMu.RLock()
+	wb := durableWireBinCache[key]
+	durableWireBinMu.RUnlock()
+	if wb != nil {
+		return wb
+	}
+	durableWireBinMu.Lock()
+	defer durableWireBinMu.Unlock()
+	if wb = durableWireBinCache[key]; wb != nil {
+		return wb
+	}
+	specs := make([]exprjit.WireColSpec, width)
+	for i := range width {
+		kind := exprjit.WireColInt64
+		if f64Mask&(uint32(1)<<uint(i)) != 0 {
+			kind = exprjit.WireColFloat64
+		}
+		specs[i] = exprjit.WireColSpec{Kind: kind, ColIdx: i}
+	}
+	wb, err := exprjit.CompileWireBinary(specs)
+	if err != nil {
+		return nil
+	}
+	if durableWireBinCache == nil {
+		durableWireBinCache = make(map[wireBinCacheKey]*exprjit.CompiledWireBinary, 8)
+	}
+	if len(durableWireBinCache) < 64 {
+		durableWireBinCache[key] = wb
+	}
+	return wb
+}
+
+func (c *directColumnarCache) tryEncodeWireBinary(
+	dst []byte, start, lo, hi int, oids []int32, formats []int16, maxBytes int,
+) ([]byte, int64, bool) {
+	width := len(oids)
+	if width == 0 || width > exprjit.MaxCols {
+		return dst[:start], 0, false
+	}
+	var f64Mask uint32
+	anyNulls := false
+	for i := range width {
+		if pgDirectFormatFor(formats, i) != 1 {
+			return dst[:start], 0, false
+		}
+		col := &c.cols[c.projPos[i]]
+		anyNulls = anyNulls || col.hasNulls
+		switch col.typ {
+		case columnbatch.TypeInt64:
+			if oids[i] != pgDirectOIDInt8 {
+				return dst[:start], 0, false
+			}
+		case columnbatch.TypeFloat64:
+			if oids[i] != pgDirectOIDFloat8 {
+				return dst[:start], 0, false
+			}
+			f64Mask |= uint32(1) << uint(i)
+		default:
+			return dst[:start], 0, false
+		}
+	}
+	if anyNulls && (lo&63) != 0 {
+		return dst[:start], 0, false
+	}
+	wb := getCompiledWireBinary(width, f64Mask)
+	if wb == nil {
+		return dst[:start], 0, false
+	}
+	nRows := hi - lo
+	needBytes := nRows * int(wb.Plan().MaxRowBytes())
+	if needBytes > maxBytes {
+		return dst[:start], 0, false
+	}
+	out := dst[:start]
+	if cap(out)-start < needBytes {
+		next := make([]byte, start, max(cap(out)*2, start+needBytes))
+		copy(next, out)
+		out = next
+	}
+	in := wireBinaryInputPool.Get()
+	defer wireBinaryInputPool.Put(in)
+	in.Out = out[start : start+needBytes]
+	in.RowCount = nRows
+	nw := lo >> 6
+	for i := range width {
+		col := &c.cols[c.projPos[i]]
+		if col.typ == columnbatch.TypeFloat64 {
+			in.F64Cols[i] = col.floats[lo:hi]
+		} else {
+			in.Cols[i] = col.ints[lo:hi]
+		}
+		if col.hasNulls {
+			in.ColNulls[i] = col.nulls[nw:]
+		}
+	}
+	written, err := wb.Emit(in)
+	if err != nil {
+		return dst[:start], 0, false
+	}
+	return out[:start+written], int64(nRows), true
+}
+
+func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, formats []int16) ([]byte, bool) {
+	width := len(oids)
+	out, rowStart := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range width {
+		col := &c.cols[c.projPos[i]]
+		fmtCode := pgDirectFormatFor(formats, i)
+		if col.isNull(row) {
+			out = pgv3enc.AppendNull(out)
+			continue
+		}
+		var ok bool
+		switch col.typ {
+		case columnbatch.TypeInt64:
+			if oids[i] == pgDirectOIDFloat8 {
+				out, ok = appendPGDirectFloat64(out, float64(col.ints[row]), oids[i], fmtCode)
+			} else {
+				out, ok = appendPGDirectInt64(out, col.ints[row], oids[i], fmtCode)
+			}
+		case columnbatch.TypeFloat64:
+			out, ok = appendPGDirectFloat64(out, col.floats[row], oids[i], fmtCode)
+		case columnbatch.TypeBool:
+			out, ok = appendPGDirectBool(out, col.boolVal(row), oids[i], fmtCode)
+		case columnbatch.TypeBytes:
+			off, ln := col.byteOff[row], col.byteLen[row]
+			out, ok = appendPGDirectText(out, c.arena[off:off+ln], oids[i], fmtCode)
+		}
+		if !ok {
+			return dst, false
+		}
+	}
+	return pgv3enc.FinishDataRow(out, rowStart), true
+}
+
 func (c *directColumnarCache) encodeRows(
 	dst []byte,
 	start int,
@@ -395,13 +545,18 @@ func (c *directColumnarCache) encodeRows(
 	projPos := c.projPos
 	cols := c.cols
 	nRows := hi - lo
-
-	// Zero-overhead fast path: non-null BIGINT columns with uniform text/binary format.
-	if c.allInt8NoNull && width <= 8 && len(formats) <= 1 {
-		var fmtCode int16
-		if len(formats) == 1 {
-			fmtCode = formats[0]
+	limit := maxBytes
+	if singleRow {
+		limit = maxBytes + 1
+	}
+	if !desc && nRows >= 4 {
+		if out, rows, ok := c.tryEncodeWireBinary(dst, start, lo, hi, oids, formats, limit); ok {
+			return out, rows, true
 		}
+	}
+
+	// Zero-overhead fast path: non-null BIGINT columns with uniform text format.
+	if c.allInt8NoNull && width <= 8 && len(formats) <= 1 && (len(formats) == 0 || formats[0] == 0) {
 		allInt8OID := true
 		for i := range width {
 			if oids[i] != pgDirectOIDInt8 {
@@ -410,16 +565,8 @@ func (c *directColumnarCache) encodeRows(
 			}
 		}
 		if allInt8OID {
-			perCol := 24
-			if fmtCode == 1 {
-				perCol = 12
-			}
-			rowMax := 7 + width*perCol
-			limit := maxBytes
-			if singleRow {
-				limit = maxBytes + 1
-			}
-			if !desc && fmtCode == 0 && width == 3 && cap(dst)-start >= nRows*rowMax && nRows*rowMax <= maxBytes {
+			rowMax := 7 + width*24
+			if !desc && width == 3 && cap(dst)-start >= nRows*rowMax && nRows*rowMax <= maxBytes {
 				buf := dst[:start+nRows*rowMax]
 				pos := start
 				c0 := cols[projPos[0]].ints[lo:hi]
@@ -438,11 +585,6 @@ func (c *directColumnarCache) encodeRows(
 				return buf[:pos], int64(nRows), true
 			}
 			out := dst[:start]
-			if cap(out)-start < nRows*rowMax && cap(out)-start < rowMax {
-				next := make([]byte, start, max(cap(out)*2, start+rowMax))
-				copy(next, out)
-				out = next
-			}
 			for k := range nRows {
 				row := lo + k
 				if desc {
@@ -458,16 +600,8 @@ func (c *directColumnarCache) encodeRows(
 				buf[pos] = 'D'
 				binary.BigEndian.PutUint16(buf[pos+5:pos+7], uint16(width))
 				cur := pos + 7
-				if fmtCode == 0 {
-					for i := range width {
-						cur = writeDirectInt64TextAt(buf, cur, cols[projPos[i]].ints[row])
-					}
-				} else {
-					for i := range width {
-						buf[cur], buf[cur+1], buf[cur+2], buf[cur+3] = 0, 0, 0, 8
-						binary.BigEndian.PutUint64(buf[cur+4:cur+12], uint64(cols[projPos[i]].ints[row]))
-						cur += 12
-					}
+				for i := range width {
+					cur = writeDirectInt64TextAt(buf, cur, cols[projPos[i]].ints[row])
 				}
 				binary.BigEndian.PutUint32(buf[pos+1:pos+5], uint32(cur-pos-1))
 				if cur-start > limit {
@@ -480,46 +614,14 @@ func (c *directColumnarCache) encodeRows(
 	}
 
 	out := dst
-	arena := c.arena
 	for k := range nRows {
 		row := lo + k
 		if desc {
 			row = hi - 1 - k
 		}
-		var rowStart int
-		out, rowStart = pgv3enc.BeginDataRow(out, uint16(width))
-		for i := range width {
-			col := &cols[projPos[i]]
-			fmtCode := pgDirectFormatFor(formats, i)
-			if col.isNull(row) {
-				out = pgv3enc.AppendNull(out)
-				continue
-			}
-			var ok bool
-			switch col.typ {
-			case columnbatch.TypeInt64:
-				if oids[i] == pgDirectOIDFloat8 {
-					out, ok = appendPGDirectFloat64(out, float64(col.ints[row]), oids[i], fmtCode)
-				} else {
-					out, ok = appendPGDirectInt64(out, col.ints[row], oids[i], fmtCode)
-				}
-			case columnbatch.TypeFloat64:
-				out, ok = appendPGDirectFloat64(out, col.floats[row], oids[i], fmtCode)
-			case columnbatch.TypeBool:
-				out, ok = appendPGDirectBool(out, col.boolVal(row), oids[i], fmtCode)
-			case columnbatch.TypeBytes:
-				off := col.byteOff[row]
-				ln := col.byteLen[row]
-				out, ok = appendPGDirectText(out, arena[off:off+ln], oids[i], fmtCode)
-			}
-			if !ok {
-				return dst[:start], 0, false
-			}
-		}
-		out = pgv3enc.FinishDataRow(out, rowStart)
-		limit := maxBytes
-		if singleRow {
-			limit = maxBytes + 1
+		var ok bool
+		if out, ok = c.appendRow(out, row, oids, formats); !ok {
+			return dst[:start], 0, false
 		}
 		if len(out)-start > limit {
 			return dst[:start], 0, false

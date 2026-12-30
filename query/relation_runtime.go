@@ -101,14 +101,6 @@ type intermediateBudget struct {
 	node ownedNodeAccount
 }
 
-func newStatementFrame(options ExecOptions) (*statementFrame, error) {
-	frame := new(statementFrame)
-	if err := frame.begin(options); err != nil {
-		return nil, err
-	}
-	return frame, nil
-}
-
 func (f *statementFrame) begin(options ExecOptions) error {
 	limit, err := normalizeIntermediateBytes(options)
 	if err != nil {

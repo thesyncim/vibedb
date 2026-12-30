@@ -4,8 +4,6 @@ import (
 	"math"
 	"math/bits"
 	"reflect"
-
-	"github.com/thesyncim/vibejson/x/keyhash"
 )
 
 const fileGroupIndexInitCap = 64
@@ -56,14 +54,6 @@ func (t *fileGroupIndex) reset() {
 // release drops the backing slices and resets all metadata.
 func (t *fileGroupIndex) release() {
 	*t = fileGroupIndex{}
-}
-
-func (t *fileGroupIndex) lookupBytes(key []byte, groups []fileGroup) (int, bool) {
-	if t.count == 0 {
-		return 0, false
-	}
-	id, _, ok := t.lookupBytesSlot(key, keyhash.Bytes(key), groups)
-	return id, ok
 }
 
 func (t *fileGroupIndex) lookupBytesHash(
@@ -132,14 +122,6 @@ func (t *fileGroupIndex) lookupSlabBytesSlot(
 		d := descs[groupID]
 		return string(key) == string(keyData[d.keyOff:d.keyOff+d.keyLen])
 	})
-}
-
-func (t *fileGroupIndex) lookupString(key string, groups []fileGroup) (int, bool) {
-	if t.count == 0 {
-		return 0, false
-	}
-	id, _, ok := t.lookupStringSlot(key, keyhash.String(key), groups)
-	return id, ok
 }
 
 func (t *fileGroupIndex) lookupStringHash(

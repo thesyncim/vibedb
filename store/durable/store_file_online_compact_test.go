@@ -9,6 +9,27 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
+func (c *Table) buildOnlineCompactionGeneration(
+	snapshot *Snapshot,
+	manifestStore *storeio.GenerationMigrationManifestStore,
+	manifest storeio.GenerationMigrationManifest,
+) (onlineCompactionBuild, error) {
+	growFn := func(bytes, logicalIDs uint64) (storeio.UnrootedGenerationReservation, storeio.GenerationMigrationManifest, error) {
+		return c.growOnlineMigrationStaging(manifestStore, bytes, logicalIDs)
+	}
+	result, sink, err := c.buildOnlineCompactionGenerationStage(snapshot, manifestStore, manifest, growFn)
+	if err != nil {
+		return result, err
+	}
+	if err := sink.Sync(); err != nil {
+		return result, err
+	}
+	if result.retirement, err = c.stageOnlineCompactionRetirementList(manifestStore, manifest, sink, result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func TestOnlineCompactionManifestAndChainedExtentSurviveReopen(t *testing.T) {
 	file, _ := buildPrimaryOpenTestFile(t)
 	collection, err := Open(file, Options{})

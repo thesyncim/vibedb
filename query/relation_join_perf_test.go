@@ -9,7 +9,16 @@ import (
 	"github.com/thesyncim/vibejson"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
+
+func parseFastJSONInt64(raw []byte) (int64, bool) {
+	n := len(raw)
+	if n == 0 || (raw[0] == '0' && n > 1) || (raw[0] == '-' && (n == 1 || raw[1] == '0' || n > 19)) || (raw[0] != '-' && n > 18) {
+		return 0, false
+	}
+	return int64Spelling(byteview.String(raw))
+}
 
 func TestFindFlatObjectKeyLastWinsParity(t *testing.T) {
 	cases := []struct {
