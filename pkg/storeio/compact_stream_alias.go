@@ -233,9 +233,6 @@ func (v *compactStreamView) appendPrefixInteger(dst []byte, value int64) ([]byte
 	c := v.toCodec()
 	return c.AppendPrefixInteger(dst, value)
 }
-func (v compactStreamView) findPrefixInteger(needle []byte) (int, bool) {
-	return v.toCodec().FindPrefixInteger(needle)
-}
 func (v compactStreamView) barePrefixIntegerArithmetic() (first, step int64, ok bool) {
 	return v.toCodec().BarePrefixIntegerArithmetic()
 }
@@ -519,9 +516,6 @@ func (s *compactStreamScratch) encodeDelta(slot int, values []int64) compactStre
 func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDeltaPack(slot, values))
 }
-func (s *compactStreamScratch) encodeFOR(slot int, values []int64) compactStreamEncoding {
-	return compactStreamEncodingFromCodec(s.syncInner().EncodeFOR(slot, values))
-}
 func (s *compactStreamScratch) encodeFront(slot int, values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeFront(slot, values))
 }
@@ -539,12 +533,6 @@ func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit
 	return s.syncInner().MeasureDictionaryWithLimit(values, limit)
 }
 
-func decodeStreamDictIDsInto(dst []uint32, e compactStreamEncoding) bool {
-	return compactstream.DecodeStreamDictIDsInto(dst, e.toCodec())
-}
-func decodeStreamIntValuesInto(dst []int64, e compactStreamEncoding) bool {
-	return compactstream.DecodeStreamIntValuesInto(dst, e.toCodec())
-}
 func compactCommonPrefix(a, b []byte) int           { return compactstream.CompactCommonPrefix(a, b) }
 func compactDecimalDigits(value uint64) int         { return compactstream.CompactDecimalDigits(value) }
 func compactPutBits(dst []byte, b, w int, v uint64) { compactstream.CompactPutBits(dst, b, w, v) }

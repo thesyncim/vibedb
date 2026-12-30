@@ -1,8 +1,6 @@
 package query
 
 import (
-	"strings"
-
 	"github.com/thesyncim/vibedb-ext/jsonpath"
 	"github.com/thesyncim/vibejson"
 )
@@ -44,10 +42,6 @@ func (p compiledPath) pointerForStore() vibejson.CompiledPointer { return p.poin
 func (p compiledPath) indexPath() string { return p.pointer.String() }
 
 func pointerFromDotted(spec string) string { return jsonpath.PointerFromDotted(spec) }
-
-func writeEscapedPointerSegment(b *strings.Builder, seg string) {
-	jsonpath.WriteEscapedPointerSegment(b, seg)
-}
 
 func appendEscapedPointerSegment(dst []byte, seg string) []byte {
 	return jsonpath.AppendEscapedPointerSegment(dst, seg)

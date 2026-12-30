@@ -1,9 +1,5 @@
 package storeio
 
-func (v *CompactPrimaryStripeView) binarySearchKey(key []byte, requireExact bool) (int, bool) {
-	return v.binarySearchKeyFrom(key, 0, requireExact)
-}
-
 func (v *CompactPrimaryStripeView) binarySearchKeyFrom(key []byte, minRank int, requireExact bool) (int, bool) {
 	k := v.cpKeyIndex()
 	return k.BinarySearchKey(key, minRank, requireExact)

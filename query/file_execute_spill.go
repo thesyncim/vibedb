@@ -120,10 +120,6 @@ func (s *spillManager) writer(file *os.File) io.Writer {
 	return mappedSpillWriter{w: s.ensureManager().Writer(file)}
 }
 
-func (s *spillManager) runWriter(f *os.File, size int) *bufio.Writer {
-	return s.ensureManager().RunWriter(f, size)
-}
-
 func (s *spillManager) create(pattern string) (*os.File, error) {
 	if err := s.cancel.err(); err != nil {
 		return nil, err

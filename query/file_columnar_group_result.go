@@ -246,7 +246,14 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 	}
 
 	gCol, vCol, batches, peakRows, hit := lookupVCSBCachedCols(snapshot, gPhys, vPhys)
-	if !hit || gCol.hasNulls || (spec.hasSum && vCol.hasNulls) {
+	if !hit {
+		return false, nil
+	}
+	defer gCol.release()
+	if vCol != gCol {
+		defer vCol.release()
+	}
+	if gCol.hasNulls || (spec.hasSum && vCol.hasNulls) {
 		return false, nil
 	}
 

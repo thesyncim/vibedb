@@ -3,6 +3,9 @@ package driver
 import (
 	"context"
 	"math"
+	"slices"
+	"sync"
+	"sync/atomic"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	exprjit "github.com/thesyncim/vibeexpr"
@@ -608,6 +611,9 @@ func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLe
 	if hasLimit && limit < total {
 		total = limit
 	}
+	if out, n, ok := tryWriteMemoryDirectScanBinaryWire(dst, baseLen, tbl, d, slots, colOIDs, formats, matched, total, exec, flush); ok {
+		return out, n, true, nil
+	}
 	if anyFallible && flush != nil {
 		infallible := true
 		for i, s := range slots {
@@ -675,4 +681,81 @@ func appendMemoryColumnPGv3(dst []byte, d *memoryColumns, first int64, slot, row
 	}
 	v := d.integer(slot, row, first)
 	return appendPGDirectInt64(dst, v, oid, fmtCode)
+}
+
+const memoryWireBinaryMaxCols = 16
+
+var (
+	memoryWireBinaryMu    sync.Mutex
+	memoryWireBinaryPlans [memoryWireBinaryMaxCols + 1]atomic.Pointer[exprjit.CompiledWireBinary]
+)
+
+func getMemoryWireBinaryInt64(width int) *exprjit.CompiledWireBinary {
+	if width < 1 || width > memoryWireBinaryMaxCols {
+		return nil
+	}
+	if cw := memoryWireBinaryPlans[width].Load(); cw != nil {
+		return cw
+	}
+	memoryWireBinaryMu.Lock()
+	defer memoryWireBinaryMu.Unlock()
+	if cw := memoryWireBinaryPlans[width].Load(); cw != nil {
+		return cw
+	}
+	specs := make([]exprjit.WireColSpec, width)
+	for i := range width {
+		specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+	}
+	cw, err := exprjit.CompileWireBinary(specs)
+	if err != nil {
+		return nil
+	}
+	memoryWireBinaryPlans[width].Store(cw)
+	return cw
+}
+
+func tryWriteMemoryDirectScanBinaryWire(
+	dst []byte, baseLen int, tbl *tempTable, d *memoryColumns,
+	slots []int, colOIDs []int32, formats []int16,
+	matched []uint32, total int, exec *MemoryFastExecutor, flush func([]byte) error,
+) ([]byte, int64, bool) {
+	if exec == nil || total < 64 || len(slots) < 1 || len(slots) > memoryWireBinaryMaxCols {
+		return dst[:baseLen], 0, false
+	}
+	for i, s := range slots {
+		if pgDirectFormatFor(formats, i) != 1 || colOIDs[i] != pgDirectOIDInt8 || !d.isIntCol(s) || d.fields[s].text != nil {
+			return dst[:baseLen], 0, false
+		}
+	}
+	cw := getMemoryWireBinaryInt64(len(slots))
+	if cw == nil {
+		return dst[:baseLen], 0, false
+	}
+	maxBytes := total * int(cw.Plan().MaxRowBytes())
+	if flush != nil && maxBytes >= pgDirectFlushThreshold {
+		return dst[:baseLen], 0, false
+	}
+	in := &exec.wireIn
+	in.RowCount = tbl.rows.count
+	for i, s := range slots {
+		buf, ok := tbl.rows.decodeInt64ColumnInto(s, exec.cols[i])
+		if !ok {
+			*in = exprjit.WireBinaryInput{}
+			return dst[:baseLen], 0, false
+		}
+		exec.cols[i], in.Cols[i] = buf, buf
+	}
+	if matched != nil {
+		in.SelIndices = matched[:total]
+	} else {
+		in.RowCount = total
+	}
+	dst = slices.Grow(dst[:baseLen], maxBytes)
+	in.Out = dst[baseLen : baseLen+maxBytes]
+	n, err := cw.Emit(in)
+	*in = exprjit.WireBinaryInput{}
+	if err != nil {
+		return dst[:baseLen], 0, false
+	}
+	return dst[:baseLen+n], int64(total), true
 }

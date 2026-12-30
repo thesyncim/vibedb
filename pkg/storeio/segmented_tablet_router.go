@@ -1,8 +1,6 @@
 package storeio
 
 import (
-	"encoding/binary"
-
 	"github.com/thesyncim/vibecodec/tablet"
 )
 
@@ -115,18 +113,6 @@ func (l *TabletLayout) fillOrderedLocators(dst []GlobalTabletCatalogLocatorEntry
 		}
 		first = end
 	}
-}
-
-func segmentedTabletRouterSeal(image []byte, trailer int) {
-	checksum := PageChecksum(image[:trailer])
-	binary.LittleEndian.PutUint32(image[trailer:trailer+4], checksum)
-	binary.LittleEndian.PutUint32(image[trailer+4:trailer+8], ^checksum)
-}
-
-func segmentedTabletRouterChecksumOK(image []byte, trailer int) bool {
-	checksum := binary.LittleEndian.Uint32(image[trailer : trailer+4])
-	return binary.LittleEndian.Uint32(image[trailer+4:trailer+8]) ==
-		^checksum && PageChecksum(image[:trailer]) == checksum
 }
 
 func (l *TabletLayout) Encode(

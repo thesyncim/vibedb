@@ -11,7 +11,3 @@ type UnifiedTokenSpan = primaryleaf.UnifiedTokenSpan
 // unifiedDictionaryCandidate is the unified leaf planner's transient
 // dictionary census record.
 type unifiedDictionaryCandidate = primaryleaf.DictionaryCandidate
-
-func unifiedTokenUvarintLen(value uint32) int {
-	return primaryleaf.TokenUvarintLen(value)
-}

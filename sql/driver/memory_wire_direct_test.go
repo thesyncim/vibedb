@@ -280,6 +280,46 @@ func TestMemoryDirectPGv3ParityAndZeroAllocs(t *testing.T) {
 			t.Fatalf("unknown OID should fall back cleanly: handled=%v rows=%d err=%v out=%q", handled, rows, err, out)
 		}
 	})
+
+	t.Run("BinaryWireInt64ScanParityAndZeroAlloc", func(t *testing.T) {
+		oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+		fmts := []int16{1}
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{"unfiltered", "SELECT id, grp, val FROM orders"},
+			{"filtered", "SELECT id, grp, val FROM orders WHERE grp >= 10 AND grp <= 40 AND val > 0"},
+			{"limit", "SELECT id, grp, val FROM orders LIMIT 128"},
+		} {
+			p := runtimePrepare(t, s, tc.sql)
+			defer func() { _ = p.Close() }()
+			wantBytes, wantRows := encodeStandardQueryPGv3(t, p, oids, fmts, nil)
+			gotBuf := make([]byte, 0, len(wantBytes)+64)
+			gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(t.Context(), gotBuf, oids, fmts, nil, nil)
+			if err != nil || !handled || gotRows != wantRows || !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("%s mismatch: handled=%v err=%v rows=%d/%d bytes=%d/%d", tc.name, handled, err, gotRows, wantRows, len(gotBytes), len(wantBytes))
+			}
+			// Warm zero-alloc check.
+			ctx := t.Context()
+			warmBuf := make([]byte, 0, len(wantBytes)+64)
+			for range 4 {
+				warmBuf, _, _, err = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], oids, fmts, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if allocs := testing.AllocsPerRun(20, func() {
+				var e error
+				warmBuf, _, _, e = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], oids, fmts, nil, nil)
+				if e != nil {
+					t.Fatal(e)
+				}
+			}); allocs != 0 {
+				t.Fatalf("%s binary wire warm allocs=%v, want 0", tc.name, allocs)
+			}
+		}
+	})
 }
 
 func TestMemoryCopyBulkParityAndRollback(t *testing.T) {

@@ -316,21 +316,6 @@ func (w *Workspace) floatSumCell(a *aggAcc, average bool) (Cell, error) {
 	return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
 }
 
-// float64Value rounds coefficient × 10^scale to the nearest double.
-func (d *sqlScalarDecimal) float64Value(coefficient *big.Int, scale int64) (float64, error) {
-	digitsBuf := d.appendBigDecimal(d.inner.Digits()[:0], coefficient)
-	if scale != 0 {
-		digitsBuf = append(digitsBuf, 'e')
-		digitsBuf = strconv.AppendInt(digitsBuf, scale, 10)
-	}
-	d.inner.SetDigits(digitsBuf)
-	f, err := strconv.ParseFloat(byteview.String(digitsBuf), 64)
-	if err != nil && !math.IsInf(f, 0) && f != 0 {
-		return 0, err
-	}
-	return f, nil
-}
-
 var numericAverageUnits = memlife.NewPool(nil, (*sqlScalarDecimal).resetAverage)
 
 func (d *sqlScalarDecimal) resetAverage() bool {
