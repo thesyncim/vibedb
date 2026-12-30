@@ -15,16 +15,6 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-func (d *database) createTableLocked(statement *query.DMLStatement) (sqldriver.Result, error) {
-	return d.createTableLockedContext(backgroundContext, statement)
-}
-
-func (d *database) createTableLockedContext(
-	ctx context.Context,
-	statement *query.DMLStatement,
-) (sqldriver.Result, error) {
-	return d.createTableLockedContextJob(ctx, statement, 0)
-}
 func resolveCreateTablePrimaryKeys(
 	definition query.TableDefinition,
 	ct *sqlast.CreateTableStmt,

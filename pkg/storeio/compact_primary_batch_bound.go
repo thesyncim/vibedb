@@ -152,7 +152,3 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 func compactIntegerStream(stream compactStreamView) bool {
 	return compactprimary.IsCompactIntegerStream(stream.toCodec())
 }
-
-func conservativeIntegerStreamBytes(rows int) (int, bool) {
-	return compactprimary.ConservativeIntegerStreamBytes(rows)
-}

@@ -10,32 +10,36 @@ import (
 )
 
 type compactPrimaryBuildScratch struct {
-	payload         []byte
-	shapeOrder      []uint16
-	shapeEnds       []uint16
-	shapeCodes      []byte
-	streamValues    [][]byte
-	counts          []uint16
-	overflow        []byte
-	stream          compactStreamScratch
-	patchHeap       []byte
-	patchEnds       []uint32
-	patchValues     [][]byte
-	patchMods       []compactPrimaryReplacementPatch
-	patchGroups     []compactPrimaryStreamPatch
-	patchStreams    []byte
-	shapeDeltas     []int
-	stamp           compactPrimaryStampScratch
-	shapeRemap      []int32
-	shapeRaw        []bool
-	rawDocs         []byte
-	rawEnds         []uint32
-	union           compactPrimaryUnionScratch
-	vcc             vccShapeScratch
-	enableVCC1      bool
-	bulkFSSTEnabled bool
-	bulkFSSTHints   [][]byte
-	bulkShapeHints  [4]bulkShapeFSSTCache
+	payload            []byte
+	shapeOrder         []uint16
+	shapeEnds          []uint16
+	shapeCodes         []byte
+	streamValues       [][]byte
+	counts             []uint16
+	overflow           []byte
+	stream             compactStreamScratch
+	patchHeap          []byte
+	patchEnds          []uint32
+	patchValues        [][]byte
+	patchMods          []compactPrimaryReplacementPatch
+	patchGroups        []compactPrimaryStreamPatch
+	patchStreams       []byte
+	shapeDeltas        []int
+	stamp              compactPrimaryStampScratch
+	shapeRemap         []int32
+	shapeRaw           []bool
+	rawDocs            []byte
+	rawEnds            []uint32
+	union              compactPrimaryUnionScratch
+	vcc                vccShapeScratch
+	enableVCC1         bool
+	bulkFSSTEnabled    bool
+	bulkFSSTHints      [][]byte
+	bulkShapeHints     [128]bulkShapeFSSTCache
+	bulkShapeSkipHi    [128][3]uint64
+	bulkUnionPreferred bool
+	bulkUnionRecheck   uint8
+	bulkRawTargetBytes int
 }
 
 // SetBulkFixedSchema supplies precomputed static-segment and per-row hole
@@ -78,6 +82,122 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkFSSTHints(enabled bool) {
 		}
 		for si := range b.compact.bulkShapeHints {
 			clearBulkShapeSlot(&b.compact.bulkShapeHints[si])
+		}
+		clear(b.compact.bulkShapeSkipHi[:])
+		b.compact.bulkUnionPreferred = false
+		b.compact.bulkUnionRecheck = 0
+		b.compact.bulkRawTargetBytes = 0
+		b.compact.union.clearBulkHints()
+	}
+}
+
+// CopyBulkFSSTHintsFrom replaces b's cached FSST hint tables with deep copies
+// of src's tables so parallel worker builders never alias src's buffers.
+func (b *UnifiedPrimaryLeafBuilder) CopyBulkFSSTHintsFrom(src *UnifiedPrimaryLeafBuilder) {
+	if b == nil || src == nil || b == src {
+		return
+	}
+	bc, sc := &b.compact, &src.compact
+	bc.bulkFSSTEnabled = sc.bulkFSSTEnabled
+	bc.bulkUnionPreferred = sc.bulkUnionPreferred
+	bc.bulkUnionRecheck = sc.bulkUnionRecheck
+	bc.bulkRawTargetBytes = sc.bulkRawTargetBytes
+	bc.bulkShapeSkipHi = sc.bulkShapeSkipHi
+	bc.union.copyBulkHintsFrom(&sc.union)
+	if len(sc.bulkFSSTHints) > len(bc.bulkFSSTHints) {
+		bc.bulkFSSTHints = slices.Grow(bc.bulkFSSTHints, len(sc.bulkFSSTHints)-len(bc.bulkFSSTHints))[:len(sc.bulkFSSTHints)]
+	}
+	for i := range bc.bulkFSSTHints {
+		if i < len(sc.bulkFSSTHints) && len(sc.bulkFSSTHints[i]) > 0 {
+			bc.bulkFSSTHints[i] = append(bc.bulkFSSTHints[i][:0], sc.bulkFSSTHints[i]...)
+		} else {
+			bc.bulkFSSTHints[i] = bc.bulkFSSTHints[i][:0]
+		}
+	}
+	for si := range bc.bulkShapeHints {
+		dst, s := &bc.bulkShapeHints[si], &sc.bulkShapeHints[si]
+		if len(s.Template) == 0 {
+			clearBulkShapeSlot(dst)
+			continue
+		}
+		dst.Template = append(dst.Template[:0], s.Template...)
+		dst.SkipMask = s.SkipMask
+		if len(s.Hints) > len(dst.Hints) {
+			dst.Hints = slices.Grow(dst.Hints, len(s.Hints)-len(dst.Hints))[:len(s.Hints)]
+		}
+		for hi := range dst.Hints {
+			if hi < len(s.Hints) && len(s.Hints[hi]) > 0 {
+				dst.Hints[hi] = append(dst.Hints[hi][:0], s.Hints[hi]...)
+			} else {
+				dst.Hints[hi] = dst.Hints[hi][:0]
+			}
+		}
+	}
+}
+
+// MergeBulkFSSTHintsFrom folds newly learned shapes, FSST headers, and skip
+// masks from src into b. Call sequentially after parallel workers complete.
+func (b *UnifiedPrimaryLeafBuilder) MergeBulkFSSTHintsFrom(src *UnifiedPrimaryLeafBuilder) {
+	if b == nil || src == nil || b == src {
+		return
+	}
+	bc, sc := &b.compact, &src.compact
+	if !bc.bulkFSSTEnabled {
+		return
+	}
+	if sc.bulkUnionPreferred && !bc.bulkUnionPreferred {
+		bc.bulkUnionPreferred = true
+		bc.bulkUnionRecheck = sc.bulkUnionRecheck
+	}
+	if sc.bulkRawTargetBytes > 0 && bc.bulkRawTargetBytes == 0 {
+		bc.bulkRawTargetBytes = sc.bulkRawTargetBytes
+	}
+	bc.union.mergeBulkHintsFrom(&sc.union)
+	for hi, h := range sc.bulkFSSTHints {
+		if len(h) > 0 && (hi >= len(bc.bulkFSSTHints) || len(bc.bulkFSSTHints[hi]) == 0) {
+			setFSSTHint(&bc.bulkFSSTHints, hi, h)
+		}
+	}
+	for si := range sc.bulkShapeHints {
+		s := &sc.bulkShapeHints[si]
+		if len(s.Template) == 0 {
+			continue
+		}
+		var dst *bulkShapeFSSTCache
+		di := -1
+		for idx := range bc.bulkShapeHints {
+			cand := &bc.bulkShapeHints[idx]
+			if len(cand.Template) == 0 {
+				clearBulkShapeSlot(cand)
+				clear(bc.bulkShapeSkipHi[idx][:])
+				cand.Template = append(cand.Template[:0], s.Template...)
+				dst = cand
+				di = idx
+				break
+			}
+			if bytes.Equal(cand.Template, s.Template) {
+				dst = cand
+				di = idx
+				break
+			}
+		}
+		if dst == nil {
+			continue
+		}
+		dst.SkipMask |= s.SkipMask
+		for w := range 3 {
+			bc.bulkShapeSkipHi[di][w] |= sc.bulkShapeSkipHi[si][w]
+		}
+		for hi, h := range s.Hints {
+			if len(h) > 0 && (hi >= len(dst.Hints) || len(dst.Hints[hi]) == 0) {
+				setFSSTHint(&dst.Hints, hi, h)
+				if hi < 64 {
+					dst.SkipMask &^= uint64(1) << uint(hi)
+				} else if hi < 256 {
+					w := (hi - 64) >> 6
+					bc.bulkShapeSkipHi[di][w] &^= uint64(1) << uint((hi-64)&63)
+				}
+			}
 		}
 	}
 }
@@ -394,17 +514,17 @@ func (scratch *compactPrimaryBuildScratch) encodeRawRemappedShape(
 
 func (scratch *compactPrimaryBuildScratch) findShapeFSSTHints(
 	templateRaw []byte, outShape, holes int,
-) (hintStreamRaw []byte, hintRows int, hintActive bool, bulkSlot *bulkShapeFSSTCache) {
+) (hintStreamRaw []byte, hintRows int, hintActive bool, bulkSlot *bulkShapeFSSTCache, bulkSlotIdx int) {
 	if hv := scratch.stream.fsstHintView; hv != nil {
 		if he, ok := hv.shapeEntry(outShape); ok && he.template.holes == holes && bytes.Equal(he.template.raw, templateRaw) {
-			return he.streamRaw, he.rows, true, nil
+			return he.streamRaw, he.rows, true, nil, -1
 		}
 		for hi := range hv.shapeCount {
 			if hi == outShape {
 				continue
 			}
 			if he, ok := hv.shapeEntry(hi); ok && he.template.holes == holes && bytes.Equal(he.template.raw, templateRaw) {
-				return he.streamRaw, he.rows, true, nil
+				return he.streamRaw, he.rows, true, nil, -1
 			}
 		}
 	}
@@ -413,15 +533,16 @@ func (scratch *compactPrimaryBuildScratch) findShapeFSSTHints(
 			c := &scratch.bulkShapeHints[si]
 			if len(c.Template) == 0 {
 				clearBulkShapeSlot(c)
+				clear(scratch.bulkShapeSkipHi[si][:])
 				c.Template = append(c.Template[:0], templateRaw...)
-				return nil, 0, false, c
+				return nil, 0, false, c, si
 			}
 			if bytes.Equal(c.Template, templateRaw) {
-				return nil, 0, false, c
+				return nil, 0, false, c, si
 			}
 		}
 	}
-	return nil, 0, false, nil
+	return nil, 0, false, nil, -1
 }
 
 func fillShapeHoleValues(values [][]byte, builder *UnifiedPrimaryLeafBuilder, shapeRows []uint16, hole int) {
@@ -467,8 +588,9 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 	var hintRows int
 	var hintActive bool
 	var bulkSlot *bulkShapeFSSTCache
+	bulkSlotIdx := -1
 	if payload[entryStart+6] == 0 {
-		hintStreamRaw, hintRows, hintActive, bulkSlot = scratch.findShapeFSSTHints(payload[templateStart:streamsStart], outShape, plan.Holes)
+		hintStreamRaw, hintRows, hintActive, bulkSlot, bulkSlotIdx = scratch.findShapeFSSTHints(payload[templateStart:streamsStart], outShape, plan.Holes)
 	}
 	var err error
 	for hole := range plan.Holes {
@@ -497,10 +619,12 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 			} else {
 				hintActive = false
 			}
-		} else if bulkSlot != nil && hole < 64 {
+		} else if bulkSlot != nil && hole < 256 {
 			if hole < len(bulkSlot.Hints) && len(bulkSlot.Hints[hole]) > 0 {
 				scratch.stream.fsstHintBody = bulkSlot.Hints[hole]
-			} else if bulkSlot.SkipMask&(uint64(1)<<uint(hole)) != 0 {
+			} else if hole < 64 && bulkSlot.SkipMask&(uint64(1)<<uint(hole)) != 0 {
+				scratch.stream.skipFSST = true
+			} else if hole >= 64 && bulkSlotIdx >= 0 && scratch.bulkShapeSkipHi[bulkSlotIdx][(hole-64)>>6]&(uint64(1)<<uint((hole-64)&63)) != 0 {
 				scratch.stream.skipFSST = true
 			}
 		} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < len(scratch.bulkFSSTHints) && len(scratch.bulkFSSTHints[hole]) > 0 {
@@ -510,14 +634,22 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 		stream := scratch.stream.encodeShape(scratch.streamValues, shapeRows, rowCount)
 		scratch.stream.fsstHintBody = nil
 		scratch.stream.skipFSST = false
-		if bulkSlot != nil && hole < 64 {
+		if bulkSlot != nil && hole < 256 {
 			if stream.kind == compactStreamStructural && len(stream.data) >= structuralHdrLen && StructuralKind(stream.data[3]) == StructuralFSST {
 				if hdr, ok := fsstSerializedHeader(stream.data); ok {
 					setFSSTHint(&bulkSlot.Hints, hole, hdr)
-					bulkSlot.SkipMask &^= uint64(1) << uint(hole)
+					if hole < 64 {
+						bulkSlot.SkipMask &^= uint64(1) << uint(hole)
+					} else if bulkSlotIdx >= 0 {
+						scratch.bulkShapeSkipHi[bulkSlotIdx][(hole-64)>>6] &^= uint64(1) << uint((hole-64)&63)
+					}
 				}
-			} else if stream.kind != compactStreamStructural && len(shapeRows) >= 32 {
-				bulkSlot.SkipMask |= uint64(1) << uint(hole)
+			} else if stream.kind != compactStreamStructural && len(shapeRows) >= 16 {
+				if hole < 64 {
+					bulkSlot.SkipMask |= uint64(1) << uint(hole)
+				} else if bulkSlotIdx >= 0 {
+					scratch.bulkShapeSkipHi[bulkSlotIdx][(hole-64)>>6] |= uint64(1) << uint((hole-64)&63)
+				}
 			}
 		} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
 			if hdr, ok := fsstSerializedHeader(stream.data); ok {
@@ -560,6 +692,16 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	}
 	hasOverflow := overflowCount != 0
 	scratch := &builder.compact
+	if scratch.bulkFSSTEnabled && scratch.bulkUnionPreferred && scratch.bulkUnionRecheck > 0 &&
+		builder.merge.from == nil && !builder.planner.OpaqueValues && !builder.hasVRT1Shape() &&
+		shapeCount > 1 && !scratch.enableVCC1 {
+		if unionPayload, used, uErr := buildUnionFirstStripePayload(rowCount, shapeCount, hasOverflow, builder, dict); uErr != nil {
+			return nil, uErr
+		} else if used {
+			scratch.bulkUnionRecheck--
+			return unionPayload, nil
+		}
+	}
 	scratch.counts = slices.Grow(scratch.counts[:0], shapeCount)[:shapeCount]
 	clear(scratch.counts)
 	for row := range rowCount {
@@ -744,7 +886,14 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload, dict); uErr != nil {
 			return nil, uErr
 		} else if used {
+			if scratch.bulkFSSTEnabled {
+				scratch.bulkUnionPreferred = true
+				scratch.bulkUnionRecheck = 64
+			}
 			return unionPayload, nil
+		} else if scratch.bulkFSSTEnabled {
+			scratch.bulkUnionPreferred = false
+			scratch.bulkUnionRecheck = 0
 		}
 	}
 	return payload, nil

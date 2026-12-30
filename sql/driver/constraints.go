@@ -400,20 +400,6 @@ type defaultFieldSlot struct {
 	replace     bool
 }
 
-// applyColumnDefaults injects declared DEFAULT column values into a JSON object
-// document for any top-level column missing from document. When the table has
-// no declared defaults or all defaulted columns are already present, this is a
-// zero-allocation pass.
-func applyColumnDefaults(
-	document []byte,
-	meta *tableMeta,
-	maxDocumentBytes int,
-) ([]byte, error) {
-	return applyColumnDefaultsAndIdentity(
-		document, meta, maxDocumentBytes, sqlast.InsertOverridingNone, ExprEnv{},
-	)
-}
-
 func applyColumnDefaultsAndIdentity(
 	document []byte,
 	meta *tableMeta,

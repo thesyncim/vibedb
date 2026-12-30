@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 
 	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/store"
@@ -10,6 +11,14 @@ import (
 )
 
 func (t *tx) resolveKeyExistence(state *txTable, key string) (bool, error) {
+	if state.bulkStream != nil {
+		if state.bulkStream.stream.IsKeyAboveLast(byteview.Bytes(key)) {
+			return false, nil
+		}
+		if err := state.materializeBulkStream(t); err != nil {
+			return false, err
+		}
+	}
 	if entry, present := state.writes.get(key); present {
 		return entry.Existed, nil
 	}
@@ -44,28 +53,6 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 		return err
 	}
 	return t.stageKnown(state, key, document, remove, existed)
-}
-
-// applyStagedMutations is the transaction statement's two-phase publication.
-// Resolve every potentially fallible snapshot lookup before changing pending;
-// once that pass succeeds, stageKnown only updates transaction-owned memory.
-func (t *tx) applyStagedMutations(
-	state *txTable,
-	staged []stagedTxMutation,
-) error {
-	if err := t.resolveStagedMutations(state, staged); err != nil {
-		return err
-	}
-	return t.applyResolvedMutations(state, staged)
-}
-
-func (t *tx) resolveStagedMutations(
-	state *txTable,
-	staged []stagedTxMutation,
-) error {
-	return t.resolveStagedMutationsContext(
-		backgroundContext, state, staged,
-	)
 }
 
 func (t *tx) resolveStagedMutationsContext(
@@ -120,8 +107,41 @@ func (t *tx) stageKnown(
 	document []byte,
 	remove, existed bool,
 ) error {
+	if state.bulkStream != nil {
+		if !remove && !existed && len(t.savepoints) == 0 && (!state.bulkStream.canonical || t.canonicalInsertActive) {
+			err := state.bulkStream.stream.Append(byteview.Bytes(key), document)
+			if err == nil {
+				state.bulkStream.rows++
+				state.bulkStream.bytes += len(key) + len(document)
+				state.stagedBytes += len(key) + len(document)
+				t.trackHighWater(state)
+				return nil
+			}
+			if !errors.Is(err, durable.ErrBulkStreamFallback) {
+				return err
+			}
+		}
+		if err := state.materializeBulkStream(t); err != nil {
+			return err
+		}
+	}
+	if !t.canonicalInsertActive {
+		state.nonCanonicalStaged = true
+	}
 	if err := t.spillFailure(); err != nil {
 		return err
+	}
+	if state.writes.Spill() == nil && state.writes.count() >= 1 &&
+		!remove && !existed && len(t.savepoints) == 0 &&
+		t.conn != nil && t.conn.db != nil && t.conn.db.bulkLoad &&
+		(state.writes.count() == bulkStreamStartThreshold ||
+			(txSpillPastBatch && state.batchDocuments > 0 &&
+				(state.writes.count() >= state.batchDocuments || state.stagedBytes > state.batchBytes-(len(key)+len(document))))) {
+		if started, err := t.tryStartBulkStream(state, key, document); err != nil {
+			return err
+		} else if started {
+			return nil
+		}
 	}
 	if err := t.maybeSpill(state, len(key)+len(document)); err != nil {
 		return err

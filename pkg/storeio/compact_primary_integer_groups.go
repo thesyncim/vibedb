@@ -172,34 +172,10 @@ type integerStreamFastDecoder struct {
 	inner compactprimary.IntegerStreamFastDecoder
 }
 
-func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool {
-	return d.inner.DecodeBatch(row, n, dst)
-}
-
 func unifiedCanonicalInt64Value(src []byte) (int64, bool) {
 	return compactprimary.CanonicalInt64Value(src)
 }
 
 func unifiedCheckedIntegerAdd(a, b int64) (int64, bool) {
 	return compactprimary.CheckedIntegerAdd(a, b)
-}
-
-func unifiedCompactIntegerValue(v compactStreamView, row int) (int64, bool) {
-	return compactprimary.IntegerStreamValue(v.toCodec(), row)
-}
-
-func compactUnpackFOR4x32SIMD(dst *[32]int64, src *[16]uint8, base int64) {
-	compactprimary.UnpackFOR4x32(dst, src, base)
-}
-
-func compactUnpackFOR8x32SIMD(dst *[32]int64, src *[32]uint8, base int64) {
-	compactprimary.UnpackFOR8x32(dst, src, base)
-}
-
-func compactUnpackFOR10x32SIMD(dst *[32]int64, src *[40]uint8, base int64) {
-	compactprimary.UnpackFOR10x32(dst, src, base)
-}
-
-func compactUnpackFOR16x32SIMD(dst *[32]int64, src *[64]uint8, base int64) {
-	compactprimary.UnpackFOR16x32(dst, src, base)
 }

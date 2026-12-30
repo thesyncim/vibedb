@@ -362,12 +362,6 @@ func cachedPGRegexp(pat, flags string) (*regexp.Regexp, error) {
 	return cr.Regexp(), nil
 }
 
-func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
-	var qc qcell.CancelFlag
-	ok, err := sqlscalar.PGInputIsValid(text, target, bindQCancel(&qc, cancel))
-	return ok, mapWindowErr(err)
-}
-
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""

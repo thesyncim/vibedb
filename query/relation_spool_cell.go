@@ -136,10 +136,6 @@ func (s *relationSpool) scalarAt(col, row int) scalar {
 	return s.colOwner(col).scalarOf(s.columns[col].cells[row])
 }
 
-func (s *relationSpool) rawAt(col, row int) []byte {
-	return s.colOwner(col).rawOf(s.columns[col].cells[row])
-}
-
 func (s *relationSpool) kindAt(col, row int) scalarKind {
 	c := s.columns[col].cells[row]
 	if c.flags&spoolFlagExternal != 0 {

@@ -335,10 +335,6 @@ func encodeFlatInsertDocumentInto(
 	return encoded, err
 }
 
-func flatScalarEncodedCapacity(value any, limit uint64) (uint64, error) {
-	return flatScalarEncodedCapacityWithRaw(value, limit, false)
-}
-
 func flatScalarEncodedCapacityWithRaw(value any, limit uint64, rawValidated bool) (uint64, error) {
 	s := classifyFlatScalar(value)
 	var encoded uint64

@@ -120,7 +120,8 @@ func (c *Table) ingestReadAhead(
 	a := &ws.ahead
 	if a.active || ws.pendingSpans() != 0 || ws.siblingOn || c.primaryExactActive() ||
 		primarySlotGeometryMaintained(ws.state.root) ||
-		!c.primaryUnifiedBuilder.MergesColumns() {
+		!c.primaryUnifiedBuilder.MergesColumns() ||
+		(len(current)-at <= 1 && cores.Count() > 1 && ingestLeavesPerGeneration-ws.leaves >= 4) {
 		return nil
 	}
 	a.reset()

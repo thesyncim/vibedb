@@ -56,13 +56,6 @@ func (t *fileGroupIndex) release() {
 	*t = fileGroupIndex{}
 }
 
-func (t *fileGroupIndex) lookupBytesHash(
-	key []byte, hash uint32, groups []fileGroup,
-) (int, bool) {
-	id, _, ok := t.lookupBytesSlot(key, hash, groups)
-	return id, ok
-}
-
 func (t *fileGroupIndex) lookupBytesSlot(
 	key []byte, hash uint32, groups []fileGroup,
 ) (id int, pos uint, ok bool) {
@@ -122,13 +115,6 @@ func (t *fileGroupIndex) lookupSlabBytesSlot(
 		d := descs[groupID]
 		return string(key) == string(keyData[d.keyOff:d.keyOff+d.keyLen])
 	})
-}
-
-func (t *fileGroupIndex) lookupStringHash(
-	key string, hash uint32, groups []fileGroup,
-) (int, bool) {
-	id, _, ok := t.lookupStringSlot(key, hash, groups)
-	return id, ok
 }
 
 // lookupStringSlot probes for key using its precomputed keyhash. On a miss, pos

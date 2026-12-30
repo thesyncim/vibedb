@@ -53,20 +53,20 @@ func parseSQLExecuteCancelable(src string, check func() error) (*sqlExecuteComma
 }
 
 func scanSQLExecuteArg(s *scanner) (string, error) {
-	if s.skip(); s.cancelErr != nil {
-		return "", s.cancelErr
+	if s.skip(); s.CancelErr != nil {
+		return "", s.CancelErr
 	}
-	if s.malformed || s.pos >= len(s.src) {
+	if s.Malformed || s.Pos >= len(s.Src) {
 		return "", newError(sqlstateSyntaxError, "expected expression in EXECUTE argument list")
 	}
-	start, depth := s.pos, 0
-	for s.pos < len(s.src) {
-		if s.canceledAt(s.pos) {
-			return "", s.cancelErr
+	start, depth := s.Pos, 0
+	for s.Pos < len(s.Src) {
+		if s.canceledAt(s.Pos) {
+			return "", s.CancelErr
 		}
-		c := s.src[s.pos]
+		c := s.Src[s.Pos]
 		if (c == ')' || c == ',') && depth == 0 {
-			trimmed, err := pgscan.TrimSpaceCancelable(s.src[start:s.pos], s.check)
+			trimmed, err := pgscan.TrimSpaceCancelable(s.Src[start:s.Pos], s.check)
 			if err != nil {
 				return "", err
 			}
@@ -78,17 +78,17 @@ func scanSQLExecuteArg(s *scanner) (string, error) {
 		switch c {
 		case '(':
 			depth++
-			s.pos++
+			s.Pos++
 		case ')':
 			depth--
-			s.pos++
+			s.Pos++
 		case ';':
 			return "", newError(sqlstateSyntaxError, "unexpected ';' in EXECUTE argument list")
 		default:
 			if consumed, err := skipSQLAtom(s, "EXECUTE argument"); err != nil {
 				return "", err
 			} else if !consumed {
-				s.pos++
+				s.Pos++
 			}
 		}
 	}
@@ -103,21 +103,21 @@ func parseSQLExecuteArg(raw string, check func() error) (sqlExecuteArg, error) {
 		if err := consumeTypeCasts(&s, &arg); err != nil {
 			return sqlExecuteArg{}, err
 		}
-		if s.skip(); s.pos == len(s.src) && s.cancelErr == nil {
+		if s.skip(); s.Pos == len(s.Src) && s.CancelErr == nil {
 			return arg, nil
 		}
 	}
 	s = newScanner(raw, check)
-	for s.skip(); s.pos < len(s.src); s.skip() {
-		if s.canceledAt(s.pos) {
-			return sqlExecuteArg{}, s.cancelErr
+	for s.skip(); s.Pos < len(s.Src); s.skip() {
+		if s.canceledAt(s.Pos) {
+			return sqlExecuteArg{}, s.CancelErr
 		}
 		if consumed, err := skipSQLAtom(&s, "EXECUTE argument"); err != nil {
 			return sqlExecuteArg{}, err
 		} else if consumed {
 			continue
 		}
-		c := s.src[s.pos]
+		c := s.Src[s.Pos]
 		if c == '$' || c == '?' {
 			return sqlExecuteArg{}, newError(sqlstateSyntaxError, "parameters cannot be used in EXECUTE arguments")
 		}
@@ -127,18 +127,18 @@ func parseSQLExecuteArg(raw string, check func() error) (sqlExecuteArg, error) {
 			}
 			continue
 		}
-		s.pos++
+		s.Pos++
 	}
 	return sqlExecuteArg{rawExpr: raw}, nil
 }
 
 func parseSimpleExecutePrimary(s *scanner) (sqlExecuteArg, bool, error) {
-	if s.skip(); s.cancelErr != nil || s.pos >= len(s.src) {
-		return sqlExecuteArg{}, false, s.cancelErr
+	if s.skip(); s.CancelErr != nil || s.Pos >= len(s.Src) {
+		return sqlExecuteArg{}, false, s.CancelErr
 	}
-	switch c := s.src[s.pos]; {
+	switch c := s.Src[s.Pos]; {
 	case c == '(':
-		s.pos++
+		s.Pos++
 		inner, ok, err := parseSimpleExecutePrimary(s)
 		if err != nil || !ok {
 			return sqlExecuteArg{}, false, err
@@ -151,22 +151,22 @@ func parseSimpleExecutePrimary(s *scanner) (sqlExecuteArg, bool, error) {
 		text, err := scanQuotedString(s, false)
 		return sqlExecuteArg{text: text}, err == nil, err
 	case c == '$':
-		end, ok, _ := skipDollarQuotedCancelable(s.src, s.pos, nil)
+		end, ok, _ := skipDollarQuotedCancelable(s.Src, s.Pos, nil)
 		if !ok {
 			return sqlExecuteArg{}, false, newError(sqlstateSyntaxError, "parameters cannot be used in EXECUTE arguments")
 		}
 		if end < 0 {
 			return sqlExecuteArg{}, false, newError(sqlstateSyntaxError, "unterminated dollar-quoted literal in EXECUTE argument")
 		}
-		tagEnd := strings.IndexByte(s.src[s.pos+1:], '$') + s.pos + 2
-		body := s.src[tagEnd : end-(tagEnd-s.pos)]
-		s.pos = end
+		tagEnd := strings.IndexByte(s.Src[s.Pos+1:], '$') + s.Pos + 2
+		body := s.Src[tagEnd : end-(tagEnd-s.Pos)]
+		s.Pos = end
 		return sqlExecuteArg{text: body}, true, nil
 	case c == '-' || c == '+' || (c >= '0' && c <= '9') || c == '.':
 		text, ok := scanSignedNumberLiteral(s)
 		return sqlExecuteArg{text: text}, ok, nil
 	case pgscan.IsWordByte(c):
-		save, saveNext := s.pos, s.nextCheck
+		save, saveNext := s.Pos, s.nextCheck
 		w := s.word()
 		switch {
 		case eqUpperASCII(w, "NULL"):
@@ -177,7 +177,7 @@ func parseSimpleExecutePrimary(s *scanner) (sqlExecuteArg, bool, error) {
 			return sqlExecuteArg{text: "false", oid: oidBool}, true, nil
 		case eqUpperASCII(w, "DEFAULT"):
 			return sqlExecuteArg{}, false, newError(sqlstateSyntaxError, "DEFAULT is not allowed in EXECUTE arguments")
-		case (w == "E" || w == "e") && s.pos < len(s.src) && s.src[s.pos] == '\'':
+		case (w == "E" || w == "e") && s.Pos < len(s.Src) && s.Src[s.Pos] == '\'':
 			text, err := scanQuotedString(s, true)
 			return sqlExecuteArg{text: text}, err == nil, err
 		case eqUpperASCII(w, "CAST") && s.symbol('('):
@@ -192,9 +192,9 @@ func parseSimpleExecutePrimary(s *scanner) (sqlExecuteArg, bool, error) {
 			inner.oid = oid
 			return inner, true, nil
 		}
-		s.pos, s.nextCheck = save, saveNext
+		s.Pos, s.nextCheck = save, saveNext
 		if spec, ok := readSQLTypeSpec(s); ok {
-			if s.skip(); s.pos < len(s.src) && s.src[s.pos] == '\'' {
+			if s.skip(); s.Pos < len(s.Src) && s.Src[s.Pos] == '\'' {
 				oid, err := resolveSQLTypeOID(spec)
 				if err != nil {
 					return sqlExecuteArg{}, false, err
@@ -203,24 +203,24 @@ func parseSimpleExecutePrimary(s *scanner) (sqlExecuteArg, bool, error) {
 				return sqlExecuteArg{text: text, oid: oid}, err == nil, err
 			}
 		}
-		s.pos, s.nextCheck = save, saveNext
+		s.Pos, s.nextCheck = save, saveNext
 	}
 	return sqlExecuteArg{}, false, nil
 }
 
 func scanQuotedString(s *scanner, escapes bool) (string, error) {
-	s.pos++ // leading '\''
+	s.Pos++ // leading '\''
 	var buf strings.Builder
-	for s.pos < len(s.src) {
-		if s.canceledAt(s.pos) {
-			return "", s.cancelErr
+	for s.Pos < len(s.Src) {
+		if s.canceledAt(s.Pos) {
+			return "", s.CancelErr
 		}
-		c := s.src[s.pos]
-		s.pos++
+		c := s.Src[s.Pos]
+		s.Pos++
 		if c == '\'' {
-			if s.pos < len(s.src) && s.src[s.pos] == '\'' {
+			if s.Pos < len(s.Src) && s.Src[s.Pos] == '\'' {
 				buf.WriteByte('\'')
-				s.pos++
+				s.Pos++
 				continue
 			}
 			return buf.String(), nil
@@ -229,11 +229,11 @@ func scanQuotedString(s *scanner, escapes bool) (string, error) {
 			buf.WriteByte(c)
 			continue
 		}
-		if s.pos >= len(s.src) {
+		if s.Pos >= len(s.Src) {
 			return "", newError(sqlstateSyntaxError, "unterminated escape sequence in string literal")
 		}
-		esc := s.src[s.pos]
-		s.pos++
+		esc := s.Src[s.Pos]
+		s.Pos++
 		switch esc {
 		case 'n':
 			buf.WriteByte('\n')
@@ -249,15 +249,15 @@ func scanQuotedString(s *scanner, escapes bool) (string, error) {
 			buf.WriteByte(esc)
 		case 'x', 'u', 'U':
 			want := map[byte]int{'x': 2, 'u': 4, 'U': 8}[esc]
-			end := s.pos
-			for end < len(s.src) && end-s.pos < want && strings.IndexByte("0123456789abcdefABCDEF", s.src[end]) >= 0 {
+			end := s.Pos
+			for end < len(s.Src) && end-s.Pos < want && strings.IndexByte("0123456789abcdefABCDEF", s.Src[end]) >= 0 {
 				end++
 			}
-			n := end - s.pos
+			n := end - s.Pos
 			if n == 0 || (esc != 'x' && n != want) {
 				return "", newError(sqlstateSyntaxError, "invalid escape sequence in string literal")
 			}
-			val, _ := strconv.ParseUint(s.src[s.pos:end], 16, 32)
+			val, _ := strconv.ParseUint(s.Src[s.Pos:end], 16, 32)
 			if val == 0 || (esc != 'x' && !utf8.ValidRune(rune(val))) {
 				return "", newError(sqlstateCharacterNotInRepertoire, "invalid escape value in string literal")
 			}
@@ -266,19 +266,19 @@ func scanQuotedString(s *scanner, escapes bool) (string, error) {
 			} else {
 				buf.WriteRune(rune(val))
 			}
-			s.pos = end
+			s.Pos = end
 		default:
 			if esc >= '0' && esc <= '7' {
-				end := s.pos
-				for end < len(s.src) && end-s.pos < 2 && s.src[end] >= '0' && s.src[end] <= '7' {
+				end := s.Pos
+				for end < len(s.Src) && end-s.Pos < 2 && s.Src[end] >= '0' && s.Src[end] <= '7' {
 					end++
 				}
-				val, _ := strconv.ParseUint(string(esc)+s.src[s.pos:end], 8, 16)
+				val, _ := strconv.ParseUint(string(esc)+s.Src[s.Pos:end], 8, 16)
 				if val == 0 || val > 255 {
 					return "", newError(sqlstateCharacterNotInRepertoire, "invalid octal escape value")
 				}
 				buf.WriteByte(byte(val))
-				s.pos = end
+				s.Pos = end
 			} else {
 				buf.WriteByte(esc)
 			}
@@ -288,45 +288,45 @@ func scanQuotedString(s *scanner, escapes bool) (string, error) {
 }
 
 func scanSignedNumberLiteral(s *scanner) (string, bool) {
-	save, saveNext := s.pos, s.nextCheck
+	save, saveNext := s.Pos, s.nextCheck
 	neg := false
-	if s.pos < len(s.src) && (s.src[s.pos] == '-' || s.src[s.pos] == '+') {
-		neg = s.src[s.pos] == '-'
-		s.pos++
+	if s.Pos < len(s.Src) && (s.Src[s.Pos] == '-' || s.Src[s.Pos] == '+') {
+		neg = s.Src[s.Pos] == '-'
+		s.Pos++
 		s.skip()
 	}
-	start, digits := s.pos, false
-	for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
-		digits, s.pos = true, s.pos+1
+	start, digits := s.Pos, false
+	for s.Pos < len(s.Src) && s.Src[s.Pos] >= '0' && s.Src[s.Pos] <= '9' {
+		digits, s.Pos = true, s.Pos+1
 	}
-	if s.pos < len(s.src) && s.src[s.pos] == '.' {
-		s.pos++
-		for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
-			digits, s.pos = true, s.pos+1
+	if s.Pos < len(s.Src) && s.Src[s.Pos] == '.' {
+		s.Pos++
+		for s.Pos < len(s.Src) && s.Src[s.Pos] >= '0' && s.Src[s.Pos] <= '9' {
+			digits, s.Pos = true, s.Pos+1
 		}
 	}
 	if !digits {
-		s.pos, s.nextCheck = save, saveNext
+		s.Pos, s.nextCheck = save, saveNext
 		return "", false
 	}
-	if s.pos < len(s.src) && (s.src[s.pos] == 'e' || s.src[s.pos] == 'E') {
-		expSave := s.pos
-		s.pos++
-		if s.pos < len(s.src) && (s.src[s.pos] == '+' || s.src[s.pos] == '-') {
-			s.pos++
+	if s.Pos < len(s.Src) && (s.Src[s.Pos] == 'e' || s.Src[s.Pos] == 'E') {
+		expSave := s.Pos
+		s.Pos++
+		if s.Pos < len(s.Src) && (s.Src[s.Pos] == '+' || s.Src[s.Pos] == '-') {
+			s.Pos++
 		}
 		expDigits := false
-		for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
-			expDigits, s.pos = true, s.pos+1
+		for s.Pos < len(s.Src) && s.Src[s.Pos] >= '0' && s.Src[s.Pos] <= '9' {
+			expDigits, s.Pos = true, s.Pos+1
 		}
 		if !expDigits {
-			s.pos = expSave
+			s.Pos = expSave
 		}
 	}
 	if neg {
-		return "-" + s.src[start:s.pos], true
+		return "-" + s.Src[start:s.Pos], true
 	}
-	return s.src[start:s.pos], true
+	return s.Src[start:s.Pos], true
 }
 
 func (s *session) executeSQLPrepare(cmd *sqlPrepareCommand) error {

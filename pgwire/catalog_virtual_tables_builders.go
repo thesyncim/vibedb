@@ -164,24 +164,6 @@ func buildSequenceCatalogTable(
 	}
 }
 
-func buildVirtualCatalogRows(
-	tableName, database, user string,
-	tables []sqldriver.TableInfo,
-	views []sqldriver.ViewInfo,
-) ([]column, fixedRows) {
-	return buildVirtualCatalogRowsWithMeta(tableName, database, user, tables, views, nil)
-}
-
-func buildVirtualCatalogRowsWithMeta(
-	tableName, database, user string,
-	tables []sqldriver.TableInfo,
-	views []sqldriver.ViewInfo,
-	meta *catalogMetadataSnapshot,
-) ([]column, fixedRows) {
-	cols, b := buildVirtualCatalogTableWithMeta(tableName, database, user, tables, views, meta)
-	return cols, b.materialize()
-}
-
 func tablePrimaryKeyColumns(t sqldriver.TableInfo, meta *catalogMetadataSnapshot) []string {
 	if tm, ok := meta.tableByName(t.Name); ok && len(tm.PrimaryKey) > 0 {
 		return tm.PrimaryKey

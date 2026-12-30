@@ -29,16 +29,28 @@ func (st *txStageTable) orderAt(p uint64) uint64 {
 	return txspill.OrderAt(st.order, st.ordered, p)
 }
 
+type driverStageSource struct {
+	txspill.StageSource
+	prevalidated bool
+}
+
+func (s *driverStageSource) PrevalidatedCanonical() bool {
+	return s.prevalidated
+}
+
 // applyIngestTable applies table ti bottom-up in key order, one fence per
 // txStageFenceBytes of rows.
 func (s *txStage) applyIngestTable(ti uint64) error {
 	st := &s.tables[ti]
 	collection := st.table.collection
-	src := &txspill.StageSource{
-		Set:     st.set,
-		Order:   st.order,
-		Ordered: st.ordered,
-		Limit:   txStageFenceBytes,
+	src := &driverStageSource{
+		StageSource: txspill.StageSource{
+			Set:     st.set,
+			Order:   st.order,
+			Ordered: st.ordered,
+			Limit:   txStageFenceBytes,
+		},
+		prevalidated: st.prevalidated,
 	}
 	if s.mark.table == ti && s.mark.pass == st.finalPass() {
 		src.SetPos(s.mark.ordinal)
@@ -53,8 +65,10 @@ func (s *txStage) applyIngestTable(ti uint64) error {
 				return err
 			}
 		}
-		if err := collection.CheckpointRedoOwned(); err != nil {
-			return err
+		if collection.RedoOwned() {
+			if err := collection.CheckpointRedoOwned(); err != nil {
+				return err
+			}
 		}
 		if src.Pos() >= st.set.Count() {
 			break
@@ -63,8 +77,10 @@ func (s *txStage) applyIngestTable(ti uint64) error {
 			return err
 		}
 	}
-	if err := collection.EndRedoOwned(); err != nil {
-		return err
+	if collection.RedoOwned() {
+		if err := collection.EndRedoOwned(); err != nil {
+			return err
+		}
 	}
 	return s.fence(txStageMark{ti + 1, 0, 0})
 }

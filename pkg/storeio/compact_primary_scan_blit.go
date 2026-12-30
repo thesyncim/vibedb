@@ -2,36 +2,12 @@ package storeio
 
 import "github.com/thesyncim/vibecodec/compactprimary"
 
-func scanBlitSmall(dst, src []byte) int {
-	return compactprimary.ScanBlitSmall(dst, src)
-}
-
 func scanBlitLarge(dst, src []byte) int {
 	return compactprimary.ScanBlitLarge(dst, src)
 }
 
 func scanBlitBytes(dst, src []byte) int {
 	return compactprimary.ScanBlitBytes(dst, src)
-}
-
-func scanWriteFixedUint8(dst []byte, v uint32) {
-	compactprimary.ScanWriteFixedUint8(dst, v)
-}
-
-func scanWriteCanonicalUint6(dst []byte, v uint64) int {
-	return compactprimary.ScanWriteCanonicalUint6(dst, v)
-}
-
-func scanWriteCanonicalInt(dst []byte, v int64) int {
-	return compactprimary.ScanWriteCanonicalInt(dst, v)
-}
-
-func scanWriteCompactDate12(dst []byte, ordinal int32) {
-	compactprimary.ScanWriteCompactDate12(dst, ordinal)
-}
-
-func scanReadBitsAt(data []byte, bitPos, width int) (uint64, bool) {
-	return compactprimary.ScanReadBitsAt(data, bitPos, width)
 }
 
 func scanCopyFast(dst, src []byte) int {

@@ -21,52 +21,6 @@ func checkedRecoveryBatchBodyAdd(body, keyLen, valueLen uint64) (uint64, bool) {
 	}
 	return next, ok
 }
-
-func (s *compactStreamSequentialState) appendDictionary(
-	dst []byte,
-	v *compactStreamView,
-	row int,
-	bounds []uint16,
-) ([]byte, bool) {
-	if v.kind != compactStreamDictionary || row < 0 || row >= int(v.count) ||
-		row != int(s.next) || len(bounds) != int(v.dictCount)+1 {
-		return v.appendValue(dst, row)
-	}
-	width := int(v.width)
-	if v.dictCount <= 0 || width > 16 {
-		return dst, false
-	}
-	reservoir := uint64(s.value)
-	available := int(s.bit)
-	cursor := int(s.cursor)
-	for available < width {
-		if cursor >= len(v.data) {
-			return dst, false
-		}
-		reservoir |= uint64(v.data[cursor]) << uint(available)
-		cursor++
-		available += 8
-	}
-	id := 0
-	if width != 0 {
-		id = int(reservoir & (uint64(1)<<uint(width) - 1))
-	}
-	if id < 0 || id >= int(v.dictCount) {
-		return dst, false
-	}
-	start, end := int(bounds[id]), int(bounds[id+1])
-	if end < start || end > len(v.dictData) {
-		return dst, false
-	}
-	reservoir >>= uint(width)
-	available -= width
-	s.value = int64(reservoir)
-	s.bit = int32(available)
-	s.cursor = int32(cursor)
-	s.next++
-	return append(dst, v.dictData[start:end]...), true
-}
-
 func checkCompactSequentialSeeks(t *testing.T, view compactStreamView) {
 	t.Helper()
 	if view.kind == compactStreamFront {

@@ -230,18 +230,6 @@ func placeCommonPrimaryPrefix(
 	return count, nil
 }
 
-func commonPrimaryLeafGroups(hash uint64) (uint8, uint8) {
-	return primaryleaf.LeafGroups(hash)
-}
-
-func commonPrimaryLeafCandidate(hash uint64, ordinal int) uint8 {
-	return primaryleaf.LeafCandidate(hash, ordinal)
-}
-
-func commonPrimaryLeafHash(seed [16]byte, key []byte) uint64 {
-	return primaryleaf.LeafHash(seed, key)
-}
-
 func commonPrimaryLeafValidateExpectedRef(
 	ref PageRef,
 	bucket BucketID,

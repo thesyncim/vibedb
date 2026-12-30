@@ -25,14 +25,6 @@ type RecoveryBatchPlan struct {
 // PaddedSize returns the exact sector-padded bytes the prepared batch consumes.
 func (p RecoveryBatchPlan) PaddedSize() int { return p.padded }
 
-func prepareRecoveryBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
-	return prepareRecoveryBatchForKind(recoveryRecordKindBatch, sectorSize, entries)
-}
-
-func prepareRecoveryDeltaBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
-	return prepareRecoveryBatchForKind(recoveryRecordKindDeltaBatch, sectorSize, entries)
-}
-
 func prepareRecoveryBatchForKind(recordKind uint16, sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
 	inner, ok := vjw1.PrepareBatchForKind(recordKind, sectorSize, entries)
 	if !ok {

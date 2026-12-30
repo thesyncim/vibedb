@@ -404,23 +404,6 @@ func (s *session) directPipelineConflicts(spec directPipelineSpec, keyVal direct
 	return false
 }
 
-// detachBoundArgs returns an owned copy of portal-bound arguments safe to read
-// concurrently after the portal is rebound by a subsequent pipelined Bind
-// message. Portal-bound scalars point into portal.valueSlots and alias
-// portal.argStore / portal.decodeStore via byteview.String, so a shallow
-// slices.Clone(p.args) races with the next Bind on the unnamed portal.
-//
-// All scalar boxes and byte payloads are packed into at most two contiguous
-// backing allocations (one []boundValueSlot and one []byte arena) so heap
-// allocations remain O(1) regardless of parameter count while preserving the
-// exact pointer-shaped scalar types expected by the SQL runtime.
-func detachBoundArgs(args []any) []any {
-	var out []any
-	var slots []boundValueSlot
-	var buf []byte
-	return detachBoundArgsInto(args, &out, &slots, &buf)
-}
-
 func copyArgString(buf *[]byte, s string) string {
 	if len(s) == 0 {
 		return ""

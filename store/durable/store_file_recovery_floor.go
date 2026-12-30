@@ -46,16 +46,6 @@ func (c *Table) installExactRootRecoveryFloorAndFileEnd(floor, maxFileEnd uint64
 	return nil
 }
 
-// clearExactRootRecoveryFloor returns a table to its ordinary local
-// committer/readers fence. This is only used when an exact-root owner is
-// explicitly detached; ordinary opens never clear a selected floor.
-func (c *Table) clearExactRootRecoveryFloor() {
-	if c != nil {
-		c.exactRootRecoveryFloor.Store(0)
-		c.exactRootProtectedFileEnd.Store(0)
-	}
-}
-
 // exactRootTailReclaimEnabled reports whether tail trimming and ftruncate may
 // run under the current exact-root recovery configuration. When an exact-root
 // floor is installed without a known protected FileEnd, it fails closed.

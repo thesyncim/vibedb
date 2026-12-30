@@ -638,7 +638,7 @@ func (w *ColumnBlockWorkspace) loadSpans(
 	default:
 		var state compactStreamSequentialState
 		if first != 0 {
-			state.next = -1
+			state.inner.SetNext(-1)
 			state.seek(v, first)
 		}
 		for i := range spans {

@@ -40,12 +40,6 @@ func (t *u32MaskTable) init(entries int) {
 	}
 }
 
-func (t *u32MaskTable) initStack(buf []u32MaskSlot) {
-	clear(buf)
-	t.slots = buf
-	t.count = 0
-}
-
 func (t *u32MaskTable) get(key uint32) (uint64, bool) {
 	if t == nil || t.count == 0 {
 		return 0, false

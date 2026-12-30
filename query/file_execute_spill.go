@@ -113,22 +113,6 @@ func (m mappedSpillWriter) Write(p []byte) (int, error) {
 	return n, mapFilespillErr(err)
 }
 
-func (s *spillManager) writer(file *os.File) io.Writer {
-	if s.limit < 0 && s.cancel == nil {
-		return file
-	}
-	return mappedSpillWriter{w: s.ensureManager().Writer(file)}
-}
-
-func (s *spillManager) create(pattern string) (*os.File, error) {
-	if err := s.cancel.err(); err != nil {
-		return nil, err
-	}
-	f, err := s.ensureManager().Create(pattern)
-	s.syncFromManager()
-	return f, mapFilespillErr(err)
-}
-
 func (s *spillManager) finish(f *os.File) (spillRun, error) {
 	if err := s.cancel.err(); err != nil {
 		_ = f.Close()

@@ -440,13 +440,6 @@ func appendExtKeyCell(dst []byte, c Cell) []byte {
 	return dst
 }
 
-func appendExtSingleKeyCell(dst []byte, c Cell) []byte {
-	if c.IsNull() {
-		return append(dst, 0)
-	}
-	return appendExtKeyPayload(append(dst, 1), c)
-}
-
 // appendCellNumberKey appends a number cell's value-canonical key. Numeric
 // results keep PostgreSQL's display scale, so one value has many spellings
 // (2.5, 2.50, 25e-1); DISTINCT, GROUP BY and DISTINCT ON compare by numeric

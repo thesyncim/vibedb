@@ -9,297 +9,60 @@ import (
 const protocolCancelByteInterval = pgscan.CancelByteInterval
 
 type scanner struct {
-	src       string
-	pos       int
-	malformed bool
+	pgscan.Scanner
 	check     func() error
 	nextCheck int
-	cancelErr error
 }
 
 func newScanner(src string, check func() error) scanner {
-	return scanner{src: src, check: check}
+	return scanner{Scanner: pgscan.New(src, check), check: check}
 }
 
 func scanWithCancel[T any](src string, check func() error, fn func(*scanner) (T, error)) (T, error) {
 	s := newScanner(src, check)
 	v, err := fn(&s)
-	if s.cancelErr != nil {
+	if s.CancelErr != nil {
 		var zero T
-		return zero, s.cancelErr
+		return zero, s.CancelErr
 	}
 	return v, err
 }
 
 func (s *scanner) canceledAt(at int) bool {
-	if s.cancelErr != nil {
+	if s.CancelErr != nil {
 		return true
 	}
 	if err := pgscan.CancellationAt(s.check, at, &s.nextCheck); err != nil {
-		s.cancelErr = err
+		s.CancelErr = err
 		return true
 	}
 	return false
 }
 
-func (s *scanner) skipComment() bool {
-	c := s.src[s.pos]
-	if c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-' {
-		end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
-		if err != nil {
-			s.cancelErr = err
-			return true
-		}
-		s.pos = end
-		return true
-	}
-	if c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*' {
-		end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
-		if err != nil {
-			s.cancelErr = err
-			return true
-		}
-		s.pos = end
-		if !ok {
-			s.malformed = true
-		}
-		return true
-	}
-	return false
-}
-
-// skip advances past whitespace and comments. Block comments do not nest here,
-// matching this dialect's lexer.
-func (s *scanner) skip() {
-	for s.pos < len(s.src) {
-		if s.canceledAt(s.pos) {
-			return
-		}
-		c := s.src[s.pos]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
-			s.pos++
-		} else if !s.skipComment() {
-			return
-		}
-	}
-}
-
-// word returns the next bare identifier or keyword, or "" if the next token is
-// not one.
-func (s *scanner) word() string {
-	s.skip()
-	if s.cancelErr != nil {
-		return ""
-	}
-	start := s.pos
-	for s.pos < len(s.src) && pgscan.IsWordByte(s.src[s.pos]) {
-		if s.canceledAt(s.pos) {
-			return ""
-		}
-		s.pos++
-	}
-	return s.src[start:s.pos]
-}
-
-// parameterName returns the next run-time parameter name for SET, RESET, and
-// SHOW: one or more identifiers joined by '.', each a bare word or a
-// double-quoted identifier, as PostgreSQL's var_name grammar. A dotted name is
-// a custom placeholder unless the registry provides it (see settings.go). A
-// malformed name (a trailing or doubled dot, an unterminated quote) returns "".
-func (s *scanner) parameterName() string {
-	s.skip()
-	if s.cancelErr != nil {
-		return ""
-	}
-	first, ok := s.parameterNamePart()
-	if !ok {
-		return ""
-	}
-	if s.pos >= len(s.src) || s.src[s.pos] != '.' {
-		return first
-	}
-	var stack [128]byte
-	name := append(stack[:0], first...)
-	for s.pos < len(s.src) && s.src[s.pos] == '.' {
-		s.pos++
-		part, ok := s.parameterNamePart()
-		if !ok {
-			return ""
-		}
-		name = append(name, '.')
-		name = append(name, part...)
-	}
-	return string(name)
-}
-
-func (s *scanner) readQuoted(quote byte) (string, bool) {
-	var stack [128]byte
-	out := stack[:0]
-	for i := s.pos + 1; i < len(s.src); i++ {
-		if s.canceledAt(i) {
-			return "", false
-		}
-		if s.src[i] != quote {
-			out = append(out, s.src[i])
-			continue
-		}
-		if i+1 < len(s.src) && s.src[i+1] == quote {
-			out = append(out, quote)
-			i++
-			continue
-		}
-		s.pos = i + 1
-		return string(out), true
-	}
-	return "", false
-}
-
-// readDoubleQuoted reads a double-quoted identifier at s.pos with "" escaping.
-func (s *scanner) readDoubleQuoted() (string, bool) {
-	return s.readQuoted('"')
-}
-
-// parameterNamePart reads one identifier of a parameter name at the current
-// position: a bare word, or a double-quoted identifier with "" escaping.
+func (s *scanner) skip()                 { s.Skip() }
+func (s *scanner) word() string          { return s.Word() }
+func (s *scanner) parameterName() string { return s.ParameterName() }
 func (s *scanner) parameterNamePart() (string, bool) {
-	if s.pos < len(s.src) && s.src[s.pos] == '"' {
+	if s.Pos < len(s.Src) && s.Src[s.Pos] == '"' {
 		name, ok := s.readDoubleQuoted()
 		return name, ok && len(name) > 0
 	}
-	start := s.pos
-	for s.pos < len(s.src) && pgscan.IsWordByte(s.src[s.pos]) {
-		if s.canceledAt(s.pos) {
+	start := s.Pos
+	for s.Pos < len(s.Src) && pgscan.IsWordByte(s.Src[s.Pos]) {
+		if s.canceledAt(s.Pos) {
 			return "", false
 		}
-		s.pos++
+		s.Pos++
 	}
-	return s.src[start:s.pos], s.pos > start
+	return s.Src[start:s.Pos], s.Pos > start
 }
-
-// peekWord returns the next word without consuming it.
-func (s *scanner) peekWord() string {
-	save := s.pos
-	saveNext := s.nextCheck
-	w := s.word()
-	s.pos = save
-	if s.cancelErr == nil {
-		s.nextCheck = saveNext
-	}
-	return w
-}
-
-// symbol consumes c if it is the next non-space byte.
-func (s *scanner) symbol(c byte) bool {
-	s.skip()
-	if s.cancelErr != nil {
-		return false
-	}
-	if s.pos < len(s.src) && s.src[s.pos] == c {
-		s.pos++
-		return true
-	}
-	return false
-}
-
-// atEnd reports whether only whitespace, comments, and an optional trailing
-// semicolon remain.
-func (s *scanner) atEnd() bool {
-	s.skip()
-	if s.malformed || s.cancelErr != nil {
-		return false
-	}
-	if s.pos < len(s.src) && s.src[s.pos] == ';' {
-		s.pos++
-		s.skip()
-	}
-	return !s.malformed && s.pos >= len(s.src)
-}
-
-// rest returns the remaining text with surrounding space, trailing comments,
-// and one statement terminator removed. The bool is false for an unterminated
-// quote/comment or for a second statement. It is how a SET value is taken:
-// PostgreSQL's SET accepts a comma-separated list of bare words, numbers, and
-// strings, and reproducing every parameter-specific grammar to then ignore
-// most values would add a second SQL parser here.
-func (s *scanner) rest() (string, bool) {
-	s.skip()
-	if s.malformed || s.cancelErr != nil {
-		return "", false
-	}
-	start := s.pos
-	semanticEnd := start
-	for s.pos < len(s.src) {
-		if s.canceledAt(s.pos) {
-			return "", false
-		}
-		switch c := s.src[s.pos]; {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
-			s.pos++
-		case c == '\'' || c == '"':
-			end, ok, err := pgscan.SkipQuotedCheckedCancelable(
-				s.src, s.pos, c, s.check,
-			)
-			if err != nil {
-				s.cancelErr = err
-				return "", false
-			}
-			if !ok {
-				s.pos = len(s.src)
-				return "", false
-			}
-			s.pos = end
-			semanticEnd = end
-		case s.skipComment():
-			if s.cancelErr != nil || s.malformed {
-				return "", false
-			}
-		case c == ';':
-			s.pos++
-			s.skip()
-			if s.malformed || s.pos != len(s.src) {
-				return "", false
-			}
-		default:
-			s.pos++
-			semanticEnd = s.pos
-		}
-	}
-	text, err := pgscan.TrimSpaceCancelable(s.src[start:semanticEnd], s.check)
-	if err != nil {
-		s.cancelErr = err
-		return "", false
-	}
-	s.pos = len(s.src)
-	return text, true
-}
-
-// quoted reads a single-quoted string literal, returning its decoded value.
-func (s *scanner) quoted() (string, bool) {
-	s.skip()
-	if s.cancelErr != nil || s.pos >= len(s.src) || s.src[s.pos] != '\'' {
-		return "", false
-	}
-	return s.readQuoted('\'')
-}
-
-// number reads an unsigned integer literal.
-func (s *scanner) number() (string, bool) {
-	s.skip()
-	if s.cancelErr != nil {
-		return "", false
-	}
-	start := s.pos
-	for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
-		if s.canceledAt(s.pos) {
-			return "", false
-		}
-		s.pos++
-	}
-	if s.pos == start {
-		return "", false
-	}
-	return s.src[start:s.pos], true
-}
+func (s *scanner) readDoubleQuoted() (string, bool) { return s.ReadDoubleQuoted() }
+func (s *scanner) peekWord() string                 { return s.PeekWord() }
+func (s *scanner) symbol(c byte) bool               { return s.Symbol(c) }
+func (s *scanner) atEnd() bool                      { return s.AtEnd() }
+func (s *scanner) rest() (string, bool)             { return s.Rest() }
+func (s *scanner) quoted() (string, bool)           { return s.Quoted() }
+func (s *scanner) number() (string, bool)           { return s.Number() }
 
 type statementIterator struct {
 	src   string

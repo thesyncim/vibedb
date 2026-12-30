@@ -210,10 +210,6 @@ func appendCopyHeaderRow(dst []byte, colNames []string, cmd *copyCommand) []byte
 	return append(dst, '\n')
 }
 
-func appendCopyCell(dst, cellScratch []byte, cell query.Cell, cmd *copyCommand) ([]byte, []byte) {
-	return appendCopyCellTyped(dst, cellScratch, cell, copyBinText, cmd)
-}
-
 func copyCellTextBytes(cell query.Cell, kind copyBinaryKind, scratch []byte) ([]byte, []byte) {
 	switch cell.Type() {
 	case query.TypeString:

@@ -100,14 +100,6 @@ func unsupportedStatementReason(upper string) string {
 	}
 }
 
-// classify reports what kind of statement src is, from its leading keyword.
-// The second result is a specific refusal or syntax-error message when one is
-// available.
-func classify(src string) (statementKind, string) {
-	kind, reason, _ := classifyCancelable(src, nil)
-	return kind, reason
-}
-
 func eqUpperASCII(s, upper string) bool { return eqFoldASCIIUpper(s, upper) }
 
 func classifyWord(word string, s *scanner) (statementKind, string) {
@@ -185,10 +177,10 @@ func classifyCancelable(
 ) (statementKind, string, error) {
 	s := newScanner(src, check)
 	word := s.word()
-	if s.cancelErr != nil {
-		return kindUnknown, "", s.cancelErr
+	if s.CancelErr != nil {
+		return kindUnknown, "", s.CancelErr
 	}
-	if s.malformed {
+	if s.Malformed {
 		return kindUnknown, "unterminated block comment", nil
 	}
 	// A parenthesized query expression has no leading keyword at this protocol
@@ -196,7 +188,7 @@ func classifyCancelable(
 	// that the parentheses contain a valid grouped set expression. Treating the
 	// scanner's empty word as empty SQL would emit EmptyQueryResponse for valid
 	// `(SELECT ...) UNION ...` text and bypass every typed/positioned diagnostic.
-	if word == "" && s.pos < len(s.src) && s.src[s.pos] == '(' {
+	if word == "" && s.Pos < len(s.Src) && s.Src[s.Pos] == '(' {
 		return kindSelect, "", nil
 	}
 	kind, reason := classifyWord(word, &s)
@@ -261,9 +253,9 @@ func parseTransactionCommandCancelable(
 ) (modeResult transactionMode, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
+		if s.CancelErr != nil {
 			modeResult = transactionMode{}
-			err = s.cancelErr
+			err = s.CancelErr
 		}
 	}()
 	mode := transactionMode{}

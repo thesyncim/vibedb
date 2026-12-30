@@ -25,10 +25,6 @@ func (c *Table) rewindHolePunchReusable(offset uint64) {
 	c.holePunchScheduler.RewindReusable(offset)
 }
 
-func (c *Table) holePunchInBackoff() bool {
-	return c != nil && c.holePunchScheduler.InBackoff()
-}
-
 // punchNewPhysicalGenerationLocked grants exactly one bounded scheduler pass
 // to each newly authoritative physical generation.
 func (c *Table) punchNewPhysicalGenerationLocked(generation uint64) error {
@@ -152,14 +148,4 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 		return current, err
 	}
 	return current, nil
-}
-
-// punchFileStoreExtent performs at most one successful deallocation operation
-// for one durable free identity.
-func (c *Table) punchFileStoreExtent(extent storeio.FreeExtent) bool {
-	if c == nil || c.holePunchDisabled {
-		return false
-	}
-	c.holePunchScheduler.SetPunchFunc(c.holePunch)
-	return c.holePunchScheduler.PunchExtent(c.file, extent)
 }

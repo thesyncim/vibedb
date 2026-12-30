@@ -76,19 +76,19 @@ func pgTypeNameForOID(oid int32) string {
 
 func parseSQLStatementName(s *scanner, cmd string) (string, error) {
 	s.skip()
-	if s.cancelErr != nil {
-		return "", s.cancelErr
+	if s.CancelErr != nil {
+		return "", s.CancelErr
 	}
-	if s.malformed || s.pos >= len(s.src) {
+	if s.Malformed || s.Pos >= len(s.Src) {
 		return "", newError(sqlstateSyntaxError, cmd+" requires a prepared statement name")
 	}
 	var name string
-	if s.src[s.pos] == '"' {
+	if s.Src[s.Pos] == '"' {
 		var ok bool
 		name, ok = s.readDoubleQuoted()
 		if !ok {
-			if s.cancelErr != nil {
-				return "", s.cancelErr
+			if s.CancelErr != nil {
+				return "", s.CancelErr
 			}
 			return "", newError(sqlstateSyntaxError, "malformed quoted statement name in "+cmd)
 		}
@@ -111,70 +111,70 @@ func parseSQLStatementName(s *scanner, cmd string) (string, error) {
 // skipSQLAtom skips one quoted literal (including PostgreSQL E'...'),
 // dollar-quoted string, or comment.
 func skipSQLAtom(s *scanner, what string) (bool, error) {
-	c := s.src[s.pos]
+	c := s.Src[s.Pos]
 	switch {
-	case (c == 'E' || c == 'e') && s.pos+1 < len(s.src) && s.src[s.pos+1] == '\'' &&
-		(s.pos == 0 || !pgscan.IsWordByte(s.src[s.pos-1])):
-		i := s.pos + 2
-		for i < len(s.src) {
+	case (c == 'E' || c == 'e') && s.Pos+1 < len(s.Src) && s.Src[s.Pos+1] == '\'' &&
+		(s.Pos == 0 || !pgscan.IsWordByte(s.Src[s.Pos-1])):
+		i := s.Pos + 2
+		for i < len(s.Src) {
 			if s.canceledAt(i) {
-				return false, s.cancelErr
+				return false, s.CancelErr
 			}
-			if s.src[i] == '\\' {
+			if s.Src[i] == '\\' {
 				i += 2
 				continue
 			}
-			if s.src[i] == '\'' {
-				if i+1 < len(s.src) && s.src[i+1] == '\'' {
+			if s.Src[i] == '\'' {
+				if i+1 < len(s.Src) && s.Src[i+1] == '\'' {
 					i += 2
 					continue
 				}
-				s.pos = i + 1
+				s.Pos = i + 1
 				return true, nil
 			}
 			i++
 		}
 		return false, newError(sqlstateSyntaxError, "unterminated escape string literal in "+what)
 	case c == '\'' || c == '"':
-		end, ok, err := pgscan.SkipQuotedCheckedCancelable(s.src, s.pos, c, s.check)
+		end, ok, err := pgscan.SkipQuotedCheckedCancelable(s.Src, s.Pos, c, s.check)
 		if err != nil {
-			s.cancelErr = err
+			s.CancelErr = err
 			return false, err
 		}
 		if !ok {
 			return false, newError(sqlstateSyntaxError, "unterminated quoted literal in "+what)
 		}
-		s.pos = end
+		s.Pos = end
 		return true, nil
 	case c == '$':
-		end, ok, _ := skipDollarQuotedCancelable(s.src, s.pos, nil)
+		end, ok, _ := skipDollarQuotedCancelable(s.Src, s.Pos, nil)
 		if !ok {
 			return false, nil
 		}
 		if end < 0 {
 			return false, newError(sqlstateSyntaxError, "unterminated dollar-quoted literal in "+what)
 		}
-		s.pos = end
+		s.Pos = end
 		return true, nil
-	case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-		end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
+	case c == '-' && s.Pos+1 < len(s.Src) && s.Src[s.Pos+1] == '-':
+		end, err := pgscan.SkipLineCommentCancelable(s.Src, s.Pos, s.check)
 		if err != nil {
-			s.cancelErr = err
+			s.CancelErr = err
 			return false, err
 		}
-		s.pos = end
+		s.Pos = end
 		return true, nil
-	case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-		end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
+	case c == '/' && s.Pos+1 < len(s.Src) && s.Src[s.Pos+1] == '*':
+		end, ok, err := pgscan.SkipBlockCommentCancelable(s.Src, s.Pos, s.check)
 		if err != nil {
-			s.cancelErr = err
+			s.CancelErr = err
 			return false, err
 		}
 		if !ok {
-			s.malformed = true
+			s.Malformed = true
 			return false, newError(sqlstateSyntaxError, "unterminated block comment in "+what)
 		}
-		s.pos = end
+		s.Pos = end
 		return true, nil
 	default:
 		return false, nil
@@ -231,11 +231,11 @@ func parseSQLPrepareCancelable(src string, check func() error) (*sqlPrepareComma
 func validatePreparableBody(body string, check func() error) error {
 	s := newScanner(body, check)
 	word := s.word()
-	if s.cancelErr != nil {
-		return s.cancelErr
+	if s.CancelErr != nil {
+		return s.CancelErr
 	}
 	if word == "" {
-		if s.skip(); s.pos < len(s.src) && s.src[s.pos] == '(' {
+		if s.skip(); s.Pos < len(s.Src) && s.Src[s.Pos] == '(' {
 			return nil
 		}
 		return newError(sqlstateSyntaxError, "PREPARE requires a statement after AS")
@@ -253,55 +253,55 @@ func validatePreparableBody(body string, check func() error) error {
 
 func scanSQLStatementBody(s *scanner) (string, error) {
 	s.skip()
-	if s.cancelErr != nil {
-		return "", s.cancelErr
+	if s.CancelErr != nil {
+		return "", s.CancelErr
 	}
-	if s.malformed {
+	if s.Malformed {
 		return "", newError(sqlstateSyntaxError, "malformed comment in PREPARE body")
 	}
-	start, semanticEnd := s.pos, s.pos
-	for s.pos < len(s.src) {
-		if s.canceledAt(s.pos) {
-			return "", s.cancelErr
+	start, semanticEnd := s.Pos, s.Pos
+	for s.Pos < len(s.Src) {
+		if s.canceledAt(s.Pos) {
+			return "", s.CancelErr
 		}
-		c := s.src[s.pos]
+		c := s.Src[s.Pos]
 		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
-			s.pos++
+			s.Pos++
 			continue
 		}
 		if c == ';' {
-			s.pos++
-			if s.skip(); s.malformed || s.pos != len(s.src) {
+			s.Pos++
+			if s.skip(); s.Malformed || s.Pos != len(s.Src) {
 				return "", newError(sqlstateSyntaxError, "PREPARE body cannot contain multiple statements")
 			}
 			break
 		}
-		isComment := (c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-') ||
-			(c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*')
+		isComment := (c == '-' && s.Pos+1 < len(s.Src) && s.Src[s.Pos+1] == '-') ||
+			(c == '/' && s.Pos+1 < len(s.Src) && s.Src[s.Pos+1] == '*')
 		consumed, err := skipSQLAtom(s, "PREPARE")
 		if err != nil {
 			return "", err
 		}
 		if !consumed {
-			s.pos++
+			s.Pos++
 		}
 		if !isComment {
-			semanticEnd = s.pos
+			semanticEnd = s.Pos
 		}
 	}
-	text, err := pgscan.TrimSpaceCancelable(s.src[start:semanticEnd], s.check)
+	text, err := pgscan.TrimSpaceCancelable(s.Src[start:semanticEnd], s.check)
 	if err != nil {
 		return "", err
 	}
-	s.pos = len(s.src)
+	s.Pos = len(s.Src)
 	return text, nil
 }
 
 func parseSQLTypeName(s *scanner) (int32, error) {
 	raw, ok := readSQLTypeSpec(s)
 	if !ok {
-		if s.cancelErr != nil {
-			return 0, s.cancelErr
+		if s.CancelErr != nil {
+			return 0, s.CancelErr
 		}
 		return 0, newError(sqlstateSyntaxError, "expected a type name")
 	}
@@ -309,7 +309,7 @@ func parseSQLTypeName(s *scanner) (int32, error) {
 }
 
 func readSQLTypeSpec(s *scanner) (string, bool) {
-	if s.skip(); s.cancelErr != nil || s.pos >= len(s.src) {
+	if s.skip(); s.CancelErr != nil || s.Pos >= len(s.Src) {
 		return "", false
 	}
 	part, ok := s.parameterNamePart()
@@ -342,23 +342,23 @@ func readSQLTypeSpec(s *scanner) (string, bool) {
 	}
 	if s.symbol('(') {
 		depth := 1
-		for s.pos < len(s.src) && depth > 0 {
-			if s.canceledAt(s.pos) {
+		for s.Pos < len(s.Src) && depth > 0 {
+			if s.canceledAt(s.Pos) {
 				return "", false
 			}
-			if s.src[s.pos] == '(' {
+			if s.Src[s.Pos] == '(' {
 				depth++
-			} else if s.src[s.pos] == ')' {
+			} else if s.Src[s.Pos] == ')' {
 				depth--
 			}
-			s.pos++
+			s.Pos++
 		}
 		if depth != 0 {
 			return "", false
 		}
 	}
 	if spec == "timestamp" || spec == "time" {
-		save, saveNext := s.pos, s.nextCheck
+		save, saveNext := s.Pos, s.nextCheck
 		if next := s.word(); eqUpperASCII(next, "WITH") || eqUpperASCII(next, "WITHOUT") {
 			if !eqUpperASCII(s.word(), "TIME") || !eqUpperASCII(s.word(), "ZONE") {
 				return "", false
@@ -369,20 +369,20 @@ func readSQLTypeSpec(s *scanner) (string, bool) {
 				spec += " without time zone"
 			}
 		} else {
-			s.pos, s.nextCheck = save, saveNext
+			s.Pos, s.nextCheck = save, saveNext
 		}
 	}
 	return spec, true
 }
 
 func consumeTypeCasts(s *scanner, arg *sqlExecuteArg) error {
-	for s.skip(); s.pos+1 < len(s.src) && s.src[s.pos] == ':' && s.src[s.pos+1] == ':'; s.skip() {
-		s.pos += 2
+	for s.skip(); s.Pos+1 < len(s.Src) && s.Src[s.Pos] == ':' && s.Src[s.Pos+1] == ':'; s.skip() {
+		s.Pos += 2
 		oid, err := parseSQLTypeName(s)
 		if err != nil {
 			return err
 		}
 		arg.oid = oid
 	}
-	return s.cancelErr
+	return s.CancelErr
 }

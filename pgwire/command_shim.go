@@ -148,26 +148,16 @@ type shimColumn struct {
 	typ   columnType
 }
 
-// parseFixedSelect recognizes a SELECT with no FROM whose every item is a
-// literal or one of the niladic expressions above, and returns its result.
-//
-// The second result reports whether the statement was one of those. A false
-// means "not mine", not "invalid": the caller hands it to the SQL front end,
-// which is the thing that knows how to reject it accurately.
-func (fn shimFunctions) parseFixedSelect(src string) (fixedResult, bool, error) {
-	return fn.parseFixedSelectCancelable(src, nil)
-}
-
 func (fn shimFunctions) parseFixedSelectCancelable(
 	src string,
 	check func() error,
 ) (result fixedResult, recognized bool, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
+		if s.CancelErr != nil {
 			result = fixedResult{}
 			recognized = false
-			err = s.cancelErr
+			err = s.CancelErr
 		}
 	}()
 	if !eqUpperASCII(s.word(), "SELECT") {
@@ -314,7 +304,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		// continues as a word, a fraction or an exponent (0x10, 1_000, 1.5,
 		// 1e3, 1abc) belongs to the SQL lexer, which spells it exactly as
 		// PostgreSQL does.
-		if s.pos < len(s.src) && (pgscan.IsWordByte(s.src[s.pos]) || s.src[s.pos] == '.') {
+		if s.Pos < len(s.Src) && (pgscan.IsWordByte(s.Src[s.Pos]) || s.Src[s.Pos] == '.') {
 			return shimColumn{}, false
 		}
 		v, typ := integerLiteral(n)
@@ -489,16 +479,16 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 
 // parseAlias reads an optional output name, with or without AS.
 func (s *scanner) parseAlias() (string, bool) {
-	save := s.pos
+	save := s.Pos
 	word := s.word()
 	if word == "" {
-		s.pos = save
+		s.Pos = save
 		return "", false
 	}
 	if eqUpperASCII(word, "AS") {
 		name := s.word()
 		if name == "" {
-			s.pos = save
+			s.Pos = save
 			return "", false
 		}
 		return name, true

@@ -139,19 +139,6 @@ func (c *Table) preparePrimaryOverflowPieces(value []byte) (totalBytes uint64, e
 	return totalBytes, nil
 }
 
-// planBufferedPrimaryOverflowChain assigns one volatile chain's complete
-// physical and logical identity without touching the cache. Batch publication
-// uses this read-only pass to prove FileEnd/NextLogicalID and dirty-capacity
-// bounds for every chain before the first frame is admitted.
-func (c *Table) planBufferedPrimaryOverflowChain(
-	value []byte, generation, baseOffset, baseLogicalID uint64,
-) (head storeio.PageRef, totalBytes uint64, pages int, err error) {
-	head, totalBytes, _, pages, err = c.planBufferedPrimaryOverflowChainWithDirty(
-		value, generation, baseOffset, baseLogicalID, false,
-	)
-	return head, totalBytes, pages, err
-}
-
 func (c *Table) overflowChainPerPage(
 	value []byte, generation, baseOffset, baseLogicalID uint64,
 ) (int, error) {

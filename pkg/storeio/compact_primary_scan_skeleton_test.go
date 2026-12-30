@@ -550,7 +550,7 @@ func TestCompactPrimaryScanFastInvalidatesCursorShapeBlock(t *testing.T) {
 	}
 	if cursor.shapeBlock != 0 || cursor.row != 7 {
 		t.Fatalf("step 2 state: shapeBlock=%d row=%d (supported=%v keyArith=%v maxRow=%d extMask=%#x fixedMask=%#x keyNext=%d lastRow=%d shapeCount=%d shapeMax=%v), want 0, 7",
-			cursor.shapeBlock, cursor.row, dec.supported, fast.keyArith, fast.maxRowBytes, fast.extMask, fast.fixedMask, dec.keyState.next, dec.lastRow, view.shapeCount, dec.shapeMaxRow[:view.shapeCount])
+			cursor.shapeBlock, cursor.row, dec.supported, fast.keyArith, fast.maxRowBytes, fast.extMask, fast.fixedMask, dec.keyState.inner.Next(), dec.lastRow, view.shapeCount, dec.shapeMaxRow[:view.shapeCount])
 	}
 	// Step 3: read row 7 (4-tag shape) via fallback; must emit row 7, NOT row 2.
 	if _, _, err := cursor.VisitCurrentLeafInlineUntilFast(&dec, nil, 8, func(k, v []byte) error {
@@ -646,7 +646,7 @@ func TestCompactPrimaryScanDrainResume(t *testing.T) {
 			}
 			return nil
 		})
-		if !handled || next != cut || int(dec.keyState.next) != cut || int(dec.lastRow) != cut-1 || dec.keyState.value != int64(cut+2) ||
+		if !handled || next != cut || dec.keyState.inner.Next() != cut || int(dec.lastRow) != cut-1 || dec.keyState.inner.Value() != int64(cut+2) ||
 			(cut < view.rows && err != stop) || (cut == view.rows && err != nil) {
 			t.Fatalf("cut %d next=%d handled=%v last=%d key state=%+v err=%v", cut, next, handled, dec.lastRow, dec.keyState, err)
 		}

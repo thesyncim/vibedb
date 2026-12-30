@@ -79,52 +79,6 @@ func publishRecursiveDefinition(definition *statementCTE, descriptor *RecursiveC
 	return prepared, nil
 }
 
-// installRecursiveDefinition is the hook a future WITH RECURSIVE
-// lowerer calls after it has prepared the owning Statement and separately
-// prepared both physical terms. It does not parse or mutate SQL AST metadata.
-func (owner *Statement) installRecursiveDefinition(definition *statementCTE, descriptor *RecursiveCTEDescriptor, baseTable string) (*statementRecursiveDefinition, error) {
-	if owner == nil || definition == nil || descriptor == nil || definition.definition == nil || definition.recursiveDefinition != nil {
-		return nil, fmt.Errorf("query: recursive definition installation has nil or duplicate state: %w", errStatementRecursiveDefinition)
-	}
-	if err := owner.validateRecursiveDefinitionColumns(definition, descriptor); err != nil {
-		return nil, err
-	}
-	anchor, anchorOK := descriptor.anchor.(*RecursiveCTEStatementTerm)
-	recursive, recursiveOK := descriptor.recursive.(*RecursiveCTEStatementTerm)
-	if !anchorOK || !recursiveOK || anchor == nil || recursive == nil ||
-		anchor == recursive || anchor.statement == nil || recursive.statement == nil ||
-		anchor.statement == recursive.statement || anchor.statement == owner ||
-		recursive.statement == owner || anchor.target != nil || recursive.target == nil {
-		return nil, fmt.Errorf("query: recursive definition %q requires distinct prepared anchor and recursive Statements: %w", descriptor.name, errStatementRecursiveDefinition)
-	}
-	params := owner.NumParams()
-	if !anchor.rangeFits(params) || !recursive.rangeFits(params) || anchor.rangesOverlap(recursive) {
-		return nil, fmt.Errorf("query: recursive definition %q has invalid or overlapping term placeholder ranges inside %d owning parameters: %w", descriptor.name, params, errStatementRecursiveDefinition)
-	}
-	if baseTable == "" {
-		baseTable = anchor.statement.Table()
-	}
-	if baseTable == "" {
-		return nil, fmt.Errorf("query: recursive definition %q has no base table: %w", descriptor.name, errStatementRecursiveDefinition)
-	}
-	return publishRecursiveDefinition(definition, descriptor, anchor, recursive, anchor.statement, recursive.statement, baseTable, params)
-}
-
-func (term *RecursiveCTEStatementTerm) rangeFits(bound int) bool {
-	if term == nil || term.statement == nil || term.paramBase < 0 || bound < 0 || term.paramBase > bound {
-		return false
-	}
-	return term.statement.NumParams() <= bound-term.paramBase
-}
-
-func (left *RecursiveCTEStatementTerm) rangesOverlap(right *RecursiveCTEStatementTerm) bool {
-	leftParams, rightParams := left.statement.NumParams(), right.statement.NumParams()
-	if leftParams == 0 || rightParams == 0 {
-		return false
-	}
-	return left.paramBase < right.paramBase+rightParams && right.paramBase < left.paramBase+leftParams
-}
-
 func (d *statementRecursiveDefinition) materializeInto(parent *Exec, source Source, consumer *Statement, frame *statementFrame, destination *relationSpool, resource string) (charge int64, err error) {
 	if d == nil || d.definition == nil || d.descriptor == nil ||
 		d.definition.recursiveDefinition != d || d.definition.references != d.references ||

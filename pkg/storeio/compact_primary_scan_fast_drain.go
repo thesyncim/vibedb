@@ -84,7 +84,7 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 	f.prepare(d, v, bucket)
 	if !d.supported || !f.keyArith || f.extSeqUsed != 0 ||
 		len(v.overflow) != 0 || row < 0 || row >= v.rows ||
-		row >= int(d.key.count) || row != int(d.keyState.next) ||
+		row >= int(d.key.count) || row != d.keyState.inner.Next() ||
 		v.shapeCount > len(d.shapes) {
 		return false, nil
 	}
@@ -149,8 +149,8 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 			return false, ErrCommonPrimaryLeafCorrupt
 		}
 	}
-	d.keyState.value = value
-	d.keyState.next = int32(row + 1)
+	d.keyState.inner.SetValue(value)
+	d.keyState.inner.SetNext(row + 1)
 	d.lastRow = int32(row)
 	if haveBlockCache {
 		shapeSeen[shape]++
@@ -161,23 +161,6 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 		*shapeBlock = -1
 	}
 	return true, nil
-}
-
-// drainLeaf drains [startRow, limit) of a zero-overflow compact leaf. On
-// fallback the first unhandled row is still pending. A callback error consumes
-// its row, so a caller can resume at the returned position in either case.
-// When shapeBlock and shapeSeen are non-nil, they are read and kept exact for
-// the returned row (or set to -1 on fallback/error) so mixed overlay scans do
-// not re-scan the restart block on every span.
-func (f *CompactPrimaryScanFast) drainLeaf(
-	d *CompactPrimaryScanDecoder,
-	dst []byte,
-	v *CompactPrimaryStripeView,
-	bucket BucketID,
-	startRow, limit int,
-	fn func(key, value []byte) error,
-) ([]byte, int, bool, error) {
-	return f.drainLeafWithBlock(d, dst, v, bucket, startRow, limit, nil, nil, fn)
 }
 
 func (f *CompactPrimaryScanFast) drainLeafWithBlock(
@@ -226,21 +209,21 @@ func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 		}
 	}
 	if handled {
-		d.keyState.value = d.keyBase + int64(row-1)*d.keyStep
+		d.keyState.inner.SetValue(d.keyBase + int64(row-1)*d.keyStep)
 	} else if shapeBlock != nil {
 		*shapeBlock = -1
 	}
 	if err != nil && shapeBlock != nil {
 		*shapeBlock = -1
 	}
-	d.keyState.next = int32(row)
+	d.keyState.inner.SetNext(row)
 	d.lastRow = int32(row - 1)
 	return out, row, handled, err
 }
 
 func (f *CompactPrimaryScanFast) drainStartKey(d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, startRow, limit int) (int64, bool) {
 	if !d.supported || !f.keyArith || f.maxRowBytes == 0 ||
-		startRow != int(d.keyState.next) || limit > int(d.key.count) || limit > int(d.leafRows) ||
+		startRow != d.keyState.inner.Next() || limit > int(d.key.count) || limit > int(d.leafRows) ||
 		v.shapeCount > len(d.shapes) {
 		return 0, false
 	}

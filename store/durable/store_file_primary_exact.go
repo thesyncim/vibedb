@@ -489,20 +489,6 @@ func (e *primaryExactEpoch) ensureHydrated(c *Table) error {
 	return nil
 }
 
-func (c *Table) ensurePrimaryExactHydrated() error {
-	if c == nil || c.primaryExactReady.Load() {
-		return nil
-	}
-	c.snapshotGate.RLock()
-	epoch := c.primaryEpoch
-	c.snapshotGate.RUnlock()
-	if epoch == nil || epoch.hydrated.Load() {
-		c.primaryExactReady.Store(true)
-		return nil
-	}
-	return epoch.ensureHydrated(c)
-}
-
 func (c *Table) ensurePrimaryExactHydratedLocked() error {
 	if c == nil || c.primaryExactReady.Load() {
 		return nil

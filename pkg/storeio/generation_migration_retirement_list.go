@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/thesyncim/vibemem/genmigrate"
@@ -94,31 +93,6 @@ func OpenGenerationMigrationRetirementListPage(
 		End:               page.End,
 		page:              page,
 	}, nil
-}
-
-// readGenerationMigrationRetirementListPage reads and authenticates ref and,
-// when it is the tail, checks it against the manifest's head.
-func readGenerationMigrationRetirementListPage(
-	file *os.File, manifest GenerationMigrationManifest, ref PageRef, scratch []byte,
-) (GenerationMigrationRetirementListPage, error) {
-	pageSize := manifest.RetirementList.Tail.Length
-	if file == nil || !validPhysicalPageSize(pageSize) || len(scratch) < int(pageSize) {
-		return GenerationMigrationRetirementListPage{}, fmt.Errorf("%w: retirement list read", ErrInvalidWrite)
-	}
-	image := scratch[:pageSize]
-	if _, err := file.ReadAt(image, int64(ref.Offset)); err != nil {
-		return GenerationMigrationRetirementListPage{}, err
-	}
-	view, err := OpenGenerationMigrationRetirementListPage(image, ref, manifest, pageSize)
-	if err != nil {
-		return view, err
-	}
-	if ref == manifest.RetirementList.Tail &&
-		(view.Sequence != manifest.RetirementList.Pages ||
-			view.CumulativeEntries != manifest.RetirementList.Entries) {
-		return GenerationMigrationRetirementListPage{}, ErrGenerationMigrationManifestCorrupt
-	}
-	return view, nil
 }
 
 // AppendGenerationMigrationRetirementBatch appends at most limit list entries

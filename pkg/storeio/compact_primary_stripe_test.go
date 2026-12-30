@@ -1132,8 +1132,8 @@ func TestCompactPrimaryScanFixedPackedSequentialParityAllWidths(t *testing.T) {
 					if state != (compactStreamSequentialState{}) {
 						t.Fatalf("wide FOR advanced sequential state: %+v", state)
 					}
-				} else if int(state.next) != rows {
-					t.Fatalf("sequential rows=%d want=%d", state.next, rows)
+				} else if state.inner.Next() != rows {
+					t.Fatalf("sequential rows=%d want=%d", state.inner.Next(), rows)
 				}
 			})
 		}
@@ -1176,12 +1176,12 @@ func TestCompactPrimaryScanFixedPackedFallbackAndRollback(t *testing.T) {
 
 			state = compactStreamSequentialState{}
 			if _, ok := state.appendValue(dst[:0], &view, 0); !ok ||
-				state.bit == 0 || state.cursor == 0 {
+				state.inner.Bit() == 0 || state.inner.Cursor() == 0 {
 				t.Fatalf("packed prefix state=%+v ok=%v", state, ok)
 			}
 			snapshot = state
 			truncated := view
-			truncated.data = truncated.data[:prefix+int(state.cursor)]
+			truncated.data = truncated.data[:prefix+state.inner.Cursor()]
 			marker := []byte{0xde, 0xad}
 			got, gotOK = state.appendValue(marker, &truncated, 1)
 			if gotOK || !bytes.Equal(got, marker) || state != snapshot {
@@ -1405,7 +1405,8 @@ func TestCompactPrimaryScanDecoderDictionaryPlanBounds(t *testing.T) {
 			// 96 after narrowing count, dictCount, and encoded to int32 (0 B pad).
 			{"stream view", unsafe.Sizeof(compactStreamView{}), 96},
 			{"stream plan", unsafe.Sizeof(compactPrimaryScanStream{}), 4},
-			{"scan decoder", size, 49_640},
+			// 53_768 delegating compactStreamSequentialState to compactstream.SeqState (down from 55_840 pre-#2743).
+			{"scan decoder", size, 53_768},
 			{"fixed hole", unsafe.Sizeof(scanSkeletonHole{}), 56},
 			{"fast scan", unsafe.Sizeof(CompactPrimaryScanFast{}), 124_544},
 		} {
@@ -1414,8 +1415,8 @@ func TestCompactPrimaryScanDecoderDictionaryPlanBounds(t *testing.T) {
 			}
 		}
 	}
-	if size > 49<<10 {
-		t.Fatalf("scan decoder bytes=%d exceed bounded 49 KiB footprint", size)
+	if size > 53<<10 {
+		t.Fatalf("scan decoder bytes=%d exceed bounded 53 KiB footprint", size)
 	}
 	for _, high := range []bool{false, true} {
 		rows := 4096
@@ -1483,8 +1484,8 @@ func TestCompactPrimaryScanDictionarySequentialParityAndBounds(t *testing.T) {
 	state = compactStreamSequentialState{}
 	got, gotOK := state.appendDictionary(got[:0], &stream, 73, bounds)
 	want, wantOK := stream.appendValue(want[:0], 73)
-	if !wantOK || !gotOK || !bytes.Equal(got, want) || state.next != 0 {
-		t.Fatalf("random fallback = %q,%v next=%d want %q,%v", got, gotOK, state.next, want, wantOK)
+	if !wantOK || !gotOK || !bytes.Equal(got, want) || state.inner.Next() != 0 {
+		t.Fatalf("random fallback = %q,%v next=%d want %q,%v", got, gotOK, state.inner.Next(), want, wantOK)
 	}
 
 	// Prepared bounds are trusted only after their local range is rechecked.
@@ -1701,7 +1702,7 @@ func TestCompactPrimaryScanDictionaryReservoirRejectsMalformedState(t *testing.T
 	width2, width2Bounds, _ := compactPrimarySequentialDictionaryFixture(3, 4)
 	var width2State compactStreamSequentialState
 	if _, ok := width2State.appendDictionary(nil, &width2, 0, width2Bounds); !ok ||
-		width2State.bit == 0 || width2State.value == 0 {
+		width2State.inner.Bit() == 0 || width2State.inner.Value() == 0 {
 		t.Fatalf("width-2 prefix state=%+v ok=%v", width2State, ok)
 	}
 	width2Snapshot := width2State
@@ -1721,12 +1722,12 @@ func TestCompactPrimaryScanDictionaryReservoirRejectsMalformedState(t *testing.T
 	width9, width9Bounds, _ := compactPrimarySequentialDictionaryFixture(257, 3)
 	var width9State compactStreamSequentialState
 	if _, ok := width9State.appendDictionary(nil, &width9, 0, width9Bounds); !ok ||
-		width9State.bit != 7 || width9State.value == 0 {
+		width9State.inner.Bit() != 7 || width9State.inner.Value() == 0 {
 		t.Fatalf("width-9 prefix state=%+v ok=%v", width9State, ok)
 	}
 	width9Snapshot := width9State
 	truncatedWidth9 := width9
-	truncatedWidth9.data = truncatedWidth9.data[:width9State.cursor]
+	truncatedWidth9.data = truncatedWidth9.data[:width9State.inner.Cursor()]
 	if _, ok := width9State.appendDictionary(nil, &truncatedWidth9, 1, width9Bounds); ok ||
 		width9State != width9Snapshot {
 		t.Fatalf("width-9 truncation advanced state: got=%+v want=%+v", width9State, width9Snapshot)
@@ -1795,7 +1796,7 @@ func TestCompactPrimaryScanDictionaryReservoirReprepareSameSlot(t *testing.T) {
 			t.Fatalf("initial dictionary row=%d", row)
 		}
 	}
-	if decoder.streams[0].next != 2 {
+	if decoder.streams[0].inner.Next() != 2 {
 		t.Fatalf("initial dictionary state=%+v", decoder.streams[0])
 	}
 

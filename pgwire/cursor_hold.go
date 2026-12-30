@@ -220,56 +220,56 @@ func (s *session) rollbackHoldCursorSavepoint(name string) {
 
 func (sc *scanner) cursorName() (name string, quoted bool, ok bool) {
 	sc.skip()
-	if sc.cancelErr != nil || sc.pos >= len(sc.src) {
+	if sc.CancelErr != nil || sc.Pos >= len(sc.Src) {
 		return "", false, false
 	}
-	if sc.src[sc.pos] == '"' {
+	if sc.Src[sc.Pos] == '"' {
 		name, ok := sc.readDoubleQuoted()
 		if !ok || len(name) == 0 {
 			return "", true, false
 		}
 		return name, true, true
 	}
-	start := sc.pos
-	for sc.pos < len(sc.src) {
-		if sc.canceledAt(sc.pos) {
+	start := sc.Pos
+	for sc.Pos < len(sc.Src) {
+		if sc.canceledAt(sc.Pos) {
 			return "", false, false
 		}
-		c := sc.src[sc.pos]
+		c := sc.Src[sc.Pos]
 		valid := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			(sc.pos > start && ((c >= '0' && c <= '9') || c == '$')) || c >= 0x80
+			(sc.Pos > start && ((c >= '0' && c <= '9') || c == '$')) || c >= 0x80
 		if !valid {
 			break
 		}
-		sc.pos++
+		sc.Pos++
 	}
-	if sc.pos == start {
+	if sc.Pos == start {
 		return "", false, false
 	}
-	return toLowerASCIIIfNeeded(sc.src[start:sc.pos]), false, true
+	return toLowerASCIIIfNeeded(sc.Src[start:sc.Pos]), false, true
 }
 
 func (sc *scanner) signedInt64() (int64, bool, error) {
 	sc.skip()
-	if sc.cancelErr != nil || sc.pos >= len(sc.src) {
+	if sc.CancelErr != nil || sc.Pos >= len(sc.Src) {
 		return 0, false, nil
 	}
-	start := sc.pos
-	if sc.src[sc.pos] == '-' || sc.src[sc.pos] == '+' {
-		sc.pos++
+	start := sc.Pos
+	if sc.Src[sc.Pos] == '-' || sc.Src[sc.Pos] == '+' {
+		sc.Pos++
 	}
-	digits := sc.pos
-	for sc.pos < len(sc.src) && sc.src[sc.pos] >= '0' && sc.src[sc.pos] <= '9' {
-		if sc.canceledAt(sc.pos) {
-			return 0, false, sc.cancelErr
+	digits := sc.Pos
+	for sc.Pos < len(sc.Src) && sc.Src[sc.Pos] >= '0' && sc.Src[sc.Pos] <= '9' {
+		if sc.canceledAt(sc.Pos) {
+			return 0, false, sc.CancelErr
 		}
-		sc.pos++
+		sc.Pos++
 	}
-	if sc.pos == digits {
-		sc.pos = start
+	if sc.Pos == digits {
+		sc.Pos = start
 		return 0, false, nil
 	}
-	n, err := strconv.ParseInt(sc.src[start:sc.pos], 10, 64)
+	n, err := strconv.ParseInt(sc.Src[start:sc.Pos], 10, 64)
 	if err != nil {
 		return 0, true, newError(sqlstateNumericValueOutOfRange, "bigint out of range")
 	}
@@ -277,20 +277,20 @@ func (sc *scanner) signedInt64() (int64, bool, error) {
 }
 
 func (sc *scanner) peekSignedInt64Start() bool {
-	save := sc.pos
+	save := sc.Pos
 	saveNext := sc.nextCheck
 	sc.skip()
 	res := false
-	if sc.pos < len(sc.src) {
-		c := sc.src[sc.pos]
+	if sc.Pos < len(sc.Src) {
+		c := sc.Src[sc.Pos]
 		if c >= '0' && c <= '9' {
 			res = true
-		} else if (c == '-' || c == '+') && sc.pos+1 < len(sc.src) && sc.src[sc.pos+1] >= '0' && sc.src[sc.pos+1] <= '9' {
+		} else if (c == '-' || c == '+') && sc.Pos+1 < len(sc.Src) && sc.Src[sc.Pos+1] >= '0' && sc.Src[sc.Pos+1] <= '9' {
 			res = true
 		}
 	}
-	sc.pos = save
-	if sc.cancelErr == nil {
+	sc.Pos = save
+	if sc.CancelErr == nil {
 		sc.nextCheck = saveNext
 	}
 	return res
@@ -302,8 +302,8 @@ func parseDeclareCancelable(src string, check func() error) (*cursorCommand, err
 		return nil, newError(sqlstateSyntaxError, "expected DECLARE")
 	}
 	name, _, ok := sc.cursorName()
-	if sc.cancelErr != nil {
-		return nil, sc.cancelErr
+	if sc.CancelErr != nil {
+		return nil, sc.CancelErr
 	}
 	if !ok {
 		return nil, newError(sqlstateSyntaxError, "DECLARE requires a cursor name")
@@ -315,8 +315,8 @@ func parseDeclareCancelable(src string, check func() error) (*cursorCommand, err
 	seenScroll, seenNoScroll := false, false
 	for {
 		w := sc.word()
-		if sc.cancelErr != nil {
-			return nil, sc.cancelErr
+		if sc.CancelErr != nil {
+			return nil, sc.CancelErr
 		}
 		switch {
 		case eqUpperASCII(w, "CURSOR"):
@@ -357,13 +357,13 @@ afterCursor:
 		return nil, newError(sqlstateSyntaxError, "expected FOR in DECLARE CURSOR statement")
 	}
 	sc.skip()
-	if sc.cancelErr != nil {
-		return nil, sc.cancelErr
+	if sc.CancelErr != nil {
+		return nil, sc.CancelErr
 	}
-	if sc.malformed {
+	if sc.Malformed {
 		return nil, newError(sqlstateSyntaxError, "unterminated block comment")
 	}
-	queryText := strings.TrimSpace(sc.src[sc.pos:])
+	queryText := strings.TrimSpace(sc.Src[sc.Pos:])
 	if queryText == "" || queryText == ";" {
 		return nil, newError(sqlstateSyntaxError, "DECLARE CURSOR requires a query")
 	}
@@ -374,8 +374,8 @@ afterCursor:
 func parseFetchOrMoveCancelable(src string, isMove bool, check func() error) (*cursorCommand, error) {
 	sc := newScanner(src, check)
 	lead := sc.word()
-	if sc.cancelErr != nil {
-		return nil, sc.cancelErr
+	if sc.CancelErr != nil {
+		return nil, sc.CancelErr
 	}
 	want := "FETCH"
 	if isMove {
@@ -399,11 +399,11 @@ func parseFetchOrMoveCancelable(src string, isMove bool, check func() error) (*c
 		cmd.dir = cursorDirForward
 		cmd.count = n
 	} else {
-		savePos := sc.pos
+		savePos := sc.Pos
 		saveNext := sc.nextCheck
 		w := sc.word()
-		if sc.cancelErr != nil {
-			return nil, sc.cancelErr
+		if sc.CancelErr != nil {
+			return nil, sc.CancelErr
 		}
 		switch {
 		case eqUpperASCII(w, "NEXT"):
@@ -458,25 +458,25 @@ func parseFetchOrMoveCancelable(src string, isMove bool, check func() error) (*c
 			}
 		default:
 			// Not a direction keyword; rewind so it is parsed as FROM/IN or cursor name.
-			sc.pos = savePos
+			sc.Pos = savePos
 			sc.nextCheck = saveNext
 		}
 	}
 
 	// Handle optional FROM / IN only when a cursor name follows.
-	savePos := sc.pos
+	savePos := sc.Pos
 	saveNext := sc.nextCheck
 	prep := sc.word()
-	if sc.cancelErr != nil {
-		return nil, sc.cancelErr
+	if sc.CancelErr != nil {
+		return nil, sc.CancelErr
 	}
 	if !eqUpperASCII(prep, "FROM") && !eqUpperASCII(prep, "IN") {
-		sc.pos = savePos
+		sc.Pos = savePos
 		sc.nextCheck = saveNext
 	}
 	name, _, ok := sc.cursorName()
-	if sc.cancelErr != nil {
-		return nil, sc.cancelErr
+	if sc.CancelErr != nil {
+		return nil, sc.CancelErr
 	}
 	if !ok {
 		return nil, newError(sqlstateSyntaxError, want+" requires a cursor name")
@@ -494,8 +494,8 @@ func parseCloseCancelable(src string, check func() error) (*cursorCommand, error
 		return nil, newError(sqlstateSyntaxError, "expected CLOSE")
 	}
 	name, quoted, ok := sc.cursorName()
-	if sc.cancelErr != nil {
-		return nil, sc.cancelErr
+	if sc.CancelErr != nil {
+		return nil, sc.CancelErr
 	}
 	if !ok {
 		return nil, newError(sqlstateSyntaxError, "CLOSE requires a cursor name or ALL")

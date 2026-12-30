@@ -2,7 +2,6 @@ package storeio
 
 import (
 	"errors"
-	"net/netip"
 
 	"github.com/thesyncim/vibecodec/structural"
 	"github.com/thesyncim/vibecodec/structuralfsst"
@@ -123,13 +122,6 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 	return structural.EncodeStructuralStringsInto(dst, rows, &scratch.inner)
 }
 
-func encodeStructuralBestInto(dst []byte, rows [][]byte, limit int, scratch *StructuralScratch) ([]byte, StructuralKind) {
-	if scratch == nil {
-		return structural.EncodeBestInto(dst, rows, limit, nil)
-	}
-	return structural.EncodeBestInto(dst, rows, limit, &scratch.inner)
-}
-
 func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
 	c := new(StructuralColumn)
 	if err := DecodeStructuralColumnInto(c, src); err != nil {
@@ -232,10 +224,6 @@ func (c *StructuralColumn) resetMetadata() {
 	c.alp = ALPView{}
 }
 
-func (c *StructuralColumn) rowLen(row int) (int, bool) {
-	return c.inner.RowLen(row)
-}
-
 func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 	out, err := c.inner.DecodeRow(dst, row)
 	return out, mapStructuralErr(err)
@@ -255,14 +243,6 @@ func (c *StructuralColumn) DecodeAllInto(dst []byte, out [][]byte, scratch *Stru
 	return b, rows, mapStructuralErr(err)
 }
 
-func appendStructuralHeader(dst []byte, kind StructuralKind, rows int) []byte {
-	return structural.AppendHeader(dst, kind, rows)
-}
-
-func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
-	return structural.TryEncodeALP(dst, rows, sc)
-}
-
 // rawOffsetIndex encodes per-row byte lengths using 16-row uint32 checkpoints
 // plus uniform 1-, 2-, or 4-byte row lengths.
 type rawOffsetIndex struct {
@@ -270,10 +250,6 @@ type rawOffsetIndex struct {
 	rows     int
 	bases    []byte
 	lens     []byte
-}
-
-func encodeRawOffsetsFromLens(dst []byte, lens []int) []byte {
-	return structural.EncodeRawOffsetsFromLens(dst, lens)
 }
 
 func parseRawOffsets(src []byte, rows int) (rawOffsetIndex, []byte, error) {
@@ -328,47 +304,10 @@ func (idx rawOffsetIndex) rowSpan(row, dataLen int) (int, int, error) {
 	return int(off), int(off + rlen), nil
 }
 
-func parseUUIDStrict(dst, src []byte) (upper bool, ok bool) {
-	return structural.ParseUUIDStrict(dst, src)
-}
-
-func formatUUID(dst, src []byte, upper bool) []byte {
-	return structural.FormatUUID(dst, src, upper)
-}
-
-func parseIPStrict(b []byte) (netip.Addr, bool) {
-	return structural.ParseIPStrict(b)
-}
-
-func parseIPv4Strict(b []byte) ([4]byte, bool) {
-	return structural.ParseIPv4Strict(b)
-}
-
 var (
 	countStructuralRangeU32Impl = structural.CountRangeU32
 	fsstNextEscapeImpl          = structuralfsst.NextEscape
 )
-
-// tryEncodeStructuralVRT1 delegates VRT1 byte-plane transposition encoding to
-// github.com/thesyncim/vibecodec/structural.TryEncodeVRT1.
-func (s *compactStreamScratch) tryEncodeStructuralVRT1(values [][]byte, limit int) (compactStreamEncoding, bool) {
-	if s.structural == nil {
-		s.structural = new(StructuralScratch)
-	}
-	dst, rows, ok := structural.TryEncodeVRT1(
-		s.structuralBuf[:0], values, limit, s.skipFSST, &s.structural.inner, s.structuralRows,
-	)
-	s.structuralBuf = dst
-	s.structuralRows = rows
-	if !ok {
-		return compactStreamEncoding{}, false
-	}
-	return compactStreamEncoding{
-		kind:  compactStreamStructural,
-		count: len(values),
-		data:  dst,
-	}, true
-}
 
 // TimestampNanos delegates to github.com/thesyncim/vibecodec/structural.
 func (c *StructuralColumn) TimestampNanos(row int) (int64, error) {
@@ -392,14 +331,6 @@ func (c *StructuralColumn) clampTimestampUnitBounds(lo, hi int64, loIncl, hiIncl
 	return c.inner.ClampTimestampUnitBounds(lo, hi, loIncl, hiIncl)
 }
 
-func parseTimestampStrict(b []byte) (nanos int64, sep byte, frac uint8, suffix []byte, ok bool) {
-	return structural.ParseTimestampStrict(b)
-}
-
 func unpackBitsAt(data []byte, row int, width uint8) uint64 {
 	return structural.UnpackBitsAt(data, row, width)
-}
-
-func countStructuralRangeU32Scalar(data []byte, rows int, lo, hi uint32) int {
-	return structural.CountRangeU32Scalar(data, rows, lo, hi)
 }

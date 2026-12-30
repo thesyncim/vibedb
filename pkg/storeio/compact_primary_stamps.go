@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -35,17 +34,6 @@ type compactPrimaryStampView struct {
 }
 
 func packedBytes(count, width int) int { return (count*width + 7) / 8 }
-
-func compareRowStamps(a, b RowStamp) int {
-	return compactprimary.CompareRowStamps(
-		compactprimary.RowStamp{Wall: a.Wall, Logical: a.Logical},
-		compactprimary.RowStamp{Wall: b.Wall, Logical: b.Logical},
-	)
-}
-
-func compactPrimaryStampSectionCeiling(rows int) int {
-	return compactprimary.StampSectionCeiling(rows)
-}
 
 func fromCPStamps(dst []RowStamp, src []compactprimary.RowStamp) []RowStamp {
 	dst = slices.Grow(dst[:0], len(src))[:len(src)]
@@ -82,67 +70,6 @@ func appendCompactPrimaryStampSection(
 		return out, entries, err
 	}
 	return out, fromCPStamps(entries, nextEntries), nil
-}
-
-func compactPrimaryStampLayout(raw []byte, rows int) (view compactPrimaryStampView, size int, ok bool) {
-	if len(raw) < compactPrimaryStampHeader || rows <= 0 {
-		return compactPrimaryStampView{}, 0, false
-	}
-	view = compactPrimaryStampView{
-		base: RowStamp{
-			Wall:    int64(binary.LittleEndian.Uint64(raw[0:])),
-			Logical: int32(binary.LittleEndian.Uint32(raw[8:])),
-		},
-		wallWidth: raw[12], logicalWidth: raw[13], indexWidth: raw[15],
-	}
-	mode := raw[14]
-	if view.base.Wall < 0 || view.base.Logical < 0 || view.wallWidth > 63 || view.logicalWidth > 31 {
-		return compactPrimaryStampView{}, 0, false
-	}
-	body, count := compactPrimaryStampHeader, rows
-	switch mode {
-	case compactPrimaryStampDirect:
-		if view.indexWidth != 0 {
-			return compactPrimaryStampView{}, 0, false
-		}
-	case compactPrimaryStampDictionary:
-		if len(raw) < body+compactPrimaryStampCountBytes || view.indexWidth < 1 || view.indexWidth > 16 {
-			return compactPrimaryStampView{}, 0, false
-		}
-		count = int(binary.LittleEndian.Uint16(raw[body:]))
-		body += compactPrimaryStampCountBytes
-		if count < 2 || count >= rows || count > 1<<view.indexWidth {
-			return compactPrimaryStampView{}, 0, false
-		}
-		view.entries = int32(count)
-	default:
-		return compactPrimaryStampView{}, 0, false
-	}
-	wallBytes, logicalBytes := packedBytes(count, int(view.wallWidth)), packedBytes(count, int(view.logicalWidth))
-	var indexBytes int
-	if view.entries != 0 {
-		indexBytes = packedBytes(rows, int(view.indexWidth))
-	}
-	size = body + wallBytes + logicalBytes + indexBytes
-	if len(raw) < size {
-		return compactPrimaryStampView{}, 0, false
-	}
-	view.walls = raw[body : body+wallBytes]
-	view.logicals = raw[body+wallBytes : body+wallBytes+logicalBytes]
-	view.indexes = raw[body+wallBytes+logicalBytes : size]
-	return view, size, true
-}
-
-func openCompactPrimaryStamps(raw []byte, rows int) (compactPrimaryStampView, bool) {
-	view, size, ok := compactPrimaryStampLayout(raw, rows)
-	if !ok || size != len(raw) {
-		return compactPrimaryStampView{}, false
-	}
-	return view, true
-}
-
-func compactPrimaryStampSectionBytes(payload []byte, rows int, stamped bool, end uint64) (int, bool) {
-	return compactprimary.StampSectionBytes(payload, rows, stamped, end)
 }
 
 func (s *compactPrimaryStampView) at(row int) RowStamp {

@@ -259,10 +259,10 @@ func singleInsertValueErrorType(msg string) (string, bool) {
 }
 
 func parseTypeCast(s *scanner) (string, bool) {
-	if !s.symbol(':') || s.pos >= len(s.src) || s.src[s.pos] != ':' {
+	if !s.symbol(':') || s.Pos >= len(s.Src) || s.Src[s.Pos] != ':' {
 		return "", false
 	}
-	s.pos++
+	s.Pos++
 	cast := s.word()
 	if eqUpperASCII(cast, "PG_CATALOG") && s.symbol('.') {
 		cast = s.word()
@@ -285,7 +285,7 @@ func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
 		return "", 0, false
 	}
 	s.skip()
-	quotePos := s.pos
+	quotePos := s.Pos
 	lit, ok = s.quoted()
 	if !ok {
 		return "", 0, false
@@ -354,12 +354,12 @@ func scanSingleInsertLiteral(src string, wantLit bool) (lit string, pos int, ok 
 		return "", 0, false
 	}
 	s := newScanner(src, nil)
-	s.pos = idx + len("VALUES")
+	s.Pos = idx + len("VALUES")
 	if !s.symbol('(') {
 		return "", 0, false
 	}
 	s.skip()
-	start := s.pos
+	start := s.Pos
 	if start >= len(src) || src[start] != '\'' {
 		return "", 0, false
 	}

@@ -80,7 +80,7 @@ func (v *ImageRange) SizePacked(p, end RecoveryPosition, header []byte) (uint64,
 	b := imageblock.Borrow()
 	defer b.Release()
 	compressor := borrowImagePacker()
-	defer imagePackers.Put(compressor)
+	defer compressor.Release()
 	n := 0
 	for at := uint64(0); at < length; at += imageBlock {
 		if v.epoch != v.journal.imageEpoch.Load() {
@@ -90,7 +90,7 @@ func (v *ImageRange) SizePacked(p, end RecoveryPosition, header []byte) (uint64,
 		if _, err := v.journal.file.ReadAt(raw, int64(p.FileOffset()+at)); err != nil {
 			return 0, v.readError(err)
 		}
-		n += 4 + len(compressor.compress(raw))
+		n += 4 + len(compressor.CompressBlock(raw))
 	}
 	if uint64(n) >= length {
 		return length, nil

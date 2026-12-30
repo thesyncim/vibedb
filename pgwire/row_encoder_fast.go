@@ -211,13 +211,6 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 	return buf[:pos], from + i, true
 }
 
-// appendBlitBatch encodes nRows of already-columnar binary stripes directly
-// into PostgreSQL binary DataRow messages via BlitBinaryDataRowsInto (zero
-// intermediate cell boxing or staging copies).
-func (e *rowEncoder) appendBlitBatch(dst []byte, cols []BlitColumn, nRows int) ([]byte, error) {
-	return BlitBinaryDataRowsInto(dst, cols, nRows)
-}
-
 // parseCanonicalUUIDBytes decodes an RFC 4122 UUID directly into dst (16 bytes).
 func parseCanonicalUUIDBytes(text []byte, dst []byte) bool {
 	var value [16]byte

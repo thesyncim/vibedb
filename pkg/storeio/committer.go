@@ -879,6 +879,12 @@ func (c *Committer) Flush() error {
 	return c.Wait(generation)
 }
 
+// RequestCheckpoint authorizes all generations published so far for
+// background persistence without waiting for the worker to finish.
+func (c *Committer) RequestCheckpoint() uint64 {
+	return c.requestCurrentCheckpoint()
+}
+
 // Stats returns current queue and group-commit counters.
 func (c *Committer) Stats() CommitterStats {
 	if c == nil {

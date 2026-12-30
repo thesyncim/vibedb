@@ -394,6 +394,11 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	if err := t.spillFailure(); err != nil {
 		return query.Source{}, err
 	}
+	if state.bulkStream != nil {
+		if err := state.materializeBulkStream(t); err != nil {
+			return query.Source{}, err
+		}
+	}
 	if state.copySlab != nil {
 		if err := state.materializeCopyBulkSlab(); err != nil {
 			return query.Source{}, err
@@ -459,6 +464,9 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 // for the execution: the connection refuses another statement while rows are
 // open.
 func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
+	if s.bulkStream != nil {
+		_ = s.materializeBulkStream(nil)
+	}
 	if s.copySlab != nil {
 		_ = s.materializeCopyBulkSlab()
 	}
@@ -473,6 +481,11 @@ func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
 }
 
 func (s *txTable) RangeInserts(visit func(value []byte) error) error {
+	if s.bulkStream != nil {
+		if err := s.materializeBulkStream(nil); err != nil {
+			return err
+		}
+	}
 	if s.copySlab != nil {
 		if err := s.materializeCopyBulkSlab(); err != nil {
 			return err
@@ -491,6 +504,11 @@ func (s *txTable) RangeInserts(visit func(value []byte) error) error {
 }
 
 func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
+	if s.bulkStream != nil {
+		if err := s.materializeBulkStream(nil); err != nil {
+			return err
+		}
+	}
 	if s.copySlab != nil {
 		if err := s.materializeCopyBulkSlab(); err != nil {
 			return err
@@ -509,6 +527,9 @@ func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
 }
 
 func (s *txTable) LenDelta() int64 {
+	if s.bulkStream != nil {
+		return s.writes.lenDelta() + int64(s.bulkStream.rows)
+	}
 	if s.copySlab != nil {
 		return s.writes.lenDelta() + int64(s.copySlab.rows)
 	}
@@ -525,6 +546,14 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 			return dst, false, nil
 		}
 		return append(dst, s.pointDocument...), true, nil
+	}
+	if s.bulkStream != nil {
+		if s.bulkStream.stream.IsKeyAboveLast(byteview.Bytes(key)) {
+			return dst, false, nil
+		}
+		if err := s.materializeBulkStream(nil); err != nil {
+			return dst, false, err
+		}
 	}
 	if s.copySlab != nil {
 		if err := s.materializeCopyBulkSlab(); err != nil {
@@ -556,8 +585,11 @@ func (s *txTable) contains(key string) (bool, error) {
 	if s.pointBacked {
 		return s.pointFound && key == s.pointKey, nil
 	}
-	if s.copySlab != nil {
-		if err := s.materializeCopyBulkSlab(); err != nil {
+	if s.bulkStream != nil {
+		if s.bulkStream.stream.IsKeyAboveLast(byteview.Bytes(key)) {
+			return false, nil
+		}
+		if err := s.materializeBulkStream(nil); err != nil {
 			return false, err
 		}
 	}

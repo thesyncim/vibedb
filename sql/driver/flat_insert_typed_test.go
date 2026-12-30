@@ -23,7 +23,7 @@ func TestFlatInsertDirectPlanEligibilityAndParity(t *testing.T) {
 		{"checked", `CREATE TABLE checked (id TEXT PRIMARY KEY, grp TEXT NOT NULL DEFAULT 'none', qty INTEGER CHECK (qty > 0))`, `INSERT INTO checked (id, qty) VALUES ('k1', 1)`, true, false},
 		{"timestamp", `CREATE TABLE ts (id TEXT PRIMARY KEY, t TIMESTAMP)`, `INSERT INTO ts (id, t) VALUES ('k1', '2020-01-01')`, true, false},
 		{"generated", `CREATE TABLE g (id TEXT PRIMARY KEY, qty INTEGER, d INTEGER GENERATED ALWAYS AS (qty * 2) STORED)`, `INSERT INTO g (id, qty) VALUES ('k1', 2)`, false, false},
-		{"json", `CREATE TABLE j (id TEXT PRIMARY KEY, data JSONB)`, `INSERT INTO j (id, data) VALUES ('k1', '{}')`, false, false},
+		{"json", `CREATE TABLE j (id TEXT PRIMARY KEY, data JSONB)`, `INSERT INTO j (id, data) VALUES ('k1', '{}')`, true, false},
 		{"identity", `CREATE TABLE idt (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)`, `INSERT INTO idt (id, v) VALUES (1, 'a')`, false, true},
 		{"html_special", `CREATE TABLE h (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER)`, `INSERT INTO h (id, grp, qty) VALUES ('k1', 'a<b>c&d"e', 1)`, true, false},
 		{"null_string_lit", `CREATE TABLE n (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER)`, `INSERT INTO n (id, grp, qty) VALUES ('k1', 'null', 1)`, true, false},
@@ -294,6 +294,128 @@ func TestFlatInsertDirectPlanTimestampAndPointers(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("PrepareFlatInto timestamp+ptr warm allocs=%v, want 0", allocs)
+	}
+}
+
+func TestFlatInsertDirectPlanUUIDAndJSONB(t *testing.T) {
+	c := insertRowsConstraints(t, `CREATE TABLE sfu (id UUID PRIMARY KEY, doc JSONB NOT NULL, opt JSON)`)
+	var parser sqlast.Parser
+	var stmt sqlast.Statement
+	if err := parser.ParseStatement(&stmt, `INSERT INTO sfu (id, doc, opt) VALUES (?, ?, ?)`); err != nil {
+		t.Fatal(err)
+	}
+	var layout query.InsertFlatLayout
+	enc := NewFlatInsertEncoder(&layout, stmt.Insert, c)
+	rows := c.InsertRows(1, stmt.Insert.Overriding, ExprEnv{}, 1<<16, nil)
+	var plan FlatInsertPlan
+
+	cases := []struct {
+		name    string
+		args    []any
+		wantErr bool
+		wantDoc string
+	}{
+		{
+			name:    "canonical_string_and_bytes",
+			args:    []any{"286e7e01-f960-413c-a170-4bd635df00f2", []byte(`{"a":1,"b":"ok"}`), `["x","y"]`},
+			wantDoc: `{"doc":{"a":1,"b":"ok"},"id":"286e7e01-f960-413c-a170-4bd635df00f2","opt":["x","y"]}`,
+		},
+		{
+			name:    "canonical_null_json",
+			args:    []any{[]byte("286e7e01-f960-413c-a170-4bd635df00f2"), `{"k":[true,false,null,0]}`, nil},
+			wantDoc: `{"doc":{"k":[true,false,null,0]},"id":"286e7e01-f960-413c-a170-4bd635df00f2","opt":null}`,
+		},
+		{
+			name:    "uppercase_uuid_fallback",
+			args:    []any{"286E7E01-F960-413C-A170-4BD635DF00F2", `{"a":1}`, nil},
+			wantDoc: `{"doc":{"a":1},"id":"286e7e01-f960-413c-a170-4bd635df00f2","opt":null}`,
+		},
+		{
+			name:    "noncanonical_jsonb_whitespace_unsorted_dup",
+			args:    []any{"286e7e01-f960-413c-a170-4bd635df00f2", `{ "b": 2, "a": 1, "b": 3 }`, `{ "z": 1, "a": 2 }`},
+			wantDoc: `{"doc":{"a":1,"b":3},"id":"286e7e01-f960-413c-a170-4bd635df00f2","opt":{"a":2,"z":1}}`,
+		},
+		{
+			name:    "invalid_uuid",
+			args:    []any{"not-a-uuid", `{"a":1}`, nil},
+			wantErr: true,
+		},
+		{
+			name:    "invalid_jsonb",
+			args:    []any{"286e7e01-f960-413c-a170-4bd635df00f2", `{"a":}`, nil},
+			wantErr: true,
+		},
+		{
+			name:    "null_not_null_jsonb",
+			args:    []any{"286e7e01-f960-413c-a170-4bd635df00f2", nil, nil},
+			wantErr: true,
+		},
+		{
+			name:    "string_scalar_jsonb_fallback",
+			args:    []any{"286e7e01-f960-413c-a170-4bd635df00f2", "hello", nil},
+			wantDoc: `{"doc":"hello","id":"286e7e01-f960-413c-a170-4bd635df00f2","opt":null}`,
+		},
+	}
+
+	buf1 := make([]byte, 0, 256)
+	buf2 := make([]byte, 0, 256)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []byte
+			var err1 error
+			buf1, got, err1 = rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], tc.args, true)
+			if !plan.ok {
+				t.Fatal("expected UUID+JSONB direct plan to be eligible")
+			}
+			buf2, err2 := enc.EncodeInto(buf2[:0], &stmt.Insert.Rows[0], tc.args, 1<<16)
+			var want []byte
+			if err2 == nil {
+				want, err2 = rows.Prepare(buf2, true)
+			}
+			if tc.wantErr {
+				if err1 == nil || err2 == nil {
+					t.Fatalf("expected error: err1=%v err2=%v", err1, err2)
+				}
+				if err1.Error() != err2.Error() {
+					t.Fatalf("error mismatch: got %v, want %v", err1, err2)
+				}
+				return
+			}
+			if err1 != nil || err2 != nil {
+				t.Fatalf("unexpected error: err1=%v err2=%v", err1, err2)
+			}
+			if !bytes.Equal(got, want) || string(got) != tc.wantDoc {
+				t.Fatalf("got=%s want=%s expected=%s", got, want, tc.wantDoc)
+			}
+		})
+	}
+
+	// Verify warm zero-alloc direct path for canonical UUID + JSONB string/[]byte.
+	canonArgs := []any{"286e7e01-f960-413c-a170-4bd635df00f2", []byte(`{"a":1,"b":"ok"}`), `["x","y"]`}
+	if allocs := testing.AllocsPerRun(200, func() {
+		var err error
+		if buf1, _, err = rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], canonArgs, true); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("PrepareFlatInto UUID+JSONB warm allocs=%v, want 0", allocs)
+	}
+
+	// Verify "null" string literal on JSON column falls back and matches full path.
+	var litStmt sqlast.Statement
+	if err := parser.ParseStatement(&litStmt, `INSERT INTO sfu (id, doc, opt) VALUES ('286e7e01-f960-413c-a170-4bd635df00f2', '{}', 'null')`); err != nil {
+		t.Fatal(err)
+	}
+	litEnc := NewFlatInsertEncoder(&layout, litStmt.Insert, c)
+	var litPlan FlatInsertPlan
+	_, gotLit, err1 := rows.PrepareFlatInto(buf1[:0], &litEnc, &litPlan, &litStmt.Insert.Rows[0], nil, true)
+	buf2, err2 := litEnc.EncodeInto(buf2[:0], &litStmt.Insert.Rows[0], nil, 1<<16)
+	var wantLit []byte
+	if err2 == nil {
+		wantLit, err2 = rows.Prepare(buf2, true)
+	}
+	if err1 != nil || err2 != nil || !bytes.Equal(gotLit, wantLit) {
+		t.Fatalf("null string lit mismatch: got=%s (%v) want=%s (%v)", gotLit, err1, wantLit, err2)
 	}
 }
 

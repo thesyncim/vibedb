@@ -38,13 +38,13 @@ func parseFloatSendCancelable(src string, check func() error) (fixedResult, bool
 		return fixedResult{}, false, nil
 	}
 	s.skip()
-	litPos := s.pos
+	litPos := s.Pos
 	lit, ok := s.quoted()
 	if !ok {
 		return fixedResult{}, false, nil
 	}
 	s.skip()
-	if s.pos < len(s.src) && s.src[s.pos] == ':' {
+	if s.Pos < len(s.Src) && s.Src[s.Pos] == ':' {
 		cast, ok := parseTypeCast(&s)
 		if !ok || (bits == 32 && !eqUpperASCII(cast, "FLOAT4") && !eqUpperASCII(cast, "REAL")) ||
 			(bits == 64 && !eqUpperASCII(cast, "FLOAT8") && !eqUpperASCII(cast, "FLOAT") && !eqUpperASCII(cast, "DOUBLE PRECISION")) {
@@ -61,8 +61,8 @@ func parseFloatSendCancelable(src string, check func() error) (fixedResult, bool
 		}
 		colName = alias
 	}
-	if s.cancelErr != nil {
-		return fixedResult{}, false, s.cancelErr
+	if s.CancelErr != nil {
+		return fixedResult{}, false, s.CancelErr
 	}
 	pos := charPosition(src, litPos)
 	if valid, err := pginput.Float(lit, bits, nil); err != nil || !valid {

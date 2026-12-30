@@ -44,6 +44,9 @@ func (c *Table) DeferSyncs() error {
 	}
 	c.syncDeferral.SetDeferred(true)
 	c.journalBypass = true
+	if c.primaryUnifiedBuilder != nil {
+		c.primaryUnifiedBuilder.SetBulkFSSTHints(true)
+	}
 	return nil
 }
 
@@ -61,6 +64,9 @@ func (c *Table) ResumeSyncs() error {
 		return err
 	}
 	c.syncDeferral.SetDeferred(false)
+	if c.primaryUnifiedBuilder != nil {
+		c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
+	}
 	if err := c.Flush(); err != nil {
 		return err
 	}

@@ -213,165 +213,6 @@ func toStoreFramePageHeader(h PageHeader) storeframe.PageHeader {
 	}
 }
 
-func materializeStripeHeaderInto(
-	e *compactStripeHeaderData,
-	v *CompactPrimaryStripeView,
-	payload []byte,
-	pageHeader PageHeader,
-	storeID [16]byte,
-	bucket BucketID,
-) {
-	// Every offset and length was validated against len(payload) when the entry
-	// was published, and Matches() verified len(payload) == e.PayloadLen.
-	p := payload[:e.PayloadLen]
-	v.header = CommonPrimaryLeafHeader{
-		StoreID:    storeID,
-		Generation: pageHeader.Generation,
-		Bucket:     bucket,
-		PageSize:   pageHeader.PageSize,
-	}
-	v.payload = p
-	v.rows = int(e.Rows)
-	v.shapeCount = int(e.ShapeCount)
-	v.shapeWidth = int(e.ShapeWidth)
-	v.key.kind = e.KeyKind
-	v.key.width = e.KeyWidth
-	v.key.count = int32(e.KeyCount)
-	v.key.dictCount = int32(e.KeyDictCount)
-	v.key.encoded = int32(e.KeyEncoded)
-	v.key.dictDir = p[e.KeyDirOff : e.KeyDirOff+e.KeyDirLen]
-	v.key.dictData = p[e.KeyDictOff : e.KeyDictOff+e.KeyDictLen]
-	v.key.data = p[e.KeyDataOff : e.KeyDataOff+e.KeyDataLen]
-	v.slots = p[e.SlotOff : e.SlotOff+e.SlotLen]
-	v.overflow = p[e.OverflowOff : e.OverflowOff+e.OverflowLen]
-	v.overflowRef = p[e.OverRefOff : e.OverRefOff+e.OverRefLen]
-	v.shapeCodes = p[e.ShapeCodeOff : e.ShapeCodeOff+e.ShapeCodeLen]
-	v.rankTable = p[e.RankOff : e.RankOff+e.RankLen]
-	v.shapeDir = p[compactPrimaryHeaderBytes : compactPrimaryHeaderBytes+4*e.ShapeCount]
-	v.shapeData = p[e.ShapeStart : e.ShapeStart+e.ShapeLen]
-	v.shapeStart = int(e.ShapeStart)
-	v.summaryRaw = p[e.SummaryOff : e.SummaryOff+e.SummaryLen]
-	v.summaryCount = int(e.SummaryCount)
-	v.hasUnion = e.HasUnion
-	v.stampBytes = int(e.StampBytes)
-	if e.Stamped {
-		v.stamped = true
-		v.stamps.base = e.StampBase
-		v.stamps.wallWidth = uint8(e.StampWallW)
-		v.stamps.logicalWidth = uint8(e.StampLogW)
-		v.stamps.indexWidth = uint8(e.StampIdxW)
-		v.stamps.entries = int32(e.StampEntries)
-		v.stamps.walls = p[e.StampWallOff : e.StampWallOff+e.StampWallLen]
-		v.stamps.logicals = p[e.StampLogOff : e.StampLogOff+e.StampLogLen]
-		v.stamps.indexes = p[e.StampIdxOff : e.StampIdxOff+e.StampIdxLen]
-	}
-}
-
-func buildCompactStripeHeaderData(
-	epoch uint64,
-	payload []byte,
-	pageHeader PageHeader,
-	storeID [16]byte,
-	bucket BucketID,
-	v *CompactPrimaryStripeView,
-) (compactStripeHeaderData, bool) {
-	if v.hasTableDict || len(payload) < compactPrimaryHeaderBytes {
-		return compactStripeHeaderData{}, false
-	}
-	// Compute exact offsets from the validated header layout (zero unsafe).
-	kOff := compactPrimaryHeaderBytes + 4*v.shapeCount
-	kDirOff := kOff + compactStreamHeader
-	kDirLen := len(v.key.dictDir)
-	kDictOff := kDirOff + kDirLen
-	kDictLen := len(v.key.dictData)
-	kDataOff := kDictOff + kDictLen
-	kDataLen := len(v.key.data)
-	slotOff := kOff + int(v.key.encoded)
-	slotLen := len(v.slots)
-	ovOff := slotOff + slotLen
-	ovLen := len(v.overflow)
-	ovRefOff := ovOff + ovLen
-	ovRefLen := len(v.overflowRef)
-	scOff := ovRefOff + ovRefLen
-	scLen := len(v.shapeCodes)
-	rkOff := scOff + scLen
-	rkLen := len(v.rankTable)
-	smOff := v.shapeStart + len(v.shapeData)
-	smLen := len(v.summaryRaw)
-	if kDataOff+kDataLen != slotOff || rkOff+rkLen != v.shapeStart || smOff+smLen+v.stampBytes != len(payload) {
-		return compactStripeHeaderData{}, false
-	}
-	var wOff, wLen, lOff, lLen, iOff, iLen int
-	if v.stamped {
-		body := len(payload) - v.stampBytes + compactPrimaryStampHeader
-		if v.stamps.entries != 0 {
-			body += compactPrimaryStampCountBytes
-		}
-		wOff, wLen = body, len(v.stamps.walls)
-		lOff, lLen = wOff+wLen, len(v.stamps.logicals)
-		iOff, iLen = lOff+lLen, len(v.stamps.indexes)
-		if iOff+iLen != len(payload) {
-			return compactStripeHeaderData{}, false
-		}
-	}
-	e := compactStripeHeaderData{
-		Valid:        true,
-		Epoch:        epoch,
-		StoreID:      storeID,
-		LogicalID:    pageHeader.LogicalID,
-		Generation:   pageHeader.Generation,
-		PageSize:     pageHeader.PageSize,
-		PayloadLen:   uint32(len(payload)),
-		Bucket:       bucket,
-		Rows:         uint32(v.rows),
-		ShapeCount:   uint32(v.shapeCount),
-		ShapeWidth:   uint32(v.shapeWidth),
-		SlotOff:      uint32(slotOff),
-		SlotLen:      uint32(slotLen),
-		OverflowOff:  uint32(ovOff),
-		OverflowLen:  uint32(ovLen),
-		OverRefOff:   uint32(ovRefOff),
-		OverRefLen:   uint32(ovRefLen),
-		ShapeCodeOff: uint32(scOff),
-		ShapeCodeLen: uint32(scLen),
-		RankOff:      uint32(rkOff),
-		RankLen:      uint32(rkLen),
-		ShapeStart:   uint32(v.shapeStart),
-		ShapeLen:     uint32(len(v.shapeData)),
-		SummaryOff:   uint32(smOff),
-		SummaryLen:   uint32(smLen),
-		SummaryCount: uint32(v.summaryCount),
-		StampBytes:   uint32(v.stampBytes),
-		Stamped:      v.stamped,
-		HasUnion:     v.hasUnion,
-		KeyKind:      v.key.kind,
-		KeyWidth:     v.key.width,
-		KeyCount:     uint32(v.key.count),
-		KeyDictCount: uint32(v.key.dictCount),
-		KeyEncoded:   uint32(v.key.encoded),
-		KeyDirOff:    uint32(kDirOff),
-		KeyDirLen:    uint32(kDirLen),
-		KeyDictOff:   uint32(kDictOff),
-		KeyDictLen:   uint32(kDictLen),
-		KeyDataOff:   uint32(kDataOff),
-		KeyDataLen:   uint32(kDataLen),
-	}
-	if v.stamped {
-		e.StampBase = v.stamps.base
-		e.StampWallW = uint32(v.stamps.wallWidth)
-		e.StampLogW = uint32(v.stamps.logicalWidth)
-		e.StampIdxW = uint32(v.stamps.indexWidth)
-		e.StampEntries = uint32(v.stamps.entries)
-		e.StampWallOff = uint32(wOff)
-		e.StampWallLen = uint32(wLen)
-		e.StampLogOff = uint32(lOff)
-		e.StampLogLen = uint32(lLen)
-		e.StampIdxOff = uint32(iOff)
-		e.StampIdxLen = uint32(iLen)
-	}
-	return e, true
-}
-
 // CompactPrimaryStripe validates the key stream once per immutable frame.
 // A lease pins its bytes, and assigning an extent clears all frame flags.
 // Identity and section bounds are checked even on a hit.
@@ -389,32 +230,35 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 		header.PayloadLength != uint32(len(payload)) {
 		return CompactPrimaryStripeView{}, false
 	}
+	sfHeader := toStoreFramePageHeader(header)
 	epoch := frame.epoch.Load()
 	checked := frame.flags.Load()&pageCacheFrameCompactKeyChecked != 0
 	if checked {
 		if e := l.cache.stripeAt(l.frame); e != nil {
 			e.mu.RLock()
-			if e.Matches(epoch, toStoreFramePageHeader(header), len(payload), storeID, bucket) {
-				var view CompactPrimaryStripeView
-				materializeStripeHeaderInto(&e.StripeHeaderData, &view, payload, header, storeID, bucket)
+			if e.Matches(epoch, sfHeader, len(payload), storeID, bucket) {
+				var pv primaryleaf.CompactPrimaryStripeView
+				e.MaterializeInto(&pv, payload, sfHeader, storeID, bucket)
 				e.mu.RUnlock()
+				var view CompactPrimaryStripeView
+				copyPrimaryLeafStripeView(&view, &pv, nil)
 				return view, true
 			}
 			e.mu.RUnlock()
 		}
 	}
-	v, ok := cachedCompactStripe(header, payload, storeID, bucket, checked)
+	pv, ok := primaryleaf.AdmittedCachedCompactPrimaryStripeChecked(sfHeader, payload, storeID, bucket, checked)
 	if !ok {
 		return CompactPrimaryStripeView{}, false
 	}
 	if !checked {
-		// The first reader of these bytes. A second one makes the header worth
-		// keeping.
 		frame.flags.Or(pageCacheFrameCompactKeyChecked)
-	} else if d, ok := buildCompactStripeHeaderData(epoch, payload, header, storeID, bucket, &v); ok {
+	} else if d, ok := primaryleaf.BuildStripeHeaderData(epoch, payload, sfHeader, storeID, bucket, &pv); ok {
 		l.cache.keepStripe(l.frame, &d)
 	}
-	return v, true
+	var view CompactPrimaryStripeView
+	copyPrimaryLeafStripeView(&view, &pv, nil)
+	return view, true
 }
 
 func cachedCompactStripe(pageHeader PageHeader, payload []byte, storeID [16]byte, bucket BucketID, checked bool) (CompactPrimaryStripeView, bool) {
@@ -473,10 +317,6 @@ func openCompactPrimaryStripePayloadWithDict(
 	dict *TableDict,
 ) (CompactPrimaryStripeView, error) {
 	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, false, dict)
-}
-
-func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool) (CompactPrimaryStripeView, error) {
-	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, checked, nil)
 }
 
 func copyPrimaryLeafStripeView(dst *CompactPrimaryStripeView, pv *primaryleaf.CompactPrimaryStripeView, dict *TableDict) {
@@ -605,15 +445,6 @@ func (v *CompactPrimaryStripeView) rowShape(row int) int {
 func (v *CompactPrimaryStripeView) shapeOrdinal(row, shape int) int {
 	g := v.cpShapeGeometry()
 	return g.ShapeOrdinal(row, shape)
-}
-
-// compactCountTwoBitShapePrefix counts one shape in a prefix that starts at a
-// 64-row restart boundary.
-func compactCountTwoBitShapePrefix(
-	codes []byte,
-	startRow, count, shape int,
-) int {
-	return compactprimary.CountTwoBitShapePrefix(codes, startRow, count, shape)
 }
 
 func (v *CompactPrimaryStripeView) Len() int {
@@ -791,18 +622,6 @@ func (v *CompactPrimaryStripeView) frontLowerBound(key []byte) (int, bool) {
 	return v.frontLowerBoundFast(key, nil)
 }
 
-func (v *CompactPrimaryStripeView) findAlphabetKey(key []byte) (int, bool) {
-	if rank, found, handled := v.findAlphabetKeyFast(key, nil); handled {
-		return rank, found
-	}
-	return v.findRestartKey(key)
-}
-
-func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {
-	k := v.cpKeyIndex()
-	return k.FindRestartKey(key)
-}
-
 func (v *CompactPrimaryStripeView) cpKeyIndex() compactprimary.KeyIndex {
 	return compactprimary.KeyIndex{
 		Key:  v.key.toCodec(),
@@ -833,13 +652,4 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 		cpScratch = &sc.lookup
 	}
 	return k.FrontLowerBoundFast(key, cpScratch)
-}
-
-func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPointScratch) (rank int, found bool, handled bool) {
-	k := v.cpKeyIndex()
-	var cpScratch *compactprimary.PointLookupScratch
-	if sc != nil {
-		cpScratch = &sc.lookup
-	}
-	return k.FindAlphabetKeyFast(key, cpScratch)
 }

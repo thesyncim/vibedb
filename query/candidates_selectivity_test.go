@@ -486,3 +486,47 @@ func TestAndCandidatesSelectivityOrderAndShortCircuitHeap(t *testing.T) {
 		}
 	})
 }
+
+func (p *compiledPredicate) bestRangeIndex(
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+	compound compoundPlan,
+	haveCompound bool,
+	stats planner.TableStatistic,
+) (
+	store.IndexInfo,
+	store.IndexRange,
+	bool,
+) {
+	if p == nil || p.kind != predAnd {
+		return store.IndexInfo{}, store.IndexRange{}, false
+	}
+	var bestIdx store.IndexInfo
+	var bestSpan store.IndexRange
+	var bestScore candidateScore
+	have := false
+	for _, index := range indexes {
+		if index.Kind != store.IndexExact || index.State != store.IndexReady ||
+			index.ColumnCount != 1 {
+			continue
+		}
+		if haveCompound && compound.hasRange &&
+			compound.prefixLen < int(compound.index.ColumnCount) &&
+			compound.index.Columns[compound.prefixLen] == index.Columns[0] {
+			continue
+		}
+		span, loScalar, hiScalar, ok := p.findRangeBoundsWithScalars(index.Columns[0], paths, w)
+		if !ok || !span.HasLower || !span.HasUpper {
+			continue
+		}
+		candScore := scoreRange(index, span, loScalar, hiScalar, stats)
+		if !have || betterCandidateScore(candScore, bestScore) {
+			bestIdx, bestSpan, bestScore, have = index, span, candScore, true
+		}
+	}
+	if !have {
+		return store.IndexInfo{}, store.IndexRange{}, false
+	}
+	return bestIdx, bestSpan, true
+}

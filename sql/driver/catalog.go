@@ -386,6 +386,9 @@ type table struct {
 	schemaRev      uint64
 
 	columnarCursors atomic.Int64
+	// bulkStreamActive prevents concurrent writers while a BulkLeafStream
+	// holds unpublished pages past baseFileEnd.
+	bulkStreamActive atomic.Bool
 	// Protected by db.mu. A cursor behind this generation must copy
 	// every chunk of the staged statement in one cut.
 	columnarStagedThrough uint64

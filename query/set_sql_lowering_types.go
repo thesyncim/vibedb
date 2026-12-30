@@ -674,13 +674,6 @@ func setSQLRepresentationIsString(representation OutputRepresentation) bool {
 	}
 }
 
-func (r *statementSetSQL) paramRepresentation(index int) OutputRepresentation {
-	if r == nil || index < 0 || index >= len(r.paramTypes) {
-		return OutputJSON
-	}
-	return r.paramTypes[index]
-}
-
 func (r *statementSetSQL) paramTypePosition(index int) int {
 	if r == nil || index < 0 || index >= len(r.paramTypePositions) ||
 		r.paramTypePositions[index] == 0 {

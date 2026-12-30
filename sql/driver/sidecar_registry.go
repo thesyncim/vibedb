@@ -217,13 +217,6 @@ func (r *sidecarRegistry[E]) findLocked(key string) (*E, bool) {
 	return nil, false
 }
 
-func (r *sidecarRegistry[E]) tableEntriesLocked(table string) sidecarEntrySlice[E] {
-	if snap := r.snap.Load(); snap != nil {
-		return snap.tableEntries(table)
-	}
-	return sidecarEntrySlice[E]{}
-}
-
 func (r *sidecarRegistry[E]) addLocked(key, table string, flags uint8, e *E) {
 	for i := range r.entries {
 		if r.entries[i].key == key {

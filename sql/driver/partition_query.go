@@ -235,6 +235,11 @@ func (c *conn) buildPartitionedTxSource(
 		if err := st.ensureMaterializedSnapshot(); err != nil {
 			return true, query.Source{}, err
 		}
+		if st.bulkStream != nil {
+			if err := st.materializeBulkStream(t); err != nil {
+				return true, query.Source{}, err
+			}
+		}
 		if st.copySlab != nil {
 			if err := st.materializeCopyBulkSlab(); err != nil {
 				return true, query.Source{}, err

@@ -362,22 +362,6 @@ func (h *notifyHub) unsubscribeAll(s *session) {
 	h.rebuildSnapshotLocked()
 }
 
-// deliverLocal fans out (pid, channel, payload) to current local listeners.
-func (h *notifyHub) publish(pid int32, channel, payload string) int {
-	subs := h.snap.Load().lookup(channel)
-	if len(subs) == 0 {
-		return 0
-	}
-	n := notification{pid: pid, channel: channel, payload: payload}
-	delivered := 0
-	for _, sub := range subs {
-		if sub.enqueueNotification(n) {
-			delivered++
-		}
-	}
-	return delivered
-}
-
 // enqueueNotification appends n to s's bounded queue and wakes s if it is
 // parked idle waiting for the next frontend message.
 func (s *session) enqueueNotification(n notification) bool {

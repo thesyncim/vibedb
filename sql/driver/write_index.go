@@ -12,10 +12,6 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func (d *database) createIndexLocked(statement *query.DMLStatement) (sqldriver.Result, error) {
-	return d.createIndexLockedContext(backgroundContext, statement, 0)
-}
-
 // validateIndexDefinition checks a lowered CREATE INDEX against the index
 // family it declares: exact definitions compile as exact, USING tin
 // definitions compile as tin. Routing by Kind keeps a tin definition from
@@ -67,17 +63,6 @@ func compileReplicatedLocalIndex(definition store.IndexDefinition) (indexMeta, e
 	return indexMeta{
 		Name: definition.Name, Paths: compiled.Specs[:compiled.N],
 	}, nil
-}
-
-// createIndexContext keeps the catalog mutex only around validation and the
-// final metadata publication. A materialized table delegates the expensive
-// scan to durable.Table.CreateIndexContext, whose optimistic leaf
-// reconciliation leaves concurrent SQL reads and writes running.
-func (d *database) createIndexContext(
-	ctx context.Context,
-	statement *query.DMLStatement,
-) (sqldriver.Result, error) {
-	return d.createIndexContextJob(ctx, statement, 0)
 }
 func (d *database) prepareCreateIndexLocked(
 	statement *query.DMLStatement,

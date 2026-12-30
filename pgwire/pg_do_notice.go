@@ -21,17 +21,17 @@ func (s *session) tryDoNotice(text string) (*fixedResult, bool) {
 		return nil, false
 	}
 	sc.skip()
-	start := sc.pos
-	end, ok, _ := skipDollarQuotedCancelable(sc.src, start, nil)
+	start := sc.Pos
+	end, ok, _ := skipDollarQuotedCancelable(sc.Src, start, nil)
 	if !ok || end < 0 {
 		return nil, false
 	}
-	tagLen := strings.IndexByte(sc.src[start+1:], '$') + 2
-	sc.pos = end
+	tagLen := strings.IndexByte(sc.Src[start+1:], '$') + 2
+	sc.Pos = end
 	if !sc.atEnd() {
 		return nil, false
 	}
-	notices, ok := s.evalDoNoticeBody(sc.src[start+tagLen : end-tagLen])
+	notices, ok := s.evalDoNoticeBody(sc.Src[start+tagLen : end-tagLen])
 	if !ok {
 		return nil, false
 	}
@@ -88,12 +88,12 @@ func (s *session) evalDoNoticeBody(body string) ([]string, bool) {
 		if _, isVar := vars[key]; !isVar || !sc.symbol(':') || !sc.symbol('=') {
 			return nil, false
 		}
-		semi, err := pgscan.IndexByteCancelable(sc.src[sc.pos:], ';', s.cancelCheck)
+		semi, err := pgscan.IndexByteCancelable(sc.Src[sc.Pos:], ';', s.cancelCheck)
 		if err != nil || semi < 0 {
 			return nil, false
 		}
-		expr := strings.TrimSpace(sc.src[sc.pos : sc.pos+semi])
-		sc.pos += semi + 1
+		expr := strings.TrimSpace(sc.Src[sc.Pos : sc.Pos+semi])
+		sc.Pos += semi + 1
 		vals, ok := s.evalSQLTextArray(expr)
 		if !ok {
 			return nil, false

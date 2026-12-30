@@ -135,6 +135,13 @@ func (t *tx) savepoint(name string) error {
 			return err
 		}
 	}
+	for _, state := range t.tables.all {
+		if state != nil && state.bulkStream != nil {
+			if err := state.materializeBulkStream(t); err != nil {
+				return err
+			}
+		}
+	}
 	t.pushMark(name)
 	if t.ddl != nil {
 		t.savepoints[len(t.savepoints)-1].ddlBackup = t.captureDDLSavepoint()

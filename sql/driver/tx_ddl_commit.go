@@ -80,6 +80,13 @@ func (t *tx) commitWithDDL() error {
 	if err := t.checkDistributedTargetLocked(); err != nil {
 		return err
 	}
+	for _, state := range t.tables.all {
+		if state != nil && state.bulkStream != nil {
+			if err := state.materializeBulkStream(t); err != nil {
+				return err
+			}
+		}
+	}
 
 	cs := txDDLCommitState{
 		tx:  t,

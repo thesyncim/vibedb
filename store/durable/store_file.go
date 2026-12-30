@@ -321,7 +321,8 @@ type tableJournalState struct {
 	// ingestDeferFlush skips the per-generation flush of ingest publications
 	// inside a redo-owned window, and structuralCountDelta carries a stager's
 	// document-count change into commitPrimaryStructural.
-	ingestDeferFlush bool
+	ingestDeferFlush  bool
+	prewrittenFileEnd uint64
 }
 
 type tableFoldState struct {

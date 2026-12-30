@@ -74,6 +74,9 @@ func (c *Table) ingestLeaf(
 	if tabletFirst {
 		ws.nextFence = nil
 	}
+	if len(old) == 0 {
+		return c.ingestAppendRange(ws, upper)
+	}
 	oi := 0
 	for {
 		in := ws.headBefore(upper)
@@ -122,6 +125,9 @@ func (c *Table) ingestLeaf(
 		if err := c.ingestCut(ws, false); err != nil {
 			return false, err
 		}
+		if oi == len(old) && ws.headBefore(upper) && c.canParallelAppendWave(ws) {
+			return c.ingestAppendRange(ws, upper)
+		}
 		if ws.leaves >= ingestLeavesPerGeneration && !ws.ahead.active && ws.headBefore(upper) {
 			if oi < len(old) {
 				// Rows of this leaf remain: close the window, then keep
@@ -168,6 +174,9 @@ func (c *Table) finishIngestLeafRange(ws *ingestWorkspace) (bool, error) {
 // ingestAppendRange writes source rows below upper as new leaves after the
 // current position.
 func (c *Table) ingestAppendRange(ws *ingestWorkspace, upper []byte) (bool, error) {
+	if c.canParallelAppendWave(ws) {
+		return c.ingestAppendParallelWave(ws, upper)
+	}
 	for ws.headBefore(upper) {
 		if ws.headRemove {
 			// Deleting a key past the leaf's last key changes nothing.
@@ -438,7 +447,7 @@ func (c *Table) ingestEmit(
 	case !ws.siblingOn && ws.hasRoom(inTablet):
 		id, ok := ws.freeLocal()
 		if !ok {
-			if rows == nil {
+			if rows == nil && ws.keep == 0 {
 				return ErrPrimaryMacroSplitRequired
 			}
 			return errIngestTabletFull{from: ws.cur + 1}

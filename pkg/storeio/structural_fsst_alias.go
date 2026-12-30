@@ -98,10 +98,6 @@ func (t *fsstTable) syncFromInner() {
 	}
 }
 
-func (t *fsstTable) encodeRow(dst, src []byte) []byte {
-	return t.inner.EncodeRow(dst, src)
-}
-
 func (d *fsstDecoder) decodedLen(src []byte) int {
 	n := 0
 	for p := 0; p < len(src); {

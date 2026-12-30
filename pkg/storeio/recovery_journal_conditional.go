@@ -2,20 +2,12 @@ package storeio
 
 import "github.com/thesyncim/vibecodec/vjw1"
 
-func encodeRecoveryConditionalHeader(dst []byte, h RecoveryConditionalHeader) {
-	vjw1.EncodeConditionalHeader(dst, h)
-}
-
 func decodeRecoveryConditionalHeader(src []byte) (RecoveryConditionalHeader, bool) {
 	return vjw1.DecodeConditionalHeader(src)
 }
 
 func prepareRecoveryConditionalBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
 	return prepareRecoveryBatchForKind(recoveryRecordKindConditionalBatch, sectorSize, entries)
-}
-
-func encodeRecoveryConditionalBatchRecordPrepared(dst []byte, sectorSize uint32, rec RecoveryRecord, plan RecoveryBatchPlan) (int, error) {
-	return encodeRecoveryBatchFrame(dst, sectorSize, rec, plan, true)
 }
 
 // RecoveryConditionalBatchRecordPaddedSize returns the on-disk byte cost of one

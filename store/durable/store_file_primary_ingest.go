@@ -192,6 +192,7 @@ type ingestWorkspace struct {
 	state      *fileStoreState
 	tx         *storeio.WriteTransaction
 	ahead      ingestAhead
+	appendWave ingestAppendWave
 	crew       *primaryFoldCrew // started by the first round of several leaves
 	changes    []storeio.CompactPrimaryChange
 	typedEnc   storeio.CompactPrimaryTypedIngestEncoder
@@ -255,7 +256,7 @@ func (c *Table) prepareIngestLocked(typed bool) error {
 // Even a failed run may have published a prefix covered by the caller's redo log.
 func (c *Table) finishIngestLocked(ws *ingestWorkspace, result *error) {
 	c.ingestDeferFlush = false
-	if c.redoOwned && ws.stats.Generations != 0 {
+	if (c.redoOwned || c.syncDeferral.Deferred()) && ws.stats.Generations != 0 {
 		*result = errors.Join(*result, c.flushPublishedPhysicalLocked())
 	}
 }
@@ -300,7 +301,9 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		}
 		ingestWorkspacePool.Put(ws)
 		if c.primaryUnifiedBuilder != nil {
-			c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
+			if !c.syncDeferral.Deferred() {
+				c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
+			}
 			c.primaryUnifiedBuilder.SetBulkCanonical(false)
 			c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
 		}
@@ -312,10 +315,36 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	if err := c.ingestAdvance(ws, true); err != nil {
 		return ws.stats, err
 	}
-	c.ingestDeferFlush = c.redoOwned
+	deferFlush := c.redoOwned || c.syncDeferral.Deferred()
+	c.ingestDeferFlush = deferFlush
 	defer c.finishIngestLocked(ws, &err)
 	flushed := false
+	lastMarkedDurable := c.committer.DurableGeneration()
+	lastRequestedGen := lastMarkedDurable
 	for ws.headOK || ws.pendingSpans() != 0 {
+		if deferFlush && ws.stats.Generations > 0 && c.cache != nil {
+			if dg := c.committer.DurableGeneration(); dg > lastMarkedDurable {
+				if err := c.completePhysicalDurabilityLocked(dg); err != nil {
+					return ws.stats, err
+				}
+				lastMarkedDurable = dg
+			}
+			dirty, capacity := c.cache.DirtyWindow()
+			stepBytes := uint64(ingestLeavesPerGeneration) * uint64(storeio.CommonPrimaryLeafMaxExtentBytes)
+			if capacity > 0 && dirty >= capacity/2 && lastRequestedGen <= lastMarkedDurable {
+				if pub := c.committer.PublishedGeneration(); pub > lastRequestedGen {
+					lastRequestedGen = c.committer.RequestCheckpoint()
+				}
+			}
+			if capacity > 0 && (dirty+stepBytes > capacity*9/10 || c.committer.NeedsFrameCheckpointFor(c.options.maxTransactionPages)) {
+				if err := c.flushPublishedPhysicalLocked(); err != nil {
+					return ws.stats, err
+				}
+				lastMarkedDurable = c.committer.DurableGeneration()
+				lastRequestedGen = lastMarkedDurable
+				flushed = true
+			}
+		}
 		ws.save()
 		err := c.ingestStep(ws)
 		if err == nil {
@@ -323,7 +352,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 			continue
 		}
 		var full errIngestTabletFull
-		pressure := errors.Is(err, storeio.ErrCheckpointRequired) && c.redoOwned && !flushed
+		pressure := (errors.Is(err, storeio.ErrCheckpointRequired) || errors.Is(err, storeio.ErrPageCachePinned)) && deferFlush && !flushed
 		anchors := (errors.Is(err, ErrPrimaryMacroSplitRequired) ||
 			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace)) && ws.limit > 8
 		if !errors.As(err, &full) && !pressure && !anchors {
@@ -346,7 +375,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 			ws.limit = ws.limit * 7 / 8
 		default:
 			err := c.ingestMoveTabletSuffix(ws, full.from)
-			if errors.Is(err, storeio.ErrCheckpointRequired) && c.redoOwned {
+			if (errors.Is(err, storeio.ErrCheckpointRequired) || errors.Is(err, storeio.ErrPageCachePinned)) && deferFlush {
 				// Each move is its own generation and re-reads the tablet,
 				// so after relief it simply resumes.
 				if err = c.flushPublishedPhysicalLocked(); err == nil {
@@ -429,10 +458,12 @@ func (ws *ingestWorkspace) recycle() bool {
 		return false
 	}
 	ws.ahead.reset()
+	ws.appendWave.reset(ingestAppendMaxBytes)
 	// Ahead leaves borrow router fences even after a shorter final round.
 	ws.ahead.leaves = memlife.ResetSlice(ws.ahead.leaves[:cap(ws.ahead.leaves)], ingestPoolMaxSpans)
 	*ws = ingestWorkspace{
 		ahead:             ws.ahead,
+		appendWave:        ws.appendWave,
 		records:           memlife.ResetSlice(ws.records[:cap(ws.records)], ingestPoolMaxSpans),
 		final:             memlife.ResetSlice(ws.final[:cap(ws.final)], ingestPoolMaxSpans),
 		sibling:           memlife.ResetSlice(ws.sibling[:cap(ws.sibling)], ingestPoolMaxSpans),
@@ -486,6 +517,7 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 		}
 	}
 	ws.ahead.reset()
+	ws.appendWave.reset(ingestAppendMaxBytes)
 	ws.headOK, ws.srcDone = false, false
 	ws.lastKey = ws.lastKey[:0]
 	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]

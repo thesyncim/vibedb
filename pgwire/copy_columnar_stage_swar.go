@@ -16,9 +16,6 @@ const (
 type pgTimestampCache = pgcopy.TimestampCache
 
 func swarFindAny2(src []byte, a, b byte) int { return pgcopy.FindAny2(src, a, b) }
-func swarFindAny4(src []byte, a, b, c, d byte) int {
-	return pgcopy.FindAny4(src, a, b, c, d)
-}
 func swarFindTextEscape(src []byte, delimiter byte) int {
 	return pgcopy.FindTextEscape(src, delimiter)
 }
@@ -93,14 +90,6 @@ func appendPGDateDaysDirect(dst, raw []byte) ([]byte, error) {
 
 func appendPGTimestampMicrosDirect(dst, raw []byte, withTZ bool) ([]byte, error) {
 	out, err := pgcopy.AppendPGTimestampMicrosDirect(dst, raw, withTZ)
-	if err != nil {
-		return out, mapPGProtoError(err)
-	}
-	return out, nil
-}
-
-func appendPGTimestampMicrosCached(dst, raw []byte, withTZ bool, cache *pgTimestampCache) ([]byte, error) {
-	out, err := pgcopy.AppendPGTimestampMicrosCached(dst, raw, withTZ, cache)
 	if err != nil {
 		return out, mapPGProtoError(err)
 	}

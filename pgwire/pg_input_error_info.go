@@ -38,8 +38,8 @@ func parsePGInputErrorInfoCancelable(src string, check func() error) (fixedResul
 	if !ok || !s.symbol(')') || !s.atEnd() {
 		return fixedResult{}, false, nil
 	}
-	if s.cancelErr != nil {
-		return fixedResult{}, false, s.cancelErr
+	if s.CancelErr != nil {
+		return fixedResult{}, false, s.CancelErr
 	}
 	msg, code, hasErr, supported := pgInputErrorInfo(val, typ)
 	if !supported {

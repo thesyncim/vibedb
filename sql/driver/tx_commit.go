@@ -142,6 +142,37 @@ func (t *tx) Commit() (err error) {
 		return nil
 	}
 
+	if len(dirty) == 1 && dirty[0].state.bulkStream != nil && dirty[0].state.writes.count() == 0 &&
+		dirty[0].unchanged && t.distributedTarget == nil &&
+		dirty[0].table.collection != nil && dirty[0].table.collection.IsEmpty() &&
+		!dirty[0].table.meta.hasUniqueIndex() && len(dirty[0].table.meta.ForeignKeys) == 0 &&
+		(len(dirty[0].table.conflicts.clock.Active) == 0 ||
+			(dirty[0].state.conflicts == &dirty[0].table.conflicts &&
+				len(dirty[0].table.conflicts.clock.Active) == 1 &&
+				dirty[0].table.conflicts.clock.Active[dirty[0].state.conflictRevision] == 1)) {
+		bs := dirty[0].state.bulkStream
+		dirty[0].state.bulkStream = nil
+		_, err := bs.stream.Commit()
+		bs.owner.bulkStreamActive.Store(false)
+		if err == nil {
+			cc := &dirty[0].table.conflicts
+			if dirty[0].state.conflicts == cc && len(cc.clock.Active) == 1 && cc.clock.Active[dirty[0].state.conflictRevision] == 1 {
+				cc.finish(dirty[0].state.conflictRevision)
+				dirty[0].state.conflicts = nil
+			}
+			cc.recordWriteIfNoActive()
+			t.conn.db.runTxTableCommitHooksLocked(dirty[0].name, dirty[0].table, dirty[0].state)
+		}
+		return err
+	}
+	for i := range dirty {
+		if dirty[i].state.bulkStream != nil {
+			if err := dirty[i].state.materializeBulkStream(t); err != nil {
+				return err
+			}
+		}
+	}
+
 	singleEmptySortedIngest, err := t.materializeAndValidateDirtyLocked(dirty, true)
 	if err != nil {
 		return err
@@ -379,6 +410,9 @@ func (state *txTable) hasDirtyOverlay() bool {
 		return false
 	}
 	if state.copySlab != nil && state.copySlab.rows > 0 {
+		return true
+	}
+	if state.bulkStream != nil && state.bulkStream.rows > 0 {
 		return true
 	}
 	if state.copyWide != nil && state.copyWide.rowsTotal > 0 {
@@ -830,7 +864,7 @@ func (d *database) hasNonPGFTSDerivedIndexesLocked(name string) bool {
 // writers of its table, and shares its sync with them.
 func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 	state := t.tables.get(name)
-	if state == nil || state.copySlab != nil || state.copyBulk ||
+	if state == nil || state.copySlab != nil || state.bulkStream != nil || state.copyBulk ||
 		state.writes.Spill() != nil || state.writes.count() != 1 || state.truncated {
 		return false, nil
 	}

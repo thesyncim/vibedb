@@ -2,8 +2,6 @@ package query
 
 import (
 	"errors"
-	"fmt"
-	"math"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb-ext/fixpoint"
@@ -38,42 +36,6 @@ const (
 
 func recursiveUnionModeValid(m RecursiveUnionMode) bool {
 	return m == RecursiveUnionAll || m == RecursiveUnionDistinct
-}
-
-func normalizeBudgetLimit[T ~int | ~int64](domain, field string, value, defaultValue T, wrapErr error) (T, error) {
-	if value == 0 {
-		return defaultValue, nil
-	}
-	if value < -1 {
-		return 0, fmt.Errorf("query: %s %s must be -1, zero, or positive, got %d: %w", domain, field, value, wrapErr)
-	}
-	return value, nil
-}
-
-func reserveRecursiveSlice[T any](slice []T, need int) ([]T, error) {
-	if need < 0 {
-		return slice, ErrRecursiveSize
-	}
-	if cap(slice) >= need {
-		return slice, nil
-	}
-	capacity := cap(slice)
-	if capacity < 8 {
-		capacity = 8
-	}
-	for capacity < need {
-		if capacity > math.MaxInt/2 {
-			capacity = need
-			break
-		}
-		capacity *= 2
-	}
-	if capacity < need {
-		return slice, ErrRecursiveSize
-	}
-	next := make([]T, len(slice), capacity)
-	copy(next, slice)
-	return next, nil
 }
 
 type (

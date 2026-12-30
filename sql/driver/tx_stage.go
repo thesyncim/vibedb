@@ -150,8 +150,10 @@ type txStageTable struct {
 	entryFreed []bool
 	// ingest applies the table through durable.Table.IngestSorted in key
 	// order. ordered means the order region holds that order; otherwise
-	// first-write order is key order.
+	// first-write order is key order. prevalidated is true only for live
+	// commits where every staged row came from the canonical flat-insert path.
 	ingest, ordered bool
+	prevalidated    bool
 	order           txSpillRegion
 	orderFreed      bool
 }
@@ -169,6 +171,9 @@ type txStage struct {
 	markSeq uint64
 	// punch is false once the file system refused to deallocate a range.
 	punch bool
+	// deferred skips stage sealing and fence syncs during bulk load, where the
+	// .bulkload marker owns crash detection until EndBulkLoad.
+	deferred bool
 }
 
 // stageHasDerivedIndexesLocked reports whether a table's commit hooks read the
@@ -199,7 +204,7 @@ func sealHeapWriteSet(sp *txSpill, writes *txWriteSet) (*txSpillSet, error) {
 func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 	d := t.conn.db
 	sp := t.spill
-	stage := &txStage{sp: sp, path: sp.Path(), punch: true}
+	stage := &txStage{sp: sp, path: sp.Path(), punch: true, deferred: d.bulkLoad}
 	var growth, dataBytes uint64
 	for i := range dirty {
 		state, meta := dirty[i].state, dirty[i].table.meta
@@ -251,6 +256,7 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 		stage.tables = append(stage.tables, txStageTable{
 			name: dirty[i].name, storage: meta.Storage, unique: unique,
 			set: set, table: dirty[i].table, reclaim: reclaim, ingest: ingest,
+			prevalidated: state.canonicalStaged && !state.nonCanonicalStaged,
 		})
 	}
 	// The hash indexes are not needed past this point; releasing them first
@@ -274,11 +280,13 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 			}
 		}
 	}
-	if err := stage.seal(d); err != nil {
-		return err
+	if !stage.deferred {
+		if err := stage.seal(d); err != nil {
+			return err
+		}
 	}
-	// The decision is durable. From here the transaction is committed and
-	// every failure is an unknown outcome until a reopen rolls it forward.
+	// The decision is durable (or covered by the .bulkload marker). From here
+	// for sealed stages every failure is an unknown outcome until reopen.
 	for i := range dirty {
 		dirty[i].table.conflicts.recordTransaction(dirty[i].state)
 	}
@@ -287,7 +295,13 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 		d.runTxTableCommitHooksLocked(dirty[i].name, dirty[i].table, dirty[i].state)
 	}
 	if applyErr != nil {
+		if stage.deferred {
+			return applyErr
+		}
 		return d.failStagedCommit(applyErr)
+	}
+	if stage.deferred {
+		return nil
 	}
 	if err := d.removeStagedCommitLocked(stage.path); err != nil {
 		return d.failStagedCommit(err)
@@ -693,6 +707,13 @@ func readTxStageFence(file *os.File) (txStageMark, uint64) {
 // fence makes mark durable and then releases every region apply no longer
 // needs. The caller has made every chunk before mark durable in its table.
 func (s *txStage) fence(mark txStageMark) error {
+	if s.deferred {
+		s.mark = mark
+		if s.punch {
+			s.release(mark)
+		}
+		return nil
+	}
 	seq := s.markSeq + 1
 	var slot [txStageSlotBytes]byte
 	binary.LittleEndian.PutUint64(slot[0:], seq)
@@ -819,7 +840,7 @@ func (d *database) applyStageLocked(s *txStage) error {
 		// to fold the overlay after every commit. The sealed stage file still
 		// guarantees whole-statement crash atomicity until removed.
 		collection := st.table.collection
-		redoOwned := st.ingest || st.unique || st.table.isColumnar() || set.Count() > txStageSortedIngestMinRows
+		redoOwned := !collection.SyncsDeferred() && (st.ingest || st.unique || st.table.isColumnar() || set.Count() > txStageSortedIngestMinRows)
 		if redoOwned {
 			if err := collection.BeginRedoOwned(); err != nil {
 				return err
