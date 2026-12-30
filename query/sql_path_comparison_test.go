@@ -384,8 +384,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 680 after adopting vibedb-ext v0.11.0 sqlscalar: program slices,
 		// evalArena, decimal, clock, replay, and providers moved behind the
 		// cold *sqlscalar.State pointer (-448B).
-		if got := unsafe.Sizeof(statementScalar{}); got != 680 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 680", got)
+		// 624 after removing cached qEvalCtx and unused workaround flags,
+		// keeping only subCharge int64 (-56B).
+		if got := unsafe.Sizeof(statementScalar{}); got != 624 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 624", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -413,8 +415,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// lazy *byteSlabExtra (-8B).
 		// 400 after adopting vibedb-ext v0.11.0 sqlscalar (measured via
 		// GOOS=linux GOARCH=386 compile-time check, -196B).
-		if got := unsafe.Sizeof(statementScalar{}); got != 400 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 400", got)
+		// 376 after removing cached qEvalCtx (-32B) and unused flags
+		// (packed with hasExtOrCustom), adding subCharge int64 (+8B).
+		if got := unsafe.Sizeof(statementScalar{}); got != 376 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 376", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)

@@ -289,22 +289,27 @@ func (r *statementScalar) validateResult(result *Result) error {
 }
 
 func (r *statementScalar) keep() bool {
-	if r.predicateNodes == 0 && len(r.state.PredRoots) == 0 {
-		return true
-	}
-	if len(r.state.PredRoots) > 0 && r.state.PredRoots[0] >= 0 {
-		return r.state.EvalPredicate(r.state.PredRoots[0]) == sqlscalar.TriTrue
-	}
-	if r.predicateNodes > 0 {
-		return r.state.Values[r.predicateNodes-1].Value.Kind == kindBool &&
-			r.state.Values[r.predicateNodes-1].Value.BVal
+	for _, root := range r.state.PredRoots {
+		if root < 0 {
+			break
+		}
+		if r.state.EvalPredicate(root) != sqlscalar.TriTrue {
+			return false
+		}
 	}
 	return true
 }
 
 func (r *statementScalar) keepHaving() bool {
-	if len(r.state.PredRoots) > 1 && r.state.PredRoots[1] >= 0 {
-		return r.state.EvalPredicate(r.state.PredRoots[1]) == sqlscalar.TriTrue
+	having := false
+	for _, root := range r.state.PredRoots {
+		if root < 0 {
+			having = true
+			continue
+		}
+		if having && r.state.EvalPredicate(root) != sqlscalar.TriTrue {
+			return false
+		}
 	}
 	return true
 }
@@ -318,9 +323,13 @@ func (r *statementScalar) resultCell(value statementScalarValue, arena *byteSlab
 		return fromQCell(c)
 	}
 	if value.Exact {
-		raw := arena.appendBytes(value.Cell.Raw)
 		c := value.Cell
-		c.Raw = raw
+		if len(c.Text) != 0 {
+			c.Text = arena.appendString(c.Text)
+		}
+		if len(c.Raw) != 0 && c.Kind != qcell.KindNull && c.Kind != qcell.KindBool {
+			c.Raw = arena.appendBytes(c.Raw)
+		}
 		return fromQCell(c)
 	}
 	qc := r.state.ResultCell(value, nil)
@@ -350,286 +359,95 @@ func (r *statementScalar) evalNodes(
 	intermediateCharge *int64,
 	cancel *CancelFlag,
 ) error {
-	if r.hasTSMatch || r.hasConditional || r.hasPredNode {
-		return r.evalNodesSlow(result, row, start, end, arena, budget, intermediate, intermediateCharge, cancel)
-	}
+	prevDep, prevResult, prevRow := r.depSrc.r, r.curResult, r.curRow
+	prevAgg, prevInt, prevCancel := r.curAggBudget, r.curIntBudget, r.curCancel
+	prevSub, prevQCharge, prevQInt := r.subCharge, r.qCharge, r.qInt
+	isSub := intermediateCharge == &r.subCharge
+	defer func() {
+		r.depSrc.r, r.curResult, r.curRow = prevDep, prevResult, prevRow
+		r.curAggBudget, r.curIntBudget, r.curCancel = prevAgg, prevInt, prevCancel
+		if !isSub {
+			r.subCharge = prevSub
+		}
+		r.qCharge, r.qInt = prevQCharge, prevQInt
+	}()
+
 	var qBudget *qcell.AggregateBudget
 	if budget != nil {
-		rem := budget.limit
-		if rem >= 0 {
-			rem = max(rem-budget.used.Load(), 0)
+		if budget != prevAgg {
+			rem := budget.limit
+			if rem >= 0 {
+				rem = max(rem-budget.used.Load(), 0)
+			}
+			r.qAgg.Begin(rem)
 		}
-		r.qAgg.Begin(rem)
 		qBudget = &r.qAgg
 	}
 	qInt := bindQIntBudget(&r.qInt, intermediate)
-	qCancel := bindQCancel(&r.qCancel, cancel)
+	var qCancel *qcell.CancelFlag
+	if cancel != nil {
+		if cancel != prevCancel {
+			bindQCancel(&r.qCancel, cancel)
+		}
+		qCancel = &r.qCancel
+	}
 
-	prevDep := r.depSrc.r
-	prevResult := r.curResult
-	prevRow := r.curRow
-	prevAgg := r.curAggBudget
-	prevInt := r.curIntBudget
-	prevCancel := r.curCancel
 	r.depSrc.r = result
 	r.curResult = result
 	r.curRow = row
 	r.curAggBudget = budget
 	r.curIntBudget = intermediate
 	r.curCancel = cancel
-	defer func() {
-		r.depSrc.r = prevDep
-		r.curResult = prevResult
-		r.curRow = prevRow
-		r.curAggBudget = prevAgg
-		r.curIntBudget = prevInt
-		r.curCancel = prevCancel
-	}()
+	if !isSub {
+		r.subCharge = 0
+	}
+	r.qCharge = 0
 
 	var deps sqlscalar.DependencySource
 	if result != nil {
 		deps = &r.depSrc
 	}
-	r.qCharge = 0
 	err := r.state.EvalNodes(deps, row, start, end, arena, qBudget, qInt, &r.qCharge, qCancel)
 	if r.qCharge != 0 && intermediate != nil {
 		if rErr := intermediate.reserve("scalar expression workspace", r.qCharge); rErr != nil {
 			return rErr
 		}
-		*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
+		if intermediateCharge != nil {
+			*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
+		}
+	}
+	if !isSub && r.subCharge != 0 && intermediateCharge != nil {
+		*intermediateCharge = saturatedBytes(*intermediateCharge, r.subCharge)
 	}
 	return mapScalarIntErr(err, intermediate)
 }
 
-func (r *statementScalar) evalNodesSlow(
-	result *Result,
-	row, start, end int,
-	arena *[]byte,
-	budget *aggregateBudget,
-	intermediate *intermediateBudget,
-	intermediateCharge *int64,
-	cancel *CancelFlag,
-) error {
-	var qBudget *qcell.AggregateBudget
-	if budget != nil {
-		rem := budget.limit
-		if rem >= 0 {
-			rem = max(rem-budget.used.Load(), 0)
-		}
-		r.qAgg.Begin(rem)
-		qBudget = &r.qAgg
-	}
-	qInt := bindQIntBudget(&r.qInt, intermediate)
-	qCancel := bindQCancel(&r.qCancel, cancel)
-
-	prevDep := r.depSrc.r
-	prevResult := r.curResult
-	prevRow := r.curRow
-	prevAgg := r.curAggBudget
-	prevInt := r.curIntBudget
-	prevCancel := r.curCancel
-	r.depSrc.r = result
-	r.curResult = result
-	r.curRow = row
-	r.curAggBudget = budget
-	r.curIntBudget = intermediate
-	r.curCancel = cancel
+func (r *statementScalar) evalCasePredicate(ctx *scalarEvalCtx, index int32) (tri, error) {
+	prevDep, prevResult, prevRow := r.depSrc.r, r.curResult, r.curRow
+	prevAgg, prevInt, prevCancel := r.curAggBudget, r.curIntBudget, r.curCancel
+	prevSubCharge, prevQCharge, prevQInt := r.subCharge, r.qCharge, r.qInt
+	isSub := ctx.charge == &r.subCharge
 	defer func() {
-		r.depSrc.r = prevDep
-		r.curResult = prevResult
-		r.curRow = prevRow
-		r.curAggBudget = prevAgg
-		r.curIntBudget = prevInt
-		r.curCancel = prevCancel
+		r.depSrc.r, r.curResult, r.curRow = prevDep, prevResult, prevRow
+		r.curAggBudget, r.curIntBudget, r.curCancel = prevAgg, prevInt, prevCancel
+		if !isSub {
+			r.subCharge = prevSubCharge
+		}
+		r.qCharge, r.qInt = prevQCharge, prevQInt
 	}()
 
-	var deps sqlscalar.DependencySource
-	if result != nil {
-		deps = &r.depSrc
-	}
-	r.state.Values = resizeSlice(r.state.Values, len(r.state.Nodes))
-	cur := start
-	for i := start; i < end; i++ {
-		node := &r.state.Nodes[i]
-		isTSMatch := node.Kind == sqlscalar.NodeBinary && node.Op == sqlast.ScalarTSMatch
-		isCond := node.Kind == sqlscalar.NodeConditional
-		isCase := node.Kind == sqlscalar.NodeCase
-		isPred := node.Kind == sqlscalar.NodePredicate
-		isScore := node.Kind == sqlscalar.NodeScore
-		isSubquery := node.Kind == sqlscalar.NodeSubquery
-		if !isTSMatch && !isCond && !isCase && !isPred && !isScore && !isSubquery {
-			continue
-		}
-		if i > cur {
-			r.qCharge = 0
-			if err := r.state.EvalNodes(deps, row, cur, i, arena, qBudget, qInt, &r.qCharge, qCancel); err != nil {
-				if r.qCharge != 0 && intermediate != nil {
-					_ = intermediate.reserve("scalar expression workspace", r.qCharge)
-					*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
-				}
-				return mapScalarIntErr(err, intermediate)
-			}
-			if r.qCharge != 0 && intermediate != nil {
-				if rErr := intermediate.reserve("scalar expression workspace", r.qCharge); rErr != nil {
-					return rErr
-				}
-				*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
-			}
-		}
-		if isScore {
-			val, err := r.evalScore(result, row, node, arena)
-			if err != nil {
-				return err
-			}
-			r.state.Values[i] = val
-			cur = i + 1
-		} else if isSubquery {
-			val, err := r.evalScalarSubqueryNode(node, result, row, arena)
-			if err != nil {
-				return err
-			}
-			r.state.Values[i] = val
-			cur = i + 1
-		} else if isTSMatch {
-			left, right := r.state.Values[node.Left], r.state.Values[node.Right]
-			val, err := r.evalTSMatch(left, right)
-			if err != nil {
-				return err
-			}
-			r.state.Values[i] = val
-			cur = i + 1
-		} else if isCond {
-			if node.Skip <= int32(i) || int(node.Skip) > end {
-				return fmt.Errorf("query: malformed Scalar program skip range")
-			}
-			subCharge := r.qCharge
-			r.qCharge = 0
-			val, err := r.evalConditional(scalarEvalCtx{
-				result:       result,
-				row:          row,
-				arena:        arena,
-				budget:       budget,
-				intermediate: intermediate,
-				charge:       &r.qCharge,
-				cancel:       cancel,
-			}, node)
-			*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
-			r.qCharge = subCharge
-			if err != nil {
-				return err
-			}
-			r.state.Values[i] = val
-			i = int(node.Skip) - 1
-			cur = i + 1
-		} else if isPred {
-			if node.Skip <= int32(i) || int(node.Skip) > end {
-				return fmt.Errorf("query: malformed Scalar program skip range")
-			}
-			subCharge := r.qCharge
-			r.qCharge = 0
-			truth, ok, err := r.evalPredLocal(scalarEvalCtx{
-				result:       result,
-				row:          row,
-				arena:        arena,
-				budget:       budget,
-				intermediate: intermediate,
-				charge:       &r.qCharge,
-				cancel:       cancel,
-			}, node.Left)
-			*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
-			r.qCharge = subCharge
-			if err != nil {
-				return err
-			}
-			if !ok {
-				r.qEvalCtx = sqlscalar.EvalCtx{
-					Deps:         &r.depSrc,
-					Row:          row,
-					Arena:        arena,
-					Budget:       qBudget,
-					Intermediate: qInt,
-					Charge:       &r.qCharge,
-					Cancel:       qCancel,
-				}
-				if result == nil {
-					r.qEvalCtx.Deps = nil
-				}
-				t, err := r.state.EvalCasePredicate(&r.qEvalCtx, node.Left)
-				if err != nil {
-					return mapWindowErr(err)
-				}
-				truth = tri(t)
-			}
-			switch truth {
-			case triTrue:
-				r.state.Values[i] = sqlscalar.ScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: true}}
-			case triFalse:
-				r.state.Values[i] = sqlscalar.ScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: false}}
-			default:
-				r.state.Values[i] = sqlscalar.ScalarValue{Value: sqlscalar.Scalar{Kind: kindNull}}
-			}
-			i = int(node.Skip) - 1
-			cur = i + 1
-		} else {
-			if node.Skip <= int32(i) || int(node.Skip) > end {
-				return fmt.Errorf("query: malformed Scalar program skip range")
-			}
-			subCharge := r.qCharge
-			r.qCharge = 0
-			val, err := r.evalCaseLocal(scalarEvalCtx{
-				result:       result,
-				row:          row,
-				arena:        arena,
-				budget:       budget,
-				intermediate: intermediate,
-				charge:       &r.qCharge,
-				cancel:       cancel,
-			}, node)
-			*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
-			r.qCharge = subCharge
-			if err != nil {
-				return err
-			}
-			r.state.Values[i] = val
-			i = int(node.Skip) - 1
-			cur = i + 1
-		}
-	}
-	if cur < end {
-		r.qCharge = 0
-		err := r.state.EvalNodes(deps, row, cur, end, arena, qBudget, qInt, &r.qCharge, qCancel)
-		if r.qCharge != 0 && intermediate != nil {
-			if rErr := intermediate.reserve("scalar expression workspace", r.qCharge); rErr != nil {
-				return rErr
-			}
-			*intermediateCharge = saturatedBytes(*intermediateCharge, r.qCharge)
-		}
-		return mapScalarIntErr(err, intermediate)
-	}
-	return nil
-}
-
-func (r *statementScalar) evalCaseRange(ctx *scalarEvalCtx, rng statementScalarRange) error {
-	return r.evalNodes(ctx.result, ctx.row, int(rng.Start), int(rng.End), ctx.arena, ctx.budget, ctx.intermediate, ctx.charge, ctx.cancel)
-}
-
-func (r *statementScalar) evalCasePredicate(ctx *scalarEvalCtx, index int32) (tri, error) {
 	var qBudget *qcell.AggregateBudget
 	if ctx.budget != nil {
-		rem := ctx.budget.limit
-		if rem >= 0 {
-			rem = max(rem-ctx.budget.used.Load(), 0)
+		if ctx.budget != prevAgg {
+			rem := ctx.budget.limit
+			if rem >= 0 {
+				rem = max(rem-ctx.budget.used.Load(), 0)
+			}
+			r.qAgg.Begin(rem)
 		}
-		r.qAgg.Begin(rem)
 		qBudget = &r.qAgg
 	}
 	var deps sqlscalar.DependencySource
-	prevDep := r.depSrc.r
-	prevResult := r.curResult
-	prevRow := r.curRow
-	prevAgg := r.curAggBudget
-	prevInt := r.curIntBudget
-	prevCancel := r.curCancel
 	if ctx.result != nil {
 		r.depSrc.r = ctx.result
 		deps = &r.depSrc
@@ -639,14 +457,16 @@ func (r *statementScalar) evalCasePredicate(ctx *scalarEvalCtx, index int32) (tr
 	r.curAggBudget = ctx.budget
 	r.curIntBudget = ctx.intermediate
 	r.curCancel = ctx.cancel
-	defer func() {
-		r.depSrc.r = prevDep
-		r.curResult = prevResult
-		r.curRow = prevRow
-		r.curAggBudget = prevAgg
-		r.curIntBudget = prevInt
-		r.curCancel = prevCancel
-	}()
+	if !isSub {
+		r.subCharge = 0
+	}
+	var qCancel *qcell.CancelFlag
+	if ctx.cancel != nil {
+		if ctx.cancel != prevCancel {
+			bindQCancel(&r.qCancel, ctx.cancel)
+		}
+		qCancel = &r.qCancel
+	}
 	sctx := sqlscalar.EvalCtx{
 		Deps:         deps,
 		Row:          ctx.row,
@@ -654,9 +474,12 @@ func (r *statementScalar) evalCasePredicate(ctx *scalarEvalCtx, index int32) (tr
 		Budget:       qBudget,
 		Intermediate: bindQIntBudget(&r.qInt, ctx.intermediate),
 		Charge:       ctx.charge,
-		Cancel:       bindQCancel(&r.qCancel, ctx.cancel),
+		Cancel:       qCancel,
 	}
 	t, err := r.state.EvalCasePredicate(&sctx, index)
+	if !isSub && r.subCharge != 0 && ctx.charge != nil {
+		*ctx.charge = saturatedBytes(*ctx.charge, r.subCharge)
+	}
 	return tri(t), mapWindowErr(err)
 }
 
@@ -702,8 +525,8 @@ func (r *statementScalar) GraphValue(_ *sqlscalar.State, name string, argIdx []i
 	return r.graphValue(name, argIdx, arena, r.curIntBudget, charge)
 }
 
-func (r *statementScalar) EvalScore(_ *sqlscalar.EvalCtx, node *sqlscalar.Node) (sqlscalar.ScalarValue, error) {
-	return r.evalScore(r.curResult, r.curRow, node, &r.state.EvalArena)
+func (r *statementScalar) EvalScore(ctx *sqlscalar.EvalCtx, node *sqlscalar.Node) (sqlscalar.ScalarValue, error) {
+	return r.evalScore(r.curResult, ctx.Row, node, ctx.Arena)
 }
 
 func (r *statementScalar) EvalSubquery(ctx *sqlscalar.EvalCtx, node *sqlscalar.Node) (sqlscalar.ScalarValue, error) {
@@ -717,159 +540,10 @@ func (r *statementScalar) EvalConditional(ctx *sqlscalar.EvalCtx, node *sqlscala
 		arena:        ctx.Arena,
 		budget:       r.curAggBudget,
 		intermediate: r.curIntBudget,
-		charge:       ctx.Charge,
+		charge:       &r.subCharge,
 		cancel:       r.curCancel,
 	}
 	return r.evalConditional(qctx, node)
-}
-
-func (r *statementScalar) evalCaseLocal(ctx scalarEvalCtx, node *statementScalarNode) (statementScalarValue, error) {
-	prog := &r.state.Cases[node.CaseIndex]
-	if !prog.Simple {
-		for i := int32(0); i < prog.ArmCount; i++ {
-			arm := &r.state.CaseArms[prog.ArmStart+i]
-			truth, ok, err := r.evalPredLocal(ctx, arm.Condition)
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			if !ok {
-				goto fallback
-			}
-			if truth == triTrue {
-				if err := r.evalNodes(ctx.result, ctx.row, int(arm.Result.Start), int(arm.Result.End),
-					ctx.arena, ctx.budget, ctx.intermediate, ctx.charge, ctx.cancel); err != nil {
-					return statementScalarValue{}, err
-				}
-				val := r.state.Values[arm.Result.Root]
-				if err := r.validateCaseResultValue(prog, val, arm.Result.Root, arm.ResultDom, arm.ResultPos); err != nil {
-					return statementScalarValue{}, err
-				}
-				return val, nil
-			}
-		}
-		if prog.Fallback.Root < 0 {
-			return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindNull}}, nil
-		}
-		if err := r.evalNodes(ctx.result, ctx.row, int(prog.Fallback.Start), int(prog.Fallback.End),
-			ctx.arena, ctx.budget, ctx.intermediate, ctx.charge, ctx.cancel); err != nil {
-			return statementScalarValue{}, err
-		}
-		val := r.state.Values[prog.Fallback.Root]
-		if err := r.validateCaseResultValue(prog, val, prog.Fallback.Root, prog.FallbackDom, prog.FallbackPos); err != nil {
-			return statementScalarValue{}, err
-		}
-		return val, nil
-	}
-fallback:
-	r.qEvalCtx = sqlscalar.EvalCtx{
-		Deps:         &r.depSrc,
-		Row:          ctx.row,
-		Arena:        ctx.arena,
-		Budget:       &r.qAgg,
-		Intermediate: &r.qInt,
-		Charge:       &r.qCharge,
-		Cancel:       &r.qCancel,
-	}
-	if ctx.result == nil {
-		r.qEvalCtx.Deps = nil
-	}
-	return r.state.EvalCase(&r.qEvalCtx, node)
-}
-
-func (r *statementScalar) validateCaseResultValue(prog *statementScalarCase, val statementScalarValue, root int32, staticDom scalarCaseDomain, pos int) error {
-	if val.Value.Kind == kindNull || prog.Domain == caseDomainDynamic || prog.Domain == caseDomainNull {
-		return nil
-	}
-	actual := staticDom
-	if actual == caseDomainDynamic {
-		actual = scalarValueDomain(fromSScalar(val.Value))
-	}
-	if actual != prog.Domain {
-		return &ScalarTypeError{
-			Pos:       pos,
-			Operation: "CASE result",
-			Left:      valueTypeOfScalar(fromSScalar(val.Value)),
-			Right:     caseDomainValueType(prog.Domain),
-		}
-	}
-	return nil
-}
-
-func (r *statementScalar) evalPredLocal(ctx scalarEvalCtx, idx int32) (tri, bool, error) {
-	pred := &r.state.Predicates[idx]
-	switch pred.Kind {
-	case sqlast.ExprAnd, sqlast.ExprOr:
-		sc, out := triFalse, triTrue
-		if pred.Kind == sqlast.ExprOr {
-			sc, out = triTrue, triFalse
-		}
-		for _, kid := range pred.Kids {
-			t, ok, err := r.evalPredLocal(ctx, kid)
-			if err != nil || !ok {
-				return triUnknown, ok, err
-			}
-			if t == sc {
-				return sc, true, nil
-			}
-			if t == triUnknown {
-				out = triUnknown
-			}
-		}
-		return out, true, nil
-	case sqlast.ExprScalarTruth:
-		if err := r.evalNodes(ctx.result, ctx.row, int(pred.Start), int(pred.End),
-			ctx.arena, ctx.budget, ctx.intermediate, ctx.charge, ctx.cancel); err != nil {
-			return triUnknown, true, err
-		}
-		v := r.state.Values[pred.Left].Value
-		if v.Kind == kindNull {
-			return triUnknown, true, nil
-		}
-		if v.Kind != kindBool {
-			return triFalse, true, &ScalarTypeError{
-				Pos: pred.Pos, Operation: "Boolean predicate",
-				Left: valueTypeOfScalar(fromSScalar(v)), Right: TypeBool,
-			}
-		}
-		if pred.Negated {
-			return boolTri(!v.BVal), true, nil
-		}
-		return boolTri(v.BVal), true, nil
-	case sqlast.ExprScalarCompare:
-		if pred.PathCompare {
-			return triUnknown, false, nil
-		}
-		if err := r.evalNodes(ctx.result, ctx.row, int(pred.Start), int(pred.End),
-			ctx.arena, ctx.budget, ctx.intermediate, ctx.charge, ctx.cancel); err != nil {
-			return triUnknown, true, err
-		}
-		l, rv := r.state.Values[pred.Left].Value, r.state.Values[pred.Right].Value
-		if l.Kind == kindNull || rv.Kind == kindNull {
-			return triUnknown, true, nil
-		}
-		if l.Kind != rv.Kind && pred.Sem != semanticJSONB {
-			return triFalse, true, &ScalarTypeError{
-				Pos: pred.Pos, Operation: "comparison",
-				Left: valueTypeOfScalar(fromSScalar(l)), Right: valueTypeOfScalar(fromSScalar(rv)),
-			}
-		}
-		return boolTri(acceptSign(sqlscalar.CompareSemantic(pred.Sem, l, rv), Op(pred.Op))), true, nil
-	default:
-		r.qEvalCtx = sqlscalar.EvalCtx{
-			Deps:         &r.depSrc,
-			Row:          ctx.row,
-			Arena:        ctx.arena,
-			Budget:       &r.qAgg,
-			Intermediate: &r.qInt,
-			Charge:       &r.qCharge,
-			Cancel:       &r.qCancel,
-		}
-		if ctx.result == nil {
-			r.qEvalCtx.Deps = nil
-		}
-		t, err := r.state.EvalCasePredicate(&r.qEvalCtx, idx)
-		return tri(t), true, mapWindowErr(err)
-	}
 }
 
 func (r *statementScalar) EvalArrayQuant(_ *sqlscalar.State, pred *sqlscalar.Predicate, left sqlscalar.Scalar) sqlscalar.Tri {
@@ -889,6 +563,9 @@ func (r *statementScalar) EvalBinaryExt(_ *sqlscalar.State, node *sqlscalar.Node
 			return v, true, err
 		}
 		return sqlscalar.ScalarValue{}, false, nil
+	case sqlast.ScalarTSMatch:
+		v, err := r.evalTSMatch(left, right)
+		return v, true, err
 	case sqlast.ScalarModulo:
 		v, err := r.evalTrgmSimilarityOp(left, right)
 		return v, true, err

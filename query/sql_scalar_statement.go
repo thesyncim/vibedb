@@ -105,9 +105,6 @@ type statementScalar struct {
 	groupedCardinality bool
 	hasAggregate       bool
 	hasExtOrCustom     bool
-	hasTSMatch         bool
-	hasConditional     bool
-	hasPredNode        bool
 	// scoreSlot is the ==> slot every SCORE() node evaluates against, or -1
 	// when the statement uses no SCORE().
 	scoreSlot    int
@@ -124,11 +121,11 @@ type statementScalar struct {
 	qInt         qcell.IntermediateBudget
 	qCancel      qcell.CancelFlag
 	qCharge      int64
-	qEvalCtx     sqlscalar.EvalCtx
 	curResult    *Result
 	curRow       int
 	curAggBudget *aggregateBudget
 	curIntBudget *intermediateBudget
+	subCharge    int64
 	curCancel    *CancelFlag
 }
 
@@ -429,15 +426,6 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 		runtime.cardinality = true
 	}
 	runtime.groupedCardinality = runtime.cardinality && len(s.tree.GroupBy) != 0
-	for i := range runtime.state.Nodes {
-		switch runtime.state.Nodes[i].Kind {
-		case sqlscalar.NodePredicate, sqlscalar.NodeCase, sqlscalar.NodeScore, sqlscalar.NodeSubquery:
-			runtime.hasPredNode = true
-		}
-		if runtime.hasPredNode {
-			break
-		}
-	}
 	s.ensureNested().scalar = runtime
 	return nil
 }

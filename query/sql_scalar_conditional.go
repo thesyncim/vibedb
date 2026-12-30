@@ -16,7 +16,6 @@ type statementScalarConditional struct {
 func (r *statementScalar) compileConditional(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
 	root := int32(len(r.state.Nodes))
 	index := int32(len(r.conditionals))
-	r.hasConditional = true
 	r.conditionals = append(r.conditionals, statementScalarConditional{})
 	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
 		Kind: statementScalarConditionalNode, Op: expr.Op, Pos: expr.Pos,
