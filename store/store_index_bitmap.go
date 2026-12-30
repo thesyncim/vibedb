@@ -98,10 +98,13 @@ func (m storeIndexMasks) each(fn func(uint32, uint64) bool) {
 }
 
 func (m storeIndexMasks) eachAll(visit func(uint32, uint64)) {
-	m.each(func(chunk uint32, mask uint64) bool {
-		visit(chunk, mask)
-		return true
-	})
+	if m.wide.root == nil {
+		for i := 0; i < int(m.n); i++ {
+			visit(m.chunks[i], m.masks[i])
+		}
+		return
+	}
+	m.wide.eachAll(visit)
 }
 
 // storeIndexMaskIterator is a reusable cursor over one immutable posting.
@@ -146,9 +149,19 @@ func (m storeIndexMasks) iterator() storeIndexMaskIterator {
 // non-zero, or 32 if none remain. Checking 4 words per iteration skips sparse
 // zero runs without growing storeIndexMaskLeaf's 256-byte size class.
 func nextNonZeroMask32(m *[32]uint64, i int) int {
-	for ; i < 32; i++ {
+	for ; i&3 != 0 && i < 32; i++ {
 		if m[i] != 0 {
 			return i
+		}
+	}
+	for ; i < 32; i += 4 {
+		if m[i]|m[i+1]|m[i+2]|m[i+3] == 0 {
+			continue
+		}
+		for k := range 4 {
+			if m[i+k] != 0 {
+				return i + k
+			}
 		}
 	}
 	return 32

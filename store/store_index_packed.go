@@ -345,8 +345,7 @@ func visitPackedSegments(
 		dirty = false
 		return nil
 	}
-	var scratchBuf [MaxChunkDocuments]storeIndexChunkMask
-	scratch := scratchBuf[:0]
+	var scratch []storeIndexChunkMask
 	for streamIndex := range spans.len() {
 		span := spans.get(streamIndex)
 		var remaining []storeIndexChunkMask
@@ -507,18 +506,21 @@ func (p *storePackedIndex) lookup(hash uint64) (storeio.PostingSegmentView, bool
 			high = middle
 		}
 	}
-	defer runtime.KeepAlive(p)
 	if low == len(refs) || refs[low].hash != hash {
+		runtime.KeepAlive(p)
 		return storeio.PostingSegmentView{}, false
 	}
 	ref := refs[low]
 	if int(ref.page) >= len(p.views) {
+		runtime.KeepAlive(p)
 		return storeio.PostingSegmentView{}, false
 	}
 	segment, ok := p.views[ref.page].SegmentAt(int(ref.segment))
 	if !ok || segment.Header().StreamID != uint32(low+1) || segment.Header().TupleHash != hash {
+		runtime.KeepAlive(p)
 		return storeio.PostingSegmentView{}, false
 	}
+	runtime.KeepAlive(p)
 	return segment, true
 }
 
@@ -579,25 +581,28 @@ func (it *storePackedIndexIterator) next() (uint32, uint64, bool) {
 		return 0, 0, false
 	}
 	idx := it.index
-	defer runtime.KeepAlive(idx)
 	for {
 		if entry, ok := it.entries.Next(); ok {
+			runtime.KeepAlive(idx)
 			return entry.Chunk, entry.Bits, true
 		}
 		link := it.segment.Header().Next
 		if link == (storeio.PostingLink{}) ||
 			link.LogicalID < storePackedIndexFirstLogicalID {
 			it.index = nil
+			runtime.KeepAlive(idx)
 			return 0, 0, false
 		}
 		page := link.LogicalID - storePackedIndexFirstLogicalID
 		if page >= uint64(len(idx.views)) {
 			it.index = nil
+			runtime.KeepAlive(idx)
 			return 0, 0, false
 		}
 		segment, ok := idx.views[page].SegmentAt(int(link.Segment))
 		if !ok || segment.Header().StreamID != it.streamID || segment.Header().TupleHash != it.hash {
 			it.index = nil
+			runtime.KeepAlive(idx)
 			return 0, 0, false
 		}
 		it.segment = segment

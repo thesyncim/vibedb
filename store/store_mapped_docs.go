@@ -323,19 +323,22 @@ func (m *storeMappedDocs) docRef(index uint64) (srcOff uint64, srcLen, count, st
 }
 
 func (s *Segment) DocAt(i int) vibejson.Index {
-	if s.mappedDocs == nil {
+	m := s.mappedDocs
+	if m == nil {
 		return s.docs[i]
 	}
-	srcOff, srcLen, count, _, _, _, kind, _ := s.mappedDocs.docRef(s.mappedBase + uint64(i))
+	row := s.mappedBase + uint64(i)
+	srcOff, srcLen, kind := m.rowHeader(row)
 	srcEnd := srcOff + uint64(srcLen)
-	entriesOff := storeMappedTapeOffset(srcEnd, kind)
 	src := s.source[srcOff:srcEnd:srcEnd]
 	if kind == persistDocNarrow || storeOwnedDocIsNarrow(kind) || storeOwnedDocIsTemplate(kind) {
-		runtime.KeepAlive(s.mappedDocs)
+		runtime.KeepAlive(m)
 		return vibejson.Index{Src: src}
 	}
+	_, _, count, _, _, _, _, _ := m.docRef(row)
+	entriesOff := storeMappedTapeOffset(srcEnd, kind)
 	index := vibejson.Index{Src: src, Entries: openEntries(s.source, entriesOff, uint64(count))}
-	runtime.KeepAlive(s.mappedDocs)
+	runtime.KeepAlive(m)
 	return index
 }
 
