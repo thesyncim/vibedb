@@ -726,8 +726,8 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 				t.Fatalf("appendPGNumericBinary string(%q) = %x, want %x", tc.input, gotStr, tc.want)
 			}
 			spec, err := parsePGNumericSpec([]byte(tc.input))
-			if err != nil || spec.wireLen != len(gotBytes) {
-				t.Fatalf("parsePGNumericSpec(%q).wireLen = %d (err=%v), want %d", tc.input, spec.wireLen, err, len(gotBytes))
+			if err != nil || spec.WireLen() != len(gotBytes) {
+				t.Fatalf("parsePGNumericSpec(%q).WireLen() = %d (err=%v), want %d", tc.input, spec.WireLen(), err, len(gotBytes))
 			}
 		}
 
@@ -747,8 +747,8 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 				t.Fatalf("appendPGNumericBinary(huge len=%d): %v", len(want), err)
 			}
 			spec, err := parsePGNumericSpec([]byte(want))
-			if err != nil || spec.wireLen != len(wire) {
-				t.Fatalf("huge wireLen=%d != len(wire)=%d (err=%v)", spec.wireLen, len(wire), err)
+			if err != nil || spec.WireLen() != len(wire) {
+				t.Fatalf("huge wireLen=%d != len(wire)=%d (err=%v)", spec.WireLen(), len(wire), err)
 			}
 			roundTrip, err := appendDecodedBinaryNumeric(nil, wire)
 			if err != nil {

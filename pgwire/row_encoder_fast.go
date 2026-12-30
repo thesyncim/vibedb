@@ -3,12 +3,9 @@ package pgwire
 import (
 	"encoding/binary"
 	"math"
-	"math/bits"
 
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibeexpr/pginput"
-	"github.com/thesyncim/vibejson/x/byteview"
-	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // tryAppendAllInt8Rows emits a contiguous run of all-opInt8 or all-opInt8Binary
@@ -70,7 +67,7 @@ func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]by
 				ok = false
 				break
 			}
-			pos = writeInt64TextAt(buf, pos, v)
+			pos = pgv3enc.WriteInt64TextAt(buf, pos, v)
 		}
 		if !ok {
 			e.largest = max(e.largest, largest)
@@ -214,67 +211,6 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 	return buf[:pos], from + i, true
 }
 
-func writeInt64TextAt(buf []byte, pos int, v int64) int {
-	out := buf[pos:]
-	if uint64(v) < 10000 {
-		if v < 10 {
-			out[0], out[1], out[2], out[3], out[4] = 0, 0, 0, 1, byte('0'+v)
-			return pos + 5
-		}
-		if v < 100 {
-			r := v * 2
-			out[0], out[1], out[2], out[3] = 0, 0, 0, 2
-			out[4], out[5] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
-			return pos + 6
-		}
-		q := v / 100
-		r := (v - q*100) * 2
-		if q < 10 {
-			out[0], out[1], out[2], out[3] = 0, 0, 0, 3
-			out[4], out[5], out[6] = byte('0'+q), fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
-			return pos + 7
-		}
-		p := q * 2
-		out[0], out[1], out[2], out[3] = 0, 0, 0, 4
-		out[4], out[5], out[6], out[7] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1], fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
-		return pos + 8
-	}
-	return writeInt64TextSlowAt(buf, pos, v)
-}
-
-func writeInt64TextSlowAt(buf []byte, pos int, v int64) int {
-	u, sign := uint64(v), 0
-	if v < 0 {
-		u, sign = -u, 1
-	}
-	// 1233/4096 approximates log10(2); the table settles the last digit.
-	n := bits.Len64(u|1) * 1233 >> 12
-	if u >= pow10[n] {
-		n++
-	}
-	n = max(n, 1) + sign
-	out := buf[pos : pos+4+n]
-	out[0], out[1], out[2], out[3] = 0, 0, 0, byte(n)
-	digits := out[4:]
-	if sign != 0 {
-		digits[0] = '-'
-	}
-	i := len(digits)
-	for u >= 100 {
-		q := u / 100
-		r := (u - q*100) * 2
-		u = q
-		i -= 2
-		digits[i], digits[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
-	}
-	if u >= 10 {
-		digits[i-2], digits[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
-	} else {
-		digits[i-1] = byte('0' + u)
-	}
-	return pos + 4 + n
-}
-
 // appendBlitBatch encodes nRows of already-columnar binary stripes directly
 // into PostgreSQL binary DataRow messages via BlitBinaryDataRowsInto (zero
 // intermediate cell boxing or staging copies).
@@ -282,26 +218,18 @@ func (e *rowEncoder) appendBlitBatch(dst []byte, cols []BlitColumn, nRows int) (
 	return BlitBinaryDataRowsInto(dst, cols, nRows)
 }
 
-// parseCanonicalUUIDBytes decodes an RFC 4122 UUID directly into dst (16 bytes)
-// using pginput.UUID's unrolled branchless decoder.
+// parseCanonicalUUIDBytes decodes an RFC 4122 UUID directly into dst (16 bytes).
 func parseCanonicalUUIDBytes(text []byte, dst []byte) bool {
 	var value [16]byte
-	if !pginput.UUID(byteview.String(text), &value) {
+	if !pgv3enc.ParseCanonicalUUIDBytes(text, &value) {
 		return false
 	}
 	copy(dst, value[:])
 	return true
 }
 
-var pow10 = [20]uint64{
-	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
-}
-
 // appendIntField appends v's length word and decimal digits, writing the
-// digits where they stay. dst has room for them.
+// digits where they stay.
 func appendIntField(dst []byte, v int64) []byte {
-	at := len(dst)
-	end := writeInt64TextAt(dst[:cap(dst)], at, v)
-	return dst[:end]
+	return pgv3enc.AppendIntField(dst, v)
 }

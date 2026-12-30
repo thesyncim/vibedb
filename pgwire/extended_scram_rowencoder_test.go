@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/thesyncim/vibekit/serviceerrors"
 )
 
 type testCycleError struct {
@@ -23,40 +25,40 @@ func (e testNonComparableError) Unwrap() error { return e.next }
 
 func TestExtendedScramPGErrorSOTAParityAndZeroAllocs(t *testing.T) {
 	// errorTreeAcyclic parity across chains, diamonds, cycles, non-comparable errors, and depth cap.
-	if !errorTreeAcyclic(nil) {
+	if !serviceerrors.ErrorTreeAcyclic(nil) {
 		t.Fatal("nil error reported cyclic")
 	}
 	base := errors.New("root")
 	chain4 := fmt.Errorf("a: %w", fmt.Errorf("b: %w", fmt.Errorf("c: %w", base)))
-	if !errorTreeAcyclic(chain4) {
+	if !serviceerrors.ErrorTreeAcyclic(chain4) {
 		t.Fatal("chain4 reported cyclic")
 	}
 	chain20 := base
 	for i := 0; i < 20; i++ {
 		chain20 = fmt.Errorf("w%d: %w", i, chain20)
 	}
-	if !errorTreeAcyclic(chain20) {
+	if !serviceerrors.ErrorTreeAcyclic(chain20) {
 		t.Fatal("chain20 reported cyclic")
 	}
 	diamond := errors.Join(fmt.Errorf("l: %w", base), fmt.Errorf("r: %w", base))
-	if !errorTreeAcyclic(diamond) {
+	if !serviceerrors.ErrorTreeAcyclic(diamond) {
 		t.Fatal("shared diamond reported cyclic")
 	}
 	c1 := &testCycleError{}
 	c2 := &testCycleError{next: c1}
 	c1.next = c2
-	if errorTreeAcyclic(c1) {
+	if serviceerrors.ErrorTreeAcyclic(c1) {
 		t.Fatal("cycle reported acyclic")
 	}
 	nonComp := testNonComparableError{tags: []string{"x"}, next: base}
-	if !errorTreeAcyclic(nonComp) {
+	if !serviceerrors.ErrorTreeAcyclic(nonComp) {
 		t.Fatal("non-comparable chain reported cyclic")
 	}
 	tooDeep := base
 	for i := 0; i < maxProtocolErrorTreeNodes+5; i++ {
 		tooDeep = &testCycleError{next: tooDeep}
 	}
-	if errorTreeAcyclic(tooDeep) {
+	if serviceerrors.ErrorTreeAcyclic(tooDeep) {
 		t.Fatal("over-bound chain accepted")
 	}
 
@@ -65,8 +67,8 @@ func TestExtendedScramPGErrorSOTAParityAndZeroAllocs(t *testing.T) {
 		name string
 		fn   func()
 	}{
-		{"error_tree_linear_4", func() { _ = errorTreeAcyclic(chain4) }},
-		{"error_tree_join_diamond", func() { _ = errorTreeAcyclic(diamond) }},
+		{"error_tree_linear_4", func() { _ = serviceerrors.ErrorTreeAcyclic(chain4) }},
+		{"error_tree_join_diamond", func() { _ = serviceerrors.ErrorTreeAcyclic(diamond) }},
 	}
 	for _, g := range gates {
 		if allocs := testing.AllocsPerRun(100, g.fn); allocs != 0 {
@@ -85,17 +87,17 @@ func BenchmarkExtendedScramPGError(b *testing.B) {
 
 	b.Run("error_tree_linear_4", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			_ = errorTreeAcyclic(chain4)
+			_ = serviceerrors.ErrorTreeAcyclic(chain4)
 		}
 	})
 	b.Run("error_tree_join_diamond", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			_ = errorTreeAcyclic(diamond)
+			_ = serviceerrors.ErrorTreeAcyclic(diamond)
 		}
 	})
 	b.Run("error_tree_cycle", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			_ = errorTreeAcyclic(c1)
+			_ = serviceerrors.ErrorTreeAcyclic(c1)
 		}
 	})
 }

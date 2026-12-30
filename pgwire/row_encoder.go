@@ -1,10 +1,9 @@
 package pgwire
 
 import (
-	"encoding/binary"
+	"errors"
 	"math"
 	"slices"
-	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibekit/pgv3enc"
@@ -16,84 +15,39 @@ import (
 
 // A wireOp says how a column's cells become bytes. It is the column's type and
 // format resolved once per execution, so a cell costs one branch.
-type wireOp uint8
+type wireOp = pgv3enc.WireOp
 
 const (
-	opUnknown wireOp = iota
-	opString         // a string cell's text, the same bytes in both formats
-	opBPChar         // blank-padded CHAR(n) text format
-	opJSON
-	opJSONBBinary
-	opInt2
-	opInt2Binary
-	opInt4
-	opInt4Binary
-	opInt8
-	opInt8Binary
-	opFloat8
-	opFloat8Binary
-	opBool
-	opBoolBinary
-	opNumeric
-	opNumericBinary
-	opBytea
-	opByteaBinary
-	opTimestamp
-	opTimestampTZ
-	// The rest parse a string cell, which can fail.
-	opTimestampBinary
-	opTimestampTZBinary
-	opDateBinary
-	opTimeBinary
-	opTimeTZBinary
-	opIntervalBinary
-	opUUIDBinary
-	opArray // of either format
+	opUnknown           = pgv3enc.OpUnknown
+	opString            = pgv3enc.OpString
+	opBPChar            = pgv3enc.OpBPChar
+	opJSON              = pgv3enc.OpJSON
+	opJSONBBinary       = pgv3enc.OpJSONBBinary
+	opInt2              = pgv3enc.OpInt2
+	opInt2Binary        = pgv3enc.OpInt2Binary
+	opInt4              = pgv3enc.OpInt4
+	opInt4Binary        = pgv3enc.OpInt4Binary
+	opInt8              = pgv3enc.OpInt8
+	opInt8Binary        = pgv3enc.OpInt8Binary
+	opFloat8            = pgv3enc.OpFloat8
+	opFloat8Binary      = pgv3enc.OpFloat8Binary
+	opBool              = pgv3enc.OpBool
+	opBoolBinary        = pgv3enc.OpBoolBinary
+	opNumeric           = pgv3enc.OpNumeric
+	opNumericBinary     = pgv3enc.OpNumericBinary
+	opBytea             = pgv3enc.OpBytea
+	opByteaBinary       = pgv3enc.OpByteaBinary
+	opTimestamp         = pgv3enc.OpTimestamp
+	opTimestampTZ       = pgv3enc.OpTimestampTZ
+	opTimestampBinary   = pgv3enc.OpTimestampBinary
+	opTimestampTZBinary = pgv3enc.OpTimestampTZBinary
+	opDateBinary        = pgv3enc.OpDateBinary
+	opTimeBinary        = pgv3enc.OpTimeBinary
+	opTimeTZBinary      = pgv3enc.OpTimeTZBinary
+	opIntervalBinary    = pgv3enc.OpIntervalBinary
+	opUUIDBinary        = pgv3enc.OpUUIDBinary
+	opArray             = pgv3enc.OpArray
 )
-
-func wireOpFor(oid int32, format int16) wireOp {
-	text, bin := opUnknown, opUnknown
-	switch oid {
-	case oidText, oidVarchar, oidName, oidBPChar:
-		text, bin = opString, opString
-	case oidJSON:
-		text, bin = opJSON, opJSON // json_send emits the text
-	case oidJSONB:
-		text, bin = opJSON, opJSONBBinary
-	case oidInt2:
-		text, bin = opInt2, opInt2Binary
-	case oidInt4:
-		text, bin = opInt4, opInt4Binary
-	case oidInt8:
-		text, bin = opInt8, opInt8Binary
-	case oidFloat8:
-		text, bin = opFloat8, opFloat8Binary
-	case oidBool:
-		text, bin = opBool, opBoolBinary
-	case oidNumeric:
-		text, bin = opNumeric, opNumericBinary
-	case oidBytea:
-		text, bin = opBytea, opByteaBinary
-	case oidTimestamp:
-		text, bin = opTimestamp, opTimestampBinary
-	case oidTimestamptz:
-		text, bin = opTimestampTZ, opTimestampTZBinary
-	case oidDate:
-		text, bin = opString, opDateBinary
-	case oidTime:
-		text, bin = opString, opTimeBinary
-	case oidTimetz:
-		text, bin = opString, opTimeTZBinary
-	case oidInterval:
-		text, bin = opString, opIntervalBinary
-	case oidUUID:
-		text, bin = opString, opUUIDBinary
-	}
-	if format == formatBinary {
-		return bin
-	}
-	return text
-}
 
 func rowTooLarge() error {
 	return newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
@@ -134,21 +88,8 @@ type encodedColumn struct {
 	array       *arrayEncoder // for opArray
 }
 
-// wireOps holds wireOpFor's answers for the types with an oid below its size,
-// which is all but arrays and extensions.
-var wireOps = func() (ops [2][oidJSONB + 1]wireOp) {
-	for oid := range ops[formatText] {
-		ops[formatText][oid] = wireOpFor(int32(oid), formatText)
-		ops[formatBinary][oid] = wireOpFor(int32(oid), formatBinary)
-	}
-	return ops
-}()
-
 func (e *rowEncoder) setColOp(i int, oid, bpcharWidth int32, format int16) {
-	op := opUnknown
-	if uint32(oid) < uint32(len(wireOps[0])) {
-		op = wireOps[format][oid]
-	}
+	op := pgv3enc.FastWireOp(oid, format)
 	if op == opUnknown {
 		if array := newArrayEncoder(oid, format); array != nil {
 			op, e.cols[i].array = opArray, array
@@ -266,7 +207,7 @@ func growRowBuf(dst []byte, need, limit int) []byte {
 }
 
 // encodeSlack is the room appendRow keeps free for a fixed-width value.
-const encodeSlack = 32
+const encodeSlack = pgv3enc.EncodeSlack
 
 // verify returns the error that encoding rows [from, to) of the run and every
 // row of rest would end in, so that a result is refused before its first row
@@ -453,14 +394,11 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 				break
 			}
 			var scratch [64]byte
-			spec, err := parsePGNumericSpec(numericSpelling(cell, scratch[:0]))
+			var err error
+			dst, err = mapNumericBinaryError(pgv3enc.AppendNumericBinaryField(dst, numericSpelling(cell, scratch[:0]), end))
 			if err != nil {
-				return dst, cellNotBinary()
+				return dst, err
 			}
-			if len(dst)+4+spec.wireLen > end {
-				return dst, rowTooLarge()
-			}
-			dst = appendPGNumericBinarySpec(appendUint32(dst, uint32(spec.wireLen)), spec)
 
 		case opArray:
 			var err error
@@ -603,23 +541,22 @@ func appendField(dst, value []byte) []byte {
 	return pgv3enc.AppendBytes(dst, value)
 }
 
-func appendBPCharField(dst, text []byte, width int32, end int) ([]byte, error) {
-	pad := int(width) - utf8.RuneCount(text)
-	if pad <= 0 {
-		if len(dst)+4+len(text) > end {
-			return dst, rowTooLarge()
-		}
-		return appendField(dst, text), nil
+func mapNumericBinaryError(dst []byte, err error) ([]byte, error) {
+	if err == nil {
+		return dst, nil
 	}
-	if len(dst)+4+len(text)+pad > end {
+	if errors.Is(err, pgv3enc.ErrRowTooLarge) {
 		return dst, rowTooLarge()
 	}
-	dst = appendUint32(dst, uint32(len(text)+pad))
-	dst = append(dst, text...)
-	for range pad {
-		dst = append(dst, ' ')
+	return dst, cellNotBinary()
+}
+
+func appendBPCharField(dst, text []byte, width int32, end int) ([]byte, error) {
+	out, err := pgv3enc.AppendBPCharField(dst, text, width, end)
+	if err != nil {
+		return out, rowTooLarge()
 	}
-	return dst, nil
+	return out, nil
 }
 
 func appendFixed8(dst []byte, v uint64) []byte {
@@ -661,14 +598,14 @@ const (
 	OpUUIDBinary        WireOp = opUUIDBinary
 	OpArray             WireOp = opArray
 
-	MaxDataRowBytes  = maxDataRowBytes
-	MaxResultColumns = maxResultColumns
-	MsgDataRow       = msgDataRow
-	EncodeSlack      = encodeSlack
-	PGEpochUnix      = pgEpochUnix
-	PGEpochDays      = pgEpochDays
-	FormatText       = formatText
-	FormatBinary     = formatBinary
+	MaxDataRowBytes  = pgv3enc.MaxDataRowBytes
+	MaxResultColumns = pgv3enc.MaxResultColumns
+	MsgDataRow       = pgv3enc.MsgDataRow
+	EncodeSlack      = pgv3enc.EncodeSlack
+	PGEpochUnix      = pgv3enc.PGEpochUnix
+	PGEpochDays      = pgv3enc.PGEpochDays
+	FormatText       = pgv3enc.FormatText
+	FormatBinary     = pgv3enc.FormatBinary
 )
 
 // CellRowEncoder exposes pgwire's rowEncoder for rare fallback paths in direct
@@ -705,55 +642,41 @@ func (e *CellRowEncoder) Release() {
 }
 
 func FastWireOp(oid int32, format int16) WireOp {
-	f := format & 1
-	if uint32(oid) < uint32(len(wireOps[0])) {
-		return wireOps[f][oid]
-	}
-	return opUnknown
+	return pgv3enc.FastWireOp(oid, format)
 }
 
-func WireOpFor(oid int32, format int16) WireOp  { return wireOpFor(oid, format) }
-func FormatFor(codes []int16, index int) int16  { return formatFor(codes, index) }
-func AppendField(dst, value []byte) []byte      { return appendField(dst, value) }
-func AppendFixed8(dst []byte, v uint64) []byte  { return appendFixed8(dst, v) }
-func AppendUint32(dst []byte, v uint32) []byte  { return appendUint32(dst, v) }
-func AppendIntField(dst []byte, v int64) []byte { return appendIntField(dst, v) }
+func WireOpFor(oid int32, format int16) WireOp  { return pgv3enc.WireOpFor(oid, format) }
+func FormatFor(codes []int16, index int) int16  { return pgv3enc.FormatFor(codes, index) }
+func AppendField(dst, value []byte) []byte      { return pgv3enc.AppendBytes(dst, value) }
+func AppendFixed8(dst []byte, v uint64) []byte  { return pgv3enc.AppendFixed8(dst, v) }
+func AppendUint32(dst []byte, v uint32) []byte  { return pgv3enc.AppendUint32(dst, v) }
+func AppendIntField(dst []byte, v int64) []byte { return pgv3enc.AppendIntField(dst, v) }
 func AppendNumericField(dst []byte, neg bool, d uint64, s int) []byte {
-	return appendNumericField(dst, neg, d, s)
+	return pgv3enc.AppendNumericField(dst, neg, d, s)
 }
 func AppendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale uint16) []byte {
-	return appendAlignedBase10000(dst, u, fracGroups, sign, dscale)
+	return pgv3enc.AppendAlignedBase10000(dst, u, fracGroups, sign, dscale)
 }
 func AppendParsedField(dst, text []byte, op WireOp, end int) ([]byte, error) {
 	return appendParsedField(dst, text, op, end)
 }
 func AppendPGNumericBinary(dst, raw []byte, end int) ([]byte, error) {
-	spec, err := parsePGNumericSpec(raw)
-	if err != nil {
-		return dst, cellNotBinary()
-	}
-	if len(dst)+4+spec.wireLen > end {
-		return dst, rowTooLarge()
-	}
-	return appendPGNumericBinarySpec(appendUint32(dst, uint32(spec.wireLen)), spec), nil
+	return mapNumericBinaryError(pgv3enc.AppendNumericBinaryField(dst, raw, end))
 }
 func AppendPGNumericBinaryUnchecked(dst, raw []byte) []byte {
-	spec, _ := parsePGNumericSpec(raw)
-	at := len(dst)
-	dst = append(dst, 0, 0, 0, 0)
-	dst = appendPGNumericBinarySpec(dst, spec)
-	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-	return dst
+	return pgv3enc.AppendNumericBinaryUnchecked(dst, raw)
 }
-func AppendISODate(dst []byte, y, m, d int) []byte     { return appendISODate(dst, y, m, d) }
-func AppendISOTime(dst []byte, h, m, s, us int) []byte { return appendISOTime(dst, h, m, s, us) }
-func CivilFromDays(z int64) (y, m, d int)              { return civilFromDays(z) }
-func ParseASCIIInt64(b []byte) (int64, error)          { return parseASCIIInt64(b) }
-func HasExponent(b []byte) bool                        { return hasExponent(b) }
-func IsZeroNumber(b []byte) bool                       { return isZero(b) }
-func Pow10(n int) uint64                               { return pow10[n] }
-func RowTooLarge() error                               { return rowTooLarge() }
-func RowWidthMismatch() error                          { return rowWidthMismatch() }
-func CellTypeMismatch() error                          { return cellTypeMismatch() }
-func CellNotBinary() error                             { return cellNotBinary() }
-func NewInternalError(msg string) error                { return newError(sqlstateInternalError, msg) }
+func AppendISODate(dst []byte, y, m, d int) []byte { return pgv3enc.AppendISODate(dst, y, m, d) }
+func AppendISOTime(dst []byte, h, m, s, us int) []byte {
+	return pgv3enc.AppendISOTime(dst, h, m, s, us)
+}
+func CivilFromDays(z int64) (y, m, d int)     { return pgv3enc.CivilFromDays(z) }
+func ParseASCIIInt64(b []byte) (int64, error) { return pgv3enc.ParseASCIIInt64(b) }
+func HasExponent(b []byte) bool               { return pgv3enc.HasExponent(b) }
+func IsZeroNumber(b []byte) bool              { return pgv3enc.IsZeroNumber(b) }
+func Pow10(n int) uint64                      { return pgv3enc.Pow10(n) }
+func RowTooLarge() error                      { return rowTooLarge() }
+func RowWidthMismatch() error                 { return rowWidthMismatch() }
+func CellTypeMismatch() error                 { return cellTypeMismatch() }
+func CellNotBinary() error                    { return cellNotBinary() }
+func NewInternalError(msg string) error       { return newError(sqlstateInternalError, msg) }

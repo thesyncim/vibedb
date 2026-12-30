@@ -385,7 +385,7 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		raw := copyCellRawBytes(cell)
 		var us int64
 		if at, frac, okISO := isoTimestamp(raw); okISO {
-			us = at.micros(frac)
+			us = at.Micros(frac)
 		} else {
 			y, m, d, h, mi, se, micros, offset, okPG := parsePGTimestampText(trimASCIIBytes(raw))
 			if !okPG {

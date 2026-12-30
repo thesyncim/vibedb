@@ -2,10 +2,10 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"encoding/hex"
 	"math"
 
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // spelledInt reads a computed integer that carries its digits only. It refuses
@@ -18,27 +18,10 @@ func spelledInt(cell *query.Cell, short bool) (int64, bool) {
 	return v, err == nil && v == int64(int32(v)) && (!short || v == int64(int16(v)))
 }
 
-func hasExponent(number []byte) bool {
-	for _, c := range number {
-		if c|0x20 == 'e' {
-			return true
-		}
-	}
-	return false
-}
+func hasExponent(number []byte) bool { return pgv3enc.HasExponent(number) }
 
 // isZero reports whether no digit before number's exponent is other than zero.
-func isZero(number []byte) bool {
-	for _, c := range number {
-		if c|0x20 == 'e' {
-			break
-		}
-		if c >= '1' && c <= '9' {
-			return false
-		}
-	}
-	return true
-}
+func isZero(number []byte) bool { return pgv3enc.IsZeroNumber(number) }
 
 // numericSpelling returns a numeric value's digits. An exact number may be
 // stored as a string.
@@ -122,7 +105,7 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 
 	case opTimestampBinary, opTimestampTZBinary:
 		if at, fraction, ok := isoTimestamp(text); ok {
-			return appendFixed8(dst, uint64(at.micros(fraction))), nil
+			return appendFixed8(dst, uint64(at.Micros(fraction))), nil
 		}
 		us, ok := parsePGTimestampMicros(text, op == opTimestampTZBinary)
 		if isPGInfinity(text) {
@@ -178,131 +161,26 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 }
 
 func appendByteaField(dst, text []byte, bin bool, end int) ([]byte, error) {
-	encoded := isHexBytea(text)
-	size := len(text)
-	switch {
-	case encoded && bin:
-		size = hex.DecodedLen(len(text) - 2)
-	case !encoded && !bin:
-		size = 2 + hex.EncodedLen(len(text))
+	out, err := pgv3enc.AppendByteaField(dst, text, bin, end)
+	if err != nil {
+		return out, rowTooLarge()
 	}
-	if size > end-len(dst)-4 {
-		return dst, rowTooLarge()
-	}
-	dst = appendUint32(dst, uint32(size))
-	if encoded != bin {
-		return append(dst, text...), nil
-	}
-	if bin {
-		dst, _ = hex.AppendDecode(dst, text[2:])
-		return dst, nil
-	}
-	return hex.AppendEncode(append(dst, '\\', 'x'), text), nil
+	return out, nil
 }
 
 // appendTimestampText appends timestamp_out's or, at UTC, timestamptz_out's
 // spelling. It returns false for a value that is not a finite timestamp, which
 // is sent as it is stored.
 func appendTimestampText(dst, text []byte, withTZ bool) ([]byte, bool) {
-	// The usual stored form differs from the sent one in the separator, the
-	// fraction's trailing zeros and the zone only.
-	if _, fraction, ok := isoTimestamp(text); ok {
-		n := len(fraction)
-		for n > 1 && fraction[n-1] == '0' {
-			n--
-		}
-		if n == 1 {
-			n = 0 // the point
-		}
-		at := len(dst)
-		dst = append(append(dst, text[:19]...), fraction[:n]...)
-		dst[at+10] = ' '
-		if withTZ {
-			dst = append(dst, "+00"...)
-		}
-		return dst, true
-	}
-	y, m, d, h, mi, se, micros, offset, ok := parsePGTimestampText(trimASCIIBytes(text))
-	if !ok {
-		return dst, false
-	}
-	if withTZ && offset != 0 {
-		sec := daysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se) - int64(offset)
-		days := sec / 86400
-		if sec %= 86400; sec < 0 {
-			sec += 86400
-			days--
-		}
-		if y, m, d = civilFromDays(days); y < 0 || y > 9999 {
-			return dst, false
-		}
-		h, mi, se = int(sec/3600), int(sec%3600/60), int(sec%60)
-	}
-	dst = append(appendISODate(dst, y, m, d), ' ')
-	dst = appendISOTime(dst, h, mi, se, micros)
-	if withTZ {
-		dst = append(dst, "+00"...)
-	}
-	return dst, true
+	return pgv3enc.AppendTimestampText(dst, text, withTZ)
 }
 
 // An isoTime holds the numbers of YYYY-MM-DD HH:MM:SS.
-type isoTime struct{ century, year, month, day, hour, minute, second uint }
+type isoTime = pgv3enc.ISOTime
 
-// isoTimestamp reads a UTC timestamp in the form the engine stores: a date and
-// a time of day with a space or a T between them, then a fraction with its
-// point, or none, and a Z or nothing. It refuses the last days of a month,
-// which need the calendar, and every other form.
+// isoTimestamp reads a UTC timestamp in the form the engine stores.
 func isoTimestamp(text []byte) (at isoTime, fraction []byte, ok bool) {
-	if len(text) < 19 || text[4] != '-' || text[7] != '-' || text[10] != ' ' && text[10] != 'T' ||
-		text[13] != ':' || text[16] != ':' {
-		return at, nil, false
-	}
-	at.century, at.year = twoDigits(text[0], text[1]), twoDigits(text[2], text[3])
-	at.month, at.day = twoDigits(text[5], text[6]), twoDigits(text[8], text[9])
-	at.hour, at.minute, at.second = twoDigits(text[11], text[12]), twoDigits(text[14], text[15]), twoDigits(text[17], text[18])
-	if at.century > 99 || at.year > 99 || at.month-1 > 11 || at.day-1 > 27 ||
-		at.hour > 23 || at.minute > 59 || at.second > 59 {
-		return at, nil, false
-	}
-	fraction = text[19:]
-	if n := len(fraction); n != 0 && fraction[n-1] == 'Z' {
-		fraction = fraction[:n-1]
-	}
-	if len(fraction) == 0 {
-		return at, nil, true
-	}
-	if len(fraction) < 2 || len(fraction) > 7 || fraction[0] != '.' {
-		return at, nil, false
-	}
-	for _, c := range fraction[1:] {
-		if c-'0' > 9 {
-			return at, nil, false
-		}
-	}
-	return at, fraction, true
-}
-
-// micros returns the microseconds from 2000-01-01 to at and its fraction.
-func (at isoTime) micros(fraction []byte) int64 {
-	us := 0
-	if len(fraction) != 0 {
-		for _, c := range fraction[1:] {
-			us = us*10 + int(c-'0')
-		}
-		us *= int(pow10[7-len(fraction)])
-	}
-	days := daysFromCivil(int(at.century*100+at.year), int(at.month), int(at.day)) - pgEpochDays
-	return (days*86400+int64(at.hour*3600+at.minute*60+at.second))*1e6 + int64(us)
-}
-
-// twoDigits returns the number a and b spell, or more than 99.
-func twoDigits(a, b byte) uint {
-	x, y := uint(a)-'0', uint(b)-'0'
-	if x > 9 || y > 9 {
-		return 1 << 20
-	}
-	return x*10 + y
+	return pgv3enc.ParseISOTimestamp(text)
 }
 
 // plainNumber reads a number of at most 16 digits without an exponent, or any
@@ -350,43 +228,9 @@ func plainNumber(cell *query.Cell) (neg bool, digits uint64, scale int, ok bool)
 // 10000 digits aligned to the decimal point, without leading or trailing
 // zeros. digits is at most 10^16 unless scale is 0.
 func appendNumericField(dst []byte, neg bool, digits uint64, scale int) []byte {
-	pad := -scale & 3
-	var sign uint16
-	if neg && digits != 0 {
-		sign = pgNumericNeg
-	}
-	return appendAlignedBase10000(dst, digits*pow10[pad], (scale+pad)/4, sign, uint16(scale))
+	return pgv3enc.AppendNumericField(dst, neg, digits, scale)
 }
 
 func appendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale uint16) []byte {
-	var groups [8]uint16
-	n := 0
-	for u > 0 {
-		q := u / 10000
-		groups[n] = uint16(u - q*10000)
-		u = q
-		n++
-	}
-	// Groups are stored least-significant first in groups[0:n].
-	// Weight is the exponent of the most-significant group relative to decimal point.
-	weight := n - 1 - fracGroups
-	if n == 0 {
-		weight = 0
-	}
-	// Trim trailing zero groups (least significant).
-	lo := 0
-	for lo < n && groups[lo] == 0 {
-		lo++
-	}
-	ndigits := n - lo
-	wireLen := uint32(8 + ndigits*2)
-	dst = appendUint32(dst, wireLen)
-	dst = binary.BigEndian.AppendUint16(dst, uint16(ndigits))
-	dst = binary.BigEndian.AppendUint16(dst, uint16(int16(weight)))
-	dst = binary.BigEndian.AppendUint16(dst, sign)
-	dst = binary.BigEndian.AppendUint16(dst, dscale)
-	for i := n - 1; i >= lo; i-- {
-		dst = binary.BigEndian.AppendUint16(dst, groups[i])
-	}
-	return dst
+	return pgv3enc.AppendAlignedBase10000(dst, u, fracGroups, sign, dscale)
 }
