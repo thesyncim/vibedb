@@ -222,10 +222,6 @@ func (g *CheckpointGroup) applyWALBackedFloorsAndTruncateLocked(
 	return nil
 }
 
-// checkpointGroupMemberLimit is the member count the group's recovery format
-// can name: the root-vector bank's own encoding bound for a WAL-backed group,
-// and the fixed legacy certificate otherwise.
-
 func (g *CheckpointGroup) sealWALBackedRetentionFloorLocked(applied uint64) (CheckpointRetentionWitness, error) {
 	if applied == 0 || applied == math.MaxUint64 || applied != g.applied {
 		return CheckpointRetentionWitness{}, ErrCheckpointRetentionWitness
@@ -235,7 +231,6 @@ func (g *CheckpointGroup) sealWALBackedRetentionFloorLocked(applied uint64) (Che
 	}
 	commitment := walBackedRetentionCommitment(g.walGroupID, g.walLineage, applied)
 	g.retentionApplied = applied
-	g.retentionCommitment = commitment
 	return CheckpointRetentionWitness{
 		applied:    applied,
 		commitment: commitment,

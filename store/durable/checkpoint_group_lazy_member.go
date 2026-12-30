@@ -96,7 +96,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 	if g.memberByName(name) != nil {
 		return nil, nil, fmt.Errorf("%w: member %q already exists", ErrCheckpointGroupOwned, name)
 	}
-	if len(g.members)+1 > checkpointGroupMemberLimit(g.walBacked) {
+	if len(g.members)+1 > checkpointGroupMemberLimit() {
 		return nil, nil, fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnTable)
 	}
 	if g.log == nil || g.log.root == nil || g.log.dir == "" {
@@ -237,7 +237,7 @@ func (g *CheckpointGroup) AddMember(member NamedTable) error {
 		}
 		return fmt.Errorf("%w: member %q already owned by another handle", ErrCheckpointGroupOwned, member.Name)
 	}
-	if len(g.members)+1 > checkpointGroupMemberLimit(g.walBacked) {
+	if len(g.members)+1 > checkpointGroupMemberLimit() {
 		return fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnTable)
 	}
 	return g.addMemberLocked(member)

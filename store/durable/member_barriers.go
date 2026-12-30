@@ -9,16 +9,13 @@ type memberPhase uint8
 
 const (
 	syncPrepare memberPhase = iota
-	syncCertificate
-	foldCertified
 	foldWAL
 )
 
 type memberOperation struct {
-	phase    memberPhase
-	prepare  []NamedTable // caller already holds every writer during prepare
-	group    *CheckpointGroup
-	resolver recoveryJournalDecisionResolver
+	phase   memberPhase
+	prepare []NamedTable // caller already holds every writer during prepare
+	group   *CheckpointGroup
 }
 
 type memberResult struct {
@@ -50,7 +47,6 @@ func (l *TxnLog) runBarriersLocked(op memberOperation) error {
 	serial := false
 	if op.group != nil {
 		n = len(op.group.members)
-		serial = checkpointGroupFaultHook != nil
 		if op.phase == foldWAL {
 			serial = walBackedCheckpointAfterMemberFlushHook != nil
 		}
@@ -61,16 +57,7 @@ func (l *TxnLog) runBarriersLocked(op memberOperation) error {
 				return op.finish(result)
 			}
 			if serial {
-				var err error
-				switch op.phase {
-				case syncCertificate:
-					err = checkpointGroupFaultHook(checkpointGroupAfterJournalSync)
-				case foldCertified:
-					err = checkpointGroupFaultHook(checkpointGroupAfterPhysicalCheckpoint)
-				case foldWAL:
-					err = walBackedCheckpointAfterMemberFlushHook(op.group.members[i].name)
-				}
-				if err != nil {
+				if err := walBackedCheckpointAfterMemberFlushHook(op.group.members[i].name); err != nil {
 					return op.group.poisonLocked(err)
 				}
 			}
@@ -125,24 +112,6 @@ func (op memberOperation) run(i int) memberResult {
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	switch op.phase {
-	case syncCertificate:
-		if err := c.PersistenceError(); err != nil {
-			return memberResult{err: err}
-		}
-		if checkpointGroupFaultHook != nil || c.journal.HasPendingBytes() {
-			if err := c.journal.Sync(c.journalPowerSafe); err != nil {
-				return memberResult{err: journalCommitOutcomeUnknown(err), poison: true}
-			}
-		}
-		g.journalSyncs.Add(1)
-		return memberResult{}
-	case foldCertified:
-		if err := c.checkpointPastCertifiedPrefixConditionalsLocked(op.resolver, g.markerEpoch); err != nil {
-			return memberResult{err: err}
-		}
-		if !c.closed && !c.primaryStructuralActive && c.primaryUnderfilledCount > 0 {
-			c.mergeUnderfilledPrimaryLeavesLocked()
-		}
 	case foldWAL:
 		if !c.hasPendingWALBackedStateLocked() {
 			return memberResult{}

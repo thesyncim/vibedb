@@ -49,8 +49,7 @@ func TestCheckpointMembershipPrepareIsDeviceSilentOnExactRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	markerEpoch := group.markerEpoch
-	sequence := group.sequence
+	rootVectorSequence := group.rootVectorSequence
 	stats := group.Stats()
 	second, err := group.PrepareMembershipTransition(members, authorization)
 	if err != nil {
@@ -59,7 +58,7 @@ func TestCheckpointMembershipPrepareIsDeviceSilentOnExactRetry(t *testing.T) {
 	if second != first {
 		t.Fatalf("retry witness changed: %+v != %+v", second, first)
 	}
-	if group.markerEpoch != markerEpoch || group.sequence != sequence || group.Stats() != stats {
+	if group.rootVectorSequence != rootVectorSequence || group.Stats() != stats {
 		t.Fatal("exact retry performed durability work")
 	}
 	if group.log.marker != nil && group.log.marker.Cursor() != 0 {

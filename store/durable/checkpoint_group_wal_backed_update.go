@@ -26,7 +26,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		return fmt.Errorf("%w: transition has no durable mutation", ErrCheckpointGroupSequence)
 	}
 	defer g.batch.release()
-	if err := g.validateCheckpointGroupMembers(members, true); err != nil {
+	if err := g.validateCheckpointGroupMembers(members); err != nil {
 		return err
 	}
 	if g.txn >= math.MaxUint64-1 || g.rootVectorSequence > math.MaxUint64-2 {

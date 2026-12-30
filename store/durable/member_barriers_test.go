@@ -22,7 +22,7 @@ func TestCheckpointGroupBarrierReuse(t *testing.T) {
 	if err := g.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	if log.barriers != b || b.op.group != nil || b.op.prepare != nil || b.op.resolver != nil {
+	if log.barriers != b || b.op.group != nil || b.op.prepare != nil {
 		t.Fatal("barriers retained participant state or were replaced")
 	}
 	for _, r := range b.results {
@@ -51,7 +51,7 @@ func BenchmarkCheckpointGroupCleanMemberBarriers(b *testing.B) {
 	defer g.mu.Unlock()
 	log.commitMu.Lock()
 	defer log.commitMu.Unlock()
-	op := memberOperation{group: g, phase: syncCertificate}
+	op := memberOperation{group: g, phase: foldWAL}
 	if err := log.runBarriersLocked(op); err != nil {
 		b.Fatal(err)
 	}

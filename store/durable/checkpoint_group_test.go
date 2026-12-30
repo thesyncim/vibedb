@@ -35,24 +35,6 @@ func newCheckpointGroupTestResources(
 	return dir, members, log
 }
 
-func (certificate *checkpointGroupCertificate) setTestMaxSpan(
-	span uint8,
-	txn, last uint64,
-) {
-	certificate.maxApplySpan = span
-	certificate.maxSpanTxn = 0
-	certificate.maxSpanFirst = 0
-	certificate.maxSpanLast = 0
-	if span > 1 {
-		certificate.maxSpanTxn = txn
-		certificate.maxSpanLast = last
-		width := uint64(span)
-		if last >= width {
-			certificate.maxSpanFirst = last - width + 1
-		}
-	}
-}
-
 func checkpointGroupTestAllZero(data []byte) bool {
 	for _, value := range data {
 		if value != 0 {

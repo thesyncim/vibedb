@@ -193,7 +193,7 @@ func installWALBackedMemberFloors(
 	return nil
 }
 
-func checkpointGroupMemberLimit(_ bool) int {
+func checkpointGroupMemberLimit() int {
 	return storeio.RootVectorMaxMembers
 }
 
@@ -265,10 +265,6 @@ func walBackedCertFromRootVector(vector RootVector) checkpointGroupCertificate {
 
 func (o CheckpointGroupOptions) checkMemberLane(name string, c *Table) error {
 	switch {
-	case !o.WALBacked:
-		if !c.supportsDatabaseTxn() || !c.journalEnabled() {
-			return fmt.Errorf("%w: member %q has no conditional journal", ErrDatabaseTransactionUnsupportedLane, name)
-		}
 	case o.WALBackedAdoptExisting:
 		if !c.canAdoptForWAL() {
 			return fmt.Errorf("%w: member %q is not adoptable into WAL-backed checkpoint group", ErrDatabaseTransactionUnsupportedLane, name)
@@ -280,7 +276,7 @@ func (o CheckpointGroupOptions) checkMemberLane(name string, c *Table) error {
 }
 
 func (o CheckpointGroupOptions) orderedMembers(members []NamedTable) ([]checkpointGroupMember, error) {
-	limit := checkpointGroupMemberLimit(o.WALBacked)
+	limit := checkpointGroupMemberLimit()
 	if len(members) == 0 || len(members) > limit {
 		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(members))
 	}

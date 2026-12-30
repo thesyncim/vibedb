@@ -452,7 +452,7 @@ func TestCheckpointGroupReadFoldsUncertifiedSuffixCrashRecovery(t *testing.T) {
 			}
 
 			// Group-level crash points between the member folds and the
-			// certificate / root-vector publication.
+			// root-vector publication.
 			if mode.walBacked {
 				for _, member := range []string{"system", "user"} {
 					t.Run("after-member-flush/"+member, func(t *testing.T) {
@@ -475,40 +475,6 @@ func TestCheckpointGroupReadFoldsUncertifiedSuffixCrashRecovery(t *testing.T) {
 						run.f.close()
 						requireReadFenceRecovery(t, "after-member-flush", image, true,
 							run.model, run.certified)
-					})
-					cases++
-				}
-			} else {
-				points := []checkpointGroupFaultPoint{
-					checkpointGroupAfterJournalSync,
-					checkpointGroupAfterCertificateWrite,
-					checkpointGroupAfterCertificateSync,
-					checkpointGroupAfterPhysicalCheckpoint,
-				}
-				for _, point := range points {
-					t.Run(fmt.Sprintf("group-point%d", point), func(t *testing.T) {
-						run := workload.run(t, false, nil)
-						var image string
-						injected := errors.New("injected crash")
-						previous := checkpointGroupFaultHook
-						fired := false
-						checkpointGroupFaultHook = func(at checkpointGroupFaultPoint) error {
-							if at == point && !fired {
-								fired = true
-								image = copyCheckpointGroupDirectory(t, run.f.dir)
-								return injected
-							}
-							return nil
-						}
-						defer func() { checkpointGroupFaultHook = previous }()
-						err := run.f.group.Checkpoint()
-						checkpointGroupFaultHook = previous
-						if !fired {
-							t.Skipf("fault point %d not reached (err %v)", point, err)
-						}
-						run.f.close()
-						requireReadFenceRecovery(t, fmt.Sprintf("group-point%d", point), image,
-							false, run.model, run.certified, final)
 					})
 					cases++
 				}
