@@ -1,11 +1,66 @@
 package query
 
 import (
+	"encoding/binary"
+	"path/filepath"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+func makeJoinTwoColSnap(t *testing.T, name string, keys []string, present []bool) (*durable.Snapshot, func()) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, name+".vjc")
+	spec := []columnbatch.ColSpec{
+		{Name: "k", Type: columnbatch.TypeBytes},
+		{Name: "v", Type: columnbatch.TypeInt64},
+	}
+	tbl, f := openExecTestTable(t, path, spec)
+	if len(keys) > 0 {
+		var wb columnbatch.WideBatch
+		wb.ResetSchema(spec...)
+		nw := columnbatch.NullWords(len(keys))
+		wb.Cols[0].Nulls = make([]uint64, nw)
+		wb.Cols[0].Refs = make([]uint64, len(keys))
+		wb.Cols[1].Nulls = make([]uint64, nw)
+		wb.Cols[1].I64 = make([]int64, len(keys))
+		rowKeys := make([][]byte, len(keys))
+		for i, k := range keys {
+			rk := make([]byte, 8)
+			binary.BigEndian.PutUint64(rk, uint64(i+1))
+			rowKeys[i] = rk
+			off := len(wb.Cols[0].Arena)
+			wb.Cols[0].Arena = append(wb.Cols[0].Arena, k...)
+			wb.Cols[0].Refs[i] = columnbatch.PackRef(off, len(k))
+			if present[i] {
+				wb.Cols[1].I64[i] = int64(i + 1)
+			} else {
+				wb.Cols[1].SetNull(i)
+			}
+		}
+		wb.Cols[0].Rows = len(keys)
+		wb.Cols[1].Rows = len(keys)
+		wb.Rows = len(keys)
+		if err := tbl.PutColumnarWideBatch(rowKeys, &wb, nil, nil); err != nil {
+			_ = tbl.Close()
+			_ = f.Close()
+			t.Fatalf("put %s: %v", name, err)
+		}
+	}
+	snap := new(durable.Snapshot)
+	if err := tbl.SnapshotInto(snap); err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		t.Fatalf("snapshot %s: %v", name, err)
+	}
+	return snap, func() {
+		snap.Close()
+		_ = tbl.Close()
+		_ = f.Close()
+	}
+}
 
 func TestCompressedDictEquiJoinFreqCountZeroPairs(t *testing.T) {
 	t.Run("hot_key_4096x4096_zero_pairs", func(t *testing.T) {
@@ -174,6 +229,143 @@ func TestCompressedDictEquiJoinFreqCountZeroPairs(t *testing.T) {
 			t.Fatal("expected int64 overflow rejection")
 		}
 	})
+
+	t.Run("grouped_on_join_key_count_star_zero_pairs", func(t *testing.T) {
+		d0 := repeatStrings([]string{"a", "b", "c", joinOracleNull, "a", "a"}, 12)
+		d1 := repeatStrings([]string{"c", "d", "a", joinOracleNull, "b", "c"}, 10)
+		f0 := repeatStrings([]string{"b", "x", "a", joinOracleNull, "c"}, 14)
+		f1 := repeatStrings([]string{"d", "d", "a", "y", joinOracleNull}, 8)
+
+		want := make(map[string]int64)
+		dc := make(map[string]int64)
+		for _, s := range [][]string{d0, d1} {
+			for _, v := range s {
+				if v != joinOracleNull {
+					dc[v]++
+				}
+			}
+		}
+		for _, s := range [][]string{f0, f1} {
+			for _, v := range s {
+				if v != joinOracleNull && dc[v] > 0 {
+					want[v] += dc[v]
+				}
+			}
+		}
+
+		ds0, c0 := makeJoinOracleSnap(t, "gd0", d0)
+		defer c0()
+		ds1, c1 := makeJoinOracleSnap(t, "gd1", d1)
+		defer c1()
+		fs0, cf0 := makeJoinOracleSnap(t, "gf0", f0)
+		defer cf0()
+		fs1, cf1 := makeJoinOracleSnap(t, "gf1", f1)
+		defer cf1()
+
+		for _, groupSide := range []uint8{0, 1} {
+			for _, workers := range []int{1, 2} {
+				var exec Exec
+				cur, handled, err := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
+					FactSnaps: []*durable.Snapshot{fs0, fs1},
+					FactCol:   0,
+					DimSnaps:  []*durable.Snapshot{ds0, ds1},
+					DimCol:    0,
+					Grouped:   true,
+					GroupSide: groupSide,
+					GroupCol:  0,
+					Outputs: []CompressedJoinOutput{
+						{Header: "k", Kind: JoinOutputGroupKey, Side: groupSide, Col: 0},
+						{Header: "cnt", Kind: JoinOutputCountStar},
+					},
+					Order:   []CompressedJoinOrder{{OutCol: 0}},
+					Workers: workers,
+				})
+				if err != nil || !handled {
+					t.Fatalf("side=%d workers=%d: handled=%v err=%v", groupSide, workers, handled, err)
+				}
+				got := make(map[string]int64)
+				for cur.Next() {
+					k := cur.Cell(0).text
+					cnt, _ := cur.Cell(1).Int64()
+					got[k] = cnt
+				}
+				if len(got) != len(want) {
+					t.Fatalf("side=%d workers=%d grouped got=%v want=%v", groupSide, workers, got, want)
+				}
+				for k, wc := range want {
+					if got[k] != wc {
+						t.Fatalf("side=%d workers=%d key=%q got=%d want=%d", groupSide, workers, k, got[k], wc)
+					}
+				}
+				if exec.Stats.JoinPairs != 0 || exec.ColumnarCompressedStats().JoinFreqFastPath != 2 {
+					t.Fatalf("side=%d workers=%d expected 0 pairs & 2 freq stripes, got stats=%+v cstats=%+v",
+						groupSide, workers, exec.Stats, exec.ColumnarCompressedStats())
+				}
+			}
+		}
+	})
+
+	t.Run("ungrouped_count_col_nullable_dim_and_fact_zero_pairs", func(t *testing.T) {
+		repeatBools := func(pat []bool, reps int) []bool {
+			out := make([]bool, 0, len(pat)*reps)
+			for range reps {
+				out = append(out, pat...)
+			}
+			return out
+		}
+		dKeys := repeatStrings([]string{"a", "a", "b", "b", "c", "a"}, 16)
+		dPresent := repeatBools([]bool{true, false, true, true, false, true}, 16)
+		fKeys := repeatStrings([]string{"a", "b", "a", "d", "c", "b"}, 16)
+		fPresent := repeatBools([]bool{true, false, false, true, true, true}, 16)
+
+		dimSnap, closeDim := makeJoinTwoColSnap(t, "cd", dKeys, dPresent)
+		defer closeDim()
+		factSnap, closeFact := makeJoinTwoColSnap(t, "cf", fKeys, fPresent)
+		defer closeFact()
+
+		var wantDim, wantFact int64
+		for di, dk := range dKeys {
+			for fi, fk := range fKeys {
+				if dk != fk {
+					continue
+				}
+				if dPresent[di] {
+					wantDim++
+				}
+				if fPresent[fi] {
+					wantFact++
+				}
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			side uint8
+			want int64
+		}{
+			{"dim_col", 1, wantDim},
+			{"fact_col", 0, wantFact},
+		} {
+			var exec Exec
+			cur, handled, err := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
+				FactSnaps: []*durable.Snapshot{factSnap},
+				FactCol:   0,
+				DimSnaps:  []*durable.Snapshot{dimSnap},
+				DimCol:    0,
+				Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountCol, Side: tc.side, Col: 1}},
+			})
+			if err != nil || !handled || !cur.Next() {
+				t.Fatalf("%s: handled=%v err=%v", tc.name, handled, err)
+			}
+			got, _ := exec.Result.Columns[0].Cells[0].Int64()
+			if got != tc.want {
+				t.Fatalf("%s got=%d want=%d", tc.name, got, tc.want)
+			}
+			if exec.Stats.JoinPairs != 0 || exec.ColumnarCompressedStats().JoinFreqFastPath == 0 {
+				t.Fatalf("%s expected zero-pair freq path, got stats=%+v cstats=%+v", tc.name, exec.Stats, exec.ColumnarCompressedStats())
+			}
+		}
+	})
 }
 
 func BenchmarkEncodedJoin(b *testing.B) {
@@ -221,6 +413,75 @@ func BenchmarkEncodedJoin(b *testing.B) {
 			DimSnaps:  []*durable.Snapshot{dimSnap},
 			DimCol:    0,
 			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+		}
+		var exec Exec
+		if _, ok, err := CompressedDictEquiJoinInto(&exec, spec); err != nil || !ok {
+			b.Fatalf("warmup: ok=%v err=%v", ok, err)
+		}
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			cur, ok, err := CompressedDictEquiJoinInto(&exec, spec)
+			if err != nil || !ok || !cur.Next() {
+				b.Fatalf("join: ok=%v err=%v", ok, err)
+			}
+		}
+	})
+
+	b.Run("GroupedJoinKey_1024x1024_CountStar", func(b *testing.B) {
+		dimVals := repeatStrings([]string{"g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7"}, 128)
+		factVals := repeatStrings([]string{"g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7"}, 128)
+		var tb testing.T
+		dimSnap, closeDim := makeJoinOracleSnap(&tb, "bd_g1k", dimVals)
+		defer closeDim()
+		factSnap, closeFact := makeJoinOracleSnap(&tb, "bf_g1k", factVals)
+		defer closeFact()
+		spec := CompressedJoinSpec{
+			FactSnaps: []*durable.Snapshot{factSnap},
+			FactCol:   0,
+			DimSnaps:  []*durable.Snapshot{dimSnap},
+			DimCol:    0,
+			Grouped:   true,
+			GroupSide: 0,
+			GroupCol:  0,
+			Outputs: []CompressedJoinOutput{
+				{Header: "k", Kind: JoinOutputGroupKey, Side: 0, Col: 0},
+				{Header: "cnt", Kind: JoinOutputCountStar},
+			},
+		}
+		var exec Exec
+		if _, ok, err := CompressedDictEquiJoinInto(&exec, spec); err != nil || !ok {
+			b.Fatalf("warmup: ok=%v err=%v", ok, err)
+		}
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			cur, ok, err := CompressedDictEquiJoinInto(&exec, spec)
+			if err != nil || !ok || !cur.Next() {
+				b.Fatalf("join: ok=%v err=%v", ok, err)
+			}
+		}
+	})
+
+	b.Run("CountCol_DimNullable_1024x1024", func(b *testing.B) {
+		const n = 1024
+		dimVals := repeatStrings([]string{"k0", "k1", "k2", "k3"}, n/4)
+		dimPresent := make([]bool, n)
+		for i := range n {
+			dimPresent[i] = i%5 != 0
+		}
+		factVals := repeatStrings([]string{"k0", "k1", "k2", "k3"}, n/4)
+		var tb testing.T
+		dimSnap, closeDim := makeJoinTwoColSnap(&tb, "bd_cc1k", dimVals, dimPresent)
+		defer closeDim()
+		factSnap, closeFact := makeJoinOracleSnap(&tb, "bf_cc1k", factVals)
+		defer closeFact()
+		spec := CompressedJoinSpec{
+			FactSnaps: []*durable.Snapshot{factSnap},
+			FactCol:   0,
+			DimSnaps:  []*durable.Snapshot{dimSnap},
+			DimCol:    0,
+			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountCol, Side: 1, Col: 1}},
 		}
 		var exec Exec
 		if _, ok, err := CompressedDictEquiJoinInto(&exec, spec); err != nil || !ok {

@@ -276,6 +276,67 @@ func (r *RawStreamView) DecodeDictionaryEntries(dst [][]byte) ([][]byte, error) 
 	return r.decodeDictEntries(dst)
 }
 
+// DecodeSelectedIntsInto decodes only the row indices in idxs directly from
+// packed random-access integer codecs (RawStreamFOR, RawStreamRankAffine, and
+// affine RawStreamPrefixInt) in O(|idxs|) time with zero heap allocations warm.
+// Returns (dst[:0], false, nil) for sequential codecs that require DecodeInts.
+func (r *RawStreamView) DecodeSelectedIntsInto(dst []int64, idxs []int) ([]int64, bool, error) {
+	if len(idxs) == 0 {
+		return dst[:0], true, nil
+	}
+	switch r.kind {
+	case RawStreamFOR:
+		base := int64(binary.LittleEndian.Uint64(r.view.data))
+		packed := r.view.data[8:]
+		w := int(r.view.width)
+		dst = growInt64Slice(dst, len(idxs))
+		for i, row := range idxs {
+			if row < 0 || row >= r.rows {
+				return dst[:0], false, ErrRawStreamInvalid
+			}
+			if w == 0 {
+				dst[i] = base
+			} else {
+				dst[i] = base + int64(compactReadBits(packed, row*w, w))
+			}
+		}
+		return dst, true, nil
+	case RawStreamPrefixInt:
+		if r.view.data[0]&2 == 0 {
+			return dst[:0], false, nil
+		}
+		if len(r.view.data) != 18 {
+			return dst[:0], false, ErrRawStreamInvalid
+		}
+		base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
+		step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
+		dst = growInt64Slice(dst, len(idxs))
+		for i, row := range idxs {
+			if row < 0 || row >= r.rows {
+				return dst[:0], false, ErrRawStreamInvalid
+			}
+			dst[i] = base + step*int64(row)
+		}
+		return dst, true, nil
+	case RawStreamRankAffine:
+		if len(r.view.data) != 18 {
+			return dst[:0], false, ErrRawStreamInvalid
+		}
+		base := int64(binary.LittleEndian.Uint64(r.view.data[2:]))
+		step := int64(binary.LittleEndian.Uint64(r.view.data[10:]))
+		dst = growInt64Slice(dst, len(idxs))
+		for i, row := range idxs {
+			if row < 0 || row >= r.rows {
+				return dst[:0], false, ErrRawStreamInvalid
+			}
+			dst[i] = base + step*int64(row)
+		}
+		return dst, true, nil
+	default:
+		return dst[:0], false, nil
+	}
+}
+
 // DecodeDictionaryCodes unpacks every row's dictionary code into dst with zero
 // heap allocations.
 func (r *RawStreamView) DecodeDictionaryCodes(dst []int64) ([]int64, error) {
@@ -286,6 +347,31 @@ func (r *RawStreamView) DecodeDictionaryCodes(dst []int64) ([]int64, error) {
 	w := int(r.view.width)
 	for i := range dst {
 		dst[i] = int64(compactReadBits(r.view.data, i*w, w))
+	}
+	return dst, nil
+}
+
+// DecodeSelectedDictionaryCodesInto unpacks dictionary codes only for the row
+// indices in idxs in O(|idxs|) time with zero heap allocations warm.
+func (r *RawStreamView) DecodeSelectedDictionaryCodesInto(dst []int64, idxs []int) ([]int64, error) {
+	if r.kind != RawStreamDictionary {
+		return dst[:0], ErrRawStreamInvalid
+	}
+	if len(idxs) == 0 {
+		return dst[:0], nil
+	}
+	dst = growInt64Slice(dst, len(idxs))
+	w := int(r.view.width)
+	data := r.view.data
+	for i, row := range idxs {
+		if row < 0 || row >= r.rows {
+			return dst[:0], ErrRawStreamInvalid
+		}
+		if w == 0 {
+			dst[i] = 0
+		} else {
+			dst[i] = int64(compactReadBits(data, row*w, w))
+		}
 	}
 	return dst, nil
 }
