@@ -307,7 +307,8 @@ func tryEvalCompressedStripeAggJIT(
 			vn, okV = b.push(exprjit.ColRefFOR(uint8(spec.valIdx), uint64(valBW), 0))
 			if !okV {
 				s.nI64P, s.nF64P = b.nI64P, b.nF64P
-				return 0, false
+				ww.markJITUnsupported(sig)
+				return 0, false, nil
 			}
 			hoistedFORBase = true
 			hoistedBase = valBase
@@ -317,7 +318,8 @@ func tryEvalCompressedStripeAggJIT(
 				var okV bool
 				if vn, okV = b.emitColRef(spec.valIdx, valType); !okV {
 					s.nI64P, s.nF64P = b.nI64P, b.nF64P
-					return 0, false
+					ww.markJITUnsupported(sig)
+					return 0, false, nil
 				}
 			}
 			sink = columnarAggJITSink(valType, spec.hasMinMax)
