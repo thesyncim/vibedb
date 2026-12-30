@@ -67,130 +67,15 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if err != nil {
 			return 0, err
 		}
-		isInterval := r.state.Nodes[left].IsInterval
 		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
 			Kind: statementScalarUnary, Op: expr.Op, Left: left, Right: -1, Pos: expr.Pos,
-			IsInterval: isInterval,
+			IsInterval: r.state.Nodes[left].IsInterval,
 			SQLType:    sqlast.NegateType(r.state.Nodes[left].SQLType),
 		})
 	case sqlast.ScalarBinary:
-		if expr.Op.Conditional() {
-			root, err := r.compileConditional(s, expr)
-			if err == nil {
-				r.state.Nodes[root].SQLType = sqlast.ScalarType(expr)
-			}
-			return root, err
-		}
-		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() && !expr.Op.Bitwise() &&
-			expr.Op != sqlast.ScalarSubscript && expr.Op != sqlast.ScalarTSMatch &&
-			expr.Op != sqlast.ScalarOverlaps {
-			return 0, fmt.Errorf("query: invalid scalar binary operation %d", expr.Op)
-		}
-		left, err := r.compileExpr(s, expr.Left)
-		if err != nil {
-			return 0, err
-		}
-		right, err := r.compileExpr(s, expr.Right)
-		if err != nil {
-			return 0, err
-		}
-		if expr.Op.VectorDistance() || expr.Op == sqlast.ScalarTSMatch || expr.Op == sqlast.ScalarOverlaps {
-			r.hasExtOrCustom = true
-		} else if expr.Op == sqlast.ScalarModulo {
-			ld, rd := r.nodeDomain(left), r.nodeDomain(right)
-			if ld != caseDomainNumeric && rd != caseDomainNumeric {
-				r.hasExtOrCustom = true
-			}
-		}
-		isJSON, isInterval := false, false
-		var tsKind sqlast.TimestampTypeKind
-		lNode, rNode := &r.state.Nodes[left], &r.state.Nodes[right]
-		bothInterval := (lNode.IsInterval || lNode.SQLType == sqlast.SQLTypeInterval) &&
-			(rNode.IsInterval || rNode.SQLType == sqlast.SQLTypeInterval)
-		switch expr.Op {
-		case sqlast.ScalarConcat:
-			isJSON = lNode.IsJSON || rNode.IsJSON
-		case sqlast.ScalarSubtract:
-			isJSON = lNode.IsJSON
-			if lNode.IsTimestamp && rNode.IsInterval {
-				tsKind = r.nodeTimestampKind(left)
-			} else if bothInterval {
-				isInterval = true
-			}
-		case sqlast.ScalarAdd:
-			if lNode.IsTimestamp && rNode.IsInterval {
-				tsKind = r.nodeTimestampKind(left)
-			} else if lNode.IsInterval && rNode.IsTimestamp {
-				tsKind = r.nodeTimestampKind(right)
-			} else if bothInterval {
-				isInterval = true
-			}
-		case sqlast.ScalarMultiply:
-			isInterval = lNode.IsInterval || rNode.IsInterval
-		case sqlast.ScalarDivide:
-			isInterval = lNode.IsInterval
-		}
-		var sqlType sqlast.SQLType
-		if expr.Op.BitShift() {
-			if l := r.state.Nodes[left].SQLType; l.IsInteger() {
-				sqlType = l
-			} else {
-				sqlType = sqlast.SQLTypeInt8
-			}
-		} else if isInterval {
-			sqlType = sqlast.SQLTypeInterval
-		} else if _, arithmetic := decimalOperation(expr.Op); arithmetic && tsKind == sqlast.TimestampTypeNone {
-			inferParameterOperand(r, left, right)
-			inferParameterOperand(r, right, left)
-			sqlType = sqlast.ArithmeticType(r.state.Nodes[left].SQLType, r.state.Nodes[right].SQLType)
-		}
-		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
-			Kind: statementScalarBinary, Op: expr.Op, Left: left, Right: right, Pos: expr.Pos,
-			IsJSON: isJSON, IsInterval: isInterval, IsTimestamp: tsKind != sqlast.TimestampTypeNone, TimestampKind: tsKind,
-			SQLType: sqlType,
-		})
+		return r.compileBinaryExpr(s, expr)
 	case sqlast.ScalarCast:
-		if expr.Cast > sqlast.ScalarCastVector {
-			return 0, fmt.Errorf("query: invalid scalar CAST target %d", expr.Cast)
-		}
-		if expr.TypedConstant && expr.Cast == sqlast.ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral && expr.Left.Value.Kind == sqlast.OperandNumber {
-			// The parser already validated width and normalized the integer.
-			r.state.Nodes = append(r.state.Nodes, statementScalarNode{Kind: statementScalarLiteral, Cast: expr.Cast, Operand: expr.Left.Value, Pos: expr.Pos, Representation: toScalarRep(OutputSQLNumber), SQLType: sqlast.CastType(expr.Cast, expr.CastHint)})
-			break
-		}
-		castTSKind := expr.CastHint.TimestampTypeKind()
-		node := statementScalarNode{
-			Kind: statementScalarCast, Cast: expr.Cast, Left: -1, Right: -1, Pos: expr.Pos,
-			SQLType:       sqlast.CastType(expr.Cast, expr.CastHint),
-			IsJSON:        expr.Cast == sqlast.ScalarCastJSON,
-			IsJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
-			IsQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
-			IsOID:         expr.CastHint == sqlast.ScalarCastHintOID,
-			IsName:        expr.CastHint == sqlast.ScalarCastHintName,
-			IsInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
-			IsTimestamp:   castTSKind != sqlast.TimestampTypeNone,
-			TimestampKind: castTSKind,
-			TypeMod:       expr.TypeMod,
-		}
-		if expr.CastHint == sqlast.ScalarCastHintFloat4 || expr.CastHint == sqlast.ScalarCastHintFloat8 {
-			node.SQLType = sqlast.CastType(expr.Cast, expr.CastHint)
-		}
-		if operand, typed, ok, err := foldTextBooleanConstant(expr); err != nil {
-			return 0, err
-		} else if typed && ok {
-			node.Kind, node.Operand = statementScalarLiteral, operand
-			node.Representation = toScalarRep(OutputSQLText)
-			if expr.Cast == sqlast.ScalarCastBoolean {
-				node.Representation = toScalarRep(OutputSQLBool)
-			}
-		} else {
-			left, err := r.compileExpr(s, expr.Left)
-			if err != nil {
-				return 0, err
-			}
-			node.Left = left
-		}
-		r.state.Nodes = append(r.state.Nodes, node)
+		return r.compileCastExpr(s, expr)
 	case sqlast.ScalarCase:
 		root, err := r.compileCase(s, expr)
 		if err == nil {
@@ -205,79 +90,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			Kind: statementScalarScore, Dependency: -1, Left: -1, Right: -1, Pos: expr.Pos,
 		})
 	case sqlast.ScalarFunc:
-		argNodes := make([]int32, len(expr.Whens))
-		for i := range expr.Whens {
-			compiledArg, err := r.compileExpr(s, expr.Whens[i].Result)
-			if err != nil {
-				return 0, err
-			}
-			argNodes[i] = compiledArg
-		}
-		compiledRegex := r.precompileRegexFunc(expr.Value.Text, argNodes, false)
-		switch expr.Value.Text {
-		case "graph_edges", "graph_path", "graph_cost", "graph_distance", "graph_reachable", "graph_node_count":
-			want := 2
-			if expr.Value.Text == "graph_node_count" {
-				want = 0
-			}
-			if expr.Value.Text == "graph_edges" || expr.Value.Text == "graph_path" || expr.Value.Text == "graph_cost" {
-				if len(argNodes) < 3 || len(argNodes) > 6 {
-					return 0, fmt.Errorf("%w: %s expects a graph, two IDs, optional weight and optional filter pair", ErrScalarType, expr.Value.Text)
-				}
-				want = len(argNodes) - 1
-				for i := 3; i < len(argNodes); i++ {
-					if len(argNodes) >= 5 && i == len(argNodes)-1 {
-						break
-					}
-					col := &r.state.Nodes[argNodes[i]]
-					if col.Kind != statementScalarLiteral || col.Operand.Kind != sqlast.OperandString || col.Operand.Text == "" {
-						return 0, fmt.Errorf("%w: graph columns must be nonempty string literals", ErrScalarType)
-					}
-				}
-			}
-			if len(argNodes) == want+1 {
-				node := &r.state.Nodes[argNodes[0]]
-				if node.Kind != statementScalarLiteral || node.Operand.Kind != sqlast.OperandString || node.Operand.Text == "" {
-					return 0, fmt.Errorf("%w: a named graph requires a nonempty string literal", ErrScalarType)
-				}
-			}
-			// Keep graph state off the common scalar program on both
-			// 32- and 64-bit targets. Only the binding changes at execution.
-			if r.extState == nil {
-				r.extState = new(extEvalState)
-			}
-			if expr.Value.Text == "graph_edges" {
-				r.extState.graphEdges = true
-			}
-		default:
-			if maybeExtOrCustomFuncName(expr.Value.Text) {
-				r.hasExtOrCustom = true
-			}
-		}
-		fnTSKind := timestampReturningFuncKind(expr.Value.Text)
-		if expr.Value.Text == "date_trunc" && len(argNodes) >= 2 && r.state.Nodes[argNodes[1]].IsTimestamp {
-			fnTSKind = r.nodeTimestampKind(argNodes[1])
-		}
-		var funcType sqlast.SQLType
-		isJSONFunc := isJSONReturningFunc(expr.Value.Text)
-		if expr.Value.Text == "jsonb_build_array" && expr.Value.Type == sqlast.SQLTypeArray {
-			funcType = sqlast.SQLTypeArray
-			isJSONFunc = false
-		} else if expr.Value.Text == "jsonb_extract_path" || expr.Value.Text == "to_jsonb" ||
-			expr.Value.Text == "jsonb_build_object" || expr.Value.Text == "jsonb_build_array" {
-			funcType = sqlast.SQLTypeJSONB
-		} else if expr.Value.Text == "abs" {
-			// abs keeps its numeric argument's type (int2abs ... float8abs).
-			funcType = sqlast.ScalarType(expr)
-		}
-		r.state.Nodes = append(r.state.Nodes, statementScalarNode{
-			Kind: statementScalarFunc, Dependency: -1, Left: -1, Right: -1,
-			Pos: expr.Pos, FuncName: expr.Value.Text, FuncArgs: argNodes,
-			CompiledRegex: compiledRegex, SQLType: funcType,
-			IsJSON:        isJSONFunc,
-			IsTimestamp:   fnTSKind != sqlast.TimestampTypeNone,
-			TimestampKind: fnTSKind,
-		})
+		return r.compileFuncExpr(s, expr)
 	case sqlast.ScalarPredicate:
 		return r.compileScalarPredicate(s, expr)
 	case sqlast.ScalarSubquery:
@@ -286,6 +99,208 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		return 0, fmt.Errorf("query: invalid scalar expression kind %d", expr.Kind)
 	}
 	return int32(len(r.state.Nodes) - 1), nil
+}
+
+func (r *statementScalar) compileBinaryExpr(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
+	if expr.Op.Conditional() {
+		root, err := r.compileConditional(s, expr)
+		if err == nil {
+			r.state.Nodes[root].SQLType = sqlast.ScalarType(expr)
+		}
+		return root, err
+	}
+	if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() && !expr.Op.Bitwise() &&
+		expr.Op != sqlast.ScalarSubscript && expr.Op != sqlast.ScalarTSMatch &&
+		expr.Op != sqlast.ScalarOverlaps {
+		return 0, fmt.Errorf("query: invalid scalar binary operation %d", expr.Op)
+	}
+	left, err := r.compileExpr(s, expr.Left)
+	if err != nil {
+		return 0, err
+	}
+	right, err := r.compileExpr(s, expr.Right)
+	if err != nil {
+		return 0, err
+	}
+	if expr.Op.VectorDistance() || expr.Op == sqlast.ScalarTSMatch || expr.Op == sqlast.ScalarOverlaps {
+		r.hasExtOrCustom = true
+	} else if expr.Op == sqlast.ScalarModulo {
+		if r.nodeDomain(left) != caseDomainNumeric && r.nodeDomain(right) != caseDomainNumeric {
+			r.hasExtOrCustom = true
+		}
+	}
+	isJSON, isInterval := false, false
+	var tsKind sqlast.TimestampTypeKind
+	lNode, rNode := &r.state.Nodes[left], &r.state.Nodes[right]
+	bothInterval := (lNode.IsInterval || lNode.SQLType == sqlast.SQLTypeInterval) &&
+		(rNode.IsInterval || rNode.SQLType == sqlast.SQLTypeInterval)
+	switch expr.Op {
+	case sqlast.ScalarConcat:
+		isJSON = lNode.IsJSON || rNode.IsJSON
+	case sqlast.ScalarSubtract:
+		isJSON = lNode.IsJSON
+		if lNode.IsTimestamp && rNode.IsInterval {
+			tsKind = r.nodeTimestampKind(left)
+		} else if bothInterval {
+			isInterval = true
+		}
+	case sqlast.ScalarAdd:
+		if lNode.IsTimestamp && rNode.IsInterval {
+			tsKind = r.nodeTimestampKind(left)
+		} else if lNode.IsInterval && rNode.IsTimestamp {
+			tsKind = r.nodeTimestampKind(right)
+		} else if bothInterval {
+			isInterval = true
+		}
+	case sqlast.ScalarMultiply:
+		isInterval = lNode.IsInterval || rNode.IsInterval
+	case sqlast.ScalarDivide:
+		isInterval = lNode.IsInterval
+	}
+	var sqlType sqlast.SQLType
+	if expr.Op.BitShift() {
+		if l := r.state.Nodes[left].SQLType; l.IsInteger() {
+			sqlType = l
+		} else {
+			sqlType = sqlast.SQLTypeInt8
+		}
+	} else if isInterval {
+		sqlType = sqlast.SQLTypeInterval
+	} else if _, arithmetic := decimalOperation(expr.Op); arithmetic && tsKind == sqlast.TimestampTypeNone {
+		inferParameterOperand(r, left, right)
+		inferParameterOperand(r, right, left)
+		sqlType = sqlast.ArithmeticType(r.state.Nodes[left].SQLType, r.state.Nodes[right].SQLType)
+	}
+	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+		Kind: statementScalarBinary, Op: expr.Op, Left: left, Right: right, Pos: expr.Pos,
+		IsJSON: isJSON, IsInterval: isInterval, IsTimestamp: tsKind != sqlast.TimestampTypeNone, TimestampKind: tsKind,
+		SQLType: sqlType,
+	})
+	return int32(len(r.state.Nodes) - 1), nil
+}
+
+func (r *statementScalar) compileCastExpr(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
+	if expr.Cast > sqlast.ScalarCastVector {
+		return 0, fmt.Errorf("query: invalid scalar CAST target %d", expr.Cast)
+	}
+	if expr.TypedConstant && expr.Cast == sqlast.ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral && expr.Left.Value.Kind == sqlast.OperandNumber {
+		// The parser already validated width and normalized the integer.
+		r.state.Nodes = append(r.state.Nodes, statementScalarNode{Kind: statementScalarLiteral, Cast: expr.Cast, Operand: expr.Left.Value, Pos: expr.Pos, Representation: toScalarRep(OutputSQLNumber), SQLType: sqlast.CastType(expr.Cast, expr.CastHint)})
+		return int32(len(r.state.Nodes) - 1), nil
+	}
+	castTSKind := expr.CastHint.TimestampTypeKind()
+	node := statementScalarNode{
+		Kind: statementScalarCast, Cast: expr.Cast, Left: -1, Right: -1, Pos: expr.Pos,
+		SQLType:       sqlast.CastType(expr.Cast, expr.CastHint),
+		IsJSON:        expr.Cast == sqlast.ScalarCastJSON,
+		IsJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
+		IsQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
+		IsOID:         expr.CastHint == sqlast.ScalarCastHintOID,
+		IsName:        expr.CastHint == sqlast.ScalarCastHintName,
+		IsInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
+		IsTimestamp:   castTSKind != sqlast.TimestampTypeNone,
+		TimestampKind: castTSKind,
+		TypeMod:       expr.TypeMod,
+	}
+	if operand, typed, ok, err := foldTextBooleanConstant(expr); err != nil {
+		return 0, err
+	} else if typed && ok {
+		node.Kind, node.Operand = statementScalarLiteral, operand
+		node.Representation = toScalarRep(OutputSQLText)
+		if expr.Cast == sqlast.ScalarCastBoolean {
+			node.Representation = toScalarRep(OutputSQLBool)
+		}
+	} else {
+		left, err := r.compileExpr(s, expr.Left)
+		if err != nil {
+			return 0, err
+		}
+		node.Left = left
+	}
+	r.state.Nodes = append(r.state.Nodes, node)
+	return int32(len(r.state.Nodes) - 1), nil
+}
+
+func (r *statementScalar) compileFuncExpr(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
+	argNodes := make([]int32, len(expr.Whens))
+	for i := range expr.Whens {
+		compiledArg, err := r.compileExpr(s, expr.Whens[i].Result)
+		if err != nil {
+			return 0, err
+		}
+		argNodes[i] = compiledArg
+	}
+	name := expr.Value.Text
+	compiledRegex := r.precompileRegexFunc(name, argNodes, false)
+	switch name {
+	case "graph_edges", "graph_path", "graph_cost", "graph_distance", "graph_reachable", "graph_node_count":
+		if err := r.validateGraphFunc(name, argNodes); err != nil {
+			return 0, err
+		}
+	default:
+		if maybeExtOrCustomFuncName(name) {
+			r.hasExtOrCustom = true
+		}
+	}
+	fnTSKind := timestampReturningFuncKind(name)
+	if name == "date_trunc" && len(argNodes) >= 2 && r.state.Nodes[argNodes[1]].IsTimestamp {
+		fnTSKind = r.nodeTimestampKind(argNodes[1])
+	}
+	var funcType sqlast.SQLType
+	isJSONFunc := isJSONReturningFunc(name)
+	if name == "jsonb_build_array" && expr.Value.Type == sqlast.SQLTypeArray {
+		funcType = sqlast.SQLTypeArray
+		isJSONFunc = false
+	} else if name == "jsonb_extract_path" || name == "to_jsonb" ||
+		name == "jsonb_build_object" || name == "jsonb_build_array" {
+		funcType = sqlast.SQLTypeJSONB
+	} else if name == "abs" {
+		// abs keeps its numeric argument's type (int2abs ... float8abs).
+		funcType = sqlast.ScalarType(expr)
+	}
+	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+		Kind: statementScalarFunc, Dependency: -1, Left: -1, Right: -1,
+		Pos: expr.Pos, FuncName: name, FuncArgs: argNodes,
+		CompiledRegex: compiledRegex, SQLType: funcType,
+		IsJSON:        isJSONFunc,
+		IsTimestamp:   fnTSKind != sqlast.TimestampTypeNone,
+		TimestampKind: fnTSKind,
+	})
+	return int32(len(r.state.Nodes) - 1), nil
+}
+
+func (r *statementScalar) isNonEmptyStringLiteral(idx int32) bool {
+	n := &r.state.Nodes[idx]
+	return n.Kind == statementScalarLiteral && n.Operand.Kind == sqlast.OperandString && n.Operand.Text != ""
+}
+
+func (r *statementScalar) validateGraphFunc(name string, argNodes []int32) error {
+	want := 2
+	if name == "graph_node_count" {
+		want = 0
+	}
+	if name == "graph_edges" || name == "graph_path" || name == "graph_cost" {
+		if len(argNodes) < 3 || len(argNodes) > 6 {
+			return fmt.Errorf("%w: %s expects a graph, two IDs, optional weight and optional filter pair", ErrScalarType, name)
+		}
+		want = len(argNodes) - 1
+		for i := 3; i < len(argNodes) && !(len(argNodes) >= 5 && i == len(argNodes)-1); i++ {
+			if !r.isNonEmptyStringLiteral(argNodes[i]) {
+				return fmt.Errorf("%w: graph columns must be nonempty string literals", ErrScalarType)
+			}
+		}
+	}
+	if len(argNodes) == want+1 && !r.isNonEmptyStringLiteral(argNodes[0]) {
+		return fmt.Errorf("%w: a named graph requires a nonempty string literal", ErrScalarType)
+	}
+	// Keep graph state off the common scalar program on both 32- and 64-bit targets.
+	if r.extState == nil {
+		r.extState = new(extEvalState)
+	}
+	if name == "graph_edges" {
+		r.extState.graphEdges = true
+	}
+	return nil
 }
 
 func regexFuncArgPositions(funcName string, argc int) (patIdx, flagsIdx int, ok bool) {

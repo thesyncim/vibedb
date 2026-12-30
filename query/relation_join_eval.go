@@ -58,217 +58,207 @@ func (j *statementRelationJoin) evalJoinExpr(
 	var value tri
 	switch expr.Kind {
 	case sqlast.ExprCompare:
-		if expr.RightPath != nil {
-			rightCell, err := j.joinExprPath(
-				stage, expr.RightPath, left, right, lrow, rrow, &j.rightText,
-			)
-			if err != nil {
-				return triFalse, err
-			}
-			sem := mergeSemanticOrder(semanticOrderOf(expr.Path.Type), semanticOrderOf(expr.RightPath.Type))
-			value, err = compareSQLPathScalarsSemantic(
-				sem, expr.Value.Pos, cell, Op(expr.Op), rightCell,
-			)
-			if err != nil {
-				return triFalse, err
-			}
-		} else {
-			lit, known, err := j.joinOperand(expr.Value, args)
-			if err != nil {
-				return triFalse, err
-			}
-			if sem := semanticOrderOf(expr.Path.Type); sem != semanticDefault {
-				if !known || cell.kind == kindNull {
-					value = triUnknown
-				} else {
-					value = boolTri(acceptSign(compareSemantic(sem, cell, lit), Op(expr.Op)))
-				}
-			} else {
-				value = compareTri(cell, havingLit{value: lit, known: known}, Op(expr.Op))
-			}
-		}
+		value, err = j.evalJoinCompare(stage, expr, cell, left, right, lrow, rrow, args)
 	case sqlast.ExprIsNull:
 		value = boolTri(cell.kind == kindNull)
 	case sqlast.ExprIsMissing:
 		value = boolTri(cell.kind == kindNull && len(cell.raw) == 0)
 	case sqlast.ExprBetween:
-		lo, known, err := j.joinOperand(expr.List[0], args)
-		if err != nil {
-			return triFalse, err
-		}
-		lower := compareTri(cell, havingLit{value: lo, known: known}, Ge)
-		hi, known, err := j.joinOperand(expr.List[1], args)
-		if err != nil {
-			return triFalse, err
-		}
-		upper := compareTri(cell, havingLit{value: hi, known: known}, Le)
-		value = andTri(lower, upper)
+		value, err = j.evalJoinBetween(expr, cell, args)
 	case sqlast.ExprIn:
-		if cell.kind == kindNull {
-			value = triUnknown
-			break
-		}
-		value = triFalse
-		for _, operand := range expr.List {
-			lit, known, err := j.joinOperand(operand, args)
-			if err != nil {
-				return triFalse, err
-			}
-			if !known {
-				if value == triFalse {
-					value = triUnknown
-				}
-				continue
-			}
-			if compareSemantic(semanticOrderOf(expr.Path.Type), cell, lit) == 0 {
-				value = triTrue
-				break
-			}
-		}
+		value, err = j.evalJoinIn(expr, cell, args)
 	case sqlast.ExprLike:
-		lit, known, err := j.joinOperand(expr.Value, args)
-		if err != nil {
-			return triFalse, err
-		}
-		if !known || cell.kind == kindNull {
-			value = triUnknown
-			break
-		}
-		if lit.kind != kindString {
-			return triFalse, fmt.Errorf("query: ON LIKE pattern must be a string")
-		}
-		if err := validateLikePattern(lit.sval); err != nil {
-			return triFalse, fmt.Errorf("query: invalid LIKE pattern: %w", err)
-		}
-		value = boolTri(cell.kind == kindString && likeMatch(lit.sval, cell.sval, expr.Insensitive))
+		value, err = j.evalJoinLike(expr, cell, args)
 	case sqlast.ExprRegex:
-		if expr.Value.Kind == sqlast.OperandString {
-			if re := j.preparedRegex(stage, expr); re != nil {
-				if cell.kind == kindNull {
-					value = triUnknown
-					break
-				}
-				value = boolTri(cell.kind == kindString && re.MatchString(cell.sval))
-				break
-			}
-		}
-		lit, known, err := j.joinOperand(expr.Value, args)
-		if err != nil {
-			return triFalse, err
-		}
-		if !known || cell.kind == kindNull {
-			value = triUnknown
-			break
-		}
-		if lit.kind != kindString {
-			return triFalse, fmt.Errorf("query: ON regex pattern must be a string")
-		}
-		flags := ""
-		if expr.Insensitive {
-			flags = "i"
-		}
-		re, err := cachedPGRegexp(lit.sval, flags)
-		if err != nil {
-			return triFalse, fmt.Errorf("query: invalid regex pattern: %w", err)
-		}
-		value = boolTri(cell.kind == kindString && re.MatchString(cell.sval))
+		value, err = j.evalJoinRegex(stage, expr, cell, args)
 	case sqlast.ExprContains:
-		if cell.kind == kindNull {
-			value = triUnknown
-			break
-		}
-		var needle vibejson.Index
-		if expr.Value.Kind != sqlast.OperandJSON {
-			lit, known, err := j.joinOperand(expr.Value, args)
-			if err != nil {
-				return triFalse, err
-			}
-			if !known {
-				value = triUnknown
-				break
-			}
-			if lit.kind != kindString {
-				return triFalse, fmt.Errorf("query: ON containment operand must be a JSON string")
-			}
-			needle, err = vibejson.ContainsIndex(byteview.Bytes(lit.sval))
-			if err != nil {
-				return triFalse, fmt.Errorf("query: invalid ON containment operand: %w", err)
-			}
-		} else {
-			prepared := j.containsNeedle(stage, expr)
-			if prepared == nil {
-				return triFalse, fmt.Errorf("query: ON containment needle is not prepared")
-			}
-			needle = *prepared
-		}
-		haystack, err := j.eval.containsTape(cell.raw)
-		if err != nil {
-			return triFalse, err
-		}
-		value = boolTri(haystack.Root().Contains(needle.Root()))
+		value, err = j.evalJoinContains(stage, expr, cell, args)
 	case sqlast.ExprJSONExists:
-		if cell.kind == kindNull {
-			value = triUnknown
-			break
-		}
-		raw := cell.raw
-		if cell.kind == kindString {
-			raw = byteview.Bytes(cell.sval)
-		}
-		var keysBuf [4]scalar
-		var keys []scalar
-		unknown := false
-		if len(expr.List) > 0 {
-			keys = keysBuf[:0]
-			for _, op := range expr.List {
-				lit, known, err := j.joinOperand(op, args)
-				if err != nil {
-					return triFalse, err
-				}
-				if !known {
-					unknown = true
-					break
-				}
-				if lit.kind != kindString {
-					return triFalse, fmt.Errorf("query: JSONB key existence requires string keys")
-				}
-				keys = append(keys, lit)
-			}
-		} else {
-			lit, known, err := j.joinOperand(expr.Value, args)
-			if err != nil {
-				return triFalse, err
-			}
-			if !known {
-				unknown = true
-			} else if lit.kind != kindString {
-				return triFalse, fmt.Errorf("query: JSONB key existence requires string keys")
-			} else {
-				keysBuf[0] = lit
-				keys = keysBuf[:1]
-			}
-		}
-		if unknown {
-			value = triUnknown
-			break
-		}
-		if len(raw) == 0 {
-			value = triFalse
-			break
-		}
-		haystack, err := j.eval.containsTape(raw)
-		if err != nil {
-			value = triFalse
-			break
-		}
-		value = boolTri(evalJSONKeyExists(haystack.Root(), keys, expr.Insensitive))
+		value, err = j.evalJoinJSONExists(expr, cell, args)
 	default:
 		return triFalse, fmt.Errorf("query: unsupported ON expression kind %d", expr.Kind)
+	}
+	if err != nil {
+		return triFalse, err
 	}
 	if expr.Negated {
 		value = notTri(value)
 	}
 	return value, nil
+}
+
+func (j *statementRelationJoin) evalJoinCompare(stage *relationJoinStage, expr *sqlast.Expr, cell scalar, left, right *relationSpool, lrow, rrow int, args []any) (tri, error) {
+	if expr.RightPath != nil {
+		rightCell, err := j.joinExprPath(stage, expr.RightPath, left, right, lrow, rrow, &j.rightText)
+		if err != nil {
+			return triFalse, err
+		}
+		sem := mergeSemanticOrder(semanticOrderOf(expr.Path.Type), semanticOrderOf(expr.RightPath.Type))
+		return compareSQLPathScalarsSemantic(sem, expr.Value.Pos, cell, Op(expr.Op), rightCell)
+	}
+	lit, known, err := j.joinOperand(expr.Value, args)
+	if err != nil {
+		return triFalse, err
+	}
+	if sem := semanticOrderOf(expr.Path.Type); sem != semanticDefault {
+		if !known || cell.kind == kindNull {
+			return triUnknown, nil
+		}
+		return boolTri(acceptSign(compareSemantic(sem, cell, lit), Op(expr.Op))), nil
+	}
+	return compareTri(cell, havingLit{value: lit, known: known}, Op(expr.Op)), nil
+}
+
+func (j *statementRelationJoin) evalJoinBetween(expr *sqlast.Expr, cell scalar, args []any) (tri, error) {
+	lo, okLo, err := j.joinOperand(expr.List[0], args)
+	if err != nil {
+		return triFalse, err
+	}
+	hi, okHi, err := j.joinOperand(expr.List[1], args)
+	if err != nil {
+		return triFalse, err
+	}
+	return andTri(compareTri(cell, havingLit{value: lo, known: okLo}, Ge), compareTri(cell, havingLit{value: hi, known: okHi}, Le)), nil
+}
+
+func (j *statementRelationJoin) evalJoinIn(expr *sqlast.Expr, cell scalar, args []any) (tri, error) {
+	if cell.kind == kindNull {
+		return triUnknown, nil
+	}
+	value, sem := triFalse, semanticOrderOf(expr.Path.Type)
+	for _, operand := range expr.List {
+		lit, known, err := j.joinOperand(operand, args)
+		if err != nil {
+			return triFalse, err
+		}
+		if !known {
+			value = triUnknown
+			continue
+		}
+		if compareSemantic(sem, cell, lit) == 0 {
+			return triTrue, nil
+		}
+	}
+	return value, nil
+}
+
+func (j *statementRelationJoin) joinStringOperand(operand sqlast.Operand, args []any, msg string) (string, bool, error) {
+	lit, known, err := j.joinOperand(operand, args)
+	if err != nil || !known {
+		return "", false, err
+	}
+	if lit.kind != kindString {
+		return "", false, fmt.Errorf("%s", msg)
+	}
+	return lit.sval, true, nil
+}
+
+func (j *statementRelationJoin) evalJoinLike(expr *sqlast.Expr, cell scalar, args []any) (tri, error) {
+	pat, known, err := j.joinStringOperand(expr.Value, args, "query: ON LIKE pattern must be a string")
+	if err != nil {
+		return triFalse, err
+	}
+	if !known || cell.kind == kindNull {
+		return triUnknown, nil
+	}
+	if err := validateLikePattern(pat); err != nil {
+		return triFalse, fmt.Errorf("query: invalid LIKE pattern: %w", err)
+	}
+	return boolTri(cell.kind == kindString && likeMatch(pat, cell.sval, expr.Insensitive)), nil
+}
+
+func (j *statementRelationJoin) evalJoinRegex(stage *relationJoinStage, expr *sqlast.Expr, cell scalar, args []any) (tri, error) {
+	if expr.Value.Kind == sqlast.OperandString {
+		if re := j.preparedRegex(stage, expr); re != nil {
+			if cell.kind == kindNull {
+				return triUnknown, nil
+			}
+			return boolTri(cell.kind == kindString && re.MatchString(cell.sval)), nil
+		}
+	}
+	pat, known, err := j.joinStringOperand(expr.Value, args, "query: ON regex pattern must be a string")
+	if err != nil {
+		return triFalse, err
+	}
+	if !known || cell.kind == kindNull {
+		return triUnknown, nil
+	}
+	flags := ""
+	if expr.Insensitive {
+		flags = "i"
+	}
+	re, err := cachedPGRegexp(pat, flags)
+	if err != nil {
+		return triFalse, fmt.Errorf("query: invalid regex pattern: %w", err)
+	}
+	return boolTri(cell.kind == kindString && re.MatchString(cell.sval)), nil
+}
+
+func (j *statementRelationJoin) evalJoinContains(stage *relationJoinStage, expr *sqlast.Expr, cell scalar, args []any) (tri, error) {
+	if cell.kind == kindNull {
+		return triUnknown, nil
+	}
+	var needle vibejson.Index
+	if expr.Value.Kind != sqlast.OperandJSON {
+		raw, known, err := j.joinStringOperand(expr.Value, args, "query: ON containment operand must be a JSON string")
+		if err != nil {
+			return triFalse, err
+		}
+		if !known {
+			return triUnknown, nil
+		}
+		needle, err = vibejson.ContainsIndex(byteview.Bytes(raw))
+		if err != nil {
+			return triFalse, fmt.Errorf("query: invalid ON containment operand: %w", err)
+		}
+	} else {
+		prepared := j.containsNeedle(stage, expr)
+		if prepared == nil {
+			return triFalse, fmt.Errorf("query: ON containment needle is not prepared")
+		}
+		needle = *prepared
+	}
+	haystack, err := j.eval.containsTape(cell.raw)
+	if err != nil {
+		return triFalse, err
+	}
+	return boolTri(haystack.Root().Contains(needle.Root())), nil
+}
+
+func (j *statementRelationJoin) evalJoinJSONExists(expr *sqlast.Expr, cell scalar, args []any) (tri, error) {
+	if cell.kind == kindNull {
+		return triUnknown, nil
+	}
+	raw := cell.raw
+	if cell.kind == kindString {
+		raw = byteview.Bytes(cell.sval)
+	}
+	ops := expr.List
+	var single [1]sqlast.Operand
+	if len(ops) == 0 {
+		single[0] = expr.Value
+		ops = single[:]
+	}
+	var keysBuf [4]scalar
+	keys := keysBuf[:0]
+	for _, op := range ops {
+		s, known, err := j.joinStringOperand(op, args, "query: JSONB key existence requires string keys")
+		if err != nil {
+			return triFalse, err
+		}
+		if !known {
+			return triUnknown, nil
+		}
+		keys = append(keys, scalar{kind: kindString, sval: s})
+	}
+	if len(raw) == 0 {
+		return triFalse, nil
+	}
+	haystack, err := j.eval.containsTape(raw)
+	if err != nil {
+		return triFalse, nil
+	}
+	return boolTri(evalJSONKeyExists(haystack.Root(), keys, expr.Insensitive)), nil
 }
 
 func (j *statementRelationJoin) joinExprPath(

@@ -15,53 +15,8 @@ func (r *statementScalar) execute(
 	if !options.Replay {
 		options.Clock = options.Clock.resolved()
 	}
-	r.state.Clock, r.state.Replay = toSClock(options.Clock), options.Replay
-	r.state.Sequences = options.Sequences
-	r.state.CatalogFuncs = options.CatalogFuncs
-	r.state.Settings = options.Settings
-	r.state.Host = r
-	if r.subqueries != nil {
-		r.subqueries.ctx = scalarSubqueryExecContext{
-			owner:   s,
-			parent:  exec,
-			src:     src,
-			args:    args,
-			frame:   frame,
-			options: options,
-		}
-		r.resetSubqueryCache()
-	}
-	if r.extState != nil {
-		r.extState.graph = options.Graph
-	}
-	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil || options.TrgmSimilarityThresholdSet || options.Settings != nil) {
-		st := r.ensureExtState()
-		st.extensions = options.Extensions
-		st.customFuncs = options.CustomFuncs
-		st.settings = options.Settings
-		st.trgmThreshold = options.TrgmSimilarityThreshold
-		st.trgmThresholdSet = options.TrgmSimilarityThresholdSet
-	}
-	defer func() {
-		r.state.Sequences = nil
-		r.state.CatalogFuncs = nil
-		r.state.Settings = nil
-		r.state.Clock, r.state.Replay = toSClock(Clock{}), false
-		if r.subqueries != nil {
-			r.subqueries.ctx = scalarSubqueryExecContext{}
-			r.releaseSubqueryRelations(frame)
-		}
-		if r.extState != nil {
-			r.extState.graph = nil
-			r.extState.extensions = nil
-			r.extState.customFuncs = nil
-			r.extState.settings = nil
-			r.extState.trgmThreshold = 0
-			r.extState.trgmThresholdSet = false
-		}
-		r.clearValues()
-		r.resetEvalArena()
-	}()
+	r.bindExecutionContext(s, exec, src, args, frame, options)
+	defer r.unbindExecutionContext(frame)
 	defer func() {
 		if err != nil {
 			result.abortResult()
@@ -85,30 +40,7 @@ func (r *statementScalar) execute(
 	// heap over dense/sparse/general groups).
 	if r.ordered != nil &&
 		exec.Workspace.consumeColumnarGroupOrdered(r.ordered.columnarGroupOrderPlan) {
-		if err := options.Cancel.err(); err != nil {
-			result.abortResult()
-			return Cursor{}, err
-		}
-		rowLimit, byteLimit, budgetErr := normalizeResultBudget(options)
-		if budgetErr != nil {
-			result.abortResult()
-			return Cursor{}, budgetErr
-		}
-		if rowLimit >= 0 && result.RowCount > rowLimit {
-			result.abortResult()
-			return Cursor{}, &ResultBudgetError{
-				Rows:     result.RowCount,
-				RowLimit: rowLimit,
-			}
-		}
-		if byteLimit >= 0 && result.resultBytesUsed > byteLimit {
-			result.abortResult()
-			return Cursor{}, &ResultBudgetError{
-				Bytes:     result.resultBytesUsed,
-				ByteLimit: byteLimit,
-			}
-		}
-		return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+		return r.finishColumnarGroupOrdered(s, result, options)
 	}
 	// Borrow this execution's ==> query and statistics for SCORE(). The core
 	// scan bound its match slots before the scalar stage runs; statements
@@ -137,86 +69,133 @@ func (r *statementScalar) execute(
 		return r.executeOrdered(s, exec, frame, options, intermediateResource, inputRows)
 	}
 
-	// Evaluate predicates once into a reusable selection vector so exact
-	// output cardinality is known before any output slice grows and predicates
-	// are never evaluated twice. Reusing exec.Workspace.selected avoids growing
-	// statementScalar and shares the warmed scan buffer.
 	hasPredicate := r.predicateNodes > 0 || len(r.state.PredRoots) > 0
-	var rows, startRow int
-	var sel []int
-	if hasPredicate {
-		sel = exec.Workspace.selected[:0]
-		skipped := 0
-		for row := 0; row < inputRows; row++ {
-			// LIMIT is a semantic execution bound, not merely an output trim. Once
-			// enough admitted rows exist, neither later predicates nor projections
-			// may be evaluated (and their errors must remain unobserved).
-			if s.hasLimit && len(sel) >= s.limit {
-				break
-			}
-			if err := options.Cancel.checkpoint(row); err != nil {
-				exec.Workspace.selected = sel
-				result.abortResult()
-				return Cursor{}, err
-			}
-			r.resetEvalArena()
-			dynamicCharge := int64(0)
-			if err := r.evalNodes(
-				result, row, 0, r.predicateNodes, &r.state.EvalArena,
-				&exec.Workspace.aggregateBudget, &frame.intermediate, &dynamicCharge,
-				options.Cancel,
-			); err != nil {
-				exec.Workspace.selected = sel
-				frame.intermediate.release(dynamicCharge)
-				result.abortResult()
-				return Cursor{}, err
-			}
-			keep := r.keep()
-			frame.intermediate.release(dynamicCharge)
-			if !keep {
-				continue
-			}
-			if skipped < s.offset {
-				skipped++
-				continue
-			}
-			sel = append(sel, row)
-		}
-		exec.Workspace.selected = sel
-		rows = len(sel)
-	} else {
-		if err := options.Cancel.err(); err != nil {
-			result.abortResult()
-			return Cursor{}, err
+	rows, startRow, sel, err := r.selectPredicateRows(s, exec, frame, options, inputRows, hasPredicate)
+	if err != nil {
+		result.abortResult()
+		return Cursor{}, err
+	}
+	if err := r.prepareResultBudget(result, options, intermediateResource, frame, rows); err != nil {
+		result.abortResult()
+		return Cursor{}, err
+	}
+	if err := r.materializeOutputs(s, exec, frame, options, rows, startRow, hasPredicate, sel); err != nil {
+		result.abortResult()
+		return Cursor{}, err
+	}
+	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+}
+
+func (r *statementScalar) bindExecutionContext(s *Statement, exec *Exec, src Source, args []any, frame *statementFrame, options ExecOptions) {
+	r.state.Clock, r.state.Replay = toSClock(options.Clock), options.Replay
+	r.state.Sequences, r.state.CatalogFuncs, r.state.Settings = options.Sequences, options.CatalogFuncs, options.Settings
+	r.state.Host = r
+	if r.subqueries != nil {
+		r.subqueries.ctx = scalarSubqueryExecContext{owner: s, parent: exec, src: src, args: args, frame: frame, options: options}
+		r.resetSubqueryCache()
+	}
+	if r.extState != nil {
+		r.extState.graph = options.Graph
+	}
+	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil || options.TrgmSimilarityThresholdSet || options.Settings != nil) {
+		st := r.ensureExtState()
+		st.extensions, st.customFuncs, st.settings = options.Extensions, options.CustomFuncs, options.Settings
+		st.trgmThreshold, st.trgmThresholdSet = options.TrgmSimilarityThreshold, options.TrgmSimilarityThresholdSet
+	}
+}
+
+func (r *statementScalar) unbindExecutionContext(frame *statementFrame) {
+	r.state.Sequences, r.state.CatalogFuncs, r.state.Settings = nil, nil, nil
+	r.state.Clock, r.state.Replay = toSClock(Clock{}), false
+	if r.subqueries != nil {
+		r.subqueries.ctx = scalarSubqueryExecContext{}
+		r.releaseSubqueryRelations(frame)
+	}
+	if r.extState != nil {
+		r.extState.graph, r.extState.extensions, r.extState.customFuncs, r.extState.settings = nil, nil, nil, nil
+		r.extState.trgmThreshold, r.extState.trgmThresholdSet = 0, false
+	}
+	r.clearValues()
+	r.resetEvalArena()
+}
+
+func (r *statementScalar) finishColumnarGroupOrdered(s *Statement, result *Result, options ExecOptions) (Cursor, error) {
+	if err := options.Cancel.err(); err != nil {
+		result.abortResult()
+		return Cursor{}, err
+	}
+	rowLimit, byteLimit, budgetErr := normalizeResultBudget(options)
+	if budgetErr != nil {
+		result.abortResult()
+		return Cursor{}, budgetErr
+	}
+	if rowLimit >= 0 && result.RowCount > rowLimit {
+		result.abortResult()
+		return Cursor{}, &ResultBudgetError{Rows: result.RowCount, RowLimit: rowLimit}
+	}
+	if byteLimit >= 0 && result.resultBytesUsed > byteLimit {
+		result.abortResult()
+		return Cursor{}, &ResultBudgetError{Bytes: result.resultBytesUsed, ByteLimit: byteLimit}
+	}
+	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+}
+
+// selectPredicateRows evaluates predicates once into exec.Workspace.selected
+// so exact output cardinality is known before any output slice grows.
+func (r *statementScalar) selectPredicateRows(s *Statement, exec *Exec, frame *statementFrame, options ExecOptions, inputRows int, hasPredicate bool) (rows, startRow int, sel []int, err error) {
+	if !hasPredicate {
+		if err = options.Cancel.err(); err != nil {
+			return 0, 0, nil, err
 		}
 		startRow = min(s.offset, inputRows)
 		rows = inputRows - startRow
 		if s.hasLimit && rows > s.limit {
 			rows = s.limit
 		}
+		return rows, startRow, nil, nil
 	}
-
-	if err := r.prepareResultBudget(result, options, intermediateResource, frame, rows); err != nil {
-		result.abortResult()
-		return Cursor{}, err
+	result := &exec.Result
+	sel = exec.Workspace.selected[:0]
+	skipped := 0
+	for row := 0; row < inputRows; row++ {
+		if s.hasLimit && len(sel) >= s.limit {
+			break
+		}
+		if err = options.Cancel.checkpoint(row); err != nil {
+			exec.Workspace.selected = sel
+			return 0, 0, nil, err
+		}
+		r.resetEvalArena()
+		dynamicCharge := int64(0)
+		if err = r.evalNodes(result, row, 0, r.predicateNodes, &r.state.EvalArena, &exec.Workspace.aggregateBudget, &frame.intermediate, &dynamicCharge, options.Cancel); err != nil {
+			exec.Workspace.selected = sel
+			frame.intermediate.release(dynamicCharge)
+			return 0, 0, nil, err
+		}
+		keep := r.keep()
+		frame.intermediate.release(dynamicCharge)
+		if !keep {
+			continue
+		}
+		if skipped < s.offset {
+			skipped++
+			continue
+		}
+		sel = append(sel, row)
 	}
+	exec.Workspace.selected = sel
+	return len(sel), 0, sel, nil
+}
 
-	columns := max(len(r.outputs), len(result.Columns))
-	result.Columns = resize(result.Columns, columns)
-	// Dependency columns remain at input cardinality until every input row has
-	// been evaluated. Shrinking an overlapping output column here would make a
-	// filtered/tail result overwrite the very dependency rows it still needs.
+func (r *statementScalar) materializeOutputs(s *Statement, exec *Exec, frame *statementFrame, options ExecOptions, rows, startRow int, hasPredicate bool, sel []int) error {
+	result := &exec.Result
+	result.Columns = resize(result.Columns, max(len(r.outputs), len(result.Columns)))
 	for column := r.resultDependencyColumns(); column < len(r.outputs); column++ {
 		result.Columns[column].Cells = resize(result.Columns[column].Cells, rows)
 	}
-
 	if r.customFuncProvider() != nil && rows > 0 {
 		if handled, batchErr := r.tryExecuteBatchCustomFuncs(s, result, rows, startRow, hasPredicate, sel, options); handled {
-			if batchErr != nil {
-				result.abortResult()
-				return Cursor{}, batchErr
-			}
-			return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+			return batchErr
 		}
 	}
 	r.resultArena.enableOffHeap()
@@ -227,12 +206,10 @@ func (r *statementScalar) execute(
 			row = sel[outRow]
 		}
 		if err := options.Cancel.checkpoint(outRow); err != nil {
-			result.abortResult()
-			return Cursor{}, err
+			return err
 		}
 		if err := r.evalOutputRow(result, row, len(r.state.Nodes), &exec.Workspace.aggregateBudget, &frame.intermediate, options.Cancel); err != nil {
-			result.abortResult()
-			return Cursor{}, err
+			return err
 		}
 		for column := range r.outputs {
 			result.Columns[column].Cells[outRow] = fromQCell(r.state.OutputValues[column].Cell)
@@ -247,18 +224,13 @@ func (r *statementScalar) execute(
 		result.Columns[column].Header = s.names[column]
 	}
 	for column := len(r.outputs); column < len(result.Columns); column++ {
-		// Keep hidden dependency-column capacity behind the truncated public
-		// result. The next execution's base projection expands Columns and reuses
-		// these exact slices; clearing cells and metadata drops every borrowed
-		// document reference without turning a CASE that reads more dependencies
-		// than it returns into one allocation per hidden column per execution.
 		cells := result.Columns[column].Cells
 		clear(cells)
 		result.Columns[column] = ResultColumn{Cells: cells[:0]}
 	}
 	result.Columns = result.Columns[:len(r.outputs)]
 	result.RowCount = rows
-	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+	return nil
 }
 
 func (r *statementScalar) evalOutputRow(

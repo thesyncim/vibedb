@@ -54,266 +54,212 @@ type compiledPredicate struct {
 // recompilation of the same shape allocates none of them.
 func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPredicate, error) {
 	switch p.kind {
-	case predCmpPath:
-		left, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		right, err := c.addPath(reg, p.json)
-		if err != nil {
-			return nil, err
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predCmpPath, sem: p.sem, col: left, slot: right, op: p.op,
-			lit: scalar{ival: int64(p.slot)},
-		}
-		return cp, nil
-	case predCmpPathBound:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		provenance, ok := p.value.(*boundPathComparison)
-		if !ok || provenance == nil {
-			return nil, fmt.Errorf("query: correlated path comparison has no provenance")
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predCmpPathBound, sem: p.sem, col: col, slot: int(p.slot), op: p.op,
-			lit: scalar{
-				ival: int64(provenance.operatorPos),
-				bval: provenance.reversed,
-				sval: sqlast.CmpOp(provenance.authoredOp).String(),
-			},
-		}
-		return cp, nil
-	case predCmp:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		lit, err := c.makeLiteral(p.value)
-		if err != nil {
-			return nil, err
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{kind: predCmp, sem: p.sem, col: col, op: p.op, lit: classifyLiteral(lit)}
-		// Semantic orders (INTERVAL, JSONB, TIMETZ) must not use byte-equality
-		// needles or raw-order durable range probes.
-		if p.sem == semanticDefault {
-			// Every scalar comparison compiles one vibejson needle. Equality uses it
-			// for exact probes; ordered durable indexes use the same typed bytes as a
-			// lower or upper bound. The older Segment posting family remains equality-
-			// only and limited to one top-level field.
-			if needle, ok := c.eqNeedle(cp.lit); ok {
-				idx, err := c.buildNeedleIndex(needle)
-				if err != nil {
-					return nil, err
-				}
-				cp.needle = idx
-				if p.op == Eq && reg.paths[col].single {
-					cp.probe = postProbe{kind: postEq, path: reg.paths[col].name, needle: idx}
-				}
-			}
-		}
-		return cp, nil
-	case predCmpBound:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predCmpBound, sem: p.sem, col: col, op: p.op, slot: int(p.slot),
-		}
-		if p.sem == semanticDefault && p.op == Eq && reg.paths[col].single {
-			cp.probe = postProbe{kind: postEq, path: reg.paths[col].name}
-		}
-		return cp, nil
 	case predCorrelationKnown:
 		cp := c.nodes.one()
 		*cp = compiledPredicate{kind: predCorrelationKnown, col: -1, slot: int(p.slot)}
 		return cp, nil
 	case predIn:
 		return c.compileInPredicate(p, reg)
-	case predLike:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateLikePattern(p.pattern); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predLike, col: col,
-			pattern: c.internString(p.pattern), insensitive: p.insensitive,
-		}
-		return cp, nil
-	case predRegex:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		flags := ""
-		if p.insensitive {
-			flags = "i"
-		}
-		re, err := cachedPGRegexp(p.pattern, flags)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predRegex, col: col,
-			pattern: c.internString(p.pattern), re: re, insensitive: p.insensitive,
-		}
-		return cp, nil
+	case predAnd, predOr, predNot, predMarkBound:
+		return c.compileBoolPredicate(p, reg)
+	case predCmpPath, predCmpPathBound, predCmp, predCmpBound,
+		predLike, predRegex, predJSONExists, predArrayQuant,
+		predMatch, predContains, predExists, predIsNull, predIsString:
+	default:
+		return nil, fmt.Errorf("query: invalid predicate")
+	}
+	col, err := c.addPath(reg, p.path)
+	if err != nil {
+		return nil, err
+	}
+	switch p.kind {
+	case predCmpPath, predCmpPathBound:
+		return c.compileCmpPathPredicate(p, reg, col)
+	case predCmp, predCmpBound:
+		return c.compileCmpPredicate(p, reg, col)
+	case predLike, predRegex:
+		return c.compilePatternPredicate(p, col)
 	case predJSONExists:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		lits := make([]scalar, 0, len(p.values))
-		for _, v := range p.values {
-			lit, err := c.makeLiteral(v)
-			if err != nil {
-				return nil, err
-			}
-			if lit.kind != kindString {
-				return nil, fmt.Errorf("query: JSONB key existence requires string keys")
-			}
-			lits = append(lits, scalar{kind: kindString, sval: c.internString(lit.sval)})
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predJSONExists, col: col, lits: lits, insensitive: p.insensitive,
-		}
-		return cp, nil
+		return c.compileJSONExistsPredicate(p, col)
 	case predArrayQuant:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		lit, err := c.makeLiteral(p.value)
-		if err != nil {
-			return nil, err
-		}
-		s := scalar{kind: lit.kind, bval: lit.bval, ival: lit.ival, isInt: lit.isInt}
-		if lit.kind == kindString {
-			s.sval = c.internString(lit.sval)
-		} else if lit.kind == kindNumber {
-			s.num = lit.num
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predArrayQuant, col: col, op: p.op, lit: s, insensitive: p.insensitive, slot: int(p.slot),
-		}
-		return cp, nil
+		return c.compileArrayQuantPredicate(p, col)
+	case predContains:
+		return c.compileContainsPredicate(p, reg, col)
 	case predMatch:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
 		// The TINQL text is interned but not parsed: expansions resolve
 		// against the executing snapshot's index dictionary, which compile
 		// time cannot see. bindMatches parses it once per execution. Slot
 		// numbering is a post-compile pass over the finished plan.
 		cp := c.nodes.one()
-		*cp = compiledPredicate{
-			kind: predMatch, col: col, slot: -1,
-			pattern: c.internString(p.pattern),
-		}
-		return cp, nil
-	case predContains:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
-		needle, scalarNeedle, err := c.containsNeedleIndex(p.json)
-		if err != nil {
-			return nil, fmt.Errorf("query: Contains literal: %w", err)
-		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{kind: predContains, col: col, needle: needle}
-		// Only a scalar needle over a single top-level field prunes: the value
-		// buckets index scalars, and a structured needle would fall to a full
-		// scan inside WhereContains anyway, so leaving it unpostable avoids
-		// scanning twice.
-		if scalarNeedle && reg.paths[col].single {
-			cp.probe = postProbe{kind: postContains, path: reg.paths[col].name, needle: needle}
-		}
-		if key, value, ok, probeErr := c.singleScalarObjectContainmentProbe(needle); probeErr != nil {
-			return nil, probeErr
-		} else if ok {
-			base := reg.paths[col].indexPath()
-			// Segment postings address one top-level field. A root-object
-			// containment predicate can therefore use the same derived scalar
-			// equality as a sound candidate bound; nested forms are handled by
-			// declared table indexes below.
-			if base == "" {
-				cp.probe = postProbe{kind: postEq, path: key, needle: value}
-			}
-		}
-		cp.containPlan, err = c.scalarObjectContainmentPlan(
-			needle, reg.paths[col].indexPath(),
-		)
-		if err != nil {
-			return nil, err
-		}
+		*cp = compiledPredicate{kind: predMatch, col: col, slot: -1, pattern: c.internString(p.pattern)}
 		return cp, nil
 	case predExists:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
 		cp := c.nodes.one()
 		*cp = compiledPredicate{kind: predExists, col: col}
 		if reg.paths[col].single {
 			cp.probe = postProbe{kind: postExists, path: reg.paths[col].name}
 		}
 		return cp, nil
-	case predIsNull:
-		col, err := c.addPath(reg, p.path)
+	default: // predIsNull, predIsString
+		cp := c.nodes.one()
+		*cp = compiledPredicate{kind: p.kind, col: col}
+		return cp, nil
+	}
+}
+
+func (c *compiler) compileCmpPathPredicate(p Predicate, reg *pathRegistry, col int) (*compiledPredicate, error) {
+	if p.kind == predCmpPath {
+		right, err := c.addPath(reg, p.json)
 		if err != nil {
 			return nil, err
 		}
 		cp := c.nodes.one()
-		*cp = compiledPredicate{kind: predIsNull, col: col}
+		*cp = compiledPredicate{kind: predCmpPath, sem: p.sem, col: col, slot: right, op: p.op, lit: scalar{ival: int64(p.slot)}}
 		return cp, nil
-	case predIsString:
-		col, err := c.addPath(reg, p.path)
-		if err != nil {
-			return nil, err
-		}
+	}
+	prov, ok := p.value.(*boundPathComparison)
+	if !ok || prov == nil {
+		return nil, fmt.Errorf("query: correlated path comparison has no provenance")
+	}
+	cp := c.nodes.one()
+	*cp = compiledPredicate{
+		kind: predCmpPathBound, sem: p.sem, col: col, slot: int(p.slot), op: p.op,
+		lit: scalar{ival: int64(prov.operatorPos), bval: prov.reversed, sval: sqlast.CmpOp(prov.authoredOp).String()},
+	}
+	return cp, nil
+}
+
+func (c *compiler) compileCmpPredicate(p Predicate, reg *pathRegistry, col int) (*compiledPredicate, error) {
+	if p.kind == predCmpBound {
 		cp := c.nodes.one()
-		*cp = compiledPredicate{kind: predIsString, col: col}
+		*cp = compiledPredicate{kind: predCmpBound, sem: p.sem, col: col, op: p.op, slot: int(p.slot)}
+		if p.sem == semanticDefault && p.op == Eq && reg.paths[col].single {
+			cp.probe = postProbe{kind: postEq, path: reg.paths[col].name}
+		}
 		return cp, nil
-	case predAnd, predOr, predNot, predMarkBound:
-		kids := c.kids.alloc(len(p.kids))[:0]
-		for _, kid := range p.kids {
-			ck, err := c.compilePredicate(kid, reg)
+	}
+	lit, err := c.makeLiteral(p.value)
+	if err != nil {
+		return nil, err
+	}
+	cp := c.nodes.one()
+	*cp = compiledPredicate{kind: predCmp, sem: p.sem, col: col, op: p.op, lit: classifyLiteral(lit)}
+	// Semantic orders (INTERVAL, JSONB, TIMETZ) must not use byte-equality
+	// needles or raw-order durable range probes.
+	if p.sem == semanticDefault {
+		if needle, ok := c.eqNeedle(cp.lit); ok {
+			idx, err := c.buildNeedleIndex(needle)
 			if err != nil {
 				return nil, err
 			}
-			kids = append(kids, ck)
-		}
-		if p.kind == predOr {
-			kids = c.coalesceEqualityDisjuncts(kids, reg)
-			if len(kids) == 1 {
-				// A disjunction of one is that operand. Collapsing it means a
-				// rewritten OR is indistinguishable from the membership a
-				// caller could have written by hand, down to the plan.
-				return kids[0], nil
+			cp.needle = idx
+			if p.op == Eq && reg.paths[col].single {
+				cp.probe = postProbe{kind: postEq, path: reg.paths[col].name, needle: idx}
 			}
 		}
-		cp := c.nodes.one()
-		*cp = compiledPredicate{kind: p.kind, kids: kids}
-		return cp, nil
-	default:
-		return nil, fmt.Errorf("query: invalid predicate")
 	}
+	return cp, nil
+}
+
+func (c *compiler) compilePatternPredicate(p Predicate, col int) (*compiledPredicate, error) {
+	var re *regexp.Regexp
+	if p.kind == predLike {
+		if err := validateLikePattern(p.pattern); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+		}
+	} else {
+		flags := ""
+		if p.insensitive {
+			flags = "i"
+		}
+		var err error
+		if re, err = cachedPGRegexp(p.pattern, flags); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+		}
+	}
+	cp := c.nodes.one()
+	*cp = compiledPredicate{kind: p.kind, col: col, pattern: c.internString(p.pattern), re: re, insensitive: p.insensitive}
+	return cp, nil
+}
+
+func (c *compiler) compileJSONExistsPredicate(p Predicate, col int) (*compiledPredicate, error) {
+	lits := make([]scalar, 0, len(p.values))
+	for _, v := range p.values {
+		lit, err := c.makeLiteral(v)
+		if err != nil {
+			return nil, err
+		}
+		if lit.kind != kindString {
+			return nil, fmt.Errorf("query: JSONB key existence requires string keys")
+		}
+		lits = append(lits, scalar{kind: kindString, sval: c.internString(lit.sval)})
+	}
+	cp := c.nodes.one()
+	*cp = compiledPredicate{kind: predJSONExists, col: col, lits: lits, insensitive: p.insensitive}
+	return cp, nil
+}
+
+func (c *compiler) compileArrayQuantPredicate(p Predicate, col int) (*compiledPredicate, error) {
+	lit, err := c.makeLiteral(p.value)
+	if err != nil {
+		return nil, err
+	}
+	s := scalar{kind: lit.kind, bval: lit.bval, ival: lit.ival, isInt: lit.isInt}
+	if lit.kind == kindString {
+		s.sval = c.internString(lit.sval)
+	} else if lit.kind == kindNumber {
+		s.num = lit.num
+	}
+	cp := c.nodes.one()
+	*cp = compiledPredicate{kind: predArrayQuant, col: col, op: p.op, lit: s, insensitive: p.insensitive, slot: int(p.slot)}
+	return cp, nil
+}
+
+func (c *compiler) compileContainsPredicate(p Predicate, reg *pathRegistry, col int) (*compiledPredicate, error) {
+	needle, scalarNeedle, err := c.containsNeedleIndex(p.json)
+	if err != nil {
+		return nil, fmt.Errorf("query: Contains literal: %w", err)
+	}
+	cp := c.nodes.one()
+	*cp = compiledPredicate{kind: predContains, col: col, needle: needle}
+	// Only a scalar needle over a single top-level field prunes; structured
+	// needles fall to a full scan inside WhereContains anyway.
+	if scalarNeedle && reg.paths[col].single {
+		cp.probe = postProbe{kind: postContains, path: reg.paths[col].name, needle: needle}
+	}
+	if key, value, ok, probeErr := c.singleScalarObjectContainmentProbe(needle); probeErr != nil {
+		return nil, probeErr
+	} else if ok && reg.paths[col].indexPath() == "" {
+		cp.probe = postProbe{kind: postEq, path: key, needle: value}
+	}
+	cp.containPlan, err = c.scalarObjectContainmentPlan(needle, reg.paths[col].indexPath())
+	if err != nil {
+		return nil, err
+	}
+	return cp, nil
+}
+
+func (c *compiler) compileBoolPredicate(p Predicate, reg *pathRegistry) (*compiledPredicate, error) {
+	kids := c.kids.alloc(len(p.kids))[:0]
+	for _, kid := range p.kids {
+		ck, err := c.compilePredicate(kid, reg)
+		if err != nil {
+			return nil, err
+		}
+		kids = append(kids, ck)
+	}
+	if p.kind == predOr {
+		kids = c.coalesceEqualityDisjuncts(kids, reg)
+		if len(kids) == 1 {
+			// A disjunction of one is that operand. Collapsing it means a
+			// rewritten OR is indistinguishable from the membership a
+			// caller could have written by hand, down to the plan.
+			return kids[0], nil
+		}
+	}
+	cp := c.nodes.one()
+	*cp = compiledPredicate{kind: p.kind, kids: kids}
+	return cp, nil
 }
 
 func (c *compiler) compileInPredicate(p Predicate, reg *pathRegistry) (*compiledPredicate, error) {
