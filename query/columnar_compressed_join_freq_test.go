@@ -18,9 +18,9 @@ func TestCompressedDictEquiJoinFreqCountZeroPairs(t *testing.T) {
 
 		var exec Exec
 		cur, handled, err := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
-			FactSnaps: []*durable.Snapshot{&factSnap},
+			FactSnaps: []*durable.Snapshot{factSnap},
 			FactCol:   0,
-			DimSnaps:  []*durable.Snapshot{&dimSnap},
+			DimSnaps:  []*durable.Snapshot{dimSnap},
 			DimCol:    0,
 			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
 		})
@@ -59,9 +59,9 @@ func TestCompressedDictEquiJoinFreqCountZeroPairs(t *testing.T) {
 		for _, workers := range []int{1, 2} {
 			var exec Exec
 			cur, handled, err := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
-				FactSnaps: []*durable.Snapshot{&fs0, &fs1},
+				FactSnaps: []*durable.Snapshot{fs0, fs1},
 				FactCol:   0,
-				DimSnaps:  []*durable.Snapshot{&ds0, &ds1},
+				DimSnaps:  []*durable.Snapshot{ds0, ds1},
 				DimCol:    0,
 				Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
 				Workers:   workers,
@@ -90,10 +90,10 @@ func TestCompressedDictEquiJoinFreqCountZeroPairs(t *testing.T) {
 
 		var exec Exec
 		cur, handled, err := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
-			FactSnaps: []*durable.Snapshot{&fs},
+			FactSnaps: []*durable.Snapshot{fs},
 			FactCol:   0,
 			FactPreds: []CompressedPredicate{{Kind: PredBytesEq, Col: 0, BytesVal: []byte("alpha")}},
-			DimSnaps:  []*durable.Snapshot{&ds},
+			DimSnaps:  []*durable.Snapshot{ds},
 			DimCol:    0,
 			DimPreds:  []CompressedPredicate{{Kind: PredBytesEq, Col: 0, BytesVal: []byte("alpha")}},
 			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
@@ -112,10 +112,10 @@ func TestCompressedDictEquiJoinFreqCountZeroPairs(t *testing.T) {
 
 		// Disjoint predicate -> 0.
 		cur2, handled2, err2 := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
-			FactSnaps: []*durable.Snapshot{&fs},
+			FactSnaps: []*durable.Snapshot{fs},
 			FactCol:   0,
 			FactPreds: []CompressedPredicate{{Kind: PredBytesEq, Col: 0, BytesVal: []byte("gamma")}},
-			DimSnaps:  []*durable.Snapshot{&ds},
+			DimSnaps:  []*durable.Snapshot{ds},
 			DimCol:    0,
 			DimPreds:  []CompressedPredicate{{Kind: PredBytesEq, Col: 0, BytesVal: []byte("alpha")}},
 			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
@@ -143,9 +143,9 @@ func TestCompressedDictEquiJoinFreqCountZeroPairs(t *testing.T) {
 		defer func() { sc.cSc.join.freq.maxKeys = 0 }()
 
 		cur, handled, err := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
-			FactSnaps: []*durable.Snapshot{&fs},
+			FactSnaps: []*durable.Snapshot{fs},
 			FactCol:   0,
-			DimSnaps:  []*durable.Snapshot{&ds},
+			DimSnaps:  []*durable.Snapshot{ds},
 			DimCol:    0,
 			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
 		})
@@ -186,9 +186,9 @@ func BenchmarkEncodedJoin(b *testing.B) {
 		factSnap, closeFact := makeJoinOracleSnap(&tb, "bf_hot", hot)
 		defer closeFact()
 		spec := CompressedJoinSpec{
-			FactSnaps: []*durable.Snapshot{&factSnap},
+			FactSnaps: []*durable.Snapshot{factSnap},
 			FactCol:   0,
-			DimSnaps:  []*durable.Snapshot{&dimSnap},
+			DimSnaps:  []*durable.Snapshot{dimSnap},
 			DimCol:    0,
 			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
 		}
@@ -216,9 +216,9 @@ func BenchmarkEncodedJoin(b *testing.B) {
 		factSnap, closeFact := makeJoinOracleSnap(&tb, "bf_d8", factVals)
 		defer closeFact()
 		spec := CompressedJoinSpec{
-			FactSnaps: []*durable.Snapshot{&factSnap},
+			FactSnaps: []*durable.Snapshot{factSnap},
 			FactCol:   0,
-			DimSnaps:  []*durable.Snapshot{&dimSnap},
+			DimSnaps:  []*durable.Snapshot{dimSnap},
 			DimCol:    0,
 			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
 		}

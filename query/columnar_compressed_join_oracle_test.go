@@ -12,7 +12,7 @@ import (
 
 const joinOracleNull = "\x00NULL"
 
-func makeJoinOracleSnap(t *testing.T, name string, vals []string) (durable.Snapshot, func()) {
+func makeJoinOracleSnap(t *testing.T, name string, vals []string) (*durable.Snapshot, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, name+".vjc")
@@ -45,8 +45,8 @@ func makeJoinOracleSnap(t *testing.T, name string, vals []string) (durable.Snaps
 			t.Fatalf("put %s: %v", name, err)
 		}
 	}
-	var snap durable.Snapshot
-	if err := tbl.SnapshotInto(&snap); err != nil {
+	snap := new(durable.Snapshot)
+	if err := tbl.SnapshotInto(snap); err != nil {
 		_ = tbl.Close()
 		_ = f.Close()
 		t.Fatalf("snapshot %s: %v", name, err)
@@ -233,15 +233,13 @@ func TestJoinOraclePartitionInvarianceMultiStripe(t *testing.T) {
 			for i, vals := range tc.build {
 				s, done := makeJoinOracleSnap(t, "b"+string(rune('0'+i)), vals)
 				defer done()
-				snapCopy := s
-				dimSnaps = append(dimSnaps, &snapCopy)
+				dimSnaps = append(dimSnaps, s)
 			}
 			var factSnaps []*durable.Snapshot
 			for i, vals := range tc.probe {
 				s, done := makeJoinOracleSnap(t, "p"+string(rune('0'+i)), vals)
 				defer done()
-				snapCopy := s
-				factSnaps = append(factSnaps, &snapCopy)
+				factSnaps = append(factSnaps, s)
 			}
 
 			// 1. Verify CompressedDictEquiJoinInto COUNT(*) inner multiplicities across stripes.
