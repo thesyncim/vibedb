@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb-ext/setkernel"
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -103,7 +104,7 @@ func prepareSetStatementDescriptor(plan SetTreePlan, leaves []setStatementLeaf, 
 	}
 	d.driving = first.Table()
 
-	if err := validateSetTreePlan(d.plan); err != nil {
+	if err := setkernel.ValidateSetTreePlan(d.plan); err != nil {
 		return nil, err
 	}
 
