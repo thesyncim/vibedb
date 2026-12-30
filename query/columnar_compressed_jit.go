@@ -396,6 +396,11 @@ func scanWideBlocksForAggJIT(
 	if len(snaps) == 0 {
 		return total, nil
 	}
+	resetWorkers := min(max(1, workers), len(workerScratches))
+	for w := range resetWorkers {
+		workerScratches[w].stripeValidations = 0
+		workerScratches[w].stripeValidationBytes = 0
+	}
 	if workers <= 1 || len(workerScratches) <= 1 {
 		jitSc := compressedStripeJITPool.Get()
 		defer compressedStripeJITPool.Put(jitSc)
