@@ -1318,3 +1318,188 @@ func BenchmarkMemoryDirectGroupMultiAgg(b *testing.B) {
 		})
 	}
 }
+
+func TestMemoryDirectProjectJITParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+
+	columnExec(t, s, "CREATE TABLE mp(id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, qty BIGINT NOT NULL, price BIGINT NOT NULL, bonus BIGINT NOT NULL)")
+	const n = 2000
+	ids := make([]int64, n)
+	grps := make([]int64, n)
+	qtys := make([]int64, n)
+	prices := make([]int64, n)
+	bonuses := make([]int64, n)
+	for i := range n {
+		ids[i] = int64(i + 1)
+		grps[i] = int64(i % 10)
+		qtys[i] = int64((i % 25) + 1)
+		prices[i] = int64((i%100)*10 + 50)
+		bonuses[i] = int64((i % 7) - 3)
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "mp", []string{"id", "grp", "qty", "price", "bonus"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids),
+		makeCopyIntBatch(grps),
+		makeCopyIntBatch(qtys),
+		makeCopyIntBatch(prices),
+		makeCopyIntBatch(bonuses),
+	}, n); err != nil {
+		bw.Close()
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	bw.Close()
+
+	i8x3 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	i8x4 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+		fmts []int16
+		args []any
+	}{
+		{"Unfiltered_Bin", "SELECT id, qty * price, qty + bonus FROM mp", i8x3, []int16{1}, nil},
+		{"Unfiltered_Txt", "SELECT id, qty * price, price - bonus FROM mp", i8x3, []int16{0}, nil},
+		{"Filtered_Bin", "SELECT id, qty * price, (qty + bonus) * 2 FROM mp WHERE grp >= 2 AND grp <= 6", i8x3, []int16{1}, nil},
+		{"Filtered_Unary_Param_Txt", "SELECT id, -qty, qty * $1 + bonus FROM mp WHERE grp = 3", i8x3, []int16{0}, []any{int64(7)}},
+		{"SharedCol_Bin", "SELECT id, qty * price, qty + 1, qty * 3 - bonus FROM mp WHERE qty > 5", i8x4, []int16{1}, nil},
+		{"Limit_Txt", "SELECT id, qty * price, qty + bonus FROM mp LIMIT 40", i8x3, []int16{0}, nil},
+		{"TopK_Bin", "SELECT id, qty * price, qty + bonus FROM mp WHERE grp >= 1 ORDER BY price DESC LIMIT 80", i8x3, []int16{1}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer func() { _ = p.Close() }()
+			wantBytes, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, tc.args)
+			gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, tc.oids, tc.fmts, tc.args, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3(%s): handled=%v rows=%d/%d err=%v", tc.name, handled, gotRows, wantRows, err)
+			}
+			if !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("%s byte mismatch: got=%dB want=%dB", tc.name, len(gotBytes), len(wantBytes))
+			}
+		})
+	}
+
+	// Overflow fallback check: val * val overflows signed int64 interval bounds.
+	columnExec(t, s, "CREATE TABLE mp_ov(id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
+	bwOv, ok, err := s.BeginMemoryCopyBulk(ctx, "mp_ov", []string{"id", "val"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk(mp_ov): ok=%v err=%v", ok, err)
+	}
+	if err := bwOv.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch([]int64{1, 2}),
+		makeCopyIntBatch([]int64{1_000_000_000_000, 2}),
+	}, 2); err != nil {
+		bwOv.Close()
+		t.Fatalf("WriteBatch(mp_ov): %v", err)
+	}
+	bwOv.Close()
+	pOv := runtimePrepare(t, s, "SELECT id, val * val FROM mp_ov")
+	defer func() { _ = pOv.Close() }()
+	prefix := []byte("keep")
+	if out, rows, h, err := pOv.WriteMemoryDirectPGv3(ctx, prefix, []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, nil, nil); err != nil || h || rows != 0 || !bytes.Equal(out, prefix) {
+		t.Fatalf("overflow fallback: h=%v rows=%d err=%v out=%q", h, rows, err, out)
+	}
+
+	// Warm 0 allocs/op on both binary CompileWireBinary and text appendRow paths.
+	dst := make([]byte, 0, n*64)
+	for _, tc := range []struct {
+		name string
+		sql  string
+		fmts []int16
+	}{
+		{"Bin_FilteredProj", "SELECT id, qty * price, (qty + bonus) * 2 FROM mp WHERE grp >= 2 AND grp <= 6", []int16{1}},
+		{"Txt_FilteredProj", "SELECT id, qty * price, qty + bonus FROM mp WHERE grp >= 2 AND grp <= 6", []int16{0}},
+	} {
+		p := runtimePrepare(t, s, tc.sql)
+		for range 4 {
+			if _, _, h, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], i8x3, tc.fmts, nil, nil); err != nil || !h {
+				_ = p.Close()
+				t.Fatalf("warmup %s: h=%v err=%v", tc.name, h, err)
+			}
+		}
+		if allocs := testing.AllocsPerRun(20, func() {
+			var h bool
+			var werr error
+			dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], i8x3, tc.fmts, nil, nil)
+			if werr != nil || !h {
+				t.Fatalf("%s: h=%v err=%v", tc.name, h, werr)
+			}
+		}); allocs != 0 {
+			_ = p.Close()
+			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+		}
+		_ = p.Close()
+	}
+}
+
+func BenchmarkMemoryDirectProjectJIT(b *testing.B) {
+	ctx := b.Context()
+	s := NewMemorySession()
+	b.Cleanup(func() { _ = s.Close() })
+	columnExec(b, s, "CREATE TABLE mpb(id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, qty BIGINT NOT NULL, price BIGINT NOT NULL, bonus BIGINT NOT NULL)")
+	const n = 50_000
+	ids := make([]int64, n)
+	grps := make([]int64, n)
+	qtys := make([]int64, n)
+	prices := make([]int64, n)
+	bonuses := make([]int64, n)
+	for i := range n {
+		ids[i] = int64(i + 1)
+		grps[i] = int64(i % 16)
+		qtys[i] = int64((i % 25) + 1)
+		prices[i] = int64((i%100)*10 + 50)
+		bonuses[i] = int64((i % 7) - 3)
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "mpb", []string{"id", "grp", "qty", "price", "bonus"})
+	if err != nil || !ok {
+		b.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids),
+		makeCopyIntBatch(grps),
+		makeCopyIntBatch(qtys),
+		makeCopyIntBatch(prices),
+		makeCopyIntBatch(bonuses),
+	}, n); err != nil {
+		bw.Close()
+		b.Fatalf("WriteBatch: %v", err)
+	}
+	bw.Close()
+
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	fmts := []int16{1}
+	q := "SELECT id, qty * price, qty + bonus FROM mpb WHERE grp >= 4 AND grp <= 11"
+	p := runtimePrepare(b, s, q)
+	b.Cleanup(func() { _ = p.Close() })
+	dst := make([]byte, 0, n*48)
+
+	b.Run("WriteMemoryDirectPGv3", func(b *testing.B) {
+		if _, _, h, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], oids, fmts, nil, nil); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], oids, fmts, nil, nil)
+			if werr != nil || !h {
+				b.Fatalf("exec: h=%v err=%v", h, werr)
+			}
+		}
+	})
+	b.Run("QueryScan", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _ = encodeStandardQueryPGv3(b, p, oids, fmts, nil)
+		}
+	})
+}

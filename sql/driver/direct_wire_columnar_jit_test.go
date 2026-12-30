@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibecodec/columnbatch"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
@@ -336,6 +338,12 @@ func encodeQueryAnyRef(tb testing.TB, sess *Session, q string, oids []int32, fmt
 			case pgDirectOIDText:
 				s, _ := cell.Text()
 				out, _ = appendPGDirectText(out, []byte(s), oid, fc)
+			case pgDirectOIDBool:
+				b, _ := cell.Bool()
+				out, _ = appendPGDirectBool(out, b, oid, fc)
+			case pgDirectOIDNumeric:
+				s := cell.JSON()
+				out, _ = pgv3enc.AppendBytes(out, s), true
 			}
 		}
 		out = pgv3enc.FinishDataRow(out, rs)
@@ -1798,6 +1806,679 @@ func BenchmarkDurableColumnarDirectGroupBy(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				_, _ = encodeQueryAnyRef(b, sess, tc.sql, tc.oids, fmts)
+			}
+		})
+		p.Close()
+	}
+}
+
+func TestDurableColumnarDictGroupByParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	db, sess := setupColumnarWave9BOrdersDB(t, 1200, false, true)
+	defer db.Close()
+	defer sess.Close()
+
+	cases := []struct {
+		name           string
+		sql            string
+		oids           []int32
+		fmts           []int16
+		args           []any
+		orderSensitive bool
+	}{
+		{
+			name:           "1Col_Str_Dense_OrderByKey",
+			sql:            `SELECT status, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b GROUP BY status ORDER BY status ASC`,
+			oids:           []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8},
+			fmts:           binFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "1Col_Str_Dense_OrderBySumDescLimit",
+			sql:            `SELECT status, COUNT(*), SUM(price * qty) FROM orders9b WHERE qty > 3 GROUP BY status ORDER BY 3 DESC LIMIT 3`,
+			oids:           []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDFloat8},
+			fmts:           txtFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "2Col_StrStr_Hash",
+			sql:            `SELECT status, note, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE note LIKE 'p%' OR status = 'paid' GROUP BY status, note ORDER BY status ASC, note ASC`,
+			oids:           []int32{pgDirectOIDText, pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8},
+			fmts:           binFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "2Col_StrInt_Mixed_Text",
+			sql:            `SELECT status, region, COUNT(*), SUM(qty) FROM orders9b WHERE qty >= 5 GROUP BY status, region ORDER BY status ASC, region ASC LIMIT 12`,
+			oids:           []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8},
+			fmts:           txtFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "2Col_IntStr_Mixed_Bin",
+			sql:            `SELECT region, status, COUNT(*), SUM(price * qty) FROM orders9b WHERE status = $1 AND price * qty > 50 GROUP BY region, status ORDER BY 4 DESC LIMIT 10`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDFloat8},
+			fmts:           binFmt,
+			args:           []any{"paid"},
+			orderSensitive: true,
+		},
+		{
+			name:           "1Col_Str_Unordered_NoAgg",
+			sql:            `SELECT status FROM orders9b GROUP BY status`,
+			oids:           []int32{pgDirectOIDText},
+			fmts:           txtFmt,
+			orderSensitive: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, tc.args, tc.orderSensitive)
+			p.Close()
+		})
+	}
+
+	// Verify 1-col dict GROUP BY takes the dense SinkGroupMultiAgg path.
+	pDense, err := sess.Prepare(ctx, `SELECT status, COUNT(*), SUM(qty) FROM orders9b GROUP BY status ORDER BY status ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 0, 16384)
+	if _, _, h, err := pDense.WriteDirectPGv3(ctx, buf[:0], []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8}, binFmt, nil, nil); err != nil || !h {
+		pDense.Close()
+		t.Fatalf("dense warmup: h=%v err=%v", h, err)
+	}
+	if sc := pDense.statement.directColumnarScan(); sc == nil || sc.groupBy == nil || sc.groupBy.denseProg == nil {
+		pDense.Close()
+		t.Fatal("expected denseProg to be compiled for 1-col dict GROUP BY")
+	}
+	pDense.Close()
+
+	allocCases := []struct {
+		name string
+		sql  string
+		oids []int32
+		fmts []int16
+	}{
+		{"1ColStr_Dense_Bin", `SELECT status, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE qty > 3 GROUP BY status ORDER BY 4 DESC LIMIT 10`, []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}, binFmt},
+		{"2ColStrStr_Hash_Txt", `SELECT status, note, COUNT(*), SUM(qty) FROM orders9b WHERE status != 'refunded' GROUP BY status, note ORDER BY status ASC, note ASC`, []int32{pgDirectOIDText, pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8}, txtFmt},
+		{"2ColStrInt_Mixed_Bin", `SELECT status, region, COUNT(*), SUM(price * qty) FROM orders9b WHERE price * qty > 50 GROUP BY status, region ORDER BY 4 DESC LIMIT 10`, []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}, binFmt},
+	}
+	for _, tc := range allocCases {
+		p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, nil, true)
+		if allocs := testing.AllocsPerRun(50, func() {
+			var h bool
+			var err error
+			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+			if err != nil || !h {
+				t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+			}
+		}); allocs != 0 {
+			p.Close()
+			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+		}
+		p.Close()
+	}
+
+	// Fallback: NULL string group key must return handled=false cleanly.
+	dbN, sessN := setupColumnarWave9BOrdersDB(t, 300, true, false)
+	defer dbN.Close()
+	defer sessN.Close()
+	pNull, err := sessN.Prepare(ctx, `SELECT status, COUNT(*) FROM orders9b GROUP BY status`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, h, err := pNull.WriteDirectPGv3(ctx, buf[:0], []int32{pgDirectOIDText, pgDirectOIDInt8}, txtFmt, nil, nil); err != nil || h {
+		pNull.Close()
+		t.Fatalf("NULL dict key fallback: want h=false err=nil, got h=%v err=%v", h, err)
+	}
+	pNull.Close()
+
+	// Fallback: > 65536 distinct string keys must return handled=false cleanly.
+	dbH, err := Open(filepath.Join(t.TempDir(), "dict_hi.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbH.Close()
+	sessH, err := dbH.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessH.Close()
+	if _, err := sessH.Exec(ctx, `CREATE TABLE dhi (id BIGINT PRIMARY KEY, s TEXT) USING columnar`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessH.Exec(ctx, `INSERT INTO dhi (id, s) VALUES (0, 'init')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessH.Exec(ctx, `DELETE FROM dhi WHERE id = 0`); err != nil {
+		t.Fatal(err)
+	}
+	dbHCore := sessH.conn.db
+	dbHCore.mu.RLock()
+	tblH := dbHCore.tables.get("dhi")
+	dbHCore.mu.RUnlock()
+	const nHi = directGroupDictMaxDistinct + 1
+	const batchChunk = 4096
+	bHi := columnbatch.GetBatch()
+	for start := 0; start < nHi; start += batchChunk {
+		end := min(start+batchChunk, nHi)
+		count := end - start
+		keys := make([][]byte, count)
+		bHi.ResetSchema(
+			columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64},
+			columnbatch.ColSpec{Name: "s", Type: columnbatch.TypeBytes},
+		)
+		for j := range count {
+			i := start + j
+			var kb [8]byte
+			binary.BigEndian.PutUint64(kb[:], uint64(i+1))
+			keys[j] = append([]byte(nil), kb[:]...)
+			bHi.Cols[0].AppendInt64(int64(i + 1))
+			bHi.Cols[1].AppendString(fmt.Sprintf("v%06d", i))
+		}
+		bHi.Rows = count
+		if err := tblH.collection.PutColumnarBatch(keys, bHi); err != nil {
+			columnbatch.PutBatch(bHi)
+			t.Fatal(err)
+		}
+	}
+	columnbatch.PutBatch(bHi)
+	pHi, err := sessH.Prepare(ctx, `SELECT s, COUNT(*) FROM dhi GROUP BY s`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, h, err := pHi.WriteDirectPGv3(ctx, buf[:0], []int32{pgDirectOIDText, pgDirectOIDInt8}, txtFmt, nil, nil); err != nil || h {
+		pHi.Close()
+		t.Fatalf(">65536 dict fallback: want h=false err=nil, got h=%v err=%v", h, err)
+	}
+	pHi.Close()
+}
+
+func setupBoolDecimalDB(tb testing.TB, rows int, nullable bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "bool_dec.vdb"))
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatalf("session: %v", err)
+	}
+	ddl := `CREATE TABLE bd (
+		id BIGINT PRIMARY KEY,
+		grp BIGINT,
+		is_active BOOLEAN,
+		amount NUMERIC(12, 2)
+	)`
+	if _, err := sess.Exec(ctx, ddl+` USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("create columnar: %v", err)
+	}
+	if _, err := sess.Exec(ctx, `INSERT INTO bd (id, grp, is_active, amount) VALUES (0, 0, true, 0.00)`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("materialize columnar: %v", err)
+	}
+	if _, err := sess.Exec(ctx, `DELETE FROM bd WHERE id = 0`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("clear columnar: %v", err)
+	}
+	if _, err := sess.Exec(ctx, strings.Replace(ddl, "bd", "bd_ref", 1)); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("create ref: %v", err)
+	}
+
+	// Reconfigure bd's physical VCSB schema to TypeDecimal(scale=2) so we exercise
+	// real durable VCSB TypeDecimal + TypeBool blocks directly.
+	core := sess.conn.db
+	core.mu.Lock()
+	tbl := core.tables.get("bd")
+	tbl.columnarCols[3].Type = columnbatch.TypeDecimal
+	tbl.columnarCols[3].Scale = 2
+	tbl.columnarSchema.Types[3] = columnbatch.TypeDecimal
+	core.mu.Unlock()
+
+	const chunk = 64
+	const batchMax = 4096
+	batch := columnbatch.GetBatch()
+	var keys [][]byte
+	var refBuf bytes.Buffer
+	flushBatch := func() error {
+		if batch.Rows == 0 {
+			return nil
+		}
+		if err := tbl.collection.PutColumnarBatch(keys, batch); err != nil {
+			return err
+		}
+		keys = keys[:0]
+		batch.ResetSchema(
+			columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64},
+			columnbatch.ColSpec{Name: "grp", Type: columnbatch.TypeInt64},
+			columnbatch.ColSpec{Name: "is_active", Type: columnbatch.TypeBool},
+			columnbatch.ColSpec{Name: "amount", Type: columnbatch.TypeDecimal, Scale: 2},
+		)
+		return nil
+	}
+	batch.ResetSchema(
+		columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64},
+		columnbatch.ColSpec{Name: "grp", Type: columnbatch.TypeInt64},
+		columnbatch.ColSpec{Name: "is_active", Type: columnbatch.TypeBool},
+		columnbatch.ColSpec{Name: "amount", Type: columnbatch.TypeDecimal, Scale: 2},
+	)
+	for start := 0; start < rows; start += chunk {
+		end := min(start+chunk, rows)
+		refBuf.Reset()
+		refBuf.WriteString(`INSERT INTO bd_ref (id, grp, is_active, amount) VALUES `)
+		for i := start; i < end; i++ {
+			if batch.Rows >= batchMax {
+				if err := flushBatch(); err != nil {
+					columnbatch.PutBatch(batch)
+					_ = sess.Close()
+					_ = db.Close()
+					tb.Fatalf("PutColumnarBatch: %v", err)
+				}
+			}
+			id := int64(i + 1)
+			grp := id % 6
+			active := id%3 != 0
+			activeNull := nullable && id%7 == 0
+			amtNull := nullable && id%11 == 0
+			amt := int64(((id*37)%10000 - 2500)) // cents: -25.00 .. +74.99
+			switch id {
+			case 1:
+				amt = 0 // 0.00
+			case 2:
+				amt = -5 // -0.05
+			case 3:
+				amt = 5 // 0.05
+			case 4:
+				amt = 1000 // 10.00
+			}
+			if i > start {
+				refBuf.WriteByte(',')
+			}
+			var kb [8]byte
+			binary.BigEndian.PutUint64(kb[:], uint64(id))
+			keys = append(keys, append([]byte(nil), kb[:]...))
+			batch.Cols[0].AppendInt64(id)
+			batch.Cols[1].AppendInt64(grp)
+			if activeNull {
+				batch.Cols[2].AppendNull()
+			} else {
+				batch.Cols[2].AppendBool(active)
+			}
+			if amtNull {
+				batch.Cols[3].AppendNull()
+			} else {
+				batch.Cols[3].AppendDecimal(amt)
+			}
+			batch.Rows++
+			actSQL := "false"
+			if activeNull {
+				actSQL = "NULL"
+			} else if active {
+				actSQL = "true"
+			}
+			amtSQL := "NULL"
+			if !amtNull {
+				amtSQL = string(appendScaledInt64Exact(nil, amt, 2))
+			}
+			fmt.Fprintf(&refBuf, "(%d, %d, %s, %s)", id, grp, actSQL, amtSQL)
+		}
+		if _, err := sess.Exec(ctx, refBuf.String()); err != nil {
+			columnbatch.PutBatch(batch)
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("insert ref: %v", err)
+		}
+	}
+	if err := flushBatch(); err != nil {
+		columnbatch.PutBatch(batch)
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("PutColumnarBatch final: %v", err)
+	}
+	columnbatch.PutBatch(batch)
+	return db, sess
+}
+
+func TestDurableColumnarBoolAndDecimalParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupBoolDecimalDB(t, 600, nullable)
+			defer db.Close()
+			defer sess.Close()
+
+			cases := []struct {
+				name           string
+				sql            string
+				oids           []int32
+				fmts           []int16
+				args           []any
+				orderSensitive bool
+			}{
+				{
+					name:           "BoolEqTrue_Txt",
+					sql:            `SELECT id, is_active FROM bd WHERE is_active = true`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDBool},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "BoolEqFalse_Bin",
+					sql:            `SELECT id, is_active FROM bd WHERE is_active = false`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDBool},
+					fmts:           binFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "BoolNeTrue",
+					sql:            `SELECT id, is_active FROM bd WHERE is_active != true`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDBool},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "BoolIsNull",
+					sql:            `SELECT id, grp FROM bd WHERE is_active IS NULL`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8},
+					fmts:           binFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "BoolIsNotNull",
+					sql:            `SELECT id, is_active FROM bd WHERE is_active IS NOT NULL LIMIT 30`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDBool},
+					fmts:           binFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecSelectText",
+					sql:            `SELECT id, amount FROM bd LIMIT 40`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecWhereGt",
+					sql:            `SELECT id, amount FROM bd WHERE amount > 10.25`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecWhereNegFrac",
+					sql:            `SELECT id, amount FROM bd WHERE amount = -0.05`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecWhereTrailingZero",
+					sql:            `SELECT id, amount FROM bd WHERE amount = 10.000`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecWhereBetween",
+					sql:            `SELECT id, amount FROM bd WHERE amount BETWEEN -0.05 AND 10.00`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecWhereParamStr",
+					sql:            `SELECT id, amount FROM bd WHERE amount >= $1 AND is_active = true`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					args:           []any{"25.50"},
+					orderSensitive: true,
+				},
+				{
+					name:           "DecIsNull",
+					sql:            `SELECT id, grp FROM bd WHERE amount IS NULL`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8},
+					fmts:           binFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecMultiAgg",
+					sql:            `SELECT COUNT(*), COUNT(amount), SUM(amount), MIN(amount), MAX(amount) FROM bd WHERE is_active = true`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDNumeric, pgDirectOIDNumeric, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+				{
+					name:           "DecGroupByGrp",
+					sql:            `SELECT grp, COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM bd GROUP BY grp ORDER BY grp ASC`,
+					oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDNumeric, pgDirectOIDNumeric, pgDirectOIDNumeric},
+					fmts:           txtFmt,
+					orderSensitive: true,
+				},
+			}
+			if !nullable {
+				cases = append(cases,
+					struct {
+						name           string
+						sql            string
+						oids           []int32
+						fmts           []int16
+						args           []any
+						orderSensitive bool
+					}{
+						name:           "BoolGroupByDense",
+						sql:            `SELECT is_active, COUNT(*), SUM(grp) FROM bd GROUP BY is_active ORDER BY is_active ASC`,
+						oids:           []int32{pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDInt8},
+						fmts:           binFmt,
+						orderSensitive: true,
+					},
+					struct {
+						name           string
+						sql            string
+						oids           []int32
+						fmts           []int16
+						args           []any
+						orderSensitive bool
+					}{
+						name:           "DecTopK",
+						sql:            `SELECT id, amount FROM bd WHERE is_active = true ORDER BY amount DESC LIMIT 10`,
+						oids:           []int32{pgDirectOIDInt8, pgDirectOIDNumeric},
+						fmts:           txtFmt,
+						orderSensitive: true,
+					},
+					struct {
+						name           string
+						sql            string
+						oids           []int32
+						fmts           []int16
+						args           []any
+						orderSensitive bool
+					}{
+						name:           "DecGroupByKey",
+						sql:            `SELECT amount, COUNT(*) FROM bd GROUP BY amount ORDER BY amount ASC LIMIT 12`,
+						oids:           []int32{pgDirectOIDNumeric, pgDirectOIDInt8},
+						fmts:           txtFmt,
+						orderSensitive: true,
+					},
+				)
+			}
+
+			buf := make([]byte, 0, 16384)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					p, err := sess.Prepare(ctx, tc.sql)
+					if err != nil {
+						t.Fatalf("Prepare(%s): %v", tc.sql, err)
+					}
+					defer p.Close()
+					refSQL := strings.ReplaceAll(tc.sql, "FROM bd", "FROM bd_ref")
+					want, wantRows := encodeQueryAnyRef(t, sess, refSQL, tc.oids, tc.fmts, tc.args...)
+					var gotRows int64
+					var h bool
+					buf, gotRows, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, tc.args, nil)
+					if err != nil || !h || gotRows != wantRows {
+						t.Fatalf("WriteDirectPGv3(%s): h=%v rows=%d want=%d err=%v", tc.sql, h, gotRows, wantRows, err)
+					}
+					if tc.orderSensitive {
+						if !bytes.Equal(buf, want) {
+							t.Fatalf("byte mismatch for %s:\n got=%q\nwant=%q", tc.sql, string(buf), string(want))
+						}
+					}
+				})
+			}
+
+			// Fallback checks: binary OID 1700, excess fractional digit 10.004, AVG(decimal).
+			for _, fb := range []struct {
+				name string
+				sql  string
+				oids []int32
+				fmts []int16
+			}{
+				{"BinOID1700", `SELECT id, amount FROM bd LIMIT 5`, []int32{pgDirectOIDInt8, pgDirectOIDNumeric}, binFmt},
+				{"ExcessFracDigit", `SELECT id, amount FROM bd WHERE amount > 10.004`, []int32{pgDirectOIDInt8, pgDirectOIDNumeric}, txtFmt},
+				{"AvgDecimal", `SELECT AVG(amount) FROM bd`, []int32{pgDirectOIDNumeric}, txtFmt},
+			} {
+				p, err := sess.Prepare(ctx, fb.sql)
+				if err != nil {
+					t.Fatalf("Prepare fallback %s: %v", fb.name, err)
+				}
+				if _, _, h, err := p.WriteDirectPGv3(ctx, buf[:0], fb.oids, fb.fmts, nil, nil); err != nil || h {
+					p.Close()
+					t.Fatalf("fallback %s: want h=false err=nil, got h=%v err=%v", fb.name, h, err)
+				}
+				p.Close()
+			}
+
+			// Warm 0 allocs/op on bool + decimal queries.
+			if !nullable {
+				pWarm, err := sess.Prepare(ctx, `SELECT grp, COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM bd WHERE is_active = true AND amount > 10.25 GROUP BY grp ORDER BY grp ASC`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pWarm.Close()
+				oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDNumeric, pgDirectOIDNumeric, pgDirectOIDNumeric}
+				if _, _, h, err := pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil); err != nil || !h {
+					t.Fatalf("bool+dec warm: h=%v err=%v", h, err)
+				}
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("bool+dec alloc: h=%v err=%v", h, werr)
+					}
+				}); allocs != 0 {
+					t.Fatalf("bool+dec warm allocs = %.2f, want 0", allocs)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDurableColumnarDirectDictGroupBy(b *testing.B) {
+	ctx := b.Context()
+	db, sess := setupColumnarWave9BOrdersDB(b, 50_000, false, false)
+	defer db.Close()
+	defer sess.Close()
+	fmts := []int16{1}
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"1ColStr_Dense", `SELECT status, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE qty > 3 GROUP BY status ORDER BY 4 DESC`, []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}},
+		{"2ColStrStr_Hash", `SELECT status, note, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b GROUP BY status, note ORDER BY 5 DESC LIMIT 10`, []int32{pgDirectOIDText, pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}},
+		{"2ColStrInt_Mixed", `SELECT status, region, COUNT(*), SUM(price * qty) FROM orders9b WHERE qty > 2 GROUP BY status, region ORDER BY 4 DESC LIMIT 10`, []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}},
+	}
+	work := make([]byte, 0, 16384)
+	for _, tc := range cases {
+		p, err := sess.Prepare(ctx, tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name+"/WriteDirectPGv3", func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], tc.oids, fmts, nil, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], tc.oids, fmts, nil, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(tc.name+"/QueryScan", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _ = encodeQueryAnyRef(b, sess, tc.sql, tc.oids, fmts)
+			}
+		})
+		p.Close()
+	}
+}
+
+func BenchmarkDurableColumnarBoolDecimalJIT(b *testing.B) {
+	ctx := b.Context()
+	db, sess := setupBoolDecimalDB(b, 50_000, false)
+	defer db.Close()
+	defer sess.Close()
+	txtFmt := []int16{0}
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"BoolDec_GroupBy", `SELECT grp, COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM bd WHERE is_active = true AND amount > 10.25 GROUP BY grp ORDER BY grp ASC`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDNumeric, pgDirectOIDNumeric, pgDirectOIDNumeric}},
+		{"Bool_GroupByDense", `SELECT is_active, COUNT(*), SUM(grp) FROM bd GROUP BY is_active ORDER BY is_active ASC`, []int32{pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDInt8}},
+		{"Dec_TopK10", `SELECT id, amount FROM bd WHERE is_active = true ORDER BY amount DESC LIMIT 10`, []int32{pgDirectOIDInt8, pgDirectOIDNumeric}},
+	}
+	work := make([]byte, 0, 16384)
+	for _, tc := range cases {
+		p, err := sess.Prepare(ctx, tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name+"/WriteDirectPGv3", func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], tc.oids, txtFmt, nil, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], tc.oids, txtFmt, nil, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(tc.name+"/QueryScan", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _ = encodeQueryAnyRef(b, sess, tc.sql, tc.oids, txtFmt)
 			}
 		})
 		p.Close()

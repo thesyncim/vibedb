@@ -1,9 +1,12 @@
 package driver
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -16,10 +19,15 @@ import (
 
 // directColumnarMaxCachedRows caps per-statement cached VCSB columns so huge
 // analytical tables stay on the streaming executor.
-const directColumnarMaxCachedRows = 262144
+const (
+	directColumnarMaxCachedRows = 262144
+	directGroupDictMaxDistinct  = 65536
+	pgDirectOIDNumeric          = int32(1700)
+)
 
 type directColumnarCol struct {
 	typ           columnbatch.ColType
+	scale         int8
 	hasNulls      bool
 	hasNaN        bool
 	hasInf        bool
@@ -32,15 +40,22 @@ type directColumnarCol struct {
 	ints          []int64
 	floats        []float64
 	bools         []uint64
+	boolIntsBuilt bool
+	boolInts      []int64
 	byteOff       []uint32
 	byteLen       []uint32
 	strViewsBuilt bool
 	strViews      []exprjit.StringView16
 	strArena      exprjit.StringArena
+	dictBuilt     bool
+	dictTooHigh   bool
+	dictCodes     []int64
+	dictViews     []exprjit.StringView16
 }
 
 func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.typ = typ
+	c.scale = 0
 	c.hasNulls = false
 	c.hasNaN = false
 	c.hasInf = false
@@ -53,11 +68,156 @@ func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.ints = c.ints[:0]
 	c.floats = c.floats[:0]
 	c.bools = c.bools[:0]
+	c.boolIntsBuilt = false
+	c.boolInts = c.boolInts[:0]
 	c.byteOff = c.byteOff[:0]
 	c.byteLen = c.byteLen[:0]
 	c.strViewsBuilt = false
 	c.strViews = c.strViews[:0]
 	c.strArena.Reset()
+	c.dictBuilt = false
+	c.dictTooHigh = false
+	c.dictCodes = c.dictCodes[:0]
+	c.dictViews = c.dictViews[:0]
+}
+
+func (c *directColumnarCol) ensureBoolInts(rows int) bool {
+	if c.typ != columnbatch.TypeBool {
+		return false
+	}
+	if c.boolIntsBuilt {
+		return true
+	}
+	if cap(c.boolInts) < rows {
+		c.boolInts = make([]int64, rows)
+	} else {
+		c.boolInts = c.boolInts[:rows]
+	}
+	for r := range rows {
+		w := r >> 6
+		var b int64
+		if w < len(c.bools) {
+			b = int64((c.bools[w] >> uint(r&63)) & 1)
+		}
+		c.boolInts[r] = b
+	}
+	c.boolIntsBuilt = true
+	return true
+}
+
+func strView16Bytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.StringView16MaxInline]byte) []byte {
+	n := int(sv.Len)
+	if n > exprjit.StringView16MaxInline {
+		off := int(sv.Tail)
+		return arena[off : off+n]
+	}
+	if n > 0 {
+		buf[0] = byte(sv.Prefix >> 24)
+	}
+	if n > 1 {
+		buf[1] = byte(sv.Prefix >> 16)
+	}
+	if n > 2 {
+		buf[2] = byte(sv.Prefix >> 8)
+	}
+	if n > 3 {
+		buf[3] = byte(sv.Prefix)
+	}
+	for i := 4; i < n; i++ {
+		buf[i] = byte(sv.Tail >> uint((11-i)*8))
+	}
+	return buf[:n]
+}
+
+func compareStrView16(a, b exprjit.StringView16, arena []byte) int {
+	if a.Prefix != b.Prefix {
+		return cmp.Compare(a.Prefix, b.Prefix)
+	}
+	if a.Len <= exprjit.StringView16MaxInline && b.Len <= exprjit.StringView16MaxInline {
+		if a.Tail != b.Tail {
+			return cmp.Compare(a.Tail, b.Tail)
+		}
+		return cmp.Compare(a.Len, b.Len)
+	}
+	var bufA, bufB [exprjit.StringView16MaxInline]byte
+	return bytes.Compare(strView16Bytes(a, arena, &bufA), strView16Bytes(b, arena, &bufB))
+}
+
+func (c *directColumnarCol) ensureGroupDict(arena []byte, rows int) ([]int64, []exprjit.StringView16, bool) {
+	if c.typ != columnbatch.TypeBytes || c.hasNulls || rows <= 0 {
+		return nil, nil, false
+	}
+	if c.dictBuilt {
+		if c.dictTooHigh {
+			return nil, nil, false
+		}
+		return c.dictCodes[:rows], c.dictViews, true
+	}
+	if !c.ensureStrViews(arena, rows) {
+		c.dictBuilt = true
+		c.dictTooHigh = true
+		return nil, nil, false
+	}
+	c.dictBuilt = true
+	if cap(c.dictCodes) < rows {
+		c.dictCodes = make([]int64, rows)
+	} else {
+		c.dictCodes = c.dictCodes[:rows]
+	}
+	c.dictViews = c.dictViews[:0]
+	var inlineMap map[exprjit.StringView16]int64
+	var oolMap map[string]int64
+	viewArena := c.strArena.Bytes()
+	arenaLen := uint64(len(viewArena))
+	for r, sv := range c.strViews[:rows] {
+		if sv.Len <= exprjit.StringView16MaxInline {
+			if inlineMap == nil {
+				inlineMap = make(map[exprjit.StringView16]int64, min(rows, 64))
+			}
+			if code, ok := inlineMap[sv]; ok {
+				c.dictCodes[r] = code
+				continue
+			}
+			if len(c.dictViews) >= directGroupDictMaxDistinct {
+				c.dictTooHigh = true
+				c.dictCodes = c.dictCodes[:0]
+				c.dictViews = c.dictViews[:0]
+				return nil, nil, false
+			}
+			code := int64(len(c.dictViews))
+			inlineMap[sv] = code
+			c.dictViews = append(c.dictViews, sv)
+			c.dictCodes[r] = code
+			continue
+		}
+		if oolMap == nil {
+			oolMap = make(map[string]int64, min(rows, 64))
+		}
+		off := uint64(sv.Tail)
+		end := off + uint64(sv.Len)
+		if end > arenaLen {
+			c.dictTooHigh = true
+			c.dictCodes = c.dictCodes[:0]
+			c.dictViews = c.dictViews[:0]
+			return nil, nil, false
+		}
+		raw := viewArena[off:end]
+		if code, ok := oolMap[string(raw)]; ok {
+			c.dictCodes[r] = code
+			continue
+		}
+		if len(c.dictViews) >= directGroupDictMaxDistinct {
+			c.dictTooHigh = true
+			c.dictCodes = c.dictCodes[:0]
+			c.dictViews = c.dictViews[:0]
+			return nil, nil, false
+		}
+		code := int64(len(c.dictViews))
+		oolMap[string(raw)] = code
+		c.dictViews = append(c.dictViews, sv)
+		c.dictCodes[r] = code
+	}
+	return c.dictCodes[:rows], c.dictViews, true
 }
 
 func (c *directColumnarCol) ensureStrViews(arena []byte, rows int) bool {
@@ -134,7 +294,7 @@ func (c *directColumnarCache) outCol(i int) *directColumnarCol {
 
 func isDirectColumnarTypeSupported(t columnbatch.ColType) bool {
 	switch t {
-	case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBool, columnbatch.TypeBytes:
+	case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBool, columnbatch.TypeBytes, columnbatch.TypeDecimal:
 		return true
 	default:
 		return false
@@ -330,7 +490,13 @@ func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Colum
 		}
 	}
 	switch dst.typ {
-	case columnbatch.TypeInt64:
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		if dst.typ == columnbatch.TypeDecimal {
+			if rowBase > 0 && dst.scale != src.Scale {
+				return false
+			}
+			dst.scale = src.Scale
+		}
 		vals := src.I64[:n]
 		dst.ints = append(dst.ints, vals...)
 		hasNulls := src.HasNulls()
@@ -621,6 +787,38 @@ func (c *directColumnarCache) tryEncodeWireBinary(
 	return out[:start+written], int64(nRows), true
 }
 
+func appendScaledInt64Exact(dst []byte, v int64, scale int) []byte {
+	if scale <= 0 {
+		return strconv.AppendInt(dst, v, 10)
+	}
+	u := uint64(v)
+	if v < 0 {
+		u = 0 - u
+		dst = append(dst, '-')
+	}
+	var digits [24]byte
+	s := strconv.AppendUint(digits[:0], u, 10)
+	if len(s) <= scale {
+		dst = append(dst, '0', '.')
+		for range scale - len(s) {
+			dst = append(dst, '0')
+		}
+		return append(dst, s...)
+	}
+	split := len(s) - scale
+	dst = append(dst, s[:split]...)
+	dst = append(dst, '.')
+	return append(dst, s[split:]...)
+}
+
+func appendPGDirectDecimal(dst []byte, v int64, scale int8, oid int32, format int16) ([]byte, bool) {
+	if format != 0 || oid != pgDirectOIDNumeric {
+		return dst, false
+	}
+	var buf [48]byte
+	return pgv3enc.AppendBytes(dst, appendScaledInt64Exact(buf[:0], v, int(scale))), true
+}
+
 func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, formats []int16) ([]byte, bool) {
 	width := len(oids)
 	out, rowStart := pgv3enc.BeginDataRow(dst, uint16(width))
@@ -639,6 +837,8 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 			} else {
 				out, ok = appendPGDirectInt64(out, col.ints[row], oids[i], fmtCode)
 			}
+		case columnbatch.TypeDecimal:
+			out, ok = appendPGDirectDecimal(out, col.ints[row], col.scale, oids[i], fmtCode)
 		case columnbatch.TypeFloat64:
 			out, ok = appendPGDirectFloat64(out, col.floats[row], oids[i], fmtCode)
 		case columnbatch.TypeBool:

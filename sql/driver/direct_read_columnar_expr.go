@@ -66,9 +66,18 @@ type durableProjPlan struct {
 }
 
 type durableMultiAggCol struct {
-	agg     sqlast.AggKind
-	isStar  bool
-	isFloat bool
+	agg       sqlast.AggKind
+	isStar    bool
+	isFloat   bool
+	isDecimal bool
+	colPos    int // physical col index during build, remapped to cc.cols index after sort
+}
+
+type durableDecimalBind struct {
+	slot    uint8
+	colPos  int // physical col index during build, remapped to cc.cols index after sort
+	argIdx  int // -1 for literal
+	litText string
 }
 
 type durableStrTargetBind struct {
@@ -83,6 +92,7 @@ type durableMultiAggPlan struct {
 	cols       []int // exprCol -> index in cc.cols
 	floatCols  []int // indices in cc.cols needing NaN/Inf check
 	params     []durableParamBind
+	decs       []durableDecimalBind
 	strCols    []int // strViewCol -> index in cc.cols
 	strTgts    []durableStrTargetBind
 	bounds     []durableBoundNode
@@ -99,6 +109,7 @@ type durableWhereBuilder struct {
 	exprPhys   []int
 	floatPhys  []int
 	params     []durableParamBind
+	decs       []durableDecimalBind
 	strPhys    []int
 	strTgts    []durableStrTargetBind
 	bounds     []durableBoundNode
@@ -365,6 +376,14 @@ func (b *durableWhereBuilder) recordFloatPhys(phys int) {
 }
 
 func (b *durableWhereBuilder) colNodeWithBound(path *sqlast.PathExpr) (int32, int, columnbatch.ColType, bool) {
+	return b.colNodeWithBoundKind(path, false)
+}
+
+func (b *durableWhereBuilder) groupColNode(path *sqlast.PathExpr) (int32, int, columnbatch.ColType, bool) {
+	return b.colNodeWithBoundKind(path, true)
+}
+
+func (b *durableWhereBuilder) colNodeWithBoundKind(path *sqlast.PathExpr, allowBytes bool) (int32, int, columnbatch.ColType, bool) {
 	name, ok := directColumn(path)
 	if !ok {
 		return -1, -1, 0, false
@@ -374,7 +393,13 @@ func (b *durableWhereBuilder) colNodeWithBound(path *sqlast.PathExpr) (int32, in
 		return -1, -1, 0, false
 	}
 	typ := b.cSchema.Types[phys]
-	if typ != columnbatch.TypeInt64 && typ != columnbatch.TypeFloat64 {
+	switch typ {
+	case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBool, columnbatch.TypeDecimal:
+	case columnbatch.TypeBytes:
+		if !allowBytes {
+			return -1, -1, 0, false
+		}
+	default:
 		return -1, -1, 0, false
 	}
 	if typ == columnbatch.TypeFloat64 {
@@ -403,6 +428,72 @@ func (b *durableWhereBuilder) colNodeWithBound(path *sqlast.PathExpr) (int32, in
 	}
 	bi, ok := b.pushBound(durableBoundNode{kind: bk, colPos: phys})
 	return ni, bi, typ, ok
+}
+
+func (b *durableWhereBuilder) colNodeWithPhys(path *sqlast.PathExpr) (int32, int, int, columnbatch.ColType, bool) {
+	ni, bi, typ, ok := b.colNodeWithBoundKind(path, false)
+	if !ok {
+		return -1, -1, -1, 0, false
+	}
+	phys := b.bounds[bi].colPos
+	return ni, bi, phys, typ, true
+}
+
+func (b *durableWhereBuilder) bindDecimalOperand(op *sqlast.Operand, colPhys int) (int32, bool) {
+	if b.nParam >= exprjit.MaxParams {
+		return -1, false
+	}
+	var db durableDecimalBind
+	db.colPos = colPhys
+	switch op.Kind {
+	case sqlast.OperandNumber:
+		db.argIdx = -1
+		db.litText = op.Text
+	case sqlast.OperandParam:
+		argIdx, ok := resolveDirectParamIdx(b.s, op.Ordinal)
+		if !ok {
+			return -1, false
+		}
+		db.argIdx = argIdx
+	default:
+		return -1, false
+	}
+	sl := b.nParam
+	b.nParam++
+	db.slot = sl
+	b.decs = append(b.decs, db)
+	return b.push(exprjit.ParamI64(int(sl)))
+}
+
+func (b *durableWhereBuilder) lowerBoolCompare(ex *sqlast.Expr, lhs int32) (int32, bool) {
+	if ex.Op != sqlast.OpEq && ex.Op != sqlast.OpNe {
+		return -1, false
+	}
+	op, okOp := exprCompareOp(ex.Op)
+	if !okOp {
+		return -1, false
+	}
+	var rhs int32
+	if ex.RightPath != nil {
+		var rTyp columnbatch.ColType
+		var ok bool
+		if rhs, rTyp, ok = b.colNode(ex.RightPath); !ok || rTyp != columnbatch.TypeBool {
+			return -1, false
+		}
+	} else if ex.Value.Kind == sqlast.OperandBool {
+		var v int64
+		if ex.Value.Bool {
+			v = 1
+		}
+		var ok bool
+		if rhs, ok = b.push(exprjit.ConstI64(v)); !ok {
+			return -1, false
+		}
+	} else {
+		return -1, false
+	}
+	idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+	return b.negateIf(idx, ok, ex.Negated)
 }
 
 func (b *durableWhereBuilder) colNode(path *sqlast.PathExpr) (int32, columnbatch.ColType, bool) {
@@ -516,7 +607,7 @@ func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool)
 	switch se.Kind {
 	case sqlast.ScalarPath:
 		ni, bi, typ, ok := b.colNodeWithBound(se.Path)
-		if !ok {
+		if !ok || (typ != columnbatch.TypeInt64 && typ != columnbatch.TypeFloat64) {
 			return durableExprVal{}, false
 		}
 		return durableExprVal{node: ni, bound: bi, isFloat: typ == columnbatch.TypeFloat64}, true
@@ -737,6 +828,132 @@ func remapBounds(bounds []durableBoundNode, scanCols []int) []durableBoundNode {
 	return bounds
 }
 
+func remapDecBinds(decs []durableDecimalBind, scanCols []int) []durableDecimalBind {
+	for i := range decs {
+		decs[i].colPos = slices.Index(scanCols, decs[i].colPos)
+	}
+	return decs
+}
+
+func scaleDecimalLiteralToInt64Exact(num string, scale int) (int64, bool) {
+	if scale < 0 || len(num) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	switch num[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i >= len(num) {
+		return 0, false
+	}
+	maxMag := uint64(math.MaxInt64)
+	if neg {
+		maxMag = uint64(1) << 63
+	}
+	var acc uint64
+	seenDot := false
+	fracUsed := 0
+	seenDigit := false
+	for ; i < len(num); i++ {
+		c := num[i]
+		if c == '.' {
+			if seenDot {
+				return 0, false
+			}
+			seenDot = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		seenDigit = true
+		d := uint64(c - '0')
+		if seenDot {
+			if fracUsed >= scale {
+				if d != 0 {
+					return 0, false
+				}
+				continue
+			}
+			fracUsed++
+		}
+		if acc > (maxMag-d)/10 {
+			return 0, false
+		}
+		acc = acc*10 + d
+	}
+	if !seenDigit {
+		return 0, false
+	}
+	for fracUsed < scale {
+		if acc > maxMag/10 {
+			return 0, false
+		}
+		acc *= 10
+		fracUsed++
+	}
+	if neg {
+		if acc == uint64(1)<<63 {
+			return math.MinInt64, true
+		}
+		return -int64(acc), true
+	}
+	return int64(acc), true
+}
+
+func coerceDurableDecimalArg(raw any, scale int) (int64, bool) {
+	switch x := raw.(type) {
+	case string:
+		return scaleDecimalLiteralToInt64Exact(x, scale)
+	case []byte:
+		return scaleDecimalLiteralToInt64Exact(string(x), scale)
+	case *string:
+		if x != nil {
+			return scaleDecimalLiteralToInt64Exact(*x, scale)
+		}
+	case *[]byte:
+		if x != nil {
+			return scaleDecimalLiteralToInt64Exact(string(*x), scale)
+		}
+	default:
+		v, ok := coerceDurableIntArg(raw)
+		if !ok || scale < 0 {
+			return 0, false
+		}
+		for range scale {
+			if v > math.MaxInt64/10 || v < math.MinInt64/10 {
+				return 0, false
+			}
+			v *= 10
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+func bindDurableDecimals(decs []durableDecimalBind, cc *directColumnarCache, args []any, in *exprjit.EvalInput) bool {
+	for _, db := range decs {
+		scale := int(cc.cols[db.colPos].scale)
+		var v int64
+		var ok bool
+		if db.argIdx < 0 {
+			v, ok = scaleDecimalLiteralToInt64Exact(db.litText, scale)
+		} else if db.argIdx < len(args) {
+			v, ok = coerceDurableDecimalArg(args[db.argIdx], scale)
+		}
+		if !ok {
+			return false
+		}
+		in.ParamsI64[db.slot] = v
+	}
+	return true
+}
+
 func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *exprjit.EvalInput, ivs []durableBoundInterval) bool {
 	for i := range bounds {
 		bn := &bounds[i]
@@ -871,13 +1088,24 @@ func floatColsClean(cc *directColumnarCache, floatCols []int) bool {
 	return true
 }
 
-func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.EvalInput) bool {
-	anyNulls := false
+func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
 	for i, pos := range exprCols {
 		col := &cc.cols[pos]
-		if col.typ == columnbatch.TypeFloat64 {
+		switch col.typ {
+		case columnbatch.TypeFloat64:
 			in.F64Cols[i] = col.floats[:cc.rows]
-		} else {
+		case columnbatch.TypeBool:
+			if !col.ensureBoolInts(cc.rows) {
+				return false, false
+			}
+			in.Cols[i] = col.boolInts[:cc.rows]
+		case columnbatch.TypeBytes:
+			codes, _, dok := col.ensureGroupDict(cc.arena, cc.rows)
+			if !dok {
+				return false, false
+			}
+			in.Cols[i] = codes
+		default:
 			in.Cols[i] = col.ints[:cc.rows]
 		}
 		if col.hasNulls {
@@ -885,7 +1113,7 @@ func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.E
 			anyNulls = true
 		}
 	}
-	return anyNulls
+	return anyNulls, true
 }
 
 func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt, scanCols []int) ([]int, bool) {
@@ -969,17 +1197,36 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		}
 		var ev durableExprVal
 		var ok bool
+		var isDecimal bool
+		var colPhys int
 		if scalar != nil {
 			ev, ok = wb.lowerScalar(scalar, false)
 		} else {
 			var typ columnbatch.ColType
-			ev.node, ev.bound, typ, ok = wb.colNodeWithBound(path)
-			ev.isFloat = typ == columnbatch.TypeFloat64
+			ev.node, ev.bound, colPhys, typ, ok = wb.colNodeWithPhys(path)
+			if ok {
+				switch typ {
+				case columnbatch.TypeFloat64:
+					ev.isFloat = true
+				case columnbatch.TypeDecimal:
+					if agg == sqlast.AggAvg {
+						return nil, false
+					}
+					isDecimal = true
+				case columnbatch.TypeInt64:
+				case columnbatch.TypeBool:
+					if agg != sqlast.AggCount {
+						return nil, false
+					}
+				default:
+					return nil, false
+				}
+			}
 		}
 		if !ok {
 			return nil, false
 		}
-		aggSpecs[i] = durableMultiAggCol{agg: agg, isFloat: ev.isFloat}
+		aggSpecs[i] = durableMultiAggCol{agg: agg, isFloat: ev.isFloat, isDecimal: isDecimal, colPos: colPhys}
 		aggBounds[i] = ev.bound
 		switch agg {
 		case sqlast.AggCount:
@@ -1034,11 +1281,17 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 	}
 	scanCols := wb.scanCols
 	slices.Sort(scanCols)
+	for i := range aggSpecs {
+		if aggSpecs[i].isDecimal {
+			aggSpecs[i].colPos = slices.Index(scanCols, aggSpecs[i].colPos)
+		}
+	}
 	sc.multiAgg = &durableMultiAggPlan{
 		prog:       cp,
 		cols:       remapIndices(wb.exprPhys, scanCols),
 		floatCols:  remapIndices(wb.floatPhys, scanCols),
 		params:     wb.params,
+		decs:       remapDecBinds(wb.decs, scanCols),
 		strCols:    remapIndices(wb.strPhys, scanCols),
 		strTgts:    wb.strTgts,
 		bounds:     remapBounds(wb.bounds, scanCols),
@@ -1078,7 +1331,11 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 			return false
 		}
 		in.RowCount = nRows
-		anyNulls := bindDurableInputCols(cc, pp.cols, in)
+		anyNulls, okCols := bindDurableInputCols(cc, pp.cols, in)
+		if !okCols {
+			durableWhereInputPool.Put(in)
+			return false
+		}
 		out := &pp.out
 		if pp.isFloat {
 			if cap(out.floats) < nRows {
@@ -1129,6 +1386,9 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 		in := durableWhereInputPool.Get()
 		ok := bindDurableParams(mp.params, args, in)
 		if ok {
+			ok = bindDurableDecimals(mp.decs, cc, args, in)
+		}
+		if ok {
 			ok = bindDurableStrViews(cc, mp.strCols, mp.strTgts, args, in, &sc.strTargetBuf)
 		}
 		if ok && len(mp.bounds) > 0 {
@@ -1148,12 +1408,14 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 				}
 			}
 		}
+		if ok {
+			in.RowCount = cc.rows
+			_, ok = bindDurableInputCols(cc, mp.cols, in)
+		}
 		if !ok {
 			durableWhereInputPool.Put(in)
 			return dst, 0, false
 		}
-		in.RowCount = cc.rows
-		bindDurableInputCols(cc, mp.cols, in)
 		err := mp.prog.Eval(in, &res)
 		durableWhereInputPool.Put(in)
 		if err != nil {
@@ -1192,6 +1454,8 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 				out, ok = pgv3enc.AppendNull(out), true
 			} else if sp.isFloat {
 				out, ok = appendPGDirectFloat64(out, ar.SumF64, oid, fmtCode)
+			} else if sp.isDecimal {
+				out, ok = appendPGDirectDecimal(out, ar.SumI64, cc.cols[sp.colPos].scale, oid, fmtCode)
 			} else {
 				out, ok = appendPGDirectInt64(out, ar.SumI64, oid, fmtCode)
 			}
@@ -1208,6 +1472,8 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 				out, ok = pgv3enc.AppendNull(out), true
 			} else if sp.isFloat {
 				out, ok = appendPGDirectFloat64(out, ar.MinF64, oid, fmtCode)
+			} else if sp.isDecimal {
+				out, ok = appendPGDirectDecimal(out, ar.MinI64, cc.cols[sp.colPos].scale, oid, fmtCode)
 			} else {
 				out, ok = appendPGDirectInt64(out, ar.MinI64, oid, fmtCode)
 			}
@@ -1216,6 +1482,8 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 				out, ok = pgv3enc.AppendNull(out), true
 			} else if sp.isFloat {
 				out, ok = appendPGDirectFloat64(out, ar.MaxF64, oid, fmtCode)
+			} else if sp.isDecimal {
+				out, ok = appendPGDirectDecimal(out, ar.MaxI64, cc.cols[sp.colPos].scale, oid, fmtCode)
 			} else {
 				out, ok = appendPGDirectInt64(out, ar.MaxI64, oid, fmtCode)
 			}

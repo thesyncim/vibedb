@@ -129,6 +129,22 @@ func colAggSpec(c *sqlast.ResultColumn) (agg sqlast.AggKind, path *sqlast.PathEx
 	return c.Agg, c.Path, nil, c.Agg != sqlast.AggNone
 }
 
+func isPureMemoryScalarProj(se *sqlast.ScalarExpr) bool {
+	if se == nil || se.TypedConstant || se.Kind == sqlast.ScalarAggregate {
+		return false
+	}
+	switch se.Kind {
+	case sqlast.ScalarPath, sqlast.ScalarLiteral:
+		return true
+	case sqlast.ScalarUnary:
+		return isPureMemoryScalarProj(se.Left)
+	case sqlast.ScalarBinary:
+		return isPureMemoryScalarProj(se.Left) && isPureMemoryScalarProj(se.Right)
+	default:
+		return false
+	}
+}
+
 func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 	if sel == nil || sel.With != nil || sel.Distinct || sel.LockMode != 0 ||
 		len(sel.From) != 1 || sel.Having != nil || len(sel.Windows) != 0 ||
@@ -142,19 +158,29 @@ func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 	if sel.From[0].Kind != sqlast.RelationTable || sel.From[0].Name == "" || sel.From[0].Query != nil || sel.From[0].Lateral != nil {
 		return false
 	}
+	hasAgg, hasScalarProj := false, false
 	for i := range sel.Columns {
 		c := &sel.Columns[i]
 		if c.AggDistinct || c.AggFilter != nil || c.Window != nil {
 			return false
 		}
 		if c.Scalar != nil {
-			if _, _, _, ok := colAggSpec(c); !ok {
+			if _, _, _, ok := colAggSpec(c); ok {
+				hasAgg = true
+			} else if isPureMemoryScalarProj(c.Scalar) {
+				hasScalarProj = true
+			} else {
 				return false
 			}
+		} else if c.Agg != sqlast.AggNone {
+			hasAgg = true
 		}
 		if c.Path != nil && (len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex) {
 			return false
 		}
+	}
+	if hasScalarProj && (hasAgg || len(sel.GroupBy) != 0) {
+		return false
 	}
 	return true
 }
@@ -253,7 +279,7 @@ func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLe
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
 	var slotsBuf [16]int
-	slots, ok := d.resolveDirectColSlots(sel.Columns, slotsBuf[:])
+	slots, hasComputed, ok := d.resolveDirectProjSlots(sel.Columns, slotsBuf[:])
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
@@ -268,6 +294,9 @@ func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLe
 	if err != nil || !ok {
 		return dst[:baseLen], 0, false, nil
 	}
+	if hasComputed && len(matched) > 0 && !d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec) {
+		return dst[:baseLen], 0, false, nil
+	}
 	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, len(matched), exec, flush)
 }
 
@@ -276,7 +305,7 @@ func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLe
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
 	var slotsBuf [16]int
-	slots, ok := d.resolveDirectColSlots(sel.Columns, slotsBuf[:])
+	slots, hasComputed, ok := d.resolveDirectProjSlots(sel.Columns, slotsBuf[:])
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
@@ -291,6 +320,9 @@ func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLe
 	if hasLimit && limit < total {
 		total = limit
 	}
+	if hasComputed && total > 0 && !d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec) {
+		return dst[:baseLen], 0, false, nil
+	}
 	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, total, exec, flush)
 }
 
@@ -303,6 +335,16 @@ func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable
 	if anyFallible && flush != nil {
 		infallible := true
 		for i, s := range slots {
+			if s < 0 {
+				switch colOIDs[i] {
+				case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
+					infallible = false
+				}
+				if !infallible {
+					break
+				}
+				continue
+			}
 			f := &d.fields[s]
 			switch colOIDs[i] {
 			case pgDirectOIDInt2:
@@ -339,7 +381,12 @@ func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable
 		var start int
 		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i, s := range slots {
-			if dst, ok = appendMemoryColumnPGv3(dst, d, first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0]); !ok {
+			if s < 0 {
+				dst, ok = appendPGDirectInt64(dst, exec.cols[i][row], colOIDs[i], pgDirectFormatFor(formats, i))
+			} else {
+				dst, ok = appendMemoryColumnPGv3(dst, d, first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0])
+			}
+			if !ok {
 				return rollbackPGDirect(dst, baseLen, start, outRow, flushedAny)
 			}
 		}
@@ -409,7 +456,10 @@ func tryWriteMemoryDirectScanBinaryWire(
 		return dst[:baseLen], 0, false
 	}
 	for i, s := range slots {
-		if pgDirectFormatFor(formats, i) != 1 || colOIDs[i] != pgDirectOIDInt8 || !d.isIntCol(s) || d.fields[s].text != nil {
+		if pgDirectFormatFor(formats, i) != 1 || colOIDs[i] != pgDirectOIDInt8 {
+			return dst[:baseLen], 0, false
+		}
+		if s >= 0 && (!d.isIntCol(s) || d.fields[s].text != nil) {
 			return dst[:baseLen], 0, false
 		}
 	}
@@ -424,6 +474,10 @@ func tryWriteMemoryDirectScanBinaryWire(
 	in := &exec.wireIn
 	in.RowCount = tbl.rows.count
 	for i, s := range slots {
+		if s < 0 {
+			in.Cols[i] = exec.cols[i][:tbl.rows.count]
+			continue
+		}
 		buf, ok := tbl.rows.decodeInt64ColumnInto(s, exec.cols[i])
 		if !ok {
 			*in = exprjit.WireBinaryInput{}

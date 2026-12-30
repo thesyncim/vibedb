@@ -42,6 +42,7 @@ type directColumnarScan struct {
 	whereCols      []int // exprCol -> index in cache.cols
 	whereFloatCols []int // float cols in cache.cols needing NaN/Inf check
 	whereParams    []durableParamBind
+	whereDecs      []durableDecimalBind
 	whereStrCols   []int // strViewCol -> index in cache.cols
 	whereStrTgts   []durableStrTargetBind
 	whereBounds    []durableBoundNode
@@ -143,11 +144,15 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
 			return b.lowerStrCompare(ex, phys)
 		}
-		lhs, typ, ok := b.colNode(ex.Path)
+		lhs, _, colPhys, typ, ok := b.colNodeWithPhys(ex.Path)
 		if !ok {
 			return -1, false
 		}
+		if typ == columnbatch.TypeBool {
+			return b.lowerBoolCompare(ex, lhs)
+		}
 		isF64 := typ == columnbatch.TypeFloat64
+		isDec := typ == columnbatch.TypeDecimal
 		op, okOp := exprCompareOp(ex.Op)
 		if !okOp {
 			return -1, false
@@ -157,8 +162,15 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		}
 		var rhs int32
 		if ex.RightPath != nil {
+			if isDec {
+				return -1, false
+			}
 			var rTyp columnbatch.ColType
 			if rhs, rTyp, ok = b.colNode(ex.RightPath); !ok || rTyp != typ {
+				return -1, false
+			}
+		} else if isDec {
+			if rhs, ok = b.bindDecimalOperand(&ex.Value, colPhys); !ok {
 				return -1, false
 			}
 		} else if !isF64 && ex.Value.Kind == sqlast.OperandNumber {
@@ -187,13 +199,20 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		if len(ex.List) != 2 || ex.RightPath != nil {
 			return -1, false
 		}
-		lhs, typ, ok := b.colNode(ex.Path)
-		isF64 := typ == columnbatch.TypeFloat64
-		if !ok {
+		lhs, _, colPhys, typ, ok := b.colNodeWithPhys(ex.Path)
+		if !ok || typ == columnbatch.TypeBool {
 			return -1, false
 		}
-		lo, ok1 := b.operandNode(&ex.List[0], isF64)
-		hi, ok2 := b.operandNode(&ex.List[1], isF64)
+		isF64 := typ == columnbatch.TypeFloat64
+		var lo, hi int32
+		var ok1, ok2 bool
+		if typ == columnbatch.TypeDecimal {
+			lo, ok1 = b.bindDecimalOperand(&ex.List[0], colPhys)
+			hi, ok2 = b.bindDecimalOperand(&ex.List[1], colPhys)
+		} else {
+			lo, ok1 = b.operandNode(&ex.List[0], isF64)
+			hi, ok2 = b.operandNode(&ex.List[1], isF64)
+		}
 		if !ok1 || !ok2 {
 			return -1, false
 		}
@@ -393,6 +412,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		scanCols = wb.scanCols
 		whereExprPhys, whereFloatPhys, whereStrPhys = wb.exprPhys, wb.floatPhys, wb.strPhys
 		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		sc.whereDecs = wb.decs
 		sc.whereStrTgts = wb.strTgts
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
@@ -411,6 +431,9 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.whereCols = remapIndices(whereExprPhys, scanCols)
 		sc.whereFloatCols = remapIndices(whereFloatPhys, scanCols)
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
+		if len(sc.whereDecs) > 0 {
+			sc.whereDecs = remapDecBinds(sc.whereDecs, scanCols)
+		}
 		if len(whereBounds) > 0 {
 			sc.whereBounds = remapBounds(whereBounds, scanCols)
 		}
@@ -453,7 +476,7 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	if !bindDurableParams(sc.whereParams, args, in) {
+	if !bindDurableParams(sc.whereParams, args, in) || !bindDurableDecimals(sc.whereDecs, cc, args, in) {
 		return nil, false
 	}
 	if !bindDurableStrViews(cc, sc.whereStrCols, sc.whereStrTgts, args, in, &sc.strTargetBuf) {
@@ -468,7 +491,9 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 		}
 	}
 	in.RowCount = cc.rows
-	bindDurableInputCols(cc, sc.whereCols, in)
+	if _, ok := bindDurableInputCols(cc, sc.whereCols, in); !ok {
+		return nil, false
+	}
 	if cap(sc.selBuf) < cc.rows {
 		sc.selBuf = make([]uint32, cc.rows)
 	}
@@ -480,10 +505,73 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	return sc.selBuf[:res.Count], true
 }
 
+func validateDurableColumnarWireShape(colOIDs []int32, formats []int16) (anyFallible, hasNumeric, ok bool) {
+	width := len(colOIDs)
+	if width == 0 || width > 1664 || (len(formats) != 0 && len(formats) != 1 && len(formats) != width) || 2+4*width > pgDirectMaxDataRowBytes {
+		return false, false, false
+	}
+	for i := range width {
+		f := pgDirectFormatFor(formats, i)
+		if f != 0 && f != 1 {
+			return false, false, false
+		}
+		switch colOIDs[i] {
+		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
+		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
+			anyFallible = true
+		case pgDirectOIDNumeric:
+			if f != 0 {
+				return false, true, false
+			}
+			hasNumeric = true
+		default:
+			return false, false, false
+		}
+	}
+	return anyFallible, hasNumeric, true
+}
+
+func (p *Prepared) checkDurableColumnarIdleSelect(
+	ctx context.Context, colOIDs []int32, formats []int16, nArgs int,
+) (anyFallible, ok bool, err error) {
+	var hasNumeric bool
+	anyFallible, hasNumeric, ok = validateDurableColumnarWireShape(colOIDs, formats)
+	if !ok {
+		return false, false, nil
+	}
+	if !hasNumeric {
+		return p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, nArgs, false)
+	}
+	s, c := p.statement, p.session.conn
+	if c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointExecution() != nil || s.mutationCTE || s.mutation != nil ||
+		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
+		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+		c.exec.Options.Graph != nil ||
+		(c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		return false, false, nil
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
+		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
+		return false, false, nil
+	}
+	if s.computed != nil || nArgs != s.NumInput() {
+		return false, false, nil
+	}
+	if c.usable(ctx) != nil || c.open || s.checkRBAC() != nil {
+		return false, false, nil
+	}
+	if err = contextCheckpoint(ctx); err != nil {
+		return anyFallible, false, err
+	}
+	return anyFallible, true, nil
+}
+
 func (p *Prepared) writeDurableColumnarDirectPGv3(
 	ctx context.Context, dst []byte, colOIDs []int32, formats []int16, args []any, flush func([]byte) error,
 ) ([]byte, int64, bool, error) {
-	anyFallible, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, len(args), false)
+	anyFallible, ok, cerr := p.checkDurableColumnarIdleSelect(ctx, colOIDs, formats, len(args))
 	if cerr != nil {
 		return dst, 0, true, cerr
 	}

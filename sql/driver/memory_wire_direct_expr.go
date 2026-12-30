@@ -518,3 +518,93 @@ func (d *memoryColumns) evalDirectFilterIndices(where *sqlast.Expr, args []any, 
 	}
 	return idxs[:cnt], true
 }
+
+func (d *memoryColumns) resolveDirectProjSlots(cols []sqlast.ResultColumn, buf []int) ([]int, bool, bool) {
+	slots := buf[:0]
+	if len(cols) > len(buf) {
+		slots = make([]int, 0, len(cols))
+	}
+	hasComputed := false
+	for i := range cols {
+		if cols[i].Scalar != nil {
+			if !isPureMemoryScalarProj(cols[i].Scalar) {
+				return nil, false, false
+			}
+			hasComputed = true
+			slots = append(slots, -1)
+			continue
+		}
+		s := d.colSlot(cols[i].Path)
+		if s < 0 {
+			return nil, false, false
+		}
+		slots = append(slots, s)
+	}
+	return slots, hasComputed, true
+}
+
+func (d *memoryColumns) evalMemoryDirectProjections(
+	tbl *tempTable, cols []sqlast.ResultColumn, slots []int, colOIDs []int32, args []any, exec *MemoryFastExecutor,
+) bool {
+	width := len(slots)
+	if exec == nil || width == 0 || width > memoryWireBinaryMaxCols || tbl.rows.count <= 0 {
+		return false
+	}
+	nRows := tbl.rows.count
+	maxInputs := exprjit.MaxCols - width
+	var decoded [exprjit.MaxCols]int
+	for i := range maxInputs {
+		decoded[i] = -1
+	}
+	in := durableWhereInputPool.Get()
+	defer durableWhereInputPool.Put(in)
+	in.RowCount = nRows
+	var res exprjit.EvalResult
+	for i, s := range slots {
+		if s >= 0 {
+			continue
+		}
+		oid := colOIDs[i]
+		if oid != pgDirectOIDInt8 && oid != pgDirectOIDInt4 && oid != pgDirectOIDInt2 && oid != pgDirectOIDFloat8 && oid != pgDirectOIDJSON {
+			return false
+		}
+		b := d.newExprBuilder(args, tbl.rows.first, nRows, exec)
+		vIdx, _, _, ok := b.lowerScalarInt(cols[i].Scalar)
+		if !ok || b.numCols > maxInputs {
+			return false
+		}
+		if b.numCols == 0 {
+			if b.numCols, ok = d.ensureAggDummyCol(exec, 0); !ok {
+				return false
+			}
+			b.colMap[0] = exec.wireCols[0]
+		}
+		exec.optNodes = b.nodes
+		exec.wireProg = exprjit.Program{
+			Nodes: exec.optNodes, NumCols: b.numCols,
+			FilterNode: -1, ValueNode: int(vIdx), GroupCol: -1,
+			Sink: exprjit.SinkProjectI64, FloatMode: exprjit.FloatStrict,
+		}
+		in.ParamsI64 = exec.wireParams
+		for c := range b.numCols {
+			phys := b.colMap[c]
+			if decoded[c] != phys {
+				buf, okD := tbl.rows.decodeInt64ColumnInto(phys, exec.cols[width+c])
+				if !okD {
+					return false
+				}
+				exec.cols[width+c] = buf
+				decoded[c] = phys
+			}
+			in.Cols[c] = exec.cols[width+c][:nRows]
+		}
+		exec.cols[i] = growSlice(exec.cols[i], nRows)
+		in.OutI64 = exec.cols[i]
+		in.OutNulls = nil
+		res = exprjit.EvalResult{}
+		if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
+			return false
+		}
+	}
+	return true
+}

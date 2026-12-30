@@ -46,11 +46,13 @@ type durableTopKPlan struct {
 }
 
 type durableGroupOutCol struct {
-	isKey   bool
-	keyIdx  int
-	aggIdx  int
-	agg     sqlast.AggKind
-	isFloat bool
+	isKey     bool
+	keyIdx    int
+	aggIdx    int
+	agg       sqlast.AggKind
+	isFloat   bool
+	isDecimal bool
+	colPos    int // physical col index during build, remapped to cc.cols index after sort
 }
 
 type durableGroupOrderTerm struct {
@@ -62,9 +64,11 @@ type durableGroupByPlan struct {
 	s           *stmt
 	is2Col      bool
 	grpCols     [2]int
+	grpTyps     [2]columnbatch.ColType
 	cols        []int
 	floatCols   []int
 	params      []durableParamBind
+	decs        []durableDecimalBind
 	strCols     []int
 	strTgts     []durableStrTargetBind
 	bounds      []durableBoundNode
@@ -212,7 +216,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		return false
 	}
 	ordTyp := cSchema.Types[ordPhys]
-	if ordTyp != columnbatch.TypeInt64 && ordTyp != columnbatch.TypeFloat64 {
+	if ordTyp != columnbatch.TypeInt64 && ordTyp != columnbatch.TypeFloat64 && ordTyp != columnbatch.TypeDecimal {
 		return false
 	}
 
@@ -242,6 +246,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		scanCols = wb.scanCols
 		whereExprPhys, whereFloatPhys, whereStrPhys = wb.exprPhys, wb.floatPhys, wb.strPhys
 		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		sc.whereDecs = wb.decs
 		sc.whereStrTgts = wb.strTgts
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
@@ -259,6 +264,9 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		sc.whereCols = remapIndices(whereExprPhys, scanCols)
 		sc.whereFloatCols = remapIndices(whereFloatPhys, scanCols)
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
+		if len(sc.whereDecs) > 0 {
+			sc.whereDecs = remapDecBinds(sc.whereDecs, scanCols)
+		}
 		if len(whereBounds) > 0 {
 			sc.whereBounds = remapBounds(whereBounds, scanCols)
 		}
@@ -505,6 +513,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		return nil, false
 	}
 	var grpPhys [2]int
+	var grpTyps [2]columnbatch.ColType
 	wb := durableWhereBuilder{s: s, cSchema: cSchema}
 	var grpExprCols [2]int
 	for g := range nGrp {
@@ -513,11 +522,18 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 			return nil, false
 		}
 		phys := cSchema.IndexOf(name)
-		if phys < 0 || phys >= len(cSchema.Types) || cSchema.Types[phys] != columnbatch.TypeInt64 {
+		if phys < 0 || phys >= len(cSchema.Types) {
+			return nil, false
+		}
+		typ := cSchema.Types[phys]
+		switch typ {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool, columnbatch.TypeBytes:
+		default:
 			return nil, false
 		}
 		grpPhys[g] = phys
-		ni, _, _, okC := wb.colNodeWithBound(sel.GroupBy[g])
+		grpTyps[g] = typ
+		ni, _, _, okC := wb.groupColNode(sel.GroupBy[g])
 		if !okC {
 			return nil, false
 		}
@@ -531,7 +547,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		}
 		filtNode = int(fn)
 	}
-	outCols, aggSpecs, jitAggs, aggBounds, ok := buildDurableGroupCols(&wb, sel, grpPhys[:nGrp])
+	outCols, aggSpecs, jitAggs, aggBounds, ok := buildDurableGroupCols(&wb, sel, grpPhys[:nGrp], grpTyps[:nGrp])
 	if !ok {
 		return nil, false
 	}
@@ -573,13 +589,25 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 	if nGrp == 2 {
 		grpPos[1] = slices.Index(scanCols, grpPhys[1])
 	}
+	for i := range outCols {
+		if outCols[i].isDecimal {
+			outCols[i].colPos = slices.Index(scanCols, outCols[i].colPos)
+		}
+	}
+	for i := range aggSpecs {
+		if aggSpecs[i].isDecimal {
+			aggSpecs[i].colPos = slices.Index(scanCols, aggSpecs[i].colPos)
+		}
+	}
 	sc.groupBy = &durableGroupByPlan{
 		s:           s,
 		is2Col:      nGrp == 2,
 		grpCols:     grpPos,
+		grpTyps:     grpTyps,
 		cols:        remapIndices(wb.exprPhys, scanCols),
 		floatCols:   remapIndices(wb.floatPhys, scanCols),
 		params:      wb.params,
+		decs:        remapDecBinds(wb.decs, scanCols),
 		strCols:     remapIndices(wb.strPhys, scanCols),
 		strTgts:     wb.strTgts,
 		bounds:      remapBounds(wb.bounds, scanCols),
@@ -600,7 +628,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 }
 
 func buildDurableGroupCols(
-	wb *durableWhereBuilder, sel *sqlast.SelectStmt, grpPhys []int,
+	wb *durableWhereBuilder, sel *sqlast.SelectStmt, grpPhys []int, grpTyps []columnbatch.ColType,
 ) (outCols []durableGroupOutCol, aggSpecs []durableMultiAggCol, jitAggs []exprjit.AggSpec, aggBounds []int, ok bool) {
 	outCols = make([]durableGroupOutCol, len(sel.Columns))
 	for i := range sel.Columns {
@@ -622,7 +650,8 @@ func buildDurableGroupCols(
 			if kIdx < 0 {
 				return nil, nil, nil, nil, false
 			}
-			outCols[i] = durableGroupOutCol{isKey: true, keyIdx: kIdx}
+			isDec := grpTyps[kIdx] == columnbatch.TypeDecimal
+			outCols[i] = durableGroupOutCol{isKey: true, keyIdx: kIdx, isDecimal: isDec, colPos: phys}
 			continue
 		}
 		if len(jitAggs) >= exprjit.MaxAggs {
@@ -638,12 +667,31 @@ func buildDurableGroupCols(
 		}
 		var ev durableExprVal
 		var okE bool
+		var isDec bool
+		var colPhys int
 		if scalar != nil {
 			ev, okE = wb.lowerScalar(scalar, false)
 		} else {
 			var typ columnbatch.ColType
-			ev.node, ev.bound, typ, okE = wb.colNodeWithBound(path)
-			ev.isFloat = typ == columnbatch.TypeFloat64
+			ev.node, ev.bound, colPhys, typ, okE = wb.colNodeWithPhys(path)
+			if okE {
+				switch typ {
+				case columnbatch.TypeFloat64:
+					ev.isFloat = true
+				case columnbatch.TypeDecimal:
+					if agg == sqlast.AggAvg {
+						return nil, nil, nil, nil, false
+					}
+					isDec = true
+				case columnbatch.TypeInt64:
+				case columnbatch.TypeBool:
+					if agg != sqlast.AggCount {
+						return nil, nil, nil, nil, false
+					}
+				default:
+					return nil, nil, nil, nil, false
+				}
+			}
 		}
 		if !okE {
 			return nil, nil, nil, nil, false
@@ -674,9 +722,9 @@ func buildDurableGroupCols(
 			return nil, nil, nil, nil, false
 		}
 		jitAggs = append(jitAggs, exprjit.AggSpec{Op: op, ValueNode: ev.node})
-		aggSpecs = append(aggSpecs, durableMultiAggCol{agg: agg, isFloat: ev.isFloat})
+		aggSpecs = append(aggSpecs, durableMultiAggCol{agg: agg, isFloat: ev.isFloat, isDecimal: isDec, colPos: colPhys})
 		aggBounds = append(aggBounds, ev.bound)
-		outCols[i] = durableGroupOutCol{aggIdx: ai, agg: agg, isFloat: ev.isFloat}
+		outCols[i] = durableGroupOutCol{aggIdx: ai, agg: agg, isFloat: ev.isFloat, isDecimal: isDec, colPos: colPhys}
 	}
 	return outCols, aggSpecs, jitAggs, aggBounds, true
 }
@@ -794,7 +842,7 @@ func (sc *directColumnarScan) execGroupBy(
 	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	if !bindDurableParams(gp.params, args, in) || !bindDurableStrViews(cc, gp.strCols, gp.strTgts, args, in, &sc.strTargetBuf) {
+	if !bindDurableParams(gp.params, args, in) || !bindDurableDecimals(gp.decs, cc, args, in) || !bindDurableStrViews(cc, gp.strCols, gp.strTgts, args, in, &sc.strTargetBuf) {
 		return dst, 0, false, nil
 	}
 	if len(gp.bounds) > 0 {
@@ -814,12 +862,25 @@ func (sc *directColumnarScan) execGroupBy(
 		}
 	}
 	in.RowCount = cc.rows
-	bindDurableInputCols(cc, gp.cols, in)
+	if _, ok := bindDurableInputCols(cc, gp.cols, in); !ok {
+		return dst, 0, false, nil
+	}
 
 	gs := durableGroupScratchPool.Get()
 	defer durableGroupScratchPool.Put(gs)
 
-	useDense := !gp.is2Col && gp.presenceAgg >= 0 && g0.hasMinMax && g0.loI64 >= 0 && g0.hiI64 < durableDenseMaxGroups && gp.ensureDenseProg(g0.hiI64)
+	useDense := false
+	if !gp.is2Col && gp.presenceAgg >= 0 {
+		switch gp.grpTyps[0] {
+		case columnbatch.TypeBool:
+			useDense = gp.ensureDenseProg(1)
+		case columnbatch.TypeBytes:
+			nDict := len(g0.dictViews)
+			useDense = nDict > 0 && nDict <= durableDenseMaxGroups && gp.ensureDenseProg(int64(nDict-1))
+		default:
+			useDense = g0.hasMinMax && g0.loI64 >= 0 && g0.hiI64 < durableDenseMaxGroups && gp.ensureDenseProg(g0.hiI64)
+		}
+	}
 	var capN int
 	var res exprjit.EvalResult
 	if useDense {
@@ -897,7 +958,7 @@ func (sc *directColumnarScan) execGroupBy(
 		return dst, 0, false, nil
 	}
 	if len(gp.orderBy) > 0 && len(gs.order) > 1 {
-		sortGroupOrder(gs.order, gp.outCols, gp.orderBy, gs, useDense)
+		sortGroupOrder(gs.order, cc, gp, gs, useDense)
 	}
 	if off >= int64(len(gs.order)) {
 		return dst, 0, true, nil
@@ -906,7 +967,7 @@ func (sc *directColumnarScan) execGroupBy(
 	if lim >= 0 && int64(len(order)) > lim {
 		order = order[:int(lim)]
 	}
-	return emitGroupRowsPGv3(ctx, dst, gp.outCols, order, gs, useDense, colOIDs, formats, anyFallible, flush)
+	return emitGroupRowsPGv3(ctx, dst, cc, gp, order, gs, useDense, colOIDs, formats, anyFallible, flush)
 }
 
 func validateGroupFloatResults(specs []durableMultiAggCol, gs *durableGroupScratch, slots []uint32) bool {
@@ -936,7 +997,8 @@ func validateGroupFloatResults(specs []durableMultiAggCol, gs *durableGroupScrat
 	return true
 }
 
-func cmpGroupSlot(a, b uint32, outCols []durableGroupOutCol, terms []durableGroupOrderTerm, gs *durableGroupScratch, useDense bool) int {
+func cmpGroupSlot(a, b uint32, cc *directColumnarCache, gp *durableGroupByPlan, gs *durableGroupScratch, useDense bool) int {
+	outCols, terms := gp.outCols, gp.orderBy
 	for _, t := range terms {
 		oc := outCols[t.outCol]
 		var cmp int
@@ -949,7 +1011,10 @@ func cmpGroupSlot(a, b uint32, outCols []durableGroupOutCol, terms []durableGrou
 			} else {
 				va, vb = gs.keys2[a], gs.keys2[b]
 			}
-			if va < vb {
+			if gp.grpTyps[oc.keyIdx] == columnbatch.TypeBytes {
+				gc := &cc.cols[gp.grpCols[oc.keyIdx]]
+				cmp = compareStrView16(gc.dictViews[va], gc.dictViews[vb], gc.strArena.Bytes())
+			} else if va < vb {
 				cmp = -1
 			} else if va > vb {
 				cmp = 1
@@ -1018,7 +1083,7 @@ func cmpGroupSlot(a, b uint32, outCols []durableGroupOutCol, terms []durableGrou
 	return 0
 }
 
-func sortGroupOrder(order []uint32, outCols []durableGroupOutCol, terms []durableGroupOrderTerm, gs *durableGroupScratch, useDense bool) {
+func sortGroupOrder(order []uint32, cc *directColumnarCache, gp *durableGroupByPlan, gs *durableGroupScratch, useDense bool) {
 	// In-place iterative heapsort: guaranteed O(n log n) worst case and 0 allocs/op.
 	n := len(order)
 	siftDown := func(lo, hi int) {
@@ -1028,10 +1093,10 @@ func sortGroupOrder(order []uint32, outCols []durableGroupOutCol, terms []durabl
 			if child >= hi {
 				return
 			}
-			if child+1 < hi && cmpGroupSlot(order[child], order[child+1], outCols, terms, gs, useDense) < 0 {
+			if child+1 < hi && cmpGroupSlot(order[child], order[child+1], cc, gp, gs, useDense) < 0 {
 				child++
 			}
-			if cmpGroupSlot(order[root], order[child], outCols, terms, gs, useDense) >= 0 {
+			if cmpGroupSlot(order[root], order[child], cc, gp, gs, useDense) >= 0 {
 				return
 			}
 			order[root], order[child] = order[child], order[root]
@@ -1048,14 +1113,16 @@ func sortGroupOrder(order []uint32, outCols []durableGroupOutCol, terms []durabl
 }
 
 func emitGroupRowsPGv3(
-	ctx context.Context, dst []byte, outCols []durableGroupOutCol, order []uint32,
+	ctx context.Context, dst []byte, cc *directColumnarCache, gp *durableGroupByPlan, order []uint32,
 	gs *durableGroupScratch, useDense bool, colOIDs []int32, formats []int16,
 	anyFallible bool, flush func([]byte) error,
 ) ([]byte, int64, bool, error) {
+	outCols := gp.outCols
 	baseLen := len(dst)
 	out := dst[:baseLen]
 	width := len(outCols)
 	flushedAny := false
+	var inlineBuf [exprjit.StringView16MaxInline]byte
 	for k, slot := range order {
 		if k&1023 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
@@ -1076,14 +1143,33 @@ func emitGroupRowsPGv3(
 				} else {
 					key = gs.keys2[slot]
 				}
-				out, ok = appendPGDirectInt64(out, key, oid, fmtCode)
+				switch gp.grpTyps[oc.keyIdx] {
+				case columnbatch.TypeBytes:
+					gc := &cc.cols[gp.grpCols[oc.keyIdx]]
+					raw := strView16Bytes(gc.dictViews[key], gc.strArena.Bytes(), &inlineBuf)
+					out, ok = appendPGDirectText(out, raw, oid, fmtCode)
+				case columnbatch.TypeBool:
+					out, ok = appendPGDirectBool(out, key != 0, oid, fmtCode)
+				case columnbatch.TypeDecimal:
+					out, ok = appendPGDirectDecimal(out, key, cc.cols[gp.grpCols[oc.keyIdx]].scale, oid, fmtCode)
+				default:
+					out, ok = appendPGDirectInt64(out, key, oid, fmtCode)
+				}
 			} else {
 				cnt := gs.aggCounts[oc.aggIdx][slot]
 				var raw int64
 				if oc.agg != sqlast.AggCount {
 					raw = gs.aggVals[oc.aggIdx][slot]
 				}
-				out, ok = appendDurableGroupAggCell(out, oc.agg, oc.isFloat, cnt, raw, oid, fmtCode)
+				if oc.isDecimal && oc.agg != sqlast.AggCount {
+					if cnt == 0 {
+						out, ok = pgv3enc.AppendNull(out), true
+					} else {
+						out, ok = appendPGDirectDecimal(out, raw, cc.cols[oc.colPos].scale, oid, fmtCode)
+					}
+				} else {
+					out, ok = appendDurableGroupAggCell(out, oc.agg, oc.isFloat, cnt, raw, oid, fmtCode)
+				}
 			}
 			if !ok {
 				return rollbackPGDirect(out, baseLen, rowStart, k, flushedAny)
