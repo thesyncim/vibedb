@@ -236,22 +236,34 @@ func isCanonicalJSONB(src []byte, maxDepth int) bool {
 	return ok && pos == len(src)
 }
 
+var jsonbCleanStringByte = func() [256]byte {
+	var t [256]byte
+	for i := 0x20; i <= 0x7e; i++ {
+		if i != '"' && i != '\\' {
+			t[i] = 1
+		}
+	}
+	return t
+}()
+
 func skipCanonicalJSONBString(src []byte, pos int) (int, bool) {
-	if pos >= len(src) || src[pos] != '"' {
+	n := len(src)
+	if pos >= n || src[pos] != '"' {
 		return 0, false
 	}
-	pos++
-	for pos < len(src) {
-		c := src[pos]
-		if c == '"' {
-			return pos + 1, true
-		}
-		if c < 0x20 || c > 0x7e || c == '\\' {
-			return 0, false
-		}
-		pos++
+	p := pos + 1
+	for p+4 <= n &&
+		(jsonbCleanStringByte[src[p]]&jsonbCleanStringByte[src[p+1]]&
+			jsonbCleanStringByte[src[p+2]]&jsonbCleanStringByte[src[p+3]]) != 0 {
+		p += 4
 	}
-	return 0, false
+	for p < n && jsonbCleanStringByte[src[p]] != 0 {
+		p++
+	}
+	if p >= n || src[p] != '"' {
+		return 0, false
+	}
+	return p + 1, true
 }
 
 func skipCanonicalJSONBValue(src []byte, pos, depth int) (int, bool) {

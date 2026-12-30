@@ -319,14 +319,29 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	c.ingestDeferFlush = deferFlush
 	defer c.finishIngestLocked(ws, &err)
 	flushed := false
+	lastMarkedDurable := c.committer.DurableGeneration()
+	lastRequestedGen := lastMarkedDurable
 	for ws.headOK || ws.pendingSpans() != 0 {
 		if deferFlush && ws.stats.Generations > 0 && c.cache != nil {
+			if dg := c.committer.DurableGeneration(); dg > lastMarkedDurable {
+				if err := c.completePhysicalDurabilityLocked(dg); err != nil {
+					return ws.stats, err
+				}
+				lastMarkedDurable = dg
+			}
 			dirty, capacity := c.cache.DirtyWindow()
 			stepBytes := uint64(ingestLeavesPerGeneration) * uint64(storeio.CommonPrimaryLeafMaxExtentBytes)
-			if capacity > 0 && (dirty+stepBytes > capacity*3/4 || c.committer.NeedsFrameCheckpointFor(c.options.maxTransactionPages)) {
+			if capacity > 0 && dirty >= capacity/2 && lastRequestedGen <= lastMarkedDurable {
+				if pub := c.committer.PublishedGeneration(); pub > lastRequestedGen {
+					lastRequestedGen = c.committer.RequestCheckpoint()
+				}
+			}
+			if capacity > 0 && (dirty+stepBytes > capacity*9/10 || c.committer.NeedsFrameCheckpointFor(c.options.maxTransactionPages)) {
 				if err := c.flushPublishedPhysicalLocked(); err != nil {
 					return ws.stats, err
 				}
+				lastMarkedDurable = c.committer.DurableGeneration()
+				lastRequestedGen = lastMarkedDurable
 				flushed = true
 			}
 		}

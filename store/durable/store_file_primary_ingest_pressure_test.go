@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -262,4 +263,160 @@ func TestIngestSortedParallelAppendParity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBulkLeafStreamCommitVerifyAndFallback(t *testing.T) {
+	t.Run("multi_tablet_commit_verify", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "bulk_stream.vjc")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := Options{
+			Backend:          BackendPortable,
+			ResidentBytes:    32 << 20,
+			MaxDocumentBytes: 1 << 20,
+			MaxKeyBytes:      256,
+		}
+		tbl, err := Create(f, opts)
+		if err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		defer func() {
+			if tbl != nil {
+				_ = tbl.Close()
+			}
+		}()
+		if err := tbl.DeferSyncs(); err != nil {
+			t.Fatal(err)
+		}
+		// Force multiple tablets with small tablet fill limit? Actually 45k rows
+		// of ~400 B each gives ~100+ leaves; lower ingestTabletFillLeaves temporarily
+		// to exercise multi-tablet macro splits deterministically.
+		prevFill := ingestTabletFillLeaves
+		ingestTabletFillLeaves = 2
+		defer func() { ingestTabletFillLeaves = prevFill }()
+
+		stream, err := tbl.BeginBulkLeafStream(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const rows = 20_000
+		src := makeTestIngestRows(rows, true)
+		for i := range rows {
+			if err := stream.Append(src.rows[i].k, src.rows[i].v); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+		stats, err := stream.Commit()
+		if err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		if stats.Inserted != rows || stats.Generations < 2 {
+			t.Fatalf("stats=%+v, want inserted=%d generations>=2", stats, rows)
+		}
+		if err := tbl.ResumeSyncs(); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := tbl.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []byte
+		for i := 0; i < rows; i += 37 {
+			var ok bool
+			got, ok, err = snap.AppendRaw(got[:0], src.rows[i].k)
+			if err != nil || !ok || string(got) != string(src.rows[i].v) {
+				_ = snap.Close()
+				t.Fatalf("row %d mismatch: ok=%v err=%v", i, ok, err)
+			}
+		}
+		if err := snap.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := tbl.Close(); err != nil {
+			t.Fatal(err)
+		}
+		tbl = nil
+
+		rf, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rf.Close()
+		report, err := Verify(rf)
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		if !report.OK() || report.Documents != rows {
+			t.Fatalf("Verify ok=%v documents=%d findings=%v, want %d", report.OK(), report.Documents, report.Findings, rows)
+		}
+	})
+
+	t.Run("drain_and_abort_truncate", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "bulk_stream_abort.vjc")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl, err := Create(f, Options{
+			Backend:          BackendPortable,
+			ResidentBytes:    32 << 20,
+			MaxDocumentBytes: 1 << 20,
+			MaxKeyBytes:      256,
+		})
+		if err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		defer tbl.Close()
+		if err := tbl.DeferSyncs(); err != nil {
+			t.Fatal(err)
+		}
+		baseInfo, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := tbl.BeginBulkLeafStream(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const rows = 5_000
+		src := makeTestIngestRows(rows, true)
+		for i := range rows {
+			if err := stream.Append(src.rows[i].k, src.rows[i].v); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+		// Out-of-order key must trigger ErrBulkStreamFallback.
+		if err := stream.Append(src.rows[0].k, src.rows[0].v); !errors.Is(err, ErrBulkStreamFallback) {
+			t.Fatalf("out-of-order Append = %v, want ErrBulkStreamFallback", err)
+		}
+		count := 0
+		if err := stream.DrainRecords(func(k, v []byte) error {
+			if string(k) != string(src.rows[count].k) || string(v) != string(src.rows[count].v) {
+				t.Fatalf("drain row %d mismatch", count)
+			}
+			count++
+			return nil
+		}); err != nil {
+			t.Fatalf("DrainRecords: %v", err)
+		}
+		if count != rows {
+			t.Fatalf("drained %d rows, want %d", count, rows)
+		}
+		afterInfo, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterInfo.Size() > baseInfo.Size()+4096 {
+			t.Fatalf("file grew after Abort: before=%d after=%d", baseInfo.Size(), afterInfo.Size())
+		}
+		if !tbl.IsEmpty() {
+			t.Fatal("expected table to remain empty after DrainRecords/Abort")
+		}
+	})
 }

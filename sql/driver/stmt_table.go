@@ -46,6 +46,13 @@ func (a *txAccess) Mark(context.Context) (tableaccess.Mark, error) {
 	if t.done {
 		return tableaccess.Mark{}, tableaccess.ErrTxnDone
 	}
+	for _, state := range t.tables.all {
+		if state != nil && state.bulkStream != nil {
+			if err := state.materializeBulkStream(t); err != nil {
+				return tableaccess.Mark{}, err
+			}
+		}
+	}
 	t.pushMark("")
 	return tableaccess.Mark{At: uint64(len(t.savepoints))}, nil
 }
@@ -340,6 +347,11 @@ func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *t
 		}
 	}
 	w.t.promoteSerializableRead(state)
+	if state.bulkStream != nil {
+		if err := state.materializeBulkStream(w.t); err != nil {
+			return err
+		}
+	}
 	hasBase := state.snapshot != nil && !state.truncated
 	columnar := hasBase && state.incarnation != nil && state.incarnation.isColumnar()
 	hasWrites := state.writes.count() > 0
@@ -425,7 +437,7 @@ const (
 // when the batch is too small for that or a row isn't simply in the snapshot.
 func (w *txTableAccess) getSplit(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) (took bool, _ error) {
 	s := w.state
-	if len(keys) < getSortedRows || s.pointBacked || s.copySlab != nil || s.truncated || s.livePointCut ||
+	if len(keys) < getSortedRows || s.pointBacked || s.copySlab != nil || s.bulkStream != nil || s.truncated || s.livePointCut ||
 		s.snapshot == nil || s.readCut != nil || s.incarnation.isColumnar() {
 		return false, nil
 	}

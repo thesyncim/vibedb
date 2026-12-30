@@ -10,7 +10,7 @@ import (
 )
 
 // ingestAppendMaxBytes bounds raw bytes gathered into one parallel append wave.
-const ingestAppendMaxBytes = 32 << 20
+const ingestAppendMaxBytes = 8 << 20
 
 // ingestParallelAppendWaves counts parallel append waves dispatched across all
 // tables (used by unit tests to confirm the parallel path engaged).
@@ -88,8 +88,6 @@ func (c *Table) ingestAppendSequentialSlice(ws *ingestWorkspace, from, to, check
 			continue
 		}
 		key, value := wave.key(i), wave.value(i)
-		ws.stats.Inserted++
-		ws.delta++
 		if needCheck && i >= checkedUpTo {
 			if err := c.validatePrimarySchema(value); err != nil {
 				return false, err
@@ -101,6 +99,10 @@ func (c *Table) ingestAppendSequentialSlice(ws *ingestWorkspace, from, to, check
 			if len(value) > c.options.MaxDocumentBytes {
 				return false, ErrDocumentTooLarge
 			}
+		}
+		if i >= checkedUpTo {
+			ws.stats.Inserted++
+			ws.delta++
 		}
 		if c.primaryOverflowValueIsInline(len(value)) {
 			if err := ws.appendRow(key, storeio.CommonPrimaryLeafValue{Inline: value}); err != nil {
@@ -157,8 +159,10 @@ func (c *Table) ingestSpillRemaining(ws *ingestWorkspace, from, to, checkedUpTo 
 				return ErrDocumentTooLarge
 			}
 		}
-		ws.stats.Inserted++
-		ws.delta++
+		if i >= checkedUpTo {
+			ws.stats.Inserted++
+			ws.delta++
+		}
 		if c.primaryOverflowValueIsInline(len(value)) {
 			if err := ws.appendRow(key, storeio.CommonPrimaryLeafValue{Inline: value}); err != nil {
 				return err
@@ -240,7 +244,7 @@ func (c *Table) ingestAppendWarmupLeaf(ws *ingestWorkspace, carriedCount int) (e
 		}
 	}
 	c.primaryUnifiedBuilder.SetBulkFSSTHints(true)
-	c.primaryUnifiedBuilder.SetBulkCanonical(ws.canonical)
+	c.primaryUnifiedBuilder.SetBulkCanonical(!c.options.OpaqueValues)
 	c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
 	fitN, payload, err := storeio.FitCompactPrimaryStripePrefix(recordsBuf, c.primaryUnifiedBuilder, 0)
 	if err != nil {
@@ -257,8 +261,10 @@ func (c *Table) ingestAppendWarmupLeaf(ws *ingestWorkspace, carriedCount int) (e
 		}
 		fitN--
 	}
-	ws.stats.Inserted += uint64(fitN)
-	ws.delta += int64(fitN)
+	if newRows := fitN - carriedCount; newRows > 0 {
+		ws.stats.Inserted += uint64(newRows)
+		ws.delta += int64(newRows)
+	}
 	ws.hint = fitN
 	return fitN, nil
 }
@@ -271,9 +277,9 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 	wave := &ws.appendWave
 	wave.reset()
 
-	// Drain carried inline rows from ws.spans first so Generation 2+ also runs
-	// through parallel waves. Carried rows were already validated and counted
-	// in ws.stats.Inserted/ws.delta, so subtract them here and re-add on emit.
+	// Drain carried rows from ws.spans first so Generation 2+ and partial-leaf
+	// transitions also run through parallel waves. Carried rows were already
+	// validated and accounted for before entering this wave.
 	carriedCount := ws.pendingSpans()
 	if carriedCount > 0 {
 		for _, s := range ws.spans[ws.spanHead : ws.spanHead+carriedCount] {
@@ -284,14 +290,24 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 			row.valueEnd = len(wave.arena)
 			wave.rows = append(wave.rows, row)
 		}
-		ws.stats.Inserted -= uint64(carriedCount)
-		ws.delta -= int64(carriedCount)
 		ws.resetWindow()
 	}
 
 	stoppedForOverflow := false
+	growArena := func(need int) {
+		if cap(wave.arena) >= need {
+			return
+		}
+		target := max(cap(wave.arena)*2, need)
+		if target > ingestAppendMaxBytes && need <= ingestAppendMaxBytes {
+			target = ingestAppendMaxBytes
+		}
+		next := make([]byte, len(wave.arena), target)
+		copy(next, wave.arena)
+		wave.arena = next
+	}
 	gatherMore := func(limitRows, limitBytes int) error {
-		for ws.headBefore(upper) && len(wave.rows) < limitRows && len(wave.arena) < limitBytes {
+		for ws.headBefore(upper) && len(wave.rows) < limitRows {
 			if ws.headRemove {
 				if err := c.ingestAdvance(ws, true); err != nil {
 					return err
@@ -302,6 +318,11 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 				stoppedForOverflow = true
 				break
 			}
+			need := len(wave.arena) + len(ws.headKey) + len(ws.headValue)
+			if len(wave.rows) > 0 && need > limitBytes {
+				break
+			}
+			growArena(need)
 			row := ingestAheadRow{key: len(wave.arena)}
 			wave.arena = append(wave.arena, ws.headKey...)
 			row.keyEnd = len(wave.arena)
@@ -391,7 +412,7 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 		return false, nil
 	}
 
-	W := min(workers, totalRows/max(hint, 1))
+	W := min(workers, totalRows/max(hint*2, 1))
 	if W < 2 {
 		hitLimit, err := c.ingestAppendSequentialSlice(ws, startOff, len(wave.rows), carriedCount)
 		if err != nil {
@@ -411,34 +432,39 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 
 	if ws.crew == nil {
 		var err error
-		if ws.crew, err = c.startPrimaryCrew(workers); err != nil {
+		if ws.crew, err = c.startPrimaryCrew(W); err != nil {
 			return false, err
 		}
 	}
 
-	if cap(wave.results) < W {
-		wave.results = make([]ingestAppendResult, W)
-	} else {
-		wave.results = wave.results[:W]
+	numSegs := W
+	if estLeaves := totalRows / max(hint, 1); estLeaves >= W*12 {
+		numSegs = W * 2
 	}
-	for i := range W {
+
+	if cap(wave.results) < numSegs {
+		wave.results = make([]ingestAppendResult, numSegs)
+	} else {
+		wave.results = wave.results[:numSegs]
+	}
+	for i := range numSegs {
 		wave.results[i].payloads = wave.results[i].payloads[:0]
 		wave.results[i].leaves = wave.results[i].leaves[:0]
 		wave.results[i].ok = false
 	}
 
 	type segRange struct{ start, end int }
-	var segsBuf [64]segRange
+	var segsBuf [128]segRange
 	var segs []segRange
-	if W > len(segsBuf) {
-		segs = make([]segRange, W)
+	if numSegs > len(segsBuf) {
+		segs = make([]segRange, numSegs)
 	} else {
-		segs = segsBuf[:W]
+		segs = segsBuf[:numSegs]
 	}
-	base := totalRows / W
-	rem := totalRows % W
+	base := totalRows / numSegs
+	rem := totalRows % numSegs
 	pos := startOff
-	for w := range W {
+	for w := range numSegs {
 		cnt := base
 		if w < rem {
 			cnt++
@@ -447,13 +473,13 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 		pos += cnt
 	}
 
-	// Seed every worker lane with deep copies of the writer's learned FSST hints
-	// and union-first preference.
-	activeLanes := min(ws.crew.workers, W)
+	// Seed every participating worker lane with deep copies of the writer's
+	// learned FSST hints and union-first preference.
+	activeLanes := min(ws.crew.workers, numSegs)
 	c.primaryUnifiedBuilder.SetBulkFSSTHints(true)
 	for li := range activeLanes {
 		lane := &ws.crew.lanes[li]
-		lane.builder.SetBulkCanonical(ws.canonical)
+		lane.builder.SetBulkCanonical(!c.options.OpaqueValues)
 		lane.builder.CopyBulkFSSTHintsFrom(c.primaryUnifiedBuilder)
 	}
 
@@ -463,7 +489,7 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 	results := wave.results
 
 	ingestParallelAppendWaves.Add(1)
-	ws.crew.each(W, func(lane *primaryFoldLane, w int) {
+	ws.crew.each(numSegs, func(lane *primaryFoldLane, w int) {
 		res := &results[w]
 		res.payloads = res.payloads[:0]
 		res.leaves = res.leaves[:0]
@@ -482,11 +508,12 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 		}
 		records := lane.appendRecords
 
-		type docSpan struct {
-			s, e     int
-			fromWave bool
+		if cap(lane.appendSpans) < nSeg {
+			lane.appendSpans = make([]ingestAppendDocSpan, nSeg)
+		} else {
+			lane.appendSpans = lane.appendSpans[:nSeg]
 		}
-		spans := make([]docSpan, nSeg)
+		spans := lane.appendSpans
 		if needCheck {
 			rawBytes := wave.rows[seg.end-1].valueEnd - wave.rows[seg.start].key
 			lane.documents = slices.Grow(lane.documents, rawBytes)
@@ -495,7 +522,7 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 			ri := seg.start + i
 			rawVal := wave.value(ri)
 			if !needCheck || ri < carriedCount {
-				spans[i] = docSpan{fromWave: true}
+				spans[i] = ingestAppendDocSpan{fromWave: true}
 				continue
 			}
 			canon, ok := c.ingestCheckAhead(lane, rawVal)
@@ -504,10 +531,10 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 				return
 			}
 			if len(canon) == len(rawVal) && len(rawVal) > 0 && &canon[0] == &rawVal[0] {
-				spans[i] = docSpan{fromWave: true}
+				spans[i] = ingestAppendDocSpan{fromWave: true}
 			} else {
 				end := len(lane.documents)
-				spans[i] = docSpan{s: end - len(canon), e: end}
+				spans[i] = ingestAppendDocSpan{s: end - len(canon), e: end}
 			}
 		}
 		for i := range nSeg {
@@ -530,9 +557,12 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 		for off < nSeg {
 			left := nSeg - off
 			winCap := min(left, maxLeafRows)
-			window := min(winCap, max(segHint+segHint/2+16, 32))
+			window := min(winCap, max(segHint+max(segHint/6, 8), 32))
 			useHint := segHint
-			if maxLeafRows <= storeio.CommonPrimaryLeafWideSlots && left > maxLeafRows && left <= maxLeafRows*2 {
+			if left > segHint && left <= segHint*2 && segHint >= 16 {
+				window = left / 2
+				useHint = window
+			} else if maxLeafRows <= storeio.CommonPrimaryLeafWideSlots && left > maxLeafRows && left <= maxLeafRows*2 {
 				window = left / 2
 				useHint = window
 			}
@@ -598,7 +628,7 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 
 	// Emit leaves strictly in ascending key order, spilling any tail past
 	// ingestLeavesPerGeneration into ws.spans for the next generation.
-	for w := range W {
+	for w := range numSegs {
 		res := &results[w]
 		if !res.ok {
 			if ws.leaves >= ingestLeavesPerGeneration {
@@ -631,8 +661,11 @@ func (c *Table) ingestAppendParallelWave(ws *ingestWorkspace, upper []byte) (boo
 			if err := c.ingestEmit(ws, nil, payload, wave.key(L.firstRow), wave.key(L.lastRow)); err != nil {
 				return false, err
 			}
-			ws.stats.Inserted += uint64(L.rows)
-			ws.delta += int64(L.rows)
+			newStart := max(L.firstRow, carriedCount)
+			if newRows := L.lastRow + 1 - newStart; newRows > 0 {
+				ws.stats.Inserted += uint64(newRows)
+				ws.delta += int64(newRows)
+			}
 			if li+1 < len(res.leaves) {
 				ws.hint = L.rows
 			}

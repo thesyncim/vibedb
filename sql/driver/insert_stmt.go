@@ -81,8 +81,9 @@ func (w *insertWork) Each(ctx context.Context, c *tableaccess.Changes, emit func
 	if w.encode {
 		return w.encodeEach(ctx, c, emit)
 	}
-	for range len(w.values.insert.Rows) + len(w.selected) {
-		if c.Insert(nil, nil); c.Len() == w.batch {
+	total := len(w.values.insert.Rows) + len(w.selected)
+	for i := range total {
+		if c.Insert(nil, nil); c.Len() == w.batch && i+1 < total {
 			if err := emit(); err != nil {
 				return err
 			}
@@ -337,10 +338,12 @@ func (t *tx) insertRows(ctx context.Context, m *txStatement, args []any, returni
 	prevCanonical := t.canonicalInsertActive
 	if canCanonical {
 		t.canonicalInsertActive = true
+		v.canonicalActive = &t.canonicalInsertActive
 	} else {
 		state.nonCanonicalStaged = true
 	}
 	rows, err := w.write.Run(ctx, source, dml.Target{Whole: true, Txn: (*txAccess)(t), Writer: access, Rules: rules, After: w.after})
+	v.canonicalActive = nil
 	t.canonicalInsertActive = prevCanonical
 	if canCanonical {
 		if v.allDirectFlat {

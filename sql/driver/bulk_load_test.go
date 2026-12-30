@@ -277,3 +277,297 @@ func TestBulkLoadSpilledTransaction(t *testing.T) {
 		t.Fatalf("reopened COUNT(*) = %d, err=%v, want %d", got, err, rows)
 	}
 }
+
+// TestBulkLoadBulkStreamLifecycle covers commit, rollback, mid-tx SELECT, and
+// SAVEPOINT when BulkLeafStream engages under BeginBulkLoad.
+func TestBulkLoadBulkStreamLifecycle(t *testing.T) {
+	type bulkLoader interface {
+		BeginBulkLoad(context.Context) error
+		EndBulkLoad(context.Context) error
+	}
+	insertBatches := func(t *testing.T, tx *sql.Tx, rows int) {
+		t.Helper()
+		const batch = 256
+		for off := 0; off < rows; off += batch {
+			n := min(batch, rows-off)
+			var sb strings.Builder
+			sb.WriteString(`INSERT INTO items (id, v) VALUES `)
+			args := make([]any, 0, n*2)
+			for i := range n {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString("(?, ?)")
+				args = append(args, off+i, fmt.Sprintf("bulk-stream-%06d", off+i))
+			}
+			if _, err := tx.Exec(sb.String(), args...); err != nil {
+				t.Fatalf("insert batch %d: %v", off, err)
+			}
+		}
+	}
+	t.Run("mid_tx_select_and_savepoint", func(t *testing.T) {
+		ctx := context.Background()
+		path := filepath.Join(t.TempDir(), "bs_sel.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		sqlConn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).BeginBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqlConn.ExecContext(ctx, `CREATE TABLE items (id BIGINT NOT NULL, v TEXT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := sqlConn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertBatches(t, tx, 1024)
+		var mid int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&mid); err != nil || mid != 1024 {
+			t.Fatalf("mid-tx COUNT(*) = %d, err=%v, want 1024", mid, err)
+		}
+		insertBatches(t, tx, 256)
+		if _, err := tx.Exec(`SAVEPOINT sp1`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO items (id, v) VALUES (99999, 'rolled-back')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`ROLLBACK TO SAVEPOINT sp1`); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).EndBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		if err := sqlConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&got); err != nil || got != 1280 {
+			t.Fatalf("final COUNT(*) = %d, err=%v, want 1280", got, err)
+		}
+	})
+	t.Run("rollback_discards", func(t *testing.T) {
+		ctx := context.Background()
+		path := filepath.Join(t.TempDir(), "bs_rb.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		sqlConn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).BeginBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqlConn.ExecContext(ctx, `CREATE TABLE items (id BIGINT NOT NULL, v TEXT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := sqlConn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertBatches(t, tx, 1024)
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).EndBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		if err := sqlConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&got); err != nil || got != 0 {
+			t.Fatalf("COUNT(*) after rollback = %d, err=%v, want 0", got, err)
+		}
+	})
+	t.Run("direct_commit_no_spill", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "bs_direct.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		sqlConn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).BeginBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqlConn.ExecContext(ctx, `CREATE TABLE items (id BIGINT NOT NULL, v TEXT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := sqlConn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertBatches(t, tx, 1024)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".txspill") {
+				t.Fatalf("unexpected spill file created while BulkLeafStream should be active: %s", e.Name())
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).EndBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		_ = sqlConn.Close()
+		_ = db.Close()
+
+		db2, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db2.Close()
+		var got int
+		if err := db2.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&got); err != nil || got != 1024 {
+			t.Fatalf("reopened COUNT(*) = %d, err=%v, want 1024", got, err)
+		}
+		var sample string
+		if err := db2.QueryRowContext(ctx, `SELECT v FROM items WHERE id = 777`).Scan(&sample); err != nil || sample != "bulk-stream-000777" {
+			t.Fatalf("sample row = %q, err=%v, want bulk-stream-000777", sample, err)
+		}
+	})
+	t.Run("direct_commit_no_spill_omitted_cols", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "bs_direct_nocols.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		sqlConn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).BeginBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqlConn.ExecContext(ctx, `CREATE TABLE items2 (id BIGINT NOT NULL, v TEXT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := sqlConn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for off := 0; off < 1024; off += 256 {
+			var sb strings.Builder
+			sb.WriteString(`INSERT INTO items2 VALUES `)
+			args := make([]any, 0, 256*2)
+			for i := range 256 {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString("(?, ?)")
+				args = append(args, off+i, fmt.Sprintf("bulk-nocols-%06d", off+i))
+			}
+			if _, err := tx.Exec(sb.String(), args...); err != nil {
+				t.Fatalf("insert batch %d: %v", off, err)
+			}
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".txspill") {
+				t.Fatalf("unexpected spill file created for omitted-col INSERT: %s", e.Name())
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).EndBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		_ = sqlConn.Close()
+		_ = db.Close()
+
+		db2, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db2.Close()
+		var got int
+		if err := db2.QueryRowContext(ctx, `SELECT COUNT(*) FROM items2`).Scan(&got); err != nil || got != 1024 {
+			t.Fatalf("reopened items2 COUNT(*) = %d, err=%v, want 1024", got, err)
+		}
+		var sample string
+		if err := db2.QueryRowContext(ctx, `SELECT v FROM items2 WHERE id = 777`).Scan(&sample); err != nil || sample != "bulk-nocols-000777" {
+			t.Fatalf("items2 sample row = %q, err=%v, want bulk-nocols-000777", sample, err)
+		}
+	})
+	t.Run("multi_batch_statement_rollback", func(t *testing.T) {
+		ctx := context.Background()
+		path := filepath.Join(t.TempDir(), "bs_stmt_rb.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		sqlConn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).BeginBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqlConn.ExecContext(ctx, `CREATE TABLE items (id BIGINT NOT NULL CHECK (id >= 0), v TEXT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := sqlConn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertBatches(t, tx, 512)
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO items (id, v) VALUES `)
+		args := make([]any, 0, 512*2)
+		for i := range 512 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("(?, ?)")
+			id := 1000 + i
+			if i == 400 {
+				id = -1
+			}
+			args = append(args, id, fmt.Sprintf("fail-%06d", i))
+		}
+		if _, err := tx.Exec(sb.String(), args...); err == nil {
+			t.Fatal("expected CHECK constraint violation on row 400")
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlConn.Raw(func(dc any) error { return dc.(bulkLoader).EndBulkLoad(ctx) }); err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		if err := sqlConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&got); err != nil || got != 512 {
+			t.Fatalf("final COUNT(*) = %d, err=%v, want 512", got, err)
+		}
+	})
+}

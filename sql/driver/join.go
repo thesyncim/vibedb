@@ -414,7 +414,7 @@ func (t *tx) borrowSnapshots(driving string, dependencies []physicalDependency) 
 	for _, dependency := range dependencies {
 		state := t.tables.get(dependency.name)
 		if state == nil || state.ensureMaterializedSnapshot() != nil || state.snapshot == nil || state.truncated ||
-			state.writes.count() != 0 || state.copySlab != nil || state.incarnation.isColumnar() ||
+			state.writes.count() != 0 || state.copySlab != nil || state.bulkStream != nil || state.incarnation.isColumnar() ||
 			state.readCut != nil && !state.readCut.FullOwnership() {
 			return query.Source{}, false
 		}

@@ -32,11 +32,12 @@ type valuesInsert struct {
 	// has no primary key.
 	memory *tempTable
 	// flatPlan caches the single-pass direct encoding/validation plan for fixed-schema VALUES inserts.
-	flatPlan      FlatInsertPlan
-	allDirectFlat bool
-	exprPlan      insertExprPlan
-	tsvScratch    pgfts.TSVector
-	tsvBuf        []byte
+	flatPlan        FlatInsertPlan
+	allDirectFlat   bool
+	canonicalActive *bool
+	exprPlan        insertExprPlan
+	tsvScratch      pgfts.TSVector
+	tsvBuf          []byte
 }
 
 func (f *valuesInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
@@ -54,6 +55,9 @@ func (f *valuesInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
 		return doc, key, nil
 	}
 	f.allDirectFlat = false
+	if f.canonicalActive != nil {
+		*f.canonicalActive = false
+	}
 	doc, err := f.encode(row)
 	if err != nil {
 		return nil, "", err
@@ -84,6 +88,9 @@ func (f *valuesInsert) tryDirectFlatRow(row *sqlast.InsertRow) ([]byte, bool, er
 // complete applies the table's rules to an encoded row and derives its key.
 func (f *valuesInsert) complete(doc []byte) ([]byte, string, error) {
 	f.allDirectFlat = false
+	if f.canonicalActive != nil {
+		*f.canonicalActive = false
+	}
 	doc, err := f.rows.rewrite(doc)
 	if err != nil {
 		return nil, "", err

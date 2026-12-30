@@ -193,6 +193,7 @@ func (t *tx) refreshStatementCutMode(
 			!state.truncated &&
 			state.writes.count() == 0 &&
 			state.copySlab == nil &&
+			state.bulkStream == nil &&
 			state.readCut == nil &&
 			state.incarnation.meta != nil &&
 			!state.incarnation.isColumnar() &&

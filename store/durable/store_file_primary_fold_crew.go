@@ -17,6 +17,11 @@ import (
 // hold more images.
 const primaryFoldLeavesPerWorker = 4
 
+type ingestAppendDocSpan struct {
+	s, e     int
+	fromWave bool
+}
+
 // primaryFoldLane is what encoding one checkpoint leaf needs. The writer's lane
 // is the table's own scratch.
 type primaryFoldLane struct {
@@ -30,6 +35,7 @@ type primaryFoldLane struct {
 	documents    []byte // the canonical forms of the rows of one leaf
 
 	appendRecords []storeio.CommonPrimaryLeafRecord
+	appendSpans   []ingestAppendDocSpan
 }
 
 // primaryFoldedLeaf is a leaf's checkpoint image.
@@ -298,6 +304,7 @@ func (crew *primaryFoldCrew) finish() {
 		clear(lane.replacements[:cap(lane.replacements)])
 		clear(lane.appendRecords[:cap(lane.appendRecords)])
 		lane.appendRecords = lane.appendRecords[:0]
+		lane.appendSpans = lane.appendSpans[:0]
 	}
 	crew.table, crew.base, crew.visible, crew.pending = nil, nil, nil, nil
 	primaryFoldCrews.put(crew)

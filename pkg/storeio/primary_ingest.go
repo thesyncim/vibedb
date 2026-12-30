@@ -24,16 +24,34 @@ func FitCompactPrimaryStripePrefix(
 	if builder == nil || len(records) == 0 || len(records) > CompactPrimaryStripeMaxRows {
 		return 0, nil, fmt.Errorf("%w: compact prefix fit input", ErrInvalidWrite)
 	}
-	if err := prepareCompactPrimaryStripe(records, builder); err != nil {
-		return 0, nil, err
+	directUnion := false
+	directCols := 0
+	if builder.canDirectUnionFit(records) {
+		if cols, ok := builder.compact.union.scanFixedKeyObjects(records); ok {
+			directUnion = true
+			directCols = cols
+			builder.compact.bulkUnionRecheck--
+		}
+	}
+	if !directUnion {
+		if err := prepareCompactPrimaryStripe(records, builder); err != nil {
+			return 0, nil, err
+		}
 	}
 	const limit = CommonPrimaryLeafMaxExtentBytes
 	// size returns the encoded leaf size of records[:count], or limit+1
 	// when it cannot fit.
 	var last []byte
 	lastCount := 0
+	lastSize := 0
 	size := func(count int) (int, error) {
-		payload, err := buildPreparedCompactPrimaryStripePayload(records[:count], builder)
+		var payload []byte
+		var err error
+		if directUnion {
+			payload, err = buildDirectUnionStripePayload(records, count, len(records), directCols, builder, nil)
+		} else {
+			payload, err = buildPreparedCompactPrimaryStripePayload(records[:count], builder)
+		}
 		last, lastCount = payload, count
 		if err == ErrCommonPrimaryLeafFull {
 			last = nil
@@ -42,7 +60,8 @@ func FitCompactPrimaryStripePrefix(
 		if err != nil {
 			return 0, err
 		}
-		return PageHeaderSize + len(payload) + PageTrailerSize, nil
+		lastSize = PageHeaderSize + len(payload) + PageTrailerSize
+		return lastSize, nil
 	}
 	// A leaf filled to within 1/16 of the extent is accepted: the search
 	// interpolates on the measured bytes per row (secant steps), so it
@@ -51,6 +70,19 @@ func FitCompactPrimaryStripePrefix(
 	hi := len(records)
 	count, failed := 0, hi+1
 	probe := hint
+	if builder.compact.bulkFSSTEnabled && builder.compact.bulkRawTargetBytes > 0 && hi > 1 {
+		target := builder.compact.bulkRawTargetBytes
+		sum := 0
+		byteProbe := hi
+		for i := range hi {
+			sum += len(records[i].Key) + len(records[i].Value.Inline)
+			if sum >= target {
+				byteProbe = max(i, 1)
+				break
+			}
+		}
+		probe = byteProbe
+	}
 	if probe <= 0 || probe > hi {
 		probe = hi
 	}
@@ -89,6 +121,21 @@ func FitCompactPrimaryStripePrefix(
 	}
 	if lastCount != count || last == nil {
 		last = nil
+	} else if builder.compact.bulkFSSTEnabled && count < hi && lastSize > 0 {
+		rawSum := 0
+		for i := range count {
+			rawSum += len(records[i].Key) + len(records[i].Value.Inline)
+		}
+		if rawSum > 0 {
+			target := int(uint64(rawSum) * uint64(limit-limit/32) / uint64(lastSize))
+			if target > 0 {
+				if prev := builder.compact.bulkRawTargetBytes; prev == 0 {
+					builder.compact.bulkRawTargetBytes = target
+				} else {
+					builder.compact.bulkRawTargetBytes = (3*prev + target) / 4
+				}
+			}
+		}
 	}
 	return count, last, nil
 }

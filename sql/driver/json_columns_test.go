@@ -24,27 +24,27 @@ func TestIsCanonicalJSONBDifferential(t *testing.T) {
 		`[]`,
 		`{"a":1,"b":true,"c":false,"d":null,"e":"hello"}`,
 		`{"a":{"nested":[1,2,3,-4,0]},"z":"ok"}`,
-		`{"a":1,"b":2,"a":3}`,          // duplicate key
-		`{"b":1,"a":2}`,                // unsorted keys
-		`{"a": 1}`,                     // whitespace
-		`{"a":-0}`,                     // negative zero
-		`{"a":1.0}`,                    // float
-		`{"a":1e2}`,                    // exponent
-		`{"a":12345678901234567890}`,   // >18 digits
-		`{"a":123456789012345678}`,     // 18 digits (canonical)
-		`{"a":-999999999999999999}`,    // -18 digits (canonical)
-		`{"a":"café"}`,                 // non-ASCII UTF-8
-		`{"a":"<script>&</script>"}`,   // HTML specials
-		`{"a":"a<b>c&d"}`,              // HTML specials
-		`{"a":"line1\nline2"}`,         // escape
-		`{"a":"\u0000"}`,               // NUL escape
-		`{"a":"\u0041"}`,               // unicode escape
-		`{"a":01}`,                     // leading zero (invalid)
-		`{"a":}`,                       // invalid JSON
-		`[1,2,3]`,                      // canonical array
-		`[1, 2, 3]`,                    // array whitespace
-		`{"a":"x","b":"y"} trailing`,   // trailing bytes
-		`{"a":{"b":{"c":{"d":{}}}}}`,   // nested
+		`{"a":1,"b":2,"a":3}`,        // duplicate key
+		`{"b":1,"a":2}`,              // unsorted keys
+		`{"a": 1}`,                   // whitespace
+		`{"a":-0}`,                   // negative zero
+		`{"a":1.0}`,                  // float
+		`{"a":1e2}`,                  // exponent
+		`{"a":12345678901234567890}`, // >18 digits
+		`{"a":123456789012345678}`,   // 18 digits (canonical)
+		`{"a":-999999999999999999}`,  // -18 digits (canonical)
+		`{"a":"café"}`,               // non-ASCII UTF-8
+		`{"a":"<script>&</script>"}`, // HTML specials
+		`{"a":"a<b>c&d"}`,            // HTML specials
+		`{"a":"line1\nline2"}`,       // escape
+		`{"a":"\u0000"}`,             // NUL escape
+		`{"a":"\u0041"}`,             // unicode escape
+		`{"a":01}`,                   // leading zero (invalid)
+		`{"a":}`,                     // invalid JSON
+		`[1,2,3]`,                    // canonical array
+		`[1, 2, 3]`,                  // array whitespace
+		`{"a":"x","b":"y"} trailing`, // trailing bytes
+		`{"a":{"b":{"c":{"d":{}}}}}`, // nested
 	}
 	col := jsonColumnKey{key: "j", binary: true}
 	for _, tc := range cases {

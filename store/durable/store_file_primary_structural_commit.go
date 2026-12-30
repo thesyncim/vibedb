@@ -216,6 +216,9 @@ func (c *Table) beginStructuralWrite(state *fileStoreState, generation uint64) (
 	); err != nil {
 		return nil, err
 	}
+	if c.prewrittenFileEnd > txFileEnd {
+		txFileEnd = c.prewrittenFileEnd
+	}
 	opts := c.primaryWriteTxOptions(state, generation)
 	opts.FileEnd = txFileEnd
 	opts.NextLogicalID = txNextLogicalID

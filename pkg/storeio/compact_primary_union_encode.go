@@ -18,17 +18,26 @@ type unionMember struct {
 }
 
 type compactPrimaryUnionScratch struct {
-	core        compactprimary.UnionScratch
-	payload     []byte
-	eligible    []bool
-	shapeRemap  []int32
-	shapeCounts []int
-	counts      []uint16
-	shapeEnds   []uint16
-	shapeOrder  []uint16
-	shapeCodes  []byte
-	members     []compactprimary.UnionMember
-	unionDocs   [][]byte
+	core           compactprimary.UnionScratch
+	payload        []byte
+	eligible       []bool
+	shapeRemap     []int32
+	shapeCounts    []int
+	counts         []uint16
+	shapeEnds      []uint16
+	shapeOrder     []uint16
+	shapeCodes     []byte
+	members        []compactprimary.UnionMember
+	unionDocs      [][]byte
+	bulkKeyBlock   []byte
+	bulkFSSTHints  [][]byte
+	bulkSkipFSST   [4]uint64
+	bulkSkipDict   [4]uint64
+	fastKeyBlock   []byte
+	fastKeyArena   []byte
+	fastQuotedKeys [][]byte
+	fastColVals    [][]byte
+	fastAlways     []byte
 }
 
 func appendEncodedUnionStream(
@@ -95,18 +104,20 @@ func (u *compactPrimaryUnionScratch) collectEligibleDocs(
 	if eligibleShapes < 2 || singletonShapes < 4 {
 		return false
 	}
-	for row := range rowCount {
-		shape := int(builder.planner.Rows[row].Shape)
-		if shape < 0 || !u.eligible[shape] {
-			continue
-		}
-		var memOK bool
-		u.members, memOK = compactprimary.ScanCanonicalObjectMembers(builder.canonicalOf(row), u.members[:0])
-		if !memOK {
-			u.eligible[shape] = false
-			eligibleShapes--
-			if eligibleShapes < 2 {
-				return false
+	if !builder.planner.BulkCanonical {
+		for row := range rowCount {
+			shape := int(builder.planner.Rows[row].Shape)
+			if shape < 0 || !u.eligible[shape] {
+				continue
+			}
+			var memOK bool
+			u.members, memOK = compactprimary.ScanCanonicalObjectMembers(builder.canonicalOf(row), u.members[:0])
+			if !memOK {
+				u.eligible[shape] = false
+				eligibleShapes--
+				if eligibleShapes < 2 {
+					return false
+				}
 			}
 		}
 	}

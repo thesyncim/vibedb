@@ -24,7 +24,8 @@ const (
 
 type flatInsertField struct {
 	key         string
-	ordinal     int // >= 0: insert.Columns[ordinal]; -1: omitted static default
+	keyPrefix   []byte // pre-encoded "key": (or ,"key": for fields after index 0)
+	ordinal     int    // >= 0: insert.Columns[ordinal]; -1: omitted static default
 	staticJSON  []byte
 	hasSchema   bool
 	schemaTypes store.SchemaType
@@ -41,10 +42,13 @@ type flatInsertField struct {
 // statements without allocating. One FlatInsertPlan serves one statement at a
 // time; call Reset before reusing it for another statement.
 type FlatInsertPlan struct {
-	compiled bool
-	ok       bool
-	fields   []flatInsertField
-	inline   [maxInlineFlatInsertFields]flatInsertField
+	compiled      bool
+	ok            bool
+	fields        []flatInsertField
+	inline        [maxInlineFlatInsertFields]flatInsertField
+	prefixBuf     [512]byte
+	cleanJSON     [16]string
+	cleanJSONNext uint8
 }
 
 // Reset clears p so it can be reused for another INSERT statement while
@@ -55,6 +59,8 @@ func (p *FlatInsertPlan) Reset() {
 	}
 	p.compiled, p.ok = false, false
 	p.fields = nil
+	p.cleanJSON = [16]string{}
+	p.cleanJSONNext = 0
 }
 
 // PrepareFlatInto encodes a VALUES row with an explicit column list into dst,
@@ -147,23 +153,13 @@ func (e *FlatInsertEncoder) encodePreparedFlat(
 	dst = append(dst, '{')
 	for i := range plan.fields {
 		f := &plan.fields[i]
-		if i > 0 {
-			dst = append(dst, ',')
-		}
-		if f.keyClean {
-			dst = append(dst, '"')
-			dst = append(dst, f.key...)
-			dst = append(dst, '"', ':')
-		} else {
-			dst = appendJSONString(dst, f.key)
-			dst = append(dst, ':')
-		}
+		dst = append(dst, f.keyPrefix...)
 		if f.ordinal < 0 {
 			dst = append(dst, f.staticJSON...)
 			continue
 		}
 		var ok bool
-		if dst, ok = appendFlatTypedValue(dst, &row.Values[f.ordinal], args, f); !ok {
+		if dst, ok = appendFlatTypedValue(dst, &row.Values[f.ordinal], args, f, plan); !ok {
 			return dst[:start], nil, false
 		}
 	}
@@ -387,6 +383,23 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 		}
 		plan.fields[j+1] = cur
 	}
+	pbuf := plan.prefixBuf[:0]
+	for i := range plan.fields {
+		f := &plan.fields[i]
+		start := len(pbuf)
+		if i > 0 {
+			pbuf = append(pbuf, ',')
+		}
+		if f.keyClean {
+			pbuf = append(pbuf, '"')
+			pbuf = append(pbuf, f.key...)
+			pbuf = append(pbuf, '"', ':')
+		} else {
+			pbuf = appendJSONString(pbuf, f.key)
+			pbuf = append(pbuf, ':')
+		}
+		f.keyPrefix = pbuf[start:len(pbuf):len(pbuf)]
+	}
 	plan.ok = true
 }
 
@@ -454,19 +467,62 @@ func appendFlatJSON(dst, raw []byte, f *flatInsertField) ([]byte, bool) {
 	return append(dst, raw...), true
 }
 
+func appendFlatJSONString(dst []byte, v string, f *flatInsertField, plan *FlatInsertPlan) ([]byte, bool) {
+	if len(v) < 2 || (v[0] != '{' && v[0] != '[') {
+		return dst, false
+	}
+	if f.hasSchema {
+		if v[0] == '{' && f.schemaTypes&store.SchemaObject == 0 {
+			return dst, false
+		}
+		if v[0] == '[' && f.schemaTypes&store.SchemaArray == 0 {
+			return dst, false
+		}
+	}
+	if plan != nil {
+		for i := range plan.cleanJSON {
+			if v == plan.cleanJSON[i] {
+				return append(dst, v...), true
+			}
+		}
+	}
+	if !isCanonicalJSONB(byteview.Bytes(v), 64) {
+		return dst, false
+	}
+	if plan != nil && len(v) <= 512 {
+		plan.cleanJSON[plan.cleanJSONNext&15] = v
+		plan.cleanJSONNext++
+	}
+	return append(dst, v...), true
+}
+
+var lowerHexInvalid = func() [256]byte {
+	var t [256]byte
+	for i := range t {
+		t[i] = 1
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = 0
+	}
+	for c := 'a'; c <= 'f'; c++ {
+		t[c] = 0
+	}
+	return t
+}()
+
 func isCanonicalUUID(raw []byte) bool {
 	if len(raw) != 36 || raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
 		return false
 	}
-	for i, c := range raw {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			continue
-		}
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	bad := lowerHexInvalid[raw[0]] | lowerHexInvalid[raw[1]] | lowerHexInvalid[raw[2]] | lowerHexInvalid[raw[3]] |
+		lowerHexInvalid[raw[4]] | lowerHexInvalid[raw[5]] | lowerHexInvalid[raw[6]] | lowerHexInvalid[raw[7]] |
+		lowerHexInvalid[raw[9]] | lowerHexInvalid[raw[10]] | lowerHexInvalid[raw[11]] | lowerHexInvalid[raw[12]] |
+		lowerHexInvalid[raw[14]] | lowerHexInvalid[raw[15]] | lowerHexInvalid[raw[16]] | lowerHexInvalid[raw[17]] |
+		lowerHexInvalid[raw[19]] | lowerHexInvalid[raw[20]] | lowerHexInvalid[raw[21]] | lowerHexInvalid[raw[22]] |
+		lowerHexInvalid[raw[24]] | lowerHexInvalid[raw[25]] | lowerHexInvalid[raw[26]] | lowerHexInvalid[raw[27]] |
+		lowerHexInvalid[raw[28]] | lowerHexInvalid[raw[29]] | lowerHexInvalid[raw[30]] | lowerHexInvalid[raw[31]] |
+		lowerHexInvalid[raw[32]] | lowerHexInvalid[raw[33]] | lowerHexInvalid[raw[34]] | lowerHexInvalid[raw[35]]
+	return bad == 0
 }
 
 func appendFlatUUID(dst, raw []byte, f *flatInsertField) ([]byte, bool) {
@@ -484,13 +540,13 @@ func appendFlatUUID(dst, raw []byte, f *flatInsertField) ([]byte, bool) {
 // appendFlatTypedValue validates op against f's typed integer width and schema
 // type and appends its canonical JSON spelling to dst. Any non-trivial case
 // returns ok=false so the caller takes the full EncodeInto + Prepare path.
-func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatInsertField) ([]byte, bool) {
+func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatInsertField, plan *FlatInsertPlan) ([]byte, bool) {
 	if f.jsonMode != flatJSONNone {
 		switch op.Kind {
 		case sqlast.OperandNull:
 			return appendFlatNull(dst, f)
 		case sqlast.OperandString:
-			return appendFlatJSON(dst, byteview.Bytes(op.Text), f)
+			return appendFlatJSONString(dst, op.Text, f, plan)
 		case sqlast.OperandParam:
 			if op.Ordinal >= len(args) {
 				return dst, false
@@ -499,12 +555,12 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 			case nil:
 				return appendFlatNull(dst, f)
 			case string:
-				return appendFlatJSON(dst, byteview.Bytes(v), f)
+				return appendFlatJSONString(dst, v, f, plan)
 			case *string:
 				if v == nil {
 					return dst, false
 				}
-				return appendFlatJSON(dst, byteview.Bytes(*v), f)
+				return appendFlatJSONString(dst, *v, f, plan)
 			case []byte:
 				return appendFlatJSON(dst, v, f)
 			}

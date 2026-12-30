@@ -10,28 +10,28 @@ import (
 )
 
 type compactPrimaryBuildScratch struct {
-	payload         []byte
-	shapeOrder      []uint16
-	shapeEnds       []uint16
-	shapeCodes      []byte
-	streamValues    [][]byte
-	counts          []uint16
-	overflow        []byte
-	stream          compactStreamScratch
-	patchHeap       []byte
-	patchEnds       []uint32
-	patchValues     [][]byte
-	patchMods       []compactPrimaryReplacementPatch
-	patchGroups     []compactPrimaryStreamPatch
-	patchStreams    []byte
-	shapeDeltas     []int
-	stamp           compactPrimaryStampScratch
-	shapeRemap      []int32
-	shapeRaw        []bool
-	rawDocs         []byte
-	rawEnds         []uint32
-	union           compactPrimaryUnionScratch
-	vcc             vccShapeScratch
+	payload            []byte
+	shapeOrder         []uint16
+	shapeEnds          []uint16
+	shapeCodes         []byte
+	streamValues       [][]byte
+	counts             []uint16
+	overflow           []byte
+	stream             compactStreamScratch
+	patchHeap          []byte
+	patchEnds          []uint32
+	patchValues        [][]byte
+	patchMods          []compactPrimaryReplacementPatch
+	patchGroups        []compactPrimaryStreamPatch
+	patchStreams       []byte
+	shapeDeltas        []int
+	stamp              compactPrimaryStampScratch
+	shapeRemap         []int32
+	shapeRaw           []bool
+	rawDocs            []byte
+	rawEnds            []uint32
+	union              compactPrimaryUnionScratch
+	vcc                vccShapeScratch
 	enableVCC1         bool
 	bulkFSSTEnabled    bool
 	bulkFSSTHints      [][]byte
@@ -39,6 +39,7 @@ type compactPrimaryBuildScratch struct {
 	bulkShapeSkipHi    [128][3]uint64
 	bulkUnionPreferred bool
 	bulkUnionRecheck   uint8
+	bulkRawTargetBytes int
 }
 
 // SetBulkFixedSchema supplies precomputed static-segment and per-row hole
@@ -85,6 +86,8 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkFSSTHints(enabled bool) {
 		clear(b.compact.bulkShapeSkipHi[:])
 		b.compact.bulkUnionPreferred = false
 		b.compact.bulkUnionRecheck = 0
+		b.compact.bulkRawTargetBytes = 0
+		b.compact.union.clearBulkHints()
 	}
 }
 
@@ -98,7 +101,9 @@ func (b *UnifiedPrimaryLeafBuilder) CopyBulkFSSTHintsFrom(src *UnifiedPrimaryLea
 	bc.bulkFSSTEnabled = sc.bulkFSSTEnabled
 	bc.bulkUnionPreferred = sc.bulkUnionPreferred
 	bc.bulkUnionRecheck = sc.bulkUnionRecheck
+	bc.bulkRawTargetBytes = sc.bulkRawTargetBytes
 	bc.bulkShapeSkipHi = sc.bulkShapeSkipHi
+	bc.union.copyBulkHintsFrom(&sc.union)
 	if len(sc.bulkFSSTHints) > len(bc.bulkFSSTHints) {
 		bc.bulkFSSTHints = slices.Grow(bc.bulkFSSTHints, len(sc.bulkFSSTHints)-len(bc.bulkFSSTHints))[:len(sc.bulkFSSTHints)]
 	}
@@ -144,6 +149,10 @@ func (b *UnifiedPrimaryLeafBuilder) MergeBulkFSSTHintsFrom(src *UnifiedPrimaryLe
 		bc.bulkUnionPreferred = true
 		bc.bulkUnionRecheck = sc.bulkUnionRecheck
 	}
+	if sc.bulkRawTargetBytes > 0 && bc.bulkRawTargetBytes == 0 {
+		bc.bulkRawTargetBytes = sc.bulkRawTargetBytes
+	}
+	bc.union.mergeBulkHintsFrom(&sc.union)
 	for hi, h := range sc.bulkFSSTHints {
 		if len(h) > 0 && (hi >= len(bc.bulkFSSTHints) || len(bc.bulkFSSTHints[hi]) == 0) {
 			setFSSTHint(&bc.bulkFSSTHints, hi, h)
@@ -879,7 +888,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		} else if used {
 			if scratch.bulkFSSTEnabled {
 				scratch.bulkUnionPreferred = true
-				scratch.bulkUnionRecheck = 32
+				scratch.bulkUnionRecheck = 64
 			}
 			return unionPayload, nil
 		} else if scratch.bulkFSSTEnabled {

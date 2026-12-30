@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 )
@@ -475,5 +476,146 @@ func TestBulkUnionFirstStripePayloadParityAndHints(t *testing.T) {
 	builder.SetBulkFSSTHints(false)
 	if builder.compact.bulkUnionPreferred || builder.compact.bulkUnionRecheck != 0 {
 		t.Fatal("SetBulkFSSTHints(false) did not clear union-first state")
+	}
+}
+
+func TestDirectUnionBulkFitAndFallback(t *testing.T) {
+	var storeID [16]byte
+	storeID[0] = 9
+
+	makeRows := func(base, count int) []CommonPrimaryLeafRecord {
+		recs := make([]CommonPrimaryLeafRecord, count)
+		for i := range count {
+			id := base + i
+			k := fmt.Appendf(nil, "k%07d", id)
+			var details string
+			switch id % 3 {
+			case 0:
+				details = fmt.Sprintf(`{"k%d":"v%d","name":"user-%d","tags":["a","b"]}`, id, id, id)
+			case 1:
+				details = fmt.Sprintf(`{"extra":"x-%d","name":"user-%d","note":"hello \"world\" %d"}`, id, id, id)
+			default:
+				details = fmt.Sprintf(`{"name":"user-%d","role":"speaker"}`, id)
+			}
+			uuid := fmt.Sprintf("12345678-1234-4234-8234-%012d", id)
+			ts := fmt.Sprintf("2026-12-30T12:%02d:%02d.123456Z", (id/60)%60, id%60)
+			v := fmt.Appendf(nil, `{"details":%s,"id":%d,"joined":"%s","uid":"%s"}`, details, id, ts, uuid)
+			recs[i] = CommonPrimaryLeafRecord{
+				Key:   k,
+				Value: CommonPrimaryLeafValue{Inline: v},
+				Slot:  uint8(i),
+			}
+		}
+		return recs
+	}
+
+	builder := NewUnifiedPrimaryLeafBuilder()
+	builder.SetBulkFSSTHints(true)
+	builder.SetBulkCanonical(true)
+	builder.SetTypedDocument(func(dst, row []byte) ([]byte, error) {
+		return append(dst, row...), nil
+	})
+
+	// Leaf 0 discovers union-first preference.
+	rows0 := makeRows(0, 200)
+	fit0, payload0, err := FitCompactPrimaryStripePrefix(rows0, builder, 0)
+	if err != nil || fit0 <= 0 || payload0 == nil {
+		t.Fatalf("warmup fit failed: fit=%d err=%v", fit0, err)
+	}
+	if !builder.compact.bulkUnionPreferred || builder.compact.bulkUnionRecheck == 0 {
+		t.Fatalf("expected union-first preference after warmup")
+	}
+
+	// Copy hints to worker and fit via direct union fast path even with TypedDocument registered.
+	worker := NewUnifiedPrimaryLeafBuilder()
+	worker.SetBulkCanonical(true)
+	worker.SetTypedDocument(func(dst, row []byte) ([]byte, error) {
+		return append(dst, row...), nil
+	})
+	worker.CopyBulkFSSTHintsFrom(builder)
+
+	rows1 := makeRows(1000, 200)
+	if !worker.canDirectUnionFit(rows1) {
+		t.Fatal("expected worker.canDirectUnionFit to be true")
+	}
+	fit1, payload1, err := FitCompactPrimaryStripePrefix(rows1, worker, fit0)
+	if err != nil || fit1 <= 0 || payload1 == nil {
+		t.Fatalf("direct union fit failed: fit=%d err=%v", fit1, err)
+	}
+	if payload1[11]&compactPrimaryHasUnion == 0 {
+		t.Fatal("expected direct union payload to carry compactPrimaryHasUnion flag")
+	}
+	if len(worker.compact.union.bulkKeyBlock) == 0 {
+		t.Fatal("expected direct union to populate bulkKeyBlock")
+	}
+
+	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+	page, err := EncodeCompactPrimaryStripeImage(dst, CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 1}, payload1)
+	if err != nil {
+		t.Fatalf("seal direct union image: %v", err)
+	}
+	hdr, _, err := OpenPage(page)
+	if err != nil {
+		t.Fatalf("open sealed page: %v", err)
+	}
+	v, ok := AdmittedCachedCompactPrimaryStripePage(hdr, page, storeID, 1)
+	if !ok || v.Len() != fit1 {
+		t.Fatalf("admit direct union stripe: ok=%v len=%d want=%d", ok, v.Len(), fit1)
+	}
+	if err := v.validateUnionShape(0, fit1); err != nil {
+		t.Fatalf("validateUnionShape: %v", err)
+	}
+	var got []byte
+	for i := range fit1 {
+		var decOK bool
+		got, decOK = v.AppendValue(got[:0], i)
+		if !decOK || string(got) != string(rows1[i].Value.Inline) {
+			t.Fatalf("row %d mismatch:\ngot =%s\nwant=%s", i, got, rows1[i].Value.Inline)
+		}
+	}
+
+	// Merge hints back into builder and confirm byte-budget hint propagated.
+	builder.MergeBulkFSSTHintsFrom(worker)
+	if !bytes.Equal(builder.compact.union.bulkKeyBlock, worker.compact.union.bulkKeyBlock) {
+		t.Fatal("MergeBulkFSSTHintsFrom did not copy union bulkKeyBlock")
+	}
+
+	// Heterogeneous row keys must fall back cleanly without error.
+	mixed := makeRows(2000, 120)
+	mixed[5].Value.Inline = []byte(`{"alt":1,"id":2005}`)
+	fitM, payloadM, err := FitCompactPrimaryStripePrefix(mixed, worker, fit1)
+	if err != nil || fitM <= 0 || payloadM == nil {
+		t.Fatalf("mixed-schema fallback fit failed: fit=%d err=%v", fitM, err)
+	}
+	// Non-'{' records (e.g. VRT1 binary tuples) must not engage direct union.
+	nonObj := makeRows(3000, 8)
+	nonObj[0].Value.Inline = []byte("VRT1dummy")
+	if worker.canDirectUnionFit(nonObj) {
+		t.Fatal("expected canDirectUnionFit to reject non-'{' record")
+	}
+	pageM, err := EncodeCompactPrimaryStripeImage(dst, CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 2}, payloadM)
+	if err != nil {
+		t.Fatalf("seal mixed fallback image: %v", err)
+	}
+	hdrM, _, err := OpenPage(pageM)
+	if err != nil {
+		t.Fatalf("open mixed page: %v", err)
+	}
+	vM, ok := AdmittedCachedCompactPrimaryStripePage(hdrM, pageM, storeID, 2)
+	if !ok || vM.Len() != fitM {
+		t.Fatalf("admit mixed stripe: ok=%v len=%d want=%d", ok, vM.Len(), fitM)
+	}
+	for i := range fitM {
+		var decOK bool
+		got, decOK = vM.AppendValue(got[:0], i)
+		if !decOK || string(got) != string(mixed[i].Value.Inline) {
+			t.Fatalf("mixed row %d mismatch:\ngot =%s\nwant=%s", i, got, mixed[i].Value.Inline)
+		}
+	}
+
+	// Clear clears union hints and byte budget.
+	builder.SetBulkFSSTHints(false)
+	if len(builder.compact.union.bulkKeyBlock) != 0 || builder.compact.bulkRawTargetBytes != 0 {
+		t.Fatal("SetBulkFSSTHints(false) did not clear union hints and bulkRawTargetBytes")
 	}
 }

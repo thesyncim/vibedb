@@ -125,6 +125,9 @@ func (c *Table) ingestLeaf(
 		if err := c.ingestCut(ws, false); err != nil {
 			return false, err
 		}
+		if oi == len(old) && ws.headBefore(upper) && c.canParallelAppendWave(ws) {
+			return c.ingestAppendRange(ws, upper)
+		}
 		if ws.leaves >= ingestLeavesPerGeneration && !ws.ahead.active && ws.headBefore(upper) {
 			if oi < len(old) {
 				// Rows of this leaf remain: close the window, then keep

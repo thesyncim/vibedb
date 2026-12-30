@@ -111,22 +111,23 @@ type txTable struct {
 	// highWaterKeys and highWaterBytes track peak overlay occupancy for
 	// admission. ROLLBACK TO restores order and stagedBytes but does not lower
 	// these watermarks.
-	highWaterKeys  int
-	highWaterBytes int
-	keyChunk       []byte
-	keyChunks      [][]byte
-	docChunk       []byte
-	docChunks      [][]byte
-	truncated      bool
-	copySorted     bool
-	copyBulk       bool
-	copyBytes      uint64
-	copySegLens    []uint16
-	copyHoleLens   []uint16
-	copyHoleLensOK bool
-	copyHoleCount  int
+	highWaterKeys      int
+	highWaterBytes     int
+	keyChunk           []byte
+	keyChunks          [][]byte
+	docChunk           []byte
+	docChunks          [][]byte
+	truncated          bool
+	copySorted         bool
+	copyBulk           bool
+	copyBytes          uint64
+	copySegLens        []uint16
+	copyHoleLens       []uint16
+	copyHoleLensOK     bool
+	copyHoleCount      int
 	copySlab           *txCopyBulkSlab
 	copyWide           *wideColumnarCopyWriter
+	bulkStream         *txBulkStream
 	canonicalStaged    bool
 	nonCanonicalStaged bool
 }
@@ -241,14 +242,14 @@ type tx struct {
 	spill *txSpill
 	// stagingErr is an I/O failure that left a statement partly staged. Like
 	// a spill failure, it ends the transaction.
-	stagingErr           error
-	serialReadKeys       int
-	serialReadBytes      int
-	serialReadRetained   int
-	distributedTarget    *distributedTargetCommit
-	primaryMutationGuard *primaryMutationGuard
-	rowLocks             []rowLockKey
-	waiterIdx            int32 // 1-based slot in rowLockTable.waiters; 0 = not waiting
+	stagingErr            error
+	serialReadKeys        int
+	serialReadBytes       int
+	serialReadRetained    int
+	distributedTarget     *distributedTargetCommit
+	primaryMutationGuard  *primaryMutationGuard
+	rowLocks              []rowLockKey
+	waiterIdx             int32 // 1-based slot in rowLockTable.waiters; 0 = not waiting
 	ddl                   *txDDLState
 	local                 localSettings
 	canonicalInsertActive bool
@@ -598,6 +599,9 @@ func (t *tx) finish() {
 	t.stagingErr = nil
 	t.releaseSnapshots()
 	for _, state := range t.tables.all {
+		if state != nil {
+			state.abortBulkStream()
+		}
 		if state != nil && state.copyWide != nil {
 			state.copyWide.discard()
 			state.copyWide = nil
@@ -790,6 +794,7 @@ func (t *tx) releaseSnapshots() {
 }
 
 func (state *txTable) releaseCopyState() {
+	state.abortBulkStream()
 	state.copySlab.release()
 	state.copySlab = nil
 	if state.copyWide != nil {
