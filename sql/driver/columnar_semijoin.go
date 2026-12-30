@@ -113,6 +113,28 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 	foundSub := false
 	for _, term := range terms {
 		switch term.Kind {
+		case sqlast.ExprNot:
+			if foundSub || len(term.Kids) != 1 || term.Kids[0].Kind != sqlast.ExprExists {
+				return m, false
+			}
+			ex := term.Kids[0]
+			if ex.Subquery == nil || len(ex.Subquery.From) != 1 || ex.Subquery.From[0].Kind != sqlast.RelationTable {
+				return m, false
+			}
+			dimTbl := s.conn.db.tables.get(ex.Subquery.From[0].Name)
+			if dimTbl == nil || !dimTbl.isColumnar() || len(dimTbl.columnarCols) == 0 {
+				return m, false
+			}
+			fc, dc, dp, ok := matchColumnarExistsSubquery(ex.Subquery, factTbl, dimTbl, args)
+			if !ok {
+				return m, false
+			}
+			mode := columnbatch.JoinAnti
+			if ex.Negated {
+				mode = columnbatch.JoinSemi
+			}
+			m.mode, m.dimTable, m.factJoinCol, m.dimJoinCol, m.dimPreds, m.dimWhere = mode, dimTbl, fc, dc, dp, ex.Subquery.Where
+			foundSub = true
 		case sqlast.ExprExists:
 			if foundSub || term.Subquery == nil || len(term.Subquery.From) != 1 || term.Subquery.From[0].Kind != sqlast.RelationTable {
 				return m, false

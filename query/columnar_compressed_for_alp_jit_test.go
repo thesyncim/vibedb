@@ -298,6 +298,108 @@ func TestColumnarCompressedFORALPJITParityAndZeroAlloc(t *testing.T) {
 	_ = os.DevNull
 }
 
+func TestCompressedAggExactALPPromotionAndFORBaseHoist(t *testing.T) {
+	if !exprjit.NativeJITSupported() {
+		t.Skip("native JIT disabled or unsupported")
+	}
+	if !alpRangeSafeInt53Sum(100, 16, 0, 4096) {
+		t.Fatal("expected small fac=0 ALP range to be int53-safe")
+	}
+	if !alpRangeSafeInt53Sum(-5000, 8, 2, 4096) {
+		t.Fatal("expected small negative fac=2 ALP range to be int53-safe")
+	}
+	if alpRangeSafeInt53Sum(1<<42, 16, 0, 4096) {
+		t.Fatal("expected large base exceeding 2^53/rows to reject int53 promotion")
+	}
+	if alpRangeSafeInt53Sum(100, 16, 10, 4096) {
+		t.Fatal("expected out-of-range fac to reject int53 promotion")
+	}
+
+	const rows = 4096
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "k2", Type: columnbatch.TypeInt64},
+		{Name: "neg_for", Type: columnbatch.TypeInt64},
+		{Name: "alp_f2", Type: columnbatch.TypeFloat64},
+	}
+	tbl, f := openExecTestTable(t, filepath.Join(t.TempDir(), "alp_promo.vjc"), specs)
+	t.Cleanup(func() {
+		_ = tbl.Close()
+		_ = f.Close()
+	})
+	var wb columnbatch.WideBatch
+	wb.ResetSchema(specs...)
+	wb.Rows = rows
+	nw := columnbatch.NullWords(rows)
+	for c := range wb.Cols {
+		wb.Cols[c].Rows = rows
+		if specs[c].Type == columnbatch.TypeInt64 {
+			wb.Cols[c].I64 = make([]int64, rows)
+		} else {
+			wb.Cols[c].F64 = make([]float64, rows)
+		}
+		if c >= 2 {
+			wb.Cols[c].Nulls = make([]uint64, nw)
+		}
+	}
+	keyArena := make([]byte, rows*8)
+	keys := make([][]byte, rows)
+	for i := range rows {
+		binary.BigEndian.PutUint64(keyArena[i*8:i*8+8], uint64(i+1))
+		keys[i] = keyArena[i*8 : i*8+8 : i*8+8]
+		wb.Cols[0].I64[i] = int64(i + 1)
+		h := uint64(i)*6364136223846793005 + 1442695040888963407
+		wb.Cols[1].I64[i] = int64((h >> 60) & 3)
+		if i%19 == 0 {
+			wb.Cols[2].SetNull(i)
+		} else {
+			wb.Cols[2].I64[i] = -5000 + int64((h>>48)%250)
+		}
+		if i%23 == 0 {
+			wb.Cols[3].SetNull(i)
+		} else {
+			wb.Cols[3].F64[i] = float64(-1000+int((h>>32)%40000)) * 100.0
+		}
+	}
+	if err := tbl.PutColumnarWideBatch(keys, &wb, nil, nil); err != nil {
+		t.Fatalf("PutColumnarWideBatch: %v", err)
+	}
+	var snap durable.Snapshot
+	if err := tbl.SnapshotInto(&snap); err != nil {
+		t.Fatalf("SnapshotInto: %v", err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+	schema := &ColumnarSchema{
+		Columns: []string{"id", "k2", "neg_for", "alp_f2"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeInt64, columnbatch.TypeInt64, columnbatch.TypeFloat64},
+	}
+	src := FromFileColumnar(&snap, schema)
+	var e Exec
+	defer e.Release()
+	e.Options.Workers = 1
+	for _, sql := range []string{
+		`SELECT SUM(neg_for), MIN(neg_for), MAX(neg_for) FROM t WHERE k2 = 2`,
+		`SELECT SUM(neg_for), MIN(neg_for), MAX(neg_for) FROM t WHERE k2 = 99`,
+		`SELECT SUM(alp_f2), MIN(alp_f2), MAX(alp_f2) FROM t WHERE k2 >= 2`,
+		`SELECT SUM(alp_f2), MIN(alp_f2), MAX(alp_f2) FROM t WHERE k2 = 99`,
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := PrepareStatement(sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stmt.RunInto(&e, src, nil); err != nil {
+				t.Fatal(err)
+			}
+			got := formatExecFirstRow(&e)
+			want, _ := runDecompressedRefAgg(t, &snap, schema, sql)
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("mismatch for %s:\n got=%v\nwant=%v", sql, got, want)
+			}
+		})
+	}
+}
+
 func BenchmarkColumnarCompressedFORALPJIT(b *testing.B) {
 	if !exprjit.NativeJITSupported() {
 		b.Skip("native JIT disabled or unsupported")
