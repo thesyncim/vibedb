@@ -27,6 +27,7 @@ func (p *plan) tryEvalCompressedDirectScalarAgg(
 
 	var wantSum [16]bool
 	var colPhys [16]int
+	var colType [16]columnbatch.ColType
 	for ci, pc := range p.columns {
 		switch pc.agg {
 		case aggCount:
@@ -39,10 +40,12 @@ func (p *plan) tryEvalCompressedDirectScalarAgg(
 				return false, nil
 			}
 			phys := projCols[slot]
-			if vs.ColType(phys) != columnbatch.TypeInt64 {
+			ct := vs.ColType(phys)
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeFloat64 {
 				return false, nil
 			}
 			colPhys[ci] = phys
+			colType[ci] = ct
 		case aggSum, aggAvg, aggMin, aggMax:
 			if pc.num < 0 || pc.num >= len(p.numPaths) {
 				return false, nil
@@ -52,10 +55,12 @@ func (p *plan) tryEvalCompressedDirectScalarAgg(
 				return false, nil
 			}
 			phys := projCols[slot]
-			if vs.ColType(phys) != columnbatch.TypeInt64 {
+			ct := vs.ColType(phys)
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeFloat64 {
 				return false, nil
 			}
 			colPhys[ci] = phys
+			colType[ci] = ct
 			if pc.agg == aggSum || pc.agg == aggAvg {
 				wantSum[ci] = true
 			}
@@ -66,8 +71,10 @@ func (p *plan) tryEvalCompressedDirectScalarAgg(
 
 	// Deduplicate physical columns and determine whether each needs checked SUM.
 	var uniquePhys [16]int
+	var uniqueType [16]columnbatch.ColType
 	var uniqueWantSum [16]bool
 	var uniqueRes [16]columnbatch.EncodedInt64AggResult
+	var uniqueF64Res [16]columnbatch.EncodedFloat64AggResult
 	nUnique := 0
 	for ci := range p.columns {
 		phys := colPhys[ci]
@@ -84,6 +91,7 @@ func (p *plan) tryEvalCompressedDirectScalarAgg(
 		if ui < 0 {
 			ui = nUnique
 			uniquePhys[ui] = phys
+			uniqueType[ui] = colType[ci]
 			nUnique++
 		}
 		if wantSum[ci] {
@@ -93,7 +101,29 @@ func (p *plan) tryEvalCompressedDirectScalarAgg(
 
 	var unpacked uint64
 	for ui := range nUnique {
-		res, ok, err := vs.AggEncodedInt64(uniquePhys[ui], sel, hasSel, uniqueWantSum[ui], &ww.cSc.opScratch)
+		phys := uniquePhys[ui]
+		if uniqueType[ui] == columnbatch.TypeFloat64 {
+			if uniqueWantSum[ui] {
+				if vs.ColEncoding(phys) != columnbatch.EncALP {
+					return false, nil
+				}
+				av, aok := vs.RawALPCol(phys)
+				if !aok || (av.Exp != 0 && av.ExcCount == 0) {
+					return false, nil
+				}
+			}
+			fres, ok, err := vs.AggEncodedFloat64(phys, sel, hasSel, uniqueWantSum[ui], &ww.cSc.opScratch)
+			if err != nil {
+				return false, err
+			}
+			if !ok || fres.Overflow || fres.Count > math.MaxInt64 {
+				return false, nil
+			}
+			uniqueF64Res[ui] = fres
+			unpacked += fres.Unpacked
+			continue
+		}
+		res, ok, err := vs.AggEncodedInt64(phys, sel, hasSel, uniqueWantSum[ui], &ww.cSc.opScratch)
 		if err != nil {
 			return false, err
 		}
@@ -125,17 +155,33 @@ func (p *plan) tryEvalCompressedDirectScalarAgg(
 					break
 				}
 			}
-			res := uniqueRes[ui]
-			tmp.colType = columnbatch.TypeInt64
-			tmp.count = int64(res.Count)
-			switch pc.agg {
-			case aggSum, aggAvg:
-				tmp.sumI64 = res.Sum
-			case aggMin, aggMax:
-				if res.HasValue {
-					tmp.hasExtreme = true
-					tmp.minI64 = res.Min
-					tmp.maxI64 = res.Max
+			if uniqueType[ui] == columnbatch.TypeFloat64 {
+				fres := uniqueF64Res[ui]
+				tmp.colType = columnbatch.TypeFloat64
+				tmp.count = int64(fres.Count)
+				switch pc.agg {
+				case aggSum, aggAvg:
+					tmp.sumF64 = fres.Sum
+				case aggMin, aggMax:
+					if fres.HasValue {
+						tmp.hasExtreme = true
+						tmp.minF64 = fres.Min
+						tmp.maxF64 = fres.Max
+					}
+				}
+			} else {
+				res := uniqueRes[ui]
+				tmp.colType = columnbatch.TypeInt64
+				tmp.count = int64(res.Count)
+				switch pc.agg {
+				case aggSum, aggAvg:
+					tmp.sumI64 = res.Sum
+				case aggMin, aggMax:
+					if res.HasValue {
+						tmp.hasExtreme = true
+						tmp.minI64 = res.Min
+						tmp.maxI64 = res.Max
+					}
 				}
 			}
 		}

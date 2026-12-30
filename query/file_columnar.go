@@ -30,6 +30,7 @@ var (
 // evaluator with zero allocations once warm.
 type columnarPredScratch struct {
 	selA    []uint16
+	selNot  []uint16
 	orBase  [][]uint16
 	orAccum [][]uint16
 	orMerge [][]uint16
@@ -37,6 +38,7 @@ type columnarPredScratch struct {
 
 func (ps *columnarPredScratch) release() {
 	ps.selA = nil
+	ps.selNot = nil
 	ps.orBase = nil
 	ps.orAccum = nil
 	ps.orMerge = nil
@@ -451,7 +453,11 @@ func (pred *compiledPredicate) canEvalColumnar() bool {
 	case predIsNull:
 		return true
 	case predNot:
-		return len(pred.kids) == 1 && pred.kids[0].kind == predIsNull
+		if len(pred.kids) != 1 || pred.kids[0] == nil {
+			return false
+		}
+		kid := pred.kids[0]
+		return kid.kind == predIsNull || (kid.kind == predIn && kid.sem == semanticDefault && kid.canEvalColumnar())
 	case predAnd, predOr:
 		for _, k := range pred.kids {
 			if !k.canEvalColumnar() {

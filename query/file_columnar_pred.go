@@ -164,6 +164,39 @@ func (pred *compiledPredicate) evalColumnar(
 			sc.selA = columnbatch.FilterNotNull(&b.Cols[slot], selIn, sc.selA)
 			return sc.selA, true
 		}
+		if kid.kind == predIn && kid.sem == semanticDefault {
+			slot := valToBatch[kid.col]
+			if slot < 0 || len(kid.lits) == 0 {
+				sc.selA = allRowsSel(b.Rows, selIn, sc.selA)
+				return sc.selA, true
+			}
+			matched, ok := filterColumnarIn(&b.Cols[slot], kid.lits, selIn, sc.selNot)
+			if !ok {
+				return nil, false
+			}
+			sc.selNot = matched
+			out := sc.selA[:0]
+			mi := 0
+			if selIn == nil {
+				for r := 0; r < b.Rows; r++ {
+					if mi < len(matched) && int(matched[mi]) == r {
+						mi++
+						continue
+					}
+					out = append(out, uint16(r))
+				}
+			} else {
+				for _, r := range selIn {
+					if mi < len(matched) && matched[mi] == r {
+						mi++
+						continue
+					}
+					out = append(out, r)
+				}
+			}
+			sc.selA = out
+			return sc.selA, true
+		}
 		return nil, false
 
 	case predAnd:

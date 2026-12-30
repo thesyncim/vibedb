@@ -118,6 +118,8 @@ func intersectSortedU32(dst, a, b []uint32) []uint32 {
 
 func predSelectivityCost(kind CompressedPredKind, enc columnbatch.Encoding) int {
 	switch kind {
+	case PredIsNull, PredIsNotNull:
+		return 0
 	case PredBoolEq:
 		switch enc {
 		case columnbatch.EncConst, columnbatch.EncRLE:
@@ -132,14 +134,14 @@ func predSelectivityCost(kind CompressedPredKind, enc columnbatch.Encoding) int 
 		default:
 			return 3
 		}
-	case PredBytesIn:
+	case PredBytesIn, PredBytesNotIn:
 		switch enc {
 		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict:
 			return 1
 		default:
 			return 4
 		}
-	case PredInt64Range, PredInt64In:
+	case PredInt64Range, PredInt64In, PredInt64NotIn:
 		switch enc {
 		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict, columnbatch.EncDoD, columnbatch.EncDeltaFOR:
 			return 1
@@ -250,8 +252,16 @@ func evalSingleCompressedPred(
 		}
 	case PredBytesIn:
 		matched, handled, err = vs.FilterDictInBytes(p.Col, p.BytesIn, sc.predSel, &sc.opScratch)
+	case PredBytesNotIn:
+		matched, handled, err = vs.FilterDictNotInBytes(p.Col, p.BytesIn, sc.predSel, &sc.opScratch)
 	case PredInt64In:
 		matched, handled, err = vs.FilterInt64In(p.Col, p.I64In, sc.predSel, &sc.opScratch)
+	case PredInt64NotIn:
+		matched, handled, err = vs.FilterInt64NotIn(p.Col, p.I64In, sc.predSel, &sc.opScratch)
+	case PredIsNull:
+		matched, handled, err = vs.FilterIsNull(p.Col, sc.predSel, &sc.opScratch)
+	case PredIsNotNull:
+		matched, handled, err = vs.FilterIsNotNull(p.Col, sc.predSel, &sc.opScratch)
 	case PredBytesRange:
 		matched, handled, err = vs.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 		keepResidual = p.StrictLo || p.StrictHi
@@ -319,6 +329,18 @@ func evalResidualRow(b *columnbatch.Batch, row int, cols []int, preds []Compress
 			return false
 		}
 		col := &b.Cols[ci]
+		if p.Kind == PredIsNull {
+			if !col.IsNull(row) {
+				return false
+			}
+			continue
+		}
+		if p.Kind == PredIsNotNull {
+			if col.IsNull(row) {
+				return false
+			}
+			continue
+		}
 		if col.IsNull(row) {
 			return false
 		}
@@ -389,6 +411,20 @@ func evalResidualRow(b *columnbatch.Batch, row int, cols []int, preds []Compress
 			}
 			if !found {
 				return false
+			}
+		case PredBytesNotIn:
+			v := col.Bytes(row)
+			for _, needle := range p.BytesIn {
+				if bytes.Equal(v, needle) {
+					return false
+				}
+			}
+		case PredInt64NotIn:
+			v := col.I64[row]
+			for _, needle := range p.I64In {
+				if v == needle {
+					return false
+				}
 			}
 		}
 	}
@@ -519,8 +555,18 @@ func extractCompressedPredicates(
 		return idx, schema.TypeAt(idx), true
 	}
 
-	var walk func(n *compiledPredicate)
-	walk = func(n *compiledPredicate) {
+	hasSiblingNotNull := func(kids []*compiledPredicate, col int) bool {
+		for _, k := range kids {
+			if k != nil && k.kind == predNot && len(k.kids) == 1 && k.kids[0] != nil &&
+				k.kids[0].kind == predIsNull && k.kids[0].col == col {
+				return true
+			}
+		}
+		return false
+	}
+
+	var walk func(n *compiledPredicate, andSiblings []*compiledPredicate)
+	walk = func(n *compiledPredicate, andSiblings []*compiledPredicate) {
 		if n == nil || alwaysFalse {
 			return
 		}
@@ -531,8 +577,73 @@ func extractCompressedPredicates(
 		switch n.kind {
 		case predAnd:
 			for _, kid := range n.kids {
-				walk(kid)
+				walk(kid, n.kids)
 			}
+		case predIsNull:
+			ci, _, ok := colIdx(n.col)
+			if !ok {
+				hasUnhandled = true
+				return
+			}
+			preds = append(preds, CompressedPredicate{Kind: PredIsNull, Col: ci})
+		case predNot:
+			if len(n.kids) != 1 || n.kids[0] == nil || n.kids[0].sem != semanticDefault {
+				hasUnhandled = true
+				return
+			}
+			kid := n.kids[0]
+			if kid.kind == predIsNull {
+				ci, _, ok := colIdx(kid.col)
+				if !ok {
+					hasUnhandled = true
+					return
+				}
+				preds = append(preds, CompressedPredicate{Kind: PredIsNotNull, Col: ci})
+				return
+			}
+			if kid.kind == predIn && hasSiblingNotNull(andSiblings, kid.col) &&
+				len(kid.lits) >= 1 && len(kid.lits) <= maxCompressedInList {
+				ci, ct, ok := colIdx(kid.col)
+				if !ok {
+					hasUnhandled = true
+					return
+				}
+				switch ct {
+				case columnbatch.TypeBytes:
+					allStr := true
+					for i := range kid.lits {
+						if kid.lits[i].kind != kindString {
+							allStr = false
+							break
+						}
+					}
+					if allStr {
+						needles := make([][]byte, len(kid.lits))
+						for i := range kid.lits {
+							needles[i] = byteview.Bytes(kid.lits[i].sval)
+						}
+						preds = append(preds, CompressedPredicate{Kind: PredBytesNotIn, Col: ci, BytesIn: needles})
+						return
+					}
+				case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+					allInt := true
+					for i := range kid.lits {
+						if kid.lits[i].kind != kindNumber || !kid.lits[i].isInt {
+							allInt = false
+							break
+						}
+					}
+					if allInt {
+						needles := make([]int64, len(kid.lits))
+						for i := range kid.lits {
+							needles[i] = kid.lits[i].ival
+						}
+						preds = append(preds, CompressedPredicate{Kind: PredInt64NotIn, Col: ci, I64In: needles})
+						return
+					}
+				}
+			}
+			hasUnhandled = true
 		case predCmp:
 			ci, ct, ok := colIdx(n.col)
 			if !ok {
@@ -540,6 +651,17 @@ func extractCompressedPredicates(
 				return
 			}
 			if n.op == Ne {
+				switch {
+				case ct == columnbatch.TypeBytes && n.lit.kind == kindString:
+					preds = append(preds, CompressedPredicate{Kind: PredBytesNotIn, Col: ci, BytesIn: [][]byte{byteview.Bytes(n.lit.sval)}})
+					return
+				case (ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && n.lit.kind == kindNumber && n.lit.isInt:
+					preds = append(preds, CompressedPredicate{Kind: PredInt64NotIn, Col: ci, I64In: []int64{n.lit.ival}})
+					return
+				case ct == columnbatch.TypeBool && n.lit.kind == kindBool:
+					preds = append(preds, CompressedPredicate{Kind: PredBoolEq, Col: ci, BoolVal: !n.lit.bval})
+					return
+				}
 				hasUnhandled = true
 				return
 			}
@@ -643,7 +765,7 @@ func extractCompressedPredicates(
 			hasUnhandled = true
 		}
 	}
-	walk(where)
+	walk(where, nil)
 	return preds, hasUnhandled, alwaysFalse
 }
 
@@ -762,7 +884,7 @@ func extractASTCompressedPreds(
 		if e == nil || alwaysFalse {
 			return
 		}
-		if e.Negated && e.Kind != sqlast.ExprAnd {
+		if e.Negated && e.Kind != sqlast.ExprAnd && e.Kind != sqlast.ExprIsNull && e.Kind != sqlast.ExprIn {
 			hasUnhandled = true
 			return
 		}
@@ -775,14 +897,45 @@ func extractASTCompressedPreds(
 			for _, kid := range e.Kids {
 				walk(kid)
 			}
+		case sqlast.ExprIsNull:
+			ci, _, ok := colIdx(e.Path)
+			if !ok {
+				hasUnhandled = true
+				return
+			}
+			if e.Negated {
+				preds = append(preds, CompressedPredicate{Kind: PredIsNotNull, Col: ci})
+			} else {
+				preds = append(preds, CompressedPredicate{Kind: PredIsNull, Col: ci})
+			}
 		case sqlast.ExprCompare:
 			if e.RightPath != nil || e.ScalarLeft != nil || e.ScalarRight != nil || e.Subquery != nil || e.Agg != sqlast.AggNone {
 				hasUnhandled = true
 				return
 			}
 			ci, ct, ok := colIdx(e.Path)
+			if !ok {
+				hasUnhandled = true
+				return
+			}
+			if e.Op == sqlast.OpNe {
+				if isInt, iv, _, nok := resolveNum(e.Value); nok && isInt && (ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) {
+					preds = append(preds, CompressedPredicate{Kind: PredInt64NotIn, Col: ci, I64In: []int64{iv}})
+					return
+				}
+				if s, sok := resolveStr(e.Value); sok && ct == columnbatch.TypeBytes {
+					preds = append(preds, CompressedPredicate{Kind: PredBytesNotIn, Col: ci, BytesIn: [][]byte{byteview.Bytes(s)}})
+					return
+				}
+				if bv, bok := resolveBool(e.Value); bok && ct == columnbatch.TypeBool {
+					preds = append(preds, CompressedPredicate{Kind: PredBoolEq, Col: ci, BoolVal: !bv})
+					return
+				}
+				hasUnhandled = true
+				return
+			}
 			qOp, opOK := sqlOpToQueryOp(e.Op)
-			if !ok || !opOK {
+			if !opOK {
 				hasUnhandled = true
 				return
 			}
@@ -856,65 +1009,81 @@ func extractASTCompressedPreds(
 			}
 			preds = appendBytesLikePred(preds, ci, pat, e.Insensitive)
 		case sqlast.ExprIn:
-			if len(e.List) == 0 || len(e.List) > maxCompressedInList || e.Subquery != nil {
-				hasUnhandled = true
-				return
-			}
-			ci, ct, ok := colIdx(e.Path)
-			if !ok {
-				hasUnhandled = true
-				return
-			}
-			if len(e.List) == 1 {
-				if isInt, iv, fv, nok := resolveNum(e.List[0]); nok {
-					if ((ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && isInt) || ct == columnbatch.TypeFloat64 {
-						preds, _ = appendSingleNumEq(preds, ci, ct, isInt, iv, fv)
-						return
-					}
-				} else if s, sok := resolveStr(e.List[0]); sok && ct == columnbatch.TypeBytes {
-					preds = append(preds, CompressedPredicate{Kind: PredBytesEq, Col: ci, BytesVal: byteview.Bytes(s)})
-					return
-				}
-				hasUnhandled = true
-				return
-			}
-			switch ct {
-			case columnbatch.TypeBytes:
-				needles := make([][]byte, 0, len(e.List))
-				allOK := true
-				for _, op := range e.List {
-					s, sok := resolveStr(op)
-					if !sok {
-						allOK = false
-						break
-					}
-					needles = append(needles, byteview.Bytes(s))
-				}
-				if allOK {
-					preds = append(preds, CompressedPredicate{Kind: PredBytesIn, Col: ci, BytesIn: needles})
-					return
-				}
-			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-				needles := make([]int64, 0, len(e.List))
-				allOK := true
-				for _, op := range e.List {
-					isInt, iv, _, nok := resolveNum(op)
-					if !nok || !isInt {
-						allOK = false
-						break
-					}
-					needles = append(needles, iv)
-				}
-				if allOK {
-					preds = append(preds, CompressedPredicate{Kind: PredInt64In, Col: ci, I64In: needles})
-					return
-				}
-			}
-			hasUnhandled = true
+			var uh, af bool
+			preds, uh, af = appendASTInPred(preds, e, colIdx, resolveNum, resolveStr, args)
+			hasUnhandled = hasUnhandled || uh
+			alwaysFalse = alwaysFalse || af
 		default:
 			hasUnhandled = true
 		}
 	}
 	walk(where)
 	return preds, hasUnhandled, alwaysFalse
+}
+
+func appendASTInPred(
+	preds []CompressedPredicate,
+	e *sqlast.Expr,
+	colIdx func(*sqlast.PathExpr) (int, columnbatch.ColType, bool),
+	resolveNum func(sqlast.Operand) (bool, int64, float64, bool),
+	resolveStr func(sqlast.Operand) (string, bool),
+	args []any,
+) (out []CompressedPredicate, unhandled, alwaysFalse bool) {
+	if len(e.List) == 0 || len(e.List) > maxCompressedInList || e.Subquery != nil {
+		return preds, true, false
+	}
+	ci, ct, ok := colIdx(e.Path)
+	if !ok {
+		return preds, true, false
+	}
+	if e.Negated {
+		// SQL 3VL: any NULL inside NOT IN list yields no matching rows.
+		for _, op := range e.List {
+			if op.Kind == sqlast.OperandNull || (op.Kind == sqlast.OperandParam && (op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil)) {
+				return preds, false, true
+			}
+		}
+	} else if len(e.List) == 1 {
+		if isInt, iv, fv, nok := resolveNum(e.List[0]); nok {
+			if ((ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && isInt) || ct == columnbatch.TypeFloat64 {
+				preds, _ = appendSingleNumEq(preds, ci, ct, isInt, iv, fv)
+				return preds, false, false
+			}
+		} else if s, sok := resolveStr(e.List[0]); sok && ct == columnbatch.TypeBytes {
+			return append(preds, CompressedPredicate{Kind: PredBytesEq, Col: ci, BytesVal: byteview.Bytes(s)}), false, false
+		}
+		return preds, true, false
+	}
+	switch ct {
+	case columnbatch.TypeBytes:
+		needles := make([][]byte, 0, len(e.List))
+		for _, op := range e.List {
+			s, sok := resolveStr(op)
+			if !sok {
+				return preds, true, false
+			}
+			needles = append(needles, byteview.Bytes(s))
+		}
+		kind := PredBytesIn
+		if e.Negated {
+			kind = PredBytesNotIn
+		}
+		return append(preds, CompressedPredicate{Kind: kind, Col: ci, BytesIn: needles}), false, false
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		needles := make([]int64, 0, len(e.List))
+		for _, op := range e.List {
+			isInt, iv, _, nok := resolveNum(op)
+			if !nok || !isInt {
+				return preds, true, false
+			}
+			needles = append(needles, iv)
+		}
+		kind := PredInt64In
+		if e.Negated {
+			kind = PredInt64NotIn
+		}
+		return append(preds, CompressedPredicate{Kind: kind, Col: ci, I64In: needles}), false, false
+	default:
+		return preds, true, false
+	}
 }

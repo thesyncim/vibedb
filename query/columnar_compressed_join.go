@@ -41,6 +41,7 @@ type joinExecScratch struct {
 	probeFreqFn          func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
 	probeFreqGroupedFn   func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
 	probeFreqWeightedFn  func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	probeFreqSemiAntiFn  func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
 	buildFullColsDecoded uint64
 	active               compressedJoin
 	dimBlocks            []joinDimBlock
@@ -76,46 +77,48 @@ type joinExecScratch struct {
 	rowCells  []Cell
 	rowSlices [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
-	matched               []columnbatch.JoinPair
-	matchedDim            []uint32
-	sortIdx               []int
-	sortMatched           []columnbatch.JoinPair
-	sortDim               []uint32
-	arena                 []byte
-	single                []columnarAggState
-	groups                []joinGroupEntry
-	groupAggs             []columnarAggState
-	groupTab              []uint32
-	projVals              []columnarGroupKeyVal
-	dimKeysBytes          [][]byte
-	dimKeysI64            []int64
-	dimBuildRows          []uint32
-	probeSel              []uint32
-	i64ProbeOut           []uint32
-	probeDict             columnbatch.DictLikeView
-	probeCodeFreq         []uint64
-	probeCodeFreqDirtyLen int
-	probeFreqView         columnbatch.DictFreqView
-	wTouchedJoinCodes     []uint32
-	wFusedSlots           []columnbatch.FusedWeightedGroupSlot
-	wFusedTouched         []uint32
-	wMatchedRows          []uint32
-	wMatchedWeights       []uint64
-	wGroupCodes           []uint32
-	wGroupNulls           []uint8
-	wLocalAggs            []columnarAggState
-	wLocalTouched         []uint32
-	wLocalSeen            []uint32
-	wLocalGen             uint32
-	wMeasureI64           []int64
-	wMeasureF64           []float64
-	wMeasureNulls         []uint8
-	wMeasureCodes         []uint32
-	dictEntriesEval       uint64
-	numericUnpacked       uint64
-	fullColsDecoded       uint64
-	pairs                 uint64
-	freqFastPath          uint64
+	matched                  []columnbatch.JoinPair
+	matchedDim               []uint32
+	sortIdx                  []int
+	sortMatched              []columnbatch.JoinPair
+	sortDim                  []uint32
+	arena                    []byte
+	single                   []columnarAggState
+	groups                   []joinGroupEntry
+	groupAggs                []columnarAggState
+	groupTab                 []uint32
+	projVals                 []columnarGroupKeyVal
+	dimKeysBytes             [][]byte
+	dimKeysI64               []int64
+	dimBuildRows             []uint32
+	probeSel                 []uint32
+	i64ProbeOut              []uint32
+	probeDict                columnbatch.DictLikeView
+	probeCodeFreq            []uint64
+	probeCodeFreqDirtyLen    int
+	probeCodePresent         []uint8
+	probeCodePresentDirtyLen int
+	probeFreqView            columnbatch.DictFreqView
+	wTouchedJoinCodes        []uint32
+	wFusedSlots              []columnbatch.FusedWeightedGroupSlot
+	wFusedTouched            []uint32
+	wMatchedRows             []uint32
+	wMatchedWeights          []uint64
+	wGroupCodes              []uint32
+	wGroupNulls              []uint8
+	wLocalAggs               []columnarAggState
+	wLocalTouched            []uint32
+	wLocalSeen               []uint32
+	wLocalGen                uint32
+	wMeasureI64              []int64
+	wMeasureF64              []float64
+	wMeasureNulls            []uint8
+	wMeasureCodes            []uint32
+	dictEntriesEval          uint64
+	numericUnpacked          uint64
+	fullColsDecoded          uint64
+	pairs                    uint64
+	freqFastPath             uint64
 }
 
 // probeOpenTable finds or reserves a slot in a 1-based power-of-two open-addressed
@@ -293,6 +296,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		coord.probeFreqFn = join.probeFreq
 		coord.probeFreqGroupedFn = join.probeFreqGrouped
 		coord.probeFreqWeightedFn = join.probeFreqWeighted
+		coord.probeFreqSemiAntiFn = join.probeFreqSemiAnti
 	}
 	join.planColumns()
 	defer join.coord.releaseDimensions()
@@ -329,6 +333,28 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			default:
 				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqFn)
 			}
+			if err == nil {
+				usedFreq = true
+			} else if errors.Is(err, errColumnarNeedFallback) {
+				join.coord.freq.reset()
+				err = nil
+			} else {
+				return joinFailure(err)
+			}
+		}
+	} else if (spec.JoinMode == columnbatch.JoinSemi || spec.JoinMode == columnbatch.JoinAnti) && join.semiAntiFreqEligible {
+		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
+		if ferr != nil {
+			return joinFailure(ferr)
+		}
+		if okFreq {
+			if join.coord.freq.keyCount() == 0 && spec.JoinMode == columnbatch.JoinSemi {
+				return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+			}
+			buildValidations = sc.cSc.stripeValidations
+			buildValidationBytes = sc.cSc.stripeValidationBytes
+			join.prepareWorkers(sc)
+			stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqSemiAntiFn)
 			if err == nil {
 				usedFreq = true
 			} else if errors.Is(err, errColumnarNeedFallback) {
@@ -417,23 +443,24 @@ func joinFailure(err error) (Cursor, bool, error) {
 // The coordinator owns the dimension batches until every worker has stopped.
 // During probing only the worker indexed by the scanner mutates its scratch.
 type compressedJoin struct {
-	spec            *CompressedJoinSpec
-	coord           *joinExecScratch
-	cancel          *CancelFlag
-	workers         []*CompressedExecScratch
-	factOutCols     []int
-	dimJoinSlot     int
-	groupSlot       int
-	outSlots        []int
-	aggregate       bool
-	countOnly       bool
-	freqEligible    bool
-	freqGrouped     bool
-	freqWeighted    bool
-	hasFreqCountCol bool
-	freqCountSide   uint8
-	freqCountCol    int
-	directPublished bool
+	spec                 *CompressedJoinSpec
+	coord                *joinExecScratch
+	cancel               *CancelFlag
+	workers              []*CompressedExecScratch
+	factOutCols          []int
+	dimJoinSlot          int
+	groupSlot            int
+	outSlots             []int
+	aggregate            bool
+	countOnly            bool
+	freqEligible         bool
+	freqGrouped          bool
+	freqWeighted         bool
+	semiAntiFreqEligible bool
+	hasFreqCountCol      bool
+	freqCountSide        uint8
+	freqCountCol         int
+	directPublished      bool
 }
 
 func (j *compressedJoin) isJoinKeyCol(side uint8, col int) bool {
@@ -449,6 +476,7 @@ func (j *compressedJoin) planColumns() {
 	j.freqEligible = false
 	j.freqGrouped = false
 	j.freqWeighted = false
+	j.semiAntiFreqEligible = false
 	j.hasFreqCountCol = false
 	j.groupSlot = -1
 	if spec.Grouped {
@@ -526,6 +554,9 @@ func (j *compressedJoin) planColumns() {
 		j.freqEligible = true
 		j.freqWeighted = true
 		j.hasFreqCountCol = false
+	}
+	if (spec.JoinMode == columnbatch.JoinSemi || spec.JoinMode == columnbatch.JoinAnti) && weightedOK && len(spec.Outputs) > 0 && j.aggregate {
+		j.semiAntiFreqEligible = true
 	}
 	for i := range spec.DimPreds {
 		addJoinCol(&sc.dimCols, spec.DimPreds[i].Col)

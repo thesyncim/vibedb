@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -24,6 +25,10 @@ const (
 	PredBytesTokens
 	PredBytesIn
 	PredInt64In
+	PredIsNull
+	PredIsNotNull
+	PredBytesNotIn
+	PredInt64NotIn
 )
 
 // CompressedPredicate describes one conjunctive (AND) filter pushed into
@@ -236,6 +241,20 @@ func canSkipBlock(sm storeio.WideBlockSkipView, preds []CompressedPredicate) (sk
 					}
 				}
 				if allSkip {
+					return true, false
+				}
+			}
+		case PredIsNull:
+			if _, _, hasNull, allNull, ok := sm.Int64Bounds(p.Col); ok && !allNull && !hasNull {
+				return true, false
+			}
+		case PredIsNotNull, PredBytesNotIn:
+			if _, _, _, allNull, ok := sm.Int64Bounds(p.Col); ok && allNull {
+				return true, false
+			}
+		case PredInt64NotIn:
+			if minV, maxV, _, allNull, ok := sm.Int64Bounds(p.Col); ok {
+				if allNull || (minV == maxV && slices.Contains(p.I64In, minV)) {
 					return true, false
 				}
 			}

@@ -315,4 +315,104 @@ func TestColumnarCompressedPipelineEndToEndSQL(t *testing.T) {
 	if strings.Contains(rowExplain, `"compressed"`) {
 		t.Fatalf("expected row_t EXPLAIN ANALYZE to omit compressed, got %s", rowExplain)
 	}
+
+	// 6. Wave 4 Phase 2: IS NOT NULL, NOT IN, != pushdown (FullColumnsDecoded == 0).
+	qNot := `SELECT COUNT(*) FROM sales WHERE sku IS NOT NULL AND status NOT IN ('pending', 'refunded') AND region != 'ap-south'`
+	var gotNot, wantNot int64
+	for i := range nSales {
+		reg := regions[(i/16)%len(regions)]
+		st := statuses[i%len(statuses)]
+		if st != "pending" && st != "refunded" && reg != "ap-south" {
+			wantNot++
+		}
+	}
+	if err := db.QueryRow(qNot).Scan(&gotNot); err != nil {
+		t.Fatalf("qNot Scan: %v", err)
+	}
+	if gotNot != wantNot {
+		t.Fatalf("qNot got=%d want=%d", gotNot, wantNot)
+	}
+	docNot := readExplain(qNot)
+	if docNot.Plan.Analyze == nil || docNot.Plan.Analyze.Compressed == nil || docNot.Plan.Analyze.Compressed.FullColumnsDecoded != 0 {
+		t.Fatalf("qNot expected FullColumnsDecoded==0, got %+v", docNot)
+	}
+
+	// 7. Wave 4 Phase 2: EXISTS / NOT EXISTS / IN (SELECT ...) over dict-encoded bytes keys.
+	dictActive := map[string]bool{"sku-a": true, "sku-b": true, "sku-d": true}
+	type saAgg struct{ cnt, sum int64 }
+	wantExists := map[string]*saAgg{}
+	var wantNotExistsCnt, wantNotExistsSum int64
+	for i := range nSales {
+		sku := skus[i%len(skus)]
+		reg := regions[(i/16)%len(regions)]
+		cents := int64(((i/32)%8)+1) * 100
+		if dictActive[sku] {
+			g := wantExists[reg]
+			if g == nil {
+				g = &saAgg{}
+				wantExists[reg] = g
+			}
+			g.cnt++
+			g.sum += cents
+		} else {
+			wantNotExistsCnt++
+			wantNotExistsSum += cents
+		}
+	}
+
+	checkSemiGrp := func(label, q string) {
+		t.Helper()
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("%s Query: %v", label, err)
+		}
+		defer func() { _ = rows.Close() }()
+		seen := 0
+		for rows.Next() {
+			var reg string
+			var c, s int64
+			if err := rows.Scan(&reg, &c, &s); err != nil {
+				t.Fatalf("%s Scan: %v", label, err)
+			}
+			w := wantExists[reg]
+			if w == nil || c != w.cnt || s != w.sum {
+				t.Fatalf("%s region %q got=(%d,%d) want=%+v", label, reg, c, s, w)
+			}
+			seen++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s rows.Err: %v", label, err)
+		}
+		if seen != len(wantExists) {
+			t.Fatalf("%s groups got=%d want=%d", label, seen, len(wantExists))
+		}
+		doc := readExplain(q)
+		if doc.Plan.Analyze == nil || doc.Plan.Analyze.Compressed == nil {
+			t.Fatalf("%s missing analyze.compressed: %+v", label, doc)
+		}
+		cc := doc.Plan.Analyze.Compressed
+		if cc.JoinPairsMaterialized != 0 || cc.FullColumnsDecoded != 0 || cc.JoinFreqFastPath == 0 {
+			t.Fatalf("%s bad compressed telemetry: %+v", label, cc)
+		}
+	}
+
+	checkSemiGrp("exists_dict", `SELECT f.region, COUNT(*), SUM(f.cents) FROM sales f WHERE EXISTS (SELECT 1 FROM offers_dict d WHERE d.sku = f.sku AND d.active = true) GROUP BY f.region`)
+	checkSemiGrp("in_subq_dict_ordered", `SELECT f.region, COUNT(*), SUM(f.cents) FROM sales f WHERE f.sku IN (SELECT sku FROM offers_dict WHERE active = true) GROUP BY f.region ORDER BY f.region`)
+
+	qNotExists := `SELECT COUNT(*), SUM(f.cents) FROM sales f WHERE NOT EXISTS (SELECT 1 FROM offers_dict d WHERE d.sku = f.sku AND d.active = true)`
+	var neCnt, neSum int64
+	if err := db.QueryRow(qNotExists).Scan(&neCnt, &neSum); err != nil {
+		t.Fatalf("not_exists Scan: %v", err)
+	}
+	if neCnt != wantNotExistsCnt || neSum != wantNotExistsSum {
+		t.Fatalf("not_exists got=(%d,%d) want=(%d,%d)", neCnt, neSum, wantNotExistsCnt, wantNotExistsSum)
+	}
+	docNE := readExplain(qNotExists)
+	if docNE.Plan.Analyze == nil || docNE.Plan.Analyze.Compressed == nil {
+		t.Fatalf("not_exists missing analyze.compressed: %+v", docNE)
+	}
+	cNE := docNE.Plan.Analyze.Compressed
+	if cNE.JoinPairsMaterialized != 0 || cNE.FullColumnsDecoded != 0 || cNE.JoinFreqFastPath == 0 {
+		t.Fatalf("not_exists bad compressed telemetry: %+v", cNE)
+	}
 }
