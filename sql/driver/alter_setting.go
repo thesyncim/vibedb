@@ -110,14 +110,17 @@ func ApplyAlterSetting(cur RBACCatalogSnapshot, st *sqlast.AlterSettingStmt, act
 // IsSuperuser reports whether role is the built-in administrator ("") or a
 // SUPERUSER role.
 func (c *CompiledRBAC) IsSuperuser(role string) bool {
+	if c == nil || c.CompiledRBAC == nil {
+		return role == ""
+	}
 	return c.CheckSuperuser(role, "") == nil
 }
 
 // SettingDefaults returns the persisted setting defaults that apply to a
 // session of role in db, lowest precedence first.
 func (c *CompiledRBAC) SettingDefaults(db, role string) []settings.Applied {
-	if c == nil || c.snapshot.Settings.Empty() {
+	if c == nil || c.settings.Empty() {
 		return nil
 	}
-	return c.snapshot.Settings.Resolve(db, role, nil)
+	return c.settings.Resolve(db, role, nil)
 }

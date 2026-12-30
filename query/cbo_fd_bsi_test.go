@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibecodec/vdf1"
 	"github.com/thesyncim/vibedb-ext/alloctest"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
@@ -15,7 +16,7 @@ func buildTestVBDAndVFD(t testing.TB, rows int, excEvery int) (
 	zips []string,
 	cities []string,
 	dictA storeio.DictBSIView,
-	vfd storeio.FuncDepView,
+	vfd vdf1.View,
 ) {
 	t.Helper()
 	zips = make([]string, rows)
@@ -63,8 +64,8 @@ func buildTestVBDAndVFD(t testing.TB, rows int, excEvery int) (
 	if err != nil {
 		t.Fatalf("BuildFuncDepInto: %v", err)
 	}
-	if err := storeio.OpenVFD1Into(fRaw, &vfd); err != nil {
-		t.Fatalf("OpenVFD1Into: %v", err)
+	if err := vdf1.OpenInto(fRaw, &vfd); err != nil {
+		t.Fatalf("vdf1.OpenInto: %v", err)
 	}
 	return zips, cities, dictA, vfd
 }
@@ -485,7 +486,8 @@ func TestSOTABSIExactCardinalityAndJoinOrderCliff(t *testing.T) {
 		Params: DefaultCBOCostParams(),
 	}
 
-	naivePlan, ok := OptimizeJoinOrder(joinIn, &sc.dp)
+	var dp CBODPScratch
+	naivePlan, ok := OptimizeJoinOrder(joinIn, &dp)
 	if !ok {
 		t.Fatal("naive OptimizeJoinOrder failed")
 	}
@@ -664,7 +666,11 @@ func BenchmarkCBOCardEstimation_IndependenceVsBSIExact(b *testing.B) {
 		b.ReportAllocs()
 		var est float64
 		for i := 0; i < b.N; i++ {
-			est = indepEstimateRows(&stats, preds, rows)
+			sel := 1.0
+			for j := range preds {
+				sel *= CBOSelectivity(&stats, preds[j])
+			}
+			est = float64(rows) * sel
 		}
 		errRatio := float64(500) / math.Max(1, est)
 		b.ReportMetric(errRatio, "err_x")
@@ -740,9 +746,10 @@ func BenchmarkCBOJoinOrder_IndependenceVsBSIExact(b *testing.B) {
 
 	b.Run("independence_before", func(b *testing.B) {
 		b.ReportAllocs()
+		var dp CBODPScratch
 		var p PhysicalPlan
 		for i := 0; i < b.N; i++ {
-			p, _ = OptimizeJoinOrder(joinIn, &sc.dp)
+			p, _ = OptimizeJoinOrder(joinIn, &dp)
 		}
 		buildRight := p.Node(p.Root).Flags&PhysFlagBuildRight != 0
 		b.ReportMetric(actualCost(buildRight), "actual_join_cost")

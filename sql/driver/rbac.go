@@ -2,39 +2,15 @@ package driver
 
 import (
 	"fmt"
-	"strings"
 
+	"github.com/thesyncim/vibedb-ext/rbac"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/settings"
-	"github.com/thesyncim/vibemem/memlife"
 )
 
 // roleMeta is the durable catalog definition of one SQL role.
-type roleMeta struct {
-	Superuser    bool     `json:"superuser,omitempty"`
-	Login        bool     `json:"login,omitempty"`
-	CreateDB     bool     `json:"createdb,omitempty"`
-	CreateRole   bool     `json:"createrole,omitempty"`
-	NoInherit    bool     `json:"no_inherit,omitempty"`
-	BypassRLS    bool     `json:"bypassrls,omitempty"`
-	Replication  bool     `json:"replication,omitempty"`
-	HasConnLimit bool     `json:"-"`
-	ConnLimit    int32    `json:"connlimit,omitempty"`
-	PasswordHash string   `json:"password_hash,omitempty"`
-	ValidUntil   string   `json:"valid_until,omitempty"`
-	InRoles      []string `json:"in_roles,omitempty"`
-}
-
-func (m *roleMeta) effectiveConnLimit() int32 {
-	if m == nil {
-		return -1
-	}
-	if !m.HasConnLimit && m.ConnLimit == 0 {
-		return -1
-	}
-	return m.ConnLimit
-}
+type roleMeta = rbac.RoleMeta
 
 // rbacRoleEntry is the pre-flattened, immutable per-role privilege record stored
 // inside an rbacSnapshot. It is never mutated after publication, so concurrent
@@ -103,38 +79,14 @@ func superuserDeniedError(role, action string) error {
 }
 
 func formatPrivilegeMask(mask uint8) string {
-	var parts []string
-	if mask&uint8(sqlast.PrivSelect) != 0 {
-		parts = append(parts, "SELECT")
-	}
-	if mask&uint8(sqlast.PrivInsert) != 0 {
-		parts = append(parts, "INSERT")
-	}
-	if mask&uint8(sqlast.PrivUpdate) != 0 {
-		parts = append(parts, "UPDATE")
-	}
-	if mask&uint8(sqlast.PrivDelete) != 0 {
-		parts = append(parts, "DELETE")
-	}
-	if mask&uint8(sqlast.PrivTruncate) != 0 {
-		parts = append(parts, "TRUNCATE")
-	}
-	if mask&uint8(sqlast.PrivReferences) != 0 {
-		parts = append(parts, "REFERENCES")
-	}
-	if mask&uint8(sqlast.PrivCreate) != 0 {
-		parts = append(parts, "CREATE")
-	}
-	if mask&uint8(sqlast.PrivUsage) != 0 {
-		parts = append(parts, "USAGE")
-	}
-	if len(parts) == 0 {
-		return "NONE"
-	}
-	return strings.Join(parts, ", ")
+	return rbac.FormatPrivilegeMask(mask)
 }
 
-// checkPrivilege checks whether role has all bits in need on table using the
+func isVirtualRBACTable(table string) bool {
+	return isVirtualCatalogTable(table) || canonicalVirtualStatTable(table) != ""
+}
+
+// checkRolePrivilege checks whether role has all bits in need on table using the
 // lock-free immutable COW snapshot. Zero allocations, zero locks, O(1).
 func (d *database) checkRolePrivilege(role, table string, need uint8) error {
 	if role == "" {
@@ -202,21 +154,14 @@ func (s *stmt) checkRBACSlow(role string) error {
 }
 
 func isRBACStatementKind(kind sqlast.Kind) bool {
-	switch kind {
-	case sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
-		sqlast.KindGrant, sqlast.KindRevoke,
-		sqlast.KindSetRole, sqlast.KindResetRole, sqlast.KindAlterSetting:
-		return true
-	default:
-		return false
-	}
+	return rbac.IsRBACStatementKind(kind)
 }
 
 func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TablePrivilege) []rbacRequirement {
 	if table == "" || priv == 0 {
 		return reqs
 	}
-	if priv == sqlast.PrivSelect && (isVirtualCatalogTable(table) || canonicalVirtualStatTable(table) != "") {
+	if priv == sqlast.PrivSelect && isVirtualRBACTable(table) {
 		return reqs
 	}
 	mask := uint8(priv)
@@ -229,135 +174,18 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 	return append(reqs, rbacRequirement{table: table, priv: mask})
 }
 
-type rbacSelectVisitor struct {
-	s      *stmt
-	target string
-	own    [2]*sqlast.SelectStmt
-	fn     func(*sqlast.SelectStmt) error
-}
-
-var rbacSelectVisitorPool = memlife.NewPool[rbacSelectVisitor](func() *rbacSelectVisitor {
-	v := &rbacSelectVisitor{}
-	v.fn = v.visit
-	return v
-}, func(v *rbacSelectVisitor) bool {
-	v.s, v.target, v.own = nil, "", [2]*sqlast.SelectStmt{}
-	return true
-})
-
-func (v *rbacSelectVisitor) visit(q *sqlast.SelectStmt) error {
-	covered := q == v.own[0] || q == v.own[1]
-	for i := range q.From {
-		ref := &q.From[i]
-		if ref.Kind != sqlast.RelationTable {
-			continue
-		}
-		if covered && ref.Name == v.target {
-			covered = false
-			continue
-		}
-		v.s.rbacChecks = addRBACRequirement(v.s.rbacChecks, ref.Name, sqlast.PrivSelect)
-	}
-	return nil
-}
-
-// populateRBAC computes the statement's privilege requirements from
-// the authored AST (before view expansion so GRANT SELECT ON view works).
-//
-// Every table that a query of the statement reads, in any clause, needs
-// SELECT. The one exception is the reference by which the statement's own
-// WHERE and RETURNING name the target: it needs SELECT only when the
-// statement reads a column of it, as in PostgreSQL.
+// populateRBAC computes the statement's privilege requirements from the
+// authored AST (before view expansion so GRANT SELECT ON view works).
 func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 	if tree == nil {
 		return
 	}
-	var target string
-	var own [2]*sqlast.SelectStmt
-	switch tree.Kind {
-	case sqlast.KindSelect:
-	case sqlast.KindInsert:
-		if ins := tree.Insert; ins != nil {
-			priv := sqlast.PrivInsert
-			if ins.OnConflictUpdate != nil {
-				priv |= sqlast.PrivUpdate
-			}
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, ins.Table, priv)
-			target, own[0] = ins.Table, ins.Returning
-		}
-	case sqlast.KindUpdate:
-		if up := tree.Update; up != nil {
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, up.Table, sqlast.PrivUpdate)
-			target, own = up.Table, [2]*sqlast.SelectStmt{up.Filter, up.Returning}
-		}
-	case sqlast.KindDelete:
-		if del := tree.Delete; del != nil {
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, del.Table, sqlast.PrivDelete)
-			target, own = del.Table, [2]*sqlast.SelectStmt{del.Filter, del.Returning}
-		}
-	case sqlast.KindMerge:
-		if m := tree.Merge; m != nil {
-			var priv sqlast.TablePrivilege
-			for i := range m.Clauses {
-				switch m.Clauses[i].Action {
-				case sqlast.MergeActionInsert:
-					priv |= sqlast.PrivInsert
-				case sqlast.MergeActionUpdate:
-					priv |= sqlast.PrivUpdate
-				case sqlast.MergeActionDelete:
-					priv |= sqlast.PrivDelete
-				default:
-					// PostgreSQL asks for SELECT when a clause does nothing.
-					priv |= sqlast.PrivSelect
-				}
-			}
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, m.TargetTable, priv)
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, m.SourceTable, sqlast.PrivSelect)
-			target, own[0] = m.TargetTable, m.Returning
-		}
-	case sqlast.KindTruncate:
-		if tree.Truncate != nil {
-			if len(tree.Truncate.Tables) > 0 {
-				for _, tbl := range tree.Truncate.Tables {
-					s.rbacChecks = addRBACRequirement(s.rbacChecks, tbl, sqlast.PrivTruncate)
-				}
-			} else if tree.Truncate.Table != "" {
-				s.rbacChecks = addRBACRequirement(s.rbacChecks, tree.Truncate.Table, sqlast.PrivTruncate)
-			}
-		}
-	case sqlast.KindAlterTable:
-		if tree.AlterTable != nil && tree.AlterTable.Action == sqlast.AlterOwnerTo {
-			return
-		}
-		s.rbacSuperuser = true
-		s.rbacAction = tree.Kind.String()
-	case sqlast.KindAlterSequence:
-		if tree.AlterSequence != nil && tree.AlterSequence.HasOwnerTo {
-			return
-		}
-		s.rbacSuperuser = true
-		s.rbacAction = tree.Kind.String()
-	case sqlast.KindSavepoint, sqlast.KindReleaseSavepoint, sqlast.KindRollbackToSavepoint,
-		sqlast.KindSetRole, sqlast.KindResetRole, sqlast.KindSetConfig, sqlast.KindAlterSetting,
-		sqlast.KindComment, sqlast.KindAlterOwner,
-		sqlast.KindCall, sqlast.KindDo, sqlast.KindFetch, sqlast.KindCloseCursor,
-		sqlast.KindDeclareCursor, sqlast.KindMove, sqlast.KindPrepare, sqlast.KindExecute, sqlast.KindDeallocate:
-		// These read no table themselves, or their execution checks the role.
-	default:
-		// Schema and role changes, and any kind this check does not know.
-		s.rbacSuperuser = true
-		s.rbacAction = tree.Kind.String()
+	plan := rbac.ExtractStatementRBACWithVirtualCheck(tree, isVirtualRBACTable)
+	for _, c := range plan.Checks {
+		s.rbacChecks = addRBACRequirement(s.rbacChecks, c.Table, sqlast.TablePrivilege(c.Priv))
 	}
-	if target != "" && sqlast.ReadsTarget(tree) {
-		s.rbacChecks = addRBACRequirement(s.rbacChecks, target, sqlast.PrivSelect)
-	}
-	v := rbacSelectVisitorPool.Get()
-	v.s, v.target, v.own = s, target, own
-	err := sqlast.WalkStatementSelects(tree, v.fn)
-	rbacSelectVisitorPool.Put(v)
-	if err != nil {
-		// The statement may read a table that was not found.
+	if plan.Superuser {
 		s.rbacSuperuser = true
-		s.rbacAction = "an expression without a privilege check"
+		s.rbacAction = plan.Action
 	}
 }
