@@ -76,14 +76,34 @@ type scalarEvalCtx struct {
 
 type resultDepSource struct {
 	r   *Result
-	buf [64]byte
+	buf [64]byte // [0:63] inline formatted float64 arena; [63] = 0x80 usedFloat flag | used length (0..63)
+}
+
+func (d *resultDepSource) usedFloat() bool {
+	return d.buf[63]&0x80 != 0
+}
+
+func (d *resultDepSource) reset() {
+	d.buf[63] = 0
 }
 
 func (d *resultDepSource) Cell(dep, row int) qcell.Cell {
 	c := d.r.Columns[dep].Cells[row]
 	qc := toQCell(c)
 	if qc.Kind == qcell.KindNumber && !qc.IsInt && len(qc.Raw) == 0 && qc.Word != 0 {
-		qc.Raw = strconv.AppendFloat(d.buf[:0], math.Float64frombits(qc.Word), 'g', -1, 64)
+		var tmp [32]byte
+		s := strconv.AppendFloat(tmp[:0], math.Float64frombits(qc.Word), 'g', -1, 64)
+		used := int(d.buf[63] & 0x7f)
+		if used+len(s) <= len(d.buf)-1 {
+			copy(d.buf[used:], s)
+			qc.Raw = d.buf[used : used+len(s)]
+			d.buf[63] = 0x80 | byte(used+len(s))
+		} else {
+			cp := make([]byte, len(s))
+			copy(cp, s)
+			qc.Raw = cp
+			d.buf[63] |= 0x80
+		}
 	}
 	return qc
 }
@@ -117,6 +137,7 @@ func (r *statementScalar) ensureState() *sqlscalar.State {
 
 func (r *statementScalar) resetEvalArena() {
 	r.state.ResetEvalArena()
+	r.depSrc.reset()
 }
 
 func (r *statementScalar) clearValues() {
@@ -184,7 +205,7 @@ func (r *statementScalar) keepHaving() bool {
 func (r *statementScalar) resultCell(value statementScalarValue, arena *byteSlabArena) Cell {
 	if value.Direct && !value.Exact {
 		c := value.Cell
-		if len(c.Raw) != 0 && &c.Raw[0] == &r.depSrc.buf[0] {
+		if r.depSrc.usedFloat() && c.Kind == qcell.KindNumber && !c.IsInt && len(c.Raw) != 0 && len(c.Raw) <= 32 {
 			c.Raw = arena.appendBytes(c.Raw)
 		}
 		return fromQCell(c)
