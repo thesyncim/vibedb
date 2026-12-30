@@ -105,6 +105,8 @@ func (gs *vcsbGroupMultiAggScratch) clearTouched(touched []uint32, nAggs int, ag
 type vcsbGroupMultiAggSpec struct {
 	nGroupCols     int
 	groupColIdx    [2]int
+	groupTypes     [2]columnbatch.ColType
+	groupScales    [2]int8
 	groupDictViews [2][]exprjit.StringView16
 	groupDictArena [2][]byte
 	colAggSlot     [exprjit.MaxAggs]int
@@ -247,14 +249,22 @@ func bindVCSBCachedGroupCols(
 	}
 	for i, c := range cols {
 		bit := uint32(1) << uint(i)
+		s.scales[i] = 0
 		switch c.colType {
-		case columnbatch.TypeInt64:
-			s.types[i] = columnbatch.TypeInt64
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
+			s.types[i] = c.colType
+			s.scales[i] = c.scale
 			s.in.Cols[i] = c.vals
 			if c.hasNulls {
 				s.in.ColNulls[i] = c.nulls
 			} else {
 				s.in.ColNoNullMask |= bit
+			}
+			for gi := range spec.nGroupCols {
+				if spec.groupColIdx[gi] == i {
+					spec.groupTypes[gi] = c.colType
+					spec.groupScales[gi] = c.scale
+				}
 			}
 		case columnbatch.TypeFloat64:
 			if c.hasNaN {
@@ -280,6 +290,7 @@ func bindVCSBCachedGroupCols(
 			s.in.ColNoNullMask |= bit
 			for gi := range spec.nGroupCols {
 				if spec.groupColIdx[gi] == i {
+					spec.groupTypes[gi] = columnbatch.TypeBytes
 					spec.groupDictViews[gi] = views
 					spec.groupDictArena[gi] = c.strArena
 				}
@@ -296,7 +307,7 @@ func validateVCSBGroupMultiAggCols(
 ) (anyAggNulls bool, ok bool) {
 	for gi := range spec.nGroupCols {
 		c := cols[spec.groupColIdx[gi]]
-		if (c.colType != columnbatch.TypeInt64 && c.colType != columnbatch.TypeBytes) || c.hasNulls {
+		if (!isVCSBInt64Like(c.colType) && c.colType != columnbatch.TypeBytes) || c.hasNulls {
 			return false, false
 		}
 	}
@@ -312,13 +323,19 @@ func validateVCSBGroupMultiAggCols(
 		}
 		switch pc.agg {
 		case aggSum, aggAvg:
-			if t == columnbatch.TypeInt64 && !c.safeSum {
+			if t != columnbatch.TypeInt64 && t != columnbatch.TypeDecimal && t != columnbatch.TypeFloat64 {
+				return false, false
+			}
+			if (t == columnbatch.TypeInt64 || t == columnbatch.TypeDecimal) && !c.safeSum {
 				return false, false
 			}
 			if t == columnbatch.TypeFloat64 && (c.hasNaN || c.hasInf) {
 				return false, false
 			}
 		case aggMin, aggMax:
+			if t != columnbatch.TypeInt64 && t != columnbatch.TypeDecimal && t != columnbatch.TypeFloat64 {
+				return false, false
+			}
 			if t == columnbatch.TypeFloat64 && (c.hasNaN || c.hasInf) {
 				return false, false
 			}
@@ -431,7 +448,7 @@ func (p *plan) hasVCSBSumF64Overflow(
 
 func (p *plan) emitVCSBGroupMultiAgg(
 	e *Exec, gs *vcsbGroupMultiAggScratch, spec *vcsbGroupMultiAggSpec,
-	types []columnbatch.ColType, isDense bool,
+	types []columnbatch.ColType, scales []int8, isDense bool,
 ) (bool, error) {
 	order := gs.order
 	postOrdered := len(p.groupPostOrder) > 0
@@ -532,6 +549,17 @@ func (p *plan) emitVCSBGroupMultiAgg(
 					copied := r.fileData.appendBytes(vcsbStrViewBytes(views[k], arena, &inlineBuf))
 					cells[row] = Cell{kind: TypeString, text: byteview.String(copied)}
 				}
+			} else if spec.groupTypes[slot] == columnbatch.TypeBool {
+				for row := range outRows {
+					k := keyOf(order[start+row], slot)
+					cells[row] = columnarBoolCell(k != 0)
+				}
+			} else if spec.groupTypes[slot] == columnbatch.TypeDecimal {
+				gScale := spec.groupScales[slot]
+				for row := range outRows {
+					k := keyOf(order[start+row], slot)
+					cells[row] = columnarDecimalCell(k, gScale, r)
+				}
 			} else {
 				for row := range outRows {
 					k := keyOf(order[start+row], slot)
@@ -549,7 +577,9 @@ func (p *plan) emitVCSBGroupMultiAgg(
 			continue
 		}
 		vals := gs.hashAggVals[ai]
-		t := types[spec.colValIdx[ci]]
+		valIdx := spec.colValIdx[ci]
+		t := types[valIdx]
+		scale := scales[valIdx]
 		for row := range outRows {
 			sl := order[start+row]
 			cnt := counts[sl]
@@ -563,6 +593,22 @@ func (p *plan) emitVCSBGroupMultiAgg(
 					cells[row] = columnarFloatAvgCell(fv, int64(cnt))
 				} else {
 					cells[row] = Cell{kind: TypeNumber, word: uint64(vals[sl])}
+				}
+			} else if t == columnbatch.TypeDecimal {
+				if pc.agg == aggAvg {
+					acc := aggAcc{
+						smallCoeff: vals[sl],
+						smallScale: -int64(scale),
+						dscale:     int32(max(int64(scale), 0)),
+						numN:       int(cnt),
+					}
+					cell, err := e.Workspace.exactAverageCell(&acc)
+					if err != nil {
+						return true, err
+					}
+					cells[row] = r.ownFileCell(cell)
+				} else {
+					cells[row] = columnarDecimalCell(vals[sl], scale, r)
 				}
 			} else if pc.agg == aggAvg {
 				acc := aggAcc{smallCoeff: vals[sl], numN: int(cnt)}
@@ -647,7 +693,7 @@ func (p *plan) runVCSBDenseGroupMultiAgg(
 		}
 	}
 	gs.order = order
-	return p.emitVCSBGroupMultiAgg(e, gs, spec, s.types[:nCols], true)
+	return p.emitVCSBGroupMultiAgg(e, gs, spec, s.types[:nCols], s.scales[:nCols], true)
 }
 
 func (p *plan) runVCSBHashGroupMultiAgg(
@@ -728,7 +774,7 @@ func (p *plan) runVCSBHashGroupMultiAgg(
 		}
 	}
 	gs.order = order
-	return p.emitVCSBGroupMultiAgg(e, gs, spec, s.types[:nCols], false)
+	return p.emitVCSBGroupMultiAgg(e, gs, spec, s.types[:nCols], s.scales[:nCols], false)
 }
 
 func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
@@ -796,6 +842,7 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	}
 
 	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
+	b.setScales(s.scales[:nCols])
 	filtNode := -1
 	if p.where != nil {
 		fn, ok := b.lower(p.where)
@@ -824,6 +871,8 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 			if len(views) > 0 && len(views) <= vcsbDenseGroupCap {
 				maxKey, denseOK = len(views)-1, true
 			}
+		} else if spec.groupTypes[0] == columnbatch.TypeBool {
+			maxKey, denseOK = 1, true
 		} else {
 			maxKey, denseOK = scanDenseGroupBound(cols[spec.groupColIdx[0]].vals, vcsbDenseGroupCap)
 		}
