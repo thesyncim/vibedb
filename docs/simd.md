@@ -64,7 +64,7 @@ depends on both the encoding and its bit width.
 | Packed ordered count | Durable unindexed `COUNT(*) WHERE field < / <= / > / >= int` | FOR deltas packed at 7, 8, 10 or 16 bits | Generic executor if any leaf declines |
 | Packed interval count | Durable unindexed `COUNT(*)` with a lower and an upper integer bound on one field | FOR deltas packed at 7, 8, 10 or 16 bits | Generic executor if any leaf declines |
 | Packed extrema | Durable unfiltered `MIN`/`MAX` over one FOR integer path | FOR deltas packed at 7, 8, 10 or 16 bits (`UMIN`/`UMAX`, `VPMIN*`/`VPMAX*`) | Generic executor if any leaf declines |
-| Batch filter masks | `int64` `=`, `<`, `>` and `float64` `>` over batches of up to 1,024 rows (`query/vec_batch_simd_*.go`) | One mask bit per row; NEON packs 8 comparison results per iteration, AVX2 compares 4 lanes at a time | Scalar mask construction |
+| Batch filter masks | `int64` `=`, `<`, `>` and `float64` `>` over batches of up to 1,024 rows (`query/vec_batch_simd_*_test.go`) | One mask bit per row; NEON packs 8 comparison results per iteration, AVX2 compares 4 lanes at a time | Scalar mask construction |
 | Batch arithmetic and sums | `int64` and `float64` columns in the same batches | 8 values per iteration on NEON | Scalar loops |
 | Group lookup | Hash aggregation control bytes (`query/swisstable_agg_simd_*.go`) | 16 control bytes per probe | Scalar probe |
 | Blocked Bloom insert & batch probe | Join Bloom filter signature insertion and batch probing (`query/join_bloom.go`) | 8 signature words per key (insert); 4-key NEON / 8-key AVX2 batch probe with early exit | Fused scalar insert & probe |
@@ -206,7 +206,7 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 | --- | --- |
 | Packed pages | [Codecs](../pkg/storeio/compact_stream_alias.go) (`vibecodec/compactstream`) and [filter dispatch](../pkg/storeio/primary_graph_unified_filter.go) |
 | Checksums and padding | [NEON CRC32C](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum_simd_arm64.go), [AVX CRC32C](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum_simd_amd64.go), [zerospan](../pkg/storeio/zerospan/) |
-| Batch filters | [NEON masks](../query/vec_batch_simd_arm64.go), [AVX2 masks](../query/vec_batch_simd_amd64.go), and [tests](../query/vec_filter_pack_test.go) |
+| Batch filters | [NEON masks](../query/vec_batch_simd_arm64_test.go), [AVX2 masks](../query/vec_batch_simd_amd64_test.go), and [tests](../query/vec_filter_pack_test.go) |
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
 | Text retrieval | [ASCII folding](https://github.com/thesyncim/vibetin/blob/main/tin/fold_wide.go), [batch scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25_wide.go) and [scalar scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25.go) |
 | Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](https://github.com/thesyncim/vibegraph/blob/v0.3.0/graphwalk/packed.go) |

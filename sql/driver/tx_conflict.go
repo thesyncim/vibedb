@@ -31,12 +31,12 @@ type txConflictClock struct {
 	// Retain only the empty registration map for a single revision.
 	// Concurrent revisions can grow it arbitrarily, so drop it once wide.
 	singleRevision map[uint64]uint32
-	wide           bool
 	clock          txnclock.Clock
-	driverArmed    bool
-	hasActive      atomic.Bool
 	pendingAtomic  atomic.Uint64
 	activeCount    int
+	hasActive      atomic.Bool
+	wide           bool
+	driverArmed    bool
 }
 
 func (c *txConflictClock) flushPendingAtomic() {

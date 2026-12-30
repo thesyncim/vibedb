@@ -274,7 +274,7 @@ func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView, h
 	m := &b.merge
 	cs := stored.toCodec()
 	count := stored.count
-	m.cpSpans = slices.Grow(m.cpSpans[:0], count)[:count]
+	m.cpSpans = slices.Grow(m.cpSpans[:0], int(count))[:count]
 	var ok bool
 	b.planner.Heap, b.compact.stream.dictRowIDs, ok = compactprimary.SpellDictionary(
 		b.planner.Heap, &cs, 0, 1, m.cpSpans, b.compact.stream.dictRowIDs,
@@ -284,7 +284,7 @@ func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView, h
 	}
 	holes := len(m.columns)
 	for row := range count {
-		b.planner.Spans[row*holes+hole] = UnifiedTokenSpan(m.cpSpans[row])
+		b.planner.Spans[int(row)*holes+hole] = UnifiedTokenSpan(m.cpSpans[row])
 	}
 	return true
 }

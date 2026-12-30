@@ -510,7 +510,7 @@ func TestCompactPrimaryUnionKVBag(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		streamStart += st.encoded
+		streamStart += int(st.encoded)
 		raw = raw[st.encoded:]
 	}
 	binary.LittleEndian.PutUint32(payload[streamStart:], 0)

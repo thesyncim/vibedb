@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -11,9 +12,24 @@ import (
 	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
+
+func appendStoredFloat4(dst []byte, v float64, typed *typedColumn) ([]byte, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return dst, errors.New("non-finite float value is not supported")
+	}
+	f32 := float32(v)
+	if math.IsInf(float64(f32), 0) || (f32 == 0 && v != 0) {
+		return dst, typed.floatRangeError()
+	}
+	if f32 == 0 {
+		f32 = 0 // not -0
+	}
+	return pginput.AppendFloat4(dst, f32), nil
+}
 
 func appendCopyBytesJSON(dst, valBuf, raw []byte, typed *typedColumn, now time.Time) (outDst, outValBuf, pkVal []byte, err error) {
 	if typed.kind == typedVarchar || typed.kind == typedBPChar {
@@ -243,15 +259,29 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			switch cb.Kind {
 			case CopyColumnInt64:
 				v := cb.Ints[r]
-				doc = strconv.AppendInt(doc, v, 10)
+				if cm.typed.kind == typedFloat4 {
+					var ferr error
+					if doc, ferr = appendStoredFloat4(doc, float64(v), &cm.typed); ferr != nil {
+						return ferr
+					}
+				} else {
+					doc = strconv.AppendInt(doc, v, 10)
+				}
 				if cm.isPK {
 					pkInt = v
 				}
 			case CopyColumnFloat64:
 				v := cb.Floats[r]
-				var ok bool
-				if doc, ok = appendStoredFloat(doc, v); !ok {
-					return errors.New("non-finite float value is not supported")
+				if cm.typed.kind == typedFloat4 {
+					var ferr error
+					if doc, ferr = appendStoredFloat4(doc, v, &cm.typed); ferr != nil {
+						return ferr
+					}
+				} else {
+					var ok bool
+					if doc, ok = appendStoredFloat(doc, v); !ok {
+						return errors.New("non-finite float value is not supported")
+					}
 				}
 				if cm.isPK {
 					pkFloat = v

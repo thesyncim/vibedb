@@ -646,7 +646,7 @@ func TestCompactPrimaryScanDrainResume(t *testing.T) {
 			}
 			return nil
 		})
-		if !handled || next != cut || dec.keyState.inner.Next() != cut || dec.lastRow != cut-1 || dec.keyState.inner.Value() != int64(cut+2) ||
+		if !handled || next != cut || dec.keyState.inner.Next() != cut || int(dec.lastRow) != cut-1 || dec.keyState.inner.Value() != int64(cut+2) ||
 			(cut < view.rows && err != stop) || (cut == view.rows && err != nil) {
 			t.Fatalf("cut %d next=%d handled=%v last=%d key state=%+v err=%v", cut, next, handled, dec.lastRow, dec.keyState, err)
 		}

@@ -661,12 +661,12 @@ func decodeCompactPointStreamRawInto(src []byte, dictCount, dirEnd, dataStart, r
 	sv := compactStreamView{
 		kind:      kind,
 		width:     width,
-		count:     count,
-		dictCount: dictCount,
+		count:     int32(count),
+		dictCount: int32(dictCount),
 		dictDir:   src[compactStreamHeader:dirEnd],
 		dictData:  src[dirEnd:dataStart],
 		data:      data,
-		encoded:   len(src),
+		encoded:   int32(len(src)),
 		dict:      dict,
 	}
 	val, ok := decodeCompactPointCell(&sv, row, sc)
@@ -687,12 +687,12 @@ func decodeCompactPointNumericInto(kind, width uint8, count int, data []byte, ro
 		*out = CompactPointValue{Kind: CompactPointInt64, IntVal: base + int64(compactReadBits(data[8:], row*int(width), int(width)))}
 		return true
 	case compactStreamDeltaPack:
-		if iv, ok := packedDeltaIntegerFast(compactStreamView{kind: kind, width: width, count: count, data: data}, row); ok {
+		if iv, ok := packedDeltaIntegerFast(compactStreamView{kind: kind, width: width, count: int32(count), data: data}, row); ok {
 			*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
 			return true
 		}
 	case compactStreamDelta:
-		sv := compactStreamView{kind: kind, width: width, count: count, data: data}
+		sv := compactStreamView{kind: kind, width: width, count: int32(count), data: data}
 		if iv, ok := sv.restartInteger(row, 0); ok {
 			*out = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
 			return true
@@ -834,7 +834,7 @@ func evalLinearPrefixIntSafe(data []byte, count, row int) (int64, bool) {
 func decodeCompactPointCell(stream *compactStreamView, row int, sc *CompactPointScratch) (CompactPointValue, bool) {
 	// Fast direct int64 decode for pure numeric streams without ASCII formatting.
 	var val CompactPointValue
-	if decodeCompactPointNumericInto(stream.kind, stream.width, stream.count, stream.data, row, &val) {
+	if decodeCompactPointNumericInto(stream.kind, stream.width, int(stream.count), stream.data, row, &val) {
 		return val, true
 	}
 	switch stream.kind {
@@ -871,9 +871,9 @@ func barePrefixIntegerArithmeticFast(v *compactStreamView) (first, step int64, s
 	}
 	switch v.data[0] {
 	case 2:
-		return evalLinearPrefixIntBounds(v.data, v.count)
+		return evalLinearPrefixIntBounds(v.data, int(v.count))
 	case 3:
-		return evalLinearPrefixIntFixedBounds(v.data, v.count)
+		return evalLinearPrefixIntFixedBounds(v.data, int(v.count))
 	default:
 		return 0, 0, false
 	}

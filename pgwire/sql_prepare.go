@@ -803,8 +803,8 @@ func (s *session) executeSQLExecute(p *portal, limit int32, sendRowDesc bool) er
 				((arg.oid == oidBool && d != oidBool && !isStringParameterOID(d)) ||
 					(d == oidBool && arg.oid != oidBool && !isStringParameterOID(arg.oid))) {
 				return newError(sqlstateDatatypeMismatch, fmt.Sprintf(
-					"parameter $%d is of type %s but expression is of type %s",
-					i+1, pgTypeNameForOID(d), pgTypeNameForOID(arg.oid)))
+					"parameter $%d of type %s cannot be coerced to the expected type %s",
+					i+1, pgTypeNameForOID(arg.oid), pgTypeNameForOID(d)))
 			}
 		}
 		resolved[i] = arg

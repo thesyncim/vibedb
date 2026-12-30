@@ -394,7 +394,7 @@ func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 		if !writes[index].frameNative() {
 			continue
 		}
-		if cache == nil || int(writes[index].frameIndex) >= cache.frameCount {
+		if cache == nil || int(writes[index].frameIndex) >= int(cache.frameCount) {
 			return 0, ErrInvalidWrite
 		}
 		if len(order) == cap(order) {
@@ -606,7 +606,7 @@ func (c *Committer) prewritePressure() bool {
 func (c *Committer) prewriteStillCurrent(write Write) bool {
 	cache := c.frameCache.Load()
 	if cache == nil || !write.frameNative() ||
-		int(write.frameIndex) >= cache.frameCount {
+		int(write.frameIndex) >= int(cache.frameCount) {
 		return false
 	}
 	locked, err := cache.inner.LockFrameWrite(
@@ -648,7 +648,7 @@ func (c *Committer) prewriteOldestSealed() (bool, error) {
 			}
 			if !write.frameNative() ||
 				write.pendingFlags&(pendingWriteSuperseded|pendingWritePrewritten) != 0 ||
-				int(write.frameIndex) >= cache.frameCount {
+				int(write.frameIndex) >= int(cache.frameCount) {
 				continue
 			}
 			duplicate := false

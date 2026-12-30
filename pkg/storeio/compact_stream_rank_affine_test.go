@@ -46,7 +46,7 @@ func TestCompactRankAffineMalformed(t *testing.T) {
 			actual, err := openCompactStream(actualRaw)
 			// Self-delimiting streams allow a following stream. Exact enclosing
 			// length and full-leaf count are contextual admission requirements.
-			if err == nil && actual.encoded == len(actualRaw) && actual.matchesShapeRows(2, 8) {
+			if err == nil && int(actual.encoded) == len(actualRaw) && actual.matchesShapeRows(2, 8) {
 				t.Fatal("actual-kind malformed descriptor/domain admitted")
 			}
 		})

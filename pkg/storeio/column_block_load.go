@@ -32,7 +32,7 @@ func (v *compactStreamView) columnBlockClass() ColumnBlockKind {
 		if v.dictCount == 0 {
 			return ColumnBlockJSON
 		}
-		for id := range v.dictCount {
+		for id := range int(v.dictCount) {
 			entry, ok := v.dictionaryEntry(id)
 			if !ok {
 				return ColumnBlockJSON
@@ -53,7 +53,7 @@ func (v *compactStreamView) columnBlockClass() ColumnBlockKind {
 // classify is columnBlockClass for rows [first, first+count) of v. Fewer rows
 // than a dictionary has entries are judged by the entries they use.
 func (w *ColumnBlockWorkspace) classify(v *compactStreamView, first, count int) ColumnBlockKind {
-	if v.kind != compactStreamDictionary || count >= v.dictCount {
+	if v.kind != compactStreamDictionary || count >= int(v.dictCount) {
 		return v.columnBlockClass()
 	}
 	w.dictInts = columnGrow(w.dictInts, count)
@@ -217,7 +217,7 @@ func (w *ColumnBlockWorkspace) splits(source *columnSource) bool {
 	stored := 0
 	for h := range source.holes {
 		v := &w.views[source.view+h]
-		stored += v.encoded / max(v.count, 1)
+		stored += int(v.encoded) / max(int(v.count), 1)
 	}
 	return source.to-source.from > stored
 }
@@ -367,9 +367,9 @@ func (w *ColumnBlockWorkspace) loadInts(
 		}
 		return w.unpack(out, v.data[8:], first, base, int(v.width))
 	case compactStreamDelta:
-		return varintDeltaInts(out, v.data, v.count, first, 0)
+		return varintDeltaInts(out, v.data, int(v.count), first, 0)
 	case compactStreamDeltaPack:
-		return packedDeltaInts(out, v.data, v.count, first, 0)
+		return packedDeltaInts(out, v.data, int(v.count), first, 0)
 	case compactStreamRankAffine:
 		if len(v.data) != 18 {
 			return false
@@ -380,12 +380,12 @@ func (w *ColumnBlockWorkspace) loadInts(
 			for i := range out {
 				out[i] = base + step*int64(start+i)
 			}
-			return start+len(out) <= v.count
+			return start+len(out) <= int(v.count)
 		}
 		for i, r := range w.shapeRun[w.counts[shape].at:][:len(out)] {
 			out[i] = base + step*int64(start+int(r))
 		}
-		return start+len(w.rowShape) <= v.count
+		return start+len(w.rowShape) <= int(v.count)
 	case compactStreamPrefixInt:
 		switch {
 		case v.data[0]&2 != 0:
@@ -399,16 +399,16 @@ func (w *ColumnBlockWorkspace) loadInts(
 			}
 			return true
 		case v.data[0]&4 != 0:
-			return packedDeltaInts(out, v.data, v.count, first, 2)
+			return packedDeltaInts(out, v.data, int(v.count), first, 2)
 		default:
-			return varintDeltaInts(out, v.data, v.count, first, 2)
+			return varintDeltaInts(out, v.data, int(v.count), first, 2)
 		}
 	}
 	return false
 }
 
 func (w *ColumnBlockWorkspace) finishDictionaryLoad(scratch *columnBlockScratch, kind ColumnBlockKind, v *compactStreamView, out []int64) bool {
-	if kind == ColumnBlockInts && len(out) < v.dictCount {
+	if kind == ColumnBlockInts && len(out) < int(v.dictCount) {
 		for i, code := range out {
 			entry, _ := v.dictionaryEntry(int(code))
 			out[i], _ = CanonicalIntValue(entry)
@@ -416,7 +416,7 @@ func (w *ColumnBlockWorkspace) finishDictionaryLoad(scratch *columnBlockScratch,
 		return true
 	}
 	if kind == ColumnBlockInts {
-		w.dictInts = columnGrow(w.dictInts, v.dictCount)
+		w.dictInts = columnGrow(w.dictInts, int(v.dictCount))
 		for id := range w.dictInts {
 			entry, _ := v.dictionaryEntry(id)
 			w.dictInts[id], _ = CanonicalIntValue(entry)
@@ -431,7 +431,7 @@ func (w *ColumnBlockWorkspace) finishDictionaryLoad(scratch *columnBlockScratch,
 			out[i] += shift
 		}
 	}
-	for id := range v.dictCount {
+	for id := range int(v.dictCount) {
 		entry, _ := v.dictionaryEntry(id)
 		scratch.entries = append(scratch.entries, entry)
 	}

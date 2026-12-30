@@ -95,7 +95,7 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 				Shape:   shape,
 				Hole:    hole,
 				Rows:    entry.rows,
-				Encoded: target.encoded,
+				Encoded: int(target.encoded),
 			})
 		}
 	}

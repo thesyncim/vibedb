@@ -105,12 +105,12 @@ func (p *Prepared) validateFastIntUpdate(
 
 type fastIntUpdatePlan struct {
 	entry       fastIntUpdateColEntry
-	op          durable.FieldDeltaOp
-	rawOp       durable.FieldDeltaOp
 	pkParamIdx  int
 	valParamIdx int // -1 when operand is literal
 	literal     int64
 	paramCount  int
+	op          durable.FieldDeltaOp
+	rawOp       durable.FieldDeltaOp
 	eligible    bool
 }
 

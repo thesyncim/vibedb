@@ -46,6 +46,7 @@ const (
 
 var _ [storePackedIndexRefBytes - unsafe.Sizeof(storePackedIndexRef{})]byte
 var _ [unsafe.Sizeof(storePackedIndexRef{}) - storePackedIndexRefBytes]byte
+var _ [storePackedIndexPageSize % unsafe.Alignof(storePackedIndexRef{})]byte
 
 // storePackedIndex is an immutable exact-index base. Page bytes and the sorted
 // hash directory share one pointer-free anonymous block; the sole Go slice of
@@ -577,6 +578,8 @@ func (it *storePackedIndexIterator) next() (uint32, uint64, bool) {
 	if it == nil || it.index == nil {
 		return 0, 0, false
 	}
+	idx := it.index
+	defer runtime.KeepAlive(idx)
 	for {
 		if entry, ok := it.entries.Next(); ok {
 			return entry.Chunk, entry.Bits, true
@@ -584,19 +587,16 @@ func (it *storePackedIndexIterator) next() (uint32, uint64, bool) {
 		link := it.segment.Header().Next
 		if link == (storeio.PostingLink{}) ||
 			link.LogicalID < storePackedIndexFirstLogicalID {
-			runtime.KeepAlive(it.index)
 			it.index = nil
 			return 0, 0, false
 		}
 		page := link.LogicalID - storePackedIndexFirstLogicalID
-		if page >= uint64(len(it.index.views)) {
-			runtime.KeepAlive(it.index)
+		if page >= uint64(len(idx.views)) {
 			it.index = nil
 			return 0, 0, false
 		}
-		segment, ok := it.index.views[page].SegmentAt(int(link.Segment))
+		segment, ok := idx.views[page].SegmentAt(int(link.Segment))
 		if !ok || segment.Header().StreamID != it.streamID || segment.Header().TupleHash != it.hash {
-			runtime.KeepAlive(it.index)
 			it.index = nil
 			return 0, 0, false
 		}

@@ -5,6 +5,7 @@ import (
 	"net/netip"
 
 	"github.com/thesyncim/vibecodec/structural"
+	"github.com/thesyncim/vibecodec/structuralfsst"
 )
 
 // StructuralKind identifies the lossless binary representation chosen for a
@@ -322,4 +323,64 @@ func parseIPStrict(b []byte) (netip.Addr, bool) {
 
 func parseIPv4Strict(b []byte) ([4]byte, bool) {
 	return structural.ParseIPv4Strict(b)
+}
+
+var (
+	countStructuralRangeU32Impl = structural.CountRangeU32
+	fsstNextEscapeImpl          = structuralfsst.NextEscape
+)
+
+// tryEncodeStructuralVRT1 delegates VRT1 byte-plane transposition encoding to
+// github.com/thesyncim/vibecodec/structural.TryEncodeVRT1.
+func (s *compactStreamScratch) tryEncodeStructuralVRT1(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	if s.structural == nil {
+		s.structural = new(StructuralScratch)
+	}
+	dst, rows, ok := structural.TryEncodeVRT1(
+		s.structuralBuf[:0], values, limit, s.skipFSST, &s.structural.inner, s.structuralRows,
+	)
+	s.structuralBuf = dst
+	s.structuralRows = rows
+	if !ok {
+		return compactStreamEncoding{}, false
+	}
+	return compactStreamEncoding{
+		kind:  compactStreamStructural,
+		count: len(values),
+		data:  dst,
+	}, true
+}
+
+// TimestampNanos delegates to github.com/thesyncim/vibecodec/structural.
+func (c *StructuralColumn) TimestampNanos(row int) (int64, error) {
+	n, err := c.inner.TimestampNanos(row)
+	return n, mapStructuralErr(err)
+}
+
+// CountTimestampEqual delegates to github.com/thesyncim/vibecodec/structural.
+func (c *StructuralColumn) CountTimestampEqual(target int64) (int, error) {
+	n, err := c.inner.CountTimestampEqual(target)
+	return n, mapStructuralErr(err)
+}
+
+// CountTimestampRange delegates to github.com/thesyncim/vibecodec/structural.
+func (c *StructuralColumn) CountTimestampRange(lo, hi int64, loIncl, hiIncl bool) (int, error) {
+	n, err := c.inner.CountTimestampRange(lo, hi, loIncl, hiIncl)
+	return n, mapStructuralErr(err)
+}
+
+func (c *StructuralColumn) clampTimestampUnitBounds(lo, hi int64, loIncl, hiIncl bool) (uint64, uint64, bool) {
+	return c.inner.ClampTimestampUnitBounds(lo, hi, loIncl, hiIncl)
+}
+
+func parseTimestampStrict(b []byte) (nanos int64, sep byte, frac uint8, suffix []byte, ok bool) {
+	return structural.ParseTimestampStrict(b)
+}
+
+func unpackBitsAt(data []byte, row int, width uint8) uint64 {
+	return structural.UnpackBitsAt(data, row, width)
+}
+
+func countStructuralRangeU32Scalar(data []byte, rows int, lo, hi uint32) int {
+	return structural.CountRangeU32Scalar(data, rows, lo, hi)
 }

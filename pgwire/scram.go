@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibekit/pgproto"
 	"github.com/thesyncim/vibekit/pgscram"
+	"github.com/thesyncim/vibekit/saslprep"
 )
 
 // Authenticator is a closed interface implemented by Trust and SCRAM.
@@ -132,4 +133,9 @@ func protocolError(err error) error {
 
 func sqlstateOr(err error, fallback string) string {
 	return pgproto.SQLStateOr(err, fallback)
+}
+
+// normalizeSASLprep applies RFC 4013 SASLprep normalization and validation.
+func normalizeSASLprep(password string) (string, error) {
+	return saslprep.Normalize(password)
 }

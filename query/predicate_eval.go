@@ -612,6 +612,11 @@ func likeMatch(pattern, text string, insensitive bool) bool {
 	return true
 }
 
+// MatchLike evaluates SQL LIKE/ILIKE pattern matching without per-row allocations.
+func MatchLike(pattern, text string, insensitive bool) bool {
+	return likeMatch(pattern, text, insensitive)
+}
+
 // likeToken returns a pattern token. kind is '%' or '_' for wildcards and
 // 'c' for a literal code point, including one escaped by backslash.
 func likeToken(pattern string, pos int) (kind byte, literal rune, next int, ok bool) {

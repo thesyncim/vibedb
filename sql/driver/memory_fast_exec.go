@@ -21,25 +21,29 @@ var ErrMemoryFastUnsupported = errors.New("vibedb: in-memory fast execution unsu
 // Zero unsafe and zero background goroutines are used. Not safe for concurrent
 // use on the same instance; give each connection or worker its own executor.
 type MemoryFastExecutor struct {
-	jit        *query.TieredExprExecutor
-	cols       [exprjit.MaxCols][]int64
-	keysBuf    []int64
-	valsBuf    []int64
-	idxOut     []uint32
-	gSums      []int64
-	gCnts      []uint64
-	optNodes   []exprjit.Node
-	wireProg   exprjit.Program
-	wireIn     exprjit.WireBinaryInput
-	wireCols   [exprjit.MaxCols]int
-	radix      pipe.FastRadixScratch
-	topK       *exprjit.DynamicTopKExecutor
-	topKK      int
-	topKDesc   bool
-	topKKeys   []int64
-	topKIdx    []int32
-	topKScores []int64
-	topKOut    []uint32
+	jit            *query.TieredExprExecutor
+	cols           [exprjit.MaxCols][]int64
+	keysBuf        []int64
+	valsBuf        []int64
+	idxOut         []uint32
+	gSums          []int64
+	gCnts          []uint64
+	optNodes       []exprjit.Node
+	wireProg       exprjit.Program
+	wireIn         exprjit.WireBinaryInput
+	wireCols       [exprjit.MaxCols]int
+	wireParams     [exprjit.MaxParams]int64
+	wireBitsets    [exprjit.MaxBitsets][4]uint64
+	wireBitsetBits [exprjit.MaxBitsets]uint64
+	wireAggs       [exprjit.MaxAggs]exprjit.AggSpec
+	radix          pipe.FastRadixScratch
+	topK           *exprjit.DynamicTopKExecutor
+	topKK          int
+	topKDesc       bool
+	topKKeys       []int64
+	topKIdx        []int32
+	topKScores     []int64
+	topKOut        []uint32
 }
 
 // NewMemoryFastExecutor constructs a reusable executor backed by a bounded
@@ -175,10 +179,14 @@ func (e *MemoryFastExecutor) tryEvalExprCompressedPages(
 	colIndices []int,
 	nulls [exprjit.MaxCols][]uint64,
 	prog *exprjit.Program,
+	params *[exprjit.MaxParams]int64,
+	bitsets *[exprjit.MaxBitsets][4]uint64,
+	bitsetBits *[exprjit.MaxBitsets]uint64,
+	nBitsets int,
 	res *exprjit.EvalResult,
 ) (bool, error) {
 	d := m.columns
-	if m.count == 0 || d == nil || len(colIndices) == 0 {
+	if m.count == 0 || d == nil || len(colIndices) == 0 || nBitsets > 0 {
 		return false, nil
 	}
 	switch prog.Sink {
@@ -189,7 +197,7 @@ func (e *MemoryFastExecutor) tryEvalExprCompressedPages(
 	for i := range prog.Nodes {
 		switch prog.Nodes[i].Op {
 		case exprjit.OpColRef:
-		case exprjit.OpF64ColRef, exprjit.OpColRefBitPacked, exprjit.OpColRefZigZagW, exprjit.OpColRefFOR, exprjit.OpColRefALP, exprjit.OpColRefRLE, exprjit.OpColRefByteSlice:
+		case exprjit.OpBitsetSlot, exprjit.OpF64ColRef, exprjit.OpColRefBitPacked, exprjit.OpColRefZigZagW, exprjit.OpColRefFOR, exprjit.OpColRefALP, exprjit.OpColRefRLE, exprjit.OpColRefByteSlice:
 			return false, nil
 		}
 	}
@@ -255,6 +263,12 @@ func (e *MemoryFastExecutor) tryEvalExprCompressedPages(
 		pageProg.Nodes = nodesBuf[:len(prog.Nodes)]
 		var in exprjit.EvalInput
 		in.RowCount, in.RowBase = pRows, rowBase
+		if params != nil {
+			in.ParamsI64 = *params
+		}
+		for s := range nBitsets {
+			in.Bitsets[s], in.BitsetSlotsBits[s] = bitsets[s][:], bitsetBits[s]
+		}
 		for c, slot := range colIndices {
 			in.CompressedCols[c] = d.fields[slot].pages[pIdx].data
 			if len(nulls[c]) > 0 {
@@ -301,6 +315,20 @@ func (e *MemoryFastExecutor) EvalExpr(
 	prog *exprjit.Program,
 	res *exprjit.EvalResult,
 ) error {
+	return e.evalExprWithArgs(tbl, colIndices, nulls, prog, nil, nil, nil, 0, res)
+}
+
+func (e *MemoryFastExecutor) evalExprWithArgs(
+	tbl *tempTable,
+	colIndices []int,
+	nulls [exprjit.MaxCols][]uint64,
+	prog *exprjit.Program,
+	params *[exprjit.MaxParams]int64,
+	bitsets *[exprjit.MaxBitsets][4]uint64,
+	bitsetBits *[exprjit.MaxBitsets]uint64,
+	nBitsets int,
+	res *exprjit.EvalResult,
+) error {
 	if tbl == nil || !tbl.rows.supportsFastColumnExec() && (tbl.rows.columns == nil || tbl.rows.count != 0) {
 		return ErrMemoryFastUnsupported
 	}
@@ -308,7 +336,7 @@ func (e *MemoryFastExecutor) EvalExpr(
 		return exprjit.ErrInvalidIR
 	}
 	m := &tbl.rows
-	if ok, err := e.tryEvalExprCompressedPages(m, colIndices, nulls, prog, res); ok {
+	if ok, err := e.tryEvalExprCompressedPages(m, colIndices, nulls, prog, params, bitsets, bitsetBits, nBitsets, res); ok {
 		return err
 	}
 	var cols [exprjit.MaxCols][]int64
@@ -320,11 +348,20 @@ func (e *MemoryFastExecutor) EvalExpr(
 		e.cols[c] = buf
 		cols[c] = buf
 	}
-	return e.evalExprSlices(m.count, cols, nulls, prog, res)
+	return e.evalExprSlices(m.count, cols, nulls, prog, params, bitsets, bitsetBits, nBitsets, res)
 }
 
-func (e *MemoryFastExecutor) evalExprSlices(rowCount int, cols [exprjit.MaxCols][]int64, nulls [exprjit.MaxCols][]uint64, prog *exprjit.Program, res *exprjit.EvalResult) error {
+func (e *MemoryFastExecutor) evalExprSlices(
+	rowCount int, cols [exprjit.MaxCols][]int64, nulls [exprjit.MaxCols][]uint64, prog *exprjit.Program,
+	params *[exprjit.MaxParams]int64, bitsets *[exprjit.MaxBitsets][4]uint64, bitsetBits *[exprjit.MaxBitsets]uint64, nBitsets int, res *exprjit.EvalResult,
+) error {
 	in := exprjit.EvalInput{RowCount: rowCount, Cols: cols, ColNulls: nulls}
+	if params != nil {
+		in.ParamsI64 = *params
+	}
+	for s := range nBitsets {
+		in.Bitsets[s], in.BitsetSlotsBits[s] = bitsets[s][:], bitsetBits[s]
+	}
 	if prog.Sink == exprjit.SinkFilterIndices {
 		e.idxOut = growSlice(e.idxOut, rowCount)
 		in.OutIndices = e.idxOut
@@ -347,11 +384,24 @@ func (e *MemoryFastExecutor) EvalFilterIndicesInto(
 	nulls [exprjit.MaxCols][]uint64,
 	prog *exprjit.Program,
 ) ([]uint32, uint64, error) {
+	return e.evalFilterIndicesWithArgs(tbl, colIndices, nulls, prog, nil, nil, nil, 0)
+}
+
+func (e *MemoryFastExecutor) evalFilterIndicesWithArgs(
+	tbl *tempTable,
+	colIndices []int,
+	nulls [exprjit.MaxCols][]uint64,
+	prog *exprjit.Program,
+	params *[exprjit.MaxParams]int64,
+	bitsets *[exprjit.MaxBitsets][4]uint64,
+	bitsetBits *[exprjit.MaxBitsets]uint64,
+	nBitsets int,
+) ([]uint32, uint64, error) {
 	if prog == nil || prog.Sink != exprjit.SinkFilterIndices {
 		return nil, 0, exprjit.ErrInvalidIR
 	}
 	var res exprjit.EvalResult
-	if err := e.EvalExpr(tbl, colIndices, nulls, prog, &res); err != nil {
+	if err := e.evalExprWithArgs(tbl, colIndices, nulls, prog, params, bitsets, bitsetBits, nBitsets, &res); err != nil {
 		return nil, 0, err
 	}
 	return e.idxOut[:res.Count], res.Count, nil

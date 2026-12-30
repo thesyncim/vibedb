@@ -49,11 +49,11 @@ func (c *CopyColumnBatch) BytesAt(row int) []byte {
 }
 
 type copyBulkColMeta struct {
-	inputIdx  int // index in caller's cols / CopyColumnBatch slice (-1 if omitted)
 	jsonKey   string
 	quotedKey string // pre-quoted `"name":` prefix for direct canonical JSON emit
-	schemaTyp store.SchemaType
 	typed     typedColumn
+	inputIdx  int // index in caller's cols / CopyColumnBatch slice (-1 if omitted)
+	schemaTyp store.SchemaType
 	nullable  bool
 	isPK      bool
 }
@@ -63,40 +63,38 @@ type copyBulkColMeta struct {
 // walking, and zero vibejson tape validation. Atomicity, duplicate-PK checks,
 // and durability are enforced identically by the owning transaction.
 type CopyBulkWriter struct {
-	session *Session
-	tx      *tx
-	state   *txTable
-	table   string
-	limits  durable.Options
-	now     time.Time
-
-	cols      []copyBulkColMeta // sorted strictly ascending by jsonKey
-	pkPos     int               // index into cols
-	pkKind    CopyColumnKind
-	pkTyped   typedColumn
-	closed    bool
-	checkDisk bool
-
+	now          time.Time
+	session      *Session
+	tx           *tx
+	state        *txTable
+	slab         *txCopyBulkSlab
+	mem          *MemoryCopyBulkWriter
+	wide         *wideColumnarCopyWriter
+	table        string
+	cols         []copyBulkColMeta // sorted strictly ascending by jsonKey
 	docBuf       []byte
 	keyBuf       []byte
 	valBuf       []byte
-	numBuf       [64]byte
 	prevKey      []byte
 	minKey       []byte
 	maxKey       []byte
-	hasMaxKey    bool
-	allAscending bool
 	orderIdx     []int
-	batchAsc     bool
 	keyOffs      []uint32
 	docOffs      []uint32
 	keyArena     []byte
 	docArena     []byte
-	firstBatch   bool
+	pkTyped      typedColumn
+	limits       durable.Options
+	pkPos        int // index into cols
 	bytesAdded   uint64
-	slab         *txCopyBulkSlab
-	mem          *MemoryCopyBulkWriter
-	wide         *wideColumnarCopyWriter
+	numBuf       [64]byte
+	pkKind       CopyColumnKind
+	closed       bool
+	checkDisk    bool
+	hasMaxKey    bool
+	allAscending bool
+	batchAsc     bool
+	firstBatch   bool
 }
 
 // BeginCopyBulk prepares a direct typed bulk COPY writer for table/cols inside
@@ -201,7 +199,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 			tk = typedNone // a number is stored as written
 		}
 		switch tk {
-		case typedNone, typedInt2, typedInt4, typedInt8, typedFloat8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ,
+		case typedNone, typedInt2, typedInt4, typedInt8, typedFloat4, typedFloat8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ,
 			typedVarchar, typedBPChar:
 		default:
 			db.mu.Unlock()
@@ -292,7 +290,8 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		state.writes.Spill() == nil && state.writes.count() == 0 && state.copySlab == nil &&
 		pk.schemaTyp == store.SchemaInteger &&
 		(kind == typedNone || kind == typedInt2 || kind == typedInt4 || kind == typedInt8) &&
-		(layout.incarnation.collection == nil || layout.incarnation.collection.IsEmpty())
+		(layout.incarnation.collection == nil || layout.incarnation.collection.IsEmpty()) &&
+		!slices.ContainsFunc(colMeta, func(cm copyBulkColMeta) bool { return cm.typed.kind == typedFloat4 })
 	db.mu.Unlock()
 
 	if err := contextCheckpoint(ctx); err != nil {

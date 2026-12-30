@@ -1,0 +1,570 @@
+package pgwire
+
+import (
+	"math"
+
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/pgv3enc"
+)
+
+const (
+	directPipelineKeyKindNone uint8 = iota
+	directPipelineKeyKindNull
+	directPipelineKeyKindBool
+	directPipelineKeyKindInt64
+	directPipelineKeyKindUint64
+	directPipelineKeyKindFloat64
+	directPipelineKeyKindNumber
+	directPipelineKeyKindString
+	directPipelineKeyKindBytes
+)
+
+// directPipelineKey is a comparable, allocation-free key value extracted from
+// a pipelined write's literal or bound parameter. Any string/bytes field views
+// an owned immutable buffer (lowered SQL for literals, or pooled.detachedBuf
+// for in-flight parameterized writes) and never allocates.
+type directPipelineKey struct {
+	kind uint8
+	i64  int64
+	u64  uint64
+	str  string
+}
+
+type directPipelineKeySource uint8
+
+const (
+	directPipelineKeyUnknown directPipelineKeySource = iota
+	directPipelineKeyParam
+	directPipelineKeyLiteral
+)
+
+type directPipelineSpec struct {
+	table      string
+	kind       sqlast.Kind
+	keyCol     string
+	keySource  directPipelineKeySource
+	keyParam   int
+	keyLiteral directPipelineKey
+}
+
+// directPipelineEligible reports whether stmt is a plain autocommit mutation
+// this backend can run on a borrowed, independent BackendSession instead of
+// s.sql. It must return no rows (the caller already restricts to that case)
+// and must not be schema DDL or session-role control, which must execute
+// directly on s.sql.
+func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
+	if stmt == nil || stmt.runtime == nil || stmt.runtime.ReturnsRows() || isSessionLocalStatement(stmt.runtime) {
+		return false
+	}
+	if !autocommitWrites(sqlSession) && !directAutocommit(sqlSession) {
+		return false
+	}
+	kind := stmt.runtime.Kind()
+	// A routine can depend on session state and touch more than one key.
+	if runtimeKindIsDDL(kind) || kind == sqlast.KindCloseCursor || kind == sqlast.KindDeclareCursor || kind == sqlast.KindMove || kind == sqlast.KindPrepare || kind == sqlast.KindExecute || kind == sqlast.KindDeallocate || kind == sqlast.KindCall || kind == sqlast.KindDo || kind == sqlast.KindMerge || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
+		return false
+	}
+	return true
+}
+
+func extractPipelineOperand(op sqlast.Operand) (directPipelineKeySource, int, directPipelineKey) {
+	switch op.Kind {
+	case sqlast.OperandParam:
+		return directPipelineKeyParam, op.Ordinal, directPipelineKey{}
+	case sqlast.OperandString:
+		return directPipelineKeyLiteral, 0, directPipelineKey{kind: directPipelineKeyKindString, str: op.Text}
+	case sqlast.OperandNumber:
+		return directPipelineKeyLiteral, 0, parseNumericPipelineKey(op.Text)
+	case sqlast.OperandBool:
+		return directPipelineKeyLiteral, 0, boolPipelineKey(op.Bool)
+	case sqlast.OperandNull:
+		return directPipelineKeyLiteral, 0, directPipelineKey{kind: directPipelineKeyKindNull}
+	default:
+		return directPipelineKeyUnknown, 0, directPipelineKey{}
+	}
+}
+
+func extractPipelineWhereEq(sel *sqlast.SelectStmt) (string, directPipelineKeySource, int, directPipelineKey) {
+	if sel == nil || sel.Where == nil || len(sel.From) != 1 || sel.Where.Kind != sqlast.ExprCompare || sel.Where.Op != sqlast.OpEq || sel.Where.RightPath != nil || sel.Where.Subquery != nil || sel.Where.Path == nil || len(sel.Where.Path.Segments) != 1 || sel.Where.Path.Segments[0].IsIndex {
+		return "", directPipelineKeyUnknown, 0, directPipelineKey{}
+	}
+	src, param, lit := extractPipelineOperand(sel.Where.Value)
+	if src == directPipelineKeyUnknown {
+		return "", directPipelineKeyUnknown, 0, directPipelineKey{}
+	}
+	return asciiLowerIfUpper(sel.Where.Path.Segments[0].Key), src, param, lit
+}
+
+func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
+	parsed, err := sqlast.ParseStatement(lowered)
+	if err != nil || parsed == nil {
+		return directPipelineSpec{}
+	}
+	switch parsed.Kind {
+	case sqlast.KindInsert:
+		ins := parsed.Insert
+		if ins == nil || ins.Source != nil || len(ins.Rows) != 1 || ins.HasConflictAction() || len(ins.Columns) == 0 || len(ins.Rows[0].Values) != len(ins.Columns) || len(ins.Rows[0].Exprs) != 0 {
+			return directPipelineSpec{table: asciiLowerIfUpper(parsed.Table()), kind: parsed.Kind}
+		}
+		if ins.Columns[0] == nil || len(ins.Columns[0].Segments) != 1 || ins.Columns[0].Segments[0].IsIndex {
+			return directPipelineSpec{table: asciiLowerIfUpper(ins.Table), kind: parsed.Kind}
+		}
+		src, param, lit := extractPipelineOperand(ins.Rows[0].Values[0])
+		return directPipelineSpec{
+			table:      asciiLowerIfUpper(ins.Table),
+			kind:       sqlast.KindInsert,
+			keyCol:     asciiLowerIfUpper(ins.Columns[0].Segments[0].Key),
+			keySource:  src,
+			keyParam:   param,
+			keyLiteral: lit,
+		}
+	case sqlast.KindUpdate, sqlast.KindDelete:
+		var table string
+		var filter *sqlast.SelectStmt
+		if parsed.Kind == sqlast.KindUpdate {
+			if parsed.Update == nil {
+				return directPipelineSpec{}
+			}
+			table, filter = parsed.Update.Table, parsed.Update.Filter
+		} else {
+			if parsed.Delete == nil {
+				return directPipelineSpec{}
+			}
+			table, filter = parsed.Delete.Table, parsed.Delete.Filter
+		}
+		col, src, param, lit := extractPipelineWhereEq(filter)
+		return directPipelineSpec{
+			table:      asciiLowerIfUpper(table),
+			kind:       parsed.Kind,
+			keyCol:     col,
+			keySource:  src,
+			keyParam:   param,
+			keyLiteral: lit,
+		}
+	default:
+		return directPipelineSpec{table: asciiLowerIfUpper(parsed.Table()), kind: parsed.Kind}
+	}
+}
+
+func parseNumericPipelineKey(s string) directPipelineKey {
+	s = pgv3enc.TrimASCII(s)
+	if len(s) == 0 {
+		return directPipelineKey{kind: directPipelineKeyKindNumber, str: s}
+	}
+	neg := false
+	num := s
+	switch num[0] {
+	case '-':
+		neg = true
+		num = num[1:]
+	case '+':
+		num = num[1:]
+	}
+	if len(num) == 0 {
+		return directPipelineKey{kind: directPipelineKeyKindNumber, str: s}
+	}
+	dot := -1
+	for i := 0; i < len(num); i++ {
+		b := num[i]
+		if b >= '0' && b <= '9' {
+			continue
+		}
+		if b == '.' && dot < 0 {
+			dot = i
+			continue
+		}
+		return directPipelineKey{kind: directPipelineKeyKindNumber, str: s}
+	}
+	intPart := num
+	if dot >= 0 {
+		intPart = num[:dot]
+		fracPart := num[dot+1:]
+		for len(fracPart) > 0 && fracPart[len(fracPart)-1] == '0' {
+			fracPart = fracPart[:len(fracPart)-1]
+		}
+		if len(fracPart) > 0 {
+			trimmed := s
+			if trimmed[0] == '+' {
+				trimmed = trimmed[1:]
+			}
+			for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '0' {
+				trimmed = trimmed[:len(trimmed)-1]
+			}
+			if !neg {
+				for len(trimmed) > 1 && trimmed[0] == '0' && trimmed[1] != '.' {
+					trimmed = trimmed[1:]
+				}
+			}
+			return directPipelineKey{kind: directPipelineKeyKindNumber, str: trimmed}
+		}
+	}
+	for len(intPart) > 0 && intPart[0] == '0' {
+		intPart = intPart[1:]
+	}
+	if len(intPart) == 0 {
+		return directPipelineKey{kind: directPipelineKeyKindInt64, i64: 0}
+	}
+	var mag uint64
+	for i := 0; i < len(intPart); i++ {
+		d := uint64(intPart[i] - '0')
+		if mag > (math.MaxUint64-d)/10 {
+			return directPipelineKey{kind: directPipelineKeyKindNumber, str: s}
+		}
+		mag = mag*10 + d
+	}
+	if neg {
+		const maxNegMag = uint64(1) << 63
+		if mag > maxNegMag {
+			return directPipelineKey{kind: directPipelineKeyKindNumber, str: s}
+		}
+		if mag == maxNegMag {
+			return directPipelineKey{kind: directPipelineKeyKindInt64, i64: math.MinInt64}
+		}
+		return directPipelineKey{kind: directPipelineKeyKindInt64, i64: -int64(mag)}
+	}
+	if mag <= math.MaxInt64 {
+		return directPipelineKey{kind: directPipelineKeyKindInt64, i64: int64(mag)}
+	}
+	return directPipelineKey{kind: directPipelineKeyKindUint64, u64: mag}
+}
+
+func int64PipelineKey(v int64) directPipelineKey {
+	return directPipelineKey{kind: directPipelineKeyKindInt64, i64: v}
+}
+
+func uint64PipelineKey(v uint64) directPipelineKey {
+	if v <= math.MaxInt64 {
+		return int64PipelineKey(int64(v))
+	}
+	return directPipelineKey{kind: directPipelineKeyKindUint64, u64: v}
+}
+
+func boolPipelineKey(v bool) directPipelineKey {
+	if v {
+		return directPipelineKey{kind: directPipelineKeyKindBool, u64: 1}
+	}
+	return directPipelineKey{kind: directPipelineKeyKindBool}
+}
+
+func float64PipelineKey(v float64) directPipelineKey {
+	if !math.IsNaN(v) && !math.IsInf(v, 0) {
+		if v == 0 {
+			return int64PipelineKey(0)
+		}
+		if v >= -9223372036854775808.0 && v < 9223372036854775808.0 && math.Trunc(v) == v {
+			return int64PipelineKey(int64(v))
+		}
+	}
+	return directPipelineKey{kind: directPipelineKeyKindFloat64, u64: math.Float64bits(v)}
+}
+
+func ptrPipelineKey[T any](p *T, fn func(T) directPipelineKey) (directPipelineKey, bool) {
+	if p == nil {
+		return directPipelineKey{kind: directPipelineKeyKindNull}, true
+	}
+	return fn(*p), true
+}
+
+func resolveDirectPipelineKey(spec directPipelineSpec, args []any) (directPipelineKey, bool) {
+	if spec.table == "" || spec.keyCol == "" {
+		return directPipelineKey{}, false
+	}
+	if spec.keySource == directPipelineKeyLiteral {
+		return spec.keyLiteral, true
+	}
+	if spec.keySource != directPipelineKeyParam || spec.keyParam < 0 || spec.keyParam >= len(args) {
+		return directPipelineKey{}, false
+	}
+	nullKey := directPipelineKey{kind: directPipelineKeyKindNull}
+	switch v := args[spec.keyParam].(type) {
+	case nil:
+		return nullKey, true
+	case *int64:
+		return ptrPipelineKey(v, int64PipelineKey)
+	case *int32:
+		return ptrPipelineKey(v, func(x int32) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *int16:
+		return ptrPipelineKey(v, func(x int16) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *int8:
+		return ptrPipelineKey(v, func(x int8) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *int:
+		return ptrPipelineKey(v, func(x int) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *uint64:
+		return ptrPipelineKey(v, uint64PipelineKey)
+	case *uint32:
+		return ptrPipelineKey(v, func(x uint32) directPipelineKey { return int64PipelineKey(int64(x)) })
+	case *float64:
+		return ptrPipelineKey(v, float64PipelineKey)
+	case *float32:
+		return ptrPipelineKey(v, func(x float32) directPipelineKey { return float64PipelineKey(float64(x)) })
+	case *bool:
+		return ptrPipelineKey(v, boolPipelineKey)
+	case *query.Number:
+		return ptrPipelineKey(v, func(x query.Number) directPipelineKey { return parseNumericPipelineKey(string(x)) })
+	case *string:
+		return ptrPipelineKey(v, func(x string) directPipelineKey { return directPipelineKey{kind: directPipelineKeyKindString, str: x} })
+	case *[]byte:
+		if v == nil || *v == nil {
+			return nullKey, true
+		}
+		return directPipelineKey{kind: directPipelineKeyKindBytes, str: byteview.String(*v)}, true
+	case int64:
+		return int64PipelineKey(v), true
+	case int32:
+		return int64PipelineKey(int64(v)), true
+	case int16:
+		return int64PipelineKey(int64(v)), true
+	case int8:
+		return int64PipelineKey(int64(v)), true
+	case int:
+		return int64PipelineKey(int64(v)), true
+	case uint64:
+		return uint64PipelineKey(v), true
+	case uint32:
+		return int64PipelineKey(int64(v)), true
+	case uint16:
+		return int64PipelineKey(int64(v)), true
+	case uint8:
+		return int64PipelineKey(int64(v)), true
+	case uint:
+		return uint64PipelineKey(uint64(v)), true
+	case query.Number:
+		return parseNumericPipelineKey(string(v)), true
+	case string:
+		return directPipelineKey{kind: directPipelineKeyKindString, str: v}, true
+	case []byte:
+		if v == nil {
+			return nullKey, true
+		}
+		return directPipelineKey{kind: directPipelineKeyKindBytes, str: byteview.String(v)}, true
+	case float64:
+		return float64PipelineKey(v), true
+	case float32:
+		return float64PipelineKey(float64(v)), true
+	case bool:
+		return boolPipelineKey(v), true
+	default:
+		return directPipelineKey{}, false
+	}
+}
+
+func isNumericPipelineKeyKind(kind uint8) bool {
+	return kind == directPipelineKeyKindInt64 ||
+		kind == directPipelineKeyKindUint64 ||
+		kind == directPipelineKeyKindFloat64 ||
+		kind == directPipelineKeyKindNumber
+}
+
+func hasNumericExponent(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'e' || s[i] == 'E' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNegLeadingZero(s string) bool {
+	return len(s) > 2 && s[0] == '-' && s[1] == '0' && s[2] != '.'
+}
+
+func directPipelineKeysConflict(a, b directPipelineKey) bool {
+	if a == b {
+		return true
+	}
+	if a.kind == directPipelineKeyKindNumber || b.kind == directPipelineKeyKindNumber {
+		if isNumericPipelineKeyKind(a.kind) && isNumericPipelineKeyKind(b.kind) {
+			if a.kind != b.kind || hasNumericExponent(a.str) || hasNumericExponent(b.str) ||
+				hasNegLeadingZero(a.str) || hasNegLeadingZero(b.str) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *session) directPipelineConflicts(spec directPipelineSpec, keyVal directPipelineKey, hasKey bool) bool {
+	for i := range s.directPending {
+		item := &s.directPending[i]
+		if item.kind != pendingDirectExecResult {
+			continue
+		}
+		if !hasKey || !item.conflictHasKey {
+			return true
+		}
+		if item.conflictTable == spec.table {
+			if item.conflictKind != spec.kind || item.conflictKeyCol != spec.keyCol || directPipelineKeysConflict(item.conflictKey, keyVal) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// detachBoundArgs returns an owned copy of portal-bound arguments safe to read
+// concurrently after the portal is rebound by a subsequent pipelined Bind
+// message. Portal-bound scalars point into portal.valueSlots and alias
+// portal.argStore / portal.decodeStore via byteview.String, so a shallow
+// slices.Clone(p.args) races with the next Bind on the unnamed portal.
+//
+// All scalar boxes and byte payloads are packed into at most two contiguous
+// backing allocations (one []boundValueSlot and one []byte arena) so heap
+// allocations remain O(1) regardless of parameter count while preserving the
+// exact pointer-shaped scalar types expected by the SQL runtime.
+func detachBoundArgs(args []any) []any {
+	var out []any
+	var slots []boundValueSlot
+	var buf []byte
+	return detachBoundArgsInto(args, &out, &slots, &buf)
+}
+
+func copyArgString(buf *[]byte, s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	start := len(*buf)
+	*buf = append(*buf, s...)
+	return byteview.String((*buf)[start:len(*buf):len(*buf)])
+}
+
+func copyArgBytes(buf *[]byte, b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	if len(b) == 0 {
+		return []byte{}
+	}
+	start := len(*buf)
+	*buf = append(*buf, b...)
+	return (*buf)[start:len(*buf):len(*buf)]
+}
+
+func measureBoundArg(a any) (n int, needsSlot bool) {
+	switch v := a.(type) {
+	case *string:
+		if v != nil {
+			return len(*v), true
+		}
+	case *query.Number:
+		if v != nil {
+			return len(*v), true
+		}
+	case *int64:
+		return 0, v != nil
+	case *float64:
+		return 0, v != nil
+	case *bool:
+		return 0, v != nil
+	case *[]byte:
+		if v != nil {
+			return len(*v), false
+		}
+	case string:
+		return len(v), true
+	case query.Number:
+		return len(v), true
+	case []byte:
+		return len(v), false
+	case vibejson.RawValue:
+		return len(v.Src), false
+	}
+	return 0, false
+}
+
+func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, bufPtr *[]byte) []any {
+	if len(args) == 0 {
+		return nil
+	}
+	var totalBytes int
+	var needSlots bool
+	for _, a := range args {
+		n, ns := measureBoundArg(a)
+		totalBytes += n
+		needSlots = needSlots || ns
+	}
+	out := *outPtr
+	if cap(out) < len(args) {
+		out = make([]any, len(args))
+	} else {
+		out = out[:len(args)]
+		clear(out)
+	}
+	*outPtr = out
+	var slots []boundValueSlot
+	if needSlots {
+		slots = *slotsPtr
+		if cap(slots) < len(args) {
+			slots = make([]boundValueSlot, len(args))
+		} else {
+			slots = slots[:len(args)]
+			clear(slots)
+		}
+		*slotsPtr = slots
+	}
+	var buf []byte
+	if totalBytes > 0 {
+		buf = *bufPtr
+		if cap(buf) < totalBytes {
+			buf = make([]byte, 0, totalBytes)
+		} else {
+			buf = buf[:0]
+		}
+	}
+	for i, a := range args {
+		switch v := a.(type) {
+		case nil:
+			out[i] = nil
+		case *string:
+			if v != nil {
+				slots[i].text = copyArgString(&buf, *v)
+				out[i] = &slots[i].text
+			}
+		case *query.Number:
+			if v != nil {
+				slots[i].number = query.Number(copyArgString(&buf, string(*v)))
+				out[i] = &slots[i].number
+			}
+		case *int64:
+			if v != nil {
+				slots[i].integer = *v
+				out[i] = &slots[i].integer
+			}
+		case *float64:
+			if v != nil {
+				slots[i].floating = *v
+				out[i] = &slots[i].floating
+			}
+		case *bool:
+			if v != nil {
+				slots[i].boolean = *v
+				out[i] = &slots[i].boolean
+			}
+		case *[]byte:
+			if v != nil {
+				b := copyArgBytes(&buf, *v)
+				out[i] = &b
+			}
+		case string:
+			slots[i].text = copyArgString(&buf, v)
+			out[i] = &slots[i].text
+		case query.Number:
+			slots[i].number = query.Number(copyArgString(&buf, string(v)))
+			out[i] = &slots[i].number
+		case []byte:
+			out[i] = copyArgBytes(&buf, v)
+		case vibejson.RawValue:
+			out[i] = vibejson.RawValue{Src: copyArgBytes(&buf, v.Src)}
+		default:
+			out[i] = a
+		}
+	}
+	if cap(buf) <= 16<<10 {
+		*bufPtr = buf[:0]
+	} else {
+		*bufPtr = nil
+	}
+	return out
+}

@@ -65,6 +65,8 @@ type tableFreeScratchInit struct {
 	block              *storemem.Block
 }
 
+var _ [unsafe.Sizeof(storeio.FreeExtent{}) % unsafe.Alignof(uint64(0))]byte
+
 func allocateTableFreeScratch(options normalizedFileStoreOptions) (tableFreeScratchInit, error) {
 	extentSize := int(unsafe.Sizeof(storeio.FreeExtent{}))
 	reusableCapacity := options.MaxRetiredExtents + min(options.MaxRetiredExtents, freeReclaimBatch)
@@ -242,14 +244,8 @@ func newTableResources(
 	}
 	reusableBlock = fs.block
 	arena := reusableBlock.Bytes()
-	reusableArena := unsafe.Slice(
-		(*storeio.FreeExtent)(unsafe.Pointer(unsafe.SliceData(arena))),
-		fs.reusableCap,
-	)
-	freeExtentMaxima := unsafe.Slice(
-		(*uint64)(unsafe.Pointer(unsafe.SliceData(arena[fs.reusableExtBytes:fs.reusableMetaBytes]))),
-		fs.freeExtentMaxCap,
-	)
+	reusableArena := fileFreeScratchSlice[storeio.FreeExtent](arena, 0, uintptr(fs.reusableCap))
+	freeExtentMaxima := fileFreeScratchSlice[uint64](arena, uintptr(fs.reusableExtBytes), uintptr(fs.freeExtentMaxCap))
 	retiredExtentStorage := arena[fs.reusableMetaBytes : fs.reusableMetaBytes+fs.retiredExtBytes]
 	retiredIntervalIndexStorage := arena[fs.reusableMetaBytes+fs.retiredExtBytes : fs.metaBytes : fs.metaBytes]
 	readEpochs := storeio.NewReadEpochs()

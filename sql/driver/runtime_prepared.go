@@ -618,11 +618,11 @@ type Result struct {
 // Cell values borrow runtime-owned storage. Close is their documented lifetime
 // boundary: callers must copy payloads that need to survive it.
 type Cursor struct {
-	ownsPrepared bool
 	session      *Session
 	prepared     *Prepared
 	rows         *rows
 	fastResult   *fastQueryResult
+	ownsPrepared bool
 	closed       bool
 }
 

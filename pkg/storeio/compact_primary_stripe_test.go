@@ -1079,7 +1079,7 @@ func compactPrimaryFixedPackedScanView(
 		data[len(data)-1] |= ^byte((uint16(1) << uint(used&7)) - 1)
 	}
 	view := compactStreamView{
-		kind: kind, width: uint8(width), count: count, data: data,
+		kind: kind, width: uint8(width), count: int32(count), data: data,
 	}
 	if err := view.validate(); err != nil {
 		t.Fatalf("kind=%d width=%d fixture: %v", kind, width, err)
@@ -1277,7 +1277,7 @@ func TestPrimaryGraphCursorDecodedConsumePreservesScanState(t *testing.T) {
 	}
 
 	type finalState struct {
-		lastRow    int
+		lastRow    int32
 		key        compactStreamSequentialState
 		keyPrior   [CommonPrimaryLeafMaxKeyBytes]byte
 		streams    [compactPrimaryScanStreams]compactStreamSequentialState
@@ -1402,21 +1402,20 @@ func TestCompactPrimaryScanDecoderDictionaryPlanBounds(t *testing.T) {
 			want uintptr
 		}{
 			{"shape metadata", unsafe.Sizeof(compactPrimaryScanShape{}), 96},
-			// 104 before #1292 (b463d169a) added dict *TableDict (8 B); all fields
-			// after width are 8-byte aligned (106 B payload + 6 B pad = 112 B min).
-			{"stream view", unsafe.Sizeof(compactStreamView{}), 112},
+			// 96 after narrowing count, dictCount, and encoded to int32 (0 B pad).
+			{"stream view", unsafe.Sizeof(compactStreamView{}), 96},
 			{"stream plan", unsafe.Sizeof(compactPrimaryScanStream{}), 4},
-			{"scan decoder", size, 55_840},
+			{"scan decoder", size, 49_640},
 			{"fixed hole", unsafe.Sizeof(scanSkeletonHole{}), 56},
-			{"fast scan", unsafe.Sizeof(CompactPrimaryScanFast{}), 127_624},
+			{"fast scan", unsafe.Sizeof(CompactPrimaryScanFast{}), 124_544},
 		} {
 			if pin.got != pin.want {
 				t.Fatalf("64-bit %s bytes=%d, want %d", pin.name, pin.got, pin.want)
 			}
 		}
 	}
-	if size > 55<<10 {
-		t.Fatalf("scan decoder bytes=%d exceed bounded 55 KiB footprint", size)
+	if size > 49<<10 {
+		t.Fatalf("scan decoder bytes=%d exceed bounded 49 KiB footprint", size)
 	}
 	for _, high := range []bool{false, true} {
 		rows := 4096
@@ -1438,8 +1437,8 @@ func TestCompactPrimaryScanDecoderDictionaryPlanBounds(t *testing.T) {
 					t.Fatalf("high=%t shape=%d stream", high, shape)
 				}
 				if stream.kind == compactStreamDictionary {
-					largest = max(largest, stream.dictCount)
-					bounds += stream.dictCount + 1
+					largest = max(largest, int(stream.dictCount))
+					bounds += int(stream.dictCount) + 1
 				}
 				streams = streams[stream.encoded:]
 			}
@@ -1464,7 +1463,7 @@ func TestCompactPrimaryScanDictionarySequentialParityAndBounds(t *testing.T) {
 	}
 	stream := compactCodecRoundTrip(t, encodeCompactDictionary(values), values)
 	bounds := make([]uint16, stream.dictCount+1)
-	for id := 0; id < stream.dictCount; id++ {
+	for id := 0; id < int(stream.dictCount); id++ {
 		bounds[id+1] = binary.LittleEndian.Uint16(stream.dictDir[id*2:])
 	}
 
@@ -1541,8 +1540,8 @@ func compactPrimarySequentialDictionaryFixture(
 		data[len(data)-1] |= ^byte(uint16(1)<<uint(used&7) - 1)
 	}
 	return compactStreamView{
-		kind: compactStreamDictionary, width: uint8(width), count: rows,
-		dictCount: cardinality, dictDir: directory,
+		kind: compactStreamDictionary, width: uint8(width), count: int32(rows),
+		dictCount: int32(cardinality), dictDir: directory,
 		dictData: dictionary, data: data,
 	}, bounds, ids
 }

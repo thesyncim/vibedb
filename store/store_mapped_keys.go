@@ -55,6 +55,12 @@ var _ [storeCompactKeyRefBytes - unsafe.Sizeof(storeCompactKeyRef{})]byte
 var _ [unsafe.Sizeof(storeCompactKeyRef{}) - storeCompactKeyRefBytes]byte
 var _ [storeDenseKeyRefBytes - unsafe.Sizeof(storeDenseKeyRef{})]byte
 var _ [unsafe.Sizeof(storeDenseKeyRef{}) - storeDenseKeyRefBytes]byte
+var _ [storeMappedKeyRefBytes % unsafe.Alignof(Location{})]byte
+var _ [storeCompactKeyRefBytes % unsafe.Alignof(Location{})]byte
+var _ [storeDenseKeyRefBytes % unsafe.Alignof(Location{})]byte
+var _ [storeMappedKeyRefBytes % unsafe.Alignof(storeMappedKeyRef{})]byte
+var _ [storeCompactKeyRefBytes % unsafe.Alignof(storeCompactKeyRef{})]byte
+var _ [storeDenseKeyRefBytes % unsafe.Alignof(storeDenseKeyRef{})]byte
 
 // storeMappedKeys replaces the pointer-heavy key HAMT for an immutable mapped
 // base. refs and buckets share one anonymous pointer-free block outside the Go
@@ -135,11 +141,21 @@ func newStoreMappedKeysLayout(source []byte, count int, wideLocations bool, refW
 	}
 	refBytes := uint64(count * refSize)
 	tableBytes := uint64(slotOffset + capacity*slotSize)
-	if refBytes > uint64(math.MaxInt)-uint64(locationBytes) ||
-		refBytes+uint64(locationBytes) > uint64(math.MaxInt)-tableBytes {
+	if refBytes > uint64(math.MaxInt)-uint64(locationBytes) {
 		return nil, ErrCheckpointTooLarge
 	}
-	block, err := storemem.Allocate(int(refBytes + uint64(locationBytes) + tableBytes))
+	prefixBytes := refBytes + uint64(locationBytes)
+	if prefixBytes > uint64(math.MaxInt)-7 {
+		return nil, ErrCheckpointTooLarge
+	}
+	// Align tableData to an 8-byte boundary so slotData (offset by the
+	// 8-byte-aligned slotOffset) always satisfies uint64 alignment even when
+	// refWidth is 12 (storeCompactKeyRefBytes) and count is odd.
+	tableOffset := (prefixBytes + 7) &^ 7
+	if tableOffset > uint64(math.MaxInt)-tableBytes {
+		return nil, ErrCheckpointTooLarge
+	}
+	block, err := storemem.Allocate(int(tableOffset + tableBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +174,8 @@ func newStoreMappedKeysLayout(source []byte, count int, wideLocations bool, refW
 	var wideLocs []Location
 	if wideLocations && count != 0 {
 		wideLocs = unsafe.Slice((*Location)(unsafe.Pointer(&data[position])), count)
-		position += locationBytes
 	}
-	tableData := data[position:]
+	tableData := data[tableOffset:]
 	controls := tableData[:controlBytes]
 	slotData := tableData[slotOffset:]
 	m := &storeMappedKeys{
@@ -264,15 +279,18 @@ func (m *storeMappedKeys) setKeySpan(ref, off uint64, length uint32) {
 	if m.dense != nil {
 		m.dense[ref].off = uint32(off)
 		m.dense[ref].length = length
+		runtime.KeepAlive(m)
 		return
 	}
 	if m.compact != nil {
 		m.compact[ref].off = uint32(off)
 		m.compact[ref].length = length
+		runtime.KeepAlive(m)
 		return
 	}
 	m.refs[ref].off = off
 	m.refs[ref].length = length
+	runtime.KeepAlive(m)
 }
 
 func (m *storeMappedKeys) keyRefCount() int {
@@ -302,9 +320,11 @@ func (m *storeMappedKeys) slotRef(slot uint64) uint64 {
 func (m *storeMappedKeys) setSlotRef(slot, ref uint64) {
 	if m.slots32 != nil {
 		m.slots32[slot] = uint32(ref)
+		runtime.KeepAlive(m)
 		return
 	}
 	m.slots64[slot] = ref
+	runtime.KeepAlive(m)
 }
 
 func (m *storeMappedKeys) setLocation(ref uint64, loc Location) {
@@ -317,14 +337,17 @@ func (m *storeMappedKeys) setLocation(ref uint64, loc Location) {
 	}
 	if m.wideLocs != nil {
 		m.wideLocs[ref] = loc
+		runtime.KeepAlive(m)
 		return
 	}
 	packed := loc.Chunk<<storeMappedLocationSlotBits | uint32(loc.Slot)
 	if m.compact != nil {
 		m.compact[ref].loc = packed
+		runtime.KeepAlive(m)
 		return
 	}
 	m.refs[ref].loc = packed
+	runtime.KeepAlive(m)
 }
 
 const (

@@ -3,12 +3,15 @@ package driver
 import (
 	"context"
 	"math"
+	"math/bits"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/pipe"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/pgv3enc"
@@ -120,6 +123,16 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 	return p.writeMemoryDirectScan(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, 0, false, exec, flush)
 }
 
+func colAggSpec(c *sqlast.ResultColumn) (agg sqlast.AggKind, path *sqlast.PathExpr, scalar *sqlast.ScalarExpr, ok bool) {
+	if c.Scalar != nil {
+		if c.Scalar.Kind != sqlast.ScalarAggregate || c.Scalar.TypedConstant || c.Scalar.Right != nil || len(c.Scalar.Whens) != 0 {
+			return sqlast.AggNone, nil, nil, false
+		}
+		return c.Scalar.Agg, c.Scalar.Path, c.Scalar.Left, true
+	}
+	return c.Agg, c.Path, nil, c.Agg != sqlast.AggNone
+}
+
 func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 	if sel == nil || sel.With != nil || sel.Distinct || sel.LockMode != 0 ||
 		len(sel.From) != 1 || sel.Having != nil || len(sel.Windows) != 0 ||
@@ -135,8 +148,13 @@ func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 	}
 	for i := range sel.Columns {
 		c := &sel.Columns[i]
-		if c.AggDistinct || c.AggFilter != nil || c.Window != nil || c.Scalar != nil {
+		if c.AggDistinct || c.AggFilter != nil || c.Window != nil {
 			return false
+		}
+		if c.Scalar != nil {
+			if _, _, _, ok := colAggSpec(c); !ok {
+				return false
+			}
 		}
 		if c.Path != nil && (len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex) {
 			return false
@@ -147,7 +165,7 @@ func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 
 func isAggSelect(sel *sqlast.SelectStmt) bool {
 	for i := range sel.Columns {
-		if sel.Columns[i].Agg != sqlast.AggNone {
+		if _, _, _, ok := colAggSpec(&sel.Columns[i]); ok {
 			return true
 		}
 	}
@@ -199,122 +217,531 @@ func exprCompareOp(op sqlast.CmpOp) (exprjit.Op, bool) {
 	}
 }
 
-// compileFilterExpr lowers a simple WHERE predicate over integer columns
-// of d into an exprjit DAG reusing e.wireProg / e.optNodes.
-func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *MemoryFastExecutor) (int, int, bool) {
-	if where == nil {
-		return -1, 0, true
+func (d *memoryColumns) isCodeCol(slot int) bool {
+	return slot >= 0 && slot < len(d.fields) && !(slot == d.primary && d.keys != nil)
+}
+
+func (d *memoryColumns) intColBounds(slot int, first int64, count int) (lo, hi int64, ok bool) {
+	if !d.isIntCol(slot) {
+		return 0, 0, false
 	}
-	nodes := e.optNodes[:0]
-	var colMap [exprjit.MaxCols]int
-	numCols := 0
-	push := func(n exprjit.Node) (int32, bool) {
-		if len(nodes) >= exprjit.MaxOps {
-			return -1, false
-		}
-		nodes = append(nodes, n)
-		return int32(len(nodes) - 1), true
+	if count == 0 {
+		return 0, 0, true
 	}
-	negateIf := func(idx int32, ok, negated bool) (int32, bool) {
-		if !ok || !negated {
-			return idx, ok
+	f := &d.fields[slot]
+	if slot == d.primary {
+		if d.gap != 0 || first > math.MaxInt64-int64(count-1) {
+			return 0, 0, false
 		}
-		return push(exprjit.Unary(exprjit.OpNot, idx))
+		return first, first + int64(count-1), true
 	}
-	colNode := func(slot int) (int32, bool) {
-		if !d.isIntCol(slot) {
-			return -1, false
-		}
-		for i := range numCols {
-			if colMap[i] == slot {
-				return int32(i), true
-			}
-		}
-		if numCols >= exprjit.MaxCols {
-			return -1, false
-		}
-		colMap[numCols], e.wireCols[numCols] = slot, slot
-		idx, ok := push(exprjit.ColRef(uint8(numCols)))
-		if !ok {
-			return -1, false
-		}
-		numCols++
-		return idx, true
+	if len(f.pages) == 0 {
+		return 0, 0, false
 	}
-	var lower func(ex *sqlast.Expr) (int32, bool)
-	lower = func(ex *sqlast.Expr) (int32, bool) {
-		if ex == nil || ex.Subquery != nil || ex.RightPath != nil {
+	var maxW uint8
+	for i := range f.pages {
+		maxW = max(maxW, f.pages[i].width)
+	}
+	if maxW > 0 && maxW <= 32 {
+		half := int64(1) << (maxW - 1)
+		lo, hi = -half, half-1
+	} else {
+		lo, hi = math.MinInt64, math.MaxInt64
+	}
+	return max(lo, f.lo), min(hi, f.hi), max(lo, f.lo) <= min(hi, f.hi)
+}
+
+func addI64Exact(a, b int64) (int64, bool) {
+	r := a + b
+	return r, ((r ^ a) & (r ^ b)) >= 0
+}
+
+func subI64Exact(a, b int64) (int64, bool) {
+	r := a - b
+	return r, ((a ^ b) & (a ^ r)) >= 0
+}
+
+func absU64(v int64) uint64 {
+	if v < 0 {
+		return 0 - uint64(v)
+	}
+	return uint64(v)
+}
+
+func mulI64Exact(a, b int64) (int64, bool) {
+	hi, lo := bits.Mul64(absU64(a), absU64(b))
+	if hi != 0 {
+		return 0, false
+	}
+	if (a < 0) != (b < 0) {
+		if lo > 1<<63 {
+			return 0, false
+		}
+		return -int64(lo), true
+	}
+	return int64(lo), lo <= math.MaxInt64
+}
+
+func mulIntervalExact(aLo, aHi, bLo, bHi int64) (int64, int64, bool) {
+	c0, ok0 := mulI64Exact(aLo, bLo)
+	c1, ok1 := mulI64Exact(aLo, bHi)
+	c2, ok2 := mulI64Exact(aHi, bLo)
+	c3, ok3 := mulI64Exact(aHi, bHi)
+	return min(c0, c1, c2, c3), max(c0, c1, c2, c3), ok0 && ok1 && ok2 && ok3
+}
+
+func sumFitsInt64(lo, hi int64, rows int) bool {
+	if rows <= 0 {
+		return true
+	}
+	h, l := bits.Mul64(max(absU64(lo), absU64(hi)), uint64(rows))
+	return h == 0 && l <= math.MaxInt64
+}
+
+func (d *memoryColumns) firstCodeCol() int {
+	for s := range d.fields {
+		if d.isCodeCol(s) {
+			return s
+		}
+	}
+	return -1
+}
+
+type memoryExprBuilder struct {
+	d          *memoryColumns
+	e          *MemoryFastExecutor
+	args       []any
+	first      int64
+	count      int
+	nodes      []exprjit.Node
+	colMap     [exprjit.MaxCols]int
+	colNodeIdx [exprjit.MaxCols]int32
+	numCols    int
+	nParams    int
+	nBitsets   int
+}
+
+func (b *memoryExprBuilder) push(n exprjit.Node) (int32, bool) {
+	if len(b.nodes) >= exprjit.MaxOps {
+		return -1, false
+	}
+	b.nodes = append(b.nodes, n)
+	return int32(len(b.nodes) - 1), true
+}
+
+func (b *memoryExprBuilder) negateIf(idx int32, ok, negated bool) (int32, bool) {
+	if !ok || !negated {
+		return idx, ok
+	}
+	return b.push(exprjit.Unary(exprjit.OpNot, idx))
+}
+
+func (b *memoryExprBuilder) paramOrConst(v int64) (int32, bool) {
+	if b.nParams < exprjit.MaxParams {
+		s := b.nParams
+		b.e.wireParams[s], b.nParams = v, s+1
+		return b.push(exprjit.ParamI64(s))
+	}
+	return b.push(exprjit.ConstI64(v))
+}
+
+func (b *memoryExprBuilder) colNode(slot int, allowDict bool) (int32, bool) {
+	if allowDict {
+		if !b.d.isCodeCol(slot) {
 			return -1, false
 		}
-		switch ex.Kind {
-		case sqlast.ExprCompare:
-			lhs, ok := colNode(d.colSlot(ex.Path))
-			rhsVal, okV := columnInt(&ex.Value, args)
-			op, opOK := exprCompareOp(ex.Op)
-			if !ok || !okV || !opOK {
-				return -1, false
-			}
-			rhs, ok := push(exprjit.ConstI64(rhsVal))
-			if !ok {
-				return -1, false
-			}
-			idx, ok := push(exprjit.Binary(op, lhs, rhs))
-			return negateIf(idx, ok, ex.Negated)
-		case sqlast.ExprBetween:
-			if len(ex.List) != 2 {
-				return -1, false
-			}
-			lhs, ok := colNode(d.colSlot(ex.Path))
-			loVal, ok1 := columnInt(&ex.List[0], args)
-			hiVal, ok2 := columnInt(&ex.List[1], args)
-			if !ok || !ok1 || !ok2 {
-				return -1, false
-			}
-			lo, ok1 := push(exprjit.ConstI64(loVal))
-			hi, ok2 := push(exprjit.ConstI64(hiVal))
-			if !ok1 || !ok2 {
-				return -1, false
-			}
-			idx, ok := push(exprjit.Ternary(exprjit.OpBetween, lhs, lo, hi))
-			return negateIf(idx, ok, ex.Negated)
-		case sqlast.ExprAnd, sqlast.ExprOr:
-			if len(ex.Kids) == 0 {
-				return -1, false
-			}
-			comb := exprjit.OpAnd
-			if ex.Kind == sqlast.ExprOr {
-				comb = exprjit.OpOr
-			}
-			acc := int32(-1)
-			for i := range ex.Kids {
-				sub, ok := lower(ex.Kids[i])
+	} else if !b.d.isIntCol(slot) {
+		return -1, false
+	}
+	for i := range b.numCols {
+		if b.colMap[i] == slot {
+			return b.colNodeIdx[i], true
+		}
+	}
+	if b.numCols >= exprjit.MaxCols {
+		return -1, false
+	}
+	b.colMap[b.numCols], b.e.wireCols[b.numCols] = slot, slot
+	idx, ok := b.push(exprjit.ColRef(uint8(b.numCols)))
+	if !ok {
+		return -1, false
+	}
+	b.colNodeIdx[b.numCols] = idx
+	b.numCols++
+	return idx, true
+}
+
+func (b *memoryExprBuilder) emitDictMask(slot int, match func(string) bool) (int32, bool) {
+	dict := b.d.fields[slot].text
+	var mask [4]uint64
+	for code := range len(dict.values) {
+		if txt, _ := dict.values[code].Text(); match(txt) {
+			mask[code>>6] |= 1 << uint(code&63)
+		}
+	}
+	lhs, ok := b.colNode(slot, true)
+	if !ok {
+		return -1, false
+	}
+	return b.emitCodeSet(lhs, mask, len(dict.values))
+}
+
+func (b *memoryExprBuilder) boolConst(v bool) (int32, bool) {
+	z, ok := b.push(exprjit.ConstI64(0))
+	if !ok {
+		return -1, false
+	}
+	op := exprjit.OpNe
+	if v {
+		op = exprjit.OpEq
+	}
+	return b.push(exprjit.Binary(op, z, z))
+}
+
+func (b *memoryExprBuilder) emitCodeSet(cNode int32, mask [4]uint64, totalCodes int) (int32, bool) {
+	cnt := bits.OnesCount64(mask[0]) + bits.OnesCount64(mask[1]) + bits.OnesCount64(mask[2]) + bits.OnesCount64(mask[3])
+	if cnt == 0 {
+		return b.boolConst(false)
+	}
+	if cnt == totalCodes {
+		return b.boolConst(true)
+	}
+	if cnt == 1 {
+		for w := range 4 {
+			if mask[w] != 0 {
+				rhs, ok := b.paramOrConst(int64(w*64 + bits.TrailingZeros64(mask[w])))
 				if !ok {
 					return -1, false
 				}
-				if acc < 0 {
-					acc = sub
-				} else if acc, ok = push(exprjit.Binary(comb, acc, sub)); !ok {
-					return -1, false
-				}
+				return b.push(exprjit.Binary(exprjit.OpEq, cNode, rhs))
 			}
-			return acc, true
-		case sqlast.ExprNot:
-			if len(ex.Kids) != 1 {
-				return -1, false
-			}
-			sub, ok := lower(ex.Kids[0])
-			return negateIf(sub, ok, true)
-		default:
-			return -1, false
 		}
 	}
-	root, ok := lower(where)
-	if !ok {
-		e.optNodes = nodes[:0]
-		return -1, 0, false
+	if (mask[1] | mask[2] | mask[3]) == 0 {
+		return b.push(exprjit.InBitset64(cNode, 0, mask[0]))
 	}
-	e.optNodes = nodes
-	return int(root), numCols, true
+	if b.nBitsets >= exprjit.MaxBitsets {
+		return -1, false
+	}
+	s := b.nBitsets
+	b.e.wireBitsets[s], b.e.wireBitsetBits[s] = mask, uint64(totalCodes)
+	b.nBitsets++
+	return b.push(exprjit.BitsetSlot(uint8(s), cNode))
+}
+
+func (b *memoryExprBuilder) lowerScalarInt(se *sqlast.ScalarExpr) (int32, int64, int64, bool) {
+	if se == nil {
+		return -1, 0, 0, false
+	}
+	switch se.Kind {
+	case sqlast.ScalarPath:
+		slot := b.d.colSlot(se.Path)
+		lo, hi, ok := b.d.intColBounds(slot, b.first, b.count)
+		if !ok {
+			return -1, 0, 0, false
+		}
+		idx, ok := b.colNode(slot, false)
+		return idx, lo, hi, ok
+	case sqlast.ScalarLiteral:
+		v, ok := columnInt(&se.Value, b.args)
+		if !ok {
+			return -1, 0, 0, false
+		}
+		idx, ok := b.paramOrConst(v)
+		return idx, v, v, ok
+	case sqlast.ScalarUnary:
+		a, lo, hi, ok := b.lowerScalarInt(se.Left)
+		if !ok {
+			return -1, 0, 0, false
+		}
+		switch se.Op {
+		case sqlast.ScalarPositive:
+			return a, lo, hi, true
+		case sqlast.ScalarNegative:
+			if lo == math.MinInt64 {
+				return -1, 0, 0, false
+			}
+			idx, ok := b.push(exprjit.Unary(exprjit.OpNeg, a))
+			return idx, -hi, -lo, ok
+		default:
+			return -1, 0, 0, false
+		}
+	case sqlast.ScalarBinary:
+		a, aLo, aHi, ok1 := b.lowerScalarInt(se.Left)
+		c, bLo, bHi, ok2 := b.lowerScalarInt(se.Right)
+		if !ok1 || !ok2 {
+			return -1, 0, 0, false
+		}
+		var op exprjit.Op
+		var lo, hi int64
+		var ok bool
+		switch se.Op {
+		case sqlast.ScalarAdd:
+			op, lo, ok = exprjit.OpAdd, 0, true
+			lo, ok = addI64Exact(aLo, bLo)
+			if ok {
+				hi, ok = addI64Exact(aHi, bHi)
+			}
+		case sqlast.ScalarSubtract:
+			op, lo, ok = exprjit.OpSub, 0, true
+			lo, ok = subI64Exact(aLo, bHi)
+			if ok {
+				hi, ok = subI64Exact(aHi, bLo)
+			}
+		case sqlast.ScalarMultiply:
+			op = exprjit.OpMul
+			lo, hi, ok = mulIntervalExact(aLo, aHi, bLo, bHi)
+		case sqlast.ScalarBitAnd, sqlast.ScalarBitOr, sqlast.ScalarBitXor:
+			op, lo, hi, ok = exprjit.OpBitAnd, math.MinInt64, math.MaxInt64, true
+			if se.Op == sqlast.ScalarBitOr {
+				op = exprjit.OpBitOr
+			} else if se.Op == sqlast.ScalarBitXor {
+				op = exprjit.OpBitXor
+			}
+		default:
+			return -1, 0, 0, false
+		}
+		if !ok {
+			return -1, 0, 0, false
+		}
+		idx, ok := b.push(exprjit.Binary(op, a, c))
+		return idx, lo, hi, ok
+	default:
+		return -1, 0, 0, false
+	}
+}
+
+func (b *memoryExprBuilder) lowerPred(ex *sqlast.Expr) (int32, bool) {
+	if ex == nil || ex.Subquery != nil {
+		return -1, false
+	}
+	switch ex.Kind {
+	case sqlast.ExprCompare:
+		op, opOK := exprCompareOp(ex.Op)
+		if !opOK {
+			return -1, false
+		}
+		lhsSlot := b.d.colSlot(ex.Path)
+		if ex.RightPath != nil {
+			rhsSlot := b.d.colSlot(ex.RightPath)
+			lhs, ok1 := b.colNode(lhsSlot, false)
+			rhs, ok2 := b.colNode(rhsSlot, false)
+			if !ok1 || !ok2 {
+				return -1, false
+			}
+			idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+			return b.negateIf(idx, ok, ex.Negated)
+		}
+		if !b.d.isCodeCol(lhsSlot) {
+			return -1, false
+		}
+		if dict := b.d.fields[lhsSlot].text; dict != nil {
+			s, ok := columnText(&ex.Value, b.args)
+			if !ok {
+				return -1, false
+			}
+			if op == exprjit.OpEq || op == exprjit.OpNe {
+				lhs, ok := b.colNode(lhsSlot, true)
+				if !ok {
+					return -1, false
+				}
+				if code, found := dict.codes.GetString(s); found {
+					rhs, ok := b.paramOrConst(int64(code))
+					if !ok {
+						return -1, false
+					}
+					idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+					return b.negateIf(idx, ok, ex.Negated)
+				}
+				idx, ok := b.boolConst(op == exprjit.OpNe)
+				return b.negateIf(idx, ok, ex.Negated)
+			}
+			idx, ok := b.emitDictMask(lhsSlot, func(txt string) bool {
+				c := strings.Compare(txt, s)
+				return (op == exprjit.OpLt && c < 0) || (op == exprjit.OpLe && c <= 0) ||
+					(op == exprjit.OpGt && c > 0) || (op == exprjit.OpGe && c >= 0)
+			})
+			return b.negateIf(idx, ok, ex.Negated)
+		}
+		lhs, ok := b.colNode(lhsSlot, false)
+		rhsVal, okV := columnInt(&ex.Value, b.args)
+		if !ok || !okV {
+			return -1, false
+		}
+		rhs, ok := b.paramOrConst(rhsVal)
+		if !ok {
+			return -1, false
+		}
+		idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprScalarCompare:
+		op, opOK := exprCompareOp(ex.Op)
+		if !opOK {
+			return -1, false
+		}
+		lhs, _, _, ok1 := b.lowerScalarInt(ex.ScalarLeft)
+		rhs, _, _, ok2 := b.lowerScalarInt(ex.ScalarRight)
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprIn:
+		slot := b.d.colSlot(ex.Path)
+		if !b.d.isCodeCol(slot) {
+			return -1, false
+		}
+		if len(ex.List) == 0 {
+			idx, ok := b.boolConst(false)
+			return b.negateIf(idx, ok, ex.Negated)
+		}
+		if dict := b.d.fields[slot].text; dict != nil {
+			var mask [4]uint64
+			for i := range ex.List {
+				s, ok := columnText(&ex.List[i], b.args)
+				if !ok {
+					return -1, false
+				}
+				if code, found := dict.codes.GetString(s); found {
+					mask[code>>6] |= 1 << uint(code&63)
+				}
+			}
+			lhs, ok := b.colNode(slot, true)
+			if !ok {
+				return -1, false
+			}
+			idx, ok := b.emitCodeSet(lhs, mask, len(dict.values))
+			return b.negateIf(idx, ok, ex.Negated)
+		}
+		var valsBuf [8]int64
+		vals := valsBuf[:0]
+		var minV, maxV int64
+		for i := range ex.List {
+			v, ok := columnInt(&ex.List[i], b.args)
+			if !ok {
+				return -1, false
+			}
+			if i == 0 || v < minV {
+				minV = v
+			}
+			if i == 0 || v > maxV {
+				maxV = v
+			}
+			vals = append(vals, v)
+		}
+		lhs, ok := b.colNode(slot, false)
+		if !ok {
+			return -1, false
+		}
+		if uint64(maxV)-uint64(minV) < 64 {
+			var mask uint64
+			for _, v := range vals {
+				mask |= 1 << (uint64(v) - uint64(minV))
+			}
+			idx, ok := b.push(exprjit.InBitset64(lhs, minV, mask))
+			return b.negateIf(idx, ok, ex.Negated)
+		}
+		if len(vals) > 8 {
+			return -1, false
+		}
+		acc := int32(-1)
+		for _, v := range vals {
+			rhs, ok := b.paramOrConst(v)
+			if !ok {
+				return -1, false
+			}
+			eq, ok := b.push(exprjit.Binary(exprjit.OpEq, lhs, rhs))
+			if !ok {
+				return -1, false
+			}
+			if acc < 0 {
+				acc = eq
+			} else if acc, ok = b.push(exprjit.Binary(exprjit.OpOr, acc, eq)); !ok {
+				return -1, false
+			}
+		}
+		return b.negateIf(acc, true, ex.Negated)
+	case sqlast.ExprLike:
+		slot := b.d.colSlot(ex.Path)
+		if !b.d.isCodeCol(slot) {
+			return -1, false
+		}
+		dict := b.d.fields[slot].text
+		if dict == nil {
+			return -1, false
+		}
+		pat, ok := columnText(&ex.Value, b.args)
+		if !ok {
+			return -1, false
+		}
+		idx, ok := b.emitDictMask(slot, func(txt string) bool { return query.MatchLike(pat, txt, ex.Insensitive) })
+		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprBetween:
+		if len(ex.List) != 2 || ex.RightPath != nil {
+			return -1, false
+		}
+		lhs, ok := b.colNode(b.d.colSlot(ex.Path), false)
+		loVal, ok1 := columnInt(&ex.List[0], b.args)
+		hiVal, ok2 := columnInt(&ex.List[1], b.args)
+		if !ok || !ok1 || !ok2 {
+			return -1, false
+		}
+		lo, ok1 := b.paramOrConst(loVal)
+		hi, ok2 := b.paramOrConst(hiVal)
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		idx, ok := b.push(exprjit.Ternary(exprjit.OpBetween, lhs, lo, hi))
+		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		if len(ex.Kids) == 0 {
+			return -1, false
+		}
+		comb := exprjit.OpAnd
+		if ex.Kind == sqlast.ExprOr {
+			comb = exprjit.OpOr
+		}
+		acc := int32(-1)
+		for i := range ex.Kids {
+			sub, ok := b.lowerPred(ex.Kids[i])
+			if !ok {
+				return -1, false
+			}
+			if acc < 0 {
+				acc = sub
+			} else if acc, ok = b.push(exprjit.Binary(comb, acc, sub)); !ok {
+				return -1, false
+			}
+		}
+		return acc, true
+	case sqlast.ExprNot:
+		if len(ex.Kids) != 1 {
+			return -1, false
+		}
+		sub, ok := b.lowerPred(ex.Kids[0])
+		return b.negateIf(sub, ok, true)
+	default:
+		return -1, false
+	}
+}
+
+func (d *memoryColumns) newExprBuilder(args []any, first int64, count int, e *MemoryFastExecutor) memoryExprBuilder {
+	return memoryExprBuilder{d: d, e: e, args: args, first: first, count: count, nodes: e.optNodes[:0]}
+}
+
+func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, first int64, count int, e *MemoryFastExecutor) (int, int, int, bool) {
+	if where == nil {
+		e.optNodes = e.optNodes[:0]
+		return -1, 0, 0, true
+	}
+	b := d.newExprBuilder(args, first, count, e)
+	root, ok := b.lowerPred(where)
+	if !ok {
+		e.optNodes = b.nodes[:0]
+		return -1, 0, 0, false
+	}
+	e.optNodes = b.nodes
+	return int(root), b.numCols, b.nBitsets, true
 }
 
 func (d *memoryColumns) resolveDirectColSlots(cols []sqlast.ResultColumn, buf []int) ([]int, bool) {
@@ -421,84 +848,184 @@ func (p *Prepared) writeMemoryDirectAgg(ctx context.Context, dst []byte, baseLen
 		return dst[:baseLen], 0, false, nil
 	}
 	// Support single integer aggregate column (plus any number of COUNT(*)/COUNT(intCol)).
-	valSlot, ok := d.singleIntAggSlot(sel.Columns, -1)
-	if !ok {
-		return dst[:baseLen], 0, false, nil
+	hasScalar := false
+	for i := range width {
+		if sel.Columns[i].Scalar != nil {
+			hasScalar = true
+			break
+		}
+	}
+	if !hasScalar {
+		if valSlot, ok := d.singleIntAggSlot(sel.Columns, -1); ok {
+			filtNode, numCols, nBitsets, ok := d.compileFilterExpr(sel.Where, args, tbl.rows.first, tbl.rows.count, exec)
+			if !ok {
+				return dst[:baseLen], 0, false, nil
+			}
+			var sink exprjit.SinkKind
+			valNode := -1
+			if valSlot < 0 {
+				if numCols == 0 && filtNode >= 0 {
+					fn := exec.optNodes[filtNode]
+					if (fn.Op == exprjit.OpEq || fn.Op == exprjit.OpNe) && fn.A == fn.B {
+						cnt := uint64(0)
+						if fn.Op == exprjit.OpEq {
+							cnt = uint64(tbl.rows.count)
+						}
+						dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+						for i := range width {
+							if dst, ok = appendPGDirectAgg(dst, sel.Columns[i].Agg, cnt, 0, 0, 0, colOIDs[i], pgDirectFormatFor(formats, i)); !ok {
+								return dst[:baseLen], 0, false, nil
+							}
+						}
+						return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+					}
+				}
+				sink = exprjit.SinkCount
+				if numCols == 0 {
+					col := d.primary
+					if !d.isIntCol(col) {
+						col = d.firstCodeCol()
+					}
+					if col < 0 {
+						return dst[:baseLen], 0, false, nil
+					}
+					exec.wireCols[0], numCols = col, 1
+				}
+			} else {
+				needMinMax := false
+				for i := range width {
+					if sel.Columns[i].Agg == sqlast.AggMin || sel.Columns[i].Agg == sqlast.AggMax {
+						needMinMax = true
+						break
+					}
+				}
+				if needMinMax {
+					sink = exprjit.SinkMinMaxSumCount
+				} else {
+					sink = exprjit.SinkSumI64
+				}
+				found := -1
+				for i := range numCols {
+					if exec.wireCols[i] == valSlot {
+						found = i
+						break
+					}
+				}
+				if found < 0 {
+					if numCols >= exprjit.MaxCols {
+						return dst[:baseLen], 0, false, nil
+					}
+					found = numCols
+					exec.wireCols[numCols] = valSlot
+					numCols++
+				}
+				valNode = len(exec.optNodes)
+				if valNode >= exprjit.MaxOps {
+					return dst[:baseLen], 0, false, nil
+				}
+				exec.optNodes = append(exec.optNodes, exprjit.ColRef(uint8(found)))
+			}
+			exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: valNode, Sink: sink}
+			var nulls [exprjit.MaxCols][]uint64
+			var res exprjit.EvalResult
+			if err := exec.evalExprWithArgs(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, nBitsets, &res); err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+			for i := range width {
+				col := &sel.Columns[i]
+				if col.Agg != sqlast.AggCount && res.Count == 0 {
+					dst, ok = pgv3enc.AppendNull(dst), true
+				} else {
+					dst, ok = appendPGDirectAgg(dst, col.Agg, res.Count, res.Sum, res.Min, res.Max, colOIDs[i], pgDirectFormatFor(formats, i))
+				}
+				if !ok {
+					return dst[:baseLen], 0, false, nil
+				}
+			}
+			return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+		}
 	}
 
-	filtNode, numCols, ok := d.compileFilterExpr(sel.Where, args, exec)
-	if !ok {
+	// Fused multi-column / computed-expression SinkMultiAgg path.
+	if width > exprjit.MaxAggs {
 		return dst[:baseLen], 0, false, nil
 	}
-	var sink exprjit.SinkKind
-	valNode := -1
-	if valSlot < 0 {
-		sink = exprjit.SinkCount
-		if numCols == 0 {
-			exec.wireCols[0] = d.primary
-			if !d.isIntCol(d.primary) {
-				return dst[:baseLen], 0, false, nil
-			}
-			numCols = 1
-		}
-	} else {
-		needMinMax := false
-		for i := range width {
-			if sel.Columns[i].Agg == sqlast.AggMin || sel.Columns[i].Agg == sqlast.AggMax {
-				needMinMax = true
-				break
-			}
-		}
-		if needMinMax {
-			sink = exprjit.SinkMinMaxSumCount
-		} else {
-			sink = exprjit.SinkSumI64
-		}
-		found := -1
-		for i := range numCols {
-			if exec.wireCols[i] == valSlot {
-				found = i
-				break
-			}
-		}
-		if found < 0 {
-			if numCols >= exprjit.MaxCols {
-				return dst[:baseLen], 0, false, nil
-			}
-			found = numCols
-			exec.wireCols[numCols] = valSlot
-			numCols++
-		}
-		valNode = len(exec.optNodes)
-		if valNode >= exprjit.MaxOps {
+	b := d.newExprBuilder(args, tbl.rows.first, tbl.rows.count, exec)
+	filtNode := -1
+	if sel.Where != nil {
+		fn, ok := b.lowerPred(sel.Where)
+		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
-		exec.optNodes = append(exec.optNodes, exprjit.ColRef(uint8(found)))
+		filtNode = int(fn)
 	}
-
-	exec.wireProg = exprjit.Program{
-		Nodes:      exec.optNodes,
-		NumCols:    numCols,
-		FilterNode: filtNode,
-		ValueNode:  valNode,
-		Sink:       sink,
+	for i := range width {
+		agg, path, scalar, isAgg := colAggSpec(&sel.Columns[i])
+		if !isAgg {
+			return dst[:baseLen], 0, false, nil
+		}
+		var spec exprjit.AggSpec
+		if agg == sqlast.AggCount && path == nil && scalar == nil {
+			spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
+		} else {
+			var vIdx int32
+			var lo, hi int64
+			var ok bool
+			if scalar != nil {
+				vIdx, lo, hi, ok = b.lowerScalarInt(scalar)
+			} else if slot := d.colSlot(path); agg == sqlast.AggCount {
+				vIdx, ok = b.colNode(slot, true)
+			} else if lo, hi, ok = d.intColBounds(slot, tbl.rows.first, tbl.rows.count); ok {
+				vIdx, ok = b.colNode(slot, false)
+			}
+			if !ok {
+				return dst[:baseLen], 0, false, nil
+			}
+			switch agg {
+			case sqlast.AggCount:
+				spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: vIdx}
+			case sqlast.AggSum, sqlast.AggAvg:
+				if !sumFitsInt64(lo, hi, tbl.rows.count) {
+					return dst[:baseLen], 0, false, nil
+				}
+				spec = exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: vIdx}
+			case sqlast.AggMin:
+				spec = exprjit.AggSpec{Op: exprjit.AggMinI64, ValueNode: vIdx}
+			case sqlast.AggMax:
+				spec = exprjit.AggSpec{Op: exprjit.AggMaxI64, ValueNode: vIdx}
+			default:
+				return dst[:baseLen], 0, false, nil
+			}
+		}
+		exec.wireAggs[i] = spec
 	}
+	if b.numCols == 0 {
+		col := d.primary
+		if !d.isIntCol(col) {
+			col = d.firstCodeCol()
+		}
+		if col < 0 {
+			return dst[:baseLen], 0, false, nil
+		}
+		exec.wireCols[0], b.numCols = col, 1
+	}
+	exec.optNodes = b.nodes
+	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: b.numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkMultiAgg, Aggs: exec.wireAggs[:width]}
 	var nulls [exprjit.MaxCols][]uint64
 	var res exprjit.EvalResult
-	if err := exec.EvalExpr(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &res); err != nil {
+	if err := exec.evalExprWithArgs(tbl, exec.wireCols[:b.numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, b.nBitsets, &res); err != nil {
 		return dst[:baseLen], 0, false, nil
 	}
-
 	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
-		oid := colOIDs[i]
-		fmtCode := pgDirectFormatFor(formats, i)
-		col := &sel.Columns[i]
-		if col.Agg != sqlast.AggCount && res.Count == 0 {
-			dst = pgv3enc.AppendNull(dst)
-			ok = true
+		agg, _, _, _ := colAggSpec(&sel.Columns[i])
+		ar := &res.AggResults[i]
+		var ok bool
+		if agg != sqlast.AggCount && ar.Count == 0 {
+			dst, ok = pgv3enc.AppendNull(dst), true
 		} else {
-			dst, ok = appendPGDirectAgg(dst, col.Agg, res.Count, res.Sum, res.Min, res.Max, oid, fmtCode)
+			dst, ok = appendPGDirectAgg(dst, agg, ar.Count, ar.SumI64, ar.MinI64, ar.MaxI64, colOIDs[i], pgDirectFormatFor(formats, i))
 		}
 		if !ok {
 			return dst[:baseLen], 0, false, nil
@@ -511,13 +1038,31 @@ func (d *memoryColumns) evalDirectFilterIndices(where *sqlast.Expr, args []any, 
 	if exec == nil {
 		return nil, false
 	}
-	filtNode, numCols, ok := d.compileFilterExpr(where, args, exec)
+	filtNode, numCols, nBitsets, ok := d.compileFilterExpr(where, args, tbl.rows.first, tbl.rows.count, exec)
 	if !ok {
 		return nil, false
 	}
+	if numCols == 0 && filtNode >= 0 {
+		fn := exec.optNodes[filtNode]
+		if (fn.Op == exprjit.OpEq || fn.Op == exprjit.OpNe) && fn.A == fn.B {
+			if fn.Op == exprjit.OpNe {
+				return exec.idxOut[:0], true
+			}
+			exec.idxOut = growSlice(exec.idxOut, tbl.rows.count)
+			for i := range tbl.rows.count {
+				exec.idxOut[i] = uint32(i)
+			}
+			return exec.idxOut[:tbl.rows.count], true
+		}
+		col := d.firstCodeCol()
+		if col < 0 {
+			return nil, false
+		}
+		exec.wireCols[0], numCols = col, 1
+	}
 	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices}
 	var nulls [exprjit.MaxCols][]uint64
-	idxs, cnt, err := exec.EvalFilterIndicesInto(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg)
+	idxs, cnt, err := exec.evalFilterIndicesWithArgs(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, nBitsets)
 	if err != nil {
 		return nil, false
 	}

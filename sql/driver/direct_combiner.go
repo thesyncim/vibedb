@@ -140,33 +140,25 @@ const (
 // Borrowed slices remain frozen because the submitting goroutine blocks on
 // done until the wave leader has finished apply + fsync.
 type directWriteReq struct {
-	kind      directWriteKind
-	tableName string
-	epoch     *catalogLayoutEpoch
-
-	// Common key (borrowed from caller's per-conn buffer while blocked).
-	key []byte
-
-	// UPDATE fields.
-	fieldKey []byte
-	op       durable.FieldDeltaOp
-	operand  int64
-
-	// INSERT fields.
+	tableName  string
+	genColPath string
+	epoch      *catalogLayoutEpoch
+	tsv        *pgfts.TSVector
+	done       chan struct{}
+	next       *directWriteReq
+	err        error
+	key        []byte
+	fieldKey   []byte
 	doc        []byte
 	typedCols  []durable.ExactTypedColumn
+	operand    int64
+	kind       directWriteKind
+	op         durable.FieldDeltaOp
 	hasGen     bool
-	genColPath string
-	tsv        *pgfts.TSVector
-
-	// Outcome populated by the leader before signaling done.
-	handled  bool
-	updated  bool
-	retry    bool
-	promoted bool
-	err      error
-	done     chan struct{}
-	next     *directWriteReq
+	handled    bool
+	updated    bool
+	retry      bool
+	promoted   bool
 }
 
 func (r *directWriteReq) signal() {

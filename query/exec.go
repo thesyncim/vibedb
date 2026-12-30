@@ -511,13 +511,14 @@ type Exec struct {
 	// columns is the reusable state of StreamColumns.
 	columns columnStream
 
+	// pointOverlay is the transaction overlay a point source's ==> slots
+	// parse against beside the snapshot, for one execution only.
+	pointOverlay FileOverlay
+
 	// pointMatchesBound reports that this execution bound its ==> slots for
 	// a primary-key point source against the table's durable snapshot.
 	pointMatchesBound  bool
 	deferDistinctOrder bool
-	// pointOverlay is the transaction overlay a point source's ==> slots
-	// parse against beside the snapshot, for one execution only.
-	pointOverlay FileOverlay
 }
 
 // Release drops every buffer e retains, returning it to its zero state.
@@ -915,3 +916,31 @@ func (p *plan) rejectJoins(constructor string) error {
 			"FromFileDatabase instead of %s",
 		p.joins[0].collection, constructor)
 }
+
+// FileKeyFilter restricts physical visibility before SQL evaluation. The
+// filter must remain immutable while an execution uses it, including workers.
+type FileKeyFilter interface {
+	Keep([]byte) bool
+}
+
+// FileFilterSource owns the reusable adapter for a filtered durable source.
+// Filtering preserves persistent candidate indexes, but bypasses base-only
+// covering/count shortcuts. Stats.RowsTotal reports the physical base count.
+type FileFilterSource struct{ filter FileKeyFilter }
+
+func NewFileFilterSource(filter FileKeyFilter) FileFilterSource {
+	return FileFilterSource{filter: filter}
+}
+
+func FromFileFiltered(snapshot *durable.Snapshot, filter *FileFilterSource) Source {
+	return newFilePayloadSource(sourceFileFiltered, snapshot, filter)
+}
+
+// Reuse the existing bounded candidate/batch executor's deletion mechanism.
+// There are no staged rows, and cardinality metadata remains a physical bound;
+// COUNT and other SQL aggregates are computed from the filtered batches.
+func (filter *FileFilterSource) Lookup(key []byte) ([]byte, bool, bool) {
+	return nil, false, !filter.filter.Keep(key)
+}
+func (*FileFilterSource) RangePresent(func(key, value []byte) error) error { return nil }
+func (*FileFilterSource) LenDelta() int64                                  { return 0 }

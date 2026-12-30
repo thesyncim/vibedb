@@ -76,27 +76,6 @@ func prepareRecoveryDeltaBatch(sectorSize uint32, entries []RecoveryBatchEntry) 
 	return prepareRecoveryBatchForKind(recoveryRecordKindDeltaBatch, sectorSize, entries)
 }
 
-// tryEncodeStructuralVRT1 delegates VRT1 byte-plane transposition encoding to
-// github.com/thesyncim/vibecodec/structural.TryEncodeVRT1.
-func (s *compactStreamScratch) tryEncodeStructuralVRT1(values [][]byte, limit int) (compactStreamEncoding, bool) {
-	if s.structural == nil {
-		s.structural = new(StructuralScratch)
-	}
-	dst, rows, ok := structural.TryEncodeVRT1(
-		s.structuralBuf[:0], values, limit, s.skipFSST, &s.structural.inner, s.structuralRows,
-	)
-	s.structuralBuf = dst
-	s.structuralRows = rows
-	if !ok {
-		return compactStreamEncoding{}, false
-	}
-	return compactStreamEncoding{
-		kind:  compactStreamStructural,
-		count: len(values),
-		data:  dst,
-	}, true
-}
-
 func scanBlitSmall(dst, src []byte) int {
 	return compactprimary.ScanBlitSmall(dst, src)
 }
@@ -165,7 +144,7 @@ func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
 
 func (e compactStreamEncoding) encodedBytes() int {
 	if e.stored != nil {
-		return e.stored.encoded
+		return int(e.stored.encoded)
 	}
 	return e.toCodec().EncodedBytes()
 }

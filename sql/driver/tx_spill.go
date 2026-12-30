@@ -45,3 +45,17 @@ var (
 func punchSpill(file *os.File, off, length uint64) error {
 	return txspill.PunchSpill(file, off, length)
 }
+
+const (
+	ingestSpoolBuffer   = txspill.IngestSpoolBuffer
+	ingestSortHeader    = txspill.IngestSortHeader
+	ingestSortRunBytes  = txspill.IngestSortRunBytes
+	ingestSortReadBytes = txspill.IngestSortReadBytes
+)
+
+type (
+	ingestSpool  = txspill.IngestSpool
+	ingestSorter = txspill.IngestSorter
+)
+
+var ingestKeyPrefix = txspill.IngestKeyPrefix

@@ -127,7 +127,7 @@ func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uin
 		return ErrRawStreamInvalid
 	}
 	v, err := openCompactStream(raw)
-	if err != nil || v.encoded != len(raw) || v.count != rows {
+	if err != nil || int(v.encoded) != len(raw) || int(v.count) != rows {
 		return ErrRawStreamInvalid
 	}
 	return dst.admit(kind, subKind, v)
@@ -142,7 +142,7 @@ func (dst *RawStreamView) admit(kind RawStreamKind, subKind uint8, v compactStre
 		if err := dst.st.open(v.data, true); err != nil {
 			return ErrRawStreamInvalid
 		}
-		if dst.st.rows != v.count || dst.st.kind == StructuralRaw || uint8(dst.st.kind) != subKind {
+		if dst.st.rows != int(v.count) || dst.st.kind == StructuralRaw || uint8(dst.st.kind) != subKind {
 			dst.st.resetMetadata()
 			return ErrRawStreamInvalid
 		}
@@ -162,7 +162,7 @@ func (dst *RawStreamView) admit(kind RawStreamKind, subKind uint8, v compactStre
 	}
 	dst.kind = kind
 	dst.subKind = subKind
-	dst.rows = v.count
+	dst.rows = int(v.count)
 	dst.view = v
 	return nil
 }
@@ -195,12 +195,12 @@ func (r *RawStreamView) DecodeInts(dst []int64) ([]int64, error) {
 		columnbatch.UnpackFORInt64(dst, r.view.data[8:], base, int(r.view.width))
 		return dst, nil
 	case RawStreamDelta:
-		if !varintDeltaInts(dst, r.view.data, r.view.count, 0, 0) {
+		if !varintDeltaInts(dst, r.view.data, int(r.view.count), 0, 0) {
 			return nil, ErrRawStreamInvalid
 		}
 		return dst, nil
 	case RawStreamDeltaPack:
-		if !packedDeltaInts(dst, r.view.data, r.view.count, 0, 0) {
+		if !packedDeltaInts(dst, r.view.data, int(r.view.count), 0, 0) {
 			return nil, ErrRawStreamInvalid
 		}
 		return dst, nil
@@ -217,12 +217,12 @@ func (r *RawStreamView) DecodeInts(dst []int64) ([]int64, error) {
 			}
 			return dst, nil
 		case r.view.data[0]&4 != 0:
-			if !packedDeltaInts(dst, r.view.data, r.view.count, 0, 2) {
+			if !packedDeltaInts(dst, r.view.data, int(r.view.count), 0, 2) {
 				return nil, ErrRawStreamInvalid
 			}
 			return dst, nil
 		default:
-			if !varintDeltaInts(dst, r.view.data, r.view.count, 0, 2) {
+			if !varintDeltaInts(dst, r.view.data, int(r.view.count), 0, 2) {
 				return nil, ErrRawStreamInvalid
 			}
 			return dst, nil
@@ -272,8 +272,8 @@ func (r *RawStreamView) DecodeDictionaryEntries(dst [][]byte) ([][]byte, error) 
 	if r.kind != RawStreamDictionary {
 		return nil, ErrRawStreamInvalid
 	}
-	dst = slices.Grow(dst[:0], r.view.dictCount)[:r.view.dictCount]
-	for id := range r.view.dictCount {
+	dst = slices.Grow(dst[:0], int(r.view.dictCount))[:r.view.dictCount]
+	for id := range int(r.view.dictCount) {
 		entry, ok := r.view.dictionaryEntry(id)
 		if !ok {
 			return nil, ErrRawStreamInvalid
@@ -421,7 +421,7 @@ func ValidateRawCrossStreamsDAG(cols []RawStreamView, maskModes []RawColMaskMode
 				}
 			} else {
 				refDictCount := int(binary.LittleEndian.Uint16(cc.view.data[2:]))
-				if (ref.kind != RawStreamDictionary && ref.kind != RawStreamCrossFD) || ref.view.dictCount != refDictCount {
+				if (ref.kind != RawStreamDictionary && ref.kind != RawStreamCrossFD) || int(ref.view.dictCount) != refDictCount {
 					return false
 				}
 			}
@@ -500,7 +500,7 @@ func DecodeCrossFDCodesInto(dst []int64, r *RawStreamView, refCodes []int64) ([]
 	for row := range n {
 		if excCount != 0 {
 			if bID, hit := vcc1CrossFDExcSeek(excData, excCount, stride, row, &excIdx); hit {
-				if bID >= r.view.dictCount {
+				if bID >= int(r.view.dictCount) {
 					return nil, ErrRawStreamInvalid
 				}
 				dst[row] = int64(bID)
@@ -517,7 +517,7 @@ func DecodeCrossFDCodesInto(dst []int64, r *RawStreamView, refCodes []int64) ([]
 		} else {
 			bID = int(binary.LittleEndian.Uint16(mapData[int(aID)*2:]))
 		}
-		if bID >= r.view.dictCount {
+		if bID >= int(r.view.dictCount) {
 			return nil, ErrRawStreamInvalid
 		}
 		dst[row] = int64(bID)
@@ -531,8 +531,8 @@ func (r *RawStreamView) DecodeCrossFDDictionaryEntries(dst [][]byte) ([][]byte, 
 	if r == nil || r.kind != RawStreamCrossFD {
 		return nil, ErrRawStreamInvalid
 	}
-	dst = slices.Grow(dst[:0], r.view.dictCount)[:r.view.dictCount]
-	for id := range r.view.dictCount {
+	dst = slices.Grow(dst[:0], int(r.view.dictCount))[:r.view.dictCount]
+	for id := range int(r.view.dictCount) {
 		entry, ok := r.view.dictionaryEntry(id)
 		if !ok {
 			return nil, ErrRawStreamInvalid
@@ -599,12 +599,12 @@ func (w *RawStreamWorkspace) ExtractRawColumnStreams(
 	off := 0
 	for h := range w.paths.views {
 		st, ok := admittedCompactStream(raw)
-		if !ok || st.count != view.rows {
+		if !ok || int(st.count) != view.rows {
 			return 0, nil, false
 		}
 		w.offsets[h] = off
-		w.lens[h] = st.encoded
-		off += st.encoded
+		w.lens[h] = int(st.encoded)
+		off += int(st.encoded)
 		raw = raw[st.encoded:]
 	}
 	var holeToCol [vccMaxRefHoles]int
@@ -663,7 +663,7 @@ func (v *compactStreamView) rawColumn(raw []byte, hole, col int, holeToCol *[vcc
 			return RawColumnStream{}, false
 		}
 	}
-	return RawColumnStream{Kind: kind, SubKind: subKind, Rows: v.count, Raw: raw}, true
+	return RawColumnStream{Kind: kind, SubKind: subKind, Rows: int(v.count), Raw: raw}, true
 }
 
 // ExtractRawColumnStreamsByHoles extracts raw validated streams for explicit
@@ -707,7 +707,7 @@ func (entry *compactPrimaryShapeView) extractRawColumns(holes []int, dst []RawCo
 	raw := entry.streamRaw
 	for h := 0; h <= maxHole; h++ {
 		st, ok := admittedCompactStream(raw)
-		if !ok || st.count != entry.rows {
+		if !ok || int(st.count) != entry.rows {
 			clear(dst)
 			return dst[:0], false
 		}
