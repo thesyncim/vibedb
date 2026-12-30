@@ -32,8 +32,8 @@ github.com/thesyncim/vibecodec v0.13.2 h1:xyXXyNmxeAHzdwa3Dads0m4seLKAQONxVhnElp
 github.com/thesyncim/vibecodec v0.13.2/go.mod h1:4DW6DYd5YGoKigtAmz1tFxcA80Xvvwy83/bIolISc/U=
 github.com/thesyncim/vibedb-corpus v0.3.1 h1:8NNNVteiVRdLp8vU0dc++bk630tppD6ontcswTtBVu8=
 github.com/thesyncim/vibedb-corpus v0.3.1/go.mod h1:kHv1q+j7Otp9+TKu5hN+Fe1IJKvqPtELAgMmuytIESw=
-github.com/thesyncim/vibedb-ext v0.12.4 h1:TN3USjojZMBz5yifZO8AEhrNlaVGxEUsUhnlW53q8SI=
-github.com/thesyncim/vibedb-ext v0.12.4/go.mod h1:otnGIx7SE1NOIPHRSQyvMgZcY2miQOncPMfwwuPnj1c=
+github.com/thesyncim/vibedb-ext v0.12.5 h1:s3JqDUoRSqjnhzfBjHYxjSNB8CuYhta4nVcnIaJYBSc=
+github.com/thesyncim/vibedb-ext v0.12.5/go.mod h1:otnGIx7SE1NOIPHRSQyvMgZcY2miQOncPMfwwuPnj1c=
 github.com/thesyncim/vibeexpr v0.5.1 h1:JCErhHuefis1J6PsQ73oApPBpnbMFsZBRw8LCRRcXL4=
 github.com/thesyncim/vibeexpr v0.5.1/go.mod h1:rRYiwl0RO1+71TnHTIc0u5sz+tYMUZz98ySrhRN+45o=
 github.com/thesyncim/vibegraph v0.4.0 h1:TYYygkTvoAkbGzXU08ITg4MvPRAYMU2/tdG+AFj1pLs=

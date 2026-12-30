@@ -45,11 +45,10 @@ const (
 
 // Authentication request subtypes.
 const (
-	authOK                = pgproto.AuthOK
-	authCleartextPassword = pgproto.AuthCleartextPassword
-	authSASL              = pgproto.AuthSASL
-	authSASLContinue      = pgproto.AuthSASLContinue
-	authSASLFinal         = pgproto.AuthSASLFinal
+	authOK           = pgproto.AuthOK
+	authSASL         = pgproto.AuthSASL
+	authSASLContinue = pgproto.AuthSASLContinue
+	authSASLFinal    = pgproto.AuthSASLFinal
 )
 
 const (

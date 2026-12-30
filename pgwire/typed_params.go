@@ -15,13 +15,12 @@ import (
 
 // PostgreSQL binary wire constants for numeric and temporal scalar parameters.
 const (
-	pgNumericPos        = pgv3enc.NumericPos
-	pgNumericNeg        = pgv3enc.NumericNeg
-	pgNumericNaN        = pgv3enc.NumericNaN
-	pgNumericPInf       = pgv3enc.NumericPInf
-	pgNumericNInf       = pgv3enc.NumericNInf
-	pgNumericDScaleMask = pgv3enc.NumericDScaleMask
-	pgNumericMaxDScale  = pgv3enc.NumericMaxDScale
+	pgNumericPos       = pgv3enc.NumericPos
+	pgNumericNeg       = pgv3enc.NumericNeg
+	pgNumericNaN       = pgv3enc.NumericNaN
+	pgNumericPInf      = pgv3enc.NumericPInf
+	pgNumericNInf      = pgv3enc.NumericNInf
+	pgNumericMaxDScale = pgv3enc.NumericMaxDScale
 
 	minISODateDays = pgv3enc.MinISODateDays
 	maxISODateDays = pgv3enc.MaxISODateDays

@@ -12,7 +12,6 @@ import (
 
 const (
 	sqlstateCopyDataException = "22P04"
-	sqlstateCopyInvalidSchema = "3F000"
 )
 
 func (cmd *copyCommand) wireFormat() byte {

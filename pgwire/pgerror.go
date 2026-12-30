@@ -3,13 +3,6 @@ package pgwire
 import (
 	"context"
 	"errors"
-	"strconv"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"syscall"
-	"unicode/utf8"
-
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -19,26 +12,15 @@ import (
 	"github.com/thesyncim/vibekit/resourceguard"
 	"github.com/thesyncim/vibekit/serviceerrors"
 	"github.com/thesyncim/vibekit/settings"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"unicode/utf8"
 )
 
-// Errors, and the SQLSTATE codes clients branch on.
-//
-// A client does not read our prose. Every real driver exposes the five-character
-// SQLSTATE and applications switch on it, so an ErrorResponse carrying a
-// plausible-looking message and a wrong code is worse than one carrying no
-// message at all: the application takes the wrong branch and never sees the
-// text. The codes below are therefore chosen to mean what the PostgreSQL
-// appendix says they mean, and each is used in exactly one situation.
-//
-// The important one is the boundary between 42601 and 0A000. A statement this
-// dialect refuses is not the same kind of event as admitted SQL it cannot
-// parse, and the difference a client cares about is retryability: 0A000 says
-// "this server will never run this feature", while 42601 says "this admitted
-// statement text is wrong". SELECT, stored-row mutations, bounded catalog DDL,
-// and unsupported leading SQL kinds all reach the shared front end. Its typed
-// FeatureNotSupportedError maps to 0A000 with the same reason database/sql
-// returns; ordinary ParseError remains 42601 with a source
-// position. SQLSTATEs never depend on matching another package's prose.
+// Errors and PostgreSQL SQLSTATE codes. FeatureNotSupportedError maps to 0A000
+// (non-retryable dialect refusal); ParseError remains 42601 with a 1-based char position.
 
 // SQLSTATE codes this server emits. The names are the PostgreSQL condition
 // names so a reader can find each one in the protocol appendix.
@@ -102,7 +84,6 @@ const (
 	sqlstateIdleInTransactionTimeout       = "25P03"
 	sqlstateTransactionTimeout             = "25P04"
 	sqlstateIdleSessionTimeout             = "57P05"
-	sqlstateCannotConnectNow               = "57P03"
 	sqlstateInvalidSavepointSpecification  = "3B001"
 	sqlstateActiveSQLTransaction           = "25001"
 	sqlstateReadOnlyTransaction            = "25006"
@@ -111,14 +92,10 @@ const (
 	sqlstateNullValueNotAllowed            = "22004"
 )
 
-// A pgError is one ErrorResponse: a SQLSTATE, a message, and the optional
-// fields that make it actionable.
+// pgError is one ErrorResponse: SQLSTATE, message, optional detail fields,
+// and the original cause for in-process errors.Is/errors.As matching.
 type pgError struct {
-	// severity is "ERROR" for a failure the session survives and "FATAL" for
-	// one that ends it. The distinction is not cosmetic: a client that reads
-	// FATAL stops waiting for ReadyForQuery, and a client that reads ERROR
-	// waits for it. Sending the wrong one hangs the client.
-	severity   string
+	severity   string // "ERROR" (session survives) or "FATAL" (ends session)
 	code       string
 	message    string
 	detail     string
@@ -128,17 +105,8 @@ type pgError struct {
 	table      string
 	column     string
 	constraint string
-	// cause retains the typed runtime error behind a protocol classification.
-	// ErrorResponse serialization deliberately exposes only the fields above,
-	// while in-process adapters and tests can still use errors.Is/errors.As to
-	// distinguish an unknown commit outcome and its underlying device failure.
-	// It is populated only on the error path and is never retained by a session.
-	cause error
-	// position is a 1-based character index into the statement text, or zero
-	// for none. Characters, not bytes: the protocol counts characters and a
-	// JSON key is arbitrary UTF-8, so a byte offset would point at the wrong
-	// place in exactly the statements where pointing accurately matters most.
-	position int
+	cause      error // retained only on error path; not serialized
+	position   int   // 1-based UTF-8 character index, or 0 for none
 }
 
 func (e *pgError) Error() string { return "pgwire: " + e.code + ": " + e.message }
@@ -158,6 +126,14 @@ func fatal(code, message string) *pgError {
 	return &pgError{severity: "FATAL", code: code, message: message}
 }
 
+func attachSQLHint(result *pgError, err error) *pgError {
+	var hinted interface{ SQLHint() string }
+	if errors.As(err, &hinted) && hinted.SQLHint() != "" {
+		result.withHint(hinted.SQLHint())
+	}
+	return result
+}
+
 func (e *pgError) withHint(hint string) *pgError     { e.hint = hint; return e }
 func (e *pgError) withDetail(detail string) *pgError { e.detail = detail; return e }
 func (e *pgError) withWhere(where string) *pgError   { e.where = where; return e }
@@ -165,9 +141,6 @@ func (e *pgError) withWhere(where string) *pgError   { e.where = where; return e
 func (e *pgError) withCause(cause error) *pgError {
 	if e != nil && e.cause == nil && cause != nil {
 		e.cause = cause
-		// Keep every pgError safe for the standard errors.Is/errors.As walkers.
-		// Those walkers intentionally do not detect cycles; retaining a cause
-		// graph which reaches e again would make later classification hang.
 		if !serviceerrors.ErrorTreeAcyclic(e) {
 			e.cause = nil
 		}
@@ -182,11 +155,7 @@ func invalidErrorTree() *pgError {
 		"the runtime returned a cyclic or excessively deep error cause chain")
 }
 
-// classifiedProtocolError recognizes an error already classified by the
-// protocol while still applying cycle safety and authoritative outer
-// classifications such as statement_completion_unknown. The boolean is false
-// for transport/runtime errors that have not crossed a SQLSTATE mapping
-// boundary.
+// classifiedProtocolError recognizes an error already classified by the protocol.
 func classifiedProtocolError(err error) (*pgError, bool) {
 	if err == nil {
 		return nil, false
@@ -201,12 +170,7 @@ func classifiedProtocolError(err error) (*pgError, bool) {
 	return asPGErrorAcyclic(err), true
 }
 
-// errorResponse writes e as an ErrorResponse.
-//
-// The 'V' field repeats the severity unlocalized. It was added in protocol 3.0
-// precisely so a client would not have to parse a translated 'S', and a server
-// that omits it forces every client to do the thing the field exists to
-// prevent.
+// errorResponse writes e as an ErrorResponse (including unlocalized 'V' severity).
 func (w *writer) errorResponse(e *pgError) {
 	if e.severity == "FATAL" {
 		w.fatalSent = true
@@ -220,8 +184,7 @@ func (w *writer) errorResponse(e *pgError) {
 	}
 	optField := func(code byte, val string) {
 		if val != "" {
-			w.byte(code)
-			w.str(truncateErrorField(val))
+			field(code, truncateErrorField(val))
 		}
 	}
 	field('S', e.severity)
@@ -243,8 +206,6 @@ func (w *writer) errorResponse(e *pgError) {
 }
 
 // truncateErrorField bounds diagnostic output while preserving valid UTF-8.
-// The caller's message may contain a quoted token derived from a maximal SQL
-// input; a client needs the reason and position, not megabytes of echoed text.
 func truncateErrorField(text string) string {
 	if len(text) <= maxErrorFieldBytes {
 		return text
@@ -257,14 +218,7 @@ func truncateErrorField(text string) string {
 	return text[:end] + suffix
 }
 
-// asPGError maps an error from the SQL front end or the executor onto a
-// SQLSTATE.
-//
-// A *sqlast.ParseError is the interesting case and the only one with a
-// position. Its Pos is a byte offset, and the protocol's P field is a 1-based
-// character index, so the conversion counts runes rather than adding one — the
-// two agree for ASCII and disagree for exactly the statements that name a
-// non-ASCII JSON key.
+// asPGError maps a SQL/executor error onto a PostgreSQL SQLSTATE.
 func asPGError(err error) *pgError {
 	if err == nil {
 		return nil
@@ -275,12 +229,10 @@ func asPGError(err error) *pgError {
 	return asPGErrorAcyclic(err)
 }
 
-// ErrorMapper maps a domain-specific error into a PostgreSQL SQLSTATE code and
-// message. Returning ok == false leaves classification to the remaining rules.
+// ErrorMapper maps a domain error to a SQLSTATE code and message.
 type ErrorMapper func(error) (sqlstate, message string, ok bool)
 
-// UnknownOutcomeCheck reports whether err represents an indeterminate commit
-// or mutation outcome that must map to SQLSTATE 40003.
+// UnknownOutcomeCheck reports whether err is an indeterminate outcome (40003).
 type UnknownOutcomeCheck func(error) bool
 
 var (
@@ -303,18 +255,14 @@ func registerErrorHook[T any](ptr *atomic.Pointer[[]T], fn T) {
 	ptr.Store(&next)
 }
 
-// RegisterErrorMapper installs a thread-safe error classification hook used
-// by pgwire to map domain-package errors to SQLSTATE codes without importing
-// those packages.
+// RegisterErrorMapper installs a thread-safe SQLSTATE classification hook.
 func RegisterErrorMapper(fn func(error) (sqlstate, message string, ok bool)) {
 	if fn != nil {
 		registerErrorHook(&errorMappers, ErrorMapper(fn))
 	}
 }
 
-// RegisterUnknownOutcomeCheck installs a thread-safe predicate identifying
-// indeterminate outcome errors that must map to SQLSTATE 40003
-// (statement_completion_unknown).
+// RegisterUnknownOutcomeCheck installs a thread-safe predicate for 40003 errors.
 func RegisterUnknownOutcomeCheck(fn func(error) bool) {
 	if fn != nil {
 		registerErrorHook(&unknownOutcomeChecks, UnknownOutcomeCheck(fn))
@@ -355,9 +303,7 @@ func mapRegisteredError(err error) *pgError {
 }
 
 func asPGErrorAcyclic(err error) (mapped *pgError) {
-	// A direct pgError is already the protocol's authoritative classification.
-	// Preserve pointer identity: callers may have added position/hint fields and
-	// no outer runtime wrapper exists from which to infer a competing outcome.
+	// Preserve pointer identity for already-classified pgErrors.
 	if direct, ok := err.(*pgError); ok {
 		return direct
 	}
@@ -387,21 +333,14 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	}
 	var diagnostic interface{ SQLState() string }
 	if errors.As(err, &diagnostic) && validSQLState(diagnostic.SQLState()) {
-		result := newError(diagnostic.SQLState(), err.Error())
-		var hinted interface{ SQLHint() string }
-		if errors.As(err, &hinted) && hinted.SQLHint() != "" {
-			result.withHint(hinted.SQLHint())
-		}
+		result := attachSQLHint(newError(diagnostic.SQLState(), err.Error()), err)
 		var detailed interface{ SQLDetail() string }
 		if errors.As(err, &detailed) && detailed.SQLDetail() != "" {
 			result.withDetail(detailed.SQLDetail())
 		}
 		return result.withCause(err)
 	}
-	// SQLSTATE is an additional protocol classification, not a replacement for
-	// the typed runtime failure. Keeping the complete original chain also means
-	// a joined, more-specific error selected below does not discard sibling
-	// causes. This defer runs only on the cold error path.
+	// Keep the complete original chain on the cold error path so sibling causes stay reachable.
 	defer func() { mapped.withCause(err) }()
 	if spill := (*query.SpillBudgetError)(nil); errors.As(err, &spill) {
 		// The live spill quota is temp_file_limit: PostgreSQL's code and text.
@@ -437,12 +376,7 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateFeatureNotSupported, err.Error()).
 			withHint("prepare the statement again so it binds the current view definition")
 	case errors.Is(err, sqldriver.ErrWrongObjectType):
-		result := newError(sqlstateWrongObjectType, err.Error())
-		var hinted interface{ SQLHint() string }
-		if errors.As(err, &hinted) && hinted.SQLHint() != "" {
-			result.withHint(hinted.SQLHint())
-		}
-		return result
+		return attachSQLHint(newError(sqlstateWrongObjectType, err.Error()), err)
 	case store.IsNotNullViolation(err):
 		return newError(sqlstateNotNullViolation, err.Error())
 	}
@@ -471,469 +405,4 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return queryCanceled()
 	}
 	return newError(sqlstateInternalError, err.Error())
-}
-
-func matchSQLASTError(err error, preRuntime bool) *pgError {
-	if pg := matchSQLASTErrorTree(err, preRuntime); pg != nil {
-		return pg
-	}
-	if !preRuntime && errors.Is(err, sqldriver.ErrConflictTarget) {
-		return newError(sqlstateInvalidColumnReference, sqldriver.ErrConflictTarget.Error())
-	}
-	return nil
-}
-
-func matchSQLASTErrorTree(err error, preRuntime bool) *pgError {
-	for err != nil {
-		if pg := matchSQLASTErrorDirect(err, preRuntime); pg != nil {
-			return pg
-		}
-		if multi, ok := err.(interface{ Unwrap() []error }); ok {
-			for _, sub := range multi.Unwrap() {
-				if pg := matchSQLASTErrorTree(sub, preRuntime); pg != nil {
-					return pg
-				}
-			}
-			return nil
-		}
-		err = errors.Unwrap(err)
-	}
-	return nil
-}
-
-func matchSQLASTErrorDirect(err error, preRuntime bool) *pgError {
-	if preRuntime {
-		switch e := err.(type) {
-		case *sqlast.UndefinedColumnError:
-			return newError(sqlstateUndefinedColumn, e.Msg)
-		case *sqlast.MissingFromEntryError:
-			return newError(sqlstateUndefinedTable, e.Msg)
-		case *sqlast.AmbiguousColumnError:
-			return newError(sqlstateAmbiguousColumn, e.Msg)
-		}
-		return nil
-	}
-	switch e := err.(type) {
-	case *sqlast.FeatureNotSupportedError:
-		return newError(sqlstateFeatureNotSupported, e.Msg)
-	case *sqlast.InvalidTextRepresentationError:
-		return newError(sqlstateInvalidTextRepresentation, e.Msg)
-	case *sqlast.InvalidParameterError:
-		return newError(sqlstateInvalidParameterValue, e.Msg)
-	case *sqlast.UndefinedTypeError:
-		return newError(sqlstateUndefinedObject, e.Msg).withHint(e.SQLHint())
-	case *sqlast.CannotCoerceError:
-		return newError(sqlstateCannotCoerce, e.Msg)
-	case *sqlast.UndefinedOperatorError:
-		return newError(sqlstateUndefinedFunction, e.Msg).withHint(e.SQLHint())
-	case *sqlast.DuplicateCTEError:
-		return newError(sqlstateDuplicateAlias, e.Msg)
-	case *sqlast.QualifiedAssignmentTargetError:
-		return newError(sqlstateUndefinedColumn, e.Msg).withHint(e.SQLHint())
-	case *sqlast.InvalidTableReferenceError:
-		return newError(sqlstateUndefinedTable, e.Msg).withHint(e.SQLHint())
-	case *sqlast.AmbiguousAliasError:
-		return newError(sqlstateAmbiguousAlias, e.Msg)
-	case *sqlast.AmbiguousOutputError:
-		return newError(sqlstateAmbiguousColumn, e.Msg)
-	case *sqlast.InvalidOrderPositionError:
-		return newError(sqlstateInvalidColumnReference, e.Msg)
-	case *sqlast.CTEColumnAliasArityError:
-		return newError(sqlstateInvalidColumnReference, e.Msg)
-	case *query.CTEColumnAliasArityError:
-		return newError(sqlstateInvalidColumnReference, e.Error())
-	}
-	return nil
-}
-
-// asPGErrorIn is asPGError with the statement text available, which is what
-// lets a parse error carry a position. The text is needed because the position
-// is a character index and the error records a byte offset.
-func extractCastBoolLiteral(src string, pos int) (string, bool) {
-	if pos <= 0 || pos > len(src) {
-		return "", false
-	}
-	// Walk backwards from ::boolean (or ::text::boolean) to find the quoted literal.
-	i := pos - 1
-	for i >= 0 && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i--
-	}
-	if i < 0 || src[i] != '\'' {
-		// Might be '<lit>'::text::boolean — skip ::text.
-		prefix := src[:i+1]
-		lower := strings.ToLower(prefix)
-		if strings.HasSuffix(lower, "::text") {
-			i = len(prefix) - len("::text") - 1
-			for i >= 0 && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-				i--
-			}
-		}
-	}
-	if i < 0 || src[i] != '\'' {
-		return "", false
-	}
-	end := i
-	i--
-	for i >= 0 {
-		if src[i] == '\'' {
-			if i > 0 && src[i-1] == '\'' {
-				i -= 2
-				continue
-			}
-			return strings.ReplaceAll(src[i+1:end], "''", "'"), true
-		}
-		i--
-	}
-	return "", false
-}
-
-func asPGErrorIn(err error, src string) *pgError {
-	if err == nil {
-		return nil
-	}
-	if !serviceerrors.ErrorTreeAcyclic(err) {
-		return invalidErrorTree()
-	}
-	var invText *query.ScalarInvalidTextError
-	if errors.As(err, &invText) {
-		if invText.Target == "BOOLEAN" {
-			if lit, ok := extractCastBoolLiteral(src, invText.Pos); ok {
-				return newError(sqlstateInvalidTextRepresentation,
-					`invalid input syntax for type boolean: "`+lit+`"`)
-			}
-		}
-		if invText.Target == "REAL" || invText.Target == "DOUBLE PRECISION" {
-			typ := strings.ToLower(invText.Target)
-			bits := 64
-			if typ == "real" {
-				bits = 32
-			}
-			if lit, pos, ok := extractLeadingLiteralCast(src, typ); ok {
-				if floatTextOutOfRange(lit, bits) {
-					e := newError(sqlstateNumericValueOutOfRange,
-						`"`+lit+`" is out of range for type `+typ)
-					e.position = pos
-					return e
-				}
-				e := newError(sqlstateInvalidTextRepresentation,
-					`invalid input syntax for type `+typ+`: "`+lit+`"`)
-				e.position = pos
-				return e
-			}
-		}
-	}
-	var floatRange *query.ScalarFloatRangeError
-	if errors.As(err, &floatRange) {
-		typ := floatRange.Type.String()
-		if lit, pos, ok := extractLeadingLiteralCast(src, typ); ok {
-			e := newError(sqlstateNumericValueOutOfRange,
-				`"`+lit+`" is out of range for type `+typ)
-			e.position = pos
-			return e
-		}
-		e := newError(sqlstateNumericValueOutOfRange, typ+" out of range").withCause(err)
-		formatSingleInsertError(e, src)
-		return e
-	}
-	e := asPGErrorAcyclic(err)
-	if e.code == sqlstateDivisionByZero {
-		return e
-	}
-	if e.code == sqlstateNumericValueOutOfRange {
-		var integerRange *query.ScalarIntegerRangeError
-		if errors.As(err, &integerRange) {
-			if lit, pos, ok := extractLeadingLiteralCast(src, integerRange.Type.String()); ok {
-				e.message = `value "` + lit + `" is out of range for type ` + integerRange.Type.String()
-				e.position = pos
-			}
-			return e
-		}
-		if typ := strings.TrimSuffix(e.message, " out of range"); typ != e.message {
-			if lit, pos, ok := extractLeadingLiteralCast(src, typ); ok {
-				e.message = `value "` + lit + `" is out of range for type ` + typ
-				e.position = pos
-				return e
-			}
-		}
-	}
-	if e.message == "step size cannot equal zero" {
-		e.position = 0
-		return e
-	}
-	var diagnosticPosition interface{ SQLPosition() (int, bool) }
-	if e.position == 0 && errors.As(err, &diagnosticPosition) {
-		if position, ok := diagnosticPosition.SQLPosition(); ok {
-			e.position = charPosition(src, position)
-		}
-	}
-	var positioned interface{ Position() int }
-	if e.position == 0 && errors.As(err, &positioned) {
-		e.position = charPosition(src, positioned.Position())
-	}
-	var parse *sqlast.ParseError
-	if e.position == 0 && errors.As(err, &parse) {
-		e.position = charPosition(src, parse.Pos)
-	}
-	if e.position == 0 {
-		formatSingleInsertError(e, src)
-	}
-	return e
-}
-
-func formatSingleInsertError(e *pgError, src string) bool {
-	if e.code != sqlstateInvalidTextRepresentation && e.code != sqlstateNumericValueOutOfRange && e.code != "22007" {
-		return false
-	}
-	if strings.Contains(e.message, "for type oid") {
-		if pos := findSingleInsertLiteralPos(src); pos > 0 {
-			e.position = pos
-			return true
-		}
-		return false
-	}
-	typ, ok := singleInsertValueErrorType(e.message)
-	if !ok {
-		return false
-	}
-	lit, pos, found := extractSingleInsertLiteral(src)
-	if !found {
-		return false
-	}
-	if e.code == sqlstateInvalidTextRepresentation || e.code == "22007" {
-		e.message = `invalid input syntax for type ` + typ + `: "` + lit + `"`
-	} else if typ == "real" || typ == "double precision" {
-		e.message = `"` + lit + `" is out of range for type ` + typ
-	} else {
-		e.message = `value "` + lit + `" is out of range for type ` + typ
-	}
-	e.position = pos
-	return true
-}
-
-func singleInsertValueErrorType(msg string) (string, bool) {
-	for _, typ := range [...]string{"smallint", "integer", "bigint", "real", "double precision", "uuid", "time with time zone", "time", "date"} {
-		if strings.HasPrefix(msg, "invalid input syntax for type "+typ+" on column ") || msg == typ+" out of range" {
-			return typ, true
-		}
-	}
-	return "", false
-}
-
-func parseTypeCast(s *scanner) (string, bool) {
-	if !s.symbol(':') || s.pos >= len(s.src) || s.src[s.pos] != ':' {
-		return "", false
-	}
-	s.pos++
-	cast := s.word()
-	if eqUpperASCII(cast, "PG_CATALOG") && s.symbol('.') {
-		cast = s.word()
-	}
-	if eqUpperASCII(cast, "DOUBLE") {
-		if !eqUpperASCII(s.word(), "PRECISION") {
-			return "", false
-		}
-		cast = "DOUBLE PRECISION"
-	}
-	return cast, cast != ""
-}
-
-// extractLeadingLiteralCast recognizes `SELECT '<lit>'::<type>` so
-// out-of-range/invalid literal casts report PG's value-bearing message and
-// caret position without exposing arbitrary runtime CAST inputs from query.
-func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
-	s := newScanner(src, nil)
-	if !eqUpperASCII(s.word(), "SELECT") {
-		return "", 0, false
-	}
-	s.skip()
-	quotePos := s.pos
-	lit, ok = s.quoted()
-	if !ok {
-		return "", 0, false
-	}
-	cast, ok := parseTypeCast(&s)
-	if !ok || !s.atEnd() {
-		return "", 0, false
-	}
-	switch typ {
-	case "smallint":
-		ok = eqUpperASCII(cast, "INT2") || eqUpperASCII(cast, "SMALLINT")
-	case "integer":
-		ok = eqUpperASCII(cast, "INT4") || eqUpperASCII(cast, "INT") || eqUpperASCII(cast, "INTEGER")
-	case "bigint":
-		ok = eqUpperASCII(cast, "INT8") || eqUpperASCII(cast, "BIGINT")
-	case "real":
-		ok = eqUpperASCII(cast, "FLOAT4") || eqUpperASCII(cast, "REAL")
-	case "double precision":
-		ok = eqUpperASCII(cast, "FLOAT8") || eqUpperASCII(cast, "FLOAT") || eqUpperASCII(cast, "DOUBLE PRECISION")
-	default:
-		ok = false
-	}
-	if !ok {
-		return "", 0, false
-	}
-	return lit, charPosition(src, quotePos), true
-}
-
-// reformatShapedLiteralCastError re-formats a literal cast/range or single-row
-// INSERT value error from a shaped statement whose parameterized stmt.sql ($1)
-// failed literal extraction, using the original simple query text while
-// preserving parameter redaction for non-literal values.
-func reformatShapedLiteralCastError(pg *pgError, text string) *pgError {
-	if text == "" || pg == nil {
-		return nil
-	}
-	if pg.code != sqlstateInvalidTextRepresentation && pg.code != sqlstateNumericValueOutOfRange && pg.code != "22007" {
-		return nil
-	}
-	if pg.position == 0 && formatSingleInsertError(pg, text) {
-		return pg
-	}
-	if pg.cause == nil {
-		return nil
-	}
-	var invText *query.ScalarInvalidTextError
-	var floatRange *query.ScalarFloatRangeError
-	var intRange *query.ScalarIntegerRangeError
-	if (errors.As(pg.cause, &invText) && (invText.Target == "REAL" || invText.Target == "DOUBLE PRECISION")) ||
-		errors.As(pg.cause, &floatRange) ||
-		errors.As(pg.cause, &intRange) {
-		if reformatted := asPGErrorIn(pg.cause, text); reformatted != nil &&
-			reformatted.message != pg.message {
-			if reformatted.cause == nil {
-				reformatted.withCause(pg.cause)
-			}
-			return reformatted
-		}
-	}
-	return nil
-}
-
-func scanSingleInsertLiteral(src string, wantLit bool) (lit string, pos int, ok bool) {
-	idx := strings.Index(strings.ToUpper(src), "VALUES")
-	if idx < 0 {
-		return "", 0, false
-	}
-	s := newScanner(src, nil)
-	s.pos = idx + len("VALUES")
-	if !s.symbol('(') {
-		return "", 0, false
-	}
-	s.skip()
-	start := s.pos
-	if start >= len(src) || src[start] != '\'' {
-		return "", 0, false
-	}
-	if !wantLit {
-		return "", charPosition(src, start), true
-	}
-	lit, ok = s.quoted()
-	if !ok || !s.symbol(')') {
-		return "", 0, false
-	}
-	return lit, charPosition(src, start), true
-}
-
-func extractSingleInsertLiteral(src string) (lit string, pos int, ok bool) {
-	return scanSingleInsertLiteral(src, true)
-}
-
-func findSingleInsertLiteralPos(src string) int {
-	_, pos, _ := scanSingleInsertLiteral(src, false)
-	return pos
-}
-
-type sqlstateMapping struct {
-	target error
-	code   string
-}
-
-func matchSQLState(err error, table []sqlstateMapping) (string, bool) {
-	for _, m := range table {
-		if errors.Is(err, m.target) {
-			return m.code, true
-		}
-	}
-	return "", false
-}
-
-var sqlstateExactMappings = []sqlstateMapping{
-	{query.ErrResultBudget, sqlstateProgramLimitExceeded}, {query.ErrIntermediateBudget, sqlstateProgramLimitExceeded},
-	{query.ErrAggregateBudget, sqlstateProgramLimitExceeded}, {query.ErrJoinPairBudget, sqlstateProgramLimitExceeded},
-	{query.ErrWorkBudget, sqlstateProgramLimitExceeded}, {query.ErrSpillBudget, sqlstateProgramLimitExceeded},
-	{query.ErrSQLViewExpansionLimit, sqlstateProgramLimitExceeded}, {sqldriver.ErrCatalogTooLarge, sqlstateProgramLimitExceeded},
-	{sqldriver.ErrTooManyTables, sqlstateProgramLimitExceeded}, {sqldriver.ErrTooManyViews, sqlstateProgramLimitExceeded},
-	{sqldriver.ErrTooManyRetiredTables, sqlstateProgramLimitExceeded}, {sqldriver.ErrTooManyStorageFiles, sqlstateProgramLimitExceeded},
-	{sqldriver.ErrArgumentsTooLarge, sqlstateProgramLimitExceeded}, {sqldriver.ErrTransactionTooLarge, sqlstateProgramLimitExceeded},
-	{sqldriver.ErrJoinMaterializationTooLarge, sqlstateProgramLimitExceeded}, {store.ErrTooLarge, sqlstateProgramLimitExceeded},
-	{store.ErrCheckpointTooLarge, sqlstateProgramLimitExceeded}, {durable.ErrBatchTooLarge, sqlstateProgramLimitExceeded},
-	{durable.ErrDocumentTooLarge, sqlstateProgramLimitExceeded}, {durable.ErrKeyTooLarge, sqlstateProgramLimitExceeded},
-}
-
-var sqlstateRuntimeMappings = []sqlstateMapping{
-	{query.ErrCardinalityViolation, sqlstateCardinalityViolation}, {sqldriver.ErrMergeCardinality, sqlstateCardinalityViolation},
-	{query.ErrParameterType, sqlstateDatatypeMismatch}, {query.ErrScalarType, sqlstateDatatypeMismatch},
-	{query.ErrScalarNumericRange, sqlstateNumericValueOutOfRange}, {query.ErrScalarInvalidText, sqlstateInvalidTextRepresentation},
-	{query.ErrUndefinedColumn, sqlstateUndefinedColumn}, {query.ErrAmbiguousColumn, sqlstateAmbiguousColumn},
-	{query.ErrInvalidPattern, sqlstateInvalidParameterValue}, {query.ErrWindowArgument, sqlstateInvalidParameterValue},
-	{query.ErrSetTreeArity, sqlstateSyntaxError}, {query.ErrSQLViewCycle, sqlstateInvalidObjectDefinition},
-	{sqldriver.ErrNotImmutable, sqlstateInvalidObjectDefinition}, {query.ErrSQLViewColumnArity, sqlstateInvalidTableDefinition},
-	{sqldriver.ErrInvalidTableDefinition, sqlstateInvalidTableDefinition}, {sqldriver.ErrTableNotFound, sqlstateUndefinedTable},
-	{sqldriver.ErrViewNotFound, sqlstateUndefinedTable}, {sqldriver.ErrSequenceNotFound, sqlstateUndefinedTable},
-	{sqldriver.ErrSequenceExists, sqlstateDuplicateTable}, {sqldriver.ErrSequenceExhausted, sqlstateSequenceGeneratorLimitExceeded},
-	{sqldriver.ErrSequenceStateNotInitialized, sqlstateObjectNotInPrereqState}, {sqldriver.ErrSequenceValueOutOfRange, sqlstateNumericValueOutOfRange},
-	{sqldriver.ErrInvalidSequenceDefinition, sqlstateInvalidParameterValue}, {sqldriver.ErrGeneratedColumnWrite, sqlstateGeneratedAlways},
-	{sqldriver.ErrTooManySequences, sqlstateProgramLimitExceeded}, {sqldriver.ErrPermissionDenied, sqlstateInsufficientPrivilege},
-	{sqldriver.ErrMaterializedViewNotPopulated, sqlstateObjectNotInPrereqState}, {sqldriver.ErrMaterializedViewNotFound, sqlstateUndefinedTable},
-	{sqldriver.ErrMaterializedViewExists, sqlstateDuplicateTable}, {sqldriver.ErrRoleNotFound, sqlstateUndefinedObject},
-	{sqldriver.ErrRoleExists, sqlstateDuplicateObject}, {sqldriver.ErrRoleCycle, sqlstateInvalidParameterValue},
-	{sqldriver.ErrTooManyRoles, sqlstateProgramLimitExceeded}, {sqldriver.ErrTableExists, sqlstateDuplicateTable},
-	{sqldriver.ErrViewExists, sqlstateDuplicateTable}, {sqldriver.ErrPropertyGraphExists, sqlstateDuplicateTable},
-	{sqldriver.ErrPropertyGraphNotFound, sqlstateUndefinedObject}, {sqldriver.ErrTooManyPropertyGraphs, sqlstateProgramLimitExceeded},
-	{sqldriver.ErrDependentObjects, sqlstateDependentObjectsStillExist}, {sqldriver.ErrColumnExists, sqlstateDuplicateColumn},
-	{sqldriver.ErrDuplicateViewColumn, sqlstateDuplicateColumn}, {sqldriver.ErrIndexExists, sqlstateDuplicateObject},
-	{sqldriver.ErrConstraintExists, sqlstateDuplicateObject}, {sqldriver.ErrIndexNotFound, sqlstateUndefinedObject},
-	{sqldriver.ErrConstraintNotFound, sqlstateUndefinedObject}, {sqldriver.ErrIndexAmbiguous, sqlstateAmbiguousAlias},
-	{sqldriver.ErrDuplicatePrimaryKey, sqlstateUniqueViolation}, {sqldriver.ErrUniqueConstraint, sqlstateUniqueViolation},
-	{sqldriver.ErrForeignKeyViolation, sqlstateForeignKeyViolation}, {sqldriver.ErrInvalidForeignKey, sqlstateInvalidForeignKey},
-	{store.ErrSchemaViolation, sqlstateCheckViolation}, {sqldriver.ErrCheckViolation, sqlstateCheckViolation},
-	{sqldriver.ErrExclusionViolation, sqlstateExclusionViolation}, {store.ErrSchemaDefinition, sqlstateInvalidObjectDefinition},
-	{store.ErrIndexDefinition, sqlstateInvalidObjectDefinition}, {sqldriver.ErrTransactionConflict, sqlstateSerializationFailure},
-	{sqldriver.ErrSequenceBusy, sqlstateSerializationFailure}, {sqldriver.ErrTransactionFailed, sqlstateFailedTransaction},
-	{sqldriver.ErrSavepointNotFound, sqlstateInvalidSavepointSpecification}, {sqldriver.ErrTooManySavepoints, sqlstateProgramLimitExceeded},
-	{sqldriver.ErrNoTransaction, sqlstateNoActiveTransaction}, {sqldriver.ErrTransactionActive, sqlstateActiveSQLTransaction},
-}
-
-var sqlstatePostDistributedMappings = []sqlstateMapping{
-	{sqldriver.ErrCursorOpen, sqlstateObjectNotInPrereqState}, {sqldriver.ErrIndexBuildInProgress, sqlstateObjectNotInPrereqState},
-	{sqldriver.ErrReadOnlyTransaction, sqlstateReadOnlyTransaction}, {sqldriver.ErrDDLInTransaction, sqlstateActiveSQLTransaction},
-	{sqldriver.ErrUnsupportedIsolation, sqlstateFeatureNotSupported}, {sqldriver.ErrUpdatePrimaryKey, sqlstateFeatureNotSupported},
-	{sqldriver.ErrTransactionUnsupportedLane, sqlstateFeatureNotSupported},
-}
-
-// validSQLState reports whether code is a five-character ASCII SQLSTATE.
-func validSQLState(code string) bool {
-	if len(code) != 5 {
-		return false
-	}
-	for i := range code {
-		if code[i] < '0' || code[i] > '9' {
-			if code[i] < 'A' || code[i] > 'Z' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// charPosition converts a byte offset into the 1-based character index the
-// protocol's P field wants.
-func charPosition(src string, byteOffset int) int {
-	if byteOffset < 0 {
-		byteOffset = 0
-	}
-	if byteOffset > len(src) {
-		byteOffset = len(src)
-	}
-	return utf8.RuneCountInString(src[:byteOffset]) + 1
 }

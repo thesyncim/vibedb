@@ -315,7 +315,7 @@ func builtinReturnsText(name string) bool {
 		"substr", "split_part", "lpad", "rpad", "array_to_string", "unaccent",
 		"immutable_unaccent", "similar_to_escape", "chr", "jsonb_pretty", "ts_headline",
 		"json_extract_path_text", "jsonb_extract_path_text",
-		"current_setting", "set_config", "version", "current_database",
+		"current_setting", "set_config", "version", "current_database", "getdatabaseencoding",
 		"current_schema", "current_user", "session_user", "current_role", "current_catalog",
 		"soundex", "metaphone", "dmetaphone", "dmetaphone_alt", "concat",
 		"concat_ws", "regexp_replace", "regexp_substr", "quote_literal",

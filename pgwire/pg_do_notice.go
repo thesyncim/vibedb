@@ -22,7 +22,7 @@ func (s *session) tryDoNotice(text string) (*fixedResult, bool) {
 	}
 	sc.skip()
 	start := sc.pos
-	end, ok := skipDollarQuotedAt(sc.src, start)
+	end, ok, _ := skipDollarQuotedCancelable(sc.src, start, nil)
 	if !ok || end < 0 {
 		return nil, false
 	}
