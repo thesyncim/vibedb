@@ -5,7 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"unsafe"
+
+	"github.com/thesyncim/vibekit/binaryblit"
 )
 
 // This is the common-page form of the adaptive ordered primary leaf.
@@ -523,12 +524,5 @@ func commonPrimaryLeafValidateExpectedRef(
 }
 
 func commonPrimaryLeafOverlaps(dst, src []byte) bool {
-	if len(dst) == 0 || len(src) == 0 {
-		return false
-	}
-	dstStart := uintptr(unsafe.Pointer(&dst[0]))
-	dstEnd := dstStart + uintptr(len(dst))
-	srcStart := uintptr(unsafe.Pointer(&src[0]))
-	srcEnd := srcStart + uintptr(len(src))
-	return dstStart < srcEnd && srcStart < dstEnd
+	return binaryblit.BytesOverlap(dst, src)
 }

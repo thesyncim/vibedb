@@ -3,36 +3,33 @@ package pgwire
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
-	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // PostgreSQL binary wire constants for numeric and temporal scalar parameters.
 const (
-	pgNumericPos        = 0x0000
-	pgNumericNeg        = 0x4000
-	pgNumericNaN        = 0xC000
-	pgNumericPInf       = 0xD000
-	pgNumericNInf       = 0xF000
-	pgNumericDScaleMask = 0x3FFF
-	pgNumericMaxDScale  = 16383
+	pgNumericPos        = pgv3enc.NumericPos
+	pgNumericNeg        = pgv3enc.NumericNeg
+	pgNumericNaN        = pgv3enc.NumericNaN
+	pgNumericPInf       = pgv3enc.NumericPInf
+	pgNumericNInf       = pgv3enc.NumericNInf
+	pgNumericDScaleMask = pgv3enc.NumericDScaleMask
+	pgNumericMaxDScale  = pgv3enc.NumericMaxDScale
 
-	// 0001-01-01 and 9999-12-31 relative to PostgreSQL's 2000-01-01 epoch.
-	minISODateDays int32 = -730119
-	maxISODateDays int32 = 2921939
+	minISODateDays = pgv3enc.MinISODateDays
+	maxISODateDays = pgv3enc.MaxISODateDays
 
-	// 00:00:00 through 24:00:00 inclusive, in microseconds.
-	maxPGTimeMicros int64 = 86_400_000_000
+	maxPGTimeMicros = pgv3enc.MaxPGTimeMicros
 
-	// 0001-01-01 00:00:00.000000 through 9999-12-31 23:59:59.999999 relative to
-	// PostgreSQL's 2000-01-01 00:00:00 UTC epoch, in microseconds.
-	minISOTimestampMicros int64 = -63_082_281_600_000_000
-	maxISOTimestampMicros int64 = 252_455_615_999_999_999
+	minISOTimestampMicros = pgv3enc.MinISOTimestampMicros
+	maxISOTimestampMicros = pgv3enc.MaxISOTimestampMicros
 )
 
 // paramDecodeReserve computes an allocation-free upper bound on the bytes
@@ -84,43 +81,7 @@ func (m *frontendMessage) paramDecodeReserve(stmt *prepared) int {
 // decoded from a PostgreSQL binary numeric header. Malformed headers return 0
 // because decode rejects them before appending to decodeStore.
 func binaryNumericMaxLen(raw []byte) int {
-	if len(raw) < 8 {
-		return 0
-	}
-	ndigits := int(int16(binary.BigEndian.Uint16(raw[0:2])))
-	weight := int(int16(binary.BigEndian.Uint16(raw[2:4])))
-	sign := binary.BigEndian.Uint16(raw[4:6])
-	dscale := int(binary.BigEndian.Uint16(raw[6:8]))
-	if ndigits < 0 || len(raw) != 8+2*ndigits {
-		return 0
-	}
-	if sign != pgNumericPos && sign != pgNumericNeg {
-		return 0
-	}
-	if dscale&^pgNumericDScaleMask != 0 {
-		return 0
-	}
-	if ndigits == 0 {
-		if dscale == 0 {
-			return 1
-		}
-		return 2 + dscale
-	}
-	intChars := 1
-	if weight >= 0 {
-		intChars = (weight + 1) * 4
-	}
-	maxFrac := dscale
-	if low := ndigits - 1 - weight; low > 0 {
-		if low*4 > maxFrac {
-			maxFrac = min(low*4, pgNumericMaxDScale)
-		}
-	}
-	total := 1 + intChars // optional '-' + integer digits
-	if maxFrac > 0 {
-		total += 1 + maxFrac // '.' + fractional digits
-	}
-	return total
+	return pgv3enc.BinaryNumericMaxLen(raw)
 }
 
 // bindBinaryNumeric decodes PostgreSQL's binary numeric format into an exact
@@ -143,144 +104,30 @@ func appendDecodedBinaryNumeric(dst, raw []byte) ([]byte, error) {
 		return dst, badBinary("numeric", len(raw), 8)
 	}
 	ndigits := int(int16(binary.BigEndian.Uint16(raw[0:2])))
-	weight := int(int16(binary.BigEndian.Uint16(raw[2:4])))
-	sign := binary.BigEndian.Uint16(raw[4:6])
-	dscale := int(binary.BigEndian.Uint16(raw[6:8]))
 	if ndigits < 0 {
 		return dst, newError(sqlstateInvalidBinaryRepresentation,
 			"a binary numeric parameter has a negative digit count")
 	}
-	expected := 8 + 2*ndigits
-	if len(raw) != expected {
+	if expected := 8 + 2*ndigits; len(raw) != expected {
 		return dst, badBinary("numeric", len(raw), expected)
 	}
-	switch sign {
-	case pgNumericPos, pgNumericNeg:
-	case pgNumericNaN:
+	out, err := pgv3enc.AppendDecodedBinaryNumeric(dst, raw)
+	if err == nil {
+		return out, nil
+	}
+	switch {
+	case errors.Is(err, pgv3enc.ErrNumericNaN):
 		return dst, newError(sqlstateInvalidTextRepresentation,
 			"a binary numeric parameter is NaN; JSON numbers must be finite")
-	case pgNumericPInf, pgNumericNInf:
+	case errors.Is(err, pgv3enc.ErrNumericInfinity):
 		return dst, newError(sqlstateNumericValueOutOfRange,
 			"a binary numeric parameter is infinite; JSON numbers must be finite")
-	default:
-		return dst, newError(sqlstateInvalidBinaryRepresentation,
-			"a binary numeric parameter has an invalid sign")
-	}
-	if dscale&^pgNumericDScaleMask != 0 {
-		return dst, newError(sqlstateInvalidBinaryRepresentation,
-			"a binary numeric parameter has an invalid display scale")
-	}
-
-	firstNZ := -1
-	lastNZ := -1
-	for i := range ndigits {
-		d := binary.BigEndian.Uint16(raw[8+2*i : 10+2*i])
-		if d >= 10000 {
-			return dst, newError(sqlstateInvalidBinaryRepresentation,
-				"a binary numeric parameter contains a base-10000 digit out of range")
-		}
-		if d != 0 {
-			if firstNZ < 0 {
-				firstNZ = i
-			}
-			lastNZ = i
-		}
-	}
-
-	if firstNZ < 0 {
-		dst = append(dst, '0')
-		if dscale > 0 {
-			dst = append(dst, '.')
-			for range dscale {
-				dst = append(dst, '0')
-			}
-		}
-		return dst, nil
-	}
-
-	w := weight - firstNZ
-	count := lastNZ - firstNZ + 1
-	digitAt := func(k int) uint16 {
-		off := 8 + 2*(firstNZ+k)
-		return binary.BigEndian.Uint16(raw[off : off+2])
-	}
-
-	lastW := w - (count - 1)
-	minFracDigits := 0
-	if lastW < 0 {
-		lastD := digitAt(count - 1)
-		trailing := 0
-		switch {
-		case lastD%1000 == 0:
-			trailing = 3
-		case lastD%100 == 0:
-			trailing = 2
-		case lastD%10 == 0:
-			trailing = 1
-		}
-		minFracDigits = (-lastW)*4 - trailing
-	}
-	if minFracDigits > pgNumericMaxDScale {
+	case errors.Is(err, pgv3enc.ErrNumericScaleOutOfRange):
 		return dst, newError(sqlstateNumericValueOutOfRange,
 			"a binary numeric parameter exceeds maximum decimal scale")
-	}
-	fracDigits := max(dscale, minFracDigits)
-
-	if sign == pgNumericNeg {
-		dst = append(dst, '-')
-	}
-	if w < 0 {
-		dst = append(dst, '0')
-	} else {
-		dst = appendBase10000Leading(dst, digitAt(0))
-		for k := 1; k <= w; k++ {
-			var d uint16
-			if k < count {
-				d = digitAt(k)
-			}
-			group := format4Digits(d)
-			dst = append(dst, group[:]...)
-		}
-	}
-
-	if fracDigits > 0 {
-		dst = append(dst, '.')
-		rem := fracDigits
-		for f := 1; rem > 0; f++ {
-			k := w + f
-			var d uint16
-			if k >= 0 && k < count {
-				d = digitAt(k)
-			}
-			group := format4Digits(d)
-			take := min(rem, 4)
-			dst = append(dst, group[:take]...)
-			rem -= take
-		}
-	}
-	return dst, nil
-}
-
-func format4Digits(d uint16) [4]byte {
-	hi := (d / 100) * 2
-	lo := (d % 100) * 2
-	return [4]byte{
-		fastconv.DigitPairs[hi], fastconv.DigitPairs[hi+1],
-		fastconv.DigitPairs[lo], fastconv.DigitPairs[lo+1],
-	}
-}
-
-func appendBase10000Leading(dst []byte, d uint16) []byte {
-	group := format4Digits(d)
-	switch {
-	case d >= 1000:
-		return append(dst, group[:]...)
-	case d >= 100:
-		return append(dst, group[1:]...)
-	case d >= 10:
-		return append(dst, group[2:]...)
 	default:
-		return append(dst, group[3])
+		return dst, newError(sqlstateInvalidBinaryRepresentation,
+			"a binary numeric parameter has an invalid representation")
 	}
 }
 
@@ -448,119 +295,12 @@ func storeCanonicalTimestampParts(
 }
 
 func parsePGTimestampText(s []byte) (y, m, d, h, mi, se, micros, offsetSec int, ok bool) {
-	if len(s) < 10 {
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
-	}
-	y, m, d, ok = parseISODateStrict(s[:10])
-	if !ok {
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
-	}
-	if len(s) == 10 {
-		return y, m, d, 0, 0, 0, 0, 0, true
-	}
-	if s[10] != ' ' && s[10] != 'T' && s[10] != 't' {
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
-	}
-	i := 11
-	if i+8 > len(s) || s[i+2] != ':' || s[i+5] != ':' {
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
-	}
-	var okH, okM, okS bool
-	h, okH = parse2Digits(s[i], s[i+1])
-	mi, okM = parse2Digits(s[i+3], s[i+4])
-	se, okS = parse2Digits(s[i+6], s[i+7])
-	if !okH || !okM || !okS || h > 23 || mi > 59 || se > 59 {
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
-	}
-	i += 8
-	if i < len(s) && s[i] == '.' {
-		i++
-		fracStart := i
-		scale := 100_000
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			if scale > 0 {
-				micros += int(s[i]-'0') * scale
-				scale /= 10
-			}
-			i++
-		}
-		fracLen := i - fracStart
-		if fracLen == 0 || fracLen > 9 {
-			return 0, 0, 0, 0, 0, 0, 0, 0, false
-		}
-	}
-	if i == len(s) {
-		return y, m, d, h, mi, se, micros, 0, true
-	}
-	switch s[i] {
-	case 'Z', 'z':
-		if i+1 != len(s) {
-			return 0, 0, 0, 0, 0, 0, 0, 0, false
-		}
-		return y, m, d, h, mi, se, micros, 0, true
-	case '+', '-':
-		tzSign := 1
-		if s[i] == '-' {
-			tzSign = -1
-		}
-		i++
-		if i+2 > len(s) {
-			return 0, 0, 0, 0, 0, 0, 0, 0, false
-		}
-		tzH, okTH := parse2Digits(s[i], s[i+1])
-		if !okTH || tzH > 23 {
-			return 0, 0, 0, 0, 0, 0, 0, 0, false
-		}
-		i += 2
-		tzM, tzS := 0, 0
-		rem := s[i:]
-		switch len(rem) {
-		case 0:
-		case 2:
-			var okTM bool
-			tzM, okTM = parse2Digits(rem[0], rem[1])
-			if !okTM || tzM > 59 {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
-			}
-		case 3:
-			if rem[0] != ':' {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
-			}
-			var okTM bool
-			tzM, okTM = parse2Digits(rem[1], rem[2])
-			if !okTM || tzM > 59 {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
-			}
-		case 6:
-			if rem[0] != ':' || rem[3] != ':' {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
-			}
-			var okTM, okTS bool
-			tzM, okTM = parse2Digits(rem[1], rem[2])
-			tzS, okTS = parse2Digits(rem[4], rem[5])
-			if !okTM || !okTS || tzM > 59 || tzS > 59 {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
-			}
-		default:
-			return 0, 0, 0, 0, 0, 0, 0, 0, false
-		}
-		offsetSec = tzSign * (tzH*3600 + tzM*60 + tzS)
-		return y, m, d, h, mi, se, micros, offsetSec, true
-	default:
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
-	}
-}
-
-func parse2Digits(a, b byte) (int, bool) {
-	if a < '0' || a > '9' || b < '0' || b > '9' {
-		return 0, false
-	}
-	return int(a-'0')*10 + int(b-'0'), true
+	return pgv3enc.ParsePGTimestampText(s)
 }
 
 func formatUUIDIntoSlot(u [16]byte, slot *boundValueSlot, decodeStore *[]byte) any {
 	start := len(*decodeStore)
-	return storeDecodedText(slot, decodeStore, pginput.AppendUUID(*decodeStore, &u), start)
+	return storeDecodedText(slot, decodeStore, pgv3enc.AppendUUID(*decodeStore, &u), start)
 }
 
 // bindBinaryUUID decodes PostgreSQL's 16-byte binary UUID into canonical
@@ -607,42 +347,19 @@ func bindTextBytea(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, 
 }
 
 func bindTextByteaHex(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
-	canonical := raw[1] == 'x'
-	hexCount := 0
-	for i := 2; i < len(raw); i++ {
-		b := raw[i]
-		switch {
-		case b >= '0' && b <= '9', b >= 'a' && b <= 'f':
-			hexCount++
-		case b >= 'A' && b <= 'F':
-			canonical = false
-			hexCount++
-		case isSQLSpace(b):
-			canonical = false
-		default:
+	start := len(*decodeStore)
+	decoded, canonical, err := pgv3enc.NormalizeTextByteaHex(*decodeStore, raw)
+	if err != nil {
+		if errors.Is(err, pgv3enc.ErrOddByteaHexDigits) {
 			return nil, newError(sqlstateInvalidTextRepresentation,
-				"invalid hexadecimal digit in bytea parameter")
+				"invalid hexadecimal data: odd number of digits in bytea parameter")
 		}
-	}
-	if hexCount%2 != 0 {
 		return nil, newError(sqlstateInvalidTextRepresentation,
-			"invalid hexadecimal data: odd number of digits in bytea parameter")
+			"invalid hexadecimal digit in bytea parameter")
 	}
 	if canonical {
 		slot.text = byteview.String(raw)
 		return &slot.text, nil
-	}
-	start := len(*decodeStore)
-	decoded := append(*decodeStore, '\\', 'x')
-	for i := 2; i < len(raw); i++ {
-		b := raw[i]
-		if isSQLSpace(b) {
-			continue
-		}
-		if b >= 'A' && b <= 'F' {
-			b += 'a' - 'A'
-		}
-		decoded = append(decoded, b)
 	}
 	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
@@ -658,172 +375,41 @@ func bindTextByteaEscape(raw []byte, slot *boundValueSlot, decodeStore *[]byte) 
 }
 
 func appendISODate(dst []byte, year, month, day int) []byte {
-	return pginput.AppendDate(dst, pginput.Date{Year: year, Month: month, Day: day})
+	return pgv3enc.AppendISODate(dst, year, month, day)
 }
 
 func appendISOTime(dst []byte, hour, minute, second, micros int) []byte {
-	return pginput.AppendTime(dst, (int64(hour)*3600+int64(minute)*60+int64(second))*1_000_000+int64(micros), 0, false)
+	return pgv3enc.AppendISOTime(dst, hour, minute, second, micros)
 }
 
 func parseISODateStrict(s []byte) (year, month, day int, ok bool) {
-	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
-		return 0, 0, 0, false
-	}
-	for _, idx := range [...]int{0, 1, 2, 3, 5, 6, 8, 9} {
-		if s[idx] < '0' || s[idx] > '9' {
-			return 0, 0, 0, false
-		}
-	}
-	year = int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
-	month = int(s[5]-'0')*10 + int(s[6]-'0')
-	day = int(s[8]-'0')*10 + int(s[9]-'0')
-	if month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) {
-		return 0, 0, 0, false
-	}
-	return year, month, day, true
+	return pgv3enc.ParseISODateStrict(s)
 }
 
 func daysInMonth(year, month int) int {
-	switch month {
-	case 1, 3, 5, 7, 8, 10, 12:
-		return 31
-	case 4, 6, 9, 11:
-		return 30
-	case 2:
-		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
-			return 29
-		}
-		return 28
-	default:
-		return 0
-	}
+	return pgv3enc.DaysInMonth(year, month)
 }
 
 func parsePGTimeText(s []byte) (int64, bool) {
-	if len(s) < 4 {
-		return 0, false
-	}
-	i := 0
-	if s[i] < '0' || s[i] > '9' {
-		return 0, false
-	}
-	hour := int(s[i] - '0')
-	i++
-	if i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		hour = hour*10 + int(s[i]-'0')
-		i++
-	}
-	if i >= len(s) || s[i] != ':' {
-		return 0, false
-	}
-	i++
-	if i+2 > len(s) {
-		return 0, false
-	}
-	minute, ok := parse2Digits(s[i], s[i+1])
-	if !ok {
-		return 0, false
-	}
-	i += 2
-
-	second := 0
-	micros := int64(0)
-	nonZeroSubMicro := false
-	if i < len(s) {
-		if s[i] != ':' {
-			return 0, false
-		}
-		i++
-		if i+2 > len(s) {
-			return 0, false
-		}
-		second, ok = parse2Digits(s[i], s[i+1])
-		if !ok {
-			return 0, false
-		}
-		i += 2
-		if i < len(s) {
-			if s[i] != '.' {
-				return 0, false
-			}
-			i++
-			fracLen := len(s) - i
-			if fracLen == 0 || fracLen > 9 {
-				return 0, false
-			}
-			scale := int64(100_000)
-			for j := 0; j < fracLen; j++ {
-				ch := s[i+j]
-				if ch < '0' || ch > '9' {
-					return 0, false
-				}
-				d := int64(ch - '0')
-				if scale > 0 {
-					micros += d * scale
-					scale /= 10
-				} else if d != 0 {
-					nonZeroSubMicro = true
-				}
-			}
-		}
-	}
-
-	if hour == 24 {
-		if minute != 0 || second != 0 || micros != 0 || nonZeroSubMicro {
-			return 0, false
-		}
-		return maxPGTimeMicros, true
-	}
-	if hour > 23 || minute > 59 || second > 59 {
-		return 0, false
-	}
-	return (int64(hour)*3600+int64(minute)*60+int64(second))*1_000_000 + micros, true
+	return pgv3enc.ParsePGTimeText(s)
 }
 
 func parsePGUUIDText(raw []byte, out *[16]byte) bool {
-	return pginput.UUID(byteview.String(trimASCIIBytes(raw)), out)
+	return pginput.UUID(byteview.String(pgv3enc.TrimASCIIBytes(raw)), out)
 }
 
 func isCanonicalLowerUUID(raw []byte) bool {
-	if len(raw) != 36 || raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
-		return false
-	}
-	for i, b := range raw {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			continue
-		}
-		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return pgv3enc.IsCanonicalLowerUUID(raw)
 }
 
 func trimASCII[S ~[]byte | ~string](raw S) S {
-	start := 0
-	for start < len(raw) && isSQLSpace(raw[start]) {
-		start++
-	}
-	end := len(raw)
-	for end > start && isSQLSpace(raw[end-1]) {
-		end--
-	}
-	return raw[start:end]
+	return pgv3enc.TrimASCII(raw)
 }
 
 func trimASCIIBytes(raw []byte) []byte {
-	trimmed := trimASCII(raw)
-	return trimmed[:len(trimmed):len(trimmed)]
+	return pgv3enc.TrimASCIIBytes(raw)
 }
 
 func isPGInfinity(trimmed []byte) bool {
-	s := byteview.String(trimmed)
-	switch len(s) {
-	case 8:
-		return eqFoldASCIIUpper(s, "INFINITY")
-	case 9:
-		return (s[0] == '-' || s[0] == '+') && eqFoldASCIIUpper(s[1:], "INFINITY")
-	default:
-		return false
-	}
+	return pgv3enc.IsPGInfinity(trimmed)
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/serviceerrors"
 )
 
 type cyclicProtocolError struct{}
@@ -66,7 +67,7 @@ func TestCommitOutcomeUnknownMappingPreservesTypedCauseChain(t *testing.T) {
 		t.Fatalf("joined specific classification or causes changed: %#v",
 			joinedMapped)
 	}
-	if joinedMapped == specific || !errorTreeAcyclic(joinedMapped) {
+	if joinedMapped == specific || !serviceerrors.ErrorTreeAcyclic(joinedMapped) {
 		t.Fatal("joined protocol classification was not copied into an acyclic cause tree")
 	}
 
@@ -87,7 +88,7 @@ func TestCommitOutcomeUnknownMappingPreservesTypedCauseChain(t *testing.T) {
 
 func TestCommitOutcomeUnknownClassificationRejectsCyclicCauseGraphs(t *testing.T) {
 	cycle := &cyclicProtocolError{}
-	if errorTreeAcyclic(cycle) {
+	if serviceerrors.ErrorTreeAcyclic(cycle) {
 		t.Fatal("self-unwrapping error was accepted as acyclic")
 	}
 	mapped := asPGError(cycle)
@@ -106,7 +107,7 @@ func TestCommitOutcomeUnknownClassificationRejectsCyclicCauseGraphs(t *testing.T
 
 	// Reusing one child in two errors.Join branches is a DAG, not a cycle.
 	shared := fmt.Errorf("shared: %w", syscall.EIO)
-	if tree := errors.Join(shared, shared); !errorTreeAcyclic(tree) {
+	if tree := errors.Join(shared, shared); !serviceerrors.ErrorTreeAcyclic(tree) {
 		t.Fatal("shared errors.Join subtree was mistaken for a cycle")
 	}
 
@@ -114,7 +115,7 @@ func TestCommitOutcomeUnknownClassificationRejectsCyclicCauseGraphs(t *testing.T
 	// safe for a later errors.Is call even before protocol classification.
 	direct := newError(sqlstateInternalError, "direct")
 	direct.withCause(direct)
-	if direct.cause != nil || !errorTreeAcyclic(direct) {
+	if direct.cause != nil || !serviceerrors.ErrorTreeAcyclic(direct) {
 		t.Fatalf("withCause retained a direct cycle: %#v", direct)
 	}
 }

@@ -40,7 +40,7 @@ type arrayEncoder struct {
 func newArrayEncoder(oid int32, format int16) *arrayEncoder {
 	for _, pair := range &arrayTypes {
 		if pair.array == oid {
-			return &arrayEncoder{element: pair.element, format: format, op: wireOpFor(pair.element, format)}
+			return &arrayEncoder{element: pair.element, format: format, op: pgv3enc.WireOpFor(pair.element, format)}
 		}
 	}
 	return nil

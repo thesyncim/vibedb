@@ -6,12 +6,13 @@ import (
 
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // intervalBinary returns interval_send's form of an interval: microseconds
 // (int64), days (int32), months (int32).
 func intervalBinary(text []byte) (out [16]byte, err error) {
-	iv, err := pginput.ParseInterval(byteview.String(trimASCIIBytes(text)))
+	iv, err := pginput.ParseInterval(byteview.String(pgv3enc.TrimASCIIBytes(text)))
 	if err != nil {
 		return out, cellNotBinary()
 	}
@@ -25,7 +26,7 @@ func intervalBinary(text []byte) (out [16]byte, err error) {
 // microseconds since midnight (int64), then the zone in seconds west of UTC
 // (int32).
 func timeTZBinary(text []byte) (out [12]byte, err error) {
-	micros, zone, err := pginput.ParseTime(byteview.String(trimASCIIBytes(text)), true, time.Time{})
+	micros, zone, err := pginput.ParseTime(byteview.String(pgv3enc.TrimASCIIBytes(text)), true, time.Time{})
 	if err != nil {
 		return out, cellNotBinary()
 	}
