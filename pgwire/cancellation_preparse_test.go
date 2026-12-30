@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/thesyncim/vibekit/pgscan"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ func TestProtocolPreparseCancellationIsBoundedAndExact(t *testing.T) {
 		{
 			name: "UTF-8 admission",
 			run: func(check func() error) error {
-				_, err := validUTF8Cancelable(large, check)
+				_, err := pgscan.ValidUTF8Cancelable(large, check)
 				return err
 			},
 		},

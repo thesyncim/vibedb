@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"math"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -210,7 +211,7 @@ func (r *setSQLValuesRunner) applyTypedColumn(expr *sqlast.SetExpr, column int, 
 			if target != sqlast.ScalarCastBoolean {
 				return fmt.Errorf("query: VALUES typed column has unsupported target %d: %w", target, ErrSetTreePlan)
 			}
-			cast, err := castScalarBoolean(value.Pos, statementScalarValue{Value: toSScalar(classifyLiteral(prepared.literal))})
+			cast, err := sqlscalar.CastScalarBoolean(value.Pos, statementScalarValue{Value: toSScalar(classifyLiteral(prepared.literal))})
 			if err != nil {
 				return err
 			}
@@ -437,9 +438,9 @@ func (r *setSQLValuesRunner) resolveValue(
 			left := statementScalarValue{Value: toSScalar(classifyLiteral(literalValue))}
 			switch metadata.target {
 			case sqlast.ScalarCastText:
-				return cellFromScalar(fromSScalar(castScalarText(left).Value)), nil
+				return cellFromScalar(fromSScalar(sqlscalar.CastScalarText(left).Value)), nil
 			case sqlast.ScalarCastBoolean:
-				cast, castErr := castScalarBoolean(metadata.pos, left)
+				cast, castErr := sqlscalar.CastScalarBoolean(metadata.pos, left)
 				if castErr != nil {
 					return Cell{}, castErr
 				}

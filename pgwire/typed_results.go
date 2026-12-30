@@ -16,10 +16,6 @@ const (
 	pgEpochDays = pgv3enc.PGEpochDays
 )
 
-func parseBoolGUC(v string) bool {
-	return pgv3enc.ParseBoolGUC(v)
-}
-
 func sqlColumnTypeByName(t string) (columnType, bool) {
 	switch sqlast.ClassifyTimestampSQLType(t) {
 	case sqlast.TimestampTypeNoTZ:
@@ -87,47 +83,7 @@ func nativeColumnTypeForJSONType(jt sqlast.JSONType) (columnType, bool) {
 	}
 }
 
-func isHexBytea(text []byte) bool {
-	return pgv3enc.IsHexBytea(text)
-}
-
-func parseUUIDBytes(s []byte, out *[16]byte) bool {
-	return pgv3enc.ParseUUIDBytes(s, out)
-}
-
-func daysFromCivil(y, m, d int) int64 {
-	return pgv3enc.DaysFromCivil(y, m, d)
-}
-
-func parsePGDateDays(text []byte) (int32, bool) {
-	return pgv3enc.ParsePGDateDays(text)
-}
-
-func parsePGTimestampMicros(text []byte, withTZ bool) (int64, bool) {
-	return pgv3enc.ParsePGTimestampMicros(text, withTZ)
-}
-
-func civilFromDays(z int64) (y, m, d int) {
-	return pgv3enc.CivilFromDays(z)
-}
-
 type pgNumericSpec[S ~[]byte | ~string] = pgv3enc.NumericSpec[S]
-
-func parseASCIIInt64[S ~[]byte | ~string](s S) (int64, error) {
-	return pgv3enc.ParseASCIIInt64(s)
-}
-
-func parsePGNumericSpec[S ~[]byte | ~string](raw S) (pgNumericSpec[S], error) {
-	return pgv3enc.ParseNumericSpec(raw)
-}
-
-func appendPGNumericBinarySpec[S ~[]byte | ~string](dst []byte, spec pgNumericSpec[S]) []byte {
-	return pgv3enc.AppendNumericBinarySpec(dst, spec)
-}
-
-func appendPGNumericBinary[S ~[]byte | ~string](dst []byte, raw S) ([]byte, error) {
-	return pgv3enc.AppendNumericBinary(dst, raw)
-}
 
 // inferredColumnParamOID returns the PostgreSQL parameter OID advertised in
 // Describe for specialized typed columns and BOOL columns so pgx/v5 and ORMs

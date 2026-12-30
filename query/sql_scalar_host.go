@@ -3,16 +3,12 @@ package query
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
-	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb-ext/qcell"
-	"github.com/thesyncim/vibedb-ext/scalardec"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibeexpr/pginput"
@@ -868,18 +864,6 @@ func valueTypeOfScalar(value scalar) ValueType {
 	return sqlscalar.ValueTypeOfScalar(toSScalar(value))
 }
 
-func scalarValueTypeName(value ValueType) string {
-	return sqlscalar.ScalarValueTypeName(value)
-}
-
-func castScalarBoolean(pos int, left statementScalarValue) (statementScalarValue, error) {
-	return sqlscalar.CastScalarBoolean(pos, left)
-}
-
-func castScalarText(left statementScalarValue) statementScalarValue {
-	return sqlscalar.CastScalarText(left)
-}
-
 func castScalarArray(pos int, value statementScalarValue, arena *[]byte, intermediate *intermediateBudget, charge *int64) (statementScalarValue, error) {
 	var st sqlscalar.State
 	var qi qcell.IntermediateBudget
@@ -926,10 +910,6 @@ func regexFlags(insensitive bool) string {
 		return "i"
 	}
 	return ""
-}
-
-func cachedCompiledPGRegexp(pat, flags string) (*compiledPGRegexp, error) {
-	return sqlscalar.CachedCompiledPGRegexp(pat, flags)
 }
 
 func cachedPGRegexp(pat, flags string) (*regexp.Regexp, error) {
@@ -980,34 +960,11 @@ func appendUpper(arena *[]byte, s string, intermediate *intermediateBudget, char
 	return out, mapWindowErr(err)
 }
 
-func isASCII(s string) bool                     { return sqlscalar.IsASCII(s) }
-func runeCountFast(s string) int                { return sqlscalar.RuneCountFast(s) }
-func trimLeftSpaceFast(s string) string         { return sqlscalar.TrimLeftSpaceFast(s) }
-func trimRightSpaceFast(s string) string        { return sqlscalar.TrimRightSpaceFast(s) }
-func trimSQLSpace(s string) string              { return sqlscalar.TrimSQLSpace(s) }
-func appendPGQChar(dst []byte, s string) []byte { return sqlscalar.AppendPGQChar(dst, s) }
-func equalFoldASCII(a, lower string) bool       { return sqlscalar.EqualFoldASCII(a, lower) }
-func formatPGType(oid, typmod int64) string     { return sqlscalar.FormatPGType(oid, typmod) }
 func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	var qc qcell.CancelFlag
 	ok, err := sqlscalar.PGInputIsValid(text, target, bindQCancel(&qc, cancel))
 	return ok, mapWindowErr(err)
 }
-func timestampFromEpochSeconds(secs float64) (time.Time, error) {
-	return sqlscalar.TimestampFromEpochSeconds(secs)
-}
-func parsePGInterval(s string) (years, months, days int, dur time.Duration, ok bool) {
-	return sqlscalar.ParsePGInterval(s)
-}
-func evalIntervalBinary(arena *[]byte, leftStr, rightStr string, subtract bool) (scalar, bool, error) {
-	v, ok, err := sqlscalar.EvalIntervalBinary(arena, leftStr, rightStr, subtract)
-	return fromSScalar(v), ok, err
-}
-func evalIntervalUnary(arena *[]byte, s string, negate bool) (scalar, bool, error) {
-	v, ok, err := sqlscalar.EvalIntervalUnary(arena, s, negate)
-	return fromSScalar(v), ok, err
-}
-
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
@@ -1023,14 +980,6 @@ func truncateRunes(s string, maxRunes int) string {
 		n++
 	}
 	return s
-}
-
-func trimRightASCIISpace(s string) string {
-	end := len(s)
-	for end > 0 && s[end-1] == ' ' {
-		end--
-	}
-	return s[:end]
 }
 
 func buildPooledJSONIndex(buf *[]vibejson.IndexEntry, src []byte) (vibejson.Index, error) {
@@ -1050,10 +999,6 @@ func buildPooledJSONIndex(buf *[]vibejson.IndexEntry, src []byte) (vibejson.Inde
 		}
 		need = next
 	}
-}
-
-func upperTypeName(t sqlast.SQLType) string {
-	return strings.ToUpper(t.String())
 }
 
 func inferParameterOperand(r *statementScalar, param, other int32) {
@@ -1084,7 +1029,7 @@ func coerceIntegerParameter(node *statementScalarNode) error {
 		case pginput.ErrIntegerRange:
 			return &ScalarIntegerRangeError{Pos: node.Pos, Type: node.SQLType}
 		default:
-			return &ScalarInvalidTextError{Pos: node.Pos, Target: upperTypeName(node.SQLType)}
+			return &ScalarInvalidTextError{Pos: node.Pos, Target: strings.ToUpper(node.SQLType.String())}
 		}
 		node.Bound = sqlscalar.Scalar{Kind: kindNumber, IsInt: true, IVal: n}
 	case kindNumber:
@@ -1117,57 +1062,6 @@ func literalType(s *Statement, v sqlast.Operand) sqlast.SQLType {
 	return sqlast.OperandType(v)
 }
 
-func appendSQLNumeric(dst []byte, text string) ([]byte, []byte, bool) {
-	return sqlscalar.AppendSQLNumeric(dst, text)
-}
-
-func appendCanonicalJSONB(dst, raw []byte) []byte {
-	return sqlscalar.AppendCanonicalJSONB(dst, raw)
-}
-
-func appendJSONArrayAsPGArray(dst, raw []byte) ([]byte, bool) {
-	return sqlscalar.AppendJSONArrayAsPGArray(dst, raw)
-}
-
-func appendISODate(dst []byte, t time.Time) []byte {
-	return sqlscalar.AppendISODate(dst, t)
-}
-
-func appendCanonicalTimestampUTC(dst []byte, tm time.Time) []byte {
-	return sqlscalar.AppendCanonicalTimestampUTC(dst, tm)
-}
-
-func appendPGTimeOfDay(dst []byte, t time.Time, withTZ bool) []byte {
-	return sqlscalar.AppendPGTimeOfDay(dst, t, withTZ)
-}
-
-func parseFlexibleTimestamp(s string) (time.Time, error) {
-	return sqlscalar.ParseFlexibleTimestamp(s)
-}
-
-func evalInt64Binary(op sqlast.ScalarOp, a, b int64) (int64, bool) {
-	return sqlscalar.EvalInt64Binary(op, a, b)
-}
-
-func truncateJSONStringArrayNames(dst, raw []byte) ([]byte, bool) {
-	return sqlscalar.TruncateJSONStringArrayNames(dst, raw)
-}
-
-func parsePGIdent(str string, strict bool) ([]string, error) {
-	return sqlscalar.ParsePGIdent(str, strict)
-}
-
 func RoundNumberToInt64(raw []byte) (int64, bool) {
 	return sqlscalar.RoundNumberToInt64(raw)
 }
-
-func scalarValueIsNull(v statementScalarValue) bool {
-	return v.Value.Kind == kindNull
-}
-
-var (
-	_ scalardec.Op
-	_ = utf8.RuneSelf
-	_ = bytes.Equal
-	_ = fmt.Sprintf
-)

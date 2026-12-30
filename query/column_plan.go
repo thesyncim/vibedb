@@ -1,6 +1,7 @@
 package query
 
 import (
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"slices"
 	"strconv"
 	"strings"
@@ -642,15 +643,15 @@ func (c *colCompiler) function(e *sqlast.ScalarExpr) *colExpr {
 	out := &colExpr{kids: []*colExpr{x}, typ: colType{kind: colInt, width: 4}}
 	name := e.Value.Text
 	switch {
-	case equalFoldASCII(name, "length"), equalFoldASCII(name, "char_length"), equalFoldASCII(name, "character_length"):
+	case sqlscalar.EqualFoldASCII(name, "length"), sqlscalar.EqualFoldASCII(name, "char_length"), sqlscalar.EqualFoldASCII(name, "character_length"):
 		out.op = colOpLength
-	case equalFoldASCII(name, "octet_length"):
+	case sqlscalar.EqualFoldASCII(name, "octet_length"):
 		out.op = colOpOctets
-	case equalFoldASCII(name, "upper"):
+	case sqlscalar.EqualFoldASCII(name, "upper"):
 		out.op, out.typ = colOpUpper, x.typ
-	case equalFoldASCII(name, "lower"):
+	case sqlscalar.EqualFoldASCII(name, "lower"):
 		out.op, out.typ = colOpLower, x.typ
-	case equalFoldASCII(name, "abs"):
+	case sqlscalar.EqualFoldASCII(name, "abs"):
 		if out.op, out.typ = colOpAbs, x.typ; x.typ.kind == colInt {
 			return out
 		}

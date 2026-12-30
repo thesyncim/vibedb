@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibekit/pgscan"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -348,7 +349,7 @@ func (s *scanner) parseChannelIdent() (string, error) {
 			return "", s.cancelErr
 		}
 		c := s.src[s.pos]
-		if isWordByte(c) || c == '$' || c >= 0x80 {
+		if pgscan.IsWordByte(c) || c == '$' || c >= 0x80 {
 			s.pos++
 			continue
 		}

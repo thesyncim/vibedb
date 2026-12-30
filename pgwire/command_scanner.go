@@ -8,34 +8,6 @@ import (
 
 const protocolCancelByteInterval = pgscan.CancelByteInterval
 
-func cancellationAt(check func() error, at int, next *int) error {
-	return pgscan.CancellationAt(check, at, next)
-}
-
-func indexByteCancelable(src string, needle byte, check func() error) (int, error) {
-	return pgscan.IndexByteCancelable(src, needle, check)
-}
-
-func skipLineCommentCancelable(src string, start int, check func() error) (int, error) {
-	return pgscan.SkipLineCommentCancelable(src, start, check)
-}
-
-func skipBlockCommentCancelable(src string, start int, check func() error) (int, bool, error) {
-	return pgscan.SkipBlockCommentCancelable(src, start, check)
-}
-
-func indexStringCancelable(src, needle string, check func() error) (int, error) {
-	return pgscan.IndexStringCancelable(src, needle, check)
-}
-
-func trimSpaceCancelable(src string, check func() error) (string, error) {
-	return pgscan.TrimSpaceCancelable(src, check)
-}
-
-func validUTF8Cancelable(src string, check func() error) (bool, error) {
-	return pgscan.ValidUTF8Cancelable(src, check)
-}
-
 type scanner struct {
 	src       string
 	pos       int
@@ -53,7 +25,7 @@ func (s *scanner) canceledAt(at int) bool {
 	if s.cancelErr != nil {
 		return true
 	}
-	if err := cancellationAt(s.check, at, &s.nextCheck); err != nil {
+	if err := pgscan.CancellationAt(s.check, at, &s.nextCheck); err != nil {
 		s.cancelErr = err
 		return true
 	}
@@ -72,14 +44,14 @@ func (s *scanner) skip() {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
 			s.pos++
 		case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-			end, err := skipLineCommentCancelable(s.src, s.pos, s.check)
+			end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return
 			}
 			s.pos = end
 		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-			end, ok, err := skipBlockCommentCancelable(s.src, s.pos, s.check)
+			end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return
@@ -102,7 +74,7 @@ func (s *scanner) word() string {
 		return ""
 	}
 	start := s.pos
-	for s.pos < len(s.src) && isWordByte(s.src[s.pos]) {
+	for s.pos < len(s.src) && pgscan.IsWordByte(s.src[s.pos]) {
 		if s.canceledAt(s.pos) {
 			return ""
 		}
@@ -177,7 +149,7 @@ func (s *scanner) parameterNamePart() (string, bool) {
 		return name, ok && len(name) > 0
 	}
 	start := s.pos
-	for s.pos < len(s.src) && isWordByte(s.src[s.pos]) {
+	for s.pos < len(s.src) && pgscan.IsWordByte(s.src[s.pos]) {
 		if s.canceledAt(s.pos) {
 			return "", false
 		}
@@ -246,7 +218,7 @@ func (s *scanner) rest() (string, bool) {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
 			s.pos++
 		case c == '\'' || c == '"':
-			end, ok, err := skipQuotedCheckedCancelable(
+			end, ok, err := pgscan.SkipQuotedCheckedCancelable(
 				s.src, s.pos, c, s.check,
 			)
 			if err != nil {
@@ -260,14 +232,14 @@ func (s *scanner) rest() (string, bool) {
 			s.pos = end
 			semanticEnd = end
 		case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-			end, err := skipLineCommentCancelable(s.src, s.pos, s.check)
+			end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return "", false
 			}
 			s.pos = end
 		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-			end, ok, err := skipBlockCommentCancelable(s.src, s.pos, s.check)
+			end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return "", false
@@ -288,7 +260,7 @@ func (s *scanner) rest() (string, bool) {
 			semanticEnd = s.pos
 		}
 	}
-	text, err := trimSpaceCancelable(s.src[start:semanticEnd], s.check)
+	text, err := pgscan.TrimSpaceCancelable(s.src[start:semanticEnd], s.check)
 	if err != nil {
 		s.cancelErr = err
 		return "", false
@@ -325,10 +297,6 @@ func (s *scanner) number() (string, bool) {
 	return s.src[start:s.pos], true
 }
 
-func isWordByte(c byte) bool {
-	return pgscan.IsWordByte(c)
-}
-
 type statementIterator struct {
 	src   string
 	check func() error
@@ -342,22 +310,6 @@ func (s *statementIterator) next() (string, bool, error) {
 		s.init = true
 	}
 	return s.inner.Next()
-}
-
-func skipSQLNonCodeCancelable(src string, i int, check func() error) (int, bool, error) {
-	return pgscan.SkipSQLNonCodeCancelable(src, i, check)
-}
-
-func skipQuotedCheckedCancelable(src string, i int, quote byte, check func() error) (int, bool, error) {
-	return pgscan.SkipQuotedCheckedCancelable(src, i, quote, check)
-}
-
-func skipQuotedCancelable(src string, i int, quote byte, check func() error) (int, error) {
-	return pgscan.SkipQuotedCancelable(src, i, quote, check)
-}
-
-func appendStringCancelable(dst []byte, src string, check func() error) ([]byte, error) {
-	return pgscan.AppendStringCancelable(dst, src, check)
 }
 
 var errMixedPlaceholders = newError(sqlstateSyntaxError, pgscan.ErrMixedPlaceholders.Error())

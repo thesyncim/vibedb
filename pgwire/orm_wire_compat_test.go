@@ -3,6 +3,7 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"slices"
 	"strings"
 	"testing"
@@ -158,7 +159,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 
 	// 5. Upsert conflict using binary JSONB (\x01 + JSON) & binary bool (0x00) & binary result format for JSONB.
 	var uuidBytes [16]byte
-	if !parseUUIDBytes([]byte("550e8400-e29b-41d4-a716-446655440000"), &uuidBytes) {
+	if !pgv3enc.ParseUUIDBytes([]byte("550e8400-e29b-41d4-a716-446655440000"), &uuidBytes) {
 		t.Fatal("uuid parse failed")
 	}
 	var tsMicros int64 = (1781533800 - pgEpochUnix) * 1_000_000 // 2026-06-15 14:30:00 UTC

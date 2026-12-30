@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"math"
 	"strings"
 	"testing"
@@ -601,8 +602,8 @@ func TestSQLScalarFuncReviewEdgeCases(t *testing.T) {
 
 	t.Run("interval_nan_inf_rejected", func(t *testing.T) {
 		for _, bad := range []string{"NaN days", "Inf hours", "-Inf minutes"} {
-			if _, _, _, _, ok := parsePGInterval(bad); ok {
-				t.Errorf("parsePGInterval(%q) = ok, want false", bad)
+			if _, _, _, _, ok := sqlscalar.ParsePGInterval(bad); ok {
+				t.Errorf("sqlscalar.ParsePGInterval(%q) = ok, want false", bad)
 			}
 		}
 	})

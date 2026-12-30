@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"testing"
 	"time"
 )
@@ -28,13 +29,13 @@ func TestTimestampFromEpochSecondsMatchesPostgreSQL(t *testing.T) {
 		// The first instant the engine represents.
 		{-62135596800, "0001-01-01T00:00:00Z"},
 	} {
-		got, err := timestampFromEpochSeconds(tc.secs)
+		got, err := sqlscalar.TimestampFromEpochSeconds(tc.secs)
 		if err != nil {
-			t.Errorf("timestampFromEpochSeconds(%v): %v", tc.secs, err)
+			t.Errorf("sqlscalar.TimestampFromEpochSeconds(%v): %v", tc.secs, err)
 			continue
 		}
 		if s := got.Format(time.RFC3339Nano); s != tc.want {
-			t.Errorf("timestampFromEpochSeconds(%v) = %s, want %s", tc.secs, s, tc.want)
+			t.Errorf("sqlscalar.TimestampFromEpochSeconds(%v) = %s, want %s", tc.secs, s, tc.want)
 		}
 	}
 }
@@ -48,13 +49,13 @@ func TestTimestampFromEpochSecondsRejectsUnrepresentable(t *testing.T) {
 		253402300799.999999, // rounds to the same instant as a double
 		1e18, -1e18,
 	} {
-		if got, err := timestampFromEpochSeconds(secs); !errors.Is(err, ErrScalarNumericRange) {
-			t.Errorf("timestampFromEpochSeconds(%v) = %v, %v; want a range error", secs, got, err)
+		if got, err := sqlscalar.TimestampFromEpochSeconds(secs); !errors.Is(err, ErrScalarNumericRange) {
+			t.Errorf("sqlscalar.TimestampFromEpochSeconds(%v) = %v, %v; want a range error", secs, got, err)
 		}
 	}
 	// The last representable instant is accepted.
-	got, err := timestampFromEpochSeconds(253402300799)
+	got, err := sqlscalar.TimestampFromEpochSeconds(253402300799)
 	if err != nil || got.Format(time.RFC3339Nano) != "9999-12-31T23:59:59Z" {
-		t.Errorf("timestampFromEpochSeconds(253402300799) = %v, %v; want 9999-12-31T23:59:59Z", got, err)
+		t.Errorf("sqlscalar.TimestampFromEpochSeconds(253402300799) = %v, %v; want 9999-12-31T23:59:59Z", got, err)
 	}
 }

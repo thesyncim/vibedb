@@ -568,7 +568,7 @@ func fastIntBits(sqlType string) int {
 func exprMentionsIdentFold(expr, target string) bool {
 	n := len(expr)
 	for i := 0; i < n; {
-		if !isSimpleIdentStart(expr[i]) {
+		if !isSQLIdentStart(expr[i]) {
 			i++
 			continue
 		}

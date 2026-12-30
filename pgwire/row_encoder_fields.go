@@ -14,14 +14,9 @@ func spelledInt(cell *query.Cell, short bool) (int64, bool) {
 	if _, native := query.CellInt64(cell); native || query.CellKind(cell) != query.TypeNumber {
 		return 0, false
 	}
-	v, err := parseASCIIInt64(query.CellPayload(cell))
+	v, err := pgv3enc.ParseASCIIInt64(query.CellPayload(cell))
 	return v, err == nil && v == int64(int32(v)) && (!short || v == int64(int16(v)))
 }
-
-func hasExponent(number []byte) bool { return pgv3enc.HasExponent(number) }
-
-// isZero reports whether no digit before number's exponent is other than zero.
-func isZero(number []byte) bool { return pgv3enc.IsZeroNumber(number) }
 
 // numericSpelling returns a numeric value's digits. An exact number may be
 // stored as a string.
@@ -43,7 +38,7 @@ func appendJSONField(dst []byte, cell *query.Cell, op wireOp, end int) ([]byte, 
 	var scratch [64]byte
 	if op == opNumeric {
 		value = numericSpelling(cell, scratch[:0])
-		if len(value) > 1 && value[0] == '-' && value[1] == '0' && isZero(value) {
+		if len(value) > 1 && value[0] == '-' && value[1] == '0' && pgv3enc.IsZeroNumber(value) {
 			value = value[1:] // numeric has no negative zero
 		}
 	} else if value == nil {
@@ -68,7 +63,7 @@ func appendJSONField(dst []byte, cell *query.Cell, op wireOp, end int) ([]byte, 
 		return dst, cellTypeMismatch()
 	}
 	size, positional := len(value), false
-	if (op == opNumeric || query.CellKind(cell) == query.TypeNumber) && hasExponent(value) {
+	if (op == opNumeric || query.CellKind(cell) == query.TypeNumber) && pgv3enc.HasExponent(value) {
 		size, positional = query.PositionalNumberLen(value), true
 	}
 	if op == opJSONBBinary {
@@ -93,7 +88,7 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 	switch op {
 	case opTimestamp, opTimestampTZ:
 		at := len(dst)
-		dst, ok := appendTimestampText(append(dst, 0, 0, 0, 0), text, op == opTimestampTZ)
+		dst, ok := pgv3enc.AppendTimestampText(append(dst, 0, 0, 0, 0), text, op == opTimestampTZ)
 		if !ok {
 			if len(dst)+len(text) > end {
 				return dst, rowTooLarge()
@@ -104,11 +99,11 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 		return dst, nil
 
 	case opTimestampBinary, opTimestampTZBinary:
-		if at, fraction, ok := isoTimestamp(text); ok {
+		if at, fraction, ok := pgv3enc.ParseISOTimestamp(text); ok {
 			return appendFixed8(dst, uint64(at.Micros(fraction))), nil
 		}
-		us, ok := parsePGTimestampMicros(text, op == opTimestampTZBinary)
-		if isPGInfinity(text) {
+		us, ok := pgv3enc.ParsePGTimestampMicros(text, op == opTimestampTZBinary)
+		if pgv3enc.IsPGInfinity(text) {
 			us, ok = math.MaxInt64, true
 			if text[0] == '-' {
 				us = math.MinInt64
@@ -120,8 +115,8 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 		return appendFixed8(dst, uint64(us)), nil
 
 	case opDateBinary:
-		days, ok := parsePGDateDays(text)
-		if isPGInfinity(text) {
+		days, ok := pgv3enc.ParsePGDateDays(text)
+		if pgv3enc.IsPGInfinity(text) {
 			days, ok = math.MaxInt32, true
 			if text[0] == '-' {
 				days = math.MinInt32
@@ -133,7 +128,7 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 		return appendUint32(append(dst, 0, 0, 0, 4), uint32(days)), nil
 
 	case opTimeBinary:
-		us, ok := parsePGTimeText(trimASCIIBytes(text))
+		us, ok := pgv3enc.ParsePGTimeText(pgv3enc.TrimASCIIBytes(text))
 		if !ok {
 			return dst, cellNotBinary()
 		}
@@ -168,20 +163,8 @@ func appendByteaField(dst, text []byte, bin bool, end int) ([]byte, error) {
 	return out, nil
 }
 
-// appendTimestampText appends timestamp_out's or, at UTC, timestamptz_out's
-// spelling. It returns false for a value that is not a finite timestamp, which
-// is sent as it is stored.
-func appendTimestampText(dst, text []byte, withTZ bool) ([]byte, bool) {
-	return pgv3enc.AppendTimestampText(dst, text, withTZ)
-}
-
 // An isoTime holds the numbers of YYYY-MM-DD HH:MM:SS.
 type isoTime = pgv3enc.ISOTime
-
-// isoTimestamp reads a UTC timestamp in the form the engine stores.
-func isoTimestamp(text []byte) (at isoTime, fraction []byte, ok bool) {
-	return pgv3enc.ParseISOTimestamp(text)
-}
 
 // plainNumber reads a number of at most 16 digits without an exponent, or any
 // native integer: digits / 10^scale.
@@ -222,15 +205,4 @@ func plainNumber(cell *query.Cell) (neg bool, digits uint64, scale int, ok bool)
 		return false, 0, 0, false
 	}
 	return neg, digits, scale, true
-}
-
-// appendNumericField appends numeric_send's form of digits / 10^scale: base
-// 10000 digits aligned to the decimal point, without leading or trailing
-// zeros. digits is at most 10^16 unless scale is 0.
-func appendNumericField(dst []byte, neg bool, digits uint64, scale int) []byte {
-	return pgv3enc.AppendNumericField(dst, neg, digits, scale)
-}
-
-func appendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale uint16) []byte {
-	return pgv3enc.AppendAlignedBase10000(dst, u, fracGroups, sign, dscale)
 }

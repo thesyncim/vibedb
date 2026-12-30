@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibeexpr/pginput"
@@ -139,7 +140,7 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 			return "", "", false, true
 		} else if err == nil {
 			if _, ferr := strconv.ParseFloat(strings.TrimSpace(val), bits); errors.Is(ferr, strconv.ErrRange) {
-				return fmt.Sprintf("value %q is out of range for type %s", val, name), "22003", true, true
+				return fmt.Sprintf("%q is out of range for type %s", val, name), "22003", true, true
 			}
 		}
 		return fmt.Sprintf("invalid input syntax for type %s: %q", name, val), "22P02", true, true
@@ -206,6 +207,18 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 		return checkFloat(32, "real")
 	case "float8", "double precision":
 		return checkFloat(64, "double precision")
+	case "time", "time without time zone", "timetz", "time with time zone":
+		withZone := norm == "timetz" || norm == "time with time zone"
+		label := "time"
+		if withZone {
+			label = "time with time zone"
+		}
+		if _, _, err := pginput.ParseTime(val, withZone, time.Now()); err == nil {
+			return "", "", false, true
+		} else if pe, ok := err.(*pginput.Error); ok && pe.SQLState() == "22008" {
+			return fmt.Sprintf("date/time field value out of range: %q", val), "22008", true, true
+		}
+		return fmt.Sprintf("invalid input syntax for type %s: %q", label, val), "22007", true, true
 	}
 	if strings.HasPrefix(norm, "varchar(") && strings.HasSuffix(norm, ")") {
 		return checkWidth("character varying")

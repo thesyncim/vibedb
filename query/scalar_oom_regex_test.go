@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"regexp"
 	"runtime"
 	"strings"
@@ -396,7 +397,7 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 	}
 
 	for _, p := range patterns {
-		cr, err := cachedCompiledPGRegexp(p.pat, p.flags)
+		cr, err := sqlscalar.CachedCompiledPGRegexp(p.pat, p.flags)
 		if err != nil {
 			t.Fatalf("compile (%q, %q): %v", p.pat, p.flags, err)
 		}

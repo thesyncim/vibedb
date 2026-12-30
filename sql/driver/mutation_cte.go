@@ -127,7 +127,7 @@ func (c *conn) populateMutationCTEPreparedSchema(ctx context.Context, s *stmt) e
 				}
 				stub.WriteString(sqlNullLiteralForCTEColumn(tsKind))
 				stub.WriteString(" AS ")
-				stub.WriteString(quoteIdentForCTE(col))
+				stub.WriteString(quoteSQLIdent(col))
 			}
 			stub.WriteString(" WHERE FALSE")
 		} else {
@@ -476,7 +476,7 @@ func (c *conn) queryMutationCTE(
 				}
 				b.WriteString(sqlNullLiteralForCTEColumn(colTSKindAt(ci)))
 				b.WriteString(" AS ")
-				b.WriteString(quoteIdentForCTE(col))
+				b.WriteString(quoteSQLIdent(col))
 			}
 			b.WriteString(" WHERE FALSE")
 		} else {
@@ -492,7 +492,7 @@ func (c *conn) queryMutationCTE(
 					b.WriteString(sqlLiteralForCTEValueTyped(v, colTSKindAt(ci)))
 					if ri == 0 {
 						b.WriteString(" AS ")
-						b.WriteString(quoteIdentForCTE(cols[ci]))
+						b.WriteString(quoteSQLIdent(cols[ci]))
 					}
 				}
 			}
@@ -524,10 +524,6 @@ func (c *conn) queryMutationCTE(
 	rs.ownedStmt = finalStmt
 	published = true
 	return rs, nil
-}
-
-func quoteIdentForCTE(name string) string {
-	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 func sqlNullLiteralForCTEColumn(tsKind sqlast.TimestampTypeKind) string {

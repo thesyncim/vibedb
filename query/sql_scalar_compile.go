@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
@@ -342,7 +343,7 @@ func (r *statementScalar) precompileRegexFunc(funcName string, argNodes []int32,
 	}
 	// Defer invalid-pattern errors until runtime so dead CASE arms,
 	// filtered rows, and strict NULL propagation retain exact SQL semantics.
-	cr, err := cachedCompiledPGRegexp(pat, flags)
+	cr, err := sqlscalar.CachedCompiledPGRegexp(pat, flags)
 	if err != nil {
 		return nil
 	}
@@ -386,10 +387,10 @@ func foldTextBooleanConstant(expr *sqlast.ScalarExpr) (sqlast.Operand, bool, boo
 					operand.Text = canonical
 				}
 			} else if expr.CastHint == sqlast.ScalarCastHintBPChar && expr.TypeMod > 0 {
-				operand.Text = trimRightASCIISpace(truncateRunes(operand.Text, int(expr.TypeMod)))
+				operand.Text = strings.TrimRight(truncateRunes(operand.Text, int(expr.TypeMod)), " ")
 			} else if expr.CastHint == sqlast.ScalarCastHintQChar {
 				var buf [4]byte
-				operand.Text = string(appendPGQChar(buf[:0], operand.Text))
+				operand.Text = string(sqlscalar.AppendPGQChar(buf[:0], operand.Text))
 			} else if expr.CastHint == sqlast.ScalarCastHintName {
 				operand.Text = sqlast.TruncatePGName(operand.Text)
 			}

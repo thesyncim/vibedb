@@ -679,6 +679,9 @@ func (s *session) executeFixed(p *portal, limit int32) error {
 	if s.takeCancel() {
 		return s.queryCanceledError()
 	}
+	for _, msg := range fixed.notices {
+		s.w.noticeResponse("NOTICE", "00000", msg)
+	}
 	s.w.commandComplete(fixed.tag)
 	return nil
 }
