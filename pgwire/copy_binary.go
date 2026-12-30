@@ -19,7 +19,6 @@ import (
 // PostgreSQL COPY FORMAT BINARY framing constants.
 const (
 	copyBinarySignature = pgcopy.BinarySignature
-	copyBinaryHeaderLen = pgcopy.BinaryHeaderLen
 	copyBinaryJSONBVer  = 1
 )
 

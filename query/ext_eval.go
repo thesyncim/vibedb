@@ -2,14 +2,18 @@ package query
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb-ext/extops"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -156,7 +160,8 @@ func extScalarFuncValueType(name string) (ValueType, bool) {
 		"digest", "hmac", "gen_random_bytes", "gen_salt", "crypt",
 		"show_trgm", "pg_stat_statements_reset",
 		"unaccent", "immutable_unaccent", "soundex", "dmetaphone", "dmetaphone_alt",
-		"daterange", "to_char":
+		"daterange", "to_char",
+		"float4send", "float8send", "getdatabaseencoding":
 		return TypeString, true
 	default:
 		return TypeAny, false
@@ -171,7 +176,7 @@ func isBuiltinSQLStringFunc(name string) bool {
 	case "btrim", "chr", "clock_timestamp", "col_description", "concat", "concat_ws",
 		"current_catalog", "current_database", "current_date", "current_role", "current_schema",
 		"current_setting", "current_time", "current_timestamp", "current_user", "localtime", "localtimestamp",
-		"date_trunc", "format_type", "gen_random_uuid", "initcap",
+		"date_trunc", "format_type", "gen_random_uuid", "getdatabaseencoding", "initcap",
 		"json_extract_path_text", "jsonb_extract_path_text", "jsonb_pretty",
 		"left", "lower", "lpad", "ltrim", "md5", "now", "obj_description",
 		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
@@ -189,6 +194,9 @@ func isBuiltinSQLStringFunc(name string) bool {
 // NULL short-circuit and dispatch directly through evalExtOrCustomFunc.
 func (r *statementScalar) isExtOrCustomFunc(name string) bool {
 	if isPGFTSFuncName(name) || builtinExtensionProvider(name) != "" {
+		return true
+	}
+	if name == "float4send" || name == "float8send" || name == "getdatabaseencoding" {
 		return true
 	}
 	if cf := r.customFuncProvider(); cf != nil {
@@ -247,6 +255,16 @@ func (r *statementScalar) evalExtOrCustomFunc(
 	// 0. PostgreSQL core built-in FTS functions backed by internal/pgfts (0 allocs/op warm).
 	if isPGFTSFuncName(name) {
 		return r.evalPGFTSFunc(name, argIdx, arena)
+	}
+	// 0b. PostgreSQL core encoding & binary-send built-ins (0 allocs/op warm).
+	if name == "getdatabaseencoding" {
+		if len(argIdx) != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: function getdatabaseencoding expects 0 arguments, got %d", ErrScalarType, len(argIdx))
+		}
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindString, SVal: "UTF8"}}, nil
+	}
+	if name == "float4send" || name == "float8send" {
+		return evalFloatSendFunc(name, argIdx, r.state.Values, arena)
 	}
 	// 1. Built-in ext.Manager enabled function (lock-free, 0 allocs/op).
 	if extMgr := r.extManager(); extMgr != nil {
@@ -626,6 +644,127 @@ func (r *statementScalar) tryFastVectorBinaryNeg(
 }
 
 const extHexDigits = "0123456789abcdef"
+
+// AppendFloatSendHex appends PostgreSQL's IEEE-754 big-endian bytea hex (\x...)
+// for float4 (bits == 32) or float8 (bits == 64) with canonical quiet NaN bits.
+func AppendFloatSendHex(dst []byte, f float64, bits int) []byte {
+	var buf [8]byte
+	var raw []byte
+	if bits == 32 {
+		u := uint32(0x7fc00000)
+		if !math.IsNaN(f) {
+			u = math.Float32bits(float32(f))
+		}
+		binary.BigEndian.PutUint32(buf[:4], u)
+		raw = buf[:4]
+	} else {
+		u := uint64(0x7ff8000000000000)
+		if !math.IsNaN(f) {
+			u = math.Float64bits(f)
+		}
+		binary.BigEndian.PutUint64(buf[:], u)
+		raw = buf[:]
+	}
+	dst = append(dst, '\\', 'x')
+	for _, b := range raw {
+		dst = append(dst, extHexDigits[b>>4], extHexDigits[b&0x0f])
+	}
+	return dst
+}
+
+// FloatTextOutOfRange reports whether lit overflows or underflows an IEEE-754
+// float of width bits (32 or 64) under PostgreSQL's input semantics.
+func FloatTextOutOfRange(lit string, bits int) bool {
+	s := strings.TrimSpace(lit)
+	f, err := strconv.ParseFloat(s, bits)
+	if errors.Is(err, strconv.ErrRange) {
+		return true
+	}
+	if err != nil || f != 0 {
+		return false
+	}
+	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+		s = s[1:]
+	}
+	isHex := len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')
+	if isHex {
+		s = s[2:]
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (isHex && (c == 'p' || c == 'P')) || (!isHex && (c == 'e' || c == 'E')) {
+			break
+		}
+		if (c >= '1' && c <= '9') || (isHex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+			return true
+		}
+	}
+	return false
+}
+
+func evalFloatSendFunc(name string, argIdx []int32, values []sqlscalar.ScalarValue, arena *[]byte) (statementScalarValue, error) {
+	if len(argIdx) != 1 {
+		return statementScalarValue{}, fmt.Errorf("%w: function %s expects 1 argument, got %d", ErrScalarType, name, len(argIdx))
+	}
+	v := values[argIdx[0]]
+	if v.Value.Kind == kindNull {
+		return nullScalarValue(), nil
+	}
+	bits, sqlType, target := 64, sqlast.SQLTypeFloat8, "DOUBLE PRECISION"
+	if name == "float4send" {
+		bits, sqlType, target = 32, sqlast.SQLTypeFloat4, "REAL"
+	}
+	var f float64
+	var lit string
+	validate, haveFloat := false, false
+	switch {
+	case (v.Direct || v.Exact) && fromQCell(v.Cell).kind == TypeNull:
+		return nullScalarValue(), nil
+	case (v.Direct || v.Exact) && fromQCell(v.Cell).kind == TypeNumber:
+		if n, ok := v.Cell.Int64(); ok {
+			f, haveFloat = float64(n), true
+		} else if len(v.Cell.Raw) > 0 {
+			lit = byteview.String(v.Cell.Raw)
+		} else {
+			var buf [64]byte
+			lit = byteview.String(v.Cell.AppendJSON(buf[:0]))
+		}
+	case (v.Direct || v.Exact) && fromQCell(v.Cell).kind == TypeString:
+		lit, validate = v.Cell.Text, true
+	case v.Value.Kind == kindNumber:
+		if v.Value.IsInt {
+			f, haveFloat = float64(v.Value.IVal), true
+		} else {
+			lit = byteview.String(v.Value.Num)
+		}
+	case v.Value.Kind == kindString:
+		lit, validate = v.Value.SVal, true
+	default:
+		return statementScalarValue{}, fmt.Errorf("%w: %s requires a numeric argument", ErrScalarType, name)
+	}
+	if !haveFloat {
+		if validate {
+			if valid, err := pginput.Float(lit, bits, nil); err != nil || !valid {
+				if err == nil && FloatTextOutOfRange(lit, bits) {
+					return statementScalarValue{}, &ScalarFloatRangeError{Type: sqlType}
+				}
+				return statementScalarValue{}, &ScalarInvalidTextError{Target: target}
+			}
+		}
+		s := strings.TrimSpace(lit)
+		var err error
+		if f, err = strconv.ParseFloat(s, bits); err != nil && !errors.Is(err, strconv.ErrRange) {
+			return statementScalarValue{}, &ScalarInvalidTextError{Target: target}
+		}
+		if !validate && (errors.Is(err, strconv.ErrRange) || (f == 0 && FloatTextOutOfRange(s, bits))) {
+			return statementScalarValue{}, &ScalarFloatRangeError{Type: sqlType}
+		}
+	}
+	growScalarArena(arena, 2+(bits/8)*2)
+	start := len(*arena)
+	*arena = AppendFloatSendHex(*arena, f, bits)
+	return arenaStringValue(arena, start), nil
+}
 
 func decodeExtResult(
 	payload []byte,

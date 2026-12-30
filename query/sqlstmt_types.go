@@ -508,6 +508,206 @@ func mergeTimestampTypeKind(a, b sqlast.TimestampTypeKind) sqlast.TimestampTypeK
 	return b
 }
 
+type tsBindingEntry struct {
+	cols   []sqlast.TimestampTypeKind
+	source int
+}
+
+type tsKindResolver struct {
+	stmt               *Statement
+	tableTimestampKind func(tableName, jsonPtr string) sqlast.TimestampTypeKind
+	memo               *[]tsMemoEntry
+	cols               []sqlast.TimestampTypeKind
+	schemaLen          int
+	bindingBuf         [4]tsBindingEntry
+	bindings           []tsBindingEntry
+	ptrBuf             []byte
+}
+
+func (r *tsKindResolver) mark(idx int, kind sqlast.TimestampTypeKind) {
+	if idx < 0 || idx >= r.schemaLen || kind == sqlast.TimestampTypeNone {
+		return
+	}
+	if r.cols == nil {
+		r.cols = make([]sqlast.TimestampTypeKind, r.schemaLen)
+	}
+	r.cols[idx] = mergeTimestampTypeKind(r.cols[idx], kind)
+}
+
+func childStmtForSource(st *Statement, source int) *Statement {
+	if st == nil {
+		return nil
+	}
+	if join := st.relationJoin(); join != nil && source >= 0 && source < len(join.operands) {
+		op := &join.operands[source]
+		if op.cte != nil && op.cte.def != nil && op.cte.def.stmt != nil {
+			return op.cte.def.stmt
+		}
+		return op.stmt
+	}
+	if source == 0 {
+		if ref := st.cteReference(); ref != nil && ref.def != nil && ref.def.stmt != nil {
+			return ref.def.stmt
+		}
+		if d := st.derived(); d != nil && d.stmt != nil {
+			return d.stmt
+		}
+	}
+	return nil
+}
+
+// bindingCols resolves bound CTE / derived-table sources without falling
+// through to any shadowed catalog table of the same name.
+func (r *tsKindResolver) bindingCols(source int) (relationBinding, []sqlast.TimestampTypeKind, bool) {
+	if !r.stmt.hasRelationBinding() {
+		return relationBinding{}, nil, false
+	}
+	binding := r.stmt.relationBindingForSource(source)
+	if len(binding.names) == 0 {
+		return relationBinding{}, nil, false
+	}
+	for i := range r.bindings {
+		if r.bindings[i].source == source {
+			return binding, r.bindings[i].cols, true
+		}
+	}
+	var resolved []sqlast.TimestampTypeKind
+	if child := childStmtForSource(r.stmt, source); child != nil {
+		resolved = child.resolveTimestampKindsMemo(r.tableTimestampKind, r.memo)
+	}
+	copied := false
+	for i := range binding.schema {
+		if !binding.schema[i].IsTimestamp {
+			continue
+		}
+		k := binding.schema[i].TimestampKind
+		if k == sqlast.TimestampTypeNone {
+			k = sqlast.TimestampTypeWithTZ
+		}
+		if resolved == nil {
+			resolved = make([]sqlast.TimestampTypeKind, len(binding.schema))
+			copied = true
+		} else if i >= len(resolved) {
+			grown := make([]sqlast.TimestampTypeKind, len(binding.schema))
+			copy(grown, resolved)
+			resolved = grown
+			copied = true
+		} else if resolved[i] == sqlast.TimestampTypeNone && !copied {
+			resolved = append([]sqlast.TimestampTypeKind(nil), resolved...)
+			copied = true
+		}
+		if i < len(resolved) {
+			resolved[i] = mergeTimestampTypeKind(resolved[i], k)
+		}
+	}
+	r.bindings = append(r.bindings, tsBindingEntry{cols: resolved, source: source})
+	return binding, resolved, true
+}
+
+func (r *tsKindResolver) tableKind(table string, path *sqlast.PathExpr) sqlast.TimestampTypeKind {
+	r.ptrBuf = path.AppendPointer(r.ptrBuf[:0])
+	return r.tableTimestampKind(table, string(r.ptrBuf))
+}
+
+func (r *tsKindResolver) docFieldKind(child *Statement, path *sqlast.PathExpr) sqlast.TimestampTypeKind {
+	cur := child
+	for depth := 0; depth < 64 && cur != nil && cur.tree != nil; depth++ {
+		if len(cur.tree.Columns) != 1 {
+			return sqlast.TimestampTypeNone
+		}
+		col := &cur.tree.Columns[0]
+		if col.Scalar != nil || col.Window != nil || col.Agg != sqlast.AggNone || col.Path == nil || len(col.Path.Segments) != 0 {
+			return sqlast.TimestampTypeNone
+		}
+		srcIdx := col.Path.Source
+		if cur.hasRelationBinding() {
+			b := cur.relationBindingForSource(srcIdx)
+			if len(b.names) == 1 && (b.names[0] == "*" || b.names[0] == "$doc") {
+				cur = childStmtForSource(cur, srcIdx)
+				continue
+			}
+			return sqlast.TimestampTypeNone
+		}
+		if r.tableTimestampKind == nil || srcIdx < 0 || srcIdx >= len(cur.tree.From) {
+			return sqlast.TimestampTypeNone
+		}
+		return r.tableKind(cur.tree.From[srcIdx].Name, path)
+	}
+	return sqlast.TimestampTypeNone
+}
+
+func (r *tsKindResolver) pathKind(path *sqlast.PathExpr) sqlast.TimestampTypeKind {
+	if path == nil || len(path.Segments) != 1 || path.Segments[0].IsIndex {
+		return sqlast.TimestampTypeNone
+	}
+	if binding, resolved, isBound := r.bindingCols(path.Source); isBound {
+		ordinal, err := r.stmt.resolveRelationColumnAt(path.Source, path.Segments[0].Key)
+		if err != nil {
+			return sqlast.TimestampTypeNone
+		}
+		localIdx := ordinal - binding.offset
+		if localIdx >= 0 && localIdx < len(resolved) && resolved[localIdx] != sqlast.TimestampTypeNone {
+			return resolved[localIdx]
+		}
+		if len(binding.names) == 1 && (binding.names[0] == "*" || binding.names[0] == "$doc") &&
+			path.Segments[0].Key != binding.names[0] {
+			if child := childStmtForSource(r.stmt, path.Source); child != nil {
+				return r.docFieldKind(child, path)
+			}
+		}
+		return sqlast.TimestampTypeNone
+	}
+	if r.tableTimestampKind == nil || path.Source < 0 || path.Source >= len(r.stmt.tree.From) {
+		return sqlast.TimestampTypeNone
+	}
+	return r.tableKind(r.stmt.tree.From[path.Source].Name, path)
+}
+
+func (r *tsKindResolver) exprKind(expr *sqlast.ScalarExpr) sqlast.TimestampTypeKind {
+	if expr == nil {
+		return sqlast.TimestampTypeNone
+	}
+	switch expr.Kind {
+	case sqlast.ScalarPath:
+		return r.pathKind(expr.Path)
+	case sqlast.ScalarAggregate:
+		if expr.Agg == sqlast.AggMin || expr.Agg == sqlast.AggMax {
+			return r.pathKind(expr.Path)
+		}
+		return sqlast.TimestampTypeNone
+	case sqlast.ScalarCast:
+		return expr.CastHint.TimestampTypeKind()
+	case sqlast.ScalarFunc:
+		if expr.Value.Text == "date_trunc" {
+			if len(expr.Whens) >= 2 {
+				if k := r.exprKind(expr.Whens[1].Result); k != sqlast.TimestampTypeNone {
+					return k
+				}
+			}
+			return sqlast.TimestampTypeWithTZ
+		}
+		return timestampReturningFuncKind(expr.Value.Text)
+	case sqlast.ScalarBinary:
+		switch expr.Op {
+		case sqlast.ScalarAdd, sqlast.ScalarCoalesce, sqlast.ScalarGreatest, sqlast.ScalarLeast, sqlast.ScalarNullIf:
+			return mergeTimestampTypeKind(r.exprKind(expr.Left), r.exprKind(expr.Right))
+		case sqlast.ScalarSubtract:
+			leftKind := r.exprKind(expr.Left)
+			if leftKind != sqlast.TimestampTypeNone && r.exprKind(expr.Right) == sqlast.TimestampTypeNone {
+				return leftKind
+			}
+			return sqlast.TimestampTypeNone
+		}
+	case sqlast.ScalarCase:
+		res := sqlast.TimestampTypeNone
+		for i := range expr.Whens {
+			res = mergeTimestampTypeKind(res, r.exprKind(expr.Whens[i].Result))
+		}
+		return mergeTimestampTypeKind(res, r.exprKind(expr.Else))
+	}
+	return sqlast.TimestampTypeNone
+}
+
 func (s *Statement) resolveTimestampKindsMemo(
 	tableTimestampKind func(tableName, jsonPtr string) sqlast.TimestampTypeKind,
 	memo *[]tsMemoEntry,
@@ -538,220 +738,33 @@ func (s *Statement) resolveTimestampKindsMemo(
 	if len(schema) == 0 {
 		return nil
 	}
-	var cols []sqlast.TimestampTypeKind
-	mark := func(idx int, kind sqlast.TimestampTypeKind) {
-		if idx < 0 || idx >= len(schema) || kind == sqlast.TimestampTypeNone {
-			return
-		}
-		if cols == nil {
-			cols = make([]sqlast.TimestampTypeKind, len(schema))
-		}
-		cols[idx] = mergeTimestampTypeKind(cols[idx], kind)
+	r := tsKindResolver{
+		stmt:               s,
+		tableTimestampKind: tableTimestampKind,
+		memo:               memo,
+		schemaLen:          len(schema),
 	}
+	r.bindings = r.bindingBuf[:0]
 	for i := range schema {
 		if schema[i].IsTimestamp {
 			k := schema[i].TimestampKind
 			if k == sqlast.TimestampTypeNone {
 				k = sqlast.TimestampTypeWithTZ
 			}
-			mark(i, k)
+			r.mark(i, k)
 		}
 		// A MIN or MAX (grouped or windowed) over a timestamp keeps its type.
 		switch schema[i].Representation {
 		case OutputSQLTimestamp:
-			mark(i, sqlast.TimestampTypeNoTZ)
+			r.mark(i, sqlast.TimestampTypeNoTZ)
 		case OutputSQLTimestampTZ:
-			mark(i, sqlast.TimestampTypeWithTZ)
+			r.mark(i, sqlast.TimestampTypeWithTZ)
 		}
 	}
 	if s.tree == nil || s.setSQL() != nil || s.extAgg != nil {
-		(*memo)[memoIdx].cols = cols
-		return cols
+		(*memo)[memoIdx].cols = r.cols
+		return r.cols
 	}
-
-	childStmtForSource := func(st *Statement, source int) *Statement {
-		if st == nil {
-			return nil
-		}
-		if join := st.relationJoin(); join != nil && source >= 0 && source < len(join.operands) {
-			op := &join.operands[source]
-			if op.cte != nil && op.cte.def != nil && op.cte.def.stmt != nil {
-				return op.cte.def.stmt
-			}
-			return op.stmt
-		}
-		if source == 0 {
-			if ref := st.cteReference(); ref != nil && ref.def != nil && ref.def.stmt != nil {
-				return ref.def.stmt
-			}
-			if d := st.derived(); d != nil && d.stmt != nil {
-				return d.stmt
-			}
-		}
-		return nil
-	}
-
-	// Resolve bound CTE / derived-table sources without falling through to any
-	// shadowed catalog table of the same name.
-	type bindingTSEntry struct {
-		source int
-		cols   []sqlast.TimestampTypeKind
-	}
-	var bindingTSBuf [4]bindingTSEntry
-	bindingTS := bindingTSBuf[:0]
-	bindingCols := func(source int) (relationBinding, []sqlast.TimestampTypeKind, bool) {
-		if !s.hasRelationBinding() {
-			return relationBinding{}, nil, false
-		}
-		binding := s.relationBindingForSource(source)
-		if len(binding.names) == 0 {
-			return relationBinding{}, nil, false
-		}
-		for i := range bindingTS {
-			if bindingTS[i].source == source {
-				return binding, bindingTS[i].cols, true
-			}
-		}
-		var resolved []sqlast.TimestampTypeKind
-		if child := childStmtForSource(s, source); child != nil {
-			resolved = child.resolveTimestampKindsMemo(tableTimestampKind, memo)
-		}
-		if len(binding.schema) > 0 {
-			for i := range binding.schema {
-				if binding.schema[i].IsTimestamp {
-					k := binding.schema[i].TimestampKind
-					if k == sqlast.TimestampTypeNone {
-						k = sqlast.TimestampTypeWithTZ
-					}
-					if resolved == nil {
-						resolved = make([]sqlast.TimestampTypeKind, len(binding.schema))
-					} else if i >= len(resolved) {
-						grown := make([]sqlast.TimestampTypeKind, len(binding.schema))
-						copy(grown, resolved)
-						resolved = grown
-					} else if resolved[i] == sqlast.TimestampTypeNone {
-						cp := append([]sqlast.TimestampTypeKind(nil), resolved...)
-						resolved = cp
-					}
-					if i < len(resolved) {
-						resolved[i] = mergeTimestampTypeKind(resolved[i], k)
-					}
-				}
-			}
-		}
-		bindingTS = append(bindingTS, bindingTSEntry{source: source, cols: resolved})
-		return binding, resolved, true
-	}
-
-	var ptrBuf []byte
-	resolveDocFieldTS := func(child *Statement, path *sqlast.PathExpr) sqlast.TimestampTypeKind {
-		cur := child
-		for depth := 0; depth < 64 && cur != nil && cur.tree != nil; depth++ {
-			if len(cur.tree.Columns) != 1 {
-				return sqlast.TimestampTypeNone
-			}
-			col := &cur.tree.Columns[0]
-			if col.Scalar != nil || col.Window != nil || col.Agg != sqlast.AggNone || col.Path == nil || len(col.Path.Segments) != 0 {
-				return sqlast.TimestampTypeNone
-			}
-			srcIdx := col.Path.Source
-			if cur.hasRelationBinding() {
-				b := cur.relationBindingForSource(srcIdx)
-				if len(b.names) == 1 && (b.names[0] == "*" || b.names[0] == "$doc") {
-					cur = childStmtForSource(cur, srcIdx)
-					continue
-				}
-				return sqlast.TimestampTypeNone
-			}
-			if tableTimestampKind == nil || srcIdx < 0 || srcIdx >= len(cur.tree.From) {
-				return sqlast.TimestampTypeNone
-			}
-			ptrBuf = path.AppendPointer(ptrBuf[:0])
-			return tableTimestampKind(cur.tree.From[srcIdx].Name, string(ptrBuf))
-		}
-		return sqlast.TimestampTypeNone
-	}
-
-	isPathTS := func(path *sqlast.PathExpr) sqlast.TimestampTypeKind {
-		if path == nil || len(path.Segments) != 1 || path.Segments[0].IsIndex {
-			return sqlast.TimestampTypeNone
-		}
-		if binding, resolved, isBound := bindingCols(path.Source); isBound {
-			ordinal, err := s.resolveRelationColumnAt(path.Source, path.Segments[0].Key)
-			if err != nil {
-				return sqlast.TimestampTypeNone
-			}
-			localIdx := ordinal - binding.offset
-			if localIdx >= 0 && localIdx < len(resolved) && resolved[localIdx] != sqlast.TimestampTypeNone {
-				return resolved[localIdx]
-			}
-			if len(binding.names) == 1 && (binding.names[0] == "*" || binding.names[0] == "$doc") &&
-				path.Segments[0].Key != binding.names[0] {
-				if child := childStmtForSource(s, path.Source); child != nil {
-					return resolveDocFieldTS(child, path)
-				}
-			}
-			return sqlast.TimestampTypeNone
-		}
-		if tableTimestampKind == nil {
-			return sqlast.TimestampTypeNone
-		}
-		if path.Source < 0 || path.Source >= len(s.tree.From) {
-			return sqlast.TimestampTypeNone
-		}
-		tblName := s.tree.From[path.Source].Name
-		ptrBuf = path.AppendPointer(ptrBuf[:0])
-		return tableTimestampKind(tblName, string(ptrBuf))
-	}
-
-	var isExprTS func(expr *sqlast.ScalarExpr) sqlast.TimestampTypeKind
-	isExprTS = func(expr *sqlast.ScalarExpr) sqlast.TimestampTypeKind {
-		if expr == nil {
-			return sqlast.TimestampTypeNone
-		}
-		switch expr.Kind {
-		case sqlast.ScalarPath:
-			return isPathTS(expr.Path)
-		case sqlast.ScalarAggregate:
-			if expr.Agg == sqlast.AggMin || expr.Agg == sqlast.AggMax {
-				return isPathTS(expr.Path)
-			}
-			return sqlast.TimestampTypeNone
-		case sqlast.ScalarCast:
-			return expr.CastHint.TimestampTypeKind()
-		case sqlast.ScalarFunc:
-			if expr.Value.Text == "date_trunc" {
-				if len(expr.Whens) >= 2 {
-					if k := isExprTS(expr.Whens[1].Result); k != sqlast.TimestampTypeNone {
-						return k
-					}
-				}
-				return sqlast.TimestampTypeWithTZ
-			}
-			return timestampReturningFuncKind(expr.Value.Text)
-		case sqlast.ScalarBinary:
-			switch expr.Op {
-			case sqlast.ScalarAdd:
-				return mergeTimestampTypeKind(isExprTS(expr.Left), isExprTS(expr.Right))
-			case sqlast.ScalarSubtract:
-				leftKind := isExprTS(expr.Left)
-				if leftKind != sqlast.TimestampTypeNone && isExprTS(expr.Right) == sqlast.TimestampTypeNone {
-					return leftKind
-				}
-				return sqlast.TimestampTypeNone
-			case sqlast.ScalarCoalesce, sqlast.ScalarGreatest, sqlast.ScalarLeast, sqlast.ScalarNullIf:
-				return mergeTimestampTypeKind(isExprTS(expr.Left), isExprTS(expr.Right))
-			}
-		case sqlast.ScalarCase:
-			res := sqlast.TimestampTypeNone
-			for i := range expr.Whens {
-				res = mergeTimestampTypeKind(res, isExprTS(expr.Whens[i].Result))
-			}
-			return mergeTimestampTypeKind(res, isExprTS(expr.Else))
-		}
-		return sqlast.TimestampTypeNone
-	}
-
 	output := 0
 	for i := range s.tree.Columns {
 		if output >= len(schema) {
@@ -759,28 +772,22 @@ func (s *Statement) resolveTimestampKindsMemo(
 		}
 		col := &s.tree.Columns[i]
 		if col.Scalar != nil {
-			if k := isExprTS(col.Scalar); k != sqlast.TimestampTypeNone {
-				mark(output, k)
-			}
+			r.mark(output, r.exprKind(col.Scalar))
 			output++
 			continue
 		}
-		if col.Window != nil {
-			output++
-			continue
-		}
-		if col.Path == nil {
+		if col.Window != nil || col.Path == nil {
 			output++
 			continue
 		}
 		if len(col.Path.Segments) == 0 {
-			if binding, resolved, isBound := bindingCols(col.Path.Source); isBound {
+			if binding, resolved, isBound := r.bindingCols(col.Path.Source); isBound {
 				for ord := range binding.names {
 					if output >= len(schema) {
 						break
 					}
-					if ord < len(resolved) && resolved[ord] != sqlast.TimestampTypeNone {
-						mark(output, resolved[ord])
+					if ord < len(resolved) {
+						r.mark(output, resolved[ord])
 					}
 					output++
 				}
@@ -790,12 +797,10 @@ func (s *Statement) resolveTimestampKindsMemo(
 			continue
 		}
 		if col.Agg == sqlast.AggNone || col.Agg == sqlast.AggMin || col.Agg == sqlast.AggMax {
-			if k := isPathTS(col.Path); k != sqlast.TimestampTypeNone {
-				mark(output, k)
-			}
+			r.mark(output, r.pathKind(col.Path))
 		}
 		output++
 	}
-	(*memo)[memoIdx].cols = cols
-	return cols
+	(*memo)[memoIdx].cols = r.cols
+	return r.cols
 }

@@ -89,6 +89,9 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 				return "", false, err
 			}
 			if isDollar {
+				if end < 0 {
+					end = len(text)
+				}
 				s.Pos = end
 				expectTable = false
 				continue
@@ -186,7 +189,7 @@ func skipDollarQuotedCancelable(src string, start int, check func() error) (int,
 		return start, true, err
 	}
 	if n < 0 {
-		return len(src), true, nil
+		return -1, true, nil
 	}
 	return j + 1 + n + len(tag), true, nil
 }
