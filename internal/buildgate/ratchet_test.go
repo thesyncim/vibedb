@@ -20,8 +20,8 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted after adopting vibedb-ext v0.11.0 sqlscalar.
-	maxProdLibLOC = 475_395
+	// files. Ratcheted after removing obsolete sqlscalar eval workarounds.
+	maxProdLibLOC = 475_055
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).

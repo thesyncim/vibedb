@@ -636,3 +636,47 @@ func BenchmarkSQLScalarFilterAndArithmetic10k(b *testing.B) {
 		}
 	}
 }
+
+func TestSQLScalarStatementMultiConjunctWhereAndHaving(t *testing.T) {
+	segment := mustSegment(t,
+		`{"g":"a","x":10,"y":1}`,
+		`{"g":"a","x":20,"y":2}`,
+		`{"g":"a","x":30,"y":0}`, // fails second WHERE conjunct (x % 2 == 0 AND y + 1 > 1)
+		`{"g":"b","x":12,"y":3}`,
+		`{"g":"b","x":14,"y":4}`,
+		`{"g":"c","x":11,"y":5}`, // fails first WHERE conjunct (x % 2 == 0)
+		`{"g":"d","x":16,"y":2}`,
+	)
+	stmt, err := PrepareStatement(`
+		SELECT g, SUM(x) AS total
+		FROM docs
+		WHERE x % 2 = 0 AND y + 1 > 1 AND x + 0 >= 10
+		GROUP BY g
+		HAVING SUM(x) + 1 > 20
+		ORDER BY g`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exec Exec
+	cur, err := stmt.RunInto(&exec, FromSegment(segment), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][2]string{
+		{`"a"`, `30`},
+		{`"b"`, `26`},
+	}
+	for i, w := range want {
+		if !cur.Next() {
+			t.Fatalf("missing row %d", i)
+		}
+		for col := range w {
+			if got := string(cur.Cell(col).JSON()); got != w[col] {
+				t.Fatalf("row %d col %d = %s, want %s", i, col, got, w[col])
+			}
+		}
+	}
+	if cur.Next() {
+		t.Fatal("unexpected extra row")
+	}
+}

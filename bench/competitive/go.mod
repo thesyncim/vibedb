@@ -8,7 +8,7 @@ require (
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.9.5
 	github.com/thesyncim/vibedb v0.0.0
-	github.com/thesyncim/vibedb-ext v0.12.1
+	github.com/thesyncim/vibedb-ext v0.12.2
 	github.com/thesyncim/vibejson v0.12.0
 	github.com/thesyncim/vibekit v0.10.0
 	go.etcd.io/bbolt v1.5.0
@@ -49,7 +49,7 @@ require (
 	github.com/prometheus/procfs v0.9.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
-	github.com/thesyncim/vibecodec v0.13.0 // indirect
+	github.com/thesyncim/vibecodec v0.13.2 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
 	github.com/thesyncim/vibeexpr v0.5.0 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect

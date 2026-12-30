@@ -52,28 +52,13 @@ func (v *compactStreamView) projectionValueLen(row int) (length, peak int, ok bo
 	return compactprimary.ProjectionValueLen(&cs, row)
 }
 
-// compactProjectionFieldAt delegates to compactprimary.ProjectionFieldAt and
-// promotes fixed-width bare PrefixInt/RankAffine integers whose exact digit
-// count matches the declared width (vibecodec v0.13.0 only promotes value==0
-// when the fixed-width flag is set).
+// compactProjectionFieldAt delegates directly to compactprimary.ProjectionFieldAt.
 func compactProjectionFieldAt(
 	v *compactstream.View,
 	row int, valueScratch []byte,
 	field *UnifiedProjectionField, state *compactProjectionSequentialState,
 ) (scratch []byte, ok bool) {
-	out, ok := compactprimary.ProjectionFieldAt(v, row, valueScratch, field, state)
-	if ok && field.Kind == UnifiedProjectionFieldJSON &&
-		(v.Kind() == compactstream.KindPrefixInt || v.Kind() == compactstream.KindRankAffine) &&
-		len(v.Data()) >= 2 && v.Data()[0]&1 != 0 && len(field.JSON) == int(v.Data()[1]) {
-		if integer, canonical := CanonicalIntValue(field.JSON); canonical {
-			*field = UnifiedProjectionField{
-				Integer: integer,
-				Kind:    UnifiedProjectionFieldInteger,
-			}
-			return valueScratch, true
-		}
-	}
-	return out, ok
+	return compactprimary.ProjectionFieldAt(v, row, valueScratch, field, state)
 }
 
 // projectionFieldAt resolves one selected stream row via compactProjectionFieldAt.

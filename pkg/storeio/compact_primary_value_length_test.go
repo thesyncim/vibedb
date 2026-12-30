@@ -22,6 +22,9 @@ func TestCompactPrimaryValueLengthMatchesAppendValue(t *testing.T) {
 		"rank-affine": func(row int) string {
 			return fmt.Sprintf(`{"id":%d}`, 1000+3*row)
 		},
+		"delta-integers": func(row int) string {
+			return fmt.Sprintf(`{"id":%d,"ts":%d}`, 10000+row*row, 1700000000+row*13+(row%7)*1000)
+		},
 		"irregular-numbers": func(row int) string {
 			return fmt.Sprintf(`{"n":%d,"f":%d.%d,"neg":%d}`, row*row*7919%100003, row, row%10, -row)
 		},
