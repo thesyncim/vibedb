@@ -64,6 +64,8 @@ type joinExecScratch struct {
 	freq          joinFreqTable
 	freqView      columnbatch.DictFreqView
 	freqSel       []uint32
+	freqNullWords []uint64
+	freqNullSel   []uint32
 
 	rowCells  []Cell
 	rowSlices [][]Cell
@@ -86,6 +88,7 @@ type joinExecScratch struct {
 	i64ProbeOut   []uint32
 	probeDict     columnbatch.DictLikeView
 	probeCodeFreq []uint64
+	probeFreqView columnbatch.DictFreqView
 	pairs         uint64
 	freqFastPath  uint64
 }
@@ -263,10 +266,11 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	sc.cSc.stripeValidations = 0
 	sc.cSc.stripeValidationBytes = 0
 
-	// Eligible ungrouped COUNT(*) inner equi-JOIN builds selected key frequencies
-	// once and emits zero pairs.
+	// Eligible inner equi-JOINs (ungrouped COUNT(*), single-column COUNT(col),
+	// or grouped on the join key with COUNT(*)/COUNT(key)) build selected key
+	// frequencies once and emit zero pairs.
 	usedFreq := false
-	if spec.JoinMode == columnbatch.JoinInner && join.countOnly {
+	if spec.JoinMode == columnbatch.JoinInner && join.freqEligible {
 		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
 		if ferr != nil {
 			return joinFailure(ferr)
@@ -298,9 +302,12 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	join.prepareWorkers(sc)
 	var stats CompressedExecStats
 	var err error
-	if usedFreq {
+	switch {
+	case usedFreq && join.freqGrouped:
+		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqGrouped)
+	case usedFreq:
 		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreq)
-	} else {
+	default:
 		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
 	}
 	if err != nil {
@@ -361,7 +368,16 @@ type compressedJoin struct {
 	outSlots        []int
 	aggregate       bool
 	countOnly       bool
+	freqEligible    bool
+	freqGrouped     bool
+	hasFreqCountCol bool
+	freqCountSide   uint8
+	freqCountCol    int
 	directPublished bool
+}
+
+func (j *compressedJoin) isJoinKeyCol(side uint8, col int) bool {
+	return (side == 0 && col == j.spec.FactCol) || (side == 1 && col == j.spec.DimCol)
 }
 
 func (j *compressedJoin) planColumns() {
@@ -370,12 +386,19 @@ func (j *compressedJoin) planColumns() {
 	sc.factCols = sc.factCols[:0]
 	j.aggregate = spec.Grouped
 	j.countOnly = !spec.Grouped
+	j.freqEligible = false
+	j.freqGrouped = false
+	j.hasFreqCountCol = false
 	j.groupSlot = -1
 	if spec.Grouped {
 		j.groupSlot = j.addColumn(spec.GroupSide, spec.GroupCol)
 	}
 	sc.outSlots = resize(sc.outSlots, len(spec.Outputs))
 	j.outSlots = sc.outSlots
+	hasStarOrKeyCount := false
+	hasNonKeyCount := false
+	allFreqKinds := true
+	mixedCountCol := false
 	for i, out := range spec.Outputs {
 		j.aggregate = j.aggregate || out.Kind != JoinOutputGroupKey
 		if out.Kind != JoinOutputCountStar {
@@ -383,6 +406,43 @@ func (j *compressedJoin) planColumns() {
 			j.outSlots[i] = j.addColumn(out.Side, out.Col)
 		} else {
 			j.outSlots[i] = -1
+		}
+		switch out.Kind {
+		case JoinOutputGroupKey:
+			if !spec.Grouped || !j.isJoinKeyCol(out.Side, out.Col) {
+				allFreqKinds = false
+			}
+		case JoinOutputCountStar:
+			hasStarOrKeyCount = true
+		case JoinOutputCountCol:
+			if j.isJoinKeyCol(out.Side, out.Col) {
+				hasStarOrKeyCount = true
+			} else if spec.Grouped {
+				allFreqKinds = false
+			} else {
+				if !hasNonKeyCount {
+					hasNonKeyCount = true
+					j.freqCountSide = out.Side
+					j.freqCountCol = out.Col
+				} else if j.freqCountSide != out.Side || j.freqCountCol != out.Col {
+					mixedCountCol = true
+				}
+			}
+		default:
+			allFreqKinds = false
+		}
+	}
+	if allFreqKinds {
+		if spec.Grouped {
+			if j.isJoinKeyCol(spec.GroupSide, spec.GroupCol) && hasStarOrKeyCount {
+				j.freqEligible = true
+				j.freqGrouped = true
+			}
+		} else if !hasNonKeyCount {
+			j.freqEligible = hasStarOrKeyCount
+		} else if !hasStarOrKeyCount && !mixedCountCol {
+			j.freqEligible = true
+			j.hasFreqCountCol = true
 		}
 	}
 	for i := range spec.DimPreds {

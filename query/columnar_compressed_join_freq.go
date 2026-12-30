@@ -167,6 +167,95 @@ func (t *joinFreqTable) lookupBytes(key []byte, h uint64) uint64 {
 	}
 }
 
+func filterNonNullFreqRows(
+	vs *columnbatch.VerifiedStripe,
+	col int,
+	rows int,
+	sel []uint32,
+	hasSel bool,
+	sc *CompressedExecScratch,
+	nullWordsBuf *[]uint64,
+	nullSelBuf *[]uint32,
+) (outSel []uint32, outHasSel, allSkipped, ok bool, err error) {
+	_, _, hasNulls, allNull, _, layoutOK := vs.ColLayout(col)
+	if !layoutOK {
+		return nil, false, false, false, nil
+	}
+	if allNull {
+		return nil, true, true, true, nil
+	}
+	if !hasNulls {
+		return sel, hasSel, false, true, nil
+	}
+	// Avoid value decoding on FOR/ALP/DoD columns by inspecting only null words.
+	var nullData []byte
+	haveNullData := false
+	if fv, fok := vs.RawFORCol(col); fok && fv.HasNulls {
+		nullData, haveNullData = fv.NullData, true
+	} else if av, aok := vs.RawALPCol(col); aok && av.HasNulls {
+		nullData, haveNullData = av.NullData, true
+	}
+	filtered := (*nullSelBuf)[:0]
+	if haveNullData {
+		nw := columnbatch.DecodeNullWordsInto(*nullWordsBuf, nullData, rows)
+		*nullWordsBuf = nw
+		if len(nw) < columnbatch.NullWords(rows) {
+			return nil, false, false, false, columnbatch.ErrCorruptStream
+		}
+		if hasSel {
+			for _, r := range sel {
+				ri := int(r)
+				if ri < rows && (nw[ri>>6]>>(uint(ri)&63))&1 == 0 {
+					filtered = append(filtered, r)
+				}
+			}
+		} else {
+			for r := range rows {
+				if (nw[r>>6]>>(uint(r)&63))&1 == 0 {
+					filtered = append(filtered, uint32(r))
+				}
+			}
+		}
+		*nullSelBuf = filtered
+		return filtered, true, len(filtered) == 0, true, nil
+	}
+	batch := sc.ensureDecodeBatch()
+	var singleCol [1]int
+	singleCol[0] = col
+	if !hasSel {
+		for start := 0; start < rows; start += columnbatch.MaxBatchRows {
+			n := min(columnbatch.MaxBatchRows, rows-start)
+			if derr := vs.DecodeWideChunkWithScratchInto(batch, start, n, singleCol[:], &sc.opScratch); derr != nil {
+				return nil, false, false, false, derr
+			}
+			c := &batch.Cols[0]
+			for local := range n {
+				if !c.IsNull(local) {
+					filtered = append(filtered, uint32(start+local))
+				}
+			}
+		}
+	} else {
+		si := 0
+		for si < len(sel) {
+			chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
+			chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, rows)
+			if derr := vs.DecodeWideChunkWithScratchInto(batch, chunkStart, chunkEnd-chunkStart, singleCol[:], &sc.opScratch); derr != nil {
+				return nil, false, false, false, derr
+			}
+			c := &batch.Cols[0]
+			for si < len(sel) && int(sel[si]) < chunkEnd {
+				if !c.IsNull(int(sel[si]) - chunkStart) {
+					filtered = append(filtered, sel[si])
+				}
+				si++
+			}
+		}
+	}
+	*nullSelBuf = filtered
+	return filtered, true, len(filtered) == 0, true, nil
+}
+
 func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled bool, err error) {
 	dim := j.coord
 	dim.freq.reset()
@@ -240,6 +329,20 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 				sel = filtered
 				hasSel = true
 			}
+			if j.hasFreqCountCol && j.freqCountSide == 1 {
+				var skipAll, okNull bool
+				sel, hasSel, skipAll, okNull, merr = filterNonNullFreqRows(vs, j.freqCountCol, v.Rows(), sel, hasSel, sc, &dim.freqNullWords, &dim.freqNullSel)
+				if merr != nil {
+					return merr
+				}
+				if !okNull {
+					declined = true
+					return errColumnarNeedFallback
+				}
+				if skipAll {
+					return nil
+				}
+			}
 			ok, ferr := vs.AccumulateDictCodeFreq(j.spec.DimCol, sel, hasSel, &dim.freqView, &sc.opScratch)
 			if ferr != nil {
 				return ferr
@@ -302,6 +405,20 @@ func (j *compressedJoin) probeFreq(worker int, rows int, vs *columnbatch.Verifie
 	if freq.keyCount() == 0 {
 		return nil
 	}
+	if j.hasFreqCountCol && j.freqCountSide == 0 {
+		var skipAll, okNull bool
+		var ferr error
+		sel, hasSel, skipAll, okNull, ferr = filterNonNullFreqRows(vs, j.freqCountCol, rows, sel, hasSel, sc, &w.freqNullWords, &w.freqNullSel)
+		if ferr != nil {
+			return ferr
+		}
+		if !okNull {
+			return errColumnarNeedFallback
+		}
+		if skipAll {
+			return nil
+		}
+	}
 	ok, err := vs.OpenDictLikeView(j.spec.FactCol, &w.probeDict, &sc.opScratch)
 	if err != nil {
 		return err
@@ -340,6 +457,83 @@ func (j *compressedJoin) probeFreq(worker int, rows int, vs *columnbatch.Verifie
 			return errColumnarNeedFallback
 		}
 		w.single[k].count += int64(stripeTotal)
+	}
+	w.freqFastPath++
+	return nil
+}
+
+func (j *compressedJoin) probeFreqGrouped(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	if err := j.cancel.err(); err != nil {
+		return err
+	}
+	if len(residual) > 0 {
+		return errColumnarNeedFallback
+	}
+	if rows == 0 || (hasSel && len(sel) == 0) {
+		return nil
+	}
+	sc := j.workers[worker]
+	w := &sc.join
+	freq := &j.coord.freq
+	if freq.keyCount() == 0 {
+		return nil
+	}
+	ok, err := vs.AccumulateDictCodeFreq(j.spec.FactCol, sel, hasSel, &w.probeFreqView, &sc.opScratch)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errColumnarNeedFallback
+	}
+	if len(w.probeFreqView.Touched) == 0 {
+		return nil
+	}
+	if w.probeFreqView.ColType != freq.colType || w.probeFreqView.Scale != freq.scale {
+		return errColumnarNeedFallback
+	}
+	isBytes := freq.colType == columnbatch.TypeBytes
+	for _, code := range w.probeFreqView.Touched {
+		var bf uint64
+		if isBytes {
+			bf = freq.lookupBytes(w.probeFreqView.BytesAt(code), w.probeFreqView.HashAt(code))
+		} else {
+			bf = freq.lookupI64(w.probeFreqView.Int64At(code), w.probeFreqView.HashAt(code))
+		}
+		if bf == 0 {
+			continue
+		}
+		hi, lo := bits.Mul64(bf, w.probeFreqView.Counts[code])
+		if hi != 0 || lo > math.MaxInt64 {
+			return errColumnarNeedFallback
+		}
+		origArena := len(w.arena)
+		var kv columnarGroupKeyVal
+		kv.typ = freq.colType
+		kv.scale = freq.scale
+		if isBytes {
+			kb := w.probeFreqView.BytesAt(code)
+			kv.strOff = origArena
+			kv.strLen = len(kb)
+			w.arena = append(w.arena, kb...)
+		} else {
+			kv.i64 = w.probeFreqView.Int64At(code)
+		}
+		h := hashJoinKeyVal(kv, w.arena)
+		gIdx, inserted := joinFindOrInsertGroup(&w.groups, &w.groupAggs, &w.groupTab, w.arena, nil, w.arena, kv, h, j.spec.Outputs)
+		if !inserted && isBytes {
+			w.arena = w.arena[:origArena]
+		}
+		aggs := w.groupAggs[w.groups[gIdx].aggStart:]
+		add := int64(lo)
+		for k, out := range j.spec.Outputs {
+			if out.Kind == JoinOutputGroupKey {
+				continue
+			}
+			if _, okAdd := checkedAddInt64(aggs[k].count, add); !okAdd {
+				return errColumnarNeedFallback
+			}
+			aggs[k].count += add
+		}
 	}
 	w.freqFastPath++
 	return nil
