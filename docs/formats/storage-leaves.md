@@ -69,7 +69,8 @@ standalone packages.
 | `VFD1` / `VFC1` | `0x31444656` / `0x31434656` | Shared-`TableDict` FSST column | **Live** — embedded in `VCS1` leaves |
 | `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal | **Live** — embedded in `VS`, `VRS1` |
 | `VRA1` | `0x31415256` | 8-way interleaved rANS byte codec | **Live** — embedded in `CTR1`, `XCR1` |
-| `BWV1` | `0x31565742` | MSB-first ByteSlice integer banks | **Live (optional/codec)** — `internal/storeio` |
+| `BWV1` | `0x31565742` | MSB-first ByteSlice integer banks | **Live (optional/codec)** — `pkg/storeio` |
+| `BSL1` | `0x314c5342` | Vertical LSB-first bit-sliced integer planes (`BitSliceColumn`) | **Live (optional/codec)** — `pkg/storeio`, `vibecodec/bwv1` |
 | `UCT1` | `0x31544355` | MDL-racing container (`CTR1`/`XCR1`/Raw) | **Live** — `PAX1`, `internal/colwire`, `internal/replicatedstate`, `shardservice`, `sql/driver/memory_fast_exec.go` |
 | `CTR1` | `0x31525443` | Unified MDL columnar tree frame | **Live** — backend inside `UCT1` (`internal/codec`) |
 | `XCR1` | `0x31524358` | FD-quotient + conditional `VRA1` codec | **Live** — backend inside `UCT1` (`internal/codec`) |

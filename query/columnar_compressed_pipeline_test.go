@@ -1980,3 +1980,147 @@ func BenchmarkWave4Phase2(b *testing.B) {
 		}
 	})
 }
+
+func TestCompressedExecutionWarmZeroAllocs(t *testing.T) {
+	rleSnap, closeRLE := makeRLEIntSalesSnap(t, "zalloc_rle", 16384)
+	defer closeRLE()
+	rleSchema := &ColumnarSchema{
+		Columns: []string{"region", "cents"},
+		Types:   []columnbatch.ColType{columnbatch.TypeBytes, columnbatch.TypeInt64},
+	}
+	sales, _ := makePipelineSalesData(16384, false)
+	salesSnap, closeSales := makePipelineSalesSnap(t, "zalloc_sales", sales)
+	defer closeSales()
+	salesSchema := &ColumnarSchema{
+		Columns: []string{"sku", "region", "status", "active", "cents", "score"},
+		Types:   []columnbatch.ColType{columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBool, columnbatch.TypeInt64, columnbatch.TypeFloat64},
+	}
+	dodSnap, _, _, closeDoD := makeDoDAndALPSnap(t, "zalloc_dod", 16384, false)
+	defer closeDoD()
+	dodSchema := &ColumnarSchema{
+		Columns: []string{"ts", "lat", "grp"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBytes},
+	}
+	tkSnap, tkSchema, _, closeTK := makeTopKTestSnap(t, "zalloc_tk", 16384)
+	defer closeTK()
+
+	cases := []struct {
+		name   string
+		snap   *durable.Snapshot
+		schema *ColumnarSchema
+		sql    string
+	}{
+		{"RLE_ScalarAgg", rleSnap, rleSchema, `SELECT COUNT(*), SUM(cents), MIN(cents), MAX(cents) FROM sales`},
+		{"RLE_FusedGroupBy", rleSnap, rleSchema, `SELECT region, COUNT(*), SUM(cents), MIN(cents), MAX(cents) FROM sales GROUP BY region`},
+		{"Dict_DeltaFOR_FusedGroupBy", salesSnap, salesSchema, `SELECT region, COUNT(*), SUM(cents), MIN(cents), MAX(cents) FROM sales GROUP BY region`},
+		{"DoD_HeaderOnly", dodSnap, dodSchema, `SELECT COUNT(ts), MIN(ts), MAX(ts) FROM t`},
+		{"Filter_IsNotNull_NotIn_Ne", salesSnap, salesSchema, `SELECT COUNT(*) FROM sales WHERE sku IS NOT NULL AND status NOT IN ('pending', 'refunded') AND region != 'ap-south'`},
+		{"TopK_Filtered_DeltaFOR", tkSnap, tkSchema, `SELECT id, score_for, payload FROM t WHERE status = 'paid' ORDER BY score_for DESC LIMIT 10`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := PrepareStatement(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ex Exec
+			defer ex.Release()
+			ex.Options.Workers = 1
+			// Warmup.
+			cur, err := q.RunInto(&ex, FromFileColumnar(tc.snap, tc.schema), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for cur.Next() {
+			}
+			cs := ex.ColumnarCompressedStats()
+			if cs.FullColumnsDecoded != 0 {
+				t.Fatalf("expected FullColumnsDecoded==0, got %+v", cs)
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				c, rerr := q.RunInto(&ex, FromFileColumnar(tc.snap, tc.schema), nil)
+				if rerr != nil {
+					t.Fatal(rerr)
+				}
+				for c.Next() {
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s allocated %.2f allocs/op warm (want 0)", tc.name, allocs)
+			}
+		})
+	}
+}
+
+func BenchmarkEncodedGroupByFused(b *testing.B) {
+	var tb testing.T
+	sales, _ := makePipelineSalesData(16384, false)
+	salesSnap, closeSales := makePipelineSalesSnap(&tb, "begrp_fused", sales)
+	defer closeSales()
+	schema := &ColumnarSchema{
+		Columns: []string{"sku", "region", "status", "active", "cents", "score"},
+		Types:   []columnbatch.ColType{columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBool, columnbatch.TypeInt64, columnbatch.TypeFloat64},
+	}
+	b.Run("DictRegion_DeltaFOR_MultiAgg_16384", func(b *testing.B) {
+		q, err := PrepareStatement(`SELECT region, COUNT(*), SUM(cents), MIN(cents), MAX(cents) FROM sales GROUP BY region`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Options.Workers = 1
+		if _, err := q.RunInto(&ex, FromFileColumnar(salesSnap, schema), nil); err != nil {
+			b.Fatal(err)
+		}
+		if cs := ex.ColumnarCompressedStats(); cs.DirectEncodedAggStripes == 0 || cs.FullColumnsDecoded != 0 {
+			b.Fatalf("expected fused dict group by, got %+v", cs)
+		}
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			cur, err := q.RunInto(&ex, FromFileColumnar(salesSnap, schema), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for cur.Next() {
+			}
+		}
+	})
+
+	// Non-null dense EncDict x EncDeltaFOR exercising fusedGroupDenseDictFOR end-to-end.
+	denseSales, _ := makePipelineSalesData(16384, false)
+	for i := range denseSales {
+		denseSales[i].regionNull = false
+		denseSales[i].centsNull = false
+		denseSales[i].region = []string{"eu-west", "eu-central", "us-east", "ap-south"}[int((uint64(i)*2654435761)%4)]
+		denseSales[i].cents = 100 + int64((uint64(i)*2654435761)%500)
+	}
+	denseSnap, closeDense := makePipelineSalesSnap(&tb, "begrp_fused_dense", denseSales)
+	defer closeDense()
+	b.Run("DictRegion_DeltaFOR_Dense_MultiAgg_16384", func(b *testing.B) {
+		q, err := PrepareStatement(`SELECT region, COUNT(*), SUM(cents), MIN(cents), MAX(cents) FROM sales GROUP BY region`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Options.Workers = 1
+		if _, err := q.RunInto(&ex, FromFileColumnar(denseSnap, schema), nil); err != nil {
+			b.Fatal(err)
+		}
+		if cs := ex.ColumnarCompressedStats(); cs.DirectEncodedAggStripes == 0 || cs.FullColumnsDecoded != 0 {
+			b.Fatalf("expected fused dict dense group by, got %+v", cs)
+		}
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			cur, err := q.RunInto(&ex, FromFileColumnar(denseSnap, schema), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for cur.Next() {
+			}
+		}
+	})
+}

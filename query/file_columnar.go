@@ -81,6 +81,9 @@ type fileColumnarWorker struct {
 	grpMeasureNulls         []uint8
 	grpMeasureCodes         []uint32
 	dictGroupAggs           []columnbatch.DictGroupAgg
+	fusedGroupSlots         []columnbatch.FusedWeightedGroupSlot
+	fusedGroupTouched       []uint32
+	topKStripeWinners       []uint32
 }
 
 func (w *fileColumnarWorker) hasJITUnsupported(sig uint64) bool {
@@ -116,6 +119,9 @@ func (w *fileColumnarWorker) release() {
 	w.sel16Buf = nil
 	w.fallbackSeg.Reset()
 	w.rowJSON = nil
+	w.fusedGroupSlots = nil
+	w.fusedGroupTouched = nil
+	w.topKStripeWinners = nil
 }
 
 // fileColumnarScratch owns reusable buffers for direct "VCSB" columnar scans,
@@ -138,7 +144,13 @@ type fileColumnarScratch struct {
 	workers         []fileColumnarWorker
 	cSc             CompressedExecScratch
 	cPreds          []CompressedPredicate
+	cPredBytesIn    [][]byte
+	cPredI64In      []int64
 	cWorkerScs      []*CompressedExecScratch
+	singleRowCtx    singleRowAggScanCtx
+	groupedCtx      groupedAggScanCtx
+	topNCtx         topNScanCtx
+	projCtx         projectionScanCtx
 	singleSnap      [1]*durable.Snapshot
 	singleSnapWide  bool
 	sel16Buf        []uint16
@@ -183,7 +195,13 @@ func (s *fileColumnarScratch) release() {
 	s.workers = nil
 	s.cSc.Release()
 	s.cPreds = nil
+	s.cPredBytesIn = nil
+	s.cPredI64In = nil
 	s.cWorkerScs = nil
+	s.singleRowCtx = singleRowAggScanCtx{}
+	s.groupedCtx = groupedAggScanCtx{}
+	s.topNCtx = topNScanCtx{}
+	s.projCtx = projectionScanCtx{}
 	s.singleSnap[0] = nil
 	s.sel16Buf = nil
 	s.strSelIdx, s.topKIdx, s.topKI64, s.topKF64 = nil, nil, nil, nil

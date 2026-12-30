@@ -262,6 +262,64 @@ func (p *plan) tryEvalCompressedEncodedDictGroupAgg(
 		}
 	}
 
+	// Check if all non-group aggregate columns reference zero or one
+	// TypeInt64 physical measure column for the fused kernel.
+	fusedValPhys := -1
+	fusedEligible := true
+	wantSum, wantMinMax, wantValCount := false, false, false
+	for _, pc := range p.columns {
+		switch pc.agg {
+		case aggNone:
+		case aggCount:
+			if pc.value >= 0 {
+				phys := projCols[sc.valToBatch[pc.value]]
+				if vs.ColType(phys) != columnbatch.TypeInt64 {
+					fusedEligible = false
+					break
+				}
+				if fusedValPhys < 0 {
+					fusedValPhys = phys
+				} else if fusedValPhys != phys {
+					fusedEligible = false
+					break
+				}
+				wantValCount = true
+			}
+		case aggSum, aggAvg, aggMin, aggMax:
+			phys := projCols[sc.numToBatch[pc.num]]
+			if vs.ColType(phys) != columnbatch.TypeInt64 {
+				fusedEligible = false
+				break
+			}
+			if fusedValPhys < 0 {
+				fusedValPhys = phys
+			} else if fusedValPhys != phys {
+				fusedEligible = false
+				break
+			}
+			switch pc.agg {
+			case aggSum, aggAvg:
+				wantSum = true
+				wantValCount = true
+			case aggMin, aggMax:
+				wantMinMax = true
+			}
+		default:
+			fusedEligible = false
+		}
+		if !fusedEligible {
+			break
+		}
+	}
+	if fusedEligible {
+		if handled, err := p.tryFusedEncodedDictGroupAggInt64(
+			vs, grpPhys, fusedValPhys, sel, hasSel,
+			wantSum, wantMinMax, wantValCount, ww,
+		); handled || err != nil {
+			return handled, err
+		}
+	}
+
 	if nAggs == 1 && len(p.columns) <= 2 {
 		if handled, err := p.trySingleEncodedDictGroupAgg(sc, vs, grpPhys, singleAggIdx, projCols, sel, hasSel, ww); handled || err != nil {
 			return handled, err
@@ -269,6 +327,98 @@ func (p *plan) tryEvalCompressedEncodedDictGroupAgg(
 	}
 
 	return p.tryMultiEncodedDictGroupAgg(sc, vs, grpPhys, blockRows, projCols, sel, hasSel, ww)
+}
+
+func (p *plan) tryFusedEncodedDictGroupAggInt64(
+	vs *columnbatch.VerifiedStripe,
+	grpPhys int,
+	valPhys int,
+	sel []uint32,
+	hasSel bool,
+	wantSum, wantMinMax, wantValCount bool,
+	ww *fileColumnarWorker,
+) (bool, error) {
+	slots, touched, gView, hasNullGroup, nullSlot, unpacked, overflow, ok, err := vs.FusedEncodedDictGroupAggInt64(
+		grpPhys, valPhys, sel, hasSel,
+		wantSum, wantMinMax, wantValCount,
+		ww.fusedGroupSlots, ww.fusedGroupTouched, &ww.cSc.opScratch,
+	)
+	ww.fusedGroupSlots = slots
+	ww.fusedGroupTouched = touched
+	if err != nil {
+		return false, err
+	}
+	if !ok || overflow {
+		return false, nil
+	}
+	if len(touched) > 0 && gView.ColType != columnbatch.TypeBytes && gView.ColType != columnbatch.TypeInt64 && gView.ColType != columnbatch.TypeDecimal {
+		return false, nil
+	}
+	var valType columnbatch.ColType
+	if valPhys >= 0 {
+		valType = vs.ColType(valPhys)
+	}
+	isBytes := gView.ColType == columnbatch.TypeBytes
+	for _, sl := range touched {
+		fs := slots[sl]
+		if fs.RowCount == 0 {
+			continue
+		}
+		if fs.RowCount > math.MaxInt64 || fs.ValCount > math.MaxInt64 {
+			return false, errColumnarNeedFallback
+		}
+		var kv columnarGroupKeyVal
+		var raw []byte
+		kv.typ = gView.ColType
+		kv.scale = gView.Scale
+		if hasNullGroup && sl == nullSlot {
+			kv.isNull = true
+		} else if isBytes {
+			raw = gView.BytesAt(sl)
+		} else {
+			kv.i64 = gView.Int64At(sl)
+		}
+		gIdx, gOK := ww.groups.findOrInsertEncodedKey(kv, raw, p.columns)
+		if !gOK {
+			return false, errColumnarNeedFallback
+		}
+		dst := ww.groups.aggs[ww.groups.entries[gIdx].aggStart:]
+		for ci, pc := range p.columns {
+			if pc.agg == aggNone {
+				continue
+			}
+			var src columnarAggState
+			src.reset(pc.agg)
+			switch pc.agg {
+			case aggCount:
+				if pc.value < 0 {
+					src.count = int64(fs.RowCount)
+				} else {
+					src.count = int64(fs.ValCount)
+				}
+			case aggSum, aggAvg:
+				src.colType = valType
+				src.count = int64(fs.ValCount)
+				src.sumI64 = fs.Sum
+			case aggMin, aggMax:
+				src.colType = valType
+				if fs.HasVal {
+					src.count = 1
+					src.hasExtreme = true
+					src.minI64 = fs.Min
+					src.maxI64 = fs.Max
+				}
+			}
+			if !dst[ci].merge(&src) {
+				return false, errColumnarNeedFallback
+			}
+		}
+	}
+	ww.dictEntriesEval += uint64(gView.DictCount())
+	ww.numericUnpacked += unpacked
+	ww.directEncodedAggStripes++
+	ww.batches++
+	return true, nil
 }
 
 func (p *plan) trySingleEncodedDictGroupAgg(
