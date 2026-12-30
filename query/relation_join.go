@@ -253,6 +253,7 @@ type relationJoinOperand struct {
 	physical   bool
 	batched    bool // the table arrives as columns
 	captureKey bool
+	dimValid   bool
 	names      []string
 	offset     int
 	columns    int
@@ -270,7 +271,6 @@ type relationJoinOperand struct {
 	dimChunk *store.Chunk
 	dimGen   uint64
 	dimLen   int
-	dimValid bool
 }
 
 type relationJoinSource struct {

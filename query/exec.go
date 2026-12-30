@@ -474,7 +474,6 @@ func FromFileDatabase(catalog durable.DatabaseSnapshot, collection string) Sourc
 // snapshot are copied into Result-owned storage instead, because the page
 // frames they were read from may be evicted as soon as the snapshot is closed.
 type Exec struct {
-	deferDistinctOrder bool
 	// Result is the execution destination. RunInto overwrites it while keeping
 	// its column and cell capacity.
 	Result Result
@@ -514,7 +513,8 @@ type Exec struct {
 
 	// pointMatchesBound reports that this execution bound its ==> slots for
 	// a primary-key point source against the table's durable snapshot.
-	pointMatchesBound bool
+	pointMatchesBound  bool
+	deferDistinctOrder bool
 	// pointOverlay is the transaction overlay a point source's ==> slots
 	// parse against beside the snapshot, for one execution only.
 	pointOverlay FileOverlay
