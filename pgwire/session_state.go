@@ -293,8 +293,8 @@ type sessionNotifications struct {
 	txPendingNotifies  []queuedNotify
 	txPendingListens   []txListenOp
 	txNotifySavepoints []txNotifySavepoint
-	notifyPending      atomic.Bool
 	notifyID           atomic.Uint64
+	notifyPending      atomic.Bool
 	notifyWaiting      bool
 	notifyWoken        bool
 	notifyClosed       bool

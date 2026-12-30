@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/reactor"
 )
 
 // The listener, its configuration, and the registry a cancel request looks a
@@ -1112,3 +1113,10 @@ func deadline(conn net.Conn, set func(time.Time) error, d time.Duration) {
 	}
 	_ = set(time.Now().Add(d))
 }
+
+const (
+	defaultReactorRingCap     = 4 << 10
+	maxRetainedReactorRingCap = 8 << 10
+)
+
+type reactorRing = reactor.Ring

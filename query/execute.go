@@ -55,10 +55,10 @@ type Workspace struct {
 	storeMaskUsed      int
 	storeIndexProbes   int
 	storeCoveredEqCols []string
-	storeTopLevelAnd   bool
 	storeRows          []store.Location
 	storeIndexes       []store.IndexInfo
 	emptyStoreMask     [1]store.Mask
+	storeTopLevelAnd   bool
 	// needleScratch backs every AppendIndexMasks/AppendIndexCandidateMasks
 	// call the generic candidate planner (candidates_mask.go) makes: passing
 	// an already-existing, reused slice instead of building one from scalars

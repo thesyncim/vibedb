@@ -62,14 +62,14 @@ type portal struct {
 	// session-wide portal bound.
 	retainedBytes int
 
-	// state tracks the portal's explicit execution lifecycle; row is the next
-	// row ordinal sent.
-	state         portalState
-	rowsVerified  bool
+	// row is the next row ordinal sent.
 	row           int
 	execStart     time.Time
 	runtime       BackendRows
 	discoveryRows *fixedResult
+	// state tracks the portal's explicit execution lifecycle.
+	state        portalState
+	rowsVerified bool
 }
 
 // boundValueSlot has one stable address for every scalar representation the

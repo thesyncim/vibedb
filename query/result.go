@@ -49,9 +49,8 @@ type Result struct {
 	// A statement without nested state uses rootIntermediateLimit directly and
 	// leaves rootIntermediate nil. rootIntermediateActive distinguishes that
 	// direct mode from an ordinary Result's zero value.
-	rootIntermediate       *intermediateBudget
-	rootIntermediateLimit  int64
-	rootIntermediateActive bool
+	rootIntermediate      *intermediateBudget
+	rootIntermediateLimit int64
 
 	// node charges resultBytesUsed to the statement's node reservation.
 	node ownedNodeAccount
@@ -62,9 +61,8 @@ type Result struct {
 	// directly without re-tokenizing text or refreshing score stats.
 	// tinSkipOffset records leading OFFSET rows already skipped by the
 	// durable Top-K fast path before row hydration.
-	tinScores       []float64
-	tinScoresActive bool
-	tinSkipOffset   int
+	tinScores     []float64
+	tinSkipOffset int
 
 	// borrowed keeps reachable the heap tables whose bytes the cells borrow.
 	// A heap snapshot's documents can live in anonymous mappings that its
@@ -73,6 +71,9 @@ type Result struct {
 	// the result itself holds the owner for exactly as long as its cells are
 	// valid: until the next execution into it, or Release.
 	borrowed resultBorrow
+
+	rootIntermediateActive bool
+	tinScoresActive        bool
 }
 
 // resultBorrow is the part of a Source that result cells may point into.

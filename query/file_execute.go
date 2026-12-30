@@ -246,15 +246,15 @@ type fileWorkspace struct {
 	tokenFilterNeedle   []byte
 	orderedFilter       *durable.IntegerOrderFilter
 	orderedFilterPath   string
-	orderedFilterOp     durable.IntegerOrder
 	orderedFilterNeedle int64
 	intervalFilter      *durable.IntegerIntervalFilter
 	intervalFilterPath  string
 	intervalLower       int64
 	intervalUpper       int64
-	intervalUnbounded   bool
 	extremaFilter       *durable.IntegerExtremaFilter
 	extremaFilterPath   string
+	orderedFilterOp     durable.IntegerOrder
+	intervalUnbounded   bool
 
 	// workers is one scan Workspace per worker goroutine, indexed by worker
 	// number. Indexing by worker rather than by batch is deliberate: nothing a

@@ -23,17 +23,9 @@ type prepared struct {
 	// lowered is sql after numbered-parameter and schema-qualification
 	// rewriting — the exact text this statement's runtime was compiled
 	// against. Empty unless kind reached that rewrite (see prepare).
-	lowered string
-	kind    statementKind
-	// pipelineDeferred marks a statement whose Parse/Bind/Describe/Execute
-	// responses all go through s.directPending instead of being written
-	// immediately (see executeRuntimeExecAsync). It is decided once, from
-	// stmt.kind alone, right after Parse succeeds — Bind and Describe cannot
-	// change eligibility, only fail it, and a failure drains the queue before
-	// reporting the error, so the deferred and immediate paths always answer
-	// every message in the order it arrived.
-	pipelineDeferred bool
-	pipelineSpec     directPipelineSpec
+	lowered      string
+	kind         statementKind
+	pipelineSpec directPipelineSpec
 	// retainedBytes is this statement's charge against the session-wide
 	// prepared-input bound: its statement name, SQL text, parameter OIDs,
 	// PostgreSQL placeholder mappings/roles/types, and conservative retained
@@ -83,22 +75,15 @@ type prepared struct {
 	cols []column
 	// tag is the CommandComplete tag for a statement with no row count.
 	tag string
-	// txMode carries every parsed BEGIN mode.
-	txMode transactionMode
 	// savepointName is the mark named by SAVEPOINT, RELEASE, or ROLLBACK TO.
 	savepointName string
-	// deallocateName / deallocateAll capture SQL-level DEALLOCATE targets.
+	// deallocateName captures SQL-level DEALLOCATE targets.
 	deallocateName string
-	deallocateAll  bool
 	// sqlPrepare / sqlExecute carry decoded SQL-level PREPARE / EXECUTE commands.
 	sqlPrepare  *sqlPrepareCommand
 	sqlExecute  *sqlExecuteCommand
-	fromSQL     bool
 	prepareSQL  string
 	prepareTime time.Time
-	// typedResults records the session's vibedb.typed_results setting when
-	// cols were constructed so unnamed Parse reuse never serves stale OIDs.
-	typedResults bool
 	// colParamOIDs holds column-inferred PostgreSQL parameter OIDs for
 	// specialized column types (JSONB, JSON, UUID, BYTEA, DATE, TIME,
 	// TIMESTAMP, TIMESTAMPTZ, NUMERIC, BOOL).
@@ -120,14 +105,13 @@ type prepared struct {
 	wireParams int
 
 	// Pre-encoded wire frames built lazily on first Describe/Execute.
-	paramDescFrame      []byte
-	rowDescText         []byte
-	rowDescBin          []byte
-	rowDescCustom       []byte
-	rowDescFormats      []int16
-	directColOIDs       []int32
-	directWriter        BackendDirectPGv3Int64Writer
-	directSeqParamCount int8 // -1: paramOrder==nil; 1: [1]; 2: [1,2]; 0: other
+	paramDescFrame []byte
+	rowDescText    []byte
+	rowDescBin     []byte
+	rowDescCustom  []byte
+	rowDescFormats []int16
+	directColOIDs  []int32
+	directWriter   BackendDirectPGv3Int64Writer
 
 	// Per-prepared pg_stat_statements direct entry cache; invalidated
 	// whenever stmtStatsRegistry publishes a new table pointer (reset,
@@ -136,6 +120,24 @@ type prepared struct {
 	statEntry *stmtStatsEntry
 	statDB    string
 	statUser  string
+
+	// Packed small fields at the tail to eliminate alignment padding.
+	// txMode carries every parsed BEGIN mode.
+	txMode transactionMode
+	// pipelineDeferred marks a statement whose Parse/Bind/Describe/Execute
+	// responses all go through s.directPending instead of being written
+	// immediately (see executeRuntimeExecAsync). It is decided once, from
+	// stmt.kind alone, right after Parse succeeds — Bind and Describe cannot
+	// change eligibility, only fail it, and a failure drains the queue before
+	// reporting the error, so the deferred and immediate paths always answer
+	// every message in the order it arrived.
+	pipelineDeferred bool
+	deallocateAll    bool
+	fromSQL          bool
+	// typedResults records the session's vibedb.typed_results setting when
+	// cols were constructed so unnamed Parse reuse never serves stale OIDs.
+	typedResults        bool
+	directSeqParamCount int8 // -1: paramOrder==nil; 1: [1]; 2: [1,2]; 0: other
 }
 
 func (p *prepared) release() {
