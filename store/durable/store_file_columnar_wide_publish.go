@@ -314,27 +314,10 @@ func (c *Table) stageColumnarOverflowChain(
 		txPages[i] = page
 		diskBytes += uint64(ext)
 	}
-	fileEnd := tx.FileEnd()
-	nextLogicalID := tx.NextLogicalID()
-	total := uint64(len(data))
-	for i := range txPages {
-		var next storeio.PageRef
-		if i+1 < len(txPages) {
-			next = txPages[i+1].Ref()
-		}
-		hdr := storeio.OverflowPageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: txPages[i].Ref().LogicalID, PageSize: txPages[i].Ref().Length,
-			Total: total, Offset: uint64(offsets[i]), Next: next,
-		}
-		if _, err := storeio.EncodePreparedOverflowPage(
-			txPages[i].Bytes(), hdr, prepared[i], fileEnd, nextLogicalID, quantum,
-		); err != nil {
-			return storeio.PageRef{}, 0, 0, err
-		}
-		if err := txPages[i].Stage(); err != nil {
-			return storeio.PageRef{}, 0, 0, err
-		}
+	if err := c.encodeAndStageOverflowChain(
+		txPages, prepared, offsets, uint64(len(data)), generation, tx.FileEnd(), tx.NextLogicalID(),
+	); err != nil {
+		return storeio.PageRef{}, 0, 0, err
 	}
 	return txPages[0].Ref(), len(txPages), diskBytes, nil
 }

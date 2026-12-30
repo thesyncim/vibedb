@@ -301,22 +301,7 @@ func buildUnionFirstStripePayload(
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))
 	binary.LittleEndian.PutUint32(payload[28:], uint32(len(payload)-slotStart))
 	if hasOverflow {
-		bitmapBytes := (rowCount + 7) / 8
-		scratch.overflow = slices.Grow(scratch.overflow[:0], bitmapBytes)[:bitmapBytes]
-		clear(scratch.overflow)
-		for row := range rowCount {
-			if _, overflow := builder.overflowAt(row); overflow {
-				scratch.overflow[row>>3] |= byte(1) << uint(row&7)
-			}
-		}
-		payload = append(payload, scratch.overflow...)
-		for row := range rowCount {
-			if ref, overflow := builder.overflowAt(row); overflow {
-				start := len(payload)
-				payload = appendZeroBytes(payload, PageRefSize)
-				encodePageRef(payload[start:], ref)
-			}
-		}
+		payload = appendCompactPrimaryOverflow(payload, rowCount, builder.overflowAt)
 	}
 	payload = append(payload, u.shapeCodes...)
 	payload = appendShapeRankTable(payload, u.counts, u.shapeCodes, rowCount, outShapeCount, shapeWidth, restarts)
@@ -444,6 +429,27 @@ func tryBuildUnionStripePayload(
 		return standardPayload, false, nil
 	}
 	return payload, true, nil
+}
+
+func appendCompactPrimaryOverflow(payload []byte, rowCount int, overflowAt func(int) (PageRef, bool)) []byte {
+	bitmapBytes := (rowCount + 7) / 8
+	bitmapStart := len(payload)
+	payload = slices.Grow(payload, bitmapBytes)[:bitmapStart+bitmapBytes]
+	bitmap := payload[bitmapStart : bitmapStart+bitmapBytes]
+	clear(bitmap)
+	for row := range rowCount {
+		if _, overflow := overflowAt(row); overflow {
+			bitmap[row>>3] |= byte(1) << uint(row&7)
+		}
+	}
+	for row := range rowCount {
+		if ref, overflow := overflowAt(row); overflow {
+			start := len(payload)
+			payload = appendZeroBytes(payload, PageRefSize)
+			encodePageRef(payload[start:], ref)
+		}
+	}
+	return payload
 }
 
 func appendCompactPrimarySlots(payload []byte, count int, slotAt func(int) uint8) ([]byte, bool) {

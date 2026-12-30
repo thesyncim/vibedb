@@ -292,7 +292,6 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 	if cap(b.plannerRecords) > CompactPrimaryStripeMaxRows ||
 		cap(b.records) > CompactPrimaryStripeMaxRows ||
 		cap(b.compact.payload) > unifiedBuilderPoolMaxBytes ||
-		cap(b.compact.overflow) > unifiedBuilderPoolMaxBytes ||
 		cap(b.compact.rawDocs) > unifiedBuilderPoolMaxBytes ||
 		cap(b.compact.stream.structuralBuf) > unifiedBuilderPoolMaxBytes ||
 		cap(b.compact.stream.structuralRows) > CompactPrimaryStripeMaxRows ||
@@ -316,7 +315,6 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 	c.shapeCodes = memlife.ReuseBytes(c.shapeCodes, CompactPrimaryStripeMaxRows)
 	c.streamValues = memlife.ResetSlice(c.streamValues[:cap(c.streamValues)], unifiedBuilderPoolMaxSpans)
 	c.counts = memlife.ReuseCap(c.counts, CompactPrimaryStripeMaxRows)
-	c.overflow = memlife.ReuseBytes(c.overflow, unifiedBuilderPoolMaxBytes)
 	c.patchHeap = memlife.ReuseBytes(c.patchHeap, unifiedBuilderPoolMaxBytes)
 	c.patchEnds = memlife.ReuseCap(c.patchEnds, CompactPrimaryStripeMaxRows)
 	c.patchValues = memlife.ResetSlice(c.patchValues[:cap(c.patchValues)], unifiedBuilderPoolMaxSpans)

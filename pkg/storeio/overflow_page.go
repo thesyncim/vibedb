@@ -155,6 +155,29 @@ func (p OverflowPreparedPiece) Compressed() bool { return p.flags&OverflowFlagLZ
 // Flags returns the canonical overflow payload header flags word.
 func (p OverflowPreparedPiece) Flags() uint32 { return p.flags }
 
+func tryCompressOverflowLZ4(dst, data []byte) (int, bool) {
+	comp := overflowLZ4Pool.Get()
+	n, err := comp.CompressBlock(data, dst)
+	overflowLZ4Pool.Put(comp)
+	return n, err == nil && overflowLZ4SavesSpace(n, len(data))
+}
+
+func compressOverflowLZ4Pooled(data []byte) (work *[]byte, stored []byte, flags uint32) {
+	stored = data
+	if len(data) < overflowLZ4MinBytes {
+		return nil, stored, 0
+	}
+	bound := lz4.CompressBlockBound(len(data))
+	if bound <= 0 || bound > maxIntValue {
+		return nil, stored, 0
+	}
+	work = overflowLZ4Bytes.Get(bound)
+	if n, ok := tryCompressOverflowLZ4((*work)[:bound], data); ok {
+		return work, (*work)[:n:n], OverflowFlagLZ4
+	}
+	return work, stored, 0
+}
+
 // PrepareOverflowPiece evaluates transparent LZ4 compression for data once and
 // computes the minimum quantum-aligned extent size. When cap(scratch) is at
 // least lz4.CompressBlockBound(len(data)), compression runs with zero
@@ -175,10 +198,7 @@ func PrepareOverflowPiece(scratch, data []byte, allocationQuantum uint32) (Overf
 			} else {
 				compDst = make([]byte, bound)
 			}
-			comp := overflowLZ4Pool.Get()
-			n, err := comp.CompressBlock(data, compDst)
-			overflowLZ4Pool.Put(comp)
-			if err == nil && overflowLZ4SavesSpace(n, len(data)) {
+			if n, ok := tryCompressOverflowLZ4(compDst, data); ok {
 				stored = compDst[:n:n]
 				flags = OverflowFlagLZ4
 			}
@@ -204,21 +224,10 @@ func OverflowPageCompressedExtentSize(data []byte, allocationQuantum uint32) (ex
 	if len(data) == 0 || uint64(len(data)) > MaxOverflowValueBytes || !validPhysicalPageSize(allocationQuantum) {
 		return 0, 0, false, fmt.Errorf("%w: overflow piece length or quantum", ErrInvalidWrite)
 	}
-	storedLen = len(data)
-	if len(data) >= overflowLZ4MinBytes {
-		bound := lz4.CompressBlockBound(len(data))
-		if bound > 0 && bound <= maxIntValue {
-			work := overflowLZ4Bytes.Get(bound)
-			comp := overflowLZ4Pool.Get()
-			n, compErr := comp.CompressBlock(data, (*work)[:bound])
-			overflowLZ4Pool.Put(comp)
-			overflowLZ4Bytes.Put(work)
-			if compErr == nil && overflowLZ4SavesSpace(n, len(data)) {
-				storedLen = n
-				compressed = true
-			}
-		}
-	}
+	work, stored, flags := compressOverflowLZ4Pooled(data)
+	storedLen = len(stored)
+	compressed = flags&OverflowFlagLZ4 != 0
+	overflowLZ4Bytes.Put(work)
 	extent, ok := overflowExtentForStored(storedLen, allocationQuantum)
 	if !ok {
 		return 0, 0, false, fmt.Errorf("%w: overflow extent size", ErrInvalidWrite)
@@ -243,24 +252,7 @@ func EncodeOverflowPage(dst []byte, header OverflowPageHeader, data []byte, file
 	if len(data) == 0 || uint64(len(data)) > MaxOverflowValueBytes {
 		return nil, fmt.Errorf("%w: overflow identity, bounds, or location", ErrInvalidWrite)
 	}
-	var (
-		work   *[]byte
-		stored = data
-		flags  uint32
-	)
-	if len(data) >= overflowLZ4MinBytes {
-		bound := lz4.CompressBlockBound(len(data))
-		if bound > 0 && bound <= maxIntValue {
-			work = overflowLZ4Bytes.Get(bound)
-			comp := overflowLZ4Pool.Get()
-			n, err := comp.CompressBlock(data, (*work)[:bound])
-			overflowLZ4Pool.Put(comp)
-			if err == nil && overflowLZ4SavesSpace(n, len(data)) {
-				stored = (*work)[:n:n]
-				flags = OverflowFlagLZ4
-			}
-		}
-	}
+	work, stored, flags := compressOverflowLZ4Pooled(data)
 	page, err := encodeOverflowPageStored(dst, header, stored, len(data), flags, fileEnd, nextLogicalID, allocationQuantum)
 	overflowLZ4Bytes.Put(work)
 	return page, err
