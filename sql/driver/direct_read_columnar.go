@@ -19,21 +19,33 @@ import (
 const directColumnarMaxCachedRows = 262144
 
 type directColumnarCol struct {
-	typ      columnbatch.ColType
-	hasNulls bool
-	hasNaN   bool
-	nulls    []uint64
-	ints     []int64
-	floats   []float64
-	bools    []uint64
-	byteOff  []uint32
-	byteLen  []uint32
+	typ       columnbatch.ColType
+	hasNulls  bool
+	hasNaN    bool
+	hasInf    bool
+	hasMinMax bool
+	loI64     int64
+	hiI64     int64
+	loF64     float64
+	hiF64     float64
+	nulls     []uint64
+	ints      []int64
+	floats    []float64
+	bools     []uint64
+	byteOff   []uint32
+	byteLen   []uint32
 }
 
 func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.typ = typ
 	c.hasNulls = false
 	c.hasNaN = false
+	c.hasInf = false
+	c.hasMinMax = false
+	c.loI64 = 0
+	c.hiI64 = 0
+	c.loF64 = 0
+	c.hiF64 = 0
 	c.nulls = c.nulls[:0]
 	c.ints = c.ints[:0]
 	c.floats = c.floats[:0]
@@ -68,9 +80,17 @@ type directColumnarCache struct {
 	pkPos         int
 	scanCols      []int
 	projPos       []int
+	projOverride  []*directColumnarCol
 	cols          []directColumnarCol
 	arena         []byte
 	batch         columnbatch.Batch
+}
+
+func (c *directColumnarCache) outCol(i int) *directColumnarCol {
+	if i < len(c.projOverride) && c.projOverride[i] != nil {
+		return c.projOverride[i]
+	}
+	return &c.cols[c.projPos[i]]
 }
 
 func isDirectColumnarTypeSupported(t columnbatch.ColType) bool {
@@ -133,7 +153,7 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 func (c *directColumnarCache) initPlan(cSchema *query.ColumnarSchema, scanCols, projPos []int, pkIdx, pkPos int, desc bool) {
 	c.loaded, c.eligible, c.desc, c.allInt8NoNull = false, false, desc, false
 	c.gen, c.rows, c.pkIdx, c.pkPos = 0, 0, pkIdx, pkPos
-	c.scanCols, c.projPos = scanCols, projPos
+	c.scanCols, c.projPos, c.projOverride = scanCols, projPos, nil
 	if cap(c.cols) < len(scanCols) {
 		c.cols = make([]directColumnarCol, len(scanCols))
 	} else {
@@ -272,17 +292,43 @@ func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Colum
 	}
 	switch dst.typ {
 	case columnbatch.TypeInt64:
-		dst.ints = append(dst.ints, src.I64[:n]...)
+		vals := src.I64[:n]
+		dst.ints = append(dst.ints, vals...)
+		hasNulls := src.HasNulls()
+		for i, v := range vals {
+			if hasNulls && src.IsNull(i) {
+				continue
+			}
+			if !dst.hasMinMax {
+				dst.loI64, dst.hiI64, dst.hasMinMax = v, v, true
+			} else if v < dst.loI64 {
+				dst.loI64 = v
+			} else if v > dst.hiI64 {
+				dst.hiI64 = v
+			}
+		}
 	case columnbatch.TypeFloat64:
 		vals := src.F64[:n]
 		dst.floats = append(dst.floats, vals...)
-		if !dst.hasNaN {
-			hasNulls := src.HasNulls()
-			for i, v := range vals {
-				if (!hasNulls || !src.IsNull(i)) && math.IsNaN(v) {
-					dst.hasNaN = true
-					break
-				}
+		hasNulls := src.HasNulls()
+		for i, v := range vals {
+			if hasNulls && src.IsNull(i) {
+				continue
+			}
+			if math.IsNaN(v) {
+				dst.hasNaN = true
+				continue
+			}
+			if math.IsInf(v, 0) {
+				dst.hasInf = true
+				continue
+			}
+			if !dst.hasMinMax {
+				dst.loF64, dst.hiF64, dst.hasMinMax = v, v, true
+			} else if v < dst.loF64 {
+				dst.loF64 = v
+			} else if v > dst.hiF64 {
+				dst.hiF64 = v
 			}
 		}
 	case columnbatch.TypeBool:
@@ -461,7 +507,7 @@ func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb 
 		if pgDirectFormatFor(formats, i) != 1 {
 			return nil, false, false
 		}
-		col := &c.cols[c.projPos[i]]
+		col := c.outCol(i)
 		anyNulls = anyNulls || col.hasNulls
 		switch col.typ {
 		case columnbatch.TypeInt64:
@@ -519,7 +565,7 @@ func (c *directColumnarCache) tryEncodeWireBinary(
 		in.RowCount = nRows
 	}
 	for i := range oids {
-		col := &c.cols[c.projPos[i]]
+		col := c.outCol(i)
 		if col.typ == columnbatch.TypeFloat64 {
 			in.F64Cols[i] = col.floats[rowLo:rowHi]
 		} else {
@@ -540,7 +586,7 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 	width := len(oids)
 	out, rowStart := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
-		col := &c.cols[c.projPos[i]]
+		col := c.outCol(i)
 		fmtCode := pgDirectFormatFor(formats, i)
 		if col.isNull(row) {
 			out = pgv3enc.AppendNull(out)
@@ -571,7 +617,7 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 
 func (c *directColumnarCache) allInt8TextMeta(oids []int32, formats []int16) (int, bool) {
 	width := len(oids)
-	if !c.allInt8NoNull || width == 0 || width > 8 || len(formats) > 1 || (len(formats) == 1 && formats[0] != 0) {
+	if !c.allInt8NoNull || len(c.projOverride) != 0 || width == 0 || width > 8 || len(formats) > 1 || (len(formats) == 1 && formats[0] != 0) {
 		return 0, false
 	}
 	for i := range width {

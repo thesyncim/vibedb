@@ -9,7 +9,6 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
-	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibemem/memlife"
@@ -40,8 +39,15 @@ type directColumnarScan struct {
 	limit          *sqlast.Operand
 	whereProg      *exprjit.CompiledProgram
 	whereCols      []int // exprCol -> index in cache.cols
+	whereFloatCols []int // float cols in cache.cols needing NaN/Inf check
 	whereParams    []durableParamBind
+	whereBounds    []durableBoundNode
+	whereMaxPrec   bool
 	usesFloatWhere bool
+	projs          []durableProjPlan
+	projOverride   []*directColumnarCol
+	multiAgg       *durableMultiAggPlan
+	boundBuf       []durableBoundInterval
 	selBuf         []uint32
 }
 
@@ -109,101 +115,6 @@ func coerceDurableFloatArg(raw any) (float64, bool) {
 	return 0, false
 }
 
-type durableWhereBuilder struct {
-	s         *stmt
-	cSchema   *query.ColumnarSchema
-	scanCols  []int
-	nodes     []exprjit.Node
-	exprPhys  []int
-	params    []durableParamBind
-	nParamI64 uint8
-	nParamF64 uint8
-	usesFloat bool
-}
-
-func (b *durableWhereBuilder) push(n exprjit.Node) (int32, bool) {
-	if len(b.nodes) >= exprjit.MaxOps {
-		return -1, false
-	}
-	b.nodes = append(b.nodes, n)
-	return int32(len(b.nodes) - 1), true
-}
-
-func (b *durableWhereBuilder) colNode(path *sqlast.PathExpr) (int32, columnbatch.ColType, bool) {
-	name, ok := directColumn(path)
-	if !ok {
-		return -1, 0, false
-	}
-	phys := b.cSchema.IndexOf(name)
-	if phys < 0 || phys >= len(b.cSchema.Types) {
-		return -1, 0, false
-	}
-	typ := b.cSchema.Types[phys]
-	if typ != columnbatch.TypeInt64 && typ != columnbatch.TypeFloat64 {
-		return -1, 0, false
-	}
-	if typ == columnbatch.TypeFloat64 {
-		b.usesFloat = true
-	}
-	idx := slices.Index(b.exprPhys, phys)
-	if idx < 0 {
-		if len(b.exprPhys) >= exprjit.MaxCols {
-			return -1, 0, false
-		}
-		idx = len(b.exprPhys)
-		b.exprPhys = append(b.exprPhys, phys)
-		if !slices.Contains(b.scanCols, phys) {
-			b.scanCols = append(b.scanCols, phys)
-		}
-	}
-	node := exprjit.ColRef(uint8(idx))
-	if typ == columnbatch.TypeFloat64 {
-		node = exprjit.F64ColRef(uint8(idx))
-	}
-	ni, ok := b.push(node)
-	return ni, typ, ok
-}
-
-func (b *durableWhereBuilder) operandNode(op *sqlast.Operand, isFloat bool) (int32, bool) {
-	if op.Kind == sqlast.OperandNumber {
-		if isFloat {
-			f, err := strconv.ParseFloat(op.Text, 64)
-			if err != nil || math.IsNaN(f) {
-				return -1, false
-			}
-			return b.push(exprjit.F64Const(f))
-		}
-		v, err := strconv.ParseInt(op.Text, 10, 64)
-		if err != nil {
-			return -1, false
-		}
-		return b.push(exprjit.ConstI64(v))
-	}
-	if op.Kind != sqlast.OperandParam {
-		return -1, false
-	}
-	argIdx, ok := resolveDirectParamIdx(b.s, op.Ordinal)
-	if !ok {
-		return -1, false
-	}
-	if isFloat {
-		if b.nParamF64 >= exprjit.MaxParams {
-			return -1, false
-		}
-		sl := b.nParamF64
-		b.nParamF64++
-		b.params = append(b.params, durableParamBind{argIdx: argIdx, slot: sl, isFloat: true})
-		return b.push(exprjit.ParamF64(int(sl)))
-	}
-	if b.nParamI64 >= exprjit.MaxParams {
-		return -1, false
-	}
-	sl := b.nParamI64
-	b.nParamI64++
-	b.params = append(b.params, durableParamBind{argIdx: argIdx, slot: sl})
-	return b.push(exprjit.ParamI64(int(sl)))
-}
-
 func (b *durableWhereBuilder) negateIf(idx int32, ok, neg bool) (int32, bool) {
 	if !ok || !neg {
 		return idx, ok
@@ -212,7 +123,13 @@ func (b *durableWhereBuilder) negateIf(idx int32, ok, neg bool) (int32, bool) {
 }
 
 func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
-	if ex == nil || ex.Subquery != nil || ex.ScalarLeft != nil || ex.ScalarRight != nil || ex.Agg != sqlast.AggNone {
+	if ex == nil || ex.Subquery != nil || ex.Agg != sqlast.AggNone {
+		return -1, false
+	}
+	if ex.Kind == sqlast.ExprScalarCompare || ex.ScalarLeft != nil || ex.ScalarRight != nil {
+		if ex.Kind == sqlast.ExprScalarCompare || ex.Kind == sqlast.ExprCompare {
+			return b.lowerScalarCompare(ex)
+		}
 		return -1, false
 	}
 	switch ex.Kind {
@@ -233,6 +150,21 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		if ex.RightPath != nil {
 			var rTyp columnbatch.ColType
 			if rhs, rTyp, ok = b.colNode(ex.RightPath); !ok || rTyp != typ {
+				return -1, false
+			}
+		} else if !isF64 && ex.Value.Kind == sqlast.OperandNumber {
+			if _, err := strconv.ParseInt(ex.Value.Text, 10, 64); err != nil {
+				// Mixed int64 column vs float64 literal (e.g. WHERE qty > 10.5).
+				b.maxI64Prec = true
+				lhs, ok = b.push(exprjit.Unary(exprjit.OpI64ToF64, lhs))
+				if !ok {
+					return -1, false
+				}
+				op = exprjit.OpF64Eq + (op - exprjit.OpEq)
+				if rhs, ok = b.operandNode(&ex.Value, true); !ok {
+					return -1, false
+				}
+			} else if rhs, ok = b.operandNode(&ex.Value, false); !ok {
 				return -1, false
 			}
 		} else if rhs, ok = b.operandNode(&ex.Value, isF64); !ok {
@@ -318,7 +250,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 		return nil
 	}
 	sc := s.directColScan
-	if sc == nil || sc.epoch != epoch {
+	if sc == nil || sc.epoch != epoch || (sc.table == nil && sc.multiAgg != nil) {
 		db.mu.RLock()
 		prev := sc
 		sc = &directColumnarScan{epoch: db.layoutEpoch.Load()}
@@ -331,7 +263,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 		db.mu.RUnlock()
 		s.directColScan = sc
 	}
-	if sc.table == nil {
+	if sc.table == nil && sc.multiAgg == nil {
 		return nil
 	}
 	return sc
@@ -339,8 +271,11 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 
 func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	sc.table = nil
-	if t.collection == nil || t.meta == nil || !t.meta.Columnar || t.meta.isMaterializedView() ||
+	if t.meta == nil || !t.meta.Columnar || t.meta.isMaterializedView() ||
 		t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 || s.query == nil {
+		return
+	}
+	if t.collection == nil && !isAggSelect(s.tree.Select) {
 		return
 	}
 	sel := s.tree.Select
@@ -352,9 +287,27 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		return
 	}
 	cSchema, headers := t.columnarSchema, s.query.Columns()
+	if isAggSelect(sel) {
+		scanCols, ok := sc.planMultiAgg(s, cSchema, sel, headers)
+		if !ok {
+			return
+		}
+		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.limit, sc.table = sel.Limit, t.collection
+		return
+	}
 	var projPhys, scanCols []int
+	hasComputed := false
 	for _, c := range sel.Columns {
-		if c.Window != nil || c.Scalar != nil || c.Agg != sqlast.AggNone || c.Path == nil {
+		if c.Window != nil || c.Agg != sqlast.AggNone {
+			return
+		}
+		if c.Scalar != nil {
+			hasComputed = true
+			projPhys = append(projPhys, -1)
+			continue
+		}
+		if c.Path == nil {
 			return
 		}
 		if len(c.Path.Segments) == 0 {
@@ -382,6 +335,8 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if len(projPhys) == 0 || len(projPhys) > dirtyJSONMaxProjCols || len(projPhys) != len(headers) {
 		return
 	}
+	var whereExprPhys, whereFloatPhys []int
+	var whereBounds []durableBoundNode
 	if sel.Where != nil {
 		wb := durableWhereBuilder{
 			s:        s,
@@ -401,61 +356,79 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 			return
 		}
 		scanCols = wb.scanCols
+		whereExprPhys, whereFloatPhys = wb.exprPhys, wb.floatPhys
 		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
-		slices.Sort(scanCols)
-		sc.whereCols = make([]int, len(wb.exprPhys))
-		for i, phys := range wb.exprPhys {
-			sc.whereCols[i] = slices.Index(scanCols, phys)
+		sc.whereMaxPrec = wb.maxI64Prec
+		if wb.hasArith || wb.maxI64Prec {
+			whereBounds = wb.bounds
 		}
-	} else {
-		slices.Sort(scanCols)
+	}
+	if hasComputed {
+		var ok bool
+		if scanCols, ok = sc.planProjections(s, cSchema, sel, scanCols); !ok {
+			sc.whereProg = nil
+			return
+		}
+	}
+	slices.Sort(scanCols)
+	if sc.whereProg != nil {
+		sc.whereCols = remapIndices(whereExprPhys, scanCols)
+		sc.whereFloatCols = remapIndices(whereFloatPhys, scanCols)
+		if len(whereBounds) > 0 {
+			sc.whereBounds = remapBounds(whereBounds, scanCols)
+		}
 	}
 	projPos := make([]int, len(projPhys))
 	for i, phys := range projPhys {
-		projPos[i] = slices.Index(scanCols, phys)
+		if phys >= 0 {
+			projPos[i] = slices.Index(scanCols, phys)
+		}
 	}
 	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
+	if len(sc.projs) > 0 {
+		sc.projOverride = make([]*directColumnarCol, len(projPhys))
+		for j := range sc.projs {
+			pp := &sc.projs[j]
+			pp.cols = remapIndices(pp.cols, scanCols)
+			pp.floatCols = remapIndices(pp.floatCols, scanCols)
+			pp.bounds = remapBounds(pp.bounds, scanCols)
+			sc.projOverride[pp.outColIdx] = &pp.out
+		}
+		sc.cache.projOverride = sc.projOverride
+	}
 	sc.limit, sc.table = sel.Limit, t.collection
 }
 
 func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	cc := &sc.cache
-	if sc.usesFloatWhere {
+	if sc.usesFloatWhere && !floatColsClean(cc, sc.whereFloatCols) {
+		return nil, false
+	}
+	if sc.whereMaxPrec {
 		for _, pos := range sc.whereCols {
-			if cc.cols[pos].hasNaN {
-				return nil, false
+			col := &cc.cols[pos]
+			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
+				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
+					return nil, false
+				}
 			}
 		}
 	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	for _, pb := range sc.whereParams {
-		if pb.isFloat {
-			f, ok := coerceDurableFloatArg(args[pb.argIdx])
-			if !ok {
-				return nil, false
-			}
-			in.ParamsF64[pb.slot] = f
-		} else {
-			v, ok := coerceDurableIntArg(args[pb.argIdx])
-			if !ok {
-				return nil, false
-			}
-			in.ParamsI64[pb.slot] = v
+	if !bindDurableParams(sc.whereParams, args, in) {
+		return nil, false
+	}
+	if len(sc.whereBounds) > 0 {
+		if cap(sc.boundBuf) < len(sc.whereBounds) {
+			sc.boundBuf = make([]durableBoundInterval, len(sc.whereBounds))
+		}
+		if !evalBoundNodes(sc.whereBounds, cc, in, sc.boundBuf[:len(sc.whereBounds)]) {
+			return nil, false
 		}
 	}
 	in.RowCount = cc.rows
-	for i, pos := range sc.whereCols {
-		col := &cc.cols[pos]
-		if col.typ == columnbatch.TypeFloat64 {
-			in.F64Cols[i] = col.floats[:cc.rows]
-		} else {
-			in.Cols[i] = col.ints[:cc.rows]
-		}
-		if col.hasNulls {
-			in.ColNulls[i] = col.nulls
-		}
-	}
+	bindDurableInputCols(cc, sc.whereCols, in)
 	if cap(sc.selBuf) < cc.rows {
 		sc.selBuf = make([]uint32, cc.rows)
 	}
@@ -479,7 +452,26 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	}
 	s := p.statement
 	sc := s.directColumnarScan()
-	if sc == nil || len(colOIDs) != len(sc.cache.projPos) {
+	if sc == nil {
+		return dst, 0, false, nil
+	}
+	if sc.multiAgg != nil {
+		if len(colOIDs) != len(sc.multiAgg.aggSpecs) {
+			return dst, 0, false, nil
+		}
+		if sc.limit != nil {
+			lim, okL := resolveDurableIntArg(s, sc.limit, args)
+			if !okL || lim < 0 {
+				return dst, 0, false, nil
+			}
+			if lim == 0 {
+				return dst, 0, true, nil
+			}
+		}
+		out, n, handled := sc.execMultiAgg(dst, colOIDs, formats, args)
+		return out, n, handled, nil
+	}
+	if len(colOIDs) != len(sc.cache.projPos) {
 		return dst, 0, false, nil
 	}
 	lim := int64(-1)
@@ -514,6 +506,13 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	}
 	if totalRows == 0 {
 		return dst, 0, true, nil
+	}
+	projRows := cc.rows
+	if sel == nil {
+		projRows = totalRows
+	}
+	if len(sc.projs) > 0 && !sc.evalProjections(args, colOIDs, projRows) {
+		return dst, 0, false, nil
 	}
 
 	baseLen := len(dst)
