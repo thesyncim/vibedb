@@ -781,14 +781,15 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 	sc.topKIdx = growKeepCap(sc.topKIdx, k)
 	outIdx := sc.topKIdx[:k]
 	var nWin int
-	if b.usesStrView {
-		// vibeexpr v0.6.0's DynamicTopKExecutor.EvalTopK uses Program.CheckBounds
-		// with allCols and does not slice StrViewCols across morsels. Filter via
-		// SinkFilterIndices (which handles OpStrView16Cmp across all morsels) and
-		// run a zero-alloc Top-K heap over the passing row indices.
+	if b.usesStrView && filtNode >= 0 {
+		// On vibeexpr v0.6.1, DynamicTopKExecutor.EvalTopKF64 falls back to
+		// per-row interpreted evalSingleRowScore when FilterNode >= 0
+		// (measured 577 µs vs 272 µs on BenchmarkFileColumnarTopNJIT/JIT).
+		// Filter with native SinkFilterIndices and maintain a zero-alloc heap
+		// over passing row indices.
 		sc.strSelIdx = growKeepCap(sc.strSelIdx, s.in.RowCount)
 		s.in.OutIndices = sc.strSelIdx[:s.in.RowCount]
-		fProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+		fProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
 		s.res = exprjit.EvalResult{}
 		if err := getVCSBInstantJIT().Eval(&fProg, &s.in, &s.res); err != nil {
 			return false, nil
@@ -806,7 +807,7 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 		if ex == nil {
 			return false, nil
 		}
-		scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), Sink: sink, FloatMode: exprjit.FloatStrict}
+		scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), GroupCol: -1, Sink: sink, FloatMode: exprjit.FloatStrict}
 		var err error
 		if isF64 {
 			sc.topKF64 = growKeepCap(sc.topKF64, k)
