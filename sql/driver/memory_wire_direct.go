@@ -283,21 +283,72 @@ func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLe
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
-	var filterIdxs []uint32
-	hasFilter := sel.Where != nil
-	if hasFilter {
-		if filterIdxs, ok = d.evalDirectFilterIndices(sel.Where, args, tbl, exec); !ok {
+	if tbl.rows.count == 0 {
+		return dst, 0, true, nil
+	}
+	var matched []uint32
+	if sel.Where != nil {
+		// Run native JIT SinkFilterIndices + zero-copy heap selection over sel
+		// to avoid vibeexpr v0.6.1's evalSingleRowScore interpreter fallback on
+		// filtered DynamicTopKExecutor queries (3.5x slower on 100k rows).
+		filterIdxs, okW := d.evalDirectFilterIndices(sel.Where, args, tbl, exec)
+		if !okW {
+			return dst[:baseLen], 0, false, nil
+		}
+		if len(filterIdxs) == 0 {
+			return dst, 0, true, nil
+		}
+		nKeep := min(limit, len(filterIdxs))
+		exec.topKIdx = growSlice(exec.topKIdx, nKeep)
+		exec.topKScores = growSlice(exec.topKScores, nKeep)
+		exec.topKOut = growSlice(exec.topKOut, nKeep)
+		if len(filterIdxs) < tbl.rows.count>>2 {
+			exec.topKKeys = growSlice(exec.topKKeys, len(filterIdxs))
+			first := tbl.rows.first
+			for i, r := range filterIdxs {
+				exec.topKKeys[i] = d.integer(orderSlot, int(r), first)
+			}
+			tk, err := exec.ensureTopK(nKeep, desc)
+			if err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			var in exprjit.EvalInput
+			in.RowCount, in.Cols[0] = len(filterIdxs), exec.topKKeys[:len(filterIdxs)]
+			cnt, _, err := tk.EvalTopKI64(&memoryTopKProg, &in, exec.topKIdx[:nKeep], exec.topKScores[:nKeep])
+			if err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			sortTopKI64InPlace(exec.topKIdx[:cnt], exec.topKScores[:cnt], desc)
+			for i, idx := range exec.topKIdx[:cnt] {
+				exec.topKOut[i] = filterIdxs[idx]
+			}
+			matched = exec.topKOut[:cnt]
+		} else {
+			scores, okD := tbl.rows.decodeInt64ColumnInto(orderSlot, exec.topKKeys)
+			if !okD {
+				return dst[:baseLen], 0, false, nil
+			}
+			exec.topKKeys = scores
+			matched = topKSelectI64Sel(filterIdxs, scores[:tbl.rows.count], nKeep, desc, exec.topKIdx[:nKeep], exec.topKScores[:nKeep], exec.topKOut[:nKeep])
+		}
+	} else {
+		var err error
+		matched, ok, err = exec.EvalTopKIndicesInto(tbl, orderSlot, desc, limit, nil, false)
+		if err != nil || !ok {
 			return dst[:baseLen], 0, false, nil
 		}
 	}
-	matched, ok, err := exec.EvalTopKIndicesInto(tbl, orderSlot, desc, limit, filterIdxs, hasFilter)
-	if err != nil || !ok {
-		return dst[:baseLen], 0, false, nil
+	var ms *memoryF64Scratch
+	if hasComputed && len(matched) > 0 {
+		var okP bool
+		if ms, okP = d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec); !okP {
+			return dst[:baseLen], 0, false, nil
+		}
+		if ms != nil {
+			defer memoryF64ScratchPool.Put(ms)
+		}
 	}
-	if hasComputed && len(matched) > 0 && !d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec) {
-		return dst[:baseLen], 0, false, nil
-	}
-	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, len(matched), exec, flush)
+	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, len(matched), exec, ms, flush)
 }
 
 func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, limit int, hasLimit bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
@@ -320,17 +371,28 @@ func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLe
 	if hasLimit && limit < total {
 		total = limit
 	}
-	if hasComputed && total > 0 && !d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec) {
-		return dst[:baseLen], 0, false, nil
+	var ms *memoryF64Scratch
+	if hasComputed && total > 0 {
+		var okP bool
+		if ms, okP = d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec); !okP {
+			return dst[:baseLen], 0, false, nil
+		}
+		if ms != nil {
+			defer memoryF64ScratchPool.Put(ms)
+		}
 	}
-	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, total, exec, flush)
+	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, total, exec, ms, flush)
 }
 
-func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, slots []int, colOIDs []int32, formats []int16, anyFallible bool, matched []uint32, total int, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
+func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, slots []int, colOIDs []int32, formats []int16, anyFallible bool, matched []uint32, total int, exec *MemoryFastExecutor, ms *memoryF64Scratch, flush func([]byte) error) ([]byte, int64, bool, error) {
 	width := len(slots)
 	var ok bool
-	if out, n, ok := tryWriteMemoryDirectScanBinaryWire(dst, baseLen, tbl, d, slots, colOIDs, formats, matched, total, exec, flush); ok {
+	if out, n, ok := tryWriteMemoryDirectScanBinaryWire(dst, baseLen, tbl, d, slots, colOIDs, formats, matched, total, exec, ms, flush); ok {
 		return out, n, true, nil
+	}
+	var f64Mask uint32
+	if ms != nil {
+		f64Mask = ms.colF64Mask
 	}
 	if anyFallible && flush != nil {
 		infallible := true
@@ -382,7 +444,11 @@ func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable
 		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i, s := range slots {
 			if s < 0 {
-				dst, ok = appendPGDirectInt64(dst, exec.cols[i][row], colOIDs[i], pgDirectFormatFor(formats, i))
+				if f64Mask&(uint32(1)<<uint(i)) != 0 {
+					dst, ok = appendPGDirectFloat64(dst, ms.outF64[i][row], colOIDs[i], pgDirectFormatFor(formats, i))
+				} else {
+					dst, ok = appendPGDirectInt64(dst, exec.cols[i][row], colOIDs[i], pgDirectFormatFor(formats, i))
+				}
 			} else {
 				dst, ok = appendMemoryColumnPGv3(dst, d, first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0])
 			}
@@ -450,20 +516,39 @@ func getMemoryWireBinaryInt64(width int) *exprjit.CompiledWireBinary {
 func tryWriteMemoryDirectScanBinaryWire(
 	dst []byte, baseLen int, tbl *tempTable, d *memoryColumns,
 	slots []int, colOIDs []int32, formats []int16,
-	matched []uint32, total int, exec *MemoryFastExecutor, flush func([]byte) error,
+	matched []uint32, total int, exec *MemoryFastExecutor, ms *memoryF64Scratch, flush func([]byte) error,
 ) ([]byte, int64, bool) {
 	if exec == nil || total < 64 || len(slots) < 1 || len(slots) > memoryWireBinaryMaxCols {
 		return dst[:baseLen], 0, false
 	}
+	var f64Mask uint32
+	if ms != nil {
+		f64Mask = ms.colF64Mask
+	}
 	for i, s := range slots {
-		if pgDirectFormatFor(formats, i) != 1 || colOIDs[i] != pgDirectOIDInt8 {
+		if pgDirectFormatFor(formats, i) != 1 {
+			return dst[:baseLen], 0, false
+		}
+		isF64 := f64Mask&(uint32(1)<<uint(i)) != 0
+		if isF64 {
+			if colOIDs[i] != pgDirectOIDFloat8 {
+				return dst[:baseLen], 0, false
+			}
+			continue
+		}
+		if colOIDs[i] != pgDirectOIDInt8 {
 			return dst[:baseLen], 0, false
 		}
 		if s >= 0 && (!d.isIntCol(s) || d.fields[s].text != nil) {
 			return dst[:baseLen], 0, false
 		}
 	}
-	cw := getMemoryWireBinaryInt64(len(slots))
+	var cw *exprjit.CompiledWireBinary
+	if f64Mask == 0 {
+		cw = getMemoryWireBinaryInt64(len(slots))
+	} else {
+		cw = getCompiledWireBinary(len(slots), f64Mask)
+	}
 	if cw == nil {
 		return dst[:baseLen], 0, false
 	}
@@ -475,7 +560,11 @@ func tryWriteMemoryDirectScanBinaryWire(
 	in.RowCount = tbl.rows.count
 	for i, s := range slots {
 		if s < 0 {
-			in.Cols[i] = exec.cols[i][:tbl.rows.count]
+			if f64Mask&(uint32(1)<<uint(i)) != 0 {
+				in.F64Cols[i] = ms.outF64[i][:tbl.rows.count]
+			} else {
+				in.Cols[i] = exec.cols[i][:tbl.rows.count]
+			}
 			continue
 		}
 		buf, ok := tbl.rows.decodeInt64ColumnInto(s, exec.cols[i])

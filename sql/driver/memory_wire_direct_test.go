@@ -1503,3 +1503,157 @@ func BenchmarkMemoryDirectProjectJIT(b *testing.B) {
 		}
 	})
 }
+
+func setupMemoryWave11Tables(tb testing.TB, s *Session, rows int) {
+	tb.Helper()
+	ctx := tb.Context()
+	columnExec(tb, s, "CREATE TABLE mw11(id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, qty BIGINT NOT NULL, status TEXT NOT NULL)")
+	columnExec(tb, s, "CREATE TABLE mw11_str(pk TEXT PRIMARY KEY, grp BIGINT NOT NULL, qty BIGINT NOT NULL)")
+	statuses := []string{"paid", "pending", "shipped", "void"}
+	ids := make([]int64, rows)
+	grps := make([]int64, rows)
+	qtys := make([]int64, rows)
+	stat := make([]string, rows)
+	pks := make([]string, rows)
+	for i := range rows {
+		ids[i] = int64(i + 1)
+		grps[i] = int64(i % 8)
+		qtys[i] = int64((i % 50) + 1)
+		stat[i] = statuses[i%len(statuses)]
+		pks[i] = fmt.Sprintf("ord-%06d", i+1)
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "mw11", []string{"id", "grp", "qty", "status"})
+	if err != nil || !ok {
+		tb.Fatalf("BeginMemoryCopyBulk mw11: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids),
+		makeCopyIntBatch(grps),
+		makeCopyIntBatch(qtys),
+		makeCopyBytesBatch(stat),
+	}, rows); err != nil {
+		bw.Close()
+		tb.Fatalf("WriteBatch mw11: %v", err)
+	}
+	bw.Close()
+
+	bw2, ok, err := s.BeginMemoryCopyBulk(ctx, "mw11_str", []string{"pk", "grp", "qty"})
+	if err != nil || !ok {
+		tb.Fatalf("BeginMemoryCopyBulk mw11_str: ok=%v err=%v", ok, err)
+	}
+	if err := bw2.WriteBatch([]CopyColumnBatch{
+		makeCopyBytesBatch(pks),
+		makeCopyIntBatch(grps),
+		makeCopyIntBatch(qtys),
+	}, rows); err != nil {
+		bw2.Close()
+		tb.Fatalf("WriteBatch mw11_str: %v", err)
+	}
+	bw2.Close()
+}
+
+func TestMemoryDirectWave11ParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer s.Close()
+	setupMemoryWave11Tables(t, s, 20_000)
+
+	i8f8 := []int32{pgDirectOIDInt8, pgDirectOIDFloat8}
+	i8x2 := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+	txtI8 := []int32{pgDirectOIDText, pgDirectOIDInt8}
+	aggF64 := []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDFloat8}
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+
+	cases := []struct {
+		name      string
+		sql       string
+		oids      []int32
+		fmts      []int16
+		args      []any
+		zeroAlloc bool
+	}{
+		{"ProjectF64_Mul_Bin", "SELECT id, qty * 1.5 FROM mw11 WHERE grp = 1", i8f8, binFmt, nil, true},
+		{"ProjectF64_Div_Txt", "SELECT id, (qty + 10) / 2.0 FROM mw11 WHERE qty > 40", i8f8, txtFmt, nil, true},
+		{"ProjectF64_Param_Bin", "SELECT id, (qty * 1.0) * $1 FROM mw11 WHERE status = 'paid' AND id <= 500", i8f8, binFmt, []any{float64(2.25)}, true},
+		{"MultiAgg_F64_FloatWhere", "SELECT COUNT(*), SUM(qty * 1.5), AVG(qty * 0.5), MIN(qty / 2.0), MAX(qty * 1.5) FROM mw11 WHERE qty > 10.5", aggF64, binFmt, nil, true},
+		{"TopK_Fused_DictWhere_20k", "SELECT id, qty FROM mw11 WHERE status = 'paid' AND qty > 5 ORDER BY qty DESC LIMIT 20", i8x2, binFmt, nil, true},
+		{"TopK_Fused_IsNotNull", "SELECT id, qty FROM mw11 WHERE status IS NOT NULL ORDER BY id DESC LIMIT 16", i8x2, binFmt, nil, true},
+		{"Where_IsNull_Empty", "SELECT id, qty FROM mw11 WHERE status IS NULL", i8x2, binFmt, nil, true},
+		{"MultiAgg_IsNull", "SELECT COUNT(*), SUM(qty * 1.0), AVG(qty * 1.0), MIN(qty * 1.0), MAX(qty * 1.0) FROM mw11 WHERE status IS NULL", aggF64, binFmt, nil, true},
+		{"StrPK_Cmp_Scan", "SELECT pk, qty FROM mw11_str WHERE pk >= 'ord-000100' AND pk < 'ord-000120'", txtI8, txtFmt, nil, true},
+		{"StrPK_Like_Agg", "SELECT COUNT(*), SUM(qty * 1.5), AVG(qty * 1.0), MIN(qty * 1.0), MAX(qty * 1.0) FROM mw11_str WHERE pk LIKE 'ord-0012%'", aggF64, binFmt, nil, true},
+		{"StrPK_TopK_Fused", "SELECT pk, qty FROM mw11_str WHERE pk LIKE 'ord-00%' ORDER BY qty DESC LIMIT 12", txtI8, txtFmt, nil, true},
+		{"StrPK_NotEq_TopK", "SELECT pk, qty FROM mw11_str WHERE NOT (pk = 'ord-000001') AND pk < 'ord-000050' ORDER BY qty DESC LIMIT 10", txtI8, txtFmt, nil, true},
+		{"StrPK_IsNotNull_Agg", "SELECT COUNT(*), SUM(qty * 1.0), AVG(qty * 1.0), MIN(qty * 1.0), MAX(qty * 1.0) FROM mw11_str WHERE pk IS NOT NULL", aggF64, binFmt, nil, true},
+	}
+
+	buf := make([]byte, 0, 20_000*64)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, tc.args)
+			got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, tc.args, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch:\ngot  (%d bytes): %x\nwant (%d bytes): %x", len(got), got[:min(len(got), 128)], len(want), want[:min(len(want), 128)])
+			}
+			buf = got
+			if tc.zeroAlloc {
+				allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, tc.args, nil)
+					if werr != nil || !h {
+						t.Fatalf("warm alloc: h=%v err=%v", h, werr)
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMemoryDirectWave11(b *testing.B) {
+	ctx := b.Context()
+	s := NewMemorySession()
+	b.Cleanup(func() { _ = s.Close() })
+	setupMemoryWave11Tables(b, s, 50_000)
+
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+		fmts []int16
+	}{
+		{"SinkProjectF64", "SELECT id, qty * 1.5 FROM mw11 WHERE grp >= 2 AND grp <= 5", []int32{pgDirectOIDInt8, pgDirectOIDFloat8}, []int16{1}},
+		{"MultiAggF64", "SELECT COUNT(*), SUM(qty * 1.5), AVG(qty * 0.5), MIN(qty / 2.0), MAX(qty * 1.5) FROM mw11 WHERE qty > 10.5", []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDFloat8}, []int16{1}},
+		{"TopK_Fused_DictWhere", "SELECT id, qty FROM mw11 WHERE status = 'paid' AND qty > 5 ORDER BY qty DESC LIMIT 20", []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}},
+		{"TopK_Fused_StrPK", "SELECT pk, qty FROM mw11_str WHERE pk LIKE 'ord-00%' ORDER BY qty DESC LIMIT 20", []int32{pgDirectOIDText, pgDirectOIDInt8}, []int16{0}},
+	}
+	dst := make([]byte, 0, 50_000*48)
+	for _, tc := range cases {
+		p := runtimePrepare(b, s, tc.sql)
+		b.Run(tc.name+"/WriteMemoryDirectPGv3", func(b *testing.B) {
+			if _, _, h, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, tc.fmts, nil, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, tc.fmts, nil, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		p.Close()
+	}
+}

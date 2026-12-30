@@ -267,53 +267,93 @@ func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memor
 		}
 		filtNode = int(fn)
 	}
+	var aggKinds [exprjit.MaxAggs]sqlast.AggKind
+	var aggFloats [exprjit.MaxAggs]bool
 	for i := range width {
 		agg, path, scalar, isAgg := colAggSpec(&sel.Columns[i])
 		if !isAgg {
 			return dst[:baseLen], 0, false, nil
 		}
+		aggKinds[i] = agg
 		var spec exprjit.AggSpec
 		if agg == sqlast.AggCount && path == nil && scalar == nil {
 			spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
 		} else {
-			var vIdx int32
-			var lo, hi int64
+			var ev memoryExprVal
 			var ok bool
 			if scalar != nil {
-				vIdx, lo, hi, ok = b.lowerScalarInt(scalar)
+				ev, ok = b.lowerScalarVal(scalar, false)
 			} else if slot := d.colSlot(path); agg == sqlast.AggCount {
-				vIdx, ok = b.colNode(slot, true)
-			} else if lo, hi, ok = d.intColBounds(slot, tbl.rows.first, tbl.rows.count); ok {
-				vIdx, ok = b.colNode(slot, false)
+				ev.node, ok = b.colNode(slot, true)
+			} else if ev.loI, ev.hiI, ok = d.intColBounds(slot, tbl.rows.first, tbl.rows.count); ok {
+				ev.node, ok = b.colNode(slot, false)
 			}
 			if !ok {
 				return dst[:baseLen], 0, false, nil
 			}
-			switch agg {
-			case sqlast.AggCount:
-				spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: vIdx}
-			case sqlast.AggSum, sqlast.AggAvg:
-				if !sumFitsInt64(lo, hi, tbl.rows.count) {
-					return dst[:baseLen], 0, false, nil
-				}
-				spec = exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: vIdx}
-			case sqlast.AggMin:
-				spec = exprjit.AggSpec{Op: exprjit.AggMinI64, ValueNode: vIdx}
-			case sqlast.AggMax:
-				spec = exprjit.AggSpec{Op: exprjit.AggMaxI64, ValueNode: vIdx}
-			default:
+			if (agg == sqlast.AggSum || agg == sqlast.AggAvg) && !ev.isFloat && !sumFitsInt64(ev.loI, ev.hiI, tbl.rows.count) {
 				return dst[:baseLen], 0, false, nil
 			}
+			op, okOp := aggOpForKind(agg, ev.isFloat)
+			if !okOp {
+				return dst[:baseLen], 0, false, nil
+			}
+			aggFloats[i] = ev.isFloat
+			spec = exprjit.AggSpec{Op: op, ValueNode: ev.node}
 		}
 		exec.wireAggs[i] = spec
 	}
 	var ok bool
+	origNumCols := b.numCols
 	if b.numCols, ok = d.ensureAggDummyCol(exec, b.numCols); !ok {
 		return dst[:baseLen], 0, false, nil
 	}
+	if origNumCols == 0 {
+		b.colMap[0] = exec.wireCols[0]
+	}
 	exec.optNodes = b.nodes
-	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: b.numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkMultiAgg, Aggs: exec.wireAggs[:width]}
-	return evalAndWriteDirectAggRow(dst, baseLen, tbl, sel, colOIDs, formats, exec, b.numCols, b.nBitsets, true)
+	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: b.numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkMultiAgg, FloatMode: exprjit.FloatStrict, Aggs: exec.wireAggs[:width]}
+	if !b.usesFloat && !b.usesStrKeys {
+		return evalAndWriteDirectAggRow(dst, baseLen, tbl, sel, colOIDs, formats, exec, b.numCols, b.nBitsets, true)
+	}
+	in := durableWhereInputPool.Get()
+	defer durableWhereInputPool.Put(in)
+	in.RowCount = tbl.rows.count
+	in.ParamsI64 = exec.wireParams
+	in.ParamsF64 = b.f64Params
+	for s := range b.nBitsets {
+		in.Bitsets[s], in.BitsetSlotsBits[s] = exec.wireBitsets[s][:], exec.wireBitsetBits[s]
+	}
+	for c := range b.numCols {
+		buf, okD := tbl.rows.decodeInt64ColumnInto(b.colMap[c], exec.cols[c])
+		if !okD {
+			return dst[:baseLen], 0, false, nil
+		}
+		exec.cols[c], in.Cols[c] = buf, buf
+	}
+	if b.usesStrKeys {
+		ms := memoryF64ScratchPool.Get()
+		defer memoryF64ScratchPool.Put(ms)
+		if !b.populateStrKeys(ms, in) {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	var res exprjit.EvalResult
+	if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
+		return dst[:baseLen], 0, false, nil
+	}
+	if !validateMultiAggFloatResults(aggKinds[:width], aggFloats[:width], &res) {
+		return dst[:baseLen], 0, false, nil
+	}
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range width {
+		var okC bool
+		dst, okC = appendPGDirectMultiAggCell(dst, aggKinds[i], aggFloats[i], false, 0, &res.AggResults[i], colOIDs[i], pgDirectFormatFor(formats, i))
+		if !okC {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
 func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
@@ -456,21 +496,14 @@ func buildMemoryGroupMultiAggProg(
 			if !okE {
 				return 0, -1, -1, 0, false
 			}
-			switch agg {
-			case sqlast.AggCount:
-				spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: vIdx}
-			case sqlast.AggSum, sqlast.AggAvg:
-				if !sumFitsInt64(lo, hi, tbl.rows.count) {
-					return 0, -1, -1, 0, false
-				}
-				spec = exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: vIdx}
-			case sqlast.AggMin:
-				spec = exprjit.AggSpec{Op: exprjit.AggMinI64, ValueNode: vIdx}
-			case sqlast.AggMax:
-				spec = exprjit.AggSpec{Op: exprjit.AggMaxI64, ValueNode: vIdx}
-			default:
+			if (agg == sqlast.AggSum || agg == sqlast.AggAvg) && !sumFitsInt64(lo, hi, tbl.rows.count) {
 				return 0, -1, -1, 0, false
 			}
+			op, okOp := aggOpForKind(agg, false)
+			if !okOp {
+				return 0, -1, -1, 0, false
+			}
+			spec = exprjit.AggSpec{Op: op, ValueNode: vIdx}
 		}
 		aggBuf[nAggs] = spec
 		outCols[i] = memoryGroupOutCol{aggIdx: nAggs, agg: agg}
@@ -521,12 +554,13 @@ func writeMemoryDirectHashGroupMultiAgg(
 		Nodes: exec.optNodes, NumCols: b.numCols,
 		FilterNode: filtNode, ValueNode: -1,
 		GroupCol: grpExpr0, GroupCol2: grpExpr1, HasGroupCol2: is2Col,
-		Sink: exprjit.SinkHashGroupMultiAgg, Aggs: exec.wireAggs[:nAggs],
+		Sink: exprjit.SinkHashGroupMultiAgg, FloatMode: exprjit.FloatStrict, Aggs: exec.wireAggs[:nAggs],
 	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
 	in.RowCount = tbl.rows.count
 	in.ParamsI64 = exec.wireParams
+	in.ParamsF64 = b.f64Params
 	for s := range b.nBitsets {
 		in.Bitsets[s], in.BitsetSlotsBits[s] = exec.wireBitsets[s][:], exec.wireBitsetBits[s]
 	}
@@ -536,6 +570,13 @@ func writeMemoryDirectHashGroupMultiAgg(
 			return dst[:baseLen], 0, false, nil
 		}
 		exec.cols[c], in.Cols[c] = buf, buf
+	}
+	if b.usesStrKeys {
+		ms := memoryF64ScratchPool.Get()
+		defer memoryF64ScratchPool.Put(ms)
+		if !b.populateStrKeys(ms, in) {
+			return dst[:baseLen], 0, false, nil
+		}
 	}
 	gs := durableGroupScratchPool.Get()
 	defer durableGroupScratchPool.Put(gs)

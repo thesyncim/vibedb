@@ -3,12 +3,50 @@ package driver
 import (
 	"math"
 	"math/bits"
+	"strconv"
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
+
+type memoryF64Scratch struct {
+	outF64     [memoryWireBinaryMaxCols][]float64
+	f64Params  [exprjit.MaxParams]float64
+	strViews   []exprjit.StringView16
+	strArena   exprjit.StringArena
+	strTgts    [exprjit.MaxStrViewCols][]byte
+	colF64Mask uint32
+}
+
+var memoryF64ScratchPool = memlife.NewPool(
+	func() *memoryF64Scratch { return &memoryF64Scratch{} },
+	func(ms *memoryF64Scratch) bool {
+		ms.colF64Mask = 0
+		ms.strArena.Reset()
+		return true
+	},
+)
+
+type memoryStrTgtBind struct {
+	argIdx       int // -1 for literal
+	slot         uint8
+	isLikePrefix bool
+	lit          string
+}
+
+type memoryExprVal struct {
+	node    int32
+	isFloat bool
+	isConst bool
+	constI  int64
+	constF  float64
+	loI     int64
+	hiI     int64
+}
 
 var exprCompareOpTable = [...]exprjit.Op{
 	sqlast.OpEq: exprjit.OpEq, sqlast.OpNe: exprjit.OpNe,
@@ -63,17 +101,24 @@ func (d *memoryColumns) firstCodeCol() int {
 }
 
 type memoryExprBuilder struct {
-	d          *memoryColumns
-	e          *MemoryFastExecutor
-	args       []any
-	first      int64
-	count      int
-	nodes      []exprjit.Node
-	colMap     [exprjit.MaxCols]int
-	colNodeIdx [exprjit.MaxCols]int32
-	numCols    int
-	nParams    int
-	nBitsets   int
+	d            *memoryColumns
+	e            *MemoryFastExecutor
+	args         []any
+	first        int64
+	count        int
+	nodes        []exprjit.Node
+	colMap       [exprjit.MaxCols]int
+	colNodeIdx   [exprjit.MaxCols]int32
+	numCols      int
+	nParams      int
+	nFloatParams int
+	f64Params    [exprjit.MaxParams]float64
+	nBitsets     int
+	usesFloat    bool
+	maxI64Prec   bool
+	usesStrKeys  bool
+	strTgts      [exprjit.MaxStrViewCols]memoryStrTgtBind
+	nStrTgts     int
 }
 
 func (b *memoryExprBuilder) push(n exprjit.Node) (int32, bool) {
@@ -185,54 +230,323 @@ func (b *memoryExprBuilder) emitCodeSet(cNode int32, mask [4]uint64, totalCodes 
 	return b.push(exprjit.BitsetSlot(uint8(s), cNode))
 }
 
-func (b *memoryExprBuilder) lowerScalarInt(se *sqlast.ScalarExpr) (int32, int64, int64, bool) {
+func (b *memoryExprBuilder) paramOrConstF64(f float64) (int32, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return -1, false
+	}
+	b.usesFloat = true
+	if b.nFloatParams < exprjit.MaxParams {
+		s := b.nFloatParams
+		b.f64Params[s], b.nFloatParams = f, s+1
+		return b.push(exprjit.ParamF64(s))
+	}
+	return b.push(exprjit.F64Const(f))
+}
+
+func (b *memoryExprBuilder) bindStrTgt(lit string, argIdx int, isLikePrefix bool) (uint8, bool) {
+	for i := range b.nStrTgts {
+		tb := &b.strTgts[i]
+		if tb.argIdx == argIdx && tb.isLikePrefix == isLikePrefix && (argIdx >= 0 || tb.lit == lit) {
+			return tb.slot, true
+		}
+	}
+	if b.nStrTgts >= exprjit.MaxStrViewCols {
+		return 0, false
+	}
+	sl := uint8(b.nStrTgts)
+	b.strTgts[sl] = memoryStrTgtBind{argIdx: argIdx, slot: sl, isLikePrefix: isLikePrefix, lit: lit}
+	b.nStrTgts++
+	return sl, true
+}
+
+func (b *memoryExprBuilder) populateStrKeys(ms *memoryF64Scratch, in *exprjit.EvalInput) bool {
+	if !b.usesStrKeys {
+		return true
+	}
+	if b.d.keys == nil {
+		return false
+	}
+	ms.strViews = growSlice(ms.strViews, b.count)
+	ms.strArena.Reset()
+	var keyBuf [maxPageKeyBytes]byte
+	for r := range b.count {
+		ms.strViews[r] = ms.strArena.Append(b.d.keys.appendKey(keyBuf[:0], r))
+	}
+	in.StrViewCols[0] = ms.strViews[:b.count]
+	in.StrViewArenas[0] = ms.strArena.Bytes()
+	in.StrViewNulls[0] = nil
+	for i := range b.nStrTgts {
+		tb := &b.strTgts[i]
+		if tb.argIdx < 0 {
+			in.StrViewTargets[tb.slot] = byteview.Bytes(tb.lit)
+			continue
+		}
+		if tb.argIdx >= len(b.args) {
+			return false
+		}
+		val, ok := coerceDurableStringArg(b.args[tb.argIdx], ms.strTgts[tb.slot])
+		ms.strTgts[tb.slot] = val
+		if !ok {
+			return false
+		}
+		if tb.isLikePrefix {
+			pfx, isExact, okP := parsePurePrefixLikeBytes(val)
+			if !okP || isExact {
+				return false
+			}
+			val = pfx
+		}
+		in.StrViewTargets[tb.slot] = val
+	}
+	return true
+}
+
+func (b *memoryExprBuilder) lowerTextKeyPred(ex *sqlast.Expr, isLike bool) (int32, bool) {
+	if ex.RightPath != nil {
+		return -1, false
+	}
+	var sop exprjit.StrView16Op
+	if isLike {
+		if ex.Insensitive {
+			return -1, false
+		}
+		sop = exprjit.StrOpPrefix
+	} else {
+		var okOp bool
+		if sop, okOp = exprStrCompareOp(ex.Op); !okOp {
+			return -1, false
+		}
+	}
+	var tgtSlot uint8
+	var ok bool
+	if ex.Value.Kind == sqlast.OperandString {
+		if isLike {
+			pfx, isExact, okP := parsePurePrefixLikeBytes(byteview.Bytes(ex.Value.Text))
+			if !okP {
+				return -1, false
+			}
+			if isExact {
+				sop = exprjit.StrOpEq
+			}
+			tgtSlot, ok = b.bindStrTgt(ex.Value.Text[:len(pfx)], -1, false)
+		} else {
+			tgtSlot, ok = b.bindStrTgt(ex.Value.Text, -1, false)
+		}
+	} else if ex.Value.Kind == sqlast.OperandParam && ex.Value.Ordinal >= 0 && ex.Value.Ordinal < len(b.args) {
+		tgtSlot, ok = b.bindStrTgt("", ex.Value.Ordinal, isLike)
+	}
+	if !ok {
+		return -1, false
+	}
+	b.usesStrKeys = true
+	idx, ok := b.push(exprjit.StrView16Cmp(0, sop, int(tgtSlot)))
+	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func parseInt64TextNoAlloc(s string) (int64, bool) {
+	if len(s) == 0 || s == "-0" {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if s[0] == '-' {
+		neg = true
+		i = 1
+	} else if s[0] == '+' {
+		i = 1
+	}
+	if i >= len(s) {
+		return 0, false
+	}
+	maxMag := uint64(math.MaxInt64)
+	if neg {
+		maxMag = uint64(1) << 63
+	}
+	var acc uint64
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if acc > (maxMag-d)/10 {
+			return 0, false
+		}
+		acc = acc*10 + d
+	}
+	if neg {
+		if acc == uint64(1)<<63 {
+			return math.MinInt64, true
+		}
+		return -int64(acc), true
+	}
+	return int64(acc), true
+}
+
+func (b *memoryExprBuilder) memoryIntOperand(op *sqlast.Operand) (int64, bool) {
+	if op.Kind == sqlast.OperandNumber {
+		return parseInt64TextNoAlloc(op.Text)
+	}
+	return columnInt(op, b.args)
+}
+
+func (b *memoryExprBuilder) memoryScalarIsFloatHint(se *sqlast.ScalarExpr) bool {
 	if se == nil {
-		return -1, 0, 0, false
+		return false
+	}
+	switch se.Kind {
+	case sqlast.ScalarLiteral:
+		if se.Value.Kind == sqlast.OperandNumber {
+			_, ok := parseInt64TextNoAlloc(se.Value.Text)
+			return !ok
+		}
+	case sqlast.ScalarUnary:
+		return b.memoryScalarIsFloatHint(se.Left)
+	case sqlast.ScalarBinary:
+		return b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
+	}
+	return false
+}
+
+func (b *memoryExprBuilder) operandFloat(op *sqlast.Operand) (float64, bool) {
+	if op.Kind == sqlast.OperandNumber {
+		return coerceMemoryFloatText(op.Text)
+	}
+	if op.Kind == sqlast.OperandParam && op.Ordinal >= 0 && op.Ordinal < len(b.args) {
+		f, ok := coerceDurableFloatArg(b.args[op.Ordinal])
+		return f, ok && !math.IsInf(f, 0)
+	}
+	return 0, false
+}
+
+func (b *memoryExprBuilder) promoteMemoryFloat(ev memoryExprVal) (memoryExprVal, bool) {
+	if ev.isFloat {
+		return ev, true
+	}
+	if ev.isConst {
+		f := float64(ev.constI)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return memoryExprVal{}, false
+		}
+		ni, ok := b.push(exprjit.F64Const(f))
+		return memoryExprVal{node: ni, isFloat: true, isConst: true, constF: f}, ok
+	}
+	if ev.loI < -(1<<53) || ev.hiI > (1<<53) {
+		return memoryExprVal{}, false
+	}
+	b.usesFloat, b.maxI64Prec = true, true
+	ni, ok := b.push(exprjit.Unary(exprjit.OpI64ToF64, ev.node))
+	return memoryExprVal{node: ni, isFloat: true}, ok
+}
+
+func (b *memoryExprBuilder) lowerScalarVal(se *sqlast.ScalarExpr, hintFloat bool) (memoryExprVal, bool) {
+	if se == nil || se.TypedConstant {
+		return memoryExprVal{}, false
 	}
 	switch se.Kind {
 	case sqlast.ScalarPath:
 		slot := b.d.colSlot(se.Path)
 		lo, hi, ok := b.d.intColBounds(slot, b.first, b.count)
 		if !ok {
-			return -1, 0, 0, false
+			return memoryExprVal{}, false
 		}
-		idx, ok := b.colNode(slot, false)
-		return idx, lo, hi, ok
+		ni, ok := b.colNode(slot, false)
+		return memoryExprVal{node: ni, loI: lo, hiI: hi}, ok
 	case sqlast.ScalarLiteral:
-		v, ok := columnInt(&se.Value, b.args)
-		if !ok {
-			return -1, 0, 0, false
+		if !hintFloat {
+			if v, ok := b.memoryIntOperand(&se.Value); ok {
+				ni, okN := b.paramOrConst(v)
+				return memoryExprVal{node: ni, isConst: true, constI: v, loI: v, hiI: v}, okN
+			}
 		}
-		idx, ok := b.paramOrConst(v)
-		return idx, v, v, ok
+		if f, ok := b.operandFloat(&se.Value); ok {
+			ni, okN := b.paramOrConstF64(f)
+			return memoryExprVal{node: ni, isFloat: true, isConst: true, constF: f}, okN
+		}
+		return memoryExprVal{}, false
 	case sqlast.ScalarUnary:
-		a, lo, hi, ok := b.lowerScalarInt(se.Left)
+		sub, ok := b.lowerScalarVal(se.Left, hintFloat)
 		if !ok {
-			return -1, 0, 0, false
+			return memoryExprVal{}, false
 		}
 		if se.Op == sqlast.ScalarPositive {
-			return a, lo, hi, true
+			return sub, true
 		}
-		if se.Op != sqlast.ScalarNegative || lo == math.MinInt64 {
-			return -1, 0, 0, false
+		if se.Op != sqlast.ScalarNegative {
+			return memoryExprVal{}, false
 		}
-		idx, ok := b.push(exprjit.Unary(exprjit.OpNeg, a))
-		return idx, -hi, -lo, ok
+		if sub.isFloat {
+			if sub.isConst {
+				f := -sub.constF
+				ni, okN := b.push(exprjit.F64Const(f))
+				return memoryExprVal{node: ni, isFloat: true, isConst: true, constF: f}, okN
+			}
+			ni, okN := b.push(exprjit.Unary(exprjit.OpF64Neg, sub.node))
+			return memoryExprVal{node: ni, isFloat: true}, okN
+		}
+		if sub.loI == math.MinInt64 {
+			return memoryExprVal{}, false
+		}
+		ni, okN := b.push(exprjit.Unary(exprjit.OpNeg, sub.node))
+		return memoryExprVal{node: ni, isConst: sub.isConst, constI: -sub.constI, loI: -sub.hiI, hiI: -sub.loI}, okN
 	case sqlast.ScalarBinary:
-		a, aLo, aHi, ok1 := b.lowerScalarInt(se.Left)
-		c, bLo, bHi, ok2 := b.lowerScalarInt(se.Right)
+		wantFloat := hintFloat || b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
+		lhs, ok1 := b.lowerScalarVal(se.Left, wantFloat)
+		rhs, ok2 := b.lowerScalarVal(se.Right, wantFloat)
 		if !ok1 || !ok2 {
-			return -1, 0, 0, false
+			return memoryExprVal{}, false
 		}
-		op, lo, hi, ok := scalarBinaryOpBounds(se.Op, aLo, aHi, bLo, bHi)
+		if lhs.isFloat || rhs.isFloat {
+			var ok bool
+			if lhs, ok = b.promoteMemoryFloat(lhs); !ok {
+				return memoryExprVal{}, false
+			}
+			if rhs, ok = b.promoteMemoryFloat(rhs); !ok {
+				return memoryExprVal{}, false
+			}
+			if se.Op == sqlast.ScalarDivide && (!rhs.isConst || rhs.constF == 0 || math.IsNaN(rhs.constF) || math.IsInf(rhs.constF, 0)) {
+				return memoryExprVal{}, false
+			}
+			op, okOp := scalarFloatOp(se.Op)
+			if !okOp {
+				return memoryExprVal{}, false
+			}
+			ni, okN := b.push(exprjit.Binary(op, lhs.node, rhs.node))
+			return memoryExprVal{node: ni, isFloat: true}, okN
+		}
+		if se.Op == sqlast.ScalarDivide {
+			if !rhs.isConst || rhs.constI == 0 || (rhs.constI == -1 && lhs.loI == math.MinInt64) {
+				return memoryExprVal{}, false
+			}
+			q0, q1 := lhs.loI/rhs.constI, lhs.hiI/rhs.constI
+			ni, okN := b.push(exprjit.Node{Op: exprjit.OpDivConst, A: lhs.node, B: -1, C: -1, Imm: rhs.constI})
+			return memoryExprVal{node: ni, loI: min(q0, q1), hiI: max(q0, q1)}, okN
+		}
+		op, lo, hi, ok := scalarBinaryOpBounds(se.Op, lhs.loI, lhs.hiI, rhs.loI, rhs.hiI)
 		if !ok {
-			return -1, 0, 0, false
+			return memoryExprVal{}, false
 		}
-		idx, ok := b.push(exprjit.Binary(op, a, c))
-		return idx, lo, hi, ok
+		ni, okN := b.push(exprjit.Binary(op, lhs.node, rhs.node))
+		return memoryExprVal{node: ni, loI: lo, hiI: hi}, okN
 	default:
+		return memoryExprVal{}, false
+	}
+}
+
+func coerceMemoryFloatText(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func (b *memoryExprBuilder) lowerScalarInt(se *sqlast.ScalarExpr) (int32, int64, int64, bool) {
+	ev, ok := b.lowerScalarVal(se, false)
+	if !ok || ev.isFloat {
 		return -1, 0, 0, false
 	}
+	return ev.node, ev.loI, ev.hiI, true
 }
 
 func scalarBinaryOpBounds(sop sqlast.ScalarOp, aLo, aHi, bLo, bHi int64) (exprjit.Op, int64, int64, bool) {
@@ -265,6 +579,9 @@ func (b *memoryExprBuilder) lowerCompare(ex *sqlast.Expr) (int32, bool) {
 		return -1, false
 	}
 	lhsSlot := b.d.colSlot(ex.Path)
+	if lhsSlot == b.d.primary && b.d.keys != nil {
+		return b.lowerTextKeyPred(ex, false)
+	}
 	if ex.RightPath != nil {
 		lhs, ok1 := b.colNode(lhsSlot, false)
 		rhs, ok2 := b.colNode(b.d.colSlot(ex.RightPath), false)
@@ -302,12 +619,33 @@ func (b *memoryExprBuilder) lowerCompare(ex *sqlast.Expr) (int32, bool) {
 		})
 		return b.negateIf(idx, ok, ex.Negated)
 	}
-	lhs, ok := b.colNode(lhsSlot, false)
-	rhsVal, okV := columnInt(&ex.Value, b.args)
-	if !ok || !okV {
+	if rhsVal, okV := b.memoryIntOperand(&ex.Value); okV {
+		lhs, ok := b.colNode(lhsSlot, false)
+		if !ok {
+			return -1, false
+		}
+		idx, ok := b.cmpConst(op, lhs, rhsVal)
+		return b.negateIf(idx, ok, ex.Negated)
+	}
+	lo, hi, okB := b.d.intColBounds(lhsSlot, b.first, b.count)
+	rhsF, okF := b.operandFloat(&ex.Value)
+	if !okB || !okF {
 		return -1, false
 	}
-	idx, ok := b.cmpConst(op, lhs, rhsVal)
+	lhsNode, ok := b.colNode(lhsSlot, false)
+	if !ok {
+		return -1, false
+	}
+	lhsF, ok := b.promoteMemoryFloat(memoryExprVal{node: lhsNode, loI: lo, hiI: hi})
+	if !ok {
+		return -1, false
+	}
+	rhsNode, ok := b.paramOrConstF64(rhsF)
+	if !ok {
+		return -1, false
+	}
+	fop := exprjit.OpF64Eq + (op - exprjit.OpEq)
+	idx, ok := b.push(exprjit.Binary(fop, lhsF.node, rhsNode))
 	return b.negateIf(idx, ok, ex.Negated)
 }
 
@@ -390,17 +728,40 @@ func (b *memoryExprBuilder) lowerPred(ex *sqlast.Expr) (int32, bool) {
 		return b.lowerCompare(ex)
 	case sqlast.ExprScalarCompare:
 		op, opOK := exprCompareOp(ex.Op)
-		lhs, _, _, ok1 := b.lowerScalarInt(ex.ScalarLeft)
-		rhs, _, _, ok2 := b.lowerScalarInt(ex.ScalarRight)
-		if !opOK || !ok1 || !ok2 {
+		if !opOK {
 			return -1, false
 		}
-		idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+		wantFloat := b.memoryScalarIsFloatHint(ex.ScalarLeft) || b.memoryScalarIsFloatHint(ex.ScalarRight)
+		lhs, ok1 := b.lowerScalarVal(ex.ScalarLeft, wantFloat)
+		rhs, ok2 := b.lowerScalarVal(ex.ScalarRight, wantFloat)
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		if lhs.isFloat || rhs.isFloat {
+			var ok bool
+			if lhs, ok = b.promoteMemoryFloat(lhs); !ok {
+				return -1, false
+			}
+			if rhs, ok = b.promoteMemoryFloat(rhs); !ok {
+				return -1, false
+			}
+			op = exprjit.OpF64Eq + (op - exprjit.OpEq)
+		}
+		idx, ok := b.push(exprjit.Binary(op, lhs.node, rhs.node))
 		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprIsNull:
+		if b.d.colSlot(ex.Path) < 0 {
+			return -1, false
+		}
+		// memoryColumns stores strictly non-null columns and primary keys.
+		return b.boolConst(ex.Negated)
 	case sqlast.ExprIn:
 		return b.lowerIn(ex)
 	case sqlast.ExprLike:
 		slot := b.d.colSlot(ex.Path)
+		if slot == b.d.primary && b.d.keys != nil {
+			return b.lowerTextKeyPred(ex, true)
+		}
 		if !b.d.isCodeCol(slot) || b.d.fields[slot].text == nil {
 			return -1, false
 		}
@@ -491,10 +852,22 @@ func (d *memoryColumns) evalDirectFilterIndices(where *sqlast.Expr, args []any, 
 	if exec == nil {
 		return nil, false
 	}
-	filtNode, numCols, nBitsets, ok := d.compileFilterExpr(where, args, tbl.rows.first, tbl.rows.count, exec)
+	if where == nil {
+		exec.optNodes = exec.optNodes[:0]
+		exec.idxOut = growSlice(exec.idxOut, tbl.rows.count)
+		for i := range tbl.rows.count {
+			exec.idxOut[i] = uint32(i)
+		}
+		return exec.idxOut[:tbl.rows.count], true
+	}
+	b := d.newExprBuilder(args, tbl.rows.first, tbl.rows.count, exec)
+	root, ok := b.lowerPred(where)
 	if !ok {
+		exec.optNodes = b.nodes[:0]
 		return nil, false
 	}
+	exec.optNodes = b.nodes
+	filtNode, numCols, nBitsets := int(root), b.numCols, b.nBitsets
 	if matchAll, isConst := constBoolFilterResult(exec, numCols, filtNode); isConst {
 		if !matchAll {
 			return exec.idxOut[:0], true
@@ -509,14 +882,46 @@ func (d *memoryColumns) evalDirectFilterIndices(where *sqlast.Expr, args []any, 
 		if numCols, ok = d.ensureAggDummyCol(exec, 0); !ok {
 			return nil, false
 		}
+		b.colMap[0] = exec.wireCols[0]
 	}
-	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices}
-	var nulls [exprjit.MaxCols][]uint64
-	idxs, cnt, err := exec.evalFilterIndicesWithArgs(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, nBitsets)
-	if err != nil {
+	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+	if !b.usesFloat && !b.usesStrKeys {
+		var nulls [exprjit.MaxCols][]uint64
+		idxs, cnt, err := exec.evalFilterIndicesWithArgs(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, nBitsets)
+		if err != nil {
+			return nil, false
+		}
+		return idxs[:cnt], true
+	}
+	in := durableWhereInputPool.Get()
+	defer durableWhereInputPool.Put(in)
+	in.RowCount = tbl.rows.count
+	in.ParamsI64 = exec.wireParams
+	in.ParamsF64 = b.f64Params
+	for s := range nBitsets {
+		in.Bitsets[s], in.BitsetSlotsBits[s] = exec.wireBitsets[s][:], exec.wireBitsetBits[s]
+	}
+	for c := range numCols {
+		buf, okD := tbl.rows.decodeInt64ColumnInto(b.colMap[c], exec.cols[c])
+		if !okD {
+			return nil, false
+		}
+		exec.cols[c], in.Cols[c] = buf, buf
+	}
+	if b.usesStrKeys {
+		ms := memoryF64ScratchPool.Get()
+		defer memoryF64ScratchPool.Put(ms)
+		if !b.populateStrKeys(ms, in) {
+			return nil, false
+		}
+	}
+	exec.idxOut = growSlice(exec.idxOut, tbl.rows.count)
+	in.OutIndices = exec.idxOut[:tbl.rows.count]
+	var res exprjit.EvalResult
+	if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
 		return nil, false
 	}
-	return idxs[:cnt], true
+	return exec.idxOut[:res.Count], true
 }
 
 func (d *memoryColumns) resolveDirectProjSlots(cols []sqlast.ResultColumn, buf []int) ([]int, bool, bool) {
@@ -545,10 +950,10 @@ func (d *memoryColumns) resolveDirectProjSlots(cols []sqlast.ResultColumn, buf [
 
 func (d *memoryColumns) evalMemoryDirectProjections(
 	tbl *tempTable, cols []sqlast.ResultColumn, slots []int, colOIDs []int32, args []any, exec *MemoryFastExecutor,
-) bool {
+) (*memoryF64Scratch, bool) {
 	width := len(slots)
 	if exec == nil || width == 0 || width > memoryWireBinaryMaxCols || tbl.rows.count <= 0 {
-		return false
+		return nil, false
 	}
 	nRows := tbl.rows.count
 	maxInputs := exprjit.MaxCols - width
@@ -559,52 +964,91 @@ func (d *memoryColumns) evalMemoryDirectProjections(
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
 	in.RowCount = nRows
+	var ms *memoryF64Scratch
 	var res exprjit.EvalResult
 	for i, s := range slots {
 		if s >= 0 {
 			continue
 		}
-		oid := colOIDs[i]
-		if oid != pgDirectOIDInt8 && oid != pgDirectOIDInt4 && oid != pgDirectOIDInt2 && oid != pgDirectOIDFloat8 && oid != pgDirectOIDJSON {
-			return false
-		}
 		b := d.newExprBuilder(args, tbl.rows.first, nRows, exec)
-		vIdx, _, _, ok := b.lowerScalarInt(cols[i].Scalar)
+		ev, ok := b.lowerScalarVal(cols[i].Scalar, false)
 		if !ok || b.numCols > maxInputs {
-			return false
+			if ms != nil {
+				memoryF64ScratchPool.Put(ms)
+			}
+			return nil, false
+		}
+		oid := colOIDs[i]
+		if ev.isFloat {
+			if oid != pgDirectOIDFloat8 {
+				if ms != nil {
+					memoryF64ScratchPool.Put(ms)
+				}
+				return nil, false
+			}
+		} else if oid != pgDirectOIDInt8 && oid != pgDirectOIDInt4 && oid != pgDirectOIDInt2 && oid != pgDirectOIDFloat8 && oid != pgDirectOIDJSON {
+			if ms != nil {
+				memoryF64ScratchPool.Put(ms)
+			}
+			return nil, false
 		}
 		if b.numCols == 0 {
 			if b.numCols, ok = d.ensureAggDummyCol(exec, 0); !ok {
-				return false
+				if ms != nil {
+					memoryF64ScratchPool.Put(ms)
+				}
+				return nil, false
 			}
 			b.colMap[0] = exec.wireCols[0]
+		}
+		sink := exprjit.SinkProjectI64
+		if ev.isFloat {
+			sink = exprjit.SinkProjectF64
 		}
 		exec.optNodes = b.nodes
 		exec.wireProg = exprjit.Program{
 			Nodes: exec.optNodes, NumCols: b.numCols,
-			FilterNode: -1, ValueNode: int(vIdx), GroupCol: -1,
-			Sink: exprjit.SinkProjectI64, FloatMode: exprjit.FloatStrict,
+			FilterNode: -1, ValueNode: int(ev.node), GroupCol: -1,
+			Sink: sink, FloatMode: exprjit.FloatStrict,
 		}
 		in.ParamsI64 = exec.wireParams
+		in.ParamsF64 = b.f64Params
 		for c := range b.numCols {
 			phys := b.colMap[c]
 			if decoded[c] != phys {
 				buf, okD := tbl.rows.decodeInt64ColumnInto(phys, exec.cols[width+c])
 				if !okD {
-					return false
+					if ms != nil {
+						memoryF64ScratchPool.Put(ms)
+					}
+					return nil, false
 				}
 				exec.cols[width+c] = buf
 				decoded[c] = phys
 			}
 			in.Cols[c] = exec.cols[width+c][:nRows]
 		}
-		exec.cols[i] = growSlice(exec.cols[i], nRows)
-		in.OutI64 = exec.cols[i]
+		if ev.isFloat {
+			if ms == nil {
+				ms = memoryF64ScratchPool.Get()
+			}
+			ms.outF64[i] = growSlice(ms.outF64[i], nRows)
+			ms.colF64Mask |= uint32(1) << uint(i)
+			in.OutI64 = nil
+			in.OutF64 = ms.outF64[i]
+		} else {
+			exec.cols[i] = growSlice(exec.cols[i], nRows)
+			in.OutF64 = nil
+			in.OutI64 = exec.cols[i]
+		}
 		in.OutNulls = nil
 		res = exprjit.EvalResult{}
 		if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
-			return false
+			if ms != nil {
+				memoryF64ScratchPool.Put(ms)
+			}
+			return nil, false
 		}
 	}
-	return true
+	return ms, true
 }

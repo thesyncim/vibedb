@@ -223,6 +223,9 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		idx, ok := b.push(exprjit.Ternary(op, lhs, lo, hi))
 		return b.negateIf(idx, ok, ex.Negated)
 	case sqlast.ExprIsNull:
+		if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
+			return b.lowerStrIsNull(phys, ex.Negated)
+		}
 		lhs, typ, ok := b.colNode(ex.Path)
 		if !ok {
 			return -1, false
@@ -461,37 +464,13 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 
 func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	cc := &sc.cache
-	if sc.usesFloatWhere && !floatColsClean(cc, sc.whereFloatCols) {
-		return nil, false
-	}
-	if sc.whereMaxPrec {
-		for _, pos := range sc.whereCols {
-			col := &cc.cols[pos]
-			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
-				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
-					return nil, false
-				}
-			}
-		}
-	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	if !bindDurableParams(sc.whereParams, args, in) || !bindDurableDecimals(sc.whereDecs, cc, args, in) {
-		return nil, false
-	}
-	if !bindDurableStrViews(cc, sc.whereStrCols, sc.whereStrTgts, args, in, &sc.strTargetBuf) {
-		return nil, false
-	}
-	if len(sc.whereBounds) > 0 {
-		if cap(sc.boundBuf) < len(sc.whereBounds) {
-			sc.boundBuf = make([]durableBoundInterval, len(sc.whereBounds))
-		}
-		if !evalBoundNodes(sc.whereBounds, cc, in, sc.boundBuf[:len(sc.whereBounds)]) {
-			return nil, false
-		}
-	}
-	in.RowCount = cc.rows
-	if _, ok := bindDurableInputCols(cc, sc.whereCols, in); !ok {
+	if !prepareDurableEvalInput(
+		cc, sc.whereCols, sc.whereFloatCols, sc.usesFloatWhere, sc.whereMaxPrec,
+		sc.whereParams, sc.whereDecs, sc.whereStrCols, sc.whereStrTgts, sc.whereBounds,
+		&sc.boundBuf, &sc.strTargetBuf, args, in,
+	) {
 		return nil, false
 	}
 	if cap(sc.selBuf) < cc.rows {

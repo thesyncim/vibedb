@@ -2484,3 +2484,251 @@ func BenchmarkDurableColumnarBoolDecimalJIT(b *testing.B) {
 		p.Close()
 	}
 }
+
+func TestDurableColumnarStrIsNullAnd3VLParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	projOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDText}
+	aggOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	gbOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	tkOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	calcOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupColumnarWave9BOrdersDB(t, 600, nullable, true)
+			defer db.Close()
+			defer sess.Close()
+
+			cases := []struct {
+				name string
+				sql  string
+				oids []int32
+				fmts []int16
+			}{
+				{"Where_IsNull", `SELECT id, qty, price, status FROM orders9b WHERE status IS NULL`, projOIDs, txtFmt},
+				{"Where_IsNotNull", `SELECT id, qty, price, status FROM orders9b WHERE status IS NOT NULL`, projOIDs, txtFmt},
+				{"Where_NotEq_3VL", `SELECT id, qty, price, status FROM orders9b WHERE NOT (status = 'paid')`, projOIDs, txtFmt},
+				{"Where_IsNull_Or_Eq", `SELECT id, qty, price, status FROM orders9b WHERE status IS NULL OR status = 'paid'`, projOIDs, txtFmt},
+				{"Where_IsNotNull_And_NoteNull", `SELECT id, qty, price, status FROM orders9b WHERE status IS NOT NULL AND note IS NULL`, projOIDs, txtFmt},
+				{"MultiAgg_IsNull", `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status IS NULL`, aggOIDs, binFmt},
+				{"MultiAgg_IsNotNull", `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status IS NOT NULL`, aggOIDs, binFmt},
+				{"MultiAgg_NotEq_3VL", `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE NOT (status = 'shipped_express_intl')`, aggOIDs, binFmt},
+				{"GroupBy_IsNull", `SELECT region, COUNT(*), SUM(qty) FROM orders9b WHERE status IS NULL GROUP BY region ORDER BY region ASC`, gbOIDs, binFmt},
+				{"GroupBy_IsNotNull", `SELECT region, COUNT(*), SUM(qty) FROM orders9b WHERE status IS NOT NULL GROUP BY region ORDER BY region ASC`, gbOIDs, binFmt},
+				{"GroupBy_NotEq_3VL", `SELECT region, COUNT(*), SUM(qty) FROM orders9b WHERE NOT (status = 'paid') GROUP BY region ORDER BY region ASC`, gbOIDs, binFmt},
+				{"TopK_IsNull_I64", `SELECT id, region, price FROM orders9b WHERE status IS NULL ORDER BY id DESC LIMIT 12`, tkOIDs, txtFmt},
+				{"TopK_IsNotNull_I64", `SELECT id, region, price FROM orders9b WHERE status IS NOT NULL ORDER BY id DESC LIMIT 12`, tkOIDs, txtFmt},
+				{"TopK_NotEq_3VL", `SELECT id, region, price FROM orders9b WHERE status IS NOT NULL AND NOT (status = 'paid') ORDER BY id ASC LIMIT 12`, tkOIDs, txtFmt},
+				{"Proj_IsNull", `SELECT id, qty * 2 + 1, price * qty FROM orders9b WHERE status IS NULL`, calcOIDs, txtFmt},
+				{"Proj_IsNotNull", `SELECT id, qty * 2 + 1, price * qty FROM orders9b WHERE status IS NOT NULL AND note IS NOT NULL`, calcOIDs, txtFmt},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, nil, true)
+					p.Close()
+				})
+			}
+
+			buf := make([]byte, 0, 65536)
+			allocCases := []struct {
+				name string
+				sql  string
+				oids []int32
+				fmts []int16
+			}{
+				{"Where_IsNull", `SELECT id, qty, price, status FROM orders9b WHERE status IS NULL`, projOIDs, txtFmt},
+				{"MultiAgg_IsNotNull", `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status IS NOT NULL`, aggOIDs, binFmt},
+				{"GroupBy_NotEq_3VL", `SELECT region, COUNT(*), SUM(qty) FROM orders9b WHERE NOT (status = 'paid') GROUP BY region ORDER BY region ASC`, gbOIDs, binFmt},
+				{"TopK_IsNull", `SELECT id, region, price FROM orders9b WHERE status IS NULL ORDER BY id DESC LIMIT 12`, tkOIDs, txtFmt},
+				{"Proj_IsNotNull", `SELECT id, qty * 2 + 1, price * qty FROM orders9b WHERE status IS NOT NULL AND note IS NOT NULL`, calcOIDs, txtFmt},
+			}
+			for _, ac := range allocCases {
+				p := runWave9BParityCase(t, sess, ac.sql, ac.oids, ac.fmts, nil, true)
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var err error
+					buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], ac.oids, ac.fmts, nil, nil)
+					if err != nil || !h {
+						t.Fatalf("%s alloc: h=%v err=%v", ac.name, h, err)
+					}
+				}); allocs != 0 {
+					p.Close()
+					t.Fatalf("%s warm allocs = %.2f, want 0", ac.name, allocs)
+				}
+				p.Close()
+			}
+		})
+	}
+
+	// Multi-morsel (>2 x 16384 = 40,000 rows) fused StrView16 + StrOpIsNull/NotNull TopK parity & 0 allocs/op.
+	t.Run("MultiMorsel_40k_FusedStrViewTopK", func(t *testing.T) {
+		dbBig, sessBig := setupColumnarWave9BOrdersDB(t, 40_000, true, true)
+		defer dbBig.Close()
+		defer sessBig.Close()
+
+		mmCases := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"Eq_I64_Asc", `SELECT id, region, price FROM orders9b WHERE status = 'shipped_express_intl' AND id > 17000 ORDER BY id ASC LIMIT 16`, tkOIDs},
+			{"IsNull_I64_Desc", `SELECT id, region, price FROM orders9b WHERE status IS NULL ORDER BY id DESC LIMIT 16`, tkOIDs},
+			{"IsNotNull_I64_Desc", `SELECT id, region, price FROM orders9b WHERE status IS NOT NULL ORDER BY id DESC LIMIT 16`, tkOIDs},
+			{"NotEq_3VL_I64_Desc", `SELECT id, region, price FROM orders9b WHERE NOT (status = 'paid') ORDER BY id DESC LIMIT 16`, tkOIDs},
+		}
+		buf := make([]byte, 0, 8192)
+		for _, tc := range mmCases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := runWave9BParityCase(t, sessBig, tc.sql, tc.oids, txtFmt, nil, true)
+				defer p.Close()
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var err error
+					buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, txtFmt, nil, nil)
+					if err != nil || !h {
+						t.Fatalf("mm %s alloc: h=%v err=%v", tc.name, h, err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("multi-morsel %s warm allocs = %.2f, want 0", tc.name, allocs)
+				}
+			})
+		}
+
+		// Also verify multi-morsel float64 ORDER BY price DESC on non-null price column.
+		dbNN, sessNN := setupColumnarWave9BOrdersDB(t, 40_000, false, true)
+		defer dbNN.Close()
+		defer sessNN.Close()
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{"Eq_F64_Desc", `SELECT id, region, price FROM orders9b WHERE status = 'paid' ORDER BY price DESC LIMIT 16`},
+			{"IsNotNull_F64_Desc", `SELECT id, region, price FROM orders9b WHERE status IS NOT NULL ORDER BY price DESC LIMIT 16`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := runWave9BParityCase(t, sessNN, tc.sql, tkOIDs, txtFmt, nil, true)
+				defer p.Close()
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var err error
+					buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tkOIDs, txtFmt, nil, nil)
+					if err != nil || !h {
+						t.Fatalf("mm %s alloc: h=%v err=%v", tc.name, h, err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("multi-morsel %s warm allocs = %.2f, want 0", tc.name, allocs)
+				}
+			})
+		}
+	})
+}
+
+func BenchmarkDurableColumnarStrIsNull(b *testing.B) {
+	ctx := b.Context()
+	db, sess := setupColumnarWave9BOrdersDB(b, 40_000, true, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	fmts := []int16{1}
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{"MultiAgg_IsNull", `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status IS NULL`},
+		{"MultiAgg_IsNotNull", `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status IS NOT NULL`},
+	}
+	work := make([]byte, 0, 4096)
+	for _, tc := range cases {
+		p, err := sess.Prepare(ctx, tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name+"/WriteDirectPGv3", func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(tc.name+"/QueryScan", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _ = encodeQueryAnyRef(b, sess, tc.sql, oids, fmts)
+			}
+		})
+		p.Close()
+	}
+}
+
+func BenchmarkDurableColumnarMultiMorselStrViewTopK(b *testing.B) {
+	ctx := b.Context()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	fmts := []int16{1}
+	work := make([]byte, 0, 4096)
+	runSet := func(nullable bool, cases []struct {
+		name string
+		sql  string
+	}) {
+		db, sess := setupColumnarWave9BOrdersDB(b, 40_000, nullable, false)
+		defer db.Close()
+		defer sess.Close()
+		for _, tc := range cases {
+			p, err := sess.Prepare(ctx, tc.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Run(tc.name+"/WriteDirectPGv3", func(b *testing.B) {
+				if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, nil); err != nil || !h {
+					b.Fatalf("warmup: h=%v err=%v", h, err)
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					var h bool
+					var werr error
+					work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, nil)
+					if werr != nil || !h {
+						b.Fatalf("exec: h=%v err=%v", h, werr)
+					}
+				}
+			})
+			b.Run(tc.name+"/QueryScan", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					_, _ = encodeQueryAnyRef(b, sess, tc.sql, oids, fmts)
+				}
+			})
+			p.Close()
+		}
+	}
+	runSet(false, []struct {
+		name string
+		sql  string
+	}{
+		{"EqPaid_PriceDesc", `SELECT id, qty, price FROM orders9b WHERE status = 'paid' ORDER BY price DESC LIMIT 20`},
+		{"IsNotNull_PriceDesc", `SELECT id, qty, price FROM orders9b WHERE status IS NOT NULL ORDER BY price DESC LIMIT 20`},
+	})
+	runSet(true, []struct {
+		name string
+		sql  string
+	}{
+		{"NotEq3VL_IdDesc", `SELECT id, qty, price FROM orders9b WHERE NOT (status = 'paid') ORDER BY id DESC LIMIT 20`},
+		{"IsNull_IdDesc", `SELECT id, qty, price FROM orders9b WHERE status IS NULL ORDER BY id DESC LIMIT 20`},
+	})
+}

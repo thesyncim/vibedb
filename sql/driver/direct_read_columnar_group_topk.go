@@ -20,25 +20,16 @@ const (
 	durableHashMaxCap     = 1 << 18
 )
 
-var durableTopKI64Prog = exprjit.Program{
-	NumCols: 1, Nodes: []exprjit.Node{exprjit.ColRef(0)},
-	FilterNode: -1, ValueNode: 0, GroupCol: -1, Sink: exprjit.SinkTopKI64,
-}
-
-var durableTopKF64Prog = exprjit.Program{
-	NumCols: 1, Nodes: []exprjit.Node{exprjit.F64ColRef(0)},
-	FilterNode: -1, ValueNode: 0, GroupCol: -1, Sink: exprjit.SinkTopKF64,
-}
-
 type durableTopKPlan struct {
 	s         *stmt
 	orderPos  int
 	desc      bool
 	isFloat   bool
+	prog      exprjit.Program
+	cols      []int
+	usesFloat bool
 	tkExec    *exprjit.DynamicTopKExecutor
 	tkCap     int
-	scoresI64 []int64
-	scoresF64 []float64
 	idxBuf    []int32
 	outI64    []int64
 	outF64    []float64
@@ -224,13 +215,12 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	if !ok {
 		return false
 	}
-	if !slices.Contains(scanCols, ordPhys) {
-		scanCols = append(scanCols, ordPhys)
-	}
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
 	var whereExprPhys, whereFloatPhys, whereStrPhys []int
 	var whereBounds []durableBoundNode
+	whereUsesFloat := false
+	nWhereFloats := 0
 	if sel.Where != nil {
-		wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
 		root, okW := wb.lower(sel.Where)
 		if !okW {
 			return false
@@ -243,15 +233,39 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		if err != nil {
 			return false
 		}
-		scanCols = wb.scanCols
 		whereExprPhys, whereFloatPhys, whereStrPhys = wb.exprPhys, wb.floatPhys, wb.strPhys
-		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		whereUsesFloat, nWhereFloats = wb.usesFloat, len(wb.floatPhys)
+		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, whereUsesFloat
 		sc.whereDecs = wb.decs
 		sc.whereStrTgts = wb.strTgts
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
 			whereBounds = wb.bounds
 		}
+		scanCols = wb.scanCols
+		if !slices.Contains(scanCols, ordPhys) {
+			scanCols = append(scanCols, ordPhys)
+		}
+	}
+	var prog exprjit.Program
+	if sc.whereProg == nil {
+		ordNode, _, _, okO := wb.colNodeWithBound(ordPath)
+		if !okO {
+			return false
+		}
+		sink := exprjit.SinkTopKI64
+		if ordTyp == columnbatch.TypeFloat64 {
+			sink = exprjit.SinkTopKF64
+		}
+		prog = exprjit.Program{
+			Nodes: wb.nodes, NumCols: len(wb.exprPhys),
+			FilterNode: -1, ValueNode: int(ordNode), GroupCol: -1,
+			Sink: sink, FloatMode: exprjit.FloatStrict,
+		}
+		if _, err := exprjit.VerifyIR(&prog); err != nil {
+			return false
+		}
+		scanCols = wb.scanCols
 	}
 	if hasComputed {
 		if scanCols, ok = sc.planProjections(s, cSchema, sel, scanCols); !ok {
@@ -262,7 +276,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	slices.Sort(scanCols)
 	if sc.whereProg != nil {
 		sc.whereCols = remapIndices(whereExprPhys, scanCols)
-		sc.whereFloatCols = remapIndices(whereFloatPhys, scanCols)
+		sc.whereFloatCols = remapIndices(whereFloatPhys[:nWhereFloats], scanCols)
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
 		if len(sc.whereDecs) > 0 {
 			sc.whereDecs = remapDecBinds(sc.whereDecs, scanCols)
@@ -290,10 +304,13 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		sc.cache.projOverride = sc.projOverride
 	}
 	sc.topK = &durableTopKPlan{
-		s:        s,
-		orderPos: slices.Index(scanCols, ordPhys),
-		desc:     ord.Desc,
-		isFloat:  ordTyp == columnbatch.TypeFloat64,
+		s:         s,
+		orderPos:  slices.Index(scanCols, ordPhys),
+		desc:      ord.Desc,
+		isFloat:   ordTyp == columnbatch.TypeFloat64,
+		prog:      prog,
+		cols:      remapIndices(wb.exprPhys, scanCols),
+		usesFloat: whereUsesFloat,
 	}
 	return true
 }
@@ -377,6 +394,187 @@ func sortTopKF64InPlace(idxs []int32, scores []float64, desc bool) {
 	}
 }
 
+// topKSelectI64Sel maintains a bounded binary heap of the best k row indices
+// from sel ranked by scores[r] with lowest-row-index tie-breaking (matching
+// vibeexpr's DynamicTopKExecutor semantics), returning the kept row indices in
+// sorted best-first order in outRows.
+//
+// Used for filtered TopK because vibeexpr v0.6.1's DynamicTopKExecutor falls
+// back to its pure-Go evalSingleRowScore interpreter on all of morsel 0
+// (16,384 rows) and every cutoff-passing candidate in later morsels whenever
+// FilterNode >= 0, which measured 2.6x-4.0x slower than native JIT
+// SinkFilterIndices + zero-copy heap selection over sel. Revisit once
+// vibeexpr v0.6.2 adds native warmup/candidate scoring.
+func topKSelectI64Sel(sel []uint32, scores []int64, k int, desc bool, heapIdx []int32, heapScore []int64, outRows []uint32) []uint32 {
+	if k <= 0 || len(sel) == 0 {
+		return outRows[:0]
+	}
+	n := 0
+	if desc {
+		for _, r := range sel {
+			s := scores[r]
+			idx := int32(r)
+			if n < k {
+				heapIdx[n], heapScore[n] = idx, s
+				i := n
+				n++
+				for i > 0 {
+					p := (i - 1) >> 1
+					ps, pi := heapScore[p], heapIdx[p]
+					if s > ps || (s == ps && idx < pi) {
+						break
+					}
+					heapIdx[i], heapScore[i] = pi, ps
+					heapIdx[p], heapScore[p] = idx, s
+					i = p
+				}
+				continue
+			}
+			if s < heapScore[0] || (s == heapScore[0] && idx >= heapIdx[0]) {
+				continue
+			}
+			heapIdx[0], heapScore[0] = idx, s
+			i := 0
+			for {
+				l := (i << 1) + 1
+				if l >= k {
+					break
+				}
+				w, ws, wi := l, heapScore[l], heapIdx[l]
+				if rc := l + 1; rc < k {
+					if cs, ci := heapScore[rc], heapIdx[rc]; cs < ws || (cs == ws && ci > wi) {
+						w, ws, wi = rc, cs, ci
+					}
+				}
+				if ws < s || (ws == s && wi > idx) {
+					heapIdx[i], heapScore[i] = wi, ws
+					heapIdx[w], heapScore[w] = idx, s
+					i = w
+				} else {
+					break
+				}
+			}
+		}
+	} else {
+		for _, r := range sel {
+			s := scores[r]
+			idx := int32(r)
+			if n < k {
+				heapIdx[n], heapScore[n] = idx, s
+				i := n
+				n++
+				for i > 0 {
+					p := (i - 1) >> 1
+					ps, pi := heapScore[p], heapIdx[p]
+					if s < ps || (s == ps && idx < pi) {
+						break
+					}
+					heapIdx[i], heapScore[i] = pi, ps
+					heapIdx[p], heapScore[p] = idx, s
+					i = p
+				}
+				continue
+			}
+			if s > heapScore[0] || (s == heapScore[0] && idx >= heapIdx[0]) {
+				continue
+			}
+			heapIdx[0], heapScore[0] = idx, s
+			i := 0
+			for {
+				l := (i << 1) + 1
+				if l >= k {
+					break
+				}
+				w, ws, wi := l, heapScore[l], heapIdx[l]
+				if rc := l + 1; rc < k {
+					if cs, ci := heapScore[rc], heapIdx[rc]; cs > ws || (cs == ws && ci > wi) {
+						w, ws, wi = rc, cs, ci
+					}
+				}
+				if ws > s || (ws == s && wi > idx) {
+					heapIdx[i], heapScore[i] = wi, ws
+					heapIdx[w], heapScore[w] = idx, s
+					i = w
+				} else {
+					break
+				}
+			}
+		}
+	}
+	sortTopKI64InPlace(heapIdx[:n], heapScore[:n], desc)
+	for i, idx := range heapIdx[:n] {
+		outRows[i] = uint32(idx)
+	}
+	return outRows[:n]
+}
+
+// topKSelectF64Sel is the float64 counterpart to topKSelectI64Sel (ignoring NaN).
+func topKSelectF64Sel(sel []uint32, scores []float64, k int, desc bool, heapIdx []int32, heapScore []float64, outRows []uint32) []uint32 {
+	if k <= 0 || len(sel) == 0 {
+		return outRows[:0]
+	}
+	n := 0
+	for _, r := range sel {
+		s := scores[r]
+		if math.IsNaN(s) {
+			continue
+		}
+		idx := int32(r)
+		if n < k {
+			heapIdx[n], heapScore[n] = idx, s
+			i := n
+			n++
+			for i > 0 {
+				p := (i - 1) >> 1
+				ps, pi := heapScore[p], heapIdx[p]
+				if !((desc && (s < ps || (s == ps && idx > pi))) || (!desc && (s > ps || (s == ps && idx > pi)))) {
+					break
+				}
+				heapIdx[i], heapScore[i] = pi, ps
+				heapIdx[p], heapScore[p] = idx, s
+				i = p
+			}
+			continue
+		}
+		rs, ri := heapScore[0], heapIdx[0]
+		if desc {
+			if s < rs || (s == rs && idx >= ri) {
+				continue
+			}
+		} else if s > rs || (s == rs && idx >= ri) {
+			continue
+		}
+		heapIdx[0], heapScore[0] = idx, s
+		i := 0
+		for {
+			l := (i << 1) + 1
+			if l >= k {
+				break
+			}
+			w := l
+			ws, wi := heapScore[l], heapIdx[l]
+			if rc := l + 1; rc < k {
+				cs, ci := heapScore[rc], heapIdx[rc]
+				if (desc && (cs < ws || (cs == ws && ci > wi))) || (!desc && (cs > ws || (cs == ws && ci > wi))) {
+					w, ws, wi = rc, cs, ci
+				}
+			}
+			if (desc && (ws < s || (ws == s && wi > idx))) || (!desc && (ws > s || (ws == s && wi > idx))) {
+				heapIdx[i], heapScore[i] = wi, ws
+				heapIdx[w], heapScore[w] = idx, s
+				i = w
+			} else {
+				break
+			}
+		}
+	}
+	sortTopKF64InPlace(heapIdx[:n], heapScore[:n], desc)
+	for i, idx := range heapIdx[:n] {
+		outRows[i] = uint32(idx)
+	}
+	return outRows[:n]
+}
+
 func (sc *directColumnarScan) execTopK(
 	ctx context.Context, dst []byte, colOIDs []int32, formats []int16, args []any,
 	anyFallible bool, flush func([]byte) error,
@@ -412,74 +610,74 @@ func (sc *directColumnarScan) execTopK(
 	if ordCol.hasNulls || (tp.isFloat && ordCol.hasNaN) {
 		return dst, 0, false, nil
 	}
-	var sel []uint32
-	nWin := cc.rows
+	var outRows []uint32
 	if sc.whereProg != nil {
-		if sel, ok = sc.evalWhere(args); !ok {
+		sel, okW := sc.evalWhere(args)
+		if !okW {
 			return dst, 0, false, nil
 		}
-		nWin = len(sel)
-	}
-	if nWin == 0 || off >= int64(nWin) {
-		return dst, 0, true, nil
-	}
-	nKeep := int(min(lim+off, int64(nWin)))
-	tk, err := tp.ensureExec(nKeep)
-	if err != nil {
-		return dst, 0, false, nil
-	}
-	tp.idxBuf = growSlice(tp.idxBuf, nKeep)
-	var cnt int
-	in := durableWhereInputPool.Get()
-	in.RowCount = nWin
-	if tp.isFloat {
-		tp.outF64 = growSlice(tp.outF64, nKeep)
-		if sel != nil {
-			tp.scoresF64 = growSlice(tp.scoresF64, nWin)
-			for i, r := range sel {
-				tp.scoresF64[i] = ordCol.floats[r]
-			}
-			in.F64Cols[0] = tp.scoresF64[:nWin]
+		if len(sel) == 0 || off >= int64(len(sel)) {
+			return dst, 0, true, nil
+		}
+		nKeep := int(min(lim+off, int64(len(sel))))
+		tp.idxBuf = growSlice(tp.idxBuf, nKeep)
+		tp.rowBuf = growSlice(tp.rowBuf, nKeep)
+		if tp.isFloat {
+			tp.outF64 = growSlice(tp.outF64, nKeep)
+			outRows = topKSelectF64Sel(sel, ordCol.floats, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.rowBuf[:nKeep])
 		} else {
-			in.F64Cols[0] = ordCol.floats[:nWin]
+			tp.outI64 = growSlice(tp.outI64, nKeep)
+			outRows = topKSelectI64Sel(sel, ordCol.ints, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.rowBuf[:nKeep])
 		}
-		cnt, _, err = tk.EvalTopKF64(&durableTopKF64Prog, in, tp.idxBuf[:nKeep], tp.outF64[:nKeep])
-		durableWhereInputPool.Put(in)
-		if err != nil {
-			return dst, 0, false, nil
+		if int(off) >= len(outRows) {
+			return dst, 0, true, nil
 		}
-		sortTopKF64InPlace(tp.idxBuf[:cnt], tp.outF64[:cnt], tp.desc)
+		outRows = outRows[int(off):]
 	} else {
-		tp.outI64 = growSlice(tp.outI64, nKeep)
-		if sel != nil {
-			tp.scoresI64 = growSlice(tp.scoresI64, nWin)
-			for i, r := range sel {
-				tp.scoresI64[i] = ordCol.ints[r]
-			}
-			in.Cols[0] = tp.scoresI64[:nWin]
-		} else {
-			in.Cols[0] = ordCol.ints[:nWin]
+		if off >= int64(cc.rows) {
+			return dst, 0, true, nil
 		}
-		cnt, _, err = tk.EvalTopKI64(&durableTopKI64Prog, in, tp.idxBuf[:nKeep], tp.outI64[:nKeep])
-		durableWhereInputPool.Put(in)
+		nKeep := int(min(lim+off, int64(cc.rows)))
+		tk, err := tp.ensureExec(nKeep)
 		if err != nil {
 			return dst, 0, false, nil
 		}
-		sortTopKI64InPlace(tp.idxBuf[:cnt], tp.outI64[:cnt], tp.desc)
-	}
-	if int(off) >= cnt {
-		return dst, 0, true, nil
-	}
-	win := tp.idxBuf[int(off):cnt]
-	tp.rowBuf = growSlice(tp.rowBuf, len(win))
-	for i, idx := range win {
-		if sel != nil {
-			tp.rowBuf[i] = sel[idx]
+		in := durableWhereInputPool.Get()
+		in.RowCount = cc.rows
+		if tp.isFloat {
+			in.F64Cols[0] = ordCol.floats[:cc.rows]
 		} else {
+			in.Cols[0] = ordCol.ints[:cc.rows]
+		}
+		tp.idxBuf = growSlice(tp.idxBuf, nKeep)
+		var cnt int
+		if tp.isFloat {
+			tp.outF64 = growSlice(tp.outF64, nKeep)
+			cnt, _, err = tk.EvalTopKF64(&tp.prog, in, tp.idxBuf[:nKeep], tp.outF64[:nKeep])
+			durableWhereInputPool.Put(in)
+			if err != nil {
+				return dst, 0, false, nil
+			}
+			sortTopKF64InPlace(tp.idxBuf[:cnt], tp.outF64[:cnt], tp.desc)
+		} else {
+			tp.outI64 = growSlice(tp.outI64, nKeep)
+			cnt, _, err = tk.EvalTopKI64(&tp.prog, in, tp.idxBuf[:nKeep], tp.outI64[:nKeep])
+			durableWhereInputPool.Put(in)
+			if err != nil {
+				return dst, 0, false, nil
+			}
+			sortTopKI64InPlace(tp.idxBuf[:cnt], tp.outI64[:cnt], tp.desc)
+		}
+		if int(off) >= cnt {
+			return dst, 0, true, nil
+		}
+		win := tp.idxBuf[int(off):cnt]
+		tp.rowBuf = growSlice(tp.rowBuf, len(win))
+		for i, idx := range win {
 			tp.rowBuf[i] = uint32(idx)
 		}
+		outRows = tp.rowBuf[:len(win)]
 	}
-	outRows := tp.rowBuf[:len(win)]
 	if len(sc.projs) > 0 && !sc.evalProjections(args, colOIDs, cc.rows) {
 		return dst, 0, false, nil
 	}
@@ -696,29 +894,8 @@ func buildDurableGroupCols(
 		if !okE {
 			return nil, nil, nil, nil, false
 		}
-		var op exprjit.AggOp
-		switch agg {
-		case sqlast.AggCount:
-			op = exprjit.AggCount
-		case sqlast.AggSum, sqlast.AggAvg:
-			if ev.isFloat {
-				op = exprjit.AggSumF64
-			} else {
-				op = exprjit.AggSumI64
-			}
-		case sqlast.AggMin:
-			if ev.isFloat {
-				op = exprjit.AggMinF64
-			} else {
-				op = exprjit.AggMinI64
-			}
-		case sqlast.AggMax:
-			if ev.isFloat {
-				op = exprjit.AggMaxF64
-			} else {
-				op = exprjit.AggMaxI64
-			}
-		default:
+		op, okOp := aggOpForKind(agg, ev.isFloat)
+		if !okOp {
 			return nil, nil, nil, nil, false
 		}
 		jitAggs = append(jitAggs, exprjit.AggSpec{Op: op, ValueNode: ev.node})
@@ -837,21 +1014,14 @@ func (sc *directColumnarScan) execGroupBy(
 	if g0.hasNulls || (gp.is2Col && cc.cols[gp.grpCols[1]].hasNulls) {
 		return dst, 0, false, nil
 	}
-	if !floatColsClean(cc, gp.floatCols) {
-		return dst, 0, false, nil
-	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	if !bindDurableParams(gp.params, args, in) || !bindDurableDecimals(gp.decs, cc, args, in) || !bindDurableStrViews(cc, gp.strCols, gp.strTgts, args, in, &sc.strTargetBuf) {
+	if !prepareDurableEvalInput(
+		cc, gp.cols, gp.floatCols, true, false,
+		gp.params, gp.decs, gp.strCols, gp.strTgts, gp.bounds,
+		&sc.boundBuf, &sc.strTargetBuf, args, in,
+	) {
 		return dst, 0, false, nil
-	}
-	if len(gp.bounds) > 0 {
-		if cap(sc.boundBuf) < len(gp.bounds) {
-			sc.boundBuf = make([]durableBoundInterval, len(gp.bounds))
-		}
-		if !evalBoundNodes(gp.bounds, cc, in, sc.boundBuf[:len(gp.bounds)]) {
-			return dst, 0, false, nil
-		}
 	}
 	for ai, sp := range gp.aggSpecs {
 		if (sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat {
@@ -860,10 +1030,6 @@ func (sc *directColumnarScan) execGroupBy(
 				return dst, 0, false, nil
 			}
 		}
-	}
-	in.RowCount = cc.rows
-	if _, ok := bindDurableInputCols(cc, gp.cols, in); !ok {
-		return dst, 0, false, nil
 	}
 
 	gs := durableGroupScratchPool.Get()
