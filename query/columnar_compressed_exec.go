@@ -120,8 +120,19 @@ type CompressedExecScratch struct {
 	tbScratch   tbMergeScratch
 	parArena    []byte
 	parOffs     []uint64
-	parRows     []int
-	topKCache   *columnarTopKCache
+	parRows               []int
+	topKCache             *columnarTopKCache
+	stripeValidations     uint64
+	stripeValidationBytes uint64
+}
+
+func openStripeOnce(sc *CompressedExecScratch, stripe []byte) error {
+	if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
+		return err
+	}
+	sc.stripeValidations++
+	sc.stripeValidationBytes += uint64(len(stripe))
+	return nil
 }
 
 func (sc *CompressedExecScratch) ensureDecodeBatch() *columnbatch.Batch {
@@ -223,13 +234,18 @@ func ScanCompressedFiltered(
 		sc = &CompressedExecScratch{}
 		defer sc.Release()
 	}
+	sc.stripeValidations = 0
+	sc.stripeValidationBytes = 0
 
 	err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		stripe, skip, err := recordAndMaterializeBlock(&stats, sc, v, preds)
 		if err != nil || skip {
 			return err
 		}
-		sel, hasSel, residual, matched, err := evalStripePreds(stripe, v.Rows(), preds, sc)
+		if err := openStripeOnce(sc, stripe); err != nil {
+			return err
+		}
+		sel, hasSel, residual, matched, err := evalStripePredsVerified(&sc.verified, v.Rows(), preds, sc)
 		if err != nil || (hasSel && len(sel) == 0) {
 			return err
 		}
@@ -253,7 +269,7 @@ func ScanCompressedFiltered(
 
 		total := v.Rows()
 		emitChunk := func(chunkStart, chunkRows int, selSlice []uint32) error {
-			if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, chunkStart, chunkRows, needCols); err != nil {
+			if err := sc.verified.DecodeWideChunkWithScratchInto(dst, chunkStart, chunkRows, needCols, &sc.opScratch); err != nil {
 				return err
 			}
 			sc.chunkSel = sc.chunkSel[:0]
@@ -304,6 +320,8 @@ func ScanCompressedFiltered(
 		}
 		return nil
 	})
+	stats.StripeValidations = sc.stripeValidations
+	stats.StripeValidationBytes = sc.stripeValidationBytes
 	return stats, err
 }
 
@@ -350,6 +368,27 @@ func evalStripePreds(
 ) (sel []uint32, hasSel bool, residual []CompressedPredicate, matched uint64, err error) {
 	if len(preds) > 0 {
 		sel, hasSel, residual, err = evalCompressedPreds(stripe, rows, preds, sc)
+		if err != nil {
+			return nil, false, nil, 0, err
+		}
+		if hasSel && len(sel) == 0 {
+			return sel, true, residual, 0, nil
+		}
+	}
+	if hasSel {
+		return sel, true, residual, uint64(len(sel)), nil
+	}
+	return nil, false, residual, uint64(rows), nil
+}
+
+func evalStripePredsVerified(
+	vs *columnbatch.VerifiedStripe,
+	rows int,
+	preds []CompressedPredicate,
+	sc *CompressedExecScratch,
+) (sel []uint32, hasSel bool, residual []CompressedPredicate, matched uint64, err error) {
+	if len(preds) > 0 {
+		sel, hasSel, residual, err = evalCompressedPredsVerified(vs, rows, preds, sc)
 		if err != nil {
 			return nil, false, nil, 0, err
 		}

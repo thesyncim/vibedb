@@ -161,19 +161,57 @@ func bindStripeColFORALP(
 	}
 }
 
+// jitStripeSignature packs a deterministic 16-bit-per-column physical layout
+// key (colType, encoding, sub-mode/bitwidth, null flag, ALP eligibility) for
+// up to 4 JIT-bound columns. Value-dependent declines (e.g. sum overflow) are
+// never cached under this signature.
+func jitStripeSignature(spec *compressedStripeAggSpec, vs *columnbatch.VerifiedStripe) uint64 {
+	var sig uint64
+	for i := range spec.nCols {
+		enc, ct, hasNulls, allNull, data, ok := vs.ColLayout(spec.physCols[i])
+		if !ok {
+			return 0
+		}
+		var slot uint16
+		slot |= uint16(ct) & 0x07
+		slot |= (uint16(enc) & 0x0f) << 3
+		if hasNulls {
+			slot |= 1 << 7
+		}
+		if allNull {
+			slot |= 1 << 8
+		}
+		switch {
+		case ct == columnbatch.TypeInt64 && enc == columnbatch.EncDeltaFOR && len(data) >= 2:
+			if data[0] == 0 {
+				bw := data[1]
+				if isValidFORALPWidth(bw) {
+					slot |= (uint16(bw)&0x3f)<<9 | (1 << 15)
+				}
+			}
+		case ct == columnbatch.TypeFloat64 && enc == columnbatch.EncALP && !allNull:
+			if av, aok := vs.RawALPCol(spec.physCols[i]); aok && av.Exp == 0 && av.ExcCount == 0 && isValidFORALPWidth(av.BitWidth) {
+				slot |= (uint16(av.BitWidth)&0x3f)<<9 | (1 << 15)
+			}
+		}
+		sig |= uint64(slot) << uint(i*16)
+	}
+	return sig
+}
+
 func tryEvalCompressedStripeAggJIT(
 	spec *compressedStripeAggSpec,
-	stripe []byte,
+	vs *columnbatch.VerifiedStripe,
 	blockRows int,
 	ww *fileColumnarWorker,
 	s *compressedStripeJITScratch,
-) (uint64, bool) {
-	if err := columnbatch.OpenVerifiedStripe(stripe, &ww.cSc.verified); err != nil {
-		return 0, false
+) (uint64, bool, error) {
+	if vs == nil || vs.Rows() != blockRows {
+		return 0, false, columnbatch.ErrInvalidBatch
 	}
-	vs := &ww.cSc.verified
-	if vs.Rows() != blockRows {
-		return 0, false
+	sig := jitStripeSignature(spec, vs)
+	if ww.hasJITUnsupported(sig) {
+		return 0, false, nil
 	}
 	for i := range spec.nCols {
 		s.in.CompressedCols[i] = nil
@@ -191,20 +229,23 @@ func tryEvalCompressedStripeAggJIT(
 	for i := range spec.nCols {
 		hasNulls, ok := bindStripeColFORALP(vs, spec.physCols[i], i, blockRows, s, &s.compMeta, &ww.cSc.jitNullBuf)
 		if !ok {
-			return 0, false
+			ww.markJITUnsupported(sig)
+			return 0, false, nil
 		}
 		if spec.hasVal && i == spec.valIdx {
 			valHasNulls = hasNulls
 		}
 	}
 	if spec.hasCountStar && valHasNulls {
-		return 0, false
+		ww.markJITUnsupported(sig)
+		return 0, false, nil
 	}
 	var valType columnbatch.ColType
 	if spec.hasVal {
 		valType = s.types[spec.valIdx]
+		// Value-range overflow decline is stripe-specific: never cache sig.
 		if spec.hasSumOrAvg && valType == columnbatch.TypeInt64 && !forRangeSafeSum(s.compMeta.forBase[spec.valIdx], s.compMeta.forBW[spec.valIdx], blockRows) {
-			return 0, false
+			return 0, false, nil
 		}
 	}
 	filtNode := -1
@@ -212,7 +253,8 @@ func tryEvalCompressedStripeAggJIT(
 		fn, ok := b.lower(spec.p.where)
 		if !ok {
 			s.nI64P, s.nF64P = b.nI64P, b.nF64P
-			return 0, false
+			ww.markJITUnsupported(sig)
+			return 0, false, nil
 		}
 		filtNode = int(fn)
 	}
@@ -223,7 +265,8 @@ func tryEvalCompressedStripeAggJIT(
 			var okV bool
 			if vn, okV = b.emitColRef(spec.valIdx, valType); !okV {
 				s.nI64P, s.nF64P = b.nI64P, b.nF64P
-				return 0, false
+				ww.markJITUnsupported(sig)
+				return 0, false, nil
 			}
 		}
 		valueNode = int(vn)
@@ -239,20 +282,20 @@ func tryEvalCompressedStripeAggJIT(
 		FloatMode:  exprjit.FloatStrict,
 	}
 	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
-		return 0, false
+		return 0, false, nil
 	}
 	if spec.hasVal && valType == columnbatch.TypeFloat64 && math.IsInf(s.res.SumF64, 0) {
-		return 0, false
+		return 0, false, nil
 	}
 	if spec.hasVal && spec.hasSumOrAvg && s.res.Count > 0 {
 		for ci, pc := range spec.p.columns {
 			if pc.agg == aggSum || pc.agg == aggAvg {
 				if valType == columnbatch.TypeFloat64 {
 					if _, ok := checkedAddFloat64(ww.aggs[ci].sumF64, s.res.SumF64); !ok {
-						return 0, false
+						return 0, false, nil
 					}
 				} else if _, ok := checkedAddInt64(ww.aggs[ci].sumI64, s.res.Sum); !ok {
-					return 0, false
+					return 0, false, nil
 				}
 			}
 		}
@@ -267,7 +310,7 @@ func tryEvalCompressedStripeAggJIT(
 	if spec.p.where != nil {
 		matched = s.res.Count
 	}
-	return matched, true
+	return matched, true, nil
 }
 
 func scanWideBlocksForAggJIT(

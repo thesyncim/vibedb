@@ -236,7 +236,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 				sel = filtered
 				hasSel = true
 			}
-			if verr := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); verr != nil {
+			if verr := openStripeOnce(sc, stripe); verr != nil {
 				return verr
 			}
 			ok, ferr := sc.verified.AccumulateDictCodeFreq(j.spec.DimCol, sel, hasSel, &dim.freqView, &sc.opScratch)
@@ -301,7 +301,7 @@ func (j *compressedJoin) probeFreq(worker int, rows int, stripe []byte, sel []ui
 	if freq.keyCount() == 0 {
 		return nil
 	}
-	if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
+	if err := openStripeOnce(sc, stripe); err != nil {
 		return err
 	}
 	ok, err := sc.verified.OpenDictLikeView(j.spec.FactCol, &w.probeDict, &sc.opScratch)

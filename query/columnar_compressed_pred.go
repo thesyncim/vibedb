@@ -155,42 +155,36 @@ func evalCompressedPreds(
 	preds []CompressedPredicate,
 	sc *CompressedExecScratch,
 ) (sel []uint32, hasSel bool, residual []CompressedPredicate, err error) {
+	if len(preds) == 0 {
+		return nil, false, sc.residual[:0], nil
+	}
+	if err := openStripeOnce(sc, stripe); err != nil {
+		return nil, false, nil, err
+	}
+	return evalCompressedPredsVerified(&sc.verified, rows, preds, sc)
+}
+
+func evalCompressedPredsVerified(
+	vs *columnbatch.VerifiedStripe,
+	rows int,
+	preds []CompressedPredicate,
+	sc *CompressedExecScratch,
+) (sel []uint32, hasSel bool, residual []CompressedPredicate, err error) {
 	residual = sc.residual[:0]
 	n := len(preds)
 	var orderBuf [16]int
 	var costBuf [16]int
-	var colBuf [16]int
-	var encBuf [16]columnbatch.Encoding
 	order := stackOrAlloc(orderBuf[:], n)
 	for i := 0; i < n; i++ {
 		order[i] = i
 	}
-	// Validate VCSB header + CRC32C ONCE per block for all predicates, and
-	// evaluate predicates in selectivity/cost order (EncConst/EncRLE/EncDict Eq FIRST,
-	// numeric ranges next, text LIKE/ILIKE LAST) so selective filters narrow the row
-	// range before expensive text codecs run.
-	hasVerified := columnbatch.OpenVerifiedStripe(stripe, &sc.verified) == nil
+	// Evaluate predicates in selectivity/cost order (EncConst/EncRLE/EncDict Eq FIRST,
+	// numeric ranges next, text LIKE/ILIKE LAST) using the already-verified stripe
+	// so CRC32C runs exactly once per immutable stripe.
 	if n > 1 {
 		costs := stackOrAlloc(costBuf[:], n)
-		if hasVerified {
-			for i := 0; i < n; i++ {
-				costs[i] = predSelectivityCost(preds[i].Kind, sc.verified.ColEncoding(preds[i].Col))
-			}
-		} else {
-			cols := stackOrAlloc(colBuf[:], n)
-			encs := stackOrAlloc(encBuf[:], n)
-			for i := 0; i < n; i++ {
-				cols[i] = preds[i].Col
-			}
-			if eErr := columnbatch.StripeColEncodings(stripe, cols, encs); eErr == nil {
-				for i := 0; i < n; i++ {
-					costs[i] = predSelectivityCost(preds[i].Kind, encs[i])
-				}
-			} else {
-				for i := 0; i < n; i++ {
-					costs[i] = predSelectivityCost(preds[i].Kind, columnbatch.EncRaw)
-				}
-			}
+		for i := 0; i < n; i++ {
+			costs[i] = predSelectivityCost(preds[i].Kind, vs.ColEncoding(preds[i].Col))
 		}
 		for i := 1; i < n; i++ {
 			idx := order[i]
@@ -206,7 +200,7 @@ func evalCompressedPreds(
 
 	for oi := 0; oi < n; oi++ {
 		p := &preds[order[oi]]
-		matched, handled, keepResidual, err := evalSingleCompressedPred(p, stripe, rows, hasVerified, hasSel, sc.sel, sc)
+		matched, handled, keepResidual, err := evalSingleCompressedPredVerified(p, vs, rows, hasSel, sc.sel, sc)
 		if err != nil {
 			return nil, false, nil, err
 		}
@@ -228,60 +222,35 @@ func evalCompressedPreds(
 	return sc.sel, hasSel, residual, nil
 }
 
-func evalSingleCompressedPred(
+func evalSingleCompressedPredVerified(
 	p *CompressedPredicate,
-	stripe []byte,
+	vs *columnbatch.VerifiedStripe,
 	rows int,
-	hasVerified, hasSel bool,
+	hasSel bool,
 	sel []uint32,
 	sc *CompressedExecScratch,
 ) (matched []uint32, handled, keepResidual bool, err error) {
 	switch p.Kind {
 	case PredInt64Range:
-		if hasVerified {
-			matched, handled, err = sc.verified.FilterInt64Range(p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-		} else {
-			matched, handled, err = columnbatch.FilterEncodedInt64Range(stripe, p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-		}
+		matched, handled, err = vs.FilterInt64Range(p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 	case PredFloat64Range:
-		if hasVerified {
-			matched, handled, err = sc.verified.FilterFloat64Range(p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-		} else {
-			matched, handled, err = columnbatch.FilterEncodedFloat64Range(stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-		}
+		matched, handled, err = vs.FilterFloat64Range(p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 		// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
 		keepResidual = p.StrictLo || p.StrictHi
 	case PredBytesEq:
-		if hasVerified {
-			matched, handled, err = sc.verified.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-			if err == nil && !handled {
-				matched, handled, err = sc.verified.MatchTextEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-			}
-		} else {
-			matched, handled, err = columnbatch.FilterEncodedDictEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-			if err == nil && !handled {
-				matched, handled, err = columnbatch.MatchEncodedTextEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-			}
+		matched, handled, err = vs.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
+		if err == nil && !handled {
+			matched, handled, err = vs.MatchTextEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 		}
 	case PredBytesRange:
-		if hasVerified {
-			matched, handled, err = sc.verified.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-		} else {
-			matched, handled, err = columnbatch.FilterEncodedDictRange(stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-		}
+		matched, handled, err = vs.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 		keepResidual = p.StrictLo || p.StrictHi
 	case PredBytesLike:
 		rowLo, rowHi := 0, rows
 		if hasSel && len(sel) > 0 {
 			rowLo, rowHi = int(sel[0]), int(sel[len(sel)-1])+1
 		}
-		if hasVerified {
-			matched, handled, err = sc.verified.MatchTextLikeRange(p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
-		} else if hasSel && len(sel) > 0 {
-			matched, handled, err = columnbatch.MatchEncodedTextLikeRange(stripe, p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
-		} else {
-			matched, handled, err = columnbatch.MatchEncodedTextLike(stripe, p.Col, p.Pattern, p.CaseInsensitive, sc.predSel, &sc.opScratch)
-		}
+		matched, handled, err = vs.MatchTextLikeRange(p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
 	}
 	return matched, handled, keepResidual, err
 }

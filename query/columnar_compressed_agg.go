@@ -72,6 +72,89 @@ func columnarWorkerCount(want, numSnaps int) int {
 	return min(want, numSnaps)
 }
 
+func decodeSelectedWideChunksVerified(
+	dst *columnbatch.Batch,
+	vs *columnbatch.VerifiedStripe,
+	totalRows int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	sel16Buf []uint16,
+	opScratch *columnbatch.CompressedOpScratch,
+	fn func(b *columnbatch.Batch, sel16 []uint16) error,
+) ([]uint16, error) {
+	if !hasSel {
+		for start := 0; start < totalRows; start += columnbatch.MaxBatchRows {
+			chunkRows := min(columnbatch.MaxBatchRows, totalRows-start)
+			if err := vs.DecodeWideChunkWithScratchInto(dst, start, chunkRows, projCols, opScratch); err != nil {
+				return sel16Buf, err
+			}
+			if err := fn(dst, nil); err != nil {
+				return sel16Buf, err
+			}
+		}
+		return sel16Buf, nil
+	}
+	si := 0
+	for si < len(sel) {
+		chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
+		chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, totalRows)
+		chunkRows := chunkEnd - chunkStart
+		if err := vs.DecodeWideChunkWithScratchInto(dst, chunkStart, chunkRows, projCols, opScratch); err != nil {
+			return sel16Buf, err
+		}
+		sel16Buf = sel16Buf[:0]
+		for si < len(sel) && int(sel[si]) < chunkEnd {
+			sel16Buf = append(sel16Buf, uint16(int(sel[si])-chunkStart))
+			si++
+		}
+		if len(sel16Buf) == 0 {
+			continue
+		}
+		if err := fn(dst, sel16Buf); err != nil {
+			return sel16Buf, err
+		}
+	}
+	return sel16Buf, nil
+}
+
+func decodeWideOrSparseVerified(
+	e *Exec,
+	dst *columnbatch.Batch,
+	vs *columnbatch.VerifiedStripe,
+	totalRows int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	where *compiledPredicate,
+	sel16Buf []uint16,
+	opScratch *columnbatch.CompressedOpScratch,
+	rowsScanned, batches *uint64,
+	peakRows *int,
+	fn func(b *columnbatch.Batch, sel16 []uint16) error,
+) ([]uint16, error) {
+	if hasSel && len(sel) <= sparseDecodeThreshold && where == nil {
+		if err := vs.DecodeSelectedRowsInto(dst, sel, projCols, opScratch); err != nil {
+			return sel16Buf, err
+		}
+		if rowsScanned != nil {
+			if ok, err := e.Workspace.acceptColumnarBatch(dst.Rows, rowsScanned, batches, peakRows); !ok {
+				return sel16Buf, err
+			}
+		}
+		return sel16Buf, fn(dst, nil)
+	}
+	return decodeSelectedWideChunksVerified(dst, vs, totalRows, projCols, sel, hasSel, sel16Buf, opScratch,
+		func(b *columnbatch.Batch, sel16 []uint16) error {
+			if rowsScanned != nil {
+				if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, rowsScanned, batches, peakRows); !ok {
+					return err
+				}
+			}
+			return fn(b, sel16)
+		})
+}
+
 func decodeWideOrSparse(
 	e *Exec,
 	dst *columnbatch.Batch,
@@ -162,15 +245,19 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 					if err := e.Workspace.cancel.err(); err != nil {
 						return err
 					}
-					if ww.jitMissStreak < 2 {
-						if matched, ok := tryEvalCompressedStripeAggJIT(&spec, stripe, blockRows, ww, jitSc); ok {
-							ww.jitMissStreak = 0
-							ww.rowsMatched += matched
-							return nil
-						}
-						ww.jitMissStreak++
+					if err := openStripeOnce(&ww.cSc, stripe); err != nil {
+						return err
 					}
-					sel, hasSel, residual, matched, merr := evalStripePreds(stripe, blockRows, preds, &ww.cSc)
+					vs := &ww.cSc.verified
+					if matched, ok, jerr := tryEvalCompressedStripeAggJIT(&spec, vs, blockRows, ww, jitSc); jerr != nil {
+						return jerr
+					} else if ok {
+						ww.jitHits++
+						ww.rowsMatched += matched
+						return nil
+					}
+					ww.jitDeclines++
+					sel, hasSel, residual, matched, merr := evalStripePredsVerified(vs, blockRows, preds, &ww.cSc)
 					if merr != nil || (hasSel && len(sel) == 0) {
 						return merr
 					}
@@ -178,7 +265,7 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 					dst := ww.cSc.ensureDecodeBatch()
 					where := p.columnarResidual(hasUnhandled, residual)
 					var err error
-					ww.sel16Buf, err = decodeWideOrSparse(e, dst, stripe, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+					ww.sel16Buf, err = decodeWideOrSparseVerified(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
 						func(b *columnbatch.Batch, sel16 []uint16) error {
 							return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
 						})
@@ -189,6 +276,10 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 			}
 			for w := range workers {
 				cs.RowsMatched += ws[w].rowsMatched
+				cs.StripeValidations += ws[w].cSc.stripeValidations
+				cs.StripeValidationBytes += ws[w].cSc.stripeValidationBytes
+				cs.JITHits += ws[w].jitHits
+				cs.JITDeclines += ws[w].jitDeclines
 			}
 			_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 			if !p.mergeColumnarWorkerAggs(sc, ws, workers) {

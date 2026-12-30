@@ -328,13 +328,17 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	if usedFreq {
 		joinBuilds = 1
 	}
-	var totalPairs, totalFreqFast uint64
+	var totalPairs, totalFreqFast, totalValid, totalValidBytes uint64
 	for _, worker := range join.workers {
 		totalPairs += worker.join.pairs
 		totalFreqFast += worker.join.freqFastPath
+		totalValid += worker.stripeValidations
+		totalValidBytes += worker.stripeValidationBytes
 	}
 	stats.JoinFreqFastPath = totalFreqFast
 	stats.JoinPairsEmitted = totalPairs
+	stats.StripeValidations += totalValid
+	stats.StripeValidationBytes += totalValidBytes
 	sc.compressedStats = stats
 	e.Stats = ExecStats{
 		Workers:            len(join.workers),
