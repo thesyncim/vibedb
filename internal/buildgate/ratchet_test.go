@@ -20,9 +20,9 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted after Wave 7 Lane B (sql_scalar_host split and
-	// chunkArena/compiler packing).
-	maxProdLibLOC = 473_754
+	// files. Ratcheted after Wave 7 Lane C (write_insert split and ALPView
+	// packing).
+	maxProdLibLOC = 473_743
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
