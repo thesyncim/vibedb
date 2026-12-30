@@ -158,6 +158,10 @@ duplicated containers, probing loops, or slab wrappers:
 
 - Write direct, declarative technical prose without rhetorical opening
   questions or narrative filler (see [documentation style](docs/STYLE.md)).
+- Always keep documentation and Markdown files strictly in sync with the
+  current live codebase. Do not keep changelogs, superseded specs, migration
+  narratives, historical commentary, or filler; update or remove stale docs in
+  the same change.
 - Keep [the internals manual](docs/formats/README.md) in sync whenever wire or
   on-disk formats change or are retired.
 - Format Go files with `"$(go env GOROOT)/bin/gofmt"` and leave zero temporary

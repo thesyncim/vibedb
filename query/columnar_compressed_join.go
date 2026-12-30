@@ -2,8 +2,6 @@ package query
 
 import (
 	"errors"
-	"fmt"
-	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -47,6 +45,7 @@ type joinExecScratch struct {
 	mergedAggs   []columnarAggState
 	mergedTab    []uint32
 	mergedArena  []byte
+	dimVerified  []columnbatch.VerifiedStripe
 	// Pointer-free int64 hash/Bloom join state for TypeInt64 equi/semi/anti joins.
 	i64SlotKeys   []int64
 	i64SlotOcc    []uint64
@@ -58,27 +57,33 @@ type joinExecScratch struct {
 	i64DimMax     int64
 	i64DimUnique  bool
 	i64DimNonNull int
+	freq          joinFreqTable
+	freqView      columnbatch.DictFreqView
+	freqSel       []uint32
 
 	rowCells  []Cell
 	rowSlices [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
-	matched      []columnbatch.JoinPair
-	matchedDim   []uint32
-	sortIdx      []int
-	sortMatched  []columnbatch.JoinPair
-	sortDim      []uint32
-	arena        []byte
-	single       []columnarAggState
-	groups       []joinGroupEntry
-	groupAggs    []columnarAggState
-	groupTab     []uint32
-	projVals     []columnarGroupKeyVal
-	dimKeysBytes [][]byte
-	dimKeysI64   []int64
-	dimBuildRows []uint32
-	probeSel     []uint32
-	i64ProbeOut  []uint32
-	pairs        uint64
+	matched       []columnbatch.JoinPair
+	matchedDim    []uint32
+	sortIdx       []int
+	sortMatched   []columnbatch.JoinPair
+	sortDim       []uint32
+	arena         []byte
+	single        []columnarAggState
+	groups        []joinGroupEntry
+	groupAggs     []columnarAggState
+	groupTab      []uint32
+	projVals      []columnarGroupKeyVal
+	dimKeysBytes  [][]byte
+	dimKeysI64    []int64
+	dimBuildRows  []uint32
+	probeSel      []uint32
+	i64ProbeOut   []uint32
+	probeDict     columnbatch.DictLikeView
+	probeCodeFreq []uint64
+	pairs         uint64
+	freqFastPath  uint64
 }
 
 // probeOpenTable finds or reserves a slot in a 1-based power-of-two open-addressed
@@ -174,119 +179,6 @@ func addJoinCol(cols *[]int, colIdx int) int {
 	return pos
 }
 
-// CompressedDictHashJoin performs an Inner, Semi, or Anti equi-JOIN between a
-// build snapshot and a probe snapshot directly on EncDict/EncRLE/EncConst codes
-// using BuildEncodedDictCodeMap + JoinEncodedDictStripes (zero string
-// decompression, deterministic CanonicalHash64). Probe blocks disjoint from
-// probePreds are skipped via WSK1/VTT1 before reading overflow pages.
-func CompressedDictHashJoin(
-	buildSnap *durable.Snapshot,
-	buildCol int,
-	probeSnap *durable.Snapshot,
-	probeCol int,
-	mode columnbatch.JoinMode,
-	probePreds []CompressedPredicate,
-	sc *CompressedExecScratch,
-) (matches uint64, stats CompressedExecStats, err error) {
-	if buildSnap == nil || probeSnap == nil {
-		return 0, stats, durable.ErrClosed
-	}
-	if sc == nil {
-		sc = &CompressedExecScratch{}
-		defer sc.Release()
-	}
-
-	// Capture build-side stripes in one reusable arena (zero per-stripe clones).
-	var offBuf [16][2]int
-	buildOffs := offBuf[:0]
-	buildArena := sc.join.dimArena[:0]
-	if err = buildSnap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		s, merr := v.MaterializeStripeInto(sc.dimStripe)
-		if merr != nil {
-			return merr
-		}
-		if v.HasStripeOverflow() {
-			sc.dimStripe = s
-		}
-		start := len(buildArena)
-		buildArena = append(buildArena, s...)
-		buildOffs = append(buildOffs, [2]int{start, len(buildArena)})
-		return nil
-	}); err != nil {
-		sc.join.dimArena = buildArena
-		return 0, stats, err
-	}
-	sc.join.dimArena = buildArena
-	if len(buildOffs) == 0 {
-		return 0, stats, nil
-	}
-
-	err = probeSnap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		pStripe, skip, merr := recordAndMaterializeBlock(&stats, sc, v, probePreds)
-		if merr != nil || skip {
-			return merr
-		}
-		sel, hasSel, residual, _, merr := evalStripePreds(pStripe, v.Rows(), probePreds, sc)
-		if merr != nil {
-			return merr
-		}
-		if len(residual) > 0 {
-			return fmt.Errorf("vibedb: compressed dict join residual predicates unsupported")
-		}
-		if hasSel && len(sel) == 0 {
-			return nil
-		}
-
-		for _, bo := range buildOffs {
-			bStripe := buildArena[bo[0]:bo[1]:bo[1]]
-			ok, merr := columnbatch.BuildEncodedDictCodeMap(bStripe, buildCol, pStripe, probeCol, &sc.codeMap, &sc.opScratch)
-			if merr != nil {
-				return merr
-			}
-			if !ok {
-				return fmt.Errorf("vibedb: compressed dict join requires EncDict/EncRLE/EncConst columns on both sides")
-			}
-			var pairs []columnbatch.JoinPair
-			if hasSel && mode == columnbatch.JoinInner {
-				pairs, ok, merr = columnbatch.ProbeEncodedDictSelected(bStripe, buildCol, pStripe, probeCol, sel, &sc.codeMap, sc.joinPairs, &sc.opScratch)
-				if merr != nil {
-					return merr
-				}
-				if !ok {
-					return fmt.Errorf("vibedb: ProbeEncodedDictSelected declined column")
-				}
-				sc.joinPairs = pairs
-				matches += uint64(len(pairs))
-				stats.RowsMatched += uint64(len(pairs))
-				continue
-			}
-			pairs, ok, merr = columnbatch.JoinEncodedDictStripes(bStripe, buildCol, pStripe, probeCol, mode, &sc.codeMap, sc.joinPairs, &sc.opScratch)
-			if merr != nil {
-				return merr
-			}
-			if !ok {
-				return fmt.Errorf("vibedb: JoinEncodedDictStripes declined column")
-			}
-			sc.joinPairs = pairs
-			if !hasSel {
-				matches += uint64(len(pairs))
-				stats.RowsMatched += uint64(len(pairs))
-				continue
-			}
-			// Intersect matched probe rows with compressed predicate selection (both sorted/ordered).
-			for i := range pairs {
-				pr := pairs[i].ProbeRow
-				if _, found := slices.BinarySearch(sel, pr); found {
-					matches++
-					stats.RowsMatched++
-				}
-			}
-		}
-		return nil
-	})
-	return matches, stats, err
-}
-
 // CompressedJoinAggKind identifies an aggregate computed inside CompressedDictEquiJoinInto.
 type CompressedJoinAggKind uint8
 
@@ -363,21 +255,50 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	*join = compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
 	join.planColumns()
 	defer join.coord.releaseDimensions()
-	if err := join.buildDimensions(&sc.cSc); err != nil {
-		return joinFailure(err)
+
+	sc.cSc.stripeValidations = 0
+	sc.cSc.stripeValidationBytes = 0
+
+	// Eligible ungrouped COUNT(*) inner equi-JOIN builds selected key frequencies
+	// once and emits zero pairs.
+	usedFreq := false
+	if spec.JoinMode == columnbatch.JoinInner && join.countOnly {
+		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
+		if ferr != nil {
+			return joinFailure(ferr)
+		}
+		if okFreq {
+			usedFreq = true
+			if join.coord.freq.keyCount() == 0 {
+				return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+			}
+		}
 	}
-	if len(join.coord.dimBlocks) == 0 && spec.JoinMode != columnbatch.JoinAnti {
-		return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+	if !usedFreq {
+		if err := join.buildDimensions(&sc.cSc); err != nil {
+			return joinFailure(err)
+		}
+		if len(join.coord.dimBlocks) == 0 && spec.JoinMode != columnbatch.JoinAnti {
+			return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+		}
+		if join.canRunInt64HashJoin(&sc.cSc) {
+			return join.runInt64HashJoin(e, sc)
+		}
+		if spec.JoinMode != columnbatch.JoinInner {
+			return Cursor{}, false, nil
+		}
 	}
-	if join.canRunInt64HashJoin(&sc.cSc) {
-		return join.runInt64HashJoin(e, sc)
-	}
-	if spec.JoinMode != columnbatch.JoinInner {
-		return Cursor{}, false, nil
-	}
+	buildValidations := sc.cSc.stripeValidations
+	buildValidationBytes := sc.cSc.stripeValidationBytes
 
 	join.prepareWorkers(sc)
-	stats, err := scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
+	var stats CompressedExecStats
+	var err error
+	if usedFreq {
+		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreq)
+	} else {
+		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
+	}
 	if err != nil {
 		return joinFailure(err)
 	}
@@ -387,6 +308,19 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	if !join.directPublished {
 		join.publish(&e.Result)
 	}
+	joinBuilds := len(join.coord.dimBlocks)
+	if usedFreq {
+		joinBuilds = 1
+	}
+	var totalPairs, totalFreqFast uint64
+	for _, worker := range join.workers {
+		totalPairs += worker.join.pairs
+		totalFreqFast += worker.join.freqFastPath
+	}
+	stats.JoinFreqFastPath = totalFreqFast
+	stats.JoinPairsEmitted = totalPairs
+	stats.StripeValidations += buildValidations
+	stats.StripeValidationBytes += buildValidationBytes
 	sc.compressedStats = stats
 	e.Stats = ExecStats{
 		Workers:            len(join.workers),
@@ -395,11 +329,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		DataSkippedStripes: uint64(stats.BlocksSkippedMinMax + stats.BlocksSkippedVTT1),
 		DataSkippedRows:    stats.RowsSkipped,
 		ColumnarScan:       true,
-		JoinBuilds:         len(join.coord.dimBlocks),
+		JoinBuilds:         joinBuilds,
 		JoinProbes:         stats.RowsScanned,
-	}
-	for _, worker := range join.workers {
-		e.Stats.JoinPairs += worker.join.pairs
+		JoinPairs:          totalPairs,
 	}
 	cur, err := NewResultCursor(&e.Result)
 	return cur, true, err
@@ -483,6 +415,9 @@ func (sc *joinExecScratch) releaseDimensions() {
 	sc.dimBlocks = sc.dimBlocks[:0]
 	sc.dimArena = sc.dimArena[:0]
 	sc.dimSelMap = sc.dimSelMap[:0]
+	clear(sc.dimVerified)
+	sc.dimVerified = sc.dimVerified[:0]
+	sc.freq.reset()
 }
 
 func (j *compressedJoin) buildDimensions(sc *CompressedExecScratch) error {
@@ -494,6 +429,19 @@ func (j *compressedJoin) buildDimensions(sc *CompressedExecScratch) error {
 			return j.buildBlock(sc, v)
 		})
 		if err != nil {
+			return err
+		}
+	}
+	dim := j.coord
+	if cap(dim.dimVerified) < len(dim.dimBlocks) {
+		dim.dimVerified = make([]columnbatch.VerifiedStripe, len(dim.dimBlocks))
+	} else {
+		dim.dimVerified = dim.dimVerified[:len(dim.dimBlocks)]
+	}
+	for i := range dim.dimBlocks {
+		db := &dim.dimBlocks[i]
+		end := db.stripeOff + db.stripeLen
+		if err := columnbatch.OpenVerifiedStripe(dim.dimArena[db.stripeOff:end:end], &dim.dimVerified[i]); err != nil {
 			return err
 		}
 	}
@@ -512,7 +460,11 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if v.HasStripeOverflow() {
 		dim.dimStripeBuf = stripe
 	}
-	sel, hasSel, residual, _, err := evalStripePreds(stripe, v.Rows(), preds, sc)
+	if err := openStripeOnce(sc, stripe); err != nil {
+		return err
+	}
+	vs := &sc.verified
+	sel, hasSel, residual, _, err := evalStripePreds(vs, v.Rows(), preds, sc)
 	if err != nil || hasSel && len(sel) == 0 {
 		return err
 	}
@@ -521,9 +473,8 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 		selOff: -1, decodedOff: len(dim.dimDecoded), joinOff: -1,
 	}
 	dim.dimArena = append(dim.dimArena, stripe...)
-	stripe = dim.dimArena[db.stripeOff:len(dim.dimArena):len(dim.dimArena)]
 	if len(dim.dimCols) > 0 {
-		if err := sc.decodeDimension(&dim.dimDecoded, stripe, db.rows, dim.dimCols); err != nil {
+		if err := sc.decodeDimension(&dim.dimDecoded, vs, db.rows, dim.dimCols); err != nil {
 			return err
 		}
 	}
@@ -541,7 +492,7 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if j.dimJoinSlot < 0 && db.rows <= smallJoinDimensionRows {
 		db.joinOff = len(dim.dimJoinCols)
 		dim.singleColIdx[0] = j.spec.DimCol
-		if err := sc.decodeDimension(&dim.dimJoinCols, stripe, db.rows, dim.singleColIdx[:]); err != nil {
+		if err := sc.decodeDimension(&dim.dimJoinCols, vs, db.rows, dim.singleColIdx[:]); err != nil {
 			return err
 		}
 	}
@@ -551,11 +502,11 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 
 const smallJoinDimensionRows = 256
 
-func (sc *CompressedExecScratch) decodeDimension(dst *[]*columnbatch.Batch, stripe []byte, rows int, cols []int) error {
+func (sc *CompressedExecScratch) decodeDimension(dst *[]*columnbatch.Batch, vs *columnbatch.VerifiedStripe, rows int, cols []int) error {
 	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 		n := min(columnbatch.MaxBatchRows, rows-start)
 		b := columnbatch.GetBatch()
-		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(b, stripe, start, n, cols, &sc.opScratch); err != nil {
+		if err := vs.DecodeWideChunkWithScratchInto(b, start, n, cols, &sc.opScratch); err != nil {
 			columnbatch.PutBatch(b)
 			return err
 		}

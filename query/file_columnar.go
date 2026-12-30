@@ -45,21 +45,46 @@ func (ps *columnarPredScratch) release() {
 // fileColumnarWorker holds per-worker reusable scratch for parallel columnar
 // scans, aggregations, and top-N heaps so warm executions avoid reallocations.
 type fileColumnarWorker struct {
-	pred          columnarPredScratch
-	hashes        []uint64
-	aggs          []columnarAggState
-	groups        columnarGroupTable
-	topN          columnarTopNHeap
-	aggOps        []columnarAggOp
-	cSc           CompressedExecScratch
-	sel16Buf      []uint16
-	fallbackSeg   store.Segment
-	rowJSON       []byte
-	rowsScanned   uint64
-	rowsMatched   uint64
-	batches       uint64
-	peakRows      int
-	jitMissStreak uint8
+	pred              columnarPredScratch
+	hashes            []uint64
+	aggs              []columnarAggState
+	groups            columnarGroupTable
+	topN              columnarTopNHeap
+	aggOps            []columnarAggOp
+	cSc               CompressedExecScratch
+	sel16Buf          []uint16
+	fallbackSeg       store.Segment
+	rowJSON           []byte
+	rowsScanned       uint64
+	rowsMatched       uint64
+	batches           uint64
+	peakRows          int
+	jitUnsupported    [8]uint64
+	jitUnsupportedLen uint8
+	jitHits           uint64
+	jitDeclines       uint64
+}
+
+func (w *fileColumnarWorker) hasJITUnsupported(sig uint64) bool {
+	if sig == 0 {
+		return false
+	}
+	for i := range int(w.jitUnsupportedLen) {
+		if w.jitUnsupported[i] == sig {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *fileColumnarWorker) markJITUnsupported(sig uint64) {
+	if sig == 0 || w.hasJITUnsupported(sig) {
+		return
+	}
+	if int(w.jitUnsupportedLen) < len(w.jitUnsupported) {
+		w.jitUnsupported[w.jitUnsupportedLen] = sig
+		w.jitUnsupportedLen++
+	}
 }
 
 func (w *fileColumnarWorker) release() {
@@ -501,7 +526,11 @@ func resetColumnarWorkerStats(ws []fileColumnarWorker) {
 		ws[w].rowsMatched = 0
 		ws[w].batches = 0
 		ws[w].peakRows = 0
-		ws[w].jitMissStreak = 0
+		ws[w].jitUnsupportedLen = 0
+		ws[w].jitHits = 0
+		ws[w].jitDeclines = 0
+		ws[w].cSc.stripeValidations = 0
+		ws[w].cSc.stripeValidationBytes = 0
 	}
 }
 

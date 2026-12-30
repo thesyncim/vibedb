@@ -66,7 +66,11 @@ func CompressedTimeBucketAgg(
 		if merr != nil || skip {
 			return merr
 		}
-		sel, hasSel, residual, _, merr := evalStripePreds(stripe, v.Rows(), preds, sc)
+		if merr := openStripeOnce(sc, stripe); merr != nil {
+			return merr
+		}
+		vs := &sc.verified
+		sel, hasSel, residual, _, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 		if merr != nil {
 			return merr
 		}
@@ -99,7 +103,7 @@ func CompressedTimeBucketAgg(
 		for si < len(sel) {
 			chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
 			chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, v.Rows())
-			if merr := columnbatch.DecodeWideStripeChunkInto(batch, stripe, chunkStart, chunkEnd-chunkStart, singleCol[:]); merr != nil {
+			if merr := vs.DecodeWideChunkWithScratchInto(batch, chunkStart, chunkEnd-chunkStart, singleCol[:], &sc.opScratch); merr != nil {
 				return merr
 			}
 			col := &batch.Cols[0]
@@ -640,7 +644,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 
 		var scanErr error
 		cs, scanErr = scanWideBlocksParallel(snaps, workers, ms.preds, cScs,
-			func(wIdx int, _ int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+			func(wIdx int, _ int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 				if len(residual) > 0 {
 					cScs[wIdx].tbDeclined = true
 					return errColumnarNeedFallback
@@ -650,7 +654,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 					return err
 				}
 				handled, err := columnbatch.AggregateEncodedTimeBucketDict(
-					stripe, p.tsCol, p.bucketWidth, p.multiplyBack, p.groupCol, aggSpecs,
+					vs.SourceBytes(), p.tsCol, p.bucketWidth, p.multiplyBack, p.groupCol, aggSpecs,
 					sel, hasSel, &wSc.tbResult, &wSc.opScratch,
 				)
 				if err != nil {

@@ -47,16 +47,22 @@ type CompressedPredicate struct {
 // CompressedExecStats reports block-skip and row-selectivity counters for a
 // compressed-domain query execution.
 type CompressedExecStats struct {
-	BlocksTotal         int
-	BlocksSkippedMinMax int
-	BlocksSkippedVTT1   int
-	BlocksScanned       int
-	OverflowBlocksRead  int
-	InlineBlocksRead    int
-	RowsTotal           uint64
-	RowsSkipped         uint64
-	RowsScanned         uint64
-	RowsMatched         uint64
+	BlocksTotal           int
+	BlocksSkippedMinMax   int
+	BlocksSkippedVTT1     int
+	BlocksScanned         int
+	OverflowBlocksRead    int
+	InlineBlocksRead      int
+	RowsTotal             uint64
+	RowsSkipped           uint64
+	RowsScanned           uint64
+	RowsMatched           uint64
+	StripeValidations     uint64
+	StripeValidationBytes uint64
+	JITHits               uint64
+	JITDeclines           uint64
+	JoinFreqFastPath      uint64
+	JoinPairsEmitted      uint64
 }
 
 // ColumnarCompressedStats returns the block-skip and row-selectivity counters
@@ -79,37 +85,54 @@ func (dst *CompressedExecStats) add(src CompressedExecStats) {
 	dst.RowsSkipped += src.RowsSkipped
 	dst.RowsScanned += src.RowsScanned
 	dst.RowsMatched += src.RowsMatched
+	dst.StripeValidations += src.StripeValidations
+	dst.StripeValidationBytes += src.StripeValidationBytes
+	dst.JITHits += src.JITHits
+	dst.JITDeclines += src.JITDeclines
+	dst.JoinFreqFastPath += src.JoinFreqFastPath
+	dst.JoinPairsEmitted += src.JoinPairsEmitted
 }
 
 // CompressedExecScratch owns reusable scratch buffers so steady-state
 // compressed-domain skip/filter/join/aggregate runs execute at 0 allocs/op.
 // Not safe for concurrent use by multiple goroutines.
 type CompressedExecScratch struct {
-	rawScan     durable.ColumnarRawScanScratch
-	stripeBuf   []byte
-	dimStripe   []byte
-	opScratch   columnbatch.CompressedOpScratch
-	verified    columnbatch.VerifiedStripe
-	jitNullBuf  [4][]uint64
-	sel         []uint32
-	predSel     []uint32
-	nextSel     []uint32
-	chunkSel    []uint32
-	codeMap     columnbatch.EncodedDictCodeMap
-	joinPairs   []columnbatch.JoinPair
-	timeBuckets []columnbatch.TimeBucketCount
-	decodeBatch *columnbatch.Batch
-	i64FactKeys *columnbatch.Batch
-	projCols    []int
-	residual    []CompressedPredicate
-	join        joinExecScratch
-	tbResult    columnbatch.TimeBucketDictResult
-	tbDeclined  bool
-	tbScratch   tbMergeScratch
-	parArena    []byte
-	parOffs     []uint64
-	parRows     []int
-	topKCache   *columnarTopKCache
+	rawScan               durable.ColumnarRawScanScratch
+	stripeBuf             []byte
+	dimStripe             []byte
+	opScratch             columnbatch.CompressedOpScratch
+	verified              columnbatch.VerifiedStripe
+	jitNullBuf            [4][]uint64
+	sel                   []uint32
+	predSel               []uint32
+	nextSel               []uint32
+	chunkSel              []uint32
+	codeMap               columnbatch.EncodedDictCodeMap
+	joinPairs             []columnbatch.JoinPair
+	timeBuckets           []columnbatch.TimeBucketCount
+	decodeBatch           *columnbatch.Batch
+	i64FactKeys           *columnbatch.Batch
+	projCols              []int
+	residual              []CompressedPredicate
+	join                  joinExecScratch
+	tbResult              columnbatch.TimeBucketDictResult
+	tbDeclined            bool
+	tbScratch             tbMergeScratch
+	parArena              []byte
+	parOffs               []uint64
+	parRows               []int
+	topKCache             *columnarTopKCache
+	stripeValidations     uint64
+	stripeValidationBytes uint64
+}
+
+func openStripeOnce(sc *CompressedExecScratch, stripe []byte) error {
+	if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
+		return err
+	}
+	sc.stripeValidations++
+	sc.stripeValidationBytes += uint64(len(stripe))
+	return nil
 }
 
 func (sc *CompressedExecScratch) ensureDecodeBatch() *columnbatch.Batch {
@@ -194,7 +217,7 @@ func stackOrAlloc[T any](buf []T, n int) []T {
 //     (zero PageOverflow reads for skipped blocks).
 //  2. Evaluate conjunctive predicates directly on compressed stripe bytes.
 //  3. Late-materialize ONLY projCols (plus any residual predicate columns) in
-//     <= 4096-row chunks via DecodeWideStripeChunkInto.
+//     <= 4096-row chunks via VerifiedStripe.DecodeWideChunkWithScratchInto.
 //  4. Invoke fn(batch, chunkSel) containing only surviving row indices.
 func ScanCompressedFiltered(
 	snap *durable.Snapshot,
@@ -211,13 +234,18 @@ func ScanCompressedFiltered(
 		sc = &CompressedExecScratch{}
 		defer sc.Release()
 	}
+	sc.stripeValidations = 0
+	sc.stripeValidationBytes = 0
 
 	err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		stripe, skip, err := recordAndMaterializeBlock(&stats, sc, v, preds)
 		if err != nil || skip {
 			return err
 		}
-		sel, hasSel, residual, matched, err := evalStripePreds(stripe, v.Rows(), preds, sc)
+		if err := openStripeOnce(sc, stripe); err != nil {
+			return err
+		}
+		sel, hasSel, residual, matched, err := evalStripePreds(&sc.verified, v.Rows(), preds, sc)
 		if err != nil || (hasSel && len(sel) == 0) {
 			return err
 		}
@@ -241,7 +269,7 @@ func ScanCompressedFiltered(
 
 		total := v.Rows()
 		emitChunk := func(chunkStart, chunkRows int, selSlice []uint32) error {
-			if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, chunkStart, chunkRows, needCols); err != nil {
+			if err := sc.verified.DecodeWideChunkWithScratchInto(dst, chunkStart, chunkRows, needCols, &sc.opScratch); err != nil {
 				return err
 			}
 			sc.chunkSel = sc.chunkSel[:0]
@@ -292,6 +320,8 @@ func ScanCompressedFiltered(
 		}
 		return nil
 	})
+	stats.StripeValidations = sc.stripeValidations
+	stats.StripeValidationBytes = sc.stripeValidationBytes
 	return stats, err
 }
 
@@ -331,13 +361,13 @@ func recordAndMaterializeBlock(
 }
 
 func evalStripePreds(
-	stripe []byte,
+	vs *columnbatch.VerifiedStripe,
 	rows int,
 	preds []CompressedPredicate,
 	sc *CompressedExecScratch,
 ) (sel []uint32, hasSel bool, residual []CompressedPredicate, matched uint64, err error) {
 	if len(preds) > 0 {
-		sel, hasSel, residual, err = evalCompressedPreds(stripe, rows, preds, sc)
+		sel, hasSel, residual, err = evalCompressedPreds(vs, rows, preds, sc)
 		if err != nil {
 			return nil, false, nil, 0, err
 		}
@@ -393,13 +423,17 @@ func scanWideSnapshotsParallel(
 	workers int,
 	preds []CompressedPredicate,
 	workerScratches []*CompressedExecScratch,
-	fn func(workerIdx int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
+	fn func(workerIdx int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
 ) (CompressedExecStats, error) {
 	var totalStats CompressedExecStats
 	if len(snaps) == 0 {
 		return totalStats, nil
 	}
 	workers = max(1, min(workers, len(snaps)))
+	for w := 0; w < workers; w++ {
+		workerScratches[w].stripeValidations = 0
+		workerScratches[w].stripeValidationBytes = 0
+	}
 	runOne := func(workerIdx int, sc *CompressedExecScratch, snap *durable.Snapshot) (CompressedExecStats, error) {
 		var st CompressedExecStats
 		if snap == nil || snap.Len() == 0 {
@@ -410,12 +444,16 @@ func scanWideSnapshotsParallel(
 			if merr != nil || skip {
 				return merr
 			}
-			sel, hasSel, residual, matched, merr := evalStripePreds(stripe, v.Rows(), preds, sc)
+			if merr := openStripeOnce(sc, stripe); merr != nil {
+				return merr
+			}
+			vs := &sc.verified
+			sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 			if merr != nil || (hasSel && len(sel) == 0) {
 				return merr
 			}
 			st.RowsMatched += matched
-			return fn(workerIdx, v, stripe, sel, hasSel, residual)
+			return fn(workerIdx, v, vs, sel, hasSel, residual)
 		})
 		return st, err
 	}
@@ -429,24 +467,34 @@ func scanWideSnapshotsParallel(
 	})
 	for w := 0; w < workers; w++ {
 		totalStats.add(perWorkerStats[w])
+		totalStats.StripeValidations += workerScratches[w].stripeValidations
+		totalStats.StripeValidationBytes += workerScratches[w].stripeValidationBytes
 	}
 	return totalStats, firstErr
 }
 
+const defaultParallelStageBytes = 8 << 20
+
+// parallelStageBudgetBytes bounds live copied staging memory per window in
+// scanWideBlocksParallel and scanWideBlocksForAggJIT.
+var parallelStageBudgetBytes = defaultParallelStageBytes
+
 // scanWideBlocksParallel executes fn over every non-skipped block across snaps.
-// When len(snaps) == 1 and workers > 1, it collects non-skipped blocks and
-// fans out across bounded per-query workers whenever blockCount >= 2.
+// When len(snaps) == 1 and workers > 1, it stages non-skipped blocks into
+// bounded byte-budgeted windows and fans each window across per-query workers.
+// A single stripe exceeding the budget runs synchronously on worker 0 without
+// growing parArena past the budget.
 func scanWideBlocksParallel(
 	snaps []*durable.Snapshot,
 	workers int,
 	preds []CompressedPredicate,
 	workerScratches []*CompressedExecScratch,
-	fn func(workerIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
+	fn func(workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
 ) (CompressedExecStats, error) {
 	if len(snaps) != 1 || workers <= 1 || len(workerScratches) <= 1 {
 		return scanWideSnapshotsParallel(snaps, workers, preds, workerScratches,
-			func(wIdx int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-				return fn(wIdx, v.Rows(), stripe, sel, hasSel, residual)
+			func(wIdx int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+				return fn(wIdx, v.Rows(), vs, sel, hasSel, residual)
 			})
 	}
 	snap := snaps[0]
@@ -454,42 +502,91 @@ func scanWideBlocksParallel(
 	if snap == nil || snap.Len() == 0 {
 		return totalStats, nil
 	}
+	budget := parallelStageBudgetBytes
+	if budget <= 0 {
+		budget = defaultParallelStageBytes
+	}
+	maxWorkers := min(workers, len(workerScratches))
+	for w := range maxWorkers {
+		workerScratches[w].stripeValidations = 0
+		workerScratches[w].stripeValidationBytes = 0
+	}
 	coord := workerScratches[0]
 	parArena := coord.parArena[:0]
 	parOffs := append(coord.parOffs[:0], 0)
 	bRows := coord.parRows[:0]
+	var matchedBuf [64]uint64
+	flush := func() error {
+		nBlocks := len(bRows)
+		if nBlocks == 0 {
+			return nil
+		}
+		effWorkers := min(maxWorkers, nBlocks)
+		perWorkerMatched := stackOrAlloc(matchedBuf[:], effWorkers)
+		clear(perWorkerMatched)
+		firstErr := runWideWorkers(effWorkers, nBlocks, func(wIdx, bi int) error {
+			wSc := workerScratches[wIdx]
+			stripe := parArena[parOffs[bi]:parOffs[bi+1]]
+			rows := bRows[bi]
+			if merr := openStripeOnce(wSc, stripe); merr != nil {
+				return merr
+			}
+			vs := &wSc.verified
+			sel, hasSel, residual, matched, merr := evalStripePreds(vs, rows, preds, wSc)
+			if merr != nil || (hasSel && len(sel) == 0) {
+				return merr
+			}
+			perWorkerMatched[wIdx] += matched
+			return fn(wIdx, rows, vs, sel, hasSel, residual)
+		})
+		for w := 0; w < effWorkers; w++ {
+			totalStats.RowsMatched += perWorkerMatched[w]
+		}
+		parArena = parArena[:0]
+		parOffs = append(parOffs[:0], 0)
+		bRows = bRows[:0]
+		return firstErr
+	}
 	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		stripe, skip, merr := recordAndMaterializeBlock(&totalStats, coord, v, preds)
 		if merr != nil || skip {
 			return merr
+		}
+		if len(stripe) > budget {
+			if ferr := flush(); ferr != nil {
+				return ferr
+			}
+			rows := v.Rows()
+			if perr := openStripeOnce(coord, stripe); perr != nil {
+				return perr
+			}
+			vs := &coord.verified
+			sel, hasSel, residual, matched, perr := evalStripePreds(vs, rows, preds, coord)
+			if perr != nil || (hasSel && len(sel) == 0) {
+				return perr
+			}
+			totalStats.RowsMatched += matched
+			return fn(0, rows, vs, sel, hasSel, residual)
+		}
+		if len(bRows) > 0 && len(parArena)+len(stripe) > budget {
+			if ferr := flush(); ferr != nil {
+				return ferr
+			}
 		}
 		parArena = append(parArena, stripe...)
 		parOffs = append(parOffs, uint64(len(parArena)))
 		bRows = append(bRows, v.Rows())
 		return nil
 	})
+	if err == nil {
+		err = flush()
+	}
+	for w := range maxWorkers {
+		totalStats.StripeValidations += workerScratches[w].stripeValidations
+		totalStats.StripeValidationBytes += workerScratches[w].stripeValidationBytes
+	}
 	coord.parArena, coord.parOffs, coord.parRows = parArena, parOffs, bRows
-	if err != nil || len(bRows) == 0 {
-		return totalStats, err
-	}
-	nBlocks := len(bRows)
-	effWorkers := min(workers, nBlocks, len(workerScratches))
-	var matchedBuf [64]uint64
-	perWorkerMatched := stackOrAlloc(matchedBuf[:], effWorkers)
-	firstErr := runWideWorkers(effWorkers, nBlocks, func(wIdx, bi int) error {
-		stripe := parArena[parOffs[bi]:parOffs[bi+1]]
-		rows := bRows[bi]
-		sel, hasSel, residual, matched, merr := evalStripePreds(stripe, rows, preds, workerScratches[wIdx])
-		if merr != nil || (hasSel && len(sel) == 0) {
-			return merr
-		}
-		perWorkerMatched[wIdx] += matched
-		return fn(wIdx, rows, stripe, sel, hasSel, residual)
-	})
-	for w := 0; w < effWorkers; w++ {
-		totalStats.RowsMatched += perWorkerMatched[w]
-	}
-	return totalStats, firstErr
+	return totalStats, err
 }
 
 // runMultiFileColumnarSourceInto executes a compiled plan across 0, 1, or N

@@ -58,12 +58,7 @@ func (j *compressedJoin) canRunInt64HashJoin(sc *CompressedExecScratch) bool {
 		return j.spec.JoinMode == columnbatch.JoinAnti
 	}
 	for i := range j.coord.dimBlocks {
-		db := &j.coord.dimBlocks[i]
-		stripe := j.coord.dimArena[db.stripeOff : db.stripeOff+db.stripeLen]
-		if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
-			return false
-		}
-		if sc.verified.ColType(j.spec.DimCol) != columnbatch.TypeInt64 {
+		if j.coord.dimVerified[i].ColType(j.spec.DimCol) != columnbatch.TypeInt64 {
 			return false
 		}
 	}
@@ -77,6 +72,8 @@ func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 	if j.coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
 		return e.finalizeEmptyJoinResult(sc, *j.spec, j.aggregate)
 	}
+	buildValidations := sc.cSc.stripeValidations
+	buildValidationBytes := sc.cSc.stripeValidationBytes
 	j.prepareWorkers(sc)
 	stats, err := scanWideBlocksParallel(j.spec.FactSnaps, len(j.workers), j.spec.FactPreds, j.workers, j.probeInt64Stripe)
 	if err != nil {
@@ -88,6 +85,8 @@ func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 	if !j.directPublished {
 		j.publish(&e.Result)
 	}
+	stats.StripeValidations += buildValidations
+	stats.StripeValidationBytes += buildValidationBytes
 	sc.compressedStats = stats
 	e.Stats = ExecStats{
 		Workers:            len(j.workers),
@@ -208,16 +207,13 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 			}
 			continue
 		}
-		stripe := coord.dimArena[db.stripeOff : db.stripeOff+db.stripeLen]
-		if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
-			return false
-		}
-		if sc.verified.ColType(j.spec.DimCol) != columnbatch.TypeInt64 {
+		dimVS := &coord.dimVerified[bi]
+		if dimVS.ColType(j.spec.DimCol) != columnbatch.TypeInt64 {
 			return false
 		}
 		for start := 0; start < db.rows; start += columnbatch.MaxBatchRows {
 			n := min(columnbatch.MaxBatchRows, db.rows-start)
-			vals, nulls, hasNulls, err := sc.verified.DecodeInt64RangeInto(j.spec.DimCol, start, n, keyBatch.Cols[0].I64, keyBatch.Cols[0].Nulls, &sc.opScratch)
+			vals, nulls, hasNulls, err := dimVS.DecodeInt64RangeInto(j.spec.DimCol, start, n, keyBatch.Cols[0].I64, keyBatch.Cols[0].Nulls, &sc.opScratch)
 			if err != nil {
 				return false
 			}
@@ -402,7 +398,7 @@ func (j *compressedJoin) tryProbeDoDCount(
 	return matchedCount, true
 }
 
-func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func (j *compressedJoin) probeInt64Stripe(worker, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 	if err := j.cancel.err(); err != nil {
 		return err
 	}
@@ -410,10 +406,7 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 	w := &sc.join
 	w.matched = w.matched[:0]
 	w.matchedDim = w.matchedDim[:0]
-	if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
-		return err
-	}
-	if sc.verified.ColType(j.spec.FactCol) != columnbatch.TypeInt64 {
+	if vs.ColType(j.spec.FactCol) != columnbatch.TypeInt64 {
 		return errColumnarNeedFallback
 	}
 	countOnly := j.countOnly && len(residual) == 0
@@ -449,12 +442,12 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 		if len(w.matched) == 0 {
 			return nil
 		}
-		return j.consume(sc, stripe, rows, residual)
+		return j.consume(sc, vs, rows, residual)
 	}
 
 	// Fast path A: zero-decompression FOR + native Bloom/Hash COUNT(*).
 	if countOnly && !hasSel && (mode == columnbatch.JoinSemi || (mode == columnbatch.JoinInner && j.coord.i64DimUnique)) {
-		if cnt, ok := j.tryProbeFORCount(sc, &sc.verified, rows); ok {
+		if cnt, ok := j.tryProbeFORCount(sc, vs, rows); ok {
 			w.pairs += cnt
 			for k := range w.single {
 				w.single[k].count += int64(cnt)
@@ -470,7 +463,7 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 
 	// Fast path B: EncDoD mini-block min/max pruning + word-at-a-time decode + native Bloom/Hash COUNT(*).
 	if countOnly && !hasSel && (mode == columnbatch.JoinSemi || mode == columnbatch.JoinAnti || (mode == columnbatch.JoinInner && j.coord.i64DimUnique)) {
-		if cnt, ok := j.tryProbeDoDCount(sc, &sc.verified, mode, countProg); ok {
+		if cnt, ok := j.tryProbeDoDCount(sc, vs, mode, countProg); ok {
 			w.pairs += cnt
 			for k := range w.single {
 				w.single[k].count += int64(cnt)
@@ -494,7 +487,7 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 
 	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 		n := min(columnbatch.MaxBatchRows, rows-start)
-		vals, nulls, hasNulls, err := sc.verified.DecodeInt64RangeInto(j.spec.FactCol, start, n, keyBatch.Cols[0].I64, keyBatch.Cols[0].Nulls, &sc.opScratch)
+		vals, nulls, hasNulls, err := vs.DecodeInt64RangeInto(j.spec.FactCol, start, n, keyBatch.Cols[0].I64, keyBatch.Cols[0].Nulls, &sc.opScratch)
 		if err != nil {
 			return err
 		}
@@ -596,5 +589,5 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, stripe []byte, sel [
 	if len(w.matched) == 0 {
 		return nil
 	}
-	return j.consume(sc, stripe, rows, residual)
+	return j.consume(sc, vs, rows, residual)
 }
