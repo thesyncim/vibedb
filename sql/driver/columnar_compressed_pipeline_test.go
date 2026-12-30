@@ -220,7 +220,7 @@ func TestColumnarCompressedPipelineEndToEndSQL(t *testing.T) {
 		return readExplain(q)
 	}
 
-	// 1. Canonical Fact JOIN Dim order.
+	// 1. Canonical Fact JOIN Dim order (small 6-row plain-encoded offers dim decodes its 1 join-key col honestly).
 	qJoin1 := `SELECT f.region, COUNT(*), SUM(f.cents), MIN(f.cents), MAX(f.cents) FROM sales f JOIN offers d ON f.sku = d.sku WHERE d.active = true AND f.status IN ('paid', 'settled') GROUP BY f.region`
 	doc1 := checkGrp("join_fact_dim", qJoin1, wantJoin)
 	if doc1.Plan.Analyze == nil || doc1.Plan.Analyze.Compressed == nil {
@@ -228,7 +228,7 @@ func TestColumnarCompressedPipelineEndToEndSQL(t *testing.T) {
 	}
 	c1 := doc1.Plan.Analyze.Compressed
 	if c1.JoinPairsMaterialized != 0 || c1.JoinFreqFastPath == 0 || c1.FactStringsExpanded != 0 ||
-		c1.FullColumnsDecoded != 0 || c1.OutputGroups != uint64(len(wantJoin)) {
+		c1.FullColumnsDecoded != 1 || c1.OutputGroups != uint64(len(wantJoin)) {
 		t.Fatalf("join_fact_dim bad compressed telemetry: %+v", c1)
 	}
 
@@ -240,8 +240,41 @@ func TestColumnarCompressedPipelineEndToEndSQL(t *testing.T) {
 	}
 	c2 := doc2.Plan.Analyze.Compressed
 	if c2.JoinPairsMaterialized != 0 || c2.JoinFreqFastPath == 0 || c2.FactStringsExpanded != 0 ||
-		c2.FullColumnsDecoded != 0 || c2.OutputGroups != uint64(len(wantJoin)) {
+		c2.FullColumnsDecoded != 1 || c2.OutputGroups != uint64(len(wantJoin)) {
 		t.Fatalf("join_dim_fact_swapped bad compressed telemetry: %+v", c2)
+	}
+
+	// 2b. Dict-encoded dimension table achieves strictly FullColumnsDecoded == 0.
+	if _, err := db.Exec(`
+		CREATE TABLE offers_dict (
+			id BIGINT PRIMARY KEY,
+			sku TEXT,
+			active BOOLEAN
+		) USING columnar
+	`); err != nil {
+		t.Fatalf("CREATE offers_dict: %v", err)
+	}
+	var dsb strings.Builder
+	dsb.WriteString(`INSERT INTO offers_dict (id, sku, active) VALUES `)
+	dictSKUs := []string{"sku-a", "sku-b", "sku-c", "sku-d"}
+	for i := range 64 {
+		if i > 0 {
+			dsb.WriteByte(',')
+		}
+		fmt.Fprintf(&dsb, "(%d, '%s', %t)", i+1, dictSKUs[i%len(dictSKUs)], i%4 != 2)
+	}
+	if _, err := db.Exec(dsb.String()); err != nil {
+		t.Fatalf("INSERT offers_dict: %v", err)
+	}
+	qJoinDict := `SELECT f.region, COUNT(*), SUM(f.cents) FROM sales f JOIN offers_dict d ON f.sku = d.sku WHERE d.active = true AND f.status IN ('paid', 'settled') GROUP BY f.region`
+	docDict := readExplain(qJoinDict)
+	if docDict.Plan.Analyze == nil || docDict.Plan.Analyze.Compressed == nil {
+		t.Fatalf("join_dict_dim missing analyze.compressed: %+v", docDict)
+	}
+	cDict := docDict.Plan.Analyze.Compressed
+	if cDict.JoinPairsMaterialized != 0 || cDict.JoinFreqFastPath == 0 || cDict.FactStringsExpanded != 0 ||
+		cDict.FullColumnsDecoded != 0 || cDict.OutputGroups != uint64(len(wantJoin)) {
+		t.Fatalf("join_dict_dim bad compressed telemetry: %+v", cDict)
 	}
 
 	// 3. Single-table filtered multi-agg dict GROUP BY.

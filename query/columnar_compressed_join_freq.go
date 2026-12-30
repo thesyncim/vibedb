@@ -176,6 +176,7 @@ func filterNonNullFreqRows(
 	sc *CompressedExecScratch,
 	nullWordsBuf *[]uint64,
 	nullSelBuf *[]uint32,
+	fullColsDecoded *uint64,
 ) (outSel []uint32, outHasSel, allSkipped, ok bool, err error) {
 	_, _, hasNulls, allNull, _, layoutOK := vs.ColLayout(col)
 	if !layoutOK {
@@ -222,6 +223,9 @@ func filterNonNullFreqRows(
 	batch := sc.ensureDecodeBatch()
 	var singleCol [1]int
 	singleCol[0] = col
+	if fullColsDecoded != nil {
+		*fullColsDecoded++
+	}
 	if !hasSel {
 		for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 			n := min(columnbatch.MaxBatchRows, rows-start)
@@ -293,6 +297,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 				filtered := dim.freqSel[:0]
 				rows := v.Rows()
 				batch := sc.ensureDecodeBatch()
+				dim.buildFullColsDecoded += uint64(len(dim.dimCols))
 				if !hasSel {
 					for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 						n := min(columnbatch.MaxBatchRows, rows-start)
@@ -331,7 +336,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 			}
 			if j.hasFreqCountCol && j.freqCountSide == 1 {
 				var skipAll, okNull bool
-				sel, hasSel, skipAll, okNull, merr = filterNonNullFreqRows(vs, j.freqCountCol, v.Rows(), sel, hasSel, sc, &dim.freqNullWords, &dim.freqNullSel)
+				sel, hasSel, skipAll, okNull, merr = filterNonNullFreqRows(vs, j.freqCountCol, v.Rows(), sel, hasSel, sc, &dim.freqNullWords, &dim.freqNullSel, &dim.buildFullColsDecoded)
 				if merr != nil {
 					return merr
 				}
@@ -354,6 +359,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 				singleCol := [1]int{j.spec.DimCol}
 				rows := v.Rows()
 				batch := sc.ensureDecodeBatch()
+				dim.buildFullColsDecoded++
 				addRow := func(c *columnbatch.Column, local int) bool {
 					if c.IsNull(local) {
 						return true
@@ -476,7 +482,7 @@ func (j *compressedJoin) probeFreq(worker int, rows int, vs *columnbatch.Verifie
 	if j.hasFreqCountCol && j.freqCountSide == 0 {
 		var skipAll, okNull bool
 		var ferr error
-		sel, hasSel, skipAll, okNull, ferr = filterNonNullFreqRows(vs, j.freqCountCol, rows, sel, hasSel, sc, &w.freqNullWords, &w.freqNullSel)
+		sel, hasSel, skipAll, okNull, ferr = filterNonNullFreqRows(vs, j.freqCountCol, rows, sel, hasSel, sc, &w.freqNullWords, &w.freqNullSel, &w.fullColsDecoded)
 		if ferr != nil {
 			return ferr
 		}
@@ -484,6 +490,53 @@ func (j *compressedJoin) probeFreq(worker int, rows int, vs *columnbatch.Verifie
 			return errColumnarNeedFallback
 		}
 		if skipAll {
+			return nil
+		}
+	}
+	if hasSel && len(sel) < 256 {
+		// Sparse selection: count local dict codes touched by sel and look up only those.
+		okF, ferr := vs.AccumulateDictCodeFreq(j.spec.FactCol, sel, true, &w.probeFreqView, &sc.opScratch)
+		if ferr != nil {
+			return ferr
+		}
+		if okF {
+			if len(w.probeFreqView.Touched) == 0 {
+				w.freqFastPath++
+				return nil
+			}
+			if w.probeFreqView.ColType != freq.colType || w.probeFreqView.Scale != freq.scale {
+				return errColumnarNeedFallback
+			}
+			var stripeTotal uint64
+			isBytes := freq.colType == columnbatch.TypeBytes
+			for _, code := range w.probeFreqView.Touched {
+				var bf uint64
+				if isBytes {
+					bf = freq.lookupBytes(w.probeFreqView.BytesAt(code), w.probeFreqView.HashAt(code))
+				} else {
+					bf = freq.lookupI64(w.probeFreqView.Int64At(code), w.probeFreqView.HashAt(code))
+				}
+				if bf == 0 {
+					continue
+				}
+				hi, lo := bits.Mul64(bf, w.probeFreqView.Counts[code])
+				if hi != 0 || lo > math.MaxInt64 {
+					return errColumnarNeedFallback
+				}
+				sum, carry := bits.Add64(stripeTotal, lo, 0)
+				if carry != 0 || sum > math.MaxInt64 {
+					return errColumnarNeedFallback
+				}
+				stripeTotal = sum
+			}
+			w.dictEntriesEval += uint64(len(w.probeFreqView.Touched))
+			for k := range w.single {
+				if _, okAdd := checkedAddInt64(w.single[k].count, int64(stripeTotal)); !okAdd {
+					return errColumnarNeedFallback
+				}
+				w.single[k].count += int64(stripeTotal)
+			}
+			w.freqFastPath++
 			return nil
 		}
 	}
@@ -500,20 +553,20 @@ func (j *compressedJoin) probeFreq(worker int, rows int, vs *columnbatch.Verifie
 	if w.probeDict.ColType != freq.colType || w.probeDict.Scale != freq.scale {
 		return errColumnarNeedFallback
 	}
-	dc := w.probeDict.DictCount()
-	w.probeCodeFreq = resize(w.probeCodeFreq, dc)
-	if freq.colType == columnbatch.TypeBytes {
-		for d := range dc {
-			u := uint32(d)
-			w.probeCodeFreq[d] = freq.lookupBytes(w.probeDict.BytesAt(u), w.probeDict.HashAt(u))
-		}
-	} else {
-		for d := range dc {
-			u := uint32(d)
-			w.probeCodeFreq[d] = freq.lookupI64(w.probeDict.Int64At(u), w.probeDict.HashAt(u))
+	touched, sparse, dc, tOK, terr := j.translateFactJoinCodes(vs, sc, w, freq, sel, hasSel)
+	if terr != nil {
+		return terr
+	}
+	if !tOK {
+		return errColumnarNeedFallback
+	}
+	_ = dc
+	stripeTotal, overflow, ok, err := vs.SumTranslatedDictFreq(j.spec.FactCol, sel, hasSel, w.probeCodeFreq, &sc.opScratch)
+	if sparse {
+		for _, c := range touched {
+			w.probeCodeFreq[c] = 0
 		}
 	}
-	stripeTotal, overflow, ok, err := vs.SumTranslatedDictFreq(j.spec.FactCol, sel, hasSel, w.probeCodeFreq, &sc.opScratch)
 	if err != nil {
 		return err
 	}
@@ -644,6 +697,229 @@ func checkedMulAddInt64(sum, val int64, weight uint64) (int64, bool) {
 	return int64(rLo), true
 }
 
+// checkedWeightedAddFloat64 computes sum + v added wt times with strict
+// IEEE-754 floating-point equivalence to sequential runtime addition.
+func checkedWeightedAddFloat64(sum, v float64, wt uint64) (float64, bool) {
+	if wt == 0 {
+		return sum, true
+	}
+	if wt == 1 || math.IsNaN(v) || math.IsNaN(sum) || v == 0 || math.IsInf(v, 0) {
+		return checkedAddFloat64(sum, v)
+	}
+	if !math.IsInf(sum, 0) && math.Trunc(v) == v && math.Trunc(sum) == sum {
+		const maxExactInt = uint64(1) << 53
+		const maxExact = float64(maxExactInt)
+		absV := math.Abs(v)
+		absSum := math.Abs(sum)
+		if wt <= maxExactInt && absV <= maxExact && absSum <= maxExact && absV <= (maxExact-absSum)/float64(wt) {
+			return checkedAddFloat64(sum, v*float64(wt))
+		}
+	}
+	const maxRepeatedAdd = 1024
+	if wt > maxRepeatedAdd {
+		return 0, false
+	}
+	acc := sum
+	for range wt {
+		next, ok := checkedAddFloat64(acc, v)
+		if !ok {
+			return 0, false
+		}
+		acc = next
+	}
+	return acc, true
+}
+
+func (j *compressedJoin) translateFactJoinCodes(
+	vs *columnbatch.VerifiedStripe,
+	sc *CompressedExecScratch,
+	w *joinExecScratch,
+	freq *joinFreqTable,
+	sel []uint32,
+	hasSel bool,
+) (touched []uint32, sparse bool, dc int, ok bool, err error) {
+	dc = w.probeDict.DictCount()
+	w.probeCodeFreq = resize(w.probeCodeFreq, dc)
+	if hasSel && len(sel) < dc/2 {
+		if w.probeCodeFreqDirtyLen > 0 {
+			n := min(cap(w.probeCodeFreq), w.probeCodeFreqDirtyLen)
+			clear(w.probeCodeFreq[:n])
+			w.probeCodeFreqDirtyLen = 0
+		}
+		touched, ok, err = vs.CollectTouchedDictCodes(j.spec.FactCol, sel, w.wTouchedJoinCodes, &sc.opScratch)
+		w.wTouchedJoinCodes = touched
+		if err != nil || !ok {
+			return touched, false, dc, ok, err
+		}
+		if freq.colType == columnbatch.TypeBytes {
+			for _, u := range touched {
+				w.probeCodeFreq[u] = freq.lookupBytes(w.probeDict.BytesAt(u), w.probeDict.HashAt(u))
+			}
+		} else {
+			for _, u := range touched {
+				w.probeCodeFreq[u] = freq.lookupI64(w.probeDict.Int64At(u), w.probeDict.HashAt(u))
+			}
+		}
+		w.dictEntriesEval += uint64(len(touched))
+		return touched, true, dc, true, nil
+	}
+	if freq.colType == columnbatch.TypeBytes {
+		for d := range dc {
+			u := uint32(d)
+			w.probeCodeFreq[d] = freq.lookupBytes(w.probeDict.BytesAt(u), w.probeDict.HashAt(u))
+		}
+	} else {
+		for d := range dc {
+			u := uint32(d)
+			w.probeCodeFreq[d] = freq.lookupI64(w.probeDict.Int64At(u), w.probeDict.HashAt(u))
+		}
+	}
+	if dc > w.probeCodeFreqDirtyLen {
+		w.probeCodeFreqDirtyLen = dc
+	}
+	w.dictEntriesEval += uint64(dc)
+	return nil, false, dc, true, nil
+}
+
+type fusedWeightedInt64Plan struct {
+	valCol       int
+	wantSum      bool
+	wantMinMax   bool
+	wantValCount bool
+}
+
+func (j *compressedJoin) matchFusedWeightedInt64Plan(vs *columnbatch.VerifiedStripe) (fusedWeightedInt64Plan, bool) {
+	pl := fusedWeightedInt64Plan{valCol: -1}
+	for _, out := range j.spec.Outputs {
+		switch out.Kind {
+		case JoinOutputGroupKey, JoinOutputCountStar:
+		case JoinOutputCountCol:
+			if j.isJoinKeyCol(out.Side, out.Col) {
+				continue
+			}
+			if out.Side != 0 {
+				return fusedWeightedInt64Plan{}, false
+			}
+			ct := vs.ColType(out.Col)
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeDecimal {
+				return fusedWeightedInt64Plan{}, false
+			}
+			if pl.valCol < 0 {
+				pl.valCol = out.Col
+			} else if pl.valCol != out.Col {
+				return fusedWeightedInt64Plan{}, false
+			}
+			pl.wantValCount = true
+		case JoinOutputSum, JoinOutputAvg:
+			if out.Side != 0 {
+				return fusedWeightedInt64Plan{}, false
+			}
+			ct := vs.ColType(out.Col)
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeDecimal {
+				return fusedWeightedInt64Plan{}, false
+			}
+			if pl.valCol < 0 {
+				pl.valCol = out.Col
+			} else if pl.valCol != out.Col {
+				return fusedWeightedInt64Plan{}, false
+			}
+			pl.wantSum = true
+			pl.wantValCount = true
+		case JoinOutputMin, JoinOutputMax:
+			if out.Side != 0 {
+				return fusedWeightedInt64Plan{}, false
+			}
+			ct := vs.ColType(out.Col)
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeDecimal {
+				return fusedWeightedInt64Plan{}, false
+			}
+			if pl.valCol < 0 {
+				pl.valCol = out.Col
+			} else if pl.valCol != out.Col {
+				return fusedWeightedInt64Plan{}, false
+			}
+			pl.wantMinMax = true
+			pl.wantValCount = true
+		default:
+			return fusedWeightedInt64Plan{}, false
+		}
+	}
+	return pl, true
+}
+
+func (j *compressedJoin) mergeFusedWeightedSlots(
+	w *joinExecScratch,
+	grouped bool,
+	gView *columnbatch.DictLikeView,
+	hasNullGrp bool,
+	nullSlot uint32,
+	slots []columnbatch.FusedWeightedGroupSlot,
+	touched []uint32,
+) error {
+	outputs := j.spec.Outputs
+	isBytes := gView.ColType == columnbatch.TypeBytes
+	for _, s := range touched {
+		fs := slots[s]
+		var dst []columnarAggState
+		if !grouped {
+			dst = w.single
+		} else {
+			origArena := len(w.arena)
+			var kv columnarGroupKeyVal
+			isNull := hasNullGrp && s == nullSlot
+			if isNull {
+				kv = columnarGroupKeyVal{isNull: true, typ: gView.ColType, scale: gView.Scale}
+			} else if isBytes {
+				kb := gView.BytesAt(s)
+				kv = columnarGroupKeyVal{typ: gView.ColType, scale: gView.Scale, strOff: origArena, strLen: len(kb)}
+				w.arena = append(w.arena, kb...)
+			} else {
+				kv = columnarGroupKeyVal{typ: gView.ColType, scale: gView.Scale, i64: gView.Int64At(s)}
+			}
+			h := hashJoinKeyVal(kv, w.arena)
+			gIdx, inserted := joinFindOrInsertGroup(&w.groups, &w.groupAggs, &w.groupTab, w.arena, nil, w.arena, kv, h, outputs)
+			if !inserted && isBytes && !isNull {
+				w.arena = w.arena[:origArena]
+			}
+			dst = w.groupAggs[w.groups[gIdx].aggStart:]
+		}
+		for k, out := range outputs {
+			if out.Kind == JoinOutputGroupKey {
+				continue
+			}
+			var tmp columnarAggState
+			tmp.reset(joinAggKindToQuery(out.Kind))
+			switch out.Kind {
+			case JoinOutputCountStar:
+				tmp.count = int64(fs.RowCount)
+			case JoinOutputCountCol:
+				if j.isJoinKeyCol(out.Side, out.Col) {
+					tmp.count = int64(fs.RowCount)
+				} else {
+					tmp.colType = columnbatch.TypeInt64
+					tmp.count = int64(fs.ValCount)
+				}
+			case JoinOutputSum, JoinOutputAvg:
+				tmp.colType = columnbatch.TypeInt64
+				tmp.count = int64(fs.ValCount)
+				tmp.sumI64 = fs.Sum
+			case JoinOutputMin, JoinOutputMax:
+				tmp.colType = columnbatch.TypeInt64
+				tmp.count = int64(fs.ValCount)
+				if fs.HasVal {
+					tmp.hasExtreme = true
+					tmp.minI64 = fs.Min
+					tmp.maxI64 = fs.Max
+				}
+			}
+			if !dst[k].merge(&tmp) {
+				return errColumnarNeedFallback
+			}
+		}
+	}
+	return nil
+}
+
 func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 	if err := j.cancel.err(); err != nil {
 		return err
@@ -667,26 +943,64 @@ func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch
 	if !ok {
 		return errColumnarNeedFallback
 	}
-	dc := w.probeDict.DictCount()
-	if dc == 0 {
+	if w.probeDict.DictCount() == 0 {
 		return nil
 	}
 	if w.probeDict.ColType != freq.colType || w.probeDict.Scale != freq.scale {
 		return errColumnarNeedFallback
 	}
-	w.probeCodeFreq = resize(w.probeCodeFreq, dc)
-	if freq.colType == columnbatch.TypeBytes {
-		for d := range dc {
-			u := uint32(d)
-			w.probeCodeFreq[d] = freq.lookupBytes(w.probeDict.BytesAt(u), w.probeDict.HashAt(u))
-		}
-	} else {
-		for d := range dc {
-			u := uint32(d)
-			w.probeCodeFreq[d] = freq.lookupI64(w.probeDict.Int64At(u), w.probeDict.HashAt(u))
+	touchedJoin, sparseJoin, _, tOK, terr := j.translateFactJoinCodes(vs, sc, w, freq, sel, hasSel)
+	if terr != nil {
+		return terr
+	}
+	if !tOK {
+		return errColumnarNeedFallback
+	}
+	clearSparse := func() {
+		if sparseJoin {
+			for _, c := range touchedJoin {
+				w.probeCodeFreq[c] = 0
+			}
 		}
 	}
-	mRows, mWeights, checked, mOK, merr := vs.ExtractFactJoinWeightsInto(j.spec.FactCol, sel, hasSel, w.probeCodeFreq, w.wMatchedRows, w.wMatchedWeights, &sc.opScratch)
+
+	grouped := j.spec.Grouped
+	gCol := -1
+	if grouped {
+		gCol = j.spec.GroupCol
+		if j.spec.GroupSide == 1 {
+			gCol = j.spec.FactCol
+		}
+	}
+	if fpl, fok := j.matchFusedWeightedInt64Plan(vs); fok {
+		fSlots, fTouched, fView, fHasNull, fNullSlot, fUnpacked, fOv, fOK, ferr := vs.FusedWeightedJoinGroupAggInt64(
+			j.spec.FactCol, gCol, fpl.valCol, sel, hasSel, w.probeCodeFreq,
+			fpl.wantSum, fpl.wantMinMax, fpl.wantValCount, w.wFusedSlots, w.wFusedTouched, &sc.opScratch,
+		)
+		w.wFusedSlots = fSlots
+		w.wFusedTouched = fTouched
+		if ferr != nil {
+			clearSparse()
+			return ferr
+		}
+		if fOK {
+			clearSparse()
+			if fOv {
+				return errColumnarNeedFallback
+			}
+			w.numericUnpacked += fUnpacked
+			if len(fTouched) > 0 {
+				if merr := j.mergeFusedWeightedSlots(w, grouped, &fView, fHasNull, fNullSlot, fSlots, fTouched); merr != nil {
+					return merr
+				}
+			}
+			w.freqFastPath++
+			return nil
+		}
+	}
+
+	mRows, mWeights, _, mOK, merr := vs.ExtractFactJoinWeightsInto(j.spec.FactCol, sel, hasSel, w.probeCodeFreq, w.wMatchedRows, w.wMatchedWeights, &sc.opScratch)
+	clearSparse()
 	w.wMatchedRows = mRows
 	w.wMatchedWeights = mWeights
 	if merr != nil {
@@ -695,11 +1009,6 @@ func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch
 	if !mOK {
 		return errColumnarNeedFallback
 	}
-	if checked > uint64(dc) {
-		w.dictEntriesEval += checked
-	} else {
-		w.dictEntriesEval += uint64(dc)
-	}
 	if len(mRows) == 0 {
 		w.freqFastPath++
 		return nil
@@ -707,7 +1016,6 @@ func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch
 
 	outputs := j.spec.Outputs
 	nOut := len(outputs)
-	grouped := j.spec.Grouped
 
 	var (
 		gView    columnbatch.DictLikeView
@@ -718,10 +1026,6 @@ func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch
 		numSlots = 1
 	)
 	if grouped {
-		gCol := j.spec.GroupCol
-		if j.spec.GroupSide == 1 {
-			gCol = j.spec.FactCol
-		}
 		var gOK bool
 		gView, gCodes, gNulls, gHasNull, gOK, err = vs.GatherDictLikeCodesInto(gCol, mRows, w.wGroupCodes, w.wGroupNulls, &sc.opScratch)
 		w.wGroupCodes = gCodes
@@ -951,12 +1255,7 @@ func (j *compressedJoin) accumulateWeightedMeasures(
 					st.count = next
 				} else {
 					st.colType = columnbatch.TypeFloat64
-					v := lastF64[i]
-					prod := v * float64(wt)
-					if math.IsInf(prod, 0) && !math.IsInf(v, 0) {
-						return errColumnarNeedFallback
-					}
-					sum, okF := checkedAddFloat64(st.sumF64, prod)
+					sum, okF := checkedWeightedAddFloat64(st.sumF64, lastF64[i], wt)
 					if !okF {
 						return errColumnarNeedFallback
 					}

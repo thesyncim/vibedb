@@ -310,9 +310,14 @@ func ScanCompressedFiltered(
 		dst := sc.ensureDecodeBatch()
 
 		total := v.Rows()
+		decodedChunk := false
 		emitChunk := func(chunkStart, chunkRows int, selSlice []uint32) error {
 			if err := sc.verified.DecodeWideChunkWithScratchInto(dst, chunkStart, chunkRows, needCols, &sc.opScratch); err != nil {
 				return err
+			}
+			if !decodedChunk {
+				decodedChunk = true
+				stats.FullColumnsDecoded += uint64(len(needCols))
 			}
 			sc.chunkSel = sc.chunkSel[:0]
 			if selSlice == nil {
@@ -471,6 +476,36 @@ func runWideWorkers(workers, total int, work func(wIdx, i int) error) error {
 // using a bounded per-query worker pool (zero background goroutines).
 // Skip metadata (WSK1 min/max + VTT1 Binary-Fuse3) is checked BEFORE any
 // overflow extent is read or any stripe byte is decompressed.
+func scanOneWideSnapshot(
+	workerIdx int,
+	sc *CompressedExecScratch,
+	snap *durable.Snapshot,
+	preds []CompressedPredicate,
+	fn func(workerIdx int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
+) (CompressedExecStats, error) {
+	var st CompressedExecStats
+	if snap == nil || snap.Len() == 0 {
+		return st, nil
+	}
+	err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
+		stripe, skip, merr := recordAndMaterializeBlock(&st, sc, v, preds)
+		if merr != nil || skip {
+			return merr
+		}
+		if merr := openStripeOnce(sc, stripe); merr != nil {
+			return merr
+		}
+		vs := &sc.verified
+		sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
+		if merr != nil || (hasSel && len(sel) == 0) {
+			return merr
+		}
+		st.RowsMatched += matched
+		return fn(workerIdx, v, vs, sel, hasSel, residual)
+	})
+	return st, err
+}
+
 func scanWideSnapshotsParallel(
 	snaps []*durable.Snapshot,
 	workers int,
@@ -487,34 +522,10 @@ func scanWideSnapshotsParallel(
 		workerScratches[w].stripeValidations = 0
 		workerScratches[w].stripeValidationBytes = 0
 	}
-	runOne := func(workerIdx int, sc *CompressedExecScratch, snap *durable.Snapshot) (CompressedExecStats, error) {
-		var st CompressedExecStats
-		if snap == nil || snap.Len() == 0 {
-			return st, nil
-		}
-		err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-			stripe, skip, merr := recordAndMaterializeBlock(&st, sc, v, preds)
-			if merr != nil || skip {
-				return merr
-			}
-			if merr := openStripeOnce(sc, stripe); merr != nil {
-				return merr
-			}
-			vs := &sc.verified
-			sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
-			if merr != nil || (hasSel && len(sel) == 0) {
-				return merr
-			}
-			st.RowsMatched += matched
-			return fn(workerIdx, v, vs, sel, hasSel, residual)
-		})
-		return st, err
-	}
-
 	if workers == 1 {
 		sc := workerScratches[0]
 		for i := range snaps {
-			st, err := runOne(0, sc, snaps[i])
+			st, err := scanOneWideSnapshot(0, sc, snaps[i], preds, fn)
 			totalStats.add(st)
 			if err != nil {
 				totalStats.StripeValidations += sc.stripeValidations
@@ -530,7 +541,7 @@ func scanWideSnapshotsParallel(
 	var statsBuf [64]CompressedExecStats
 	perWorkerStats := stackOrAlloc(statsBuf[:], workers)
 	firstErr := runWideWorkers(workers, len(snaps), func(wIdx, i int) error {
-		st, err := runOne(wIdx, workerScratches[wIdx], snaps[i])
+		st, err := scanOneWideSnapshot(wIdx, workerScratches[wIdx], snaps[i], preds, fn)
 		perWorkerStats[wIdx].add(st)
 		return err
 	})
@@ -540,6 +551,36 @@ func scanWideSnapshotsParallel(
 		totalStats.StripeValidationBytes += workerScratches[w].stripeValidationBytes
 	}
 	return totalStats, firstErr
+}
+
+func scanOneWideSnapshotBlocks(
+	workerIdx int,
+	sc *CompressedExecScratch,
+	snap *durable.Snapshot,
+	preds []CompressedPredicate,
+	fn func(workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
+) (CompressedExecStats, error) {
+	var st CompressedExecStats
+	if snap == nil || snap.Len() == 0 {
+		return st, nil
+	}
+	err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
+		stripe, skip, merr := recordAndMaterializeBlock(&st, sc, v, preds)
+		if merr != nil || skip {
+			return merr
+		}
+		if merr := openStripeOnce(sc, stripe); merr != nil {
+			return merr
+		}
+		vs := &sc.verified
+		sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
+		if merr != nil || (hasSel && len(sel) == 0) {
+			return merr
+		}
+		st.RowsMatched += matched
+		return fn(workerIdx, v.Rows(), vs, sel, hasSel, residual)
+	})
+	return st, err
 }
 
 const defaultParallelStageBytes = 8 << 20
@@ -561,10 +602,45 @@ func scanWideBlocksParallel(
 	fn func(workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
 ) (CompressedExecStats, error) {
 	if len(snaps) != 1 || workers <= 1 || len(workerScratches) <= 1 {
-		return scanWideSnapshotsParallel(snaps, workers, preds, workerScratches,
-			func(wIdx int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-				return fn(wIdx, v.Rows(), vs, sel, hasSel, residual)
-			})
+		var totalStats CompressedExecStats
+		if len(snaps) == 0 {
+			return totalStats, nil
+		}
+		effWorkers := max(1, min(workers, len(snaps)))
+		if effWorkers == 1 {
+			sc := workerScratches[0]
+			sc.stripeValidations = 0
+			sc.stripeValidationBytes = 0
+			for i := range snaps {
+				st, err := scanOneWideSnapshotBlocks(0, sc, snaps[i], preds, fn)
+				totalStats.add(st)
+				if err != nil {
+					totalStats.StripeValidations += sc.stripeValidations
+					totalStats.StripeValidationBytes += sc.stripeValidationBytes
+					return totalStats, err
+				}
+			}
+			totalStats.StripeValidations += sc.stripeValidations
+			totalStats.StripeValidationBytes += sc.stripeValidationBytes
+			return totalStats, nil
+		}
+		for w := range effWorkers {
+			workerScratches[w].stripeValidations = 0
+			workerScratches[w].stripeValidationBytes = 0
+		}
+		var statsBuf [64]CompressedExecStats
+		perWorkerStats := stackOrAlloc(statsBuf[:], effWorkers)
+		firstErr := runWideWorkers(effWorkers, len(snaps), func(wIdx, i int) error {
+			st, err := scanOneWideSnapshotBlocks(wIdx, workerScratches[wIdx], snaps[i], preds, fn)
+			perWorkerStats[wIdx].add(st)
+			return err
+		})
+		for w := range effWorkers {
+			totalStats.add(perWorkerStats[w])
+			totalStats.StripeValidations += workerScratches[w].stripeValidations
+			totalStats.StripeValidationBytes += workerScratches[w].stripeValidationBytes
+		}
+		return totalStats, firstErr
 	}
 	snap := snaps[0]
 	var totalStats CompressedExecStats

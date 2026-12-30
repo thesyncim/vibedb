@@ -29,23 +29,29 @@ type colJoinDimEntry struct {
 
 type joinExecScratch struct {
 	// Coordinator-side dimension & merge buffers.
-	dimRawScan   durable.ColumnarRawScanScratch
-	dimStripeBuf []byte
-	dimArena     []byte
-	dimSelMap    []bool
-	dimCols      []int
-	factCols     []int
-	outSlots     []int
-	active       compressedJoin
-	dimBlocks    []joinDimBlock
-	dimDecoded   []*columnbatch.Batch
-	dimJoinCols  []*columnbatch.Batch // lazily populated only for small non-dict dim blocks
-	singleColIdx [1]int
-	mergedGroups []joinGroupEntry
-	mergedAggs   []columnarAggState
-	mergedTab    []uint32
-	mergedArena  []byte
-	dimVerified  []columnbatch.VerifiedStripe
+	dimRawScan           durable.ColumnarRawScanScratch
+	dimStripeBuf         []byte
+	dimArena             []byte
+	dimSelMap            []bool
+	dimCols              []int
+	factCols             []int
+	outSlots             []int
+	specCopy             CompressedJoinSpec
+	probeFn              func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	probeFreqFn          func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	probeFreqGroupedFn   func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	probeFreqWeightedFn  func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	buildFullColsDecoded uint64
+	active               compressedJoin
+	dimBlocks            []joinDimBlock
+	dimDecoded           []*columnbatch.Batch
+	dimJoinCols          []*columnbatch.Batch // lazily populated only for small non-dict dim blocks
+	singleColIdx         [1]int
+	mergedGroups         []joinGroupEntry
+	mergedAggs           []columnarAggState
+	mergedTab            []uint32
+	mergedArena          []byte
+	dimVerified          []columnbatch.VerifiedStripe
 	// Pointer-free int64 hash/Bloom/bitset join state for TypeInt64 equi/semi/anti joins.
 	i64BuildKeys  []int64
 	i64BuildPos   []uint64
@@ -70,42 +76,46 @@ type joinExecScratch struct {
 	rowCells  []Cell
 	rowSlices [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
-	matched         []columnbatch.JoinPair
-	matchedDim      []uint32
-	sortIdx         []int
-	sortMatched     []columnbatch.JoinPair
-	sortDim         []uint32
-	arena           []byte
-	single          []columnarAggState
-	groups          []joinGroupEntry
-	groupAggs       []columnarAggState
-	groupTab        []uint32
-	projVals        []columnarGroupKeyVal
-	dimKeysBytes    [][]byte
-	dimKeysI64      []int64
-	dimBuildRows    []uint32
-	probeSel        []uint32
-	i64ProbeOut     []uint32
-	probeDict       columnbatch.DictLikeView
-	probeCodeFreq   []uint64
-	probeFreqView   columnbatch.DictFreqView
-	wMatchedRows    []uint32
-	wMatchedWeights []uint64
-	wGroupCodes     []uint32
-	wGroupNulls     []uint8
-	wLocalAggs      []columnarAggState
-	wLocalTouched   []uint32
-	wLocalSeen      []uint32
-	wLocalGen       uint32
-	wMeasureI64     []int64
-	wMeasureF64     []float64
-	wMeasureNulls   []uint8
-	wMeasureCodes   []uint32
-	dictEntriesEval uint64
-	numericUnpacked uint64
-	fullColsDecoded uint64
-	pairs           uint64
-	freqFastPath    uint64
+	matched               []columnbatch.JoinPair
+	matchedDim            []uint32
+	sortIdx               []int
+	sortMatched           []columnbatch.JoinPair
+	sortDim               []uint32
+	arena                 []byte
+	single                []columnarAggState
+	groups                []joinGroupEntry
+	groupAggs             []columnarAggState
+	groupTab              []uint32
+	projVals              []columnarGroupKeyVal
+	dimKeysBytes          [][]byte
+	dimKeysI64            []int64
+	dimBuildRows          []uint32
+	probeSel              []uint32
+	i64ProbeOut           []uint32
+	probeDict             columnbatch.DictLikeView
+	probeCodeFreq         []uint64
+	probeCodeFreqDirtyLen int
+	probeFreqView         columnbatch.DictFreqView
+	wTouchedJoinCodes     []uint32
+	wFusedSlots           []columnbatch.FusedWeightedGroupSlot
+	wFusedTouched         []uint32
+	wMatchedRows          []uint32
+	wMatchedWeights       []uint64
+	wGroupCodes           []uint32
+	wGroupNulls           []uint8
+	wLocalAggs            []columnarAggState
+	wLocalTouched         []uint32
+	wLocalSeen            []uint32
+	wLocalGen             uint32
+	wMeasureI64           []int64
+	wMeasureF64           []float64
+	wMeasureNulls         []uint8
+	wMeasureCodes         []uint32
+	dictEntriesEval       uint64
+	numericUnpacked       uint64
+	fullColsDecoded       uint64
+	pairs                 uint64
+	freqFastPath          uint64
 }
 
 // probeOpenTable finds or reserves a slot in a 1-based power-of-two open-addressed
@@ -273,8 +283,17 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		return Cursor{}, false, nil
 	}
 
-	join := &sc.cSc.join.active
-	*join = compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
+	coord := &sc.cSc.join
+	coord.specCopy = spec
+	coord.buildFullColsDecoded = 0
+	join := &coord.active
+	*join = compressedJoin{spec: &coord.specCopy, coord: coord, cancel: e.Workspace.cancel}
+	if coord.probeFn == nil {
+		coord.probeFn = join.probe
+		coord.probeFreqFn = join.probeFreq
+		coord.probeFreqGroupedFn = join.probeFreqGrouped
+		coord.probeFreqWeightedFn = join.probeFreqWeighted
+	}
 	join.planColumns()
 	defer join.coord.releaseDimensions()
 
@@ -304,11 +323,11 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			join.prepareWorkers(sc)
 			switch {
 			case join.freqWeighted:
-				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqWeighted)
+				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqWeightedFn)
 			case join.freqGrouped:
-				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreqGrouped)
+				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqGroupedFn)
 			default:
-				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreq)
+				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqFn)
 			}
 			if err == nil {
 				usedFreq = true
@@ -336,7 +355,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		buildValidations = sc.cSc.stripeValidations
 		buildValidationBytes = sc.cSc.stripeValidationBytes
 		join.prepareWorkers(sc)
-		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
+		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFn)
 		if err != nil {
 			return joinFailure(err)
 		}
@@ -364,7 +383,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	stats.JoinPairsEmitted = totalPairs
 	stats.DictEntriesEvaluated += totalDictEval
 	stats.NumericValuesUnpacked += totalNumUnpacked
-	stats.FullColumnsDecoded += totalFullCols
+	stats.FullColumnsDecoded += totalFullCols + coord.buildFullColsDecoded
 	if spec.Grouped {
 		stats.OutputGroups = uint64(len(join.coord.mergedGroups))
 	} else if join.aggregate {
@@ -604,6 +623,7 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 		if err := sc.decodeDimension(&dim.dimDecoded, vs, db.rows, dim.dimCols); err != nil {
 			return err
 		}
+		dim.buildFullColsDecoded += uint64(len(dim.dimCols))
 	}
 	if hasSel || len(residual) > 0 {
 		db.selOff = len(dim.dimSelMap)
@@ -622,6 +642,7 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 		if err := sc.decodeDimension(&dim.dimJoinCols, vs, db.rows, dim.singleColIdx[:]); err != nil {
 			return err
 		}
+		dim.buildFullColsDecoded++
 	}
 	dim.dimBlocks = append(dim.dimBlocks, db)
 	return nil
