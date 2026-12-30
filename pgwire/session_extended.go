@@ -98,7 +98,7 @@ func (p *portal) release() {
 // its buffers is what makes that steady-state path allocation-free.
 func (s *session) recyclePortal(p *portal) {
 	p.release()
-	if s.sparePortal != nil || cap(p.argStore) > 16<<10 || cap(p.decodeStore) > 16<<10 {
+	if s.sparePortal != nil {
 		return
 	}
 	clear(p.args[:cap(p.args)])
@@ -109,8 +109,18 @@ func (s *session) recyclePortal(p *portal) {
 	p.valueSlots = p.valueSlots[:0]
 	p.formats = p.formats[:0]
 	p.literalCharges = p.literalCharges[:0]
-	p.argStore = p.argStore[:0]
-	p.decodeStore = p.decodeStore[:0]
+	// Drop oversized backing stores rather than discarding the whole portal
+	// struct and its small reusable vectors.
+	if cap(p.argStore) > maxRecycledBindStore {
+		p.argStore = nil
+	} else {
+		p.argStore = p.argStore[:0]
+	}
+	if cap(p.decodeStore) > maxRecycledBindStore {
+		p.decodeStore = nil
+	} else {
+		p.decodeStore = p.decodeStore[:0]
+	}
 	p.name = ""
 	p.stmt = nil
 	p.retainedBytes = 0

@@ -254,15 +254,5 @@ func appendCopyCellForceQuote(dst, cellScratch []byte, cell query.Cell, kind cop
 		return append(dst, cmd.nullStr...), cellScratch
 	}
 	val, next := copyCellTextBytes(cell, kind, cellScratch)
-	dst = append(dst, cmd.quote)
-	for _, b := range val {
-		if b == cmd.quote {
-			dst = append(dst, cmd.escape, cmd.quote)
-		} else if cmd.escape != cmd.quote && b == cmd.escape {
-			dst = append(dst, cmd.escape, cmd.escape)
-		} else {
-			dst = append(dst, b)
-		}
-	}
-	return append(dst, cmd.quote), next
+	return appendCopyCSVQuotedSWAR(dst, val, cmd.quote, cmd.escape, 0), next
 }

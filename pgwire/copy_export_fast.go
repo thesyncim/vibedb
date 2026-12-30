@@ -2,11 +2,12 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"github.com/thesyncim/vibekit/pgv3enc"
+	"slices"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -147,6 +148,7 @@ func appendCopyTextFieldSWAR(dst, src []byte, delimiter byte) []byte {
 	if first < 0 {
 		return append(dst, src...)
 	}
+	dst = slices.Grow(dst, n+2)
 	dst = append(dst, src[:first]...)
 	dst = append(dst, '\\', copyTextEscapeChar(src[first], delimiter))
 	i := first + 1
@@ -165,22 +167,12 @@ func appendCopyTextFieldSWAR(dst, src []byte, delimiter byte) []byte {
 	return appendCopyTextEscapedTailScalar(dst, src, start, delimiter)
 }
 
-func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, nullStr string, checkNull bool) []byte {
+func appendCopyCSVQuotedSWAR(dst, src []byte, quote, escape byte, first int) []byte {
 	n := len(src)
 	sameEsc := escape == quote
-	needsQuote := checkNull && n == len(nullStr) && byteview.String(src) == nullStr
-	first := -1
-	if !needsQuote {
-		first = swarFindCSVSpecial(src, delimiter, quote, escape)
-		if first < 0 {
-			return append(dst, src...)
-		}
-	}
+	dst = slices.Grow(dst, n+4)
 	dst = append(dst, quote)
-	i := 0
-	if first >= 0 {
-		i = first
-	}
+	i := max(first, 0)
 	start := 0
 	quoteMask := uint64(quote) * swarMask01
 	escMask := uint64(escape) * swarMask01
@@ -199,4 +191,17 @@ func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, null
 	}
 	dst = append(dst, src[start:]...)
 	return append(dst, quote)
+}
+
+func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, nullStr string, checkNull bool) []byte {
+	n := len(src)
+	needsQuote := checkNull && n == len(nullStr) && byteview.String(src) == nullStr
+	first := -1
+	if !needsQuote {
+		first = swarFindCSVSpecial(src, delimiter, quote, escape)
+		if first < 0 {
+			return append(dst, src...)
+		}
+	}
+	return appendCopyCSVQuotedSWAR(dst, src, quote, escape, first)
 }

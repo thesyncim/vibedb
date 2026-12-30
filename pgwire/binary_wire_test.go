@@ -64,7 +64,7 @@ func TestBinaryUUIDFastPathAndBlitBatch(t *testing.T) {
 		if !pgv3enc.ParseUUIDBytes([]byte(s), &want) {
 			t.Fatalf("pgv3enc.ParseUUIDBytes(%q) failed", s)
 		}
-		if !parseCanonicalUUIDBytes([]byte(s), got[:]) {
+		if !parseCanonicalUUIDBytes([]byte(s), &got) {
 			t.Fatalf("parseCanonicalUUIDBytes(%q) failed", s)
 		}
 		if got != want {
@@ -79,7 +79,7 @@ func TestBinaryUUIDFastPathAndBlitBatch(t *testing.T) {
 	}
 	for _, s := range invalid {
 		var got [16]byte
-		if parseCanonicalUUIDBytes([]byte(s), got[:]) {
+		if parseCanonicalUUIDBytes([]byte(s), &got) {
 			t.Fatalf("expected invalid uuid %q to be rejected", s)
 		}
 	}
@@ -116,7 +116,7 @@ func TestBinaryUUIDFastPathAndBlitBatch(t *testing.T) {
 		i64[r] = v64
 		ut, _ := query.CellText(&enc.cols[2].cells[r])
 		var u [16]byte
-		if !parseCanonicalUUIDBytes(ut, u[:]) {
+		if !parseCanonicalUUIDBytes(ut, &u) {
 			t.Fatalf("bad uuid at row %d", r)
 		}
 		copy(uuids[r*16:r*16+16], u[:])
@@ -193,7 +193,7 @@ func BenchmarkBinaryWireFastPaths(b *testing.B) {
 		v64, _ := query.CellInt64(&binEnc.cols[1].cells[r])
 		binary.LittleEndian.PutUint64(rawI64[r*8:], uint64(v64))
 		ut, _ := query.CellText(&binEnc.cols[2].cells[r])
-		parseCanonicalUUIDBytes(ut, uuids[r*16:r*16+16])
+		parseCanonicalUUIDBytes(ut, (*[16]byte)(uuids[r*16:r*16+16]))
 	}
 	fixedCols := []BlitColumn{
 		{Kind: BlitInt32, Raw: rawI32},
@@ -247,7 +247,7 @@ func BenchmarkBinaryWireFastPaths(b *testing.B) {
 		b.Run("new_parseCanonicalUUIDBytes", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if !parseCanonicalUUIDBytes(sample, out[:]) {
+				if !parseCanonicalUUIDBytes(sample, &out) {
 					b.Fatal("bad")
 				}
 			}

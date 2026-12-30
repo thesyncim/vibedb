@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -707,11 +708,7 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 
 func growDst(dst []byte, need int) ([]byte, int) {
 	start := len(dst)
-	if cap(dst)-start < need {
-		grown := make([]byte, start, start+need)
-		copy(grown, dst)
-		dst = grown
-	}
+	dst = slices.Grow(dst, need)
 	return dst[:start+need], start
 }
 

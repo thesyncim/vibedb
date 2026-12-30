@@ -411,11 +411,9 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 			if !ok {
 				return dst, cellTypeMismatch()
 			}
-			at := len(dst)
-			dst = dst[:at+20]
-			dst[at], dst[at+1], dst[at+2], dst[at+3] = 0, 0, 0, 16
-			if !parseCanonicalUUIDBytes(text, dst[at+4:at+20]) {
-				return dst[:at], cellNotBinary()
+			var err error
+			if dst, err = appendUUIDBinaryField(dst, text); err != nil {
+				return dst, err
 			}
 
 		default:
@@ -517,7 +515,7 @@ func (e *rowEncoder) admits(from, to int) bool {
 					ok = query.CellKind(&cells[j]) == query.TypeNull
 				case col.op == opUUIDBinary:
 					var tmp [16]byte
-					ok = parseCanonicalUUIDBytes(text, tmp[:])
+					ok = parseCanonicalUUIDBytes(text, &tmp)
 				case col.op == opDateBinary && len(text) == 10:
 					_, _, _, ok = pgv3enc.ParseISODateStrict(text)
 				default:
