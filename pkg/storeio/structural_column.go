@@ -2,7 +2,6 @@ package storeio
 
 import (
 	"errors"
-	"net/netip"
 
 	"github.com/thesyncim/vibecodec/structural"
 	"github.com/thesyncim/vibecodec/structuralfsst"
@@ -60,17 +59,18 @@ func hasStructuralHeader(src []byte) bool {
 // while exposing the lightweight metadata fields read directly by storeio's
 // zero-alloc predicate pushdown and column_block_text.go fast paths.
 type StructuralColumn struct {
-	inner structural.StructuralColumn
-	kind  StructuralKind
-	rows  int
-	raw   []byte
+	inner   structural.StructuralColumn
+	kind    StructuralKind
+	tsWidth uint8
+	tsSep   byte
+	tsFrac  uint8
+	ipSize  uint8
+	rows    int
+	raw     []byte
 
 	// Timestamp metadata.
 	tsBase     int64
 	tsScale    int64
-	tsWidth    uint8
-	tsSep      byte
-	tsFrac     uint8
 	tsSuffix   []byte
 	tsData     []byte
 	tsMinDelta uint64
@@ -80,7 +80,6 @@ type StructuralColumn struct {
 	uuidData []byte
 
 	// IP metadata.
-	ipSize uint8
 	ipData []byte
 
 	// ALP exact JSON decimal metadata.
@@ -253,10 +252,6 @@ type rawOffsetIndex struct {
 	lens     []byte
 }
 
-func encodeRawOffsetsFromLens(dst []byte, lens []int) []byte {
-	return structural.EncodeRawOffsetsFromLens(dst, lens)
-}
-
 func parseRawOffsets(src []byte, rows int) (rawOffsetIndex, []byte, error) {
 	idx, rest, err := structural.ParseRawOffsets(src, rows)
 	if err != nil {
@@ -309,22 +304,6 @@ func (idx rawOffsetIndex) rowSpan(row, dataLen int) (int, int, error) {
 	return int(off), int(off + rlen), nil
 }
 
-func parseUUIDStrict(dst, src []byte) (upper bool, ok bool) {
-	return structural.ParseUUIDStrict(dst, src)
-}
-
-func formatUUID(dst, src []byte, upper bool) []byte {
-	return structural.FormatUUID(dst, src, upper)
-}
-
-func parseIPStrict(b []byte) (netip.Addr, bool) {
-	return structural.ParseIPStrict(b)
-}
-
-func parseIPv4Strict(b []byte) ([4]byte, bool) {
-	return structural.ParseIPv4Strict(b)
-}
-
 var (
 	countStructuralRangeU32Impl = structural.CountRangeU32
 	fsstNextEscapeImpl          = structuralfsst.NextEscape
@@ -352,14 +331,6 @@ func (c *StructuralColumn) clampTimestampUnitBounds(lo, hi int64, loIncl, hiIncl
 	return c.inner.ClampTimestampUnitBounds(lo, hi, loIncl, hiIncl)
 }
 
-func parseTimestampStrict(b []byte) (nanos int64, sep byte, frac uint8, suffix []byte, ok bool) {
-	return structural.ParseTimestampStrict(b)
-}
-
 func unpackBitsAt(data []byte, row int, width uint8) uint64 {
 	return structural.UnpackBitsAt(data, row, width)
-}
-
-func countStructuralRangeU32Scalar(data []byte, rows int, lo, hi uint32) int {
-	return structural.CountRangeU32Scalar(data, rows, lo, hi)
 }

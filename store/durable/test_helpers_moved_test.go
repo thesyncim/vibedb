@@ -87,35 +87,6 @@ func projectOverlayPointFields(
 	return whereVal, whereFound, allValueOnly, true
 }
 
-func (c *Table) buildOnlineCompactionGeneration(
-	snapshot *Snapshot,
-	manifestStore *storeio.GenerationMigrationManifestStore,
-	manifest storeio.GenerationMigrationManifest,
-) (onlineCompactionBuild, error) {
-	growFn := func(bytes, logicalIDs uint64) (storeio.UnrootedGenerationReservation, storeio.GenerationMigrationManifest, error) {
-		return c.growOnlineMigrationStaging(manifestStore, bytes, logicalIDs)
-	}
-	result, sink, err := c.buildOnlineCompactionGenerationStage(snapshot, manifestStore, manifest, growFn)
-	if err != nil {
-		return result, err
-	}
-	if err := sink.Sync(); err != nil {
-		return result, err
-	}
-	if result.retirement, err = c.stageOnlineCompactionRetirementList(manifestStore, manifest, sink, result); err != nil {
-		return result, err
-	}
-	return result, nil
-}
-
-func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
-	if columnarKeysSorted(keys) {
-		return keys, columnarOrder{}
-	}
-	var scratch columnarSortScratch
-	return sortDedupeColumnarKeysWithScratch(keys, &scratch)
-}
-
 // clearExactRootRecoveryFloor returns a table to its ordinary local
 // committer/readers fence. This is only used when an exact-root owner is
 // explicitly detached; ordinary opens never clear a selected floor.
@@ -162,16 +133,6 @@ func (c *Table) ensurePrimaryExactHydrated() error {
 		return nil
 	}
 	return epoch.ensureHydrated(c)
-}
-
-func (c *Table) currentResidentGrant() int64 {
-	if c == nil {
-		return 0
-	}
-	residentHoldersMu.Lock()
-	grant := c.residentGrant
-	residentHoldersMu.Unlock()
-	return grant
 }
 
 // openTinSnapshotBuild opens a streaming "vdbT" sidecar file without
@@ -240,18 +201,6 @@ func (c *Table) refreshReusable(state *fileStoreState) error {
 	)
 }
 
-func (c *Table) logicalViewOf(
-	state *fileStoreState, cut uint64,
-) (fileLogicalView, bool) {
-	if state == nil {
-		return fileLogicalView{}, true
-	}
-	if !c.packedLogicalCutEnabled() {
-		return state.physicalView(), true
-	}
-	return state.logicalViewOfPacked(cut)
-}
-
 // planBufferedPrimaryOverflowChain assigns one volatile chain's complete
 // physical and logical identity without touching the cache. Batch publication
 // uses this read-only pass to prove FileEnd/NextLogicalID and dirty-capacity
@@ -263,4 +212,8 @@ func (c *Table) planBufferedPrimaryOverflowChain(
 		value, generation, baseOffset, baseLogicalID, false,
 	)
 	return head, totalBytes, pages, err
+}
+
+func (c *Table) holePunchInBackoff() bool {
+	return c != nil && c.holePunchScheduler.InBackoff()
 }

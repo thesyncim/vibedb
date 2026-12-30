@@ -219,7 +219,3 @@ func MergeGenerationMigrationExactRuns(
 	)
 	return fromGMExactRunRegion(r), mapGenMigrateErr(err)
 }
-
-func compareGenerationMigrationExactRunRecord(a, b GenerationMigrationExactRunRecord) int {
-	return genmigrate.CompareExactRunRecord(a, b)
-}

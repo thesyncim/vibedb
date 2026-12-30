@@ -52,9 +52,6 @@ func (v *pgBindView) copyResultFormats(dst []int16, body []byte) ([]int16, bool)
 func (v *pgBindView) decodeInt64(body []byte, i int, declaredOID int32) (int64, bool, bool) {
 	return v.inner.DecodeInt64(body, i, declaredOID)
 }
-func parseFusedInt64Param(raw []byte, format int16, declaredOID int32) (int64, bool) {
-	return pgproto.ParseFusedInt64Param(raw, format, declaredOID)
-}
 
 func decodeFusedInt64Span(body []byte, sp pgParamSpan, format int16, declaredOID int32) (int64, bool) {
 	if sp.IsNull {

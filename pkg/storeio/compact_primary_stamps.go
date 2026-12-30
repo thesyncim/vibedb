@@ -35,10 +35,6 @@ type compactPrimaryStampView struct {
 
 func packedBytes(count, width int) int { return (count*width + 7) / 8 }
 
-func compactPrimaryStampSectionCeiling(rows int) int {
-	return compactprimary.StampSectionCeiling(rows)
-}
-
 func fromCPStamps(dst []RowStamp, src []compactprimary.RowStamp) []RowStamp {
 	dst = slices.Grow(dst[:0], len(src))[:len(src)]
 	for i, s := range src {

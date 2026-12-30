@@ -4,7 +4,20 @@ import (
 	"errors"
 	"os"
 	"testing"
+
+	"github.com/thesyncim/vibekit/freeext"
 )
+
+func (cache *PageCache) replayExternalFreeLog(
+	head PageRef, bounds FreeLogBounds, dst []FreeExtent, limit, segmentBudget int,
+) ([]FreeExtent, FreeLogPages, error) {
+	var store freeext.PageStore
+	if cache != nil {
+		store = freeextCacheAdapter{c: cache}
+	}
+	out, fp, err := freeext.ReplayExternalFreeLog(store, toFreeextPageRef(head), bounds, dst, limit, segmentBudget)
+	return out, fromFreeextPages(fp), mapFreeextErr(err)
+}
 
 // freeLogTestWriter writes image and delta pages straight to a file and hands
 // back a cache over it, so a replay is exercised against bytes on disk rather

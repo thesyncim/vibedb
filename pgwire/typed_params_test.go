@@ -17,6 +17,18 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+func bindParameter(
+	raw []byte,
+	format int16,
+	oid int32,
+	role sqldriver.ParamKind,
+	inferred sqldriver.ParamType,
+	slot *boundValueSlot,
+	decodeStore *[]byte,
+) (any, error) {
+	return bindParameterWithJSONContainer(raw, format, oid, role, inferred, false, slot, decodeStore)
+}
+
 func encodeBinaryInt32(v int32) []byte {
 	return binary.BigEndian.AppendUint32(nil, uint32(v))
 }

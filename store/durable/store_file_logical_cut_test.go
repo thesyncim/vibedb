@@ -10,6 +10,18 @@ import (
 	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
+func (c *Table) logicalViewOf(
+	state *fileStoreState, cut uint64,
+) (fileLogicalView, bool) {
+	if state == nil {
+		return fileLogicalView{}, true
+	}
+	if !c.packedLogicalCutEnabled() {
+		return state.physicalView(), true
+	}
+	return state.logicalViewOfPacked(cut)
+}
+
 func TestFileLogicalCutEncodingBoundaries(t *testing.T) {
 	for _, test := range []struct {
 		name       string

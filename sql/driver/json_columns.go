@@ -222,12 +222,6 @@ var jsonbNormalizers = memlife.NewPool[jsonbNormalizer](nil, func(n *jsonbNormal
 // maxPooledJSONB keeps one large document from pinning its buffers.
 const maxPooledJSONB = 1 << 16
 
-// isCanonicalJSONB reports whether src is guaranteed to be unchanged by
-// jsonb.Encoder + AppendText + vibejson.AppendCanonicalize: a compact,
-// whitespace-free ASCII object/array whose object keys are strictly bytewise
-// ascending, whose strings contain only printable unescaped ASCII (0x20..0x7E
-// excluding '"' and '\\'), and whose numbers are plain canonical integers
-// with at most 18 digits. Any doubt returns false for the full normalizer.
 func isCanonicalJSONB(src []byte, maxDepth int) bool {
 	if len(src) < 2 || (src[0] != '{' && src[0] != '[') {
 		return false
@@ -252,9 +246,7 @@ func skipCanonicalJSONBString(src []byte, pos int) (int, bool) {
 		return 0, false
 	}
 	p := pos + 1
-	for p+4 <= n &&
-		(jsonbCleanStringByte[src[p]]&jsonbCleanStringByte[src[p+1]]&
-			jsonbCleanStringByte[src[p+2]]&jsonbCleanStringByte[src[p+3]]) != 0 {
+	for p+4 <= n && (jsonbCleanStringByte[src[p]]&jsonbCleanStringByte[src[p+1]]&jsonbCleanStringByte[src[p+2]]&jsonbCleanStringByte[src[p+3]]) != 0 {
 		p += 4
 	}
 	for p < n && jsonbCleanStringByte[src[p]] != 0 {
@@ -271,101 +263,67 @@ func skipCanonicalJSONBValue(src []byte, pos, depth int) (int, bool) {
 		return 0, false
 	}
 	switch src[pos] {
-	case '{':
+	case '{', '[':
+		isObj := src[pos] == '{'
+		closeCh := byte(']')
+		if isObj {
+			closeCh = '}'
+		}
 		if depth <= 0 {
 			return 0, false
 		}
-		pos++
-		if pos < len(src) && src[pos] == '}' {
+		if pos++; pos < len(src) && src[pos] == closeCh {
 			return pos + 1, true
 		}
-		hasPrev := false
 		var prevKey []byte
+		hasPrev := false
 		for {
-			kEnd, ok := skipCanonicalJSONBString(src, pos)
-			if !ok {
-				return 0, false
+			if isObj {
+				kEnd, ok := skipCanonicalJSONBString(src, pos)
+				if !ok || kEnd >= len(src) || src[kEnd] != ':' {
+					return 0, false
+				}
+				key := src[pos+1 : kEnd-1]
+				if hasPrev && bytes.Compare(prevKey, key) >= 0 {
+					return 0, false
+				}
+				prevKey, hasPrev, pos = key, true, kEnd+1
 			}
-			key := src[pos+1 : kEnd-1]
-			if hasPrev && bytes.Compare(prevKey, key) >= 0 {
-				return 0, false
-			}
-			prevKey, hasPrev = key, true
-			if kEnd >= len(src) || src[kEnd] != ':' {
-				return 0, false
-			}
-			vEnd, ok := skipCanonicalJSONBValue(src, kEnd+1, depth-1)
-			if !ok || vEnd >= len(src) {
-				return 0, false
-			}
-			switch src[vEnd] {
-			case ',':
-				pos = vEnd + 1
-			case '}':
-				return vEnd + 1, true
-			default:
-				return 0, false
-			}
-		}
-	case '[':
-		if depth <= 0 {
-			return 0, false
-		}
-		pos++
-		if pos < len(src) && src[pos] == ']' {
-			return pos + 1, true
-		}
-		for {
 			vEnd, ok := skipCanonicalJSONBValue(src, pos, depth-1)
 			if !ok || vEnd >= len(src) {
 				return 0, false
 			}
-			switch src[vEnd] {
-			case ',':
-				pos = vEnd + 1
-			case ']':
+			if src[vEnd] == closeCh {
 				return vEnd + 1, true
-			default:
+			}
+			if src[vEnd] != ',' {
 				return 0, false
 			}
+			pos = vEnd + 1
 		}
 	case '"':
 		return skipCanonicalJSONBString(src, pos)
 	case 't':
-		if pos+4 <= len(src) && string(src[pos:pos+4]) == "true" {
-			return pos + 4, true
-		}
-		return 0, false
+		return pos + 4, pos+4 <= len(src) && string(src[pos:pos+4]) == "true"
 	case 'f':
-		if pos+5 <= len(src) && string(src[pos:pos+5]) == "false" {
-			return pos + 5, true
-		}
-		return 0, false
+		return pos + 5, pos+5 <= len(src) && string(src[pos:pos+5]) == "false"
 	case 'n':
-		if pos+4 <= len(src) && string(src[pos:pos+4]) == "null" {
-			return pos + 4, true
-		}
-		return 0, false
+		return pos + 4, pos+4 <= len(src) && string(src[pos:pos+4]) == "null"
 	default:
-		neg := false
-		if src[pos] == '-' {
-			neg = true
-			pos++
-			if pos >= len(src) {
+		neg := src[pos] == '-'
+		if neg {
+			if pos++; pos >= len(src) {
 				return 0, false
 			}
 		}
-		c := src[pos]
-		if c == '0' {
+		if c := src[pos]; c == '0' {
 			if neg {
 				return 0, false
 			}
 			pos++
 		} else if c >= '1' && c <= '9' {
 			start := pos
-			pos++
-			for pos < len(src) && src[pos] >= '0' && src[pos] <= '9' {
-				pos++
+			for pos++; pos < len(src) && src[pos] >= '0' && src[pos] <= '9'; pos++ {
 			}
 			if pos-start > 18 {
 				return 0, false
@@ -373,10 +331,7 @@ func skipCanonicalJSONBValue(src []byte, pos, depth int) (int, bool) {
 		} else {
 			return 0, false
 		}
-		if pos < len(src) && (src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E') {
-			return 0, false
-		}
-		return pos, true
+		return pos, pos >= len(src) || (src[pos] != '.' && src[pos] != 'e' && src[pos] != 'E')
 	}
 }
 

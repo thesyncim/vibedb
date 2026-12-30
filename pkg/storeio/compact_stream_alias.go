@@ -496,23 +496,15 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 func (s *compactStreamScratch) encodeDate(slot int, values []int32) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDate(slot, values))
 }
-func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compactStreamEncoding {
-	return compactStreamEncodingFromCodec(s.syncInner().EncodeDeltaPack(slot, values))
-}
-func (s *compactStreamScratch) encodeFront(slot int, values [][]byte) compactStreamEncoding {
-	return compactStreamEncodingFromCodec(s.syncInner().EncodeFront(slot, values))
-}
+
 func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().FinishDictionary(values))
 }
-func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
-	return s.syncInner().MeasureDictionary(values)
-}
+
 func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit int) int {
 	return s.syncInner().MeasureDictionaryWithLimit(values, limit)
 }
 
-func compactCommonPrefix(a, b []byte) int           { return compactstream.CompactCommonPrefix(a, b) }
 func compactPutBits(dst []byte, b, w int, v uint64) { compactstream.CompactPutBits(dst, b, w, v) }
 func compactReadBits(data []byte, b, w int) uint64  { return compactstream.ReadBits(data, b, w) }
 func readCompactUvarint(src []byte) (uint64, int, bool) {

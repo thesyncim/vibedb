@@ -6,6 +6,14 @@ import (
 	"testing"
 )
 
+func newStatementFrame(options ExecOptions) (*statementFrame, error) {
+	frame := new(statementFrame)
+	if err := frame.begin(options); err != nil {
+		return nil, err
+	}
+	return frame, nil
+}
+
 func TestIntermediateBudgetIsStatementWideAndFailClosed(t *testing.T) {
 	frame, err := newStatementFrame(ExecOptions{IntermediateBytes: 100})
 	if err != nil {

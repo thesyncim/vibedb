@@ -146,83 +146,86 @@ func (c *Table) ingestSpillRemaining(ws *ingestWorkspace, from, to, checkedUpTo 
 	return nil
 }
 
-func (c *Table) ingestAppendWarmupLeaf(ws *ingestWorkspace, carriedCount int) (emitted int, err error) {
-	wave := &ws.appendWave
-	n := len(wave.rows)
-	if n == 0 {
-		return 0, nil
+func (c *Table) prepareWaveLeafRecords(wave *ingestAppendWave, from, to, carried, maxDoc int, needCheck, bulkErr bool, buf []storeio.CommonPrimaryLeafRecord) ([]storeio.CommonPrimaryLeafRecord, bool, error) {
+	n := to - from
+	if cap(buf) < n {
+		buf = make([]storeio.CommonPrimaryLeafRecord, n)
 	}
-	maxLeafRows := ws.rows
-	win := min(n, maxLeafRows)
-	if win <= 0 {
-		return 0, nil
-	}
-	needCheck := !c.options.OpaqueValues && !ws.canonical
-	var recordsBuf []storeio.CommonPrimaryLeafRecord
-	if cap(ws.records) < win {
-		ws.records = make([]storeio.CommonPrimaryLeafRecord, win)
-	}
-	recordsBuf = ws.records[:win]
+	buf = buf[:n]
 	var canonArena []byte
-	type spanRef struct {
-		s, e     int
-		fromWave bool
+	var spans []ingestAppendDocSpan
+	if needCheck {
+		spans = make([]ingestAppendDocSpan, n)
 	}
-	spans := make([]spanRef, win)
-	for i := range win {
-		rawVal := wave.value(i)
-		if !needCheck || i < carriedCount {
-			spans[i] = spanRef{fromWave: true}
+	for i := range n {
+		ri := from + i
+		rawVal := wave.value(ri)
+		if !needCheck || ri < carried {
+			if needCheck {
+				spans[i].fromWave = true
+			}
 			continue
 		}
 		if err := c.validatePrimarySchema(rawVal); err != nil {
-			return 0, err
+			return buf, false, err
 		}
 		canon, err := c.canonicalPrimaryMutationValue(rawVal)
 		if err != nil {
-			return 0, err
+			return buf, false, err
 		}
-		if len(canon) > c.options.MaxDocumentBytes {
-			return 0, ErrDocumentTooLarge
+		if len(canon) > maxDoc {
+			return buf, false, ErrDocumentTooLarge
 		}
 		if !c.primaryOverflowValueIsInline(len(canon)) {
-			return 0, nil
+			if bulkErr {
+				return buf, true, ErrBulkStreamFallback
+			}
+			return buf, true, nil
 		}
 		if len(canon) == len(rawVal) && len(rawVal) > 0 && &canon[0] == &rawVal[0] {
-			spans[i] = spanRef{fromWave: true}
+			spans[i].fromWave = true
 		} else {
 			s := len(canonArena)
 			canonArena = append(canonArena, canon...)
-			spans[i] = spanRef{s: s, e: len(canonArena)}
+			spans[i] = ingestAppendDocSpan{s: s, e: len(canonArena)}
 		}
 	}
-	for i := range win {
-		var val []byte
-		if spans[i].fromWave {
-			val = wave.value(i)
-		} else {
+	for i := range n {
+		ri := from + i
+		val := wave.value(ri)
+		if needCheck && !spans[i].fromWave {
 			val = canonArena[spans[i].s:spans[i].e:spans[i].e]
 		}
-		recordsBuf[i] = storeio.CommonPrimaryLeafRecord{
-			Key:   wave.key(i),
-			Value: storeio.CommonPrimaryLeafValue{Inline: val},
-			Slot:  uint8(i),
-		}
+		buf[i] = storeio.CommonPrimaryLeafRecord{Key: wave.key(ri), Value: storeio.CommonPrimaryLeafValue{Inline: val}, Slot: uint8(i)}
+	}
+	return buf, false, nil
+}
+
+func (c *Table) ingestAppendWarmupLeaf(ws *ingestWorkspace, carriedCount int) (int, error) {
+	wave := &ws.appendWave
+	win := min(len(wave.rows), ws.rows)
+	if win <= 0 {
+		return 0, nil
+	}
+	recs, overflow, err := c.prepareWaveLeafRecords(wave, 0, win, carriedCount, c.options.MaxDocumentBytes, !c.options.OpaqueValues && !ws.canonical, false, ws.records)
+	ws.records = recs
+	if err != nil || overflow {
+		return 0, err
 	}
 	c.primaryUnifiedBuilder.SetBulkFSSTHints(true)
 	c.primaryUnifiedBuilder.SetBulkCanonical(!c.options.OpaqueValues)
 	c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
-	fitN, payload, err := storeio.FitCompactPrimaryStripePrefix(recordsBuf, c.primaryUnifiedBuilder, 0)
+	fitN, payload, err := storeio.FitCompactPrimaryStripePrefix(recs, c.primaryUnifiedBuilder, 0)
 	if err != nil {
 		return 0, err
 	}
 	for {
-		err = c.ingestEmit(ws, recordsBuf[:fitN], payload, recordsBuf[0].Key, recordsBuf[fitN-1].Key)
+		err = c.ingestEmit(ws, recs[:fitN], payload, recs[0].Key, recs[fitN-1].Key)
 		payload = nil
 		if err == nil {
 			break
 		}
-		if !storeioErrIsLeafFull(err) || fitN < 2 {
+		if !errors.Is(err, storeio.ErrCommonPrimaryLeafFull) || fitN < 2 {
 			return 0, err
 		}
 		fitN--
@@ -235,17 +238,8 @@ func (c *Table) ingestAppendWarmupLeaf(ws *ingestWorkspace, carriedCount int) (e
 	return fitN, nil
 }
 
-func storeioErrIsLeafFull(err error) bool {
-	return errors.Is(err, storeio.ErrCommonPrimaryLeafFull)
-}
-
 type parallelAppendSeg struct{ start, end int }
 
-// encodeParallelAppendSegments partitions wave rows [startOff, startOff+totalRows)
-// across crew workers, clones/merges FSST hints against seedBuilder, and
-// encodes compact primary leaf payloads into wave.results[:numSegs]. When
-// isBulkStream is true, the first segment error is returned directly; otherwise
-// failed segments leave ok=false so the caller falls back sequentially.
 func (c *Table) encodeParallelAppendSegments(
 	wave *ingestAppendWave,
 	segsBuf *[128]parallelAppendSeg,
@@ -256,7 +250,7 @@ func (c *Table) encodeParallelAppendSegments(
 	workers int,
 ) (segs []parallelAppendSeg, numSegs int, err error) {
 	numSegs = workers
-	if estLeaves := totalRows / max(hint, 1); estLeaves >= workers*12 {
+	if totalRows/max(hint, 1) >= workers*12 {
 		numSegs = workers * 2
 	}
 	if cap(wave.results) < numSegs {
@@ -265,17 +259,15 @@ func (c *Table) encodeParallelAppendSegments(
 		wave.results = wave.results[:numSegs]
 	}
 	for i := range numSegs {
-		wave.results[i].payloads = wave.results[i].payloads[:0]
-		wave.results[i].leaves = wave.results[i].leaves[:0]
-		wave.results[i].ok = false
+		r := &wave.results[i]
+		r.payloads, r.leaves, r.ok = r.payloads[:0], r.leaves[:0], false
 	}
 	if numSegs > len(segsBuf) {
 		segs = make([]parallelAppendSeg, numSegs)
 	} else {
 		segs = segsBuf[:numSegs]
 	}
-	base, rem, pos := totalRows/numSegs, totalRows%numSegs, startOff
-	for w := range numSegs {
+	for w, base, rem, pos := 0, totalRows/numSegs, totalRows%numSegs, startOff; w < numSegs; w++ {
 		cnt := base
 		if w < rem {
 			cnt++
@@ -283,14 +275,11 @@ func (c *Table) encodeParallelAppendSegments(
 		segs[w] = parallelAppendSeg{start: pos, end: pos + cnt}
 		pos += cnt
 	}
-
 	activeLanes := min(crew.workers, numSegs)
 	for li := range activeLanes {
-		lane := &crew.lanes[li]
-		lane.builder.SetBulkCanonical(!c.options.OpaqueValues)
-		lane.builder.CopyBulkFSSTHintsFrom(seedBuilder)
+		crew.lanes[li].builder.SetBulkCanonical(!c.options.OpaqueValues)
+		crew.lanes[li].builder.CopyBulkFSSTHintsFrom(seedBuilder)
 	}
-
 	results := wave.results
 	var segErr atomic.Pointer[error]
 	failSeg := func(res *ingestAppendResult, e error) {
@@ -299,11 +288,9 @@ func (c *Table) encodeParallelAppendSegments(
 		}
 		res.ok = false
 	}
-
 	crew.each(numSegs, func(lane *primaryFoldLane, w int) {
-		res := &results[w]
+		res, seg := &results[w], segs[w]
 		res.ok = true
-		seg := segs[w]
 		nSeg := seg.end - seg.start
 		if nSeg == 0 {
 			return
@@ -321,8 +308,7 @@ func (c *Table) encodeParallelAppendSegments(
 		records, spans := lane.appendRecords, lane.appendSpans
 		lane.documents = lane.documents[:0]
 		if needCheck {
-			rawBytes := wave.rows[seg.end-1].valueEnd - wave.rows[seg.start].key
-			lane.documents = slices.Grow(lane.documents, rawBytes)
+			lane.documents = slices.Grow(lane.documents, wave.rows[seg.end-1].valueEnd-wave.rows[seg.start].key)
 		}
 		for i := range nSeg {
 			ri := seg.start + i
@@ -349,24 +335,17 @@ func (c *Table) encodeParallelAppendSegments(
 			if !spans[i].fromWave {
 				val = lane.documents[spans[i].s:spans[i].e:spans[i].e]
 			}
-			records[i] = storeio.CommonPrimaryLeafRecord{
-				Key:   wave.key(ri),
-				Value: storeio.CommonPrimaryLeafValue{Inline: val},
-				Slot:  uint8(i),
-			}
+			records[i] = storeio.CommonPrimaryLeafRecord{Key: wave.key(ri), Value: storeio.CommonPrimaryLeafValue{Inline: val}, Slot: uint8(i)}
 		}
-		off, segHint := 0, hint
-		for off < nSeg {
+		for off, segHint := 0, hint; off < nSeg; {
 			left := nSeg - off
 			winCap := min(left, maxLeafRows)
 			window := min(winCap, max(segHint+max(segHint/6, 8), 32))
 			useHint := segHint
 			if left > segHint && left <= segHint*2 && segHint >= 16 {
-				window = left / 2
-				useHint = window
+				window, useHint = left/2, left/2
 			} else if !isBulkStream && maxLeafRows <= storeio.CommonPrimaryLeafWideSlots && left > maxLeafRows && left <= maxLeafRows*2 {
-				window = left / 2
-				useHint = window
+				window, useHint = left/2, left/2
 			}
 			var fitN int
 			var payload []byte
@@ -376,8 +355,7 @@ func (c *Table) encodeParallelAppendSegments(
 				for i := range sub {
 					sub[i].Slot = uint8(i)
 				}
-				fitN, payload, ferr = storeio.FitCompactPrimaryStripePrefix(sub, lane.builder, useHint)
-				if ferr != nil {
+				if fitN, payload, ferr = storeio.FitCompactPrimaryStripePrefix(sub, lane.builder, useHint); ferr != nil {
 					failSeg(res, ferr)
 					return
 				}
@@ -410,13 +388,7 @@ func (c *Table) encodeParallelAppendSegments(
 			}
 			pStart := len(res.payloads)
 			res.payloads = append(res.payloads, payload...)
-			res.leaves = append(res.leaves, ingestAppendLeaf{
-				firstRow:     seg.start + off,
-				lastRow:      seg.start + off + fitN - 1,
-				payloadStart: pStart,
-				payloadEnd:   len(res.payloads),
-				rows:         fitN,
-			})
+			res.leaves = append(res.leaves, ingestAppendLeaf{firstRow: seg.start + off, lastRow: seg.start + off + fitN - 1, payloadStart: pStart, payloadEnd: len(res.payloads), rows: fitN})
 			if storeio.PageHeaderSize+len(payload)+storeio.PageTrailerSize > storeio.CommonPrimaryLeafMaxExtentBytes-storeio.CommonPrimaryLeafMaxExtentBytes/32 && fitN > 8 {
 				segHint = fitN - max(fitN/64, 1)
 			} else {
@@ -425,7 +397,6 @@ func (c *Table) encodeParallelAppendSegments(
 			off += fitN
 		}
 	})
-
 	for li := range activeLanes {
 		seedBuilder.MergeBulkFSSTHintsFrom(crew.lanes[li].builder)
 	}

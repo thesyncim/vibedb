@@ -196,10 +196,6 @@ func verifySealedRegularFile(file *os.File, total int64, reprove bool, label str
 	return nil
 }
 
-func recoveryRecordPadded(sectorSize uint32, keyLen, valueLen int) int {
-	return vjw1.RecordPaddedSize(sectorSize, keyLen, valueLen)
-}
-
 func checkedRecoveryPadRaw(sectorSize uint32, raw uint64) (int, bool) {
 	return vjw1.CheckedPadRaw(sectorSize, raw)
 }
@@ -238,10 +234,6 @@ func EncodeRecoveryJournalHeader(dst []byte, h RecoveryJournalHeader) ([]byte, e
 func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	h, err := vjw1.DecodeJournalHeader(src)
 	return RecoveryJournalHeader(h), mapVJW1Err(err)
-}
-
-func recoveryJournalHeaderAuthenticated(src []byte) bool {
-	return sectorHeaderAuthenticated(src, RecoveryJournalHeaderSize)
 }
 
 func writeRecoveryRecordPrefix(buf []byte, kind uint16, sequence, generation uint64, word24, word28 uint32) {

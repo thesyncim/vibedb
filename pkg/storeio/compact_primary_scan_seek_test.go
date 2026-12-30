@@ -7,6 +7,20 @@ import (
 	"testing"
 )
 
+func checkedRecoveryBatchBodyAdd(body, keyLen, valueLen uint64) (uint64, bool) {
+	const wireLimit = uint64(^uint32(0))
+	if keyLen == 0 || keyLen > wireLimit || valueLen > wireLimit {
+		return 0, false
+	}
+	next, ok := checkedSizeAdd(body, RecoveryBatchEntryHeaderSize, wireLimit)
+	if ok {
+		next, ok = checkedSizeAdd(next, keyLen, wireLimit)
+	}
+	if ok {
+		next, ok = checkedSizeAdd(next, valueLen, wireLimit)
+	}
+	return next, ok
+}
 func checkCompactSequentialSeeks(t *testing.T, view compactStreamView) {
 	t.Helper()
 	if view.kind == compactStreamFront {

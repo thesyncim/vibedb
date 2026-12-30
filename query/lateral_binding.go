@@ -185,16 +185,6 @@ func lateralDecodeJSONString(dst, raw []byte, emit bool, cancel *CancelFlag) ([]
 	return dst, n, cancel.err()
 }
 
-func lateralDecodedJSONStringBytes(raw []byte, cancel *CancelFlag) (int, error) {
-	_, n, err := lateralDecodeJSONString(nil, raw, false, cancel)
-	return n, err
-}
-
-func lateralAppendDecodedJSONString(dst, raw []byte, cancel *CancelFlag) ([]byte, error) {
-	out, _, err := lateralDecodeJSONString(dst, raw, true, cancel)
-	return out, err
-}
-
 func lateralHexRune(raw []byte, start int) (uint16, bool) {
 	if start < 0 || start+4 > len(raw) {
 		return 0, false

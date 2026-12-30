@@ -238,11 +238,17 @@ func appendUnionShapeSection(
 	return payload, hasStructural, hasTableDict, true, nil
 }
 
-// buildUnionFirstStripePayload encodes a sparse multi-shape leaf directly via
-// the union object encoder, skipping the throwaway standard-shape encode when
-// bulk ingest has already observed union encoding winning. Returns used=false
-// (with nil error) on ineligibility or union overflow so the caller falls back
-// cleanly to the standard path.
+func initUnionHeader(dst []byte, rowCount, outShapeCount, shapeWidth int) []byte {
+	headerBytes := compactPrimaryHeaderBytes + 4*outShapeCount
+	dst = slices.Grow(dst[:0], headerBytes)[:headerBytes]
+	clear(dst)
+	copy(dst, compactPrimaryMagic)
+	binary.LittleEndian.PutUint32(dst[4:], uint32(rowCount))
+	binary.LittleEndian.PutUint16(dst[8:], uint16(outShapeCount))
+	dst[10] = byte(shapeWidth)
+	return dst
+}
+
 func buildUnionFirstStripePayload(
 	rowCount, shapeCount int,
 	hasOverflow bool,
@@ -265,14 +271,7 @@ func buildUnionFirstStripePayload(
 	for row := range rowCount {
 		keys[row] = builder.keyAt(row)
 	}
-	headerBytes := compactPrimaryHeaderBytes + 4*outShapeCount
-	u.payload = slices.Grow(u.payload[:0], headerBytes)[:headerBytes]
-	clear(u.payload)
-	payload := u.payload
-	copy(payload, compactPrimaryMagic)
-	binary.LittleEndian.PutUint32(payload[4:], uint32(rowCount))
-	binary.LittleEndian.PutUint16(payload[8:], uint16(outShapeCount))
-	payload[10] = byte(shapeWidth)
+	payload := initUnionHeader(u.payload, rowCount, outShapeCount, shapeWidth)
 	flags := byte(compactPrimaryHasUnion)
 	if hasOverflow {
 		flags |= compactPrimaryHasOverflow
@@ -287,13 +286,12 @@ func buildUnionFirstStripePayload(
 		u.payload = payload
 		return nil, false, err
 	}
-	binary.LittleEndian.PutUint32(payload[12:], uint32(len(payload)-keyStart))
-
 	slotStart := len(payload)
 	if payload, err = appendUnionSlots(payload, rowCount, builder.slotAt); err != nil {
 		u.payload = payload
 		return nil, false, err
 	}
+	binary.LittleEndian.PutUint32(payload[12:], uint32(slotStart-keyStart))
 	binary.LittleEndian.PutUint32(payload[16:], uint32(shapeCodeBytes))
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))
 	binary.LittleEndian.PutUint32(payload[28:], uint32(len(payload)-slotStart))
@@ -332,8 +330,7 @@ func buildUnionFirstStripePayload(
 	}
 	binary.LittleEndian.PutUint32(payload[24:], uint32(len(payload)-shapeDataStart))
 	summaryStart := len(payload)
-	payload, err = appendPreparedCompactPrimarySummaries(payload, builder, rowCount)
-	if err != nil {
+	if payload, err = appendPreparedCompactPrimarySummaries(payload, builder, rowCount); err != nil {
 		u.payload = payload
 		return nil, false, err
 	}

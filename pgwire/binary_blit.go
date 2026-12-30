@@ -25,10 +25,6 @@ var (
 	errBlitInvalidOffsets = binaryblit.ErrInvalidOffsets
 )
 
-func isNullAt(nulls []byte, row int) bool {
-	return len(nulls) != 0 && (nulls[row>>3]>>(uint(row)&7))&1 != 0
-}
-
 // BlitBinaryDataRowsInto appends nRows binary DataRow frames directly into dst.
 func BlitBinaryDataRowsInto(dst []byte, cols []BlitColumn, nRows int) ([]byte, error) {
 	return binaryblit.DataRowsInto(dst, cols, nRows)

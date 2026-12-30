@@ -176,11 +176,3 @@ func (v *CrossDeltaView) DecodeInto(dst, colA []int64, sc *VCC1Scratch) ([]int64
 	}
 	return v.inner.DecodeInto(dst, colA, inner)
 }
-
-func vccAddConstImpl(dst, colA []int64, offset int64) {
-	vcd1.AddConst(dst, colA, offset)
-}
-
-func vccAddDeltaImpl(dst, colA, delta []int64, minDelta int64) {
-	vcd1.AddDelta(dst, colA, delta, minDelta)
-}

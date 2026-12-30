@@ -597,10 +597,6 @@ func (c *conn) materializeTableDocs(ctx context.Context, tableName string, alias
 	return docs, nil
 }
 
-func encodeMergeSourceRowJSON(cols []string, row []sqldriver.Value) ([]byte, error) {
-	return appendMergeSourceRowJSON(make([]byte, 0, 128), cols, row)
-}
-
 func appendMergeSourceRowJSON(out []byte, cols []string, row []sqldriver.Value) ([]byte, error) {
 	out = append(out, '{')
 	for i, col := range cols {

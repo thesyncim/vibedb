@@ -8,7 +8,54 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
+	"github.com/thesyncim/vibedb-ext/qcell"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
+
+func evalJSONBConcat(left, right statementScalarValue, arena *[]byte, intermediate *intermediateBudget, charge *int64) (statementScalarValue, error) {
+	var qi qcell.IntermediateBudget
+	var qCharge int64
+	out, err := sqlscalar.EvalJSONBConcat(left, right, arena, bindQIntBudget(&qi, intermediate), &qCharge)
+	if qCharge != 0 && intermediate != nil {
+		if rErr := intermediate.reserve("scalar jsonb concat", qCharge); rErr != nil {
+			return statementScalarValue{}, rErr
+		}
+		*charge = saturatedBytes(*charge, qCharge)
+	}
+	return out, mapWindowErr(err)
+}
+
+func evalJSONBDelete(pos int, left, right statementScalarValue, arena *[]byte, intermediate *intermediateBudget, charge *int64) (statementScalarValue, error) {
+	var qi qcell.IntermediateBudget
+	var qCharge int64
+	out, err := sqlscalar.EvalJSONBDelete(pos, left, right, arena, bindQIntBudget(&qi, intermediate), &qCharge)
+	if qCharge != 0 && intermediate != nil {
+		if rErr := intermediate.reserve("scalar jsonb delete", qCharge); rErr != nil {
+			return statementScalarValue{}, rErr
+		}
+		*charge = saturatedBytes(*charge, qCharge)
+	}
+	return out, mapWindowErr(err)
+}
+
+func requireNumberArg(name string, v statementScalarValue) (float64, error) {
+	if v.Direct || v.Exact {
+		if n, ok := v.Cell.Int64(); ok {
+			return float64(n), nil
+		}
+	}
+	if v.Value.Kind != kindNumber {
+		return 0, &ScalarTypeError{Operation: name, Left: valueTypeOfScalar(fromSScalar(v.Value)), Right: TypeNumber}
+	}
+	if v.Value.IsInt {
+		return float64(v.Value.IVal), nil
+	}
+	f, err := strconv.ParseFloat(byteview.String(v.Value.Num), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, sqlscalar.ErrScalarNumericRange
+	}
+	return f, nil
+}
 
 type stubCatalogFuncProvider struct{}
 

@@ -438,59 +438,7 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 	// Self-describing VDBX Extension ABI v1 operation.
 	if f.op != nil {
 		if f.opBatch != nil && f.batchKind != "" && f.batchKind != "bytes" {
-			sc := wasmScalarScratchPool.Get()
-			defer wasmScalarScratchPool.Put(sc)
-
-			switch f.batchKind {
-			case "i64":
-				v, err := wasmArgToI64(args[0])
-				if err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				sc.i64InA[0] = v
-				if err := f.opBatch.EvalI64(backgroundContext, sc.i64InA[:], sc.i64Out[:]); err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
-
-			case "i64_binary":
-				a, err := wasmArgToI64(args[0])
-				if err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				b, err := wasmArgToI64(args[1])
-				if err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				sc.i64InA[0] = a
-				sc.i64InB[0] = b
-				if err := f.opBatch.EvalI64Binary(backgroundContext, sc.i64InA[:], sc.i64InB[:], sc.i64Out[:]); err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
-
-			case "f64":
-				v, err := wasmArgToF64(args[0])
-				if err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				sc.f64In[0] = v
-				if err := f.opBatch.EvalF64(backgroundContext, sc.f64In[:], sc.f64Out[:]); err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				return ext.AppendFloat64(dst, sc.f64Out[0]), ext.KindFloat64, false, nil
-
-			case "f32":
-				v, err := wasmArgToF64(args[0])
-				if err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				sc.f32In[0] = float32(v)
-				if err := f.opBatch.EvalF32(backgroundContext, sc.f32In[:], sc.f32Out[:]); err != nil {
-					return dst, ext.KindNull, false, err
-				}
-				return ext.AppendFloat64(dst, float64(sc.f32Out[0])), ext.KindFloat64, false, nil
-			}
+			return f.evalNumericBatchScalar(dst, args, true)
 		}
 		out, kind, isNull, err := f.op.Call(backgroundContext, args, dst)
 		if err != nil {
@@ -501,106 +449,143 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 
 	// Batch-backed kernel executed in 1-element scalar mode (0 B/op, 0 allocs/op).
 	if f.runner != nil && f.batchKind != "" {
-		sc := wasmScalarScratchPool.Get()
-		defer wasmScalarScratchPool.Put(sc)
-
-		switch f.batchKind {
-		case "i64":
-			v, err := wasmArgToI64(args[0])
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			sc.i64InA[0] = v
-			if err := f.runner.EvalI64Batch(backgroundContext, sc.i64InA[:], sc.i64Out[:]); err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
-
-		case "i64_binary":
-			a, err := wasmArgToI64(args[0])
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			b, err := wasmArgToI64(args[1])
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			sc.i64InA[0] = a
-			sc.i64InB[0] = b
-			if err := f.runner.EvalI64BinaryBatch(backgroundContext, sc.i64InA[:], sc.i64InB[:], sc.i64Out[:]); err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
-
-		case "f64":
-			v, err := wasmArgToF64(args[0])
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			sc.f64In[0] = v
-			if err := f.runner.EvalF64Batch(backgroundContext, sc.f64In[:], sc.f64Out[:]); err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			return ext.AppendFloat64(dst, sc.f64Out[0]), ext.KindFloat64, false, nil
-
-		case "f32":
-			v, err := wasmArgToF64(args[0])
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			sc.f32In[0] = float32(v)
-			if err := f.runner.EvalF32Batch(backgroundContext, sc.f32In[:], sc.f32Out[:]); err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			return ext.AppendFloat64(dst, float64(sc.f32Out[0])), ext.KindFloat64, false, nil
-
-		case "bytes":
-			inBytes := args[0].Bytes
-			sc.inOff[0] = 0
-			sc.inOff[1] = uint32(len(inBytes))
-			need := max(len(inBytes)*2, 64)
-			if len(sc.outBuf) < need {
-				sc.outBuf = make([]byte, need)
-			}
-			outData, outOffs, err := f.runner.EvalBytesBatch(backgroundContext, inBytes, sc.inOff[:], sc.outBuf, sc.outOff[:])
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			res := outData[outOffs[0]:outOffs[1]]
-			return append(dst, res...), f.retExtKind, false, nil
-
-		case "f32_dot", "f32_cosine", "f32_l2":
-			va, err := ext.ParseVectorTextF32(sc.vecA[:0], args[0].Bytes)
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			sc.vecA = va
-			vb, err := ext.ParseVectorTextF32(sc.vecB[:0], args[1].Bytes)
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			sc.vecB = vb
-			var res float32
-			switch f.batchKind {
-			case "f32_dot":
-				res, err = f.runner.EvalF32Dot(backgroundContext, va, vb)
-			case "f32_cosine":
-				res, err = f.runner.EvalF32Cosine(backgroundContext, va, vb)
-			default:
-				res, err = f.runner.EvalF32L2(backgroundContext, va, vb)
-			}
-			if err != nil {
-				return dst, ext.KindNull, false, err
-			}
-			return ext.AppendFloat64(dst, float64(res)), ext.KindFloat64, false, nil
-		}
+		return f.evalBatchRunnerScalar(dst, args)
 	}
 
 	// Direct scalar WASM export execution via CallI64 / CallF64 / CallI32 / CallWithStack (0 allocs/op).
 	if f.scalar == nil {
 		return dst, ext.KindNull, false, ErrWASMRuntimeUnavailable
 	}
+	return f.evalDirectScalar(dst, args)
+}
 
+func (f *compiledWASMFunc) evalNumericBatchScalar(dst []byte, args []ext.Arg, useOp bool) ([]byte, ext.Kind, bool, error) {
+	sc := wasmScalarScratchPool.Get()
+	defer wasmScalarScratchPool.Put(sc)
+
+	var err error
+	switch f.batchKind {
+	case "i64":
+		if sc.i64InA[0], err = wasmArgToI64(args[0]); err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		if useOp {
+			err = f.opBatch.EvalI64(backgroundContext, sc.i64InA[:], sc.i64Out[:])
+		} else {
+			err = f.runner.EvalI64Batch(backgroundContext, sc.i64InA[:], sc.i64Out[:])
+		}
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
+
+	case "i64_binary":
+		if sc.i64InA[0], err = wasmArgToI64(args[0]); err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		if sc.i64InB[0], err = wasmArgToI64(args[1]); err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		if useOp {
+			err = f.opBatch.EvalI64Binary(backgroundContext, sc.i64InA[:], sc.i64InB[:], sc.i64Out[:])
+		} else {
+			err = f.runner.EvalI64BinaryBatch(backgroundContext, sc.i64InA[:], sc.i64InB[:], sc.i64Out[:])
+		}
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
+
+	case "f64":
+		if sc.f64In[0], err = wasmArgToF64(args[0]); err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		if useOp {
+			err = f.opBatch.EvalF64(backgroundContext, sc.f64In[:], sc.f64Out[:])
+		} else {
+			err = f.runner.EvalF64Batch(backgroundContext, sc.f64In[:], sc.f64Out[:])
+		}
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		return ext.AppendFloat64(dst, sc.f64Out[0]), ext.KindFloat64, false, nil
+
+	case "f32":
+		var v float64
+		if v, err = wasmArgToF64(args[0]); err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		sc.f32In[0] = float32(v)
+		if useOp {
+			err = f.opBatch.EvalF32(backgroundContext, sc.f32In[:], sc.f32Out[:])
+		} else {
+			err = f.runner.EvalF32Batch(backgroundContext, sc.f32In[:], sc.f32Out[:])
+		}
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		return ext.AppendFloat64(dst, float64(sc.f32Out[0])), ext.KindFloat64, false, nil
+	}
+	if useOp {
+		return f.op.Call(backgroundContext, args, dst)
+	}
+	return dst, ext.KindNull, false, ErrWASMRuntimeUnavailable
+}
+
+func (f *compiledWASMFunc) evalBatchRunnerScalar(dst []byte, args []ext.Arg) ([]byte, ext.Kind, bool, error) {
+	switch f.batchKind {
+	case "i64", "i64_binary", "f64", "f32":
+		return f.evalNumericBatchScalar(dst, args, false)
+	case "bytes":
+		sc := wasmScalarScratchPool.Get()
+		defer wasmScalarScratchPool.Put(sc)
+		inBytes := args[0].Bytes
+		sc.inOff[0] = 0
+		sc.inOff[1] = uint32(len(inBytes))
+		need := max(len(inBytes)*2, 64)
+		if len(sc.outBuf) < need {
+			sc.outBuf = make([]byte, need)
+		}
+		outData, outOffs, err := f.runner.EvalBytesBatch(backgroundContext, inBytes, sc.inOff[:], sc.outBuf, sc.outOff[:])
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		res := outData[outOffs[0]:outOffs[1]]
+		return append(dst, res...), f.retExtKind, false, nil
+	case "f32_dot", "f32_cosine", "f32_l2":
+		sc := wasmScalarScratchPool.Get()
+		defer wasmScalarScratchPool.Put(sc)
+		va, err := ext.ParseVectorTextF32(sc.vecA[:0], args[0].Bytes)
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		sc.vecA = va
+		vb, err := ext.ParseVectorTextF32(sc.vecB[:0], args[1].Bytes)
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		sc.vecB = vb
+		var res float32
+		switch f.batchKind {
+		case "f32_dot":
+			res, err = f.runner.EvalF32Dot(backgroundContext, va, vb)
+		case "f32_cosine":
+			res, err = f.runner.EvalF32Cosine(backgroundContext, va, vb)
+		default:
+			res, err = f.runner.EvalF32L2(backgroundContext, va, vb)
+		}
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		return ext.AppendFloat64(dst, float64(res)), ext.KindFloat64, false, nil
+	}
+	if f.scalar == nil {
+		return dst, ext.KindNull, false, ErrWASMRuntimeUnavailable
+	}
+	return f.evalDirectScalar(dst, args)
+}
+
+func (f *compiledWASMFunc) evalDirectScalar(dst []byte, args []ext.Arg) ([]byte, ext.Kind, bool, error) {
 	if len(f.paramKinds) == 1 {
 		switch {
 		case f.paramKinds[0] == wasmScalarI64 && f.retScalar == wasmScalarI64:

@@ -541,15 +541,3 @@ func appendBoundedPrimaryNumber(
 	key, _ := orderedkey.AppendNumber(dst, number, orderedkey.Ascending)
 	return key, true, nil
 }
-
-func appendPrimaryScalarKey(dst []byte, value any) ([]byte, error) {
-	key, matchable, err := appendBoundedPrimaryScalarKey(
-		dst, value, int(^uint(0)>>1))
-	if err != nil {
-		return dst, err
-	}
-	if !matchable {
-		return dst, errors.New("primary key exceeds the platform size bound")
-	}
-	return key, nil
-}

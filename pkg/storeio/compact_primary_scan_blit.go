@@ -10,14 +10,6 @@ func scanBlitBytes(dst, src []byte) int {
 	return compactprimary.ScanBlitBytes(dst, src)
 }
 
-func scanWriteCompactDate12(dst []byte, ordinal int32) {
-	compactprimary.ScanWriteCompactDate12(dst, ordinal)
-}
-
-func scanReadBitsAt(data []byte, bitPos, width int) (uint64, bool) {
-	return compactprimary.ScanReadBitsAt(data, bitPos, width)
-}
-
 func scanCopyFast(dst, src []byte) int {
 	return compactprimary.ScanBlitSmall(dst, src)
 }

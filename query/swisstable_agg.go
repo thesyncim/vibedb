@@ -3,8 +3,6 @@ package query
 import (
 	"encoding/binary"
 	"math/bits"
-
-	"github.com/thesyncim/vibekit/swissagg"
 )
 
 const (
@@ -16,26 +14,8 @@ const (
 	swissSWAROnes   = uint64(0x0101010101010101)
 	swissSWARHighs  = uint64(0x8080808080808080)
 
-	swissDefaultSeed = uint64(0xa0761d6478bd642f)
-	swissHashK1      = uint64(0xe7037ed1a0b428db)
-	swissHashK2      = uint64(0x8ebc6af09c88c6e3)
-	swissHashK3      = uint64(0x589965cc75374cc3)
-	swissHashK4      = uint64(0x1d8e4e27c47d124f)
+	swissHashK1 = uint64(0xe7037ed1a0b428db)
 )
-
-// ErrSwissKeyArenaFull is returned if a SwissBytesAgg key arena exceeds 4 GiB.
-var ErrSwissKeyArenaFull = swissagg.ErrSwissKeyArenaFull
-
-type (
-	SwissAgg      = swissagg.SwissAgg
-	SwissInt64Agg = swissagg.SwissInt64Agg
-)
-
-// NewSwissInt64Agg constructs an empty pointer-free SwissInt64Agg sized for
-// capHint distinct groups without rehashing.
-func NewSwissInt64Agg(capHint int, trackMinMax bool) *SwissInt64Agg {
-	return swissagg.NewSwissInt64Agg(capHint, trackMinMax)
-}
 
 var swissEmptyCtrl = [swissGroupWidth]byte{
 	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,

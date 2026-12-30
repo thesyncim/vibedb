@@ -4,13 +4,20 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibecodec/compactprimary"
-	"github.com/thesyncim/vibecodec/structural"
-	"github.com/thesyncim/vibecodec/structuralfsst"
-	"github.com/thesyncim/vibekit/freeext"
-	"github.com/thesyncim/vibekit/txnmarker"
-	"github.com/thesyncim/vibetin/termleaf"
+	"net/netip"
 	"os"
+
+	"github.com/thesyncim/vibecodec/alp"
+	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
+	"github.com/thesyncim/vibecodec/primaryleaf"
+	"github.com/thesyncim/vibecodec/structural"
+	"github.com/thesyncim/vibecodec/vcd1"
+	"github.com/thesyncim/vibecodec/vjw1"
+	"github.com/thesyncim/vibecodec/vxp1"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/txnmarker"
+	"github.com/thesyncim/vibemem/genmigrate"
 )
 
 func encodeStructuralBestInto(dst []byte, rows [][]byte, limit int, scratch *StructuralScratch) ([]byte, StructuralKind) {
@@ -56,22 +63,6 @@ func readGenerationMigrationRetirementListPage(
 	}
 	return view, nil
 }
-
-func checkedRecoveryBatchBodyAdd(body, keyLen, valueLen uint64) (uint64, bool) {
-	const wireLimit = uint64(^uint32(0))
-	if keyLen == 0 || keyLen > wireLimit || valueLen > wireLimit {
-		return 0, false
-	}
-	next, ok := checkedSizeAdd(body, RecoveryBatchEntryHeaderSize, wireLimit)
-	if ok {
-		next, ok = checkedSizeAdd(next, keyLen, wireLimit)
-	}
-	if ok {
-		next, ok = checkedSizeAdd(next, valueLen, wireLimit)
-	}
-	return next, ok
-}
-
 func prepareRecoveryBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
 	return prepareRecoveryBatchForKind(recoveryRecordKindBatch, sectorSize, entries)
 }
@@ -114,38 +105,9 @@ func decodeTxnMarkerRecord(src []byte, expectedSequence uint64) (txnMarkerRecord
 	r, n, err := txnmarker.DecodeRecord(src, expectedSequence)
 	return r, n, mapTxnMarkerErr(err)
 }
-
-func (t *fsstTable) parseFromBody(src []byte) bool {
-	if !t.inner.ParseFromBody(src) {
-		return false
-	}
-	t.syncFromInner()
-	return true
-}
-
 func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 	return t.inner.EncodeRow(dst, src)
 }
-
-func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
-	trained := sc.inner.TrainTable(sample)
-	sc.table.reset()
-	for i := range trained.Count() {
-		sc.table.add(fsstSymbol{val: trained.Val(i), len: trained.Len(i)})
-	}
-	return &sc.table
-}
-
-func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
-	if sc == nil {
-		return structuralfsst.TryEncodeInto(dst, rows, nil)
-	}
-	sc.inner.SetHintBody(sc.hintBody)
-	out, ok := structuralfsst.TryEncodeInto(dst, rows, &sc.inner)
-	sc.inner.SetHintBody(nil)
-	return out, ok
-}
-
 func (e compactStreamEncoding) encodedBytes() int {
 	if e.stored != nil {
 		return int(e.stored.encoded)
@@ -164,16 +126,6 @@ func (s *compactStreamScratch) encodeAlphabet(slot int, values [][]byte, limit i
 
 func (s *compactStreamScratch) encodeDelta(slot int, values []int64) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDelta(slot, values))
-}
-
-func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxBytes int, sc *fsstScratch) ([]byte, bool) {
-	if sc == nil {
-		return structuralfsst.EncodeBoundedInto(dst, rows, maxBytes, nil)
-	}
-	sc.inner.SetHintBody(sc.hintBody)
-	out, ok := structuralfsst.EncodeBoundedInto(dst, rows, maxBytes, &sc.inner)
-	sc.inner.SetHintBody(nil)
-	return out, ok
 }
 
 // planCompactPrimaryLeaves packs records into the largest compact stripe that
@@ -242,19 +194,6 @@ func compactPrimaryStampLayout(raw []byte, rows int) (view compactPrimaryStampVi
 	view.indexes = raw[body+wallBytes+logicalBytes : size]
 	return view, size, true
 }
-
-func termPostingToTermLeaf(p TermPosting) IndexTermPosting {
-	return IndexTermPosting{
-		TileID:       p.TileID,
-		Rows:         p.Rows,
-		EncodedBytes: p.EncodedBytes,
-		Codec:        termleaf.PostingCodec(p.Codec),
-		Placement:    termleaf.PostingPlacement(p.Placement),
-		Inline:       p.Inline,
-		ComponentID:  termleaf.ComponentID(p.ComponentID),
-	}
-}
-
 func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) error {
 	raw, ok := v.shapeRawSlice(shape)
 	if !ok {
@@ -265,17 +204,6 @@ func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) e
 		return errors.Join(ErrCommonPrimaryLeafCorrupt, err)
 	}
 	return err
-}
-
-func (cache *PageCache) replayExternalFreeLog(
-	head PageRef, bounds FreeLogBounds, dst []FreeExtent, limit, segmentBudget int,
-) ([]FreeExtent, FreeLogPages, error) {
-	var store freeext.PageStore
-	if cache != nil {
-		store = freeextCacheAdapter{c: cache}
-	}
-	out, fp, err := freeext.ReplayExternalFreeLog(store, toFreeextPageRef(head), bounds, dst, limit, segmentBudget)
-	return out, fromFreeextPages(fp), mapFreeextErr(err)
 }
 
 // drainLeaf drains [startRow, limit) of a zero-overflow compact leaf. On
@@ -354,4 +282,164 @@ func scanCanonicalObjectMembers(src []byte, out []unionMember) ([]unionMember, b
 		out = append(out, unionMember{keyStart: m.KeyStart, keyEnd: m.KeyEnd, valStart: m.ValStart, valEnd: m.ValEnd})
 	}
 	return out, true
+}
+
+func planCompactPrimaryLeavesSummarized(
+	storeID [16]byte,
+	records []PrimaryGraphRecord,
+	maxRows, maxExtent int,
+	summaries []vibejson.CompiledPointer,
+) ([]primaryLeafPlan, error) {
+	plans, _, err := planCompactPrimaryLeavesSummarizedSlab(
+		storeID, records, maxRows, maxExtent, summaries, false,
+	)
+	return plans, err
+}
+
+func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPointScratch) (rank int, found bool, handled bool) {
+	k := v.cpKeyIndex()
+	var cpScratch *compactprimary.PointLookupScratch
+	if sc != nil {
+		cpScratch = &sc.lookup
+	}
+	return k.FindAlphabetKeyFast(key, cpScratch)
+}
+
+func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {
+	k := v.cpKeyIndex()
+	return k.FindRestartKey(key)
+}
+
+func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool) (CompactPrimaryStripeView, error) {
+	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, checked, nil)
+}
+
+func compactCommonPrefix(a, b []byte) int { return compactstream.CompactCommonPrefix(a, b) }
+
+func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
+	return s.syncInner().MeasureDictionary(values)
+}
+
+func (s *compactStreamScratch) encodeFront(slot int, values [][]byte) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeFront(slot, values))
+}
+
+func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeDeltaPack(slot, values))
+}
+
+func parseUUIDStrict(dst, src []byte) (upper bool, ok bool) {
+	return structural.ParseUUIDStrict(dst, src)
+}
+
+func parseTimestampStrict(b []byte) (nanos int64, sep byte, frac uint8, suffix []byte, ok bool) {
+	return structural.ParseTimestampStrict(b)
+}
+
+func parseIPv4Strict(b []byte) ([4]byte, bool) {
+	return structural.ParseIPv4Strict(b)
+}
+
+func parseIPStrict(b []byte) (netip.Addr, bool) {
+	return structural.ParseIPStrict(b)
+}
+
+func formatUUID(dst, src []byte, upper bool) []byte {
+	return structural.FormatUUID(dst, src, upper)
+}
+
+func encodeRawOffsetsFromLens(dst []byte, lens []int) []byte {
+	return structural.EncodeRawOffsetsFromLens(dst, lens)
+}
+
+func countStructuralRangeU32Scalar(data []byte, rows int, lo, hi uint32) int {
+	return structural.CountRangeU32Scalar(data, rows, lo, hi)
+}
+
+func recoveryRecordPadded(sectorSize uint32, keyLen, valueLen int) int {
+	return vjw1.RecordPaddedSize(sectorSize, keyLen, valueLen)
+}
+
+func recoveryJournalHeaderAuthenticated(src []byte) bool {
+	return sectorHeaderAuthenticated(src, RecoveryJournalHeaderSize)
+}
+
+func encodeRecoveryConditionalHeader(dst []byte, h RecoveryConditionalHeader) {
+	vjw1.EncodeConditionalHeader(dst, h)
+}
+
+func encodeRecoveryConditionalBatchRecordPrepared(dst []byte, sectorSize uint32, rec RecoveryRecord, plan RecoveryBatchPlan) (int, error) {
+	return encodeRecoveryBatchFrame(dst, sectorSize, rec, plan, true)
+}
+
+func validPrimaryExactPackFraming(pack []byte) bool {
+	return vxp1.ValidFraming(pack)
+}
+
+func compareGenerationMigrationExactRunRecord(a, b GenerationMigrationExactRunRecord) int {
+	return genmigrate.CompareExactRunRecord(a, b)
+}
+
+func compactPrimaryStampSectionCeiling(rows int) int {
+	return compactprimary.StampSectionCeiling(rows)
+}
+
+func scanWriteCompactDate12(dst []byte, ordinal int32) {
+	compactprimary.ScanWriteCompactDate12(dst, ordinal)
+}
+
+func scanReadBitsAt(data []byte, bitPos, width int) (uint64, bool) {
+	return compactprimary.ScanReadBitsAt(data, bitPos, width)
+}
+
+func unifiedCompactIntegerValue(v compactStreamView, row int) (int64, bool) {
+	return compactprimary.IntegerStreamValue(v.toCodec(), row)
+}
+
+func compactUnpackFOR4x32SIMD(dst *[32]int64, src *[16]uint8, base int64) {
+	compactprimary.UnpackFOR4x32(dst, src, base)
+}
+
+func compactUnpackFOR8x32SIMD(dst *[32]int64, src *[32]uint8, base int64) {
+	compactprimary.UnpackFOR8x32(dst, src, base)
+}
+
+func compactUnpackFOR10x32SIMD(dst *[32]int64, src *[40]uint8, base int64) {
+	compactprimary.UnpackFOR10x32(dst, src, base)
+}
+
+func compactUnpackFOR16x32SIMD(dst *[32]int64, src *[64]uint8, base int64) {
+	compactprimary.UnpackFOR16x32(dst, src, base)
+}
+
+func conservativeIntegerStreamBytes(rows int) (int, bool) {
+	return compactprimary.ConservativeIntegerStreamBytes(rows)
+}
+
+func commonPrimaryLeafHash(seed [16]byte, key []byte) uint64 {
+	return primaryleaf.LeafHash(seed, key)
+}
+
+func commonPrimaryLeafGroups(hash uint64) (uint8, uint8) {
+	return primaryleaf.LeafGroups(hash)
+}
+
+func commonPrimaryLeafCandidate(hash uint64, ordinal int) uint8 {
+	return primaryleaf.LeafCandidate(hash, ordinal)
+}
+
+func formatCanonicalDecimal(dst []byte, mant int64, scale uint8) []byte {
+	return alp.FormatCanonicalDecimal(dst, mant, scale)
+}
+
+func alpCountRangeInt64SIMD(src []int64, loU, span uint64) int {
+	return alp.CountRangeInt64(src, loU, span)
+}
+
+func vccAddDeltaImpl(dst, colA, delta []int64, minDelta int64) {
+	vcd1.AddDelta(dst, colA, delta, minDelta)
+}
+
+func vccAddConstImpl(dst, colA []int64, offset int64) {
+	vcd1.AddConst(dst, colA, offset)
 }

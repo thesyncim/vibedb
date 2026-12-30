@@ -502,18 +502,6 @@ type PrimaryGraphLeafSpan struct {
 	Ordinal bool
 }
 
-func planCompactPrimaryLeavesSummarized(
-	storeID [16]byte,
-	records []PrimaryGraphRecord,
-	maxRows, maxExtent int,
-	summaries []vibejson.CompiledPointer,
-) ([]primaryLeafPlan, error) {
-	plans, _, err := planCompactPrimaryLeavesSummarizedSlab(
-		storeID, records, maxRows, maxExtent, summaries, false,
-	)
-	return plans, err
-}
-
 func planCompactPrimaryLeavesSummarizedSlab(
 	storeID [16]byte,
 	records []PrimaryGraphRecord,

@@ -122,10 +122,10 @@ type byteSlabArena struct {
 	slab.ByteSlabArena
 }
 
-func (a *byteSlabArena) enableOffHeap()              { a.EnableOffHeap() }
-func (a *byteSlabArena) len() int                    { return a.Len() }
-func (a *byteSlabArena) cap() int                    { return a.Cap() }
-func (a *byteSlabArena) largeSlabsLen() int          { return a.LargeSlabsLen() }
+func (a *byteSlabArena) enableOffHeap() { a.EnableOffHeap() }
+func (a *byteSlabArena) len() int       { return a.Len() }
+func (a *byteSlabArena) cap() int       { return a.Cap() }
+
 func (a *byteSlabArena) reset()                      { a.Reset() }
 func (a *byteSlabArena) scrubAndReset()              { a.ScrubAndReset() }
 func (a *byteSlabArena) release()                    { a.Release() }
@@ -146,7 +146,7 @@ type germanString = germanstr.GermanString
 func makeGermanString(src []byte, arena *[]byte, arenaTag uint32) (germanString, bool) {
 	return germanstr.Make(src, arena, arenaTag)
 }
-func newGermanStringInline(src []byte) (germanString, bool) { return germanstr.NewInline(src) }
+
 func newGermanStringHeader(src []byte) (germanString, bool) { return germanstr.NewHeader(src) }
 func compareGermanHeader(a, b germanString, rawA, rawB []byte) int {
 	return germanstr.CompareHeader(a, b, rawA, rawB)

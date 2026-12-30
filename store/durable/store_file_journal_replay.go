@@ -331,6 +331,168 @@ func (c *Table) verifyCoveredEntry(d *recoveryDifferences, kind uint16, key, val
 
 var errReplayedFieldGone = errors.New("the row has no integer in the field of a field delta")
 
+func (c *Table) replayAtomicBatchLocked(rec storeio.RecoveryRecord, countAtomic bool, applied *int) error {
+	if !c.atomicRecoveryBatchFitsUpdate(rec) {
+		return c.replayAtomicBatchSequentialLocked(rec, applied)
+	}
+	batchErr := c.updatePrimaryBatchPrivate(func(batch *WriteBatch) error {
+		for i := range rec.Entries {
+			entry := rec.Entries[i]
+			switch entry.Kind {
+			case storeio.RecoveryRecordKindPut:
+				if err := batch.appendRecovery(entry.Key, entry.Value, false); err != nil {
+					return err
+				}
+			case storeio.RecoveryRecordKindDelete:
+				if err := batch.appendRecovery(entry.Key, nil, true); err != nil {
+					return err
+				}
+			case storeio.RecoveryRecordKindFieldDelta:
+				newDoc, present, same, fdErr := c.replayFieldDeltaValueLocked(entry.Key, entry.Value)
+				if fdErr != nil {
+					return fdErr
+				}
+				if !present || same {
+					continue
+				}
+				if err := batch.appendRecovery(entry.Key, newDoc, false); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("%w: unknown atomic batch kind %d", storeio.ErrRecoveryJournalRecord, entry.Kind)
+			}
+		}
+		return nil
+	})
+	if errors.Is(batchErr, ErrBatchTooLarge) {
+		return c.replayAtomicBatchSequentialLocked(rec, applied)
+	}
+	if batchErr != nil {
+		return batchErr
+	}
+	if countAtomic {
+		*applied++
+	}
+	if hook := recoveryJournalReplayBatchEntryHook; hook != nil {
+		for i := range rec.Entries {
+			if hookErr := hook(c, rec, i); hookErr != nil {
+				return hookErr
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Table) replayRecoveryRecordLocked(
+	rec storeio.RecoveryRecord,
+	rootGeneration uint64,
+	keep bool,
+	conditionalOutcomes map[uint64]bool,
+	replayCoveredAtomicSuffix *bool,
+	applied *int,
+) error {
+	if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
+		*applied++
+		committed, ok := conditionalOutcomes[rec.Sequence]
+		if !ok {
+			return fmt.Errorf("%w: conditional sequence %d was not preflighted", storeio.ErrRecoveryJournalRecord, rec.Sequence)
+		}
+		if !committed {
+			return nil
+		}
+		if rec.Generation <= rootGeneration {
+			if keep {
+				return nil
+			}
+			// The root may cover only a sequential replay prefix; reapply the
+			// complete committed batch and every later covered record in order.
+			*replayCoveredAtomicSuffix = true
+		}
+		prevWatermark := c.replayTxnWatermark
+		c.replayTxnWatermark = storeio.TxnWatermark{
+			MarkerID: rec.Conditional.MarkerID,
+			Epoch:    rec.Conditional.MarkerEpoch,
+			TxnID:    rec.Conditional.TxnID,
+		}
+		batchErr := c.replayAtomicBatchLocked(rec, false, applied)
+		c.replayTxnWatermark = prevWatermark
+		return batchErr
+	}
+	if rec.Generation <= rootGeneration && !*replayCoveredAtomicSuffix {
+		if rec.Kind == storeio.RecoveryRecordKindBatch {
+			if keep {
+				return nil
+			}
+			*replayCoveredAtomicSuffix = true
+		} else if rec.Kind != storeio.RecoveryRecordKindDeltaBatch {
+			return nil
+		}
+	}
+	if rec.Kind == storeio.RecoveryRecordKindBatch {
+		return c.replayAtomicBatchLocked(rec, true, applied)
+	}
+	if rec.Kind == storeio.RecoveryRecordKindDeltaBatch {
+		start := 0
+		if !*replayCoveredAtomicSuffix {
+			var startErr error
+			if start, startErr = recoveryJournalDeltaReplayStart(rec, rootGeneration); startErr != nil {
+				return startErr
+			}
+		}
+		for i := start; i < len(rec.Entries); i++ {
+			entry := rec.Entries[i]
+			if err := c.replayRecoveryEntryLocked(entry.Kind, entry.Key, entry.Value, applied); err != nil {
+				return err
+			}
+			if hook := recoveryJournalReplayBatchEntryHook; hook != nil {
+				if hookErr := hook(c, rec, i); hookErr != nil {
+					return hookErr
+				}
+			}
+		}
+		return nil
+	}
+	return c.replayRecoveryEntryLocked(rec.Kind, rec.Key, rec.Value, applied)
+}
+
+func (c *Table) finishRecoveryJournalReplayLocked(
+	logicalGeneration uint64,
+	recycleOutcomes map[recoveryConditionalOutcomeIdentity]bool,
+) error {
+	// Fold the replayed acknowledgements into a durable root before emptying
+	// the journal so a crash during replay or fold replays idempotently.
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.replayingPartialFold {
+		c.replayingPartialFold = false
+		if view, ok := c.writerLogicalView(); ok && c.overlay().hasPending() &&
+			view.generation < logicalGeneration && c.packedLogicalCutEnabled() {
+			if err := c.advanceLogicalCutLocked(view, logicalGeneration); err != nil {
+				return err
+			}
+		}
+	}
+	if err := c.checkpointBufferedLocked(); err != nil {
+		return err
+	}
+	c.journalReplaying = false
+	physicalGeneration := c.committer.DurableGeneration()
+	recycleResolver := func(header storeio.RecoveryConditionalHeader, generation uint64) (bool, error) {
+		committed, ok := recycleOutcomes[recoveryConditionalOutcomeIdentity{
+			markerID: header.MarkerID, epoch: header.MarkerEpoch,
+			txnID: header.TxnID, generation: generation,
+		}]
+		if !ok {
+			return false, fmt.Errorf("%w: conditional transaction %d generation %d was not preflighted", storeio.ErrRecoveryJournalRecord, header.TxnID, generation)
+		}
+		return committed, nil
+	}
+	if err := c.recycleRecoveryJournalResolvedLocked(physicalGeneration, recycleResolver); err != nil {
+		return err
+	}
+	return c.punchNewPhysicalGenerationLocked(physicalGeneration)
+}
+
 func (c *Table) replayRecoveryJournalResolvedKeepLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
@@ -339,9 +501,6 @@ func (c *Table) replayRecoveryJournalResolvedKeepLocked(
 ) error {
 	c.journalReplaying = true
 	defer func() { c.journalReplaying = false }()
-	// OpenRecoveryJournal has just validated the complete live region and
-	// derived this cursor before the table becomes reachable. Avoid a
-	// second capacity-sized read when that authoritative scan found no record.
 	if c.journal.Cursor() == 0 {
 		if c.journal.BaseGeneration() < rootGeneration {
 			if err := c.journal.Recycle(rootGeneration, c.journalPowerSafe); err != nil {
@@ -353,9 +512,6 @@ func (c *Table) replayRecoveryJournalResolvedKeepLocked(
 	}
 	c.journal.BindReplayFold()
 	replayAfter := c.journal.BaseGeneration()
-	// A checkpoint that a crash interrupted between two of its commits left
-	// leaves without some of the journal's rows. Applying every record in order
-	// gives each row its last value whichever of them the leaf has.
 	if state := c.state.Load(); state != nil && replayAfter < rootGeneration &&
 		state.root.Options&storeio.StateOptionPartialFold != 0 {
 		keep = false
@@ -372,244 +528,31 @@ func (c *Table) replayRecoveryJournalResolvedKeepLocked(
 		recycleOutcomes:     make(map[recoveryConditionalOutcomeIdentity]bool),
 	}
 	defer pf.differences.release()
-	// Resolve the whole atomic window and simulate its decision-aware generation
-	// chain before the first mutation. An aborted conditional does not consume
-	// its prepared generation, so a following record may reuse it; a committed
-	// conditional does consume it.
-	logicalGeneration, err := c.scanRecoveryJournalPreflight(
-		replayAfter, resolve, markerEpoch, &pf,
-	)
+	logicalGeneration, err := c.scanRecoveryJournalPreflight(replayAfter, resolve, markerEpoch, &pf)
 	if err != nil {
 		return err
 	}
-	firstMulti := pf.firstMulti
-	conditionalOutcomes := pf.conditionalOutcomes
-	recycleOutcomes := pf.recycleOutcomes
-	// Only a fully verified prefix may be skipped. An unmatched key
-	// can indicate a checkpoint in the middle of sequential replay.
+	// Only a fully verified prefix may be skipped.
 	keep = pf.keep && pf.differences.count == 0
 	pf.differences.release()
 	applied := 0
-	// Inspect the complete live suffix from the journal's own base. Atomic
-	// records use idempotent logical set/delete replay, while kind-5 delta batches
-	// authenticate their consecutive-generation semantics and skip exactly the
-	// prefix already covered by the selected root. Every kind-4 record is resolved:
-	// a root at its generation may be a checkpoint of only a sequential replay
-	// prefix under narrower reopen limits, so "covered" alone cannot prove the
-	// complete conditional batch was applied.
 	replayCoveredAtomicSuffix := c.replayingPartialFold
-	apply := func(kind uint16, key, value []byte) error {
-		return c.replayRecoveryEntryLocked(kind, key, value, &applied)
-	}
-	applyAtomicBatchSequential := func(rec storeio.RecoveryRecord) error {
-		return c.replayAtomicBatchSequentialLocked(rec, &applied)
-	}
-	applyAtomicBatch := func(rec storeio.RecoveryRecord, countAtomic bool) error {
-		if !c.atomicRecoveryBatchFitsUpdate(rec) {
-			return applyAtomicBatchSequential(rec)
-		}
-		batchErr := c.updatePrimaryBatchPrivate(func(batch *WriteBatch) error {
-			for i := range rec.Entries {
-				entry := rec.Entries[i]
-				switch entry.Kind {
-				case storeio.RecoveryRecordKindPut:
-					if err := batch.appendRecovery(entry.Key, entry.Value, false); err != nil {
-						return err
-					}
-				case storeio.RecoveryRecordKindDelete:
-					if err := batch.appendRecovery(entry.Key, nil, true); err != nil {
-						return err
-					}
-				case storeio.RecoveryRecordKindFieldDelta:
-					newDoc, present, same, fdErr := c.replayFieldDeltaValueLocked(entry.Key, entry.Value)
-					if fdErr != nil {
-						return fdErr
-					}
-					if !present || same {
-						continue
-					}
-					if err := batch.appendRecovery(entry.Key, newDoc, false); err != nil {
-						return err
-					}
-				default:
-					return fmt.Errorf(
-						"%w: unknown atomic batch kind %d",
-						storeio.ErrRecoveryJournalRecord, entry.Kind,
-					)
-				}
-			}
-			return nil
-		})
-		if errors.Is(batchErr, ErrBatchTooLarge) {
-			return applyAtomicBatchSequential(rec)
-		}
-		if batchErr != nil {
-			return batchErr
-		}
-		if countAtomic {
-			applied++
-		}
-		if hook := recoveryJournalReplayBatchEntryHook; hook != nil {
-			for i := range rec.Entries {
-				if hookErr := hook(c, rec, i); hookErr != nil {
-					return hookErr
-				}
-			}
-		}
-		return nil
-	}
-	err = c.journal.Replay(replayAfter, func(rec storeio.RecoveryRecord) error {
-		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
-			// Even a presumed abort counts as consumed for recycling.
-			applied++
-			committed, ok := conditionalOutcomes[rec.Sequence]
-			if !ok {
-				return fmt.Errorf(
-					"%w: conditional sequence %d was not preflighted",
-					storeio.ErrRecoveryJournalRecord, rec.Sequence,
-				)
-			}
-			if !committed {
-				// Same-epoch undecided or decided-elsewhere: presumed abort.
-				return nil
-			}
-			if rec.Generation <= rootGeneration {
-				if keep {
-					return nil
-				}
-				// The root may cover only a sequential replay prefix. Reapply the
-				// complete committed batch and every later covered record in order.
-				replayCoveredAtomicSuffix = true
-			}
-			// Committed: apply like an atomic one-generation batch.
-			// Consumed-on-decode already counted this record.
-			prevWatermark := c.replayTxnWatermark
-			c.replayTxnWatermark = storeio.TxnWatermark{
-				MarkerID: rec.Conditional.MarkerID,
-				Epoch:    rec.Conditional.MarkerEpoch,
-				TxnID:    rec.Conditional.TxnID,
-			}
-			batchErr := applyAtomicBatch(rec, false)
-			c.replayTxnWatermark = prevWatermark
-			return batchErr
-		}
-		if rec.Generation <= rootGeneration && !replayCoveredAtomicSuffix {
-			if rec.Kind == storeio.RecoveryRecordKindBatch {
-				if keep {
-					return nil
-				}
-				// The recovered root may be a checkpoint of only a prefix of this
-				// one-generation batch. Reapply it atomically, then preserve journal
-				// order for every later covered record.
-				replayCoveredAtomicSuffix = true
-			} else if rec.Kind != storeio.RecoveryRecordKindDeltaBatch {
-				return nil
-			}
-		}
-		if rec.Kind == storeio.RecoveryRecordKindBatch {
-			return applyAtomicBatch(rec, true)
-		}
-		if rec.Kind == storeio.RecoveryRecordKindDeltaBatch {
-			start := 0
-			if !replayCoveredAtomicSuffix {
-				var startErr error
-				start, startErr = recoveryJournalDeltaReplayStart(
-					rec, rootGeneration,
-				)
-				if startErr != nil {
-					return startErr
-				}
-			}
-			// A delta batch is a consecutive sequence of point generations. A
-			// pressure checkpoint may cover a prefix; start skips exactly that
-			// durable prefix before applying the remainder.
-			for i := start; i < len(rec.Entries); i++ {
-				entry := rec.Entries[i]
-				// The mutation path borrows the key; replay hands the record's
-				// []byte straight back with no string round-trip.
-				entryErr := apply(entry.Kind, entry.Key, entry.Value)
-				if entryErr != nil {
-					return entryErr
-				}
-				if hook := recoveryJournalReplayBatchEntryHook; hook != nil {
-					if hookErr := hook(c, rec, i); hookErr != nil {
-						return hookErr
-					}
-				}
-			}
-			return nil
-		}
-		return apply(rec.Kind, rec.Key, rec.Value)
-	})
-	if err != nil {
+	if err := c.journal.Replay(replayAfter, func(rec storeio.RecoveryRecord) error {
+		return c.replayRecoveryRecordLocked(rec, rootGeneration, keep, pf.conditionalOutcomes, &replayCoveredAtomicSuffix, &applied)
+	}); err != nil {
 		return err
 	}
-	// A pressure checkpoint during replay can advance the root beyond
-	// the verified prefix. Fold before exposing any such ambiguous batch.
 	durable := c.committer.DurableGeneration()
 	if keep && c.syncJournalLane() && durable >= rootGeneration && durable <= logicalGeneration &&
-		(firstMulti == 0 || durable < firstMulti || durable == rootGeneration) &&
+		(pf.firstMulti == 0 || durable < pf.firstMulti || durable == rootGeneration) &&
 		c.Generation() == logicalGeneration && logicalGeneration == c.journal.LiveEndGeneration() {
-		// Open may have accepted a complete record left in the OS cache
-		// before its writer synced. Fence the window before exposing it.
 		if err := c.journal.Sync(c.journalPowerSafe); err != nil {
 			return err
 		}
 		c.journal.KeepReplayWindow()
 		return nil
 	}
-	// Cursor was non-zero on entry, so Replay validated at least one record.
-	// Fold and recycle even when every delta entry was already covered or every
-	// atomic mutation was an idempotent no-op. An empty live window is what lets
-	// a later writer select the other authenticated record family without
-	// weakening the per-window family fence.
-	// Fold the replayed acknowledgements into a durable root, then — and only
-	// then — empty the journal, so a crash at any point during replay or the
-	// fold finds every record still on disk and replays idempotently. Recycling
-	// is suppressed while journalReplaying is set, so a mid-replay checkpoint
-	// forced by staging pressure cannot consume records the replay cursor has
-	// not reached.
-	c.writer.Lock()
-	defer c.writer.Unlock()
-	if c.replayingPartialFold {
-		c.replayingPartialFold = false
-		// The journal's last generation can be past that of the replayed rows,
-		// and the root has to reach it to recycle the journal.
-		if view, ok := c.writerLogicalView(); ok && c.overlay().hasPending() &&
-			view.generation < logicalGeneration && c.packedLogicalCutEnabled() {
-			if err := c.advanceLogicalCutLocked(view, logicalGeneration); err != nil {
-				return err
-			}
-		}
-	}
-	if err := c.checkpointBufferedLocked(); err != nil {
-		return err
-	}
-	c.journalReplaying = false
-	physicalGeneration := c.committer.DurableGeneration()
-	recycleResolver := func(
-		header storeio.RecoveryConditionalHeader, generation uint64,
-	) (bool, error) {
-		committed, ok := recycleOutcomes[recoveryConditionalOutcomeIdentity{
-			markerID: header.MarkerID, epoch: header.MarkerEpoch,
-			txnID: header.TxnID, generation: generation,
-		}]
-		if !ok {
-			return false, fmt.Errorf(
-				"%w: conditional transaction %d generation %d was not preflighted",
-				storeio.ErrRecoveryJournalRecord, header.TxnID, generation,
-			)
-		}
-		return committed, nil
-	}
-	if err := c.recycleRecoveryJournalResolvedLocked(
-		physicalGeneration, recycleResolver,
-	); err != nil {
-		return err
-	}
-	// Normal physical completion owns this hook. Recovery recycles directly
-	// after its final fold, so it performs the same one bounded pass explicitly.
-	return c.punchNewPhysicalGenerationLocked(physicalGeneration)
+	return c.finishRecoveryJournalReplayLocked(logicalGeneration, pf.recycleOutcomes)
 }
 
 func (c *Table) replayFieldDeltaValueLocked(key, value []byte) (newDoc []byte, present, unchanged bool, err error) {

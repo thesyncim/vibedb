@@ -94,10 +94,6 @@ func (e *PrimaryExactPackEncoder) EncodeRaw(dst []byte, physicalQuantum int) ([]
 	return out, mapVXP1Err(err)
 }
 
-func validPrimaryExactPackFraming(pack []byte) bool {
-	return vxp1.ValidFraming(pack)
-}
-
 // PrimaryExactPackDecoder opens a raw body by borrowing src or decodes an LZ4
 // body once into its prepared workspace, backed by vibecodec/vxp1.Decoder.
 type PrimaryExactPackDecoder struct {

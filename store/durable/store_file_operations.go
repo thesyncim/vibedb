@@ -209,6 +209,127 @@ func (c *Table) DurableGeneration() uint64 {
 	)
 }
 
+func (c *Table) populateStatsOperationalLocked(stats *Stats) {
+	commit := c.committer.Stats()
+	retired := c.reclaimer.Stats()
+	tinSaves, tinSaveErrors, _ := c.tinSidecarSaveStats()
+	tinCompactions, tinCompactionErrors, _ := c.tinCompactStats()
+	concurrentPrimaryScratch := c.primaryConcurrentContexts.capacityBytes()
+	if c.primaryConcurrentStripes != nil {
+		concurrentPrimaryScratch += uint64(unsafe.Sizeof(*c.primaryConcurrentStripes))
+		concurrentPrimaryScratch += uint64(unsafe.Sizeof(c.primaryOverlayPublish))
+	}
+	syncs := c.syncCounters.Snapshot()
+	hp := c.holePunchScheduler.Metrics()
+	stats.MaterializationStats = MaterializationStats{
+		MaterializedBatches:           commit.MaterializedBatches,
+		MaterializationJournalBytes:   commit.MaterializationJournalBytes,
+		MaterializationTargetBytes:    commit.MaterializationTargetBytes,
+		MaterializationFullWriteBytes: commit.MaterializationFullWriteBytes,
+		MaterializationBarriers:       commit.MaterializationBarriers,
+		MaterializationAttempts:       c.materializationAttempts.Load(),
+		MaterializationUpdates:        c.materializationUpdates.Load(),
+		MaterializationFallbacks:      c.materializationFallbacks.Load(),
+		MaterializationSnapshotSkips:  c.materializationSnapshotSkips.Load(),
+		MaterializationBusySkips:      c.materializationBusySkips.Load(),
+	}
+	stats.JournalStats = JournalStats{
+		JournalGroupRecords:      c.journalGroupRecords.snapshot(),
+		JournalGroupMutations:    c.journalGroupMutations.snapshot(),
+		JournalGroupBytes:        c.journalGroupBytes.snapshot(),
+		JournalGroupSyncNS:       c.journalGroupSyncNS.snapshot(),
+		JournalStrictSyncs:       c.journalStrictSyncs.Load(),
+		JournalStrictRecords:     c.journalStrictRecords.Load(),
+		JournalStrictMutations:   c.journalStrictMutations.Load(),
+		JournalStrictBytes:       c.journalStrictBytes.Load(),
+		JournalStrictSyncNS:      c.journalStrictSyncNS.snapshot(),
+		JournalDeltaCheckpoints:  c.journalDeltaCheckpoints.Load(),
+		JournalDeltaBatchRecords: c.journalDeltaBatchRecords.snapshot(),
+		JournalDeltaBatchBytes:   c.journalDeltaBatchBytes.snapshot(),
+		JournalDeltaSyncNS:       c.journalDeltaSyncNS.snapshot(),
+	}
+	stats.SyncStats = SyncStats{
+		DeviceDataBarrierSyncs:      syncs.DataBarriers,
+		DeviceRootSyncs:             syncs.RootSyncs,
+		MaterializationBarrierSyncs: syncs.MaterializationBarriers,
+		MaterializationRootSyncs:    syncs.MaterializationRootSyncs,
+		JournalRecordSyncs:          syncs.JournalSyncs,
+		JournalHeaderSyncs:          syncs.JournalHeaderSyncs,
+	}
+	stats.StructuralStats = StructuralStats{
+		PrimaryLeafSplitRequired:             c.primaryLeafSplitRequired.Load(),
+		PrimaryEmptyLeaves:                   c.primaryEmptyLeaves.Load(),
+		PrimaryLeafSplits:                    c.primaryLeafSplits.Load(),
+		PrimaryEmptyReclaims:                 c.primaryEmptyReclaims.Load(),
+		PrimaryLeafMerges:                    c.primaryLeafMerges.Load(),
+		PrimaryMacroSplits:                   c.primaryMacroSplits.Load(),
+		PrimaryTabletRoutingRebuilds:         c.primaryTabletRoutingRebuilds.Load(),
+		PrimaryCatalogLeafSplits:             c.primaryCatalogLeafSplits.Load(),
+		PrimaryCatalogBranchSplits:           c.primaryCatalogBranchSplits.Load(),
+		PrimaryMacroSplitRequired:            c.primaryMacroSplitRequired.Load(),
+		PrimarySplitMaxNS:                    c.primarySplitMaxNS.Load(),
+		PrimaryEmptyReclaimMaxNS:             c.primaryEmptyReclaimMaxNS.Load(),
+		PrimaryStructuralRoutingStagedBytes:  c.primaryStructuralRoutingStaged.Load(),
+		PrimaryStructuralRoutingRetiredBytes: c.primaryStructuralRoutingRetired.Load(),
+		PrimaryMutationScratchBytes: uint64(len(c.primaryLeafScratch)+len(c.primaryRootScratch)) +
+			uint64(cap(c.primaryUnifiedReplacementScratch))*uint64(unsafe.Sizeof(storeio.CommonPrimaryUnifiedReplacement{})) +
+			c.primaryUnifiedBuilder.CompactPatchCapacityBytes() +
+			c.primaryNativeFoldAdditionalScratchBytes(),
+		ConcurrentPrimaryScratchBytes: concurrentPrimaryScratch,
+	}
+	stats.ReclaimStats = ReclaimStats{
+		HolePunchRanges:        hp.Ranges,
+		HolePunchBytes:         hp.Bytes,
+		HolePunchSkippedRanges: hp.SkippedRanges,
+		HolePunchUnsupported:   hp.Unsupported,
+		HolePunchErrors:        hp.Errors,
+		RetiredExtentCapacity:  retired.Capacity,
+		PendingRetiredExtents:  retired.Pending,
+		PendingRetiredBytes:    retired.PendingBytes,
+		ReusableExtents:        uint64(len(c.reusable)),
+	}
+	stats.TinStats = TinStats{
+		TinSidecarSaves:      tinSaves,
+		TinSidecarSaveErrors: tinSaveErrors,
+		TinCompactions:       tinCompactions - tinCompactionErrors,
+		TinCompactionErrors:  tinCompactionErrors,
+	}
+}
+
+func (c *Table) populateStatsMemoryLocked(stats *Stats) {
+	if c.reusableBlock != nil {
+		stats.ReusableCapacityBytes = uint64(cap(c.reusable)) * uint64(unsafe.Sizeof(storeio.FreeExtent{}))
+		stats.ReusableIndexBytes = uint64(len(c.freeExtentMaxima)) * 8
+		stats.RetiredIntervalIndexBytes = uint64(storeio.RetiredIntervalIndexStorageBytes(c.options.MaxRetiredExtents))
+		stats.RetiredExtentArenaBytes = uint64(storeio.RetiredExtentStorageBytes(c.options.MaxRetiredExtents))
+		stats.WriterScratchCapacityBytes = uint64(c.reusableBlock.Len()) -
+			stats.ReusableCapacityBytes - stats.ReusableIndexBytes -
+			stats.RetiredIntervalIndexBytes - stats.RetiredExtentArenaBytes
+		if c.reusableBlock.OutsideHeap() {
+			stats.WriterScratchExternalBytes = stats.WriterScratchCapacityBytes
+			stats.ReusableExternalBytes = stats.ReusableCapacityBytes
+			stats.ReusableIndexExternalBytes = stats.ReusableIndexBytes
+			stats.RetiredIntervalIndexExternalBytes = stats.RetiredIntervalIndexBytes
+			stats.RetiredExtentArenaExternalBytes = stats.RetiredExtentArenaBytes
+		}
+	}
+	if c.freeScratchBlock != nil {
+		stats.FreeScratchCapacityBytes = uint64(c.freeScratchBlock.Len())
+		if c.freeScratchBlock.OutsideHeap() {
+			stats.FreeScratchExternalBytes = stats.FreeScratchCapacityBytes
+		}
+		stats.FreeScratchLiveBytes = uint64(len(c.freeFenced)+len(c.freeImageScratch))*uint64(unsafe.Sizeof(storeio.FreeExtent{})) +
+			uint64(len(c.freeFoldRanges))*uint64(unsafe.Sizeof([2]int{})) +
+			uint64(len(c.freeFoldOrder))*uint64(unsafe.Sizeof(freeFoldSlot{}))
+	}
+	if c.materializationBlock != nil {
+		stats.MaterializationScratchBytes = uint64(c.materializationBlock.Len())
+	}
+	for _, extent := range c.reusable {
+		stats.ReusableBytes += extent.Length
+	}
+}
+
 // Stats reports configured residency, page I/O, prefetch, durability queue,
 // snapshot, and reclamation pressure without performing file I/O.
 func (c *Table) Stats() Stats {
@@ -229,16 +350,7 @@ func (c *Table) Stats() Stats {
 		current = view.generation
 	}
 	leases := c.leases.Stats(current)
-	retired := c.reclaimer.Stats()
 	overlay := c.overlay().stats()
-	tinSaves, tinSaveErrors, _ := c.tinSidecarSaveStats()
-	tinCompactions, tinCompactionErrors, _ := c.tinCompactStats()
-	concurrentPrimaryScratch := c.primaryConcurrentContexts.capacityBytes()
-	if c.primaryConcurrentStripes != nil {
-		concurrentPrimaryScratch += uint64(unsafe.Sizeof(*c.primaryConcurrentStripes))
-		concurrentPrimaryScratch += uint64(unsafe.Sizeof(c.primaryOverlayPublish))
-	}
-	syncs := c.syncCounters.Snapshot()
 	stats := Stats{
 		CacheStats: CacheStats{
 			CapacityBytes:                      cache.CapacityBytes + overlay.capacityBytes,
@@ -268,11 +380,8 @@ func (c *Table) Stats() Stats {
 			LargestReadBatch:                   cache.LargestReadBatch,
 		},
 		CommitStats: CommitStats{
-			PublishedGeneration: max(commit.PublishedGeneration, current),
-			DurableGeneration: max(
-				commit.DurableGeneration,
-				c.journalDeltaGeneration.Load(),
-			),
+			PublishedGeneration:           max(commit.PublishedGeneration, current),
+			DurableGeneration:             max(commit.DurableGeneration, c.journalDeltaGeneration.Load()),
 			CommitQueueDepth:              commit.QueuedGenerations,
 			DeviceCommits:                 commit.DeviceCommits,
 			CommittedBatches:              commit.CommittedBatches,
@@ -325,138 +434,17 @@ func (c *Table) Stats() Stats {
 		ReadBackend:                           Backend(cache.ReadBackend),
 		DirectReads:                           c.directRead,
 		DirectWrites:                          c.directWrite,
-		MaterializationStats: MaterializationStats{
-			MaterializedBatches:           commit.MaterializedBatches,
-			MaterializationJournalBytes:   commit.MaterializationJournalBytes,
-			MaterializationTargetBytes:    commit.MaterializationTargetBytes,
-			MaterializationFullWriteBytes: commit.MaterializationFullWriteBytes,
-			MaterializationBarriers:       commit.MaterializationBarriers,
-			MaterializationAttempts:       c.materializationAttempts.Load(),
-			MaterializationUpdates:        c.materializationUpdates.Load(),
-			MaterializationFallbacks:      c.materializationFallbacks.Load(),
-			MaterializationSnapshotSkips:  c.materializationSnapshotSkips.Load(),
-			MaterializationBusySkips:      c.materializationBusySkips.Load(),
-		},
-		JournalStats: JournalStats{
-			JournalGroupRecords:      c.journalGroupRecords.snapshot(),
-			JournalGroupMutations:    c.journalGroupMutations.snapshot(),
-			JournalGroupBytes:        c.journalGroupBytes.snapshot(),
-			JournalGroupSyncNS:       c.journalGroupSyncNS.snapshot(),
-			JournalStrictSyncs:       c.journalStrictSyncs.Load(),
-			JournalStrictRecords:     c.journalStrictRecords.Load(),
-			JournalStrictMutations:   c.journalStrictMutations.Load(),
-			JournalStrictBytes:       c.journalStrictBytes.Load(),
-			JournalStrictSyncNS:      c.journalStrictSyncNS.snapshot(),
-			JournalDeltaCheckpoints:  c.journalDeltaCheckpoints.Load(),
-			JournalDeltaBatchRecords: c.journalDeltaBatchRecords.snapshot(),
-			JournalDeltaBatchBytes:   c.journalDeltaBatchBytes.snapshot(),
-			JournalDeltaSyncNS:       c.journalDeltaSyncNS.snapshot(),
-		},
-		SyncStats: SyncStats{
-			DeviceDataBarrierSyncs:      syncs.DataBarriers,
-			DeviceRootSyncs:             syncs.RootSyncs,
-			MaterializationBarrierSyncs: syncs.MaterializationBarriers,
-			MaterializationRootSyncs:    syncs.MaterializationRootSyncs,
-			JournalRecordSyncs:          syncs.JournalSyncs,
-			JournalHeaderSyncs:          syncs.JournalHeaderSyncs,
-		},
-		StructuralStats: StructuralStats{
-			PrimaryLeafSplitRequired:             c.primaryLeafSplitRequired.Load(),
-			PrimaryEmptyLeaves:                   c.primaryEmptyLeaves.Load(),
-			PrimaryLeafSplits:                    c.primaryLeafSplits.Load(),
-			PrimaryEmptyReclaims:                 c.primaryEmptyReclaims.Load(),
-			PrimaryLeafMerges:                    c.primaryLeafMerges.Load(),
-			PrimaryMacroSplits:                   c.primaryMacroSplits.Load(),
-			PrimaryTabletRoutingRebuilds:         c.primaryTabletRoutingRebuilds.Load(),
-			PrimaryCatalogLeafSplits:             c.primaryCatalogLeafSplits.Load(),
-			PrimaryCatalogBranchSplits:           c.primaryCatalogBranchSplits.Load(),
-			PrimaryMacroSplitRequired:            c.primaryMacroSplitRequired.Load(),
-			PrimarySplitMaxNS:                    c.primarySplitMaxNS.Load(),
-			PrimaryEmptyReclaimMaxNS:             c.primaryEmptyReclaimMaxNS.Load(),
-			PrimaryStructuralRoutingStagedBytes:  c.primaryStructuralRoutingStaged.Load(),
-			PrimaryStructuralRoutingRetiredBytes: c.primaryStructuralRoutingRetired.Load(),
-			PrimaryMutationScratchBytes: uint64(
-				len(c.primaryLeafScratch)+len(c.primaryRootScratch),
-			) + uint64(cap(c.primaryUnifiedReplacementScratch))*
-				uint64(unsafe.Sizeof(storeio.CommonPrimaryUnifiedReplacement{})) +
-				c.primaryUnifiedBuilder.CompactPatchCapacityBytes() +
-				c.primaryNativeFoldAdditionalScratchBytes(),
-			ConcurrentPrimaryScratchBytes: concurrentPrimaryScratch,
-		},
-		ReclaimStats: func() ReclaimStats {
-			hp := c.holePunchScheduler.Metrics()
-			return ReclaimStats{
-				HolePunchRanges:        hp.Ranges,
-				HolePunchBytes:         hp.Bytes,
-				HolePunchSkippedRanges: hp.SkippedRanges,
-				HolePunchUnsupported:   hp.Unsupported,
-				HolePunchErrors:        hp.Errors,
-				RetiredExtentCapacity:  retired.Capacity,
-				PendingRetiredExtents:  retired.Pending,
-				PendingRetiredBytes:    retired.PendingBytes,
-				ReusableExtents:        uint64(len(c.reusable)),
-			}
-		}(),
-		TinStats: TinStats{
-			TinSidecarSaves:      tinSaves,
-			TinSidecarSaveErrors: tinSaveErrors,
-			TinCompactions:       tinCompactions - tinCompactionErrors,
-			TinCompactionErrors:  tinCompactionErrors,
-		},
 		SnapshotStats: SnapshotStats{
 			SnapshotCapacity:         leases.Capacity,
 			ActiveSnapshots:          leases.Active,
 			OldestSnapshotGeneration: leases.MinimumGeneration,
 		},
 	}
+	c.populateStatsOperationalLocked(&stats)
 	if leases.Active != 0 && current > leases.MinimumGeneration {
 		stats.OldestSnapshotAgeGenerations = current - leases.MinimumGeneration
 	}
-	if c.reusableBlock != nil {
-		stats.ReusableCapacityBytes =
-			uint64(cap(c.reusable)) * uint64(unsafe.Sizeof(storeio.FreeExtent{}))
-		stats.ReusableIndexBytes = uint64(len(c.freeExtentMaxima)) * 8
-		stats.RetiredIntervalIndexBytes = uint64(
-			storeio.RetiredIntervalIndexStorageBytes(
-				c.options.MaxRetiredExtents,
-			),
-		)
-		stats.RetiredExtentArenaBytes = uint64(
-			storeio.RetiredExtentStorageBytes(
-				c.options.MaxRetiredExtents,
-			),
-		)
-		stats.WriterScratchCapacityBytes = uint64(c.reusableBlock.Len()) -
-			stats.ReusableCapacityBytes - stats.ReusableIndexBytes -
-			stats.RetiredIntervalIndexBytes - stats.RetiredExtentArenaBytes
-		if c.reusableBlock.OutsideHeap() {
-			stats.WriterScratchExternalBytes = stats.WriterScratchCapacityBytes
-			stats.ReusableExternalBytes = stats.ReusableCapacityBytes
-			stats.ReusableIndexExternalBytes = stats.ReusableIndexBytes
-			stats.RetiredIntervalIndexExternalBytes =
-				stats.RetiredIntervalIndexBytes
-			stats.RetiredExtentArenaExternalBytes =
-				stats.RetiredExtentArenaBytes
-		}
-	}
-	if c.freeScratchBlock != nil {
-		stats.FreeScratchCapacityBytes = uint64(c.freeScratchBlock.Len())
-		if c.freeScratchBlock.OutsideHeap() {
-			stats.FreeScratchExternalBytes = stats.FreeScratchCapacityBytes
-		}
-		stats.FreeScratchLiveBytes =
-			uint64(len(c.freeFenced)+len(c.freeImageScratch))*
-				uint64(unsafe.Sizeof(storeio.FreeExtent{})) +
-				uint64(len(c.freeFoldRanges))*uint64(unsafe.Sizeof([2]int{})) +
-				uint64(len(c.freeFoldOrder))*uint64(unsafe.Sizeof(freeFoldSlot{}))
-	}
-	if c.materializationBlock != nil {
-		stats.MaterializationScratchBytes =
-			uint64(c.materializationBlock.Len())
-	}
-	for _, extent := range c.reusable {
-		stats.ReusableBytes += extent.Length
-	}
+	c.populateStatsMemoryLocked(&stats)
 	if state != nil {
 		stats.DocumentCount = view.documentCount
 		stats.FileEnd = state.fileEnd

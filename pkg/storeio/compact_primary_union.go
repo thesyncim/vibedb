@@ -93,10 +93,6 @@ func (u *compactPrimaryUnionView) denseOrdinal(row, varIdx int) int {
 	return u.inner.DenseOrdinal(row, varIdx)
 }
 
-func (kv *unionKVView) rowRange(row int) (start, count int, ok bool) {
-	return kv.inner.RowRange(row)
-}
-
 func (v *CompactPrimaryStripeView) appendValueUnion(dst []byte, shape, ordinal int) ([]byte, bool) {
 	u, ok := v.unionShapeEntry(shape)
 	if !ok {

@@ -105,6 +105,205 @@ type plannedPartitionRow struct {
 	newDoc []byte
 }
 
+type partitionMovePlan struct {
+	inPlace       map[string][]plannedPartitionRow
+	movedOut      map[string][]plannedPartitionRow
+	movedIn       map[string][]plannedPartitionRow
+	srcOrder      []string
+	dstOrder      []string
+	returningDocs [][]byte
+	srcSeen       bytemap.Set
+	dstSeen       bytemap.Set
+	totalAffected int64
+}
+
+func recordUniqueName(seen *bytemap.Set, order *[]string, name string) {
+	if seen.AddString(name) {
+		*order = append(*order, name)
+	}
+}
+
+func (c *conn) planPartitionedMovement(ctx context.Context, t *tx, origTree *sqlast.Statement, parentName string, pm *tablePartitionMeta, matched []string, args []any, hasLimit bool, remaining int64, wantReturning bool) (*partitionMovePlan, error) {
+	plan := &partitionMovePlan{
+		inPlace:  make(map[string][]plannedPartitionRow),
+		movedOut: make(map[string][]plannedPartitionRow),
+		movedIn:  make(map[string][]plannedPartitionRow),
+	}
+	var keyScratch, oldBuf []byte
+
+	for _, srcName := range matched {
+		if hasLimit && remaining <= 0 {
+			break
+		}
+		childDML, perr := prepareChildChangeDML(origTree, srcName, hasLimit, remaining)
+		if perr != nil {
+			return plan, perr
+		}
+		srcState, ok := t.tables.find(srcName)
+		if !ok {
+			return plan, fmt.Errorf("%w: %q", ErrTableNotFound, srcName)
+		}
+		var work txDMLWork
+		uRows := &work.change.rows
+		if err := c.beginUpdateRows(uRows, childDML, args, srcState.incarnation, srcState.schema, &srcState.validationTape, srcState.limits); err != nil {
+			work.change.end()
+			return plan, err
+		}
+		var keys []string
+		var kerr error
+		if join := childDML.JoinFilter(); join != nil {
+			m := txStatement{
+				statement: childDML,
+				tableName: srcName,
+				state:     srcState,
+				limits:    srcState.limits,
+				work:      &work,
+			}
+			if kerr = t.readJoinTargets(ctx, &m, join, args, nil); kerr == nil {
+				keys = work.change.joined.keys
+				if hasLimit && int64(len(keys)) > remaining {
+					keys = keys[:remaining]
+				}
+			}
+		} else {
+			keys, kerr = c.matchingKeysTransaction(ctx, t, childDML, args, srcState, len(uRows.document))
+		}
+		if kerr != nil {
+			work.change.end()
+			return plan, kerr
+		}
+		if len(keys) == 0 {
+			work.change.end()
+			continue
+		}
+		// Copy keys before the next child overwrites c.matchKeys.
+		ownedKeys := slices.Clone(keys)
+		if hasLimit {
+			remaining -= int64(len(ownedKeys))
+			if remaining < 0 {
+				remaining = 0
+			}
+		}
+		for rowIdx, k := range ownedKeys {
+			var found bool
+			var gerr error
+			oldBuf, found, gerr = srcState.appendRaw(oldBuf[:0], k)
+			if gerr != nil {
+				work.change.end()
+				return plan, gerr
+			}
+			if !found {
+				work.change.end()
+				return plan, ErrTransactionConflict
+			}
+			newKey, newDoc, uerr := uRows.UpdateRow(ctx, rowIdx, byteview.Bytes(k), oldBuf)
+			if uerr != nil {
+				work.change.end()
+				return plan, uerr
+			}
+			kNum, kStr, kIsNum, pkErr := extractDocPartitionKey(newDoc, pm, &keyScratch)
+			if pkErr != nil {
+				work.change.end()
+				return plan, pkErr
+			}
+			dstName, _, covered := pm.findForKey(kNum, kStr, kIsNum)
+			if !covered {
+				work.change.end()
+				return plan, newPartitionError("23514", ErrCheckViolation,
+					"vibedb: new row for relation %q violates partition constraint: no partition covers key %q",
+					parentName, kStr)
+			}
+			rec := plannedPartitionRow{
+				oldKey: []byte(k),
+				oldDoc: bytes.Clone(oldBuf),
+				newKey: bytes.Clone(newKey),
+				newDoc: bytes.Clone(newDoc),
+			}
+			recordUniqueName(&plan.srcSeen, &plan.srcOrder, srcName)
+			if dstName == srcName {
+				plan.inPlace[srcName] = append(plan.inPlace[srcName], rec)
+			} else {
+				plan.movedOut[srcName] = append(plan.movedOut[srcName], rec)
+				plan.movedIn[dstName] = append(plan.movedIn[dstName], rec)
+				recordUniqueName(&plan.dstSeen, &plan.dstOrder, dstName)
+			}
+			if wantReturning {
+				plan.returningDocs = append(plan.returningDocs, rec.newDoc)
+			}
+			plan.totalAffected++
+		}
+		work.change.end()
+	}
+	return plan, nil
+}
+
+func (c *conn) applyPartitionedMovementSources(ctx context.Context, t *tx, plan *partitionMovePlan, changes *tableaccess.Changes) error {
+	for _, srcName := range plan.srcOrder {
+		srcState, ok := t.tables.find(srcName)
+		if !ok {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, srcName)
+		}
+		changes.Reset()
+		for _, rec := range plan.movedOut[srcName] {
+			changes.Delete(rec.oldKey, rec.oldDoc)
+		}
+		for _, rec := range plan.inPlace[srcName] {
+			changes.Update(rec.oldKey, rec.oldDoc, rec.newKey, rec.newDoc)
+		}
+		if changes.Len() == 0 {
+			continue
+		}
+		srcAccess := srcState.accessFor(t)
+		_, aerr := srcAccess.Apply(ctx, changes)
+		srcAccess.trim()
+		if aerr != nil {
+			return aerr
+		}
+	}
+	return nil
+}
+
+func (c *conn) applyPartitionedMovementTargets(ctx context.Context, t *tx, plan *partitionMovePlan, changes *tableaccess.Changes) error {
+	var dstKeyBuf []byte
+	env := c.exprEnv()
+	for _, dstName := range plan.dstOrder {
+		dstState, ok := t.tables.find(dstName)
+		if !ok {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, dstName)
+		}
+		changes.Reset()
+		dstKeyBuf = dstKeyBuf[:0]
+		dstMeta := dstState.incarnation.meta
+		for _, rec := range plan.movedIn[dstName] {
+			if err := validateDocument(dstState.schema, rec.newDoc, dstState.limits.MaxDocumentBytes, &dstState.validationTape); err != nil {
+				return err
+			}
+			if err := dstMeta.validateRowChecks(rec.newDoc, true, env); err != nil {
+				return err
+			}
+			var kerr error
+			start := len(dstKeyBuf)
+			dstKeyBuf, kerr = appendPrimaryKey(
+				dstKeyBuf, rec.newDoc,
+				dstMeta.PrimaryKey, dstState.primary,
+				dstMeta.PrimaryKeys, dstState.incarnation.primaries,
+				dstState.limits.MaxKeyBytes,
+			)
+			if kerr != nil {
+				return kerr
+			}
+			changes.Insert(dstKeyBuf[start:len(dstKeyBuf):len(dstKeyBuf)], rec.newDoc)
+		}
+		dstAccess := dstState.accessFor(t)
+		_, aerr := dstAccess.Apply(ctx, changes)
+		dstAccess.trim()
+		if aerr != nil {
+			return aerr
+		}
+	}
+	return nil
+}
+
 // execPartitionedUpdateWithMovement executes a key-modifying UPDATE across
 // child partitions in two phases under an internal savepoint:
 //  1. Read matching rows across pruned children (honoring global LIMIT),
@@ -141,135 +340,11 @@ func (c *conn) execPartitionedUpdateWithMovement(
 		return rollback(err)
 	}
 
-	var (
-		totalAffected int64
-		keyScratch    []byte
-		oldBuf        []byte
-		inPlace       = make(map[string][]plannedPartitionRow)
-		movedOut      = make(map[string][]plannedPartitionRow)
-		movedIn       = make(map[string][]plannedPartitionRow)
-		srcOrder      []string
-		srcSeen       bytemap.Set
-		dstOrder      []string
-		dstSeen       bytemap.Set
-		returningDocs [][]byte
-	)
-	recordSrc := func(name string) {
-		if srcSeen.AddString(name) {
-			srcOrder = append(srcOrder, name)
-		}
+	plan, err := c.planPartitionedMovement(ctx, t, origTree, parentName, pm, matched, args, hasLimit, remaining, returning != nil)
+	if err != nil {
+		return rollback(err)
 	}
-	recordDst := func(name string) {
-		if dstSeen.AddString(name) {
-			dstOrder = append(dstOrder, name)
-		}
-	}
-
-	for _, srcName := range matched {
-		if hasLimit && remaining <= 0 {
-			break
-		}
-		childDML, perr := prepareChildChangeDML(origTree, srcName, hasLimit, remaining)
-		if perr != nil {
-			return rollback(perr)
-		}
-		srcState, ok := t.tables.find(srcName)
-		if !ok {
-			return rollback(fmt.Errorf("%w: %q", ErrTableNotFound, srcName))
-		}
-		var work txDMLWork
-		uRows := &work.change.rows
-		if err := c.beginUpdateRows(uRows, childDML, args, srcState.incarnation, srcState.schema, &srcState.validationTape, srcState.limits); err != nil {
-			work.change.end()
-			return rollback(err)
-		}
-		var keys []string
-		var kerr error
-		if join := childDML.JoinFilter(); join != nil {
-			m := txStatement{
-				statement: childDML,
-				tableName: srcName,
-				state:     srcState,
-				limits:    srcState.limits,
-				work:      &work,
-			}
-			if kerr = t.readJoinTargets(ctx, &m, join, args, nil); kerr == nil {
-				keys = work.change.joined.keys
-				if hasLimit && int64(len(keys)) > remaining {
-					keys = keys[:remaining]
-				}
-			}
-		} else {
-			keys, kerr = c.matchingKeysTransaction(ctx, t, childDML, args, srcState, len(uRows.document))
-		}
-		if kerr != nil {
-			work.change.end()
-			return rollback(kerr)
-		}
-		if len(keys) == 0 {
-			work.change.end()
-			continue
-		}
-		// Copy keys before the next child overwrites c.matchKeys.
-		ownedKeys := slices.Clone(keys)
-		if hasLimit {
-			remaining -= int64(len(ownedKeys))
-			if remaining < 0 {
-				remaining = 0
-			}
-		}
-		for rowIdx, k := range ownedKeys {
-			var found bool
-			var gerr error
-			oldBuf, found, gerr = srcState.appendRaw(oldBuf[:0], k)
-			if gerr != nil {
-				work.change.end()
-				return rollback(gerr)
-			}
-			if !found {
-				work.change.end()
-				return rollback(ErrTransactionConflict)
-			}
-			newKey, newDoc, uerr := uRows.UpdateRow(ctx, rowIdx, byteview.Bytes(k), oldBuf)
-			if uerr != nil {
-				work.change.end()
-				return rollback(uerr)
-			}
-			kNum, kStr, kIsNum, pkErr := extractDocPartitionKey(newDoc, pm, &keyScratch)
-			if pkErr != nil {
-				work.change.end()
-				return rollback(pkErr)
-			}
-			dstName, _, covered := pm.findForKey(kNum, kStr, kIsNum)
-			if !covered {
-				work.change.end()
-				return rollback(newPartitionError("23514", ErrCheckViolation,
-					"vibedb: new row for relation %q violates partition constraint: no partition covers key %q",
-					parentName, kStr))
-			}
-			rec := plannedPartitionRow{
-				oldKey: []byte(k),
-				oldDoc: bytes.Clone(oldBuf),
-				newKey: bytes.Clone(newKey),
-				newDoc: bytes.Clone(newDoc),
-			}
-			recordSrc(srcName)
-			if dstName == srcName {
-				inPlace[srcName] = append(inPlace[srcName], rec)
-			} else {
-				movedOut[srcName] = append(movedOut[srcName], rec)
-				movedIn[dstName] = append(movedIn[dstName], rec)
-				recordDst(dstName)
-			}
-			if returning != nil {
-				returningDocs = append(returningDocs, rec.newDoc)
-			}
-			totalAffected++
-		}
-		work.change.end()
-	}
-
-	if totalAffected == 0 {
+	if plan.totalAffected == 0 {
 		if err := t.releaseSavepoint(spName); err != nil {
 			return true, nil, err
 		}
@@ -279,7 +354,7 @@ func (c *conn) execPartitionedUpdateWithMovement(
 	// Ensure any destination partitions not in matched are loaded in this tx
 	// before any writes occur.
 	var dstDeps []physicalDependency
-	for _, dstName := range dstOrder {
+	for _, dstName := range plan.dstOrder {
 		if t.tables.get(dstName) == nil {
 			dstDeps = append(dstDeps, physicalDependency{name: dstName})
 		}
@@ -290,68 +365,12 @@ func (c *conn) execPartitionedUpdateWithMovement(
 		}
 	}
 
-	// Phase 2: apply deletes of moved-out rows and in-place updates on sources.
 	var changes tableaccess.Changes
-	for _, srcName := range srcOrder {
-		srcState, ok := t.tables.find(srcName)
-		if !ok {
-			return rollback(fmt.Errorf("%w: %q", ErrTableNotFound, srcName))
-		}
-		changes.Reset()
-		for _, rec := range movedOut[srcName] {
-			changes.Delete(rec.oldKey, rec.oldDoc)
-		}
-		for _, rec := range inPlace[srcName] {
-			changes.Update(rec.oldKey, rec.oldDoc, rec.newKey, rec.newDoc)
-		}
-		if changes.Len() == 0 {
-			continue
-		}
-		srcAccess := srcState.accessFor(t)
-		_, aerr := srcAccess.Apply(ctx, &changes)
-		srcAccess.trim()
-		if aerr != nil {
-			return rollback(aerr)
-		}
+	if err := c.applyPartitionedMovementSources(ctx, t, plan, &changes); err != nil {
+		return rollback(err)
 	}
-
-	// Phase 3: validate and insert moved-in rows into target child partitions.
-	var dstKeyBuf []byte
-	env := c.exprEnv()
-	for _, dstName := range dstOrder {
-		dstState, ok := t.tables.find(dstName)
-		if !ok {
-			return rollback(fmt.Errorf("%w: %q", ErrTableNotFound, dstName))
-		}
-		changes.Reset()
-		dstKeyBuf = dstKeyBuf[:0]
-		dstMeta := dstState.incarnation.meta
-		for _, rec := range movedIn[dstName] {
-			if err := validateDocument(dstState.schema, rec.newDoc, dstState.limits.MaxDocumentBytes, &dstState.validationTape); err != nil {
-				return rollback(err)
-			}
-			if err := dstMeta.validateRowChecks(rec.newDoc, true, env); err != nil {
-				return rollback(err)
-			}
-			var kerr error
-			start := len(dstKeyBuf)
-			dstKeyBuf, kerr = appendPrimaryKey(
-				dstKeyBuf, rec.newDoc,
-				dstMeta.PrimaryKey, dstState.primary,
-				dstMeta.PrimaryKeys, dstState.incarnation.primaries,
-				dstState.limits.MaxKeyBytes,
-			)
-			if kerr != nil {
-				return rollback(kerr)
-			}
-			changes.Insert(dstKeyBuf[start:len(dstKeyBuf):len(dstKeyBuf)], rec.newDoc)
-		}
-		dstAccess := dstState.accessFor(t)
-		_, aerr := dstAccess.Apply(ctx, &changes)
-		dstAccess.trim()
-		if aerr != nil {
-			return rollback(aerr)
-		}
+	if err := c.applyPartitionedMovementTargets(ctx, t, plan, &changes); err != nil {
+		return rollback(err)
 	}
 
 	if err := t.releaseSavepoint(spName); err != nil {
@@ -359,7 +378,7 @@ func (c *conn) execPartitionedUpdateWithMovement(
 	}
 	if returning != nil && returned != nil {
 		c.pointDocs.Reset()
-		for _, doc := range returningDocs {
+		for _, doc := range plan.returningDocs {
 			if _, err := c.pointDocs.Append(doc); err != nil {
 				return true, nil, err
 			}
@@ -370,5 +389,5 @@ func (c *conn) execPartitionedUpdateWithMovement(
 		}
 		*returned = cur
 	}
-	return true, result{affected: totalAffected}, nil
+	return true, result{affected: plan.totalAffected}, nil
 }

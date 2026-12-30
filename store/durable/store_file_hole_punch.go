@@ -25,10 +25,6 @@ func (c *Table) rewindHolePunchReusable(offset uint64) {
 	c.holePunchScheduler.RewindReusable(offset)
 }
 
-func (c *Table) holePunchInBackoff() bool {
-	return c != nil && c.holePunchScheduler.InBackoff()
-}
-
 // punchNewPhysicalGenerationLocked grants exactly one bounded scheduler pass
 // to each newly authoritative physical generation.
 func (c *Table) punchNewPhysicalGenerationLocked(generation uint64) error {

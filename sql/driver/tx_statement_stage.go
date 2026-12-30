@@ -55,15 +55,6 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 	return t.stageKnown(state, key, document, remove, existed)
 }
 
-func (t *tx) resolveStagedMutations(
-	state *txTable,
-	staged []stagedTxMutation,
-) error {
-	return t.resolveStagedMutationsContext(
-		backgroundContext, state, staged,
-	)
-}
-
 func (t *tx) resolveStagedMutationsContext(
 	ctx context.Context,
 	state *txTable,

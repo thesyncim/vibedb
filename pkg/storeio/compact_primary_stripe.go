@@ -319,10 +319,6 @@ func openCompactPrimaryStripePayloadWithDict(
 	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, false, dict)
 }
 
-func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool) (CompactPrimaryStripeView, error) {
-	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, checked, nil)
-}
-
 func copyPrimaryLeafStripeView(dst *CompactPrimaryStripeView, pv *primaryleaf.CompactPrimaryStripeView, dict *TableDict) {
 	k := pv.KeyStream()
 	sv := pv.Stamps()
@@ -626,11 +622,6 @@ func (v *CompactPrimaryStripeView) frontLowerBound(key []byte) (int, bool) {
 	return v.frontLowerBoundFast(key, nil)
 }
 
-func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {
-	k := v.cpKeyIndex()
-	return k.FindRestartKey(key)
-}
-
 func (v *CompactPrimaryStripeView) cpKeyIndex() compactprimary.KeyIndex {
 	return compactprimary.KeyIndex{
 		Key:  v.key.toCodec(),
@@ -661,13 +652,4 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 		cpScratch = &sc.lookup
 	}
 	return k.FrontLowerBoundFast(key, cpScratch)
-}
-
-func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPointScratch) (rank int, found bool, handled bool) {
-	k := v.cpKeyIndex()
-	var cpScratch *compactprimary.PointLookupScratch
-	if sc != nil {
-		cpScratch = &sc.lookup
-	}
-	return k.FindAlphabetKeyFast(key, cpScratch)
 }

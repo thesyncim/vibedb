@@ -169,11 +169,3 @@ func (v *ALPView) FilterALPFloat64RangeInto(dst []uint32, lo, hi float64, loIncl
 func (v *ALPView) CountALPFloat64Range(lo, hi float64, loIncl, hiIncl bool) (int, error) {
 	return v.inner.CountALPFloat64Range(lo, hi, loIncl, hiIncl)
 }
-
-func formatCanonicalDecimal(dst []byte, mant int64, scale uint8) []byte {
-	return alp.FormatCanonicalDecimal(dst, mant, scale)
-}
-
-func alpCountRangeInt64SIMD(src []int64, loU, span uint64) int {
-	return alp.CountRangeInt64(src, loU, span)
-}

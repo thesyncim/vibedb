@@ -253,10 +253,6 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	return cache.execOnIndexWithRows(idx, plan, raPtr, rows), true, nil
 }
 
-func (cache *complexDBCache) execOnIndex(idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs) *complexRouterRows {
-	return cache.execOnIndexWithRows(idx, plan, ra, nil)
-}
-
 func (cache *complexDBCache) execOnIndexWithRows(idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs, rows *complexRouterRows) *complexRouterRows {
 	if rows == nil {
 		rows = cache.acquireRowSlot()

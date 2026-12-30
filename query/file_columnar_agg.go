@@ -175,7 +175,7 @@ func (p *plan) accumulateColumnarSingleRowBatch(
 	sc *fileColumnarScratch, b *columnbatch.Batch, aggs []columnarAggState,
 	where *compiledPredicate, pred *columnarPredScratch, sel []uint16,
 ) error {
-	if where != nil && sel == nil && tryAccumulateColumnarFilterAggI64(p, sc, b, aggs) {
+	if where != nil && sel == nil && tryAccumulateColumnarBatchJIT(p, sc, b, aggs) {
 		return nil
 	}
 	sel, active, err := where.filterColumnar(b, sc.valToBatch, sel, pred)

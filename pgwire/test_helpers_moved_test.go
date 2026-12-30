@@ -2,11 +2,12 @@ package pgwire
 
 import (
 	_ "embed"
+
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/pgcopy"
+	"github.com/thesyncim/vibekit/pgproto"
 	"github.com/thesyncim/vibekit/pgstat"
-	"slices"
 )
 
 // classify reports what kind of statement src is, from its leading keyword.
@@ -54,30 +55,6 @@ func (h *notifyHub) publish(pid int32, channel, payload string) int {
 	}
 	return delivered
 }
-
-func bindParameter(
-	raw []byte,
-	format int16,
-	oid int32,
-	role sqldriver.ParamKind,
-	inferred sqldriver.ParamType,
-	slot *boundValueSlot,
-	decodeStore *[]byte,
-) (any, error) {
-	return bindParameterWithJSONContainer(raw, format, oid, role, inferred, false, slot, decodeStore)
-}
-
-func (w *writer) commandCompleteBytes(tag []byte) {
-	w.begin(msgCommandComplete)
-	if w.err == nil {
-		n := len(w.out)
-		w.out = slices.Grow(w.out, len(tag)+1)[:n+len(tag)+1]
-		copy(w.out[n:], tag)
-		w.out[n+len(tag)] = 0
-	}
-	w.end()
-}
-
 func swarFindAny4(src []byte, a, b, c, d byte) int {
 	return pgcopy.FindAny4(src, a, b, c, d)
 }
@@ -136,4 +113,22 @@ func buildVirtualCatalogRows(
 	views []sqldriver.ViewInfo,
 ) ([]column, fixedRows) {
 	return buildVirtualCatalogRowsWithMeta(tableName, database, user, tables, views, nil)
+}
+
+func buildVirtualCatalogRowsWithMeta(
+	tableName, database, user string,
+	tables []sqldriver.TableInfo,
+	views []sqldriver.ViewInfo,
+	meta *catalogMetadataSnapshot,
+) ([]column, fixedRows) {
+	cols, b := buildVirtualCatalogTableWithMeta(tableName, database, user, tables, views, meta)
+	return cols, b.materialize()
+}
+
+func parseFusedInt64Param(raw []byte, format int16, declaredOID int32) (int64, bool) {
+	return pgproto.ParseFusedInt64Param(raw, format, declaredOID)
+}
+
+func isNullAt(nulls []byte, row int) bool {
+	return len(nulls) != 0 && (nulls[row>>3]>>(uint(row)&7))&1 != 0
 }

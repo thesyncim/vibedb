@@ -3,11 +3,12 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
+	"errors"
 	"fmt"
+
 	ast "github.com/thesyncim/vibedb-ext/sql"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // truncateTableStorageLockedContext is the storage cutover seam for TRUNCATE.
@@ -34,30 +35,6 @@ func (d *database) truncateTableStorageLockedContext(
 	d.sidecarsOnTruncateTableLocked(name, d.tables.get(name))
 	return nil
 }
-
-func expandNamedValuesForOrder(args []sqldriver.NamedValue, order []int, expectedInputs int) ([]sqldriver.NamedValue, error) {
-	if len(args) != expectedInputs {
-		return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", expectedInputs, len(args))
-	}
-	if len(order) == 0 {
-		return args, nil
-	}
-	if err := validateOrderedNamedArgs(args); err != nil {
-		return nil, err
-	}
-	expanded := make([]sqldriver.NamedValue, len(order))
-	for i, paramNum := range order {
-		if paramNum < 1 || paramNum > len(args) {
-			return nil, fmt.Errorf("vibedb: parameter $%d out of range for %d arguments", paramNum, len(args))
-		}
-		expanded[i] = sqldriver.NamedValue{
-			Ordinal: i + 1,
-			Value:   normalizeDriverParamValue(args[paramNum-1].Value),
-		}
-	}
-	return expanded, nil
-}
-
 func (m *tableMeta) fireAfterTriggers(doc []byte, update bool, emit triggerEmitter) error {
 	event := ast.TriggerInsert
 	if update {
@@ -93,20 +70,6 @@ func (d *database) dropTableLockedContext(
 ) (sqldriver.Result, error) {
 	return d.dropTableLockedContextJob(ctx, statement, 0)
 }
-
-func validateStagedUniqueIndexesAgainstSnapshot(
-	ctx context.Context,
-	state *txTable,
-	indexes []indexMeta,
-	snap *durable.Snapshot,
-	postimages []seedDocument,
-	affectedKeys []string,
-) error {
-	return validateUnbackedUniqueIndexesAgainstSnapshot(
-		ctx, state.incarnation, state.limits.MaxKeyBytes, indexes, snap, postimages, affectedKeys,
-	)
-}
-
 func (r *sidecarRegistry[E]) tableEntriesLocked(table string) sidecarEntrySlice[E] {
 	if snap := r.snap.Load(); snap != nil {
 		return snap.tableEntries(table)
@@ -128,18 +91,6 @@ func (d *database) createTableLocked(statement *query.DMLStatement) (sqldriver.R
 func sqlLiteralForCTEValue(v sqldriver.Value) string {
 	return sqlLiteralForCTEValueTyped(v, sqlast.TimestampTypeNone)
 }
-
-func encodeFlatInsertDocument(
-	ordinals []uint32,
-	keyJSONBytes uint64,
-	insert *sqlast.InsertStmt,
-	row *sqlast.InsertRow,
-	args []any,
-	maxDocumentBytes int,
-) ([]byte, error) {
-	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false, nil)
-}
-
 func flatScalarEncodedCapacity(value any, limit uint64) (uint64, error) {
 	return flatScalarEncodedCapacityWithRaw(value, limit, false)
 }
@@ -193,4 +144,40 @@ func joinTableNames(statement *sqlast.SelectStmt) []string {
 		names[i] = dependencies[i].name
 	}
 	return names
+}
+
+func appendPrimaryScalarKey(dst []byte, value any) ([]byte, error) {
+	key, matchable, err := appendBoundedPrimaryScalarKey(
+		dst, value, int(^uint(0)>>1))
+	if err != nil {
+		return dst, err
+	}
+	if !matchable {
+		return dst, errors.New("primary key exceeds the platform size bound")
+	}
+	return key, nil
+}
+
+func (t *tx) resolveStagedMutations(
+	state *txTable,
+	staged []stagedTxMutation,
+) error {
+	return t.resolveStagedMutationsContext(
+		backgroundContext, state, staged,
+	)
+}
+
+func (d *database) createTableLockedContext(
+	ctx context.Context,
+	statement *query.DMLStatement,
+) (sqldriver.Result, error) {
+	return d.createTableLockedContextJob(ctx, statement, 0)
+}
+
+func encodeMergeSourceRowJSON(cols []string, row []sqldriver.Value) ([]byte, error) {
+	return appendMergeSourceRowJSON(make([]byte, 0, 128), cols, row)
+}
+
+func (cache *complexDBCache) execOnIndex(idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs) *complexRouterRows {
+	return cache.execOnIndexWithRows(idx, plan, ra, nil)
 }
