@@ -2,8 +2,6 @@ package query
 
 import (
 	"errors"
-	"fmt"
-	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -172,119 +170,6 @@ func addJoinCol(cols *[]int, colIdx int) int {
 	pos := len(cs)
 	*cols = append(cs, colIdx)
 	return pos
-}
-
-// CompressedDictHashJoin performs an Inner, Semi, or Anti equi-JOIN between a
-// build snapshot and a probe snapshot directly on EncDict/EncRLE/EncConst codes
-// using BuildEncodedDictCodeMap + JoinEncodedDictStripes (zero string
-// decompression, deterministic CanonicalHash64). Probe blocks disjoint from
-// probePreds are skipped via WSK1/VTT1 before reading overflow pages.
-func CompressedDictHashJoin(
-	buildSnap *durable.Snapshot,
-	buildCol int,
-	probeSnap *durable.Snapshot,
-	probeCol int,
-	mode columnbatch.JoinMode,
-	probePreds []CompressedPredicate,
-	sc *CompressedExecScratch,
-) (matches uint64, stats CompressedExecStats, err error) {
-	if buildSnap == nil || probeSnap == nil {
-		return 0, stats, durable.ErrClosed
-	}
-	if sc == nil {
-		sc = &CompressedExecScratch{}
-		defer sc.Release()
-	}
-
-	// Capture build-side stripes in one reusable arena (zero per-stripe clones).
-	var offBuf [16][2]int
-	buildOffs := offBuf[:0]
-	buildArena := sc.join.dimArena[:0]
-	if err = buildSnap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		s, merr := v.MaterializeStripeInto(sc.dimStripe)
-		if merr != nil {
-			return merr
-		}
-		if v.HasStripeOverflow() {
-			sc.dimStripe = s
-		}
-		start := len(buildArena)
-		buildArena = append(buildArena, s...)
-		buildOffs = append(buildOffs, [2]int{start, len(buildArena)})
-		return nil
-	}); err != nil {
-		sc.join.dimArena = buildArena
-		return 0, stats, err
-	}
-	sc.join.dimArena = buildArena
-	if len(buildOffs) == 0 {
-		return 0, stats, nil
-	}
-
-	err = probeSnap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		pStripe, skip, merr := recordAndMaterializeBlock(&stats, sc, v, probePreds)
-		if merr != nil || skip {
-			return merr
-		}
-		sel, hasSel, residual, _, merr := evalStripePreds(pStripe, v.Rows(), probePreds, sc)
-		if merr != nil {
-			return merr
-		}
-		if len(residual) > 0 {
-			return fmt.Errorf("vibedb: compressed dict join residual predicates unsupported")
-		}
-		if hasSel && len(sel) == 0 {
-			return nil
-		}
-
-		for _, bo := range buildOffs {
-			bStripe := buildArena[bo[0]:bo[1]:bo[1]]
-			ok, merr := columnbatch.BuildEncodedDictCodeMap(bStripe, buildCol, pStripe, probeCol, &sc.codeMap, &sc.opScratch)
-			if merr != nil {
-				return merr
-			}
-			if !ok {
-				return fmt.Errorf("vibedb: compressed dict join requires EncDict/EncRLE/EncConst columns on both sides")
-			}
-			var pairs []columnbatch.JoinPair
-			if hasSel && mode == columnbatch.JoinInner {
-				pairs, ok, merr = columnbatch.ProbeEncodedDictSelected(bStripe, buildCol, pStripe, probeCol, sel, &sc.codeMap, sc.joinPairs, &sc.opScratch)
-				if merr != nil {
-					return merr
-				}
-				if !ok {
-					return fmt.Errorf("vibedb: ProbeEncodedDictSelected declined column")
-				}
-				sc.joinPairs = pairs
-				matches += uint64(len(pairs))
-				stats.RowsMatched += uint64(len(pairs))
-				continue
-			}
-			pairs, ok, merr = columnbatch.JoinEncodedDictStripes(bStripe, buildCol, pStripe, probeCol, mode, &sc.codeMap, sc.joinPairs, &sc.opScratch)
-			if merr != nil {
-				return merr
-			}
-			if !ok {
-				return fmt.Errorf("vibedb: JoinEncodedDictStripes declined column")
-			}
-			sc.joinPairs = pairs
-			if !hasSel {
-				matches += uint64(len(pairs))
-				stats.RowsMatched += uint64(len(pairs))
-				continue
-			}
-			// Intersect matched probe rows with compressed predicate selection (both sorted/ordered).
-			for i := range pairs {
-				pr := pairs[i].ProbeRow
-				if _, found := slices.BinarySearch(sel, pr); found {
-					matches++
-					stats.RowsMatched++
-				}
-			}
-		}
-		return nil
-	})
-	return matches, stats, err
 }
 
 // CompressedJoinAggKind identifies an aggregate computed inside CompressedDictEquiJoinInto.

@@ -311,24 +311,28 @@ func TestCompressedExecDifferentialAndZeroAllocSkip(t *testing.T) {
 		t.Fatalf("ILIKE count got=%d want=%d", gotILike, refILikeCount)
 	}
 
-	// 3. Differential: CompressedDictHashJoin (Inner, Semi, Anti).
-	gotInner, _, err := CompressedDictHashJoin(&dimSnap, 0, &logSnap, 3, columnbatch.JoinInner, nil, &sc)
-	if err != nil {
-		t.Fatalf("CompressedDictHashJoin Inner: %v", err)
+	// 3. Differential: CompressedDictEquiJoinInto (Inner) + whole-relation Semi/Anti oracle.
+	var jExec Exec
+	joinCur, handled, err := CompressedDictEquiJoinInto(&jExec, CompressedJoinSpec{
+		FactSnaps: []*durable.Snapshot{&logSnap},
+		FactCol:   3,
+		DimSnaps:  []*durable.Snapshot{&dimSnap},
+		DimCol:    0,
+		Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+	})
+	if err != nil || !handled {
+		t.Fatalf("CompressedDictEquiJoinInto Inner: handled=%v err=%v", handled, err)
 	}
-	if gotInner != refJoinInner {
+	if !joinCur.Next() {
+		t.Fatalf("join cursor empty")
+	}
+	gotInner, _ := jExec.Result.Columns[0].Cells[0].Int64()
+	if uint64(gotInner) != refJoinInner {
 		t.Fatalf("join inner got=%d want=%d", gotInner, refJoinInner)
 	}
-	gotSemi, _, err := CompressedDictHashJoin(&dimSnap, 0, &logSnap, 3, columnbatch.JoinSemi, nil, &sc)
-	if err != nil {
-		t.Fatalf("CompressedDictHashJoin Semi: %v", err)
-	}
+	gotSemi, gotAnti := evalWholeRelationSemiAnti(t, &dimSnap, 0, &logSnap, 3, &sc)
 	if gotSemi != refJoinSemi {
 		t.Fatalf("join semi got=%d want=%d", gotSemi, refJoinSemi)
-	}
-	gotAnti, _, err := CompressedDictHashJoin(&dimSnap, 0, &logSnap, 3, columnbatch.JoinAnti, nil, &sc)
-	if err != nil {
-		t.Fatalf("CompressedDictHashJoin Anti: %v", err)
 	}
 	if gotAnti != refJoinAnti {
 		t.Fatalf("join anti got=%d want=%d", gotAnti, refJoinAnti)
@@ -487,15 +491,23 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 
 	// 2. Compressed DictHash inner join across all 262,144 rows.
 	var joinMatches uint64
+	var jExec Exec
 	t1 := time.Now()
 	for it := 0; it < iters; it++ {
 		joinMatches = 0
-		for i := range partSnaps {
-			m, _, err := CompressedDictHashJoin(&dimSnap, 0, partSnaps[i], 3, columnbatch.JoinInner, nil, &sc)
-			if err != nil {
-				t.Fatalf("join bench: %v", err)
-			}
-			joinMatches += m
+		cur, handled, err := CompressedDictEquiJoinInto(&jExec, CompressedJoinSpec{
+			FactSnaps: partSnaps,
+			FactCol:   3,
+			DimSnaps:  []*durable.Snapshot{&dimSnap},
+			DimCol:    0,
+			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+		})
+		if err != nil || !handled {
+			t.Fatalf("join bench: handled=%v err=%v", handled, err)
+		}
+		if cur.Next() {
+			v, _ := jExec.Result.Columns[0].Cells[0].Int64()
+			joinMatches = uint64(v)
 		}
 	}
 	joinDur := time.Since(t1) / iters

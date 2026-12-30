@@ -47,16 +47,22 @@ type CompressedPredicate struct {
 // CompressedExecStats reports block-skip and row-selectivity counters for a
 // compressed-domain query execution.
 type CompressedExecStats struct {
-	BlocksTotal         int
-	BlocksSkippedMinMax int
-	BlocksSkippedVTT1   int
-	BlocksScanned       int
-	OverflowBlocksRead  int
-	InlineBlocksRead    int
-	RowsTotal           uint64
-	RowsSkipped         uint64
-	RowsScanned         uint64
-	RowsMatched         uint64
+	BlocksTotal           int
+	BlocksSkippedMinMax   int
+	BlocksSkippedVTT1     int
+	BlocksScanned         int
+	OverflowBlocksRead    int
+	InlineBlocksRead      int
+	RowsTotal             uint64
+	RowsSkipped           uint64
+	RowsScanned           uint64
+	RowsMatched           uint64
+	StripeValidations     uint64
+	StripeValidationBytes uint64
+	JITHits               uint64
+	JITDeclines           uint64
+	JoinFreqFastPath      uint64
+	JoinPairsEmitted      uint64
 }
 
 // ColumnarCompressedStats returns the block-skip and row-selectivity counters
@@ -79,6 +85,12 @@ func (dst *CompressedExecStats) add(src CompressedExecStats) {
 	dst.RowsSkipped += src.RowsSkipped
 	dst.RowsScanned += src.RowsScanned
 	dst.RowsMatched += src.RowsMatched
+	dst.StripeValidations += src.StripeValidations
+	dst.StripeValidationBytes += src.StripeValidationBytes
+	dst.JITHits += src.JITHits
+	dst.JITDeclines += src.JITDeclines
+	dst.JoinFreqFastPath += src.JoinFreqFastPath
+	dst.JoinPairsEmitted += src.JoinPairsEmitted
 }
 
 // CompressedExecScratch owns reusable scratch buffers so steady-state
