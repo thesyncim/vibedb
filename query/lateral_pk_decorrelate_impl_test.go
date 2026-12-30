@@ -1,6 +1,7 @@
 package query
 
 import (
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"math/bits"
 	"strconv"
 
@@ -291,8 +292,8 @@ func lateralScalarHasFunc(e *sqlast.ScalarExpr) bool {
 			return false
 		}
 		name := n.Value.Text
-		return !equalFoldASCII(name, "abs") && !equalFoldASCII(name, "lower") &&
-			!equalFoldASCII(name, "upper") && !equalFoldASCII(name, "coalesce")
+		return !sqlscalar.EqualFoldASCII(name, "abs") && !sqlscalar.EqualFoldASCII(name, "lower") &&
+			!sqlscalar.EqualFoldASCII(name, "upper") && !sqlscalar.EqualFoldASCII(name, "coalesce")
 	}, nil)
 }
 

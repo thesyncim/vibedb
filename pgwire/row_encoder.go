@@ -390,7 +390,7 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 		case opNumericBinary:
 			neg, digits, scale, ok := plainNumber(cell)
 			if ok {
-				dst = appendNumericField(dst, neg, digits, scale)
+				dst = pgv3enc.AppendNumericField(dst, neg, digits, scale)
 				break
 			}
 			var scratch [64]byte
@@ -468,7 +468,7 @@ func (e *rowEncoder) admits(from, to int) bool {
 					kind != query.TypeBool && kind != query.TypeNull {
 					return false
 				}
-				if payload != nil && len(payload) == 0 && col.op != opNumeric || number && hasExponent(payload) {
+				if payload != nil && len(payload) == 0 && col.op != opNumeric || number && pgv3enc.HasExponent(payload) {
 					return false
 				}
 				widest = max(widest, 1+len(payload))
@@ -519,9 +519,9 @@ func (e *rowEncoder) admits(from, to int) bool {
 					var tmp [16]byte
 					ok = parseCanonicalUUIDBytes(text, tmp[:])
 				case col.op == opDateBinary && len(text) == 10:
-					_, _, _, ok = parseISODateStrict(text)
+					_, _, _, ok = pgv3enc.ParseISODateStrict(text)
 				default:
-					_, _, ok = isoTimestamp(text)
+					_, _, ok = pgv3enc.ParseISOTimestamp(text)
 				}
 				if !ok {
 					return false

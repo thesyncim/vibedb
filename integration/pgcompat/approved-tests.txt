@@ -12,7 +12,10 @@ int2
 int4
 int8
 md5
+name
+numa
 oid
+prepared_xacts
 select_having
 select_implicit
 varchar

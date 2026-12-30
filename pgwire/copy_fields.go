@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"math"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -409,7 +410,7 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 			}
 			i++
 		}
-		rawElem := trimASCIIBytes(inner[elemStart:i])
+		rawElem := pgv3enc.TrimASCIIBytes(inner[elemStart:i])
 		if i < len(inner) && inner[i] == ',' {
 			i++
 			if i == len(inner) {

@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"math"
 	"strconv"
 
@@ -27,7 +28,7 @@ type setSQLUnpositionedTypeError struct {
 }
 
 func (e *setSQLUnpositionedTypeError) Error() string {
-	return fmt.Sprintf("query: scalar %s does not accept %s and %s: %v", e.operation, scalarValueTypeName(e.left), scalarValueTypeName(e.right), ErrScalarType)
+	return fmt.Sprintf("query: scalar %s does not accept %s and %s: %v", e.operation, sqlscalar.ScalarValueTypeName(e.left), sqlscalar.ScalarValueTypeName(e.right), ErrScalarType)
 }
 
 func (*setSQLUnpositionedTypeError) Unwrap() error { return ErrScalarType }

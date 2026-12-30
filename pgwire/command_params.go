@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibekit/pgscan"
 	"math"
 	"strconv"
 	"strings"
@@ -73,6 +74,7 @@ var initialParameters = []paramIndexEntry{
 	{canonical: "server_version", p: &parameter{initial: serverVersion, fixed: true, why: "the version version() and the startup ParameterStatus report"}},
 	{canonical: "server_version_num", p: &parameter{initial: serverVersionNum, fixed: true, why: "server_version as an integer"}},
 	{canonical: "integer_datetimes", p: &parameter{initial: "on", fixed: true, why: "standard PostgreSQL integer datetimes flag"}},
+	{canonical: "max_prepared_transactions", p: &parameter{initial: "0", fixed: true, setting: &settings.Setting{Name: "max_prepared_transactions", Kind: settings.KindInt, Context: settings.ContextInternal, Default: "0", Category: "Resource Usage / Memory", Short: "Sets the maximum number of simultaneously prepared transactions."}, why: "two-phase commit (PREPARE TRANSACTION) is not supported, matching PostgreSQL's default 0"}},
 	{canonical: readPolicyParameter, p: &parameter{initial: "strong", check: requireReadPolicy, why: "applied by the backend to read-only statements outside explicit transaction blocks; a backend that cannot serve follower or stale reads refuses the value"}},
 	{canonical: readStalenessParameter, p: &parameter{initial: "3s", check: requireReadStaleness, why: "the bound vibedb.read_policy = stale reads at; validated and applied by the backend, which refuses a bound below its servable minimum"}},
 	{canonical: typedResultsParameter, p: &parameter{initial: "off", check: requireBoolGUC, why: "when on, plain column projections on declared tables emit native PostgreSQL column OIDs (text, int8, float8, bool, date, time, timestamp, timestamptz, uuid, bytea, numeric) instead of json"}},
@@ -534,7 +536,7 @@ func countSetArgs(value string, check func() error) (int, error) {
 	args, next := 1, 0
 	var quote byte
 	for i := 0; i < len(value); i++ {
-		if err := cancellationAt(check, i, &next); err != nil {
+		if err := pgscan.CancellationAt(check, i, &next); err != nil {
 			return 0, err
 		}
 		c := value[i]
@@ -696,7 +698,7 @@ func appendUnquoteCancelable(dst []byte, v string, check func() error) ([]byte, 
 	first := -1
 	for i := 0; i+1 < len(inner); i++ {
 		if check != nil {
-			if err := cancellationAt(check, i, &next); err != nil {
+			if err := pgscan.CancellationAt(check, i, &next); err != nil {
 				return dst, "", false, err
 			}
 		}
@@ -712,7 +714,7 @@ func appendUnquoteCancelable(dst []byte, v string, check func() error) ([]byte, 
 	next = 0
 	for i := first; i < len(inner); {
 		if check != nil {
-			if err := cancellationAt(check, i-first, &next); err != nil {
+			if err := pgscan.CancellationAt(check, i-first, &next); err != nil {
 				return dst, "", false, err
 			}
 		}

@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
@@ -531,7 +532,7 @@ func validateUnknownStringBooleanCast(expr *sqlast.ScalarExpr, target OutputRepr
 	if target != OutputSQLBool {
 		return nil
 	}
-	_, err := castScalarBoolean(expr.Value.Pos, statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: expr.Value.Text})})
+	_, err := sqlscalar.CastScalarBoolean(expr.Value.Pos, statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: expr.Value.Text})})
 	return err
 }
 

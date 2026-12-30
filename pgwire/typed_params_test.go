@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"io"
 	"math"
 	"strings"
@@ -89,7 +90,7 @@ func TestTypedParametersRoundTripBinaryAndText(t *testing.T) {
 	uuidRaw := []byte{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
 	byteaRaw := []byte{0x00, 0xde, 0xad, 0xbe, 0xef, 0xff}
 	// 900719925474099312.345000 (> 2^53, preserves exact digits and trailing scale zeros)
-	numBin, err := appendPGNumericBinary(nil, "900719925474099312.345000")
+	numBin, err := pgv3enc.AppendNumericBinary(nil, "900719925474099312.345000")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +149,7 @@ func TestTypedParametersRoundTripBinaryAndText(t *testing.T) {
 	}
 
 	// 2. Insert pre-2000 negative temporal offsets, empty bytea, and negative fractional numeric in binary.
-	negNumBin, err := appendPGNumericBinary(nil, "-0.000500")
+	negNumBin, err := pgv3enc.AppendNumericBinary(nil, "-0.000500")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,9 +359,9 @@ func TestBinaryNumericExactDecodingAndRoundTrip(t *testing.T) {
 			"-99999999999999999999999999999999999999.999999999999",
 		}
 		for _, want := range cases {
-			wire, err := appendPGNumericBinary(nil, want)
+			wire, err := pgv3enc.AppendNumericBinary(nil, want)
 			if err != nil {
-				t.Fatalf("appendPGNumericBinary(%q): %v", want, err)
+				t.Fatalf("pgv3enc.AppendNumericBinary(%q): %v", want, err)
 			}
 			got, err := appendDecodedBinaryNumeric(nil, wire)
 			if err != nil {
@@ -372,8 +373,8 @@ func TestBinaryNumericExactDecodingAndRoundTrip(t *testing.T) {
 			if !vibejson.ValidNumber(got) {
 				t.Fatalf("decoded numeric %q is not a valid JSON number", got)
 			}
-			if bound := binaryNumericMaxLen(wire); bound < len(got) {
-				t.Fatalf("binaryNumericMaxLen(%q) = %d < decoded len %d", want, bound, len(got))
+			if bound := pgv3enc.BinaryNumericMaxLen(wire); bound < len(got) {
+				t.Fatalf("pgv3enc.BinaryNumericMaxLen(%q) = %d < decoded len %d", want, bound, len(got))
 			}
 		}
 	})
@@ -436,7 +437,7 @@ func TestBinaryNumericExactDecodingAndRoundTrip(t *testing.T) {
 				if !vibejson.ValidNumber(got) {
 					t.Fatalf("decoded numeric is not a valid JSON number")
 				}
-				if bound := binaryNumericMaxLen(tc.raw); bound < len(got) {
+				if bound := pgv3enc.BinaryNumericMaxLen(tc.raw); bound < len(got) {
 					t.Fatalf("binaryNumericMaxLen = %d < actual %d", bound, len(got))
 				}
 			})
@@ -619,7 +620,7 @@ func TestTypedBinaryParametersPreventMemoryAmplification(t *testing.T) {
 }
 
 func TestWarmUnnamedBindTypedParamsAllocationFree(t *testing.T) {
-	numWire, err := appendPGNumericBinary(nil, "12345.67")
+	numWire, err := pgv3enc.AppendNumericBinary(nil, "12345.67")
 	if err != nil {
 		t.Fatal(err)
 	}

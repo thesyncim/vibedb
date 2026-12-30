@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"strings"
 	"testing"
 	"unicode"
@@ -35,12 +36,12 @@ func TestScalarFuncSWARASCIIParity(t *testing.T) {
 				break
 			}
 		}
-		if got := isASCII(s); got != wantASCII {
-			t.Fatalf("isASCII(%q) = %v, want %v", s, got, wantASCII)
+		if got := sqlscalar.IsASCII(s); got != wantASCII {
+			t.Fatalf("sqlscalar.IsASCII(%q) = %v, want %v", s, got, wantASCII)
 		}
 		// runeCountFast parity
-		if got, want := runeCountFast(s), len([]rune(s)); got != want {
-			t.Fatalf("runeCountFast(%q) = %d, want %d", s, got, want)
+		if got, want := sqlscalar.RuneCountFast(s), len([]rune(s)); got != want {
+			t.Fatalf("sqlscalar.RuneCountFast(%q) = %d, want %d", s, got, want)
 		}
 		// appendLower parity
 		arena = arena[:0]
@@ -69,11 +70,11 @@ func TestScalarFuncSWARASCIIParity(t *testing.T) {
 			t.Fatalf("appendUpper(%q) = %q, want %q", s, gotU, wu.String())
 		}
 		// trimLeftSpaceFast / trimRightSpaceFast parity
-		if got, want := trimLeftSpaceFast(s), strings.TrimLeftFunc(s, unicode.IsSpace); got != want {
-			t.Fatalf("trimLeftSpaceFast(%q) = %q, want %q", s, got, want)
+		if got, want := sqlscalar.TrimLeftSpaceFast(s), strings.TrimLeftFunc(s, unicode.IsSpace); got != want {
+			t.Fatalf("sqlscalar.TrimLeftSpaceFast(%q) = %q, want %q", s, got, want)
 		}
-		if got, want := trimRightSpaceFast(s), strings.TrimRightFunc(s, unicode.IsSpace); got != want {
-			t.Fatalf("trimRightSpaceFast(%q) = %q, want %q", s, got, want)
+		if got, want := sqlscalar.TrimRightSpaceFast(s), strings.TrimRightFunc(s, unicode.IsSpace); got != want {
+			t.Fatalf("sqlscalar.TrimRightSpaceFast(%q) = %q, want %q", s, got, want)
 		}
 	}
 	// Explicit boundary check for SWAR range edges '@'(0x40), 'A'(0x41), 'Z'(0x5a), '['(0x5b),

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"math"
 	"math/rand/v2"
 	"strconv"
@@ -209,7 +210,7 @@ func checkField(t *testing.T, oid int32, format int16, cell *query.Cell, got []b
 		}
 		if oid == oidTimestamp {
 			// The general parser reads what the encoder's direct path does.
-			us, ok := parsePGTimestampMicros([]byte(text), false)
+			us, ok := pgv3enc.ParsePGTimestampMicros([]byte(text), false)
 			if !ok {
 				return
 			}
@@ -220,7 +221,7 @@ func checkField(t *testing.T, oid int32, format int16, cell *query.Cell, got []b
 		}
 	case oidDate:
 		text, _ := cell.Text()
-		days, ok := parsePGDateDays([]byte(text))
+		days, ok := pgv3enc.ParsePGDateDays([]byte(text))
 		if !ok || format == formatText {
 			return
 		}
@@ -229,7 +230,7 @@ func checkField(t *testing.T, oid int32, format int16, cell *query.Cell, got []b
 		if format == formatText {
 			return
 		}
-		number, err := appendPGNumericBinary(nil, numericSpelling(cell, nil))
+		number, err := pgv3enc.AppendNumericBinary(nil, numericSpelling(cell, nil))
 		if err != nil {
 			t.Fatalf("numeric %v is sent as %x but does not parse: %v", cell, got, err)
 		}

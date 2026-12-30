@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibekit/pgscan"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,7 +120,7 @@ func skipSQLAtom(s *scanner, what string) (bool, error) {
 	c := s.src[s.pos]
 	switch {
 	case (c == 'E' || c == 'e') && s.pos+1 < len(s.src) && s.src[s.pos+1] == '\'' &&
-		(s.pos == 0 || !isWordByte(s.src[s.pos-1])):
+		(s.pos == 0 || !pgscan.IsWordByte(s.src[s.pos-1])):
 		i := s.pos + 2
 		for i < len(s.src) {
 			if s.canceledAt(i) {
@@ -141,7 +142,7 @@ func skipSQLAtom(s *scanner, what string) (bool, error) {
 		}
 		return false, newError(sqlstateSyntaxError, "unterminated escape string literal in "+what)
 	case c == '\'' || c == '"':
-		end, ok, err := skipQuotedCheckedCancelable(s.src, s.pos, c, s.check)
+		end, ok, err := pgscan.SkipQuotedCheckedCancelable(s.src, s.pos, c, s.check)
 		if err != nil {
 			s.cancelErr = err
 			return false, err
@@ -162,7 +163,7 @@ func skipSQLAtom(s *scanner, what string) (bool, error) {
 		s.pos = end
 		return true, nil
 	case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-		end, err := skipLineCommentCancelable(s.src, s.pos, s.check)
+		end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
 		if err != nil {
 			s.cancelErr = err
 			return false, err
@@ -170,7 +171,7 @@ func skipSQLAtom(s *scanner, what string) (bool, error) {
 		s.pos = end
 		return true, nil
 	case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-		end, ok, err := skipBlockCommentCancelable(s.src, s.pos, s.check)
+		end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
 		if err != nil {
 			s.cancelErr = err
 			return false, err
@@ -194,7 +195,7 @@ func skipDollarQuotedAt(src string, pos int) (int, bool) {
 	if endTag < len(src) && src[endTag] >= '0' && src[endTag] <= '9' {
 		return 0, false
 	}
-	for endTag < len(src) && isWordByte(src[endTag]) {
+	for endTag < len(src) && pgscan.IsWordByte(src[endTag]) {
 		endTag++
 	}
 	if endTag >= len(src) || src[endTag] != '$' {
@@ -320,7 +321,7 @@ func scanSQLStatementBody(s *scanner) (string, error) {
 			semanticEnd = s.pos
 		}
 	}
-	text, err := trimSpaceCancelable(s.src[start:semanticEnd], s.check)
+	text, err := pgscan.TrimSpaceCancelable(s.src[start:semanticEnd], s.check)
 	if err != nil {
 		return "", err
 	}
@@ -477,7 +478,7 @@ func scanSQLExecuteArg(s *scanner) (string, error) {
 		}
 		c := s.src[s.pos]
 		if (c == ')' || c == ',') && depth == 0 {
-			trimmed, err := trimSpaceCancelable(s.src[start:s.pos], s.check)
+			trimmed, err := pgscan.TrimSpaceCancelable(s.src[start:s.pos], s.check)
 			if err != nil {
 				return "", err
 			}
@@ -532,7 +533,7 @@ func parseSQLExecuteArg(raw string, check func() error) (sqlExecuteArg, error) {
 		if c == '$' || c == '?' {
 			return sqlExecuteArg{}, newError(sqlstateSyntaxError, "parameters cannot be used in EXECUTE arguments")
 		}
-		if isWordByte(c) {
+		if pgscan.IsWordByte(c) {
 			if eqUpperASCII(s.word(), "DEFAULT") {
 				return sqlExecuteArg{}, newError(sqlstateSyntaxError, "DEFAULT is not allowed in EXECUTE arguments")
 			}
@@ -576,7 +577,7 @@ func parseSimpleExecutePrimary(s *scanner) (sqlExecuteArg, bool, error) {
 	case c == '-' || c == '+' || (c >= '0' && c <= '9') || c == '.':
 		text, ok := scanSignedNumberLiteral(s)
 		return sqlExecuteArg{text: text}, ok, nil
-	case isWordByte(c):
+	case pgscan.IsWordByte(c):
 		save, saveNext := s.pos, s.nextCheck
 		w := s.word()
 		switch {

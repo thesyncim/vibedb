@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"math"
 	"slices"
 	"strconv"
@@ -419,12 +420,12 @@ func (w *writer) fixedRow(cols []column, values []string, valid []uint64, off in
 				w.int32(8)
 				w.out = appendUint64(w.out, uint64(v))
 			case oidNumeric:
-				spec, err := parsePGNumericSpec(val)
+				spec, err := pgv3enc.ParseNumericSpec(val)
 				if err != nil {
 					return fail(newError(sqlstateInternalError, "a fixed column declared numeric does not contain a number"))
 				}
 				w.int32(0)
-				w.out = appendPGNumericBinarySpec(w.out, spec)
+				w.out = pgv3enc.AppendNumericBinarySpec(w.out, spec)
 				n = len(w.out) - fieldStart - 4
 				binary.BigEndian.PutUint32(w.out[fieldStart:], uint32(n))
 			case oidFloat8:

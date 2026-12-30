@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	_ "embed"
+	"github.com/thesyncim/vibekit/pgscan"
 	"strconv"
 	"strings"
 	"sync"
@@ -181,12 +182,12 @@ func discoveryTokensInto(dst []string, sql string, check func() error) ([]string
 			continue
 		}
 		if strings.HasPrefix(sql[i:], "--") {
-			i, _ = skipLineCommentCancelable(sql, i, nil)
+			i, _ = pgscan.SkipLineCommentCancelable(sql, i, nil)
 			continue
 		}
 		if strings.HasPrefix(sql[i:], "/*") {
 			var ok bool
-			i, ok, _ = skipBlockCommentCancelable(sql, i, nil)
+			i, ok, _ = pgscan.SkipBlockCommentCancelable(sql, i, nil)
 			if !ok {
 				return nil, nil
 			}
@@ -194,7 +195,7 @@ func discoveryTokensInto(dst []string, sql string, check func() error) ([]string
 		}
 		if c == '\'' || c == '"' {
 			var ok bool
-			i, ok, _ = skipQuotedCheckedCancelable(sql, i, c, nil)
+			i, ok, _ = pgscan.SkipQuotedCheckedCancelable(sql, i, c, nil)
 			if !ok {
 				return nil, nil
 			}

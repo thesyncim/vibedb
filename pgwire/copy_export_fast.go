@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibekit/pgv3enc"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -93,7 +94,7 @@ func appendCopyCellExportFast(
 		val, _ := cell.TextBytes()
 		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
 			if safe.tsSafe {
-				if formatted, ok := appendTimestampText(dst, val, kind == copyBinTimestamptz); ok {
+				if formatted, ok := pgv3enc.AppendTimestampText(dst, val, kind == copyBinTimestamptz); ok {
 					return formatted, cellScratch
 				}
 			}

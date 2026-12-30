@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"io"
 	"math"
 	"net"
@@ -600,9 +601,9 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 			{"2026-05-01 18:45:00.123456", 2026, 5, 1, 9617},
 		}
 		for _, tc := range dates {
-			got, ok := parsePGDateDays([]byte(tc.input))
+			got, ok := pgv3enc.ParsePGDateDays([]byte(tc.input))
 			if !ok {
-				t.Fatalf("parsePGDateDays(%q) failed", tc.input)
+				t.Fatalf("pgv3enc.ParsePGDateDays(%q) failed", tc.input)
 			}
 			oracleSec := time.Date(tc.y, time.Month(tc.m), tc.d, 0, 0, 0, 0, time.UTC).Unix() - pgEpochUnix
 			oracleDays := int32(oracleSec / 86400)
@@ -610,12 +611,12 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 				oracleDays--
 			}
 			if got != tc.want || got != oracleDays {
-				t.Fatalf("parsePGDateDays(%q) = %d, want %d (oracle=%d)", tc.input, got, tc.want, oracleDays)
+				t.Fatalf("pgv3enc.ParsePGDateDays(%q) = %d, want %d (oracle=%d)", tc.input, got, tc.want, oracleDays)
 			}
 		}
 		for _, bad := range []string{"", "not-a-date", "2026-02-29", "1900-02-29", "2026-13-01", "2026-00-10", "2026-05-32"} {
-			if _, ok := parsePGDateDays([]byte(bad)); ok {
-				t.Fatalf("parsePGDateDays(%q) unexpectedly succeeded", bad)
+			if _, ok := pgv3enc.ParsePGDateDays([]byte(bad)); ok {
+				t.Fatalf("pgv3enc.ParsePGDateDays(%q) unexpectedly succeeded", bad)
 			}
 		}
 	})
@@ -638,14 +639,14 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 			{"24:00:00.000000", maxPGTimeMicros},
 		}
 		for _, tc := range times {
-			got, ok := parsePGTimeText(trimASCIIBytes([]byte(tc.input)))
+			got, ok := pgv3enc.ParsePGTimeText(pgv3enc.TrimASCIIBytes([]byte(tc.input)))
 			if !ok || got != tc.want {
-				t.Fatalf("parsePGTimeText(%q) = (%d, %v), want (%d, true)", tc.input, got, ok, tc.want)
+				t.Fatalf("pgv3enc.ParsePGTimeText(%q) = (%d, %v), want (%d, true)", tc.input, got, ok, tc.want)
 			}
 		}
 		for _, bad := range []string{"", "25:00:00", "24:00:01", "12:60:00", "12:00:60", "12:00:00.", "not-a-time"} {
-			if _, ok := parsePGTimeText(trimASCIIBytes([]byte(bad))); ok {
-				t.Fatalf("parsePGTimeText(%q) unexpectedly succeeded", bad)
+			if _, ok := pgv3enc.ParsePGTimeText(pgv3enc.TrimASCIIBytes([]byte(bad))); ok {
+				t.Fatalf("pgv3enc.ParsePGTimeText(%q) unexpectedly succeeded", bad)
 			}
 		}
 	})
@@ -673,9 +674,9 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 			{"2026-05-01 17:00:30+02:30:15", true, pgMicrosOf(time.Date(2026, 5, 1, 14, 30, 15, 0, time.UTC))},
 		}
 		for _, tc := range cases {
-			got, ok := parsePGTimestampMicros([]byte(tc.input), tc.withTZ)
+			got, ok := pgv3enc.ParsePGTimestampMicros([]byte(tc.input), tc.withTZ)
 			if !ok || got != tc.want {
-				t.Fatalf("parsePGTimestampMicros(%q, withTZ=%v) = (%d, %v), want (%d, true)",
+				t.Fatalf("pgv3enc.ParsePGTimestampMicros(%q, withTZ=%v) = (%d, %v), want (%d, true)",
 					tc.input, tc.withTZ, got, ok, tc.want)
 			}
 		}
@@ -711,23 +712,23 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 			{"1e-16383", encodeBinaryNumericRaw(1, -4096, pgNumericPos, 16383, 10)},
 		}
 		for _, tc := range exactCases {
-			gotBytes, err := appendPGNumericBinary(nil, []byte(tc.input))
+			gotBytes, err := pgv3enc.AppendNumericBinary(nil, []byte(tc.input))
 			if err != nil {
-				t.Fatalf("appendPGNumericBinary([]byte(%q)): %v", tc.input, err)
+				t.Fatalf("pgv3enc.AppendNumericBinary([]byte(%q)): %v", tc.input, err)
 			}
-			gotStr, err := appendPGNumericBinary(nil, tc.input)
+			gotStr, err := pgv3enc.AppendNumericBinary(nil, tc.input)
 			if err != nil {
-				t.Fatalf("appendPGNumericBinary(string(%q)): %v", tc.input, err)
+				t.Fatalf("pgv3enc.AppendNumericBinary(string(%q)): %v", tc.input, err)
 			}
 			if !bytes.Equal(gotBytes, tc.want) {
-				t.Fatalf("appendPGNumericBinary(%q) = %x, want %x", tc.input, gotBytes, tc.want)
+				t.Fatalf("pgv3enc.AppendNumericBinary(%q) = %x, want %x", tc.input, gotBytes, tc.want)
 			}
 			if !bytes.Equal(gotStr, tc.want) {
 				t.Fatalf("appendPGNumericBinary string(%q) = %x, want %x", tc.input, gotStr, tc.want)
 			}
-			spec, err := parsePGNumericSpec([]byte(tc.input))
+			spec, err := pgv3enc.ParseNumericSpec([]byte(tc.input))
 			if err != nil || spec.WireLen() != len(gotBytes) {
-				t.Fatalf("parsePGNumericSpec(%q).WireLen() = %d (err=%v), want %d", tc.input, spec.WireLen(), err, len(gotBytes))
+				t.Fatalf("pgv3enc.ParseNumericSpec(%q).WireLen() = %d (err=%v), want %d", tc.input, spec.WireLen(), err, len(gotBytes))
 			}
 		}
 
@@ -742,11 +743,11 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 			"0." + strings.Repeat("0", 16382) + "1",
 		}
 		for _, want := range hugeCases {
-			wire, err := appendPGNumericBinary(nil, []byte(want))
+			wire, err := pgv3enc.AppendNumericBinary(nil, []byte(want))
 			if err != nil {
-				t.Fatalf("appendPGNumericBinary(huge len=%d): %v", len(want), err)
+				t.Fatalf("pgv3enc.AppendNumericBinary(huge len=%d): %v", len(want), err)
 			}
-			spec, err := parsePGNumericSpec([]byte(want))
+			spec, err := pgv3enc.ParseNumericSpec([]byte(want))
 			if err != nil || spec.WireLen() != len(wire) {
 				t.Fatalf("huge wireLen=%d != len(wire)=%d (err=%v)", spec.WireLen(), len(wire), err)
 			}
@@ -770,8 +771,8 @@ func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
 			"0e-20000", // dscale = 20000 > pgNumericMaxDScale
 		}
 		for _, bad := range badCases {
-			if _, err := appendPGNumericBinary(nil, []byte(bad)); err == nil {
-				t.Fatalf("appendPGNumericBinary(%q) unexpectedly succeeded", bad)
+			if _, err := pgv3enc.AppendNumericBinary(nil, []byte(bad)); err == nil {
+				t.Fatalf("pgv3enc.AppendNumericBinary(%q) unexpectedly succeeded", bad)
 			}
 		}
 	})
@@ -1327,7 +1328,7 @@ func BenchmarkNumericBinary(b *testing.B) {
 			b.ReportAllocs()
 			for n := 0; n < b.N; n++ {
 				var err error
-				dst, err = appendPGNumericBinary(dst[:0], tc.raw)
+				dst, err = pgv3enc.AppendNumericBinary(dst[:0], tc.raw)
 				if err != nil {
 					b.Fatal(err)
 				}

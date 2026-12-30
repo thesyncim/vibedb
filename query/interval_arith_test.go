@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibeexpr/pginput"
 )
 
@@ -30,15 +31,15 @@ func TestIntervalArithUnit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			arena = arena[:0]
-			got, ok, err := evalIntervalBinary(&arena, tc.a, tc.b, tc.sub)
+			got, ok, err := sqlscalar.EvalIntervalBinary(&arena, tc.a, tc.b, tc.sub)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if !ok {
 				t.Fatalf("expected ok=true")
 			}
-			if got.kind != kindString || got.sval != tc.want {
-				t.Fatalf("got %q, want %q", got.sval, tc.want)
+			if got.Kind != kindString || got.SVal != tc.want {
+				t.Fatalf("got %q, want %q", got.SVal, tc.want)
 			}
 		})
 	}
@@ -56,23 +57,23 @@ func TestIntervalArithUnit(t *testing.T) {
 	} {
 		t.Run("neg_"+tc.name, func(t *testing.T) {
 			arena = arena[:0]
-			got, ok, err := evalIntervalUnary(&arena, tc.in, true)
+			got, ok, err := sqlscalar.EvalIntervalUnary(&arena, tc.in, true)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if !ok {
 				t.Fatalf("expected ok=true")
 			}
-			if got.kind != kindString || got.sval != tc.want {
-				t.Fatalf("got %q, want %q", got.sval, tc.want)
+			if got.Kind != kindString || got.SVal != tc.want {
+				t.Fatalf("got %q, want %q", got.SVal, tc.want)
 			}
 		})
 	}
 
 	// Unary plus canonicalizes valid intervals.
 	arena = arena[:0]
-	if got, ok, err := evalIntervalUnary(&arena, "3 hours 15 minutes", false); err != nil || !ok || got.sval != "03:15:00" {
-		t.Fatalf("unary +: got %q ok=%v err=%v, want 03:15:00", got.sval, ok, err)
+	if got, ok, err := sqlscalar.EvalIntervalUnary(&arena, "3 hours 15 minutes", false); err != nil || !ok || got.SVal != "03:15:00" {
+		t.Fatalf("unary +: got %q ok=%v err=%v, want 03:15:00", got.SVal, ok, err)
 	}
 
 	// Overflow checks (SQLSTATE 22008).
@@ -111,7 +112,7 @@ func TestIntervalArithUnit(t *testing.T) {
 		{"sub_micros_underflow", halfMinMicros, halfMaxMicros, true},
 	} {
 		arena = arena[:0]
-		_, ok, err := evalIntervalBinary(&arena, tc.a, tc.b, tc.sub)
+		_, ok, err := sqlscalar.EvalIntervalBinary(&arena, tc.a, tc.b, tc.sub)
 		require22008(t, tc.name, ok, err)
 	}
 
@@ -123,14 +124,14 @@ func TestIntervalArithUnit(t *testing.T) {
 		{"neg_min_days", minDays},
 	} {
 		arena = arena[:0]
-		_, ok, err := evalIntervalUnary(&arena, tc.in, true)
+		_, ok, err := sqlscalar.EvalIntervalUnary(&arena, tc.in, true)
 		require22008(t, tc.name, ok, err)
 	}
 
-	if _, ok, err := evalIntervalBinary(&arena, "not an interval", "1 day", false); ok || err != nil {
+	if _, ok, err := sqlscalar.EvalIntervalBinary(&arena, "not an interval", "1 day", false); ok || err != nil {
 		t.Fatalf("invalid left: got ok=%v err=%v, want false, nil", ok, err)
 	}
-	if _, ok, err := evalIntervalUnary(&arena, "not an interval", true); ok || err != nil {
+	if _, ok, err := sqlscalar.EvalIntervalUnary(&arena, "not an interval", true); ok || err != nil {
 		t.Fatalf("invalid neg: got ok=%v err=%v, want false, nil", ok, err)
 	}
 }

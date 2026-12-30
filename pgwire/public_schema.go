@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibekit/pgscan"
 	"strings"
 )
 
@@ -68,7 +69,7 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 		quoted := false
 		if text[s.pos] == '\'' || text[s.pos] == '"' {
 			quote := text[s.pos]
-			end, ok, err := skipQuotedCheckedCancelable(text, s.pos, quote, check)
+			end, ok, err := pgscan.SkipQuotedCheckedCancelable(text, s.pos, quote, check)
 			if err != nil {
 				return "", false, err
 			}
@@ -180,7 +181,7 @@ func skipDollarQuotedCancelable(src string, start int, check func() error) (int,
 		}
 	}
 	tag := src[start : j+1]
-	n, err := indexStringCancelable(src[j+1:], tag, check)
+	n, err := pgscan.IndexStringCancelable(src[j+1:], tag, check)
 	if err != nil {
 		return start, true, err
 	}

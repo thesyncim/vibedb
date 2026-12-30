@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"github.com/thesyncim/vibekit/pgv3enc"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
@@ -60,8 +61,8 @@ func TestBinaryUUIDFastPathAndBlitBatch(t *testing.T) {
 	}
 	for _, s := range valid {
 		var want, got [16]byte
-		if !parseUUIDBytes([]byte(s), &want) {
-			t.Fatalf("parseUUIDBytes(%q) failed", s)
+		if !pgv3enc.ParseUUIDBytes([]byte(s), &want) {
+			t.Fatalf("pgv3enc.ParseUUIDBytes(%q) failed", s)
 		}
 		if !parseCanonicalUUIDBytes([]byte(s), got[:]) {
 			t.Fatalf("parseCanonicalUUIDBytes(%q) failed", s)
@@ -238,7 +239,7 @@ func BenchmarkBinaryWireFastPaths(b *testing.B) {
 		b.Run("old_parseUUIDBytes", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if !parseUUIDBytes(sample, &out) {
+				if !pgv3enc.ParseUUIDBytes(sample, &out) {
 					b.Fatal("bad")
 				}
 			}

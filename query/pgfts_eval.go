@@ -361,7 +361,7 @@ func tryParseTSRankWeights(v statementScalarValue) ([4]float32, bool) {
 	if v.Value.Kind == kindContainer {
 		raw = v.Value.Raw
 	} else if v.Value.Kind == kindString {
-		s := trimSQLSpace(v.Value.SVal)
+		s := sqlscalar.TrimSQLSpace(v.Value.SVal)
 		if len(s) >= 2 && (s[0] == '{' || s[0] == '[') && (s[len(s)-1] == '}' || s[len(s)-1] == ']') {
 			raw = byteview.Bytes(s)
 		}

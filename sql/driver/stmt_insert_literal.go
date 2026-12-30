@@ -138,16 +138,12 @@ func matchASCIIKeyword(s string, i int, kw string) (int, bool) {
 	return end, true
 }
 
-func isSimpleIdentStart(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-}
-
 func isSimpleIdentPart(c byte) bool {
-	return isSimpleIdentStart(c) || (c >= '0' && c <= '9')
+	return isSQLIdentStart(c) || (c >= '0' && c <= '9')
 }
 
 func scanSimpleIdent(s string, i int) (string, int, bool) {
-	if i >= len(s) || !isSimpleIdentStart(s[i]) {
+	if i >= len(s) || !isSQLIdentStart(s[i]) {
 		return "", i, false
 	}
 	start := i

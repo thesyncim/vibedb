@@ -128,11 +128,11 @@ func (a *arrayEncoder) value(element []byte) ([]byte, error) {
 		}
 	case opNumericBinary:
 		var scratch [64]byte
-		spec, specErr := parsePGNumericSpec(numericSpelling(&cell, scratch[:0]))
+		spec, specErr := pgv3enc.ParseNumericSpec(numericSpelling(&cell, scratch[:0]))
 		if specErr != nil {
 			return nil, cellNotBinary()
 		}
-		dst = appendPGNumericBinarySpec(append(dst, 0, 0, 0, 0), spec)
+		dst = pgv3enc.AppendNumericBinarySpec(append(dst, 0, 0, 0, 0), spec)
 	default:
 		text, ok := query.CellText(&cell)
 		switch {
