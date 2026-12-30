@@ -418,12 +418,13 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 }
 
 func cachedCompactStripe(pageHeader PageHeader, payload []byte, storeID [16]byte, bucket BucketID, checked bool) (CompactPrimaryStripeView, bool) {
-	if pageHeader.PayloadLength != uint32(len(payload)) ||
-		!hasValidCompactHeader(pageHeader, payload, storeID, bucket) {
+	pv, ok := primaryleaf.AdmittedCachedCompactPrimaryStripeChecked(toStoreFramePageHeader(pageHeader), payload, storeID, bucket, checked)
+	if !ok {
 		return CompactPrimaryStripeView{}, false
 	}
-	view, err := decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false, checked, nil)
-	return view, err == nil
+	var out CompactPrimaryStripeView
+	copyPrimaryLeafStripeView(&out, &pv, nil)
+	return out, true
 }
 
 // AdmittedCachedCompactPrimaryStripePage is AdmittedCachedCompactPrimaryStripe
@@ -478,281 +479,67 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, checked, nil)
 }
 
-func decodeCompactStripeWithDict(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool, dict *TableDict) (CompactPrimaryStripeView, error) {
-	corrupt := func(what string) (CompactPrimaryStripeView, error) {
-		return CompactPrimaryStripeView{}, fmt.Errorf("%w: compact stripe %s", ErrCommonPrimaryLeafCorrupt, what)
-	}
-	rows := int(binary.LittleEndian.Uint32(payload[4:]))
-	shapeCount := int(binary.LittleEndian.Uint16(payload[8:]))
-	shapeWidth := int(payload[10])
-	flags := payload[11]
-	hasOverflow := flags&compactPrimaryHasOverflow != 0
-	hasStamps := flags&compactPrimaryHasStamps != 0
-	hasUnion := flags&compactPrimaryHasUnion != 0
-	hasTableDict := flags&compactPrimaryHasTableDict != 0
-	if hasTableDict && dict == nil {
-		return corrupt("missing table dictionary")
-	}
-	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion|compactPrimaryHasStructural|compactPrimaryHasTableDict|compactPrimaryHasVCC1) != 0 ||
-		rows < 0 || rows > CompactPrimaryStripeMaxRows ||
-		(rows == 0 && (shapeCount != 0 || shapeWidth != 0)) ||
-		shapeCount > rows ||
-		(!hasOverflow && rows != 0 && (shapeCount < 1 ||
-			shapeWidth != bits.Len(uint(shapeCount-1)))) ||
-		(hasOverflow && (rows == 0 || shapeWidth != bits.Len(uint(shapeCount)))) {
-		return corrupt("header geometry")
-	}
-	keyBytes := int(binary.LittleEndian.Uint32(payload[12:]))
-	shapeCodeBytes := int(binary.LittleEndian.Uint32(payload[16:]))
-	rankBytes := int(binary.LittleEndian.Uint32(payload[20:]))
-	shapeBytes := int(binary.LittleEndian.Uint32(payload[24:]))
-	slotBytes := int(binary.LittleEndian.Uint32(payload[28:]))
-	summaryCount := int(binary.LittleEndian.Uint16(payload[32:]))
-	summaryBytes := int(binary.LittleEndian.Uint32(payload[36:]))
-	if binary.LittleEndian.Uint16(payload[34:]) != 0 ||
-		summaryCount > PageCatalogMaxSkipIndexes ||
-		(summaryCount == 0) != (summaryBytes == 0) ||
-		summaryBytes > CompactPrimarySummaryMaxBytes {
-		return corrupt("summary header")
-	}
-	wantShapeCodes := (rows*shapeWidth + 7) / 8
-	restarts := (rows + compactStreamRestart - 1) / compactStreamRestart
-	wantRanks := restarts * shapeCount * 2
-	overflowBitmapBytes := 0
-	if hasOverflow {
-		overflowBitmapBytes = (rows + 7) / 8
-	}
-	prefix64 := uint64(compactPrimaryHeaderBytes) + uint64(4*shapeCount) +
-		uint64(keyBytes) + uint64(slotBytes) + uint64(overflowBitmapBytes)
-	if prefix64 > uint64(len(payload)) {
-		return corrupt("overflow bitmap bounds")
-	}
-	overflowBitmap := payload[int(prefix64)-overflowBitmapBytes : int(prefix64)]
-	overflowCount := 0
-	for _, word := range overflowBitmap {
-		overflowCount += bits.OnesCount8(word)
-	}
-	if hasOverflow && (overflowCount == 0 ||
-		rows&7 != 0 && overflowBitmap[len(overflowBitmap)-1]>>uint(rows&7) != 0) {
-		return corrupt("overflow bitmap")
-	}
-	overflowRefBytes := overflowCount * PageRefSize
-	fixed64 := prefix64 + uint64(overflowRefBytes) +
-		uint64(shapeCodeBytes) + uint64(rankBytes) + uint64(shapeBytes) +
-		uint64(summaryBytes)
-	stampBytes, stampOK := compactPrimaryStampSectionBytes(payload, rows, hasStamps, fixed64)
-	if !stampOK {
-		return corrupt("stamp section")
-	}
-	fixed64 += uint64(stampBytes)
-	if shapeCodeBytes != wantShapeCodes || rankBytes != wantRanks ||
-		(slotBytes != 0 && (slotBytes != rows || rows > CommonPrimaryLeafWideSlots)) ||
-		fixed64 != uint64(len(payload)) {
-		return corrupt("section lengths")
-	}
-	shapeDir := payload[compactPrimaryHeaderBytes : compactPrimaryHeaderBytes+4*shapeCount]
-	cursor := compactPrimaryHeaderBytes + 4*shapeCount
-	var key compactStreamView
-	rawKey := payload[cursor : cursor+keyBytes]
-	if checked {
-		var ok bool
-		key, ok = admittedCompactStream(rawKey)
-		if !ok {
-			return corrupt("key stream")
-		}
-	} else {
-		var err error
-		key, err = openCompactStream(rawKey)
-		if err != nil {
-			return corrupt("key stream")
-		}
-	}
-	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine || key.kind == compactStreamStructural || key.kind == compactStreamDictFSST || key.kind == compactStreamCrossDelta || key.kind == compactStreamCrossFD {
-		return corrupt("key stream")
-	}
-	cursor += keyBytes
-	slots := payload[cursor : cursor+slotBytes]
-	cursor += slotBytes
-	overflowBitmap = payload[cursor : cursor+overflowBitmapBytes]
-	cursor += overflowBitmapBytes
-	overflowRefs := payload[cursor : cursor+overflowRefBytes]
-	cursor += overflowRefBytes
-	shapeCodes := payload[cursor : cursor+shapeCodeBytes]
-	cursor += shapeCodeBytes
-	rankTable := payload[cursor : cursor+rankBytes]
-	cursor += rankBytes
-	shapeData := payload[cursor : cursor+shapeBytes]
-	summaryRaw := payload[cursor+shapeBytes : len(payload)-stampBytes]
-	var stamps compactPrimaryStampView
-	if hasStamps {
-		var ok bool
-		if stamps, ok = openCompactPrimaryStamps(payload[len(payload)-stampBytes:], rows); !ok {
-			return corrupt("stamp section")
-		}
-	}
-	if err := validateCompactPrimarySummaries(summaryRaw, summaryCount); err != nil {
-		return CompactPrimaryStripeView{}, err
-	}
-	v := CompactPrimaryStripeView{
-		header: CommonPrimaryLeafHeader{
-			StoreID: storeID, Generation: pageHeader.Generation,
-			Bucket: bucket, PageSize: pageHeader.PageSize,
-		},
-		payload: payload, rows: rows, shapeCount: shapeCount, shapeWidth: shapeWidth,
-		key: key, slots: slots, overflow: overflowBitmap, overflowRef: overflowRefs,
-		shapeCodes: shapeCodes, rankTable: rankTable,
-		shapeDir: shapeDir, shapeData: shapeData, shapeStart: cursor,
-		summaryRaw: summaryRaw, summaryCount: summaryCount,
-		stamps: stamps, stamped: hasStamps, hasUnion: hasUnion, hasTableDict: hasTableDict, dict: dict, stampBytes: stampBytes,
-	}
-	if validate {
-		if err := v.validate(bounds, validateOverflowBounds); err != nil {
-			return CompactPrimaryStripeView{}, err
-		}
-	}
-	return v, nil
+func copyPrimaryLeafStripeView(dst *CompactPrimaryStripeView, pv *primaryleaf.CompactPrimaryStripeView, dict *TableDict) {
+	k := pv.KeyStream()
+	sv := pv.Stamps()
+	dst.header = pv.Header()
+	dst.page = pv.Page()
+	dst.payload = pv.Payload()
+	dst.rows = pv.Rows()
+	dst.shapeCount = pv.ShapeCount()
+	dst.shapeWidth = pv.ShapeWidth()
+	dst.key.kind = k.Kind()
+	dst.key.width = k.Width()
+	dst.key.count = k.Count()
+	dst.key.dictCount = k.DictCount()
+	dst.key.dictDir = k.DictDir()
+	dst.key.dictData = k.DictData()
+	dst.key.data = k.Data()
+	dst.key.encoded = k.Encoded()
+	dst.slots = pv.ExplicitSlots()
+	dst.overflow = pv.OverflowBitmap()
+	dst.overflowRef = pv.OverflowRefs()
+	dst.shapeCodes = pv.ShapeCodes()
+	dst.rankTable = pv.RankTable()
+	dst.shapeDir = pv.ShapeDir()
+	dst.shapeData = pv.ShapeData()
+	dst.shapeStart = pv.ShapeStart()
+	dst.summaryRaw = pv.SummaryRaw()
+	dst.summaryCount = pv.SummaryCount()
+	dst.stamps.base = RowStamp(sv.Base())
+	dst.stamps.wallWidth = sv.WallWidth()
+	dst.stamps.logicalWidth = sv.LogicalWidth()
+	dst.stamps.indexWidth = sv.IndexWidth()
+	dst.stamps.entries = sv.Entries()
+	dst.stamps.walls = sv.Walls()
+	dst.stamps.logicals = sv.Logicals()
+	dst.stamps.indexes = sv.Indexes()
+	dst.stamped = pv.HasStamps()
+	dst.hasUnion = pv.HasUnion()
+	dst.hasTableDict = pv.HasTableDict()
+	dst.dict = dict
+	dst.stampBytes = pv.StampBytes()
 }
 
-func (v *CompactPrimaryStripeView) validate(
-	bounds CommonPrimaryLeafBounds,
-	validateOverflowBounds bool,
-) error {
-	corrupt := func(what string) error {
-		return fmt.Errorf("%w: compact stripe %s", ErrCommonPrimaryLeafCorrupt, what)
+func decodeCompactStripeWithDict(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool, dict *TableDict) (CompactPrimaryStripeView, error) {
+	pv, err := primaryleaf.DecodeCompactStripeWithDictSummary(
+		payload,
+		toStoreFramePageHeader(pageHeader),
+		storeID,
+		bucket,
+		bounds,
+		validate,
+		validateOverflowBounds,
+		checked,
+		dict.rawTableDict(),
+		ValidIndexTermKey,
+	)
+	if err != nil {
+		return CompactPrimaryStripeView{}, mapPrimaryLeafErr(err)
 	}
-	var shapeRowsScratch [64]int
-	var shapeRows []int
-	if v.shapeCount <= len(shapeRowsScratch) {
-		shapeRows = shapeRowsScratch[:v.shapeCount]
-	} else {
-		shapeRows = make([]int, v.shapeCount)
-	}
-	var usedSlots [4]uint64
-	if v.stamped && !v.stamps.validateEntries() {
-		return corrupt("stamp dictionary")
-	}
-	for row := 0; row < v.rows; row++ {
-		if v.stamped {
-			if stamp := v.stamps.at(row); stamp.IsZero() || !stamp.Valid() {
-				return corrupt("row stamp")
-			}
-		}
-		if len(v.slots) != 0 {
-			slot := v.slots[row]
-			bit := uint64(1) << uint(slot&63)
-			if usedSlots[slot>>6]&bit != 0 {
-				return corrupt("posting slot")
-			}
-			usedSlots[slot>>6] |= bit
-		}
-		shape := v.rowShape(row)
-		if row%compactStreamRestart == 0 {
-			block := row / compactStreamRestart
-			for id := range v.shapeCount {
-				got := int(binary.LittleEndian.Uint16(v.rankTable[(block*v.shapeCount+id)*2:]))
-				if got != shapeRows[id] {
-					return corrupt("shape rank checkpoint")
-				}
-			}
-		}
-		if v.IsOverflow(row) {
-			if shape != v.shapeCount {
-				return corrupt("overflow shape code")
-			}
-			ref, ok := v.OverflowRef(row)
-			logicalID, logicalOK := CommonPrimaryLeafLogicalID(v.header.Bucket)
-			validRef := ok && logicalOK && ref.Kind == PageOverflow &&
-				ref.LogicalID >= CommonPrimaryLeafFirstDynamicLogicalID &&
-				ref.LogicalID != logicalID && ref.Generation != 0 &&
-				ref.Generation <= v.header.Generation &&
-				validPageExtentSize(PageOverflow, ref.Length)
-			if validateOverflowBounds {
-				validRef = validRef && commonPrimaryLeafValidateOverflow(
-					ref, logicalID, v.header.Generation, bounds,
-				)
-			}
-			if !validRef {
-				return corrupt(fmt.Sprintf(
-					"overflow reference row=%d ref=%+v leaf_generation=%d bounds=%+v",
-					row, ref, v.header.Generation, bounds,
-				))
-			}
-			continue
-		}
-		if shape < 0 || shape >= v.shapeCount {
-			return corrupt("shape code")
-		}
-		shapeRows[shape]++
-	}
-	previous := uint32(0)
-	anyUnion := false
-	for shape := 0; shape < v.shapeCount; shape++ {
-		end := binary.LittleEndian.Uint32(v.shapeDir[shape*4:])
-		if end <= previous || uint64(end) > uint64(len(v.shapeData)) {
-			return corrupt("shape directory")
-		}
-		if v.isUnionShape(shape) {
-			anyUnion = true
-			if err := v.validateUnionShape(shape, shapeRows[shape]); err != nil {
-				return err
-			}
-			previous = end
-			continue
-		}
-		entry, ok := v.shapeEntry(shape)
-		if !ok || entry.rows != shapeRows[shape] {
-			return corrupt("shape entry")
-		}
-		streamRaw := entry.streamRaw
-		var vccRefs [vccMaxRefHoles]compactStreamView
-		hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
-		for hole := range entry.template.holes {
-			stream, err := openCompactStreamWithDict(streamRaw, v.dict)
-			if err != nil || !stream.matchesShapeRows(entry.rows, v.rows) ||
-				(stream.kind == compactStreamStructural && v.payload[11]&compactPrimaryHasStructural == 0) ||
-				(stream.kind == compactStreamDictFSST && v.payload[11]&compactPrimaryHasTableDict == 0) ||
-				((stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD) && !hasVCC1Flag) {
-				return corrupt("shape stream")
-			}
-			if stream.kind == compactStreamCrossDelta {
-				refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-				if refHole >= hole || refHole >= vccMaxRefHoles || !stream.validateCrossDeltaRef(hole, &vccRefs[refHole]) {
-					return corrupt("cross-delta ref")
-				}
-			} else if stream.kind == compactStreamCrossFD {
-				refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-				if refHole >= hole || refHole >= vccMaxRefHoles || !stream.validateCrossFDRef(hole, &vccRefs[refHole]) {
-					return corrupt("cross-fd ref")
-				}
-			}
-			if hasVCC1Flag && hole < vccMaxRefHoles {
-				vccRefs[hole] = stream
-			}
-			streamRaw = streamRaw[stream.encoded:]
-		}
-		if len(streamRaw) != 0 {
-			return corrupt("shape stream length")
-		}
-		previous = end
-	}
-	if anyUnion != v.hasUnion {
-		return corrupt("union header flag")
-	}
-	if int(previous) != len(v.shapeData) {
-		return corrupt("shape section length")
-	}
-	var previousKey [CommonPrimaryLeafMaxKeyBytes]byte
-	previousLength := 0
-	var keyScratch [CommonPrimaryLeafMaxKeyBytes]byte
-	for row := 0; row < v.rows; row++ {
-		key, ok := v.key.appendValue(keyScratch[:0], row)
-		if !ok || len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes ||
-			row != 0 && bytes.Compare(previousKey[:previousLength], key) >= 0 {
-			return corrupt("key order")
-		}
-		previousLength = copy(previousKey[:], key)
-	}
-	return nil
+	var out CompactPrimaryStripeView
+	copyPrimaryLeafStripeView(&out, &pv, dict)
+	return out, nil
 }
 
 func (v *CompactPrimaryStripeView) shapeRawSlice(shape int) ([]byte, bool) {
