@@ -656,38 +656,37 @@ func (b *discoveryRowBuilder) finishRow(base int) bool {
 	return true
 }
 
+func forEachFilteredTable(tables []sqldriver.TableInfo, f discoveryFilter, fn func(t *sqldriver.TableInfo) bool) {
+	for ti := range tables {
+		if t := &tables[ti]; f.includes(t.Name) && !fn(t) {
+			return
+		}
+	}
+}
+
 func discoveryColHint(tables []sqldriver.TableInfo, f discoveryFilter) int {
 	hint := 0
-	for ti := range tables {
-		t := &tables[ti]
-		if !f.includes(t.Name) {
-			continue
-		}
+	forEachFilteredTable(tables, f, func(t *sqldriver.TableInfo) bool {
 		discoveryColumnsVisit(t, func(int, string, bool, sqlast.JSONType) { hint++ })
-	}
+		return true
+	})
 	return hint
 }
 
 func (b *discoveryRowBuilder) eachTable(a *catalogAnswer, f discoveryFilter, fn func(r int, t *sqldriver.TableInfo, oid uint32) error) {
 	b.rows.reserve(len(a.tables))
-	for ti := range a.tables {
-		t := &a.tables[ti]
-		if !f.includes(t.Name) {
-			continue
-		}
+	forEachFilteredTable(a.tables, f, func(t *sqldriver.TableInfo) bool {
 		r := b.newRow()
 		if r < 0 {
-			return
+			return false
 		}
 		oid, _ := a.oidByName(t.Name)
 		if err := fn(r, t, oid); err != nil {
 			b.buildErr = err
-			return
+			return false
 		}
-		if !b.finishRow(r) {
-			return
-		}
-	}
+		return b.finishRow(r)
+	})
 }
 
 func (b *discoveryRowBuilder) setCols(r int, colIdxs []int, vals ...string) {
@@ -707,33 +706,23 @@ func (b *discoveryRowBuilder) emitCols(colIdxs []int, vals ...string) bool {
 
 func (b *discoveryRowBuilder) eachTableColumn(a *catalogAnswer, f discoveryFilter, fn func(t *sqldriver.TableInfo, oid uint32, pos int, path string, required bool, types sqlast.JSONType)) {
 	b.rows.reserve(discoveryColHint(a.tables, f))
-	for ti := range a.tables {
-		t := &a.tables[ti]
-		if !f.includes(t.Name) {
-			continue
-		}
+	forEachFilteredTable(a.tables, f, func(t *sqldriver.TableInfo) bool {
 		oid, _ := a.oidByName(t.Name)
 		discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
 			if b.buildErr == nil {
 				fn(t, oid, pos, path, required, types)
 			}
 		})
-		if b.buildErr != nil {
-			return
-		}
-	}
+		return b.buildErr == nil
+	})
 }
 
 func discoveryIndexHint(tables []sqldriver.TableInfo, f discoveryFilter, includeSecondary, uniqueOnly, perCol bool) int {
 	hint := 0
-	for ti := range tables {
-		t := &tables[ti]
-		if !f.includes(t.Name) {
-			continue
-		}
+	forEachFilteredTable(tables, f, func(t *sqldriver.TableInfo) bool {
 		hint++
 		if !includeSecondary {
-			continue
+			return true
 		}
 		for ii := range t.Indexes {
 			if !uniqueOnly || t.Indexes[ii].Unique {
@@ -744,22 +733,19 @@ func discoveryIndexHint(tables []sqldriver.TableInfo, f discoveryFilter, include
 				}
 			}
 		}
-	}
+		return true
+	})
 	return hint
 }
 
 func (b *discoveryRowBuilder) eachTableIndex(a *catalogAnswer, f discoveryFilter, includeSecondary, uniqueOnly bool, fn func(t *sqldriver.TableInfo, oid uint32, name string, paths []string, unique, primary bool)) {
 	var pkPath [1]string
-	for ti := range a.tables {
-		t := &a.tables[ti]
-		if !f.includes(t.Name) {
-			continue
-		}
+	forEachFilteredTable(a.tables, f, func(t *sqldriver.TableInfo) bool {
 		oid, _ := a.oidByName(t.Name)
 		pkPath[0] = t.PrimaryKey
 		fn(t, oid, t.Name+"_pkey", pkPath[:], true, true)
 		if b.buildErr != nil {
-			return
+			return false
 		}
 		if includeSecondary {
 			for ii := range t.Indexes {
@@ -769,11 +755,12 @@ func (b *discoveryRowBuilder) eachTableIndex(a *catalogAnswer, f discoveryFilter
 				}
 				fn(t, oid, idx.Name, idx.Paths, idx.Unique, false)
 				if b.buildErr != nil {
-					return
+					return false
 				}
 			}
 		}
-	}
+		return true
+	})
 }
 
 func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer) (*fixedResult, error) {

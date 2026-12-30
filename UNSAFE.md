@@ -46,7 +46,7 @@ go test ./internal/unsafeaudit
 The root module contains 32 non-test Go files that import `unsafe`:
 
 ```text
-pgwire/extended.go
+pgwire/extended_charge.go
 pkg/storeio/column_block_text.go
 pkg/storeio/common_primary_unified_scalar_capacity.go
 pkg/storeio/image_spool_mmap_windows.go

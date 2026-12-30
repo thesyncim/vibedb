@@ -21,12 +21,48 @@ func newScanner(src string, check func() error) scanner {
 	return scanner{src: src, check: check}
 }
 
+func scanWithCancel[T any](src string, check func() error, fn func(*scanner) (T, error)) (T, error) {
+	s := newScanner(src, check)
+	v, err := fn(&s)
+	if s.cancelErr != nil {
+		var zero T
+		return zero, s.cancelErr
+	}
+	return v, err
+}
+
 func (s *scanner) canceledAt(at int) bool {
 	if s.cancelErr != nil {
 		return true
 	}
 	if err := pgscan.CancellationAt(s.check, at, &s.nextCheck); err != nil {
 		s.cancelErr = err
+		return true
+	}
+	return false
+}
+
+func (s *scanner) skipComment() bool {
+	c := s.src[s.pos]
+	if c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-' {
+		end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
+		if err != nil {
+			s.cancelErr = err
+			return true
+		}
+		s.pos = end
+		return true
+	}
+	if c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*' {
+		end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
+		if err != nil {
+			s.cancelErr = err
+			return true
+		}
+		s.pos = end
+		if !ok {
+			s.malformed = true
+		}
 		return true
 	}
 	return false
@@ -40,27 +76,9 @@ func (s *scanner) skip() {
 			return
 		}
 		c := s.src[s.pos]
-		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
 			s.pos++
-		case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-			end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
-			if err != nil {
-				s.cancelErr = err
-				return
-			}
-			s.pos = end
-		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-			end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
-			if err != nil {
-				s.cancelErr = err
-				return
-			}
-			s.pos = end
-			if !ok {
-				s.malformed = true
-			}
-		default:
+		} else if !s.skipComment() {
 			return
 		}
 	}
@@ -231,22 +249,8 @@ func (s *scanner) rest() (string, bool) {
 			}
 			s.pos = end
 			semanticEnd = end
-		case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-			end, err := pgscan.SkipLineCommentCancelable(s.src, s.pos, s.check)
-			if err != nil {
-				s.cancelErr = err
-				return "", false
-			}
-			s.pos = end
-		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-			end, ok, err := pgscan.SkipBlockCommentCancelable(s.src, s.pos, s.check)
-			if err != nil {
-				s.cancelErr = err
-				return "", false
-			}
-			s.pos = end
-			if !ok {
-				s.malformed = true
+		case s.skipComment():
+			if s.cancelErr != nil || s.malformed {
 				return "", false
 			}
 		case c == ';':

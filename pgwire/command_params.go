@@ -430,104 +430,96 @@ func parseBoolSetting(value string) (on, ok bool) {
 //
 // SET LOCAL lasts until the end of the transaction block; outside one it
 // warns and changes nothing (see applySet).
-func parseSetCancelable(
-	src string,
-	check func() error,
-) (cmdResult setCommand, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.cancelErr != nil {
-			cmdResult = setCommand{}
-			err = s.cancelErr
-		}
-	}()
-	s.word() // SET
-	local := false
-	switch next := s.peekWord(); {
-	case eqUpperASCII(next, "SESSION"):
-		s.word()
-		if eqUpperASCII(s.peekWord(), "CHARACTERISTICS") {
+func parseSetCancelable(src string, check func() error) (setCommand, error) {
+	return scanWithCancel(src, check, func(s *scanner) (setCommand, error) {
+		s.word() // SET
+		local := false
+		switch next := s.peekWord(); {
+		case eqUpperASCII(next, "SESSION"):
 			s.word()
-			if !eqUpperASCII(s.word(), "AS") || !eqUpperASCII(s.word(), "TRANSACTION") {
-				return setCommand{}, newError(sqlstateSyntaxError,
-					"SET SESSION CHARACTERISTICS must be followed by AS TRANSACTION")
+			if eqUpperASCII(s.peekWord(), "CHARACTERISTICS") {
+				s.word()
+				if !eqUpperASCII(s.word(), "AS") || !eqUpperASCII(s.word(), "TRANSACTION") {
+					return setCommand{}, newError(sqlstateSyntaxError,
+						"SET SESSION CHARACTERISTICS must be followed by AS TRANSACTION")
+				}
+				return s.parseSetTransactionModes(true)
 			}
-			return s.parseSetTransactionModes(true)
-		}
-		if eqUpperASCII(s.peekWord(), "AUTHORIZATION") {
+			if eqUpperASCII(s.peekWord(), "AUTHORIZATION") {
+				return setCommand{}, newError(sqlstateFeatureNotSupported,
+					"SET SESSION AUTHORIZATION is not supported").
+					withHint("use SET ROLE to change the active role")
+			}
+		case eqUpperASCII(next, "LOCAL"):
+			local = true
+			s.word()
+		case eqUpperASCII(next, "CONSTRAINTS"):
 			return setCommand{}, newError(sqlstateFeatureNotSupported,
-				"SET SESSION AUTHORIZATION is not supported").
-				withHint("use SET ROLE to change the active role")
+				"SET CONSTRAINTS is not supported: constraints are not deferrable")
 		}
-	case eqUpperASCII(next, "LOCAL"):
-		local = true
-		s.word()
-	case eqUpperASCII(next, "CONSTRAINTS"):
-		return setCommand{}, newError(sqlstateFeatureNotSupported,
-			"SET CONSTRAINTS is not supported: constraints are not deferrable")
-	}
-	name := s.parameterName()
-	if name == "" {
-		return setCommand{}, newError(sqlstateSyntaxError, "SET requires a parameter name")
-	}
-	if eqUpperASCII(name, "TRANSACTION") {
-		// SET LOCAL TRANSACTION is SET TRANSACTION: its modes are
-		// transaction-scoped either way.
-		return s.parseSetTransactionModes(false)
-	}
-	parseSetValue := func(param string, allowDefault bool, errMsg string) (setCommand, error) {
-		value, ok := s.rest()
-		if !ok || value == "" {
-			return setCommand{}, newError(sqlstateSyntaxError, errMsg)
+		name := s.parameterName()
+		if name == "" {
+			return setCommand{}, newError(sqlstateSyntaxError, "SET requires a parameter name")
 		}
-		if allowDefault && (eqUpperASCII(value, "DEFAULT") || param == "TimeZone" && eqUpperASCII(value, "LOCAL")) {
-			return setCommand{name: param, local: local, reset: true}, nil
+		if eqUpperASCII(name, "TRANSACTION") {
+			// SET LOCAL TRANSACTION is SET TRANSACTION: its modes are
+			// transaction-scoped either way.
+			return s.parseSetTransactionModes(false)
 		}
-		args, err := countSetArgs(value, check)
-		if err != nil {
-			return setCommand{}, err
+		parseSetValue := func(param string, allowDefault bool, errMsg string) (setCommand, error) {
+			value, ok := s.rest()
+			if !ok || value == "" {
+				return setCommand{}, newError(sqlstateSyntaxError, errMsg)
+			}
+			if allowDefault && (eqUpperASCII(value, "DEFAULT") || param == "TimeZone" && eqUpperASCII(value, "LOCAL")) {
+				return setCommand{name: param, local: local, reset: true}, nil
+			}
+			args, err := countSetArgs(value, check)
+			if err != nil {
+				return setCommand{}, err
+			}
+			value, err = unquoteCancelable(value, check)
+			if err != nil {
+				return setCommand{}, err
+			}
+			return setCommand{name: param, value: value, local: local, args: args}, nil
 		}
-		value, err = unquoteCancelable(value, check)
-		if err != nil {
-			return setCommand{}, err
+		// SET SCHEMA 'name' is search_path, and SET XML OPTION is xmloption.
+		if eqUpperASCII(name, "SCHEMA") {
+			cmd, err := parseSetValue("search_path", false, "SET SCHEMA requires a schema name")
+			cmd.args = 0
+			return cmd, err
 		}
-		return setCommand{name: param, value: value, local: local, args: args}, nil
-	}
-	// SET SCHEMA 'name' is search_path, and SET XML OPTION is xmloption.
-	if eqUpperASCII(name, "SCHEMA") {
-		cmd, err := parseSetValue("search_path", false, "SET SCHEMA requires a schema name")
-		cmd.args = 0
-		return cmd, err
-	}
-	if eqUpperASCII(name, "XML") && eqUpperASCII(s.peekWord(), "OPTION") {
-		s.word()
-		value := matchLower(s.word(), "document", "content")
-		if !s.atEnd() || value == "" {
-			return setCommand{}, newError(sqlstateSyntaxError, "SET XML OPTION requires DOCUMENT or CONTENT")
+		if eqUpperASCII(name, "XML") && eqUpperASCII(s.peekWord(), "OPTION") {
+			s.word()
+			value := matchLower(s.word(), "document", "content")
+			if !s.atEnd() || value == "" {
+				return setCommand{}, newError(sqlstateSyntaxError, "SET XML OPTION requires DOCUMENT or CONTENT")
+			}
+			return setCommand{name: "xmloption", value: value, local: local}, nil
 		}
-		return setCommand{name: "xmloption", value: value, local: local}, nil
-	}
-	// SET TIME ZONE and SET NAMES are PostgreSQL's two spellings that do not
-	// name their parameter directly. Clients do send them.
-	if eqUpperASCII(name, "TIME") && eqUpperASCII(s.peekWord(), "ZONE") {
-		s.word()
-		cmd, err := parseSetValue("TimeZone", true, "SET TIME ZONE requires a value")
-		cmd.args = 0
-		return cmd, err
-	}
-	if eqUpperASCII(name, "NAMES") {
-		cmd, err := parseSetValue("client_encoding", true, "SET NAMES requires a value")
-		cmd.args = 0
-		return cmd, err
-	}
-	if !s.symbol('=') {
-		if !eqUpperASCII(s.peekWord(), "TO") {
-			return setCommand{}, newError(sqlstateSyntaxError,
-				"SET requires '=' or TO between the parameter name and its value")
+		// SET TIME ZONE and SET NAMES are PostgreSQL's two spellings that do not
+		// name their parameter directly. Clients do send them.
+		if eqUpperASCII(name, "TIME") && eqUpperASCII(s.peekWord(), "ZONE") {
+			s.word()
+			cmd, err := parseSetValue("TimeZone", true, "SET TIME ZONE requires a value")
+			cmd.args = 0
+			return cmd, err
 		}
-		s.word()
-	}
-	return parseSetValue(name, true, "SET requires a value")
+		if eqUpperASCII(name, "NAMES") {
+			cmd, err := parseSetValue("client_encoding", true, "SET NAMES requires a value")
+			cmd.args = 0
+			return cmd, err
+		}
+		if !s.symbol('=') {
+			if !eqUpperASCII(s.peekWord(), "TO") {
+				return setCommand{}, newError(sqlstateSyntaxError,
+					"SET requires '=' or TO between the parameter name and its value")
+			}
+			s.word()
+		}
+		return parseSetValue(name, true, "SET requires a value")
+	})
 }
 
 // countSetArgs counts the comma-separated arguments of a SET value, outside
@@ -559,84 +551,65 @@ func countSetArgs(value string, check func() error) (int, error) {
 }
 
 // parseResetCancelable decodes "RESET name" and "RESET ALL".
-func parseResetCancelable(
-	src string,
-	check func() error,
-) (cmdResult setCommand, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.cancelErr != nil {
-			cmdResult = setCommand{}
-			err = s.cancelErr
+func parseResetCancelable(src string, check func() error) (setCommand, error) {
+	return scanWithCancel(src, check, func(s *scanner) (setCommand, error) {
+		s.word() // RESET
+		name := s.parameterName()
+		var cmd setCommand
+		switch {
+		case name == "":
+			return setCommand{}, newError(sqlstateSyntaxError, "RESET requires a parameter name or ALL")
+		case eqUpperASCII(name, "ALL"):
+			cmd = setCommand{all: true, reset: true}
+		case eqUpperASCII(name, "TIME") && eqUpperASCII(s.peekWord(), "ZONE"):
+			s.word()
+			cmd = setCommand{name: "TimeZone", reset: true}
+		default:
+			cmd = setCommand{name: name, reset: true}
 		}
-	}()
-	s.word() // RESET
-	name := s.parameterName()
-	var cmd setCommand
-	switch {
-	case name == "":
-		return setCommand{}, newError(sqlstateSyntaxError, "RESET requires a parameter name or ALL")
-	case eqUpperASCII(name, "ALL"):
-		cmd = setCommand{all: true, reset: true}
-	case eqUpperASCII(name, "TIME") && eqUpperASCII(s.peekWord(), "ZONE"):
-		s.word()
-		cmd = setCommand{name: "TimeZone", reset: true}
-	default:
-		cmd = setCommand{name: name, reset: true}
-	}
-	if !s.atEnd() {
-		return setCommand{}, newError(sqlstateSyntaxError,
-			"RESET has unexpected tokens after the parameter name")
-	}
-	return cmd, nil
+		if !s.atEnd() {
+			return setCommand{}, newError(sqlstateSyntaxError,
+				"RESET has unexpected tokens after the parameter name")
+		}
+		return cmd, nil
+	})
 }
 
 // parseShowCancelable decodes "SHOW name", "SHOW ALL", and "SHOW TIME ZONE".
-func parseShowCancelable(
-	src string,
-	check func() error,
-) (nameResult string, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.cancelErr != nil {
-			nameResult = ""
-			err = s.cancelErr
+func parseShowCancelable(src string, check func() error) (string, error) {
+	return scanWithCancel(src, check, func(s *scanner) (string, error) {
+		s.word() // SHOW
+		name := s.parameterName()
+		var result string
+		switch {
+		case name == "":
+			return "", newError(sqlstateSyntaxError, "SHOW requires a parameter name or ALL")
+		case eqUpperASCII(name, "TIME") && eqUpperASCII(s.peekWord(), "ZONE"):
+			s.word()
+			result = "TimeZone"
+		case eqUpperASCII(name, "TRANSACTION") && eqUpperASCII(s.word(), "ISOLATION") && eqUpperASCII(s.word(), "LEVEL"):
+			result = "transaction_isolation"
+		default:
+			result = name
 		}
-	}()
-	s.word() // SHOW
-	name := s.parameterName()
-	var result string
-	switch {
-	case name == "":
-		return "", newError(sqlstateSyntaxError, "SHOW requires a parameter name or ALL")
-	case eqUpperASCII(name, "TIME") && eqUpperASCII(s.peekWord(), "ZONE"):
-		s.word()
-		result = "TimeZone"
-	case eqUpperASCII(name, "TRANSACTION") && eqUpperASCII(s.word(), "ISOLATION") && eqUpperASCII(s.word(), "LEVEL"):
-		result = "transaction_isolation"
-	default:
-		result = name
-	}
-	if !s.atEnd() {
-		return "", newError(sqlstateSyntaxError,
-			"SHOW has unexpected tokens after the parameter name")
-	}
-	return result, nil
+		if !s.atEnd() {
+			return "", newError(sqlstateSyntaxError,
+				"SHOW has unexpected tokens after the parameter name")
+		}
+		return result, nil
+	})
 }
 
-func parseDiscardCancelable(src string, check func() error) (err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.cancelErr != nil {
-			err = s.cancelErr
+func parseDiscardCancelable(src string, check func() error) error {
+	_, err := scanWithCancel(src, check, func(s *scanner) (struct{}, error) {
+		s.word() // DISCARD
+		if !eqUpperASCII(s.word(), "ALL") || !s.atEnd() {
+			return struct{}{}, newError(sqlstateSyntaxError,
+				"this server supports DISCARD ALL and no other DISCARD form")
 		}
-	}()
-	s.word() // DISCARD
-	if !eqUpperASCII(s.word(), "ALL") || !s.atEnd() {
-		return newError(sqlstateSyntaxError,
-			"this server supports DISCARD ALL and no other DISCARD form")
-	}
-	return nil
+		return struct{}{}, nil
+	})
+	return err
 }
 
 func parseDeallocateCancelable(src string, check func() error) (nameResult string, allResult bool, err error) {
