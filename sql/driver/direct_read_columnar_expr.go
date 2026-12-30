@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"math"
 	"slices"
 	"strconv"
@@ -70,11 +71,20 @@ type durableMultiAggCol struct {
 	isFloat bool
 }
 
+type durableStrTargetBind struct {
+	argIdx       int // -1 for literal
+	slot         uint8
+	isLikePrefix bool
+	lit          []byte
+}
+
 type durableMultiAggPlan struct {
 	prog       *exprjit.CompiledProgram
 	cols       []int // exprCol -> index in cc.cols
 	floatCols  []int // indices in cc.cols needing NaN/Inf check
 	params     []durableParamBind
+	strCols    []int // strViewCol -> index in cc.cols
+	strTgts    []durableStrTargetBind
 	bounds     []durableBoundNode
 	aggBounds  []int // bound index per agg (-1 for COUNT(*))
 	aggSpecs   []durableMultiAggCol
@@ -89,11 +99,246 @@ type durableWhereBuilder struct {
 	exprPhys   []int
 	floatPhys  []int
 	params     []durableParamBind
+	strPhys    []int
+	strTgts    []durableStrTargetBind
 	bounds     []durableBoundNode
 	nParam     uint8
 	usesFloat  bool
 	hasArith   bool
 	maxI64Prec bool // require |col| <= 2^53 if promoting i64 col for mixed compare
+}
+
+func (b *durableWhereBuilder) bytesColPhys(path *sqlast.PathExpr) (int, bool) {
+	name, ok := directColumn(path)
+	if !ok {
+		return -1, false
+	}
+	phys := b.cSchema.IndexOf(name)
+	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeBytes {
+		return -1, false
+	}
+	return phys, true
+}
+
+func (b *durableWhereBuilder) bindStrCol(phys int) (uint8, bool) {
+	idx := slices.Index(b.strPhys, phys)
+	if idx >= 0 {
+		return uint8(idx), true
+	}
+	if len(b.strPhys) >= exprjit.MaxStrViewCols {
+		return 0, false
+	}
+	idx = len(b.strPhys)
+	b.strPhys = append(b.strPhys, phys)
+	if !slices.Contains(b.scanCols, phys) {
+		b.scanCols = append(b.scanCols, phys)
+	}
+	return uint8(idx), true
+}
+
+func (b *durableWhereBuilder) bindStrLit(lit []byte) (uint8, bool) {
+	for _, tb := range b.strTgts {
+		if tb.argIdx < 0 && bytes.Equal(tb.lit, lit) {
+			return tb.slot, true
+		}
+	}
+	if len(b.strTgts) >= exprjit.MaxStrViewCols {
+		return 0, false
+	}
+	sl := uint8(len(b.strTgts))
+	b.strTgts = append(b.strTgts, durableStrTargetBind{argIdx: -1, slot: sl, lit: append([]byte(nil), lit...)})
+	return sl, true
+}
+
+func (b *durableWhereBuilder) bindStrParam(argIdx int, isLikePrefix bool) (uint8, bool) {
+	for _, tb := range b.strTgts {
+		if tb.argIdx == argIdx && tb.isLikePrefix == isLikePrefix {
+			return tb.slot, true
+		}
+	}
+	if len(b.strTgts) >= exprjit.MaxStrViewCols {
+		return 0, false
+	}
+	sl := uint8(len(b.strTgts))
+	b.strTgts = append(b.strTgts, durableStrTargetBind{argIdx: argIdx, slot: sl, isLikePrefix: isLikePrefix})
+	return sl, true
+}
+
+func exprStrCompareOp(op sqlast.CmpOp) (exprjit.StrView16Op, bool) {
+	switch op {
+	case sqlast.OpEq:
+		return exprjit.StrOpEq, true
+	case sqlast.OpNe:
+		return exprjit.StrOpNe, true
+	case sqlast.OpLt:
+		return exprjit.StrOpLt, true
+	case sqlast.OpLe:
+		return exprjit.StrOpLe, true
+	case sqlast.OpGt:
+		return exprjit.StrOpGt, true
+	case sqlast.OpGe:
+		return exprjit.StrOpGe, true
+	default:
+		return exprjit.StrOpNone, false
+	}
+}
+
+func parsePurePrefixLikeBytes(pat []byte) (prefix []byte, isExact bool, ok bool) {
+	firstPct := -1
+	for i, ch := range pat {
+		if ch == '\\' || ch == '_' {
+			return nil, false, false
+		}
+		if ch == '%' {
+			if firstPct < 0 {
+				firstPct = i
+			}
+			continue
+		}
+		if firstPct >= 0 {
+			return nil, false, false
+		}
+	}
+	if firstPct < 0 {
+		return pat, true, true
+	}
+	return pat[:firstPct], false, true
+}
+
+func (b *durableWhereBuilder) bindStrOperand(op *sqlast.Operand, isLike bool) (tgtSlot uint8, isExact bool, ok bool) {
+	if op.Kind == sqlast.OperandString {
+		if isLike {
+			var pfx []byte
+			pfx, isExact, ok = parsePurePrefixLikeBytes([]byte(op.Text))
+			if !ok {
+				return 0, false, false
+			}
+			tgtSlot, ok = b.bindStrLit(pfx)
+			return tgtSlot, isExact, ok
+		}
+		tgtSlot, ok = b.bindStrLit([]byte(op.Text))
+		return tgtSlot, true, ok
+	}
+	if op.Kind != sqlast.OperandParam {
+		return 0, false, false
+	}
+	argIdx, ok := resolveDirectParamIdx(b.s, op.Ordinal)
+	if !ok {
+		return 0, false, false
+	}
+	tgtSlot, ok = b.bindStrParam(argIdx, isLike)
+	return tgtSlot, false, ok
+}
+
+func (b *durableWhereBuilder) lowerStrCompare(ex *sqlast.Expr, phys int) (int32, bool) {
+	if ex.RightPath != nil {
+		return -1, false
+	}
+	sop, okOp := exprStrCompareOp(ex.Op)
+	if !okOp {
+		return -1, false
+	}
+	colSlot, ok := b.bindStrCol(phys)
+	if !ok {
+		return -1, false
+	}
+	tgtSlot, _, ok := b.bindStrOperand(&ex.Value, false)
+	if !ok {
+		return -1, false
+	}
+	idx, ok := b.push(exprjit.StrView16Cmp(colSlot, sop, int(tgtSlot)))
+	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
+	if ex.Insensitive || ex.RightPath != nil {
+		return -1, false
+	}
+	phys, ok := b.bytesColPhys(ex.Path)
+	if !ok {
+		return -1, false
+	}
+	colSlot, ok := b.bindStrCol(phys)
+	if !ok {
+		return -1, false
+	}
+	tgtSlot, isExact, ok := b.bindStrOperand(&ex.Value, true)
+	if !ok {
+		return -1, false
+	}
+	sop := exprjit.StrOpPrefix
+	if ex.Value.Kind == sqlast.OperandString && isExact {
+		sop = exprjit.StrOpEq
+	}
+	idx, ok := b.push(exprjit.StrView16Cmp(colSlot, sop, int(tgtSlot)))
+	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func coerceDurableStringArg(raw any, dst []byte) ([]byte, bool) {
+	switch x := raw.(type) {
+	case string:
+		return append(dst[:0], x...), true
+	case []byte:
+		if x != nil {
+			return append(dst[:0], x...), true
+		}
+	case *string:
+		if x != nil {
+			return append(dst[:0], *x...), true
+		}
+	case *[]byte:
+		if x != nil && *x != nil {
+			return append(dst[:0], *x...), true
+		}
+	}
+	return dst[:0], false
+}
+
+func bindDurableStrViews(
+	cc *directColumnarCache,
+	strCols []int,
+	strTgts []durableStrTargetBind,
+	args []any,
+	in *exprjit.EvalInput,
+	buf *[exprjit.MaxStrViewCols][]byte,
+) bool {
+	if len(strCols) == 0 {
+		return true
+	}
+	for i, pos := range strCols {
+		col := &cc.cols[pos]
+		if !col.ensureStrViews(cc.arena, cc.rows) {
+			return false
+		}
+		in.StrViewCols[i] = col.strViews[:cc.rows]
+		in.StrViewArenas[i] = col.strArena.Bytes()
+		if col.hasNulls {
+			in.StrViewNulls[i] = col.nulls
+		}
+	}
+	for _, tb := range strTgts {
+		if tb.argIdx < 0 {
+			in.StrViewTargets[tb.slot] = tb.lit
+			continue
+		}
+		if tb.argIdx >= len(args) {
+			return false
+		}
+		val, ok := coerceDurableStringArg(args[tb.argIdx], buf[tb.slot])
+		buf[tb.slot] = val
+		if !ok {
+			return false
+		}
+		if tb.isLikePrefix {
+			pfx, isExact, okP := parsePurePrefixLikeBytes(val)
+			if !okP || isExact {
+				return false
+			}
+			val = pfx
+		}
+		in.StrViewTargets[tb.slot] = val
+	}
+	return true
 }
 
 func (b *durableWhereBuilder) push(n exprjit.Node) (int32, bool) {
@@ -794,6 +1039,8 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		cols:       remapIndices(wb.exprPhys, scanCols),
 		floatCols:  remapIndices(wb.floatPhys, scanCols),
 		params:     wb.params,
+		strCols:    remapIndices(wb.strPhys, scanCols),
+		strTgts:    wb.strTgts,
 		bounds:     remapBounds(wb.bounds, scanCols),
 		aggBounds:  aggBounds,
 		aggSpecs:   aggSpecs,
@@ -881,6 +1128,9 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 		}
 		in := durableWhereInputPool.Get()
 		ok := bindDurableParams(mp.params, args, in)
+		if ok {
+			ok = bindDurableStrViews(cc, mp.strCols, mp.strTgts, args, in, &sc.strTargetBuf)
+		}
 		if ok && len(mp.bounds) > 0 {
 			if cap(sc.boundBuf) < len(mp.bounds) {
 				sc.boundBuf = make([]durableBoundInterval, len(mp.bounds))

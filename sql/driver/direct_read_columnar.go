@@ -19,21 +19,24 @@ import (
 const directColumnarMaxCachedRows = 262144
 
 type directColumnarCol struct {
-	typ       columnbatch.ColType
-	hasNulls  bool
-	hasNaN    bool
-	hasInf    bool
-	hasMinMax bool
-	loI64     int64
-	hiI64     int64
-	loF64     float64
-	hiF64     float64
-	nulls     []uint64
-	ints      []int64
-	floats    []float64
-	bools     []uint64
-	byteOff   []uint32
-	byteLen   []uint32
+	typ           columnbatch.ColType
+	hasNulls      bool
+	hasNaN        bool
+	hasInf        bool
+	hasMinMax     bool
+	loI64         int64
+	hiI64         int64
+	loF64         float64
+	hiF64         float64
+	nulls         []uint64
+	ints          []int64
+	floats        []float64
+	bools         []uint64
+	byteOff       []uint32
+	byteLen       []uint32
+	strViewsBuilt bool
+	strViews      []exprjit.StringView16
+	strArena      exprjit.StringArena
 }
 
 func (c *directColumnarCol) reset(typ columnbatch.ColType) {
@@ -52,6 +55,42 @@ func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.bools = c.bools[:0]
 	c.byteOff = c.byteOff[:0]
 	c.byteLen = c.byteLen[:0]
+	c.strViewsBuilt = false
+	c.strViews = c.strViews[:0]
+	c.strArena.Reset()
+}
+
+func (c *directColumnarCol) ensureStrViews(arena []byte, rows int) bool {
+	if c.typ != columnbatch.TypeBytes {
+		return false
+	}
+	if c.strViewsBuilt {
+		return true
+	}
+	if len(c.byteOff) < rows || len(c.byteLen) < rows {
+		return false
+	}
+	if cap(c.strViews) < rows {
+		c.strViews = make([]exprjit.StringView16, rows)
+	} else {
+		c.strViews = c.strViews[:rows]
+	}
+	c.strArena.Reset()
+	arenaLen := uint64(len(arena))
+	for i := range rows {
+		if c.hasNulls && c.isNull(i) {
+			c.strViews[i] = exprjit.StringView16{}
+			continue
+		}
+		off := uint64(c.byteOff[i])
+		ln := uint64(c.byteLen[i])
+		if off > arenaLen || ln > arenaLen-off {
+			return false
+		}
+		c.strViews[i] = c.strArena.Append(arena[off : off+ln])
+	}
+	c.strViewsBuilt = true
+	return true
 }
 
 func (c *directColumnarCol) isNull(row int) bool {

@@ -320,14 +320,19 @@ func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, bas
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
-	keySlot := d.colSlot(sel.GroupBy[0])
-	if keySlot < 0 || (keySlot == d.primary && d.keys != nil) {
-		return dst[:baseLen], 0, false, nil
+	if len(sel.GroupBy) == 1 {
+		keySlot := d.colSlot(sel.GroupBy[0])
+		if keySlot < 0 || (keySlot == d.primary && d.keys != nil) {
+			return dst[:baseLen], 0, false, nil
+		}
+		if valSlot, ok := d.singleIntAggSlot(sel.Columns, keySlot); ok {
+			return writeMemoryDirectRadixGroupBy(dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, exec, flush, keySlot, valSlot)
+		}
 	}
-	valSlot, ok := d.singleIntAggSlot(sel.Columns, keySlot)
-	if !ok {
-		return dst[:baseLen], 0, false, nil
-	}
+	return writeMemoryDirectHashGroupMultiAgg(dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, exec, flush)
+}
+
+func writeMemoryDirectRadixGroupBy(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error, keySlot, valSlot int) ([]byte, int64, bool, error) {
 	if valSlot < 0 {
 		valSlot = keySlot
 	}
@@ -383,4 +388,258 @@ func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, bas
 		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, int64(len(groups)), true, nil
+}
+
+type memoryGroupOutCol struct {
+	isKey   bool
+	keyIdx  int
+	keySlot int
+	aggIdx  int
+	agg     sqlast.AggKind
+}
+
+func buildMemoryGroupMultiAggProg(
+	b *memoryExprBuilder, d *memoryColumns, tbl *tempTable, sel *sqlast.SelectStmt,
+	grpSlots [2]int, is2Col bool, outCols []memoryGroupOutCol, aggBuf []exprjit.AggSpec,
+) (grpExpr0, grpExpr1, filtNode, nAggs int, ok bool) {
+	n0, ok0 := b.colNode(grpSlots[0], true)
+	if !ok0 {
+		return 0, -1, -1, 0, false
+	}
+	grpExpr0, grpExpr1 = int(b.nodes[n0].Col), -1
+	if is2Col {
+		n1, ok1 := b.colNode(grpSlots[1], true)
+		if !ok1 {
+			return 0, -1, -1, 0, false
+		}
+		grpExpr1 = int(b.nodes[n1].Col)
+	}
+	filtNode = -1
+	if sel.Where != nil {
+		fn, okW := b.lowerPred(sel.Where)
+		if !okW {
+			return 0, -1, -1, 0, false
+		}
+		filtNode = int(fn)
+	}
+	for i := range sel.Columns {
+		c := &sel.Columns[i]
+		agg, path, scalar, isAgg := colAggSpec(c)
+		if !isAgg {
+			slot := d.colSlot(c.Path)
+			if slot == grpSlots[0] {
+				outCols[i] = memoryGroupOutCol{isKey: true, keyIdx: 0, keySlot: slot}
+			} else if is2Col && slot == grpSlots[1] {
+				outCols[i] = memoryGroupOutCol{isKey: true, keyIdx: 1, keySlot: slot}
+			} else {
+				return 0, -1, -1, 0, false
+			}
+			continue
+		}
+		if nAggs >= exprjit.MaxAggs {
+			return 0, -1, -1, 0, false
+		}
+		var spec exprjit.AggSpec
+		if agg == sqlast.AggCount && path == nil && scalar == nil {
+			spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
+		} else {
+			var vIdx int32
+			var lo, hi int64
+			var okE bool
+			if scalar != nil {
+				vIdx, lo, hi, okE = b.lowerScalarInt(scalar)
+			} else if slot := d.colSlot(path); agg == sqlast.AggCount {
+				vIdx, okE = b.colNode(slot, true)
+			} else if lo, hi, okE = d.intColBounds(slot, tbl.rows.first, tbl.rows.count); okE {
+				vIdx, okE = b.colNode(slot, false)
+			}
+			if !okE {
+				return 0, -1, -1, 0, false
+			}
+			switch agg {
+			case sqlast.AggCount:
+				spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: vIdx}
+			case sqlast.AggSum, sqlast.AggAvg:
+				if !sumFitsInt64(lo, hi, tbl.rows.count) {
+					return 0, -1, -1, 0, false
+				}
+				spec = exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: vIdx}
+			case sqlast.AggMin:
+				spec = exprjit.AggSpec{Op: exprjit.AggMinI64, ValueNode: vIdx}
+			case sqlast.AggMax:
+				spec = exprjit.AggSpec{Op: exprjit.AggMaxI64, ValueNode: vIdx}
+			default:
+				return 0, -1, -1, 0, false
+			}
+		}
+		aggBuf[nAggs] = spec
+		outCols[i] = memoryGroupOutCol{aggIdx: nAggs, agg: agg}
+		nAggs++
+	}
+	if nAggs == 0 {
+		aggBuf[0] = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
+		nAggs = 1
+	}
+	return grpExpr0, grpExpr1, filtNode, nAggs, true
+}
+
+func writeMemoryDirectHashGroupMultiAgg(
+	dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt,
+	colOIDs []int32, formats []int16, args []any, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error,
+) ([]byte, int64, bool, error) {
+	is2Col := len(sel.GroupBy) == 2
+	var grpSlots [2]int
+	grpSlots[0] = d.colSlot(sel.GroupBy[0])
+	if !d.isCodeCol(grpSlots[0]) {
+		return dst[:baseLen], 0, false, nil
+	}
+	grpSlots[1] = -1
+	if is2Col {
+		grpSlots[1] = d.colSlot(sel.GroupBy[1])
+		if !d.isCodeCol(grpSlots[1]) {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	if tbl.rows.count == 0 {
+		return dst, 0, true, nil
+	}
+	width := len(sel.Columns)
+	var outColsBuf [16]memoryGroupOutCol
+	outCols := outColsBuf[:0]
+	if width <= len(outColsBuf) {
+		outCols = outColsBuf[:width]
+	} else {
+		outCols = make([]memoryGroupOutCol, width)
+	}
+	b := d.newExprBuilder(args, tbl.rows.first, tbl.rows.count, exec)
+	grpExpr0, grpExpr1, filtNode, nAggs, ok := buildMemoryGroupMultiAggProg(&b, d, tbl, sel, grpSlots, is2Col, outCols, exec.wireAggs[:])
+	if !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	exec.optNodes = b.nodes
+	exec.wireProg = exprjit.Program{
+		Nodes: exec.optNodes, NumCols: b.numCols,
+		FilterNode: filtNode, ValueNode: -1,
+		GroupCol: grpExpr0, GroupCol2: grpExpr1, HasGroupCol2: is2Col,
+		Sink: exprjit.SinkHashGroupMultiAgg, Aggs: exec.wireAggs[:nAggs],
+	}
+	in := durableWhereInputPool.Get()
+	defer durableWhereInputPool.Put(in)
+	in.RowCount = tbl.rows.count
+	in.ParamsI64 = exec.wireParams
+	for s := range b.nBitsets {
+		in.Bitsets[s], in.BitsetSlotsBits[s] = exec.wireBitsets[s][:], exec.wireBitsetBits[s]
+	}
+	for c := range b.numCols {
+		buf, okD := tbl.rows.decodeInt64ColumnInto(b.colMap[c], exec.cols[c])
+		if !okD {
+			return dst[:baseLen], 0, false, nil
+		}
+		exec.cols[c], in.Cols[c] = buf, buf
+	}
+	gs := durableGroupScratchPool.Get()
+	defer durableGroupScratchPool.Put(gs)
+	var capN int
+	var res exprjit.EvalResult
+	okH := false
+	for capN = durableHashInitCap; capN <= durableHashMaxCap; capN <<= 1 {
+		gs.ensureHash(capN, exec.wireAggs[:nAggs], is2Col)
+		gs.dirtyCap, gs.dirtyAggs = capN, nAggs
+		in.HashKeys = gs.keys[:capN]
+		if is2Col {
+			in.HashKeys2 = gs.keys2[:capN]
+		}
+		in.HashCounts = gs.counts[:capN]
+		in.HashTouched = gs.touched[:capN]
+		for ai := range nAggs {
+			in.HashAggCounts[ai] = gs.aggCounts[ai][:capN]
+			if exec.wireAggs[ai].Op != exprjit.AggCount {
+				in.HashAggVals[ai] = gs.aggVals[ai][:capN]
+			}
+		}
+		res = exprjit.EvalResult{}
+		if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
+			gs.clearFull(capN, nAggs, true, is2Col)
+			return dst[:baseLen], 0, false, nil
+		}
+		if !res.HashOverflow {
+			okH = true
+			break
+		}
+		gs.clearFull(capN, nAggs, true, is2Col)
+	}
+	if !okH {
+		return dst[:baseLen], 0, false, nil
+	}
+	defer func() {
+		if res.HashTouchedLen <= uint64(len(gs.touched)) {
+			gs.clearTouched(gs.touched[:res.HashTouchedLen], nAggs, is2Col)
+		} else {
+			gs.clearFull(capN, nAggs, true, is2Col)
+		}
+	}()
+	gs.order = gs.order[:0]
+	if res.HashTouchedLen <= uint64(len(gs.touched)) {
+		gs.order = append(gs.order, gs.touched[:res.HashTouchedLen]...)
+	} else {
+		for slot := range capN {
+			if gs.counts[slot] > 0 {
+				gs.order = append(gs.order, uint32(slot))
+			}
+		}
+	}
+	return emitMemoryGroupRowsPGv3(dst, baseLen, d, outCols, gs, colOIDs, formats, anyFallible, flush)
+}
+
+func emitMemoryGroupRowsPGv3(
+	dst []byte, baseLen int, d *memoryColumns, outCols []memoryGroupOutCol,
+	gs *durableGroupScratch, colOIDs []int32, formats []int16,
+	anyFallible bool, flush func([]byte) error,
+) ([]byte, int64, bool, error) {
+	width := len(outCols)
+	flushedAny := false
+	for outRow, slot := range gs.order {
+		var rows int64
+		var handled, stop bool
+		var err error
+		if dst, rows, handled, stop, err = maybeFlushPGDirect(dst, baseLen, outRow, anyFallible, &flushedAny, flush); stop {
+			return dst, rows, handled, err
+		}
+		var start int
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
+		for i, oc := range outCols {
+			oid, fmtCode := colOIDs[i], pgDirectFormatFor(formats, i)
+			var ok bool
+			if oc.isKey {
+				key := gs.keys[slot]
+				if oc.keyIdx == 1 {
+					key = gs.keys2[slot]
+				}
+				if keyDict := d.fields[oc.keySlot].text; keyDict != nil {
+					if int(uint64(key)) >= len(keyDict.values) {
+						return rollbackPGDirect(dst, baseLen, start, outRow, flushedAny)
+					}
+					s, _ := keyDict.values[uint64(key)].Text()
+					dst, ok = appendPGDirectText(dst, byteview.Bytes(s), oid, fmtCode)
+				} else {
+					dst, ok = appendPGDirectInt64(dst, key, oid, fmtCode)
+				}
+			} else {
+				cnt := gs.aggCounts[oc.aggIdx][slot]
+				var raw int64
+				if oc.agg != sqlast.AggCount {
+					raw = gs.aggVals[oc.aggIdx][slot]
+				}
+				dst, ok = appendDurableGroupAggCell(dst, oc.agg, false, cnt, raw, oid, fmtCode)
+			}
+			if !ok {
+				return rollbackPGDirect(dst, baseLen, start, outRow, flushedAny)
+			}
+		}
+		if len(dst)-start-1 > pgDirectMaxDataRowBytes {
+			return dst[:baseLen], 0, false, nil
+		}
+		dst = pgv3enc.FinishDataRow(dst, start)
+	}
+	return dst, int64(len(gs.order)), true, nil
 }

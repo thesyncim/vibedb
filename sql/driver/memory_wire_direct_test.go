@@ -1129,3 +1129,192 @@ func BenchmarkMemoryDirectExprAndMultiAgg100k(b *testing.B) {
 		})
 	}
 }
+
+func TestMemoryDirectGroupMultiAggParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+
+	columnExec(t, s, "CREATE TABLE gm(id BIGINT PRIMARY KEY, g1 BIGINT NOT NULL, g2 BIGINT NOT NULL, a BIGINT NOT NULL, b BIGINT NOT NULL, tag TEXT NOT NULL)")
+	const n = 5000
+	tags := []string{"alpha", "beta", "gamma", "delta"}
+	ids := make([]int64, n)
+	g1 := make([]int64, n)
+	g2 := make([]int64, n)
+	a := make([]int64, n)
+	bcol := make([]int64, n)
+	tvals := make([]string, n)
+	for i := range n {
+		ids[i] = int64(i + 1)
+		g1[i] = int64(i % 8)
+		g2[i] = int64((i % 5) - 2)
+		a[i] = int64((i * 17) % 100)
+		bcol[i] = int64((i*31)%50 - 10)
+		tvals[i] = tags[i%len(tags)]
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "gm", []string{"id", "g1", "g2", "a", "b", "tag"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids),
+		makeCopyIntBatch(g1),
+		makeCopyIntBatch(g2),
+		makeCopyIntBatch(a),
+		makeCopyIntBatch(bcol),
+		makeCopyBytesBatch(tvals),
+	}, n); err != nil {
+		bw.Close()
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	bw.Close()
+
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+		fmts []int16
+	}{
+		{"1Col_MultiColAgg_Text", "SELECT g1, COUNT(*), SUM(a), SUM(b), MIN(a), MAX(b) FROM gm GROUP BY g1", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, nil},
+		{"1Col_MultiColAgg_Bin", "SELECT g1, COUNT(*), SUM(a), SUM(b), AVG(a) FROM gm WHERE a > 20 GROUP BY g1", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}, []int16{1}},
+		{"2Col_IntInt_Text", "SELECT g1, g2, COUNT(*), SUM(a), SUM(b) FROM gm GROUP BY g1, g2", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, nil},
+		{"2Col_IntDict_Bin", "SELECT g1, tag, COUNT(*), SUM(a), MIN(b), MAX(b) FROM gm WHERE tag IN ('alpha', 'gamma') GROUP BY g1, tag", []int32{pgDirectOIDInt8, pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}},
+		{"2Col_ComputedAgg", "SELECT g1, g2, SUM(a * 2 + b) FROM gm WHERE a >= 10 GROUP BY g1, g2", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, nil},
+		{"2Col_NoAgg_KeysOnly", "SELECT g1, g2 FROM gm GROUP BY g1, g2", []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer func() { _ = p.Close() }()
+			wantBytes, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, nil)
+			gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, tc.oids, tc.fmts, nil, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+			}
+			wm := make(map[string]int, wantRows)
+			for _, r := range parsePGv3DataRowSet(t, wantBytes) {
+				wm[r]++
+			}
+			gm := make(map[string]int, gotRows)
+			for _, r := range parsePGv3DataRowSet(t, gotBytes) {
+				gm[r]++
+			}
+			if len(wm) != len(gm) {
+				t.Fatalf("group count mismatch: got=%d want=%d", len(gm), len(wm))
+			}
+			for k, wv := range wm {
+				if gm[k] != wv {
+					t.Fatalf("row mismatch: %q got=%d want=%d", k, gm[k], wv)
+				}
+			}
+		})
+	}
+
+	dst := make([]byte, 0, 16384)
+	allocCases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"1Col_MultiAgg", "SELECT g1, COUNT(*), SUM(a), SUM(b), MIN(a), MAX(b) FROM gm GROUP BY g1", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+		{"2Col_GroupBy", "SELECT g1, g2, COUNT(*), SUM(a), SUM(b) FROM gm WHERE a > 10 GROUP BY g1, g2", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+	}
+	for _, tc := range allocCases {
+		p := runtimePrepare(t, s, tc.sql)
+		for range 2 {
+			if _, _, h, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil); err != nil || !h {
+				_ = p.Close()
+				t.Fatalf("warmup %s: h=%v err=%v", tc.name, h, err)
+			}
+		}
+		if allocs := testing.AllocsPerRun(20, func() {
+			var h bool
+			var werr error
+			dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+			if werr != nil || !h {
+				t.Fatalf("%s: h=%v err=%v", tc.name, h, werr)
+			}
+		}); allocs != 0 {
+			_ = p.Close()
+			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+		}
+		_ = p.Close()
+	}
+}
+
+func BenchmarkMemoryDirectGroupMultiAgg(b *testing.B) {
+	ctx := b.Context()
+	s := NewMemorySession()
+	b.Cleanup(func() { _ = s.Close() })
+	columnExec(b, s, "CREATE TABLE gmb(id BIGINT PRIMARY KEY, g1 BIGINT NOT NULL, g2 BIGINT NOT NULL, a BIGINT NOT NULL, b BIGINT NOT NULL)")
+	const n = 100_000
+	ids := make([]int64, n)
+	g1 := make([]int64, n)
+	g2 := make([]int64, n)
+	a := make([]int64, n)
+	bcol := make([]int64, n)
+	for i := range n {
+		ids[i] = int64(i + 1)
+		g1[i] = int64(i % 16)
+		g2[i] = int64(i % 8)
+		a[i] = int64((i * 17) % 1000)
+		bcol[i] = int64((i * 31) % 500)
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "gmb", []string{"id", "g1", "g2", "a", "b"})
+	if err != nil || !ok {
+		b.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids),
+		makeCopyIntBatch(g1),
+		makeCopyIntBatch(g2),
+		makeCopyIntBatch(a),
+		makeCopyIntBatch(bcol),
+	}, n); err != nil {
+		bw.Close()
+		b.Fatalf("WriteBatch: %v", err)
+	}
+	bw.Close()
+
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"1Col_MultiAgg", "SELECT g1, COUNT(*), SUM(a), SUM(b), MIN(a), MAX(b) FROM gmb GROUP BY g1", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+		{"2Col_MultiAgg", "SELECT g1, g2, COUNT(*), SUM(a), SUM(b) FROM gmb GROUP BY g1, g2", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+	}
+	dst := make([]byte, 0, 64*1024)
+	for _, tc := range cases {
+		p := runtimePrepare(b, s, tc.sql)
+		b.Cleanup(func() { _ = p.Close() })
+		b.Run(tc.name+"/WriteMemoryDirectPGv3", func(b *testing.B) {
+			if _, _, h, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(tc.name+"/StandardSQL", func(b *testing.B) {
+			var cur Cursor
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := p.QueryInto(ctx, nil, &cur); err != nil {
+					b.Fatal(err)
+				}
+				for cur.Next() {
+				}
+				_ = cur.Close()
+			}
+		})
+	}
+}

@@ -37,18 +37,24 @@ type directColumnarScan struct {
 	table          *durable.Table
 	cache          directColumnarCache
 	limit          *sqlast.Operand
+	offset         *sqlast.Operand
 	whereProg      *exprjit.CompiledProgram
 	whereCols      []int // exprCol -> index in cache.cols
 	whereFloatCols []int // float cols in cache.cols needing NaN/Inf check
 	whereParams    []durableParamBind
+	whereStrCols   []int // strViewCol -> index in cache.cols
+	whereStrTgts   []durableStrTargetBind
 	whereBounds    []durableBoundNode
 	whereMaxPrec   bool
 	usesFloatWhere bool
 	projs          []durableProjPlan
 	projOverride   []*directColumnarCol
 	multiAgg       *durableMultiAggPlan
+	topK           *durableTopKPlan
+	groupBy        *durableGroupByPlan
 	boundBuf       []durableBoundInterval
 	selBuf         []uint32
+	strTargetBuf   [exprjit.MaxStrViewCols][]byte
 }
 
 func resolveDirectParamIdx(s *stmt, ordinal int) (int, bool) {
@@ -134,6 +140,9 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 	}
 	switch ex.Kind {
 	case sqlast.ExprCompare:
+		if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
+			return b.lowerStrCompare(ex, phys)
+		}
 		lhs, typ, ok := b.colNode(ex.Path)
 		if !ok {
 			return -1, false
@@ -172,6 +181,8 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		}
 		idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
 		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprLike:
+		return b.lowerStrLike(ex)
 	case sqlast.ExprBetween:
 		if len(ex.List) != 2 || ex.RightPath != nil {
 			return -1, false
@@ -263,7 +274,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 		db.mu.RUnlock()
 		s.directColScan = sc
 	}
-	if sc.table == nil && sc.multiAgg == nil {
+	if sc.table == nil && sc.multiAgg == nil && sc.groupBy == nil {
 		return nil
 	}
 	return sc
@@ -275,25 +286,49 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 || s.query == nil {
 		return
 	}
-	if t.collection == nil && !isAggSelect(s.tree.Select) {
+	sel := s.tree.Select
+	if len(sel.GroupBy) == 0 && t.collection == nil && !isAggSelect(sel) {
 		return
 	}
-	sel := s.tree.Select
 	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || from.Lateral != nil ||
 		sel.With != nil || sel.Set != nil || sel.Distinct || sel.DistinctGrouped ||
-		len(sel.GroupBy) != 0 || sel.Having != nil || len(sel.Windows) != 0 ||
-		len(sel.OrderBy) != 0 || sel.Offset != nil || sel.FetchWithTies() ||
-		sel.LockMode != 0 || sel.Correlation != nil {
+		sel.Having != nil || len(sel.Windows) != 0 ||
+		sel.FetchWithTies() || sel.LockMode != 0 || sel.Correlation != nil {
 		return
 	}
 	cSchema, headers := t.columnarSchema, s.query.Columns()
+	if len(sel.GroupBy) > 0 {
+		scanCols, ok := sc.planGroupBy(s, cSchema, sel, headers)
+		if !ok {
+			return
+		}
+		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
+		return
+	}
 	if isAggSelect(sel) {
+		if len(sel.OrderBy) != 0 || sel.Offset != nil {
+			return
+		}
 		scanCols, ok := sc.planMultiAgg(s, cSchema, sel, headers)
 		if !ok {
 			return
 		}
 		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
 		sc.limit, sc.table = sel.Limit, t.collection
+		return
+	}
+	if len(sel.OrderBy) > 0 {
+		if sel.Limit == nil || t.collection == nil {
+			return
+		}
+		if !sc.planTopK(s, cSchema, sel, headers) {
+			return
+		}
+		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
+		return
+	}
+	if sel.Offset != nil {
 		return
 	}
 	var projPhys, scanCols []int
@@ -335,7 +370,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if len(projPhys) == 0 || len(projPhys) > dirtyJSONMaxProjCols || len(projPhys) != len(headers) {
 		return
 	}
-	var whereExprPhys, whereFloatPhys []int
+	var whereExprPhys, whereFloatPhys, whereStrPhys []int
 	var whereBounds []durableBoundNode
 	if sel.Where != nil {
 		wb := durableWhereBuilder{
@@ -356,8 +391,9 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 			return
 		}
 		scanCols = wb.scanCols
-		whereExprPhys, whereFloatPhys = wb.exprPhys, wb.floatPhys
+		whereExprPhys, whereFloatPhys, whereStrPhys = wb.exprPhys, wb.floatPhys, wb.strPhys
 		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		sc.whereStrTgts = wb.strTgts
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
 			whereBounds = wb.bounds
@@ -374,6 +410,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if sc.whereProg != nil {
 		sc.whereCols = remapIndices(whereExprPhys, scanCols)
 		sc.whereFloatCols = remapIndices(whereFloatPhys, scanCols)
+		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
 		if len(whereBounds) > 0 {
 			sc.whereBounds = remapBounds(whereBounds, scanCols)
 		}
@@ -419,6 +456,9 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	if !bindDurableParams(sc.whereParams, args, in) {
 		return nil, false
 	}
+	if !bindDurableStrViews(cc, sc.whereStrCols, sc.whereStrTgts, args, in, &sc.strTargetBuf) {
+		return nil, false
+	}
 	if len(sc.whereBounds) > 0 {
 		if cap(sc.boundBuf) < len(sc.whereBounds) {
 			sc.boundBuf = make([]durableBoundInterval, len(sc.whereBounds))
@@ -455,6 +495,9 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	if sc == nil {
 		return dst, 0, false, nil
 	}
+	if sc.groupBy != nil {
+		return sc.execGroupBy(ctx, dst, colOIDs, formats, args, anyFallible, flush)
+	}
 	if sc.multiAgg != nil {
 		if len(colOIDs) != len(sc.multiAgg.aggSpecs) {
 			return dst, 0, false, nil
@@ -470,6 +513,9 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 		}
 		out, n, handled := sc.execMultiAgg(dst, colOIDs, formats, args)
 		return out, n, handled, nil
+	}
+	if sc.topK != nil {
+		return sc.execTopK(ctx, dst, colOIDs, formats, args, anyFallible, flush)
 	}
 	if len(colOIDs) != len(sc.cache.projPos) {
 		return dst, 0, false, nil

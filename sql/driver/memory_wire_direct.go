@@ -97,8 +97,8 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 		return dst[:baseLen], 0, false, nil
 	}
 
-	// Fast path 1: GROUP BY k with COUNT/SUM/MIN/MAX via pipe.FastRadixGroupSumInto.
-	if len(sel.GroupBy) == 1 {
+	// Fast path 1: GROUP BY k1[, k2] with radix (1-col single-val) or SinkHashGroupMultiAgg.
+	if len(sel.GroupBy) == 1 || len(sel.GroupBy) == 2 {
 		if exec == nil {
 			return dst[:baseLen], 0, false, nil
 		}
@@ -133,7 +133,7 @@ func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 	if sel == nil || sel.With != nil || sel.Distinct || sel.LockMode != 0 ||
 		len(sel.From) != 1 || sel.Having != nil || len(sel.Windows) != 0 ||
 		sel.Offset != nil || sel.Correlation != nil ||
-		len(sel.GroupBy) > 1 {
+		len(sel.GroupBy) > 2 {
 		return false
 	}
 	if len(sel.OrderBy) > 1 || (len(sel.OrderBy) == 1 && (sel.Limit == nil || len(sel.GroupBy) != 0 || isAggSelect(sel))) {
