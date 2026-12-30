@@ -2,11 +2,11 @@ package storeio
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
-	"unsafe"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
 // CompactPrimaryChange is one put or delete merged into an encoded leaf.
@@ -30,12 +30,14 @@ type compactPrimaryMergeScratch struct {
 	rawDocs []byte
 	rawEnds []uint32
 
-	keep     bool // see SetKeepCodecs
-	replaces bool // the changes only replace rows
-	stored   []byte
-	columns  []compactStreamView // the stored columns, while a merge takes them over
-	from     *CompactPrimaryStripeView
-	integers []int64
+	keep      bool // see SetKeepCodecs
+	replaces  bool // the changes only replace rows
+	stored    []byte
+	columns   []compactStreamView // the stored columns, while a merge takes them over
+	from      *CompactPrimaryStripeView
+	integers  []int64
+	cpSpans   []compactprimary.TokenSpan
+	rowShapes []int32
 }
 
 // MergesColumns reports whether b can merge changes into stored columns.
@@ -207,28 +209,15 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 }
 
 func (b *UnifiedPrimaryLeafBuilder) hasSparseSingletons(rowCount int) bool {
-	var buf [64]int
-	var counts []int
-	if len(b.shapes) <= len(buf) {
-		counts = buf[:len(b.shapes)]
-	} else {
-		counts = make([]int, len(b.shapes))
+	if len(b.shapes) < 2 {
+		return false
 	}
+	m := &b.merge
+	m.rowShapes = slices.Grow(m.rowShapes[:0], rowCount)[:rowCount]
 	for row := range rowCount {
-		if s := int(b.rows[row].shape); s >= 0 && s < len(counts) {
-			counts[s]++
-		}
+		m.rowShapes[row] = b.rows[row].shape
 	}
-	singletons := 0
-	for _, c := range counts {
-		if c == 1 {
-			singletons++
-			if singletons >= 4 {
-				return true
-			}
-		}
-	}
-	return false
+	return compactprimary.HasSparseSingletons(len(b.shapes), m.rowShapes)
 }
 
 // loadMergeUnion reconstructs surviving rows of a union-backed leaf so
@@ -397,96 +386,29 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
 	base *CompactPrimaryStripeView, shapeStreamRaw []byte, stream *compactStreamView, shape, hole, rows, holes int, spans []UnifiedTokenSpan,
 ) error {
-	var state compactStreamSequentialState
-	if stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD {
-		return b.decodeMergeColumnVCC1(base, shapeStreamRaw, stream, hole, rows, holes, spans)
-	}
-	if stream.kind == compactStreamRankAffine {
-		// These values follow the row in the leaf, not the row in the shape.
-		at := 0
-		for row := range base.rows {
-			if base.IsOverflow(row) || int(b.merge.shapeOf[row]) != shape {
-				continue
-			}
-			start := len(b.heap)
-			var ok bool
-			if b.heap, ok = state.appendRankAffine(b.heap, stream, row); !ok {
-				return ErrCommonPrimaryLeafCorrupt
-			}
-			spans[at*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}
-			at++
-		}
-		return nil
-	}
-	for row := range rows {
-		start := len(b.heap)
-		var ok bool
-		if b.heap, ok = state.appendValue(b.heap, stream, row); !ok {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-		spans[row*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}
-	}
-	return nil
-}
-
-// decodeMergeColumnVCC1 decodes a cross-column delta or FD stream into every
-// holes-th element of spans by resolving its referenced prior hole.
-func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumnVCC1(
-	base *CompactPrimaryStripeView, shapeStreamRaw []byte, stream *compactStreamView, hole, rows, holes int, spans []UnifiedTokenSpan,
-) error {
-	isDelta := stream.kind == compactStreamCrossDelta
-	minHdr := vccCrossFDHdrBytes
-	if isDelta {
-		minHdr = vccCrossDeltaHdrBytes
-	}
-	if len(stream.data) < minHdr {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-	refStream, ok := compactStreamAtHole(shapeStreamRaw, base.dict, refHole)
-	if !ok {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	if isDelta && !stream.validateCrossDeltaRef(hole, &refStream) ||
-		!isDelta && !stream.validateCrossFDRef(hole, &refStream) {
+	m := &b.merge
+	m.cpSpans = slices.Grow(m.cpSpans[:0], rows)[:rows]
+	geom := base.cpShapeGeometry()
+	cs := stream.toCodec()
+	var err error
+	b.heap, err = compactprimary.DecodeMergeColumn(
+		b.heap, &geom, shapeStreamRaw, base.dict.rawTableDict(), &cs, shape, hole, rows, 1, m.cpSpans,
+	)
+	if err != nil {
 		return ErrCommonPrimaryLeafCorrupt
 	}
 	for row := range rows {
-		start := len(b.heap)
-		var decOK bool
-		if isDelta {
-			if refVal, rok := refStream.vccIntAt(row); rok {
-				b.heap, decOK = stream.appendCrossDeltaAt(b.heap, row, refVal)
-			}
-		} else {
-			if refID, rok := refStream.vccDictIDAt(row); rok {
-				b.heap, decOK = stream.appendCrossFDAt(b.heap, row, refID)
-			}
-		}
-		if !decOK {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-		spans[row*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}
+		spans[row*holes] = UnifiedTokenSpan(m.cpSpans[row])
 	}
 	return nil
 }
 
 func compactStreamAtHole(streamRaw []byte, dict *TableDict, target int) (compactStreamView, bool) {
-	if target < 0 {
+	s, ok := compactprimary.StreamAtHole(streamRaw, dict.rawTableDict(), target)
+	if !ok {
 		return compactStreamView{}, false
 	}
-	raw := streamRaw
-	for i := 0; i <= target; i++ {
-		s, ok := admittedCompactStreamWithDict(raw, dict)
-		if !ok {
-			return compactStreamView{}, false
-		}
-		if i == target {
-			return s, true
-		}
-		raw = raw[s.encoded:]
-	}
-	return compactStreamView{}, false
+	return compactStreamViewFromCodec(s, dict), true
 }
 
 // adoptShape maps a stored shape to a builder shape: an equal one that a
@@ -517,10 +439,4 @@ func (b *UnifiedPrimaryLeafBuilder) MergedKey(row int) []byte {
 		return nil
 	}
 	return b.merge.records[row].Key
-}
-
-func (m *compactPrimaryMergeScratch) capacityBytes() uint64 {
-	return uint64(cap(m.records))*uint64(unsafe.Sizeof(CommonPrimaryLeafRecord{})) +
-		uint64(cap(m.source)+cap(m.first)+cap(m.mapped)+cap(m.keyEnds))*4 +
-		uint64(cap(m.shapeOf)+cap(m.ordinal))*2 + uint64(cap(m.keys))
 }

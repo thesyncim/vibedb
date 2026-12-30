@@ -1,41 +1,17 @@
 package storeio
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
+)
 
 func decodeAlphabet8(dst8 []byte, packed uint64, width int, mask uint64, alphaLen int, base byte, alpha []byte) bool {
-	u := uint(width)
-	var codes [8]int
-	hi := 0
-	for k := range 8 {
-		c := int((packed >> (uint(k) * u)) & mask)
-		codes[k] = c
-		if c > hi {
-			hi = c
-		}
-	}
-	if hi >= alphaLen {
-		return false
-	}
-	if alpha == nil {
-		for k := range 8 {
-			dst8[k] = base + byte(codes[k])
-		}
-	} else {
-		for k := range 8 {
-			dst8[k] = alpha[codes[k]]
-		}
-	}
-	return true
+	return compactprimary.DecodeAlphabet8(dst8, packed, width, mask, alphaLen, base, alpha)
 }
 
 func readAlphabetCode(data []byte, bit, width int, mask uint64, alphaLen int) (uint64, bool) {
-	var code uint64
-	if (bit>>3)+8 <= len(data) {
-		code = (binary.LittleEndian.Uint64(data[bit>>3:]) >> uint(bit&7)) & mask
-	} else {
-		code = compactReadBits(data, bit, width)
-	}
-	return code, int(code) < alphaLen
+	return compactprimary.ReadAlphabetCode(data, bit, width, mask, alphaLen)
 }
 
 func ensureExtStatic(out []byte, pos int, static []byte, extra int, hasDyn bool) ([]byte, int) {

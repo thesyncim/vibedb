@@ -3,7 +3,8 @@ package storeio
 import (
 	"bytes"
 	"fmt"
-	"math"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
 // ConservativeScalarReplacementBatchPayload returns the physical payload
@@ -29,11 +30,7 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 		v.shapeCount == 0 {
 		return 0, false, nil
 	}
-	type changedStream struct {
-		shape, hole   int
-		rows, encoded int
-	}
-	var changedStack [16]changedStream
+	var changedStack [16]compactprimary.ChangedStream
 	changed := changedStack[:0]
 	for replacementIndex := range replacements {
 		replacement := &replacements[replacementIndex]
@@ -88,57 +85,26 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 		}
 		foundStream := false
 		for _, candidate := range changed {
-			if candidate.shape == shape && candidate.hole == hole {
+			if candidate.Shape == shape && candidate.Hole == hole {
 				foundStream = true
 				break
 			}
 		}
 		if !foundStream {
-			changed = append(changed, changedStream{
-				shape:   shape,
-				hole:    hole,
-				rows:    entry.rows,
-				encoded: target.encoded,
+			changed = append(changed, compactprimary.ChangedStream{
+				Shape:   shape,
+				Hole:    hole,
+				Rows:    entry.rows,
+				Encoded: target.encoded,
 			})
 		}
 	}
 
-	payload = len(v.payload)
-	for _, cs := range changed {
-		bound, boundOK := conservativeIntegerStreamBytes(cs.rows)
-		if !boundOK || bound < cs.encoded {
-			return 0, false, nil
-		}
-		delta := bound - cs.encoded
-		if payload > math.MaxInt-delta {
-			return 0, false, nil
-		}
-		payload += delta
-	}
-	if len(changed) != 0 && v.summaryCount != 0 {
-		if len(v.summaryRaw) > CompactPrimarySummaryMaxBytes {
-			return 0, false, nil
-		}
-		extra := CompactPrimarySummaryMaxBytes - len(v.summaryRaw)
-		if payload > math.MaxInt-extra {
-			return 0, false, nil
-		}
-		payload += extra
-	}
-	if v.stamped {
-		if v.stampBytes < 0 {
-			return 0, false, nil
-		}
-		// Later batches bound by this value restamp rows too, and a new stamp
-		// can widen the section to its direct-mode ceiling.
-		ceiling := compactPrimaryStampSectionCeiling(v.rows)
-		extra := max(0, ceiling-v.stampBytes)
-		if payload > math.MaxInt-extra {
-			return 0, false, nil
-		}
-		payload += extra
-	}
-	return payload, true, nil
+	payload, ok = compactprimary.ConservativeScalarReplacementPayload(
+		len(v.payload), changed, v.summaryCount, len(v.summaryRaw),
+		v.stamped, v.stampBytes, v.rows,
+	)
+	return payload, ok, nil
 }
 
 // ScalarReplacementColumn resolves the immutable compact shape and hole named
@@ -175,7 +141,7 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	if hole < 0 || hole >= entry.template.holes {
 		return 0, 0, false, nil
 	}
-	if _, admitted := compactStreamAtHole(entry.streamRaw, v.dict, hole); !admitted {
+	if _, admitted := compactprimary.ValidateScalarReplacementHole(toCPShapeView(entry, v.dict), v.dict.rawTableDict(), hole); !admitted {
 		return 0, 0, false, fmt.Errorf(
 			"%w: scalar replacement stream", ErrCommonPrimaryLeafCorrupt,
 		)
@@ -183,51 +149,10 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	return shape, hole, true, nil
 }
 
-// compactIntegerStream is a codec proof for the representations emitted from
-// canonical integer values. Dictionary streams are the one case that needs a
-// bounded scan: the row IDs only repeat dictionary entries, so checking each
-// unique spelling is enough to prove the whole stream numeric. PrefixInt is
-// deliberately declined: a canonical target row does not prove that every
-// reconstructed row is canonical (for example, a shared minus prefix can turn
-// another row's zero into negative zero). Front/alphabet/date streams likewise
-// have no constant-time whole-stream integer proof.
 func compactIntegerStream(stream compactStreamView) bool {
-	switch stream.kind {
-	case compactStreamRankAffine:
-		return stream.rankAffineIsNumber()
-	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack:
-		return true
-	case compactStreamDictionary:
-		for id := 0; id < stream.dictCount; id++ {
-			value, ok := stream.dictionaryEntry(id)
-			if !ok {
-				return false
-			}
-			if _, integer := CanonicalIntValue(value); !integer {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
+	return compactprimary.IsCompactIntegerStream(stream.toCodec())
 }
 
 func conservativeIntegerStreamBytes(rows int) (int, bool) {
-	if rows < 0 {
-		return 0, false
-	}
-	base := uint64(compactStreamHeader) + 8
-	if uint64(rows) > (^uint64(0)-base)/8 {
-		return 0, false
-	}
-	base += uint64(rows) * 8
-	if base > uint64(^uint(0)>>1) {
-		return 0, false
-	}
-	bound := base + base/4
-	if bound > uint64(^uint(0)>>1) {
-		return 0, false
-	}
-	return int(bound), true
+	return compactprimary.ConservativeIntegerStreamBytes(rows)
 }

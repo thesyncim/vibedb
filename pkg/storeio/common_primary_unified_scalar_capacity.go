@@ -3,6 +3,7 @@ package storeio
 import (
 	"unsafe"
 
+	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -82,4 +83,13 @@ func (s *compactStreamScratch) capacityBytes() uint64 {
 	bytes += uint64(cap(s.integers)) * uint64(unsafe.Sizeof(int64(0)))
 	bytes += uint64(cap(s.dates)) * uint64(unsafe.Sizeof(int32(0)))
 	return bytes
+}
+
+func (m *compactPrimaryMergeScratch) capacityBytes() uint64 {
+	return compactprimary.MergeScratchCapacityBytes(
+		cap(m.records),
+		unsafe.Sizeof(CommonPrimaryLeafRecord{}),
+		cap(m.source), cap(m.first), cap(m.mapped), cap(m.keyEnds),
+		cap(m.shapeOf), cap(m.ordinal), cap(m.keys),
+	)
 }

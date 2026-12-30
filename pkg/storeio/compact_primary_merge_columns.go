@@ -1,22 +1,18 @@
 package storeio
 
 import (
-	"bytes"
-	"encoding/binary"
 	"math"
 	"slices"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
 )
 
-// A merge that keeps codecs doesn't search for the best codec of each column
-// again. It encodes the new rows with the codec and the symbol table that the
-// stored column has, and most codecs take the unchanged values over without
-// spelling them. A column that grows by more than a 32nd per row that way gets
-// the full search. So does a whole leaf on one merge in sixteen, which bounds
-// what slow drift can cost, and one with too few rows for a search to matter.
 const (
-	keptCodecSlack       = 32
-	keptCodecSearchShift = 60
-	keptCodecMinRows     = 64
+	keptCodecSlack       = compactprimary.KeptCodecSlack
+	keptCodecSearchShift = compactprimary.KeptCodecSearchShift
+	keptCodecMinRows     = compactprimary.KeptCodecMinRows
+	inplaceLongDictEntry = compactprimary.InplaceLongDictEntry
 )
 
 // SetKeepCodecs lets MergeCompactPrimaryStripe keep the codecs of the stored
@@ -29,9 +25,10 @@ func (b *UnifiedPrimaryLeafBuilder) SetKeepCodecs(enabled bool) { b.merge.keep =
 func (b *UnifiedPrimaryLeafBuilder) beginColumns(base *CompactPrimaryStripeView, header CommonPrimaryLeafHeader) bool {
 	m := &b.merge
 	m.columns = m.columns[:0]
-	if !m.keep || b.opaqueValues || base.shapeCount != 1 || base.hasUnion || base.HasOverflowRows() ||
-		len(m.source) < keptCodecMinRows || base.rows < keptCodecMinRows ||
-		(header.Generation*0x9e3779b97f4a7c15^uint64(header.Bucket)*0xd6e8feb86659fd93)>>keptCodecSearchShift == 0 {
+	if !compactprimary.ShouldKeepCodecs(
+		m.keep, b.opaqueValues, base.shapeCount, base.hasUnion, base.HasOverflowRows(),
+		len(m.source), base.rows, header.Generation, uint32(header.Bucket),
+	) {
 		return false
 	}
 	entry, ok := base.shapeEntry(0)
@@ -113,8 +110,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepKeys(keys [][]byte) (compactStreamEncodi
 // keptCodecSuits reports whether a column takes about as much space per row in
 // its new encoding as it did in the stored one.
 func (stored *compactStreamView) keptCodecSuits(stream compactStreamEncoding) bool {
-	return uint64(stream.encodedBytes())*uint64(stored.count)*keptCodecSlack <=
-		uint64(stored.encoded)*uint64(stream.count)*(keptCodecSlack+1)+uint64(16*stored.count*keptCodecSlack)
+	return compactprimary.KeptCodecSuits(stored.toCodec(), stream.toCodec())
 }
 
 // mergeColumn encodes one column of a merge that takes the columns over.
@@ -135,20 +131,12 @@ func (b *UnifiedPrimaryLeafBuilder) mergeColumn(hole int, ranks []uint16) (compa
 // is.
 func (b *UnifiedPrimaryLeafBuilder) keepsColumn(hole int) bool {
 	m := &b.merge
-	stored := &m.columns[hole]
-	if !m.replaces || stored.kind == compactStreamDictFSST {
-		return false
-	}
-	for at, source := range m.source {
-		if source >= 0 {
-			continue
-		}
-		var ok bool
-		if m.stored, ok = stored.appendValue(m.stored[:0], at); !ok || !bytes.Equal(m.stored, b.columnValue(at, hole)) {
-			return false
-		}
-	}
-	return true
+	stored := m.columns[hole].toCodec()
+	var keep bool
+	m.stored, keep = compactprimary.KeepsColumn(&stored, m.source, m.replaces, m.stored, func(at int) []byte {
+		return b.columnValue(at, hole)
+	})
+	return keep
 }
 
 // keepColumn encodes a column with the codec it has. ok is false when that
@@ -213,12 +201,9 @@ func (s *compactStreamScratch) encodeAs(kind uint8, values [][]byte, ranks []uin
 			return compactStreamEncoding{}, false
 		}
 		return s.finishDictionary(values), true
-	case compactStreamFront:
-		return s.encodeFront(1, values), true
-	case compactStreamAlphabet:
-		return s.encodeAlphabet(2, values, 0)
-	case compactStreamPrefixInt:
-		return s.encodePrefixIntShape(7, values, ranks, leafRows)
+	case compactStreamFront, compactStreamAlphabet, compactStreamPrefixInt:
+		enc, ok := compactprimary.EncodeStreamAs(s.syncInner(), kind, values, ranks, leafRows)
+		return compactStreamEncodingFromCodec(enc), ok
 	case compactStreamDate:
 		s.dates = slices.Grow(s.dates[:0], len(values))[:len(values)]
 		for i, value := range values {
@@ -239,79 +224,28 @@ func (s *compactStreamScratch) encodeAs(kind uint8, values [][]byte, ranks []uin
 // unchanged contiguous spans directly.
 func (b *UnifiedPrimaryLeafBuilder) keepIntegers(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
 	s, m := &b.compact.stream, &b.merge
-	srcEnc := compactStreamEncoding{
-		kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
-	}
-	if m.replaces && len(m.source) == stored.count {
-		s.integers = slices.Grow(s.integers[:0], stored.count)[:stored.count]
-		if !decodeStreamIntValuesInto(s.integers, srcEnc) {
-			return compactStreamEncoding{}, false
-		}
-		for at, source := range m.source {
-			if source < 0 {
-				var ok bool
-				if s.integers[at], ok = CanonicalIntValue(b.columnValue(at, hole)); !ok {
-					return compactStreamEncoding{}, false
-				}
-			}
-		}
-	} else {
-		m.integers = slices.Grow(m.integers[:0], stored.count)[:stored.count]
-		if !decodeStreamIntValuesInto(m.integers, srcEnc) {
-			return compactStreamEncoding{}, false
-		}
-		s.integers = slices.Grow(s.integers[:0], len(m.source))[:len(m.source)]
-		for at := 0; at < len(m.source); {
-			source := m.source[at]
-			if source < 0 {
-				var ok bool
-				if s.integers[at], ok = CanonicalIntValue(b.columnValue(at, hole)); !ok {
-					return compactStreamEncoding{}, false
-				}
-				at++
-				continue
-			}
-			end := at + 1
-			for end < len(m.source) && m.source[end] == source+int32(end-at) {
-				end++
-			}
-			copy(s.integers[at:end], m.integers[source:int(source)+end-at])
-			at = end
-		}
-	}
-	switch stored.kind {
-	case compactStreamFOR:
-		return s.encodeFOR(3, s.integers), true
-	case compactStreamDelta:
-		return s.encodeDelta(3, s.integers), true
-	}
-	return s.encodeDeltaPack(3, s.integers), true
+	cs := stored.toCodec()
+	var enc compactstream.Encoding
+	var ok bool
+	enc, s.integers, m.integers, ok = compactprimary.KeepIntegers(
+		s.syncInner(), &cs, m.source, m.replaces, s.integers, m.integers,
+		func(at int) []byte { return b.columnValue(at, hole) },
+	)
+	return compactStreamEncodingFromCodec(enc), ok
 }
 
 // keepDates moves the day ordinals of a date column without spelling them to
 // JSON strings and re-parsing unchanged rows.
 func (b *UnifiedPrimaryLeafBuilder) keepDates(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
 	s, m := &b.compact.stream, &b.merge
-	if len(stored.data) < 4 || stored.width > 32 {
-		return compactStreamEncoding{}, false
-	}
-	base, packed, w := int32(binary.LittleEndian.Uint32(stored.data)), stored.data[4:], int(stored.width)
-	s.dates = slices.Grow(s.dates[:0], len(m.source))[:len(m.source)]
-	for at, source := range m.source {
-		if source < 0 {
-			var ok bool
-			if s.dates[at], ok = compactDateOrdinal(b.columnValue(at, hole)); !ok {
-				return compactStreamEncoding{}, false
-			}
-			continue
-		}
-		if w == 0 {
-			s.dates[at] = base
-		} else {
-			s.dates[at] = base + int32(compactReadBits(packed, int(source)*w, w))
-		}
-	}
-	return s.encodeDate(3, s.dates), true
+	cs := stored.toCodec()
+	var enc compactstream.Encoding
+	var ok bool
+	enc, s.dates, ok = compactprimary.KeepDates(
+		s.syncInner(), &cs, m.source, s.dates,
+		func(at int) []byte { return b.columnValue(at, hole) },
+	)
+	return compactStreamEncodingFromCodec(enc), ok
 }
 
 // keepDictionary rewrites a dictionary column directly when every changed row
@@ -319,130 +253,33 @@ func (b *UnifiedPrimaryLeafBuilder) keepDates(stored *compactStreamView, hole in
 // stranded. Unchanged row IDs copy directly without spelling or hashing.
 func (b *UnifiedPrimaryLeafBuilder) keepDictionary(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
 	s, m := &b.compact.stream, &b.merge
-	if stored.dictCount <= 0 || stored.dictCount > math.MaxUint16 {
-		return compactStreamEncoding{}, false
-	}
-	w := int(stored.width)
-	if w == 0 {
-		entry, ok := stored.dictionaryEntry(0)
-		if !ok {
-			return compactStreamEncoding{}, false
-		}
-		for at, source := range m.source {
-			if source < 0 && !bytes.Equal(b.columnValue(at, hole), entry) {
-				return compactStreamEncoding{}, false
-			}
-		}
-		s.dict[3] = append(s.dict[3][:0], entry)
-		s.data[3] = s.data[3][:0]
-		return compactStreamEncoding{
-			kind: compactStreamDictionary, width: 0, count: len(m.source), dict: s.dict[3],
-		}, true
-	}
-	// Resolve changed rows first so we fail fast when a new value requires
-	// rebuilding the dictionary.
-	ids := s.dictRowIDs[:0]
-	for at, source := range m.source {
-		if source >= 0 {
-			continue
-		}
-		id, found := stored.findDictionaryID(b.columnValue(at, hole))
-		if !found {
-			return compactStreamEncoding{}, false
-		}
-		if m.replaces && at < stored.count {
-			oldID := int(compactReadBits(stored.data, at*w, w))
-			if oldID != id {
-				if entry, ok := stored.dictionaryEntry(oldID); ok && len(entry) >= inplaceLongDictEntry {
-					return compactStreamEncoding{}, false
-				}
-			}
-		}
-		ids = append(ids, uint32(id))
-	}
-	// If deletions occurred and the dictionary holds a long entry, rebuild so
-	// unreferenced long strings are reclaimed.
-	dict := slices.Grow(s.dict[3][:0], stored.dictCount)[:stored.dictCount]
-	start := uint32(0)
-	for id := range stored.dictCount {
-		end := uint32(binary.LittleEndian.Uint16(stored.dictDir[id*2:]))
-		if !m.replaces && end-start >= inplaceLongDictEntry {
-			return compactStreamEncoding{}, false
-		}
-		dict[id] = stored.dictData[start:end:end]
-		start = end
-	}
-	s.dict[3] = dict
-	s.dictRowIDs = ids
-	dataBytes := (len(m.source)*w + 7) / 8
-	data := slices.Grow(s.data[3][:0], dataBytes)[:dataBytes]
-	changedIdx := 0
-	if m.replaces && len(m.source) == stored.count && len(data) == len(stored.data) {
-		copy(data, stored.data)
-		for at, source := range m.source {
-			if source < 0 {
-				compactOverwriteBits(data, at*w, w, uint64(ids[changedIdx]))
-				changedIdx++
-			}
-		}
-	} else {
-		clear(data)
-		if w == 8 {
-			for at := 0; at < len(m.source); {
-				source := m.source[at]
-				if source < 0 {
-					data[at] = byte(ids[changedIdx])
-					changedIdx++
-					at++
-					continue
-				}
-				end := at + 1
-				for end < len(m.source) && m.source[end] == source+int32(end-at) {
-					end++
-				}
-				copy(data[at:end], stored.data[source:int(source)+end-at])
-				at = end
-			}
-		} else {
-			for at, source := range m.source {
-				if source < 0 {
-					compactPutBits(data, at*w, w, uint64(ids[changedIdx]))
-					changedIdx++
-					continue
-				}
-				compactPutBits(data, at*w, w, compactReadBits(stored.data, int(source)*w, w))
-			}
-		}
-	}
-	s.data[3] = data
-	return compactStreamEncoding{
-		kind: compactStreamDictionary, width: stored.width, count: len(m.source), data: data, dict: dict,
-	}, true
+	cs := stored.toCodec()
+	var enc compactstream.Encoding
+	var ok bool
+	enc, s.dict[3], s.data[3], s.dictRowIDs, ok = compactprimary.KeepDictionary(
+		&cs, m.source, m.replaces, s.dict[3], s.data[3], s.dictRowIDs,
+		func(at int) []byte { return b.columnValue(at, hole) },
+	)
+	return compactStreamEncodingFromCodec(enc), ok
 }
 
 // spellDictionary puts the distinct spellings of a dictionary column on the
 // heap once, and points the stored rows at them.
 func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView, hole int) bool {
-	ids := &b.compact.stream.dictRowIDs
-	*ids = slices.Grow((*ids)[:0], stored.count)[:stored.count]
-	if !decodeStreamDictIDsInto(*ids, compactStreamEncoding{
-		kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
-	}) {
+	m := &b.merge
+	cs := stored.toCodec()
+	count := stored.count
+	m.cpSpans = slices.Grow(m.cpSpans[:0], count)[:count]
+	var ok bool
+	b.heap, b.compact.stream.dictRowIDs, ok = compactprimary.SpellDictionary(
+		b.heap, &cs, 0, 1, m.cpSpans, b.compact.stream.dictRowIDs,
+	)
+	if !ok {
 		return false
 	}
-	base := uint32(len(b.heap))
-	b.heap = append(b.heap, stored.dictData...)
-	holes := len(b.merge.columns)
-	for row, id := range *ids {
-		if int(id) >= stored.dictCount {
-			return false
-		}
-		start := uint32(0)
-		if id != 0 {
-			start = uint32(binary.LittleEndian.Uint16(stored.dictDir[(id-1)*2:]))
-		}
-		end := uint32(binary.LittleEndian.Uint16(stored.dictDir[id*2:]))
-		b.spans[row*holes+hole] = UnifiedTokenSpan{Start: base + start, End: base + end}
+	holes := len(m.columns)
+	for row := range count {
+		b.spans[row*holes+hole] = UnifiedTokenSpan(m.cpSpans[row])
 	}
 	return true
 }
@@ -451,150 +288,24 @@ func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView, h
 // the others with the same table.
 func (b *UnifiedPrimaryLeafBuilder) keepFSST(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
 	s, m := &b.compact.stream, &b.merge
-	table, _, _, offsets, data, handled, err := parseFSSTDecoderHeader(stored.data[structuralHdrLen:], stored.count)
-	if !handled || err != nil || len(table) == 0 {
-		return compactStreamEncoding{}, false
-	}
 	if s.structural == nil {
 		s.structural = new(StructuralScratch)
 	}
-	sc := &s.structural.fsst
-	sc.compLens = slices.Grow(sc.compLens[:0], len(m.source))[:len(m.source)]
-	compressed := sc.compBuf[:0]
-	parsed := false
-	// Unchanged rows between two changes are one copy: [from, to) of data.
-	from, to, next := 0, 0, 0
-	for at, source := range m.source {
-		if source < 0 {
-			value := b.columnValue(at, hole)
-			if len(value) < 2 || value[0] != '"' {
-				return compactStreamEncoding{}, false
-			}
-			if !parsed && !sc.table.parseFromBody(stored.data) {
-				return compactStreamEncoding{}, false
-			}
-			parsed = true
-			compressed = append(compressed, data[from:to]...)
-			from = to
-			start := len(compressed)
-			compressed = sc.table.encodeRow(compressed, value[1:len(value)-1])
-			sc.compLens[at] = len(compressed) - start
-			continue
-		}
-		skipped := to
-		for ; next < int(source); next++ {
-			skipped += offsets.rowLen(next)
-		}
-		if skipped != to {
-			compressed = append(compressed, data[from:to]...)
-			from = skipped
-		}
-		length := offsets.rowLen(next)
-		next++
-		to = skipped + length
-		if to > len(data) {
-			return compactStreamEncoding{}, false
-		}
-		sc.compLens[at] = length
-	}
-	compressed = append(compressed, data[from:to]...)
-	sc.compBuf = compressed
-	dst := appendStructuralHeader(s.structuralBuf[:0], StructuralFSST, len(m.source))
-	dst = append(dst, table...)
-	dst = encodeRawOffsetsFromLens(dst, sc.compLens)
-	dst = append(dst, compressed...)
-	s.structuralBuf = dst
-	return compactStreamEncoding{kind: compactStreamStructural, count: len(m.source), data: dst},
-		len(dst) <= math.MaxUint16
+	cs := stored.toCodec()
+	var enc compactstream.Encoding
+	var ok bool
+	enc, s.structuralBuf, ok = compactprimary.KeepFSST(
+		s.structuralBuf, &s.structural.fsst.inner, &cs, m.source,
+		func(at int) []byte { return b.columnValue(at, hole) },
+	)
+	return compactStreamEncodingFromCodec(enc), ok
 }
 
-const inplaceLongDictEntry = 32
-
-// compactOverwriteBits masks out the existing width-bit field at bit before
-// writing value (unlike compactPutBits, which assumes zero-initialized memory).
 func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
-	if width <= 0 {
-		return
-	}
-	byteAt := bit >> 3
-	shift := uint(bit & 7)
-	n := len(dst)
-	if byteAt+8 <= n && int(shift)+width <= 64 {
-		var mask uint64
-		if width == 64 {
-			mask = ^uint64(0)
-		} else {
-			mask = ((uint64(1) << uint(width)) - 1) << shift
-		}
-		v := (binary.LittleEndian.Uint64(dst[byteAt:]) &^ mask) | ((value << shift) & mask)
-		binary.LittleEndian.PutUint64(dst[byteAt:], v)
-		return
-	}
-	if byteAt+4 <= n && int(shift)+width <= 32 {
-		var mask uint32
-		if width == 32 {
-			mask = ^uint32(0)
-		} else {
-			mask = ((uint32(1) << uint(width)) - 1) << shift
-		}
-		v := (binary.LittleEndian.Uint32(dst[byteAt:]) &^ mask) | ((uint32(value) << shift) & mask)
-		binary.LittleEndian.PutUint32(dst[byteAt:], v)
-		return
-	}
-	if byteAt+2 <= n && int(shift)+width <= 16 {
-		mask := uint16(((uint32(1) << uint(width)) - 1) << shift)
-		v := (binary.LittleEndian.Uint16(dst[byteAt:]) &^ mask) | ((uint16(value) << shift) & mask)
-		binary.LittleEndian.PutUint16(dst[byteAt:], v)
-		return
-	}
-	if byteAt < n && int(shift)+width <= 8 {
-		mask := byte(((uint16(1) << uint(width)) - 1) << shift)
-		dst[byteAt] = (dst[byteAt] &^ mask) | ((byte(value) << shift) & mask)
-		return
-	}
-	val := value
-	rem := width
-	for rem > 0 {
-		bitsHere := min(8-int(shift), rem)
-		byteMask := byte(((uint16(1) << uint(bitsHere)) - 1) << shift)
-		dst[byteAt] = (dst[byteAt] &^ byteMask) | ((byte(val) << shift) & byteMask)
-		val >>= uint(bitsHere)
-		rem -= bitsHere
-		byteAt++
-		shift = 0
-	}
+	compactprimary.OverwriteBits(dst, bit, width, value)
 }
 
 func (stream *compactStreamView) findDictionaryID(needle []byte) (int, bool) {
-	n := stream.dictCount
-	if n <= 16 {
-		for id := 0; id < n; id++ {
-			entry, ok := stream.dictionaryEntry(id)
-			if !ok {
-				return 0, false
-			}
-			if bytes.Equal(entry, needle) {
-				return id, true
-			}
-		}
-		return 0, false
-	}
-	lo, hi := 0, n
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		entry, ok := stream.dictionaryEntry(mid)
-		if !ok {
-			return 0, false
-		}
-		cmp := bytes.Compare(entry, needle)
-		if cmp == 0 {
-			return mid, true
-		}
-		if cmp < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return 0, false
+	cs := stream.toCodec()
+	return compactprimary.FindDictionaryID(&cs, needle)
 }

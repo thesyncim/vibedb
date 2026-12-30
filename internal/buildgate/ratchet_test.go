@@ -22,11 +22,11 @@ const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
 	// files. Ratcheted after adopting vibekit v0.10.0 binaryblit,
 	// serviceerrors, and pgv3enc helpers.
-	maxProdLibLOC = 497_750
+	maxProdLibLOC = 496_470
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
-	maxUnsafeProdFiles = 36
+	maxUnsafeProdFiles = 34
 
 	// maxLargeFuncs300 caps non-test root-module functions whose AST body span
 	// (fset.Position(End).Line - fset.Position(Pos).Line + 1) is >= 300 lines.

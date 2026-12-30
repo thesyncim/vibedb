@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -44,7 +45,7 @@ type ColumnShape struct {
 }
 
 // ColumnSpan is one value's position in ColumnBlock.Data.
-type ColumnSpan struct{ Start, End uint32 }
+type ColumnSpan = compactprimary.ColumnSpan
 
 // ColumnBlock is one projected column over the selected rows of one leaf.
 // Values are dense over the rows that have one, in row order. Everything is
