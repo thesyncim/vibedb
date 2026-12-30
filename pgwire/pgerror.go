@@ -662,14 +662,14 @@ func asPGErrorIn(err error, src string) *pgError {
 	if e.position == 0 && errors.As(err, &parse) {
 		e.position = charPosition(src, parse.Pos)
 	}
-	if e.position == 0 && (e.code == sqlstateInvalidTextRepresentation || e.code == sqlstateNumericValueOutOfRange) {
+	if e.position == 0 && (e.code == sqlstateInvalidTextRepresentation || e.code == sqlstateNumericValueOutOfRange || e.code == "22007") {
 		if strings.Contains(e.message, "for type oid") {
 			if pos := findSingleInsertLiteralPos(src); pos > 0 {
 				e.position = pos
 			}
 		} else if typ, ok := singleInsertValueErrorType(e.message); ok {
 			if lit, pos, found := extractSingleInsertLiteral(src); found {
-				if e.code == sqlstateInvalidTextRepresentation {
+				if e.code == sqlstateInvalidTextRepresentation || e.code == "22007" {
 					e.message = `invalid input syntax for type ` + typ + `: "` + lit + `"`
 				} else if typ == "real" || typ == "double precision" {
 					e.message = `"` + lit + `" is out of range for type ` + typ
@@ -684,9 +684,8 @@ func asPGErrorIn(err error, src string) *pgError {
 }
 
 func singleInsertValueErrorType(msg string) (string, bool) {
-	for _, typ := range [...]string{"smallint", "integer", "bigint", "real", "double precision"} {
-		if strings.HasPrefix(msg, "invalid input syntax for type "+typ+" on column ") ||
-			msg == typ+" out of range" {
+	for _, typ := range [...]string{"smallint", "integer", "bigint", "real", "double precision", "uuid", "time with time zone", "time", "date"} {
+		if strings.HasPrefix(msg, "invalid input syntax for type "+typ+" on column ") || msg == typ+" out of range" {
 			return typ, true
 		}
 	}
