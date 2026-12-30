@@ -154,7 +154,7 @@ func (s *Session) beginWideColumnarCopyLocked(
 			return nil, false, nil
 		}
 	}
-	if existing := t.tables.get(layout.name); existing != nil && (existing.writes.spill != nil || existing.writes.count() > 0 || existing.copyWide != nil) {
+	if existing := t.tables.get(layout.name); existing != nil && (existing.writes.Spill() != nil || existing.writes.count() > 0 || existing.copyWide != nil) {
 		return nil, false, nil
 	}
 

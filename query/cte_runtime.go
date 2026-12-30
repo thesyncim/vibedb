@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/thesyncim/vibedb-ext/cte"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -11,45 +12,16 @@ import (
 // CTEColumnAliasArityError is the runtime-schema counterpart of the parser's
 // known-arity diagnostic. Wildcard expansion is deliberately resolved by the
 // prepared child statement, then checked before any source is opened.
-type CTEColumnAliasArityError struct {
-	Name    string
-	Aliases int
-	Outputs int
-	Pos     int
-}
+type CTEColumnAliasArityError = cte.ColumnAliasArityError
 
-func (e *CTEColumnAliasArityError) Error() string {
-	return fmt.Sprintf("query: common table expression %q has %d column aliases but its query has %d outputs", e.Name, e.Aliases, e.Outputs)
-}
-
-func (e *CTEColumnAliasArityError) Position() int {
-	if e == nil {
-		return 0
-	}
-	return e.Pos
-}
-
-type cteExecutionMode uint8
+type cteExecutionMode = cte.ExecutionMode
 
 const (
-	cteReferenceLocal cteExecutionMode = iota
-	cteSharedMaterialized
-	cteIndependent
-	cteFused
+	cteReferenceLocal     = cte.ReferenceLocal
+	cteSharedMaterialized = cte.SharedMaterialized
+	cteIndependent        = cte.Independent
+	cteFused              = cte.Fused
 )
-
-func (m cteExecutionMode) String() string {
-	switch m {
-	case cteSharedMaterialized:
-		return "materialized"
-	case cteIndependent:
-		return "not-materialized"
-	case cteFused:
-		return "fused"
-	default:
-		return "reference-local"
-	}
-}
 
 type cteMaterializationState uint8
 
@@ -166,103 +138,15 @@ func (c *statementCTE) markInsertDocumentOutput(output int, positions []int, dep
 	}
 }
 
-type reachableCTESet struct {
-	inline [16]*sqlast.SelectStmt
-	n      int
-	extra  []*sqlast.SelectStmt
-}
-
-func (r *reachableCTESet) add(q *sqlast.SelectStmt) bool {
-	if r.has(q) {
-		return false
-	}
-	if r.n < len(r.inline) {
-		r.inline[r.n] = q
-		r.n++
-		return true
-	}
-	r.extra = append(r.extra, q)
-	return true
-}
-
-func (r *reachableCTESet) has(q *sqlast.SelectStmt) bool {
-	for i := 0; i < r.n; i++ {
-		if r.inline[i] == q {
-			return true
-		}
-	}
-	for _, p := range r.extra {
-		if p == q {
-			return true
-		}
-	}
-	return false
-}
-
-func collectReachableCTEs(root *sqlast.SelectStmt) reachableCTESet {
-	var seen reachableCTESet
-	if root == nil || root.With == nil {
-		return seen
-	}
-	var queueBuf [16]*sqlast.SelectStmt
-	queue := queueBuf[:1]
-	queue[0] = root
-	enqueue := func(q *sqlast.SelectStmt) {
-		if q == nil || q == root {
-			return
-		}
-		if !seen.add(q) {
-			return
-		}
-		queue = append(queue, q)
-	}
-	var walkSet func(e *sqlast.SetExpr)
-	walkSet = func(e *sqlast.SetExpr) {
-		if e == nil {
-			return
-		}
-		switch e.Kind {
-		case sqlast.SetSelectExpr:
-			enqueue(e.Select)
-		case sqlast.SetTableExpr:
-			if e.Table != nil && (e.Table.Ref.Kind == sqlast.RelationCTE || e.Table.Ref.Kind == sqlast.RelationDerived) {
-				enqueue(e.Table.Ref.Query)
-			}
-		case sqlast.SetBinaryExpr:
-			walkSet(e.Left)
-			walkSet(e.Right)
-		case sqlast.SetGroupExpr:
-			walkSet(e.Child)
-		}
-	}
-	for head := 0; head < len(queue); head++ {
-		cur := queue[head]
-		if cur.Set != nil {
-			walkSet(cur.Set.Root)
-		}
-		for i := range cur.From {
-			ref := &cur.From[i]
-			if ref.Kind == sqlast.RelationCTE || ref.Kind == sqlast.RelationDerived {
-				enqueue(ref.Query)
-			}
-		}
-		_ = sqlast.EachSubquery(cur, func(sub *sqlast.SelectStmt) error {
-			enqueue(sub)
-			return nil
-		})
-	}
-	return seen
-}
-
 func (s *Statement) prepareCTEDefinitions(argBase int) error {
 	catalog := s.cteCatalog()
 	if catalog == nil || s.tree.With == nil {
 		return nil
 	}
-	var reachable reachableCTESet
+	var reachable cte.ReachableSet
 	checkReachable := s.tableColumns != nil
 	if checkReachable {
-		reachable = collectReachableCTEs(s.tree)
+		reachable = cte.CollectReachable(s.tree)
 	}
 	for i := range s.tree.With.CTEs {
 		definition := &s.tree.With.CTEs[i]
@@ -279,7 +163,7 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		// clauses may legitimately resolve earlier definitions in this catalog.
 		catalog.defs = append(catalog.defs, def)
 		mode := s.childPrepareMode(s.preserveDocumentUnknown, false)
-		if checkReachable && !reachable.has(definition.Query) {
+		if checkReachable && !reachable.Has(definition.Query) {
 			mode.tableColumns = nil
 		}
 		child, err := prepareTreeInContext(s.text, definition.Query, 0, catalog, def.argBase, s.parameterTypeHints, mode)
@@ -407,32 +291,11 @@ func (s *Statement) safeCTEFusionShape(def *statementCTE) bool {
 	if body == nil || body.With != nil || body.Distinct || len(body.From) != 1 ||
 		body.From[0].Kind != sqlast.RelationTable || len(body.GroupBy) != 0 ||
 		body.Having != nil || len(body.OrderBy) != 0 || body.Limit != nil ||
-		body.Offset != nil || !cteConjunctivePredicate(body.Where) {
+		body.Offset != nil || !cte.ConjunctivePredicate(body.Where) {
 		return false
 	}
 	for i := range body.Columns {
 		if body.Columns[i].Agg != sqlast.AggNone || body.Columns[i].Path == nil {
-			return false
-		}
-	}
-	return true
-}
-
-func cteConjunctivePredicate(expr *sqlast.Expr) bool {
-	if expr == nil {
-		return true
-	}
-	if expr.Subquery != nil {
-		return false
-	}
-	if len(expr.Kids) == 0 {
-		return true
-	}
-	if expr.Kind != sqlast.ExprAnd {
-		return false
-	}
-	for _, kid := range expr.Kids {
-		if !cteConjunctivePredicate(kid) {
 			return false
 		}
 	}

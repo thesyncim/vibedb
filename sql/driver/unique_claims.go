@@ -244,7 +244,7 @@ func (u *uniqueClaims) oldRow(i int) ([]byte, bool, error) {
 	}
 	if u.base.writes != nil {
 		if m, ok := u.base.writes.get(key); ok {
-			return m.document(), !m.remove, nil
+			return m.Document(), !m.Remove, nil
 		}
 	}
 	if u.base.snapshot == nil || !u.changes[i].existed {
@@ -268,8 +268,8 @@ func (u *uniqueClaims) lookup(ctx context.Context) error {
 		}
 	} else if u.base.writes != nil {
 		for i := range u.base.writes.count() {
-			if _, m := u.base.writes.at(i); !m.remove {
-				if err := u.meet(ctx, i, m.document()); err != nil {
+			if _, m := u.base.writes.at(i); !m.Remove {
+				if err := u.meet(ctx, i, m.Document()); err != nil {
 					return err
 				}
 			}

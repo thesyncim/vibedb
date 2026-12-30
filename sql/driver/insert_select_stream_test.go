@@ -4,6 +4,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,9 +14,9 @@ import (
 func openInsertStreamDB(t *testing.T, spill bool) *stdsql.DB {
 	t.Helper()
 	if spill {
-		old := txSpillThreshold
-		txSpillThreshold = 0
-		t.Cleanup(func() { txSpillThreshold = old })
+		old := txspill.Threshold
+		txspill.Threshold = 0
+		t.Cleanup(func() { txspill.Threshold = old })
 	}
 	db, err := stdsql.Open("vibedb", filepath.Join(t.TempDir(), "stream.vdb"))
 	if err != nil {

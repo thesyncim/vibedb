@@ -261,10 +261,10 @@ func (q *localCursorPages) scan() error {
 				return q.ctx.Err()
 			}
 			if change, ok := d.writes.get(byteview.String(k)); ok {
-				if change.remove {
+				if change.Remove {
 					return q.ctx.Err()
 				}
-				v = change.document()
+				v = change.Document()
 			} else if vrt != nil && durable.IsTypedTuple(v) {
 				var derr error
 				q.doc, derr = durable.AppendVRT1AsCanonicalJSON(q.doc[:0], vrt, v)
@@ -285,14 +285,14 @@ func (q *localCursorPages) scan() error {
 func (q *localCursorPages) scanInserts(d *txTable, partial bool) error {
 	for wi := range d.writes.count() {
 		key, change := d.writes.at(wi)
-		if !change.remove && (!change.existed || d.truncated) {
+		if !change.Remove && (!change.Existed || d.truncated) {
 			if partial && !d.Keep(byteview.Bytes(key)) {
 				if err := q.ctx.Err(); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := q.add(change.document()); err != nil {
+			if err := q.add(change.Document()); err != nil {
 				return err
 			}
 		}

@@ -249,15 +249,15 @@ func (w *graphWalk) expand(id uint32) error {
 				return err
 			}
 			_, m := w.etx.writes.at(wi)
-			if m.remove {
+			if m.Remove {
 				continue
 			}
-			from, err := graphEndpoint(source, m.document())
+			from, err := graphEndpoint(source, m.Document())
 			if err != nil {
 				return err
 			}
 			if from == id {
-				if err := w.accept(m.document()); err != nil {
+				if err := w.accept(m.Document()); err != nil {
 					return err
 				}
 			}

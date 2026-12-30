@@ -4,6 +4,7 @@ package driver
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -113,7 +114,7 @@ func TestTxJoinMutationSurvivesCollection(t *testing.T) {
 // poisonRetiredSpill makes every spill mapping retired during t unreadable,
 // so a key or document view that outlives its transaction faults.
 func poisonRetiredSpill(t *testing.T) {
-	old := txSpillPoisonRetired
-	txSpillPoisonRetired = true
-	t.Cleanup(func() { txSpillPoisonRetired = old })
+	old := txspill.PoisonRetired
+	txspill.PoisonRetired = true
+	t.Cleanup(func() { txspill.PoisonRetired = old })
 }

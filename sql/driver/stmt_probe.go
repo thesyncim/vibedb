@@ -137,10 +137,10 @@ func (p *uniqueProbe) find(ctx context.Context, base *uniqueBase, x int, docs []
 				}
 			}
 			key, m := base.writes.at(i)
-			if m.remove {
+			if m.Remove {
 				continue
 			}
-			if err := p.meet(index, byteview.Bytes(key), m.document(), keep); err != nil {
+			if err := p.meet(index, byteview.Bytes(key), m.Document(), keep); err != nil {
 				return err
 			}
 		}

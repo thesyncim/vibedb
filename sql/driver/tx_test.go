@@ -246,7 +246,7 @@ func TestFailedFirstTransactionCommitMayLeaveEmptyTableResidue(t *testing.T) {
 	conflictRevision := conflicts.begin()
 	database.mu.Unlock()
 	var writes txWriteSet
-	writes.insertValue(`"broken"`, txMutation{bytes: []byte(`{"id":"broken"`)})
+	writes.insertValue(`"broken"`, txMutation{Bytes: []byte(`{"id":"broken"`)})
 	state := &txTable{
 		writes:           writes,
 		conflicts:        conflicts,

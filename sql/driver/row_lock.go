@@ -438,10 +438,10 @@ func (c *conn) materializeTransactionLockedJoinSource(
 				if restrict && !allowed.HasString(key) {
 					continue
 				}
-				if mutation.remove {
+				if mutation.Remove {
 					continue
 				}
-				if err := visit(dependency.name, []byte(key), mutation.document()); err != nil {
+				if err := visit(dependency.name, []byte(key), mutation.Document()); err != nil {
 					return err
 				}
 			}

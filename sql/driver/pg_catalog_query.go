@@ -198,8 +198,8 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				var keyBuf [256]byte
 				for wi := range state.writes.count() {
 					key, m := state.writes.at(wi)
-					if !m.remove {
-						if err := copyRow(col, append(keyBuf[:0], key...), m.document()); err != nil {
+					if !m.Remove {
+						if err := copyRow(col, append(keyBuf[:0], key...), m.Document()); err != nil {
 							return nil, err
 						}
 					}

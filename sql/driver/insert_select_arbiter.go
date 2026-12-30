@@ -45,7 +45,7 @@ func (t *tx) newStreamArbiter(state *txTable, index *indexMeta) (*streamArbiter,
 		}
 		t.spill = spill
 	}
-	tuples, err := t.spill.newSet()
+	tuples, err := t.spill.NewSet()
 	if err != nil {
 		return nil, err
 	}
@@ -56,10 +56,10 @@ func (t *tx) newStreamArbiter(state *txTable, index *indexMeta) (*streamArbiter,
 	w := &state.writes
 	for i := range w.count() {
 		key, m := w.at(i)
-		if m.remove {
+		if m.Remove {
 			continue
 		}
-		if err := a.add(key, m.document()); err != nil {
+		if err := a.add(key, m.Document()); err != nil {
 			return nil, err
 		}
 	}
@@ -79,7 +79,7 @@ func (a *streamArbiter) add(key string, document []byte) error {
 	if err != nil || !present {
 		return err
 	}
-	_, _, err = a.tuples.put(byteview.String(tuple), []byte(key), false, false, 0)
+	_, _, err = a.tuples.Put(byteview.String(tuple), []byte(key), false, false, 0)
 	return err
 }
 
@@ -90,7 +90,7 @@ func (a *streamArbiter) drop(document []byte) error {
 	if err != nil || !present {
 		return err
 	}
-	_, _, err = a.tuples.put(byteview.String(tuple), nil, true, false, 0)
+	_, _, err = a.tuples.Put(byteview.String(tuple), nil, true, false, 0)
 	return err
 }
 
@@ -113,13 +113,13 @@ func (a *streamArbiter) conflict(ctx context.Context, state *txTable, document [
 	if err != nil || !present {
 		return "", nil, false, err
 	}
-	if m, ok := a.tuples.get(byteview.String(tuple)); ok && !m.remove {
-		key = string(m.document())
+	if m, ok := a.tuples.Get(byteview.String(tuple)); ok && !m.Remove {
+		key = string(m.Document())
 		row, live := state.writes.get(key)
-		if !live || row.remove {
+		if !live || row.Remove {
 			return "", nil, false, errInternalArbiter
 		}
-		a.doc = append(a.doc[:0], row.document()...)
+		a.doc = append(a.doc[:0], row.Document()...)
 		return key, a.doc, true, nil
 	}
 	if a.snapshot == nil {

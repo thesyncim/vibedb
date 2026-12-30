@@ -363,9 +363,9 @@ func transactionUniqueImageInto(
 		for wi := range wCount {
 			key, mutation := state.writes.at(wi)
 			val := deletedSentinel
-			if !mutation.remove {
+			if !mutation.Remove {
 				val = uint32(len(dstDocs))
-				dstDocs = append(dstDocs, seedDocument{key: key, document: mutation.document()})
+				dstDocs = append(dstDocs, seedDocument{key: key, document: mutation.Document()})
 			}
 			docIdxBuf[len(dstKeys)] = val
 			dstKeys = append(dstKeys, key)
@@ -417,9 +417,9 @@ func transactionUniqueImageInto(
 	for wi := range wCount {
 		key, mutation := state.writes.at(wi)
 		var val uint32 = deletedSentinel
-		if !mutation.remove {
+		if !mutation.Remove {
 			val = uint32(len(dstDocs))
-			dstDocs = append(dstDocs, seedDocument{key: key, document: mutation.document()})
+			dstDocs = append(dstDocs, seedDocument{key: key, document: mutation.Document()})
 		}
 		seen.PutString(key, val)
 		dstKeys = append(dstKeys, key)
@@ -653,7 +653,7 @@ func validateUnbackedUniqueIndexesAgainstSnapshot(
 // unique checks should sort externally instead of building maps of the
 // final image.
 func (w *txWriteSet) uniqueRunPreferred() bool {
-	return w.spill != nil || w.count() > uniqueRunMinRows
+	return w.Spill() != nil || w.count() > uniqueRunMinRows
 }
 
 // uniqueRunMinRows is the write-set size past which unique checks sort.

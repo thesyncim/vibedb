@@ -278,13 +278,13 @@ func (t *tx) materializeAndValidateDirtyLocked(dirty []commitDirtyTable, allowSo
 				}
 			}
 		}
-		singleEmptySortedIngest = singleEmptySlabIngest || (len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.entries) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted())
+		singleEmptySortedIngest = singleEmptySlabIngest || (len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.Spill() == nil && len(dirty[0].state.writes.Entries()) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted())
 	}
 	for i := range dirty {
 		if dirty[i].unchanged {
 			continue
 		}
-		if singleEmptySortedIngest && dirty[i].state.copyBulk && dirty[i].state.writes.spill == nil {
+		if singleEmptySortedIngest && dirty[i].state.copyBulk && dirty[i].state.writes.Spill() == nil {
 			continue
 		}
 		if err := t.validateWriteSet(
@@ -326,7 +326,7 @@ func (t *tx) writeConflict(
 	state *txTable,
 ) (key string, historyOverflow, conflict bool) {
 	if t.isolation != IsolationReadCommitted {
-		if state.writes.spill == nil {
+		if state.writes.Spill() == nil {
 			state.conflicts.flushPendingAtomic()
 			k, overflow, conflict := state.conflicts.clock.ConflictBinary(state.conflictRevision, &state.writes)
 			if conflict {
@@ -355,7 +355,7 @@ func (t *tx) writeConflict(
 		pendingKey, entry := state.writes.at(wi)
 		keys[0] = pendingKey
 		key, historyOverflow, conflict = state.conflicts.conflict(
-			entry.conflictRevision, keys[:],
+			entry.ConflictRevision, keys[:],
 		)
 		if conflict {
 			return key, historyOverflow, true
@@ -392,7 +392,7 @@ func (state *txTable) hasDirtyOverlay() bool {
 		// INSERT+DELETE of a key absent at its first statement observation is a
 		// net no-op and must not
 		// force a durable participant.
-		if !entry.existed && entry.remove {
+		if !entry.Existed && entry.Remove {
 			continue
 		}
 		return true
@@ -501,9 +501,9 @@ func (state *txTable) applyWrites(table *durable.Table) error {
 			return err
 		}
 	}
-	if state.copyBulk && state.writes.spill == nil && len(state.writes.entries) >= 256 && table.CanIngestSorted() {
+	if state.copyBulk && state.writes.Spill() == nil && len(state.writes.Entries()) >= 256 && table.CanIngestSorted() {
 		w := &state.writes
-		n := len(w.entries)
+		n := len(w.Entries())
 		var perm []uint32
 		if !state.copySorted {
 			perm = w.appendSortedPerm(nil)
@@ -513,7 +513,7 @@ func (state *txTable) applyWrites(table *durable.Table) error {
 			if perm != nil {
 				idx = int(perm[i])
 			}
-			return w.keyBytes(idx), w.entries[idx].document()
+			return w.keyBytes(idx), w.Entries()[idx].Document()
 		}).SetCanonical(true)
 		if state.copyHoleLensOK && state.copyHoleCount > 0 &&
 			len(state.copySegLens) == state.copyHoleCount+1 &&
@@ -542,13 +542,13 @@ func (w *txWriteSet) nextWrite(pos *int) (key, value []byte, remove, ok bool) {
 	for *pos < w.count() {
 		k, entry := w.at(*pos)
 		*pos++
-		if entry.remove {
-			if !entry.existed {
+		if entry.Remove {
+			if !entry.Existed {
 				continue
 			}
 			return byteview.Bytes(k), nil, true, true
 		}
-		return byteview.Bytes(k), entry.document(), false, true
+		return byteview.Bytes(k), entry.Document(), false, true
 	}
 	return nil, nil, false, false
 }
@@ -585,7 +585,7 @@ func (t *tx) validateWriteSet(
 		if err != nil {
 			return err
 		}
-		if found != entry.existed {
+		if found != entry.Existed {
 			return conflictKeyError("table", tableName, key, false)
 		}
 	}
@@ -831,11 +831,11 @@ func (d *database) hasNonPGFTSDerivedIndexesLocked(name string) bool {
 func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 	state := t.tables.get(name)
 	if state == nil || state.copySlab != nil || state.copyBulk ||
-		state.writes.spill != nil || state.writes.count() != 1 || state.truncated {
+		state.writes.Spill() != nil || state.writes.count() != 1 || state.truncated {
 		return false, nil
 	}
 	key, mut := state.writes.at(0)
-	if mut.remove && !mut.existed {
+	if mut.Remove && !mut.Existed {
 		return false, nil
 	}
 	d := t.conn.db
@@ -883,10 +883,10 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 			return ack, true, err
 		}
 		before := col.LatestGeneration()
-		if mut.remove {
+		if mut.Remove {
 			_, err = col.Delete(byteview.Bytes(key))
 		} else {
-			_, err = col.Put(byteview.Bytes(key), mut.document())
+			_, err = col.Put(byteview.Bytes(key), mut.Document())
 		}
 		if collectionMutationPublished(col, before, err) {
 			d.pgftsOnTxTableCommitLocked(name, tbl, state)

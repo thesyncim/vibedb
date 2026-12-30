@@ -87,7 +87,7 @@ func (t *tx) admitStagedMutations(tableName string, state *txTable, staged []sta
 	probeBytes := state.stagedBytes
 	for _, mutation := range staged {
 		if previous, ok := state.writes.get(mutation.key); ok {
-			probeBytes -= len(mutation.key) + len(previous.document())
+			probeBytes -= len(mutation.key) + len(previous.Document())
 		}
 		probeBytes += len(mutation.key) + len(mutation.document)
 		if probeBytes > stagedBytes {

@@ -143,8 +143,8 @@ func BenchmarkLane31LUniquePostimages(b *testing.B) {
 	b.Run("tx_unique_image_4_rows", func(b *testing.B) {
 		var w txWriteSet
 		w.reserve(2)
-		w.insertValue("k1", txMutation{bytes: []byte(`{"id":1,"email":"a@example.com"}`)})
-		w.insertValue("k2", txMutation{bytes: []byte(`{"id":2,"email":"b@example.com"}`)})
+		w.insertValue("k1", txMutation{Bytes: []byte(`{"id":1,"email":"a@example.com"}`)})
+		w.insertValue("k2", txMutation{Bytes: []byte(`{"id":2,"email":"b@example.com"}`)})
 		state := &txTable{writes: w}
 		staged := []stagedTxMutation{
 			{key: "k3", document: []byte(`{"id":3,"email":"c@example.com"}`)},
@@ -170,8 +170,8 @@ func BenchmarkLane31LTxStageOrderSingleRun(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer func() { _ = sp.close() }()
-	set, err := sp.newSet()
+	defer func() { _ = sp.Close() }()
+	set, err := sp.NewSet()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -179,11 +179,11 @@ func BenchmarkLane31LTxStageOrderSingleRun(b *testing.B) {
 	doc := []byte(`{"id":1,"payload":"hello"}`)
 	for i := range nRows {
 		k, _ := primaryScalarKey(int64(nRows - i)) // descending so orderStageTable sorts
-		if _, _, err := set.put(k, doc, false, false, 0); err != nil {
+		if _, _, err := set.Put(k, doc, false, false, 0); err != nil {
 			b.Fatal(err)
 		}
 	}
-	if err := set.flush(); err != nil {
+	if err := set.Flush(); err != nil {
 		b.Fatal(err)
 	}
 	st := txStageTable{set: set}
@@ -203,7 +203,7 @@ func BenchmarkLane31LTxConflictRecord24Keys(b *testing.B) {
 	var writes txWriteSet
 	writes.reserve(24)
 	for i := range 24 {
-		writes.insertValue(fmt.Sprintf("k%04d", i), txMutation{existed: true})
+		writes.insertValue(fmt.Sprintf("k%04d", i), txMutation{Existed: true})
 	}
 	state := &txTable{writes: writes}
 	var clock txConflictClock

@@ -757,7 +757,7 @@ func (state *txTable) materializeCopyBulkSlab() error {
 		return err
 	}
 	holes := len(s.emitted)
-	if state.writes.spill == nil && state.writes.index == nil {
+	if state.writes.Spill() == nil && state.writes.count() == 0 {
 		state.writes.reserve(s.rows)
 	}
 	keyArena := make([]byte, 0, s.rows*12)
@@ -808,9 +808,9 @@ func (state *txTable) materializeCopyBulkSlab() error {
 		docOffs = append(docOffs, uint32(len(docArena)))
 	}
 	rev := state.statementRevision
-	if state.writes.spill == nil {
+	if state.writes.Spill() == nil {
 		state.writes.appendBulk(keyArena, keyOffs, docArena, docOffs, s.rows, rev)
-		state.writes.delta += int64(s.rows)
+		state.writes.AddDelta(int64(s.rows))
 		state.stagedBytes += len(keyArena) + len(docArena)
 		if state.writes.count() > state.highWaterKeys {
 			state.highWaterKeys = state.writes.count()

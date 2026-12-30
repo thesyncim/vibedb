@@ -2,16 +2,15 @@ package query
 
 import (
 	"fmt"
-	"math"
-	"strconv"
 
+	"github.com/thesyncim/vibedb-ext/cte"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 // recursiveSQLPreparedDefinition owns cold preparation state until install
 // atomically transfers it to the owning Statement catalog.
 type recursiveSQLPreparedDefinition struct {
-	plan          *recursiveSQLDefinitionPlan
+	plan          *cte.RecursiveDefinitionPlan
 	anchorStmt    *Statement
 	recursiveStmt *Statement
 	anchor        *RecursiveCTEStatementTerm
@@ -21,19 +20,19 @@ type recursiveSQLPreparedDefinition struct {
 	transferred   bool
 }
 
-func prepareRecursiveSQLDefinition(src string, owner *Statement, catalog *statementCTEs, plan *recursiveSQLDefinitionPlan, options RecursiveSQLStatementOptions) (prepared recursiveSQLPreparedDefinition, err error) {
+func prepareRecursiveSQLDefinition(src string, owner *Statement, catalog *statementCTEs, plan *cte.RecursiveDefinitionPlan, options RecursiveSQLStatementOptions) (prepared recursiveSQLPreparedDefinition, err error) {
 	prepared.plan = plan
 	if owner == nil || catalog == nil || plan == nil {
 		return prepared, fmt.Errorf("query: recursive SQL preparation has no owning catalog: %w", errStatementRecursiveDefinition)
 	}
-	definition := catalog.find(plan.anchor)
-	if definition == nil || definition.definition != plan.definition {
-		return prepared, fmt.Errorf("query: recursive SQL definition %q has no prepared owner identity: %w", plan.definition.Name, errStatementRecursiveDefinition)
+	definition := catalog.find(plan.Anchor)
+	if definition == nil || definition.definition != plan.Definition {
+		return prepared, fmt.Errorf("query: recursive SQL definition %q has no prepared owner identity: %w", plan.Definition.Name, errStatementRecursiveDefinition)
 	}
 	ownerParams := owner.NumParams()
-	anchorTree, err := cloneRecursiveSQLFullFrameTree(plan.anchor, plan.absoluteAnchorBase, ownerParams)
+	anchorTree, err := cte.CloneFullFrameTree(plan.Anchor, plan.AbsoluteAnchorBase, ownerParams)
 	if err != nil {
-		return prepared, positionedRecursiveSQLCloneError(src, plan.anchor, err)
+		return prepared, positionedRecursiveSQLCloneError(src, plan.Anchor, err)
 	}
 	prepared.anchorStmt, err = prepareTreeInContext(src, anchorTree, 0, catalog, 0, options.parameterTypes,
 		unknownOutputPrepareMode{preserveDocument: options.preserveDocumentUnknown})
@@ -46,9 +45,9 @@ func prepareRecursiveSQLDefinition(src string, owner *Statement, catalog *statem
 		}
 	}()
 
-	recursiveTree, recursiveName, err := plan.fullFrameTermTree(definition.names, ownerParams)
+	recursiveTree, recursiveName, err := plan.FullFrameTermTree(definition.names, ownerParams)
 	if err != nil {
-		return prepared, positionedRecursiveSQLCloneError(src, plan.term, err)
+		return prepared, positionedRecursiveSQLCloneError(src, plan.Term, err)
 	}
 	catalogBase := len(catalog.defs)
 	prepared.recursiveStmt, err = prepareTreeInContext(src, recursiveTree, 0, catalog, 0, options.parameterTypes,
@@ -84,21 +83,21 @@ func prepareRecursiveSQLDefinition(src string, owner *Statement, catalog *statem
 	}
 	prepared.recursive.coercions = recursiveCoercions
 	union := RecursiveUnionDistinct
-	if plan.operation == sqlast.SetUnionAll {
+	if plan.Operation == sqlast.SetUnionAll {
 		union = RecursiveUnionAll
 	}
 	materialization := RecursiveCTEShared
-	if plan.definition.Materialization == sqlast.CTENotMaterialized {
+	if plan.Definition.Materialization == sqlast.CTENotMaterialized {
 		materialization = RecursiveCTEReferenceLocal
 	}
-	prepared.descriptor, err = PrepareRecursiveCTEDescriptor(plan.definition.Name, definition.names, prepared.anchor, prepared.recursive, union, materialization, options.Limits)
+	prepared.descriptor, err = PrepareRecursiveCTEDescriptor(plan.Definition.Name, definition.names, prepared.anchor, prepared.recursive, union, materialization, options.Limits)
 	if err != nil {
 		return prepared, err
 	}
-	prepared.descriptor.stopAfterRows = plan.stopAfterRows
+	prepared.descriptor.stopAfterRows = plan.StopAfterRows
 	prepared.base = prepared.anchorStmt.Table()
 	if prepared.base == "" {
-		if source, ok := recursiveSQLPhysicalSource(plan.anchor, plan.anchor, 0); ok {
+		if source, ok := cte.PhysicalSource(plan.Anchor, plan.Anchor, 0); ok {
 			prepared.base = source.Name
 		}
 	}
@@ -218,7 +217,7 @@ func recursiveSQLResultPosition(tree *sqlast.SelectStmt, column int) int {
 }
 
 func positionedRecursiveSQLCloneError(src string, tree *sqlast.SelectStmt, err error) error {
-	return sqlast.NewFeatureNotSupportedError(src, recursiveSQLSelectPos(tree),
+	return sqlast.NewFeatureNotSupportedError(src, cte.SelectPos(tree),
 		"recursive SQL placeholder ranges cannot be represented safely: "+err.Error())
 }
 
@@ -243,9 +242,9 @@ func (p *recursiveSQLPreparedDefinition) install(owner *Statement, catalog *stat
 		p.anchor == nil || p.recursive == nil || p.anchorStmt == nil || p.recursiveStmt == nil {
 		return fmt.Errorf("query: recursive SQL installation has incomplete prepared state: %w", errStatementRecursiveDefinition)
 	}
-	definition := catalog.find(p.plan.anchor)
-	if definition == nil || definition.definition != p.plan.definition {
-		return fmt.Errorf("query: recursive SQL definition %q lost its owner identity: %w", p.plan.definition.Name, errStatementRecursiveDefinition)
+	definition := catalog.find(p.plan.Anchor)
+	if definition == nil || definition.definition != p.plan.Definition {
+		return fmt.Errorf("query: recursive SQL definition %q lost its owner identity: %w", p.plan.Definition.Name, errStatementRecursiveDefinition)
 	}
 	if err := owner.installFullFrameRecursiveSQLDefinition(definition, p.descriptor, p.anchor, p.recursive, p.anchorStmt, p.recursiveStmt, p.base); err != nil {
 		return err
@@ -281,319 +280,4 @@ func (owner *Statement) installFullFrameRecursiveSQLDefinition(
 	}
 	_, err := publishRecursiveDefinition(definition, descriptor, anchor, recursive, anchorStmt, recursiveStmt, baseTable, params)
 	return err
-}
-
-func cloneRecursiveSQLFullFrameTree(source *sqlast.SelectStmt, absoluteBase, ownerParams int) (*sqlast.SelectStmt, error) {
-	if source == nil || source.Set != nil || source.With != nil ||
-		absoluteBase < 0 || ownerParams < 0 || source.Params < 0 ||
-		absoluteBase > ownerParams || source.Params > ownerParams-absoluteBase {
-		return nil, errStatementRecursiveDefinition
-	}
-	tree := *source
-	tree.ParamBase, tree.Params = 0, ownerParams
-	var err error
-	if len(source.Columns) != 0 {
-		tree.Columns = append([]sqlast.ResultColumn(nil), source.Columns...)
-		for i := range tree.Columns {
-			if tree.Columns[i].Scalar, err = cloneRecursiveSQLScalar(source.Columns[i].Scalar, absoluteBase, ownerParams); err != nil {
-				return nil, err
-			}
-			if source.Columns[i].Window != nil {
-				window := *source.Columns[i].Window
-				if err = rebaseRecursiveSQLWindow(&window, absoluteBase, ownerParams); err != nil {
-					return nil, err
-				}
-				tree.Columns[i].Window = &window
-			}
-		}
-	}
-	if len(source.Windows) != 0 {
-		tree.Windows = append([]sqlast.NamedWindow(nil), source.Windows...)
-		for i := range tree.Windows {
-			if err = rebaseRecursiveSQLWindowSpec(&tree.Windows[i].Spec, absoluteBase, ownerParams); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if len(source.From) != 0 {
-		tree.From = append([]sqlast.TableRef(nil), source.From...)
-		for i := range tree.From {
-			ref := &tree.From[i]
-			if ref.Kind == sqlast.RelationDerived && ref.Query != nil {
-				if ref.Query, err = cloneRecursiveSQLNestedRoot(ref.Query, absoluteBase, ownerParams); err != nil {
-					return nil, err
-				}
-			}
-			if ref.On != nil {
-				cond := *ref.On
-				if cond.Expr, err = cloneRecursiveSQLExprTree(ref.On.Expr, absoluteBase, ownerParams, false); err != nil {
-					return nil, err
-				}
-				ref.On = &cond
-			}
-		}
-	}
-	if tree.Where, err = cloneRecursiveSQLExprTree(source.Where, absoluteBase, ownerParams, false); err != nil {
-		return nil, err
-	}
-	if tree.Having, err = cloneRecursiveSQLExprTree(source.Having, absoluteBase, ownerParams, false); err != nil {
-		return nil, err
-	}
-	if tree.Limit, err = cloneRecursiveSQLOperand(source.Limit, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	if tree.Offset, err = cloneRecursiveSQLOperand(source.Offset, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	return &tree, nil
-}
-
-func cloneRecursiveSQLNestedRoot(source *sqlast.SelectStmt, absoluteBase, ownerParams int) (*sqlast.SelectStmt, error) {
-	if source == nil || source.ParamBase < 0 || source.Params < 0 || absoluteBase > math.MaxInt-source.ParamBase {
-		return nil, errStatementRecursiveDefinition
-	}
-	base := absoluteBase + source.ParamBase
-	if base > ownerParams || source.Params > ownerParams-base {
-		return nil, errStatementRecursiveDefinition
-	}
-	tree := *source
-	tree.ParamBase = base
-	return &tree, nil
-}
-
-func cloneRecursiveSQLExprTree(source *sqlast.Expr, absoluteBase, ownerParams int, ownPaths bool) (*sqlast.Expr, error) {
-	if source == nil {
-		return nil, nil
-	}
-	expr := *source
-	if ownPaths {
-		expr.Path = cloneRecursiveSQLPath(source.Path)
-		expr.RightPath = cloneRecursiveSQLPath(source.RightPath)
-	}
-	if err := rebaseRecursiveSQLOperand(&expr.Value, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	if len(source.List) != 0 {
-		expr.List = append([]sqlast.Operand(nil), source.List...)
-		for i := range expr.List {
-			if err := rebaseRecursiveSQLOperand(&expr.List[i], absoluteBase, ownerParams); err != nil {
-				return nil, err
-			}
-		}
-	}
-	var err error
-	if source.Subquery != nil {
-		if expr.Subquery, err = cloneRecursiveSQLNestedRoot(source.Subquery, absoluteBase, ownerParams); err != nil {
-			return nil, err
-		}
-	}
-	if expr.ScalarLeft, err = cloneRecursiveSQLScalar(source.ScalarLeft, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	if expr.ScalarRight, err = cloneRecursiveSQLScalar(source.ScalarRight, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	if len(source.Kids) != 0 {
-		expr.Kids = make([]*sqlast.Expr, len(source.Kids))
-		for i := range source.Kids {
-			if expr.Kids[i], err = cloneRecursiveSQLExprTree(source.Kids[i], absoluteBase, ownerParams, ownPaths); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return &expr, nil
-}
-
-// cloneRecursiveSQLScalar gives a full-frame recursive term exclusive
-// ownership of every cold scalar node before rebasing its placeholders. CASE
-// is the only scalar node with parser-arena slices and predicate edges, but the
-// same walk handles CAST and arithmetic children so parameters cannot retain a
-// leaf-local ordinal through either form.
-func cloneRecursiveSQLScalar(source *sqlast.ScalarExpr, absoluteBase, ownerParams int) (*sqlast.ScalarExpr, error) {
-	if source == nil {
-		return nil, nil
-	}
-	sc := *source
-	sc.Path = cloneRecursiveSQLPath(source.Path)
-	if err := rebaseRecursiveSQLOperand(&sc.Value, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	var err error
-	if sc.Left, err = cloneRecursiveSQLScalar(source.Left, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	if sc.Right, err = cloneRecursiveSQLScalar(source.Right, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	if len(source.Whens) != 0 {
-		sc.Whens = append([]sqlast.ScalarWhen(nil), source.Whens...)
-		for i := range sc.Whens {
-			arm := &sc.Whens[i]
-			if arm.Predicate, err = cloneRecursiveSQLExprTree(source.Whens[i].Predicate, absoluteBase, ownerParams, true); err != nil {
-				return nil, err
-			}
-			if arm.Match, err = cloneRecursiveSQLScalar(source.Whens[i].Match, absoluteBase, ownerParams); err != nil {
-				return nil, err
-			}
-			if arm.Result, err = cloneRecursiveSQLScalar(source.Whens[i].Result, absoluteBase, ownerParams); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if sc.Else, err = cloneRecursiveSQLScalar(source.Else, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	return &sc, nil
-}
-
-func cloneRecursiveSQLPath(source *sqlast.PathExpr) *sqlast.PathExpr {
-	if source == nil {
-		return nil
-	}
-	path := *source
-	if len(source.Segments) != 0 {
-		path.Segments = append([]sqlast.Segment(nil), source.Segments...)
-	}
-	return &path
-}
-
-func cloneRecursiveSQLOperand(source *sqlast.Operand, absoluteBase, ownerParams int) (*sqlast.Operand, error) {
-	if source == nil {
-		return nil, nil
-	}
-	op := *source
-	if err := rebaseRecursiveSQLOperand(&op, absoluteBase, ownerParams); err != nil {
-		return nil, err
-	}
-	return &op, nil
-}
-
-func rebaseRecursiveSQLOperand(operand *sqlast.Operand, absoluteBase, ownerParams int) error {
-	if operand == nil || operand.Kind != sqlast.OperandParam {
-		return nil
-	}
-	if operand.Ordinal < 0 || absoluteBase < 0 || absoluteBase > math.MaxInt-operand.Ordinal {
-		return errStatementRecursiveDefinition
-	}
-	if ordinal := absoluteBase + operand.Ordinal; ordinal >= 0 && ordinal < ownerParams {
-		operand.Ordinal = ordinal
-		return nil
-	}
-	return errStatementRecursiveDefinition
-}
-
-func rebaseRecursiveSQLWindow(window *sqlast.WindowExpr, absoluteBase, ownerParams int) error {
-	if window == nil {
-		return nil
-	}
-	for _, op := range []*sqlast.Operand{&window.Offset, &window.Buckets, &window.Nth, &window.Default} {
-		if err := rebaseRecursiveSQLOperand(op, absoluteBase, ownerParams); err != nil {
-			return err
-		}
-	}
-	return rebaseRecursiveSQLWindowSpec(&window.Spec, absoluteBase, ownerParams)
-}
-
-func rebaseRecursiveSQLWindowSpec(spec *sqlast.WindowSpec, absoluteBase, ownerParams int) error {
-	if spec == nil || !spec.Frame.Explicit {
-		return nil
-	}
-	if err := rebaseRecursiveSQLOperand(&spec.Frame.Start.Offset, absoluteBase, ownerParams); err != nil {
-		return err
-	}
-	return rebaseRecursiveSQLOperand(&spec.Frame.End.Offset, absoluteBase, ownerParams)
-}
-
-func (plan *recursiveSQLDefinitionPlan) fullFrameTermTree(names []string, ownerParams int) (*sqlast.SelectStmt, string, error) {
-	if plan == nil || plan.term == nil || plan.anchor == nil {
-		return nil, "", errStatementRecursiveDefinition
-	}
-	tree, err := cloneRecursiveSQLFullFrameTree(plan.term, plan.absoluteTermBase, ownerParams)
-	if err != nil {
-		return nil, "", err
-	}
-	self := -1
-	for i := range tree.From {
-		if ref := &tree.From[i]; ref.Kind == sqlast.RelationCTE && ref.Name == plan.definition.Name && ref.Query == plan.anchor {
-			if self >= 0 {
-				return nil, "", errStatementRecursiveDefinition
-			}
-			self = i
-		}
-	}
-	if self < 0 {
-		return nil, "", errStatementRecursiveDefinition
-	}
-	driving, ok := recursiveSQLPhysicalSource(plan.term, plan.anchor, 0)
-	if !ok {
-		driving, ok = recursiveSQLPhysicalSource(plan.anchor, plan.anchor, 0)
-	}
-	var placeholder *sqlast.SelectStmt
-	if ok {
-		driving.Join, driving.On, driving.Lateral = sqlast.JoinNone, nil, nil
-		path := &sqlast.PathExpr{Source: 0, Pos: driving.Pos}
-		columns := make([]sqlast.ResultColumn, len(names))
-		for i := range columns {
-			columns[i] = sqlast.ResultColumn{Path: path, Alias: names[i], Pos: driving.Pos}
-		}
-		placeholder = &sqlast.SelectStmt{Columns: columns, From: []sqlast.TableRef{driving}}
-	} else {
-		pos := recursiveSQLSelectPos(plan.anchor)
-		columns := make([]sqlast.ResultColumn, len(names))
-		for i := range columns {
-			columns[i] = sqlast.ResultColumn{Scalar: &sqlast.ScalarExpr{Kind: sqlast.ScalarNull, Pos: pos}, Alias: names[i], Pos: pos}
-		}
-		placeholder = &sqlast.SelectStmt{Columns: columns}
-	}
-	name := "\x00recursive-delta:" + strconv.Itoa(plan.index)
-	tree.With = &sqlast.WithClause{
-		CTEs: []sqlast.CommonTableExpr{{Name: name, Columns: append([]string(nil), names...), Query: placeholder, Pos: plan.definition.Pos, HintPos: -1}},
-		Pos:  recursiveSQLSelectPos(tree),
-	}
-	tree.From[self].Name = name
-	tree.From[self].Query = placeholder
-	return tree, name, nil
-}
-
-func recursiveSQLPhysicalSource(
-	tree *sqlast.SelectStmt,
-	self *sqlast.SelectStmt,
-	depth int,
-) (sqlast.TableRef, bool) {
-	if tree == nil || depth > 2*1024 {
-		return sqlast.TableRef{}, false
-	}
-	var found sqlast.TableRef
-	var ok bool
-	if tree.Set != nil {
-		walkSetSelects(tree.Set.Root, depth, func(sub *sqlast.SelectStmt, d int) bool {
-			found, ok = recursiveSQLPhysicalSource(sub, self, d)
-			return !ok
-		})
-		return found, ok
-	}
-	for i := range tree.From {
-		ref := &tree.From[i]
-		switch ref.Kind {
-		case sqlast.RelationTable:
-			if ref.UnresolvedCTE.Kind == sqlast.CTEReferenceNone {
-				return *ref, true
-			}
-		case sqlast.RelationDerived:
-			if physical, hit := recursiveSQLPhysicalSource(ref.Query, self, depth+1); hit {
-				return physical, true
-			}
-		case sqlast.RelationCTE:
-			if ref.Query != self {
-				if physical, hit := recursiveSQLPhysicalSource(ref.Query, self, depth+1); hit {
-					return physical, true
-				}
-			}
-		}
-	}
-	walkSelectPredicateSubqueries(tree, depth, func(sub *sqlast.SelectStmt, d int) bool {
-		found, ok = recursiveSQLPhysicalSource(sub, self, d)
-		return !ok
-	})
-	return found, ok
 }

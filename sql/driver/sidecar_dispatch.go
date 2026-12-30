@@ -828,13 +828,13 @@ func flushSidecarIndexes[E any](d *database, r *sidecarRegistry[E], tableOf func
 func sidecarApplyTxWrites(state *txTable, del func(string), upsert func(string, []byte)) {
 	for wi := range state.writes.count() {
 		k, mut := state.writes.at(wi)
-		if !mut.existed && mut.remove {
+		if !mut.Existed && mut.Remove {
 			continue
 		}
-		if mut.remove || len(mut.document()) == 0 {
+		if mut.Remove || len(mut.Document()) == 0 {
 			del(k)
 		} else {
-			upsert(k, mut.document())
+			upsert(k, mut.Document())
 		}
 	}
 }

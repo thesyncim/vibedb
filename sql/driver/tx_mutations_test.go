@@ -282,8 +282,8 @@ func TestTransactionDeleteRetainsOneBoundedExistenceScratch(t *testing.T) {
 	retained := cap(state.existenceScratch)
 	for i := range state.writes.count() {
 		_, mutation := state.writes.at(i)
-		retained += cap(mutation.document())
-		if mutation.document() != nil {
+		retained += cap(mutation.Document())
+		if mutation.Document() != nil {
 			t.Fatal("DELETE retained a staged or BEGIN document")
 		}
 	}
@@ -308,7 +308,7 @@ func TestFinishedTransactionReleasesRetainedState(t *testing.T) {
 	database := &database{}
 	connection := &conn{db: database}
 	var txWrites txWriteSet
-	txWrites.insertValue("key", txMutation{bytes: make([]byte, 1<<20)})
+	txWrites.insertValue("key", txMutation{Bytes: make([]byte, 1<<20)})
 	transaction := &tx{
 		conn: connection,
 		tables: testNameTable(map[string]*txTable{
@@ -452,8 +452,8 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 	original := []byte(`{"id":"existing","value":"original"}`)
 	var existingWrites txWriteSet
 	existingWrites.insertValue("existing", txMutation{
-		bytes:   append([]byte(nil), original...),
-		existed: true,
+		Bytes:   append([]byte(nil), original...),
+		Existed: true,
 	})
 	state := &txTable{
 		snapshot:    &durable.Snapshot{},
@@ -476,8 +476,8 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 		t.Fatalf("staging with closed BEGIN snapshot = %v, want ErrClosed", err)
 	}
 	if got, ok := state.writes.get("existing"); !ok ||
-		string(got.document()) != string(original) ||
-		got.remove || !got.existed {
+		string(got.Document()) != string(original) ||
+		got.Remove || !got.Existed {
 		t.Fatalf("failed statement changed existing pending entry: %#v", got)
 	}
 	if state.writes.has("unreadable") {
@@ -570,10 +570,10 @@ func TestTransactionInsertCanReplacePendingDeleteAtBatchLimit(t *testing.T) {
 	); err != nil {
 		t.Fatalf("replacement INSERT at batch limit: %v", err)
 	}
-	if got, ok := state.writes.get(keys[0]); state.writes.count() != 1 || !ok || got.remove {
+	if got, ok := state.writes.get(keys[0]); state.writes.count() != 1 || !ok || got.Remove {
 		t.Fatalf(
 			"replacement changed distinct pending keys: count %d ok %v remove %v",
-			state.writes.count(), ok, got.remove,
+			state.writes.count(), ok, got.Remove,
 		)
 	}
 }

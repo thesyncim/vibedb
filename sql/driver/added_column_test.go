@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"os"
 	"path/filepath"
 	"strings"
@@ -287,9 +288,9 @@ func testAddColumnCrash(t *testing.T, definition, filled, next string) {
 // A transaction's ALTER goes through scratch files past a small budget, sees
 // its own writes, and leaves nothing behind when it rolls back or fails.
 func TestAddColumnTransactionSpillsAndRollsBack(t *testing.T) {
-	runBytes, threshold := rewriteRunBytes, txSpillThreshold
-	rewriteRunBytes, txSpillThreshold = 4<<10, 8<<10
-	defer func() { rewriteRunBytes, txSpillThreshold = runBytes, threshold }()
+	runBytes, threshold := rewriteRunBytes, txspill.Threshold
+	rewriteRunBytes, txspill.Threshold = 4<<10, 8<<10
+	defer func() { rewriteRunBytes, txspill.Threshold = runBytes, threshold }()
 	dir := t.TempDir()
 	db, err := sql.Open("vibedb", filepath.Join(dir, "db"))
 	if err != nil {

@@ -320,8 +320,8 @@ func (t *tx) recordSavepointOverwrite(state *txTable, key string, at int, entry 
 		}
 		previous := *entry
 		start := len(mark.images)
-		mark.images = append(mark.images, entry.document()...)
-		previous.bytes = mark.images[start:len(mark.images):len(mark.images)]
+		mark.images = append(mark.images, entry.Document()...)
+		previous.Bytes = mark.images[start:len(mark.images):len(mark.images)]
 		// bytemap.Table copies key bytes into its own arena, so caller scratch
 		// and spilled keys need no separate string ownership copy.
 		mark.undo.PutString(key, previous)
@@ -339,25 +339,25 @@ func (state *txTable) restoreSavepoint(mark *savepointTableMark) error {
 		var restoreErr error
 		mark.undo.Iterate(func(keyBytes []byte, previous txMutation) bool {
 			key := byteview.String(keyBytes)
-			if spill := state.writes.spill; spill != nil {
-				current, exists := spill.get(key)
+			if spill := state.writes.Spill(); spill != nil {
+				current, exists := spill.Get(key)
 				if !exists {
 					return true
 				}
-				if err := spill.restore(key, previous); err != nil {
+				if err := spill.Restore(key, previous); err != nil {
 					restoreErr = err
 					return false
 				}
-				state.writes.delta += rowDelta(previous) - rowDelta(current)
+				state.writes.AddDelta(rowDelta(previous) - rowDelta(current))
 				return true
 			}
 			entry, exists := state.writes.entry(key)
 			if !exists {
 				return true
 			}
-			entry.existed = previous.existed
-			entry.conflictRevision = previous.conflictRevision
-			state.setMutationDocument(entry, previous.document(), previous.remove)
+			entry.Existed = previous.Existed
+			entry.ConflictRevision = previous.ConflictRevision
+			state.setMutationDocument(entry, previous.Document(), previous.Remove)
 			return true
 		})
 		if restoreErr != nil {

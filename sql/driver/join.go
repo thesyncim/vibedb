@@ -518,10 +518,10 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if mutation.remove {
+		if mutation.Remove {
 			continue
 		}
-		if err := visit(byteview.Bytes(key), mutation.document()); err != nil {
+		if err := visit(byteview.Bytes(key), mutation.Document()); err != nil {
 			return err
 		}
 	}

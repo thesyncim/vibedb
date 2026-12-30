@@ -696,13 +696,13 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 		func(e *pgftsIndexEntry) {
 			for wi := range state.writes.count() {
 				k, mut := state.writes.at(wi)
-				if !mut.existed && mut.remove {
+				if !mut.Existed && mut.Remove {
 					continue
 				}
-				if mut.remove || len(mut.document()) == 0 {
+				if mut.Remove || len(mut.Document()) == 0 {
 					e.deleteDeltaKeyLocked(byteview.Bytes(k))
 				} else {
-					e.upsertDeltaDocLocked(byteview.Bytes(k), mut.document(), !mut.existed)
+					e.upsertDeltaDocLocked(byteview.Bytes(k), mut.Document(), !mut.Existed)
 				}
 			}
 		},

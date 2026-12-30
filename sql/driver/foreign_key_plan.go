@@ -159,10 +159,10 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 	}
 	if pending := p.txPending(tableName); pending != nil {
 		if m, ok := pending.get(key); ok {
-			if m.remove {
+			if m.Remove {
 				return nil, false, nil
 			}
-			return m.document(), true, nil
+			return m.Document(), true, nil
 		}
 	}
 	if p.memory != nil {
@@ -270,7 +270,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		}
 		if pending := p.txPending(parentName); pending != nil {
 			if m, found := pending.get(keyStr); found {
-				return !m.remove, nil
+				return !m.Remove, nil
 			}
 		}
 		if p.memory != nil {
@@ -317,13 +317,13 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	if pending := p.txPending(parentName); pending != nil && pending.count() > 0 {
 		for wi := range pending.count() {
 			k, m := pending.at(wi)
-			if m.remove {
+			if m.Remove {
 				continue
 			}
 			if parentPlan != nil && parentPlan.findEditString(k) >= 0 {
 				continue
 			}
-			matched, err := fkDocMatchesTuple(m.document(), refPtrs, perm, targetTuple, docValsBuf[:0], tupleBuf[:0])
+			matched, err := fkDocMatchesTuple(m.Document(), refPtrs, perm, targetTuple, docValsBuf[:0], tupleBuf[:0])
 			if err != nil {
 				return false, err
 			}
@@ -515,13 +515,13 @@ func (p *fkMutationPlan) scanReferencingChildren(
 	if pending := p.txPending(childName); pending != nil && pending.count() > 0 {
 		for wi := range pending.count() {
 			k, m := pending.at(wi)
-			if m.remove {
+			if m.Remove {
 				continue
 			}
 			if childPlan != nil && childPlan.findEditString(k) >= 0 {
 				continue
 			}
-			ok, err := fkDocMatchesTuple(m.document(), childPtrs, nil, targetTuple, rawBuf[:0], tupleBuf[:0])
+			ok, err := fkDocMatchesTuple(m.Document(), childPtrs, nil, targetTuple, rawBuf[:0], tupleBuf[:0])
 			if err != nil {
 				return nil, err
 			}
@@ -529,7 +529,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 				if existsOnly {
 					return nil, errFKMatch
 				}
-				matched = p.appendMatchRow(matched, byteview.Bytes(k), bytes.Clone(m.document()))
+				matched = p.appendMatchRow(matched, byteview.Bytes(k), bytes.Clone(m.Document()))
 			}
 		}
 	}

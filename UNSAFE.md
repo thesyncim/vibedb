@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 34 non-test Go files that import `unsafe`:
+The root module contains 32 non-test Go files that import `unsafe`:
 
 ```text
 pgwire/extended.go
@@ -59,8 +59,6 @@ query/exec.go
 query/portal_disk_unix.go
 sql/driver/insert_select_exec.go
 sql/driver/read_reuse_host.go
-sql/driver/tx_spill_trim_darwin.go
-sql/driver/tx_spill_unix.go
 sql/driver/write.go
 store/durable/store_file_free_scratch.go
 store/durable/store_file_index_bound.go

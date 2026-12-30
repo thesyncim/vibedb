@@ -3,14 +3,15 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"testing"
 )
 
 // lowerIngestSortRuns forces the constraint sorts to spill and merge runs.
 func lowerIngestSortRuns(t *testing.T) {
-	old := ingestSortRunLimit
-	ingestSortRunLimit = 32 << 10
-	t.Cleanup(func() { ingestSortRunLimit = old })
+	old := txspill.IngestSortRunLimit
+	txspill.IngestSortRunLimit = 32 << 10
+	t.Cleanup(func() { txspill.IngestSortRunLimit = old })
 }
 
 func expectStreamed(t *testing.T, before int64, what string) {

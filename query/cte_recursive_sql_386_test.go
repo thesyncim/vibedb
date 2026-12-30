@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb-ext/cte"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
@@ -33,7 +34,7 @@ func TestRecursiveSQLCaseRejectsScalarOrdinalOverflow386(t *testing.T) {
 	term := tree.With.CTEs[1].Recursive.Term
 	parameter := &term.Columns[0].Scalar.Whens[0].Predicate.Kids[0].ScalarRight.Left.Value
 	parameter.Ordinal = math.MaxInt
-	if _, err := cloneRecursiveSQLFullFrameTree(term, 1, math.MaxInt); err == nil {
+	if _, err := cte.CloneFullFrameTree(term, 1, math.MaxInt); err == nil {
 		t.Fatal("recursive CASE scalar ordinal overflow cloned")
 	}
 	if parameter.Ordinal != math.MaxInt {

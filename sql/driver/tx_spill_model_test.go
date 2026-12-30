@@ -7,6 +7,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"math/rand/v2"
 	"path/filepath"
 	"strings"
@@ -20,17 +21,17 @@ import (
 // before later writes. Every view must keep its bytes until the end.
 func TestTxSpillSetModel(t *testing.T) {
 	requireTxSpill(t)
-	oldTrim := txSpillTrimBytes
-	txSpillTrimBytes = 64 << 10
-	t.Cleanup(func() { txSpillTrimBytes = oldTrim })
+	oldTrim := txspill.TrimBytes
+	txspill.TrimBytes = 64 << 10
+	t.Cleanup(func() { txspill.TrimBytes = oldTrim })
 	for seed := uint64(1); seed <= 3; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			sp, err := openTxSpill(filepath.Join(t.TempDir(), "catalog.vdb"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer sp.close()
-			set, err := sp.newSet()
+			defer sp.Close()
+			set, err := sp.NewSet()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -47,10 +48,10 @@ func TestTxSpillSetModel(t *testing.T) {
 				return fmt.Sprintf("%s:%d:%s", k, n, bytes.Repeat([]byte{'d'}, rng.IntN(600)))
 			}
 			check := func(k string) {
-				m, ok := set.get(k)
+				m, ok := set.Get(k)
 				want, present := model[k]
-				if ok != present || (ok && (m.remove != want.remove || string(m.bytes) != want.doc)) {
-					t.Fatalf("get(%q) = %v %v %q, want %v %+v", k, ok, m.remove, m.bytes, present, want)
+				if ok != present || (ok && (m.Remove != want.remove || string(m.Bytes) != want.doc)) {
+					t.Fatalf("get(%q) = %v %v %q, want %v %+v", k, ok, m.Remove, m.Bytes, present, want)
 				}
 			}
 			next := 0
@@ -69,7 +70,7 @@ func TestTxSpillSetModel(t *testing.T) {
 						continue
 					}
 					d := doc(k, step)
-					if _, _, err := set.put(k, []byte(d), false, false, 0); err != nil {
+					if _, _, err := set.Put(k, []byte(d), false, false, 0); err != nil {
 						t.Fatal(err)
 					}
 					model[k] = row{doc: d}
@@ -78,19 +79,19 @@ func TestTxSpillSetModel(t *testing.T) {
 					k := order[rng.IntN(len(order))]
 					d := doc(k, step)
 					check(k)
-					if _, ok, err := set.put(k, []byte(d), false, false, 0); err != nil || !ok {
+					if _, ok, err := set.Put(k, []byte(d), false, false, 0); err != nil || !ok {
 						t.Fatalf("overwrite %q: %v %v", k, ok, err)
 					}
 					model[k] = row{doc: d}
 				case op < 82:
 					k := order[rng.IntN(len(order))]
-					if _, _, err := set.put(k, nil, true, false, 0); err != nil {
+					if _, _, err := set.Put(k, nil, true, false, 0); err != nil {
 						t.Fatal(err)
 					}
 					model[k] = row{remove: true}
 				case op < 84:
 					n := len(order) - rng.IntN(min(len(order), 50))
-					if err := set.truncate(uint64(n)); err != nil {
+					if err := set.Truncate(uint64(n)); err != nil {
 						t.Fatal(err)
 					}
 					for _, k := range order[n:] {
@@ -101,24 +102,24 @@ func TestTxSpillSetModel(t *testing.T) {
 					views = views[:0]
 				case op < 90:
 					k := order[rng.IntN(len(order))]
-					if m, ok := set.get(k); ok && !m.remove {
-						views = append(views, view{doc: m.bytes})
+					if m, ok := set.Get(k); ok && !m.Remove {
+						views = append(views, view{doc: m.Bytes})
 					}
 				default:
 					check(order[rng.IntN(len(order))])
 				}
 			}
-			if set.ascending || set.table.mem == nil {
+			if set.Ascending() || set.TableRegion().Mem == nil {
 				t.Fatal("set never switched to hashing")
 			}
-			if err := set.flush(); err != nil {
+			if err := set.Flush(); err != nil {
 				t.Fatal(err)
 			}
 			for k := range model {
 				check(k)
 			}
 			for i, k := range order {
-				key, _ := set.at(i)
+				key, _ := set.At(i)
 				if key != k {
 					t.Fatalf("entry %d = %q, want %q", i, key, k)
 				}
@@ -132,7 +133,7 @@ func TestTxSpillSetModel(t *testing.T) {
 				}
 			}
 			_ = sum
-			if err := sp.err; err != nil {
+			if err := sp.Err(); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -150,8 +151,8 @@ func TestTxSpillPutAllocs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer sp.close()
-			set, err := sp.newSet()
+			defer sp.Close()
+			set, err := sp.NewSet()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,14 +167,14 @@ func TestTxSpillPutAllocs(t *testing.T) {
 			doc := bytes.Repeat([]byte{'v'}, 200)
 			// Warm up: buffers, first regions, and the hash table.
 			for _, k := range keys[:1000] {
-				if _, _, err := set.put(k, doc, false, false, 0); err != nil {
+				if _, _, err := set.Put(k, doc, false, false, 0); err != nil {
 					t.Fatal(err)
 				}
 			}
 			next := 1000
 			allocs := testing.AllocsPerRun(10, func() {
 				for range 1000 {
-					if _, _, err := set.put(keys[next], doc, false, false, 0); err != nil {
+					if _, _, err := set.Put(keys[next], doc, false, false, 0); err != nil {
 						panic(err)
 					}
 					next++

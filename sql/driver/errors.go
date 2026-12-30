@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb-ext/rbac"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibekit/sequence"
 )
@@ -114,7 +115,7 @@ var (
 	ErrUnsupportedIsolation = errors.New("vibedb: unsupported transaction isolation level")
 	// ErrTransactionTooLarge reports a transaction whose distinct write keys
 	// exceed the table's atomic WriteBatch reservation.
-	ErrTransactionTooLarge = errors.New("vibedb: transaction exceeds the table write-batch bound")
+	ErrTransactionTooLarge = txspill.ErrTransactionTooLarge
 	// ErrTransactionUnsupportedLane reports an ordered-primary durability lane
 	// that cannot publish a transactional batch.
 	ErrTransactionUnsupportedLane = errors.New("vibedb: transaction is unsupported by the table's durability lane")

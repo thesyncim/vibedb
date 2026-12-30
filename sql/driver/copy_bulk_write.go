@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -128,7 +129,7 @@ func (w *CopyBulkWriter) checkIntraBatchDuplicates(keyArena []byte, keyOffs []ui
 }
 
 func (w *CopyBulkWriter) stageBatch(keyArena, docArena []byte, keyOffs, docOffs []uint32, holeLens []uint16, trackHoles bool, rows int) error {
-	if w.state.writes.spill == nil {
+	if w.state.writes.Spill() == nil {
 		w.state.writes.appendBulk(keyArena, keyOffs, docArena, docOffs, rows, w.state.statementRevision)
 		if trackHoles {
 			w.state.copyHoleLens = holeLens
@@ -138,7 +139,7 @@ func (w *CopyBulkWriter) stageBatch(keyArena, docArena []byte, keyOffs, docOffs 
 		w.bytesAdded += uint64(len(keyArena) + len(docArena))
 		w.state.copyBytes = w.bytesAdded
 		estHeap := w.bytesAdded + uint64(w.state.writes.count())*txSpillHeapBytesPerKey
-		if txSpillSupported && estHeap > uint64(txSpillThreshold) {
+		if txSpillSupported && estHeap > uint64(txspill.Threshold) {
 			w.state.copySorted = false
 			return w.tx.spillWrites(w.state)
 		}
@@ -173,7 +174,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 		if err := w.validateBatch(cols); err != nil {
 			return err
 		}
-		if w.slab == nil && w.state.writes.spill == nil && w.state.writes.index == nil {
+		if w.slab == nil && w.state.writes.Spill() == nil && w.state.writes.count() == 0 {
 			w.state.writes.reserve(max(rows, 4096))
 		}
 		w.firstBatch = false
@@ -191,7 +192,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 	}
 	if w.slab != nil {
 		w.slab = nil
-		if w.state.writes.index == nil && w.state.writes.spill == nil {
+		if w.state.writes.count() == 0 && w.state.writes.Spill() == nil {
 			w.state.writes.reserve(max(rows, 4096))
 		}
 	}

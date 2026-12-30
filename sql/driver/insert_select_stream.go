@@ -278,7 +278,7 @@ func (t *tx) streamInsertSelect(
 	spillLimit := c.exec.Options.SpillBytes
 	if s.afterRows {
 		s.events = new(ingestSpool)
-		s.events.reset(spillLimit)
+		s.events.Reset(spillLimit)
 	}
 	var stream *insertReturning
 	if returning != nil {
@@ -286,13 +286,13 @@ func (t *tx) streamInsertSelect(
 			return 0, errors.New("vibedb: internal RETURNING cursor is nil")
 		}
 		stream = &insertReturning{stmt: returning, exec: query.Exec{Options: c.exec.Options}}
-		stream.spool.reset(spillLimit)
+		stream.spool.Reset(spillLimit)
 		s.returning = &stream.spool
 	}
 	events := s.events
 	defer func() {
 		if events != nil {
-			events.close()
+			events.Close()
 		}
 		if stream != nil && err != nil {
 			stream.close()
@@ -345,7 +345,7 @@ func (t *tx) streamInsertSelect(
 		}
 	}
 	if stream != nil {
-		if err := stream.spool.rewind(); err != nil {
+		if err := stream.spool.Rewind(); err != nil {
 			return 0, err
 		}
 		if _, err := stream.next(returned); err != nil {
@@ -388,11 +388,11 @@ func (c *conn) dropReturningStream() {
 // events in source order, as PostgreSQL fires its queued events at the end
 // of the statement. A record is event | old length u32 | old | new.
 func fireStreamedRowEvents(ctx context.Context, triggers *dmlTriggers, events *ingestSpool) error {
-	if err := events.rewind(); err != nil {
+	if err := events.Rewind(); err != nil {
 		return err
 	}
 	for {
-		rec, ok, err := events.next()
+		rec, ok, err := events.Next()
 		if err != nil || !ok {
 			return err
 		}
@@ -435,7 +435,7 @@ func (r *insertReturning) next(cursor *query.Cursor) (bool, error) {
 	r.seg.Reset()
 	rows, bytes := 0, 0
 	for rows < insertReturningChunk && bytes < insertReturningChunkBytes {
-		doc, ok, err := r.spool.next()
+		doc, ok, err := r.spool.Next()
 		if err != nil {
 			return false, err
 		}
@@ -457,7 +457,7 @@ func (r *insertReturning) next(cursor *query.Cursor) (bool, error) {
 }
 
 func (r *insertReturning) close() {
-	r.spool.close()
+	r.spool.Close()
 	r.seg.Reset()
 }
 
@@ -574,16 +574,16 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 						ErrUpsertCardinality, key,
 					)
 				}
-				existed = previous.existed
+				existed = previous.Existed
 			}
 		default:
 			// Only the arbiter index is arbitrated: a primary key
 			// conflict is an error.
 			if previous, present := state.writes.get(key); present {
-				if !previous.remove {
+				if !previous.Remove {
 					return s.duplicateKey(key)
 				}
-				existed = previous.existed
+				existed = previous.Existed
 			} else if state.snapshot != nil && !state.truncated {
 				t.trackSerializablePointRead(state, key)
 				found, err := state.snapshot.ContainsKey(byteview.Bytes(key))
@@ -596,7 +596,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 			}
 		}
 	} else if previous, present := state.writes.get(key); present {
-		if !previous.remove {
+		if !previous.Remove {
 			if !s.upsert {
 				return s.duplicate(key)
 			}
@@ -606,9 +606,9 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 					ErrUpsertCardinality, key,
 				)
 			}
-			existing = previous.document()
+			existing = previous.Document()
 		}
-		existed = previous.existed
+		existed = previous.Existed
 	} else {
 		t.trackSerializablePointRead(state, key)
 		if state.snapshot != nil && !state.truncated {
@@ -657,12 +657,12 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	if s.events != nil {
 		s.eventHead[0] = byte(event)
 		binary.LittleEndian.PutUint32(s.eventHead[1:], uint32(len(existing)))
-		if err := s.events.add(s.eventHead[:], existing, document); err != nil {
+		if err := s.events.Add(s.eventHead[:], existing, document); err != nil {
 			return err
 		}
 	}
 	if s.returning != nil {
-		if err := s.returning.add(document); err != nil {
+		if err := s.returning.Add(document); err != nil {
 			return err
 		}
 	}
@@ -706,8 +706,8 @@ func (s *insertSelectStream) writtenByStatement(key string) bool {
 		return true
 	}
 	w := &s.state.writes
-	if w.spill != nil {
-		ordinal, _, ok := w.spill.find(key, w.spill.hash(key))
+	if w.Spill() != nil {
+		ordinal, _, ok := w.Spill().Find(key, w.Spill().Hash(key))
 		return ok && ordinal >= uint64(s.mark.orderLen)
 	}
 	pos, ok := w.position(key)

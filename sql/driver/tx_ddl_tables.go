@@ -233,10 +233,10 @@ func (state *txTable) visitVisibleRows(visit func(key string, doc []byte) error)
 		if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 			ks := string(key)
 			if m, shadowed := state.writes.get(ks); shadowed {
-				if m.remove {
+				if m.Remove {
 					return nil
 				}
-				return visit(ks, m.document())
+				return visit(ks, m.Document())
 			}
 			return visit(ks, doc)
 		}); err != nil {
@@ -245,10 +245,10 @@ func (state *txTable) visitVisibleRows(visit func(key string, doc []byte) error)
 	}
 	for wi := range state.writes.count() {
 		key, m := state.writes.at(wi)
-		if m.remove || (m.existed && !state.truncated) {
+		if m.Remove || (m.Existed && !state.truncated) {
 			continue
 		}
-		if err := visit(key, m.document()); err != nil {
+		if err := visit(key, m.Document()); err != nil {
 			return err
 		}
 	}

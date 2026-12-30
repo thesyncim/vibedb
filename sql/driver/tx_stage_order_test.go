@@ -5,6 +5,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"math/rand/v2"
 	"path/filepath"
 	"strings"
@@ -21,9 +22,9 @@ func TestTxStageSortedIngest(t *testing.T) {
 	requireTxSpill(t)
 	lowerTxSpillThreshold(t, 64<<10)
 	poisonRetiredSpill(t)
-	oldFence, oldRun := txStageFenceBytes, txStageSortRunRecords
-	txStageFenceBytes, txStageSortRunRecords = 16<<10, 700
-	t.Cleanup(func() { txStageFenceBytes, txStageSortRunRecords = oldFence, oldRun })
+	oldFence, oldRun := txStageFenceBytes, txspill.StageSortRunRecords
+	txStageFenceBytes, txspill.StageSortRunRecords = 16<<10, 700
+	t.Cleanup(func() { txStageFenceBytes, txspill.StageSortRunRecords = oldFence, oldRun })
 	for kill := 0; kill <= 6; kill++ {
 		t.Run(fmt.Sprintf("kill-after-%d", kill), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "catalog.vdb")
@@ -116,9 +117,9 @@ func TestTxStageSortedIngestIndexed(t *testing.T) {
 	requireTxSpill(t)
 	lowerTxSpillThreshold(t, 64<<10)
 	poisonRetiredSpill(t)
-	oldFence, oldRun := txStageFenceBytes, txStageSortRunRecords
-	txStageFenceBytes, txStageSortRunRecords = 32<<10, 700
-	t.Cleanup(func() { txStageFenceBytes, txStageSortRunRecords = oldFence, oldRun })
+	oldFence, oldRun := txStageFenceBytes, txspill.StageSortRunRecords
+	txStageFenceBytes, txspill.StageSortRunRecords = 32<<10, 700
+	t.Cleanup(func() { txStageFenceBytes, txspill.StageSortRunRecords = oldFence, oldRun })
 	type row struct {
 		u int
 		v string

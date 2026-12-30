@@ -4,6 +4,7 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -11,19 +12,7 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
-type txMutation struct {
-	// bytes is the staged row image. It is reached only through document
-	// and the txTable setters so its backing storage can change without
-	// touching readers.
-	bytes            []byte
-	remove           bool
-	existed          bool
-	conflictRevision uint64
-}
-
-// document returns the staged row image. The slice is valid until the next
-// write to this entry or the end of the transaction, whichever comes first.
-func (m *txMutation) document() []byte { return m.bytes }
+type txMutation = txspill.Mutation
 
 // stagedTxMutation is one statement-local mutation. existed is resolved for
 // every new pending key before any entry is applied, so a failed snapshot read
@@ -612,11 +601,11 @@ func (t *tx) finish() {
 	if t.spill != nil {
 		// Write sets that referenced the file are dropped below; a stray
 		// slice into a retired mapping reads zeros rather than faulting.
-		_ = t.spill.close()
+		_ = t.spill.Close()
 		t.spill = nil
 		for _, state := range t.tables.all {
 			if state != nil {
-				state.writes.spill = nil
+				state.writes.SetSpill(nil, 0)
 			}
 		}
 	}

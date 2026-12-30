@@ -761,7 +761,7 @@ func (t *tx) prepareSavepointsForDDL() error {
 // write set and would undo the spill.
 func (t *tx) ddlSavepointBackupAllowed() error {
 	for _, state := range t.tables.all {
-		if state != nil && state.writes.spill != nil {
+		if state != nil && state.writes.Spill() != nil {
 			return errSpilledWriteSetClone
 		}
 	}
@@ -801,13 +801,13 @@ func (t *tx) captureDDLSavepointFrom(frame *savepointFrame) *txSavepointDDLBacku
 				if mark.undo != nil {
 					mark.undo.Iterate(func(keyBytes []byte, prev txMutation) bool {
 						if entry, ok := snap.state.writes.entry(byteview.String(keyBytes)); ok {
-							entry.existed = prev.existed
-							entry.remove = prev.remove
-							entry.conflictRevision = prev.conflictRevision
-							if prev.remove {
-								entry.bytes = nil
+							entry.Existed = prev.Existed
+							entry.Remove = prev.Remove
+							entry.ConflictRevision = prev.ConflictRevision
+							if prev.Remove {
+								entry.Bytes = nil
 							} else {
-								entry.bytes = append([]byte(nil), prev.document()...)
+								entry.Bytes = append([]byte(nil), prev.Document()...)
 							}
 						}
 						return true

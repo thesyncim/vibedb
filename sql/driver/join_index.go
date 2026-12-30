@@ -328,7 +328,7 @@ func (p *driverDurableJoinProber) RowCount() uint64 {
 		if p.txState.truncated {
 			var live uint64
 			for wi := range p.txState.writes.count() {
-				if _, m := p.txState.writes.at(wi); !m.remove {
+				if _, m := p.txState.writes.at(wi); !m.Remove {
 					live++
 				}
 			}
@@ -615,10 +615,10 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 			return false, nil
 		}
 		if mut, shadowed := p.txState.writes.get(byteview.String(p.keyBuf)); shadowed {
-			if mut.remove {
+			if mut.Remove {
 				return false, nil
 			}
-			dst.AppendDocument(mut.document())
+			dst.AppendDocument(mut.Document())
 			return true, nil
 		}
 		if p.txState.truncated || p.txState.snapshot == nil {
@@ -709,10 +709,10 @@ func (p *driverDurableJoinProber) ProbeIndexInto(
 		}
 		for wi := range p.txState.writes.count() {
 			_, mut := p.txState.writes.at(wi)
-			if mut.remove {
+			if mut.Remove {
 				continue
 			}
-			dst.AppendDocument(mut.document())
+			dst.AppendDocument(mut.Document())
 		}
 		return nil
 	}
