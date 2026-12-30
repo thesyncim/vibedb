@@ -235,6 +235,9 @@ func (s *stmt) queryCatalogRowsLocked(ctx context.Context, args []any) (*rows, e
 	if r, ok, err := s.tryExecColumnarEquiJoinLocked(ctx, args); ok {
 		return r, err
 	}
+	if r, ok, err := s.tryExecColumnarSemiJoinLocked(ctx, args); ok {
+		return r, err
+	}
 	hasPartitionedDep := false
 	for _, dep := range s.dependencies {
 		if dt, ok := s.conn.db.tables.find(dep.name); ok && dt.meta != nil && dt.meta.Partitioning.isParent() {
