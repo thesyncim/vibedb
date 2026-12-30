@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"sync"
 )
 
 const (
@@ -189,12 +190,20 @@ func AdmittedCachedCompactPrimaryStripe(
 	return cachedCompactStripe(pageHeader, payload, storeID, bucket, false)
 }
 
-// compactStripeHeaderCacheEntry holds pointer-free pre-parsed geometry and key
+// compactStripeHeaderCacheEntry guards one frame's pre-parsed geometry and
+// key-stream metadata so concurrent readers and invalidations never race.
+type compactStripeHeaderCacheEntry struct {
+	mu sync.RWMutex
+	compactStripeHeaderData
+}
+
+// compactStripeHeaderData holds pointer-free pre-parsed geometry and key
 // stream metadata for one immutable PageCache frame. Every slice returned in
 // CompactPrimaryStripeView is re-sliced directly from the caller's live
 // l.Payload() so cached entries contain zero heap pointers and never alias a
 // recycled page buffer.
-type compactStripeHeaderCacheEntry struct {
+type compactStripeHeaderData struct {
+	valid        bool
 	epoch        uint64
 	storeID      [16]byte
 	logicalID    uint64
@@ -247,7 +256,7 @@ type compactStripeHeaderCacheEntry struct {
 	stampIdxLen  uint32
 }
 
-func (e *compactStripeHeaderCacheEntry) matches(
+func (e *compactStripeHeaderData) matches(
 	epoch uint64,
 	pageHeader PageHeader,
 	payloadLen int,
@@ -255,6 +264,7 @@ func (e *compactStripeHeaderCacheEntry) matches(
 	bucket BucketID,
 ) bool {
 	return e != nil &&
+		e.valid &&
 		e.epoch == epoch &&
 		e.storeID == storeID &&
 		e.logicalID == pageHeader.LogicalID &&
@@ -264,7 +274,7 @@ func (e *compactStripeHeaderCacheEntry) matches(
 		e.bucket == bucket
 }
 
-func (e *compactStripeHeaderCacheEntry) materializeInto(
+func (e *compactStripeHeaderData) materializeInto(
 	v *CompactPrimaryStripeView,
 	payload []byte,
 	pageHeader PageHeader,
@@ -317,16 +327,16 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 	}
 }
 
-func (c *PageCache) buildCompactStripeHeaderCacheEntry(
+func buildCompactStripeHeaderData(
 	epoch uint64,
 	payload []byte,
 	pageHeader PageHeader,
 	storeID [16]byte,
 	bucket BucketID,
 	v *CompactPrimaryStripeView,
-) (*compactStripeHeaderCacheEntry, bool) {
+) (compactStripeHeaderData, bool) {
 	if v.hasTableDict || len(payload) < compactPrimaryHeaderBytes {
-		return nil, false
+		return compactStripeHeaderData{}, false
 	}
 	// Compute exact offsets from the validated header layout (zero unsafe).
 	kOff := compactPrimaryHeaderBytes + 4*v.shapeCount
@@ -349,7 +359,7 @@ func (c *PageCache) buildCompactStripeHeaderCacheEntry(
 	smOff := v.shapeStart + len(v.shapeData)
 	smLen := len(v.summaryRaw)
 	if kDataOff+kDataLen != slotOff || rkOff+rkLen != v.shapeStart || smOff+smLen+v.stampBytes != len(payload) {
-		return nil, false
+		return compactStripeHeaderData{}, false
 	}
 	var wOff, wLen, lOff, lLen, iOff, iLen int
 	if v.stamped {
@@ -361,11 +371,11 @@ func (c *PageCache) buildCompactStripeHeaderCacheEntry(
 		lOff, lLen = wOff+wLen, len(v.stamps.logicals)
 		iOff, iLen = lOff+lLen, len(v.stamps.indexes)
 		if iOff+iLen != len(payload) {
-			return nil, false
+			return compactStripeHeaderData{}, false
 		}
 	}
-	e := c.takeStripe()
-	*e = compactStripeHeaderCacheEntry{
+	e := compactStripeHeaderData{
+		valid:        true,
 		epoch:        epoch,
 		storeID:      storeID,
 		logicalID:    pageHeader.LogicalID,
@@ -442,10 +452,15 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 	epoch := frame.epoch.Load()
 	checked := frame.flags.Load()&pageCacheFrameCompactKeyChecked != 0
 	if checked {
-		if e := l.cache.stripeAt(l.frame); e.matches(epoch, header, len(payload), storeID, bucket) {
-			var view CompactPrimaryStripeView
-			e.materializeInto(&view, payload, header, storeID, bucket)
-			return view, true
+		if e := l.cache.stripeAt(l.frame); e != nil {
+			e.mu.RLock()
+			if e.matches(epoch, header, len(payload), storeID, bucket) {
+				var view CompactPrimaryStripeView
+				e.materializeInto(&view, payload, header, storeID, bucket)
+				e.mu.RUnlock()
+				return view, true
+			}
+			e.mu.RUnlock()
 		}
 	}
 	v, ok := cachedCompactStripe(header, payload, storeID, bucket, checked)
@@ -456,8 +471,8 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 		// The first reader of these bytes. A second one makes the header worth
 		// keeping.
 		frame.flags.Or(pageCacheFrameCompactKeyChecked)
-	} else if e, ok := l.cache.buildCompactStripeHeaderCacheEntry(epoch, payload, header, storeID, bucket, &v); ok {
-		l.cache.keepStripe(l.frame, e)
+	} else if d, ok := buildCompactStripeHeaderData(epoch, payload, header, storeID, bucket, &v); ok {
+		l.cache.keepStripe(l.frame, &d)
 	}
 	return v, true
 }

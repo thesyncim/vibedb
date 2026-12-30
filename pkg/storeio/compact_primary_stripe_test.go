@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/bits"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -2369,4 +2370,49 @@ func TestCompactPrimaryStripeScratchGrowth(t *testing.T) {
 		}
 		pos += len(r.Key) + len(r.Value.Inline)
 	}
+}
+
+func TestCompactPrimaryStripeConcurrentDropNoRace(t *testing.T) {
+	page, want, _ := compactPrimaryTestPage(t, 64, false)
+	header, _, err := OpenPage(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := &PageCache{
+		options:      PageCacheOptions{StoreID: header.StoreID},
+		frameCount:   1,
+		firstFrames:  make([]pageCacheFrame, 1),
+		stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1),
+	}
+	lease := PageLease{
+		cache:         cache,
+		key:           pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind},
+		page:          page,
+		payloadLength: header.PayloadLength,
+	}
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if got, ok := lease.CompactPrimaryStripe(header.StoreID, 0); !ok || got.rows != want.rows {
+						t.Errorf("CompactPrimaryStripe ok=%v rows=%d want=%d", ok, got.rows, want.rows)
+						return
+					}
+				}
+			}
+		}()
+	}
+	for range 2000 {
+		cache.clearFrameCompactMeta(0)
+		cache.dropStripe(0)
+	}
+	close(stop)
+	wg.Wait()
 }

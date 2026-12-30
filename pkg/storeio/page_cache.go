@@ -7,7 +7,6 @@ import (
 	"math/bits"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibemem/pagecache"
@@ -166,8 +165,6 @@ type PageCache struct {
 	firstFrames   []pageCacheFrame
 	frameBlocks   []atomic.Pointer[pageCacheFrameBlock]
 	stripeBlocks  []atomic.Pointer[pageCacheStripeBlock]
-	spareLock     sync.Mutex
-	spareStripes  []*compactStripeHeaderCacheEntry
 }
 
 // NewPageCache constructs a PageCache backed by vibemem/pagecache.
@@ -268,25 +265,7 @@ func (c *PageCache) stripeAt(i int) *compactStripeHeaderCacheEntry {
 	return nil
 }
 
-func (c *PageCache) takeStripe() *compactStripeHeaderCacheEntry {
-	if c.spareLock.TryLock() {
-		defer c.spareLock.Unlock()
-		if n := len(c.spareStripes); n != 0 {
-			e := c.spareStripes[n-1]
-			c.spareStripes = c.spareStripes[:n-1]
-			return e
-		}
-	}
-	return new(compactStripeHeaderCacheEntry)
-}
-
-func (c *PageCache) returnStripe(e *compactStripeHeaderCacheEntry) {
-	c.spareLock.Lock()
-	c.spareStripes = append(c.spareStripes, e)
-	c.spareLock.Unlock()
-}
-
-func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
+func (c *PageCache) keepStripe(i int, d *compactStripeHeaderData) {
 	u := uint(i)
 	slot := &c.stripeBlocks[u>>8]
 	b := slot.Load()
@@ -297,20 +276,26 @@ func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
 		}
 	}
 	entry := &b[u&255]
-	old := entry.Load()
-	if old != nil && old.epoch == e.epoch || !entry.CompareAndSwap(old, e) {
-		c.returnStripe(e)
+	cur := entry.Load()
+	if cur == nil {
+		fresh := &compactStripeHeaderCacheEntry{compactStripeHeaderData: *d}
+		if entry.CompareAndSwap(nil, fresh) {
+			return
+		}
+		cur = entry.Load()
 	}
+	cur.mu.Lock()
+	if !cur.valid || cur.epoch != d.epoch {
+		cur.compactStripeHeaderData = *d
+	}
+	cur.mu.Unlock()
 }
 
 func (c *PageCache) dropStripe(i int) {
-	if c.stripeAt(i) == nil {
-		return
-	}
-	u := uint(i)
-	b := c.stripeBlocks[u>>8].Load()
-	if e := b[u&255].Swap(nil); e != nil {
-		c.returnStripe(e)
+	if e := c.stripeAt(i); e != nil {
+		e.mu.Lock()
+		e.valid = false
+		e.mu.Unlock()
 	}
 }
 
