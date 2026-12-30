@@ -7,7 +7,7 @@ import "encoding/binary"
 // their nearest 64-row restart. Unsupported representations keep random-rank
 // decoding. No rendered values or additional retained storage are needed.
 func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
-	if row < 0 || row >= v.count {
+	if row < 0 || row >= int(v.count) {
 		return
 	}
 	var next compactStreamSequentialState
@@ -35,10 +35,10 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 		if bit+width > len(data)*8 {
 			return
 		}
-		next.cursor = bit / 8
+		next.cursor = int32(bit / 8)
 		if shift := bit & 7; shift != 0 {
 			next.value = int64(data[next.cursor] >> shift)
-			next.bit = 8 - shift
+			next.bit = int32(8 - shift)
 			next.cursor++
 		}
 	case compactStreamDelta, compactStreamDeltaPack, compactStreamPrefixInt:
@@ -55,8 +55,8 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 			if at+4 > len(v.data) {
 				return
 			}
-			next.cursor = int(binary.LittleEndian.Uint32(v.data[at:]))
-			if next.cursor > len(v.data)-8 {
+			next.cursor = int32(binary.LittleEndian.Uint32(v.data[at:]))
+			if int(next.cursor) > len(v.data)-8 {
 				return
 			}
 			next.value = int64(binary.LittleEndian.Uint64(v.data[next.cursor:]))
@@ -64,20 +64,20 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 			packed := v.kind == compactStreamDeltaPack ||
 				v.kind == compactStreamPrefixInt && v.data[0]&4 != 0
 			if packed {
-				if next.cursor >= len(v.data) {
+				if int(next.cursor) >= len(v.data) {
 					return
 				}
-				next.width = int(v.data[next.cursor])
+				next.width = v.data[next.cursor]
 				next.cursor++
-				if next.width > 64 || within*next.width > (len(v.data)-next.cursor)*8 {
+				if next.width > 64 || within*int(next.width) > (len(v.data)-int(next.cursor))*8 {
 					return
 				}
 				if within > 1 && next.width > 0 {
-					next.value = decodePackedDeltaSteps(next.value, v.data[next.cursor:], next.width, within-1)
+					next.value = decodePackedDeltaSteps(next.value, v.data[next.cursor:], int(next.width), within-1)
 				}
 			} else {
 				data := v.data
-				cur := next.cursor
+				cur := int(next.cursor)
 				val := next.value
 				for i := 1; i < within; i++ {
 					if cur >= len(data) {
@@ -98,7 +98,7 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 					}
 					val += int64(value>>1) ^ -int64(value&1)
 				}
-				next.cursor = cur
+				next.cursor = int32(cur)
 				next.value = val
 			}
 		}
@@ -107,8 +107,8 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 		if at+4 > len(v.data) || len(v.dictDir) < 2 {
 			return
 		}
-		next.cursor = int(binary.LittleEndian.Uint32(v.data[at:]))
-		if next.cursor >= len(v.data) {
+		next.cursor = int32(binary.LittleEndian.Uint32(v.data[at:]))
+		if int(next.cursor) >= len(v.data) {
 			return
 		}
 		base, n, ok := readCompactUvarint(v.data[next.cursor:])
@@ -116,22 +116,22 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 			return
 		}
 		next.value = int64(base)
-		next.cursor += n
-		if next.cursor >= len(v.data) {
+		next.cursor += int32(n)
+		if int(next.cursor) >= len(v.data) {
 			return
 		}
-		next.width = int(v.data[next.cursor])
+		next.width = v.data[next.cursor]
 		next.cursor++
-		rows := min(compactStreamRestart, v.count-row/compactStreamRestart*compactStreamRestart)
-		lengthBytes := (rows*next.width + 7) / 8
-		if next.width > 64 || lengthBytes > len(v.data)-next.cursor {
+		rows := min(compactStreamRestart, int(v.count)-row/compactStreamRestart*compactStreamRestart)
+		lengthBytes := (rows*int(next.width) + 7) / 8
+		if next.width > 64 || lengthBytes > len(v.data)-int(next.cursor) {
 			return
 		}
 		next.lengthBit = next.cursor * 8
-		next.bit = (next.cursor + lengthBytes) * 8
+		next.bit = (next.cursor + int32(lengthBytes)) * 8
 		steps := row % compactStreamRestart
-		lw := next.width
-		lBit, valBit, maxBit, elemW := next.lengthBit, next.bit, len(v.data)*8, int(v.width)
+		lw := int(next.width)
+		lBit, valBit, maxBit, elemW := int(next.lengthBit), int(next.bit), len(v.data)*8, int(v.width)
 		if lw == 0 {
 			// Equal lengths store no length bits, and an all-empty block ends
 			// the stream here.
@@ -149,12 +149,12 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 				return
 			}
 		}
-		next.lengthBit = lBit
-		next.bit = valBit
+		next.lengthBit = int32(lBit)
+		next.bit = int32(valBit)
 	default:
 		return
 	}
-	next.next = row
+	next.next = int32(row)
 	*s = next
 }
 
@@ -205,22 +205,24 @@ func advanceAlphabetLengthBits(data []byte, lBit, lw, steps int, base uint64, ch
 // skipAlphabet moves s on to a later row of the block it is in, and reports
 // whether it could.
 func (s *compactStreamSequentialState) skipAlphabet(v *compactStreamView, row int) bool {
-	if s.next == row {
+	if int(s.next) == row {
 		return true
 	}
-	if row < s.next || row >= v.count || s.next%compactStreamRestart == 0 ||
+	if row < int(s.next) || row >= int(v.count) || int(s.next)%compactStreamRestart == 0 ||
 		uint64(s.value) > CommonPrimaryLeafMaxExtentBytes ||
-		row/compactStreamRestart != s.next/compactStreamRestart {
+		row/compactStreamRestart != int(s.next)/compactStreamRestart {
 		return false
 	}
-	skipped := row - s.next
+	skipped := row - int(s.next)
 	var symbols int
-	if lw := s.width; lw != 0 {
-		s.lengthBit, symbols, _ = advanceAlphabetLengthBits(v.data, s.lengthBit, lw, skipped, uint64(s.value), false)
+	if lw := int(s.width); lw != 0 {
+		lBit, sym, _ := advanceAlphabetLengthBits(v.data, int(s.lengthBit), lw, skipped, uint64(s.value), false)
+		s.lengthBit = int32(lBit)
+		symbols = sym
 	} else {
 		symbols = int(s.value) * skipped
 	}
-	s.bit += symbols * int(v.width)
-	s.next = row
+	s.bit += int32(symbols * int(v.width))
+	s.next = int32(row)
 	return true
 }

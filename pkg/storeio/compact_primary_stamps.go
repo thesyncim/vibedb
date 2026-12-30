@@ -25,10 +25,10 @@ type compactPrimaryStampScratch struct {
 
 type compactPrimaryStampView struct {
 	base         RowStamp
-	wallWidth    int
-	logicalWidth int
-	indexWidth   int
-	entries      int
+	entries      int32
+	wallWidth    uint8
+	logicalWidth uint8
+	indexWidth   uint8
 	walls        []byte
 	logicals     []byte
 	indexes      []byte
@@ -93,7 +93,7 @@ func compactPrimaryStampLayout(raw []byte, rows int) (view compactPrimaryStampVi
 			Wall:    int64(binary.LittleEndian.Uint64(raw[0:])),
 			Logical: int32(binary.LittleEndian.Uint32(raw[8:])),
 		},
-		wallWidth: int(raw[12]), logicalWidth: int(raw[13]), indexWidth: int(raw[15]),
+		wallWidth: raw[12], logicalWidth: raw[13], indexWidth: raw[15],
 	}
 	mode := raw[14]
 	if view.base.Wall < 0 || view.base.Logical < 0 || view.wallWidth > 63 || view.logicalWidth > 31 {
@@ -114,14 +114,14 @@ func compactPrimaryStampLayout(raw []byte, rows int) (view compactPrimaryStampVi
 		if count < 2 || count >= rows || count > 1<<view.indexWidth {
 			return compactPrimaryStampView{}, 0, false
 		}
-		view.entries = count
+		view.entries = int32(count)
 	default:
 		return compactPrimaryStampView{}, 0, false
 	}
-	wallBytes, logicalBytes := packedBytes(count, view.wallWidth), packedBytes(count, view.logicalWidth)
+	wallBytes, logicalBytes := packedBytes(count, int(view.wallWidth)), packedBytes(count, int(view.logicalWidth))
 	var indexBytes int
 	if view.entries != 0 {
-		indexBytes = packedBytes(rows, view.indexWidth)
+		indexBytes = packedBytes(rows, int(view.indexWidth))
 	}
 	size = body + wallBytes + logicalBytes + indexBytes
 	if len(raw) < size {
@@ -148,8 +148,8 @@ func compactPrimaryStampSectionBytes(payload []byte, rows int, stamped bool, end
 func (s *compactPrimaryStampView) at(row int) RowStamp {
 	index := row
 	if s.entries != 0 {
-		index = int(compactReadBits(s.indexes, row*s.indexWidth, s.indexWidth))
-		if index >= s.entries {
+		index = int(compactReadBits(s.indexes, row*int(s.indexWidth), int(s.indexWidth)))
+		if index >= int(s.entries) {
 			return RowStamp{}
 		}
 	}
@@ -158,8 +158,8 @@ func (s *compactPrimaryStampView) at(row int) RowStamp {
 
 func (s *compactPrimaryStampView) entry(i int) RowStamp {
 	return RowStamp{
-		Wall:    s.base.Wall + int64(compactReadBits(s.walls, i*s.wallWidth, s.wallWidth)),
-		Logical: s.base.Logical + int32(compactReadBits(s.logicals, i*s.logicalWidth, s.logicalWidth)),
+		Wall:    s.base.Wall + int64(compactReadBits(s.walls, i*int(s.wallWidth), int(s.wallWidth))),
+		Logical: s.base.Logical + int32(compactReadBits(s.logicals, i*int(s.logicalWidth), int(s.logicalWidth))),
 	}
 }
 
@@ -168,7 +168,7 @@ func (s *compactPrimaryStampView) validateEntries() bool {
 		return true
 	}
 	prev := s.entry(0)
-	for i := 1; i < s.entries; i++ {
+	for i := 1; i < int(s.entries); i++ {
 		cur := s.entry(i)
 		if compareRowStamps(prev, cur) >= 0 {
 			return false

@@ -72,43 +72,43 @@ func appendScanExtAffine(out []byte, pos int, op *scanExtHole, value int64, hasD
 }
 
 func appendScanExtAlphabet(out []byte, pos int, op *scanExtHole, st *scanExtStreamState, shapeRows, ordinal int) ([]byte, int, bool) {
-	if ordinal != st.next {
+	if ordinal != int(st.next) {
 		return out, pos, false
 	}
 	if ordinal%compactStreamRestart == 0 {
 		block := ordinal / compactStreamRestart
-		st.cursor = int(binary.LittleEndian.Uint32(op.data[block*4:]))
+		st.cursor = int32(binary.LittleEndian.Uint32(op.data[block*4:]))
 		base, n, ok := readCompactUvarint(op.data[st.cursor:])
 		if !ok {
 			return out, pos, false
 		}
 		st.value = int64(base)
-		st.cursor += n
-		if st.cursor >= len(op.data) {
+		st.cursor += int32(n)
+		if int(st.cursor) >= len(op.data) {
 			return out, pos, false
 		}
-		st.width = int(op.data[st.cursor])
+		st.width = op.data[st.cursor]
 		st.cursor++
 		rows := min(compactStreamRestart, shapeRows-block*compactStreamRestart)
-		lengthBytes := (rows*st.width + 7) / 8
-		if lengthBytes > len(op.data)-st.cursor {
+		lengthBytes := (rows*int(st.width) + 7) / 8
+		if lengthBytes > len(op.data)-int(st.cursor) {
 			return out, pos, false
 		}
 		st.lengthBit = st.cursor * 8
-		st.bit = (st.cursor + lengthBytes) * 8
+		st.bit = (st.cursor + int32(lengthBytes)) * 8
 	}
 	var deltaLen uint64
-	if w := st.width; w != 0 {
-		byteAt, shift := st.lengthBit>>3, st.lengthBit&7
+	if w := int(st.width); w != 0 {
+		byteAt, shift := int(st.lengthBit)>>3, int(st.lengthBit)&7
 		if byteAt+8 <= len(op.data) && shift+w <= 64 {
 			deltaLen = (binary.LittleEndian.Uint64(op.data[byteAt:]) >> uint(shift)) & ((uint64(1) << uint(w)) - 1)
 		} else {
-			deltaLen = compactReadBits(op.data, st.lengthBit, w)
+			deltaLen = compactReadBits(op.data, int(st.lengthBit), w)
 		}
 	}
 	length := int(uint64(st.value) + deltaLen)
-	st.lengthBit += st.width
-	if length < 0 || length > CommonPrimaryLeafMaxExtentBytes || st.bit+length*int(op.width) > len(op.data)*8 {
+	st.lengthBit += int32(st.width)
+	if length < 0 || length > CommonPrimaryLeafMaxExtentBytes || int(st.bit)+length*int(op.width) > len(op.data)*8 {
 		return out, pos, false
 	}
 	if need := pos + len(op.static) + len(op.prefix) + length + len(op.suffix) + 32; need > len(out) {
@@ -127,7 +127,7 @@ func appendScanExtAlphabet(out []byte, pos int, op *scanExtHole, st *scanExtStre
 		}
 		pos += length
 	} else {
-		width, mask, bit := int(op.width), op.mask, st.bit
+		width, mask, bit := int(op.width), op.mask, int(st.bit)
 		alpha, alphaLen, data, dataLen := op.alpha, len(op.alpha), op.data, len(op.data)
 		char := 0
 		if length >= 32 && op.alphaBase != 0 {
@@ -184,8 +184,8 @@ func appendScanExtAlphabet(out []byte, pos int, op *scanExtHole, st *scanExtStre
 		}
 		pos += length
 	}
-	st.bit += length * int(op.width)
-	st.next = ordinal + 1
+	st.bit += int32(length * int(op.width))
+	st.next = uint16(ordinal + 1)
 	return out, appendExtSuffix(out, pos, op.suffix), true
 }
 

@@ -99,19 +99,19 @@ func (st *scanExtStreamState) decodeDeltaRestartStep(
 	packed bool,
 ) bool {
 	ds := compactprimary.ScanExtDeltaState{
-		Next:   st.next,
-		Cursor: st.cursor,
+		Next:   int(st.next),
+		Cursor: int(st.cursor),
 		Value:  st.value,
-		Width:  st.width,
+		Width:  int(st.width),
 		Mask:   st.mask,
 	}
 	if !ds.DecodeRestartStep(data, tableOff, ordinal, packed) {
 		return false
 	}
-	st.next = ds.Next
-	st.cursor = ds.Cursor
+	st.next = uint16(ds.Next)
+	st.cursor = int32(ds.Cursor)
 	st.value = ds.Value
-	st.width = ds.Width
+	st.width = uint8(ds.Width)
 	st.mask = ds.Mask
 	return true
 }

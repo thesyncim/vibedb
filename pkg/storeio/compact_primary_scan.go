@@ -85,8 +85,8 @@ const compactPrimaryScanExtras = 16
 // restart bound are unchanged.
 type CompactPrimaryScanDecoder struct {
 	generation    uint64
-	lastRow       int
 	bucket        BucketID
+	lastRow       int32
 	leafRows      int32
 	prepared      bool
 	supported     bool
@@ -238,7 +238,7 @@ func (d *CompactPrimaryScanDecoder) prepare(
 			}
 			prefixEnd := meta.ends[hole]
 			prefixBytes := int(prefixEnd - prefixStart)
-			fragmentBytes := prefixBytes*stream.dictCount + len(stream.dictData)
+			fragmentBytes := prefixBytes*int(stream.dictCount) + len(stream.dictData)
 			if prefixStart <= 65535 && prefixEnd <= 65535 {
 				fast.staticStart = uint16(prefixStart)
 				fast.staticEnd = uint16(prefixEnd)
@@ -246,14 +246,14 @@ func (d *CompactPrimaryScanDecoder) prepare(
 			switch {
 			case stream.kind == compactStreamDictionary &&
 				stream.dictCount > 0 &&
-				stream.dictCount+1 <= len(d.dictionary)-dictionaryCount &&
+				int(stream.dictCount)+1 <= len(d.dictionary)-dictionaryCount &&
 				fragmentBytes <= len(d.fragments)-fragmentCount:
 				plan.dictionaryFirst = uint16(dictionaryCount)
 				plan.dictionaryCount = uint16(stream.dictCount)
 				d.dictionary[dictionaryCount] = uint16(fragmentCount)
 				dictionaryStart := 0
 				maxFrag := 0
-				for id := 0; id < stream.dictCount; id++ {
+				for id := 0; id < int(stream.dictCount); id++ {
 					dictionaryEnd := int(binary.LittleEndian.Uint16(stream.dictDir[id*2:]))
 					fragStart := fragmentCount
 					fragmentCount += copy(
@@ -268,7 +268,7 @@ func (d *CompactPrimaryScanDecoder) prepare(
 					d.dictionary[dictionaryCount+id+1] = uint16(fragmentCount)
 					dictionaryStart = dictionaryEnd
 				}
-				dictionaryCount += stream.dictCount + 1
+				dictionaryCount += int(stream.dictCount) + 1
 				if stream.width <= 16 {
 					switch {
 					case maxFrag <= 16:
@@ -399,13 +399,13 @@ func (d *CompactPrimaryScanDecoder) appendKeyAndValue(
 	row, shape, ordinal int,
 ) ([]byte, int, bool) {
 	if d.prepared && d.bucket == bucket &&
-		d.generation == v.header.Generation && row > d.lastRow &&
-		d.keyArith && row >= 0 && row < d.key.count && row == d.keyState.next &&
+		d.generation == v.header.Generation && row > int(d.lastRow) &&
+		d.keyArith && row >= 0 && row < int(d.key.count) && row == int(d.keyState.next) &&
 		d.supported && shape >= 0 && shape < v.shapeCount {
 		if need := d.shapeMaxRow[shape]; need != 0 {
 			value := d.keyBase + int64(row)*d.keyStep
 			if out, keyEnd, ok := d.tryAppendFastKey8(dst, value, int(need)); ok {
-				d.lastRow = row
+				d.lastRow = int32(row)
 				res, rok := d.appendFastRow(out, &d.shapes[shape], need, shape, row, ordinal)
 				return res, keyEnd, rok
 			}
@@ -455,14 +455,14 @@ func (d *CompactPrimaryScanDecoder) appendKey(
 		return v.AppendKey(dst, row)
 	}
 	if d.prepared && d.bucket == bucket &&
-		d.generation == v.header.Generation && row <= d.lastRow {
+		d.generation == v.header.Generation && row <= int(d.lastRow) {
 		// A retained decoder started another traversal of this immutable leaf.
 		d.prepared = false
 	}
 	d.prepare(v, bucket)
 	var out []byte
 	var ok bool
-	if d.keyArith && row >= 0 && row < d.key.count && row == d.keyState.next {
+	if d.keyArith && row >= 0 && row < int(d.key.count) && row == int(d.keyState.next) {
 		value := d.keyBase + int64(row)*d.keyStep
 		if value < 0 {
 			return dst, false
@@ -475,11 +475,11 @@ func (d *CompactPrimaryScanDecoder) appendKey(
 		return d.appendCachedArithmeticKey(dst, value)
 	}
 	if d.key.kind == compactStreamFront {
-		if row >= 0 && row < d.key.count && row != d.keyState.next {
-			d.keyState = compactStreamSequentialState{next: row / compactStreamRestart * compactStreamRestart}
-			for d.keyState.next < row {
+		if row >= 0 && row < int(d.key.count) && row != int(d.keyState.next) {
+			d.keyState = compactStreamSequentialState{next: int32(row / compactStreamRestart * compactStreamRestart)}
+			for int(d.keyState.next) < row {
 				prior, valid := d.keyState.appendFrontKey(d.keyPrior[:0], &d.key,
-					d.keyState.next, d.keyPrior[:d.keyState.previousLen])
+					int(d.keyState.next), d.keyPrior[:d.keyState.previousLen])
 				if !valid || len(prior) > len(d.keyPrior) {
 					return dst, false
 				}
@@ -490,7 +490,7 @@ func (d *CompactPrimaryScanDecoder) appendKey(
 		len(d.key.data) == 18 && d.key.data[0]&2 != 0 {
 		out, ok = d.keyState.appendArithmeticPrefixKey(dst, &d.key, row)
 	} else {
-		if row != d.keyState.next {
+		if row != int(d.keyState.next) {
 			d.keyState.seek(&d.key, row)
 		}
 		out, ok = d.keyState.appendValue(dst, &d.key, row)
@@ -513,13 +513,13 @@ func (d *CompactPrimaryScanDecoder) appendValue(
 		return v.appendValueOrdinal(dst, row, shape, ordinal)
 	}
 	if d.prepared && d.bucket == bucket &&
-		d.generation == v.header.Generation && row <= d.lastRow {
+		d.generation == v.header.Generation && row <= int(d.lastRow) {
 		// A decoder may be retained and reused for another traversal of the
 		// same immutable leaf. A non-increasing lexical row starts a new pass.
 		d.prepared = false
 	}
 	d.prepare(v, bucket)
-	d.lastRow = row
+	d.lastRow = int32(row)
 	if !d.supported || shape < 0 || shape >= v.shapeCount {
 		return v.appendValueOrdinal(dst, row, shape, ordinal)
 	}
@@ -553,7 +553,7 @@ func (d *CompactPrimaryScanDecoder) appendValue(
 			if rankAware && stream.kind == compactStreamRankAffine {
 				dst, ok = state.appendRankAffine(dst, stream, row)
 			} else {
-				if ordinal != state.next {
+				if ordinal != int(state.next) {
 					state.seek(stream, ordinal)
 				}
 				dst, ok = state.appendValue(dst, stream, ordinal)
@@ -610,10 +610,10 @@ func (d *CompactPrimaryScanDecoder) advanceFixedHoleStates(shape, row, ordinal i
 		if d.streamFast[streamAt].kind == scanHoleRankAffine {
 			coord = row
 		}
-		if coord < 0 || coord >= sv.count {
+		if coord < 0 || coord >= int(sv.count) {
 			return false
 		}
-		d.streams[streamAt].next = coord + 1
+		d.streams[streamAt].next = int32(coord + 1)
 	}
 	return true
 }
@@ -630,7 +630,7 @@ func (d *CompactPrimaryScanDecoder) skipValue(
 		return true
 	}
 	if d.prepared && d.bucket == bucket &&
-		d.generation == v.header.Generation && row <= d.lastRow {
+		d.generation == v.header.Generation && row <= int(d.lastRow) {
 		d.prepared = false
 	}
 	d.prepare(v, bucket)
@@ -640,11 +640,11 @@ func (d *CompactPrimaryScanDecoder) skipValue(
 		return ok
 	}
 	if d.shapeMaxRow[shape] != 0 {
-		d.lastRow = row
+		d.lastRow = int32(row)
 		return d.advanceFixedHoleStates(shape, row, ordinal)
 	}
 	if v.hasVCC1() {
-		d.lastRow = row
+		d.lastRow = int32(row)
 		return true
 	}
 	var discard [256]byte
@@ -659,9 +659,9 @@ func (d *CompactPrimaryScanDecoder) appendDictionaryFragment(
 ) ([]byte, bool) {
 	v := &d.streamView[streamAt]
 	s := &d.streams[streamAt]
-	if row != s.next {
+	if row != int(s.next) {
 		s.seek(v, row)
-		if row != s.next {
+		if row != int(s.next) {
 			return dst, false
 		}
 	}
@@ -674,8 +674,8 @@ func (d *CompactPrimaryScanDecoder) appendDictionaryFragment(
 	first := int(plan.dictionaryFirst)
 	width := int(v.width)
 	reservoir := uint64(s.value)
-	available := s.bit
-	cursor := s.cursor
+	available := int(s.bit)
+	cursor := int(s.cursor)
 	for available < width {
 		reservoir |= uint64(v.data[cursor]) << uint(available)
 		cursor++
@@ -689,8 +689,8 @@ func (d *CompactPrimaryScanDecoder) appendDictionaryFragment(
 	reservoir >>= uint(width)
 	available -= width
 	s.value = int64(reservoir)
-	s.bit = available
-	s.cursor = cursor
+	s.bit = int32(available)
+	s.cursor = int32(cursor)
 	s.next++
 	fragmentLen := end - start
 	// The admitted corpus is dominated by 15-byte fragments. A fixed copy

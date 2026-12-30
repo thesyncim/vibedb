@@ -14,7 +14,7 @@ func checkCompactSequentialSeeks(t *testing.T, view compactStreamView) {
 	}
 	bounds := make([]uint16, view.dictCount+1)
 	if view.kind == compactStreamDictionary {
-		for id := 0; id < view.dictCount; id++ {
+		for id := 0; id < int(view.dictCount); id++ {
 			bounds[id+1] = binary.LittleEndian.Uint16(view.dictDir[id*2:])
 		}
 	}
@@ -23,15 +23,15 @@ func checkCompactSequentialSeeks(t *testing.T, view compactStreamView) {
 	// Every possible bit alignment and restart offset; seek both forwards and
 	// backwards with reused state, then drain across the following restart.
 	for start := min(view.count-1, 129); start >= 0; start-- {
-		state.seek(&view, start)
+		state.seek(&view, int(start))
 		for row := start; row < min(view.count, start+67); row++ {
 			var ok, wantOK bool
 			if view.kind == compactStreamDictionary {
-				got, ok = state.appendDictionary(got[:0], &view, row, bounds)
+				got, ok = state.appendDictionary(got[:0], &view, int(row), bounds)
 			} else {
-				got, ok = state.appendValue(got[:0], &view, row)
+				got, ok = state.appendValue(got[:0], &view, int(row))
 			}
-			want, wantOK = view.appendValue(want[:0], row)
+			want, wantOK = view.appendValue(want[:0], int(row))
 			if !ok || !wantOK || !bytes.Equal(got, want) {
 				t.Fatalf("start=%d row=%d kind=%d got=%q,%v want=%q,%v", start, row, view.kind, got, ok, want, wantOK)
 			}

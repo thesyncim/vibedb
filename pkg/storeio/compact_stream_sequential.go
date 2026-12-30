@@ -6,16 +6,16 @@ import (
 )
 
 type compactStreamSequentialState struct {
-	next         int
-	cursor       int
-	bit          int
-	lengthBit    int
 	value        int64
-	width        int
-	alphabetEnd  int
-	prefixEnd    int
+	next         int32
+	cursor       int32
+	bit          int32
+	lengthBit    int32
+	alphabetEnd  int32
+	prefixEnd    int32
 	previousLen  int32
 	alphabetBase uint16 // Base+1 for a contiguous alphabet; zero keeps scalar lookup.
+	width        uint8
 }
 
 func (s *compactStreamSequentialState) appendArithmeticPrefixKey(
@@ -23,7 +23,7 @@ func (s *compactStreamSequentialState) appendArithmeticPrefixKey(
 	v *compactStreamView,
 	row int,
 ) ([]byte, bool) {
-	if row < 0 || row >= v.count || row != s.next {
+	if row < 0 || row >= int(v.count) || row != int(s.next) {
 		return v.appendValue(dst, row)
 	}
 	first := int64(binary.LittleEndian.Uint64(v.data[2:]))
@@ -49,8 +49,8 @@ func (s *compactStreamSequentialState) appendDictionary(
 	row int,
 	bounds []uint16,
 ) ([]byte, bool) {
-	if v.kind != compactStreamDictionary || row < 0 || row >= v.count ||
-		row != s.next || len(bounds) != v.dictCount+1 {
+	if v.kind != compactStreamDictionary || row < 0 || row >= int(v.count) ||
+		row != int(s.next) || len(bounds) != int(v.dictCount)+1 {
 		return v.appendValue(dst, row)
 	}
 	width := int(v.width)
@@ -66,8 +66,8 @@ func (s *compactStreamSequentialState) appendDictionary(
 	// bounded footprint remains unchanged: value is the low-bit reservoir, bit
 	// is its available-bit count, and cursor is the next source byte.
 	reservoir := uint64(s.value)
-	available := s.bit
-	cursor := s.cursor
+	available := int(s.bit)
+	cursor := int(s.cursor)
 	for available < width {
 		if cursor >= len(v.data) {
 			return dst, false
@@ -80,7 +80,7 @@ func (s *compactStreamSequentialState) appendDictionary(
 	if width != 0 {
 		id = int(reservoir & (uint64(1)<<uint(width) - 1))
 	}
-	if id < 0 || id >= v.dictCount {
+	if id < 0 || id >= int(v.dictCount) {
 		return dst, false
 	}
 	start, end := int(bounds[id]), int(bounds[id+1])
@@ -90,8 +90,8 @@ func (s *compactStreamSequentialState) appendDictionary(
 	reservoir >>= uint(width)
 	available -= width
 	s.value = int64(reservoir)
-	s.bit = available
-	s.cursor = cursor
+	s.bit = int32(available)
+	s.cursor = int32(cursor)
 	s.next++
 	return append(dst, v.dictData[start:end]...), true
 }
@@ -102,8 +102,8 @@ func (s *compactStreamSequentialState) appendFrontKey(
 	row int,
 	previous []byte,
 ) ([]byte, bool) {
-	if v.kind != compactStreamFront || row < 0 || row >= v.count ||
-		row != s.next {
+	if v.kind != compactStreamFront || row < 0 || row >= int(v.count) ||
+		row != int(s.next) {
 		return v.appendValue(dst, row)
 	}
 	start := len(dst)
@@ -112,19 +112,19 @@ func (s *compactStreamSequentialState) appendFrontKey(
 		if block*4+4 > len(v.data) {
 			return dst, false
 		}
-		s.cursor = int(binary.LittleEndian.Uint32(v.data[block*4:]))
+		s.cursor = int32(binary.LittleEndian.Uint32(v.data[block*4:]))
 		length, n, ok := readCompactUvarint(v.data[s.cursor:])
 		if !ok || length > uint64(len(v.data)) {
 			return dst, false
 		}
-		s.cursor += n
-		if int(length) > len(v.data)-s.cursor {
+		s.cursor += int32(n)
+		if int(length) > len(v.data)-int(s.cursor) {
 			return dst, false
 		}
-		dst = append(dst, v.data[s.cursor:s.cursor+int(length)]...)
-		s.cursor += int(length)
+		dst = append(dst, v.data[s.cursor:s.cursor+int32(length)]...)
+		s.cursor += int32(length)
 	} else {
-		if s.cursor >= len(v.data) {
+		if int(s.cursor) >= len(v.data) {
 			return dst, false
 		}
 		packed := v.data[s.cursor]
@@ -135,24 +135,24 @@ func (s *compactStreamSequentialState) appendFrontKey(
 			if !ok {
 				return dst, false
 			}
-			s.cursor += n
+			s.cursor += int32(n)
 			suf, n, ok := readCompactUvarint(v.data[s.cursor:])
 			if !ok {
 				return dst, false
 			}
-			s.cursor += n
+			s.cursor += int32(n)
 			if p > uint64(^uint(0)>>1) || suf > uint64(^uint(0)>>1) {
 				return dst, false
 			}
 			prefix, suffix = int(p), int(suf)
 		}
 		if prefix > len(previous) ||
-			suffix > len(v.data)-s.cursor {
+			suffix > len(v.data)-int(s.cursor) {
 			return dst, false
 		}
 		dst = append(dst, previous[:prefix]...)
-		dst = append(dst, v.data[s.cursor:s.cursor+suffix]...)
-		s.cursor += suffix
+		dst = append(dst, v.data[s.cursor:s.cursor+int32(suffix)]...)
+		s.cursor += int32(suffix)
 	}
 	s.previousLen = int32(len(dst) - start)
 	s.next++
@@ -161,7 +161,7 @@ func (s *compactStreamSequentialState) appendFrontKey(
 
 func (s *compactStreamSequentialState) readReservoir(data []byte, width int) (uint64, bool) {
 	reservoir := uint64(s.value)
-	available, cursor := s.bit, s.cursor
+	available, cursor := int(s.bit), int(s.cursor)
 	for available < width {
 		if cursor >= len(data) {
 			return 0, false
@@ -172,8 +172,8 @@ func (s *compactStreamSequentialState) readReservoir(data []byte, width int) (ui
 	}
 	offset := reservoir & (uint64(1)<<uint(width) - 1)
 	s.value = int64(reservoir >> uint(width))
-	s.bit = available - width
-	s.cursor = cursor
+	s.bit = int32(available - width)
+	s.cursor = int32(cursor)
 	s.next++
 	return offset, true
 }
@@ -217,7 +217,7 @@ func (s *compactStreamSequentialState) appendValue(
 	row int,
 ) ([]byte, bool) {
 	if v.kind == compactStreamAlphabet {
-		if row < 0 || row >= v.count || row != s.next {
+		if row < 0 || row >= int(v.count) || row != int(s.next) {
 			return v.appendValue(dst, row)
 		}
 		return s.appendAlphabet(dst, v, row)
@@ -229,7 +229,7 @@ func (s *compactStreamSequentialState) appendValue(
 		if v.kind == compactStreamDate {
 			hdrLen = 4
 		}
-		if row < 0 || row >= v.count || row != s.next || v.width > 56 {
+		if row < 0 || row >= int(v.count) || row != int(s.next) || v.width > 56 {
 			return v.appendValue(dst, row)
 		}
 		if len(v.data) < hdrLen {
@@ -250,7 +250,7 @@ func (s *compactStreamSequentialState) appendValue(
 			return v.appendValue(dst, row)
 		}
 		if v.data[0]&2 != 0 {
-			if row < 0 || row >= v.count || len(v.data) != 18 {
+			if row < 0 || row >= int(v.count) || len(v.data) != 18 {
 				return v.appendValue(dst, row)
 			}
 			value := int64(binary.LittleEndian.Uint64(v.data[2:])) + int64(row)*int64(binary.LittleEndian.Uint64(v.data[10:]))
@@ -264,14 +264,14 @@ func (s *compactStreamSequentialState) appendValue(
 				width = int(v.data[1])
 			}
 			s.value = value
-			s.next = row + 1
+			s.next = int32(row + 1)
 			return appendCompactPaddedUint(dst, value, width, prefixValue, suffixValue)
 		}
 		prefix = 2
 	default:
 		return v.appendValue(dst, row)
 	}
-	if row < 0 || row >= v.count || row != s.next {
+	if row < 0 || row >= int(v.count) || row != int(s.next) {
 		return v.appendValue(dst, row)
 	}
 	packedDelta := v.kind == compactStreamDeltaPack ||
@@ -283,25 +283,25 @@ func (s *compactStreamSequentialState) appendValue(
 			if at < 0 || len(v.data)-at < 4 {
 				return dst, false
 			}
-			s.cursor = int(binary.LittleEndian.Uint32(v.data[at:]))
-			if s.cursor < 0 || len(v.data)-s.cursor < 9 {
+			s.cursor = int32(binary.LittleEndian.Uint32(v.data[at:]))
+			if s.cursor < 0 || len(v.data)-int(s.cursor) < 9 {
 				return dst, false
 			}
 			s.value = int64(binary.LittleEndian.Uint64(v.data[s.cursor:]))
-			s.width = int(v.data[s.cursor+8])
-			if s.width > 64 {
+			if v.data[s.cursor+8] > 64 {
 				return dst, false
 			}
+			s.width = v.data[s.cursor+8]
 			s.cursor += 9
 		} else {
 			within := row%compactStreamRestart - 1
-			if s.cursor < 0 || s.cursor > len(v.data) || s.width < 0 || s.width > 64 {
+			if s.cursor < 0 || int(s.cursor) > len(v.data) || s.width > 64 {
 				return dst, false
 			}
-			if uint64(within)*uint64(s.width) > uint64(len(v.data)-s.cursor)*8 {
+			if uint64(within)*uint64(s.width) > uint64(len(v.data)-int(s.cursor))*8 {
 				return dst, false
 			}
-			u := compactReadBits(v.data[s.cursor:], within*s.width, s.width)
+			u := compactReadBits(v.data[s.cursor:], within*int(s.width), int(s.width))
 			s.value += int64(u>>1) ^ -int64(u&1)
 		}
 	} else if row%compactStreamRestart == 0 {
@@ -310,8 +310,8 @@ func (s *compactStreamSequentialState) appendValue(
 		if len(v.data)-at < 4 {
 			return dst, false
 		}
-		s.cursor = int(binary.LittleEndian.Uint32(v.data[at:]))
-		if len(v.data)-s.cursor < 8 {
+		s.cursor = int32(binary.LittleEndian.Uint32(v.data[at:]))
+		if len(v.data)-int(s.cursor) < 8 {
 			return dst, false
 		}
 		s.value = int64(binary.LittleEndian.Uint64(v.data[s.cursor:]))
@@ -321,7 +321,7 @@ func (s *compactStreamSequentialState) appendValue(
 		if !ok {
 			return dst, false
 		}
-		s.cursor += n
+		s.cursor += int32(n)
 		s.value += int64(u>>1) ^ -int64(u&1)
 	}
 	s.next++
@@ -342,7 +342,7 @@ func (s *compactStreamSequentialState) appendRankAffine(
 	v *compactStreamView,
 	row int,
 ) ([]byte, bool) {
-	if v.kind != compactStreamRankAffine || row < 0 || row >= v.count ||
+	if v.kind != compactStreamRankAffine || row < 0 || row >= int(v.count) ||
 		len(v.data) != 18 {
 		return v.appendValue(dst, row)
 	}
@@ -361,7 +361,7 @@ func (s *compactStreamSequentialState) appendRankAffine(
 		return out, false
 	}
 	s.value = value
-	s.next = row + 1
+	s.next = int32(row + 1)
 	return out, true
 }
 
@@ -384,8 +384,8 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 		if at < 0 || len(v.data)-at < 4 {
 			return dst, false
 		}
-		s.cursor = int(binary.LittleEndian.Uint32(v.data[at:]))
-		if s.cursor < 0 || s.cursor > len(v.data) {
+		s.cursor = int32(binary.LittleEndian.Uint32(v.data[at:]))
+		if s.cursor < 0 || int(s.cursor) > len(v.data) {
 			return dst, false
 		}
 		base, n, ok := readCompactUvarint(v.data[s.cursor:])
@@ -393,55 +393,55 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 			return dst, false
 		}
 		s.value = int64(base)
-		s.cursor += n
-		if s.cursor >= len(v.data) {
+		s.cursor += int32(n)
+		if int(s.cursor) >= len(v.data) {
 			return dst, false
 		}
-		s.width = int(v.data[s.cursor])
+		s.width = v.data[s.cursor]
 		s.cursor++
-		rows := min(compactStreamRestart, v.count-block*compactStreamRestart)
-		lengthBytes := (rows*s.width + 7) / 8
-		if lengthBytes > len(v.data)-s.cursor {
+		rows := min(compactStreamRestart, int(v.count)-block*compactStreamRestart)
+		lengthBytes := (rows*int(s.width) + 7) / 8
+		if lengthBytes > len(v.data)-int(s.cursor) {
 			return dst, false
 		}
 		s.lengthBit = s.cursor * 8
-		s.bit = (s.cursor + lengthBytes) * 8
+		s.bit = (s.cursor + int32(lengthBytes)) * 8
 	}
 	if s.alphabetEnd == 0 {
 		if len(v.dictDir) < 2 {
 			return dst, false
 		}
-		s.alphabetEnd = int(binary.LittleEndian.Uint16(v.dictDir))
+		s.alphabetEnd = int32(binary.LittleEndian.Uint16(v.dictDir))
 		s.prefixEnd = s.alphabetEnd
 		if v.dictCount == 3 {
 			if len(v.dictDir) < 4 {
 				return dst, false
 			}
-			s.prefixEnd = int(binary.LittleEndian.Uint16(v.dictDir[2:]))
+			s.prefixEnd = int32(binary.LittleEndian.Uint16(v.dictDir[2:]))
 		}
-		if s.alphabetEnd <= 0 || s.alphabetEnd > len(v.dictData) ||
-			s.prefixEnd < s.alphabetEnd || s.prefixEnd > len(v.dictData) {
+		if s.alphabetEnd <= 0 || int(s.alphabetEnd) > len(v.dictData) ||
+			s.prefixEnd < s.alphabetEnd || int(s.prefixEnd) > len(v.dictData) {
 			return dst, false
 		}
 		// Admission requires strictly increasing symbols. Equal endpoint span
 		// and cardinality therefore prove every symbol is contiguous.
-		if int(v.dictData[s.alphabetEnd-1])-int(v.dictData[0]) == s.alphabetEnd-1 {
+		if int(v.dictData[s.alphabetEnd-1])-int(v.dictData[0]) == int(s.alphabetEnd)-1 {
 			s.alphabetBase = uint16(v.dictData[0]) + 1
 		}
 	}
-	if s.alphabetEnd <= 0 || s.alphabetEnd > len(v.dictData) ||
-		s.prefixEnd < s.alphabetEnd || s.prefixEnd > len(v.dictData) {
+	if s.alphabetEnd <= 0 || int(s.alphabetEnd) > len(v.dictData) ||
+		s.prefixEnd < s.alphabetEnd || int(s.prefixEnd) > len(v.dictData) {
 		return dst, false
 	}
 	alphabet := v.dictData[:s.alphabetEnd]
 	prefix := v.dictData[s.alphabetEnd:s.prefixEnd]
 	suffix := v.dictData[s.prefixEnd:]
-	length := uint64(s.value) + compactReadBits(v.data, s.lengthBit, s.width)
-	s.lengthBit += s.width
+	length := uint64(s.value) + compactReadBits(v.data, int(s.lengthBit), int(s.width))
+	s.lengthBit += int32(s.width)
 	if length > CommonPrimaryLeafMaxExtentBytes {
 		return dst, false
 	}
-	endBit := s.bit + int(length)*int(v.width)
+	endBit := int(s.bit) + int(length)*int(v.width)
 	if endBit > len(v.data)*8 {
 		return dst, false
 	}
@@ -468,7 +468,7 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 	width := int(v.width)
 	mask := uint64(1<<v.width) - 1
 	char := 0
-	bit := s.bit
+	bit := int(s.bit)
 	if middleLen >= 32 && s.alphabetBase != 0 {
 		var ok bool
 		char, ok = compactScanAlphabetSIMD(dst[middle:middle+middleLen], v.data, bit, width, len(alphabet), byte(s.alphabetBase-1))
@@ -521,7 +521,7 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 			var rendered [8]byte
 			binary.LittleEndian.PutUint64(rendered[:], codes+uint64(s.alphabetBase-1)*0x0101010101010101)
 			copy(tail, rendered[:len(tail)])
-			s.bit = endBit
+			s.bit = int32(endBit)
 			s.next++
 			return append(dst, suffix...), true
 		}
@@ -533,7 +533,7 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 			tail[i] = alphabet[code]
 			packed >>= uint(width)
 		}
-		s.bit = endBit
+		s.bit = int32(endBit)
 		s.next++
 		return append(dst, suffix...), true
 	}
@@ -558,7 +558,7 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 		packed >>= width
 		available -= width
 	}
-	s.bit = endBit
+	s.bit = int32(endBit)
 	s.next++
 	return append(dst, suffix...), true
 }

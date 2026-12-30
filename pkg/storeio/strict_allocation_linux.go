@@ -55,3 +55,7 @@ func strictlyAllocateFile(file *os.File, target int64) error {
 	}
 	return nil
 }
+
+func preallocatePortableFile(file *os.File, target int64) error {
+	return growPortableFile(file, target)
+}

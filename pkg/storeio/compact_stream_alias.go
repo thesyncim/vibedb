@@ -103,7 +103,7 @@ func compactStreamEncodingFromCodec(e compactstream.Encoding) compactStreamEncod
 
 func (e compactStreamEncoding) encodedBytes() int {
 	if e.stored != nil {
-		return e.stored.encoded
+		return int(e.stored.encoded)
 	}
 	return e.toCodec().EncodedBytes()
 }
@@ -116,24 +116,24 @@ func (e compactStreamEncoding) appendBinary(dst []byte) ([]byte, error) {
 	return out, mapCompactStreamErr(err)
 }
 
-// compactStreamView preserves storeio's pinned 112-byte layout while delegating
+// compactStreamView preserves a compact 96-byte layout while delegating
 // grammar, scanning, and decoding to github.com/thesyncim/vibecodec/compactstream.
 type compactStreamView struct {
 	kind      uint8
 	width     uint8
-	count     int
-	dictCount int
+	count     int32
+	dictCount int32
+	encoded   int32
 	dictDir   []byte
 	dictData  []byte
 	data      []byte
-	encoded   int
 	dict      *TableDict
 }
 
 func (v compactStreamView) toCodec() compactstream.View {
 	return compactstream.NewView(
-		v.kind, v.width, v.count, v.dictCount,
-		v.dictDir, v.dictData, v.data, v.encoded, v.dict.rawTableDict(),
+		v.kind, v.width, int(v.count), int(v.dictCount),
+		v.dictDir, v.dictData, v.data, int(v.encoded), v.dict.rawTableDict(),
 	)
 }
 
@@ -141,12 +141,12 @@ func compactStreamViewFromCodec(c compactstream.View, dict *TableDict) compactSt
 	return compactStreamView{
 		kind:      c.Kind(),
 		width:     c.Width(),
-		count:     c.Count(),
-		dictCount: c.DictCount(),
+		count:     int32(c.Count()),
+		dictCount: int32(c.DictCount()),
 		dictDir:   c.DictDir(),
 		dictData:  c.DictData(),
 		data:      c.Data(),
-		encoded:   c.Encoded(),
+		encoded:   int32(c.Encoded()),
 		dict:      dict,
 	}
 }
@@ -178,7 +178,7 @@ func (v *compactStreamView) encoding() compactStreamEncoding {
 	return compactStreamEncoding{
 		kind:   v.kind,
 		width:  v.width,
-		count:  v.count,
+		count:  int(v.count),
 		data:   v.data,
 		stored: v,
 	}
@@ -288,7 +288,7 @@ func (v compactStreamView) appendCrossFDAt(dst []byte, ordinal int, refID uint32
 }
 
 func (v compactStreamView) packedDeltaIntegerAt(row, prefix int) (int64, bool) {
-	if row < 0 || row >= v.count {
+	if row < 0 || row >= int(v.count) {
 		return 0, false
 	}
 	block := row / compactStreamRestart
@@ -554,4 +554,33 @@ func vccCrossDeltaPackedBytes(rows int, bw uint8) int {
 }
 func compactScanAlphabetSIMD(dst, data []byte, bit, width, cardinality int, base byte) (int, bool) {
 	return compactstream.ScanAlphabetSIMD(dst, data, bit, width, cardinality, base)
+}
+
+// A March-based four-year cycle ends with leap day. Gregorian centuries omit
+// that final day except every 400 years; the era adjustment skips those three
+// missing days before indexing this 2,922-byte read-only table.
+var compactDateFourYear = func() (days [1461]uint16) {
+	monthDays := [12]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	year, month, day := 0, 3, 1
+	for i := range days {
+		days[i] = uint16(year<<9 | month<<5 | day)
+		limit := monthDays[month-1]
+		if month == 2 && year%4 == 0 {
+			limit++
+		}
+		day++
+		if day > limit {
+			day = 1
+			month++
+			if month > 12 {
+				month = 1
+				year++
+			}
+		}
+	}
+	return
+}()
+
+func appendCompactDate(dst []byte, ordinal int32) []byte {
+	return compactstream.AppendCompactDate(dst, ordinal)
 }

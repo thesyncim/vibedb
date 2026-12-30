@@ -286,7 +286,7 @@ func (f *CompactPrimaryScanFast) tryCompileShape10(
 	for i, sp := range specs {
 		plan.ops[sp.op].staticOff = offs[i]
 	}
-	bitsAt := f.bitsUsed
+	bitsAt := int(f.bitsUsed)
 	bitCols := [8]int{0, 1, 4, 5, 6, 7, 8, 9}
 	var bitOffs [8]uint16
 	for bi, idx := range bitCols {
@@ -306,7 +306,7 @@ func (f *CompactPrimaryScanFast) tryCompileShape10(
 		clear(f.bitsBuf[bitsAt+dlen : bitsAt+dlen+8])
 		bitsAt += dlen + 8
 	}
-	f.bitsUsed = bitsAt
+	f.bitsUsed = int32(bitsAt)
 	plan.safeOrd = int32(shapeRows)
 	var flags uint8
 	if plan.ops[2].step == 1 {

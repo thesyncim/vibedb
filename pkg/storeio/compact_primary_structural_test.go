@@ -284,7 +284,7 @@ func TestCompactPrimaryStructuralRoundTripAndFlags(t *testing.T) {
 				}
 				if st.kind == compactStreamStructural {
 					var vb []byte
-					for row := 0; row < st.count; row++ {
+					for row := 0; row < int(st.count); row++ {
 						vb, ok := st.appendValue(vb[:0], row)
 						if !ok {
 							t.Fatalf("appendValue row %d failed", row)

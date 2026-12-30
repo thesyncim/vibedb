@@ -20,9 +20,9 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted after delegating compact stripe decode/validate,
-	// predicate/spool dedup, and hot struct padding packing.
-	maxProdLibLOC = 474_636
+	// files. Ratcheted after Wave 1+2 dedup, INLJ decomposition, and storeio
+	// micro-file/struct consolidation.
+	maxProdLibLOC = 474_531
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).

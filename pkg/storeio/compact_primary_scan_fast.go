@@ -50,13 +50,13 @@ type scanExtHole struct {
 }
 
 type scanExtStreamState struct {
-	next      int
-	cursor    int
-	bit       int
-	lengthBit int
 	value     int64
 	mask      uint64
-	width     int
+	cursor    int32
+	bit       int32
+	lengthBit int32
+	next      uint16
+	width     uint8
 }
 
 const (
@@ -156,11 +156,12 @@ type scanCompiledPlan struct {
 // them together and invoke ClearBorrowed on both before returning them.
 type CompactPrimaryScanFast struct {
 	generation      uint64
-	maxRowBytes     int
 	fixedMask       uint64
 	extMask         uint64
 	extDynMask      uint64
 	bucket          BucketID
+	maxRowBytes     int32
+	bitsUsed        int32
 	extCompiledMask uint16
 	prepared        bool
 	keyArith        bool
@@ -182,7 +183,6 @@ type CompactPrimaryScanFast struct {
 	dictOL      [compactPrimaryScanDictionaryBounds]uint32
 	refInt      [vccMaxRefHoles]int64
 	refDict     [vccMaxRefHoles]uint32
-	bitsUsed    int
 	skelBuf     [scanSkeletonBytes + 128]byte
 	bitsBuf     [scanBitsBytes + 8]byte
 }
@@ -530,7 +530,7 @@ func (f *CompactPrimaryScanFast) prepareExtShape(
 			var fdPackOff uint16
 			fdPackPad, fdPackOff, skelUsed = packCrossFDTable(
 				f.skelBuf[:], skelUsed, pos, static, sv.dictDir, sv.dictData,
-				sv.dictCount, len(static)+maxFrag,
+				int(sv.dictCount), len(static)+maxFrag,
 			)
 			eOps[h] = scanExtHole{
 				kind: scanExtCrossFD, pad: fdPackPad, width: uint8(mapWidth),
@@ -645,5 +645,5 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 			}
 		}
 	}
-	f.maxRowBytes = maxRow
+	f.maxRowBytes = int32(maxRow)
 }

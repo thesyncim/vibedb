@@ -13,3 +13,7 @@ import (
 func PreallocateFile(f *os.File, minBytes int64) error {
 	return pageio.PreallocateFile(f, minBytes)
 }
+
+func preallocatePortableFile(file *os.File, target int64) error {
+	return growPortableFile(file, target)
+}

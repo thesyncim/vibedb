@@ -142,8 +142,8 @@ func TestFindKeyPointAlphabetSuffixEdgeCase(t *testing.T) {
 			key: compactStreamView{
 				kind:      enc.kind,
 				width:     enc.width,
-				count:     enc.count,
-				dictCount: len(enc.dict),
+				count:     int32(enc.count),
+				dictCount: int32(len(enc.dict)),
 				dictDir:   dictDir,
 				dictData:  dictData,
 				data:      enc.data,

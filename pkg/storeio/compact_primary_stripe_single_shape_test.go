@@ -64,7 +64,7 @@ func compactPrimarySingleShapeRankPage(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stream.kind != compactStreamPrefixInt || stream.count != len(records) ||
+	if stream.kind != compactStreamPrefixInt || int(stream.count) != len(records) ||
 		len(stream.data) != 18 || stream.data[0] != 2 {
 		t.Fatalf("ordinary stream kind=%d count=%d data=%d mode=%d", stream.kind, stream.count, len(stream.data), stream.data[0])
 	}
@@ -156,7 +156,7 @@ func TestCompactPrimaryStripeSingleShapeAppendValueRankParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stream.kind != compactStreamRankAffine || stream.count != view.rows {
+	if stream.kind != compactStreamRankAffine || int(stream.count) != view.rows {
 		t.Fatalf("rank stream kind=%d count=%d rows=%d", stream.kind, stream.count, view.rows)
 	}
 	for row := range records {
