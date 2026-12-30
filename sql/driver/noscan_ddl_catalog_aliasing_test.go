@@ -10,6 +10,30 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
+func encodeRBACObjKey(buf []byte, kind RBACObjectKind, name string) []byte {
+	var tag byte
+	switch kind {
+	case RBACObjectTable:
+		tag = 1
+	case RBACObjectSchema:
+		tag = 2
+	case RBACObjectSequence:
+		tag = 3
+	case RBACObjectDatabase:
+		tag = 4
+	}
+	n := 1 + len(name)
+	var out []byte
+	if n <= len(buf) {
+		out = buf[:n]
+	} else {
+		out = make([]byte, n)
+	}
+	out[0] = tag
+	copy(out[1:], name)
+	return out
+}
+
 func TestNoscanRBACObjKeyNoAliasing(t *testing.T) {
 	var tbl bytemap.Table[uint8]
 	var keyBuf [64]byte

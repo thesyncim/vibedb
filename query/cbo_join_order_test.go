@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
+	"github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -36,7 +37,7 @@ func buildVCS1TableStats(t testing.TB, tableID uint32, rows uint64, colNDV uint6
 	return view
 }
 
-func (p *PhysicalPlan) countCrossJoins() int {
+func countCrossJoins(p *PhysicalPlan) int {
 	if p == nil {
 		return 0
 	}
@@ -49,7 +50,7 @@ func (p *PhysicalPlan) countCrossJoins() int {
 	return n
 }
 
-func (p *PhysicalPlan) joinBuildCost() float64 {
+func joinBuildCost(p *PhysicalPlan) float64 {
 	if p == nil {
 		return 0
 	}
@@ -94,7 +95,7 @@ func TestCBOJoinOrderDPSubAvoidsCrossProductAndGiantBuild(t *testing.T) {
 	if err := plan.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if got := plan.countCrossJoins(); got != 0 {
+	if got := countCrossJoins(&plan); got != 0 {
 		t.Fatalf("expected 0 cross/nested-loop joins on connected 4-table chain, got %d", got)
 	}
 	// Verify every join chooses the smaller input as its build side.
@@ -123,23 +124,25 @@ func TestCBOJoinOrderDPSubAvoidsCrossProductAndGiantBuild(t *testing.T) {
 
 	// Compare cost against naive left-deep order joining huge x tiny (cross-product).
 	naiveCost := (100_000.0 * 20.0 * (in.Params.NestedLoopPair + 1.0))
-	if plan.joinBuildCost() >= naiveCost {
-		t.Fatalf("CBO cost %g not strictly better than naive cross-product %g", plan.joinBuildCost(), naiveCost)
+	if joinBuildCost(&plan) >= naiveCost {
+		t.Fatalf("CBO cost %g not strictly better than naive cross-product %g", joinBuildCost(&plan), naiveCost)
 	}
 
 	// Also verify null fraction affects edge selectivity.
 	sWithNulls := buildVCS1TableStats(t, 5, 10_000, 1_000, 2) // 50% nulls
 	sNoNulls := buildVCS1TableStats(t, 6, 10_000, 1_000, 0)
-	selNull := cboEdgeSelectivity(
-		[]CBOMultiWayRelation{{Stats: &sWithNulls}, {Stats: &sNoNulls}},
-		CBOJoinEdge{Left: 0, Right: 1, LeftColID: 1, RightColID: 1, EquiJoin: true},
-	)
-	selClean := cboEdgeSelectivity(
-		[]CBOMultiWayRelation{{Stats: &sNoNulls}, {Stats: &sNoNulls}},
-		CBOJoinEdge{Left: 0, Right: 1, LeftColID: 1, RightColID: 1, EquiJoin: true},
-	)
-	if selNull >= selClean*0.6 {
-		t.Fatalf("expected null fraction to lower join selectivity: null=%g clean=%g", selNull, selClean)
+	pNull, okNull := OptimizeJoinOrder(CBOJoinOrderInput{
+		Relations: []CBOMultiWayRelation{{TableID: 1, Stats: &sWithNulls}, {TableID: 2, Stats: &sNoNulls}},
+		Edges:     []CBOJoinEdge{{Left: 0, Right: 1, LeftColID: 1, RightColID: 1, EquiJoin: true}},
+		Params:    in.Params,
+	}, sc)
+	pClean, okClean := OptimizeJoinOrder(CBOJoinOrderInput{
+		Relations: []CBOMultiWayRelation{{TableID: 1, Stats: &sNoNulls}, {TableID: 2, Stats: &sNoNulls}},
+		Edges:     []CBOJoinEdge{{Left: 0, Right: 1, LeftColID: 1, RightColID: 1, EquiJoin: true}},
+		Params:    in.Params,
+	}, sc)
+	if !okNull || !okClean || pNull.Nodes[pNull.Root].EstRows >= pClean.Nodes[pClean.Root].EstRows*0.6 {
+		t.Fatalf("expected null fraction to lower join estimate: null=%g clean=%g", pNull.Nodes[pNull.Root].EstRows, pClean.Nodes[pClean.Root].EstRows)
 	}
 }
 
@@ -172,7 +175,7 @@ func TestCBOJoinOrderStarSixTablesAndGreedyTwelveTables(t *testing.T) {
 	if starPlan.Len != 2*starN-1 {
 		t.Fatalf("star node count = %d, want %d", starPlan.Len, 2*starN-1)
 	}
-	if got := starPlan.countCrossJoins(); got != 0 {
+	if got := countCrossJoins(&starPlan); got != 0 {
 		t.Fatalf("star unexpected cross joins = %d", got)
 	}
 	var buf [512]byte
@@ -204,7 +207,7 @@ func TestCBOJoinOrderStarSixTablesAndGreedyTwelveTables(t *testing.T) {
 	if gPlan.Len != 2*greedyN-1 {
 		t.Fatalf("greedy node count = %d, want %d", gPlan.Len, 2*greedyN-1)
 	}
-	if got := gPlan.countCrossJoins(); got != 0 {
+	if got := countCrossJoins(&gPlan); got != 0 {
 		t.Fatalf("greedy unexpected cross joins = %d", got)
 	}
 }
@@ -232,7 +235,7 @@ func TestCBOJoinOrderDisconnectedFallback(t *testing.T) {
 	if err := plan.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if got := plan.countCrossJoins(); got != 1 {
+	if got := countCrossJoins(&plan); got != 1 {
 		t.Fatalf("disconnected cross joins = %d, want 1", got)
 	}
 }
@@ -419,7 +422,7 @@ func TestOptimizeJoinOrderLEOFedbackAndSafeBound(t *testing.T) {
 	sbR := BuildSafeBoundFromDegrees(skewedDeg)
 	naive := float64(EstimateNaiveIndependence(sbL, sbR))
 	wantBound := float64(EstimateBinaryJoinBound(sbL, sbR))
-	got := cboApplySafeBound(naive, &sbL, &sbR)
+	got := planner.CBOApplySafeBound(naive, &sbL, &sbR)
 	if got != wantBound || got <= naive {
 		t.Fatalf("SafeBound skew guard: got=%.0f want=%.0f (naive=%.0f)", got, wantBound, naive)
 	}

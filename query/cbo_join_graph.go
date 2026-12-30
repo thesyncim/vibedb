@@ -3,8 +3,8 @@ package query
 import (
 	"strconv"
 
+	"github.com/thesyncim/vibedb-ext/cbo"
 	"github.com/thesyncim/vibedb-ext/planner"
-	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
@@ -17,118 +17,43 @@ func (s *Statement) OptimizeJoinsFromVCS1(
 	if s == nil || resolve == nil {
 		return nil
 	}
-	if jg, ok := s.analyzeStatementJoinGraph(nil); ok {
-		sp := s.ensureSOTAPlan()
-		sp.HasJoinGraph = true
-		sp.JoinGraph = jg
-	}
-	return s.OptimizeJoinsWithFilterStatus(func(table string) (planner.JoinTableStats, bool, bool) {
-		vs, colName, preFiltered, ok := resolve(table)
-		if !ok || vs == nil || !vs.Verified || vs.RowCount == 0 {
-			return planner.JoinTableStats{}, false, false
-		}
-		jts := planner.JoinTableStats{
-			RowCount: vs.RowCount,
-			Analyzed: true,
-		}
-		if colName != nil && vs.ColCount > 0 {
-			jts.Columns = appendVCS1JoinColumns(make([]planner.JoinColumnStats, 0, vs.ColCount), vs, colName)
-		}
-		return jts, preFiltered, true
-	})
-}
-
-func appendVCS1JoinColumns(
-	cols []planner.JoinColumnStats,
-	vs *storeio.VCS1StatsView,
-	colName func(colID uint32) string,
-) []planner.JoinColumnStats {
-	for i := range vs.ColCount {
-		cv := vs.ColumnAt(i)
-		name := colName(cv.ColID)
-		if name == "" {
-			continue
-		}
-		cols = append(cols, planner.JoinColumnStats{
-			Name:             name,
-			NullCount:        cv.NullCount,
-			NonNullCount:     cv.NonNullCount,
-			DistinctEstimate: cv.NDV,
-		})
-	}
-	return cols
+	return cbo.OptimizeSelectJoinsFromVCS1(
+		s.tree,
+		resolve,
+		func(jg JoinGraphSOTAInfo) {
+			sp := s.ensureSOTAPlan()
+			sp.HasJoinGraph = true
+			sp.JoinGraph = jg
+		},
+		s.OptimizeJoinsWithFilterStatus,
+	)
 }
 
 // JoinGraphSOTAInfo summarizes S1 join-graph structural properties used to
 // gate PredicateTransfer semi-join filtering and cyclic FreeJoin WCOJ plans.
 // Strictly pointer-free and stack-allocatable.
-type JoinGraphSOTAInfo = planner.JoinGraphSOTAInfo
+type JoinGraphSOTAInfo = cbo.JoinGraphSOTAInfo
 
 // AnalyzeJoinGraphSOTA inspects an equijoin graph with zero heap allocations
 // using fixed stack union-find arrays, detecting cycles, variable equivalence
 // classes, PredicateTransfer eligibility, and cyclic FreeJoin WCOJ eligibility.
 func AnalyzeJoinGraphSOTA(edges []CBOJoinEdge, relCount int) JoinGraphSOTAInfo {
-	var descBuf [32]planner.JoinGraphEdgeDesc
-	var desc []planner.JoinGraphEdgeDesc
-	if len(edges) <= len(descBuf) {
-		desc = descBuf[:len(edges)]
-	} else {
-		desc = make([]planner.JoinGraphEdgeDesc, len(edges))
-	}
-	for i, e := range edges {
-		desc[i] = planner.JoinGraphEdgeDesc{
-			Left:       e.Left,
-			Right:      e.Right,
-			LeftColID:  e.LeftColID,
-			RightColID: e.RightColID,
-			EquiJoin:   e.EquiJoin,
-		}
-	}
-	return planner.AnalyzeJoinGraphSOTA(desc, relCount)
+	return cbo.AnalyzeJoinGraphSOTA(edges, relCount)
 }
 
 // SOTAJoinTableInput supplies S2 statistics, optional BSI1/Roaring bitmaps,
 // local predicates, and column-name/ID resolvers for one table entering
 // Statement.OptimizeJoinsFromVCS1SOTA.
-type SOTAJoinTableInput struct {
-	TableID     uint32
-	Stats       *storeio.VCS1StatsView
-	BSI         *BSITableIndex
-	Preds       []CBOPredicate
-	PredStrings []string
-	Caps        CBOStorageCaps
-	ColName     func(colID uint32) string
-	ColID       func(name string) (uint32, bool)
-	PreFiltered bool
-}
+type SOTAJoinTableInput = cbo.SOTAJoinTableInput
 
 // SOTAStatementPlan retains the latest S1/S2/S4 planning summary and reusable
 // scratch on a prepared Statement so warm re-planning performs 0 B/0 allocs.
 type SOTAStatementPlan struct {
-	HasJoinGraph  bool
-	JoinGraph     JoinGraphSOTAInfo
-	HasExactCard  bool
-	MaxSkewFactor float64
-	ShortCircuit  bool
-	Estimates     [MaxCBODPRelations]BSICardEstimate
-	EstimateCount int
-
-	HasGroupByRewrite   bool
-	GroupByTableID      uint32
-	GroupByReducedCount int
-	GroupByKeys         [sotaMaxFDNodes]uint32
-	GroupByKeyCount     int
-	GroupByDropped      [sotaMaxFDNodes]DependentCarry
-	GroupByDroppedCount int
+	cbo.SOTAStatementPlan
 
 	HasMultiModal bool
 	MultiModal    MultiModalPlanChoice
-
-	HasPhysicalPlan bool
-	PhysicalPlan    PhysicalPlan
-
-	scratch     SOTACBOScratch
-	colStatsBuf [MaxCBODPRelations][32]planner.JoinColumnStats
+	colStatsBuf   [MaxCBODPRelations][32]planner.JoinColumnStats
 }
 
 func (s *Statement) ensureSOTAPlan() *SOTAStatementPlan {
@@ -147,85 +72,6 @@ func (s *Statement) SOTAPlanSummary() *SOTAStatementPlan {
 	return s.sotaPlan
 }
 
-func fnv32String(s string) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	for i := range len(s) {
-		h ^= uint32(s[i])
-		h *= prime32
-	}
-	return h
-}
-
-func pathColumnKey(p *sqlast.PathExpr) (string, bool) {
-	if p == nil || len(p.Segments) != 1 || p.Segments[0].IsIndex {
-		return "", false
-	}
-	return p.Segments[0].Key, true
-}
-
-func (s *Statement) collectStatementEquiEdges(dst []CBOJoinEdge, maxRel int, resolveColID func(fromIdx int, col string) uint32) int {
-	eLen := 0
-	for i := 1; i < maxRel; i++ {
-		ref := &s.tree.From[i]
-		if ref.Join != sqlast.JoinInner || ref.On == nil || len(ref.On.Keys) == 0 {
-			continue
-		}
-		for _, k := range ref.On.Keys {
-			if k.Left == nil || k.Right == nil || eLen >= len(dst) {
-				continue
-			}
-			lSrc, rSrc := k.Left.Source, k.Right.Source
-			if lSrc < 0 || lSrc >= maxRel || rSrc < 0 || rSrc >= maxRel || lSrc == rSrc {
-				continue
-			}
-			var lCol, rCol uint32
-			if name, ok := pathColumnKey(k.Left); ok {
-				if resolveColID != nil {
-					lCol = resolveColID(lSrc, name)
-				} else {
-					lCol = fnv32String(name)
-				}
-			}
-			if name, ok := pathColumnKey(k.Right); ok {
-				if resolveColID != nil {
-					rCol = resolveColID(rSrc, name)
-				} else {
-					rCol = fnv32String(name)
-				}
-			}
-			dst[eLen] = CBOJoinEdge{
-				Left:       uint8(lSrc),
-				Right:      uint8(rSrc),
-				LeftColID:  lCol,
-				RightColID: rCol,
-				EquiJoin:   true,
-			}
-			eLen++
-		}
-	}
-	return eLen
-}
-
-func (s *Statement) analyzeStatementJoinGraph(resolveColID func(fromIdx int, col string) uint32) (JoinGraphSOTAInfo, bool) {
-	if s == nil || s.tree == nil || len(s.tree.From) < 2 {
-		return JoinGraphSOTAInfo{}, false
-	}
-	n := len(s.tree.From)
-	if n > 32 {
-		return JoinGraphSOTAInfo{}, false
-	}
-	var edgeBuf [32]CBOJoinEdge
-	eLen := s.collectStatementEquiEdges(edgeBuf[:], n, resolveColID)
-	if eLen == 0 {
-		return JoinGraphSOTAInfo{RelationCount: uint8(n), ConnectedComponents: uint8(n)}, true
-	}
-	return AnalyzeJoinGraphSOTA(edgeBuf[:eLen], n), true
-}
-
 // OptimizeJoinsFromVCS1SOTA wires S2 (FDGraph GROUP BY reduction + BSI1 exact
 // multi-predicate cardinality) and S1 (PredicateTransfer & cyclic FreeJoin WCOJ
 // eligibility detection) directly into Statement join planning with zero heap
@@ -238,185 +84,16 @@ func (s *Statement) OptimizeJoinsFromVCS1SOTA(
 		return nil
 	}
 	sp := s.ensureSOTAPlan()
-	sp.HasJoinGraph = false
-	sp.HasExactCard = false
-	sp.MaxSkewFactor = 0
-	sp.ShortCircuit = false
-	sp.EstimateCount = 0
-	sp.HasGroupByRewrite = false
-	sp.GroupByTableID = 0
-	sp.GroupByReducedCount = 0
-	sp.GroupByKeyCount = 0
-	sp.GroupByDroppedCount = 0
-	sp.HasPhysicalPlan = false
-
-	// S2: FDGraph GROUP BY reduction on single-table base queries.
-	if fd != nil && s.tree != nil && len(s.tree.GroupBy) > 0 && len(s.tree.From) >= 1 {
-		var (
-			gbKeys [sotaMaxFDNodes]uint32
-			gbLen  int
-			gbSrc  = -1
-			gbOK   = true
-			tblIn  SOTAJoinTableInput
-		)
-		for _, p := range s.tree.GroupBy {
-			if p == nil || p.Source < 0 || p.Source >= len(s.tree.From) || s.tree.From[p.Source].Kind != sqlast.RelationTable {
-				gbOK = false
-				break
-			}
-			if gbSrc < 0 {
-				gbSrc = p.Source
-				var ok bool
-				tblIn, ok = resolve(s.tree.From[gbSrc].Name)
-				if !ok || tblIn.ColID == nil {
-					gbOK = false
-					break
-				}
-			} else if p.Source != gbSrc {
-				gbOK = false
-				break
-			}
-			colName, ok := pathColumnKey(p)
-			if !ok {
-				gbOK = false
-				break
-			}
-			colID, ok := tblIn.ColID(colName)
-			if !ok || gbLen >= len(gbKeys) {
-				gbOK = false
-				break
-			}
-			gbKeys[gbLen] = colID
-			gbLen++
-		}
-		if gbOK && gbLen > 0 {
-			res := fd.RewriteGroupBy(tblIn.TableID, gbKeys[:gbLen], &sp.scratch)
-			sp.HasGroupByRewrite = true
-			sp.GroupByTableID = tblIn.TableID
-			sp.GroupByReducedCount = res.ReducedCount
-			sp.GroupByKeyCount = min(len(res.Keys), len(sp.GroupByKeys))
-			copy(sp.GroupByKeys[:sp.GroupByKeyCount], res.Keys[:sp.GroupByKeyCount])
-			sp.GroupByDroppedCount = min(len(res.Dropped), len(sp.GroupByDropped))
-			copy(sp.GroupByDropped[:sp.GroupByDroppedCount], res.Dropped[:sp.GroupByDroppedCount])
-		}
+	if sp.EstimateCount > 0 {
+		clear(sp.Estimates[:sp.EstimateCount])
 	}
-
-	// S1: Analyze join graph for PredicateTransfer and cyclic FreeJoin WCOJ eligibility.
-	var relInputs [MaxCBODPRelations]SOTAJoinTableInput
-	var relHas [MaxCBODPRelations]bool
-	var relCount int
-	if s.tree != nil {
-		relCount = min(len(s.tree.From), MaxCBODPRelations)
-		for i := range relCount {
-			if s.tree.From[i].Kind == sqlast.RelationTable {
-				relInputs[i], relHas[i] = resolve(s.tree.From[i].Name)
-			}
-		}
+	if err := sp.PlanFromSelect(s.tree, resolve, fd, nil); err != nil {
+		return err
 	}
-	resolveColID := func(fromIdx int, col string) uint32 {
-		if fromIdx >= 0 && fromIdx < relCount && relHas[fromIdx] && relInputs[fromIdx].ColID != nil {
-			if id, ok := relInputs[fromIdx].ColID(col); ok {
-				return id
-			}
-		}
-		return fnv32String(col)
+	if s.tree == nil || len(s.tree.From) < 2 {
+		return nil
 	}
-	if jg, ok := s.analyzeStatementJoinGraph(resolveColID); ok {
-		sp.HasJoinGraph = true
-		sp.JoinGraph = jg
-	}
-
-	// S2: Compute exact BSI1/Roaring multi-predicate cardinalities once per base table.
-	var (
-		exactCardRows [MaxCBODPRelations]uint64
-		hasExactFor   [MaxCBODPRelations]bool
-	)
-	for i := range relCount {
-		in := relInputs[i]
-		if !relHas[i] || in.BSI == nil || len(in.Preds) == 0 {
-			continue
-		}
-		est, ok := in.BSI.EstimateExactCardinality(in.Stats, in.Preds, in.PredStrings, &sp.scratch)
-		if !ok {
-			continue
-		}
-		sp.HasExactCard = true
-		sp.Estimates[i] = est
-		if i+1 > sp.EstimateCount {
-			sp.EstimateCount = i + 1
-		}
-		if est.SkewFactor > sp.MaxSkewFactor {
-			sp.MaxSkewFactor = est.SkewFactor
-		}
-		if est.Empty {
-			sp.ShortCircuit = true
-		}
-		exactCardRows[i] = est.ExactRows
-		hasExactFor[i] = true
-	}
-
-	// Build physical DPsub plan when all FROM entries are physical tables in DP range.
-	if s.tree != nil && relCount >= 2 && len(s.tree.From) <= MaxCBODPRelations && sp.HasJoinGraph && sp.JoinGraph.EquiEdgeCount > 0 {
-		var relsBuf [MaxCBODPRelations]CBOMultiWayRelation
-		var edgesBuf [32]CBOJoinEdge
-		var predStrBuf [MaxCBODPRelations][]string
-		var bsiBuf [MaxCBODPRelations]BSITableIndex
-		bsiLen := 0
-		allTables := true
-		for i := range relCount {
-			if s.tree.From[i].Kind != sqlast.RelationTable || !relHas[i] {
-				allTables = false
-				break
-			}
-			in := relInputs[i]
-			relsBuf[i] = CBOMultiWayRelation{
-				TableID: in.TableID,
-				Stats:   in.Stats,
-				Preds:   in.Preds,
-				Caps:    in.Caps,
-			}
-			predStrBuf[i] = in.PredStrings
-			if in.BSI != nil {
-				dup := false
-				for bi := range bsiLen {
-					if bsiBuf[bi].TableID == in.BSI.TableID {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					bsiBuf[bsiLen] = *in.BSI
-					bsiLen++
-				}
-			}
-		}
-		if allTables {
-			eLen := s.collectStatementEquiEdges(edgesBuf[:], relCount, resolveColID)
-			if eLen > 0 {
-				res := OptimizeJoinOrderSOTA(
-					CBOJoinOrderInput{
-						Relations: relsBuf[:relCount],
-						Edges:     edgesBuf[:eLen],
-						Params:    DefaultCBOCostParams(),
-					},
-					bsiBuf[:bsiLen],
-					predStrBuf[:relCount],
-					JoinTypeInner,
-					nil,
-					0,
-					nil,
-					fd,
-					&sp.scratch,
-				)
-				if res.OK {
-					sp.HasPhysicalPlan = true
-					sp.PhysicalPlan = res.Plan
-				}
-			}
-		}
-	}
-
-	// Feed exact BSI1 cardinalities (avoiding double-filtering) into OptimizeJoinsWithFilterStatus.
+	relCount := min(len(s.tree.From), MaxCBODPRelations)
 	colSlot := 0
 	return s.OptimizeJoinsWithFilterStatus(func(table string) (planner.JoinTableStats, bool, bool) {
 		in, ok := resolve(table)
@@ -425,11 +102,13 @@ func (s *Statement) OptimizeJoinsFromVCS1SOTA(
 		}
 		rowCount := in.Stats.RowCount
 		preFiltered := in.PreFiltered
-		for i := range relCount {
-			if relHas[i] && s.tree.From[i].Name == table && hasExactFor[i] {
-				rowCount = exactCardRows[i]
-				preFiltered = true
-				break
+		if sp.HasExactCard {
+			for i := range min(relCount, sp.EstimateCount) {
+				if s.tree.From[i].Name == table && sp.Estimates[i].UsedBSI {
+					rowCount = sp.Estimates[i].ExactRows
+					preFiltered = true
+					break
+				}
 			}
 		}
 		jts := planner.JoinTableStats{
@@ -444,7 +123,7 @@ func (s *Statement) OptimizeJoinsFromVCS1SOTA(
 			} else {
 				cols = make([]planner.JoinColumnStats, 0, in.Stats.ColCount)
 			}
-			jts.Columns = appendVCS1JoinColumns(cols, in.Stats, in.ColName)
+			jts.Columns = cbo.AppendVCS1JoinColumns(cols, in.Stats, in.ColName)
 		}
 		return jts, preFiltered, true
 	})
@@ -473,52 +152,7 @@ func (s *Statement) AppendSOTAPlanSummaryInto(dst []byte) []byte {
 		return dst
 	}
 	sp := s.sotaPlan
-	if sp.HasGroupByRewrite {
-		dst = append(dst, "sota_fd_groupby_reduced="...)
-		dst = strconv.AppendInt(dst, int64(sp.GroupByReducedCount), 10)
-		dst = append(dst, " sota_fd_keys="...)
-		dst = strconv.AppendInt(dst, int64(sp.GroupByKeyCount), 10)
-		dst = append(dst, '\n')
-	}
-	if sp.HasExactCard {
-		dst = append(dst, "sota_bsi_exact=1 max_skew="...)
-		dst = strconv.AppendFloat(dst, sp.MaxSkewFactor, 'f', 2, 64)
-		dst = append(dst, " empty="...)
-		if sp.ShortCircuit {
-			dst = append(dst, '1')
-		} else {
-			dst = append(dst, '0')
-		}
-		dst = append(dst, '\n')
-	}
-	if sp.HasJoinGraph {
-		jg := sp.JoinGraph
-		dst = append(dst, "sota_join_graph rels="...)
-		dst = strconv.AppendUint(dst, uint64(jg.RelationCount), 10)
-		dst = append(dst, " equi="...)
-		dst = strconv.AppendUint(dst, uint64(jg.EquiEdgeCount), 10)
-		dst = append(dst, " vars="...)
-		dst = strconv.AppendUint(dst, uint64(jg.DistinctVarClasses), 10)
-		dst = append(dst, " cycle="...)
-		if jg.HasCycle {
-			dst = append(dst, '1')
-		} else {
-			dst = append(dst, '0')
-		}
-		dst = append(dst, " pt="...)
-		if jg.UsePredicateTransfer {
-			dst = append(dst, '1')
-		} else {
-			dst = append(dst, '0')
-		}
-		dst = append(dst, " wcoj="...)
-		if jg.UseFreeJoinWCOJ {
-			dst = append(dst, '1')
-		} else {
-			dst = append(dst, '0')
-		}
-		dst = append(dst, '\n')
-	}
+	dst = sp.AppendSummaryInto(dst)
 	if sp.HasMultiModal {
 		dst = append(dst, "sota_multimodal="...)
 		dst = append(dst, sp.MultiModal.Strategy.String()...)

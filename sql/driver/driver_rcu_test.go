@@ -223,14 +223,16 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 		})
 	})
 	b.Run("RBACGen/LegacyRWMutex", func(b *testing.B) {
+		var legacyMu sync.RWMutex
+		legacySnap, _ := rbac.Load(ctx)
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			var sink uint64
 			for pb.Next() {
-				rbac.mu.RLock()
-				sink += rbac.snap.Generation + 1
-				rbac.mu.RUnlock()
+				legacyMu.RLock()
+				sink += legacySnap.Generation + 1
+				legacyMu.RUnlock()
 			}
 			_ = sink
 		})

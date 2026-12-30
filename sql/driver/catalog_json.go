@@ -62,7 +62,6 @@ var catalogVibeEncoder = sync.OnceValue(func() vibejson.Encoder[catalogWire] {
 var (
 	catalogRootFields          = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version", "settings", "property_graphs")
 	propertyGraphMetaFields    = vibejson.MakeFieldSet("vertices", "edges", "vertex_key", "edge_key", "source", "target", "edge_alias", "edge_where")
-	roleMetaFields             = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles", "createrole", "no_inherit", "bypassrls", "replication", "connlimit", "password_hash", "valid_until")
 	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names", "triggers", "partitioning")
 	partitioningFields         = vibejson.MakeFieldSet("key_column", "key_type", "retention_ns", "interval_ns", "cluster_by", "skip_columns", "default_child", "children", "parent")
 	childPartitionFields       = vibejson.MakeFieldSet("name", "lower", "upper", "has_lower", "has_upper", "lower_num", "upper_num", "is_numeric")

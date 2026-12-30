@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb-ext/rbac"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -12,21 +13,7 @@ import (
 
 // RoleInfo describes one SQL role exposed through pg_catalog.pg_roles,
 // pg_catalog.pg_auth_members, and psql \du on both embedded and cluster sessions.
-type RoleInfo struct {
-	OID         int64
-	Name        string
-	Superuser   bool
-	Inherit     bool
-	CreateRole  bool
-	CreateDB    bool
-	CanLogin    bool
-	Replication bool
-	BypassRLS   bool
-	ConnLimit   int32
-	HasPassword bool
-	ValidUntil  string
-	MemberOf    []string
-}
+type RoleInfo = rbac.RoleInfo
 
 var (
 	pgRolesColumns       = []string{"oid", "rolname", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb", "rolcanlogin", "rolreplication", "rolbypassrls", "rolconnlimit", "rolpassword", "rolvaliduntil"}
@@ -60,7 +47,7 @@ func (d *database) snapshotEmbeddedRolesLocked(oids *pgCatalogOIDAllocator) []Ro
 			CanLogin:    meta.Login,
 			Replication: meta.Replication,
 			BypassRLS:   meta.BypassRLS,
-			ConnLimit:   meta.effectiveConnLimit(),
+			ConnLimit:   meta.EffectiveConnLimit(),
 			HasPassword: meta.PasswordHash != "",
 			ValidUntil:  meta.ValidUntil,
 			MemberOf:    slices.Clone(meta.InRoles),

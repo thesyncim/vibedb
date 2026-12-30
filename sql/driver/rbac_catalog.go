@@ -6,66 +6,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb-ext/rbac"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func appendRoleMeta(w vibejson.TrustedAppender, meta *roleMeta) vibejson.TrustedAppender {
-	w = w.RawByteUnchecked('{')
-	first := true
-	comma := func() {
-		if !first {
-			w = w.RawByteUnchecked(',')
-		}
-		first = false
-	}
-	if meta.Superuser {
-		comma()
-		w = w.RawUnchecked(`"superuser":true`)
-	}
-	if meta.Login {
-		comma()
-		w = w.RawUnchecked(`"login":true`)
-	}
-	if meta.CreateDB {
-		comma()
-		w = w.RawUnchecked(`"createdb":true`)
-	}
-	if meta.CreateRole {
-		comma()
-		w = w.RawUnchecked(`"createrole":true`)
-	}
-	if meta.NoInherit {
-		comma()
-		w = w.RawUnchecked(`"no_inherit":true`)
-	}
-	if meta.BypassRLS {
-		comma()
-		w = w.RawUnchecked(`"bypassrls":true`)
-	}
-	if meta.Replication {
-		comma()
-		w = w.RawUnchecked(`"replication":true`)
-	}
-	if meta.HasConnLimit || meta.ConnLimit != 0 {
-		comma()
-		w = w.RawUnchecked(`"connlimit":`).Int(int64(meta.ConnLimit))
-	}
-	if meta.PasswordHash != "" {
-		comma()
-		w = w.RawUnchecked(`"password_hash":`).String(meta.PasswordHash)
-	}
-	if meta.ValidUntil != "" {
-		comma()
-		w = w.RawUnchecked(`"valid_until":`).String(meta.ValidUntil)
-	}
-	if len(meta.InRoles) != 0 {
-		comma()
-		w = w.RawUnchecked(`"in_roles":`)
-		w = appendStringArray(w, meta.InRoles)
-	}
-	return w.RawByteUnchecked('}')
+	return rbac.AppendRoleMeta(w, meta)
 }
 
 func appendCatalogGrants(w vibejson.TrustedAppender, grants *nameTable[*nameTable[uint8]]) vibejson.TrustedAppender {
@@ -104,80 +52,11 @@ func appendCatalogGrants(w vibejson.TrustedAppender, grants *nameTable[*nameTabl
 }
 
 func validateCatalogRoleName(name string) error {
-	if len(name) == 0 || len(name) > maxCatalogTableNameBytes {
-		return errors.New("vibedb: SQL catalog role name is invalid")
-	}
-	if strings.EqualFold(name, sqlast.PublicRole) {
-		return errors.New("vibedb: SQL catalog role cannot be named PUBLIC")
-	}
-	return nil
+	return rbac.ValidateCatalogRoleName(name)
 }
 
 func decodeRoleMetaVibe(c *vibejson.DecodeCursor, dst *roleMeta) error {
-	if err := c.BeginObject("SQL catalog role metadata"); err != nil {
-		return errors.New("vibedb: SQL catalog role metadata must be a JSON object")
-	}
-	var decoded roleMeta
-	var seen uint64
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		index, known := roleMetaFields.Lookup(name, true)
-		if !known {
-			return unknownCatalogMember("role metadata", name)
-		}
-		if err := markCatalogField(&seen, index, "role metadata", name); err != nil {
-			return err
-		}
-		switch index {
-		case 0:
-			err = c.Bool(&decoded.Superuser)
-		case 1:
-			err = c.Bool(&decoded.Login)
-		case 2:
-			err = c.Bool(&decoded.CreateDB)
-		case 3:
-			err = decodeStringListVibe(c, &decoded.InRoles, maxCatalogRoles, "role in_roles")
-		case 4:
-			err = c.Bool(&decoded.CreateRole)
-		case 5:
-			err = c.Bool(&decoded.NoInherit)
-		case 6:
-			err = c.Bool(&decoded.BypassRLS)
-		case 7:
-			err = c.Bool(&decoded.Replication)
-		case 8:
-			var limit int64
-			err = c.Int(&limit)
-			if err == nil {
-				if limit < -1 || limit > (1<<31)-1 {
-					return fmt.Errorf("vibedb: invalid role connlimit %d", limit)
-				}
-				decoded.HasConnLimit = true
-				decoded.ConnLimit = int32(limit)
-			}
-		case 9:
-			err = c.String(&decoded.PasswordHash)
-			if err == nil {
-				decoded.PasswordHash = strings.Clone(decoded.PasswordHash)
-			}
-		case 10:
-			err = c.String(&decoded.ValidUntil)
-			if err == nil {
-				decoded.ValidUntil = strings.Clone(decoded.ValidUntil)
-			}
-		}
-		if err != nil {
-			return err
-		}
-	}
-	*dst = decoded
-	return nil
+	return rbac.DecodeRoleMeta(c, dst)
 }
 
 func decodeCatalogGrants(c *vibejson.DecodeCursor, dst **nameTable[*nameTable[uint8]]) error {

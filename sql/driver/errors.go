@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb-ext/rbac"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibekit/sequence"
 )
@@ -11,7 +12,7 @@ import (
 var (
 	// ErrTableNotFound reports a statement naming a table absent from the SQL
 	// catalog. Errors wrap this sentinel and retain the table name in their text.
-	ErrTableNotFound = errors.New("vibedb: SQL table does not exist")
+	ErrTableNotFound = rbac.ErrTableNotFound
 	// ErrTableExists reports CREATE TABLE without IF NOT EXISTS naming an
 	// existing catalog entry.
 	ErrTableExists = errors.New("vibedb: SQL table already exists")
@@ -26,8 +27,8 @@ var (
 	// ErrViewChanged reports execution of a prepared plan after its view was
 	// dropped or replaced. The statement must be prepared again.
 	ErrViewChanged = errors.New("vibedb: prepared SQL view definition changed")
-	// ErrDependentObjects reports RESTRICT preventing a table or view removal.
-	ErrDependentObjects = errors.New("vibedb: dependent SQL views exist")
+	// ErrDependentObjects reports RESTRICT preventing a table, view, or role removal.
+	ErrDependentObjects = rbac.ErrDependentObjects
 	// ErrDuplicateViewColumn reports a view whose durable relation schema would
 	// contain an ambiguous duplicate output name.
 	ErrDuplicateViewColumn = errors.New("vibedb: duplicate SQL view output column")
@@ -175,18 +176,18 @@ var (
 	ErrArgumentsTooLarge = errors.New("vibedb: SQL arguments exceed the execution payload bound")
 	// ErrPermissionDenied reports an operation refused by SQL role-based access
 	// control (PostgreSQL SQLSTATE 42501).
-	ErrPermissionDenied = errors.New("vibedb: permission denied")
+	ErrPermissionDenied = rbac.ErrPermissionDenied
 	// ErrRoleNotFound reports a statement naming a SQL role absent from the
 	// durable catalog (PostgreSQL SQLSTATE 42704).
-	ErrRoleNotFound = errors.New("vibedb: role does not exist")
+	ErrRoleNotFound = rbac.ErrRoleNotFound
 	// ErrRoleExists reports CREATE ROLE without IF NOT EXISTS naming an
 	// existing role (PostgreSQL SQLSTATE 42710).
-	ErrRoleExists = errors.New("vibedb: role already exists")
+	ErrRoleExists = rbac.ErrRoleExists
 	// ErrRoleCycle reports a role membership grant that would create a cycle
 	// (PostgreSQL SQLSTATE 0LP01).
-	ErrRoleCycle = errors.New("vibedb: role membership cycle detected")
+	ErrRoleCycle = rbac.ErrRoleCycle
 	// ErrTooManyRoles bounds the durable SQL role catalog.
-	ErrTooManyRoles = errors.New("vibedb: SQL catalog exceeds the role-count bound")
+	ErrTooManyRoles = rbac.ErrTooManyRoles
 	// ErrLockNotAvailable reports a SELECT ... FOR UPDATE/SHARE NOWAIT
 	// refusal when a target row is locked by another transaction
 	// (PostgreSQL SQLSTATE 55P03).
@@ -234,21 +235,7 @@ func (e *LockNotAvailableError) SQLState() string { return "55P03" }
 
 // PermissionDeniedError is a typed RBAC refusal carrying PostgreSQL SQLSTATE
 // 42501 and unwrapping to ErrPermissionDenied.
-type PermissionDeniedError struct {
-	Detail string
-}
-
-func (e *PermissionDeniedError) Error() string {
-	if e == nil || e.Detail == "" {
-		return ErrPermissionDenied.Error()
-	}
-	return fmt.Sprintf("%v: %s", ErrPermissionDenied, e.Detail)
-}
-
-func (e *PermissionDeniedError) Unwrap() error { return ErrPermissionDenied }
-
-// SQLState returns PostgreSQL SQLSTATE 42501 (insufficient_privilege).
-func (e *PermissionDeniedError) SQLState() string { return "42501" }
+type PermissionDeniedError = rbac.PermissionDeniedError
 
 // tableDependencyError preserves the source location of a physical relation
 // across prepare-time validation and execution-time catalog revalidation. It
