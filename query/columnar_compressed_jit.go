@@ -419,6 +419,74 @@ func scanWideBlocksForMultiAggJIT(
 	return scanWideBlocksWithPool(snaps, workers, preds, workerScratches, &compressedMultiAggPool, onBlock)
 }
 
+func scanWideBlocksForAggJITCtx[C any](
+	snaps []*durable.Snapshot,
+	workers int,
+	preds []CompressedPredicate,
+	workerScratches []*CompressedExecScratch,
+	ctx *C,
+	onBlock func(ctx *C, wIdx, blockRows int, stripe []byte, s *compressedStripeJITScratch) error,
+) (CompressedExecStats, error) {
+	return scanWideBlocksWithPoolCtx(snaps, workers, preds, workerScratches, &compressedStripeJITPool, ctx, onBlock)
+}
+
+func scanWideBlocksForMultiAggJITCtx[C any](
+	snaps []*durable.Snapshot,
+	workers int,
+	preds []CompressedPredicate,
+	workerScratches []*CompressedExecScratch,
+	ctx *C,
+	onBlock func(ctx *C, wIdx, blockRows int, stripe []byte, s *compressedMultiAggScratch) error,
+) (CompressedExecStats, error) {
+	return scanWideBlocksWithPoolCtx(snaps, workers, preds, workerScratches, &compressedMultiAggPool, ctx, onBlock)
+}
+
+func scanWideBlocksWithPoolCtx[S any, C any](
+	snaps []*durable.Snapshot,
+	workers int,
+	preds []CompressedPredicate,
+	workerScratches []*CompressedExecScratch,
+	pool *memlife.Pool[S],
+	ctx *C,
+	onBlock func(ctx *C, wIdx, blockRows int, stripe []byte, s *S) error,
+) (CompressedExecStats, error) {
+	var total CompressedExecStats
+	if len(snaps) == 0 {
+		return total, nil
+	}
+	resetWorkers := min(max(1, workers), len(workerScratches))
+	for w := range resetWorkers {
+		workerScratches[w].stripeValidations = 0
+		workerScratches[w].stripeValidationBytes = 0
+	}
+	if workers <= 1 || len(workerScratches) <= 1 {
+		jitSc := pool.Get()
+		sc := workerScratches[0]
+		for _, snap := range snaps {
+			if snap == nil || snap.Len() == 0 {
+				continue
+			}
+			err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
+				stripe, skip, merr := recordAndMaterializeBlock(&total, sc, v, preds)
+				if merr != nil || skip {
+					return merr
+				}
+				return onBlock(ctx, 0, v.Rows(), stripe, jitSc)
+			})
+			if err != nil {
+				pool.Put(jitSc)
+				return total, err
+			}
+		}
+		pool.Put(jitSc)
+		return total, nil
+	}
+	return scanWideBlocksWithPool(snaps, workers, preds, workerScratches, pool,
+		func(wIdx, blockRows int, stripe []byte, s *S) error {
+			return onBlock(ctx, wIdx, blockRows, stripe, s)
+		})
+}
+
 func scanWideBlocksWithPool[S any](
 	snaps []*durable.Snapshot,
 	workers int,

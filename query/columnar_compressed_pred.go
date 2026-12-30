@@ -516,6 +516,39 @@ func appendInHull(preds []CompressedPredicate, col int, ct columnbatch.ColType, 
 	return preds
 }
 
+type compressedPredArenas struct {
+	bytesIn [][]byte
+	i64In   []int64
+}
+
+func (a *compressedPredArenas) appendBytes(lits []scalar) [][]byte {
+	start := len(a.bytesIn)
+	for i := range lits {
+		a.bytesIn = append(a.bytesIn, byteview.Bytes(lits[i].sval))
+	}
+	return a.bytesIn[start:len(a.bytesIn)]
+}
+
+func (a *compressedPredArenas) appendSingleBytes(b []byte) [][]byte {
+	start := len(a.bytesIn)
+	a.bytesIn = append(a.bytesIn, b)
+	return a.bytesIn[start:len(a.bytesIn)]
+}
+
+func (a *compressedPredArenas) appendI64(lits []scalar) []int64 {
+	start := len(a.i64In)
+	for i := range lits {
+		a.i64In = append(a.i64In, lits[i].ival)
+	}
+	return a.i64In[start:len(a.i64In)]
+}
+
+func (a *compressedPredArenas) appendSingleI64(v int64) []int64 {
+	start := len(a.i64In)
+	a.i64In = append(a.i64In, v)
+	return a.i64In[start:len(a.i64In)]
+}
+
 // extractCompressedPredicates extracts conjunctive (AND) filter predicates
 // from a compiled query plan into CompressedPredicate descriptors for WSK1/VTT1
 // block skip pruning and Lane 1 zero-decompression stripe operators.
@@ -529,9 +562,25 @@ func extractCompressedPredicates(
 	colNames []string,
 	schema *ColumnarSchema,
 ) (preds []CompressedPredicate, hasUnhandled bool, alwaysFalse bool) {
+	preds, _, _, hasUnhandled, alwaysFalse = extractCompressedPredicatesInto(dst, nil, nil, where, valuePaths, colNames, schema)
+	return preds, hasUnhandled, alwaysFalse
+}
+
+// extractCompressedPredicatesInto behaves like extractCompressedPredicates
+// while reusing bytesIn and i64In backing arrays across calls for 0 allocs/op.
+func extractCompressedPredicatesInto(
+	dst []CompressedPredicate,
+	bytesIn [][]byte,
+	i64In []int64,
+	where *compiledPredicate,
+	valuePaths []compiledPath,
+	colNames []string,
+	schema *ColumnarSchema,
+) (preds []CompressedPredicate, outBytes [][]byte, outI64 []int64, hasUnhandled bool, alwaysFalse bool) {
 	preds = dst[:0]
+	arenas := compressedPredArenas{bytesIn: bytesIn[:0], i64In: i64In[:0]}
 	if where == nil || len(colNames) == 0 {
-		return preds, false, false
+		return preds, arenas.bytesIn, arenas.i64In, false, false
 	}
 	colIdx := func(pathCol int) (int, columnbatch.ColType, bool) {
 		if pathCol < 0 || pathCol >= len(valuePaths) || !valuePaths[pathCol].topLevel {
@@ -618,11 +667,7 @@ func extractCompressedPredicates(
 						}
 					}
 					if allStr {
-						needles := make([][]byte, len(kid.lits))
-						for i := range kid.lits {
-							needles[i] = byteview.Bytes(kid.lits[i].sval)
-						}
-						preds = append(preds, CompressedPredicate{Kind: PredBytesNotIn, Col: ci, BytesIn: needles})
+						preds = append(preds, CompressedPredicate{Kind: PredBytesNotIn, Col: ci, BytesIn: arenas.appendBytes(kid.lits)})
 						return
 					}
 				case columnbatch.TypeInt64, columnbatch.TypeDecimal:
@@ -634,11 +679,7 @@ func extractCompressedPredicates(
 						}
 					}
 					if allInt {
-						needles := make([]int64, len(kid.lits))
-						for i := range kid.lits {
-							needles[i] = kid.lits[i].ival
-						}
-						preds = append(preds, CompressedPredicate{Kind: PredInt64NotIn, Col: ci, I64In: needles})
+						preds = append(preds, CompressedPredicate{Kind: PredInt64NotIn, Col: ci, I64In: arenas.appendI64(kid.lits)})
 						return
 					}
 				}
@@ -653,10 +694,10 @@ func extractCompressedPredicates(
 			if n.op == Ne {
 				switch {
 				case ct == columnbatch.TypeBytes && n.lit.kind == kindString:
-					preds = append(preds, CompressedPredicate{Kind: PredBytesNotIn, Col: ci, BytesIn: [][]byte{byteview.Bytes(n.lit.sval)}})
+					preds = append(preds, CompressedPredicate{Kind: PredBytesNotIn, Col: ci, BytesIn: arenas.appendSingleBytes(byteview.Bytes(n.lit.sval))})
 					return
 				case (ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && n.lit.kind == kindNumber && n.lit.isInt:
-					preds = append(preds, CompressedPredicate{Kind: PredInt64NotIn, Col: ci, I64In: []int64{n.lit.ival}})
+					preds = append(preds, CompressedPredicate{Kind: PredInt64NotIn, Col: ci, I64In: arenas.appendSingleI64(n.lit.ival)})
 					return
 				case ct == columnbatch.TypeBool && n.lit.kind == kindBool:
 					preds = append(preds, CompressedPredicate{Kind: PredBoolEq, Col: ci, BoolVal: !n.lit.bval})
@@ -733,11 +774,7 @@ func extractCompressedPredicates(
 						}
 					}
 					if allStr {
-						needles := make([][]byte, len(n.lits))
-						for i := range n.lits {
-							needles[i] = byteview.Bytes(n.lits[i].sval)
-						}
-						preds = append(preds, CompressedPredicate{Kind: PredBytesIn, Col: ci, BytesIn: needles})
+						preds = append(preds, CompressedPredicate{Kind: PredBytesIn, Col: ci, BytesIn: arenas.appendBytes(n.lits)})
 						return
 					}
 				case columnbatch.TypeInt64, columnbatch.TypeDecimal:
@@ -749,11 +786,7 @@ func extractCompressedPredicates(
 						}
 					}
 					if allInt {
-						needles := make([]int64, len(n.lits))
-						for i := range n.lits {
-							needles[i] = n.lits[i].ival
-						}
-						preds = append(preds, CompressedPredicate{Kind: PredInt64In, Col: ci, I64In: needles})
+						preds = append(preds, CompressedPredicate{Kind: PredInt64In, Col: ci, I64In: arenas.appendI64(n.lits)})
 						return
 					}
 				}
@@ -766,7 +799,7 @@ func extractCompressedPredicates(
 		}
 	}
 	walk(where, nil)
-	return preds, hasUnhandled, alwaysFalse
+	return preds, arenas.bytesIn, arenas.i64In, hasUnhandled, alwaysFalse
 }
 
 // compressedNumber reads a number as an integer if it is one.
