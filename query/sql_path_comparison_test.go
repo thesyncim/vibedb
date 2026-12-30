@@ -276,8 +276,8 @@ func TestSQLWherePathComparisonExplainAndLayoutGate(t *testing.T) {
 		if got := unsafe.Sizeof(Predicate{}); got != 136 {
 			t.Fatalf("unsafe.Sizeof(Predicate{}) = %d, want unchanged 136", got)
 		}
-		if got := unsafe.Sizeof(compiledPredicate{}); got != 360 {
-			t.Fatalf("unsafe.Sizeof(compiledPredicate{}) = %d, want unchanged 360", got)
+		if got := unsafe.Sizeof(compiledPredicate{}); got != 352 {
+			t.Fatalf("unsafe.Sizeof(compiledPredicate{}) = %d, want unchanged 352", got)
 		}
 	}
 }

@@ -432,18 +432,13 @@ func (s *relationSpool) appendOwnedBytesGrowSpan(src []byte, cancel *CancelFlag,
 	return slabID, off, dst, nil
 }
 
-func encodeJSONStringSinglePass(dst []byte, text string) (int, bool) {
-	n, esc, _ := encodeJSONStringEscaped(dst, text, nil)
-	return n, esc
-}
-
 func (s *relationSpool) appendJSONStringGrowSpan(text string, cancel *CancelFlag, frame *statementFrame, resource string, charge *int64) (slabID, off uint32, raw []byte, escaped bool, err error) {
 	if cancel == nil && len(text) <= (relationSpoolMaxSlabBytes-2)/6 && s.activeSlab < len(s.slabs) {
 		worst := len(text)*6 + 2
 		slab := s.slabs[s.activeSlab]
 		if cap(slab)-len(slab) >= worst && (frame == nil || frame.intermediate.limit < 0 || int64(worst) <= frame.intermediate.remaining()) {
 			start := len(slab)
-			written, esc := encodeJSONStringSinglePass(slab[start:start+worst], text)
+			written, esc, _ := encodeJSONStringEscaped(slab[start:start+worst], text, nil)
 			if err := frame.reserveSpoolPayload(resource, charge, s.dataLen, written); err != nil {
 				return spoolSlabNone, 0, nil, false, err
 			}
