@@ -650,7 +650,7 @@ func BenchmarkIsCleanJSONText(b *testing.B) {
 	for _, n := range []int{8, 16, 32, 64, 256} {
 		s := strings.Repeat("a", n)
 		raw := []byte(s)
-		b.Run(fmt.Sprintf("len=%d/LUT", n), func(b *testing.B) {
+		b.Run(fmt.Sprintf("len=%d/isCleanJSONText", n), func(b *testing.B) {
 			for b.Loop() {
 				if !isCleanJSONText(s) {
 					b.Fatal("bad")

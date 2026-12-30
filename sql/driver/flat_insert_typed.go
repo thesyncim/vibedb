@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibeexpr/pginput"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibejson/x/scanner"
 )
 
 const maxInlineFlatInsertFields = 32
@@ -402,41 +403,17 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	plan.ok = true
 }
 
-// jsonPlainUnsafeLUT marks bytes that cannot appear verbatim inside an
-// HTML-safe RFC 8259 JSON string: control chars (< 0x20), non-ASCII (>= 0x80),
-// '"', '\\', '<', '>', and '&'.
-var jsonPlainUnsafeLUT = func() [256]byte {
-	var t [256]byte
-	for b := range 0x20 {
-		t[b] = 1
-	}
-	for b := 0x80; b < 256; b++ {
-		t[b] = 1
-	}
-	t['"'] = 1
-	t['\\'] = 1
-	t['<'] = 1
-	t['>'] = 1
-	t['&'] = 1
-	return t
-}()
-
 // isCleanJSONText reports whether s holds only bytes safe to embed verbatim
 // inside an HTML-safe RFC 8259 JSON string (no escaping or UTF-8 check needed).
 func isCleanJSONText[T string | []byte](s T) bool {
-	i, n := 0, len(s)
-	for i+4 <= n {
-		if jsonPlainUnsafeLUT[s[i]]|jsonPlainUnsafeLUT[s[i+1]]|jsonPlainUnsafeLUT[s[i+2]]|jsonPlainUnsafeLUT[s[i+3]] != 0 {
-			return false
-		}
-		i += 4
+	switch v := any(s).(type) {
+	case string:
+		raw := byteview.Bytes(v)
+		return scanner.IndexHTMLStringSpecial(raw, 0) == len(raw)
+	case []byte:
+		return scanner.IndexHTMLStringSpecial(v, 0) == len(v)
 	}
-	for ; i < n; i++ {
-		if jsonPlainUnsafeLUT[s[i]] != 0 {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 func staticJSONMatchesSchema(raw []byte, types store.SchemaType) bool {
