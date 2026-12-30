@@ -1,9 +1,9 @@
 package storeio
 
 import (
-	"encoding/binary"
 	"os"
-	"slices"
+
+	"github.com/thesyncim/vibecodec/backupimage"
 )
 
 // ImageDelta is a bounded group of physical appends from one database cut.
@@ -24,49 +24,17 @@ func (d *ImageDelta) add(f *os.File, name string, off, size, n uint64) error {
 }
 
 func encodeImageEntryHeader(dst []byte, name string, off, size uint64, length uint32) {
-	dst[0] = byte(len(name))
-	binary.LittleEndian.PutUint64(dst[1:], off)
-	binary.LittleEndian.PutUint64(dst[9:], size)
-	binary.LittleEndian.PutUint32(dst[17:], length)
-	copy(dst[21:], name)
+	backupimage.EncodeEntryHeader(dst, name, off, size, length)
 }
 
 func (d *ImageDelta) reserve(name string, off, size, n uint64) ([]byte, error) {
-	if len(name) > 255 || n == 0 || n > uint64(MaxImageDelta) {
-		return nil, ErrJournalGap
-	}
-	k := 21 + len(name) + int(n)
-	if len(*d)+k > MaxImageDelta {
-		if err := d.compact(); err != nil {
-			return nil, err
-		}
-		if len(*d)+k > MaxImageDelta {
-			if off == 0 && size != 0 {
-				return nil, ErrImageOverflow
-			}
-			return nil, ErrJournalGap
-		}
-	}
-	start := len(*d)
-	*d = slices.Grow(*d, k)[:start+k]
-	b := (*d)[start:]
-	encodeImageEntryHeader(b, name, off, size, uint32(n))
-	return b[21+len(name):], nil
+	b, err := (*backupimage.Delta)(d).Reserve(name, off, size, n, MaxImageDelta, "txn.vtm")
+	return b, mapBackupImageErr(err)
 }
 
 func (d *ImageDelta) Take() (name []byte, off, size uint64, data []byte, err error) {
-	b := *d
-	if len(b) < 21 {
-		return nil, 0, 0, nil, ErrJournalGap
-	}
-	start := 21 + int(b[0])
-	n := binary.LittleEndian.Uint32(b[17:])
-	if n == 0 || uint64(n)+uint64(start) > uint64(len(b)) {
-		return nil, 0, 0, nil, ErrJournalGap
-	}
-	end := start + int(n)
-	*d = b[end:]
-	return b[21:start], binary.LittleEndian.Uint64(b[1:]), binary.LittleEndian.Uint64(b[9:]), b[start:end], nil
+	name, off, size, data, err = (*backupimage.Delta)(d).Take()
+	return name, off, size, data, mapBackupImageErr(err)
 }
 
 type MarkerPosition struct {

@@ -257,7 +257,7 @@ func TestCompactPrimaryScanFastSkipBaseRowAndCachedOrdinals(t *testing.T) {
 			wantBlock := i / compactStreamRestart
 			if cursor.shapeBlock != wantBlock || cursor.row != i+1 {
 				t.Fatalf("after skip %d: shapeBlock=%d row=%d (supported=%v keyArith=%v extSeq=%d maxRow=%d extMask=%#x keyNext=%d lastRow=%d shapes=%d), want %d, %d",
-					i, cursor.shapeBlock, cursor.row, dec.supported, fast.keyArith, fast.extSeqUsed, fast.maxRowBytes, fast.extMask, dec.keyState.next, dec.lastRow, view.shapeCount, wantBlock, i+1)
+					i, cursor.shapeBlock, cursor.row, dec.supported, fast.keyArith, fast.extSeqUsed, fast.maxRowBytes, fast.extMask, dec.keyState.inner.Next(), dec.lastRow, view.shapeCount, wantBlock, i+1)
 			}
 		}
 	}

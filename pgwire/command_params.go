@@ -436,9 +436,9 @@ func parseSetCancelable(
 ) (cmdResult setCommand, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
+		if s.CancelErr != nil {
 			cmdResult = setCommand{}
-			err = s.cancelErr
+			err = s.CancelErr
 		}
 	}()
 	s.word() // SET
@@ -565,9 +565,9 @@ func parseResetCancelable(
 ) (cmdResult setCommand, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
+		if s.CancelErr != nil {
 			cmdResult = setCommand{}
-			err = s.cancelErr
+			err = s.CancelErr
 		}
 	}()
 	s.word() // RESET
@@ -598,9 +598,9 @@ func parseShowCancelable(
 ) (nameResult string, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
+		if s.CancelErr != nil {
 			nameResult = ""
-			err = s.cancelErr
+			err = s.CancelErr
 		}
 	}()
 	s.word() // SHOW
@@ -627,8 +627,8 @@ func parseShowCancelable(
 func parseDiscardCancelable(src string, check func() error) (err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
-			err = s.cancelErr
+		if s.CancelErr != nil {
+			err = s.CancelErr
 		}
 	}()
 	s.word() // DISCARD
@@ -642,10 +642,10 @@ func parseDiscardCancelable(src string, check func() error) (err error) {
 func parseDeallocateCancelable(src string, check func() error) (nameResult string, allResult bool, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
+		if s.CancelErr != nil {
 			nameResult = ""
 			allResult = false
-			err = s.cancelErr
+			err = s.CancelErr
 		}
 	}()
 	s.word() // DEALLOCATE
@@ -653,17 +653,17 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 		s.word()
 	}
 	s.skip()
-	if s.cancelErr != nil {
-		return "", false, s.cancelErr
+	if s.CancelErr != nil {
+		return "", false, s.CancelErr
 	}
-	if s.malformed || s.pos >= len(s.src) {
+	if s.Malformed || s.Pos >= len(s.Src) {
 		return "", false, newError(sqlstateSyntaxError,
 			"DEALLOCATE requires a prepared statement name or ALL")
 	}
-	if s.src[s.pos] == '"' {
+	if s.Src[s.Pos] == '"' {
 		name, ok := s.readDoubleQuoted()
-		if s.cancelErr != nil {
-			return "", false, s.cancelErr
+		if s.CancelErr != nil {
+			return "", false, s.CancelErr
 		}
 		if !ok || len(name) == 0 {
 			return "", false, newError(sqlstateSyntaxError,

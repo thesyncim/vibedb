@@ -133,18 +133,6 @@ func compactPrimaryStampLayout(raw []byte, rows int) (view compactPrimaryStampVi
 	return view, size, true
 }
 
-func openCompactPrimaryStamps(raw []byte, rows int) (compactPrimaryStampView, bool) {
-	view, size, ok := compactPrimaryStampLayout(raw, rows)
-	if !ok || size != len(raw) {
-		return compactPrimaryStampView{}, false
-	}
-	return view, true
-}
-
-func compactPrimaryStampSectionBytes(payload []byte, rows int, stamped bool, end uint64) (int, bool) {
-	return compactprimary.StampSectionBytes(payload, rows, stamped, end)
-}
-
 func (s *compactPrimaryStampView) at(row int) RowStamp {
 	index := row
 	if s.entries != 0 {
@@ -161,21 +149,6 @@ func (s *compactPrimaryStampView) entry(i int) RowStamp {
 		Wall:    s.base.Wall + int64(compactReadBits(s.walls, i*s.wallWidth, s.wallWidth)),
 		Logical: s.base.Logical + int32(compactReadBits(s.logicals, i*s.logicalWidth, s.logicalWidth)),
 	}
-}
-
-func (s *compactPrimaryStampView) validateEntries() bool {
-	if s.entries == 0 {
-		return true
-	}
-	prev := s.entry(0)
-	for i := 1; i < s.entries; i++ {
-		cur := s.entry(i)
-		if compareRowStamps(prev, cur) >= 0 {
-			return false
-		}
-		prev = cur
-	}
-	return true
 }
 
 func appendCompactPrimaryStamps(

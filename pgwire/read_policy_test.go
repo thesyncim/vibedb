@@ -549,8 +549,8 @@ func TestReadPolicyParameterNameScanner(t *testing.T) {
 		{`statement_timeout`, "statement_timeout", ""},
 	} {
 		s := newScanner(test.src, nil)
-		if got := s.parameterName(); got != test.name || s.src[s.pos:] != test.rest {
-			t.Fatalf("%q: name=%q rest=%q, want %q %q", test.src, got, s.src[s.pos:], test.name, test.rest)
+		if got := s.parameterName(); got != test.name || s.Src[s.Pos:] != test.rest {
+			t.Fatalf("%q: name=%q rest=%q, want %q %q", test.src, got, s.Src[s.Pos:], test.name, test.rest)
 		}
 	}
 }

@@ -313,19 +313,19 @@ func validateNotifyPayload(payload string) error {
 // identifiers preserve case and unescape doubled "".
 func (s *scanner) parseChannelIdent() (string, error) {
 	s.skip()
-	if s.cancelErr != nil {
-		return "", s.cancelErr
+	if s.CancelErr != nil {
+		return "", s.CancelErr
 	}
-	if s.malformed {
+	if s.Malformed {
 		return "", newError(sqlstateSyntaxError, "unterminated block comment")
 	}
-	if s.pos >= len(s.src) {
+	if s.Pos >= len(s.Src) {
 		return "", newError(sqlstateSyntaxError, "expected channel name")
 	}
-	if s.src[s.pos] == '"' {
+	if s.Src[s.Pos] == '"' {
 		name, ok := s.readDoubleQuoted()
-		if s.cancelErr != nil {
-			return "", s.cancelErr
+		if s.CancelErr != nil {
+			return "", s.CancelErr
 		}
 		if !ok {
 			return "", newError(sqlstateSyntaxError, "unterminated quoted identifier")
@@ -338,32 +338,32 @@ func (s *scanner) parseChannelIdent() (string, error) {
 		}
 		return name, nil
 	}
-	start := s.pos
-	first := s.src[s.pos]
+	start := s.Pos
+	first := s.Src[s.Pos]
 	if !(first == '_' || (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first >= 0x80) {
 		return "", newError(sqlstateSyntaxError, "expected channel identifier")
 	}
-	s.pos++
-	for s.pos < len(s.src) {
-		if s.canceledAt(s.pos) {
-			return "", s.cancelErr
+	s.Pos++
+	for s.Pos < len(s.Src) {
+		if s.canceledAt(s.Pos) {
+			return "", s.CancelErr
 		}
-		c := s.src[s.pos]
+		c := s.Src[s.Pos]
 		if pgscan.IsWordByte(c) || c == '$' || c >= 0x80 {
-			s.pos++
+			s.Pos++
 			continue
 		}
 		break
 	}
-	raw := s.src[start:s.pos]
+	raw := s.Src[start:s.Pos]
 	return asciiLowerIfUpper(raw), nil
 }
 
 func parseNotifyCmd(src, kw string, allowStar, allowPayload bool, check func() error) (cmd *notifyCommand, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
-			cmd, err = nil, s.cancelErr
+		if s.CancelErr != nil {
+			cmd, err = nil, s.CancelErr
 		}
 	}()
 	if !strings.EqualFold(s.word(), kw) {
@@ -383,8 +383,8 @@ func parseNotifyCmd(src, kw string, allowStar, allowPayload bool, check func() e
 	if allowPayload && s.symbol(',') {
 		p, ok := s.quoted()
 		if !ok {
-			if s.cancelErr != nil {
-				return nil, s.cancelErr
+			if s.CancelErr != nil {
+				return nil, s.CancelErr
 			}
 			return nil, newError(sqlstateSyntaxError, "NOTIFY payload must be a string literal")
 		}
@@ -423,11 +423,11 @@ func parsePGNotifySelectCancelable(
 ) (cmd *pgNotifyCommand, wireParams int, recognized bool, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
+		if s.CancelErr != nil {
 			cmd = nil
 			wireParams = 0
 			recognized = false
-			err = s.cancelErr
+			err = s.CancelErr
 		}
 	}()
 	if !strings.EqualFold(s.word(), "SELECT") {
@@ -491,27 +491,27 @@ func (s *scanner) parsePGNotifyArg(nextPositional *int) (pgNotifyArg, bool, bool
 
 func (s *scanner) parseScalarCallArg(nextPositional *int, allowBool bool) (pgNotifyArg, bool, bool, error) {
 	s.skip()
-	if s.cancelErr != nil {
-		return pgNotifyArg{}, false, false, s.cancelErr
+	if s.CancelErr != nil {
+		return pgNotifyArg{}, false, false, s.CancelErr
 	}
-	if s.pos >= len(s.src) {
+	if s.Pos >= len(s.Src) {
 		return pgNotifyArg{}, false, false, newError(sqlstateSyntaxError, "expected pg_notify argument")
 	}
 	var arg pgNotifyArg
 	var sawDollar, sawQ bool
-	switch s.src[s.pos] {
+	switch s.Src[s.Pos] {
 	case '\'':
 		lit, ok := s.quoted()
 		if !ok {
-			if s.cancelErr != nil {
-				return pgNotifyArg{}, false, false, s.cancelErr
+			if s.CancelErr != nil {
+				return pgNotifyArg{}, false, false, s.CancelErr
 			}
 			return pgNotifyArg{}, false, false, newError(sqlstateSyntaxError, "unterminated string literal in pg_notify")
 		}
 		arg = pgNotifyArg{literal: lit}
 	case '$':
-		s.pos++
-		if s.pos >= len(s.src) || s.src[s.pos] < '0' || s.src[s.pos] > '9' {
+		s.Pos++
+		if s.Pos >= len(s.Src) || s.Src[s.Pos] < '0' || s.Src[s.Pos] > '9' {
 			return pgNotifyArg{}, false, false, newError(sqlstateSyntaxError, "invalid parameter reference in pg_notify")
 		}
 		num, ok := s.number()
@@ -521,7 +521,7 @@ func (s *scanner) parseScalarCallArg(nextPositional *int, allowBool bool) (pgNot
 		}
 		arg, sawDollar = pgNotifyArg{isParam: true, param: idx}, true
 	case '?':
-		s.pos++
+		s.Pos++
 		*nextPositional++
 		arg, sawQ = pgNotifyArg{isParam: true, param: *nextPositional}, true
 	default:
@@ -547,17 +547,17 @@ func (s *scanner) parseScalarCallArg(nextPositional *int, allowBool bool) (pgNot
 // such as ::text, ::varchar, ::character varying, ::bpchar, or ::name.
 func (s *scanner) skipOptionalPGNotifyCast() error {
 	s.skip()
-	if s.cancelErr != nil {
-		return s.cancelErr
+	if s.CancelErr != nil {
+		return s.CancelErr
 	}
-	if s.pos+1 >= len(s.src) || s.src[s.pos] != ':' || s.src[s.pos+1] != ':' {
+	if s.Pos+1 >= len(s.Src) || s.Src[s.Pos] != ':' || s.Src[s.Pos+1] != ':' {
 		return nil
 	}
-	s.pos += 2
+	s.Pos += 2
 	typ := s.word()
 	if typ == "" {
-		if s.cancelErr != nil {
-			return s.cancelErr
+		if s.CancelErr != nil {
+			return s.CancelErr
 		}
 		return newError(sqlstateSyntaxError, "expected type name after :: in pg_notify")
 	}
@@ -565,11 +565,11 @@ func (s *scanner) skipOptionalPGNotifyCast() error {
 		typ = s.word()
 	}
 	if strings.EqualFold(typ, "character") {
-		saved := s.pos
+		saved := s.Pos
 		if strings.EqualFold(s.word(), "varying") {
 			typ = "varchar"
 		} else {
-			s.pos = saved
+			s.Pos = saved
 		}
 	}
 	switch {

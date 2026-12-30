@@ -14,21 +14,6 @@ func recoveryBatchEntryWellFormed(kind uint16, value []byte) bool {
 	return vjw1.BatchEntryWellFormed(kind, value)
 }
 
-func checkedRecoveryBatchBodyAdd(body, keyLen, valueLen uint64) (uint64, bool) {
-	const wireLimit = uint64(^uint32(0))
-	if keyLen == 0 || keyLen > wireLimit || valueLen > wireLimit {
-		return 0, false
-	}
-	next, ok := checkedSizeAdd(body, RecoveryBatchEntryHeaderSize, wireLimit)
-	if ok {
-		next, ok = checkedSizeAdd(next, keyLen, wireLimit)
-	}
-	if ok {
-		next, ok = checkedSizeAdd(next, valueLen, wireLimit)
-	}
-	return next, ok
-}
-
 // RecoveryBatchPlan is an opaque, allocation-free sizing result for one batch
 // record, backed by github.com/thesyncim/vibecodec/vjw1.BatchPlan.
 type RecoveryBatchPlan struct {
@@ -39,14 +24,6 @@ type RecoveryBatchPlan struct {
 
 // PaddedSize returns the exact sector-padded bytes the prepared batch consumes.
 func (p RecoveryBatchPlan) PaddedSize() int { return p.padded }
-
-func prepareRecoveryBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
-	return prepareRecoveryBatchForKind(recoveryRecordKindBatch, sectorSize, entries)
-}
-
-func prepareRecoveryDeltaBatch(sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
-	return prepareRecoveryBatchForKind(recoveryRecordKindDeltaBatch, sectorSize, entries)
-}
 
 func prepareRecoveryBatchForKind(recordKind uint16, sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
 	inner, ok := vjw1.PrepareBatchForKind(recordKind, sectorSize, entries)

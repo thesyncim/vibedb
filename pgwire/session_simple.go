@@ -216,8 +216,8 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			catalogSQL = true
 			scan := newScanner(text, s.cancelCheck)
 			word := scan.word()
-			if scan.cancelErr != nil {
-				return false, scan.cancelErr
+			if scan.CancelErr != nil {
+				return false, scan.CancelErr
 			}
 			if isCatalogDDLWord(word) && !isTempTableDDLText(text) {
 				ddl = true

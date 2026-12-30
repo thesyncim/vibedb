@@ -101,13 +101,6 @@ func compactStreamEncodingFromCodec(e compactstream.Encoding) compactStreamEncod
 	}
 }
 
-func (e compactStreamEncoding) encodedBytes() int {
-	if e.stored != nil {
-		return e.stored.encoded
-	}
-	return e.toCodec().EncodedBytes()
-}
-
 func (e compactStreamEncoding) appendBinary(dst []byte) ([]byte, error) {
 	if e.stored != nil {
 		return e.stored.appendBinary(dst), nil
@@ -259,9 +252,6 @@ func (v compactStreamView) countSpellingEqual(needle, scratch []byte) (int, []by
 }
 func (v compactStreamView) restartInteger(prefix, row int) (int64, bool) {
 	return v.toCodec().RestartInteger(prefix, row)
-}
-func (v compactStreamView) prefixInteger(row int) (int64, bool) {
-	return v.toCodec().PrefixInteger(row)
 }
 func (v compactStreamView) rankAffineIsNumber() bool { return v.toCodec().RankAffineIsNumber() }
 func (v compactStreamView) rankAffineInteger(rank int) (int64, bool) {
@@ -503,15 +493,8 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	}
 	return enc
 }
-func (s *compactStreamScratch) encodeAlphabet(slot int, values [][]byte, limit int) (compactStreamEncoding, bool) {
-	enc, ok := s.syncInner().EncodeAlphabet(slot, values, limit)
-	return compactStreamEncodingFromCodec(enc), ok
-}
 func (s *compactStreamScratch) encodeDate(slot int, values []int32) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDate(slot, values))
-}
-func (s *compactStreamScratch) encodeDelta(slot int, values []int64) compactStreamEncoding {
-	return compactStreamEncodingFromCodec(s.syncInner().EncodeDelta(slot, values))
 }
 func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDeltaPack(slot, values))
@@ -534,7 +517,6 @@ func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit
 }
 
 func compactCommonPrefix(a, b []byte) int           { return compactstream.CompactCommonPrefix(a, b) }
-func compactDecimalDigits(value uint64) int         { return compactstream.CompactDecimalDigits(value) }
 func compactPutBits(dst []byte, b, w int, v uint64) { compactstream.CompactPutBits(dst, b, w, v) }
 func compactReadBits(data []byte, b, w int) uint64  { return compactstream.ReadBits(data, b, w) }
 func readCompactUvarint(src []byte) (uint64, int, bool) {
@@ -552,6 +534,53 @@ func isVCCIntBaseKind(kind uint8) bool               { return compactstream.IsVC
 func vccCrossDeltaPackedBytes(rows int, bw uint8) int {
 	return compactstream.VCCPackedBytes(rows, bw)
 }
+func compactSpreadAlphabet5(packed uint64) uint64 {
+	return compactstream.SpreadAlphabet5(packed)
+}
+
 func compactScanAlphabetSIMD(dst, data []byte, bit, width, cardinality int, base byte) (int, bool) {
 	return compactstream.ScanAlphabetSIMD(dst, data, bit, width, cardinality, base)
+}
+
+type compactStreamSequentialState struct {
+	inner compactstream.SeqState
+}
+
+func newCompactSeqState(next int) compactStreamSequentialState {
+	var s compactStreamSequentialState
+	s.inner.SetNext(next)
+	return s
+}
+
+func (s *compactStreamSequentialState) appendArithmeticPrefixKey(dst []byte, v *compactStreamView, row int) ([]byte, bool) {
+	cv := v.toCodec()
+	return s.inner.AppendArithmeticPrefixKey(dst, &cv, row)
+}
+func (s *compactStreamSequentialState) appendDictionary(dst []byte, v *compactStreamView, row int, bounds []uint16) ([]byte, bool) {
+	cv := v.toCodec()
+	return s.inner.AppendDictionary(dst, &cv, row, bounds)
+}
+func (s *compactStreamSequentialState) appendFrontKey(dst []byte, v *compactStreamView, row int, previous []byte) ([]byte, bool) {
+	cv := v.toCodec()
+	return s.inner.AppendFrontKey(dst, &cv, row, previous)
+}
+func (s *compactStreamSequentialState) appendValue(dst []byte, v *compactStreamView, row int) ([]byte, bool) {
+	cv := v.toCodec()
+	return s.inner.AppendValue(dst, &cv, row)
+}
+func (s *compactStreamSequentialState) appendRankAffine(dst []byte, v *compactStreamView, row int) ([]byte, bool) {
+	cv := v.toCodec()
+	return s.inner.AppendRankAffine(dst, &cv, row)
+}
+func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStreamView, row int) ([]byte, bool) {
+	cv := v.toCodec()
+	return s.inner.AppendAlphabet(dst, &cv, row)
+}
+func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
+	cv := v.toCodec()
+	s.inner.Seek(&cv, row)
+}
+func (s *compactStreamSequentialState) skipAlphabet(v *compactStreamView, row int) bool {
+	cv := v.toCodec()
+	return s.inner.SkipAlphabet(&cv, row)
 }

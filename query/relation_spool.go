@@ -131,30 +131,6 @@ func (s *relationSpool) dataBytes() int {
 	return s.dataLen
 }
 
-func (s *relationSpool) dataCapacity() int {
-	if s == nil {
-		return 0
-	}
-	return s.dataCap
-}
-
-func (s *relationSpool) firstDataBytePtr() *byte {
-	if s == nil {
-		return nil
-	}
-	for i := range s.slabs {
-		if len(s.slabs[i]) != 0 {
-			return &s.slabs[i][0]
-		}
-	}
-	for i := range s.largeSlabs {
-		if len(s.largeSlabs[i]) != 0 {
-			return &s.largeSlabs[i][0]
-		}
-	}
-	return nil
-}
-
 func (s *relationSpool) resetSlabs() {
 	for i := range s.slabs {
 		s.slabs[i] = s.slabs[i][:0]
@@ -368,11 +344,6 @@ func (frame *statementFrame) reserveSpoolPayload(resource string, charge *int64,
 		return fmt.Errorf("query: relation spool payload exceeds address space")
 	}
 	return frame.reserveSpoolBytes(resource, charge, int64(additional))
-}
-
-func relationCellOwnedBytes(cell Cell) int {
-	bytes, _ := relationCellOwnedBytesCancelable(cell, nil)
-	return bytes
 }
 
 func relationCellOwnedBytesCancelable(cell Cell, cancel *CancelFlag) (int, error) {

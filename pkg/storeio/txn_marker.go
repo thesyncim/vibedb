@@ -155,25 +155,6 @@ func TxnDecisionRecordPaddedSize(targetCount int) (int, bool) {
 	return txnmarker.TxnDecisionRecordPaddedSize(targetCount)
 }
 
-func checkedTxnDecisionPaddedSize(targetCount int) (int, bool) {
-	return txnmarker.CheckedDecisionPaddedSize(targetCount)
-}
-
-func encodeTxnDecisionRecord(dst []byte, sequence, txnID uint64, targets []TxnTableRef) (int, error) {
-	n, err := txnmarker.EncodeDecisionRecord(dst, sequence, txnID, targets)
-	return n, mapTxnMarkerErr(err)
-}
-
-func encodeTxnRetirementRecord(dst []byte, sequence uint64, storeID [16]byte) (int, error) {
-	n, err := txnmarker.EncodeRetirementRecord(dst, sequence, storeID)
-	return n, mapTxnMarkerErr(err)
-}
-
-func decodeTxnMarkerRecord(src []byte, expectedSequence uint64) (txnMarkerRecord, int, error) {
-	r, n, err := txnmarker.DecodeRecord(src, expectedSequence)
-	return r, n, mapTxnMarkerErr(err)
-}
-
 func decodeTxnMarkerInto(src []byte, expectedSequence uint64, scratch []TxnTableRef) (txnMarkerRecord, int, error) {
 	r, n, err := txnmarker.DecodeRecordInto(src, expectedSequence, scratch)
 	return r, n, mapTxnMarkerErr(err)

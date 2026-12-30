@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"math"
 
-	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -137,10 +136,6 @@ func (s *relationSpool) scalarOf(c spoolCell) scalar {
 
 func (s *relationSpool) scalarAt(col, row int) scalar {
 	return s.colOwner(col).scalarOf(s.columns[col].cells[row])
-}
-
-func (s *relationSpool) rawAt(col, row int) []byte {
-	return s.colOwner(col).rawOf(s.columns[col].cells[row])
 }
 
 func (s *relationSpool) kindAt(col, row int) scalarKind {
@@ -326,62 +321,6 @@ func (s *relationSpool) stringBytesOf(c spoolCell) []byte {
 		return s.sliceAt(sp.slabID, sp.off, sp.length)
 	}
 	return nil
-}
-
-func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolCell) int {
-	if (lc.flags|rc.flags)&spoolFlagExternal != 0 {
-		return compareScalar(lo.scalarOf(lc), ro.scalarOf(rc))
-	}
-	lk, rk := lc.kind(), rc.kind()
-	if lk != rk {
-		return cmp.Compare(lk, rk)
-	}
-	switch lk {
-	case kindNull:
-		return 0
-	case kindBool:
-		lb, rb := lc.bval(), rc.bval()
-		if lb == rb {
-			return 0
-		}
-		if !lb {
-			return -1
-		}
-		return 1
-	case kindNumber:
-		const numFast = spoolFlagIsInt | spoolFlagCompactDec
-		lf, rf := lc.flags&numFast, rc.flags&numFast
-		if lf != 0 && rf != 0 {
-			if lf == rf && (lf == spoolFlagIsInt || (lc.ival&0x0f) == (rc.ival&0x0f)) {
-				return cmp.Compare(lc.ival, rc.ival)
-			}
-			var lm, rm int64
-			var ls, rs int
-			if lf&spoolFlagIsInt != 0 {
-				lm, ls = lc.ival, 0
-			} else {
-				lm, ls = lc.ival>>4, int(lc.ival&0x0f)
-			}
-			if rf&spoolFlagIsInt != 0 {
-				rm, rs = rc.ival, 0
-			} else {
-				rm, rs = rc.ival>>4, int(rc.ival&0x0f)
-			}
-			if c, ok := compareScaledInt64(lm, ls, rm, rs); ok {
-				return c
-			}
-		}
-		ls := lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen)
-		rs := ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen)
-		if bytes.Equal(ls, rs) {
-			return 0
-		}
-		return filterterm.CompareValidatedJSONNumbers(ls, rs)
-	case kindString:
-		return bytes.Compare(lo.stringBytesOf(lc), ro.stringBytesOf(rc))
-	default:
-		return bytes.Compare(lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen), ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen))
-	}
 }
 
 // ownedBytesOf returns the exact planned byte payload required to copy c into

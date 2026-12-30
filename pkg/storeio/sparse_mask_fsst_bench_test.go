@@ -71,9 +71,9 @@ func TestTrainFSSTIntoBitExactAndPackedDeltaParity(t *testing.T) {
 			if row%compactStreamRestart != 0 {
 				wantSeek, _ = v.packedDeltaIntegerAt(row-1, 0)
 			}
-			if !okA || !okB || a != b || st.next != row || (row%compactStreamRestart != 0 && st.value != wantSeek) {
+			if !okA || !okB || a != b || st.inner.Next() != row || (row%compactStreamRestart != 0 && st.inner.Value() != wantSeek) {
 				t.Fatalf("width=%d row=%d mismatch: packed=(%d,%v) vcc=(%d,%v) seek=(next=%d,val=%d)",
-					width, row, a, okA, b, okB, st.next, st.value)
+					width, row, a, okA, b, okB, st.inner.Next(), st.inner.Value())
 			}
 		}
 	}
@@ -193,7 +193,7 @@ func BenchmarkRW1BSparseMaskAndFSST(b *testing.B) {
 			for i := range b.N {
 				st.seek(&v, (i*37)&255)
 			}
-			_ = st.value
+			_ = st.inner.Value()
 		})
 	}
 	jsonRows, textRows := makeBenchFSSTSamples()

@@ -122,13 +122,6 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 	return structural.EncodeStructuralStringsInto(dst, rows, &scratch.inner)
 }
 
-func encodeStructuralBestInto(dst []byte, rows [][]byte, limit int, scratch *StructuralScratch) ([]byte, StructuralKind) {
-	if scratch == nil {
-		return structural.EncodeBestInto(dst, rows, limit, nil)
-	}
-	return structural.EncodeBestInto(dst, rows, limit, &scratch.inner)
-}
-
 func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
 	c := new(StructuralColumn)
 	if err := DecodeStructuralColumnInto(c, src); err != nil {
@@ -231,10 +224,6 @@ func (c *StructuralColumn) resetMetadata() {
 	c.alp = ALPView{}
 }
 
-func (c *StructuralColumn) rowLen(row int) (int, bool) {
-	return c.inner.RowLen(row)
-}
-
 func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 	out, err := c.inner.DecodeRow(dst, row)
 	return out, mapStructuralErr(err)
@@ -252,14 +241,6 @@ func (c *StructuralColumn) DecodeAllInto(dst []byte, out [][]byte, scratch *Stru
 	}
 	b, rows, err := c.inner.DecodeAllInto(dst, out, stSc)
 	return b, rows, mapStructuralErr(err)
-}
-
-func appendStructuralHeader(dst []byte, kind StructuralKind, rows int) []byte {
-	return structural.AppendHeader(dst, kind, rows)
-}
-
-func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
-	return structural.TryEncodeALP(dst, rows, sc)
 }
 
 // rawOffsetIndex encodes per-row byte lengths using 16-row uint32 checkpoints

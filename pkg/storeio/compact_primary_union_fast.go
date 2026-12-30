@@ -371,32 +371,9 @@ func buildDirectUnionStripePayload(
 	binary.LittleEndian.PutUint32(payload[12:], uint32(len(payload)-keyStart))
 
 	slotStart := len(payload)
-	if count <= CommonPrimaryLeafWideSlots {
-		writeSlots := false
-		for row := range count {
-			if records[row].Slot != 0 {
-				for r := range count {
-					if records[r].Slot != uint8(r) {
-						writeSlots = true
-						break
-					}
-				}
-				break
-			}
-		}
-		if writeSlots {
-			var used [4]uint64
-			for row := range count {
-				slot := records[row].Slot
-				bit := uint64(1) << uint(slot&63)
-				if used[slot>>6]&bit != 0 {
-					u.payload = payload
-					return nil, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
-				}
-				used[slot>>6] |= bit
-				payload = append(payload, slot)
-			}
-		}
+	if payload, err = appendUnionSlots(payload, count, func(r int) uint8 { return records[r].Slot }); err != nil {
+		u.payload = payload
+		return nil, err
 	}
 	binary.LittleEndian.PutUint32(payload[16:], shapeCodeBytes)
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))

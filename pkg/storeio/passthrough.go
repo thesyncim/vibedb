@@ -893,7 +893,7 @@ func (r *RawStreamView) DecodeAlphabetAll(dst []byte, ends []uint32) ([]byte, []
 	if n == 0 {
 		return dst, ends, true
 	}
-	state := compactStreamSequentialState{next: -1}
+	state := newCompactSeqState(-1)
 	for i := range n {
 		var ok bool
 		dst, ok = state.appendAlphabet(dst, &r.view, i)

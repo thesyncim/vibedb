@@ -130,6 +130,114 @@ func (u *compactPrimaryUnionScratch) collectEligibleDocs(
 	return len(u.unionDocs) >= 2 && eligibleShapes >= 2
 }
 
+func (u *compactPrimaryUnionScratch) prepareUnionRemap(
+	rowCount, shapeCount int,
+	hasOverflow bool,
+	builder *UnifiedPrimaryLeafBuilder,
+) (unionOutShape, outShapeCount, shapeWidth, shapeCodeBytes, restarts, rankBytes int) {
+	u.shapeRemap = slices.Grow(u.shapeRemap[:0], shapeCount)[:shapeCount]
+	unionOutShape = -1
+	for s := range shapeCount {
+		if u.eligible[s] {
+			if unionOutShape < 0 {
+				unionOutShape = outShapeCount
+				outShapeCount++
+			}
+			u.shapeRemap[s] = int32(unionOutShape)
+		} else {
+			u.shapeRemap[s] = int32(outShapeCount)
+			outShapeCount++
+		}
+	}
+	shapeWidth = compactShapeWidth(outShapeCount, hasOverflow)
+	shapeCodeBytes = packedBytes(rowCount, shapeWidth)
+	restarts = (rowCount + compactStreamRestart - 1) / compactStreamRestart
+	rankBytes = restarts * outShapeCount * 2
+	u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes = packShapeCodesAndOrder(
+		u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes,
+		rowCount, outShapeCount, shapeWidth,
+		func(row int) int {
+			if s := int(builder.planner.Rows[row].Shape); s >= 0 {
+				return int(u.shapeRemap[s])
+			}
+			return -1
+		},
+	)
+	return
+}
+
+func appendUnionShapeSection(
+	payload []byte,
+	u *compactPrimaryUnionScratch,
+	scratch *compactPrimaryBuildScratch,
+	rowCount, shapeCount, outShapeCount, unionOutShape, maxBytes int,
+	builder *UnifiedPrimaryLeafBuilder,
+	dict *TableDict,
+) (out []byte, hasStructural, hasTableDict, ok bool, err error) {
+	for outIdx := range outShapeCount {
+		if outIdx == unionOutShape {
+			var unionFlags uint8
+			payload, unionFlags, err = u.core.EncodeUnionObjects(payload, u.unionDocs, dict.rawTableDict())
+			if err != nil {
+				u.payload = payload
+				if errors.Is(err, compactprimary.ErrInvalidWrite) ||
+					errors.Is(err, compactprimary.ErrFull) ||
+					errors.Is(err, compactstream.ErrFull) {
+					return payload, false, false, false, nil
+				}
+				return payload, false, false, false, err
+			}
+			hasStructural = hasStructural || unionFlags&compactprimary.FlagHasStructural != 0
+			hasTableDict = hasTableDict || unionFlags&compactprimary.FlagHasTableDict != 0
+			if maxBytes > 0 && len(payload) >= maxBytes {
+				u.payload = payload
+				return payload, false, false, false, nil
+			}
+			binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+outIdx*4:], uint32(len(payload)-0))
+			continue
+		}
+		srcShape := -1
+		for s := range shapeCount {
+			if !u.eligible[s] && int(u.shapeRemap[s]) == outIdx {
+				srcShape = s
+				break
+			}
+		}
+		if srcShape < 0 {
+			u.payload = payload
+			return payload, false, false, false, fmt.Errorf("%w: union remap source", ErrInvalidWrite)
+		}
+		shapeStart := uint16(0)
+		if outIdx != 0 {
+			shapeStart = u.shapeEnds[outIdx-1]
+		}
+		shapeRows := u.shapeOrder[shapeStart:u.shapeEnds[outIdx]]
+		entryStart := len(payload)
+		payload = appendZeroBytes(payload, compactPrimaryShapeHeader)
+		plan := &builder.planner.Shapes[srcShape]
+		binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
+		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.Holes))
+		templateStart := len(payload)
+		payload = appendCompactPrimaryTemplate(payload, builder, plan)
+		payload = maybeCompactDictTemplate(payload, entryStart, templateStart, compactShapeDictTpl, dict, &hasTableDict)
+		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-templateStart))
+		streamsStart := len(payload)
+		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
+		for hole := range plan.Holes {
+			fillShapeHoleValues(scratch.streamValues, builder, shapeRows, hole)
+			var streamOK bool
+			payload, streamOK, err = appendEncodedUnionStream(payload, scratch.stream.encodeShape(scratch.streamValues, shapeRows, rowCount), &hasStructural, &hasTableDict)
+			if err != nil || !streamOK {
+				u.payload = payload
+				return payload, false, false, false, err
+			}
+		}
+		binary.LittleEndian.PutUint32(payload[entryStart+12:], uint32(len(payload)-streamsStart))
+		binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+outIdx*4:], uint32(len(payload)))
+	}
+	return payload, hasStructural, hasTableDict, true, nil
+}
+
 // buildUnionFirstStripePayload encodes a sparse multi-shape leaf directly via
 // the union object encoder, skipping the throwaway standard-shape encode when
 // bulk ingest has already observed union encoding winning. Returns used=false
@@ -149,44 +257,14 @@ func buildUnionFirstStripePayload(
 	if !u.collectEligibleDocs(rowCount, shapeCount, builder) {
 		return nil, false, nil
 	}
-
-	u.shapeRemap = slices.Grow(u.shapeRemap[:0], shapeCount)[:shapeCount]
-	unionOutShape := -1
-	outShapeCount := 0
-	for s := range shapeCount {
-		if u.eligible[s] {
-			if unionOutShape < 0 {
-				unionOutShape = outShapeCount
-				outShapeCount++
-			}
-			u.shapeRemap[s] = int32(unionOutShape)
-		} else {
-			u.shapeRemap[s] = int32(outShapeCount)
-			outShapeCount++
-		}
-	}
-
-	shapeWidth := compactShapeWidth(outShapeCount, hasOverflow)
-	shapeCodeBytes := packedBytes(rowCount, shapeWidth)
-	restarts := (rowCount + compactStreamRestart - 1) / compactStreamRestart
-	rankBytes := restarts * outShapeCount * 2
-	u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes = packShapeCodesAndOrder(
-		u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes,
-		rowCount, outShapeCount, shapeWidth,
-		func(row int) int {
-			if s := int(builder.planner.Rows[row].Shape); s >= 0 {
-				return int(u.shapeRemap[s])
-			}
-			return -1
-		},
-	)
+	unionOutShape, outShapeCount, shapeWidth, shapeCodeBytes, restarts, rankBytes :=
+		u.prepareUnionRemap(rowCount, shapeCount, hasOverflow, builder)
 
 	scratch.streamValues = slices.Grow(scratch.streamValues[:0], rowCount)[:rowCount]
 	keys := scratch.streamValues
 	for row := range rowCount {
 		keys[row] = builder.keyAt(row)
 	}
-
 	headerBytes := compactPrimaryHeaderBytes + 4*outShapeCount
 	u.payload = slices.Grow(u.payload[:0], headerBytes)[:headerBytes]
 	clear(u.payload)
@@ -212,32 +290,9 @@ func buildUnionFirstStripePayload(
 	binary.LittleEndian.PutUint32(payload[12:], uint32(len(payload)-keyStart))
 
 	slotStart := len(payload)
-	if rowCount <= CommonPrimaryLeafWideSlots {
-		writeSlots := false
-		for row := range rowCount {
-			if builder.slotAt(row) != 0 {
-				for r := range rowCount {
-					if builder.slotAt(r) != uint8(r) {
-						writeSlots = true
-						break
-					}
-				}
-				break
-			}
-		}
-		if writeSlots {
-			var used [4]uint64
-			for row := range rowCount {
-				slot := builder.slotAt(row)
-				bit := uint64(1) << uint(slot&63)
-				if used[slot>>6]&bit != 0 {
-					u.payload = payload
-					return nil, false, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
-				}
-				used[slot>>6] |= bit
-				payload = append(payload, slot)
-			}
-		}
+	if payload, err = appendUnionSlots(payload, rowCount, builder.slotAt); err != nil {
+		u.payload = payload
+		return nil, false, err
 	}
 	binary.LittleEndian.PutUint32(payload[16:], uint32(shapeCodeBytes))
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))
@@ -264,64 +319,16 @@ func buildUnionFirstStripePayload(
 	payload = appendShapeRankTable(payload, u.counts, u.shapeCodes, rowCount, outShapeCount, shapeWidth, restarts)
 
 	shapeDataStart := len(payload)
-	hasStructural := false
-	hasTableDict := false
-	for out := range outShapeCount {
-		if out == unionOutShape {
-			var unionFlags uint8
-			payload, unionFlags, err = u.core.EncodeUnionObjects(payload, u.unionDocs, dict.rawTableDict())
-			if err != nil {
-				u.payload = payload
-				if errors.Is(err, compactprimary.ErrInvalidWrite) ||
-					errors.Is(err, compactprimary.ErrFull) ||
-					errors.Is(err, compactstream.ErrFull) {
-					return nil, false, nil
-				}
-				return nil, false, err
-			}
-			hasStructural = hasStructural || unionFlags&compactprimary.FlagHasStructural != 0
-			hasTableDict = hasTableDict || unionFlags&compactprimary.FlagHasTableDict != 0
-			binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+out*4:], uint32(len(payload)-shapeDataStart))
-			continue
-		}
-		srcShape := -1
-		for s := range shapeCount {
-			if !u.eligible[s] && int(u.shapeRemap[s]) == out {
-				srcShape = s
-				break
-			}
-		}
-		if srcShape < 0 {
-			u.payload = payload
-			return nil, false, fmt.Errorf("%w: union remap source", ErrInvalidWrite)
-		}
-		shapeStart := uint16(0)
-		if out != 0 {
-			shapeStart = u.shapeEnds[out-1]
-		}
-		shapeRows := u.shapeOrder[shapeStart:u.shapeEnds[out]]
-		entryStart := len(payload)
-		payload = appendZeroBytes(payload, compactPrimaryShapeHeader)
-		plan := &builder.planner.Shapes[srcShape]
-		binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
-		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.Holes))
-		templateStart := len(payload)
-		payload = appendCompactPrimaryTemplate(payload, builder, plan)
-		payload = maybeCompactDictTemplate(payload, entryStart, templateStart, compactShapeDictTpl, dict, &hasTableDict)
-		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-templateStart))
-		streamsStart := len(payload)
-		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
-		for hole := range plan.Holes {
-			fillShapeHoleValues(scratch.streamValues, builder, shapeRows, hole)
-			var ok bool
-			payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encodeShape(scratch.streamValues, shapeRows, rowCount), &hasStructural, &hasTableDict)
-			if err != nil || !ok {
-				u.payload = payload
-				return nil, false, err
-			}
-		}
-		binary.LittleEndian.PutUint32(payload[entryStart+12:], uint32(len(payload)-streamsStart))
-		binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+out*4:], uint32(len(payload)-shapeDataStart))
+	var hasStructural, hasTableDict, ok bool
+	payload, hasStructural, hasTableDict, ok, err = appendUnionShapeSection(
+		payload, u, scratch, rowCount, shapeCount, outShapeCount, unionOutShape, 0, builder, dict,
+	)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	for outIdx := range outShapeCount {
+		at := compactPrimaryHeaderBytes + outIdx*4
+		binary.LittleEndian.PutUint32(payload[at:], binary.LittleEndian.Uint32(payload[at:])-uint32(shapeDataStart))
 	}
 	binary.LittleEndian.PutUint32(payload[24:], uint32(len(payload)-shapeDataStart))
 	summaryStart := len(payload)
@@ -370,37 +377,8 @@ func tryBuildUnionStripePayload(
 	if !u.collectEligibleDocs(rowCount, shapeCount, builder) {
 		return standardPayload, false, nil
 	}
-
-	u.shapeRemap = slices.Grow(u.shapeRemap[:0], shapeCount)[:shapeCount]
-	unionOutShape := -1
-	outShapeCount := 0
-	for s := range shapeCount {
-		if u.eligible[s] {
-			if unionOutShape < 0 {
-				unionOutShape = outShapeCount
-				outShapeCount++
-			}
-			u.shapeRemap[s] = int32(unionOutShape)
-		} else {
-			u.shapeRemap[s] = int32(outShapeCount)
-			outShapeCount++
-		}
-	}
-
-	shapeWidth := compactShapeWidth(outShapeCount, hasOverflow)
-	shapeCodeBytes := packedBytes(rowCount, shapeWidth)
-	restarts := (rowCount + compactStreamRestart - 1) / compactStreamRestart
-	rankBytes := restarts * outShapeCount * 2
-	u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes = packShapeCodesAndOrder(
-		u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes,
-		rowCount, outShapeCount, shapeWidth,
-		func(row int) int {
-			if s := int(builder.planner.Rows[row].Shape); s >= 0 {
-				return int(u.shapeRemap[s])
-			}
-			return -1
-		},
-	)
+	unionOutShape, outShapeCount, shapeWidth, shapeCodeBytes, restarts, rankBytes :=
+		u.prepareUnionRemap(rowCount, shapeCount, hasOverflow, builder)
 
 	stdHeaderSize := compactPrimaryHeaderBytes + 4*stdShapeCount
 	stdKeyBytes := int(binary.LittleEndian.Uint32(standardPayload[12:]))
@@ -442,69 +420,17 @@ func tryBuildUnionStripePayload(
 	payload = appendShapeRankTable(payload, u.counts, u.shapeCodes, rowCount, outShapeCount, shapeWidth, restarts)
 
 	shapeDataStart := len(payload)
-	hasStructural := false
-	hasTableDict := false
-	for out := range outShapeCount {
-		if out == unionOutShape {
-			var unionFlags uint8
-			var err error
-			payload, unionFlags, err = u.core.EncodeUnionObjects(payload, u.unionDocs, dict.rawTableDict())
-			if err != nil {
-				u.payload = payload
-				if errors.Is(err, compactprimary.ErrInvalidWrite) ||
-					errors.Is(err, compactprimary.ErrFull) ||
-					errors.Is(err, compactstream.ErrFull) {
-					return standardPayload, false, nil
-				}
-				return standardPayload, false, err
-			}
-			hasStructural = hasStructural || unionFlags&compactprimary.FlagHasStructural != 0
-			hasTableDict = hasTableDict || unionFlags&compactprimary.FlagHasTableDict != 0
-			if len(payload)+len(stdTail) >= len(standardPayload) {
-				u.payload = payload
-				return standardPayload, false, nil
-			}
-			binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+out*4:], uint32(len(payload)-shapeDataStart))
-			continue
-		}
-		srcShape := -1
-		for s := range shapeCount {
-			if !u.eligible[s] && int(u.shapeRemap[s]) == out {
-				srcShape = s
-				break
-			}
-		}
-		if srcShape < 0 {
-			return standardPayload, false, fmt.Errorf("%w: union remap source", ErrInvalidWrite)
-		}
-		shapeStart := uint16(0)
-		if out != 0 {
-			shapeStart = u.shapeEnds[out-1]
-		}
-		shapeRows := u.shapeOrder[shapeStart:u.shapeEnds[out]]
-		entryStart := len(payload)
-		payload = appendZeroBytes(payload, compactPrimaryShapeHeader)
-		plan := &builder.planner.Shapes[srcShape]
-		binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
-		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.Holes))
-		templateStart := len(payload)
-		payload = appendCompactPrimaryTemplate(payload, builder, plan)
-		payload = maybeCompactDictTemplate(payload, entryStart, templateStart, compactShapeDictTpl, dict, &hasTableDict)
-		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-templateStart))
-		streamsStart := len(payload)
-		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
-		for hole := range plan.Holes {
-			fillShapeHoleValues(scratch.streamValues, builder, shapeRows, hole)
-			var ok bool
-			var err error
-			payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encodeShape(scratch.streamValues, shapeRows, rowCount), &hasStructural, &hasTableDict)
-			if err != nil || !ok {
-				u.payload = payload
-				return standardPayload, false, err
-			}
-		}
-		binary.LittleEndian.PutUint32(payload[entryStart+12:], uint32(len(payload)-streamsStart))
-		binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+out*4:], uint32(len(payload)-shapeDataStart))
+	var hasStructural, hasTableDict, ok bool
+	var err error
+	payload, hasStructural, hasTableDict, ok, err = appendUnionShapeSection(
+		payload, u, scratch, rowCount, shapeCount, outShapeCount, unionOutShape, len(standardPayload)-len(stdTail), builder, dict,
+	)
+	if err != nil || !ok {
+		return standardPayload, false, err
+	}
+	for outIdx := range outShapeCount {
+		at := compactPrimaryHeaderBytes + outIdx*4
+		binary.LittleEndian.PutUint32(payload[at:], binary.LittleEndian.Uint32(payload[at:])-uint32(shapeDataStart))
 	}
 	if hasStructural {
 		payload[11] |= compactPrimaryHasStructural
@@ -519,4 +445,36 @@ func tryBuildUnionStripePayload(
 		return standardPayload, false, nil
 	}
 	return payload, true, nil
+}
+
+func appendUnionSlots(payload []byte, count int, slotAt func(int) uint8) ([]byte, error) {
+	if count > CommonPrimaryLeafWideSlots {
+		return payload, nil
+	}
+	writeSlots := false
+	for row := range count {
+		if slotAt(row) != 0 {
+			for r := range count {
+				if slotAt(r) != uint8(r) {
+					writeSlots = true
+					break
+				}
+			}
+			break
+		}
+	}
+	if !writeSlots {
+		return payload, nil
+	}
+	var used [4]uint64
+	for row := range count {
+		slot := slotAt(row)
+		bit := uint64(1) << uint(slot&63)
+		if used[slot>>6]&bit != 0 {
+			return payload, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
+		}
+		used[slot>>6] |= bit
+		payload = append(payload, slot)
+	}
+	return payload, nil
 }

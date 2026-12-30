@@ -458,7 +458,7 @@ func (ws *ingestWorkspace) recycle() bool {
 		return false
 	}
 	ws.ahead.reset()
-	ws.appendWave.reset()
+	ws.appendWave.reset(ingestAppendMaxBytes)
 	// Ahead leaves borrow router fences even after a shorter final round.
 	ws.ahead.leaves = memlife.ResetSlice(ws.ahead.leaves[:cap(ws.ahead.leaves)], ingestPoolMaxSpans)
 	*ws = ingestWorkspace{
@@ -517,7 +517,7 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 		}
 	}
 	ws.ahead.reset()
-	ws.appendWave.reset()
+	ws.appendWave.reset(ingestAppendMaxBytes)
 	ws.headOK, ws.srcDone = false, false
 	ws.lastKey = ws.lastKey[:0]
 	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]

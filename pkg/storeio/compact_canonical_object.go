@@ -1,254 +1,37 @@
 package storeio
 
-import (
-	"bytes"
-	"unicode/utf8"
-)
+import "github.com/thesyncim/vibecodec/compactprimary"
 
-// UnescapeJSONStringInto decodes the body of a JSON string (without surrounding
-// quotes) and appends the UTF-8 bytes onto dst. When rejectControl is true,
-// unescaped bytes < 0x20 are rejected. Lone UTF-16 surrogates are rejected.
+// UnescapeJSONStringInto decodes a JSON string body (without quotes) onto dst.
 func UnescapeJSONStringInto(inner, dst []byte, rejectControl bool) ([]byte, bool) {
-	out := dst
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if rejectControl && c < 0x20 {
-			return nil, false
-		}
-		if c != '\\' {
-			out = append(out, c)
-			continue
-		}
-		i++
-		if i >= len(inner) {
-			return nil, false
-		}
-		switch inner[i] {
-		case '"', '\\', '/':
-			out = append(out, inner[i])
-		case 'b':
-			out = append(out, '\b')
-		case 'f':
-			out = append(out, '\f')
-		case 'n':
-			out = append(out, '\n')
-		case 'r':
-			out = append(out, '\r')
-		case 't':
-			out = append(out, '\t')
-		case 'u':
-			if i+4 >= len(inner) {
-				return nil, false
-			}
-			r1, ok := parseHex4(inner[i+1 : i+5])
-			if !ok {
-				return nil, false
-			}
-			i += 4
-			if r1 >= 0xD800 && r1 <= 0xDBFF {
-				if i+6 >= len(inner) || inner[i+1] != '\\' || inner[i+2] != 'u' {
-					return nil, false
-				}
-				r2, ok := parseHex4(inner[i+3 : i+7])
-				if !ok || r2 < 0xDC00 || r2 > 0xDFFF {
-					return nil, false
-				}
-				i += 6
-				r1 = 0x10000 + ((r1 - 0xD800) << 10) + (r2 - 0xDC00)
-			} else if r1 >= 0xDC00 && r1 <= 0xDFFF {
-				return nil, false
-			}
-			out = utf8.AppendRune(out, r1)
-		default:
-			return nil, false
-		}
-	}
-	return out, true
+	return compactprimary.UnescapeJSONStringInto(inner, dst, rejectControl)
 }
 
-// unquoteUnionKey returns the unquoted UTF-8 bytes of a canonical JSON string.
-// For clean keys without backslashes it borrows quoted[1:len-1] directly.
 func unquoteUnionKey(quoted, dst []byte) ([]byte, bool) {
-	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' {
-		return nil, false
-	}
-	inner := quoted[1 : len(quoted)-1]
-	if bytes.IndexByte(inner, '\\') < 0 {
-		return inner, utf8.Valid(inner)
-	}
-	out, ok := UnescapeJSONStringInto(inner, dst, false)
-	if !ok || !utf8.Valid(out[len(dst):]) {
-		return nil, false
-	}
-	return out, true
-}
-
-func parseHex4(b []byte) (rune, bool) {
-	if len(b) != 4 {
-		return 0, false
-	}
-	var v rune
-	for _, c := range b {
-		v <<= 4
-		switch {
-		case c >= '0' && c <= '9':
-			v |= rune(c - '0')
-		case c >= 'a' && c <= 'f':
-			v |= rune(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			v |= rune(c-'A') + 10
-		default:
-			return 0, false
-		}
-	}
-	return v, true
+	return compactprimary.UnquoteUnionKey(quoted, dst)
 }
 
 // SkipJSONWS advances pos past ASCII JSON whitespace bytes.
-func SkipJSONWS(src []byte, pos int) int {
-	if pos < len(src) && src[pos] > ' ' {
-		return pos
-	}
-	for pos < len(src) {
-		switch src[pos] {
-		case ' ', '\t', '\r', '\n':
-			pos++
-		default:
-			return pos
-		}
-	}
-	return pos
-}
+func SkipJSONWS(src []byte, pos int) int { return compactprimary.SkipJSONWS(src, pos) }
 
-// ScanJSONString scans a JSON string literal starting at src[pos] == '"' within
-// src[:end]. It returns the index immediately after the closing quote, whether
-// any backslash escape was encountered, and whether the string is well-formed.
+// ScanJSONString scans a JSON string literal starting at src[pos] == '"'.
 func ScanJSONString(src []byte, pos, end int, rejectControl bool) (next int, hasEsc, ok bool) {
-	if pos >= end || src[pos] != '"' {
-		return -1, false, false
-	}
-	pos++ // skip opening '"'
-	for pos < end {
-		c := src[pos]
-		if c == '"' {
-			return pos + 1, hasEsc, true
-		}
-		if c == '\\' {
-			hasEsc = true
-			pos += 2
-			if rejectControl && pos > end {
-				return -1, true, false
-			}
-			continue
-		}
-		if rejectControl && c < 0x20 {
-			return -1, hasEsc, false
-		}
-		pos++
-	}
-	return -1, hasEsc, false
+	return compactprimary.ScanJSONString(src, pos, end, rejectControl)
 }
 
-// SkipJSONValue advances past one JSON value within src[:end]. When allowWS is
-// true, leading whitespace is skipped and raw control bytes inside strings are
-// rejected; otherwise canonical (whitespace-free) framing is assumed.
+// SkipJSONValue advances past one JSON value within src[:end].
 func SkipJSONValue(src []byte, pos, end int, allowWS bool) int {
-	if allowWS {
-		pos = SkipJSONWS(src, pos)
-	}
-	if pos >= end {
-		return -1
-	}
-	switch src[pos] {
-	case '"':
-		next, _, ok := ScanJSONString(src, pos, end, allowWS)
-		if !ok {
-			return -1
-		}
-		return next
-	case '{', '[':
-		depth := 1
-		pos++
-		for pos < end {
-			switch src[pos] {
-			case '"':
-				next, _, ok := ScanJSONString(src, pos, end, allowWS)
-				if !ok {
-					return -1
-				}
-				pos = next
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-				if depth == 0 {
-					return pos + 1
-				}
-			}
-			pos++
-		}
-		return -1
-	default:
-		start := pos
-		for pos < end {
-			c := src[pos]
-			if c == ',' || c == '}' || c == ']' || (allowWS && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
-				break
-			}
-			pos++
-		}
-		if allowWS && pos == start {
-			return -1
-		}
-		return pos
-	}
+	return compactprimary.SkipJSONValue(src, pos, end, allowWS)
 }
 
-func nextCanonicalObjectMember(src []byte, pos, end int) (m unionMember, nextPos int, ok bool) {
-	if pos >= end || src[pos] != '"' {
-		return m, -1, false
-	}
-	keyStart := pos
-	next, _, ok := ScanJSONString(src, pos, end, false)
-	if !ok || next >= end || src[next] != ':' {
-		return m, -1, false
-	}
-	keyEnd := next
-	valStart := next + 1
-	valEnd := SkipJSONValue(src, valStart, end, false)
-	if valEnd < 0 {
-		return m, -1, false
-	}
-	return unionMember{
-		keyStart: uint32(keyStart), keyEnd: uint32(keyEnd),
-		valStart: uint32(valStart), valEnd: uint32(valEnd),
-	}, valEnd, true
-}
-
-// scanCanonicalObjectMembers parses top-level "key":value pairs of a canonical
-// JSON object without allocating. Keys must be strictly sorted in unquoted
-// UTF-8 order. Returns ok=false for non-objects or malformed input.
 func scanCanonicalObjectMembers(src []byte, out []unionMember) ([]unionMember, bool) {
-	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' {
+	var tmp [32]compactprimary.UnionMember
+	ms, ok := compactprimary.ScanCanonicalObjectMembers(src, tmp[:0])
+	if !ok {
 		return out, false
 	}
-	if len(src) == 2 {
-		return out, true
+	for _, m := range ms {
+		out = append(out, unionMember{keyStart: m.KeyStart, keyEnd: m.KeyEnd, valStart: m.ValStart, valEnd: m.ValEnd})
 	}
-	pos, end := 1, len(src)-1
-	for {
-		m, next, ok := nextCanonicalObjectMember(src, pos, end)
-		if !ok {
-			return out, false
-		}
-		out = append(out, m)
-		if next == end {
-			return out, true
-		}
-		if src[next] != ',' {
-			return out, false
-		}
-		pos = next + 1
-	}
+	return out, true
 }

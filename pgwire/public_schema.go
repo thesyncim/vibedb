@@ -56,56 +56,56 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 	expectTable := false
 	ddl, indexDDL := false, false
 	firstWord := true
-	for s.pos < len(text) {
+	for s.Pos < len(text) {
 		s.skip()
-		if s.cancelErr != nil {
-			return "", false, s.cancelErr
+		if s.CancelErr != nil {
+			return "", false, s.CancelErr
 		}
-		if s.malformed || s.pos >= len(text) {
+		if s.Malformed || s.Pos >= len(text) {
 			break
 		}
-		start := s.pos
+		start := s.Pos
 		word := ""
 		quoted := false
-		if text[s.pos] == '\'' || text[s.pos] == '"' {
-			quote := text[s.pos]
-			end, ok, err := pgscan.SkipQuotedCheckedCancelable(text, s.pos, quote, check)
+		if text[s.Pos] == '\'' || text[s.Pos] == '"' {
+			quote := text[s.Pos]
+			end, ok, err := pgscan.SkipQuotedCheckedCancelable(text, s.Pos, quote, check)
 			if err != nil {
 				return "", false, err
 			}
 			if !ok {
 				return "", false, nil
 			}
-			s.pos = end
+			s.Pos = end
 			if quote == '\'' {
 				expectTable = false
 				continue
 			}
 			word = text[start+1 : end-1]
 			quoted = true
-		} else if text[s.pos] == '$' {
-			end, isDollar, err := skipDollarQuotedCancelable(text, s.pos, check)
+		} else if text[s.Pos] == '$' {
+			end, isDollar, err := skipDollarQuotedCancelable(text, s.Pos, check)
 			if err != nil {
 				return "", false, err
 			}
 			if isDollar {
-				s.pos = end
+				s.Pos = end
 				expectTable = false
 				continue
 			}
-			s.pos++
+			s.Pos++
 			expectTable = false
 			continue
 		} else {
 			word = s.word()
 			if word == "" {
-				s.pos++
+				s.Pos++
 				expectTable = false
 				continue
 			}
 		}
 		blankPublic := func() {
-			end := s.pos
+			end := s.Pos
 			if s.symbol('.') {
 				if lowered == nil {
 					lowered = []byte(text)
@@ -113,7 +113,7 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 				for i := start; i < end; i++ {
 					lowered[i] = ' '
 				}
-				lowered[s.pos-1] = ' '
+				lowered[s.Pos-1] = ' '
 			}
 		}
 		if quoted {

@@ -291,31 +291,6 @@ func (d *database) checkRetirementCapacityLocked(add int) error {
 	)
 }
 
-// truncateTableStorageLockedContext is the storage cutover seam for TRUNCATE.
-func (d *database) truncateTableStorageLockedContext(
-	ctx context.Context,
-	name string,
-) error {
-	t, ok := d.tables.find(name)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, name)
-	}
-	if childTable, fkName := d.firstReferencingForeignKeyLocked(name, true); childTable != "" {
-		return fmt.Errorf(
-			"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
-			ErrDependentObjects, name, fkName, childTable,
-		)
-	}
-	if err := d.replaceTableStorageLockedContext(
-		ctx, name, t.meta.Indexes, t.schema, false,
-	); err != nil {
-		return err
-	}
-	d.hnswOnTruncateTableLocked(name, d.tables.get(name))
-	d.sidecarsOnTruncateTableLocked(name, d.tables.get(name))
-	return nil
-}
-
 // truncateTablesLockedContext executes TRUNCATE [TABLE] t1 [, t2 ...]
 // [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT] under d.mu.
 func (d *database) truncateTablesLockedContext(

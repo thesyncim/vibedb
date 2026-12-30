@@ -22,32 +22,6 @@ const (
 	bulkStreamPageAlign = 4096
 )
 
-type bulkStreamWave struct {
-	arena   []byte
-	rows    []ingestAheadRow
-	results []ingestAppendResult
-}
-
-func (w *bulkStreamWave) reset() {
-	w.arena = w.arena[:0]
-	w.rows = w.rows[:0]
-	for i := range w.results {
-		w.results[i].payloads = w.results[i].payloads[:0]
-		w.results[i].leaves = w.results[i].leaves[:0]
-		w.results[i].ok = false
-	}
-}
-
-func (w *bulkStreamWave) key(i int) []byte {
-	r := &w.rows[i]
-	return w.arena[r.key:r.keyEnd:r.keyEnd]
-}
-
-func (w *bulkStreamWave) value(i int) []byte {
-	r := &w.rows[i]
-	return w.arena[r.keyEnd:r.valueEnd:r.valueEnd]
-}
-
 type bulkPrewrittenLeaf struct {
 	tabletID       uint32
 	localID        uint16
@@ -88,11 +62,11 @@ type BulkLeafStream struct {
 	maxKey    int
 
 	// Producer-owned fields (caller serializes Append/Commit/Abort/DrainRecords).
-	waves    [2]bulkStreamWave
-	cur      *bulkStreamWave
+	waves    [2]ingestAppendWave
+	cur      *ingestAppendWave
 	lastKey  []byte
-	workCh   chan *bulkStreamWave
-	freeCh   chan *bulkStreamWave
+	workCh   chan *ingestAppendWave
+	freeCh   chan *ingestAppendWave
 	doneCh   chan struct{}
 	closed   bool
 	finished bool
@@ -168,8 +142,8 @@ func (c *Table) BeginBulkLeafStream(canonical bool) (*BulkLeafStream, error) {
 		nextOff:   alignBulkOffset(baseEnd),
 		maxDoc:    c.options.MaxDocumentBytes,
 		maxKey:    min(c.options.MaxKeyBytes, storeio.CommonPrimaryLeafMaxKeyBytes),
-		workCh:    make(chan *bulkStreamWave, 1),
-		freeCh:    make(chan *bulkStreamWave, 2),
+		workCh:    make(chan *ingestAppendWave, 1),
+		freeCh:    make(chan *ingestAppendWave, 2),
 		doneCh:    make(chan struct{}),
 		builder:   b,
 	}
@@ -260,10 +234,10 @@ func (s *BulkLeafStream) dispatchActiveWave() error {
 	next := <-s.freeCh
 	if err := s.bgErr(); err != nil {
 		s.cur = next
-		s.cur.reset()
+		s.cur.reset(0)
 		return err
 	}
-	next.reset()
+	next.reset(0)
 	s.cur = next
 	return nil
 }
@@ -298,7 +272,7 @@ func (s *BulkLeafStream) stopCoordinator() {
 	}
 }
 
-func (s *BulkLeafStream) processWave(w *bulkStreamWave) error {
+func (s *BulkLeafStream) processWave(w *ingestAppendWave) error {
 	c := s.table
 	n := len(w.rows)
 	if n == 0 {
@@ -310,81 +284,18 @@ func (s *BulkLeafStream) processWave(w *bulkStreamWave) error {
 	maxLeafRows := storeio.CompactPrimaryStripeMaxRows
 
 	if !s.warmed {
-		warmBytes := 0
-		win := 0
-		for win < n && win < maxLeafRows {
-			r := &w.rows[win]
-			rowBytes := r.valueEnd - r.key
-			if win >= 2 && (win >= 256 || warmBytes+rowBytes > 4*storeio.CommonPrimaryLeafMaxExtentBytes) {
-				break
-			}
-			warmBytes += rowBytes
-			win++
-		}
-		recs := make([]storeio.CommonPrimaryLeafRecord, win)
-		var canonArena []byte
-		if !c.options.OpaqueValues && !s.canonical {
-			for i := range win {
-				rawVal := w.value(i)
-				if err := c.validatePrimarySchema(rawVal); err != nil {
-					return err
-				}
-				canon, err := c.canonicalPrimaryMutationValue(rawVal)
-				if err != nil {
-					return err
-				}
-				if len(canon) > s.maxDoc {
-					return ErrDocumentTooLarge
-				}
-				if !c.primaryOverflowValueIsInline(len(canon)) {
-					return ErrBulkStreamFallback
-				}
-				start := len(canonArena)
-				canonArena = append(canonArena, canon...)
-				recs[i] = storeio.CommonPrimaryLeafRecord{
-					Key:   w.key(i),
-					Value: storeio.CommonPrimaryLeafValue{Inline: canonArena[start:len(canonArena):len(canonArena)]},
-					Slot:  uint8(i),
-				}
-			}
-		} else {
-			for i := range win {
-				recs[i] = storeio.CommonPrimaryLeafRecord{
-					Key:   w.key(i),
-					Value: storeio.CommonPrimaryLeafValue{Inline: w.value(i)},
-					Slot:  uint8(i),
-				}
-			}
-		}
-		s.builder.SetBulkFSSTHints(true)
-		s.builder.SetBulkCanonical(!c.options.OpaqueValues)
-		s.builder.SetBulkFixedSchema(0, 0, nil, nil)
-		fitN, payload, err := storeio.FitCompactPrimaryStripePrefix(recs, s.builder, 0)
+		fitN, err := s.emitWarmupLeaf(w, n, maxLeafRows)
 		if err != nil {
 			return err
 		}
-		if payload == nil {
-			payload, err = storeio.BuildCompactPrimaryStripePayload(recs[:fitN], s.builder)
-			if err != nil {
-				return err
-			}
-		}
-		if err := s.appendSealedLeaf(payload, recs[0].Key, recs[fitN-1].Key, fitN); err != nil {
-			return err
-		}
-		s.hint = fitN
-		s.warmed = true
 		startOff = fitN
 	}
 
-	totalRows := n - startOff
-	if totalRows > 0 {
+	if totalRows := n - startOff; totalRows > 0 {
 		hint := max(s.hint, 1)
 		workers := cores.Count()
-		estLeaves := max(totalRows/hint, 1)
-		W := min(workers, max(1, estLeaves/2))
+		W := min(workers, max(1, max(totalRows/hint, 1)/2))
 		if W < 2 {
-			// Single-worker sequential path.
 			if err := s.encodeSegmentRange(w, startOff, n, s.builder, &s.writeBuf); err != nil {
 				return err
 			}
@@ -396,240 +307,134 @@ func (s *BulkLeafStream) processWave(w *bulkStreamWave) error {
 				}
 			}
 			W = min(W, s.crew.workers)
-			numSegs := W
-			if estLeaves >= W*12 {
-				numSegs = W * 2
+			var segsBuf [128]parallelAppendSeg
+			_, numSegs, err := c.encodeParallelAppendSegments(
+				w, &segsBuf, startOff, totalRows, 0, hint, maxLeafRows,
+				s.maxDoc, !c.options.OpaqueValues && !s.canonical, true,
+				s.crew, s.builder, W,
+			)
+			if err != nil {
+				return err
 			}
-			if cap(w.results) < numSegs {
-				w.results = make([]ingestAppendResult, numSegs)
-			} else {
-				w.results = w.results[:numSegs]
-			}
-			for i := range numSegs {
-				w.results[i].payloads = w.results[i].payloads[:0]
-				w.results[i].leaves = w.results[i].leaves[:0]
-				w.results[i].ok = false
-			}
-			type segRange struct{ start, end int }
-			var segsBuf [128]segRange
-			var segs []segRange
-			if numSegs > len(segsBuf) {
-				segs = make([]segRange, numSegs)
-			} else {
-				segs = segsBuf[:numSegs]
-			}
-			base := totalRows / numSegs
-			rem := totalRows % numSegs
-			pos := startOff
-			for si := range numSegs {
-				cnt := base
-				if si < rem {
-					cnt++
-				}
-				segs[si] = segRange{start: pos, end: pos + cnt}
-				pos += cnt
-			}
-			activeLanes := min(s.crew.workers, numSegs)
-			for li := range activeLanes {
-				lane := &s.crew.lanes[li]
-				lane.builder.SetBulkCanonical(!c.options.OpaqueValues)
-				lane.builder.CopyBulkFSSTHintsFrom(s.builder)
-			}
-			needCheck := !c.options.OpaqueValues && !s.canonical
-			maxDoc := s.maxDoc
-			results := w.results
-			var segErr atomic.Pointer[error]
-			s.crew.each(numSegs, func(lane *primaryFoldLane, si int) {
-				res := &results[si]
-				res.payloads = res.payloads[:0]
-				res.leaves = res.leaves[:0]
-				res.ok = true
-				seg := segs[si]
-				nSeg := seg.end - seg.start
-				if nSeg == 0 {
-					return
-				}
-				if cap(lane.appendRecords) < nSeg {
-					lane.appendRecords = make([]storeio.CommonPrimaryLeafRecord, nSeg)
-				} else {
-					lane.appendRecords = lane.appendRecords[:nSeg]
-				}
-				records := lane.appendRecords
-				if cap(lane.appendSpans) < nSeg {
-					lane.appendSpans = make([]ingestAppendDocSpan, nSeg)
-				} else {
-					lane.appendSpans = lane.appendSpans[:nSeg]
-				}
-				spans := lane.appendSpans
-				lane.documents = lane.documents[:0]
-				if needCheck {
-					rawBytes := w.rows[seg.end-1].valueEnd - w.rows[seg.start].key
-					lane.documents = slices.Grow(lane.documents, rawBytes)
-				}
-				for i := range nSeg {
-					ri := seg.start + i
-					rawVal := w.value(ri)
-					if !needCheck {
-						spans[i] = ingestAppendDocSpan{fromWave: true}
-						continue
-					}
-					canon, ok := c.ingestCheckAhead(lane, rawVal)
-					if !ok || len(canon) > maxDoc || !c.primaryOverflowValueIsInline(len(canon)) {
-						err := ErrBulkStreamFallback
-						segErr.CompareAndSwap(nil, &err)
-						res.ok = false
-						return
-					}
-					if len(canon) == len(rawVal) && len(rawVal) > 0 && &canon[0] == &rawVal[0] {
-						spans[i] = ingestAppendDocSpan{fromWave: true}
-					} else {
-						end := len(lane.documents)
-						spans[i] = ingestAppendDocSpan{s: end - len(canon), e: end}
-					}
-				}
-				for i := range nSeg {
-					ri := seg.start + i
-					var val []byte
-					if spans[i].fromWave {
-						val = w.value(ri)
-					} else {
-						val = lane.documents[spans[i].s:spans[i].e:spans[i].e]
-					}
-					records[i] = storeio.CommonPrimaryLeafRecord{
-						Key:   w.key(ri),
-						Value: storeio.CommonPrimaryLeafValue{Inline: val},
-						Slot:  uint8(i),
-					}
-				}
-				off := 0
-				segHint := hint
-				for off < nSeg {
-					left := nSeg - off
-					winCap := min(left, maxLeafRows)
-					window := min(winCap, max(segHint+max(segHint/6, 8), 32))
-					useHint := segHint
-					if left > segHint && left <= segHint*2 && segHint >= 16 {
-						window = left / 2
-						useHint = window
-					}
-					var fitN int
-					var payload []byte
-					var err error
-					for {
-						sub := records[off : off+window]
-						for i := range sub {
-							sub[i].Slot = uint8(i)
-						}
-						fitN, payload, err = storeio.FitCompactPrimaryStripePrefix(sub, lane.builder, useHint)
-						if err != nil {
-							segErr.CompareAndSwap(nil, &err)
-							res.ok = false
-							return
-						}
-						if fitN == window && window < winCap {
-							window = min(winCap, window*2)
-							useHint = window
-							continue
-						}
-						break
-					}
-					if payload == nil {
-						sub := records[off : off+fitN]
-						for {
-							for i := range fitN {
-								sub[i].Slot = uint8(i)
-							}
-							payload, err = storeio.BuildCompactPrimaryStripePayload(sub[:fitN], lane.builder)
-							if err == nil && storeio.PageHeaderSize+len(payload)+storeio.PageTrailerSize <= storeio.CommonPrimaryLeafMaxExtentBytes {
-								break
-							}
-							if fitN < 2 {
-								if err == nil {
-									err = storeio.ErrCommonPrimaryLeafFull
-								}
-								segErr.CompareAndSwap(nil, &err)
-								res.ok = false
-								return
-							}
-							fitN--
-						}
-					}
-					pStart := len(res.payloads)
-					res.payloads = append(res.payloads, payload...)
-					res.leaves = append(res.leaves, ingestAppendLeaf{
-						firstRow:     seg.start + off,
-						lastRow:      seg.start + off + fitN - 1,
-						payloadStart: pStart,
-						payloadEnd:   len(res.payloads),
-						rows:         fitN,
-					})
-					if storeio.PageHeaderSize+len(payload)+storeio.PageTrailerSize > storeio.CommonPrimaryLeafMaxExtentBytes-storeio.CommonPrimaryLeafMaxExtentBytes/32 && fitN > 8 {
-						segHint = fitN - max(fitN/64, 1)
-					} else {
-						segHint = fitN
-					}
-					off += fitN
-				}
-			})
-			for li := range activeLanes {
-				s.builder.MergeBulkFSSTHintsFrom(s.crew.lanes[li].builder)
-			}
-			if ep := segErr.Load(); ep != nil {
-				return *ep
-			}
-			baseBufOff := len(s.writeBuf)
-			waveBytes := 0
-			s.sealTasks = s.sealTasks[:0]
-			for si := range numSegs {
-				res := &results[si]
-				if !res.ok {
-					clear(s.sealTasks)
-					s.sealTasks = s.sealTasks[:0]
-					return ErrBulkStreamFallback
-				}
-				for li := range res.leaves {
-					L := &res.leaves[li]
-					payload := res.payloads[L.payloadStart:L.payloadEnd]
-					task, err := s.planSealedLeaf(baseBufOff+waveBytes, payload, w.key(L.firstRow), w.key(L.lastRow), L.rows)
-					if err != nil {
-						clear(s.sealTasks)
-						s.sealTasks = s.sealTasks[:0]
-						return err
-					}
-					s.sealTasks = append(s.sealTasks, task)
-					waveBytes += task.extent
-					if li+1 < len(res.leaves) {
-						s.hint = L.rows
-					}
-				}
-			}
-			if len(s.sealTasks) > 0 {
-				s.writeBuf = slices.Grow(s.writeBuf, waveBytes)[:baseBufOff+waveBytes]
-				var sealErr atomic.Pointer[error]
-				s.crew.each(len(s.sealTasks), func(_ *primaryFoldLane, idx int) {
-					t := &s.sealTasks[idx]
-					if _, err := storeio.EncodeCompactPrimaryStripeImage(s.writeBuf[t.dstOff:t.dstOff+t.extent], t.header, t.payload); err != nil {
-						sealErr.CompareAndSwap(nil, &err)
-					}
-				})
-				clear(s.sealTasks)
-				s.sealTasks = s.sealTasks[:0]
-				if ep := sealErr.Load(); ep != nil {
-					return *ep
-				}
+			if err := s.sealWaveResults(w, numSegs); err != nil {
+				return err
 			}
 		}
 	}
-
 	if len(s.writeBuf) > 0 {
-		if err := writeAllAt(c.file, s.writeBuf, int64(waveStartOff)); err != nil {
-			return err
-		}
+		return writeAllAt(c.file, s.writeBuf, int64(waveStartOff))
 	}
 	return nil
 }
 
-func (s *BulkLeafStream) encodeSegmentRange(w *bulkStreamWave, from, to int, b *storeio.UnifiedPrimaryLeafBuilder, _ *[]byte) error {
+func (s *BulkLeafStream) emitWarmupLeaf(w *ingestAppendWave, n, maxLeafRows int) (int, error) {
+	c := s.table
+	warmBytes, win := 0, 0
+	for win < n && win < maxLeafRows {
+		r := &w.rows[win]
+		rowBytes := r.valueEnd - r.key
+		if win >= 2 && (win >= 256 || warmBytes+rowBytes > 4*storeio.CommonPrimaryLeafMaxExtentBytes) {
+			break
+		}
+		warmBytes += rowBytes
+		win++
+	}
+	recs := make([]storeio.CommonPrimaryLeafRecord, win)
+	var canonArena []byte
+	needCheck := !c.options.OpaqueValues && !s.canonical
+	for i := range win {
+		val := w.value(i)
+		if needCheck {
+			if err := c.validatePrimarySchema(val); err != nil {
+				return 0, err
+			}
+			canon, err := c.canonicalPrimaryMutationValue(val)
+			if err != nil {
+				return 0, err
+			}
+			if len(canon) > s.maxDoc {
+				return 0, ErrDocumentTooLarge
+			}
+			if !c.primaryOverflowValueIsInline(len(canon)) {
+				return 0, ErrBulkStreamFallback
+			}
+			start := len(canonArena)
+			canonArena = append(canonArena, canon...)
+			val = canonArena[start:len(canonArena):len(canonArena)]
+		}
+		recs[i] = storeio.CommonPrimaryLeafRecord{
+			Key:   w.key(i),
+			Value: storeio.CommonPrimaryLeafValue{Inline: val},
+			Slot:  uint8(i),
+		}
+	}
+	s.builder.SetBulkFSSTHints(true)
+	s.builder.SetBulkCanonical(!c.options.OpaqueValues)
+	s.builder.SetBulkFixedSchema(0, 0, nil, nil)
+	fitN, payload, err := storeio.FitCompactPrimaryStripePrefix(recs, s.builder, 0)
+	if err != nil {
+		return 0, err
+	}
+	if payload == nil {
+		if payload, err = storeio.BuildCompactPrimaryStripePayload(recs[:fitN], s.builder); err != nil {
+			return 0, err
+		}
+	}
+	if err := s.appendSealedLeaf(payload, recs[0].Key, recs[fitN-1].Key, fitN); err != nil {
+		return 0, err
+	}
+	s.hint = fitN
+	s.warmed = true
+	return fitN, nil
+}
+
+func (s *BulkLeafStream) sealWaveResults(w *ingestAppendWave, numSegs int) error {
+	baseBufOff := len(s.writeBuf)
+	waveBytes := 0
+	s.sealTasks = s.sealTasks[:0]
+	for si := range numSegs {
+		res := &w.results[si]
+		if !res.ok {
+			clear(s.sealTasks)
+			s.sealTasks = s.sealTasks[:0]
+			return ErrBulkStreamFallback
+		}
+		for li := range res.leaves {
+			L := &res.leaves[li]
+			payload := res.payloads[L.payloadStart:L.payloadEnd]
+			task, err := s.planSealedLeaf(baseBufOff+waveBytes, payload, w.key(L.firstRow), w.key(L.lastRow), L.rows)
+			if err != nil {
+				clear(s.sealTasks)
+				s.sealTasks = s.sealTasks[:0]
+				return err
+			}
+			s.sealTasks = append(s.sealTasks, task)
+			waveBytes += task.extent
+			if li+1 < len(res.leaves) {
+				s.hint = L.rows
+			}
+		}
+	}
+	if len(s.sealTasks) == 0 {
+		return nil
+	}
+	s.writeBuf = slices.Grow(s.writeBuf, waveBytes)[:baseBufOff+waveBytes]
+	var sealErr atomic.Pointer[error]
+	s.crew.each(len(s.sealTasks), func(_ *primaryFoldLane, idx int) {
+		t := &s.sealTasks[idx]
+		if _, err := storeio.EncodeCompactPrimaryStripeImage(s.writeBuf[t.dstOff:t.dstOff+t.extent], t.header, t.payload); err != nil {
+			sealErr.CompareAndSwap(nil, &err)
+		}
+	})
+	clear(s.sealTasks)
+	s.sealTasks = s.sealTasks[:0]
+	if ep := sealErr.Load(); ep != nil {
+		return *ep
+	}
+	return nil
+}
+
+func (s *BulkLeafStream) encodeSegmentRange(w *ingestAppendWave, from, to int, b *storeio.UnifiedPrimaryLeafBuilder, _ *[]byte) error {
 	c := s.table
 	nSeg := to - from
 	records := make([]storeio.CommonPrimaryLeafRecord, nSeg)

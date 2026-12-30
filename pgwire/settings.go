@@ -347,8 +347,8 @@ func parseSettingSelectMode(
 ) (calls []settingCall, wireParams int, recognized bool, err error) {
 	s := newScanner(src, check)
 	defer func() {
-		if s.cancelErr != nil {
-			calls, wireParams, recognized, err = nil, 0, false, s.cancelErr
+		if s.CancelErr != nil {
+			calls, wireParams, recognized, err = nil, 0, false, s.CancelErr
 		}
 	}()
 	if !eqFoldASCIIUpper(s.word(), "SELECT") {

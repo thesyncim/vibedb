@@ -150,50 +150,6 @@ const (
 	fileStoreMetadataReservePages = 55
 )
 
-// fileStoreTransactionExtentBytes converts a descriptor ceiling into a
-// physical-byte ceiling by assigning the widest independently possible extent
-// classes first. Maximum extents cover overflow, primary leaves, and exact
-// pages. One global catalog root is 64 KiB. Each independently dirty primary
-// bucket can then own four 8 KiB routing parents. Remaining free-log and state
-// metadata are PageSize. Sharing or reusable placement can only reduce the
-// resulting append span.
-func fileStoreTransactionExtentBytes(
-	totalPages, maximumExtentPages, routingParentPages, pageSize, maxPageSize int,
-) uint64 {
-	remaining := max(0, totalPages)
-	take := func(want int) int {
-		got := min(max(0, want), remaining)
-		remaining -= got
-		return got
-	}
-	root := take(1)
-	maximum := take(maximumExtentPages)
-	routing := take(routingParentPages)
-	bytes := fileStoreSaturatingByteProduct(maximum, maxPageSize)
-	bytes = fileStoreSaturatingByteAdd(bytes,
-		fileStoreSaturatingByteProduct(root, storeio.GlobalTabletCatalogRootBytes))
-	bytes = fileStoreSaturatingByteAdd(bytes,
-		fileStoreSaturatingByteProduct(routing, storeio.GlobalTabletCatalogNodeBytes))
-	return fileStoreSaturatingByteAdd(bytes,
-		fileStoreSaturatingByteProduct(remaining, pageSize))
-}
-
-// fileStoreTransactionResidentBytes charges maximum-size dirty frames only for
-// page classes that can actually retain that width; every other descriptor is
-// a base-page metadata frame. Unlike persisted extent accounting, this excludes
-// alignment and routing-parent padding that never enters the resident cache.
-func fileStoreTransactionResidentBytes(
-	totalPages, maximumPages, pageSize, maxPageSize int,
-) uint64 {
-	maximum := min(max(0, maximumPages), max(0, totalPages))
-	return fileStoreSaturatingByteAdd(
-		fileStoreSaturatingByteProduct(maximum, maxPageSize),
-		fileStoreSaturatingByteProduct(
-			max(0, totalPages-maximum), pageSize,
-		),
-	)
-}
-
 // fileStoreBatchOverflowPages is the tight aggregate ceiling for overflow
 // extents in one admitted batch. Producing P extents across N non-empty values
 // needs at least 2N+(P-N)*payload admitted bytes: one non-empty key and the

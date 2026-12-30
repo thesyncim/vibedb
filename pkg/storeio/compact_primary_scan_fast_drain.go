@@ -84,7 +84,7 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 	f.prepare(d, v, bucket)
 	if !d.supported || !f.keyArith || f.extSeqUsed != 0 ||
 		len(v.overflow) != 0 || row < 0 || row >= v.rows ||
-		row >= d.key.count || row != d.keyState.next ||
+		row >= d.key.count || row != d.keyState.inner.Next() ||
 		v.shapeCount > len(d.shapes) {
 		return false, nil
 	}
@@ -149,8 +149,8 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 			return false, ErrCommonPrimaryLeafCorrupt
 		}
 	}
-	d.keyState.value = value
-	d.keyState.next = row + 1
+	d.keyState.inner.SetValue(value)
+	d.keyState.inner.SetNext(row + 1)
 	d.lastRow = row
 	if haveBlockCache {
 		shapeSeen[shape]++
@@ -226,21 +226,21 @@ func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 		}
 	}
 	if handled {
-		d.keyState.value = d.keyBase + int64(row-1)*d.keyStep
+		d.keyState.inner.SetValue(d.keyBase + int64(row-1)*d.keyStep)
 	} else if shapeBlock != nil {
 		*shapeBlock = -1
 	}
 	if err != nil && shapeBlock != nil {
 		*shapeBlock = -1
 	}
-	d.keyState.next = row
+	d.keyState.inner.SetNext(row)
 	d.lastRow = row - 1
 	return out, row, handled, err
 }
 
 func (f *CompactPrimaryScanFast) drainStartKey(d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, startRow, limit int) (int64, bool) {
 	if !d.supported || !f.keyArith || f.maxRowBytes == 0 ||
-		startRow != d.keyState.next || limit > d.key.count || limit > int(d.leafRows) ||
+		startRow != d.keyState.inner.Next() || limit > d.key.count || limit > int(d.leafRows) ||
 		v.shapeCount > len(d.shapes) {
 		return 0, false
 	}
