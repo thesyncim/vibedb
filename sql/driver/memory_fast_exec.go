@@ -10,12 +10,9 @@ import (
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 
-var (
-	// ErrMemoryFastUnsupported reports that a table or column cannot use the
-	// columnar in-memory fast execution path (e.g. non-columnar rows, invalid
-	// column index, or text primary key where int64 extraction is requested).
-	ErrMemoryFastUnsupported = errors.New("vibedb: in-memory fast execution unsupported for table or column")
-)
+// ErrMemoryFastUnsupported reports that a table or column cannot use the
+// columnar in-memory fast execution path.
+var ErrMemoryFastUnsupported = errors.New("vibedb: in-memory fast execution unsupported for table or column")
 
 // MemoryFastExecutor runs verified exprjit programs and radix GROUP BY
 // directly over in-memory tempTable columnar storage (*memoryColumns).
@@ -24,18 +21,25 @@ var (
 // Zero unsafe and zero background goroutines are used. Not safe for concurrent
 // use on the same instance; give each connection or worker its own executor.
 type MemoryFastExecutor struct {
-	jit      *query.TieredExprExecutor
-	cols     [exprjit.MaxCols][]int64
-	keysBuf  []int64
-	valsBuf  []int64
-	idxOut   []uint32
-	gSums    []int64
-	gCnts    []uint64
-	optNodes []exprjit.Node
-	wireProg exprjit.Program
-	wireIn   exprjit.WireBinaryInput
-	wireCols [exprjit.MaxCols]int
-	radix    pipe.FastRadixScratch
+	jit        *query.TieredExprExecutor
+	cols       [exprjit.MaxCols][]int64
+	keysBuf    []int64
+	valsBuf    []int64
+	idxOut     []uint32
+	gSums      []int64
+	gCnts      []uint64
+	optNodes   []exprjit.Node
+	wireProg   exprjit.Program
+	wireIn     exprjit.WireBinaryInput
+	wireCols   [exprjit.MaxCols]int
+	radix      pipe.FastRadixScratch
+	topK       *exprjit.DynamicTopKExecutor
+	topKK      int
+	topKDesc   bool
+	topKKeys   []int64
+	topKIdx    []int32
+	topKScores []int64
+	topKOut    []uint32
 }
 
 // NewMemoryFastExecutor constructs a reusable executor backed by a bounded
@@ -48,10 +52,20 @@ func NewMemoryFastExecutor(maxCodeBytes int) *MemoryFastExecutor {
 
 // Close releases any cached executable mappings owned by the executor.
 func (e *MemoryFastExecutor) Close() error {
-	if e == nil || e.jit == nil {
+	if e == nil {
 		return nil
 	}
-	return e.jit.Close()
+	var err error
+	if e.topK != nil {
+		err = e.topK.Close()
+		e.topK = nil
+	}
+	if e.jit != nil {
+		if jErr := e.jit.Close(); jErr != nil && err == nil {
+			err = jErr
+		}
+	}
+	return err
 }
 
 func growSlice[T any](buf []T, n int) []T {
@@ -382,6 +396,46 @@ func (e *MemoryFastExecutor) GroupByRadixInto(
 		}
 		keys, vals = keys[:out], vals[:out]
 	}
+	return e.execRadixGroups(keys, vals), nil
+}
+
+// GroupByRadixFilteredInto computes COUNT/SUM/MIN/MAX per distinct keyCol
+// over the selected row indices in idxs, supporting integer and dictionary
+// columns. Reuses caller scratch buffers for 0 B/op warm execution.
+func (e *MemoryFastExecutor) GroupByRadixFilteredInto(
+	tbl *tempTable,
+	keyCol, valCol int,
+	idxs []uint32,
+) ([]pipe.GroupAgg, error) {
+	if tbl == nil || tbl.rows.columns == nil {
+		return nil, ErrMemoryFastUnsupported
+	}
+	if len(idxs) == 0 {
+		e.radix.Groups = e.radix.Groups[:0]
+		return e.radix.Groups, nil
+	}
+	m, d := &tbl.rows, tbl.rows.columns
+	if keyCol < 0 || keyCol >= len(d.fields) || valCol < 0 || valCol >= len(d.fields) ||
+		(keyCol == d.primary && d.keys != nil) || (valCol == d.primary && d.keys != nil) {
+		return nil, ErrMemoryFastUnsupported
+	}
+	n := len(idxs)
+	e.keysBuf, e.valsBuf = growSlice(e.keysBuf, n), growSlice(e.valsBuf, n)
+	kDict, vDict := d.fields[keyCol].text != nil, d.fields[valCol].text != nil
+	readAt := func(slot, ri int, isDict bool) int64 {
+		if isDict {
+			return int64(d.fields[slot].code(ri))
+		}
+		return d.integer(slot, ri, m.first)
+	}
+	for i, r := range idxs {
+		ri := int(r)
+		e.keysBuf[i], e.valsBuf[i] = readAt(keyCol, ri, kDict), readAt(valCol, ri, vDict)
+	}
+	return e.execRadixGroups(e.keysBuf[:n], e.valsBuf[:n]), nil
+}
+
+func (e *MemoryFastExecutor) execRadixGroups(keys, vals []int64) []pipe.GroupAgg {
 	if len(keys) >= memoryRadixParallelRows {
 		exec := memoryRadixGroupPool.Get()
 		res, err := exec.Execute(keys, vals, nil, nil)
@@ -392,9 +446,88 @@ func (e *MemoryFastExecutor) GroupByRadixInto(
 				e.radix.Groups[i] = pipe.GroupAgg{Key: res.Keys[i], Count: int64(res.Counts[i]), Sum: res.Sums[i], Min: res.Mins[i], Max: res.Maxs[i]}
 			}
 			memoryRadixGroupPool.Put(exec)
-			return e.radix.Groups, nil
+			return e.radix.Groups
 		}
 		memoryRadixGroupPool.Put(exec)
 	}
-	return pipe.FastRadixGroupSumInto(keys, vals, &e.radix), nil
+	return pipe.FastRadixGroupSumInto(keys, vals, &e.radix)
+}
+
+const memoryTopKMaxK = 1024
+
+var memoryTopKProg = exprjit.Program{NumCols: 1, Nodes: []exprjit.Node{exprjit.ColRef(0)}, FilterNode: -1, ValueNode: 0, Sink: exprjit.SinkTopKI64}
+
+func (e *MemoryFastExecutor) ensureTopK(k int, desc bool) (*exprjit.DynamicTopKExecutor, error) {
+	if e.topK != nil && e.topKK == k && e.topKDesc == desc {
+		return e.topK, nil
+	}
+	if e.topK != nil {
+		_ = e.topK.Close()
+		e.topK = nil
+	}
+	tk, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{K: k, MinMode: !desc, Cache: e.ensureJIT().Cache()})
+	if err != nil {
+		return nil, err
+	}
+	e.topK, e.topKK, e.topKDesc = tk, k, desc
+	return tk, nil
+}
+
+// EvalTopKIndicesInto returns up to k row indices ordered by non-null integer
+// column orderSlot (DESC when desc is true), optionally restricted to filterIdxs.
+func (e *MemoryFastExecutor) EvalTopKIndicesInto(
+	tbl *tempTable, orderSlot int, desc bool, k int, filterIdxs []uint32, hasFilter bool,
+) ([]uint32, bool, error) {
+	if tbl == nil || tbl.rows.columns == nil || k <= 0 || k > memoryTopKMaxK || !tbl.rows.columns.isIntCol(orderSlot) {
+		return nil, false, nil
+	}
+	m, d := &tbl.rows, tbl.rows.columns
+	n := m.count
+	if hasFilter {
+		n = len(filterIdxs)
+	}
+	if n == 0 {
+		return e.topKOut[:0], true, nil
+	}
+	if hasFilter {
+		e.topKKeys = growSlice(e.topKKeys, n)
+		for i, r := range filterIdxs {
+			e.topKKeys[i] = d.integer(orderSlot, int(r), m.first)
+		}
+	} else {
+		var ok bool
+		if e.topKKeys, ok = m.decodeInt64ColumnInto(orderSlot, e.topKKeys); !ok {
+			return nil, false, nil
+		}
+	}
+	tk, err := e.ensureTopK(k, desc)
+	if err != nil {
+		return nil, false, err
+	}
+	e.topKIdx, e.topKScores = growSlice(e.topKIdx, k), growSlice(e.topKScores, k)
+	var in exprjit.EvalInput
+	in.RowCount, in.Cols[0] = n, e.topKKeys[:n]
+	cnt, _, err := tk.EvalTopKI64(&memoryTopKProg, &in, e.topKIdx[:k], e.topKScores[:k])
+	if err != nil {
+		return nil, false, err
+	}
+	// EvalTopKI64 returns inline heap order; sort best-first in place (0 allocs).
+	idxs, scores := e.topKIdx[:cnt], e.topKScores[:cnt]
+	for i := 1; i < cnt; i++ {
+		iv, sv, j := idxs[i], scores[i], i-1
+		for j >= 0 && ((desc && sv > scores[j]) || (!desc && sv < scores[j]) || (sv == scores[j] && iv < idxs[j])) {
+			idxs[j+1], scores[j+1] = idxs[j], scores[j]
+			j--
+		}
+		idxs[j+1], scores[j+1] = iv, sv
+	}
+	e.topKOut = growSlice(e.topKOut, cnt)
+	for i, idx := range idxs {
+		if hasFilter {
+			e.topKOut[i] = filterIdxs[idx]
+		} else {
+			e.topKOut[i] = uint32(idx)
+		}
+	}
+	return e.topKOut[:cnt], true, nil
 }
