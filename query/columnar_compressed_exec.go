@@ -99,6 +99,7 @@ type CompressedExecScratch struct {
 	joinPairs   []columnbatch.JoinPair
 	timeBuckets []columnbatch.TimeBucketCount
 	decodeBatch *columnbatch.Batch
+	i64FactKeys *columnbatch.Batch
 	projCols    []int
 	residual    []CompressedPredicate
 	join        joinExecScratch
@@ -126,6 +127,10 @@ func (sc *CompressedExecScratch) Release() {
 	if sc.decodeBatch != nil {
 		columnbatch.PutBatch(sc.decodeBatch)
 		sc.decodeBatch = nil
+	}
+	if sc.i64FactKeys != nil {
+		columnbatch.PutBatch(sc.i64FactKeys)
+		sc.i64FactKeys = nil
 	}
 	sc.topKCache = nil
 }

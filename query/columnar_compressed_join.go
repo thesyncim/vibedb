@@ -23,6 +23,12 @@ type joinGroupEntry struct {
 	aggStart int
 }
 
+type colJoinDimEntry struct {
+	dimBlock uint32
+	buildRow uint32
+	next     int32
+}
+
 type joinExecScratch struct {
 	// Coordinator-side dimension & merge buffers.
 	dimRawScan   durable.ColumnarRawScanScratch
@@ -41,6 +47,15 @@ type joinExecScratch struct {
 	mergedAggs   []columnarAggState
 	mergedTab    []uint32
 	mergedArena  []byte
+	// Pointer-free int64 hash/Bloom join state for TypeInt64 equi/semi/anti joins.
+	i64SlotKeys   []int64
+	i64SlotOcc    []uint64
+	i64SlotFirst  []int32
+	i64Entries    []colJoinDimEntry
+	i64Bloom      []uint32
+	i64BloomMask  uint32
+	i64DimUnique  bool
+	i64DimNonNull int
 
 	rowCells  []Cell
 	rowSlices [][]Cell
@@ -60,6 +75,7 @@ type joinExecScratch struct {
 	dimKeysI64   []int64
 	dimBuildRows []uint32
 	probeSel     []uint32
+	i64ProbeOut  []uint32
 	pairs        uint64
 }
 
@@ -300,6 +316,7 @@ type CompressedJoinOrder struct {
 // (fact[FactCol] = dim[DimCol]) with optional conjunctive filters, single-column
 // GROUP BY, aggregates, ORDER BY, LIMIT, and OFFSET.
 type CompressedJoinSpec struct {
+	JoinMode  columnbatch.JoinMode
 	FactSnaps []*durable.Snapshot
 	FactCol   int
 	FactPreds []CompressedPredicate
@@ -347,8 +364,14 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	if err := join.buildDimensions(&sc.cSc); err != nil {
 		return joinFailure(err)
 	}
-	if len(join.coord.dimBlocks) == 0 {
+	if len(join.coord.dimBlocks) == 0 && spec.JoinMode != columnbatch.JoinAnti {
 		return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+	}
+	if join.canRunInt64HashJoin(&sc.cSc) {
+		return join.runInt64HashJoin(e, sc)
+	}
+	if spec.JoinMode != columnbatch.JoinInner {
+		return Cursor{}, false, nil
 	}
 
 	join.prepareWorkers(sc)
