@@ -549,7 +549,7 @@ func validateVCSBProjectedCols(p *plan, sc *fileColumnarScratch, cols []*vcsbCac
 			return false
 		}
 		switch cols[slot].colType {
-		case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBytes:
+		case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBytes, columnbatch.TypeDecimal, columnbatch.TypeBool:
 		default:
 			return false
 		}
@@ -578,6 +578,10 @@ func gatherVCSBProjectedCells(p *plan, r *Result, sc *fileColumnarScratch, cols 
 			switch c.colType {
 			case columnbatch.TypeInt64:
 				cells[rowOut] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.vals[ri])}
+			case columnbatch.TypeBool:
+				cells[rowOut] = columnarBoolCell(c.vals[ri] != 0)
+			case columnbatch.TypeDecimal:
+				cells[rowOut] = columnarDecimalCell(c.vals[ri], c.scale, r)
 			case columnbatch.TypeFloat64:
 				cells[rowOut] = Cell{kind: TypeNumber, word: math.Float64bits(c.f64[ri])}
 			case columnbatch.TypeBytes:
@@ -724,7 +728,7 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 		return false, nil
 	}
 	oCol := cols[oSlot]
-	if oCol.hasNulls || (oCol.colType != columnbatch.TypeInt64 && oCol.colType != columnbatch.TypeFloat64) ||
+	if oCol.hasNulls || (oCol.colType != columnbatch.TypeInt64 && oCol.colType != columnbatch.TypeDecimal && oCol.colType != columnbatch.TypeFloat64) ||
 		(oCol.colType == columnbatch.TypeFloat64 && oCol.hasNaN) {
 		return false, nil
 	}
@@ -756,6 +760,7 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 	}
 	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nExpr], s.types[:nExpr], nExpr, s.nodesBuf[:], &s.in)
 	b.setStrViewSlots(s.strColSlot[:nExpr])
+	b.setScales(s.scales[:nExpr])
 	filtNode := -1
 	if p.where != nil {
 		fn, ok := b.lower(p.where)
@@ -843,6 +848,10 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 			switch c.colType {
 			case columnbatch.TypeInt64:
 				cells[rowOut] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.vals[ri])}
+			case columnbatch.TypeBool:
+				cells[rowOut] = columnarBoolCell(c.vals[ri] != 0)
+			case columnbatch.TypeDecimal:
+				cells[rowOut] = columnarDecimalCell(c.vals[ri], c.scale, r)
 			case columnbatch.TypeFloat64:
 				cells[rowOut] = Cell{kind: TypeNumber, word: math.Float64bits(c.f64[ri])}
 			case columnbatch.TypeBytes:

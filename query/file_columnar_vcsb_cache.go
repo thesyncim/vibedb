@@ -25,6 +25,7 @@ type vcsbCachedCol struct {
 	ref          atomic.Int64
 	physCol      int
 	colType      columnbatch.ColType
+	scale        int8
 	valsOff      *exprjit.OffHeapInt64Slice
 	f64Off       *exprjit.OffHeapFloat64Slice
 	nullsOff     *exprjit.OffHeapUint64Slice
@@ -297,12 +298,15 @@ func copyVCSBNulls(nulls *[]uint64, nullsOff **exprjit.OffHeapUint64Slice, hasNu
 func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.StringArena, off, totalRows int) bool {
 	if c.colType == 0 {
 		switch col.Type {
-		case columnbatch.TypeInt64:
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
 			if oh, err := exprjit.NewOffHeapInt64Slice(nil, totalRows); err == nil {
 				_ = oh.SetLen(totalRows)
 				c.valsOff, c.vals = oh, oh.Data()
 			} else {
 				c.vals = make([]int64, totalRows)
+			}
+			if col.Type == columnbatch.TypeDecimal {
+				c.scale = col.Scale
 			}
 		case columnbatch.TypeFloat64:
 			if oh, err := exprjit.NewOffHeapFloat64Slice(nil, totalRows); err == nil {
@@ -317,13 +321,33 @@ func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 			return false
 		}
 		c.colType = col.Type
-	} else if col.Type != c.colType {
+	} else if col.Type != c.colType || (c.colType == columnbatch.TypeDecimal && col.Scale != c.scale) {
 		return false
 	}
 	copyVCSBNulls(&c.nulls, &c.nullsOff, &c.hasNulls, col, off, totalRows)
 	switch c.colType {
-	case columnbatch.TypeInt64:
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 		copy(c.vals[off:off+col.Rows], col.I64[:col.Rows])
+	case columnbatch.TypeBool:
+		if len(col.Bools)*64 < col.Rows {
+			return false
+		}
+		dst := c.vals[off : off+col.Rows]
+		words := col.Rows >> 6
+		for w := range words {
+			bits := col.Bools[w]
+			base := w << 6
+			for b := range 64 {
+				dst[base+b] = int64((bits >> uint(b)) & 1)
+			}
+		}
+		if rem := col.Rows & 63; rem != 0 {
+			bits := col.Bools[words]
+			base := words << 6
+			for b := range rem {
+				dst[base+b] = int64((bits >> uint(b)) & 1)
+			}
+		}
 	case columnbatch.TypeFloat64:
 		src := col.F64[:col.Rows]
 		copy(c.f64[off:off+col.Rows], src)
@@ -354,7 +378,7 @@ func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 
 func (c *vcsbCachedCol) finalize(arena *exprjit.StringArena) *vcsbCachedCol {
 	c.strArena = arena.Bytes()
-	if c.colType == columnbatch.TypeInt64 {
+	if c.colType == columnbatch.TypeInt64 || c.colType == columnbatch.TypeDecimal {
 		c.safeSum = vcsbInt64SliceSafeSum(c.vals)
 	}
 	c.ref.Store(1)

@@ -208,6 +208,7 @@ type vcsbExprBuilder struct {
 	valToBatch    []int
 	slots         []int
 	types         []columnbatch.ColType
+	scales        []int8
 	strColSlot    []int8
 	nodes         []exprjit.Node
 	colNodeIdx    [exprjit.MaxCols]int32
@@ -223,6 +224,140 @@ type vcsbExprBuilder struct {
 
 func (b *vcsbExprBuilder) setStrViewSlots(slots []int8) {
 	b.strColSlot = slots
+}
+
+func (b *vcsbExprBuilder) setScales(scales []int8) {
+	b.scales = scales
+}
+
+func (b *vcsbExprBuilder) colScale(idx int) (int8, bool) {
+	if b.scales == nil || idx < 0 || idx >= len(b.scales) {
+		return 0, false
+	}
+	return b.scales[idx], true
+}
+
+func isVCSBInt64Like(t columnbatch.ColType) bool {
+	return t == columnbatch.TypeInt64 || t == columnbatch.TypeDecimal || t == columnbatch.TypeBool
+}
+
+// decimalLitToScaledI64 converts a SQL numeric literal into an unscaled int64
+// comparison against a TypeDecimal column of the given fixed scale.
+// Fractional digits beyond scale use exact floor/ceil rewriting for <, <=, >, >=
+// (including negative values) and return ok=false for inexact =, !=, scientific
+// notation, negative/huge scale, or int64 overflow.
+func decimalLitToScaledI64(lit scalar, scale int8, op Op) (int64, exprjit.Op, bool) {
+	if scale < 0 || scale > 18 || lit.kind != kindNumber {
+		return 0, exprjit.OpInvalid, false
+	}
+	jOp, okOp := exprjitCmpOp(op, false)
+	if !okOp {
+		return 0, exprjit.OpInvalid, false
+	}
+	if lit.isInt {
+		v := lit.ival
+		for range int(scale) {
+			if v > math.MaxInt64/10 || v < math.MinInt64/10 {
+				return 0, exprjit.OpInvalid, false
+			}
+			v *= 10
+		}
+		return v, jOp, true
+	}
+	num := lit.num
+	if len(num) == 0 {
+		return 0, exprjit.OpInvalid, false
+	}
+	neg, i := false, 0
+	switch num[0] {
+	case '-':
+		neg, i = true, 1
+	case '+':
+		i = 1
+	}
+	if i >= len(num) {
+		return 0, exprjit.OpInvalid, false
+	}
+	maxMag := uint64(math.MaxInt64)
+	if neg {
+		maxMag = uint64(1) << 63
+	}
+	var acc uint64
+	seenDot, seenDigit, hasExtraNonZero := false, false, false
+	fracUsed := 0
+	for ; i < len(num); i++ {
+		c := num[i]
+		if c == '.' {
+			if seenDot {
+				return 0, exprjit.OpInvalid, false
+			}
+			seenDot = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return 0, exprjit.OpInvalid, false
+		}
+		seenDigit = true
+		d := uint64(c - '0')
+		if seenDot {
+			if fracUsed >= int(scale) {
+				if d != 0 {
+					hasExtraNonZero = true
+				}
+				continue
+			}
+			fracUsed++
+		}
+		if acc > (maxMag-d)/10 {
+			return 0, exprjit.OpInvalid, false
+		}
+		acc = acc*10 + d
+	}
+	if !seenDigit {
+		return 0, exprjit.OpInvalid, false
+	}
+	for fracUsed < int(scale) {
+		if acc > maxMag/10 {
+			return 0, exprjit.OpInvalid, false
+		}
+		acc *= 10
+		fracUsed++
+	}
+	if !hasExtraNonZero {
+		if neg {
+			if acc == uint64(1)<<63 {
+				return math.MinInt64, jOp, true
+			}
+			return -int64(acc), jOp, true
+		}
+		return int64(acc), jOp, true
+	}
+	switch op {
+	case Lt, Le:
+		if !neg {
+			return int64(acc), exprjit.OpLe, true
+		}
+		if acc > math.MaxInt64 {
+			return 0, exprjit.OpInvalid, false
+		}
+		if acc == math.MaxInt64 {
+			return math.MinInt64, exprjit.OpLe, true
+		}
+		return -int64(acc + 1), exprjit.OpLe, true
+	case Gt, Ge:
+		if !neg {
+			if acc >= math.MaxInt64 {
+				return 0, exprjit.OpInvalid, false
+			}
+			return int64(acc + 1), exprjit.OpGe, true
+		}
+		if acc == uint64(1)<<63 {
+			return math.MinInt64, exprjit.OpGe, true
+		}
+		return -int64(acc), exprjit.OpGe, true
+	default:
+		return 0, exprjit.OpInvalid, false
+	}
 }
 
 func (b *vcsbExprBuilder) push(n exprjit.Node) (int32, bool) {
@@ -300,7 +435,7 @@ func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
 		return -1, 0, false
 	}
 	t := b.types[idx]
-	if t != columnbatch.TypeInt64 && t != columnbatch.TypeFloat64 {
+	if !isVCSBInt64Like(t) && t != columnbatch.TypeFloat64 {
 		return -1, 0, false
 	}
 	if b.colNodeIdx[idx] >= 0 {
@@ -377,9 +512,46 @@ func (b *vcsbExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 		}
 	}
 	cn, t, ok := b.colRef(vp)
+	if !ok {
+		return -1, false
+	}
+	if t == columnbatch.TypeBool {
+		if lit.kind != kindBool || (op != Eq && op != Ne) {
+			return -1, false
+		}
+		var bv int64
+		if lit.bval {
+			bv = 1
+		}
+		jOp := exprjit.OpEq
+		if op == Ne {
+			jOp = exprjit.OpNe
+		}
+		pn, okP := b.paramVal(false, bv, 0)
+		if !okP {
+			return -1, false
+		}
+		return b.push(exprjit.Binary(jOp, cn, pn))
+	}
+	if t == columnbatch.TypeDecimal {
+		idx := slices.Index(b.slots[:b.nCols], b.valToBatch[vp])
+		scale, okS := b.colScale(idx)
+		if !okS {
+			return -1, false
+		}
+		scaled, jOp, okD := decimalLitToScaledI64(lit, scale, op)
+		if !okD {
+			return -1, false
+		}
+		pn, okP := b.paramVal(false, scaled, 0)
+		if !okP {
+			return -1, false
+		}
+		return b.push(exprjit.Binary(jOp, cn, pn))
+	}
 	isF64 := t == columnbatch.TypeFloat64
 	jOp, okOp := exprjitCmpOp(op, isF64)
-	if !ok || !okOp {
+	if !okOp {
 		return -1, false
 	}
 	pn, ok := b.paramLit(isF64, lit)
@@ -439,6 +611,13 @@ func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 		if !ok1 || !ok2 || lt != rt {
 			return -1, false
 		}
+		if lt == columnbatch.TypeDecimal {
+			ls, okS1 := b.colScale(slices.Index(b.slots[:b.nCols], b.valToBatch[w.col]))
+			rs, okS2 := b.colScale(slices.Index(b.slots[:b.nCols], b.valToBatch[w.slot]))
+			if !okS1 || !okS2 || ls != rs {
+				return -1, false
+			}
+		}
 		jOp, ok := exprjitCmpOp(w.op, lt == columnbatch.TypeFloat64)
 		if !ok {
 			return -1, false
@@ -471,6 +650,37 @@ func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 				var mask uint64
 				for _, l := range w.lits {
 					mask |= 1 << (uint64(l.ival) - uint64(minV))
+				}
+				return b.push(exprjit.InBitset64(cn, minV, mask))
+			}
+		} else if t == columnbatch.TypeDecimal {
+			scale, okS := b.colScale(slices.Index(b.slots[:b.nCols], b.valToBatch[w.col]))
+			if !okS {
+				return -1, false
+			}
+			var valsBuf [8]int64
+			vals := valsBuf[:0]
+			if len(w.lits) > len(valsBuf) {
+				vals = make([]int64, 0, len(w.lits))
+			}
+			var minV, maxV int64
+			for i, l := range w.lits {
+				v, opE, okD := decimalLitToScaledI64(l, scale, Eq)
+				if !okD || opE != exprjit.OpEq {
+					return -1, false
+				}
+				vals = append(vals, v)
+				if i == 0 || v < minV {
+					minV = v
+				}
+				if i == 0 || v > maxV {
+					maxV = v
+				}
+			}
+			if uint64(maxV)-uint64(minV) < 64 {
+				var mask uint64
+				for _, v := range vals {
+					mask |= 1 << (uint64(v) - uint64(minV))
 				}
 				return b.push(exprjit.InBitset64(cn, minV, mask))
 			}
@@ -516,15 +726,28 @@ func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 				}
 				if k0.op == Ge && k1.op == Le {
 					cn, t, ok := b.colRef(k0.col)
-					isF64 := t == columnbatch.TypeFloat64
-					ln, ok1 := b.paramLit(isF64, k0.lit)
-					hn, ok2 := b.paramLit(isF64, k1.lit)
-					if ok && ok1 && ok2 {
-						op := exprjit.OpBetween
-						if isF64 {
-							op = exprjit.OpF64Between
+					if ok && t == columnbatch.TypeDecimal {
+						scale, okS := b.colScale(slices.Index(b.slots[:b.nCols], b.valToBatch[k0.col]))
+						lo, loOp, ok1 := decimalLitToScaledI64(k0.lit, scale, Ge)
+						hi, hiOp, ok2 := decimalLitToScaledI64(k1.lit, scale, Le)
+						if okS && ok1 && ok2 && loOp == exprjit.OpGe && hiOp == exprjit.OpLe {
+							ln, okL := b.paramVal(false, lo, 0)
+							hn, okH := b.paramVal(false, hi, 0)
+							if okL && okH {
+								return b.push(exprjit.Ternary(exprjit.OpBetween, cn, ln, hn))
+							}
 						}
-						return b.push(exprjit.Ternary(op, cn, ln, hn))
+					} else if ok && (t == columnbatch.TypeInt64 || t == columnbatch.TypeFloat64) {
+						isF64 := t == columnbatch.TypeFloat64
+						ln, ok1 := b.paramLit(isF64, k0.lit)
+						hn, ok2 := b.paramLit(isF64, k1.lit)
+						if ok1 && ok2 {
+							op := exprjit.OpBetween
+							if isF64 {
+								op = exprjit.OpF64Between
+							}
+							return b.push(exprjit.Ternary(op, cn, ln, hn))
+						}
 					}
 				}
 			}
@@ -551,7 +774,7 @@ func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 }
 
 func (b *vcsbExprBuilder) emitColRefCached(idx int, t columnbatch.ColType) (int32, bool) {
-	if idx < 0 || idx >= b.nCols || (t != columnbatch.TypeInt64 && t != columnbatch.TypeFloat64) {
+	if idx < 0 || idx >= b.nCols || (!isVCSBInt64Like(t) && t != columnbatch.TypeFloat64) {
 		return -1, false
 	}
 	if b.colNodeIdx[idx] >= 0 {
@@ -597,6 +820,7 @@ func (p *plan) mergeVCSBAggResult(aggs []columnarAggState, hasVal bool, valType 
 type vcsbJITScratch struct {
 	slots      [exprjit.MaxCols]int
 	types      [exprjit.MaxCols]columnbatch.ColType
+	scales     [exprjit.MaxCols]int8
 	strColSlot [exprjit.MaxCols]int8
 	nodesBuf   [exprjit.MaxOps]exprjit.Node
 	in         exprjit.EvalInput
@@ -606,6 +830,7 @@ type vcsbJITScratch struct {
 var vcsbJITPool = memlife.NewPool(
 	func() *vcsbJITScratch { return &vcsbJITScratch{} },
 	func(s *vcsbJITScratch) bool {
+		clear(s.scales[:])
 		clear(s.strColSlot[:])
 		s.in = exprjit.EvalInput{}
 		s.res = exprjit.EvalResult{}
@@ -619,6 +844,7 @@ func (p *plan) evalVCSBFilterAgg(
 ) (exprjit.EvalResult, bool) {
 	b := newVCSBExprBuilder(valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
 	b.setStrViewSlots(s.strColSlot[:nCols])
+	b.setScales(s.scales[:nCols])
 	filtNode, ok := b.lower(p.where)
 	if !ok {
 		return exprjit.EvalResult{}, false
@@ -652,9 +878,11 @@ func bindVCSBCachedCols(s *vcsbJITScratch, cols []*vcsbCachedCol) bool {
 	nStr := 0
 	for i, c := range cols {
 		s.strColSlot[i] = -1
+		s.scales[i] = 0
 		switch c.colType {
-		case columnbatch.TypeInt64:
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
 			s.types[i] = c.colType
+			s.scales[i] = c.scale
 			s.in.Cols[i] = c.vals
 			if c.hasNulls {
 				s.in.ColNulls[i] = c.nulls
@@ -731,6 +959,7 @@ func evalVCSBCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []
 	}
 	eb := newVCSBExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
 	eb.setStrViewSlots(s.strColSlot[:nf])
+	eb.setScales(s.scales[:nf])
 	fn, ok := eb.lower(p.where)
 	if !ok {
 		return 0, false
@@ -768,6 +997,7 @@ func evalVCSBCachedWhereIndicesLimited(
 	}
 	eb := newVCSBExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
 	eb.setStrViewSlots(s.strColSlot[:nf])
+	eb.setScales(s.scales[:nf])
 	fn, ok := eb.lower(p.where)
 	if !ok {
 		return 0, false
@@ -788,7 +1018,7 @@ func evalVCSBCachedWhereIndicesLimited(
 		for i := range nf {
 			c := fCols[i]
 			switch c.colType {
-			case columnbatch.TypeInt64:
+			case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
 				s.in.Cols[i] = c.vals[off : off+n]
 				if c.hasNulls {
 					s.in.ColNulls[i] = c.nulls[wOff:wEnd]
@@ -828,7 +1058,7 @@ func evalVCSBCachedWhereIndicesLimited(
 
 func gatherVCSBStrAgg(vCol *vcsbCachedCol, idxs []uint32) (exprjit.EvalResult, bool) {
 	var cnt uint64
-	if vCol.colType == columnbatch.TypeInt64 {
+	if vCol.colType == columnbatch.TypeInt64 || vCol.colType == columnbatch.TypeDecimal {
 		var sum, mn, mx int64
 		for _, r := range idxs {
 			ri := int(r)
@@ -895,8 +1125,8 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 	if vCol != fCol {
 		defer vCol.release()
 	}
-	if fCol.colType != columnbatch.TypeBytes || (hasVal && ((vCol.colType != columnbatch.TypeInt64 && vCol.colType != columnbatch.TypeFloat64) ||
-		(vCol.colType == columnbatch.TypeInt64 && !vCol.safeSum) ||
+	if fCol.colType != columnbatch.TypeBytes || (hasVal && ((vCol.colType != columnbatch.TypeInt64 && vCol.colType != columnbatch.TypeDecimal && vCol.colType != columnbatch.TypeFloat64) ||
+		((vCol.colType == columnbatch.TypeInt64 || vCol.colType == columnbatch.TypeDecimal) && !vCol.safeSum) ||
 		(vCol.colType == columnbatch.TypeFloat64 && (vCol.hasInf || vCol.hasNaN)) ||
 		(hasCountStar && vCol.hasNulls))) {
 		return false, nil
@@ -925,6 +1155,13 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
 	p.mergeVCSBAggResult(sc.aggs, hasVal, vCol.colType, &res)
+	if hasVal && vCol.colType == columnbatch.TypeDecimal {
+		for ci, pc := range p.columns {
+			if pc.agg != aggCount {
+				sc.aggs[ci].scale = vCol.scale
+			}
+		}
+	}
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}
@@ -986,7 +1223,8 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 	var valType columnbatch.ColType
 	if hasVal {
 		valType = s.types[valIdx]
-		if (valType == columnbatch.TypeInt64 && !cols[valIdx].safeSum) ||
+		if valType == columnbatch.TypeBool ||
+			((valType == columnbatch.TypeInt64 || valType == columnbatch.TypeDecimal) && !cols[valIdx].safeSum) ||
 			(valType == columnbatch.TypeFloat64 && cols[valIdx].hasInf) ||
 			(hasCountStar && cols[valIdx].hasNulls) {
 			return false, nil
@@ -999,6 +1237,13 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
 	p.mergeVCSBAggResult(sc.aggs, hasVal, valType, &res)
+	if hasVal && valType == columnbatch.TypeDecimal {
+		for ci, pc := range p.columns {
+			if pc.agg != aggCount {
+				sc.aggs[ci].scale = cols[valIdx].scale
+			}
+		}
+	}
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}
@@ -1083,13 +1328,19 @@ func validateVCSBMultiAggCols(p *plan, aggColIdx []int, types []columnbatch.ColT
 		t := types[idx]
 		switch pc.agg {
 		case aggSum, aggAvg:
-			if t == columnbatch.TypeInt64 && !c.safeSum {
+			if t != columnbatch.TypeInt64 && t != columnbatch.TypeDecimal && t != columnbatch.TypeFloat64 {
+				return false
+			}
+			if (t == columnbatch.TypeInt64 || t == columnbatch.TypeDecimal) && !c.safeSum {
 				return false
 			}
 			if t == columnbatch.TypeFloat64 && (c.hasNaN || c.hasInf) {
 				return false
 			}
 		case aggMin, aggMax:
+			if t != columnbatch.TypeInt64 && t != columnbatch.TypeDecimal && t != columnbatch.TypeFloat64 {
+				return false
+			}
 			if t == columnbatch.TypeFloat64 && (c.hasNaN || c.hasInf) {
 				return false
 			}
@@ -1163,6 +1414,7 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 
 	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
 	b.setStrViewSlots(s.strColSlot[:nCols])
+	b.setScales(s.scales[:nCols])
 	filtNode := -1
 	if p.where != nil {
 		fn, ok := b.lower(p.where)
@@ -1202,6 +1454,7 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 			return false, nil
 		}
 		st.colType = t
+		st.scale = cols[aggColIdx[ci]].scale
 		st.count = int64(ar.Count)
 		switch pc.agg {
 		case aggSum, aggAvg:
