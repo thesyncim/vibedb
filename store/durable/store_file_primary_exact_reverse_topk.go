@@ -236,6 +236,18 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 	}
 	q.prepareProjection(projKeys)
 	defer q.close()
+	prevTyped, prevKeepRaw := sc.maskProj.Typed, sc.maskProj.KeepRaw
+	if schema := s.TypedTupleSchema(); schema != nil {
+		sc.maskProj.Typed = schema
+		sc.maskProj.KeepRaw = true
+		if schema.orderColumnsFixedNotNull(exact, prefixLen, orderCols) {
+			q.allKeysChecked = true
+		}
+	}
+	defer func() {
+		sc.maskProj.Typed = prevTyped
+		sc.maskProj.KeepRaw = prevKeepRaw
+	}()
 	return q.visit(desc, nullsFirst, len(projKeys))
 }
 
@@ -252,7 +264,7 @@ func (q *orderedTopKScan) visit(desc, nullsFirst bool, numCols int) (OrderedTopK
 	// When startLeaf == endLeaf (common single-leaf hot entity), validate and
 	// collect termRefs in ONE single pass so we never decode the leaf twice.
 	collected := false
-	if desc && nullsFirst {
+	if desc && nullsFirst && !q.allKeysChecked {
 		if startLeaf == endLeaf {
 			ok, err := q.collect(startLeaf)
 			if err != nil || !ok {

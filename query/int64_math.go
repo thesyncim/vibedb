@@ -21,13 +21,6 @@ func boolInt(v bool) int {
 	return 0
 }
 
-func checkedSizeAdd(left, right int) (int, bool) {
-	if left < 0 || right < 0 || left > math.MaxInt-right {
-		return 0, false
-	}
-	return left + right, true
-}
-
 func saturatedIntAdd(left, right int) int {
 	if right > 0 && left > math.MaxInt-right {
 		return math.MaxInt

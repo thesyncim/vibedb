@@ -493,6 +493,22 @@ func (r *statementSetSQL) lowerExpr(src string, expr *sqlast.SetExpr, plan *SetT
 			// With no local consumer they need no physical unary node or copy.
 			return r.lowerExpr(src, expr.Child, plan)
 		}
+		if merged, ok := tryFoldSetGroupSelect(expr); ok {
+			mode := unknownOutputPrepareMode{
+				tableColumns:     r.tableColumns,
+				deferScalar:      !r.preserveDocumentUnknown,
+				preserveDocument: r.preserveDocumentUnknown,
+			}
+			stmt, err := prepareTreeInContext(src, merged, 0, r.ctes, r.rootArgBase+expr.ParamBase, r.parameterTypeHints, mode)
+			if err != nil {
+				return setSQLLowered{}, err
+			}
+			leafIndex := len(r.leaves)
+			r.leaves = append(r.leaves, setSQLLeaf{tree: expr.Child.Select, stmt: stmt})
+			schema := stmt.AppendSchema(nil)
+			resolved := resolveSetSQLSelect(expr.Child.Select, schema, r.parameterTypeHints, r.rootArgBase)
+			return r.addLoweredSource(plan, setSQLSelectSource, leafIndex, stmt, schema, resolved), nil
+		}
 		group := &statementSetSQL{
 			expression: expr.Child, tail: expr.Tail, rangeBase: expr.ParamBase, params: expr.Params,
 			ctes: r.ctes, rootArgBase: r.rootArgBase, parameterTypeHints: r.parameterTypeHints,
@@ -543,6 +559,74 @@ func setSQLOperation(operation sqlast.SetOperation) (SetTreeOperation, error) {
 		return meta.tree, nil
 	}
 	return 0, fmt.Errorf("query: SQL set operation %d cannot be lowered: %w", operation, ErrSetTreePlan)
+}
+
+func tryFoldSetGroupSelect(expr *sqlast.SetExpr) (*sqlast.SelectStmt, bool) {
+	t := expr.Tail
+	if t == nil || t.FetchWithTies || t.Limit == nil || expr.Child == nil ||
+		expr.Child.Kind != sqlast.SetSelectExpr || expr.Child.Select == nil || expr.Child.Select.Set != nil {
+		return nil, false
+	}
+	sel := expr.Child.Select
+	if sel.ParamBase != expr.ParamBase || len(sel.OrderBy) != 0 || sel.Limit != nil || sel.Offset != nil ||
+		sel.FetchWithTies() || sel.LockMode != sqlast.RowLockNone ||
+		len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable ||
+		len(sel.GroupBy) != 0 || sel.Distinct || len(sel.Windows) != 0 || sel.Having != nil || sel.Where == nil {
+		return nil, false
+	}
+	orderBy := make([]sqlast.OrderTerm, 0, len(t.OrderBy))
+	for i := range t.OrderBy {
+		term, colIdx := &t.OrderBy[i], -1
+		if term.Output > 0 && term.Output <= len(sel.Columns) {
+			colIdx = term.Output - 1
+		} else if term.Output == 0 {
+			for j := range sel.Columns {
+				c := &sel.Columns[j]
+				name := c.Alias
+				if name == "" && c.Path != nil && len(c.Path.Segments) > 0 {
+					name = c.Path.Segments[len(c.Path.Segments)-1].Key
+				}
+				if name == term.Name {
+					if colIdx >= 0 {
+						return nil, false
+					}
+					colIdx = j
+				}
+			}
+		}
+		if colIdx < 0 {
+			return nil, false
+		}
+		col := &sel.Columns[colIdx]
+		if col.Path == nil || col.Scalar != nil || col.Agg != sqlast.AggNone || col.Window != nil || col.Path.MergedUsing != 0 {
+			return nil, false
+		}
+		orderBy = append(orderBy, sqlast.OrderTerm{Path: col.Path, Desc: term.Desc, Nulls: term.Nulls, Pos: term.Pos})
+	}
+	rebase := func(o *sqlast.Operand) *sqlast.Operand {
+		if o == nil {
+			return nil
+		}
+		cp := *o
+		if cp.Kind == sqlast.OperandParam {
+			if cp.Ordinal < expr.ParamBase {
+				return nil
+			}
+			cp.Ordinal -= expr.ParamBase
+		}
+		return &cp
+	}
+	merged := *sel
+	merged.OrderBy, merged.Params, merged.ParamBase = orderBy, expr.Params, expr.ParamBase
+	if merged.Limit = rebase(t.Limit); merged.Limit == nil {
+		return nil, false
+	}
+	if t.Offset != nil {
+		if merged.Offset = rebase(t.Offset); merged.Offset == nil {
+			return nil, false
+		}
+	}
+	return &merged, true
 }
 
 func (r *statementSetSQL) observeRunner(runner setStatementRunner) {

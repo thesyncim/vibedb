@@ -2,10 +2,6 @@ package storeio
 
 import "github.com/thesyncim/vibecodec/vjw1"
 
-func recoveryConditionalHeaderValid(h RecoveryConditionalHeader) bool {
-	return h.Valid()
-}
-
 func encodeRecoveryConditionalHeader(dst []byte, h RecoveryConditionalHeader) {
 	vjw1.EncodeConditionalHeader(dst, h)
 }

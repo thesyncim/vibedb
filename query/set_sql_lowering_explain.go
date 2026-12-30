@@ -137,17 +137,31 @@ func (r *statementSetSQL) explainExpr(
 			}
 			return &explainSQLSetNode{Kind: "group", Child: child}, nil
 		}
-		group := r.findGroup(expr)
-		if group == nil {
-			return nil, fmt.Errorf("query: set explain lost a prepared group: %w", ErrSetTreePlan)
+		if group := r.findGroup(expr); group != nil {
+			child, err := group.explainExpr(group.expression, options)
+			if err != nil {
+				return nil, err
+			}
+			return &explainSQLSetNode{
+				Kind: "group", Child: child, Tail: group.explainTail(),
+			}, nil
 		}
-		child, err := group.explainExpr(group.expression, options)
-		if err != nil {
-			return nil, err
+		if expr.Child != nil && expr.Child.Kind == sqlast.SetSelectExpr {
+			if leaf := r.findLeaf(expr.Child.Select); leaf != nil {
+				plan, err := leaf.explainSourcePlan()
+				if err != nil {
+					return nil, err
+				}
+				child := &explainSQLSetNode{
+					Kind: "scan", Table: leaf.Table(), Output: leaf.Columns(),
+					AccessPath: plan.where.explainAccessPath(plan.valuePaths, len(plan.joins), options),
+				}
+				return &explainSQLSetNode{
+					Kind: "group", Child: child, Tail: explainSetTailAST(expr.Tail, nil, nil),
+				}, nil
+			}
 		}
-		return &explainSQLSetNode{
-			Kind: "group", Child: child, Tail: group.explainTail(),
-		}, nil
+		return nil, fmt.Errorf("query: set explain lost a prepared group: %w", ErrSetTreePlan)
 
 	default:
 		return nil, fmt.Errorf("query: cannot explain set node kind %d: %w", expr.Kind, ErrSetTreePlan)
@@ -165,28 +179,44 @@ func (r *statementSetSQL) explainTail() *explainSQLSetTail {
 	if r == nil || r.tail == nil {
 		return nil
 	}
-	tail := &explainSQLSetTail{}
-	for i := range r.tail.OrderBy {
-		term := &r.tail.OrderBy[i]
-		direction := " ASC"
-		if term.Desc {
-			direction = " DESC"
-		}
-		if term.Nulls == sqlast.WindowNullsFirst {
-			direction += " NULLS FIRST"
-		}
-		if term.Nulls == sqlast.WindowNullsLast {
-			direction += " NULLS LAST"
-		}
-		tail.OrderBy = append(tail.OrderBy, term.Name+direction)
-	}
+	var limit, offset *int
 	if r.hasLimit {
-		limit := r.limit
-		tail.Limit = &limit
+		l := r.limit
+		limit = &l
 	}
 	if r.offset != 0 || r.tail.Offset != nil {
-		offset := r.offset
-		tail.Offset = &offset
+		o := r.offset
+		offset = &o
+	}
+	return explainSetTailAST(r.tail, limit, offset)
+}
+
+func explainSetTailLimit(v *int, op *sqlast.Operand, label string) *int {
+	if v == nil && op != nil && op.Kind == sqlast.OperandNumber {
+		if n, err := rowCount(op, nil, label); err == nil {
+			return &n
+		}
+	}
+	return v
+}
+
+func explainSetTailAST(t *sqlast.SetTail, limit, offset *int) *explainSQLSetTail {
+	if t == nil {
+		return nil
+	}
+	tail := &explainSQLSetTail{Limit: explainSetTailLimit(limit, t.Limit, "LIMIT"), Offset: explainSetTailLimit(offset, t.Offset, "OFFSET")}
+	for i := range t.OrderBy {
+		term := &t.OrderBy[i]
+		dir := " ASC"
+		if term.Desc {
+			dir = " DESC"
+		}
+		if term.Nulls == sqlast.WindowNullsFirst {
+			dir += " NULLS FIRST"
+		} else if term.Nulls == sqlast.WindowNullsLast {
+			dir += " NULLS LAST"
+		}
+		tail.OrderBy = append(tail.OrderBy, term.Name+dir)
 	}
 	return tail
 }

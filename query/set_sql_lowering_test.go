@@ -632,6 +632,42 @@ func TestSQLSetLoweringScopedTailsAndAbsoluteParameters(t *testing.T) {
 	}
 }
 
+func TestSQLSetLoweringFoldedGroupTopKAndParams(t *testing.T) {
+	database := setStatementDatabase(t)
+	statement, err := PrepareStatement(
+		`(SELECT v AS value FROM set_left WHERE v >= ? ORDER BY value DESC LIMIT ?) ` +
+			`UNION ALL (SELECT v AS value FROM set_right WHERE v <= ? ORDER BY value ASC LIMIT ?)`,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer statement.Release()
+	if statement.NumParams() != 4 {
+		t.Fatalf("parameters = %d, want 4", statement.NumParams())
+	}
+	args := []any{int64(2), int64(2), int64(3), int64(2)}
+	var execution Exec
+	cursor, err := statement.RunInto(
+		&execution,
+		FromDatabase(database.Snapshot(), statement.Table()), args,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := setStatementCursorJSON(cursor), []string{"4", "2", "2", "2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("folded rows = %v, want %v", got, want)
+	}
+	explained, err := statement.ExplainBound(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, frag := range []string{`"kind":"group"`, `"order_by":["value DESC"]`, `"order_by":["value ASC"]`} {
+		if !strings.Contains(explained, frag) {
+			t.Fatalf("EXPLAIN %s missing %s", explained, frag)
+		}
+	}
+}
+
 func TestSQLSetLoweringDeferredWildcardArityAndUTF8Position(t *testing.T) {
 	valid := `SELECT d.* FROM (SELECT v, tag FROM set_left) d ` +
 		`UNION ALL SELECT v, tag FROM set_right`

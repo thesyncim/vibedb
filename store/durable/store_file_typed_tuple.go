@@ -119,6 +119,29 @@ func (s *TypedTupleSchema) ColumnIndex(name string) int {
 	return -1
 }
 
+// orderColumnsFixedNotNull reports whether exact's first prefixLen+orderCols
+// indexed paths are top-level fixed-width columns and every order column in
+// [prefixLen, prefixLen+orderCols) is NOT NULL.
+func (s *TypedTupleSchema) orderColumnsFixedNotNull(exact *store.ExactIndex, prefixLen, orderCols int) bool {
+	if s == nil || exact == nil || prefixLen+orderCols > int(exact.N) {
+		return false
+	}
+	for i := range prefixLen + orderCols {
+		p := exact.Paths[i].String()
+		if len(p) < 2 || p[0] != '/' {
+			return false
+		}
+		col := s.ColumnIndex(p[1:])
+		if col < 0 || s.cols[col].kind == TypedColInvalid || s.cols[col].kind == TypedColFloat64 || s.cols[col].kind == TypedColText {
+			return false
+		}
+		if i >= prefixLen && (col>>3 >= len(s.notNull) || s.notNull[col>>3]&(1<<(uint(col)&7)) == 0) {
+			return false
+		}
+	}
+	return true
+}
+
 // ColumnIndexBytes returns the zero-based column index matching name without
 // allocating a string conversion.
 func (s *TypedTupleSchema) ColumnIndexBytes(name []byte) int {

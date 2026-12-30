@@ -44,6 +44,11 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 		return rawScratch, err
 	}
 	defer it.close()
+	prevTyped := sc.Typed
+	if schema := s.TypedTupleSchema(); schema != nil {
+		sc.Typed = schema
+	}
+	defer func() { sc.Typed = prevTyped }()
 	for {
 		group, leafLower, leafUpper, leafExclusive, stripe, header, payload, lease, ok, err := it.next()
 		if err != nil || !ok {

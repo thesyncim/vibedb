@@ -447,7 +447,13 @@ func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPoint
 				sc = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}
 			case storeio.CompactPointString, storeio.CompactPointRaw:
 				start := len(s.topKOutText)
-				s.topKOutText = append(s.topKOutText, cv.Raw...)
+				if cv.Kind == storeio.CompactPointString && len(cv.Raw) == 0 {
+					s.topKOutText = append(s.topKOutText, '"')
+					s.topKOutText = append(s.topKOutText, cv.Text...)
+					s.topKOutText = append(s.topKOutText, '"')
+				} else {
+					s.topKOutText = append(s.topKOutText, cv.Raw...)
+				}
 				s.topKOutSpans = append(s.topKOutSpans, maskProjectedSpan{
 					col: col, row: row, start: start, end: len(s.topKOutText), isStr: cv.Kind == storeio.CompactPointString,
 				})

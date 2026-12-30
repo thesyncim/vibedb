@@ -469,37 +469,42 @@ func queryVibeDBStrings(tb testing.TB, db *stdsql.DB, q string) []string {
 }
 
 func TestOLTPMessagingParityWithSQLite3(t *testing.T) {
-	sc := oltpScaleSmall
-	dbUnidx := seedOLTPVibeDB(t, sc, false)
-	defer func() { _ = dbUnidx.Close() }()
-	dbIdx := seedOLTPVibeDB(t, sc, true)
-	defer func() { _ = dbIdx.Close() }()
-	dbDur := seedOLTPVibeDBDurable(t, sc, true)
-	defer func() { _ = dbDur.Close() }()
-	sqPath := seedOLTPSQLite3(t, sc, true)
-	sq := openOLTPSQLiteSession(t, sqPath)
-	defer sq.close()
+	for _, sc := range []oltpScale{oltpScaleSmall, oltpScaleMediumZipf} {
+		t.Run(sc.name, func(t *testing.T) {
+			dbUnidx := seedOLTPVibeDB(t, sc, false)
+			defer func() { _ = dbUnidx.Close() }()
+			dbIdx := seedOLTPVibeDB(t, sc, true)
+			defer func() { _ = dbIdx.Close() }()
+			dbDur := seedOLTPVibeDBDurable(t, sc, true)
+			defer func() { _ = dbDur.Close() }()
+			sqPath := seedOLTPSQLite3(t, sc, true)
+			sq := openOLTPSQLiteSession(t, sqPath)
+			defer sq.close()
 
-	for _, q := range oltpQueries(sc) {
-		t.Run(q.name, func(t *testing.T) {
-			want, err := sq.execLines(q.sqliteQuery() + ";")
-			if err != nil {
-				t.Fatalf("sqlite3 %s: %v", q.name, err)
-			}
-			gotUnidx := queryVibeDBStrings(t, dbUnidx, q.sql)
-			gotIdx := queryVibeDBStrings(t, dbIdx, q.sql)
-			gotDur := queryVibeDBStrings(t, dbDur, q.sql)
-			if !slices.Equal(gotUnidx, want) {
-				t.Fatalf("%s unindexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
-					q.name, len(gotUnidx), gotUnidx[:min(3, len(gotUnidx))], len(want), want[:min(3, len(want))])
-			}
-			if !slices.Equal(gotIdx, want) {
-				t.Fatalf("%s indexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
-					q.name, len(gotIdx), gotIdx[:min(3, len(gotIdx))], len(want), want[:min(3, len(want))])
-			}
-			if !slices.Equal(gotDur, want) {
-				t.Fatalf("%s durable indexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
-					q.name, len(gotDur), gotDur[:min(3, len(gotDur))], len(want), want[:min(3, len(want))])
+			for _, q := range oltpQueries(sc) {
+				t.Run(q.name, func(t *testing.T) {
+					want, err := sq.execLines(q.sqliteQuery() + ";")
+					if err != nil {
+						t.Fatalf("sqlite3 %s: %v", q.name, err)
+					}
+					gotDur := queryVibeDBStrings(t, dbDur, q.sql)
+					if !slices.Equal(gotDur, want) {
+						t.Fatalf("%s durable indexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
+							q.name, len(gotDur), gotDur[:min(3, len(gotDur))], len(want), want[:min(3, len(want))])
+					}
+					if sc.name == oltpScaleSmall.name {
+						gotUnidx := queryVibeDBStrings(t, dbUnidx, q.sql)
+						gotIdx := queryVibeDBStrings(t, dbIdx, q.sql)
+						if !slices.Equal(gotUnidx, want) {
+							t.Fatalf("%s unindexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
+								q.name, len(gotUnidx), gotUnidx[:min(3, len(gotUnidx))], len(want), want[:min(3, len(want))])
+						}
+						if !slices.Equal(gotIdx, want) {
+							t.Fatalf("%s indexed mismatch:\n got=%d rows %v\nwant=%d rows %v",
+								q.name, len(gotIdx), gotIdx[:min(3, len(gotIdx))], len(want), want[:min(3, len(want))])
+						}
+					}
+				})
 			}
 		})
 	}

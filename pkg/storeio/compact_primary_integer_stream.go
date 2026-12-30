@@ -4,10 +4,6 @@ import (
 	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
-func (v compactStreamView) validOrderedIntegerFOR() (base int64, ok bool) {
-	return compactprimary.ValidOrderedIntegerFOR(v.toCodec())
-}
-
 func unifiedIntegerFORValue(v compactStreamView, row int) (int64, bool) {
 	return compactprimary.IntegerFORValue(v.toCodec(), row)
 }
@@ -26,10 +22,6 @@ func compactZigzagDecode(u uint64) int64 {
 
 func unifiedDeltaValue(v compactStreamView, row int, packed bool) (int64, bool) {
 	return compactprimary.DeltaValue(v.toCodec(), row, packed)
-}
-
-func unifiedCompactIntegerStreamExactDeltaKind(v compactStreamView, packed bool) bool {
-	return compactprimary.ExactDeltaKind(v.toCodec(), packed)
 }
 
 func (v *compactStreamView) bareIntegerSpelling(value int64, prefix, suffix []byte) bool {
@@ -66,20 +58,8 @@ func unifiedCompactIntegerValue(v compactStreamView, row int) (int64, bool) {
 	return compactprimary.IntegerStreamValue(v.toCodec(), row)
 }
 
-func compactPackedMaxBelow(data []byte, count, width, limit int) bool {
-	return compactprimary.PackedMaxBelow(data, count, width, limit)
-}
-
-func unifiedCompactIntegerStreamExactFront(v compactStreamView) bool {
-	return compactprimary.ExactFront(v.toCodec())
-}
-
 func unifiedCompactIntegerStreamExact(v compactStreamView) bool {
 	return compactprimary.Exact(v.toCodec())
-}
-
-func unifiedCompactIntegerStreamExactDict(v compactStreamView, dstDict *[256]int64) (valid, allExact bool) {
-	return compactprimary.ExactDict(v.toCodec(), dstDict)
 }
 
 func compactIntegerStreamRawAt(

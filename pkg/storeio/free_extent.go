@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"encoding/binary"
 	"fmt"
 
 	"github.com/thesyncim/vibekit/holepunch"
@@ -17,14 +16,6 @@ import (
 // was reachable from, so taking the minimum would advertise the older half for
 // reuse while a recovery root could still dereference the newer one.
 type FreeExtent = holepunch.Extent
-
-func decodeFreeExtent(src []byte) FreeExtent {
-	return FreeExtent{
-		Offset:            binary.LittleEndian.Uint64(src[0:8]),
-		Length:            binary.LittleEndian.Uint64(src[8:16]),
-		RetiredGeneration: binary.LittleEndian.Uint64(src[16:24]),
-	}
-}
 
 func validateFreeExtent(extent FreeExtent, pageSize uint32, fileEnd uint64) error {
 	quantum := uint64(pageSize)

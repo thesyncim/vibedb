@@ -114,10 +114,6 @@ func (c recoveryConditionalChain) advance(rec RecoveryRecord) (recoveryCondition
 	return recoveryConditionalChain{inner: next}, nil
 }
 
-func recoveryRecordFamilyForKind(kind uint16) (recoveryRecordFamily, bool) {
-	return vjw1.RecordFamilyForKind(kind)
-}
-
 func recoveryRecordBuildsAfterBase(rec RecoveryRecord, count, baseGeneration uint64) bool {
 	return vjw1.RecordBuildsAfterBase(rec, count, baseGeneration)
 }

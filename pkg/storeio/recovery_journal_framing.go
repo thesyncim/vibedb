@@ -213,14 +213,6 @@ func AppendRecoveryStampedValue(dst []byte, stamp RowStamp, value []byte) ([]byt
 	return out, mapVJW1Err(err)
 }
 
-func decodeRecoveryStampedValue(raw []byte) (RowStamp, []byte, bool) {
-	s, v, ok := vjw1.DecodeStampedValue(raw)
-	if !ok {
-		return RowStamp{}, nil, false
-	}
-	return RowStamp{Wall: s.Wall, Logical: s.Logical}, v, true
-}
-
 func AppendRecoveryFieldDeltaValue(dst []byte, op uint8, operand int64, fieldKey []byte) ([]byte, error) {
 	out, err := vjw1.AppendFieldDeltaValue(dst, op, operand, fieldKey)
 	return out, mapVJW1Err(err)
@@ -228,10 +220,6 @@ func AppendRecoveryFieldDeltaValue(dst []byte, op uint8, operand int64, fieldKey
 
 func DecodeRecoveryFieldDeltaValue(raw []byte) (op uint8, operand int64, fieldKey []byte, ok bool) {
 	return vjw1.DecodeFieldDeltaValue(raw)
-}
-
-func rjCorrupt(reason string) error {
-	return fmt.Errorf("%w: %s", ErrRecoveryJournalCorrupt, reason)
 }
 
 func validateRecoveryJournalHeader(h RecoveryJournalHeader) error {
@@ -304,16 +292,8 @@ func scanRecoveryRecordWithVJW(src []byte, sectorSize uint32, expectedSequence u
 	return rec, n, mapVJW1Err(err)
 }
 
-func recoveryRecordHasAuthenticatedCurrentLayout(src []byte) bool {
-	return vjw1.RecordHasAuthenticatedCurrentLayout(src)
-}
-
 func recoveryStandaloneLayoutAuthenticated(src []byte) bool {
 	return vjw1.StandaloneLayoutAuthenticated(src)
-}
-
-func recoveryBatchLayoutAuthenticated(src []byte) bool {
-	return vjw1.BatchLayoutAuthenticated(src)
 }
 
 func validateRecoveryRecord(rec RecoveryRecord) error {

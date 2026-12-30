@@ -120,14 +120,6 @@ func (d *copyBinaryDecoder) reset(numCols int) {
 // tuple with zero-copy field slices pointing into chunk (or d.pending when a
 // tuple spans CopyData frames). Validates header, flags, extension length,
 // column count, field lengths, and trailing bytes fail-closed.
-func validateCopyBinaryHeader(buf []byte) (ready bool, err error) {
-	ready, err = pgcopy.ValidateBinaryHeader(buf)
-	if err != nil {
-		return false, mapPGProtoError(err)
-	}
-	return ready, nil
-}
-
 func consumeCopyBinaryHeader(buf []byte, usingPending bool, pending *[]byte, headerDone *bool) (off int, ready bool, err error) {
 	off, ready, err = pgcopy.ConsumeBinaryHeader(buf, usingPending, pending, headerDone)
 	if err != nil {
