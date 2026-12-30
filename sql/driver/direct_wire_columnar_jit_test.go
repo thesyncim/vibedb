@@ -1228,3 +1228,578 @@ func BenchmarkDurableColumnarDirectMultiAgg(b *testing.B) {
 		}
 	})
 }
+
+func setupColumnarWave9BOrdersDB(tb testing.TB, rows int, nullable, withRowRef bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "w9b_orders.vdb"))
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatalf("session: %v", err)
+	}
+	ddl := `CREATE TABLE orders9b (
+		id BIGINT PRIMARY KEY,
+		region BIGINT,
+		bucket BIGINT,
+		qty BIGINT,
+		price DOUBLE PRECISION,
+		status TEXT,
+		note TEXT
+	)`
+	if _, err := sess.Exec(ctx, ddl+` USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("create: %v", err)
+	}
+	if withRowRef {
+		if _, err := sess.Exec(ctx, strings.Replace(ddl, "orders9b", "orders9b_ref", 1)); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("create ref: %v", err)
+		}
+	}
+	statuses := []string{"paid", "pending", "cancelled", "shipped_express_intl", "refunded"}
+	notes := []string{"ok", "priority_fast_track", "alpha_inline", "beta_long_description_value", "gamma"}
+	const chunk = 64
+	var buf bytes.Buffer
+	for start := 1; start <= rows; start += chunk {
+		end := min(start+chunk-1, rows)
+		buf.Reset()
+		buf.WriteString(`INSERT INTO orders9b (id, region, bucket, qty, price, status, note) VALUES `)
+		for id := start; id <= end; id++ {
+			if id > start {
+				buf.WriteByte(',')
+			}
+			reg := fmt.Sprintf("%d", id%8)
+			bkt := fmt.Sprintf("%d", (id%12)-4)
+			qty := fmt.Sprintf("%d", (id%20)+1)
+			price := fmt.Sprintf("%.2f", float64((id*37)%500+10)*0.5)
+			st := fmt.Sprintf("'%s'", statuses[id%len(statuses)])
+			nt := fmt.Sprintf("'%s'", notes[id%len(notes)])
+			if nullable && id%7 == 0 {
+				qty = "NULL"
+			}
+			if nullable && id%11 == 0 {
+				price = "NULL"
+			}
+			if nullable && id%9 == 0 {
+				st = "NULL"
+			}
+			if nullable && id%13 == 0 {
+				nt = "NULL"
+			}
+			fmt.Fprintf(&buf, "(%d, %s, %s, %s, %s, %s, %s)", id, reg, bkt, qty, price, st, nt)
+		}
+		ins := buf.String()
+		if _, err := sess.Exec(ctx, ins); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("insert %d..%d: %v", start, end, err)
+		}
+		if withRowRef {
+			refIns := strings.Replace(ins, "INTO orders9b ", "INTO orders9b_ref ", 1)
+			if _, err := sess.Exec(ctx, refIns); err != nil {
+				_ = sess.Close()
+				_ = db.Close()
+				tb.Fatalf("insert ref %d..%d: %v", start, end, err)
+			}
+		}
+	}
+	return db, sess
+}
+
+func runWave9BParityCase(t *testing.T, sess *Session, sql string, oids []int32, fmts []int16, args []any, orderSensitive bool) *Prepared {
+	t.Helper()
+	ctx := context.Background()
+	p, err := sess.Prepare(ctx, sql)
+	if err != nil {
+		t.Fatalf("Prepare(%s): %v", sql, err)
+	}
+	refSQL := strings.ReplaceAll(sql, "FROM orders9b", "FROM orders9b_ref")
+	want, wantRows := encodeQueryAnyRef(t, sess, refSQL, oids, fmts, args...)
+	var work []byte
+	work, gotRows, handled, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, nil)
+	if err != nil || !handled || gotRows != wantRows {
+		p.Close()
+		t.Fatalf("WriteDirectPGv3(%s): handled=%v rows=%d want=%d err=%v", sql, handled, gotRows, wantRows, err)
+	}
+	if orderSensitive {
+		if !bytes.Equal(work, want) {
+			p.Close()
+			t.Fatalf("byte mismatch for %s:\n got=%x\nwant=%x", sql, work[:min(len(work), 128)], want[:min(len(want), 128)])
+		}
+		return p
+	}
+	gotSet := parsePGv3DataRowSet(t, work)
+	wantSet := parsePGv3DataRowSet(t, want)
+	gm := make(map[string]int, len(gotSet))
+	for _, r := range gotSet {
+		gm[r]++
+	}
+	wm := make(map[string]int, len(wantSet))
+	for _, r := range wantSet {
+		wm[r]++
+	}
+	if len(gm) != len(wm) {
+		p.Close()
+		t.Fatalf("row set len mismatch for %s: got=%d want=%d", sql, len(gm), len(wm))
+	}
+	for k, wv := range wm {
+		if gm[k] != wv {
+			p.Close()
+			t.Fatalf("row mismatch for %s: %q got=%d want=%d", sql, k, gm[k], wv)
+		}
+	}
+	return p
+}
+
+func TestDurableColumnarStrViewArithWhereParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	projOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDText}
+	aggOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	paidStr := "paid"
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupColumnarWave9BOrdersDB(t, 400, nullable, true)
+			defer db.Close()
+			defer sess.Close()
+
+			cases := []struct {
+				sql  string
+				oids []int32
+				fmts []int16
+				args []any
+			}{
+				{`SELECT id, qty, price, status FROM orders9b WHERE status = 'paid' AND price * qty > 500`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status = 'shipped_express_intl' AND qty >= 5`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status != 'paid' AND note LIKE 'priority%'`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status >= 'pending' AND status < 'shipped_express_intl'`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status <= 'paid' OR status > 'refunded'`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE 'sh%' AND note NOT LIKE 'beta%'`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE '%'`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE 'paid'`, projOIDs, txtFmt, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status = $1 AND price * qty > $2`, projOIDs, txtFmt, []any{"paid", float64(400)}},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status = $1 AND note LIKE $2`, projOIDs, txtFmt, []any{[]byte("shipped_express_intl"), "beta%"}},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status = $1`, projOIDs, txtFmt, []any{&paidStr}},
+				{`SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'paid' AND price * qty > 300`, aggOIDs, binFmt, nil},
+				{`SELECT id, qty + 1, price * qty, status FROM orders9b WHERE status = 'paid' AND qty > 3`, projOIDs, txtFmt, nil},
+			}
+			for _, tc := range cases {
+				p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, tc.args, true)
+				p.Close()
+			}
+
+			buf := make([]byte, 0, 16384)
+			pLit := runWave9BParityCase(t, sess, `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'paid' AND price * qty > 300`, aggOIDs, binFmt, nil, true)
+			defer pLit.Close()
+			if allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var err error
+				buf, _, h, err = pLit.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, nil, nil)
+				if err != nil || !h {
+					t.Fatalf("lit alloc: h=%v err=%v", h, err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("StrView16+Arith agg allocs = %.2f, want 0", allocs)
+			}
+
+			pParam := runWave9BParityCase(t, sess, `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = $1 AND note LIKE $2`, aggOIDs, binFmt, []any{"paid", "alpha%"}, true)
+			defer pParam.Close()
+			paramArgs := []any{"paid", "alpha%"}
+			if allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var err error
+				buf, _, h, err = pParam.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, paramArgs, nil)
+				if err != nil || !h {
+					t.Fatalf("param alloc: h=%v err=%v", h, err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("StrView16 param allocs = %.2f, want 0", allocs)
+			}
+
+			fallbacks := []struct {
+				sql  string
+				args []any
+			}{
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE '%paid'`, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE 'p%d'`, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE 'p_id'`, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE 'pa\%'`, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status ILIKE 'PAID%'`, nil},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status = $1`, []any{int64(42)}},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE $1`, []any{"%paid"}},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status LIKE $1`, []any{"paid"}},
+				{`SELECT id, qty, price, status FROM orders9b WHERE status = 'a' OR status = 'b' OR status = 'c' OR status = 'd' OR status = 'e'`, nil},
+			}
+			for _, fb := range fallbacks {
+				p, err := sess.Prepare(ctx, fb.sql)
+				if err != nil {
+					t.Fatalf("Prepare(%s): %v", fb.sql, err)
+				}
+				_, _, handled, err := p.WriteDirectPGv3(ctx, buf[:0], projOIDs, txtFmt, fb.args, nil)
+				p.Close()
+				if err != nil || handled {
+					t.Fatalf("fallback %s: want handled=false err=nil, got handled=%v err=%v", fb.sql, handled, err)
+				}
+			}
+
+			if _, err := sess.Exec(ctx, `UPDATE orders9b SET status = 'shipped_express_intl' WHERE id = 1`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sess.Exec(ctx, `UPDATE orders9b_ref SET status = 'shipped_express_intl' WHERE id = 1`); err != nil {
+				t.Fatal(err)
+			}
+			pAfter := runWave9BParityCase(t, sess, `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'shipped_express_intl'`, aggOIDs, binFmt, nil, true)
+			pAfter.Close()
+		})
+	}
+}
+
+func TestDurableColumnarDirectTopKParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	i8x3 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	i8f8 := []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDInt8}
+	mixed := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDText}
+
+	db, sess := setupColumnarWave9BOrdersDB(t, 2000, false, true)
+	defer db.Close()
+	defer sess.Close()
+
+	cases := []struct {
+		sql  string
+		oids []int32
+		fmts []int16
+		args []any
+	}{
+		{`SELECT id, region, qty FROM orders9b ORDER BY id DESC LIMIT 15`, i8x3, binFmt, nil},
+		{`SELECT id, region, qty FROM orders9b ORDER BY id ASC LIMIT 15 OFFSET 10`, i8x3, binFmt, nil},
+		{`SELECT id, region, qty FROM orders9b ORDER BY id DESC LIMIT 15 OFFSET 5`, i8x3, txtFmt, nil},
+		{`SELECT id, region, price, status FROM orders9b WHERE status = 'paid' AND qty > 5 ORDER BY id DESC LIMIT 20 OFFSET 3`, mixed, txtFmt, nil},
+		{`SELECT id, price, qty FROM orders9b WHERE id <= 50 ORDER BY price DESC LIMIT 10`, i8f8, binFmt, nil},
+		{`SELECT id, price, qty FROM orders9b WHERE id <= 50 ORDER BY price ASC LIMIT 10 OFFSET 2`, i8f8, txtFmt, nil},
+		{`SELECT id, region, qty FROM orders9b ORDER BY id DESC LIMIT 0`, i8x3, binFmt, nil},
+		{`SELECT id, region, qty FROM orders9b WHERE id < 10 ORDER BY id DESC LIMIT 5 OFFSET 100`, i8x3, binFmt, nil},
+		{`SELECT id, qty + 1, price FROM orders9b ORDER BY id DESC LIMIT 12`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}, binFmt, nil},
+	}
+	for _, tc := range cases {
+		p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, tc.args, true)
+		p.Close()
+	}
+
+	pWarm := runWave9BParityCase(t, sess, `SELECT id, region, qty FROM orders9b WHERE status = 'paid' AND qty > 5 ORDER BY id DESC LIMIT 20 OFFSET 3`, i8x3, binFmt, nil, true)
+	defer pWarm.Close()
+	buf := make([]byte, 0, 8192)
+	if allocs := testing.AllocsPerRun(50, func() {
+		var h bool
+		var err error
+		buf, _, h, err = pWarm.WriteDirectPGv3(ctx, buf[:0], i8x3, binFmt, nil, nil)
+		if err != nil || !h {
+			t.Fatalf("topk alloc: h=%v err=%v", h, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("durable TopK warm allocs = %.2f, want 0", allocs)
+	}
+
+	dbN, sessN := setupColumnarWave9BOrdersDB(t, 300, true, true)
+	defer dbN.Close()
+	defer sessN.Close()
+	pNullProj := runWave9BParityCase(t, sessN, `SELECT id, region, price, status FROM orders9b ORDER BY id DESC LIMIT 25`, mixed, txtFmt, nil, true)
+	pNullProj.Close()
+
+	pNullOrd, err := sessN.Prepare(ctx, `SELECT id, region, qty FROM orders9b ORDER BY qty DESC LIMIT 10`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, handled, err := pNullOrd.WriteDirectPGv3(ctx, buf[:0], i8x3, binFmt, nil, nil)
+	pNullOrd.Close()
+	if err != nil || handled {
+		t.Fatalf("NULL order col fallback: want handled=false err=nil, got handled=%v err=%v", handled, err)
+	}
+
+	// Multi-morsel (> 16384 rows) StrView16 + TopK parity to verify no morsel offset bug.
+	dbBig, sessBig := setupColumnarWave9BOrdersDB(t, 20_000, false, true)
+	defer dbBig.Close()
+	defer sessBig.Close()
+	pBig := runWave9BParityCase(t, sessBig, `SELECT id, region, qty FROM orders9b WHERE status = 'shipped_express_intl' AND id > 17000 ORDER BY id ASC LIMIT 15`, i8x3, binFmt, nil, true)
+	pBig.Close()
+}
+
+func TestDurableColumnarDirectGroupByParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	db, sess := setupColumnarWave9BOrdersDB(t, 1200, true, true)
+	defer db.Close()
+	defer sess.Close()
+
+	cases := []struct {
+		name           string
+		sql            string
+		oids           []int32
+		fmts           []int16
+		args           []any
+		orderSensitive bool
+	}{
+		{
+			name:           "1Col_Dense_MixedAgg",
+			sql:            `SELECT region, COUNT(*), COUNT(qty), SUM(qty), AVG(qty), MIN(qty), MAX(qty) FROM orders9b GROUP BY region ORDER BY region ASC`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDInt8, pgDirectOIDInt8},
+			fmts:           binFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "1Col_Dense_Text_ComputedAgg",
+			sql:            `SELECT region, COUNT(*), SUM(price * qty) FROM orders9b WHERE status = 'paid' GROUP BY region ORDER BY region DESC`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8},
+			fmts:           txtFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "1Col_Hash_NegKeys_LimitOffset",
+			sql:            `SELECT bucket, COUNT(*), SUM(qty) FROM orders9b GROUP BY bucket ORDER BY bucket ASC LIMIT 6 OFFSET 2`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8},
+			fmts:           binFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "2Col_Hash_StrViewWhere",
+			sql:            `SELECT region, bucket, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = $1 AND qty > 2 GROUP BY region, bucket ORDER BY region ASC, bucket ASC`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8},
+			fmts:           binFmt,
+			args:           []any{"paid"},
+			orderSensitive: true,
+		},
+		{
+			name:           "2Col_Hash_Unordered_Text",
+			sql:            `SELECT region, bucket, COUNT(*), MIN(price), MAX(price) FROM orders9b WHERE note LIKE 'priority%' GROUP BY region, bucket`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8},
+			fmts:           txtFmt,
+			orderSensitive: false,
+		},
+		{
+			name:           "LimitZero",
+			sql:            `SELECT region, COUNT(*) FROM orders9b GROUP BY region LIMIT 0`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8},
+			fmts:           binFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "OffsetPastEnd",
+			sql:            `SELECT region, COUNT(*) FROM orders9b GROUP BY region ORDER BY region ASC LIMIT 5 OFFSET 50`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8},
+			fmts:           binFmt,
+			orderSensitive: true,
+		},
+		{
+			name:           "NoAgg_2Col_DistinctKeys",
+			sql:            `SELECT region, bucket FROM orders9b GROUP BY region, bucket ORDER BY region ASC, bucket ASC`,
+			oids:           []int32{pgDirectOIDInt8, pgDirectOIDInt8},
+			fmts:           binFmt,
+			orderSensitive: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, tc.args, tc.orderSensitive)
+			p.Close()
+		})
+	}
+
+	buf := make([]byte, 0, 16384)
+	allocCases := []struct {
+		name string
+		sql  string
+		oids []int32
+		args []any
+	}{
+		{"Dense1Col", `SELECT region, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'paid' GROUP BY region ORDER BY region ASC`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}, nil},
+		{"Hash2Col", `SELECT region, bucket, COUNT(*), SUM(qty) FROM orders9b WHERE status = $1 GROUP BY region, bucket ORDER BY region ASC, bucket ASC`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, []any{"paid"}},
+	}
+	for _, tc := range allocCases {
+		p := runWave9BParityCase(t, sess, tc.sql, tc.oids, binFmt, tc.args, true)
+		if allocs := testing.AllocsPerRun(50, func() {
+			var h bool
+			var err error
+			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil)
+			if err != nil || !h {
+				t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+			}
+		}); allocs != 0 {
+			p.Close()
+			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+		}
+		p.Close()
+	}
+
+	dbO, err := Open(filepath.Join(t.TempDir(), "gb_fallback.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbO.Close()
+	sessO, err := dbO.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessO.Close()
+	if _, err := sessO.Exec(ctx, `CREATE TABLE gbf (id BIGINT PRIMARY KEY, g BIGINT, v BIGINT) USING columnar`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessO.Exec(ctx, `INSERT INTO gbf (id, g, v) VALUES (1, NULL, 10), (2, 1, 9000000000000000000), (3, 1, 9000000000000000000)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		`SELECT g, COUNT(*) FROM gbf GROUP BY g`,
+		`SELECT g, SUM(v) FROM gbf GROUP BY g`,
+	} {
+		p, err := sessO.Prepare(ctx, sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, handled, err := p.WriteDirectPGv3(ctx, buf[:0], []int32{pgDirectOIDInt8, pgDirectOIDInt8}, binFmt, nil, nil)
+		p.Close()
+		if err != nil || handled {
+			t.Fatalf("fallback %s: want handled=false err=nil, got handled=%v err=%v", sql, handled, err)
+		}
+	}
+}
+
+func BenchmarkDurableColumnarStrViewArithWhere(b *testing.B) {
+	ctx := b.Context()
+	db, sess := setupColumnarWave9BOrdersDB(b, 50_000, false, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDText}
+	fmts := []int16{0}
+	q := `SELECT id, qty, price, status FROM orders9b WHERE status = 'paid' AND price * qty > $1`
+	args := []any{float64(200)}
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	work := make([]byte, 0, 65536)
+	sink := make([]byte, 0, 65536)
+	flush := func(chunk []byte) error {
+		sink = append(sink[:0], chunk...)
+		return nil
+	}
+	b.Run("WriteDirectPGv3", func(b *testing.B) {
+		if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, flush); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, flush)
+			if werr != nil || !h {
+				b.Fatalf("exec: h=%v err=%v", h, werr)
+			}
+		}
+	})
+	b.Run("QueryScan", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _ = encodeQueryAnyRef(b, sess, q, oids, fmts, args...)
+		}
+	})
+}
+
+func BenchmarkDurableColumnarDirectTopK(b *testing.B) {
+	ctx := b.Context()
+	db, sess := setupColumnarWave9BOrdersDB(b, 50_000, false, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	fmts := []int16{1}
+	q := `SELECT id, qty, price FROM orders9b WHERE status = 'paid' ORDER BY price DESC LIMIT 20`
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	work := make([]byte, 0, 4096)
+	b.Run("WriteDirectPGv3", func(b *testing.B) {
+		if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, nil); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, nil)
+			if werr != nil || !h {
+				b.Fatalf("exec: h=%v err=%v", h, werr)
+			}
+		}
+	})
+	b.Run("QueryScan", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _ = encodeQueryAnyRef(b, sess, q, oids, fmts)
+		}
+	})
+}
+
+func BenchmarkDurableColumnarDirectGroupBy(b *testing.B) {
+	ctx := b.Context()
+	db, sess := setupColumnarWave9BOrdersDB(b, 50_000, false, false)
+	defer db.Close()
+	defer sess.Close()
+	fmts := []int16{1}
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"1ColDense_StrViewWhere", `SELECT region, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'paid' GROUP BY region ORDER BY region ASC`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}},
+		{"2ColHash_StrViewWhere", `SELECT region, bucket, COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'paid' GROUP BY region, bucket ORDER BY region ASC, bucket ASC`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}},
+	}
+	work := make([]byte, 0, 16384)
+	for _, tc := range cases {
+		p, err := sess.Prepare(ctx, tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name+"/WriteDirectPGv3", func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], tc.oids, fmts, nil, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], tc.oids, fmts, nil, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(tc.name+"/QueryScan", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _ = encodeQueryAnyRef(b, sess, tc.sql, tc.oids, fmts)
+			}
+		})
+		p.Close()
+	}
+}
