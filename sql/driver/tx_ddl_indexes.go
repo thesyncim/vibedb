@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
@@ -223,4 +224,58 @@ func (t *tx) stageDropIndex(
 
 	t.applyDDLTableChange(tableName, state, nextTable, nextLimits)
 	return result{}, nil
+}
+
+// clusterKeyspaceWidth matches distribution.KeyspaceWidth without importing
+// distribution.
+const clusterKeyspaceWidth = 8
+
+// ClusterCoveringIndex reports whether index is a global covering index on
+// the cluster endpoint.
+func ClusterCoveringIndex(index *sqlast.CreateIndexStmt) bool {
+	return index != nil && !index.Unique && len(index.Include) != 0
+}
+
+// CoveringIndexLocator returns the primary key followed by each INCLUDE
+// pointer it does not already hold. It reports false when the locator would
+// exceed the keyspace width.
+func CoveringIndexLocator(primaryKeys, include []string) ([]string, bool) {
+	out := slices.Clone(primaryKeys)
+	for _, path := range include {
+		if !slices.Contains(out, path) {
+			out = append(out, path)
+		}
+	}
+	return out, len(out) >= 1 && len(out) <= clusterKeyspaceWidth
+}
+
+func aggregates(statement *sqlast.SelectStmt) bool {
+	return statement == nil || len(statement.GroupBy) != 0 || statement.Having != nil ||
+		slices.ContainsFunc(statement.Columns, func(column sqlast.ResultColumn) bool {
+			return column.Agg != sqlast.AggNone || scalarHasAggregate(column.Scalar)
+		})
+}
+
+// readsIndexKey reports whether where requires the first column of an index to
+// equal a value.
+func readsIndexKey(where *sqlast.Expr, meta *tableMeta) bool {
+	if where == nil || meta == nil {
+		return false
+	}
+	return slices.ContainsFunc(meta.Indexes, func(index indexMeta) bool {
+		return index.Method == "" && len(index.Paths) != 0 && requiresEqual(where, index.Paths[0])
+	})
+}
+
+func requiresEqual(where *sqlast.Expr, path string) bool {
+	switch where.Kind {
+	case sqlast.ExprAnd:
+		return slices.ContainsFunc(where.Kids, func(kid *sqlast.Expr) bool { return requiresEqual(kid, path) })
+	case sqlast.ExprCompare:
+		var scratch [128]byte
+		return where.Op == sqlast.OpEq && where.Path != nil && where.Agg == sqlast.AggNone &&
+			where.Subquery == nil && where.RightPath == nil &&
+			string(where.Path.AppendPointer(scratch[:0])) == path
+	}
+	return false
 }

@@ -104,16 +104,16 @@ func (s *Session) DeallocateSQL(name string, all bool) (bool, error) {
 }
 
 type sqlPrepareCommand struct {
-	kind             sqlPrepareCmdKind
 	name             string
-	all              bool
 	bodySQL          string
+	target           *stmt
 	declaredTypes    []ParamType
-	hasDeclaredTypes bool
 	args             []any
 	argExprs         []string
-	target           *stmt
 	targetGen        uint64
+	kind             sqlPrepareCmdKind
+	all              bool
+	hasDeclaredTypes bool
 }
 
 func (cmd *sqlPrepareCommand) returnsRows() bool {

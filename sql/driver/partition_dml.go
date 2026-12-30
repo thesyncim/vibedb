@@ -5,270 +5,14 @@ import (
 	"context"
 	stdsql "database/sql"
 	sqldriver "database/sql/driver"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
-	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 )
-
-// --- Write Routing ----------------------------------------------------------
-
-func (c *conn) partitionedParentTargetLocked(m *query.DMLStatement) bool {
-	if m == nil || c.db == nil {
-		return false
-	}
-	switch m.Kind() {
-	case query.DMLInsert, query.DMLUpdate, query.DMLDelete:
-	default:
-		return false
-	}
-	t := c.db.tables.get(m.Table())
-	return t != nil && t.meta != nil && t.meta.Partitioning.isParent()
-}
-
-func (c *conn) isPartitionedParent(tableName string) bool {
-	if c.db == nil || tableName == "" {
-		return false
-	}
-	c.db.mu.RLock()
-	t := c.db.tables.get(tableName)
-	ok := t != nil && t.meta != nil && t.meta.Partitioning.isParent()
-	c.db.mu.RUnlock()
-	return ok
-}
-
-func findInsertColumnIndex(cols []*sqlast.PathExpr, keyPtr string) int {
-	for i, c := range cols {
-		if pathMatchesPointer(c, keyPtr) {
-			return i
-		}
-	}
-	return -1
-}
-
-func resolveInsertRowPartitionKey(
-	tree *sqlast.InsertStmt,
-	row []sqlast.Operand,
-	parentMeta *tableMeta,
-	args []any,
-) (keyNum int64, keyStr string, isNum bool, err error) {
-	pm := parentMeta.Partitioning
-	colIdx := -1
-	if len(tree.Columns) > 0 {
-		colIdx = findInsertColumnIndex(tree.Columns, pm.KeyColumn)
-	} else if parentMeta.Schema != nil {
-		for i := range parentMeta.Schema.Fields {
-			if parentMeta.Schema.Fields[i].Path == pm.KeyColumn {
-				colIdx = i
-				break
-			}
-		}
-	}
-	if colIdx < 0 || colIdx >= len(row) {
-		return 0, "", false, fmt.Errorf("vibedb: INSERT into partitioned table missing partition key column %q", strings.TrimPrefix(pm.KeyColumn, "/"))
-	}
-	op := row[colIdx]
-	switch op.Kind {
-	case sqlast.OperandNumber:
-		keyNum, keyStr, isNum, err = parsePartitionBoundKey(pm.KeyType, op.Text, true)
-		return keyNum, keyStr, isNum, err
-	case sqlast.OperandString:
-		keyNum, keyStr, isNum, err = parsePartitionBoundKey(pm.KeyType, op.Text, false)
-		return keyNum, keyStr, isNum, err
-	case sqlast.OperandParam:
-		if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
-			return 0, "", false, fmt.Errorf("vibedb: partition key column %q cannot be NULL", strings.TrimPrefix(pm.KeyColumn, "/"))
-		}
-		pt, ok := anyToPartitionPoint(args[op.Ordinal], pm.KeyType)
-		if !ok {
-			return 0, "", false, fmt.Errorf("vibedb: invalid partition key parameter value %T", args[op.Ordinal])
-		}
-		return pt.num, pt.str, pt.isNum, nil
-	case sqlast.OperandNull:
-		return 0, "", false, fmt.Errorf("vibedb: partition key column %q cannot be NULL", strings.TrimPrefix(pm.KeyColumn, "/"))
-	default:
-		return 0, "", false, fmt.Errorf("vibedb: unsupported partition key expression in INSERT")
-	}
-}
-
-func resolveInsertCellPartitionKey(
-	cell query.Cell,
-	pm *tablePartitionMeta,
-) (keyNum int64, keyStr string, isNum bool, err error) {
-	if cell.IsNull() {
-		return 0, "", false, fmt.Errorf("vibedb: partition key column %q cannot be NULL", strings.TrimPrefix(pm.KeyColumn, "/"))
-	}
-	switch cell.Kind() {
-	case query.TypeNumber:
-		if iv, ok := cell.Int64(); ok {
-			return parsePartitionBoundKey(pm.KeyType, strconv.FormatInt(iv, 10), true)
-		}
-		return parsePartitionBoundKey(pm.KeyType, string(cell.Payload()), true)
-	case query.TypeString:
-		text, ok := cell.Text()
-		if !ok {
-			text = cell.String()
-		}
-		return parsePartitionBoundKey(pm.KeyType, text, false)
-	default:
-		return 0, "", false, fmt.Errorf("vibedb: unsupported partition key value type in INSERT ... SELECT")
-	}
-}
-
-func (c *conn) validateChildPartitionInsertLocked(
-	tree *sqlast.InsertStmt,
-	args []any,
-	child *table,
-) error {
-	pm := child.meta.Partitioning
-	if pm == nil || !pm.isChild() {
-		return nil
-	}
-	parent := c.db.tables.get(pm.Parent)
-	isDefault := len(pm.Children) == 0
-	for r := range tree.Rows {
-		kNum, kStr, kIsNum, err := resolveInsertRowPartitionKey(tree, tree.Rows[r].Values, child.meta, args)
-		if err != nil {
-			return err
-		}
-		if err := checkChildPartitionBound(pm, parent, isDefault, kNum, kStr, kIsNum); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkChildPartitionBound(
-	pm *tablePartitionMeta,
-	parent *table,
-	isDefault bool,
-	kNum int64,
-	kStr string,
-	kIsNum bool,
-) error {
-	if isDefault {
-		if parent != nil && parent.meta != nil && parent.meta.Partitioning != nil {
-			if existing, ok := findRangePartitionForKey(parent.meta.Partitioning.Children, kNum, kStr, kIsNum); ok {
-				return fmt.Errorf("vibedb: row for default partition violates bound of existing partition %q", existing)
-			}
-		}
-		return nil
-	}
-	if !childContainsKey(pm.Children[0], kNum, kStr, kIsNum) {
-		return fmt.Errorf("vibedb: new row violates partition constraint for partition %q", pm.Children[0].Name)
-	}
-	return nil
-}
-
-func prepareChildInsertDML(
-	base *query.DMLStatement,
-	childName string,
-	cols []*sqlast.PathExpr,
-	rows []sqlast.InsertRow,
-) (*query.DMLStatement, error) {
-	origTree := base.Tree()
-	childInsert := *origTree.Insert
-	childInsert.Table = childName
-	childInsert.Source = nil
-	if len(cols) > 0 {
-		childInsert.Columns = cols
-	}
-	childInsert.Rows = rows
-	childTree := *origTree
-	childTree.Insert = &childInsert
-	var scratch query.DMLScratch
-	return scratch.Prepare("", &childTree, nil)
-}
-
-func buildSchemaColumns(meta *tableMeta) []*sqlast.PathExpr {
-	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 {
-		return nil
-	}
-	cols := make([]*sqlast.PathExpr, 0, len(meta.Schema.Fields))
-	for i := range meta.Schema.Fields {
-		name := strings.TrimPrefix(meta.Schema.Fields[i].Path, "/")
-		cols = append(cols, &sqlast.PathExpr{
-			Segments: []sqlast.Segment{{Key: name}},
-		})
-	}
-	return cols
-}
-
-func cellToInsertOperand(cell query.Cell, extraArgs *[]any, baseArgLen int) (sqlast.Operand, error) {
-	switch cell.Kind() {
-	case query.TypeNull:
-		return sqlast.Operand{Kind: sqlast.OperandNull}, nil
-	case query.TypeBool:
-		b, _ := cell.Bool()
-		return sqlast.Operand{Kind: sqlast.OperandBool, Bool: b}, nil
-	case query.TypeNumber:
-		if iv, ok := cell.Int64(); ok {
-			return sqlast.Operand{Kind: sqlast.OperandNumber, Text: strconv.FormatInt(iv, 10)}, nil
-		}
-		return sqlast.Operand{Kind: sqlast.OperandNumber, Text: string(bytes.Clone(cell.Payload()))}, nil
-	case query.TypeString:
-		text, ok := cell.Text()
-		if !ok {
-			text = cell.String()
-		}
-		return sqlast.Operand{Kind: sqlast.OperandString, Text: strings.Clone(text)}, nil
-	case query.TypeJSON, query.TypeAny:
-		raw := bytes.Clone(cell.JSON())
-		ord := baseArgLen + len(*extraArgs)
-		*extraArgs = append(*extraArgs, vibejson.RawValue{Src: raw})
-		return sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: ord}, nil
-	default:
-		return sqlast.Operand{}, fmt.Errorf("vibedb: unsupported column value type %v in INSERT ... SELECT into partitioned table", cell.Kind())
-	}
-}
-
-func resolveAutoPartitionChild(
-	pm *tablePartitionMeta,
-	targetName string,
-	kNum int64,
-	kStr string,
-	kIsNum bool,
-	missingSeen *bytemap.Set,
-	missingBuckets *[]int64,
-) (string, error) {
-	if pm.IntervalNS <= 0 || !kIsNum {
-		return "", fmt.Errorf("vibedb: no partition of relation %q found for row key %q", targetName, kStr)
-	}
-	bStart, _, ok := alignedBucket(kNum, pm.IntervalNS)
-	if !ok {
-		return "", fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
-	}
-	var bucketKey [8]byte
-	binary.LittleEndian.PutUint64(bucketKey[:], uint64(bStart))
-	if missingSeen.Add(bucketKey[:]) {
-		*missingBuckets = append(*missingBuckets, bStart)
-	}
-	return autoChildTableName(targetName, bStart), nil
-}
-
-func appendPartitionInsertGroup(
-	groups *[]insertPartitionGroup,
-	groupIdx *bytemap.Table[uint32],
-	childName string,
-	row sqlast.InsertRow,
-) {
-	idx, exists := groupIdx.GetString(childName)
-	if !exists {
-		idx = uint32(len(*groups))
-		groupIdx.PutString(childName, idx)
-		*groups = append(*groups, insertPartitionGroup{name: childName})
-	}
-	(*groups)[idx].rows = append((*groups)[idx].rows, row)
-}
 
 func setEmptyReturning(returning *query.Statement, returned *query.Cursor) error {
 	if returning == nil || returned == nil {
@@ -294,124 +38,6 @@ func checkPartitionWriteAllowed(t *tx) error {
 		return ErrReadOnlyTransaction
 	}
 	return nil
-}
-
-func (c *conn) collectPartitionInsertSelectGroups(
-	ctx context.Context,
-	statement *query.DMLStatement,
-	args []any,
-	parentName string,
-	parentMeta *tableMeta,
-	source *insertSelectPlan,
-	extraArgs *[]any,
-) (cols []*sqlast.PathExpr, groups []insertPartitionGroup, missingBuckets []int64, err error) {
-	pm := parentMeta.Partitioning
-	tree := statement.Tree().Insert
-	cols = tree.Columns
-	if len(cols) == 0 {
-		cols = buildSchemaColumns(parentMeta)
-	}
-	colIdx := findInsertColumnIndex(cols, pm.KeyColumn)
-	if colIdx < 0 {
-		return nil, nil, nil, fmt.Errorf("vibedb: INSERT into partitioned table missing partition key column %q", strings.TrimPrefix(pm.KeyColumn, "/"))
-	}
-
-	var srcSource query.Source
-	if source.snapshot != nil {
-		srcSource = *source.snapshot
-	} else if c.tx != nil {
-		if source.catalogJoin {
-			srcSource, err = c.materializeTransactionJoinSource(ctx, c.tx, source.statement.Table(), source.dependencies)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-		} else {
-			srcTable := source.statement.Table()
-			var views []viewDependency
-			if err := c.tx.refreshStatementCutMode(ctx, srcTable, source.dependencies, views, false, false); err != nil {
-				return nil, nil, nil, err
-			}
-			var srcWhere *sqlast.Expr
-			if source.tree != nil {
-				srcWhere = source.tree.Where
-			}
-			if handled, pSrc, pErr := c.buildPartitionedTxSource(ctx, srcTable, srcWhere, args, views); handled {
-				if pErr != nil {
-					return nil, nil, nil, pErr
-				}
-				srcSource = pSrc
-			} else if srcTable != "" {
-				if c.tx.isolation == IsolationSerializable {
-					c.tx.markSerializableRead(srcTable)
-				}
-				srcSource, err = c.tx.querySource(srcTable)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-			}
-		}
-	} else {
-		return nil, nil, nil, errors.New("vibedb: INSERT ... SELECT into partitioned table requires an active transaction")
-	}
-
-	cursor, err := source.statement.RunInto(&c.exec, srcSource, args)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer c.exec.Result.Release()
-
-	numCols := len(cols)
-	if colIdx >= len(source.statement.Columns()) {
-		return nil, nil, nil, fmt.Errorf("vibedb: INSERT into partitioned table missing partition key column %q", strings.TrimPrefix(pm.KeyColumn, "/"))
-	}
-	if numCols > len(source.statement.Columns()) {
-		return nil, nil, nil, fmt.Errorf("vibedb: INSERT has more target columns than expressions")
-	}
-
-	var groupIdx bytemap.Table[uint32]
-	var missingSeen bytemap.Set
-	baseArgLen := len(args)
-	cancellable := ctx.Done() != nil
-	for {
-		next, nextErr := cursor.NextWithCancel(c.exec.Options.Cancel)
-		if nextErr != nil {
-			return nil, nil, nil, nextErr
-		}
-		if !next {
-			break
-		}
-		if cancellable {
-			if err := contextCheckpoint(ctx); err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		kNum, kStr, kIsNum, kErr := resolveInsertCellPartitionKey(cursor.Cell(colIdx), pm)
-		if kErr != nil {
-			return nil, nil, nil, kErr
-		}
-		childName, _, found := pm.findForKey(kNum, kStr, kIsNum)
-		if !found {
-			childName, kErr = resolveAutoPartitionChild(pm, parentName, kNum, kStr, kIsNum, &missingSeen, &missingBuckets)
-			if kErr != nil {
-				return nil, nil, nil, kErr
-			}
-		}
-		rowVals := make([]sqlast.Operand, numCols)
-		for i := range numCols {
-			op, opErr := cellToInsertOperand(cursor.Cell(i), extraArgs, baseArgLen)
-			if opErr != nil {
-				return nil, nil, nil, opErr
-			}
-			rowVals[i] = op
-		}
-		appendPartitionInsertGroup(&groups, &groupIdx, childName, sqlast.InsertRow{Values: rowVals})
-	}
-	return cols, groups, missingBuckets, nil
-}
-
-type insertPartitionGroup struct {
-	name string
-	rows []sqlast.InsertRow
 }
 
 func appendMergedReturningResult(dst *query.Result, cur *query.Cursor, scratch *[]byte) error {
@@ -455,53 +81,6 @@ func (c *conn) snapshotPartitionParentMeta(targetName string) *tableMeta {
 	parentMeta := parent.meta.clone()
 	parentMeta.Partitioning = parent.meta.Partitioning.clone()
 	return parentMeta
-}
-
-func (c *conn) ensureInsertAutoPartitions(
-	ctx context.Context,
-	statement *query.DMLStatement,
-	args []any,
-	targetName string,
-) error {
-	if c.db == nil || statement == nil || statement.Kind() != query.DMLInsert {
-		return nil
-	}
-	tree := statement.Tree().Insert
-	if tree == nil || tree.Source != nil || len(tree.Rows) == 0 {
-		return nil
-	}
-	parentMeta := c.snapshotPartitionParentMeta(targetName)
-	if parentMeta == nil {
-		return nil
-	}
-
-	pm := parentMeta.Partitioning
-	if pm.IntervalNS <= 0 {
-		return nil
-	}
-	var missingBuckets []int64
-	var missingSeen bytemap.Set
-	for r := range tree.Rows {
-		kNum, kStr, kIsNum, kErr := resolveInsertRowPartitionKey(tree, tree.Rows[r].Values, parentMeta, args)
-		if kErr != nil {
-			return kErr
-		}
-		if _, _, found := pm.findForKey(kNum, kStr, kIsNum); !found {
-			if _, kErr = resolveAutoPartitionChild(pm, targetName, kNum, kStr, kIsNum, &missingSeen, &missingBuckets); kErr != nil {
-				return kErr
-			}
-		}
-	}
-	if len(missingBuckets) == 0 {
-		return nil
-	}
-	c.db.mu.Lock()
-	defer c.db.mu.Unlock()
-	liveParent := c.db.tables.get(targetName)
-	if liveParent == nil || liveParent.meta == nil || !liveParent.meta.Partitioning.isParent() {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, targetName)
-	}
-	return c.db.ensureAutoPartitionChildrenLocked(ctx, targetName, liveParent, missingBuckets)
 }
 
 func (c *conn) execPartitionedAutocommit(
@@ -579,11 +158,26 @@ func (c *conn) nextPartitionSavepointName(t *tx) string {
 	}
 }
 
-// tryExecPartitionedInTx routes INSERT, UPDATE, and DELETE on partitioned
-// parents (and validates INSERT bounds on partitioned children) inside the
-// active transaction. Multi-partition writes run under a statement savepoint so
-// any mid-statement failure rolls back every earlier partition touched by the
-// statement.
+func emptyPartitionMutationResult(returning *query.Statement, returned *query.Cursor) (bool, sqldriver.Result, error) {
+	if cerr := setEmptyReturning(returning, returned); cerr != nil {
+		return true, nil, cerr
+	}
+	return true, result{affected: 0}, nil
+}
+
+func (c *conn) beginPartitionSavepoint(t *tx) (string, func(error) (bool, sqldriver.Result, error), error) {
+	spName := c.nextPartitionSavepointName(t)
+	if err := t.savepoint(spName); err != nil {
+		return "", nil, err
+	}
+	rollback := func(err error) (bool, sqldriver.Result, error) {
+		_ = t.rollbackToSavepoint(spName)
+		_ = t.releaseSavepoint(spName)
+		return true, nil, err
+	}
+	return spName, rollback, nil
+}
+
 func (c *conn) execPartitionedSavepointLoop(
 	ctx context.Context,
 	t *tx,
@@ -601,6 +195,87 @@ func (c *conn) execPartitionedSavepointLoop(
 	)
 }
 
+func (c *conn) execPartitionedSavepointLoopLimited(
+	ctx context.Context,
+	t *tx,
+	count int,
+	hasLimit bool,
+	remaining int64,
+	argsFor func(int) ([]any, error),
+	prep func(int, int64, bool) (*query.DMLStatement, error),
+	returning *query.Statement,
+	returned *query.Cursor,
+) (bool, sqldriver.Result, error) {
+	if count == 0 || (hasLimit && remaining <= 0) {
+		return emptyPartitionMutationResult(returning, returned)
+	}
+	spName, rollback, err := c.beginPartitionSavepoint(t)
+	if err != nil {
+		return true, nil, err
+	}
+	var (
+		totalAffected int64
+		merged        query.Result
+		cellScratch   []byte
+	)
+	if returning != nil {
+		merged = initMergedReturningResult(returning)
+	}
+	for i := range count {
+		if hasLimit && remaining <= 0 {
+			break
+		}
+		childDML, perr := prep(i, remaining, hasLimit)
+		if perr != nil {
+			return rollback(perr)
+		}
+		childArgs, aerr := argsFor(i)
+		if aerr != nil {
+			return rollback(aerr)
+		}
+		var childCur query.Cursor
+		var childCurPtr *query.Cursor
+		if returning != nil {
+			childCurPtr = &childCur
+		}
+		res, execErr := t.execMutationCore(ctx, childDML, childArgs, returning, childCurPtr, nil)
+		if execErr != nil {
+			return rollback(execErr)
+		}
+		if returning != nil {
+			if merr := appendMergedReturningResult(&merged, childCurPtr, &cellScratch); merr != nil {
+				return rollback(merr)
+			}
+		}
+		if res != nil {
+			n, _ := res.RowsAffected()
+			totalAffected += n
+			if hasLimit {
+				remaining -= n
+				if remaining < 0 {
+					remaining = 0
+				}
+			}
+		}
+	}
+	if err := t.releaseSavepoint(spName); err != nil {
+		return true, nil, err
+	}
+	if returning != nil && returned != nil {
+		cur, cerr := query.NewResultCursor(&merged)
+		if cerr != nil {
+			return true, nil, cerr
+		}
+		*returned = cur
+	}
+	return true, result{affected: totalAffected}, nil
+}
+
+// tryExecPartitionedInTx routes INSERT, UPDATE, and DELETE on partitioned
+// parents (and validates INSERT bounds on partitioned children) inside the
+// active transaction. Multi-partition writes run under a statement savepoint so
+// any mid-statement failure rolls back every earlier partition touched by the
+// statement.
 func (c *conn) tryExecPartitionedInTx(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -688,33 +363,17 @@ func (c *conn) tryExecPartitionedInTx(
 			tree := statement.Tree().Insert
 			cols = tree.Columns
 			if len(tree.Rows) == 0 {
-				if cerr := setEmptyReturning(returning, returned); cerr != nil {
-					return true, nil, cerr
-				}
-				return true, result{affected: 0}, nil
+				return emptyPartitionMutationResult(returning, returned)
 			}
 			var groupIdx bytemap.Table[uint32]
 			var missingSeen bytemap.Set
-			for r := range tree.Rows {
-				kNum, kStr, kIsNum, kErr := resolveInsertRowPartitionKey(tree, tree.Rows[r].Values, parentMeta, args)
-				if kErr != nil {
-					return true, nil, kErr
-				}
-				childName, _, found := pm.findForKey(kNum, kStr, kIsNum)
-				if !found {
-					childName, kErr = resolveAutoPartitionChild(pm, targetName, kNum, kStr, kIsNum, &missingSeen, &missingBuckets)
-					if kErr != nil {
-						return true, nil, kErr
-					}
-				}
-				appendPartitionInsertGroup(&groups, &groupIdx, childName, tree.Rows[r])
+			groups, missingBuckets, err = groupInsertRowsByPartition(tree, parentMeta, targetName, args, &groupIdx, &missingSeen)
+			if err != nil {
+				return true, nil, err
 			}
 		}
 		if len(groups) == 0 {
-			if cerr := setEmptyReturning(returning, returned); cerr != nil {
-				return true, nil, cerr
-			}
-			return true, result{affected: 0}, nil
+			return emptyPartitionMutationResult(returning, returned)
 		}
 		if len(missingBuckets) > 0 {
 			if t.isolation != IsolationReadCommitted {
@@ -776,459 +435,4 @@ func (c *conn) tryExecPartitionedInTx(
 		},
 		returning, returned,
 	)
-}
-
-func parsePartitionedDMLLimit(tree *sqlast.Statement, args []any) (limited bool, limit int64, err error) {
-	if tree == nil {
-		return false, 0, nil
-	}
-	var op *sqlast.Operand
-	switch tree.Kind {
-	case sqlast.KindUpdate:
-		if tree.Update != nil {
-			op = tree.Update.Limit
-		}
-	case sqlast.KindDelete:
-		if tree.Delete != nil {
-			op = tree.Delete.Limit
-		}
-	}
-	if op == nil {
-		return false, 0, nil
-	}
-	n, merr := mutationRowCount(*op, args)
-	if merr != nil {
-		return false, 0, merr
-	}
-	return true, int64(n), nil
-}
-
-func updateAssignsPartitionKey(u *sqlast.UpdateStmt, keyCol string) bool {
-	if u == nil {
-		return false
-	}
-	if len(u.Assignments) == 0 {
-		return true
-	}
-	var pointer []byte
-	for _, a := range u.Assignments {
-		pointer = appendUpdateColumnPointer(pointer[:0], a.Column)
-		if pointerWithin(keyCol, pointer) {
-			return true
-		}
-	}
-	return false
-}
-
-func cloneChildFilterFrom(filter *sqlast.SelectStmt, childName string) *sqlast.SelectStmt {
-	if filter == nil || len(filter.From) == 0 {
-		return filter
-	}
-	f := *filter
-	from := slices.Clone(f.From)
-	from[0].Name = childName
-	f.From = from
-	return &f
-}
-
-func prepareChildChangeDML(origTree *sqlast.Statement, childName string, hasLimit bool, remaining int64) (*query.DMLStatement, error) {
-	childTree := *origTree
-	var limitOp *sqlast.Operand
-	if hasLimit {
-		op := sqlast.Operand{Kind: sqlast.OperandNumber, Text: strconv.FormatInt(remaining, 10)}
-		limitOp = &op
-	}
-	if origTree.Kind == sqlast.KindUpdate {
-		u := *origTree.Update
-		u.Table = childName
-		if hasLimit {
-			u.Limit = limitOp
-		}
-		u.Filter = cloneChildFilterFrom(u.Filter, childName)
-		childTree.Update = &u
-	} else {
-		del := *origTree.Delete
-		del.Table = childName
-		if hasLimit {
-			del.Limit = limitOp
-		}
-		del.Filter = cloneChildFilterFrom(del.Filter, childName)
-		childTree.Delete = &del
-	}
-	var scratch query.DMLScratch
-	return scratch.Prepare("", &childTree, nil)
-}
-
-func emptyPartitionMutationResult(returning *query.Statement, returned *query.Cursor) (bool, sqldriver.Result, error) {
-	if cerr := setEmptyReturning(returning, returned); cerr != nil {
-		return true, nil, cerr
-	}
-	return true, result{affected: 0}, nil
-}
-
-func (c *conn) beginPartitionSavepoint(t *tx) (string, func(error) (bool, sqldriver.Result, error), error) {
-	spName := c.nextPartitionSavepointName(t)
-	if err := t.savepoint(spName); err != nil {
-		return "", nil, err
-	}
-	rollback := func(err error) (bool, sqldriver.Result, error) {
-		_ = t.rollbackToSavepoint(spName)
-		_ = t.releaseSavepoint(spName)
-		return true, nil, err
-	}
-	return spName, rollback, nil
-}
-
-func (c *conn) execPartitionedSavepointLoopLimited(
-	ctx context.Context,
-	t *tx,
-	count int,
-	hasLimit bool,
-	remaining int64,
-	argsFor func(int) ([]any, error),
-	prep func(int, int64, bool) (*query.DMLStatement, error),
-	returning *query.Statement,
-	returned *query.Cursor,
-) (bool, sqldriver.Result, error) {
-	if count == 0 || (hasLimit && remaining <= 0) {
-		return emptyPartitionMutationResult(returning, returned)
-	}
-	spName, rollback, err := c.beginPartitionSavepoint(t)
-	if err != nil {
-		return true, nil, err
-	}
-	var (
-		totalAffected int64
-		merged        query.Result
-		cellScratch   []byte
-	)
-	if returning != nil {
-		merged = initMergedReturningResult(returning)
-	}
-	for i := range count {
-		if hasLimit && remaining <= 0 {
-			break
-		}
-		childDML, perr := prep(i, remaining, hasLimit)
-		if perr != nil {
-			return rollback(perr)
-		}
-		childArgs, aerr := argsFor(i)
-		if aerr != nil {
-			return rollback(aerr)
-		}
-		var childCur query.Cursor
-		var childCurPtr *query.Cursor
-		if returning != nil {
-			childCurPtr = &childCur
-		}
-		res, execErr := t.execMutationCore(ctx, childDML, childArgs, returning, childCurPtr, nil)
-		if execErr != nil {
-			return rollback(execErr)
-		}
-		if returning != nil {
-			if merr := appendMergedReturningResult(&merged, childCurPtr, &cellScratch); merr != nil {
-				return rollback(merr)
-			}
-		}
-		if res != nil {
-			n, _ := res.RowsAffected()
-			totalAffected += n
-			if hasLimit {
-				remaining -= n
-				if remaining < 0 {
-					remaining = 0
-				}
-			}
-		}
-	}
-	if err := t.releaseSavepoint(spName); err != nil {
-		return true, nil, err
-	}
-	if returning != nil && returned != nil {
-		cur, cerr := query.NewResultCursor(&merged)
-		if cerr != nil {
-			return true, nil, cerr
-		}
-		*returned = cur
-	}
-	return true, result{affected: totalAffected}, nil
-}
-
-type plannedPartitionRow struct {
-	oldKey []byte
-	oldDoc []byte
-	newKey []byte
-	newDoc []byte
-}
-
-// execPartitionedUpdateWithMovement executes a key-modifying UPDATE across
-// child partitions in two phases under an internal savepoint:
-//  1. Read matching rows across pruned children (honoring global LIMIT),
-//     compute updated rows, and validate target partition coverage (23514).
-//  2. Delete moved-out rows and apply in-place updates on source children,
-//     then insert moved-in rows into target children (enforcing target PK,
-//     UNIQUE, CHECK, and EXCLUDE constraints).
-func (c *conn) execPartitionedUpdateWithMovement(
-	ctx context.Context,
-	t *tx,
-	origTree *sqlast.Statement,
-	parentName string,
-	pm *tablePartitionMeta,
-	matched []string,
-	args []any,
-	hasLimit bool,
-	remaining int64,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (bool, sqldriver.Result, error) {
-	if len(matched) == 0 || (hasLimit && remaining <= 0) {
-		return emptyPartitionMutationResult(returning, returned)
-	}
-	spName, rollback, err := c.beginPartitionSavepoint(t)
-	if err != nil {
-		return true, nil, err
-	}
-
-	matchedDeps := make([]physicalDependency, len(matched))
-	for i, ch := range matched {
-		matchedDeps[i] = physicalDependency{name: ch}
-	}
-	if err := t.refreshStatementCutMode(ctx, matched[0], matchedDeps, nil, false, false); err != nil {
-		return rollback(err)
-	}
-
-	var (
-		totalAffected int64
-		keyScratch    []byte
-		oldBuf        []byte
-		inPlace       = make(map[string][]plannedPartitionRow)
-		movedOut      = make(map[string][]plannedPartitionRow)
-		movedIn       = make(map[string][]plannedPartitionRow)
-		srcOrder      []string
-		srcSeen       bytemap.Set
-		dstOrder      []string
-		dstSeen       bytemap.Set
-		returningDocs [][]byte
-	)
-	recordSrc := func(name string) {
-		if srcSeen.AddString(name) {
-			srcOrder = append(srcOrder, name)
-		}
-	}
-	recordDst := func(name string) {
-		if dstSeen.AddString(name) {
-			dstOrder = append(dstOrder, name)
-		}
-	}
-
-	for _, srcName := range matched {
-		if hasLimit && remaining <= 0 {
-			break
-		}
-		childDML, perr := prepareChildChangeDML(origTree, srcName, hasLimit, remaining)
-		if perr != nil {
-			return rollback(perr)
-		}
-		srcState, ok := t.tables.find(srcName)
-		if !ok {
-			return rollback(fmt.Errorf("%w: %q", ErrTableNotFound, srcName))
-		}
-		var work txDMLWork
-		uRows := &work.change.rows
-		if err := c.beginUpdateRows(uRows, childDML, args, srcState.incarnation, srcState.schema, &srcState.validationTape, srcState.limits); err != nil {
-			work.change.end()
-			return rollback(err)
-		}
-		var keys []string
-		var kerr error
-		if join := childDML.JoinFilter(); join != nil {
-			m := txStatement{
-				statement: childDML,
-				tableName: srcName,
-				state:     srcState,
-				limits:    srcState.limits,
-				work:      &work,
-			}
-			if kerr = t.readJoinTargets(ctx, &m, join, args, nil); kerr == nil {
-				keys = work.change.joined.keys
-				if hasLimit && int64(len(keys)) > remaining {
-					keys = keys[:remaining]
-				}
-			}
-		} else {
-			keys, kerr = c.matchingKeysTransaction(ctx, t, childDML, args, srcState, len(uRows.document))
-		}
-		if kerr != nil {
-			work.change.end()
-			return rollback(kerr)
-		}
-		if len(keys) == 0 {
-			work.change.end()
-			continue
-		}
-		// Copy keys before the next child overwrites c.matchKeys.
-		ownedKeys := slices.Clone(keys)
-		if hasLimit {
-			remaining -= int64(len(ownedKeys))
-			if remaining < 0 {
-				remaining = 0
-			}
-		}
-		for rowIdx, k := range ownedKeys {
-			var found bool
-			var gerr error
-			oldBuf, found, gerr = srcState.appendRaw(oldBuf[:0], k)
-			if gerr != nil {
-				work.change.end()
-				return rollback(gerr)
-			}
-			if !found {
-				work.change.end()
-				return rollback(ErrTransactionConflict)
-			}
-			newKey, newDoc, uerr := uRows.UpdateRow(ctx, rowIdx, byteview.Bytes(k), oldBuf)
-			if uerr != nil {
-				work.change.end()
-				return rollback(uerr)
-			}
-			kNum, kStr, kIsNum, pkErr := extractDocPartitionKey(newDoc, pm, &keyScratch)
-			if pkErr != nil {
-				work.change.end()
-				return rollback(pkErr)
-			}
-			dstName, _, covered := pm.findForKey(kNum, kStr, kIsNum)
-			if !covered {
-				work.change.end()
-				return rollback(newPartitionError("23514", ErrCheckViolation,
-					"vibedb: new row for relation %q violates partition constraint: no partition covers key %q",
-					parentName, kStr))
-			}
-			rec := plannedPartitionRow{
-				oldKey: []byte(k),
-				oldDoc: bytes.Clone(oldBuf),
-				newKey: bytes.Clone(newKey),
-				newDoc: bytes.Clone(newDoc),
-			}
-			recordSrc(srcName)
-			if dstName == srcName {
-				inPlace[srcName] = append(inPlace[srcName], rec)
-			} else {
-				movedOut[srcName] = append(movedOut[srcName], rec)
-				movedIn[dstName] = append(movedIn[dstName], rec)
-				recordDst(dstName)
-			}
-			if returning != nil {
-				returningDocs = append(returningDocs, rec.newDoc)
-			}
-			totalAffected++
-		}
-		work.change.end()
-	}
-
-	if totalAffected == 0 {
-		if err := t.releaseSavepoint(spName); err != nil {
-			return true, nil, err
-		}
-		if cerr := setEmptyReturning(returning, returned); cerr != nil {
-			return true, nil, cerr
-		}
-		return true, result{affected: 0}, nil
-	}
-
-	// Ensure any destination partitions not in matched are loaded in this tx
-	// before any writes occur.
-	var dstDeps []physicalDependency
-	for _, dstName := range dstOrder {
-		if t.tables.get(dstName) == nil {
-			dstDeps = append(dstDeps, physicalDependency{name: dstName})
-		}
-	}
-	if len(dstDeps) > 0 {
-		if err := t.refreshStatementCutMode(ctx, dstDeps[0].name, dstDeps, nil, false, false); err != nil {
-			return rollback(err)
-		}
-	}
-
-	// Phase 2: apply deletes of moved-out rows and in-place updates on sources.
-	var changes tableaccess.Changes
-	for _, srcName := range srcOrder {
-		srcState, ok := t.tables.find(srcName)
-		if !ok {
-			return rollback(fmt.Errorf("%w: %q", ErrTableNotFound, srcName))
-		}
-		changes.Reset()
-		for _, rec := range movedOut[srcName] {
-			changes.Delete(rec.oldKey, rec.oldDoc)
-		}
-		for _, rec := range inPlace[srcName] {
-			changes.Update(rec.oldKey, rec.oldDoc, rec.newKey, rec.newDoc)
-		}
-		if changes.Len() == 0 {
-			continue
-		}
-		srcAccess := srcState.accessFor(t)
-		_, aerr := srcAccess.Apply(ctx, &changes)
-		srcAccess.trim()
-		if aerr != nil {
-			return rollback(aerr)
-		}
-	}
-
-	// Phase 3: validate and insert moved-in rows into target child partitions.
-	var dstKeyBuf []byte
-	env := c.exprEnv()
-	for _, dstName := range dstOrder {
-		dstState, ok := t.tables.find(dstName)
-		if !ok {
-			return rollback(fmt.Errorf("%w: %q", ErrTableNotFound, dstName))
-		}
-		changes.Reset()
-		dstKeyBuf = dstKeyBuf[:0]
-		dstMeta := dstState.incarnation.meta
-		for _, rec := range movedIn[dstName] {
-			if err := validateDocument(dstState.schema, rec.newDoc, dstState.limits.MaxDocumentBytes, &dstState.validationTape); err != nil {
-				return rollback(err)
-			}
-			if err := dstMeta.validateRowChecks(rec.newDoc, true, env); err != nil {
-				return rollback(err)
-			}
-			var kerr error
-			start := len(dstKeyBuf)
-			dstKeyBuf, kerr = appendPrimaryKey(
-				dstKeyBuf, rec.newDoc,
-				dstMeta.PrimaryKey, dstState.primary,
-				dstMeta.PrimaryKeys, dstState.incarnation.primaries,
-				dstState.limits.MaxKeyBytes,
-			)
-			if kerr != nil {
-				return rollback(kerr)
-			}
-			changes.Insert(dstKeyBuf[start:len(dstKeyBuf):len(dstKeyBuf)], rec.newDoc)
-		}
-		dstAccess := dstState.accessFor(t)
-		_, aerr := dstAccess.Apply(ctx, &changes)
-		dstAccess.trim()
-		if aerr != nil {
-			return rollback(aerr)
-		}
-	}
-
-	if err := t.releaseSavepoint(spName); err != nil {
-		return true, nil, err
-	}
-	if returning != nil && returned != nil {
-		c.pointDocs.Reset()
-		for _, doc := range returningDocs {
-			if _, err := c.pointDocs.Append(doc); err != nil {
-				return true, nil, err
-			}
-		}
-		cur, cerr := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
-		if cerr != nil {
-			return true, nil, cerr
-		}
-		*returned = cur
-	}
-	return true, result{affected: totalAffected}, nil
 }

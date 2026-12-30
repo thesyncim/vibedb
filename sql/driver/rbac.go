@@ -3,6 +3,7 @@ package driver
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/thesyncim/vibedb-ext/rbac"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -195,4 +196,107 @@ func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 	clear(plan.Checks)
 	plan.Checks = plan.Checks[:0]
 	rbacPlanPool.Put(plan)
+}
+
+const (
+	scramDefaultIterations = rbac.SCRAMDefaultIterations
+	scramMinSaltBytes      = rbac.SCRAMMinSaltBytes
+	maxRBACSnapshotBytes   = rbac.MaxRBACSnapshotBytes
+)
+
+var (
+	// ErrRBACCASConflict reports a SaveCAS generation mismatch. Callers should
+	// reload the latest RBACCatalogSnapshot and retry their mutation.
+	ErrRBACCASConflict = rbac.ErrRBACCASConflict
+	// ErrCorruptRBACState reports a persisted RBAC snapshot that failed
+	// checksum, JSON, or invariant validation.
+	ErrCorruptRBACState = rbac.ErrCorruptRBACState
+	// ErrInvalidRBACConfig reports an invalid RBAC store configuration.
+	ErrInvalidRBACConfig = rbac.ErrInvalidRBACConfig
+)
+
+// RBACStore provides linearizable CAS-versioned persistence for
+// RBACCatalogSnapshot across restarts and across multiple cluster gateways.
+type RBACStore = rbac.RBACStore
+
+// MemoryRBACStore is a thread-safe in-memory CAS RBACStore for unit tests and
+// ephemeral clusters.
+type MemoryRBACStore = rbac.MemoryRBACStore
+
+// NewMemoryRBACStore constructs an empty Generation-0 MemoryRBACStore.
+func NewMemoryRBACStore() *MemoryRBACStore {
+	return rbac.NewMemoryRBACStore()
+}
+
+// FileRBACStore is a crash-safe, cross-process durable RBACStore.
+type FileRBACStore = rbac.FileRBACStore
+
+// NewFileRBACStore opens or prepares a durable CAS RBAC store at path.
+func NewFileRBACStore(path string) (*FileRBACStore, error) {
+	return rbac.NewFileRBACStore(path)
+}
+
+// HashSCRAMSHA256 derives a PostgreSQL-format SCRAM-SHA-256 verifier string.
+func HashSCRAMSHA256(password string) (string, error) {
+	return rbac.HashSCRAMSHA256(password)
+}
+
+// FormatSCRAMSHA256 formats raw SCRAM-SHA-256 verifier components in the
+// canonical PostgreSQL verifier syntax.
+func FormatSCRAMSHA256(salt []byte, iterations int, storedKey, serverKey []byte) string {
+	return rbac.FormatSCRAMSHA256(salt, iterations, storedKey, serverKey)
+}
+
+// ParseSCRAMSHA256 parses and validates a PostgreSQL SCRAM-SHA-256 verifier string.
+func ParseSCRAMSHA256(encoded string) (salt []byte, iterations int, storedKey, serverKey []byte, err error) {
+	return rbac.ParseSCRAMSHA256(encoded)
+}
+
+// NormalizeSCRAMPassword keeps an already valid SCRAM-SHA-256 verifier string
+// unchanged, or hashes a cleartext password with HashSCRAMSHA256.
+func NormalizeSCRAMPassword(raw string) (string, error) {
+	return rbac.NormalizeSCRAMPassword(raw)
+}
+
+// ParseValidUntil parses a PostgreSQL VALID UNTIL timestamp literal into UTC.
+func ParseValidUntil(raw string) (*time.Time, error) {
+	return rbac.ParseValidUntil(raw)
+}
+
+// RBACObjectValidator checks object existence during GRANT / REVOKE.
+type RBACObjectValidator = rbac.RBACObjectValidator
+
+// ApplyCreateRole applies CREATE ROLE / CREATE USER to a copy of cur.
+func ApplyCreateRole(cur RBACCatalogSnapshot, s *sqlast.CreateRoleStmt) (RBACCatalogSnapshot, bool, error) {
+	return rbac.ApplyCreateRole(cur, s)
+}
+
+// ApplyAlterRole applies ALTER ROLE / ALTER USER to a copy of cur.
+func ApplyAlterRole(cur RBACCatalogSnapshot, s *sqlast.AlterRoleStmt) (RBACCatalogSnapshot, bool, error) {
+	return rbac.ApplyAlterRole(cur, s)
+}
+
+// ApplyDropRole applies DROP ROLE / DROP USER to a copy of cur.
+func ApplyDropRole(cur RBACCatalogSnapshot, s *sqlast.DropRoleStmt, activeRole string) (RBACCatalogSnapshot, bool, error) {
+	return rbac.ApplyDropRole(cur, s, activeRole)
+}
+
+// ApplyGrant applies either role membership GRANT or object privilege GRANT to cur.
+func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValidator) (RBACCatalogSnapshot, bool, error) {
+	return rbac.ApplyGrant(cur, s, v)
+}
+
+// ApplyRevoke applies either role membership REVOKE or object privilege REVOKE to cur.
+func ApplyRevoke(cur RBACCatalogSnapshot, s *sqlast.RevokeStmt, v RBACObjectValidator) (RBACCatalogSnapshot, bool, error) {
+	return rbac.ApplyRevoke(cur, s, v)
+}
+
+// ApplyRemoveObjectGrants strips all grants referencing (kind, name).
+func ApplyRemoveObjectGrants(cur RBACCatalogSnapshot, kind RBACObjectKind, name string) (RBACCatalogSnapshot, bool) {
+	return rbac.ApplyRemoveObjectGrants(cur, kind, name)
+}
+
+// ApplyRenameObjectGrants migrates grants on (kind, oldName) to (kind, newName).
+func ApplyRenameObjectGrants(cur RBACCatalogSnapshot, kind RBACObjectKind, oldName, newName string) (RBACCatalogSnapshot, bool) {
+	return rbac.ApplyRenameObjectGrants(cur, kind, oldName, newName)
 }

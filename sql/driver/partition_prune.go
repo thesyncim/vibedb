@@ -21,20 +21,20 @@ type partitionPoint struct {
 }
 
 type partitionRange struct {
+	lowerStr       string
+	upperStr       string
+	points         []partitionPoint
+	singlePoint    partitionPoint
+	lowerNum       int64
+	upperNum       int64
 	hasLower       bool
 	lowerExclusive bool
-	lowerNum       int64
-	lowerStr       string
 	hasUpper       bool
 	upperExclusive bool
-	upperNum       int64
-	upperStr       string
 	isNum          bool
 	empty          bool
 	hasPoints      bool
 	hasSinglePoint bool
-	singlePoint    partitionPoint
-	points         []partitionPoint
 }
 
 func (r *partitionRange) applyBound(num int64, str string, isNum, exclusive, isLower bool) {
