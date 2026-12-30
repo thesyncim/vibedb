@@ -321,54 +321,45 @@ func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColT
 
 const columnarHashNull uint64 = 0x243f6a8885a308d3
 
-// findOrInsertEncodedKey inserts or locates a single-column encoded group key
-// using the exact same hash and equality semantics as HashColumn64/findOrInsert.
-func (g *columnarGroupTable) findOrInsertEncodedKey(
-	kv columnarGroupKeyVal,
-	raw []byte,
-	planCols []planColumn,
-) (int, bool) {
-	var h uint64
+func hashEncodedKeyVal(seed uint64, kv columnarGroupKeyVal, raw []byte) (uint64, bool) {
 	if kv.isNull {
-		h = columnbatch.MixHash64(0, columnarHashNull)
-	} else {
-		switch kv.typ {
-		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-			h = columnbatch.MixHash64(0, uint64(kv.i64))
-		case columnbatch.TypeFloat64:
-			h = columnbatch.MixHash64(0, canonicalJoinFloat64Bits(kv.f64))
-		case columnbatch.TypeBool:
-			if kv.bval {
-				h = columnbatch.MixHash64(0, 2)
-			} else {
-				h = columnbatch.MixHash64(0, 1)
-			}
-		case columnbatch.TypeBytes:
-			h = columnbatch.MixHash64(0, columnbatch.CanonicalHash64(raw))
-		default:
-			return -1, false
-		}
+		return columnbatch.MixHash64(seed, columnarHashNull), true
 	}
-	slot, existing := g.probeBucket(h, func(e *columnarGroupEntry) bool {
-		ek := &g.keys[e.keyStart]
-		if ek.isNull != kv.isNull {
-			return false
+	switch kv.typ {
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		return columnbatch.MixHash64(seed, uint64(kv.i64)), true
+	case columnbatch.TypeFloat64:
+		return columnbatch.MixHash64(seed, canonicalJoinFloat64Bits(kv.f64)), true
+	case columnbatch.TypeBool:
+		if kv.bval {
+			return columnbatch.MixHash64(seed, 2), true
 		}
-		if kv.isNull {
-			return true
-		}
-		if ek.typ != kv.typ {
-			return false
-		}
-		if kv.typ == columnbatch.TypeBytes {
-			return g.keyStrs[e.keyStart].EqualBytes(raw, g.arena)
-		}
-		return ek.equalScalar(&kv, false)
-	})
-	if existing >= 0 {
-		return existing, true
+		return columnbatch.MixHash64(seed, 1), true
+	case columnbatch.TypeBytes:
+		return columnbatch.MixHash64(seed, columnbatch.CanonicalHash64(raw)), true
+	default:
+		return 0, false
 	}
-	keyStart := len(g.keys)
+}
+
+func (g *columnarGroupTable) matchEncodedKeyAt(pos int, kv columnarGroupKeyVal, raw []byte) bool {
+	ek := &g.keys[pos]
+	if ek.isNull != kv.isNull {
+		return false
+	}
+	if kv.isNull {
+		return true
+	}
+	if ek.typ != kv.typ {
+		return false
+	}
+	if kv.typ == columnbatch.TypeBytes {
+		return g.keyStrs[pos].EqualBytes(raw, g.arena)
+	}
+	return ek.equalScalar(&kv, false)
+}
+
+func (g *columnarGroupTable) appendEncodedKey(kv columnarGroupKeyVal, raw []byte) bool {
 	arenaStart := len(g.arena)
 	var gs germanString
 	if !kv.isNull && kv.typ == columnbatch.TypeBytes {
@@ -376,7 +367,7 @@ func (g *columnarGroupTable) findOrInsertEncodedKey(
 		gs, ok = makeGermanString(raw, &g.arena, 0)
 		if !ok {
 			g.arena = g.arena[:arenaStart]
-			return -1, false
+			return false
 		}
 		kv.strLen = len(raw)
 		if !gs.IsInline() {
@@ -385,6 +376,66 @@ func (g *columnarGroupTable) findOrInsertEncodedKey(
 	}
 	g.keys = append(g.keys, kv)
 	g.keyStrs = append(g.keyStrs, gs)
+	return true
+}
+
+// findOrInsertEncodedKey inserts or locates a single-column encoded group key
+// using the exact same hash and equality semantics as HashColumn64/findOrInsert.
+func (g *columnarGroupTable) findOrInsertEncodedKey(
+	kv columnarGroupKeyVal,
+	raw []byte,
+	planCols []planColumn,
+) (int, bool) {
+	h, ok := hashEncodedKeyVal(0, kv, raw)
+	if !ok {
+		return -1, false
+	}
+	slot, existing := g.probeBucket(h, func(e *columnarGroupEntry) bool {
+		return g.matchEncodedKeyAt(e.keyStart, kv, raw)
+	})
+	if existing >= 0 {
+		return existing, true
+	}
+	keyStart := len(g.keys)
+	if !g.appendEncodedKey(kv, raw) {
+		return -1, false
+	}
+	return g.insertEntry(slot, h, keyStart, g.initAggStates(planCols)), true
+}
+
+// findOrInsertEncodedKey2 inserts or locates a two-column encoded group key
+// using the exact same MixHash64 hash chain and equality semantics as
+// findOrInsertColumnarGroup so multi-worker/cross-stripe merges stay exact.
+func (g *columnarGroupTable) findOrInsertEncodedKey2(
+	kv0, kv1 columnarGroupKeyVal,
+	raw0, raw1 []byte,
+	planCols []planColumn,
+) (int, bool) {
+	h, ok := hashEncodedKeyVal(0, kv0, raw0)
+	if !ok {
+		return -1, false
+	}
+	h, ok = hashEncodedKeyVal(h, kv1, raw1)
+	if !ok {
+		return -1, false
+	}
+	slot, existing := g.probeBucket(h, func(e *columnarGroupEntry) bool {
+		return g.matchEncodedKeyAt(e.keyStart, kv0, raw0) && g.matchEncodedKeyAt(e.keyStart+1, kv1, raw1)
+	})
+	if existing >= 0 {
+		return existing, true
+	}
+	keyStart := len(g.keys)
+	arenaStart := len(g.arena)
+	if !g.appendEncodedKey(kv0, raw0) {
+		return -1, false
+	}
+	if !g.appendEncodedKey(kv1, raw1) {
+		g.keys = g.keys[:keyStart]
+		g.keyStrs = g.keyStrs[:keyStart]
+		g.arena = g.arena[:arenaStart]
+		return -1, false
+	}
 	return g.insertEntry(slot, h, keyStart, g.initAggStates(planCols)), true
 }
 

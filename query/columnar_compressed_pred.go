@@ -45,7 +45,6 @@ func appendInt64CmpPred(preds []CompressedPredicate, col int, op Op, v int64) (o
 		return preds, true, false
 	}
 }
-
 func appendFloat64CmpPred(preds []CompressedPredicate, col int, op Op, f float64) (out []CompressedPredicate, unhandled bool) {
 	switch op {
 	case Eq:
@@ -628,6 +627,12 @@ func extractCompressedPredicatesInto(
 			for _, kid := range n.kids {
 				walk(kid, n.kids)
 			}
+		case predOr:
+			if folded, ok := tryFoldSameColOrPred(n, colIdx, &arenas); ok {
+				preds = append(preds, folded)
+				return
+			}
+			hasUnhandled = true
 		case predIsNull:
 			ci, _, ok := colIdx(n.col)
 			if !ok {
@@ -930,6 +935,16 @@ func extractASTCompressedPreds(
 			for _, kid := range e.Kids {
 				walk(kid)
 			}
+		case sqlast.ExprOr:
+			if e.Negated {
+				hasUnhandled = true
+				return
+			}
+			if folded, ok := tryFoldASTSameColOrPred(e, colIdx, resolveNum, resolveStr); ok {
+				preds = append(preds, folded)
+				return
+			}
+			hasUnhandled = true
 		case sqlast.ExprIsNull:
 			ci, _, ok := colIdx(e.Path)
 			if !ok {
@@ -1119,4 +1134,219 @@ func appendASTInPred(
 	default:
 		return preds, true, false
 	}
+}
+
+// tryFoldSameColOrPred folds a nested OR tree of non-null equality/IN leaves
+// on the exact same column into a single compressed IN/Eq predicate using arenas
+// for 0 allocs/op warm. Returns (zero, false) for any mixed-column, NULL, range,
+// negated, non-default semantic, or > maxCompressedInList tree so SQL 3VL stays exact.
+func tryFoldSameColOrPred(
+	root *compiledPredicate,
+	colIdx func(int) (int, columnbatch.ColType, bool),
+	arenas *compressedPredArenas,
+) (CompressedPredicate, bool) {
+	if root == nil || root.kind != predOr || root.sem != semanticDefault || len(root.kids) == 0 {
+		return CompressedPredicate{}, false
+	}
+	targetCol := -1
+	physCol := -1
+	var ct columnbatch.ColType
+	bytesStart := len(arenas.bytesIn)
+	i64Start := len(arenas.i64In)
+	count := 0
+	rollback := func() (CompressedPredicate, bool) {
+		arenas.bytesIn = arenas.bytesIn[:bytesStart]
+		arenas.i64In = arenas.i64In[:i64Start]
+		return CompressedPredicate{}, false
+	}
+	addLit := func(lit scalar) bool {
+		if count >= maxCompressedInList {
+			return false
+		}
+		switch ct {
+		case columnbatch.TypeBytes:
+			if lit.kind != kindString {
+				return false
+			}
+			arenas.bytesIn = append(arenas.bytesIn, byteview.Bytes(lit.sval))
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			if lit.kind != kindNumber || !lit.isInt {
+				return false
+			}
+			arenas.i64In = append(arenas.i64In, lit.ival)
+		default:
+			return false
+		}
+		count++
+		return true
+	}
+	var visit func(n *compiledPredicate) bool
+	visit = func(n *compiledPredicate) bool {
+		if n == nil || n.sem != semanticDefault {
+			return false
+		}
+		switch n.kind {
+		case predOr:
+			if len(n.kids) == 0 {
+				return false
+			}
+			for _, kid := range n.kids {
+				if !visit(kid) {
+					return false
+				}
+			}
+			return true
+		case predCmp:
+			if n.op != Eq {
+				return false
+			}
+			if targetCol < 0 {
+				ci, cType, ok := colIdx(n.col)
+				if !ok || (cType != columnbatch.TypeBytes && cType != columnbatch.TypeInt64 && cType != columnbatch.TypeDecimal) {
+					return false
+				}
+				targetCol, physCol, ct = n.col, ci, cType
+			} else if n.col != targetCol {
+				return false
+			}
+			return addLit(n.lit)
+		case predIn:
+			if len(n.lits) == 0 {
+				return false
+			}
+			if targetCol < 0 {
+				ci, cType, ok := colIdx(n.col)
+				if !ok || (cType != columnbatch.TypeBytes && cType != columnbatch.TypeInt64 && cType != columnbatch.TypeDecimal) {
+					return false
+				}
+				targetCol, physCol, ct = n.col, ci, cType
+			} else if n.col != targetCol {
+				return false
+			}
+			for i := range n.lits {
+				if !addLit(n.lits[i]) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !visit(root) || count == 0 {
+		return rollback()
+	}
+	if ct == columnbatch.TypeBytes {
+		if count == 1 {
+			b := arenas.bytesIn[bytesStart]
+			arenas.bytesIn = arenas.bytesIn[:bytesStart]
+			return CompressedPredicate{Kind: PredBytesEq, Col: physCol, BytesVal: b}, true
+		}
+		return CompressedPredicate{Kind: PredBytesIn, Col: physCol, BytesIn: arenas.bytesIn[bytesStart:]}, true
+	}
+	if count == 1 {
+		v := arenas.i64In[i64Start]
+		arenas.i64In = arenas.i64In[:i64Start]
+		return CompressedPredicate{Kind: PredInt64Range, Col: physCol, LoI64: v, HiI64: v, HasLo: true, HasHi: true}, true
+	}
+	return CompressedPredicate{Kind: PredInt64In, Col: physCol, I64In: arenas.i64In[i64Start:]}, true
+}
+
+func tryFoldASTSameColOrPred(
+	root *sqlast.Expr,
+	colIdx func(*sqlast.PathExpr) (int, columnbatch.ColType, bool),
+	resolveNum func(sqlast.Operand) (bool, int64, float64, bool),
+	resolveStr func(sqlast.Operand) (string, bool),
+) (CompressedPredicate, bool) {
+	if root == nil || root.Kind != sqlast.ExprOr || root.Negated || len(root.Kids) == 0 {
+		return CompressedPredicate{}, false
+	}
+	physCol := -1
+	var ct columnbatch.ColType
+	var bytesOut [][]byte
+	var i64Out []int64
+	count := 0
+	checkCol := func(p *sqlast.PathExpr) bool {
+		ci, cType, ok := colIdx(p)
+		if !ok || (cType != columnbatch.TypeBytes && cType != columnbatch.TypeInt64 && cType != columnbatch.TypeDecimal) {
+			return false
+		}
+		if physCol < 0 {
+			physCol, ct = ci, cType
+			return true
+		}
+		return ci == physCol
+	}
+	addOp := func(op sqlast.Operand) bool {
+		if count >= maxCompressedInList {
+			return false
+		}
+		switch ct {
+		case columnbatch.TypeBytes:
+			s, ok := resolveStr(op)
+			if !ok {
+				return false
+			}
+			bytesOut = append(bytesOut, byteview.Bytes(s))
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			isInt, iv, _, ok := resolveNum(op)
+			if !ok || !isInt {
+				return false
+			}
+			i64Out = append(i64Out, iv)
+		default:
+			return false
+		}
+		count++
+		return true
+	}
+	var visit func(e *sqlast.Expr) bool
+	visit = func(e *sqlast.Expr) bool {
+		if e == nil || e.Negated {
+			return false
+		}
+		switch e.Kind {
+		case sqlast.ExprOr:
+			if len(e.Kids) == 0 {
+				return false
+			}
+			for _, kid := range e.Kids {
+				if !visit(kid) {
+					return false
+				}
+			}
+			return true
+		case sqlast.ExprCompare:
+			if e.Op != sqlast.OpEq || e.RightPath != nil || e.ScalarLeft != nil || e.ScalarRight != nil || e.Subquery != nil || e.Agg != sqlast.AggNone {
+				return false
+			}
+			return checkCol(e.Path) && addOp(e.Value)
+		case sqlast.ExprIn:
+			if len(e.List) == 0 || e.Subquery != nil || !checkCol(e.Path) {
+				return false
+			}
+			for _, op := range e.List {
+				if !addOp(op) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !visit(root) || count == 0 {
+		return CompressedPredicate{}, false
+	}
+	if ct == columnbatch.TypeBytes {
+		if count == 1 {
+			return CompressedPredicate{Kind: PredBytesEq, Col: physCol, BytesVal: bytesOut[0]}, true
+		}
+		return CompressedPredicate{Kind: PredBytesIn, Col: physCol, BytesIn: bytesOut}, true
+	}
+	if count == 1 {
+		v := i64Out[0]
+		return CompressedPredicate{Kind: PredInt64Range, Col: physCol, LoI64: v, HiI64: v, HasLo: true, HasHi: true}, true
+	}
+	return CompressedPredicate{Kind: PredInt64In, Col: physCol, I64In: i64Out}, true
 }

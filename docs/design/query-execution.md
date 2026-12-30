@@ -106,7 +106,8 @@ columns fall back to linear lookup.
 | Primary key | A point lookup or key range avoids unrelated keys | Check remaining filters, ordering and row limits |
 | Exact secondary index | Probe postings for a scalar or compound key | Recheck candidates against the row |
 | Full-text index | Use the generation's `tin` postings, stored in a `.tin` sidecar on disk | Recheck matches. A single `==>` predicate ordered by `SCORE()` with a limit can use the ranked prefix directly. |
-| Packed columns | Skip stripes via `WSK1`/`VTT1`, evaluate conjunctive `WHERE` directly on compressed bytes, run direct/JIT scalar aggregates, fused dictionary or FOR/ALP `GROUP BY`, zero-pair weighted and semi/anti dictionary joins, and late-materialization Top-K before decoding surviving rows | Fall back to the general executor if an operator or encoding declines a stripe |
+| Packed columns | Skip stripes via `WSK1`/`VTT1`, evaluate conjunctive `WHERE` (including same-column `OR` folded to `IN`) directly on compressed bytes, run direct/JIT scalar aggregates, fused 1- and 2-column dictionary or FOR/ALP `GROUP BY`, zero-pair weighted and semi/anti dictionary joins, and late-materialization Top-K before decoding surviving rows | Fall back to the general executor if an operator or encoding declines a stripe |
+| Full scan | Avoid index setup when scanning is appropriate | Visit the source under the same budgets and cancellation checks |
 
 For wide `VCSB` stripes, the compressed-domain executor keeps per-stripe
 strategy selection adaptive (direct encoded, fused SIMD/JIT, or selective
@@ -115,7 +116,6 @@ decode) and reports execution counters in `EXPLAIN ANALYZE` under `compressed`
 `fact_strings_expanded`, `join_pairs_emitted`, `full_columns_decoded`,
 `numeric_values_unpacked`, `direct_encoded_agg_stripes`, `jit_hits`,
 `jit_declines`, `output_groups`).
-| Full scan | Avoid index setup when scanning is appropriate | Visit the source under the same budgets and cancellation checks |
 
 ## Relational operators and `EXPLAIN`
 
