@@ -1932,6 +1932,77 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 			})
 		}
 	})
+
+	// Regression test: exercise evalI64JoinGroupedNative directly across 6 stripes
+	// on all arches (native EmitAMD64GroupMultiAgg on AMD64, EvalInterpreted on ARM64)
+	// so pooled HashAggVals reuse is always verified for AggSumI64.
+	t.Run("GroupedDenseNativeMultiStripeParity", func(t *testing.T) {
+		factSnap, dimSnap := buildJoinI64RichTables(t, 6*4096, 2048, 4096, false, false, true, false, true, true, false, false)
+		spec := CompressedJoinSpec{
+			JoinMode:  columnbatch.JoinInner,
+			FactSnaps: []*durable.Snapshot{factSnap},
+			FactCol:   1,
+			FactPreds: []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 200, HasLo: true, HasHi: true}},
+			DimSnaps:  []*durable.Snapshot{dimSnap},
+			DimCol:    1,
+			Grouped:   true,
+			GroupSide: 0,
+			GroupCol:  5,
+			Outputs:   groupedOut(5),
+			Workers:   1,
+		}
+		var e Exec
+		defer e.Release()
+		e.Workspace.aggregateBudget.begin(1 << 24)
+		sc := e.file.ensureColumnar()
+		join := &sc.cSc.join.active
+		*join = compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
+		join.planColumns()
+		defer join.coord.releaseDimensions()
+		if err := join.buildDimensions(&sc.cSc); err != nil {
+			t.Fatal(err)
+		}
+		if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
+			t.Fatal("buildInt64DimIndexOpt failed")
+		}
+		ap, ok := join.matchI64HashAggPlan()
+		if !ok {
+			t.Fatal("expected matchI64HashAggPlan=true")
+		}
+		if !join.initI64HashAggPlan(&ap) {
+			t.Fatal("expected initI64HashAggPlan=true")
+		}
+		defer ap.release()
+		join.prepareWorkers(sc)
+		hits := 0
+		if _, err := scanJoinI64BlocksParallel(spec.FactSnaps, 1, spec.FactPreds, join.workers,
+			func(worker, rows int, vs *columnbatch.VerifiedStripe) (bool, error) {
+				grpFV, gok := vs.RawFORCol(ap.groupCol)
+				if !gok {
+					return false, nil
+				}
+				ok, jerr := join.evalI64JoinGroupedNative(join.workers[worker], vs, rows, &ap, grpFV, true)
+				if ok {
+					hits++
+				}
+				return ok, jerr
+			}, join.probeInt64Stripe); err != nil {
+			t.Fatal(err)
+		}
+		if hits != 6 {
+			t.Fatalf("expected 6 evalI64JoinGroupedNative hits, got %d", hits)
+		}
+		if err := join.merge(&e); err != nil {
+			t.Fatal(err)
+		}
+		join.publish(&e.Result)
+		got := formatJoinRowsSorted(&e)
+		want := refJoinI64Rich(t, factSnap, dimSnap, spec)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("GroupedDenseNativeMultiStripeParity mismatch:\n got[:3]=%v\nwant[:3]=%v",
+				got[:min(3, len(got))], want[:min(3, len(want))])
+		}
+	})
 }
 
 func BenchmarkCompressedJoinHashProbeI64JITExpanded(b *testing.B) {

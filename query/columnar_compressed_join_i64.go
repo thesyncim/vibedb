@@ -1539,6 +1539,9 @@ func (j *compressedJoin) evalI64JoinGroupedNative(
 		s.in.HashAggCounts[ai] = s.hashAggCnts[ai][:tableCap]
 		if s.aggsBuf[ai].Op != exprjit.AggCount {
 			s.hashAggVals[ai] = resize(s.hashAggVals[ai], tableCap)
+			// AggSumI64 adds unconditionally to HashAggVals[ai][slot] without checking
+			// HashAggCounts[ai][slot] == 0 (across AMD64, ARM64, and EvalInterpreted).
+			clear(s.hashAggVals[ai][:tableCap])
 			s.in.HashAggVals[ai] = s.hashAggVals[ai][:tableCap]
 		}
 	}
