@@ -264,14 +264,14 @@ func TestMemoryDirectPGv3ParityAndZeroAllocs(t *testing.T) {
 		}
 	})
 
-	// Fail-closed checks: unsupported OID, ORDER BY, and narrowing overflow restore dst cleanly.
+	// Fail-closed checks: unsupported OID, unbounded ORDER BY, and narrowing overflow restore dst cleanly.
 	t.Run("FailClosedFallback", func(t *testing.T) {
-		p := runtimePrepare(t, s, "SELECT id, val FROM orders ORDER BY val DESC LIMIT 5")
+		p := runtimePrepare(t, s, "SELECT id, val FROM orders ORDER BY val DESC")
 		defer func() { _ = p.Close() }()
 		prefix := []byte("keep")
 		out, rows, handled, err := p.WriteMemoryDirectPGv3(t.Context(), prefix, []int32{pgDirectOIDInt8, pgDirectOIDInt8}, nil, nil, nil)
 		if err != nil || handled || rows != 0 || !bytes.Equal(out, prefix) {
-			t.Fatalf("ORDER BY should fall back cleanly: handled=%v rows=%d err=%v out=%q", handled, rows, err, out)
+			t.Fatalf("unbounded ORDER BY should fall back cleanly: handled=%v rows=%d err=%v out=%q", handled, rows, err, out)
 		}
 		p2 := runtimePrepare(t, s, "SELECT id FROM orders LIMIT 5")
 		defer func() { _ = p2.Close() }()
@@ -633,4 +633,218 @@ func TestMemoryDirectPGv3DelegationAndCopyBulkRollback(t *testing.T) {
 		t.Fatalf("BeginCopyBulk(read-only): ok=%v err=%v, want false/nil", roOK, roErr)
 	}
 	_ = s.Rollback(ctx)
+}
+
+func parsePGv3DataRowSet(t testing.TB, wire []byte) []string {
+	t.Helper()
+	var rows []string
+	for off := 0; off < len(wire); {
+		if wire[off] != 'D' {
+			t.Fatalf("unexpected frame tag %q at %d", wire[off], off)
+		}
+		frameLen := int(binary.BigEndian.Uint32(wire[off+1 : off+5]))
+		rows = append(rows, string(wire[off:off+1+frameLen]))
+		off += 1 + frameLen
+	}
+	return rows
+}
+
+func TestMemoryDirectTopKAndFilteredGroupByParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+
+	columnExec(t, s, "CREATE TABLE tk(id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, val BIGINT NOT NULL, uval BIGINT NOT NULL, tag TEXT NOT NULL)")
+	const n = 10_000
+	tags := []string{"alpha", "beta", "gamma", "delta", "epsilon"}
+	ids := make([]int64, n)
+	grps := make([]int64, n)
+	vals := make([]int64, n)
+	uvals := make([]int64, n)
+	tvals := make([]string, n)
+	rng := rand.New(rand.NewPCG(4242, 9999))
+	for i := range n {
+		id := int64(i + 1)
+		if i >= 250 {
+			id += 17
+		}
+		ids[i] = id
+		grps[i] = int64(i % 16)
+		vals[i] = int64(rng.IntN(2000) - 500)
+		// Unique pseudo-shuffled values for deterministic Top-K byte parity.
+		uvals[i] = int64((i*7919)%n)*10 + int64(i%7)
+		tvals[i] = tags[i%len(tags)]
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "tk", []string{"id", "grp", "val", "uval", "tag"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids),
+		makeCopyIntBatch(grps),
+		makeCopyIntBatch(vals),
+		makeCopyIntBatch(uvals),
+		makeCopyBytesBatch(tvals),
+	}, n); err != nil {
+		bw.Close()
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	bw.Close()
+
+	exactCases := []struct {
+		name    string
+		sql     string
+		oids    []int32
+		formats []int16
+	}{
+		{"TopK_Desc_Text", "SELECT id, grp, uval, tag FROM tk ORDER BY uval DESC LIMIT 20", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText}, nil},
+		{"TopK_Asc_Text", "SELECT id, grp, uval, tag FROM tk ORDER BY uval ASC LIMIT 20", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText}, nil},
+		{"TopK_Filtered_Desc", "SELECT id, grp, uval, tag FROM tk WHERE grp >= 4 AND grp <= 10 ORDER BY uval DESC LIMIT 25", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText}, nil},
+		{"TopK_EmptyFilter", "SELECT id, grp, uval FROM tk WHERE val > 999999999 ORDER BY uval DESC LIMIT 10", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, nil},
+		{"TopK_LimitZero", "SELECT id, grp, uval FROM tk ORDER BY uval DESC LIMIT 0", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, nil},
+		{"TopK_Binary64", "SELECT id, grp, uval FROM tk ORDER BY uval DESC LIMIT 64", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}},
+	}
+	for _, tc := range exactCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer func() { _ = p.Close() }()
+			wantBytes, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.formats, nil)
+			gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, tc.oids, tc.formats, nil, nil)
+			if err != nil || !handled {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v err=%v", handled, err)
+			}
+			if gotRows != wantRows || !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("mismatch: rows=%d/%d bytes=%d/%d", gotRows, wantRows, len(gotBytes), len(wantBytes))
+			}
+		})
+	}
+
+	t.Run("TopK_NonUnique_Desc", func(t *testing.T) {
+		p := runtimePrepare(t, s, "SELECT val FROM tk ORDER BY val DESC LIMIT 20")
+		defer func() { _ = p.Close() }()
+		oids := []int32{pgDirectOIDInt8}
+		wantBytes, wantRows := encodeStandardQueryPGv3(t, p, oids, nil, nil)
+		gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, oids, nil, nil, nil)
+		if err != nil || !handled || gotRows != wantRows || !bytes.Equal(gotBytes, wantBytes) {
+			t.Fatalf("non-unique val mismatch: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+		}
+	})
+
+	groupCases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"GroupBy_Int_Filtered", "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM tk WHERE val > 0 AND grp < 12 GROUP BY grp", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+		{"GroupBy_Dict_Filtered", "SELECT tag, COUNT(*), SUM(val) FROM tk WHERE val >= 100 GROUP BY tag", []int32{pgDirectOIDText, pgDirectOIDInt8, pgDirectOIDInt8}},
+	}
+	for _, tc := range groupCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer func() { _ = p.Close() }()
+			wantBytes, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, nil, nil)
+			gotBytes, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, tc.oids, nil, nil, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+			}
+			wantSet := make(map[string]int, wantRows)
+			for _, r := range parsePGv3DataRowSet(t, wantBytes) {
+				wantSet[r]++
+			}
+			gotSet := make(map[string]int, gotRows)
+			for _, r := range parsePGv3DataRowSet(t, gotBytes) {
+				gotSet[r]++
+			}
+			if len(wantSet) != len(gotSet) {
+				t.Fatalf("group count mismatch: got=%d want=%d", len(gotSet), len(wantSet))
+			}
+			for k, wv := range wantSet {
+				if gotSet[k] != wv {
+					t.Fatalf("group row mismatch: %q got=%d want=%d", k, gotSet[k], wv)
+				}
+			}
+		})
+	}
+
+	// Warm 0 allocs/op gates.
+	allocCases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"TopK_Desc20", "SELECT id, grp, uval, tag FROM tk ORDER BY uval DESC LIMIT 20", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText}},
+		{"TopK_Filtered_Desc20", "SELECT id, grp, uval, tag FROM tk WHERE grp >= 4 ORDER BY uval DESC LIMIT 20", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText}},
+		{"GroupBy_Filtered", "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM tk WHERE val > 0 GROUP BY grp", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+	}
+	dst := make([]byte, 0, 16384)
+	for _, tc := range allocCases {
+		p := runtimePrepare(t, s, tc.sql)
+		_, _, handled, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+		if err != nil || !handled {
+			_ = p.Close()
+			t.Fatalf("warmup %s: handled=%v err=%v", tc.name, handled, err)
+		}
+		allocs := testing.AllocsPerRun(10, func() {
+			var ok bool
+			dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+			if err != nil || !ok {
+				t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+			}
+		})
+		_ = p.Close()
+		if allocs != 0 {
+			t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
+		}
+	}
+}
+
+func BenchmarkMemoryDirectTopKAndFilteredGroupBy100k(b *testing.B) {
+	ctx := b.Context()
+	s := NewMemorySession()
+	b.Cleanup(func() { _ = s.Close() })
+	rng := rand.New(rand.NewPCG(9090, 1010))
+	populateMemoryBenchTable(b, s, "ev", 100_000, rng)
+
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"TopK20_Desc", "SELECT id, grp, val FROM ev ORDER BY val DESC LIMIT 20", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+		{"TopK20_Filtered_Desc", "SELECT id, grp, val FROM ev WHERE grp >= 4 AND grp <= 12 ORDER BY val DESC LIMIT 20", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+		{"GroupBy_Filtered", "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM ev WHERE val > 0 GROUP BY grp", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+	}
+	dst := make([]byte, 0, 64*1024)
+	for _, tc := range cases {
+		p := runtimePrepare(b, s, tc.sql)
+		b.Cleanup(func() { _ = p.Close() })
+		b.Run(tc.name+"/WriteMemoryDirectPGv3", func(b *testing.B) {
+			_, _, handled, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+			if err != nil || !handled {
+				b.Fatalf("warmup: handled=%v err=%v", handled, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var ok bool
+				dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+				if err != nil || !ok {
+					b.Fatalf("direct: ok=%v err=%v", ok, err)
+				}
+			}
+		})
+		b.Run(tc.name+"/StandardSQL", func(b *testing.B) {
+			var cur Cursor
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := p.QueryInto(ctx, nil, &cur); err != nil {
+					b.Fatal(err)
+				}
+				for cur.Next() {
+				}
+				_ = cur.Close()
+			}
+		})
+	}
 }

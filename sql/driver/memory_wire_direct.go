@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibecodec/pipe"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -77,6 +78,20 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 		if !ok || lim < 0 {
 			return dst[:baseLen], 0, false, nil
 		}
+		if len(sel.OrderBy) == 1 {
+			if len(sel.GroupBy) != 0 || isAggSelect(sel) || exec == nil || lim > memoryTopKMaxK {
+				return dst[:baseLen], 0, false, nil
+			}
+			if lim == 0 {
+				return dst, 0, true, nil
+			}
+			ord := &sel.OrderBy[0]
+			orderSlot := d.colSlot(ord.Path)
+			if ord.Output != 0 || ord.Scalar != nil || !d.isIntCol(orderSlot) {
+				return dst[:baseLen], 0, false, nil
+			}
+			return p.writeMemoryDirectTopK(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, orderSlot, ord.Desc, int(lim), exec, flush)
+		}
 		if sel.Where == nil && len(sel.GroupBy) == 0 && !isAggSelect(sel) {
 			return p.writeMemoryDirectScan(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, int(lim), true, exec, flush)
 		}
@@ -88,7 +103,7 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 		if exec == nil {
 			return dst[:baseLen], 0, false, nil
 		}
-		return p.writeMemoryDirectGroupBy(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, anyFallible, exec, flush)
+		return p.writeMemoryDirectGroupBy(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, exec, flush)
 	}
 
 	// Fast path 2: scalar aggregate (COUNT(*), SUM, MIN, MAX, AVG).
@@ -108,8 +123,11 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 	if sel == nil || sel.With != nil || sel.Distinct || sel.LockMode != 0 ||
 		len(sel.From) != 1 || sel.Having != nil || len(sel.Windows) != 0 ||
-		len(sel.OrderBy) != 0 || sel.Offset != nil || sel.Correlation != nil ||
+		sel.Offset != nil || sel.Correlation != nil ||
 		len(sel.GroupBy) > 1 {
+		return false
+	}
+	if len(sel.OrderBy) > 1 || (len(sel.OrderBy) == 1 && (sel.Limit == nil || len(sel.GroupBy) != 0 || isAggSelect(sel))) {
 		return false
 	}
 	if sel.From[0].Kind != sqlast.RelationTable || sel.From[0].Name == "" || sel.From[0].Query != nil || sel.From[0].Lateral != nil {
@@ -489,10 +507,24 @@ func (p *Prepared) writeMemoryDirectAgg(ctx context.Context, dst []byte, baseLen
 	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
-func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
-	if sel.Where != nil {
-		return dst[:baseLen], 0, false, nil
+func (d *memoryColumns) evalDirectFilterIndices(where *sqlast.Expr, args []any, tbl *tempTable, exec *MemoryFastExecutor) ([]uint32, bool) {
+	if exec == nil {
+		return nil, false
 	}
+	filtNode, numCols, ok := d.compileFilterExpr(where, args, exec)
+	if !ok {
+		return nil, false
+	}
+	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices}
+	var nulls [exprjit.MaxCols][]uint64
+	idxs, cnt, err := exec.EvalFilterIndicesInto(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg)
+	if err != nil {
+		return nil, false
+	}
+	return idxs[:cnt], true
+}
+
+func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
@@ -507,7 +539,17 @@ func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, bas
 	if valSlot < 0 {
 		valSlot = keySlot
 	}
-	groups, err := exec.GroupByRadixInto(tbl, keySlot, valSlot, nil, nil)
+	var groups []pipe.GroupAgg
+	var err error
+	if sel.Where != nil {
+		filterIdxs, fok := d.evalDirectFilterIndices(sel.Where, args, tbl, exec)
+		if !fok {
+			return dst[:baseLen], 0, false, nil
+		}
+		groups, err = exec.GroupByRadixFilteredInto(tbl, keySlot, valSlot, filterIdxs)
+	} else {
+		groups, err = exec.GroupByRadixInto(tbl, keySlot, valSlot, nil, nil)
+	}
 	if err != nil {
 		return dst[:baseLen], 0, false, nil
 	}
@@ -580,11 +622,33 @@ func (p *Prepared) writeMemoryDirectPoint(ctx context.Context, dst []byte, baseL
 	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
+func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, orderSlot int, desc bool, limit int, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return dst[:baseLen], 0, true, p.fail(err)
+	}
+	var slotsBuf [16]int
+	slots, ok := d.resolveDirectColSlots(sel.Columns, slotsBuf[:])
+	if !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	var filterIdxs []uint32
+	hasFilter := sel.Where != nil
+	if hasFilter {
+		if filterIdxs, ok = d.evalDirectFilterIndices(sel.Where, args, tbl, exec); !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	matched, ok, err := exec.EvalTopKIndicesInto(tbl, orderSlot, desc, limit, filterIdxs, hasFilter)
+	if err != nil || !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, len(matched), exec, flush)
+}
+
 func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, limit int, hasLimit bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
-	width := len(sel.Columns)
 	var slotsBuf [16]int
 	slots, ok := d.resolveDirectColSlots(sel.Columns, slotsBuf[:])
 	if !ok {
@@ -593,24 +657,20 @@ func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLe
 	var matched []uint32
 	total := tbl.rows.count
 	if sel.Where != nil {
-		if exec == nil {
+		if matched, ok = d.evalDirectFilterIndices(sel.Where, args, tbl, exec); !ok {
 			return dst[:baseLen], 0, false, nil
 		}
-		filtNode, numCols, ok := d.compileFilterExpr(sel.Where, args, exec)
-		if !ok {
-			return dst[:baseLen], 0, false, nil
-		}
-		exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices}
-		var nulls [exprjit.MaxCols][]uint64
-		idxs, cnt, err := exec.EvalFilterIndicesInto(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg)
-		if err != nil {
-			return dst[:baseLen], 0, false, nil
-		}
-		matched, total = idxs, int(cnt)
+		total = len(matched)
 	}
 	if hasLimit && limit < total {
 		total = limit
 	}
+	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, total, exec, flush)
+}
+
+func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, slots []int, colOIDs []int32, formats []int16, anyFallible bool, matched []uint32, total int, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
+	width := len(slots)
+	var ok bool
 	if out, n, ok := tryWriteMemoryDirectScanBinaryWire(dst, baseLen, tbl, d, slots, colOIDs, formats, matched, total, exec, flush); ok {
 		return out, n, true, nil
 	}
