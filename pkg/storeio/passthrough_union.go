@@ -134,7 +134,7 @@ func (w *UnionRawStreamWorkspace) extractUnionCol(
 				return RawMaskedColumnStream{}, false
 			}
 			if always {
-				if st.count != u.rows {
+				if int(st.count) != u.rows {
 					return RawMaskedColumnStream{}, false
 				}
 				return RawMaskedColumnStream{
@@ -143,7 +143,7 @@ func (w *UnionRawStreamWorkspace) extractUnionCol(
 				}, true
 			}
 			pop := w.appendUnionColMask(u, varIdx, maskBytes)
-			if pop <= 0 || st.count != pop {
+			if pop <= 0 || int(st.count) != pop {
 				return RawMaskedColumnStream{}, false
 			}
 			return RawMaskedColumnStream{
@@ -278,12 +278,12 @@ func (w *UnionRawStreamWorkspace) ExtractRawMultiShapeStreams(
 		off := 0
 		for h := range views {
 			st, ok := admittedCompactStream(raw)
-			if !ok || st.count != entry.rows {
+			if !ok || int(st.count) != entry.rows {
 				return RawMultiShapeBatch{}, false
 			}
 			w.offsets[h] = off
-			w.lens[h] = st.encoded
-			off += st.encoded
+			w.lens[h] = int(st.encoded)
+			off += int(st.encoded)
 			raw = raw[st.encoded:]
 		}
 		for i, p := range w.paths.paths {

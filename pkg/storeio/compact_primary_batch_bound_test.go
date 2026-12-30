@@ -288,7 +288,7 @@ func TestConservativeScalarReplacementBatchPayloadChargesChangedIntegerColumnOnl
 		if !admitted {
 			t.Fatalf("integer-column hole %d is not an admitted integer stream", hole)
 		}
-		for ordinal := 0; ordinal < stream.count; ordinal++ {
+		for ordinal := 0; ordinal < int(stream.count); ordinal++ {
 			value, decoded := stream.appendValue(nil, ordinal)
 			if !decoded {
 				t.Fatalf("integer-column hole %d row %d did not decode", hole, ordinal)
@@ -315,7 +315,7 @@ func TestConservativeScalarReplacementBatchPayloadChargesChangedIntegerColumnOnl
 	}
 
 	stream := compactPrimaryBatchBoundStream(t, &view, rank, int(replacement.ScalarPatch.BodyOffset()))
-	streamBound, ok := conservativeIntegerStreamBytes(stream.count)
+	streamBound, ok := conservativeIntegerStreamBytes(int(stream.count))
 	if !ok {
 		t.Fatal("integer stream bound overflow")
 	}

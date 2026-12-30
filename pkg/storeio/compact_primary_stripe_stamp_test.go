@@ -553,7 +553,7 @@ func TestCompactPrimaryStripeStampDictionaryCorruption(t *testing.T) {
 			p = bytes.Clone(p)
 			// Entry 0 takes the largest wall delta, above entry 1.
 			walls := p[section+18:]
-			compactPutBits(walls, 0, view.wallWidth, 1<<view.wallWidth-1)
+			compactPutBits(walls, 0, int(view.wallWidth), 1<<view.wallWidth-1)
 			return p
 		}},
 	} {

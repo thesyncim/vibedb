@@ -3,6 +3,7 @@ package storeio
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/thesyncim/vibemem/genmigrate"
 )
@@ -403,4 +404,62 @@ func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManife
 	return mapGenMigrateErr(genmigrate.ValidateAdvance(
 		toGMManifest(previous), toGMManifest(next), generationMigrationConfig,
 	))
+}
+
+// GenerationMigrationSourceCatalogExtent reconstructs the old schema/index
+// catalog's contiguous physical run from the immutable source lineage. It goes
+// on the retirement list only when the target replaces the catalog.
+func GenerationMigrationSourceCatalogExtent(
+	manifest GenerationMigrationManifest,
+	pageSize uint32,
+) (FreeExtent, bool, error) {
+	extent, ok, err := genmigrate.SourceCatalogExtent(
+		toGMManifest(manifest), pageSize, pageCatalogSegmentCountFor,
+	)
+	return extent, ok, mapGenMigrateErr(err)
+}
+
+func AppendGenerationMigrationStagingRetirements(
+	dst []FreeExtent, file *os.File, manifest GenerationMigrationManifest,
+	scratch []byte, retiredGeneration uint64,
+) ([]FreeExtent, error) {
+	out, err := genmigrate.AppendStagingRetirements(
+		dst, file, toGMManifest(manifest), scratch, retiredGeneration, generationMigrationConfig,
+	)
+	return out, mapGenMigrateErr(err)
+}
+
+// GenerationMigrationManifestFaultMode names how a programmed migration
+// manifest write fails. Manifest writes are direct file I/O, not device
+// commits, so crash tests program them here.
+type GenerationMigrationManifestFaultMode = genmigrate.ManifestFaultMode
+
+const (
+	GenerationMigrationManifestFaultNone = genmigrate.ManifestFaultNone
+	// GenerationMigrationManifestFaultLost writes nothing and fails: the
+	// write never reached stable storage, as when a crash discards an
+	// unsynced write.
+	GenerationMigrationManifestFaultLost = genmigrate.ManifestFaultLost
+	// GenerationMigrationManifestFaultTorn writes the first half of the
+	// image, syncs it, and fails.
+	GenerationMigrationManifestFaultTorn = genmigrate.ManifestFaultTorn
+	// GenerationMigrationManifestFaultLanded writes and syncs the whole image
+	// and still fails, so the writer cannot tell that it landed.
+	GenerationMigrationManifestFaultLanded = genmigrate.ManifestFaultLanded
+)
+
+// GenerationMigrationManifestFaultPlan fails the Write-th (zero-based)
+// manifest write to File.
+type GenerationMigrationManifestFaultPlan = genmigrate.ManifestFaultPlan
+
+// ProgramGenerationMigrationManifestFault installs plan for test crash
+// matrices and resets the write count. A zero plan disables injection.
+func ProgramGenerationMigrationManifestFault(plan GenerationMigrationManifestFaultPlan) {
+	genmigrate.ProgramManifestFault(plan)
+}
+
+// GenerationMigrationManifestFaultState reports how many manifest writes to
+// the programmed file were seen and whether the programmed fault fired.
+func GenerationMigrationManifestFaultState() (writes int, fired bool) {
+	return genmigrate.ManifestFaultState()
 }

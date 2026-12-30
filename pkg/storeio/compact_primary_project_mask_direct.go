@@ -34,7 +34,7 @@ func (v *compactStreamView) uvarintDeltaIntegerSeq(
 	prevVal int64,
 	prevCursor int,
 ) (int64, int, int, int64, int, bool) {
-	if row < 0 || row >= v.count {
+	if row < 0 || row >= int(v.count) {
 		return 0, 0, 0, 0, 0, false
 	}
 	block := row / compactStreamRestart
@@ -340,7 +340,7 @@ func (v *compactStreamView) packedDeltaIntegerSeq(
 	prevVal int64,
 	prevBitPos int,
 ) (int64, int, int, int64, int, bool) {
-	if row < 0 || row >= v.count {
+	if row < 0 || row >= int(v.count) {
 		return 0, 0, 0, 0, 0, false
 	}
 	block := row / compactStreamRestart
@@ -398,7 +398,7 @@ func (v *compactStreamView) packedDeltaIntegerSeq(
 
 func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte, keepRaw bool) (CompactPointValue, bool) {
 	var val CompactPointValue
-	if decodeCompactPointNumericInto(stream.kind, stream.width, stream.count, stream.data, coord, &val) {
+	if decodeCompactPointNumericInto(stream.kind, stream.width, int(stream.count), stream.data, coord, &val) {
 		return val, true
 	}
 	switch stream.kind {

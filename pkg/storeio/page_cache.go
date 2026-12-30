@@ -161,7 +161,7 @@ type PageCache struct {
 	dataStart     uint64
 	pageSizeMask  uint64
 	pageSizeShift uint8
-	frameCount    int
+	frameCount    int32
 	firstFrames   []pageCacheFrame
 	frameBlocks   []atomic.Pointer[pageCacheFrameBlock]
 	stripeBlocks  []atomic.Pointer[pageCacheStripeBlock]
@@ -186,7 +186,7 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 		dataStart:     layout.DataStart,
 		pageSizeMask:  uint64(normalized.PageSize - 1),
 		pageSizeShift: uint8(bits.TrailingZeros32(uint32(normalized.PageSize))),
-		frameCount:    slotCount,
+		frameCount:    int32(slotCount),
 	}
 	firstLen := min(slotCount, frameBlockSize)
 	c.firstFrames = make([]pageCacheFrame, firstLen)
@@ -312,7 +312,7 @@ func (c *PageCache) syncFrameMeta(index int, epoch uint64) {
 }
 
 func (c *PageCache) clearFrameCompactMeta(index int) {
-	if index < 0 || index >= c.frameCount {
+	if index < 0 || index >= int(c.frameCount) {
 		return
 	}
 	c.frameAt(index).flags.And(^uint32(pageCacheFrameCompactKeyChecked))
@@ -836,7 +836,7 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 }
 
 func (c *PageCache) clearAllCompactMeta() {
-	for i := range c.frameCount {
+	for i := range int(c.frameCount) {
 		c.clearFrameCompactMeta(i)
 	}
 }

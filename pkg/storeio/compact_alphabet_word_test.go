@@ -40,7 +40,7 @@ func TestCompactAlphabetWordRejectsInvalidCodes(t *testing.T) {
 			bad.data = bytes.Clone(view.data)
 			var state compactStreamSequentialState
 			state.seek(&bad, 1)
-			compactPutBits(bad.data, state.bit+at*5, 5, 31)
+			compactPutBits(bad.data, int(state.bit)+at*5, 5, 31)
 			dst := append(make([]byte, 0, 128), "keep"...)
 			got, valid := state.appendValue(dst, &bad, 1)
 			if valid || !bytes.Equal(got, []byte("keep")) {

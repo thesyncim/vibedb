@@ -11,3 +11,5 @@ func completionErr(c Completion) error {
 	}
 	return ErrUnavailable
 }
+
+func ringSetupUnavailable(error) bool { return false }

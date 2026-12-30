@@ -29,7 +29,7 @@ func textColumn(tb testing.TB, rows int, escapes bool) (compactStreamView, []str
 	if kind != StructuralFSST {
 		tb.Fatal(kind)
 	}
-	return compactStreamView{kind: compactStreamStructural, count: rows, data: column}, values
+	return compactStreamView{kind: compactStreamStructural, count: int32(rows), data: column}, values
 }
 
 func TestStructuralSpans(t *testing.T) {

@@ -73,7 +73,7 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 		return false, nil
 	}
 	if d.prepared && d.bucket == bucket &&
-		d.generation == v.header.Generation && row <= d.lastRow {
+		d.generation == v.header.Generation && row <= int(d.lastRow) {
 		d.prepared = false
 		f.prepared = false
 		if shapeBlock != nil {
@@ -84,7 +84,7 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 	f.prepare(d, v, bucket)
 	if !d.supported || !f.keyArith || f.extSeqUsed != 0 ||
 		len(v.overflow) != 0 || row < 0 || row >= v.rows ||
-		row >= d.key.count || row != d.keyState.next ||
+		row >= int(d.key.count) || row != int(d.keyState.next) ||
 		v.shapeCount > len(d.shapes) {
 		return false, nil
 	}
@@ -150,8 +150,8 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 		}
 	}
 	d.keyState.value = value
-	d.keyState.next = row + 1
-	d.lastRow = row
+	d.keyState.next = int32(row + 1)
+	d.lastRow = int32(row)
 	if haveBlockCache {
 		shapeSeen[shape]++
 		if (row+1)%compactStreamRestart == 0 {
@@ -194,7 +194,7 @@ func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 		return dst, startRow, true, nil
 	}
 	if d.prepared && d.bucket == bucket &&
-		d.generation == v.header.Generation && startRow <= d.lastRow {
+		d.generation == v.header.Generation && startRow <= int(d.lastRow) {
 		d.prepared = false
 		f.prepared = false
 		if shapeBlock != nil {
@@ -211,7 +211,7 @@ func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 		return dst, startRow, false, nil
 	}
 
-	out, keyEnd := d.initDrainBuffer(dst, f.maxRowBytes)
+	out, keyEnd := d.initDrainBuffer(dst, int(f.maxRowBytes))
 	row := startRow
 	handled := true
 	var err error
@@ -233,14 +233,14 @@ func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 	if err != nil && shapeBlock != nil {
 		*shapeBlock = -1
 	}
-	d.keyState.next = row
-	d.lastRow = row - 1
+	d.keyState.next = int32(row)
+	d.lastRow = int32(row - 1)
 	return out, row, handled, err
 }
 
 func (f *CompactPrimaryScanFast) drainStartKey(d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, startRow, limit int) (int64, bool) {
 	if !d.supported || !f.keyArith || f.maxRowBytes == 0 ||
-		startRow != d.keyState.next || limit > d.key.count || limit > int(d.leafRows) ||
+		startRow != int(d.keyState.next) || limit > int(d.key.count) || limit > int(d.leafRows) ||
 		v.shapeCount > len(d.shapes) {
 		return 0, false
 	}

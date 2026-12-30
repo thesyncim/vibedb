@@ -13,3 +13,7 @@ import (
 func PreallocateFile(f *os.File, minBytes int64) error {
 	return pageio.PreallocateFile(f, minBytes)
 }
+
+func preallocateRecoveryJournal(file *os.File, size int64) error {
+	return pageio.PreallocateExact(file, size)
+}

@@ -65,7 +65,7 @@ func compactCodecRoundTrip(t testing.TB, encoded compactStreamEncoding, values [
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.encoded != len(binaryStream) || view.count != len(values) {
+	if int(view.encoded) != len(binaryStream) || int(view.count) != len(values) {
 		t.Fatalf("stream geometry encoded=%d/%d count=%d/%d",
 			view.encoded, len(binaryStream), view.count, len(values))
 	}

@@ -236,7 +236,7 @@ func readShapeStreamAt(entry compactPrimaryShapeView, dict *TableDict, hole int,
 		if at == hole {
 			return st, offset, true
 		}
-		offset += st.encoded
+		offset += int(st.encoded)
 		raw = raw[st.encoded:]
 	}
 	return compactStreamView{}, 0, false
@@ -524,7 +524,7 @@ func (v *CompactPrimaryStripeView) replanPatchGroups(
 			return false, false, compactPatchCorrupt("group stream")
 		}
 		group.offset = v.shapeStart + shapeOffset + compactPrimaryShapeHeader + templateBytes + oldStreamOffset
-		group.oldBytes = oldStream.encoded
+		group.oldBytes = int(oldStream.encoded)
 		if group.offset < 0 || group.offset+group.oldBytes > len(v.payload) {
 			return false, false, compactPatchCorrupt("group bounds")
 		}

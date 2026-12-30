@@ -483,7 +483,7 @@ func (r *RawStreamView) CountDictEq(needle []byte) (int, error) {
 		return 0, nil
 	}
 	target := -1
-	for id := range r.view.dictCount {
+	for id := range int(r.view.dictCount) {
 		entry, ok := r.view.dictionaryEntry(id)
 		if !ok {
 			return 0, ErrRawStreamInvalid
@@ -528,7 +528,7 @@ func (r *RawStreamView) FilterDictEqInto(dst []uint32, needle []byte) ([]uint32,
 		return dst, nil
 	}
 	target := -1
-	for id := range r.view.dictCount {
+	for id := range int(r.view.dictCount) {
 		entry, ok := r.view.dictionaryEntry(id)
 		if !ok {
 			return dst, ErrRawStreamInvalid
@@ -585,14 +585,14 @@ func (r *RawStreamView) FilterDictInInto(dst []uint32, needles [][]byte, scratch
 		return dst, scratch, nil
 	}
 	words := (r.view.dictCount + 63) / 64
-	if cap(scratch) < words {
+	if cap(scratch) < int(words) {
 		scratch = make([]uint64, words)
 	} else {
 		scratch = scratch[:words]
 		clear(scratch)
 	}
 	matchedDict := 0
-	for id := range r.view.dictCount {
+	for id := range int(r.view.dictCount) {
 		entry, ok := r.view.dictionaryEntry(id)
 		if !ok {
 			return dst, scratch, ErrRawStreamInvalid
@@ -608,7 +608,7 @@ func (r *RawStreamView) FilterDictInInto(dst []uint32, needles [][]byte, scratch
 	if matchedDict == 0 {
 		return dst, scratch, nil
 	}
-	if matchedDict == r.view.dictCount {
+	if matchedDict == int(r.view.dictCount) {
 		return appendAllRows(dst, r.rows), scratch, nil
 	}
 	w := int(r.view.width)
@@ -623,7 +623,7 @@ func (r *RawStreamView) FilterDictInInto(dst []uint32, needles [][]byte, scratch
 	}
 	for i := range r.rows {
 		code := int(compactReadBits(data, i*w, w))
-		if code < r.view.dictCount && scratch[code>>6]&(uint64(1)<<uint(code&63)) != 0 {
+		if code < int(r.view.dictCount) && scratch[code>>6]&(uint64(1)<<uint(code&63)) != 0 {
 			dst = append(dst, uint32(i))
 		}
 	}
@@ -729,3 +729,5 @@ func (r *RawStreamView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecima
 	}
 	return r.st.alp.FilterALPDecimalRangeInto(dst, lo, hi, loIncl, hiIncl)
 }
+
+var filterStructuralRangeU32Impl = filterStructuralRangeU32Scalar

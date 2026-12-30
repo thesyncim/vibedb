@@ -29,7 +29,7 @@ func TestCompactPrefixIntegerDispatchAndBounds(t *testing.T) {
 			t.Fatalf("ordinary row=%d got=%d ok=%v want=%d", row, got, ok, want)
 		}
 	}
-	for _, row := range []int{-1, ordinary.count} {
+	for _, row := range []int{-1, int(ordinary.count)} {
 		if got, ok := ordinary.prefixInteger(row); ok || got != 0 {
 			t.Fatalf("ordinary out-of-bounds row=%d got=%d ok=%v", row, got, ok)
 		}
@@ -46,7 +46,7 @@ func TestCompactPrefixIntegerDispatchAndBounds(t *testing.T) {
 			t.Fatalf("rank row=%d got=%d ok=%v want=%d", row, got, ok, want)
 		}
 	}
-	for _, row := range []int{-1, rank.count} {
+	for _, row := range []int{-1, int(rank.count)} {
 		if got, ok := rank.prefixInteger(row); ok || got != 0 {
 			t.Fatalf("rank out-of-bounds row=%d got=%d ok=%v", row, got, ok)
 		}

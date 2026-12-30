@@ -134,8 +134,8 @@ func TestCompactCompetitiveSpaceBreakdown(t *testing.T) {
 						total.streamHeaders += compactStreamHeader + len(stream.dictDir)
 						total.dictionary += len(stream.dictData)
 						total.streamData += len(stream.data)
-						total.kinds[stream.kind] += stream.encoded
-						cursor += stream.encoded
+						total.kinds[stream.kind] += int(stream.encoded)
+						cursor += int(stream.encoded)
 					}
 					if cursor != entry+compactPrimaryShapeHeader+
 						templateBytes+streamBytes {

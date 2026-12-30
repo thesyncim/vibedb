@@ -71,7 +71,7 @@ func TestTrainFSSTIntoBitExactAndPackedDeltaParity(t *testing.T) {
 			if row%compactStreamRestart != 0 {
 				wantSeek, _ = v.packedDeltaIntegerAt(row-1, 0)
 			}
-			if !okA || !okB || a != b || st.next != row || (row%compactStreamRestart != 0 && st.value != wantSeek) {
+			if !okA || !okB || a != b || int(st.next) != row || (row%compactStreamRestart != 0 && st.value != wantSeek) {
 				t.Fatalf("width=%d row=%d mismatch: packed=(%d,%v) vcc=(%d,%v) seek=(next=%d,val=%d)",
 					width, row, a, okA, b, okB, st.next, st.value)
 			}

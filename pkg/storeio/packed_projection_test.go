@@ -12,7 +12,7 @@ func TestPackedProjectionResume(t *testing.T) {
 		values[i] = int64(i%13) - 6
 	}
 	e := scratch.encodeDeltaPack(0, values[:])
-	v := compactStreamView{kind: e.kind, count: e.count, data: e.data}
+	v := compactStreamView{kind: e.kind, count: int32(e.count), data: e.data}
 	var fields [1]UnifiedProjectionField
 	for start := range values {
 		c := PrimaryGraphCursor{row: start}
@@ -46,7 +46,7 @@ func TestPackedProjectionStopsBeforeBadRow(t *testing.T) {
 	var scratch compactStreamScratch
 	var values [70]int64
 	e := scratch.encodeDeltaPack(0, values[:])
-	v := compactStreamView{kind: e.kind, count: e.count, data: e.data[:len(e.data)-1]}
+	v := compactStreamView{kind: e.kind, count: int32(e.count), data: e.data[:len(e.data)-1]}
 	var c PrimaryGraphCursor
 	var p UnifiedProjectionProgress
 	var fields [1]UnifiedProjectionField
@@ -73,7 +73,7 @@ func TestPackedProjectionBatchLimitAndDecline(t *testing.T) {
 		values[i] = int64(i%23) - 11
 	}
 	e := scratch.encodeDeltaPack(0, values[:])
-	v := compactStreamView{kind: e.kind, count: e.count, data: e.data}
+	v := compactStreamView{kind: e.kind, count: int32(e.count), data: e.data}
 	for _, decline := range []bool{false, true} {
 		c := PrimaryGraphCursor{row: 50}
 		var p UnifiedProjectionProgress

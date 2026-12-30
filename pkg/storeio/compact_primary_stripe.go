@@ -236,9 +236,9 @@ func materializeStripeHeaderInto(
 	v.shapeWidth = int(e.ShapeWidth)
 	v.key.kind = e.KeyKind
 	v.key.width = e.KeyWidth
-	v.key.count = int(e.KeyCount)
-	v.key.dictCount = int(e.KeyDictCount)
-	v.key.encoded = int(e.KeyEncoded)
+	v.key.count = int32(e.KeyCount)
+	v.key.dictCount = int32(e.KeyDictCount)
+	v.key.encoded = int32(e.KeyEncoded)
 	v.key.dictDir = p[e.KeyDirOff : e.KeyDirOff+e.KeyDirLen]
 	v.key.dictData = p[e.KeyDictOff : e.KeyDictOff+e.KeyDictLen]
 	v.key.data = p[e.KeyDataOff : e.KeyDataOff+e.KeyDataLen]
@@ -257,10 +257,10 @@ func materializeStripeHeaderInto(
 	if e.Stamped {
 		v.stamped = true
 		v.stamps.base = e.StampBase
-		v.stamps.wallWidth = int(e.StampWallW)
-		v.stamps.logicalWidth = int(e.StampLogW)
-		v.stamps.indexWidth = int(e.StampIdxW)
-		v.stamps.entries = int(e.StampEntries)
+		v.stamps.wallWidth = uint8(e.StampWallW)
+		v.stamps.logicalWidth = uint8(e.StampLogW)
+		v.stamps.indexWidth = uint8(e.StampIdxW)
+		v.stamps.entries = int32(e.StampEntries)
 		v.stamps.walls = p[e.StampWallOff : e.StampWallOff+e.StampWallLen]
 		v.stamps.logicals = p[e.StampLogOff : e.StampLogOff+e.StampLogLen]
 		v.stamps.indexes = p[e.StampIdxOff : e.StampIdxOff+e.StampIdxLen]
@@ -286,7 +286,7 @@ func buildCompactStripeHeaderData(
 	kDictLen := len(v.key.dictData)
 	kDataOff := kDictOff + kDictLen
 	kDataLen := len(v.key.data)
-	slotOff := kOff + v.key.encoded
+	slotOff := kOff + int(v.key.encoded)
 	slotLen := len(v.slots)
 	ovOff := slotOff + slotLen
 	ovLen := len(v.overflow)
@@ -490,12 +490,12 @@ func copyPrimaryLeafStripeView(dst *CompactPrimaryStripeView, pv *primaryleaf.Co
 	dst.shapeWidth = pv.ShapeWidth()
 	dst.key.kind = k.Kind()
 	dst.key.width = k.Width()
-	dst.key.count = k.Count()
-	dst.key.dictCount = k.DictCount()
+	dst.key.count = int32(k.Count())
+	dst.key.dictCount = int32(k.DictCount())
 	dst.key.dictDir = k.DictDir()
 	dst.key.dictData = k.DictData()
 	dst.key.data = k.Data()
-	dst.key.encoded = k.Encoded()
+	dst.key.encoded = int32(k.Encoded())
 	dst.slots = pv.ExplicitSlots()
 	dst.overflow = pv.OverflowBitmap()
 	dst.overflowRef = pv.OverflowRefs()
@@ -507,10 +507,10 @@ func copyPrimaryLeafStripeView(dst *CompactPrimaryStripeView, pv *primaryleaf.Co
 	dst.summaryRaw = pv.SummaryRaw()
 	dst.summaryCount = pv.SummaryCount()
 	dst.stamps.base = RowStamp(sv.Base())
-	dst.stamps.wallWidth = sv.WallWidth()
-	dst.stamps.logicalWidth = sv.LogicalWidth()
-	dst.stamps.indexWidth = sv.IndexWidth()
-	dst.stamps.entries = sv.Entries()
+	dst.stamps.wallWidth = uint8(sv.WallWidth())
+	dst.stamps.logicalWidth = uint8(sv.LogicalWidth())
+	dst.stamps.indexWidth = uint8(sv.IndexWidth())
+	dst.stamps.entries = int32(sv.Entries())
 	dst.stamps.walls = sv.Walls()
 	dst.stamps.logicals = sv.Logicals()
 	dst.stamps.indexes = sv.Indexes()
@@ -759,4 +759,87 @@ func (v *CompactPrimaryStripeView) EncodedPayloadBytes() int {
 		return 0
 	}
 	return len(v.payload)
+}
+
+func (v *CompactPrimaryStripeView) FirstRankFrom(key []byte) int {
+	if v == nil {
+		return 0
+	}
+	k := v.cpKeyIndex()
+	return k.FirstRankFrom(key)
+}
+
+// SeekKey returns the rank that key has among the rows, or would have, and
+// whether it is there.
+func (v *CompactPrimaryStripeView) SeekKey(key []byte) (rank int, found bool) {
+	if v == nil {
+		return 0, false
+	}
+	k := v.cpKeyIndex()
+	return k.SeekKey(key)
+}
+
+func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
+	if v == nil {
+		return 0, false
+	}
+	k := v.cpKeyIndex()
+	return k.FindKey(key)
+}
+
+func (v *CompactPrimaryStripeView) frontLowerBound(key []byte) (int, bool) {
+	return v.frontLowerBoundFast(key, nil)
+}
+
+func (v *CompactPrimaryStripeView) findAlphabetKey(key []byte) (int, bool) {
+	if rank, found, handled := v.findAlphabetKeyFast(key, nil); handled {
+		return rank, found
+	}
+	return v.findRestartKey(key)
+}
+
+func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {
+	k := v.cpKeyIndex()
+	return k.FindRestartKey(key)
+}
+
+func (v *CompactPrimaryStripeView) cpKeyIndex() compactprimary.KeyIndex {
+	return compactprimary.KeyIndex{
+		Key:  v.key.toCodec(),
+		Rows: v.rows,
+	}
+}
+
+func (v *CompactPrimaryStripeView) FindKeyPoint(key []byte) (int, bool) {
+	return v.FindKeyPointScratch(key, nil)
+}
+
+func (v *CompactPrimaryStripeView) FindKeyPointScratch(key []byte, sc *CompactPointScratch) (int, bool) {
+	if v == nil || v.rows == 0 {
+		return 0, false
+	}
+	k := v.cpKeyIndex()
+	var cpScratch *compactprimary.PointLookupScratch
+	if sc != nil {
+		cpScratch = &sc.lookup
+	}
+	return k.FindKeyPointScratch(key, cpScratch)
+}
+
+func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPointScratch) (int, bool) {
+	k := v.cpKeyIndex()
+	var cpScratch *compactprimary.PointLookupScratch
+	if sc != nil {
+		cpScratch = &sc.lookup
+	}
+	return k.FrontLowerBoundFast(key, cpScratch)
+}
+
+func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPointScratch) (rank int, found bool, handled bool) {
+	k := v.cpKeyIndex()
+	var cpScratch *compactprimary.PointLookupScratch
+	if sc != nil {
+		cpScratch = &sc.lookup
+	}
+	return k.FindAlphabetKeyFast(key, cpScratch)
 }
