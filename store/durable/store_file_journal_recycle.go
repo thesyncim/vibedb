@@ -87,24 +87,6 @@ func (c *Table) recycleRecoveryJournalResolvedLocked(
 	)
 }
 
-func (c *Table) recycleRecoveryJournalCertifiedPrefixLocked(
-	baseGeneration uint64, resolve storeio.RecoveryConditionalResolver,
-) error {
-	if !c.journalEnabled() || baseGeneration == 0 {
-		return nil
-	}
-	if baseGeneration < c.journal.BaseGeneration() {
-		return nil
-	}
-	return c.finishRecoveryJournalRecycleLocked(
-		baseGeneration,
-		c.journal.RecycleCertifiedPrefix(
-			baseGeneration, c.journalPowerSafe, resolve,
-		),
-		false,
-	)
-}
-
 func (c *Table) finishRecoveryJournalRecycleLocked(
 	baseGeneration uint64, recycleErr error, skipShrink bool,
 ) error {
@@ -220,13 +202,13 @@ func (c *Table) journalHoldsAnyConditional() (bool, error) {
 	return c.journalHoldsConditionalMatch(nil)
 }
 
-func (c *Table) checkpointPastConditionalsPolicyLocked(
-	resolve recoveryJournalDecisionResolver, markerEpoch uint64, certifiedPrefix bool,
+func (c *Table) checkpointPastConditionalsLocked(
+	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
 ) error {
 	if failure := c.PersistenceError(); failure != nil {
 		return failure
 	}
-	if err := c.preflightRecoveryJournalResolvedPolicy(resolve, markerEpoch, certifiedPrefix); err != nil {
+	if err := c.preflightRecoveryJournalResolved(resolve, markerEpoch); err != nil {
 		return err
 	}
 	if err := c.checkpointBufferedLocked(); err != nil {
@@ -239,29 +221,11 @@ func (c *Table) checkpointPastConditionalsPolicyLocked(
 		}
 		return resolve(header.MarkerID, header.MarkerEpoch, header.TxnID, generation)
 	}
-	var err error
-	if certifiedPrefix {
-		err = c.recycleRecoveryJournalCertifiedPrefixLocked(physicalGeneration, recycleResolve)
-	} else {
-		err = c.recycleRecoveryJournalResolvedLocked(physicalGeneration, recycleResolve)
-	}
-	if err != nil {
+	if err := c.recycleRecoveryJournalResolvedLocked(physicalGeneration, recycleResolve); err != nil {
 		return err
 	}
 	c.automaticCheckpoints.Add(1)
 	return nil
-}
-
-func (c *Table) checkpointPastConditionalsLocked(
-	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
-) error {
-	return c.checkpointPastConditionalsPolicyLocked(resolve, markerEpoch, false)
-}
-
-func (c *Table) checkpointPastCertifiedPrefixConditionalsLocked(
-	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
-) error {
-	return c.checkpointPastConditionalsPolicyLocked(resolve, markerEpoch, true)
 }
 
 // journalDepositLocked appends one redo record for a frame-deferred

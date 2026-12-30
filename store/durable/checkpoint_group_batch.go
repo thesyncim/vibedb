@@ -371,7 +371,7 @@ func (g *CheckpointGroup) validateCheckpointGroupUpdateSequence(update checkpoin
 	return nil
 }
 
-func (g *CheckpointGroup) validateCheckpointGroupMembers(members []NamedTable, walBacked bool) error {
+func (g *CheckpointGroup) validateCheckpointGroupMembers(members []NamedTable) error {
 	for i, member := range members {
 		if i < len(g.members) && g.members[i].name == member.Name && g.members[i].collection == member.Table {
 			// Common ordered path avoids a map lookup.
@@ -380,11 +380,6 @@ func (g *CheckpointGroup) validateCheckpointGroupMembers(members []NamedTable, w
 				"%w: member %q is outside the fixed group",
 				ErrCheckpointGroupOwned, member.Name,
 			)
-		}
-		if !walBacked {
-			if err := member.Table.checkCheckpointMutation(member.Table.options.MaxBatchDocuments); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -422,9 +417,6 @@ func (g *CheckpointGroup) recordCheckpointGroupApplied(update checkpointGroupUpd
 		span := update.lastApplied - update.firstApplied + 1
 		if span > 1 && uint8(span) > g.maxApplySpan {
 			g.maxApplySpan = uint8(span)
-			g.maxSpanTxn = g.txn + 1
-			g.maxSpanFirst = update.firstApplied
-			g.maxSpanLast = update.lastApplied
 		}
 	}
 	g.txn++
@@ -530,61 +522,4 @@ func checkpointNamedMembers(members []checkpointGroupMember) []NamedTable {
 		result[i] = NamedTable{Name: members[i].name, Table: members[i].collection}
 	}
 	return result
-}
-
-func (c *Table) checkCheckpointMutation(maxDocuments int) error {
-	if c == nil || c.journal == nil {
-		return ErrCheckpointGroupCorrupt
-	}
-	// A final legal append can consume DCSN Max and leave NextSequence at the
-	// zero sentinel. That terminal journal may still be certified and folded,
-	// but it cannot accept another mutation.
-	if c.journal.NextSequence() == 0 {
-		return ErrCheckpointGroupSequence
-	}
-	if maxDocuments <= 0 {
-		return ErrCheckpointGroupCorrupt
-	}
-	// The primary batch stage loop has exactly
-	// 2*N+primaryStructuralRetryLimit+8 attempts. Each attempt either publishes
-	// at most one content-equivalent topology generation and retries, or stages
-	// the final logical generation and returns. Therefore one call consumes at
-	// most B generations: B-1 topology generations plus the final publication on
-	// success, or B topology generations before its already-bounded retry error.
-	// Reserve B from the table's hard MaxBatchDocuments limit before fn so
-	// terminal exhaustion can never be discovered after a topology publication.
-	required, ok := checkpointGroupMemberGenerationBudget(maxDocuments)
-	if !ok {
-		return ErrCheckpointGroupSequence
-	}
-	recycleRequired, ok := checkpointGroupMemberRecycleBudget(maxDocuments)
-	if !ok || c.journal.Header().RecycleCount >
-		math.MaxUint64-recycleRequired {
-		return ErrCheckpointGroupSequence
-	}
-	generation := c.Generation()
-	if generation > fileLogicalCutGenerationMask ||
-		required > fileLogicalCutGenerationMask-generation {
-		return ErrCheckpointGroupSequence
-	}
-	return nil
-}
-
-func checkpointGroupMemberGenerationBudget(maxDocuments int) (uint64, bool) {
-	budget, ok := primaryBatchStageAttemptBudget(maxDocuments)
-	if !ok {
-		return 0, false
-	}
-	return uint64(budget), true
-}
-
-func checkpointGroupMemberRecycleBudget(maxDocuments int) (uint64, bool) {
-	budget, ok := checkpointGroupMemberGenerationBudget(maxDocuments)
-	if !ok || budget > math.MaxUint64-2 {
-		return 0, false
-	}
-	// B covers every topology generation plus the final logical fold. One older
-	// certified/pressure suffix may need folding before it, and one oversized
-	// conditional record may grow the journal exactly once.
-	return budget + 2, true
 }

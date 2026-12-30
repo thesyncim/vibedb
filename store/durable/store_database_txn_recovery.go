@@ -278,8 +278,8 @@ func (recovery *databaseTxnRecovery) preflightAndReplay(
 			}
 			markerSynced = true
 		}
-		if err := c.replayRecoveryJournalResolvedPolicyLocked(
-			rootGeneration, resolve, epoch, false, keep,
+		if err := c.replayRecoveryJournalResolvedKeepLocked(
+			rootGeneration, resolve, epoch, keep,
 		); err != nil {
 			return err
 		}

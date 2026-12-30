@@ -306,22 +306,15 @@ type checkpointGroupMember struct {
 }
 
 type checkpointGroupCertificate struct {
-	sequence            uint64
-	applied             uint64
-	txnHighWater        uint64
-	txnBase             uint64
-	maxApplySpan        uint8
-	maxSpanTxn          uint64
-	maxSpanFirst        uint64
-	maxSpanLast         uint64
-	markerEpoch         uint64
-	markerID            [16]byte
-	seedApplied         uint64
-	seedState           [sha256.Size]byte
-	seedMember          [sha256.Size]byte
-	retentionApplied    uint64
-	retentionCommitment [24]byte
-	members             []checkpointGroupMember
+	sequence     uint64
+	applied      uint64
+	txnHighWater uint64
+	markerEpoch  uint64
+	markerID     [16]byte
+	seedApplied  uint64
+	seedState    [sha256.Size]byte
+	seedMember   [sha256.Size]byte
+	members      []checkpointGroupMember
 }
 
 // CheckpointGroup exclusively owns one TxnLog and a fixed table set. It
@@ -347,8 +340,6 @@ type CheckpointGroup struct {
 	namedMembers  []NamedTable
 	nameIdx       bytemap.Table[uint32]
 	opts          CheckpointGroupOptions
-	file          *os.File
-	fileInfo      os.FileInfo
 	batch         checkpointGroupBatchWorkspace
 
 	walBacked              bool
@@ -358,28 +349,16 @@ type CheckpointGroup struct {
 	walLineage             [sha256.Size]byte
 	rootVectorSequence     uint64
 
-	sequence            uint64
-	txnBase             uint64
-	markerEpoch         uint64
-	markerID            [16]byte
-	txn                 uint64
-	applied             uint64
-	maxApplySpan        uint8
-	maxSpanTxn          uint64
-	maxSpanFirst        uint64
-	maxSpanLast         uint64
-	certMaxApplySpan    uint8
-	certMaxSpanTxn      uint64
-	certMaxSpanFirst    uint64
-	certMaxSpanLast     uint64
-	seedApplied         uint64
-	seedState           [sha256.Size]byte
-	seedMember          [sha256.Size]byte
-	retentionApplied    uint64
-	retentionCommitment [24]byte
-	closed              bool
-	closeErr            error
-	poison              error
+	txn              uint64
+	applied          uint64
+	maxApplySpan     uint8
+	seedApplied      uint64
+	seedState        [sha256.Size]byte
+	seedMember       [sha256.Size]byte
+	retentionApplied uint64
+	closed           bool
+	closeErr         error
+	poison           error
 	// Only successful local publication or an explicit recovery fence may
 	// make a membership retry device-silent. Readable bytes alone do not.
 	membershipDurableSequence uint64
@@ -392,8 +371,6 @@ type CheckpointGroup struct {
 
 	updates             atomic.Uint64
 	checkpoints         atomic.Uint64
-	journalSyncs        atomic.Uint64
-	markerSyncs         atomic.Uint64
 	certificateSyncs    atomic.Uint64
 	barrierSyncs        atomic.Uint64
 	physicalCheckpoints atomic.Uint64
@@ -403,7 +380,6 @@ type CheckpointGroup struct {
 	budgetCheckpoints   atomic.Uint64
 	budgetTriggers      [walBackedTriggers]atomic.Uint64
 	peakSupersededBytes atomic.Uint64
-	markerCheckpoints   atomic.Uint64
 	// walBackedLogicalBytes counts logical bytes applied since the last
 	// WAL-backed checkpoint (the replay a crash would cost). It is protected
 	// by mu.
@@ -453,7 +429,6 @@ var (
 	checkpointGroupAfterInitialValidationHook        func()
 	checkpointGroupAfterDirectoryMembershipHook      func()
 	checkpointGroupAfterActivationBaselineRemoveHook func(*TxnLog) error
-	checkpointGroupCertificateCloseHook              func(*os.File) error
 	checkpointGroupGenericDatabaseAfterPrecheckHook  func()
 	// checkpointGroupNamespaceLease serializes the in-process engine entry
 	// points that can create/open a table with the activation scan and
@@ -582,57 +557,15 @@ func (g *CheckpointGroup) qualifyLog(log *TxnLog) error {
 	defer g.mu.Unlock()
 	log.commitMu.Lock()
 	defer log.commitMu.Unlock()
-	if g.walBacked {
-		if g.log != log || log.checkpointGroup != g || g.rootVectorCheckpoint == nil {
-			return ErrCheckpointGroupOwned
-		}
-		if err := g.checkUsableLocked(); err != nil {
-			return err
-		}
-		if err := log.verifyRootDirectoryLocked(); err != nil {
-			return err
-		}
-		if err := log.validateTablesLocked(g.namedMembers); err != nil {
-			return err
-		}
-		return log.validateCheckpointGroupDirectoryMembership(g.members)
-	}
-	if g == nil || log == nil || g.log != log || log.checkpointGroup != g ||
-		g.file == nil || g.fileInfo == nil || log.marker == nil {
+	if g.log != log || log.checkpointGroup != g || g.rootVectorCheckpoint == nil {
 		return ErrCheckpointGroupOwned
 	}
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	header := log.marker.Header()
-	if header.MarkerID != g.markerID || header.Epoch != g.markerEpoch {
-		return fmt.Errorf("%w: transaction marker identity", ErrCheckpointGroupCorrupt)
-	}
-	current, err := log.root.Lstat(checkpointGroupFilename)
-	if err != nil {
+	if err := log.verifyRootDirectoryLocked(); err != nil {
 		return err
 	}
-	descriptor, err := g.file.Stat()
-	if err != nil {
-		return err
-	}
-	if !current.Mode().IsRegular() || !descriptor.Mode().IsRegular() ||
-		!os.SameFile(current, descriptor) || !os.SameFile(current, g.fileInfo) {
-		return fmt.Errorf("%w: certificate entry changed", ErrCheckpointGroupCorrupt)
-	}
-	log.regMu.Lock()
-	if len(log.registered) != len(g.members) {
-		log.regMu.Unlock()
-		return fmt.Errorf("%w: fixed checkpoint registration count", ErrTxnTable)
-	}
-	for _, member := range g.members {
-		if _, ok := log.registered[member.collection]; !ok ||
-			member.collection.checkpointGroup.Load() != g {
-			log.regMu.Unlock()
-			return fmt.Errorf("%w: fixed checkpoint member %q", ErrTxnTable, member.name)
-		}
-	}
-	log.regMu.Unlock()
 	if err := log.validateTablesLocked(g.namedMembers); err != nil {
 		return err
 	}
@@ -671,15 +604,12 @@ func (g *CheckpointGroup) Stats() CheckpointGroupStats {
 	if largestUpdateSpan == 0 && txn != 0 {
 		largestUpdateSpan = 1
 	}
-	journal := g.journalSyncs.Load()
-	marker := g.markerSyncs.Load()
 	certificate := g.certificateSyncs.Load()
 	return CheckpointGroupStats{
 		AppliedIndex: applied, CheckpointAppliedIndex: g.certApplied.Load(),
 		TransactionHighWater: txn, CheckpointTransactions: g.certTxn.Load(),
 		Updates: g.updates.Load(), LargestUpdateSpan: largestUpdateSpan,
-		Checkpoints:  g.checkpoints.Load(),
-		JournalSyncs: journal, MarkerSyncs: marker,
+		Checkpoints:      g.checkpoints.Load(),
 		CertificateSyncs: certificate, BarrierSyncs: g.barrierSyncs.Load(),
 		PhysicalCheckpoints: g.physicalCheckpoints.Load(),
 		ExplicitCheckpoints: g.explicitCheckpoints.Load(),
@@ -693,7 +623,6 @@ func (g *CheckpointGroup) Stats() CheckpointGroupStats {
 		BudgetRetiredCheckpoints:    g.budgetTriggers[walBackedTriggerRetired].Load(),
 		BudgetSupersededCheckpoints: g.budgetTriggers[walBackedTriggerSuperseded].Load(),
 		PeakSupersededBytes:         g.peakSupersededBytes.Load(),
-		MarkerCheckpoints:           g.markerCheckpoints.Load(),
 	}
 }
 
@@ -720,16 +649,8 @@ func (g *CheckpointGroup) checkUsableLocked() error {
 	if g.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, g.poison)
 	}
-	if g.walBacked {
-		if g.rootVectorCheckpoint == nil {
-			return fmt.Errorf("%w: exact-root vector checkpoint is not open", ErrCheckpointGroupCorrupt)
-		}
-		return nil
-	}
-	if g.log.marker == nil || g.log.marker.Header().MarkerID != g.markerID ||
-		g.log.marker.Header().Epoch != g.markerEpoch ||
-		g.log.marker.Header().BaseSequence != g.txnBase {
-		return fmt.Errorf("%w: transaction marker lineage", ErrCheckpointGroupCorrupt)
+	if g.rootVectorCheckpoint == nil {
+		return fmt.Errorf("%w: exact-root vector checkpoint is not open", ErrCheckpointGroupCorrupt)
 	}
 	return nil
 }
@@ -785,17 +706,8 @@ func (g *CheckpointGroup) Close() error {
 	g.log.checkpointGroup = nil
 	g.log.commitMu.Unlock()
 	g.closed = true
-	if g.walBacked {
-		g.closeErr = g.rootVectorCheckpoint.Close()
-		g.rootVectorCheckpoint = nil
-		return g.closeErr
-	}
-	if checkpointGroupCertificateCloseHook != nil {
-		g.closeErr = checkpointGroupCertificateCloseHook(g.file)
-	} else {
-		g.closeErr = g.file.Close()
-	}
-	g.file = nil
+	g.closeErr = g.rootVectorCheckpoint.Close()
+	g.rootVectorCheckpoint = nil
 	return g.closeErr
 }
 

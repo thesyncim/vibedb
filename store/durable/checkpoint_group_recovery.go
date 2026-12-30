@@ -1,7 +1,6 @@
 package durable
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -122,7 +121,6 @@ func orderedCheckpointMembersValidated(
 	slices.SortFunc(members, func(a, b checkpointGroupMember) int {
 		return strings.Compare(a.name, b.name)
 	})
-	_ = sha256.Size
 	return members, nil
 }
 
@@ -133,7 +131,6 @@ func (l *TxnLog) validateMissingCheckpointGroupActivation(
 	names []string,
 	seedPendingMember string,
 	snapshotTarget bool,
-	walBacked bool,
 ) error {
 	if len(requests) != len(names) {
 		return fmt.Errorf("%w: missing-certificate membership", ErrCheckpointGroupCorrupt)
@@ -198,12 +195,6 @@ func (l *TxnLog) validateMissingCheckpointGroupActivation(
 			)
 		}
 		collections = append(collections, collection)
-		if !walBacked && collection.journal == nil {
-			return errors.Join(
-				fmt.Errorf("%w: missing certificate beside live member journal %d", ErrCheckpointGroupCorrupt, i),
-				cleanup(collections),
-			)
-		}
 		if !snapshotTarget &&
 			((seedPendingMember == "" || i == seedIndex) && collection.Len() != 0 ||
 				(collection.journal != nil && collection.journal.Cursor() != 0)) {

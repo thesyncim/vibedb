@@ -87,29 +87,11 @@ func (c *Table) preflightRecoveryJournalResolved(
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
 ) error {
-	return c.preflightRecoveryJournalResolvedPolicy(resolve, markerEpoch, false)
-}
-
-// preflightRecoveryJournalCertifiedPrefix is the checkpoint-group variant.
-// Unlike ordinary transaction recovery, an aborted prepare still consumes its
-// physical prepare generation; all aborts must form one terminal suffix.
-func (c *Table) preflightRecoveryJournalCertifiedPrefix(
-	resolve recoveryJournalDecisionResolver,
-	markerEpoch uint64,
-) error {
-	return c.preflightRecoveryJournalResolvedPolicy(resolve, markerEpoch, true)
-}
-
-func (c *Table) preflightRecoveryJournalResolvedPolicy(
-	resolve recoveryJournalDecisionResolver,
-	markerEpoch uint64,
-	certifiedPrefix bool,
-) error {
 	if c == nil || !c.journalEnabled() || c.journal.Cursor() == 0 {
 		return nil
 	}
 	_, err := c.scanRecoveryJournalPreflight(
-		c.journal.BaseGeneration(), resolve, markerEpoch, certifiedPrefix, nil,
+		c.journal.BaseGeneration(), resolve, markerEpoch, nil,
 	)
 	return err
 }
@@ -151,21 +133,13 @@ func (c *Table) scanRecoveryJournalPreflight(
 	replayAfter uint64,
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
-	certifiedPrefix bool,
 	pf *recoveryJournalPreflightState,
 ) (uint64, error) {
 	logicalGeneration := replayAfter
-	abortedSuffix := false
 	err := c.journal.Replay(replayAfter, func(rec storeio.RecoveryRecord) error {
 		if rec.Kind == storeio.RecoveryRecordKindDeltaBatch {
 			if pf != nil {
 				pf.keep = false
-			}
-			if certifiedPrefix {
-				return fmt.Errorf(
-					"%w: certified-prefix journal contains a delta record",
-					storeio.ErrRecoveryJournalRecord,
-				)
 			}
 			return nil
 		}
@@ -178,12 +152,6 @@ func (c *Table) scanRecoveryJournalPreflight(
 			)
 		}
 		if rec.Kind != storeio.RecoveryRecordKindConditionalBatch {
-			if certifiedPrefix {
-				return fmt.Errorf(
-					"%w: certified-prefix journal contains record kind %d",
-					storeio.ErrRecoveryJournalRecord, rec.Kind,
-				)
-			}
 			if pf != nil {
 				pf.verifyPrefix(c, rec)
 			}
@@ -212,7 +180,7 @@ func (c *Table) scanRecoveryJournalPreflight(
 		if pf != nil {
 			// Never carry an undecided prepare into a new writer session:
 			// the marker can reuse its transaction ID.
-			if !committed || certifiedPrefix {
+			if !committed {
 				pf.keep = false
 			} else {
 				pf.verifyPrefix(c, rec)
@@ -225,18 +193,7 @@ func (c *Table) scanRecoveryJournalPreflight(
 				generation: rec.Generation,
 			}] = committed
 		}
-		if certifiedPrefix {
-			if committed && abortedSuffix {
-				return fmt.Errorf(
-					"%w: certified-prefix commit follows an aborted prepare",
-					storeio.ErrRecoveryJournalRecord,
-				)
-			}
-			if !committed {
-				abortedSuffix = true
-			}
-			logicalGeneration = rec.Generation
-		} else if committed {
+		if committed {
 			logicalGeneration = rec.Generation
 		}
 		return nil
@@ -254,18 +211,8 @@ func (c *Table) replayRecoveryJournalResolvedLocked(
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
 ) error {
-	return c.replayRecoveryJournalResolvedPolicyLocked(
-		rootGeneration, resolve, markerEpoch, false, false,
-	)
-}
-
-func (c *Table) replayRecoveryJournalCertifiedPrefixLocked(
-	rootGeneration uint64,
-	resolve recoveryJournalDecisionResolver,
-	markerEpoch uint64,
-) error {
-	return c.replayRecoveryJournalResolvedPolicyLocked(
-		rootGeneration, resolve, markerEpoch, true, false,
+	return c.replayRecoveryJournalResolvedKeepLocked(
+		rootGeneration, resolve, markerEpoch, false,
 	)
 }
 
@@ -384,11 +331,11 @@ func (c *Table) verifyCoveredEntry(d *recoveryDifferences, kind uint16, key, val
 
 var errReplayedFieldGone = errors.New("the row has no integer in the field of a field delta")
 
-func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
+func (c *Table) replayRecoveryJournalResolvedKeepLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
-	certifiedPrefix, keep bool,
+	keep bool,
 ) error {
 	c.journalReplaying = true
 	defer func() { c.journalReplaying = false }()
@@ -430,7 +377,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	// its prepared generation, so a following record may reuse it; a committed
 	// conditional does consume it.
 	logicalGeneration, err := c.scanRecoveryJournalPreflight(
-		replayAfter, resolve, markerEpoch, certifiedPrefix, &pf,
+		replayAfter, resolve, markerEpoch, &pf,
 	)
 	if err != nil {
 		return err
@@ -655,18 +602,10 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		}
 		return committed, nil
 	}
-	var recycleErr error
-	if certifiedPrefix {
-		recycleErr = c.recycleRecoveryJournalCertifiedPrefixLocked(
-			physicalGeneration, recycleResolver,
-		)
-	} else {
-		recycleErr = c.recycleRecoveryJournalResolvedLocked(
-			physicalGeneration, recycleResolver,
-		)
-	}
-	if recycleErr != nil {
-		return recycleErr
+	if err := c.recycleRecoveryJournalResolvedLocked(
+		physicalGeneration, recycleResolver,
+	); err != nil {
+		return err
 	}
 	// Normal physical completion owns this hook. Recovery recycles directly
 	// after its final fold, so it performs the same one bounded pass explicitly.

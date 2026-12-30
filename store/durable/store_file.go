@@ -292,7 +292,7 @@ type tableJournalState struct {
 	// durable, and the recycle that follows replay discards them regardless.
 	journalReplaying bool
 	// replayTxnWatermark carries the active committed kind-4 decision identity
-	// while replayRecoveryJournalResolvedPolicyLocked applies it, so any
+	// while replayRecoveryJournalResolvedKeepLocked applies it, so any
 	// subsequent checkpoint retains the same durable watermark proof.
 	replayTxnWatermark storeio.TxnWatermark
 	// txnWatermark tracks the highest committed multi-table transaction decision

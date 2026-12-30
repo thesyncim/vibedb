@@ -261,7 +261,7 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 	adoptExisting := options.WALBackedAdoptExisting
 	if err := validateWALBackedOpenSidecars(log, adoptExisting); err != nil {
 		if errors.Is(err, ErrCheckpointGroupMissing) {
-			if cleanErr := log.validateMissingCheckpointGroupActivation(requests, names, seedPendingMember, snapshotTarget, true); cleanErr != nil {
+			if cleanErr := log.validateMissingCheckpointGroupActivation(requests, names, seedPendingMember, snapshotTarget); cleanErr != nil {
 				return nil, nil, nil, errors.Join(cleanErr, log.Close())
 			}
 		}
