@@ -338,19 +338,7 @@ func (d *database) rebuildRangeEntryLocked(e *rangeIndexEntry, t *table) error {
 	} else {
 		e.rangeIdx = rangeidx.NewRangeIndex()
 	}
-	if t == nil || t.collection == nil {
-		return nil
-	}
-	limits, err := t.mutationLimits()
-	if err != nil {
-		return err
-	}
-	snap, err := t.collection.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snap.Close()
-	return t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	return t.forEachSnapshotRaw(func(key, doc []byte) error {
 		partKey, dr, include, err := e.extractTuple(doc)
 		if err != nil {
 			if e.meta.Kind == "gist" {

@@ -284,12 +284,3 @@ func trustedTermPostingUvarint(src []byte) (uint64, int) {
 	}
 	return binary.Uvarint(src)
 }
-
-func termPostingUvarintSize(value uint64) int {
-	size := 1
-	for value >= 0x80 {
-		value >>= 7
-		size++
-	}
-	return size
-}

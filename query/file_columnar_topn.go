@@ -6,9 +6,11 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -463,6 +465,132 @@ func mergeTopNWorkers(dst *columnarTopNHeap, ws []fileColumnarWorker, unbounded 
 	return batches, peakRows, true
 }
 
+type vcsbTopKKey struct {
+	k       int
+	minMode bool
+}
+
+var vcsbTopKCache struct {
+	mu sync.RWMutex
+	m  map[vcsbTopKKey]*exprjit.DynamicTopKExecutor
+}
+
+func evalVCSBTopKI64(k int, minMode bool, scoreProg *exprjit.Program, in *exprjit.EvalInput, outIdx []int32, outScore []int64) (int, bool) {
+	key := vcsbTopKKey{k: k, minMode: minMode}
+	vcsbTopKCache.mu.RLock()
+	ex := vcsbTopKCache.m[key]
+	if ex != nil {
+		nWin, _, err := ex.EvalTopKI64(scoreProg, in, outIdx, outScore)
+		vcsbTopKCache.mu.RUnlock()
+		return nWin, err == nil
+	}
+	vcsbTopKCache.mu.RUnlock()
+	vcsbTopKCache.mu.Lock()
+	if ex = vcsbTopKCache.m[key]; ex == nil {
+		var err error
+		if ex, err = exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+			K: k, MinMode: minMode, Cache: getVCSBInstantJIT().cache,
+		}); err != nil {
+			vcsbTopKCache.mu.Unlock()
+			return 0, false
+		}
+		if vcsbTopKCache.m == nil {
+			vcsbTopKCache.m = make(map[vcsbTopKKey]*exprjit.DynamicTopKExecutor, 8)
+		}
+		if len(vcsbTopKCache.m) >= 16 {
+			for ok, old := range vcsbTopKCache.m {
+				_ = old.Close()
+				delete(vcsbTopKCache.m, ok)
+				break
+			}
+		}
+		vcsbTopKCache.m[key] = ex
+	}
+	nWin, _, err := ex.EvalTopKI64(scoreProg, in, outIdx, outScore)
+	vcsbTopKCache.mu.Unlock()
+	return nWin, err == nil
+}
+
+func (p *plan) tryRunFileColumnarTopNJIT(
+	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats,
+) (bool, error) {
+	k := p.limit
+	if p.where != nil || len(p.order) != 1 || k < 1 || k > 1024 ||
+		snapshot.Len() < 1024 || snapshot.Len() > vcsbCacheMaxRows || len(projCols) == 0 || len(projCols) > 4 {
+		return false, nil
+	}
+	oSlot := sc.valToBatch[p.order[0].value]
+	if oSlot < 0 || oSlot >= len(projCols) {
+		return false, nil
+	}
+	var cols [4]*vcsbCachedCol
+	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, projCols, cols[:len(projCols)])
+	if !hit || cols[oSlot].hasNulls {
+		if hit {
+			releaseVCSBCols(cols[:len(projCols)])
+		}
+		return false, nil
+	}
+	defer releaseVCSBCols(cols[:len(projCols)])
+	desc := p.order[0].dir.descending()
+	nodes := [1]exprjit.Node{exprjit.ColRef(0)}
+	scoreProg := exprjit.Program{Nodes: nodes[:], NumCols: 1, FilterNode: -1, ValueNode: 0, Sink: exprjit.SinkTopKI64}
+	var in exprjit.EvalInput
+	in.RowCount = len(cols[oSlot].vals)
+	in.Cols[0] = cols[oSlot].vals
+	outIdx := make([]int32, k)
+	outScore := make([]int64, k)
+	nWin, ok := evalVCSBTopKI64(k, !desc, &scoreProg, &in, outIdx, outScore)
+	if !ok {
+		return false, nil
+	}
+	type winPair struct {
+		score int64
+		row   int32
+	}
+	winners := make([]winPair, nWin)
+	for i := range nWin {
+		winners[i] = winPair{score: outScore[i], row: outIdx[i]}
+	}
+	slices.SortFunc(winners, func(a, b winPair) int {
+		c := cmp.Compare(a.score, b.score)
+		if desc {
+			c = -c
+		}
+		if c != 0 {
+			return c
+		}
+		return cmp.Compare(a.row, b.row)
+	})
+	r := &e.Result
+	if err := r.prepare(p, nWin); err != nil {
+		return true, err
+	}
+	for ci, pc := range p.columns {
+		slot := sc.valToBatch[pc.value]
+		cells := r.Columns[ci].Cells
+		if slot < 0 {
+			for rowOut := range nWin {
+				cells[rowOut] = nullCell()
+			}
+			continue
+		}
+		c := cols[slot]
+		for rowOut, w := range winners {
+			ri := int(w.row)
+			if c.hasNulls && (c.nulls[ri>>6]&(1<<uint(ri&63))) != 0 {
+				cells[rowOut] = nullCell()
+			} else {
+				cells[rowOut] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.vals[ri])}
+			}
+		}
+	}
+	r.RowCount = nWin
+	stats.ProjectedRows = uint64(nWin)
+	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(in.RowCount), batches, peakRows)
+	return true, nil
+}
+
 func (p *plan) runFileColumnarTopN(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -480,6 +608,9 @@ func (p *plan) runFileColumnarTopN(
 	}
 	if !p.columnarTopNEligible() {
 		return false, nil
+	}
+	if handled, err := p.tryRunFileColumnarTopNJIT(e, snapshot, projCols, sc, stats); handled || err != nil {
+		return handled, err
 	}
 
 	var orderSlotsBuf [16]int

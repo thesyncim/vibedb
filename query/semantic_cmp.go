@@ -46,13 +46,6 @@ func compareSemantic(o semanticOrder, a, b scalar) int {
 	return sqlscalar.CompareSemantic(o, toSScalar(a), toSScalar(b))
 }
 
-func compareSemanticSQL(o semanticOrder, a, b scalar) int {
-	if o == semanticDefault {
-		return sqlscalar.CompareScalarSQL(toSScalar(a), toSScalar(b))
-	}
-	return compareSemantic(o, a, b)
-}
-
 func evalCmpSemantic(o semanticOrder, cell scalar, op Op, lit scalar) bool {
 	if cell.kind == kindNull || lit.kind == kindNull {
 		return false

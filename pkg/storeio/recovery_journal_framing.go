@@ -244,10 +244,6 @@ func recoveryJournalHeaderAuthenticated(src []byte) bool {
 	return sectorHeaderAuthenticated(src, RecoveryJournalHeaderSize)
 }
 
-func sealRecoveryRecordTail(buf []byte, bodyEnd int, generation uint64, checksum uint32) {
-	vjw1.SealRecordTail(buf, bodyEnd, generation, checksum)
-}
-
 func writeRecoveryRecordPrefix(buf []byte, kind uint16, sequence, generation uint64, word24, word28 uint32) {
 	vjw1.WriteRecordPrefix(buf, kind, sequence, generation, word24, word28)
 }
@@ -290,10 +286,6 @@ func scanRecoveryRecordWithVJW(src []byte, sectorSize uint32, expectedSequence u
 		vjwSc.arena = local.Arena
 	}
 	return rec, n, mapVJW1Err(err)
-}
-
-func recoveryStandaloneLayoutAuthenticated(src []byte) bool {
-	return vjw1.StandaloneLayoutAuthenticated(src)
 }
 
 func validateRecoveryRecord(rec RecoveryRecord) error {

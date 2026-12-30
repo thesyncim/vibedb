@@ -42,24 +42,12 @@ func writeCompactDate12Fast(dst []byte, ordinal int32) {
 	compactprimary.WriteCompactDate12Fast(dst, ordinal)
 }
 
-func writeCompactDate12Slow(dst []byte, ordinal int32) {
-	compactprimary.WriteCompactDate12Slow(dst, ordinal)
-}
-
 func writeCanonicalUint6Fast(dst []byte, v uint64) int {
 	return compactprimary.WriteCanonicalUint6Fast(dst, v)
 }
 
-func writeCanonicalUint9Fast(dst []byte, v uint64) int {
-	return compactprimary.WriteCanonicalUint9Fast(dst, v)
-}
-
 func writeCanonicalIntFast(dst []byte, v int64) int {
 	return compactprimary.WriteCanonicalIntFast(dst, v)
-}
-
-func writeCanonicalIntSlow(dst []byte, v int64) int {
-	return compactprimary.WriteCanonicalIntSlow(dst, v)
 }
 
 func writeFixedUint8Fast(dst []byte, v uint32) {
@@ -68,10 +56,6 @@ func writeFixedUint8Fast(dst []byte, v uint32) {
 
 func writeFixedUint9Fast(dst []byte, v uint32) {
 	compactprimary.WriteFixedUint9Fast(dst, v)
-}
-
-func compactBitMask(width uint8) uint64 {
-	return compactprimary.CompactBitMask(width)
 }
 
 // scanCopyTiny is kept small so the Go compiler inlines short static JSON

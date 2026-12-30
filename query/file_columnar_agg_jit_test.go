@@ -459,3 +459,83 @@ func TestFileColumnarAggInstantJITAndOffHeapCache(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFileColumnarWaveBCRadixCompoundAndTopK(t *testing.T) {
+	_, colSnap, docSnap, schema := buildColAndDocOrders(t, 4096, func(id int64) (int64, bool, int64, bool) {
+		return (id - 1000) % 2500, false, (id * 17) % 10000, false
+	})
+	colSrc := query.FromFileColumnar(colSnap, schema)
+	docSrc := query.FromFile(docSnap)
+
+	queries := []string{
+		// 3A: Negative keys, >1024 cardinality, MIN/MAX/AVG/SUM/COUNT via off-heap RadixParallelGroupAggExecutor.
+		`SELECT status, COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM orders GROUP BY status ORDER BY status ASC LIMIT 20`,
+		`SELECT status, MIN(amount), MAX(amount) FROM orders GROUP BY status ORDER BY status DESC LIMIT 15`,
+		// 3B: Multi-column compound AND/OR/NOT with varying runtime literals via InstantJITExecutor.
+		`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE status >= 10 AND status <= 200 AND amount > 1000`,
+		`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE status >= 50 AND status <= 500 AND amount > 2000`,
+		`SELECT COUNT(*) FROM orders WHERE (status < 0 OR status > 1000) AND NOT (amount < 500)`,
+		`SELECT SUM(amount), COUNT(*) FROM orders WHERE status = 5 OR status = 10 OR status = 15`,
+		// 3C: Single-column int64 ORDER BY ... LIMIT K via DynamicTopKExecutor.
+		`SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 10`,
+		`SELECT id, amount FROM orders ORDER BY amount ASC LIMIT 10`,
+	}
+	for _, sql := range queries {
+		stmt, err := query.PrepareStatement(sql)
+		if err != nil {
+			t.Fatalf("Prepare %q: %v", sql, err)
+		}
+		var got, want query.Exec
+		defer got.Release()
+		defer want.Release()
+		for run := range 2 {
+			if _, err := stmt.RunInto(&got, colSrc, nil); err != nil {
+				t.Fatalf("%s col run %d: %v", sql, run, err)
+			}
+			if _, err := stmt.RunInto(&want, docSrc, nil); err != nil {
+				t.Fatalf("%s doc run %d: %v", sql, run, err)
+			}
+			// For Top-K ties on amount, compare projected amount values; for exact rows compare full result.
+			if formatTestResult(&got.Result) != formatTestResult(&want.Result) {
+				if sql == `SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 10` || sql == `SELECT id, amount FROM orders ORDER BY amount ASC LIMIT 10` {
+					if got.Result.RowCount != want.Result.RowCount {
+						t.Fatalf("%s row count got=%d want=%d", sql, got.Result.RowCount, want.Result.RowCount)
+					}
+					for r := range got.Result.RowCount {
+						if got.Result.Columns[1].Cells[r].String() != want.Result.Columns[1].Cells[r].String() {
+							t.Fatalf("%s row %d amount mismatch: got=%s want=%s", sql, r, got.Result.Columns[1].Cells[r].String(), want.Result.Columns[1].Cells[r].String())
+						}
+					}
+				} else {
+					t.Fatalf("%s run %d mismatch:\n got=%s\nwant=%s", sql, run, formatTestResult(&got.Result), formatTestResult(&want.Result))
+				}
+			}
+		}
+	}
+
+	// Null handling on compound filter-agg.
+	_, colNull, docNull, nullSchema := buildColAndDocOrders(t, 2048, func(id int64) (int64, bool, int64, bool) {
+		return id % 20, id%9 == 0, id * 3, id%11 == 0
+	})
+	for _, sql := range []string{
+		`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE (status >= 2 AND status <= 12) OR amount > 5000`,
+		`SELECT COUNT(*) FROM orders WHERE NOT (status = 3 AND amount < 100)`,
+	} {
+		stmt, err := query.PrepareStatement(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got, want query.Exec
+		defer got.Release()
+		defer want.Release()
+		if _, err := stmt.RunInto(&got, query.FromFileColumnar(colNull, nullSchema), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stmt.RunInto(&want, query.FromFile(docNull), nil); err != nil {
+			t.Fatal(err)
+		}
+		if formatTestResult(&got.Result) != formatTestResult(&want.Result) {
+			t.Fatalf("null %s mismatch: got=%s want=%s", sql, formatTestResult(&got.Result), formatTestResult(&want.Result))
+		}
+	}
+}

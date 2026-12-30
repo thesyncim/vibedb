@@ -39,12 +39,6 @@ type Clock struct {
 // differ between the replicas that evaluate it.
 var ErrNotReplayable = sqlscalar.ErrNotReplayable
 
-// replayError refuses, under Replay, a function whose result the execution's
-// clock does not determine.
-func (r *statementScalar) replayError(name string) error {
-	return r.state.ReplayError(name)
-}
-
 // resolved fills unset fields: an unset statement time is now, and an unset
 // transaction time is the statement's.
 func (c Clock) resolved() Clock {
@@ -70,8 +64,6 @@ func (e *Exec) pinClock() (restore Clock, pinned bool) {
 	e.Options.Clock = restore.resolved()
 	return restore, true
 }
-
-func microsTime(us int64) time.Time { return time.UnixMicro(us).UTC() }
 
 // ClockContextKey is the context key under which a context carries the
 // Clock of the statement it serves, as a *Clock. A protocol frontend that

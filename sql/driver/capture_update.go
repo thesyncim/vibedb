@@ -462,6 +462,21 @@ func (s *stmt) captureMutationImagesInto(
 	scratch := s.conn.pointRaw[:0]
 	defer func() { s.conn.pointRaw = scratch[:0] }()
 	postimages := make([]seedDocument, 0, len(keys))
+	loadSnapDoc := func(key string) error {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		var found bool
+		var lErr error
+		scratch, found, lErr = snapshot.AppendDocument(scratch[:0], byteview.Bytes(key))
+		if lErr != nil {
+			return lErr
+		}
+		if !found {
+			return ErrTransactionConflict
+		}
+		return nil
+	}
 	if s.mutation.Kind() == query.DMLUpdate {
 		if hasJoinUpdateSeeds {
 			postimages = joinUpdateSeeds
@@ -473,18 +488,8 @@ func (s *stmt) captureMutationImagesInto(
 				return err
 			}
 			for _, key := range keys {
-				if err := contextCheckpoint(ctx); err != nil {
+				if err := loadSnapDoc(key); err != nil {
 					return err
-				}
-				var found bool
-				scratch, found, err = snapshot.AppendDocument(
-					scratch[:0], byteview.Bytes(key),
-				)
-				if err != nil {
-					return err
-				}
-				if !found {
-					return ErrTransactionConflict
 				}
 				postimages = append(postimages, seedDocument{
 					key: key, document: document,
@@ -494,18 +499,8 @@ func (s *stmt) captureMutationImagesInto(
 			stagedBytes := 0
 			var routeScratch []byte
 			for _, key := range keys {
-				if err := contextCheckpoint(ctx); err != nil {
+				if err := loadSnapDoc(key); err != nil {
 					return err
-				}
-				var found bool
-				scratch, found, err = snapshot.AppendDocument(
-					scratch[:0], byteview.Bytes(key),
-				)
-				if err != nil {
-					return err
-				}
-				if !found {
-					return ErrTransactionConflict
 				}
 				replacement, materializeErr := materializeColumnAssignmentsWithMeta(
 					s.mutation, &s.conn.exec, scratch, assignments, args,
@@ -562,18 +557,8 @@ func (s *stmt) captureMutationImagesInto(
 		// DELETE has no postimage to stage, but every old row must still be
 		// readable before a callback can observe the first one.
 		for _, key := range keys {
-			if err := contextCheckpoint(ctx); err != nil {
+			if err := loadSnapDoc(key); err != nil {
 				return err
-			}
-			var found bool
-			scratch, found, err = snapshot.AppendDocument(
-				scratch[:0], byteview.Bytes(key),
-			)
-			if err != nil {
-				return err
-			}
-			if !found {
-				return ErrTransactionConflict
 			}
 		}
 	}
@@ -582,18 +567,8 @@ func (s *stmt) captureMutationImagesInto(
 		return err
 	}
 	for i, key := range keys {
-		if err := contextCheckpoint(ctx); err != nil {
+		if err := loadSnapDoc(key); err != nil {
 			return err
-		}
-		var found bool
-		scratch, found, err = snapshot.AppendDocument(
-			scratch[:0], byteview.Bytes(key),
-		)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return ErrTransactionConflict
 		}
 		var after []byte
 		if len(postimages) != 0 {
