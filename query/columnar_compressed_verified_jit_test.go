@@ -108,3 +108,48 @@ func TestJITCacheDoesNotLockOutAfterUnsupportedPair(t *testing.T) {
 		t.Fatalf("unexpected ColLayout: ok=%v ct=%v enc=%v", ok, ct, enc)
 	}
 }
+
+func BenchmarkMixedJIT(b *testing.B) {
+	// Alternating eligible (FOR) and ineligible (EncRaw/non-FOR) stripes on one worker.
+	const rows = 4096
+	makeStripe := func(forEligible bool) []byte {
+		batch := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(batch)
+		batch.ResetSchema(columnbatch.ColSpec{Name: "x", Type: columnbatch.TypeInt64})
+		for r := range rows {
+			if forEligible {
+				batch.Cols[0].AppendInt64(int64(100 + r%16))
+			} else {
+				// Wide random-like spread forces non-FOR/wide encoding.
+				batch.Cols[0].AppendInt64(int64(r) * 1_000_000_007)
+			}
+		}
+		batch.Rows = rows
+		s, err := columnbatch.EncodeBatch(nil, batch)
+		if err != nil {
+			b.Fatal(err)
+		}
+		return s
+	}
+	stripes := [][]byte{makeStripe(false), makeStripe(false), makeStripe(true), makeStripe(true)}
+	var vs columnbatch.VerifiedStripe
+	var w fileColumnarWorker
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		w.jitUnsupportedLen = 0
+		for _, s := range stripes {
+			if err := columnbatch.OpenVerifiedStripe(s, &vs); err != nil {
+				b.Fatal(err)
+			}
+			spec := compressedStripeAggSpec{nCols: 1, physCols: [4]int{0}}
+			sig := jitStripeSignature(&spec, &vs)
+			if w.hasJITUnsupported(sig) {
+				continue
+			}
+			if _, ok := vs.RawFORCol(0); !ok {
+				w.markJITUnsupported(sig)
+			}
+		}
+	}
+}

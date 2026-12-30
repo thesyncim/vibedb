@@ -383,37 +383,62 @@ func scanWideBlocksForAggJIT(
 	if snap == nil || snap.Len() == 0 {
 		return total, nil
 	}
+	budget := parallelStageBudgetBytes
+	if budget <= 0 {
+		budget = defaultParallelStageBytes
+	}
+	maxWorkers := min(workers, len(workerScratches))
+	var jitBuf [64]*compressedStripeJITScratch
+	perWJIT := stackOrAlloc(jitBuf[:], maxWorkers)
+	for w := range maxWorkers {
+		perWJIT[w] = compressedStripeJITPool.Get()
+	}
+	defer func() {
+		for w := range maxWorkers {
+			compressedStripeJITPool.Put(perWJIT[w])
+		}
+	}()
 	coord := workerScratches[0]
 	parArena := coord.parArena[:0]
 	parOffs := append(coord.parOffs[:0], 0)
 	bRows := coord.parRows[:0]
+	flush := func() error {
+		if len(bRows) == 0 {
+			return nil
+		}
+		effWorkers := min(maxWorkers, len(bRows))
+		firstErr := runWideWorkers(effWorkers, len(bRows), func(wIdx, bi int) error {
+			return onBlock(wIdx, bRows[bi], parArena[parOffs[bi]:parOffs[bi+1]], perWJIT[wIdx])
+		})
+		parArena = parArena[:0]
+		parOffs = append(parOffs[:0], 0)
+		bRows = bRows[:0]
+		return firstErr
+	}
 	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		stripe, skip, merr := recordAndMaterializeBlock(&total, coord, v, preds)
 		if merr != nil || skip {
 			return merr
+		}
+		if len(stripe) > budget {
+			if ferr := flush(); ferr != nil {
+				return ferr
+			}
+			return onBlock(0, v.Rows(), stripe, perWJIT[0])
+		}
+		if len(bRows) > 0 && len(parArena)+len(stripe) > budget {
+			if ferr := flush(); ferr != nil {
+				return ferr
+			}
 		}
 		parArena = append(parArena, stripe...)
 		parOffs = append(parOffs, uint64(len(parArena)))
 		bRows = append(bRows, v.Rows())
 		return nil
 	})
+	if err == nil {
+		err = flush()
+	}
 	coord.parArena, coord.parOffs, coord.parRows = parArena, parOffs, bRows
-	if err != nil || len(bRows) == 0 {
-		return total, err
-	}
-	effWorkers := min(workers, len(bRows), len(workerScratches))
-	var jitBuf [64]*compressedStripeJITScratch
-	perWJIT := stackOrAlloc(jitBuf[:], effWorkers)
-	for w := range effWorkers {
-		perWJIT[w] = compressedStripeJITPool.Get()
-	}
-	defer func() {
-		for w := range effWorkers {
-			compressedStripeJITPool.Put(perWJIT[w])
-		}
-	}()
-	firstErr := runWideWorkers(effWorkers, len(bRows), func(wIdx, bi int) error {
-		return onBlock(wIdx, bRows[bi], parArena[parOffs[bi]:parOffs[bi+1]], perWJIT[wIdx])
-	})
-	return total, firstErr
+	return total, err
 }

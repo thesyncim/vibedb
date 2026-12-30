@@ -484,9 +484,17 @@ func scanWideSnapshotsParallel(
 	return totalStats, firstErr
 }
 
+const defaultParallelStageBytes = 8 << 20
+
+// parallelStageBudgetBytes bounds live copied staging memory per window in
+// scanWideBlocksParallel and scanWideBlocksForAggJIT.
+var parallelStageBudgetBytes = defaultParallelStageBytes
+
 // scanWideBlocksParallel executes fn over every non-skipped block across snaps.
-// When len(snaps) == 1 and workers > 1, it collects non-skipped blocks and
-// fans out across bounded per-query workers whenever blockCount >= 2.
+// When len(snaps) == 1 and workers > 1, it stages non-skipped blocks into
+// bounded byte-budgeted windows and fans each window across per-query workers.
+// A single stripe exceeding the budget runs synchronously on worker 0 without
+// growing parArena past the budget.
 func scanWideBlocksParallel(
 	snaps []*durable.Snapshot,
 	workers int,
@@ -505,42 +513,73 @@ func scanWideBlocksParallel(
 	if snap == nil || snap.Len() == 0 {
 		return totalStats, nil
 	}
+	budget := parallelStageBudgetBytes
+	if budget <= 0 {
+		budget = defaultParallelStageBytes
+	}
 	coord := workerScratches[0]
 	parArena := coord.parArena[:0]
 	parOffs := append(coord.parOffs[:0], 0)
 	bRows := coord.parRows[:0]
+	var matchedBuf [64]uint64
+	flush := func() error {
+		nBlocks := len(bRows)
+		if nBlocks == 0 {
+			return nil
+		}
+		effWorkers := min(workers, nBlocks, len(workerScratches))
+		perWorkerMatched := stackOrAlloc(matchedBuf[:], effWorkers)
+		clear(perWorkerMatched)
+		firstErr := runWideWorkers(effWorkers, nBlocks, func(wIdx, bi int) error {
+			stripe := parArena[parOffs[bi]:parOffs[bi+1]]
+			rows := bRows[bi]
+			sel, hasSel, residual, matched, merr := evalStripePreds(stripe, rows, preds, workerScratches[wIdx])
+			if merr != nil || (hasSel && len(sel) == 0) {
+				return merr
+			}
+			perWorkerMatched[wIdx] += matched
+			return fn(wIdx, rows, stripe, sel, hasSel, residual)
+		})
+		for w := 0; w < effWorkers; w++ {
+			totalStats.RowsMatched += perWorkerMatched[w]
+		}
+		parArena = parArena[:0]
+		parOffs = append(parOffs[:0], 0)
+		bRows = bRows[:0]
+		return firstErr
+	}
 	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		stripe, skip, merr := recordAndMaterializeBlock(&totalStats, coord, v, preds)
 		if merr != nil || skip {
 			return merr
+		}
+		if len(stripe) > budget {
+			if ferr := flush(); ferr != nil {
+				return ferr
+			}
+			rows := v.Rows()
+			sel, hasSel, residual, matched, perr := evalStripePreds(stripe, rows, preds, coord)
+			if perr != nil || (hasSel && len(sel) == 0) {
+				return perr
+			}
+			totalStats.RowsMatched += matched
+			return fn(0, rows, stripe, sel, hasSel, residual)
+		}
+		if len(bRows) > 0 && len(parArena)+len(stripe) > budget {
+			if ferr := flush(); ferr != nil {
+				return ferr
+			}
 		}
 		parArena = append(parArena, stripe...)
 		parOffs = append(parOffs, uint64(len(parArena)))
 		bRows = append(bRows, v.Rows())
 		return nil
 	})
+	if err == nil {
+		err = flush()
+	}
 	coord.parArena, coord.parOffs, coord.parRows = parArena, parOffs, bRows
-	if err != nil || len(bRows) == 0 {
-		return totalStats, err
-	}
-	nBlocks := len(bRows)
-	effWorkers := min(workers, nBlocks, len(workerScratches))
-	var matchedBuf [64]uint64
-	perWorkerMatched := stackOrAlloc(matchedBuf[:], effWorkers)
-	firstErr := runWideWorkers(effWorkers, nBlocks, func(wIdx, bi int) error {
-		stripe := parArena[parOffs[bi]:parOffs[bi+1]]
-		rows := bRows[bi]
-		sel, hasSel, residual, matched, merr := evalStripePreds(stripe, rows, preds, workerScratches[wIdx])
-		if merr != nil || (hasSel && len(sel) == 0) {
-			return merr
-		}
-		perWorkerMatched[wIdx] += matched
-		return fn(wIdx, rows, stripe, sel, hasSel, residual)
-	})
-	for w := 0; w < effWorkers; w++ {
-		totalStats.RowsMatched += perWorkerMatched[w]
-	}
-	return totalStats, firstErr
+	return totalStats, err
 }
 
 // runMultiFileColumnarSourceInto executes a compiled plan across 0, 1, or N
