@@ -150,7 +150,7 @@ func predSelectivityCost(kind CompressedPredKind, enc columnbatch.Encoding) int 
 }
 
 func evalCompressedPreds(
-	stripe []byte,
+	vs *columnbatch.VerifiedStripe,
 	rows int,
 	preds []CompressedPredicate,
 	sc *CompressedExecScratch,
@@ -158,18 +158,6 @@ func evalCompressedPreds(
 	if len(preds) == 0 {
 		return nil, false, sc.residual[:0], nil
 	}
-	if err := openStripeOnce(sc, stripe); err != nil {
-		return nil, false, nil, err
-	}
-	return evalCompressedPredsVerified(&sc.verified, rows, preds, sc)
-}
-
-func evalCompressedPredsVerified(
-	vs *columnbatch.VerifiedStripe,
-	rows int,
-	preds []CompressedPredicate,
-	sc *CompressedExecScratch,
-) (sel []uint32, hasSel bool, residual []CompressedPredicate, err error) {
 	residual = sc.residual[:0]
 	n := len(preds)
 	var orderBuf [16]int
@@ -200,7 +188,7 @@ func evalCompressedPredsVerified(
 
 	for oi := 0; oi < n; oi++ {
 		p := &preds[order[oi]]
-		matched, handled, keepResidual, err := evalSingleCompressedPredVerified(p, vs, rows, hasSel, sc.sel, sc)
+		matched, handled, keepResidual, err := evalSingleCompressedPred(p, vs, rows, hasSel, sc.sel, sc)
 		if err != nil {
 			return nil, false, nil, err
 		}
@@ -222,7 +210,7 @@ func evalCompressedPredsVerified(
 	return sc.sel, hasSel, residual, nil
 }
 
-func evalSingleCompressedPredVerified(
+func evalSingleCompressedPred(
 	p *CompressedPredicate,
 	vs *columnbatch.VerifiedStripe,
 	rows int,

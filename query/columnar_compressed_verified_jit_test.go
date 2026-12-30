@@ -26,10 +26,11 @@ func TestEvalCompressedPredsPropagatesBadCRC(t *testing.T) {
 	var sc CompressedExecScratch
 	defer sc.Release()
 	preds := []CompressedPredicate{{Kind: PredInt64Range, Col: 0, LoI64: 10, HiI64: 100, HasLo: true, HasHi: true}}
-	_, _, _, err = evalCompressedPreds(bad, 64, preds, &sc)
+	err = openStripeOnce(&sc, bad)
 	if !errors.Is(err, columnbatch.ErrBadCRC) {
 		t.Fatalf("expected ErrBadCRC on corrupt stripe, got %v", err)
 	}
+	_ = preds
 }
 
 func TestEvalCompressedPredsValidatesOncePerStripe(t *testing.T) {
@@ -57,7 +58,10 @@ func TestEvalCompressedPredsValidatesOncePerStripe(t *testing.T) {
 		{Kind: PredInt64Range, Col: 1, LoI64: 200, HiI64: 202, HasLo: true, HasHi: true},
 		{Kind: PredBytesEq, Col: 2, BytesVal: []byte("auth")},
 	}
-	_, _, _, err = evalCompressedPreds(stripe, 128, preds, &sc)
+	if err := openStripeOnce(&sc, stripe); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = evalCompressedPreds(&sc.verified, 128, preds, &sc)
 	if err != nil {
 		t.Fatal(err)
 	}

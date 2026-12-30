@@ -33,7 +33,7 @@ func (j *compressedJoin) prepareWorkers(sc *fileColumnarScratch) {
 	}
 }
 
-func (j *compressedJoin) probe(worker int, rows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func (j *compressedJoin) probe(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 	if err := j.cancel.err(); err != nil {
 		return err
 	}
@@ -44,9 +44,8 @@ func (j *compressedJoin) probe(worker int, rows int, stripe []byte, sel []uint32
 	countOnly := j.countOnly && len(residual) == 0
 	for i := range j.coord.dimBlocks {
 		db := &j.coord.dimBlocks[i]
-		end := db.stripeOff + db.stripeLen
-		build := j.coord.dimArena[db.stripeOff:end:end]
-		encoded, err := columnbatch.BuildEncodedDictCodeMap(build, j.spec.DimCol, stripe, j.spec.FactCol, &sc.codeMap, &sc.opScratch)
+		dimVS := &j.coord.dimVerified[i]
+		encoded, err := dimVS.BuildEncodedDictCodeMap(j.spec.DimCol, vs, j.spec.FactCol, &sc.codeMap, &sc.opScratch)
 		if err != nil {
 			return err
 		}
@@ -54,12 +53,12 @@ func (j *compressedJoin) probe(worker int, rows int, stripe []byte, sel []uint32
 		var ok bool
 		switch {
 		case !encoded:
-			pairs, ok, err = j.probeSmall(sc, db, stripe, sel, hasSel)
+			pairs, ok, err = j.probeSmall(sc, db, vs, sel, hasSel)
 		case hasSel:
 			// Intersect encoded runs directly with the selection.
-			pairs, ok, err = columnbatch.ProbeEncodedDictSelected(build, j.spec.DimCol, stripe, j.spec.FactCol, sel, &sc.codeMap, sc.joinPairs, &sc.opScratch)
+			pairs, ok, err = dimVS.ProbeEncodedDictSelected(j.spec.DimCol, vs, j.spec.FactCol, sel, &sc.codeMap, sc.joinPairs, &sc.opScratch)
 		default:
-			pairs, ok, err = columnbatch.JoinEncodedDictStripes(build, j.spec.DimCol, stripe, j.spec.FactCol, columnbatch.JoinInner, &sc.codeMap, sc.joinPairs, &sc.opScratch)
+			pairs, ok, err = dimVS.JoinEncodedDict(j.spec.DimCol, vs, j.spec.FactCol, columnbatch.JoinInner, &sc.codeMap, sc.joinPairs, &sc.opScratch)
 		}
 		if err != nil {
 			return err
@@ -100,12 +99,12 @@ func (j *compressedJoin) probe(worker int, rows int, stripe []byte, sel []uint32
 	if len(w.matched) == 0 {
 		return nil
 	}
-	return j.consume(sc, stripe, rows, residual)
+	return j.consume(sc, vs, rows, residual)
 }
 
 // probeSmall builds the allowed plain keys once and probes the encoded fact
 // block in one pass. Borrowed keys must be cleared before returning the batches.
-func (j *compressedJoin) probeSmall(sc *CompressedExecScratch, db *joinDimBlock, stripe []byte, sel []uint32, hasSel bool) ([]columnbatch.JoinPair, bool, error) {
+func (j *compressedJoin) probeSmall(sc *CompressedExecScratch, db *joinDimBlock, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool) ([]columnbatch.JoinPair, bool, error) {
 	if db.rows > smallJoinDimensionRows || j.dimJoinSlot < 0 && db.joinOff < 0 {
 		return nil, false, nil
 	}
@@ -143,9 +142,9 @@ func (j *compressedJoin) probeSmall(sc *CompressedExecScratch, db *joinDimBlock,
 		return sc.joinPairs[:0], true, nil
 	}
 	if len(w.dimKeysBytes) != 0 {
-		return columnbatch.JoinSmallDimBytesToEncodedFact(stripe, j.spec.FactCol, w.dimKeysBytes, w.dimBuildRows, sel, hasSel, sc.joinPairs, &sc.opScratch)
+		return columnbatch.JoinSmallDimBytesToEncodedFact(vs.SourceBytes(), j.spec.FactCol, w.dimKeysBytes, w.dimBuildRows, sel, hasSel, sc.joinPairs, &sc.opScratch)
 	}
-	return columnbatch.JoinSmallDimInt64ToEncodedFact(stripe, j.spec.FactCol, w.dimKeysI64, w.dimBuildRows, sel, hasSel, sc.joinPairs, &sc.opScratch)
+	return columnbatch.JoinSmallDimInt64ToEncodedFact(vs.SourceBytes(), j.spec.FactCol, w.dimKeysI64, w.dimBuildRows, sel, hasSel, sc.joinPairs, &sc.opScratch)
 }
 
 // Sort only when matches from separate dimension blocks revisit earlier rows.
@@ -175,7 +174,7 @@ func (w *joinExecScratch) sortMatches() {
 // one chunk at a time. Consecutive pairs may refer to the same probe row.
 type factDecoder struct {
 	sc         *CompressedExecScratch
-	stripe     []byte
+	vs         *columnbatch.VerifiedStripe
 	cols       []int
 	rows       int
 	batch      *columnbatch.Batch
@@ -194,7 +193,7 @@ func (f *factDecoder) decodeSparse() error {
 	}
 	w.probeSel, f.sparse = sel, sel
 	f.batch = f.sc.ensureDecodeBatch()
-	return columnbatch.DecodeSelectedRowsInto(f.batch, f.stripe, sel, f.cols, &f.sc.opScratch)
+	return f.vs.DecodeSelectedRowsInto(f.batch, sel, f.cols, &f.sc.opScratch)
 }
 
 func (f *factDecoder) row(probe uint32) (int, error) {
@@ -208,7 +207,7 @@ func (f *factDecoder) row(probe uint32) (int, error) {
 	if start != f.chunkStart {
 		n := min(columnbatch.MaxBatchRows, f.rows-start)
 		f.batch = f.sc.ensureDecodeBatch()
-		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(f.batch, f.stripe, start, n, f.cols, &f.sc.opScratch); err != nil {
+		if err := f.vs.DecodeWideChunkWithScratchInto(f.batch, start, n, f.cols, &f.sc.opScratch); err != nil {
 			return 0, err
 		}
 		f.chunkStart = start
@@ -216,9 +215,9 @@ func (f *factDecoder) row(probe uint32) (int, error) {
 	return int(probe) - start, nil
 }
 
-func (j *compressedJoin) consume(sc *CompressedExecScratch, stripe []byte, rows int, residual []CompressedPredicate) error {
+func (j *compressedJoin) consume(sc *CompressedExecScratch, vs *columnbatch.VerifiedStripe, rows int, residual []CompressedPredicate) error {
 	w := &sc.join
-	f := factDecoder{sc: sc, stripe: stripe, cols: j.factOutCols, rows: rows, chunkStart: -1}
+	f := factDecoder{sc: sc, vs: vs, cols: j.factOutCols, rows: rows, chunkStart: -1}
 	if len(residual) > 0 {
 		f.cols = j.coord.factCols
 	}

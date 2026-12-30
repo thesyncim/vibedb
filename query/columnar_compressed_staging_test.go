@@ -64,7 +64,7 @@ func TestScanWideBlocksParallelBoundedStaging(t *testing.T) {
 	var gotRows uint64
 	var perWorker [2]uint64
 	st, err := scanWideBlocksParallel([]*durable.Snapshot{&snap}, 2, nil, []*CompressedExecScratch{&w0, &w1},
-		func(workerIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+		func(workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			perWorker[workerIdx] += uint64(blockRows)
 			return nil
 		})

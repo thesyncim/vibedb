@@ -854,12 +854,12 @@ func TestSingleSnapshotMultiBlockParallelAndSparseOrder(t *testing.T) {
 	cs, err := scanWideBlocksParallel(snaps, 4, []CompressedPredicate{
 		{Kind: PredBytesEq, Col: 3, BytesVal: []byte("svc-02")},
 		{Kind: PredBytesLike, Col: 4, Pattern: "%upstream_timeout%"},
-	}, cScs[:], func(_ int, _ int, stripe []byte, sel []uint32, hasSel bool, _ []CompressedPredicate) error {
+	}, cScs[:], func(_ int, _ int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, _ []CompressedPredicate) error {
 		if hasSel && len(sel) > 0 {
 			dst := columnbatch.GetBatch()
 			defer columnbatch.PutBatch(dst)
 			var sc columnbatch.CompressedOpScratch
-			if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, sel, []int{0, 2, 3, 4}, &sc); derr != nil {
+			if derr := vs.DecodeSelectedRowsInto(dst, sel, []int{0, 2, 3, 4}, &sc); derr != nil {
 				return derr
 			}
 			if dst.Rows != len(sel) {

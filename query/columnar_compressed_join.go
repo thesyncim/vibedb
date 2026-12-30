@@ -45,7 +45,7 @@ type joinExecScratch struct {
 	mergedAggs   []columnarAggState
 	mergedTab    []uint32
 	mergedArena  []byte
-<<<<<<< HEAD
+	dimVerified  []columnbatch.VerifiedStripe
 	// Pointer-free int64 hash/Bloom join state for TypeInt64 equi/semi/anti joins.
 	i64SlotKeys   []int64
 	i64SlotOcc    []uint64
@@ -57,34 +57,13 @@ type joinExecScratch struct {
 	i64DimMax     int64
 	i64DimUnique  bool
 	i64DimNonNull int
-=======
-	freq         joinFreqTable
-	freqView     columnbatch.DictFreqView
-	freqSel      []uint32
->>>>>>> 946dc3219 (query: add zero-pair selected key frequency count join fast path)
+	freq          joinFreqTable
+	freqView      columnbatch.DictFreqView
+	freqSel       []uint32
 
 	rowCells  []Cell
 	rowSlices [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
-<<<<<<< HEAD
-	matched      []columnbatch.JoinPair
-	matchedDim   []uint32
-	sortIdx      []int
-	sortMatched  []columnbatch.JoinPair
-	sortDim      []uint32
-	arena        []byte
-	single       []columnarAggState
-	groups       []joinGroupEntry
-	groupAggs    []columnarAggState
-	groupTab     []uint32
-	projVals     []columnarGroupKeyVal
-	dimKeysBytes [][]byte
-	dimKeysI64   []int64
-	dimBuildRows []uint32
-	probeSel     []uint32
-	i64ProbeOut  []uint32
-	pairs        uint64
-=======
 	matched       []columnbatch.JoinPair
 	matchedDim    []uint32
 	sortIdx       []int
@@ -100,11 +79,11 @@ type joinExecScratch struct {
 	dimKeysI64    []int64
 	dimBuildRows  []uint32
 	probeSel      []uint32
+	i64ProbeOut   []uint32
 	probeDict     columnbatch.DictLikeView
 	probeCodeFreq []uint64
 	pairs         uint64
 	freqFastPath  uint64
->>>>>>> 946dc3219 (query: add zero-pair selected key frequency count join fast path)
 }
 
 // probeOpenTable finds or reserves a slot in a 1-based power-of-two open-addressed
@@ -277,6 +256,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	join.planColumns()
 	defer join.coord.releaseDimensions()
 
+	sc.cSc.stripeValidations = 0
+	sc.cSc.stripeValidationBytes = 0
+
 	// Eligible ungrouped COUNT(*) inner equi-JOIN builds selected key frequencies
 	// once and emits zero pairs.
 	usedFreq := false
@@ -306,6 +288,8 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			return Cursor{}, false, nil
 		}
 	}
+	buildValidations := sc.cSc.stripeValidations
+	buildValidationBytes := sc.cSc.stripeValidationBytes
 
 	join.prepareWorkers(sc)
 	var stats CompressedExecStats
@@ -328,17 +312,15 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	if usedFreq {
 		joinBuilds = 1
 	}
-	var totalPairs, totalFreqFast, totalValid, totalValidBytes uint64
+	var totalPairs, totalFreqFast uint64
 	for _, worker := range join.workers {
 		totalPairs += worker.join.pairs
 		totalFreqFast += worker.join.freqFastPath
-		totalValid += worker.stripeValidations
-		totalValidBytes += worker.stripeValidationBytes
 	}
 	stats.JoinFreqFastPath = totalFreqFast
 	stats.JoinPairsEmitted = totalPairs
-	stats.StripeValidations += totalValid
-	stats.StripeValidationBytes += totalValidBytes
+	stats.StripeValidations += buildValidations
+	stats.StripeValidationBytes += buildValidationBytes
 	sc.compressedStats = stats
 	e.Stats = ExecStats{
 		Workers:            len(join.workers),
@@ -433,6 +415,8 @@ func (sc *joinExecScratch) releaseDimensions() {
 	sc.dimBlocks = sc.dimBlocks[:0]
 	sc.dimArena = sc.dimArena[:0]
 	sc.dimSelMap = sc.dimSelMap[:0]
+	clear(sc.dimVerified)
+	sc.dimVerified = sc.dimVerified[:0]
 	sc.freq.reset()
 }
 
@@ -445,6 +429,19 @@ func (j *compressedJoin) buildDimensions(sc *CompressedExecScratch) error {
 			return j.buildBlock(sc, v)
 		})
 		if err != nil {
+			return err
+		}
+	}
+	dim := j.coord
+	if cap(dim.dimVerified) < len(dim.dimBlocks) {
+		dim.dimVerified = make([]columnbatch.VerifiedStripe, len(dim.dimBlocks))
+	} else {
+		dim.dimVerified = dim.dimVerified[:len(dim.dimBlocks)]
+	}
+	for i := range dim.dimBlocks {
+		db := &dim.dimBlocks[i]
+		end := db.stripeOff + db.stripeLen
+		if err := columnbatch.OpenVerifiedStripe(dim.dimArena[db.stripeOff:end:end], &dim.dimVerified[i]); err != nil {
 			return err
 		}
 	}
@@ -463,7 +460,11 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if v.HasStripeOverflow() {
 		dim.dimStripeBuf = stripe
 	}
-	sel, hasSel, residual, _, err := evalStripePreds(stripe, v.Rows(), preds, sc)
+	if err := openStripeOnce(sc, stripe); err != nil {
+		return err
+	}
+	vs := &sc.verified
+	sel, hasSel, residual, _, err := evalStripePreds(vs, v.Rows(), preds, sc)
 	if err != nil || hasSel && len(sel) == 0 {
 		return err
 	}
@@ -472,9 +473,8 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 		selOff: -1, decodedOff: len(dim.dimDecoded), joinOff: -1,
 	}
 	dim.dimArena = append(dim.dimArena, stripe...)
-	stripe = dim.dimArena[db.stripeOff:len(dim.dimArena):len(dim.dimArena)]
 	if len(dim.dimCols) > 0 {
-		if err := sc.decodeDimension(&dim.dimDecoded, stripe, db.rows, dim.dimCols); err != nil {
+		if err := sc.decodeDimension(&dim.dimDecoded, vs, db.rows, dim.dimCols); err != nil {
 			return err
 		}
 	}
@@ -492,7 +492,7 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if j.dimJoinSlot < 0 && db.rows <= smallJoinDimensionRows {
 		db.joinOff = len(dim.dimJoinCols)
 		dim.singleColIdx[0] = j.spec.DimCol
-		if err := sc.decodeDimension(&dim.dimJoinCols, stripe, db.rows, dim.singleColIdx[:]); err != nil {
+		if err := sc.decodeDimension(&dim.dimJoinCols, vs, db.rows, dim.singleColIdx[:]); err != nil {
 			return err
 		}
 	}
@@ -502,11 +502,11 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 
 const smallJoinDimensionRows = 256
 
-func (sc *CompressedExecScratch) decodeDimension(dst *[]*columnbatch.Batch, stripe []byte, rows int, cols []int) error {
+func (sc *CompressedExecScratch) decodeDimension(dst *[]*columnbatch.Batch, vs *columnbatch.VerifiedStripe, rows int, cols []int) error {
 	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 		n := min(columnbatch.MaxBatchRows, rows-start)
 		b := columnbatch.GetBatch()
-		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(b, stripe, start, n, cols, &sc.opScratch); err != nil {
+		if err := vs.DecodeWideChunkWithScratchInto(b, start, n, cols, &sc.opScratch); err != nil {
 			columnbatch.PutBatch(b)
 			return err
 		}

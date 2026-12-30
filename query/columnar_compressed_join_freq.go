@@ -188,7 +188,11 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 			if v.HasStripeOverflow() {
 				dim.dimStripeBuf = stripe
 			}
-			sel, hasSel, residual, _, merr := evalStripePreds(stripe, v.Rows(), preds, sc)
+			if verr := openStripeOnce(sc, stripe); verr != nil {
+				return verr
+			}
+			vs := &sc.verified
+			sel, hasSel, residual, _, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 			if merr != nil {
 				return merr
 			}
@@ -203,7 +207,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 				if !hasSel {
 					for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 						n := min(columnbatch.MaxBatchRows, rows-start)
-						if derr := columnbatch.DecodeWideStripeChunkWithScratchInto(batch, stripe, start, n, dim.dimCols, &sc.opScratch); derr != nil {
+						if derr := vs.DecodeWideChunkWithScratchInto(batch, start, n, dim.dimCols, &sc.opScratch); derr != nil {
 							return derr
 						}
 						for r := range n {
@@ -217,7 +221,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 					for si < len(sel) {
 						chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
 						chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, rows)
-						if derr := columnbatch.DecodeWideStripeChunkWithScratchInto(batch, stripe, chunkStart, chunkEnd-chunkStart, dim.dimCols, &sc.opScratch); derr != nil {
+						if derr := vs.DecodeWideChunkWithScratchInto(batch, chunkStart, chunkEnd-chunkStart, dim.dimCols, &sc.opScratch); derr != nil {
 							return derr
 						}
 						for si < len(sel) && int(sel[si]) < chunkEnd {
@@ -236,10 +240,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 				sel = filtered
 				hasSel = true
 			}
-			if verr := openStripeOnce(sc, stripe); verr != nil {
-				return verr
-			}
-			ok, ferr := sc.verified.AccumulateDictCodeFreq(j.spec.DimCol, sel, hasSel, &dim.freqView, &sc.opScratch)
+			ok, ferr := vs.AccumulateDictCodeFreq(j.spec.DimCol, sel, hasSel, &dim.freqView, &sc.opScratch)
 			if ferr != nil {
 				return ferr
 			}
@@ -285,7 +286,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 	return true, nil
 }
 
-func (j *compressedJoin) probeFreq(worker int, rows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func (j *compressedJoin) probeFreq(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 	if err := j.cancel.err(); err != nil {
 		return err
 	}
@@ -301,10 +302,7 @@ func (j *compressedJoin) probeFreq(worker int, rows int, stripe []byte, sel []ui
 	if freq.keyCount() == 0 {
 		return nil
 	}
-	if err := openStripeOnce(sc, stripe); err != nil {
-		return err
-	}
-	ok, err := sc.verified.OpenDictLikeView(j.spec.FactCol, &w.probeDict, &sc.opScratch)
+	ok, err := vs.OpenDictLikeView(j.spec.FactCol, &w.probeDict, &sc.opScratch)
 	if err != nil {
 		return err
 	}
@@ -330,7 +328,7 @@ func (j *compressedJoin) probeFreq(worker int, rows int, stripe []byte, sel []ui
 			w.probeCodeFreq[d] = freq.lookupI64(w.probeDict.Int64At(u), w.probeDict.HashAt(u))
 		}
 	}
-	stripeTotal, overflow, ok, err := sc.verified.SumTranslatedDictFreq(j.spec.FactCol, sel, hasSel, w.probeCodeFreq, &sc.opScratch)
+	stripeTotal, overflow, ok, err := vs.SumTranslatedDictFreq(j.spec.FactCol, sel, hasSel, w.probeCodeFreq, &sc.opScratch)
 	if err != nil {
 		return err
 	}
