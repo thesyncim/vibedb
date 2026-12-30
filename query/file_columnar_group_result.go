@@ -758,6 +758,9 @@ func (p *plan) runFileColumnarGroupedAgg(
 	if handled, err := p.tryRunFileColumnarDenseInt64Group(e, snapshot, projCols, sc, stats); handled || err != nil {
 		return handled, err
 	}
+	if handled, err := p.tryRunFileColumnarGroupMultiAggJIT(e, snapshot, projCols, sc, stats); handled || err != nil {
+		return handled, err
+	}
 
 	sc.groups.reset()
 
