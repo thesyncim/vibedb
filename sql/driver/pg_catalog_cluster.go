@@ -209,6 +209,10 @@ func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
 		return pgBuiltinTypes[11] // bpchar (1042)
 	case typedNumeric:
 		return pgBuiltinTypes[16] // numeric (1700)
+	case typedTime:
+		return pgBuiltinTypes[19] // time (1083)
+	case typedTimeTZ:
+		return pgBuiltinTypes[21] // timetz (1266)
 	}
 	if f.ExactNumeric {
 		return pgBuiltinTypes[16] // numeric (1700)

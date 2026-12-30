@@ -81,7 +81,7 @@ var typedColumnLabels = [...]string{
 type typedColumn struct {
 	key  string
 	kind typedColumnKind
-	dim  int // n of VECTOR(n), VARCHAR(n) or CHAR(n), or a numericModifier
+	dim  int // n of VECTOR(n), VARCHAR(n) or CHAR(n), p+1 of TIME(p)/TIMETZ(p), or a numericModifier
 }
 
 // classifyTypedSQLType maps a stored SQLType to its input function. VECTOR

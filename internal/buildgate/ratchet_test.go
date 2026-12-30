@@ -20,9 +20,9 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted after Wave 6 Lane C (StructuralColumn packing and 8
-	// store/durable long-function splits).
-	maxProdLibLOC = 473_867
+	// files. Ratcheted after Wave 7 Lane A (vibeexpr v0.5.2, vibedb-ext v0.12.7,
+	// PG 18.6 TIME/TIMETZ + EXTRACT/date_part parity, exact time approval).
+	maxProdLibLOC = 473_766
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
