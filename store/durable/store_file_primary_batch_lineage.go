@@ -345,8 +345,8 @@ func (c *Table) encodeBatchLeafIntoArena(
 
 type pendingLineageRouterSplit struct {
 	oldBucket   storeio.BucketID
-	leftRef     storeio.PageRef
 	rightBucket storeio.BucketID
+	leftRef     storeio.PageRef
 	rightFloor  []byte
 	rightRef    storeio.PageRef
 }

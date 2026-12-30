@@ -28,8 +28,8 @@ type sqlPreparedEntry struct {
 	sql              string
 	stmt             *stmt
 	declaredTypes    []ParamType
-	hasDeclaredTypes bool
 	gen              uint64
+	hasDeclaredTypes bool
 }
 
 type sqlPrepareRegistry struct {
@@ -934,6 +934,13 @@ func (c *conn) resolveSQLPrepareArgs(ctx context.Context, cmd *sqlPrepareCommand
 	return out, nil
 }
 
+func (c *conn) prepareSQLPrepareExecute(ctx context.Context, cmd *sqlPrepareCommand) ([]any, error) {
+	if c.sqlPrepares.findGen(cmd.name, cmd.targetGen) == nil {
+		return nil, &wasmFuncError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
+	}
+	return c.resolveSQLPrepareArgs(ctx, cmd)
+}
+
 func (c *conn) execSQLPrepare(ctx context.Context, cmd *sqlPrepareCommand) (sqldriver.Result, error) {
 	switch cmd.kind {
 	case sqlPrepareCmdPrepare:
@@ -973,10 +980,7 @@ func (c *conn) execSQLPrepare(ctx context.Context, cmd *sqlPrepareCommand) (sqld
 		return sqldriver.RowsAffected(0), nil
 
 	case sqlPrepareCmdExecute:
-		if c.sqlPrepares.findGen(cmd.name, cmd.targetGen) == nil {
-			return nil, &wasmFuncError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
-		}
-		args, err := c.resolveSQLPrepareArgs(ctx, cmd)
+		args, err := c.prepareSQLPrepareExecute(ctx, cmd)
 		if err != nil {
 			return nil, err
 		}
@@ -989,10 +993,7 @@ func (c *conn) querySQLPrepare(ctx context.Context, cmd *sqlPrepareCommand) (*ro
 	if cmd == nil || cmd.kind != sqlPrepareCmdExecute {
 		return nil, errors.New("vibedb: invalid SQL execute query")
 	}
-	if c.sqlPrepares.findGen(cmd.name, cmd.targetGen) == nil {
-		return nil, &wasmFuncError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
-	}
-	args, err := c.resolveSQLPrepareArgs(ctx, cmd)
+	args, err := c.prepareSQLPrepareExecute(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}

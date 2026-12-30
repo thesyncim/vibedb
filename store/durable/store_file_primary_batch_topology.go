@@ -135,12 +135,12 @@ type topologyTarget struct {
 	routeForPath       storeio.ResidentPrimaryRoute
 	pathState          *fileStoreState
 	cut                *runCut
+	leafIndex          int
+	pendingVolatileRef storeio.PageRef
 	run                bool
 	absorb             bool
 	deferRecycle       bool
-	leafIndex          int
 	pendingParentSplit bool
-	pendingVolatileRef storeio.PageRef
 }
 
 type topologyRows struct {
@@ -160,13 +160,13 @@ type topologyFloors struct {
 }
 
 type topologyPlacement struct {
+	finalLeafCount       int
+	anchorPages          int
+	retiredAnchors       int
 	localizedPlan        storeio.GlobalTabletCatalogLeafSplitPlan
 	localizedPartPlan    storeio.GlobalTabletCatalogLeafPartitionPlan
 	isLocalized          bool
 	isPartitionLocalized bool
-	finalLeafCount       int
-	anchorPages          int
-	retiredAnchors       int
 	spilled              bool
 }
 

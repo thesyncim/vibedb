@@ -366,11 +366,10 @@ func buildForeignKeysMeta(
 }
 
 func (d *database) parentTableMetaLocked(name string) (*tableMeta, bool) {
-	parent, ok := d.tables.find(name)
-	if !ok {
-		return nil, false
+	if parent, ok := d.tables.find(name); ok {
+		return parent.meta, true
 	}
-	return parent.meta, true
+	return nil, false
 }
 
 func (d *database) buildForeignKeyMetaLocked(childTableName string, childMeta *tableMeta, def sqlast.ForeignKeyDef, existing []foreignKeyMeta) (foreignKeyMeta, error) {
@@ -854,13 +853,12 @@ func (p *fkMutationPlan) fkActionTargetValues(ref referencingFK, action string, 
 }
 
 func fkNullValues(buf *[store.MaxIndexColumns][]byte, n int) [][]byte {
+	var out [][]byte
 	if n <= len(buf) {
-		for i := range n {
-			buf[i] = jsonNullBytes
-		}
-		return buf[:n]
+		out = buf[:n]
+	} else {
+		out = make([][]byte, n)
 	}
-	out := make([][]byte, n)
 	for i := range out {
 		out[i] = jsonNullBytes
 	}
