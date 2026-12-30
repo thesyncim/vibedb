@@ -85,6 +85,7 @@ func (s *stmt) resetReadForReuse() error {
 		s.primaryRangePathOwned = true
 	}
 	s.reuseRetainedBytes = queryBytes
+	s.directColScan = nil
 	s.closed = false
 	return nil
 }

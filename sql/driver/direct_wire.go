@@ -68,6 +68,41 @@ func pgDirectFormatFor(formats []int16, i int) int16 {
 	return formats[i]
 }
 
+func (p *Prepared) checkDirectDurableIdleSelect(
+	ctx context.Context, colOIDs []int32, formats []int16, nArgs int, positional bool,
+) (anyFallible, ok bool, err error) {
+	s, c := p.statement, p.session.conn
+	if c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointExecution() != nil || s.mutationCTE || s.mutation != nil ||
+		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
+		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+		c.exec.Options.Graph != nil ||
+		(c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		return false, false, nil
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
+		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
+		return false, false, nil
+	}
+	if anyFallible, ok = validatePGDirectWireShape(colOIDs, formats); !ok {
+		return false, false, nil
+	}
+	if positional {
+		if s.checkPositionalArgumentCount(nArgs) != nil {
+			return false, false, nil
+		}
+	} else if s.computed != nil || nArgs != s.NumInput() {
+		return false, false, nil
+	}
+	if c.usable(ctx) != nil || c.open || s.checkRBAC() != nil {
+		return false, false, nil
+	}
+	if err = contextCheckpoint(ctx); err != nil {
+		return anyFallible, false, err
+	}
+	return anyFallible, true, nil
+}
+
 // WriteDirectPGv3Int64 is the fused fast path for prepared idle COUNT(*),
 // PointPK, and RangePK SELECT statements whose parameters are already parsed
 // into stack int64s. It bypasses beginCall, bindValues, coerceArgs, []any, and
@@ -82,37 +117,15 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	_ func([]byte) error,
 ) (written []byte, rows int64, handled bool, err error) {
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
-		p.closed || p.statement == nil {
+		p.closed || p.statement == nil || p.session.state != SessionIdle || p.session.current != nil {
 		return dst, 0, false, nil
 	}
-	s := p.statement
-	c := p.session.conn
-	if p.session.state != SessionIdle || p.session.current != nil ||
-		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
-		c.pointExecution() != nil || s.mutationCTE || s.mutation != nil ||
-		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
-		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
-		c.exec.Options.Graph != nil ||
-		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+	if _, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, paramCount, true); cerr != nil {
+		return dst, 0, true, cerr
+	} else if !ok {
 		return dst, 0, false, nil
 	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
-		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
-		return dst, 0, false, nil
-	}
-	if _, ok := validatePGDirectWireShape(colOIDs, formats); !ok {
-		return dst, 0, false, nil
-	}
-	if s.checkPositionalArgumentCount(paramCount) != nil {
-		return dst, 0, false, nil
-	}
-	if c.usable(ctx) != nil || c.open || s.checkRBAC() != nil {
-		return dst, 0, false, nil
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return dst, 0, true, err
-	}
-	if d := s.directRead(); d != nil {
+	if d := p.statement.directRead(); d != nil {
 		out, rows, ok := d.append(dst, colOIDs, formats, params, paramCount)
 		if ok || d.bounds == nil {
 			return out, rows, ok, nil
@@ -147,7 +160,7 @@ func (p *Prepared) WriteDirectPGv3(
 		}
 		return dst, 0, false, nil
 	}
-	return dst, 0, false, nil
+	return p.writeDurableColumnarDirectPGv3(ctx, dst, colOIDs, formats, args, flush)
 }
 
 func appendPGDirectInt64(dst []byte, v int64, oid int32, format int16) ([]byte, bool) {

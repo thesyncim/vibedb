@@ -46,6 +46,7 @@ type stmt struct {
 	rowKeys        rowKeys
 	pointProjSc    *durable.PointFieldScratch
 	direct         *directRead
+	directColScan  *directColumnarScan
 	fastUpd        *fastIntUpdatePlan
 	complexPlan    *complexRouterPlan
 	primaryRange   *primaryRangeProgram

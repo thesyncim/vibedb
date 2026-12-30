@@ -1,0 +1,626 @@
+package driver
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"strconv"
+
+	"github.com/thesyncim/vibecodec/columnbatch"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibemem/memlife"
+)
+
+var (
+	errColumnarWireFailed = errors.New("vibedb: native wire binary encoding failed mid-stream")
+	durableWhereJITCache  = exprjit.NewCodeCache(0)
+	durableWhereInputPool = memlife.NewPool(
+		func() *exprjit.EvalInput { return &exprjit.EvalInput{} },
+		func(in *exprjit.EvalInput) bool {
+			*in = exprjit.EvalInput{}
+			return true
+		},
+	)
+)
+
+type durableParamBind struct {
+	argIdx  int
+	slot    uint8
+	isFloat bool
+}
+
+type directColumnarScan struct {
+	epoch          *catalogLayoutEpoch
+	table          *durable.Table
+	cache          directColumnarCache
+	limit          *sqlast.Operand
+	whereProg      *exprjit.CompiledProgram
+	whereCols      []int // exprCol -> index in cache.cols
+	whereParams    []durableParamBind
+	usesFloatWhere bool
+	selBuf         []uint32
+}
+
+func resolveDirectParamIdx(s *stmt, ordinal int) (int, bool) {
+	if len(s.paramOrder) > 0 {
+		if ordinal < 0 || ordinal >= len(s.paramOrder) {
+			return 0, false
+		}
+		idx := s.paramOrder[ordinal] - 1
+		return idx, idx >= 0 && idx < s.NumInput()
+	}
+	return ordinal, ordinal >= 0 && ordinal < s.NumInput()
+}
+
+func resolveDurableIntArg(s *stmt, op *sqlast.Operand, args []any) (int64, bool) {
+	if op.Kind == sqlast.OperandNumber {
+		v, err := strconv.ParseInt(op.Text, 10, 64)
+		return v, err == nil
+	}
+	if op.Kind != sqlast.OperandParam {
+		return 0, false
+	}
+	idx, ok := resolveDirectParamIdx(s, op.Ordinal)
+	if !ok || idx >= len(args) {
+		return 0, false
+	}
+	return coerceDurableIntArg(args[idx])
+}
+
+func coerceDurableIntArg(raw any) (int64, bool) {
+	switch x := raw.(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case *int64:
+		if x != nil {
+			return *x, true
+		}
+	case *int:
+		if x != nil {
+			return int64(*x), true
+		}
+	}
+	return 0, false
+}
+
+func coerceDurableFloatArg(raw any) (float64, bool) {
+	switch x := raw.(type) {
+	case float64:
+		return x, !math.IsNaN(x)
+	case float32:
+		f := float64(x)
+		return f, !math.IsNaN(f)
+	case *float64:
+		if x != nil {
+			return *x, !math.IsNaN(*x)
+		}
+	default:
+		v, ok := coerceDurableIntArg(raw)
+		return float64(v), ok
+	}
+	return 0, false
+}
+
+type durableWhereBuilder struct {
+	s         *stmt
+	cSchema   *durableColumnarSchema
+	scanCols  []int
+	nodes     []exprjit.Node
+	exprPhys  []int
+	params    []durableParamBind
+	nParamI64 uint8
+	nParamF64 uint8
+	usesFloat bool
+}
+
+// durableColumnarSchema aliases table.columnarSchema's concrete type without importing store internals.
+type durableColumnarSchema = struct {
+	Columns []string
+	Types   []columnbatch.ColType
+	Scales  []int8
+	byName  map[string]int
+}
+
+func (b *durableWhereBuilder) push(n exprjit.Node) (int32, bool) {
+	if len(b.nodes) >= exprjit.MaxOps {
+		return -1, false
+	}
+	b.nodes = append(b.nodes, n)
+	return int32(len(b.nodes) - 1), true
+}
+
+func (b *durableWhereBuilder) colNode(path *sqlast.PathExpr) (int32, columnbatch.ColType, bool) {
+	name, ok := directColumn(path)
+	if !ok {
+		return -1, 0, false
+	}
+	phys := slices.Index(b.cSchema.Columns, name)
+	if phys < 0 || phys >= len(b.cSchema.Types) {
+		return -1, 0, false
+	}
+	typ := b.cSchema.Types[phys]
+	if typ != columnbatch.TypeInt64 && typ != columnbatch.TypeFloat64 {
+		return -1, 0, false
+	}
+	if typ == columnbatch.TypeFloat64 {
+		b.usesFloat = true
+	}
+	idx := slices.Index(b.exprPhys, phys)
+	if idx < 0 {
+		if len(b.exprPhys) >= exprjit.MaxCols {
+			return -1, 0, false
+		}
+		idx = len(b.exprPhys)
+		b.exprPhys = append(b.exprPhys, phys)
+		if !slices.Contains(b.scanCols, phys) {
+			b.scanCols = append(b.scanCols, phys)
+		}
+	}
+	node := exprjit.ColRef(uint8(idx))
+	if typ == columnbatch.TypeFloat64 {
+		node = exprjit.F64ColRef(uint8(idx))
+	}
+	ni, ok := b.push(node)
+	return ni, typ, ok
+}
+
+func (b *durableWhereBuilder) operandNode(op *sqlast.Operand, isFloat bool) (int32, bool) {
+	if op.Kind == sqlast.OperandNumber {
+		if isFloat {
+			f, err := strconv.ParseFloat(op.Text, 64)
+			if err != nil || math.IsNaN(f) {
+				return -1, false
+			}
+			return b.push(exprjit.F64Const(f))
+		}
+		v, err := strconv.ParseInt(op.Text, 10, 64)
+		if err != nil {
+			return -1, false
+		}
+		return b.push(exprjit.ConstI64(v))
+	}
+	if op.Kind != sqlast.OperandParam {
+		return -1, false
+	}
+	argIdx, ok := resolveDirectParamIdx(b.s, op.Ordinal)
+	if !ok {
+		return -1, false
+	}
+	if isFloat {
+		if b.nParamF64 >= exprjit.MaxParams {
+			return -1, false
+		}
+		sl := b.nParamF64
+		b.nParamF64++
+		b.params = append(b.params, durableParamBind{argIdx: argIdx, slot: sl, isFloat: true})
+		return b.push(exprjit.ParamF64(int(sl)))
+	}
+	if b.nParamI64 >= 8 {
+		return -1, false
+	}
+	sl := b.nParamI64
+	b.nParamI64++
+	b.params = append(b.params, durableParamBind{argIdx: argIdx, slot: sl})
+	return b.push(exprjit.ParamI64(int(sl)))
+}
+
+func (b *durableWhereBuilder) negateIf(idx int32, ok, neg bool) (int32, bool) {
+	if !ok || !neg {
+		return idx, ok
+	}
+	return b.push(exprjit.Unary(exprjit.OpNot, idx))
+}
+
+func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
+	if ex == nil || ex.Subquery != nil || ex.ScalarLeft != nil || ex.ScalarRight != nil || ex.Agg != sqlast.AggNone {
+		return -1, false
+	}
+	switch ex.Kind {
+	case sqlast.ExprCompare:
+		lhs, typ, ok := b.colNode(ex.Path)
+		if !ok {
+			return -1, false
+		}
+		isF64 := typ == columnbatch.TypeFloat64
+		op, okOp := exprCompareOp(ex.Op)
+		if !okOp {
+			return -1, false
+		}
+		if isF64 {
+			op = exprjit.OpF64Eq + (op - exprjit.OpEq)
+		}
+		var rhs int32
+		if ex.RightPath != nil {
+			var rTyp columnbatch.ColType
+			if rhs, rTyp, ok = b.colNode(ex.RightPath); !ok || rTyp != typ {
+				return -1, false
+			}
+		} else if rhs, ok = b.operandNode(&ex.Value, isF64); !ok {
+			return -1, false
+		}
+		idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprBetween:
+		if len(ex.List) != 2 || ex.RightPath != nil {
+			return -1, false
+		}
+		lhs, typ, ok := b.colNode(ex.Path)
+		isF64 := typ == columnbatch.TypeFloat64
+		if !ok {
+			return -1, false
+		}
+		lo, ok1 := b.operandNode(&ex.List[0], isF64)
+		hi, ok2 := b.operandNode(&ex.List[1], isF64)
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		op := exprjit.OpBetween
+		if isF64 {
+			op = exprjit.OpF64Between
+		}
+		idx, ok := b.push(exprjit.Ternary(op, lhs, lo, hi))
+		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprIsNull:
+		lhs, typ, ok := b.colNode(ex.Path)
+		if !ok {
+			return -1, false
+		}
+		op := exprjit.OpIsNull
+		if ex.Negated {
+			op = exprjit.OpIsNotNull
+		}
+		if typ == columnbatch.TypeFloat64 {
+			if ex.Negated {
+				op = exprjit.OpF64IsNotNull
+			} else {
+				op = exprjit.OpF64IsNull
+			}
+		}
+		return b.push(exprjit.Unary(op, lhs))
+	case sqlast.ExprAnd, sqlast.ExprOr:
+		if len(ex.Kids) == 0 {
+			return -1, false
+		}
+		comb := exprjit.OpAnd
+		if ex.Kind == sqlast.ExprOr {
+			comb = exprjit.OpOr
+		}
+		acc := int32(-1)
+		for _, kid := range ex.Kids {
+			sub, ok := b.lower(kid)
+			if !ok {
+				return -1, false
+			}
+			if acc < 0 {
+				acc = sub
+			} else if acc, ok = b.push(exprjit.Binary(comb, acc, sub)); !ok {
+				return -1, false
+			}
+		}
+		return acc, true
+	case sqlast.ExprNot:
+		if len(ex.Kids) != 1 {
+			return -1, false
+		}
+		sub, ok := b.lower(ex.Kids[0])
+		return b.negateIf(sub, ok, true)
+	}
+	return -1, false
+}
+
+func (s *stmt) directColumnarScan() *directColumnarScan {
+	db := s.conn.db
+	if db.closedAtomic.Load() {
+		return nil
+	}
+	epoch := db.layoutEpoch.Load()
+	if epoch == nil {
+		return nil
+	}
+	sc := s.directColScan
+	if sc == nil || sc.epoch != epoch {
+		db.mu.RLock()
+		prev := sc
+		sc = &directColumnarScan{epoch: db.layoutEpoch.Load()}
+		if prev != nil {
+			sc.cache, sc.selBuf = prev.cache, prev.selBuf[:0]
+		}
+		if t := db.tables.get(s.tree.Select.From[0].Name); t != nil {
+			sc.plan(s, t)
+		}
+		db.mu.RUnlock()
+		s.directColScan = sc
+	}
+	if sc.table == nil {
+		return nil
+	}
+	return sc
+}
+
+func (sc *directColumnarScan) plan(s *stmt, t *table) {
+	sc.table = nil
+	if t.collection == nil || t.meta == nil || !t.meta.Columnar || t.meta.isMaterializedView() ||
+		t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 || s.query == nil {
+		return
+	}
+	sel := s.tree.Select
+	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || from.Lateral != nil ||
+		sel.With != nil || sel.Set != nil || sel.Distinct || sel.DistinctGrouped ||
+		len(sel.GroupBy) != 0 || sel.Having != nil || len(sel.Windows) != 0 ||
+		len(sel.OrderBy) != 0 || sel.Offset != nil || sel.FetchWithTies() ||
+		sel.LockMode != 0 || sel.Correlation != nil {
+		return
+	}
+	cSchema, headers := t.columnarSchema, s.query.Columns()
+	var projPhys, scanCols []int
+	for _, c := range sel.Columns {
+		if c.Window != nil || c.Scalar != nil || c.Agg != sqlast.AggNone || c.Path == nil {
+			return
+		}
+		if len(c.Path.Segments) == 0 {
+			if len(sel.Columns) != 1 || len(headers) != len(cSchema.Columns) {
+				return
+			}
+			for i, name := range cSchema.Columns {
+				if headers[i] != name || i >= len(cSchema.Types) || !isDirectColumnarTypeSupported(cSchema.Types[i]) {
+					return
+				}
+				projPhys, scanCols = append(projPhys, i), append(scanCols, i)
+			}
+			break
+		}
+		name, ok := directColumn(c.Path)
+		idx := cSchema.IndexOf(name)
+		if !ok || idx < 0 || idx >= len(cSchema.Types) || !isDirectColumnarTypeSupported(cSchema.Types[idx]) {
+			return
+		}
+		projPhys = append(projPhys, idx)
+		if !slices.Contains(scanCols, idx) {
+			scanCols = append(scanCols, idx)
+		}
+	}
+	if len(projPhys) == 0 || len(projPhys) > dirtyJSONMaxProjCols || len(projPhys) != len(headers) {
+		return
+	}
+	if sel.Where != nil {
+		wb := durableWhereBuilder{
+			s:        s,
+			cSchema:  &durableColumnarSchema{Columns: cSchema.Columns, Types: cSchema.Types},
+			scanCols: scanCols,
+		}
+		root, ok := wb.lower(sel.Where)
+		if !ok {
+			return
+		}
+		cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+			Nodes: wb.nodes, NumCols: len(wb.exprPhys),
+			FilterNode: int(root), ValueNode: -1, GroupCol: -1,
+			Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict,
+		})
+		if err != nil {
+			return
+		}
+		scanCols = wb.scanCols
+		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		slices.Sort(scanCols)
+		sc.whereCols = make([]int, len(wb.exprPhys))
+		for i, phys := range wb.exprPhys {
+			sc.whereCols[i] = slices.Index(scanCols, phys)
+		}
+	} else {
+		slices.Sort(scanCols)
+	}
+	projPos := make([]int, len(projPhys))
+	for i, phys := range projPhys {
+		projPos[i] = slices.Index(scanCols, phys)
+	}
+	cc := &sc.cache
+	cc.loaded, cc.eligible, cc.desc, cc.allInt8NoNull = false, false, false, false
+	cc.gen, cc.rows, cc.scanCols, cc.projPos = 0, 0, scanCols, projPos
+	if cap(cc.cols) < len(scanCols) {
+		cc.cols = make([]directColumnarCol, len(scanCols))
+	} else {
+		cc.cols = cc.cols[:len(scanCols)]
+	}
+	for i, idx := range scanCols {
+		cc.cols[i].reset(cSchema.Types[idx])
+	}
+	sc.limit, sc.table = sel.Limit, t.collection
+}
+
+func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
+	cc := &sc.cache
+	if sc.usesFloatWhere {
+		for _, pos := range sc.whereCols {
+			if cc.cols[pos].hasNaN {
+				return nil, false
+			}
+		}
+	}
+	in := durableWhereInputPool.Get()
+	defer durableWhereInputPool.Put(in)
+	for _, pb := range sc.whereParams {
+		if pb.isFloat {
+			f, ok := coerceDurableFloatArg(args[pb.argIdx])
+			if !ok {
+				return nil, false
+			}
+			in.ParamsF64[pb.slot] = f
+		} else {
+			v, ok := coerceDurableIntArg(args[pb.argIdx])
+			if !ok {
+				return nil, false
+			}
+			in.ParamsI64[pb.slot] = v
+		}
+	}
+	in.RowCount = cc.rows
+	for i, pos := range sc.whereCols {
+		col := &cc.cols[pos]
+		if col.typ == columnbatch.TypeFloat64 {
+			in.F64Cols[i] = col.floats[:cc.rows]
+		} else {
+			in.Cols[i] = col.ints[:cc.rows]
+		}
+		if col.hasNulls {
+			in.ColNulls[i] = col.nulls
+		}
+	}
+	if cap(sc.selBuf) < cc.rows {
+		sc.selBuf = make([]uint32, cc.rows)
+	}
+	in.OutIndices = sc.selBuf[:cc.rows]
+	var res exprjit.EvalResult
+	if err := sc.whereProg.Eval(in, &res); err != nil {
+		return nil, false
+	}
+	return sc.selBuf[:res.Count], true
+}
+
+func (p *Prepared) writeDurableColumnarDirectPGv3(
+	ctx context.Context, dst []byte, colOIDs []int32, formats []int16, args []any, flush func([]byte) error,
+) ([]byte, int64, bool, error) {
+	anyFallible, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, len(args), false)
+	if cerr != nil {
+		return dst, 0, true, cerr
+	}
+	if !ok {
+		return dst, 0, false, nil
+	}
+	s := p.statement
+	sc := s.directColumnarScan()
+	if sc == nil || len(colOIDs) != len(sc.cache.projPos) {
+		return dst, 0, false, nil
+	}
+	lim := int64(-1)
+	if sc.limit != nil {
+		if lim, ok = resolveDurableIntArg(s, sc.limit, args); !ok || lim < 0 {
+			return dst, 0, false, nil
+		}
+		if lim == 0 {
+			return dst, 0, true, nil
+		}
+	}
+	cc := &sc.cache
+	if !cc.ensureCols(sc.table, false) {
+		return dst, 0, false, nil
+	}
+	if cc.rows == 0 {
+		return dst, 0, true, nil
+	}
+	var sel []uint32
+	totalRows := cc.rows
+	if sc.whereProg != nil {
+		if sel, ok = sc.evalWhere(args); !ok {
+			return dst, 0, false, nil
+		}
+		totalRows = len(sel)
+	}
+	if lim >= 0 && int64(totalRows) > lim {
+		totalRows = int(lim)
+		if sel != nil {
+			sel = sel[:totalRows]
+		}
+	}
+	if totalRows == 0 {
+		return dst, 0, true, nil
+	}
+
+	baseLen := len(dst)
+	if out, n, handled, err := cc.streamWireBinary(ctx, dst, baseLen, totalRows, sel, colOIDs, formats, flush); handled || err != nil {
+		return out, n, handled, err
+	}
+	flushedAny := false
+	out := dst[:baseLen]
+	for k := range totalRows {
+		if k&1023 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return out[:0], int64(k), true, err
+			}
+		}
+		row := k
+		if sel != nil {
+			row = int(sel[k])
+		}
+		rowStart := len(out)
+		var okR bool
+		if out, okR = cc.appendRow(out, row, colOIDs, formats); !okR {
+			return rollbackPGDirect(out, baseLen, rowStart, k, flushedAny)
+		}
+		var stop bool
+		var fErr error
+		if out, _, _, stop, fErr = maybeFlushPGDirect(out, baseLen, k+1, anyFallible, &flushedAny, flush); stop {
+			if fErr != nil {
+				return out[:0], int64(k + 1), true, fErr
+			}
+			return out, 0, false, nil
+		}
+	}
+	return out, int64(totalRows), true, nil
+}
+
+func (c *directColumnarCache) streamWireBinary(
+	ctx context.Context, dst []byte, baseLen, totalRows int, sel []uint32,
+	colOIDs []int32, formats []int16, flush func([]byte) error,
+) ([]byte, int64, bool, error) {
+	wb, anyNulls, ok := c.wireBinaryMeta(colOIDs, formats)
+	if !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	maxRow := int(wb.Plan().MaxRowBytes())
+	if flush == nil {
+		if totalRows*maxRow > pgDirectMaxDataRowBytes {
+			return dst[:baseLen], 0, false, nil
+		}
+		if out, n, okW := c.tryEncodeWireBinary(dst, baseLen, 0, totalRows, sel, colOIDs, formats, 0); okW {
+			return out, n, true, nil
+		}
+		return dst[:baseLen], 0, false, nil
+	}
+	chunkRows := max(1, (pgDirectFlushAt-1)/maxRow)
+	if sel == nil && anyNulls {
+		chunkRows &^= 63
+	}
+	if chunkRows == 0 {
+		return dst[:baseLen], 0, false, nil
+	}
+	out := dst
+	flushedAny := false
+	for pos := 0; pos < totalRows; pos += chunkRows {
+		if err := contextCheckpoint(ctx); err != nil {
+			return out[:0], int64(pos), true, err
+		}
+		end := min(pos+chunkRows, totalRows)
+		if len(out) > 0 && len(out)+(end-pos)*maxRow > pgDirectFlushThreshold {
+			if err := flush(out); err != nil {
+				return out[:0], int64(pos), true, err
+			}
+			flushedAny, out = true, out[:0]
+		}
+		var chunkSel []uint32
+		if sel != nil {
+			chunkSel = sel[pos:end]
+		}
+		var okW bool
+		if out, _, okW = c.tryEncodeWireBinary(out, len(out), pos, end, chunkSel, colOIDs, formats, 0); !okW {
+			if flushedAny {
+				return out[:0], int64(pos), true, errColumnarWireFailed
+			}
+			return dst[:baseLen], 0, false, nil
+		}
+		if len(out) >= pgDirectFlushAt {
+			if err := flush(out); err != nil {
+				return out[:0], int64(end), true, err
+			}
+			flushedAny, out = true, out[:0]
+		}
+	}
+	return out, int64(totalRows), true, nil
+}
