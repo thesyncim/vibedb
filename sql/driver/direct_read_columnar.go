@@ -20,6 +20,7 @@ const directColumnarMaxCachedRows = 262144
 type directColumnarCol struct {
 	typ      columnbatch.ColType
 	hasNulls bool
+	hasNaN   bool
 	nulls    []uint64
 	ints     []int64
 	floats   []float64
@@ -31,6 +32,7 @@ type directColumnarCol struct {
 func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.typ = typ
 	c.hasNulls = false
+	c.hasNaN = false
 	c.nulls = c.nulls[:0]
 	c.ints = c.ints[:0]
 	c.floats = c.floats[:0]
@@ -145,6 +147,10 @@ func (c *directColumnarCache) resetCols() {
 }
 
 func (c *directColumnarCache) ensure(table *durable.Table) bool {
+	return c.ensureCols(table, true)
+}
+
+func (c *directColumnarCache) ensureCols(table *durable.Table, requireSortedPK bool) bool {
 	if table == nil {
 		return false
 	}
@@ -189,18 +195,20 @@ func (c *directColumnarCache) ensure(table *durable.Table) bool {
 			ok = false
 			return durable.ErrClosed
 		}
-		pkCol := &b.Cols[c.pkPos]
-		if pkCol.Type != columnbatch.TypeInt64 || pkCol.HasNulls() {
-			ok = false
-			return durable.ErrClosed
-		}
-		for i := range b.Rows {
-			v := pkCol.I64[i]
-			if (rowCount > 0 || i > 0) && v <= prevPK {
+		if requireSortedPK {
+			pkCol := &b.Cols[c.pkPos]
+			if pkCol.Type != columnbatch.TypeInt64 || pkCol.HasNulls() {
 				ok = false
 				return durable.ErrClosed
 			}
-			prevPK = v
+			for i := range b.Rows {
+				v := pkCol.I64[i]
+				if (rowCount > 0 || i > 0) && v <= prevPK {
+					ok = false
+					return durable.ErrClosed
+				}
+				prevPK = v
+			}
 		}
 		for s := range c.cols {
 			src := &b.Cols[s]
@@ -261,7 +269,17 @@ func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Colum
 	case columnbatch.TypeInt64:
 		dst.ints = append(dst.ints, src.I64[:n]...)
 	case columnbatch.TypeFloat64:
-		dst.floats = append(dst.floats, src.F64[:n]...)
+		vals := src.F64[:n]
+		dst.floats = append(dst.floats, vals...)
+		if !dst.hasNaN {
+			hasNulls := src.HasNulls()
+			for i, v := range vals {
+				if (!hasNulls || !src.IsNull(i)) && math.IsNaN(v) {
+					dst.hasNaN = true
+					break
+				}
+			}
+		}
 	case columnbatch.TypeBool:
 		dst.bools = growBitmap(dst.bools, columnbatch.NullWords(rowBase+n))
 		for i := range n {
@@ -428,45 +446,55 @@ func getCompiledWireBinary(width int, f64Mask uint32) *exprjit.CompiledWireBinar
 	return wb
 }
 
-func (c *directColumnarCache) tryEncodeWireBinary(
-	dst []byte, start, lo, hi int, oids []int32, formats []int16, maxBytes int,
-) ([]byte, int64, bool) {
+func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb *exprjit.CompiledWireBinary, anyNulls bool, ok bool) {
 	width := len(oids)
 	if width == 0 || width > exprjit.MaxCols {
-		return dst[:start], 0, false
+		return nil, false, false
 	}
 	var f64Mask uint32
-	anyNulls := false
 	for i := range width {
 		if pgDirectFormatFor(formats, i) != 1 {
-			return dst[:start], 0, false
+			return nil, false, false
 		}
 		col := &c.cols[c.projPos[i]]
 		anyNulls = anyNulls || col.hasNulls
 		switch col.typ {
 		case columnbatch.TypeInt64:
 			if oids[i] != pgDirectOIDInt8 {
-				return dst[:start], 0, false
+				return nil, false, false
 			}
 		case columnbatch.TypeFloat64:
 			if oids[i] != pgDirectOIDFloat8 {
-				return dst[:start], 0, false
+				return nil, false, false
 			}
 			f64Mask |= uint32(1) << uint(i)
 		default:
-			return dst[:start], 0, false
+			return nil, false, false
 		}
 	}
-	if anyNulls && (lo&63) != 0 {
+	wb = getCompiledWireBinary(width, f64Mask)
+	return wb, anyNulls, wb != nil
+}
+
+func (c *directColumnarCache) tryEncodeWireBinary(
+	dst []byte, start, lo, hi int, selIdx []uint32, oids []int32, formats []int16, maxBytes int,
+) ([]byte, int64, bool) {
+	wb, anyNulls, ok := c.wireBinaryMeta(oids, formats)
+	if !ok {
 		return dst[:start], 0, false
 	}
-	wb := getCompiledWireBinary(width, f64Mask)
-	if wb == nil {
-		return dst[:start], 0, false
+	useSel := len(selIdx) > 0
+	var nRows int
+	if useSel {
+		nRows = len(selIdx)
+	} else {
+		if anyNulls && (lo&63) != 0 {
+			return dst[:start], 0, false
+		}
+		nRows = hi - lo
 	}
-	nRows := hi - lo
 	needBytes := nRows * int(wb.Plan().MaxRowBytes())
-	if needBytes > maxBytes {
+	if maxBytes > 0 && needBytes > maxBytes {
 		return dst[:start], 0, false
 	}
 	out := dst[:start]
@@ -478,14 +506,19 @@ func (c *directColumnarCache) tryEncodeWireBinary(
 	in := wireBinaryInputPool.Get()
 	defer wireBinaryInputPool.Put(in)
 	in.Out = out[start : start+needBytes]
-	in.RowCount = nRows
-	nw := lo >> 6
-	for i := range width {
+	rowLo, rowHi, nw := lo, hi, lo>>6
+	if useSel {
+		rowLo, rowHi, nw = 0, c.rows, 0
+		in.RowCount, in.SelIndices = c.rows, selIdx
+	} else {
+		in.RowCount = nRows
+	}
+	for i := range oids {
 		col := &c.cols[c.projPos[i]]
 		if col.typ == columnbatch.TypeFloat64 {
-			in.F64Cols[i] = col.floats[lo:hi]
+			in.F64Cols[i] = col.floats[rowLo:rowHi]
 		} else {
-			in.Cols[i] = col.ints[lo:hi]
+			in.Cols[i] = col.ints[rowLo:rowHi]
 		}
 		if col.hasNulls {
 			in.ColNulls[i] = col.nulls[nw:]
@@ -550,7 +583,7 @@ func (c *directColumnarCache) encodeRows(
 		limit = maxBytes + 1
 	}
 	if !desc && nRows >= 4 {
-		if out, rows, ok := c.tryEncodeWireBinary(dst, start, lo, hi, oids, formats, limit); ok {
+		if out, rows, ok := c.tryEncodeWireBinary(dst, start, lo, hi, nil, oids, formats, limit); ok {
 			return out, rows, true
 		}
 	}
