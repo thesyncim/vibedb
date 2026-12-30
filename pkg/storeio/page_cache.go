@@ -278,15 +278,15 @@ func (c *PageCache) keepStripe(i int, d *compactStripeHeaderData) {
 	entry := &b[u&255]
 	cur := entry.Load()
 	if cur == nil {
-		fresh := &compactStripeHeaderCacheEntry{compactStripeHeaderData: *d}
+		fresh := &compactStripeHeaderCacheEntry{StripeHeaderData: *d}
 		if entry.CompareAndSwap(nil, fresh) {
 			return
 		}
 		cur = entry.Load()
 	}
 	cur.mu.Lock()
-	if !cur.valid || cur.epoch != d.epoch {
-		cur.compactStripeHeaderData = *d
+	if !cur.Valid || cur.Epoch != d.Epoch {
+		cur.StripeHeaderData = *d
 	}
 	cur.mu.Unlock()
 }
@@ -294,7 +294,7 @@ func (c *PageCache) keepStripe(i int, d *compactStripeHeaderData) {
 func (c *PageCache) dropStripe(i int) {
 	if e := c.stripeAt(i); e != nil {
 		e.mu.Lock()
-		e.valid = false
+		e.Valid = false
 		e.mu.Unlock()
 	}
 }

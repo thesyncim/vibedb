@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibecodec/primaryleaf"
 )
 
@@ -282,10 +283,7 @@ func (v *CompactPrimaryStripeView) hasUnreplannedVCC1(groups []compactPrimaryStr
 }
 
 func vccCrossMinHdr(kind uint8) int {
-	if kind == compactStreamCrossFD {
-		return vccCrossFDHdrBytes
-	}
-	return vccCrossDeltaHdrBytes
+	return compactprimary.VCCCrossMinHeader(kind)
 }
 
 func compactPatchCorrupt(what string) error {

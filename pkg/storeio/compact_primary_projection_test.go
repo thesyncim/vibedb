@@ -281,8 +281,9 @@ func TestLinearProjectionCursorResume(t *testing.T) {
 	if !view.prepareProjectionShape(0, f.resolvers, &meta[0], streams[:], scratch[:0]) {
 		t.Fatal("missing shape")
 	}
-	if _, _, ok := streams[0].view.barePrefixIntegerArithmetic(); !ok {
-		t.Fatalf("expected linear stream, got %d", streams[0].view.kind)
+	sv := compactStreamViewFromCodec(streams[0].View, view.dict)
+	if _, _, ok := sv.barePrefixIntegerArithmetic(); !ok {
+		t.Fatalf("expected linear stream, got %d", sv.kind)
 	}
 	c := PrimaryGraphCursor{leaf: view, row: 29, upper: []byte("k099"), depth: 1}
 	defer c.Close()

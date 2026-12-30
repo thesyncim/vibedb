@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
 type compactPrimaryBuildScratch struct {
@@ -59,19 +60,9 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkCanonical(enabled bool) {
 	b.ensurePlanner().SetBulkCanonical(enabled)
 }
 
-type bulkShapeFSSTCache struct {
-	template []byte
-	skipMask uint64
-	hints    [][]byte
-}
+type bulkShapeFSSTCache = compactprimary.BulkShapeFSSTCache
 
-func clearBulkShapeSlot(c *bulkShapeFSSTCache) {
-	c.template = c.template[:0]
-	c.skipMask = 0
-	for hi := range c.hints {
-		c.hints[hi] = c.hints[hi][:0]
-	}
-}
+func clearBulkShapeSlot(c *bulkShapeFSSTCache) { c.Clear() }
 
 // SetBulkFSSTHints toggles cross-leaf FSST symbol-table reuse during bulk
 // sorted ingest. Disabling clears all cached headers so hints never leak
@@ -258,13 +249,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 }
 
 func compactShapeWidth(outShapeCount int, hasOverflow bool) int {
-	if hasOverflow {
-		return bits.Len(uint(outShapeCount))
-	}
-	if outShapeCount != 0 {
-		return bits.Len(uint(outShapeCount - 1))
-	}
-	return 0
+	return compactprimary.CompactShapeWidth(outShapeCount, hasOverflow)
 }
 
 func packShapeCodesAndOrder(
@@ -273,42 +258,10 @@ func packShapeCodesAndOrder(
 	rowCount, outShapeCount, shapeWidth int,
 	rowShape func(row int) int,
 ) (countsOut, endsOut, orderOut []uint16, codesOut []byte) {
-	shapeCodeBytes := (rowCount*shapeWidth + 7) / 8
-	counts = slices.Grow(counts[:0], outShapeCount)[:outShapeCount]
-	clear(counts)
-	shapeCodes = slices.Grow(shapeCodes[:0], shapeCodeBytes)[:shapeCodeBytes]
-	clear(shapeCodes)
-	for row := range rowCount {
-		s := rowShape(row)
-		if s < 0 {
-			compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(outShapeCount))
-			continue
-		}
-		compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(s))
-		counts[s]++
-	}
-	shapeEnds = slices.Grow(shapeEnds[:0], outShapeCount)[:outShapeCount]
-	rowsWithShape := uint16(0)
-	for s := range outShapeCount {
-		rowsWithShape += counts[s]
-		shapeEnds[s] = rowsWithShape
-	}
-	shapeOrder = slices.Grow(shapeOrder[:0], int(rowsWithShape))[:rowsWithShape]
-	for s := range outShapeCount {
-		if s == 0 {
-			counts[s] = 0
-		} else {
-			counts[s] = shapeEnds[s-1]
-		}
-	}
-	for row := range rowCount {
-		s := rowShape(row)
-		if s >= 0 {
-			shapeOrder[counts[s]] = uint16(row)
-			counts[s]++
-		}
-	}
-	return counts, shapeEnds, shapeOrder, shapeCodes
+	return compactprimary.PackShapeCodesAndOrder(
+		counts, shapeEnds, shapeOrder, shapeCodes,
+		rowCount, outShapeCount, shapeWidth, rowShape,
+	)
 }
 
 func appendShapeRankTable(
@@ -317,23 +270,10 @@ func appendShapeRankTable(
 	shapeCodes []byte,
 	rowCount, outShapeCount, shapeWidth, restarts int,
 ) []byte {
-	clear(counts)
-	for block := range restarts {
-		for s := range outShapeCount {
-			var enc [2]byte
-			binary.LittleEndian.PutUint16(enc[:], counts[s])
-			payload = append(payload, enc[:]...)
-		}
-		first := block * compactStreamRestart
-		last := min(first+compactStreamRestart, rowCount)
-		for row := first; row < last; row++ {
-			s := int(compactReadBits(shapeCodes, row*shapeWidth, shapeWidth))
-			if s < outShapeCount {
-				counts[s]++
-			}
-		}
-	}
-	return payload
+	return compactprimary.AppendShapeRankTable(
+		payload, counts, shapeCodes,
+		rowCount, outShapeCount, shapeWidth, restarts,
+	)
 }
 
 func (scratch *compactPrimaryBuildScratch) planSingletonRawRemap(
@@ -471,12 +411,12 @@ func (scratch *compactPrimaryBuildScratch) findShapeFSSTHints(
 	if scratch.bulkFSSTEnabled {
 		for si := range scratch.bulkShapeHints {
 			c := &scratch.bulkShapeHints[si]
-			if len(c.template) == 0 {
+			if len(c.Template) == 0 {
 				clearBulkShapeSlot(c)
-				c.template = append(c.template[:0], templateRaw...)
+				c.Template = append(c.Template[:0], templateRaw...)
 				return nil, 0, false, c
 			}
-			if bytes.Equal(c.template, templateRaw) {
+			if bytes.Equal(c.Template, templateRaw) {
 				return nil, 0, false, c
 			}
 		}
@@ -558,9 +498,9 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 				hintActive = false
 			}
 		} else if bulkSlot != nil && hole < 64 {
-			if hole < len(bulkSlot.hints) && len(bulkSlot.hints[hole]) > 0 {
-				scratch.stream.fsstHintBody = bulkSlot.hints[hole]
-			} else if bulkSlot.skipMask&(uint64(1)<<uint(hole)) != 0 {
+			if hole < len(bulkSlot.Hints) && len(bulkSlot.Hints[hole]) > 0 {
+				scratch.stream.fsstHintBody = bulkSlot.Hints[hole]
+			} else if bulkSlot.SkipMask&(uint64(1)<<uint(hole)) != 0 {
 				scratch.stream.skipFSST = true
 			}
 		} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < len(scratch.bulkFSSTHints) && len(scratch.bulkFSSTHints[hole]) > 0 {
@@ -573,11 +513,11 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 		if bulkSlot != nil && hole < 64 {
 			if stream.kind == compactStreamStructural && len(stream.data) >= structuralHdrLen && StructuralKind(stream.data[3]) == StructuralFSST {
 				if hdr, ok := fsstSerializedHeader(stream.data); ok {
-					setFSSTHint(&bulkSlot.hints, hole, hdr)
-					bulkSlot.skipMask &^= uint64(1) << uint(hole)
+					setFSSTHint(&bulkSlot.Hints, hole, hdr)
+					bulkSlot.SkipMask &^= uint64(1) << uint(hole)
 				}
 			} else if stream.kind != compactStreamStructural && len(shapeRows) >= 32 {
-				bulkSlot.skipMask |= uint64(1) << uint(hole)
+				bulkSlot.SkipMask |= uint64(1) << uint(hole)
 			}
 		} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
 			if hdr, ok := fsstSerializedHeader(stream.data); ok {
@@ -811,19 +751,11 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 }
 
 func setFSSTHint(hints *[][]byte, hole int, hdr []byte) {
-	for len(*hints) <= hole {
-		*hints = append(*hints, nil)
-	}
-	if !bytes.Equal((*hints)[hole], hdr) {
-		(*hints)[hole] = append((*hints)[hole][:0], hdr...)
-	}
+	compactprimary.SetFSSTHint(hints, hole, hdr)
 }
 
 func appendZeroBytes(dst []byte, n int) []byte {
-	start := len(dst)
-	dst = slices.Grow(dst, n)[:start+n]
-	clear(dst[start:])
-	return dst
+	return compactprimary.AppendZeroBytes(dst, n)
 }
 
 func appendCanonicalFromTemplate(dst, template, heap []byte, spans []UnifiedTokenSpan) []byte {
@@ -951,26 +883,7 @@ func encodeCompactPrimaryStripePayload(
 // 8 KiB while keeping every extent a multiple of the 4 KiB physical quantum for
 // PageCache zone-run allocation and offset-coalescing free-log reuse.
 func compactPrimaryStripeExtentClass(need int) int {
-	switch {
-	case need <= 4<<10:
-		return 4 << 10
-	case need <= 8<<10:
-		return 8 << 10
-	case need <= 12<<10:
-		return 12 << 10
-	case need <= 16<<10:
-		return 16 << 10
-	case need <= 24<<10:
-		return 24 << 10
-	case need <= 32<<10:
-		return 32 << 10
-	case need <= 48<<10:
-		return 48 << 10
-	case need <= CommonPrimaryLeafMaxExtentBytes:
-		return CommonPrimaryLeafMaxExtentBytes
-	default:
-		return (need + int(physicalPageQuantum) - 1) &^ (int(physicalPageQuantum) - 1)
-	}
+	return compactprimary.StripeExtentClass(need)
 }
 
 // EncodeBestCompactPrimaryStripe encodes a complete mutation/checkpoint row

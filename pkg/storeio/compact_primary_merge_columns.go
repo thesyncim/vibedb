@@ -73,7 +73,11 @@ func (b *UnifiedPrimaryLeafBuilder) loadColumns(base *CompactPrimaryStripeView) 
 			continue
 		}
 		p.Shapes = p.Shapes[:0]
-		if err := b.extractMergeRow(at, len(m.source)); err != nil {
+		prevBulkCanonical := p.BulkCanonical
+		p.BulkCanonical = false
+		err := mapPrimaryLeafErr(p.ExtractRow(at, len(m.source)))
+		p.BulkCanonical = prevBulkCanonical
+		if err != nil {
 			return false, err
 		}
 		if p.Rows[at].Shape != 0 || !b.rowMatchesTemplate(at, &shape) {

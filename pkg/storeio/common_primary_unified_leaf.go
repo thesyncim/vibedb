@@ -337,9 +337,9 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 	c.bulkFSSTHints = memlife.ResetSlice(c.bulkFSSTHints[:cap(c.bulkFSSTHints)], 64)
 	for i := range c.bulkShapeHints {
 		h := &c.bulkShapeHints[i]
-		h.template = memlife.ReuseBytes(h.template, unifiedBuilderPoolMaxBytes)
-		h.skipMask = 0
-		h.hints = memlife.ResetSlice(h.hints[:cap(h.hints)], 64)
+		h.Template = memlife.ReuseBytes(h.Template, unifiedBuilderPoolMaxBytes)
+		h.SkipMask = 0
+		h.Hints = memlife.ResetSlice(h.Hints[:cap(h.Hints)], 64)
 	}
 
 	c.stamp.stamps = memlife.ReuseCap(c.stamp.stamps, CompactPrimaryStripeMaxRows)

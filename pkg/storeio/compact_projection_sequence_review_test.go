@@ -44,8 +44,8 @@ func TestCompactProjectionSequenceReview(t *testing.T) {
 		if !ok || err != nil || calls != rows-start {
 			t.Fatalf("start=%d supported=%v calls=%d err=%v", start, ok, calls, err)
 		}
-		if streams[0].view.kind != compactStreamPrefixInt && streams[2].view.kind != compactStreamPrefixInt {
-			t.Fatalf("fixture missed prefix encoding: %d/%d", streams[0].view.kind, streams[2].view.kind)
+		if streams[0].View.Kind() != compactStreamPrefixInt && streams[2].View.Kind() != compactStreamPrefixInt {
+			t.Fatalf("fixture missed prefix encoding: %d/%d", streams[0].View.Kind(), streams[2].View.Kind())
 		}
 	}
 }

@@ -212,7 +212,7 @@ func TestCompactPrimaryMultiShapeFSSTHintAndBulkCache(t *testing.T) {
 	bulk2Copy := append([]byte(nil), bulk2...)
 	builder.SetBulkFSSTHints(false)
 	for si := range builder.compact.bulkShapeHints {
-		if len(builder.compact.bulkShapeHints[si].template) != 0 || builder.compact.bulkShapeHints[si].skipMask != 0 {
+		if len(builder.compact.bulkShapeHints[si].Template) != 0 || builder.compact.bulkShapeHints[si].SkipMask != 0 {
 			t.Fatalf("bulkShapeHints[%d] not cleared on disable", si)
 		}
 	}

@@ -1,29 +1,29 @@
 package storeio
 
 import (
-	"github.com/thesyncim/vibejson/x/canonical"
+	"github.com/thesyncim/vibecodec/primaryleaf"
 )
 
-// AppendFastCanonicalASCIISpans delegates to vibejson/x/canonical.AppendFastASCIISpans.
+// AppendFastCanonicalASCIISpans delegates to primaryleaf.AppendFastASCIISpans.
 func AppendFastCanonicalASCIISpans(
 	dst, src []byte,
 	spanStorage []UnifiedTokenSpan,
 	maxDepth int,
 ) ([]byte, CanonicalSpanIndex, bool) {
-	return canonical.AppendFastASCIISpans(dst, src, spanStorage, maxDepth)
+	return primaryleaf.AppendFastASCIISpans(dst, src, spanStorage, maxDepth)
 }
 
-// AppendFastCanonicalASCII delegates to vibejson/x/canonical.AppendFastASCII.
+// AppendFastCanonicalASCII delegates to primaryleaf.AppendFastCanonicalASCII.
 func AppendFastCanonicalASCII(dst, src []byte, maxDepth int) (out []byte, isCanon, ok bool) {
-	return canonical.AppendFastASCII(dst, src, maxDepth)
+	return primaryleaf.AppendFastCanonicalASCII(dst, src, maxDepth)
 }
 
-// ScanPlainASCIIString delegates to vibejson/x/canonical.ScanPlainASCIIString.
+// ScanPlainASCIIString delegates to primaryleaf.ScanPlainASCIIString.
 func ScanPlainASCIIString(src []byte, pos int) (int, bool) {
-	return canonical.ScanPlainASCIIString(src, pos)
+	return primaryleaf.ScanPlainASCIIString(src, pos)
 }
 
-// ScanASCIINumber delegates to vibejson/x/canonical.ScanASCIINumber.
+// ScanASCIINumber delegates to primaryleaf.ScanASCIINumber.
 func ScanASCIINumber(src []byte, pos int) (int, bool) {
-	return canonical.ScanASCIINumber(src, pos)
+	return primaryleaf.ScanASCIINumber(src, pos)
 }
