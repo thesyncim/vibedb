@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibekit/pgv3enc"
 	"github.com/thesyncim/vibemem/memlife"
 )
@@ -21,6 +22,7 @@ import (
 // analytical tables stay on the streaming executor.
 const (
 	directColumnarMaxCachedRows = 262144
+	directColumnarPointMinReuse = 512
 	directGroupDictMaxDistinct  = 65536
 	pgDirectOIDNumeric          = int32(1700)
 )
@@ -273,6 +275,10 @@ type directColumnarCache struct {
 	eligible      bool
 	desc          bool
 	allInt8NoNull bool
+	pointTracked  bool
+	pointReuse    uint32
+	pointPromote  uint32
+	pointGen      uint64
 	gen           uint64
 	rows          int
 	pkIdx         int
@@ -283,6 +289,7 @@ type directColumnarCache struct {
 	cols          []directColumnarCol
 	arena         []byte
 	batch         columnbatch.Batch
+	point         *columnarPointPlan // non-nil for direct single-row PK lookups (no full cache rebuild)
 }
 
 func (c *directColumnarCache) outCol(i int) *directColumnarCol {
@@ -340,17 +347,29 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 	} else {
 		cc = &directColumnarCache{}
 	}
+	if d.bounds == nil {
+		if cc.point == nil {
+			cc.point = &columnarPointPlan{}
+		}
+		if !cc.point.bind(cSchema, "", cols) {
+			return
+		}
+		cc.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, desc)
+		d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
+		d.initPointValue(true)
+		d.table = t.collection
+		return
+	}
+	cc.point = nil
 	cc.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, desc)
 
 	d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
-	if d.bounds == nil {
-		d.initPointValue(true)
-	}
 	d.table = t.collection
 }
 
 func (c *directColumnarCache) initPlan(cSchema *query.ColumnarSchema, scanCols, projPos []int, pkIdx, pkPos int, desc bool) {
 	c.loaded, c.eligible, c.desc, c.allInt8NoNull = false, false, desc, false
+	c.pointTracked, c.pointReuse, c.pointPromote, c.pointGen = false, 0, 0, 0
 	c.gen, c.rows, c.pkIdx, c.pkPos = 0, 0, pkIdx, pkPos
 	c.scanCols, c.projPos, c.projOverride = scanCols, projPos, nil
 	if cap(c.cols) < len(scanCols) {
@@ -579,6 +598,15 @@ func searchInt64GT(vals []int64, target int64) int {
 	return idx
 }
 
+func (c *directColumnarCache) appendPointCached(dst []byte, target int64, oids []int32, formats []int16) ([]byte, int64, bool) {
+	pks := c.cols[c.pkPos].ints
+	idx := searchInt64GE(pks, target)
+	if idx >= len(pks) || pks[idx] != target {
+		return dst, 0, true
+	}
+	return c.encodeRows(dst, len(dst), idx, idx+1, false, oids, formats, pgDirectMaxDataRowBytes, true)
+}
+
 func (d *directRead) appendColumnarPoint(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) ([]byte, int64, bool) {
 	width := len(oids)
 	if width != len(d.cols) {
@@ -606,15 +634,160 @@ func (d *directRead) appendColumnarPoint(dst []byte, oids []int32, formats []int
 		}
 	}
 	cc := d.col
-	if !cc.ensure(d.table) {
+	curGen := d.table.Generation()
+	if cc.loaded && cc.gen == curGen && cc.eligible {
+		return cc.appendPointCached(dst, target, oids, formats)
+	}
+	if !cc.pointTracked || cc.pointGen != curGen {
+		cc.pointTracked = true
+		cc.pointGen = curGen
+		cc.pointReuse = 1
+		if cc.loaded && cc.gen != curGen {
+			cc.loaded = false
+			cc.eligible = false
+			cc.rows = 0
+		}
+		total := d.table.Len()
+		if total > directColumnarMaxCachedRows {
+			cc.pointPromote = 0
+		} else {
+			scaled := (total * uint64(len(cc.scanCols))) / 16
+			if scaled < directColumnarPointMinReuse {
+				scaled = directColumnarPointMinReuse
+			}
+			if scaled > math.MaxUint32 {
+				cc.pointPromote = 0
+			} else {
+				cc.pointPromote = uint32(scaled)
+			}
+		}
+	} else if cc.pointReuse < math.MaxUint32 {
+		cc.pointReuse++
+		if cc.pointPromote != 0 && cc.pointReuse == cc.pointPromote && !cc.loaded {
+			if cc.ensure(d.table) && cc.eligible {
+				cc.pointGen = cc.gen
+				return cc.appendPointCached(dst, target, oids, formats)
+			}
+		}
+	}
+	plan := cc.point
+	if plan == nil {
 		return dst, 0, false
 	}
-	pks := cc.cols[cc.pkPos].ints
-	idx := searchInt64GE(pks, target)
-	if idx >= len(pks) || pks[idx] != target {
-		return dst, 0, true
+	var keyBuf [16]byte
+	key := orderedkey.AppendInt64Ascending(keyBuf[:0], target)
+	status, err := plan.lookup(d.table, key)
+	if err != nil {
+		return dst, 0, false
 	}
-	return cc.encodeRows(dst, len(dst), idx, idx+1, false, oids, formats, pgDirectMaxDataRowBytes, true)
+	switch status {
+	case durable.PointAbsent:
+		return dst, 0, true
+	case durable.PointHit:
+		out, ok := appendColumnarBatchRowPGv3(dst, &plan.batch, plan.projPos, oids, formats)
+		if !ok {
+			return dst, 0, false
+		}
+		return out, 1, true
+	default:
+		return dst, 0, false
+	}
+}
+
+// appendColumnarBatchRowPGv3 encodes row 0 of a projected 1-row
+// columnbatch.Batch straight into PostgreSQL v3 DataRow ('D') bytes with 0
+// heap allocations when dst has sufficient capacity.
+func appendColumnarBatchRowPGv3(
+	dst []byte,
+	batch *columnbatch.Batch,
+	projPos []int,
+	oids []int32,
+	formats []int16,
+) ([]byte, bool) {
+	width := len(oids)
+	if batch == nil || batch.Rows == 0 || len(projPos) < width {
+		return dst, false
+	}
+	if width <= 8 && len(formats) <= 1 {
+		var fmtCode int16
+		if len(formats) == 1 {
+			fmtCode = formats[0]
+		}
+		start := len(dst)
+		perCol := 24
+		if fmtCode == 1 {
+			perCol = 12
+		}
+		need := 7 + width*perCol
+		if cap(dst)-start >= need {
+			buf := dst[:start+need]
+			buf[start] = 'D'
+			binary.BigEndian.PutUint16(buf[start+5:start+7], uint16(width))
+			pos := start + 7
+			for i := range width {
+				col := &batch.Cols[projPos[i]]
+				if col.Type == columnbatch.TypeInt64 && !col.IsNull(0) && oids[i] == pgDirectOIDInt8 {
+					if fmtCode == 0 {
+						pos = writeDirectInt64TextAt(buf, pos, col.I64[0])
+					} else {
+						buf[pos], buf[pos+1], buf[pos+2], buf[pos+3] = 0, 0, 0, 8
+						binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(col.I64[0]))
+						pos += 12
+					}
+					continue
+				}
+				out := buf[:pos]
+				for j := i; j < width; j++ {
+					var ok bool
+					out, ok = appendColumnarBatchCellPGv3(out, &batch.Cols[projPos[j]], oids[j], fmtCode)
+					if !ok {
+						return dst, false
+					}
+				}
+				if len(out)-start-1 > pgDirectMaxDataRowBytes {
+					return dst, false
+				}
+				return pgv3enc.FinishDataRow(out, start), true
+			}
+			binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(pos-start-1))
+			return buf[:pos], true
+		}
+	}
+	out, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range width {
+		var ok bool
+		out, ok = appendColumnarBatchCellPGv3(out, &batch.Cols[projPos[i]], oids[i], pgDirectFormatFor(formats, i))
+		if !ok {
+			return dst, false
+		}
+	}
+	if len(out)-start-1 > pgDirectMaxDataRowBytes {
+		return dst, false
+	}
+	return pgv3enc.FinishDataRow(out, start), true
+}
+
+func appendColumnarBatchCellPGv3(dst []byte, col *columnbatch.Column, oid int32, fmtCode int16) ([]byte, bool) {
+	if col.IsNull(0) {
+		return pgv3enc.AppendNull(dst), true
+	}
+	switch col.Type {
+	case columnbatch.TypeInt64:
+		if oid == pgDirectOIDFloat8 {
+			return appendPGDirectFloat64(dst, float64(col.I64[0]), oid, fmtCode)
+		}
+		return appendPGDirectInt64(dst, col.I64[0], oid, fmtCode)
+	case columnbatch.TypeDecimal:
+		return appendPGDirectDecimal(dst, col.I64[0], col.Scale, oid, fmtCode)
+	case columnbatch.TypeFloat64:
+		return appendPGDirectFloat64(dst, col.F64[0], oid, fmtCode)
+	case columnbatch.TypeBool:
+		return appendPGDirectBool(dst, col.Bool(0), oid, fmtCode)
+	case columnbatch.TypeBytes:
+		return appendPGDirectText(dst, col.Bytes(0), oid, fmtCode)
+	default:
+		return dst, false
+	}
 }
 
 func (d *directRead) appendColumnarRange(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) ([]byte, int64, bool) {

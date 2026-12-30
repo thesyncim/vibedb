@@ -33,6 +33,16 @@ type PointFieldValue = storeio.CompactPointValue
 // across repeated ProjectPointFields calls.
 type PointFieldScratch = storeio.CompactPointScratch
 
+// PointStatus classifies the authoritative outcome of a fast-path point lookup.
+type PointStatus uint8
+
+const (
+	PointHit PointStatus = iota
+	PointAbsent
+	PointUnsupported
+	PointError
+)
+
 // ProjectPointFields looks up keyBytes and decodes ONLY whereKey and projKeys
 // directly from the compact primary leaf's column streams without rendering
 // untouched columns to JSON. Returns supported=false on any condition that
@@ -45,11 +55,34 @@ func (c *Table) ProjectPointFields(
 	dst []PointFieldValue,
 	sc *PointFieldScratch,
 ) (whereVal PointFieldValue, found, supported bool, err error) {
+	whereVal, status, err := c.ProjectPointFieldsStatus(keyBytes, whereKey, projKeys, dst, sc)
+	switch status {
+	case PointHit:
+		return whereVal, true, true, nil
+	case PointAbsent:
+		return PointFieldValue{}, false, true, nil
+	case PointError:
+		return PointFieldValue{}, false, false, err
+	default:
+		return PointFieldValue{}, false, false, nil
+	}
+}
+
+// ProjectPointFieldsStatus is ProjectPointFields returning an explicit
+// four-state PointStatus so callers can short-circuit authoritative misses
+// without re-probing storage.
+func (c *Table) ProjectPointFieldsStatus(
+	keyBytes []byte,
+	whereKey string,
+	projKeys []string,
+	dst []PointFieldValue,
+	sc *PointFieldScratch,
+) (whereVal PointFieldValue, status PointStatus, err error) {
 	if c == nil {
-		return PointFieldValue{}, false, false, ErrClosed
+		return PointFieldValue{}, PointError, ErrClosed
 	}
 	if len(keyBytes) == 0 || len(keyBytes) > storeio.CommonPrimaryLeafMaxKeyBytes {
-		return PointFieldValue{}, false, true, nil
+		return PointFieldValue{}, PointAbsent, nil
 	}
 	var state *fileStoreState
 	var generation uint64
@@ -57,36 +90,36 @@ func (c *Table) ProjectPointFields(
 	if !c.packedLogicalCutEnabled() {
 		s, epoch, ok := c.enterPhysicalReadEpoch()
 		if !ok {
-			return PointFieldValue{}, false, false, nil
+			return PointFieldValue{}, PointUnsupported, nil
 		}
 		state, generation, exit = s, s.root.Generation, epoch.Exit
 	} else {
 		v, epoch, ok := c.enterPackedReadEpoch()
 		if !ok {
-			return PointFieldValue{}, false, false, nil
+			return PointFieldValue{}, PointUnsupported, nil
 		}
 		state, generation, exit = v.state, v.generation, epoch.Exit
 	}
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		exit()
-		return PointFieldValue{}, false, true, nil
+		return PointFieldValue{}, PointAbsent, nil
 	}
 	router := c.primaryRouter.Load()
 	if router == nil || router.Generation() != generation {
 		exit()
-		return PointFieldValue{}, false, false, nil
+		return PointFieldValue{}, PointUnsupported, nil
 	}
 	route, ok := router.Route(keyBytes)
 	if !ok {
 		exit()
-		return PointFieldValue{}, false, false, fmt.Errorf(
+		return PointFieldValue{}, PointError, fmt.Errorf(
 			"%w: resident primary route",
 			storeio.ErrSegmentedTabletRouterCorrupt,
 		)
 	}
 	if router.Generation() != generation || route.Ref.Generation > generation {
 		exit()
-		return PointFieldValue{}, false, false, nil
+		return PointFieldValue{}, PointUnsupported, nil
 	}
 	overlay := c.overlayAt(state.root.Generation)
 	if overlay != nil && overlay.count.Load() != 0 && overlay.directoryReady.Load() {
@@ -109,7 +142,10 @@ func (c *Table) ProjectPointFields(
 				true, sf, ko,
 			); ok {
 				exit()
-				return whereVal, found, true, nil
+				if found {
+					return whereVal, PointHit, nil
+				}
+				return PointFieldValue{}, PointAbsent, nil
 			}
 			value, disposition, recGen, keyOff, valOff, stampFolds, head, stampable, handled = v, d, rg, ko, vo, sf, idx1, true, true
 		} else if h := overlay.heads[route.Hash&(primaryUnifiedOverlayTable-1)].Load(); h != 0 {
@@ -118,7 +154,10 @@ func (c *Table) ProjectPointFields(
 				false, 0, 0,
 			); ok {
 				exit()
-				return whereVal, found, true, nil
+				if found {
+					return whereVal, PointHit, nil
+				}
+				return PointFieldValue{}, PointAbsent, nil
 			}
 			value, disposition, _, recGen, keyOff, valOff, stampFolds, stampable = overlay.lookupChainWithMetaHead(
 				h, route.Bucket, route.Hash, keyBytes, generation,
@@ -129,11 +168,11 @@ func (c *Table) ProjectPointFields(
 		if handled {
 			if disposition == primaryUnifiedOverlayDeleted {
 				exit()
-				return PointFieldValue{}, false, true, nil
+				return PointFieldValue{}, PointAbsent, nil
 			} else if disposition == primaryUnifiedOverlayValue {
 				if c.options.OpaqueValues || sc == nil || len(projKeys) > len(dst) || len(projKeys) > maxOverlayPointCols {
 					exit()
-					return PointFieldValue{}, false, false, nil
+					return PointFieldValue{}, PointUnsupported, nil
 				}
 				whereVal, whereFound, rawSpans, projOK := projectOverlayPointFieldsWithSpans(
 					value, valOff, whereKey, projKeys, dst, sc,
@@ -146,30 +185,30 @@ func (c *Table) ProjectPointFields(
 				}
 				exit()
 				if !projOK {
-					return PointFieldValue{}, false, false, nil
+					return PointFieldValue{}, PointUnsupported, nil
 				}
 				if !whereFound {
-					return PointFieldValue{}, false, true, nil
+					return PointFieldValue{}, PointAbsent, nil
 				}
-				return whereVal, true, true, nil
+				return whereVal, PointHit, nil
 			}
 		}
 	}
 	leafLease, err := router.AcquireLeaf(c.cache, route)
 	if err != nil {
 		exit()
-		return PointFieldValue{}, false, false, nil
+		return PointFieldValue{}, PointUnsupported, nil
 	}
 	if storeio.PrimaryLeafClassPayload(leafLease.Payload()) == storeio.CommonPrimaryLeafColumnar {
 		leafLease.Release()
 		exit()
-		return PointFieldValue{}, false, false, nil
+		return PointFieldValue{}, PointUnsupported, nil
 	}
 	stripe, ok := leafLease.CompactPrimaryStripe(state.root.StoreID, route.Bucket)
 	if !ok {
 		leafLease.Release()
 		exit()
-		return PointFieldValue{}, false, false, fmt.Errorf(
+		return PointFieldValue{}, PointError, fmt.Errorf(
 			"%w: compact primary leaf",
 			storeio.ErrCommonPrimaryLeafCorrupt,
 		)
@@ -178,23 +217,33 @@ func (c *Table) ProjectPointFields(
 	if !keyFound {
 		leafLease.Release()
 		exit()
-		return PointFieldValue{}, false, true, nil
+		return PointFieldValue{}, PointAbsent, nil
 	}
 	if _, overflow := stripe.OverflowRef(rank); overflow {
 		leafLease.Release()
 		exit()
-		return PointFieldValue{}, false, false, nil
+		return PointFieldValue{}, PointUnsupported, nil
 	}
-	whereVal, whereFound, projOK := stripe.ProjectPointFields(rank, whereKey, projKeys, dst, sc)
+	hdr := leafLease.Header()
+	leafKey := storeio.CompactPointLeafKey{
+		StoreID:    hdr.StoreID,
+		Generation: hdr.Generation,
+		LogicalID:  hdr.LogicalID,
+		Bucket:     route.Bucket,
+		Offset:     route.Ref.Offset,
+		PageSize:   hdr.PageSize,
+		PayloadLen: hdr.PayloadLength,
+	}
+	whereVal, whereFound, projOK := stripe.ProjectPointFieldsWithPage(rank, leafKey, whereKey, projKeys, dst, sc)
 	leafLease.Release()
 	exit()
 	if !projOK {
-		return PointFieldValue{}, false, false, nil
+		return PointFieldValue{}, PointUnsupported, nil
 	}
 	if !whereFound {
-		return PointFieldValue{}, false, true, nil
+		return PointFieldValue{}, PointAbsent, nil
 	}
-	return whereVal, true, true, nil
+	return whereVal, PointHit, nil
 }
 
 const maxOverlayPointCols = 64

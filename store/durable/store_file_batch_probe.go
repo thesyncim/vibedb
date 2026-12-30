@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
@@ -26,13 +27,66 @@ type BatchProbeScratch struct {
 	project storeio.MaskProjectScratch
 	ranks   []int
 	keyOf   []int
+
+	// Cached columnar leaf view and overflow blocks held while the leaf stays pinned.
+	hasLease          bool
+	colView           storeio.ColumnarPrimaryLeafView
+	colEmpty          bool
+	colRows           int
+	colHasKeysOv      bool
+	colHasStripeOv    bool
+	colFirstKey       []byte
+	colLastKey        []byte
+	colKHead          storeio.PageRef
+	colKTotal         uint32
+	colSHead          storeio.PageRef
+	colSTotal         uint32
+	colInlineStripe   []byte
+	colInlineBuf      *[]byte
+	colKeyOv          columnarOverflowBuf
+	colKeyOvLoaded    bool
+	colStripeOv       columnarOverflowBuf
+	colStripeOvLoaded bool
+	colWideScratch    columnbatch.CompressedOpScratch
 }
 
 func (sc *BatchProbeScratch) releaseLease() {
-	if sc != nil && sc.pinned {
+	if sc == nil {
+		return
+	}
+	if sc.colKeyOvLoaded {
+		sc.colKeyOv.release()
+		sc.colKeyOv = columnarOverflowBuf{}
+		sc.colKeyOvLoaded = false
+	}
+	if sc.colStripeOvLoaded {
+		sc.colStripeOv.release()
+		sc.colStripeOv = columnarOverflowBuf{}
+		sc.colStripeOvLoaded = false
+	}
+	if sc.colInlineBuf != nil {
+		columnarInlineStripePool.Put(sc.colInlineBuf)
+		sc.colInlineBuf = nil
+	}
+	sc.colInlineStripe = nil
+	if sc.hasLease {
 		sc.lease.Release()
 		sc.lease = storeio.PageLease{}
+		sc.hasLease = false
+	}
+	if sc.pinned {
 		sc.stripe = storeio.CompactPrimaryStripeView{}
+		sc.colView = storeio.ColumnarPrimaryLeafView{}
+		sc.colEmpty = false
+		sc.colRows = 0
+		sc.colHasKeysOv = false
+		sc.colHasStripeOv = false
+		sc.colFirstKey = sc.colFirstKey[:0]
+		sc.colLastKey = sc.colLastKey[:0]
+		sc.colKHead = storeio.PageRef{}
+		sc.colKTotal = 0
+		sc.colSHead = storeio.PageRef{}
+		sc.colSTotal = 0
 		sc.route = storeio.ResidentPrimaryRoute{}
 		sc.pinned = false
 		sc.isCol = false
@@ -144,6 +198,7 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 	}
 	bs.LeafAcquires++
 	sc.lease = lease
+	sc.hasLease = true
 	sc.route = route
 	sc.pinned = true
 	sc.lower = append(sc.lower[:0], key...)
@@ -155,7 +210,37 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 		sc.hasUp = false
 	}
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
+		cv, empty, admitErr := admitColumnarPrimaryLeaf(lease.Header(), lease.Payload(), bs.storeID, route.Bucket)
+		if admitErr != nil {
+			sc.releaseLease()
+			return false, admitErr
+		}
 		sc.isCol = true
+		sc.colView = cv
+		sc.colEmpty = empty
+		sc.colRows = cv.Len()
+		sc.colHasKeysOv = cv.HasKeysOverflow()
+		sc.colHasStripeOv = cv.HasStripeOverflow()
+		sc.colFirstKey = sc.colFirstKey[:0]
+		sc.colLastKey = sc.colLastKey[:0]
+		sc.colKHead = storeio.PageRef{}
+		sc.colKTotal = 0
+		sc.colSHead = storeio.PageRef{}
+		sc.colSTotal = 0
+		if sc.colHasKeysOv {
+			sc.colKHead = cv.KeyOverflowHead()
+			sc.colKTotal = cv.KeyBlockTotalBytes()
+			if fk, ok := cv.FirstKey(); ok {
+				sc.colFirstKey = append(sc.colFirstKey[:0], fk...)
+			}
+			if lk, ok := cv.ExtLastKey(); ok {
+				sc.colLastKey = append(sc.colLastKey[:0], lk...)
+			}
+		}
+		if sc.colHasStripeOv {
+			sc.colSHead = cv.StripeOverflowHead()
+			sc.colSTotal = cv.StripeTotalBytes()
+		}
 		sc.stripe = storeio.CompactPrimaryStripeView{}
 		return true, nil
 	}
@@ -211,6 +296,9 @@ func (bs *BatchProbeSession) ProbeRaw(key, dst []byte) ([]byte, bool, error) {
 	}
 	sc := bs.sc
 	if sc.isCol {
+		if !sc.hasLease {
+			return bs.snap.AppendRaw(dst, key)
+		}
 		return bs.snap.collection.appendColumnarLeafValue(
 			dst, &sc.lease, bs.storeID, sc.route.Bucket, key, nil,
 		)
@@ -286,11 +374,152 @@ func (bs *BatchProbeSession) ProbeProjected(
 	if len(projKeys) == 0 {
 		return true, true, nil
 	}
-	_, _, ok := sc.stripe.ProjectPointFields(rank, "", projKeys, dst, &sc.point)
+	hdr := sc.lease.Header()
+	leafKey := storeio.CompactPointLeafKey{
+		StoreID:    hdr.StoreID,
+		Generation: hdr.Generation,
+		LogicalID:  hdr.LogicalID,
+		Bucket:     sc.route.Bucket,
+		Offset:     sc.route.Ref.Offset,
+		PageSize:   hdr.PageSize,
+		PayloadLen: hdr.PayloadLength,
+	}
+	_, _, ok := sc.stripe.ProjectPointFieldsWithPage(rank, leafKey, "", projKeys, dst, &sc.point)
 	if !ok {
 		return false, false, nil
 	}
 	return true, true, nil
+}
+
+// ProbeColumnarInto looks up key in a pinned columnar ("VCSB") leaf, decoding
+// only cols into dst. Repeated keys landing in the same leaf reuse the pinned
+// lease, admitted leaf view, and any overflow key/stripe chains.
+func (bs *BatchProbeSession) ProbeColumnarInto(
+	key []byte,
+	cols []int,
+	dst *columnbatch.Batch,
+) (found bool, err error) {
+	if bs == nil || bs.snap == nil || bs.snap.collection == nil || bs.snap.state == nil {
+		return false, ErrClosed
+	}
+	if dst == nil {
+		return false, columnbatch.ErrInvalidBatch
+	}
+	if len(key) == 0 || len(key) > bs.snap.collection.options.MaxKeyBytes {
+		return false, nil
+	}
+	if bs.overlay().hasPending() {
+		return bs.snap.GetColumnarInto(key, cols, dst)
+	}
+	routed, err := bs.ensureLeaf(key)
+	if err != nil {
+		return false, err
+	}
+	if !routed {
+		return bs.snap.GetColumnarInto(key, cols, dst)
+	}
+	sc := bs.sc
+	if !sc.isCol {
+		if sc.stripe.Len() == 0 {
+			return false, nil
+		}
+		return false, ErrColumnarLeafMismatch
+	}
+	if sc.colEmpty {
+		return false, nil
+	}
+	rows := sc.colRows
+	hasKeysOv := sc.colHasKeysOv
+	hasStripeOv := sc.colHasStripeOv
+	var rowIdx int
+	if !hasKeysOv {
+		rowIdx, found = sc.colView.FindKey(key)
+		if !found {
+			return false, nil
+		}
+	} else {
+		if len(sc.colFirstKey) > 0 && bytes.Compare(key, sc.colFirstKey) < 0 {
+			return false, nil
+		}
+		if len(sc.colLastKey) > 0 && bytes.Compare(key, sc.colLastKey) > 0 {
+			return false, nil
+		}
+		// Release the leaf PageLease BEFORE calling readColumnarOverflowBuf so
+		// we never hold a pinned page frame across overflow page acquisitions.
+		if sc.hasLease {
+			if !hasStripeOv {
+				src := sc.colView.InlineStripe()
+				buf := columnarInlineStripePool.Get(len(src))
+				copied := append((*buf)[:0], src...)
+				*buf = copied
+				sc.colInlineBuf = buf
+				sc.colInlineStripe = copied
+			}
+			sc.lease.Release()
+			sc.lease = storeio.PageLease{}
+			sc.hasLease = false
+			sc.colView = storeio.ColumnarPrimaryLeafView{}
+		}
+		if !sc.colKeyOvLoaded {
+			ov, ovErr := bs.snap.collection.readColumnarOverflowBuf(sc.colKHead, sc.colKTotal, bs.snap.state)
+			if ovErr != nil {
+				return false, ovErr
+			}
+			sc.colKeyOv = ov
+			sc.colKeyOvLoaded = true
+		}
+		var ok bool
+		rowIdx, found, ok = storeio.FindKeyInKeyBlock(sc.colKeyOv.data, rows, key)
+		if !ok {
+			return false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if !found {
+			return false, nil
+		}
+	}
+	if len(cols) == 0 && cols != nil {
+		dst.Reset()
+		dst.Rows = 1
+		return true, nil
+	}
+	if !hasStripeOv && !hasKeysOv && rows <= columnbatch.MaxBatchRows {
+		if err := sc.colView.DecodeRowProjectedInto(dst, rowIdx, cols); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	var stripe []byte
+	if hasStripeOv {
+		if sc.hasLease {
+			sc.lease.Release()
+			sc.lease = storeio.PageLease{}
+			sc.hasLease = false
+			sc.colView = storeio.ColumnarPrimaryLeafView{}
+		}
+		if !sc.colStripeOvLoaded {
+			ov, ovErr := bs.snap.collection.readColumnarOverflowBuf(sc.colSHead, sc.colSTotal, bs.snap.state)
+			if ovErr != nil {
+				return false, ovErr
+			}
+			sc.colStripeOv = ov
+			sc.colStripeOvLoaded = true
+		}
+		stripe = sc.colStripeOv.data
+	} else if sc.hasLease {
+		stripe = sc.colView.InlineStripe()
+	} else {
+		stripe = sc.colInlineStripe
+	}
+	if rows <= columnbatch.MaxBatchRows {
+		if err := columnbatch.DecodeRowProjectedInto(dst, stripe, rowIdx, cols); err != nil {
+			return false, err
+		}
+	} else {
+		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, rowIdx, 1, cols, &sc.colWideScratch); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // ProbeProjectedMany is ProbeProjected for many keys: key i ends at ends[i] in

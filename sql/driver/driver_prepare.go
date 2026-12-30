@@ -279,6 +279,11 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		}
 		s.timestampCols = tsCols
 	}
+	s.directIdleEligible = !s.mutationCTE && s.mutation == nil && !s.explain &&
+		!s.referencesGraph && !s.tempOp && !s.hasTempDep && s.portal == nil &&
+		s.views == nil && s.tree != nil && s.tree.Kind == sqlast.KindSelect &&
+		s.tree.Select != nil && len(s.tree.Select.From) == 1 &&
+		s.tree.Select.From[0].Kind == sqlast.RelationTable
 	return s, nil
 }
 

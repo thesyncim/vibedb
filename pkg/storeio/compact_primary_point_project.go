@@ -34,6 +34,29 @@ type CompactPointValue struct {
 
 const maxCompactPointCols = 64
 const maxPointCachedShapes = 4
+const maxCompactPointStreamHints = 16
+
+// CompactPointLeafKey uniquely identifies one immutable durable primary leaf
+// page version without retaining any raw pointer into page memory.
+type CompactPointLeafKey struct {
+	StoreID    [16]byte
+	Generation uint64
+	LogicalID  uint64
+	Bucket     BucketID
+	Offset     uint64
+	PageSize   uint32
+	PayloadLen uint32
+}
+
+type compactPointStreamHint struct {
+	off       uint32
+	total     uint32
+	dictCount uint32
+	dirEnd    uint32
+	dataStart uint32
+	hole      int8
+	dst       int8
+}
 
 // CompactPointScratch caches the parsed top-level field-to-hole mapping for the
 // last single-shape compact leaf template and owns reusable decode buffers so
@@ -54,17 +77,22 @@ type CompactPointScratch struct {
 	// Cached strictly-ascending alphabet lookup table (0xff = byte absent)
 	// for compactStreamAlphabet keys; packed here with the 1-byte flags to
 	// avoid a second 7-byte alignment hole.
-	lastAlphaValid  bool
-	holeCount       int
-	lastAlphaLen    int
-	lastNeededMask  uint64
-	lastTemplate    []byte
-	lastWhereKey    string
-	lastProjKeys    [maxCompactPointCols]string
-	lastTemplateBuf [64]byte
-	lastProjHoles   [maxCompactPointCols]int8
-	lastHoleDst     [maxCompactPointCols]int8
-	lastProjFirst   [maxCompactPointCols]int8
+	lastAlphaValid      bool
+	lastLeafValid       bool
+	lastLeafHintCount   uint8
+	holeCount           int
+	lastAlphaLen        int
+	lastLeafStreamBytes uint32
+	lastNeededMask      uint64
+	lastTemplate        []byte
+	lastWhereKey        string
+	lastLeafKey         CompactPointLeafKey
+	lastLeafHints       [maxCompactPointStreamHints]compactPointStreamHint
+	lastProjKeys        [maxCompactPointCols]string
+	lastTemplateBuf     [64]byte
+	lastProjHoles       [maxCompactPointCols]int8
+	lastHoleDst         [maxCompactPointCols]int8
+	lastProjFirst       [maxCompactPointCols]int8
 
 	keyArena []byte
 	holeKeys [maxCompactPointCols]struct {
@@ -102,6 +130,7 @@ func (sc *CompactPointScratch) ensureTemplateRaw(rawTemplate []byte, holes int) 
 	}
 	sc.lastValid = false
 	sc.lastProjValid = false
+	sc.lastLeafValid = false
 	sc.lastTemplateInline = 0
 	endsBytes := (holes + 1) * 4
 	if holes <= 0 || holes > maxCompactPointCols || len(rawTemplate) < 8+endsBytes {
@@ -194,6 +223,32 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 	dst []CompactPointValue,
 	sc *CompactPointScratch,
 ) (whereVal CompactPointValue, whereFound, supported bool) {
+	return v.projectPointFields(rank, CompactPointLeafKey{}, false, whereKey, projKeys, dst, sc)
+}
+
+// ProjectPointFieldsWithPage is ProjectPointFields with an immutable page
+// identity key enabling last-leaf stream-offset hints without retaining raw
+// page pointers.
+func (v *CompactPrimaryStripeView) ProjectPointFieldsWithPage(
+	rank int,
+	leafKey CompactPointLeafKey,
+	whereKey string,
+	projKeys []string,
+	dst []CompactPointValue,
+	sc *CompactPointScratch,
+) (whereVal CompactPointValue, whereFound, supported bool) {
+	return v.projectPointFields(rank, leafKey, true, whereKey, projKeys, dst, sc)
+}
+
+func (v *CompactPrimaryStripeView) projectPointFields(
+	rank int,
+	leafKey CompactPointLeafKey,
+	hasLeafKey bool,
+	whereKey string,
+	projKeys []string,
+	dst []CompactPointValue,
+	sc *CompactPointScratch,
+) (whereVal CompactPointValue, whereFound, supported bool) {
 	if v == nil || sc == nil || v.shapeCount <= 0 ||
 		rank < 0 || rank >= v.rows || v.IsOverflow(rank) ||
 		len(projKeys) > len(dst) || len(projKeys) > maxCompactPointCols {
@@ -280,6 +335,7 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 		sc.lastHasDupProj = hasDupProj
 		sc.lastHasMissProj = hasMissProj
 		sc.lastProjValid = true
+		sc.lastLeafValid = false
 	}
 
 	whereHole := int(sc.lastWhereHole)
@@ -293,32 +349,88 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 	// Isolate VCC1 ref array in a separate noinline frame so non-VCC1 point
 	// reads never allocate or zero [vccMaxRefHoles]compactStreamView on stack.
 	if v.hasVCC1() {
+		sc.lastLeafValid = false
 		return v.projectPointFieldsSingleShapeVCC1(rank, whereHole, maxHole, neededMask, projKeys, dst, entryStreamRaw, sc)
 	}
 
 	sc.valueBuf = sc.valueBuf[:0]
-	streamRaw := entryStreamRaw
-	mask := neededMask
-	for h := 0; h <= maxHole; h++ {
-		dictCount, dirEnd, dataStart, total := compactStreamBounds(streamRaw)
-		if total == 0 {
-			return CompactPointValue{}, false, false
-		}
-		if mask&1 != 0 {
-			t := sc.lastHoleDst[h]
+	if hasLeafKey && sc.lastLeafValid && sc.lastLeafKey == leafKey && sc.lastLeafStreamBytes == uint32(len(entryStreamRaw)) {
+		hintCount := int(sc.lastLeafHintCount)
+		streamLen := uint32(len(entryStreamRaw))
+		for i := 0; i < hintCount; i++ {
+			hm := &sc.lastLeafHints[i]
+			end := hm.off + hm.total
+			if end < hm.off || end > streamLen || hm.total == 0 {
+				sc.lastLeafValid = false
+				return CompactPointValue{}, false, false
+			}
+			t := hm.dst
 			target := &whereVal
 			if t >= 0 {
 				target = &dst[t]
 			}
-			if !decodeCompactPointStreamRawInto(streamRaw[:total], dictCount, dirEnd, dataStart, rank, v.dict, sc, target) {
+			if !decodeCompactPointStreamRawInto(entryStreamRaw[hm.off:end], int(hm.dictCount), int(hm.dirEnd), int(hm.dataStart), rank, v.dict, sc, target) {
+				sc.lastLeafValid = false
 				return CompactPointValue{}, false, false
 			}
-			if h == whereHole && t >= 0 {
+			if int(hm.hole) == whereHole && t >= 0 {
 				whereVal = dst[t]
 			}
 		}
-		mask >>= 1
-		streamRaw = streamRaw[total:]
+	} else {
+		streamRaw := entryStreamRaw
+		mask := neededMask
+		var off uint32
+		hintCount := 0
+		recordHints := hasLeafKey && uint64(len(entryStreamRaw)) <= uint64(^uint32(0))
+		for h := 0; h <= maxHole; h++ {
+			dictCount, dirEnd, dataStart, total := compactStreamBounds(streamRaw)
+			if total == 0 {
+				sc.lastLeafValid = false
+				return CompactPointValue{}, false, false
+			}
+			if mask&1 != 0 {
+				t := sc.lastHoleDst[h]
+				target := &whereVal
+				if t >= 0 {
+					target = &dst[t]
+				}
+				if !decodeCompactPointStreamRawInto(streamRaw[:total], dictCount, dirEnd, dataStart, rank, v.dict, sc, target) {
+					sc.lastLeafValid = false
+					return CompactPointValue{}, false, false
+				}
+				if h == whereHole && t >= 0 {
+					whereVal = dst[t]
+				}
+				if recordHints {
+					if hintCount < maxCompactPointStreamHints {
+						sc.lastLeafHints[hintCount] = compactPointStreamHint{
+							off:       off,
+							total:     uint32(total),
+							dictCount: uint32(dictCount),
+							dirEnd:    uint32(dirEnd),
+							dataStart: uint32(dataStart),
+							hole:      int8(h),
+							dst:       t,
+						}
+						hintCount++
+					} else {
+						recordHints = false
+					}
+				}
+			}
+			mask >>= 1
+			off += uint32(total)
+			streamRaw = streamRaw[total:]
+		}
+		if recordHints {
+			sc.lastLeafKey = leafKey
+			sc.lastLeafStreamBytes = uint32(len(entryStreamRaw))
+			sc.lastLeafHintCount = uint8(hintCount)
+			sc.lastLeafValid = true
+		} else {
+			sc.lastLeafValid = false
+		}
 	}
 
 	if sc.lastHasDupProj {

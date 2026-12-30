@@ -1,9 +1,12 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
 
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -108,6 +111,58 @@ func (a *fileAccess) Exists(ctx context.Context, keys [][]byte, found []bool) er
 		return nil
 	}
 	cancellable, columnar := contextCanCancel(ctx), a.table.isColumnar()
+	c := a.c
+	if len(keys) > 1 && !collection.SnapshotLagExceeded() {
+		var order []int
+		var stackOrder [64]int
+		if len(keys) <= len(stackOrder) {
+			order = stackOrder[:len(keys)]
+		} else {
+			if cap(c.pointKeyOrder) < len(keys) {
+				c.pointKeyOrder = make([]int, len(keys))
+			}
+			order = c.pointKeyOrder[:len(keys)]
+		}
+		for i := range keys {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(i, j int) int {
+			return bytes.Compare(keys[i], keys[j])
+		})
+		if err := collection.SnapshotLatestInto(&c.insertSnapshot); err != nil {
+			return err
+		}
+		defer c.insertSnapshot.Close()
+		bs := c.insertSnapshot.BeginBatchProbe(&c.batchProbe)
+		defer bs.End()
+		var colBatch *columnbatch.Batch
+		if columnar {
+			colBatch = columnbatch.GetBatch()
+			defer columnbatch.PutBatch(colBatch)
+		}
+		var emptyCols = []int{}
+		for _, idx := range order {
+			if cancellable {
+				if err := contextCheckpoint(ctx); err != nil {
+					return err
+				}
+			}
+			var err error
+			if columnar {
+				found[idx], err = bs.ProbeColumnarInto(keys[idx], emptyCols, colBatch)
+			} else {
+				var projected bool
+				found[idx], projected, err = bs.ProbeProjected(keys[idx], nil, nil)
+				if err == nil && !projected {
+					found[idx], err = c.insertSnapshot.ContainsKey(keys[idx])
+				}
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for i, key := range keys {
 		if cancellable {
 			if err := contextCheckpoint(ctx); err != nil {

@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 
-	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
@@ -72,16 +71,10 @@ func (p *Prepared) checkDirectDurableIdleSelect(
 	ctx context.Context, colOIDs []int32, formats []int16, nArgs int, positional bool,
 ) (anyFallible, ok bool, err error) {
 	s, c := p.statement, p.session.conn
-	if c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
-		c.pointExecution() != nil || s.mutationCTE || s.mutation != nil ||
-		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
-		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+	if !s.directIdleEligible || c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointExecution() != nil || s.outputProcedure() != nil ||
 		c.exec.Options.Graph != nil ||
 		(c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
-		return false, false, nil
-	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
-		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
 		return false, false, nil
 	}
 	if anyFallible, ok = validatePGDirectWireShape(colOIDs, formats); !ok {

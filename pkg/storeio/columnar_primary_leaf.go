@@ -1,6 +1,8 @@
 package storeio
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 
 	"github.com/thesyncim/vibecodec/columnarleaf"
@@ -8,7 +10,8 @@ import (
 )
 
 const (
-	columnarPrimaryMagic = "VCSB"
+	columnarPrimaryMagic       = "VCSB"
+	columnarKeyRestartInterval = 16
 
 	ColumnarPrimaryLeafVersion               = columnarleaf.ColumnarPrimaryLeafVersion
 	ColumnarPrimaryLeafMaxRows               = columnarleaf.ColumnarPrimaryLeafMaxRows
@@ -216,6 +219,130 @@ func AdmittedCachedColumnarPrimaryLeaf(
 
 func DecodeKeyBlockInto(data []byte, rows int, dst [][]byte, arena []byte) ([][]byte, []byte, bool) {
 	return columnarleaf.DecodeKeyBlockInto(data, rows, dst, arena)
+}
+
+func readColumnarRestartHead(data []byte, block, tableBytes int) (head []byte, off, nextCursor int, ok bool) {
+	pos := block * 4
+	offU := binary.LittleEndian.Uint32(data[pos : pos+4])
+	if offU < uint32(tableBytes) || uint64(offU) >= uint64(len(data)) {
+		return nil, 0, 0, false
+	}
+	off = int(offU)
+	if block == 0 && off != tableBytes {
+		return nil, 0, 0, false
+	}
+	klen, n := binary.Uvarint(data[off:])
+	if n <= 0 || klen == 0 || klen > CommonPrimaryLeafMaxKeyBytes || uint64(len(data)-off-n) < klen {
+		return nil, 0, 0, false
+	}
+	start := off + n
+	end := start + int(klen)
+	return data[start:end], off, end, true
+}
+
+// FindKeyInKeyBlock searches a standalone front-coded VCSB keyBlock (such as
+// one gathered from a wide leaf's key overflow chain) directly using its 16-row
+// restart anchors with 0 heap allocations. Returns (rowIdx, found, ok) where
+// ok == false indicates a corrupt/malformed keyBlock.
+func FindKeyInKeyBlock(data []byte, rows int, key []byte) (rowIdx int, found bool, ok bool) {
+	if rows == 0 {
+		return 0, false, len(data) == 0
+	}
+	if rows < 0 || rows > ColumnarWideLeafMaxRows {
+		return 0, false, false
+	}
+	numBlocks := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
+	tableBytes := numBlocks * 4
+	if tableBytes > len(data) {
+		return 0, false, false
+	}
+	if _, _, _, headOK := readColumnarRestartHead(data, 0, tableBytes); !headOK {
+		return 0, false, false
+	}
+	if len(key) == 0 {
+		return 0, false, true
+	}
+	lo, hi := 0, numBlocks
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		head, _, _, headOK := readColumnarRestartHead(data, mid, tableBytes)
+		if !headOK {
+			return 0, false, false
+		}
+		c := bytes.Compare(head, key)
+		if c == 0 {
+			return mid * columnarKeyRestartInterval, true, true
+		}
+		if c < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0, false, true
+	}
+	block := lo - 1
+	rowStart := block * columnarKeyRestartInterval
+	rowEnd := min(rowStart+columnarKeyRestartInterval, rows)
+	head, blockOff, cursor, headOK := readColumnarRestartHead(data, block, tableBytes)
+	if !headOK {
+		return 0, false, false
+	}
+	blockEnd := len(data)
+	if block+1 < numBlocks {
+		nextOffU := binary.LittleEndian.Uint32(data[(block+1)*4 : (block+1)*4+4])
+		if uint64(nextOffU) <= uint64(blockOff) || uint64(nextOffU) > uint64(len(data)) {
+			return 0, false, false
+		}
+		blockEnd = int(nextOffU)
+	}
+	if cursor > blockEnd {
+		return 0, false, false
+	}
+	if rowStart+1 >= rowEnd {
+		return 0, false, cursor == blockEnd
+	}
+	blockData := data[:blockEnd]
+	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
+	candidate := append(scratch[:0], head...)
+	for row := rowStart + 1; row < rowEnd; row++ {
+		if cursor >= blockEnd {
+			return 0, false, false
+		}
+		tag := blockData[cursor]
+		cursor++
+		var shared, suffixLen int
+		if tag != 0xff {
+			shared = int(tag >> 4)
+			suffixLen = int(tag & 0x0f)
+		} else {
+			s, sn := binary.Uvarint(blockData[cursor:])
+			if sn <= 0 || s > CommonPrimaryLeafMaxKeyBytes {
+				return 0, false, false
+			}
+			cursor += sn
+			l, ln := binary.Uvarint(blockData[cursor:])
+			if ln <= 0 || l > CommonPrimaryLeafMaxKeyBytes {
+				return 0, false, false
+			}
+			cursor += ln
+			shared, suffixLen = int(s), int(l)
+		}
+		if shared > len(candidate) || suffixLen > blockEnd-cursor || shared+suffixLen == 0 || shared+suffixLen > CommonPrimaryLeafMaxKeyBytes {
+			return 0, false, false
+		}
+		candidate = append(candidate[:shared], blockData[cursor:cursor+suffixLen]...)
+		cursor += suffixLen
+		c := bytes.Compare(candidate, key)
+		if c == 0 {
+			return row, true, true
+		}
+		if c > 0 {
+			return 0, false, true
+		}
+	}
+	return 0, false, cursor == blockEnd
 }
 
 func RestampColumnarPrimaryLeafPage(dst, src []byte, generation uint64, bucket BucketID) error {

@@ -45,6 +45,7 @@ type stmt struct {
 	pointPath      string
 	rowKeys        rowKeys
 	pointProjSc    *durable.PointFieldScratch
+	fastPoint      *fastPointPlan
 	direct         *directRead
 	directColScan  *directColumnarScan
 	fastUpd        *fastIntUpdatePlan
@@ -108,6 +109,7 @@ type stmt struct {
 	analyze               bool
 	closed                bool
 	primaryRangePathOwned bool
+	directIdleEligible    bool
 }
 
 var (
