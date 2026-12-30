@@ -167,6 +167,11 @@ func collectVCSBWhereSlots(w *compiledPredicate, valToBatch []int, slots []int, 
 	switch w.kind {
 	case predCmp, predIn, predIsNull:
 		return add(w.col)
+	case predLike:
+		if _, ok := likePurePrefix(w.pattern, w.insensitive); ok {
+			return add(w.col)
+		}
+		return false
 	case predCmpPath:
 		return add(w.col) && add(w.slot)
 	case predNot:
@@ -203,6 +208,7 @@ type vcsbExprBuilder struct {
 	valToBatch    []int
 	slots         []int
 	types         []columnbatch.ColType
+	strColSlot    []int8
 	nodes         []exprjit.Node
 	colNodeIdx    [exprjit.MaxCols]int32
 	rawColNodeIdx [4]int32
@@ -210,11 +216,22 @@ type vcsbExprBuilder struct {
 	comp          *compressedColMeta
 	nI64P         int
 	nF64P         int
+	nStrTgt       int
 	nCols         int
+	usesStrView   bool
+}
+
+func (b *vcsbExprBuilder) setStrViewSlots(slots []int8) {
+	b.strColSlot = slots
 }
 
 func (b *vcsbExprBuilder) push(n exprjit.Node) (int32, bool) {
-	if len(b.nodes) >= exprjit.MaxOps {
+	limit := exprjit.MaxOps
+	if b.usesStrView {
+		// Composable OpStrView16Cmp reserves spill slots MaxOps-3..MaxOps-1.
+		limit = exprjit.MaxOps - 3
+	}
+	if len(b.nodes) >= limit {
 		return -1, false
 	}
 	b.nodes = append(b.nodes, n)
@@ -372,6 +389,29 @@ func (b *vcsbExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 	return b.push(exprjit.Binary(jOp, cn, pn))
 }
 
+func (b *vcsbExprBuilder) lowerStrViewCmp(vp int, op exprjit.StrView16Op, target []byte) (int32, bool) {
+	if b.strColSlot == nil || vp < 0 || vp >= len(b.valToBatch) {
+		return -1, false
+	}
+	idx := slices.Index(b.slots[:b.nCols], b.valToBatch[vp])
+	if idx < 0 || idx >= len(b.strColSlot) || b.types[idx] != columnbatch.TypeBytes {
+		return -1, false
+	}
+	strSlot := b.strColSlot[idx]
+	if strSlot < 0 || int(strSlot) >= exprjit.MaxStrViewCols || b.nStrTgt >= exprjit.MaxStrViewCols {
+		return -1, false
+	}
+	// Reserve tail spill slots MaxOps-3..MaxOps-1 before emitting OpStrView16Cmp.
+	if len(b.nodes) >= exprjit.MaxOps-3 {
+		return -1, false
+	}
+	tgtSlot := b.nStrTgt
+	b.nStrTgt++
+	b.in.StrViewTargets[tgtSlot] = target
+	b.usesStrView = true
+	return b.push(exprjit.StrView16Cmp(uint8(strSlot), op, tgtSlot))
+}
+
 func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 	if w == nil || w.sem != semanticDefault {
 		return -1, false
@@ -381,7 +421,18 @@ func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 		if len(w.kids) != 0 {
 			return -1, false
 		}
+		if w.lit.kind == kindString {
+			if op, tgt, ok := strView16OpOf(w); ok {
+				return b.lowerStrViewCmp(w.col, op, tgt)
+			}
+			return -1, false
+		}
 		return b.lowerCmpLit(w.col, w.op, w.lit)
+	case predLike:
+		if op, tgt, ok := strView16OpOf(w); ok {
+			return b.lowerStrViewCmp(w.col, op, tgt)
+		}
+		return -1, false
 	case predCmpPath:
 		ln, lt, ok1 := b.colRef(w.col)
 		rn, rt, ok2 := b.colRef(w.slot)
@@ -544,16 +595,18 @@ func (p *plan) mergeVCSBAggResult(aggs []columnarAggState, hasVal bool, valType 
 }
 
 type vcsbJITScratch struct {
-	slots    [exprjit.MaxCols]int
-	types    [exprjit.MaxCols]columnbatch.ColType
-	nodesBuf [exprjit.MaxOps]exprjit.Node
-	in       exprjit.EvalInput
-	res      exprjit.EvalResult
+	slots      [exprjit.MaxCols]int
+	types      [exprjit.MaxCols]columnbatch.ColType
+	strColSlot [exprjit.MaxCols]int8
+	nodesBuf   [exprjit.MaxOps]exprjit.Node
+	in         exprjit.EvalInput
+	res        exprjit.EvalResult
 }
 
 var vcsbJITPool = memlife.NewPool(
 	func() *vcsbJITScratch { return &vcsbJITScratch{} },
 	func(s *vcsbJITScratch) bool {
+		clear(s.strColSlot[:])
 		s.in = exprjit.EvalInput{}
 		s.res = exprjit.EvalResult{}
 		return true
@@ -565,6 +618,7 @@ func (p *plan) evalVCSBFilterAgg(
 	nCols, valIdx int, hasVal, hasMinMax bool,
 ) (exprjit.EvalResult, bool) {
 	b := newVCSBExprBuilder(valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
+	b.setStrViewSlots(s.strColSlot[:nCols])
 	filtNode, ok := b.lower(p.where)
 	if !ok {
 		return exprjit.EvalResult{}, false
@@ -595,30 +649,57 @@ func (p *plan) evalVCSBFilterAgg(
 }
 
 func bindVCSBCachedCols(s *vcsbJITScratch, cols []*vcsbCachedCol) bool {
+	nStr := 0
 	for i, c := range cols {
-		if (c.colType != columnbatch.TypeInt64 && c.colType != columnbatch.TypeFloat64) || (c.colType == columnbatch.TypeFloat64 && c.hasNaN) {
-			return false
-		}
-		s.types[i] = c.colType
-		if c.colType == columnbatch.TypeFloat64 {
-			s.in.F64Cols[i] = c.f64
-		} else {
+		s.strColSlot[i] = -1
+		switch c.colType {
+		case columnbatch.TypeInt64:
+			s.types[i] = c.colType
 			s.in.Cols[i] = c.vals
-		}
-		if c.hasNulls {
-			s.in.ColNulls[i] = c.nulls
-		} else {
-			s.in.ColNoNullMask |= uint32(1) << uint(i)
+			if c.hasNulls {
+				s.in.ColNulls[i] = c.nulls
+			} else {
+				s.in.ColNoNullMask |= uint32(1) << uint(i)
+			}
+		case columnbatch.TypeFloat64:
+			if c.hasNaN {
+				return false
+			}
+			s.types[i] = c.colType
+			s.in.F64Cols[i] = c.f64
+			if c.hasNulls {
+				s.in.ColNulls[i] = c.nulls
+			} else {
+				s.in.ColNoNullMask |= uint32(1) << uint(i)
+			}
+		case columnbatch.TypeBytes:
+			if nStr >= exprjit.MaxStrViewCols {
+				return false
+			}
+			s.types[i] = c.colType
+			s.strColSlot[i] = int8(nStr)
+			s.in.StrViewCols[nStr] = c.strViews
+			s.in.StrViewArenas[nStr] = c.strArena
+			if c.hasNulls {
+				s.in.StrViewNulls[nStr] = c.nulls
+			}
+			nStr++
+		default:
+			return false
 		}
 	}
 	return true
 }
 
 func vcsbColRowCount(c *vcsbCachedCol, t columnbatch.ColType) int {
-	if t == columnbatch.TypeFloat64 {
+	switch t {
+	case columnbatch.TypeFloat64:
 		return len(c.f64)
+	case columnbatch.TypeBytes:
+		return len(c.strViews)
+	default:
+		return len(c.vals)
 	}
-	return len(c.vals)
 }
 
 func resolveVCSBPhysCols(slots []int, projCols []int, phys []int) bool {
@@ -649,6 +730,7 @@ func evalVCSBCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []
 		return 0, false
 	}
 	eb := newVCSBExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
+	eb.setStrViewSlots(s.strColSlot[:nf])
 	fn, ok := eb.lower(p.where)
 	if !ok {
 		return 0, false
@@ -661,6 +743,87 @@ func evalVCSBCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []
 		return 0, false
 	}
 	return int(s.res.Count), true
+}
+
+func evalVCSBCachedWhereIndicesLimited(
+	p *plan, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, rowCount, limit int,
+) (int, bool) {
+	if limit < 0 || rowCount <= 2048 {
+		return evalVCSBCachedWhereIndices(p, snapshot, projCols, sc, rowCount)
+	}
+	s := vcsbJITPool.Get()
+	defer vcsbJITPool.Put(s)
+	var fPhys [exprjit.MaxCols]int
+	var fCols [exprjit.MaxCols]*vcsbCachedCol
+	nf := 0
+	if !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nf) || !resolveVCSBPhysCols(s.slots[:nf], projCols, fPhys[:nf]) {
+		return 0, false
+	}
+	if _, _, hit := lookupVCSBCachedColsN(snapshot, fPhys[:nf], fCols[:nf]); !hit {
+		return 0, false
+	}
+	defer releaseVCSBCols(fCols[:nf])
+	if !bindVCSBCachedCols(s, fCols[:nf]) {
+		return 0, false
+	}
+	eb := newVCSBExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
+	eb.setStrViewSlots(s.strColSlot[:nf])
+	fn, ok := eb.lower(p.where)
+	if !ok {
+		return 0, false
+	}
+	prog := exprjit.Program{Nodes: eb.nodes, NumCols: nf, FilterNode: int(fn), ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+	jit := getVCSBInstantJIT()
+	sc.strSelIdx = growKeepCap(sc.strSelIdx, rowCount)
+	out := sc.strSelIdx[:rowCount]
+	total := 0
+	// Scan in 64-row-aligned chunks so selective queries stay zero-decode fast
+	// while non-selective bounded LIMIT queries exit early.
+	chunkCap := 2048
+	for off := 0; off < rowCount && total < limit; {
+		n := min(chunkCap, rowCount-off)
+		s.in.RowCount = n
+		wOff := off >> 6
+		wEnd := (off + n + 63) >> 6
+		for i := range nf {
+			c := fCols[i]
+			switch c.colType {
+			case columnbatch.TypeInt64:
+				s.in.Cols[i] = c.vals[off : off+n]
+				if c.hasNulls {
+					s.in.ColNulls[i] = c.nulls[wOff:wEnd]
+				}
+			case columnbatch.TypeFloat64:
+				s.in.F64Cols[i] = c.f64[off : off+n]
+				if c.hasNulls {
+					s.in.ColNulls[i] = c.nulls[wOff:wEnd]
+				}
+			case columnbatch.TypeBytes:
+				ss := s.strColSlot[i]
+				s.in.StrViewCols[ss] = c.strViews[off : off+n]
+				if c.hasNulls {
+					s.in.StrViewNulls[ss] = c.nulls[wOff:wEnd]
+				}
+			}
+		}
+		s.in.OutIndices = out[total : total+n]
+		s.res = exprjit.EvalResult{}
+		if err := jit.Eval(&prog, &s.in, &s.res); err != nil {
+			return 0, false
+		}
+		take := min(int(s.res.Count), limit-total)
+		if off != 0 {
+			for k := total; k < total+take; k++ {
+				out[k] += uint32(off)
+			}
+		}
+		total += take
+		off += n
+		if chunkCap < 16384 {
+			chunkCap *= 2
+		}
+	}
+	return total, true
 }
 
 func gatherVCSBStrAgg(vCol *vcsbCachedCol, idxs []uint32) (exprjit.EvalResult, bool) {
@@ -999,6 +1162,7 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 	}
 
 	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
+	b.setStrViewSlots(s.strColSlot[:nCols])
 	filtNode := -1
 	if p.where != nil {
 		fn, ok := b.lower(p.where)

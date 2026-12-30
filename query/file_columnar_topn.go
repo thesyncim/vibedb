@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"math"
 	"slices"
@@ -42,6 +43,9 @@ func (p *plan) runFileColumnarProjection(
 			e.Stats = stats
 			return true, nil
 		}
+	}
+	if handled, err := p.tryRunFileColumnarProjectionJIT(e, snapshot, projCols, sc, stats, limit); handled || err != nil {
+		return handled, err
 	}
 
 	scanErr := snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
@@ -518,24 +522,207 @@ func sortTopKWinners[T cmp.Ordered](idxs []int32, scores []T, desc bool) {
 	}
 }
 
+func appendStrView16Bytes(r *Result, v exprjit.StringView16, arena []byte) ([]byte, bool) {
+	if v.Len <= exprjit.StringView16MaxInline {
+		var buf [exprjit.StringView16MaxInline]byte
+		binary.BigEndian.PutUint32(buf[0:4], v.Prefix)
+		binary.BigEndian.PutUint64(buf[4:12], v.Tail)
+		return r.fileData.appendBytes(buf[:v.Len]), true
+	}
+	arenaLen := uint64(len(arena))
+	if v.Tail > arenaLen || uint64(v.Len) > arenaLen-v.Tail {
+		return nil, false
+	}
+	return r.fileData.appendBytes(arena[v.Tail : v.Tail+uint64(v.Len)]), true
+}
+
+func validateVCSBProjectedCols(p *plan, sc *fileColumnarScratch, cols []*vcsbCachedCol) bool {
+	for _, pc := range p.columns {
+		if pc.value < 0 || pc.value >= len(sc.valToBatch) {
+			return false
+		}
+		slot := sc.valToBatch[pc.value]
+		if slot < 0 {
+			continue
+		}
+		if slot >= len(cols) {
+			return false
+		}
+		switch cols[slot].colType {
+		case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBytes:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func gatherVCSBProjectedCells(p *plan, r *Result, sc *fileColumnarScratch, cols []*vcsbCachedCol, idxs []uint32) bool {
+	nOut := len(idxs)
+	for ci, pc := range p.columns {
+		slot := sc.valToBatch[pc.value]
+		cells := r.Columns[ci].Cells
+		if slot < 0 {
+			for rowOut := range nOut {
+				cells[rowOut] = nullCell()
+			}
+			continue
+		}
+		c := cols[slot]
+		for rowOut, wi := range idxs {
+			ri := int(wi)
+			if c.hasNulls && (c.nulls[ri>>6]&(1<<uint(ri&63))) != 0 {
+				cells[rowOut] = nullCell()
+				continue
+			}
+			switch c.colType {
+			case columnbatch.TypeInt64:
+				cells[rowOut] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.vals[ri])}
+			case columnbatch.TypeFloat64:
+				cells[rowOut] = Cell{kind: TypeNumber, word: math.Float64bits(c.f64[ri])}
+			case columnbatch.TypeBytes:
+				copied, okB := appendStrView16Bytes(r, c.strViews[ri], c.strArena)
+				if !okB {
+					return false
+				}
+				cells[rowOut] = Cell{kind: TypeString, text: byteview.String(copied)}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *plan) tryRunFileColumnarProjectionJIT(
+	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats, limit int,
+) (bool, error) {
+	if p.where == nil || len(projCols) == 0 || len(projCols) > 16 ||
+		snapshot.Len() < 1024 || snapshot.Len() > vcsbCacheMaxRows {
+		return false, nil
+	}
+	for _, pc := range p.columns {
+		if pc.value < 0 || pc.value >= len(sc.valToBatch) {
+			return false, nil
+		}
+	}
+	rowCount := int(snapshot.Len())
+	matched, ok := evalVCSBCachedWhereIndicesLimited(p, snapshot, projCols, sc, rowCount, limit)
+	if !ok {
+		return false, nil
+	}
+	outRows := matched
+	if limit >= 0 && outRows > limit {
+		outRows = limit
+	}
+	if outRows == 0 {
+		if err := e.Result.prepare(p, 0); err != nil {
+			return true, err
+		}
+		stats.ProjectedRows = 0
+		e.finishFileColumnarStats(stats, 1, len(projCols), uint64(rowCount), 1, rowCount)
+		return true, nil
+	}
+	var cols [16]*vcsbCachedCol
+	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, projCols, cols[:len(projCols)])
+	if !hit {
+		return false, nil
+	}
+	defer releaseVCSBCols(cols[:len(projCols)])
+	if !validateVCSBProjectedCols(p, sc, cols[:len(projCols)]) {
+		return false, nil
+	}
+	r := &e.Result
+	if err := r.prepare(p, outRows); err != nil {
+		return true, err
+	}
+	if !gatherVCSBProjectedCells(p, r, sc, cols[:len(projCols)], sc.strSelIdx[:outRows]) {
+		r.RowCount = 0
+		for ci := range r.Columns {
+			r.Columns[ci].Cells = r.Columns[ci].Cells[:0]
+		}
+		return false, nil
+	}
+	r.RowCount = outRows
+	stats.ProjectedRows = uint64(outRows)
+	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(rowCount), batches, peakRows)
+	return true, nil
+}
+
+func topKRowWorse[T cmp.Ordered](si T, ii int32, sj T, ij int32, minMode bool) bool {
+	if minMode {
+		return si > sj || (si == sj && ii > ij)
+	}
+	return si < sj || (si == sj && ii > ij)
+}
+
+func evalTopKOverIndices[T cmp.Ordered](vals []T, sel []uint32, k int, minMode bool, outIdx []int32, outScore []T) int {
+	n := 0
+	for _, r := range sel {
+		ri := int32(r)
+		v := vals[r]
+		if n < k {
+			outIdx[n], outScore[n] = ri, v
+			pos := n
+			n++
+			for pos > 0 {
+				parent := (pos - 1) >> 1
+				if !topKRowWorse(outScore[pos], outIdx[pos], outScore[parent], outIdx[parent], minMode) {
+					break
+				}
+				outIdx[pos], outIdx[parent] = outIdx[parent], outIdx[pos]
+				outScore[pos], outScore[parent] = outScore[parent], outScore[pos]
+				pos = parent
+			}
+			continue
+		}
+		if !topKRowWorse(outScore[0], outIdx[0], v, ri, minMode) {
+			continue
+		}
+		outIdx[0], outScore[0] = ri, v
+		pos := 0
+		for {
+			l := (pos << 1) + 1
+			if l >= k {
+				break
+			}
+			w := l
+			if rIdx := l + 1; rIdx < k && topKRowWorse(outScore[rIdx], outIdx[rIdx], outScore[l], outIdx[l], minMode) {
+				w = rIdx
+			}
+			if !topKRowWorse(outScore[w], outIdx[w], outScore[pos], outIdx[pos], minMode) {
+				break
+			}
+			outIdx[pos], outIdx[w] = outIdx[w], outIdx[pos]
+			outScore[pos], outScore[w] = outScore[w], outScore[pos]
+			pos = w
+		}
+	}
+	sortTopKWinners(outIdx[:n], outScore[:n], !minMode)
+	return n
+}
+
 func (p *plan) tryRunFileColumnarTopNJIT(
 	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats,
 ) (bool, error) {
 	k := p.limit
 	if len(p.order) != 1 || k < 1 || k > 1024 ||
-		snapshot.Len() < 1024 || snapshot.Len() > vcsbCacheMaxRows || len(projCols) == 0 || len(projCols) > 8 {
+		snapshot.Len() < 1024 || snapshot.Len() > vcsbCacheMaxRows || len(projCols) == 0 || len(projCols) > 16 {
 		return false, nil
 	}
 	oSlot := sc.valToBatch[p.order[0].value]
 	if oSlot < 0 || oSlot >= len(projCols) {
 		return false, nil
 	}
-	var cols [8]*vcsbCachedCol
+	var cols [16]*vcsbCachedCol
 	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, projCols, cols[:len(projCols)])
 	if !hit {
 		return false, nil
 	}
 	defer releaseVCSBCols(cols[:len(projCols)])
+	if !validateVCSBProjectedCols(p, sc, cols[:len(projCols)]) {
+		return false, nil
+	}
 	oCol := cols[oSlot]
 	if oCol.hasNulls || (oCol.colType != columnbatch.TypeInt64 && oCol.colType != columnbatch.TypeFloat64) ||
 		(oCol.colType == columnbatch.TypeFloat64 && oCol.hasNaN) {
@@ -555,31 +742,20 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 		nExpr++
 	}
 	isF64 := oCol.colType == columnbatch.TypeFloat64
-	s.in.RowCount = len(oCol.vals)
-	if isF64 {
-		s.in.RowCount = len(oCol.f64)
-	}
+	s.in.RowCount = vcsbColRowCount(oCol, oCol.colType)
+	var exprCols [exprjit.MaxCols]*vcsbCachedCol
 	for i := range nExpr {
 		sl := s.slots[i]
 		if sl < 0 || sl >= len(projCols) {
 			return false, nil
 		}
-		c := cols[sl]
-		if (c.colType != columnbatch.TypeInt64 && c.colType != columnbatch.TypeFloat64) ||
-			(c.colType == columnbatch.TypeFloat64 && c.hasNaN) {
-			return false, nil
-		}
-		s.types[i] = c.colType
-		if c.colType == columnbatch.TypeFloat64 {
-			s.in.F64Cols[i] = c.f64
-		} else {
-			s.in.Cols[i] = c.vals
-		}
-		if c.hasNulls {
-			s.in.ColNulls[i] = c.nulls
-		}
+		exprCols[i] = cols[sl]
+	}
+	if !bindVCSBCachedCols(s, exprCols[:nExpr]) {
+		return false, nil
 	}
 	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nExpr], s.types[:nExpr], nExpr, s.nodesBuf[:], &s.in)
+	b.setStrViewSlots(s.strColSlot[:nExpr])
 	filtNode := -1
 	if p.where != nil {
 		fn, ok := b.lower(p.where)
@@ -597,29 +773,51 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 		sink = exprjit.SinkTopKF64
 	}
 	desc := p.order[0].dir.descending()
-	ex := getVCSBTopKExecutor(k, !desc)
-	if ex == nil {
-		return false, nil
-	}
-	scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), Sink: sink, FloatMode: exprjit.FloatStrict}
 	sc.topKIdx = growKeepCap(sc.topKIdx, k)
 	outIdx := sc.topKIdx[:k]
 	var nWin int
-	var err error
-	if isF64 {
-		sc.topKF64 = growKeepCap(sc.topKF64, k)
-		nWin, _, err = ex.EvalTopKF64(&scoreProg, &s.in, outIdx, sc.topKF64[:k])
-		if err != nil {
+	if b.usesStrView {
+		// vibeexpr v0.6.0's DynamicTopKExecutor.EvalTopK uses Program.CheckBounds
+		// with allCols and does not slice StrViewCols across morsels. Filter via
+		// SinkFilterIndices (which handles OpStrView16Cmp across all morsels) and
+		// run a zero-alloc Top-K heap over the passing row indices.
+		sc.strSelIdx = growKeepCap(sc.strSelIdx, s.in.RowCount)
+		s.in.OutIndices = sc.strSelIdx[:s.in.RowCount]
+		fProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+		s.res = exprjit.EvalResult{}
+		if err := getVCSBInstantJIT().Eval(&fProg, &s.in, &s.res); err != nil {
 			return false, nil
 		}
-		sortTopKWinners(outIdx[:nWin], sc.topKF64[:nWin], desc)
+		sel := sc.strSelIdx[:s.res.Count]
+		if isF64 {
+			sc.topKF64 = growKeepCap(sc.topKF64, k)
+			nWin = evalTopKOverIndices(oCol.f64, sel, k, !desc, outIdx, sc.topKF64[:k])
+		} else {
+			sc.topKI64 = growKeepCap(sc.topKI64, k)
+			nWin = evalTopKOverIndices(oCol.vals, sel, k, !desc, outIdx, sc.topKI64[:k])
+		}
 	} else {
-		sc.topKI64 = growKeepCap(sc.topKI64, k)
-		nWin, _, err = ex.EvalTopKI64(&scoreProg, &s.in, outIdx, sc.topKI64[:k])
-		if err != nil {
+		ex := getVCSBTopKExecutor(k, !desc)
+		if ex == nil {
 			return false, nil
 		}
-		sortTopKWinners(outIdx[:nWin], sc.topKI64[:nWin], desc)
+		scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), Sink: sink, FloatMode: exprjit.FloatStrict}
+		var err error
+		if isF64 {
+			sc.topKF64 = growKeepCap(sc.topKF64, k)
+			nWin, _, err = ex.EvalTopKF64(&scoreProg, &s.in, outIdx, sc.topKF64[:k])
+			if err != nil {
+				return false, nil
+			}
+			sortTopKWinners(outIdx[:nWin], sc.topKF64[:nWin], desc)
+		} else {
+			sc.topKI64 = growKeepCap(sc.topKI64, k)
+			nWin, _, err = ex.EvalTopKI64(&scoreProg, &s.in, outIdx, sc.topKI64[:k])
+			if err != nil {
+				return false, nil
+			}
+			sortTopKWinners(outIdx[:nWin], sc.topKI64[:nWin], desc)
+		}
 	}
 	r := &e.Result
 	if err := r.prepare(p, nWin); err != nil {
@@ -648,11 +846,15 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 			case columnbatch.TypeFloat64:
 				cells[rowOut] = Cell{kind: TypeNumber, word: math.Float64bits(c.f64[ri])}
 			case columnbatch.TypeBytes:
-				raw, okB := exprjit.ViewBytes(c.strViews[ri], c.strArena)
+				copied, okB := appendStrView16Bytes(r, c.strViews[ri], c.strArena)
 				if !okB {
+					r.RowCount = 0
+					for cj := range r.Columns {
+						r.Columns[cj].Cells = r.Columns[cj].Cells[:0]
+					}
 					return false, nil
 				}
-				cells[rowOut] = Cell{kind: TypeString, text: byteview.String(r.fileData.appendBytes(raw))}
+				cells[rowOut] = Cell{kind: TypeString, text: byteview.String(copied)}
 			}
 		}
 	}
