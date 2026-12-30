@@ -3,10 +3,14 @@
 # it "exact"; the SQL and expected output continue to come from upstream.
 async
 boolean
+char
 comments
 copyselect
 delete
 infinite_recurse
+int2
+int4
+int8
 md5
 oid
 select_having

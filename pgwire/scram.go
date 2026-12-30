@@ -119,7 +119,9 @@ func mapPGProtoError(err error) error {
 	var pe *pgproto.Error
 	if errors.As(err, &pe) {
 		msg := strings.TrimPrefix(pe.Error(), pe.SQLState()+": ")
-		return newError(pe.SQLState(), msg)
+		e := newError(pe.SQLState(), msg)
+		e.position = pe.Position
+		return e
 	}
 	return err
 }
