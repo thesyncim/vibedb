@@ -883,3 +883,134 @@ func TestExplainCompressedJSONOmitWhenNil(t *testing.T) {
 }
 
 var _ = fmt.Sprintf
+
+func TestInt64JoinWithDimPayloadDoesNotCollapseBitset(t *testing.T) {
+	dimSpec := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "code", Type: columnbatch.TypeBytes},
+		{Name: "weight", Type: columnbatch.TypeInt64},
+	}
+	dimPath := filepath.Join(t.TempDir(), "dims.vjc")
+	dimTbl, dimF := openExecTestTable(t, dimPath, dimSpec)
+	defer func() { _ = dimTbl.Close(); _ = dimF.Close() }()
+
+	codes := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+	weights := []int64{10, 20, 30, 40, 50, 60, 70, 80}
+	var dimWB columnbatch.WideBatch
+	dimWB.ResetSchema(dimSpec...)
+	dimNW := columnbatch.NullWords(len(codes))
+	for ci := range dimSpec {
+		dimWB.Cols[ci].Nulls = make([]uint64, dimNW)
+		dimWB.Cols[ci].Rows = len(codes)
+	}
+	dimWB.Cols[0].I64 = make([]int64, len(codes))
+	dimWB.Cols[1].Refs = make([]uint64, len(codes))
+	dimWB.Cols[2].I64 = make([]int64, len(codes))
+	dimWB.Rows = len(codes)
+	dimKeys := make([][]byte, len(codes))
+	for i := range codes {
+		rk := make([]byte, 8)
+		binary.BigEndian.PutUint64(rk, uint64(i+1))
+		dimKeys[i] = rk
+		dimWB.Cols[0].I64[i] = int64(i + 1)
+		off := len(dimWB.Cols[1].Arena)
+		dimWB.Cols[1].Arena = append(dimWB.Cols[1].Arena, codes[i]...)
+		dimWB.Cols[1].Refs[i] = columnbatch.PackRef(off, len(codes[i]))
+		dimWB.Cols[2].I64[i] = weights[i]
+	}
+	if err := dimTbl.PutColumnarWideBatch(dimKeys, &dimWB, nil, nil); err != nil {
+		t.Fatalf("put dims: %v", err)
+	}
+	dimSnap := new(durable.Snapshot)
+	if err := dimTbl.SnapshotInto(dimSnap); err != nil {
+		t.Fatalf("snapshot dims: %v", err)
+	}
+	defer dimSnap.Close()
+
+	itemSpec := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "dim_id", Type: columnbatch.TypeInt64},
+		{Name: "val", Type: columnbatch.TypeInt64},
+	}
+	itemPath := filepath.Join(t.TempDir(), "items.vjc")
+	itemTbl, itemF := openExecTestTable(t, itemPath, itemSpec)
+	defer func() { _ = itemTbl.Close(); _ = itemF.Close() }()
+
+	const nItems = 64
+	var itemWB columnbatch.WideBatch
+	itemWB.ResetSchema(itemSpec...)
+	itemNW := columnbatch.NullWords(nItems)
+	for ci := range itemSpec {
+		itemWB.Cols[ci].Nulls = make([]uint64, itemNW)
+		itemWB.Cols[ci].Rows = nItems
+		itemWB.Cols[ci].I64 = make([]int64, nItems)
+	}
+	itemWB.Rows = nItems
+	itemKeys := make([][]byte, nItems)
+	wantCnt := make([]int64, len(codes))
+	wantSum := make([]int64, len(codes))
+	for i := range nItems {
+		rk := make([]byte, 8)
+		binary.BigEndian.PutUint64(rk, uint64(i+1))
+		itemKeys[i] = rk
+		di := i % len(codes)
+		val := int64(i + 1)
+		itemWB.Cols[0].I64[i] = int64(i + 1)
+		itemWB.Cols[1].I64[i] = int64(di + 1)
+		itemWB.Cols[2].I64[i] = val
+		wantCnt[di]++
+		wantSum[di] += val
+	}
+	if err := itemTbl.PutColumnarWideBatch(itemKeys, &itemWB, nil, nil); err != nil {
+		t.Fatalf("put items: %v", err)
+	}
+	itemSnap := new(durable.Snapshot)
+	if err := itemTbl.SnapshotInto(itemSnap); err != nil {
+		t.Fatalf("snapshot items: %v", err)
+	}
+	defer itemSnap.Close()
+
+	var ex Exec
+	defer ex.Release()
+	cur, handled, err := CompressedDictEquiJoinInto(&ex, CompressedJoinSpec{
+		JoinMode:  columnbatch.JoinInner,
+		FactSnaps: []*durable.Snapshot{itemSnap},
+		FactCol:   1,
+		DimSnaps:  []*durable.Snapshot{dimSnap},
+		DimCol:    0,
+		Grouped:   true,
+		GroupSide: 1,
+		GroupCol:  1, // d.code (d.id is intentionally absent from Outputs/DimPreds)
+		Outputs: []CompressedJoinOutput{
+			{Header: "code", Kind: JoinOutputGroupKey, Side: 1, Col: 1},
+			{Header: "cnt", Kind: JoinOutputCountStar},
+			{Header: "sum_val", Kind: JoinOutputSum, Side: 0, Col: 2},
+			{Header: "max_w", Kind: JoinOutputMax, Side: 1, Col: 2},
+		},
+		Order: []CompressedJoinOrder{{OutCol: 0}},
+	})
+	if err != nil || !handled {
+		t.Fatalf("CompressedDictEquiJoinInto: handled=%v err=%v", handled, err)
+	}
+	got := map[string][3]int64{}
+	for cur.Next() {
+		code := cur.Cell(0).text
+		cnt, _ := cur.Cell(1).Int64()
+		sumVal, _ := cur.Cell(2).Int64()
+		maxW, _ := cur.Cell(3).Int64()
+		got[code] = [3]int64{cnt, sumVal, maxW}
+	}
+	if len(got) != len(codes) {
+		t.Fatalf("got %d groups (%v), want %d", len(got), got, len(codes))
+	}
+	for i, code := range codes {
+		row, ok := got[code]
+		if !ok {
+			t.Fatalf("missing group %q", code)
+		}
+		if row[0] != wantCnt[i] || row[1] != wantSum[i] || row[2] != weights[i] {
+			t.Fatalf("group %q got (cnt=%d, sum=%d, max_w=%d), want (%d, %d, %d)",
+				code, row[0], row[1], row[2], wantCnt[i], wantSum[i], weights[i])
+		}
+	}
+}
