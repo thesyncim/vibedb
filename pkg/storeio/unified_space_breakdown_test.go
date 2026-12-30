@@ -73,9 +73,9 @@ func TestCompactCompetitiveSpaceBreakdown(t *testing.T) {
 				window = window[:0]
 				for at := plan.first; at < plan.last; at++ {
 					window = append(window, CommonPrimaryLeafRecord{
-						Key: graph[at].keyBytes(),
+						Key: graph[at].KeyBytes(),
 						Value: CommonPrimaryLeafValue{
-							Inline: graph[at].valueBytes(),
+							Inline: graph[at].ValueBytes(),
 						},
 					})
 				}

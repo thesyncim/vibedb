@@ -51,7 +51,7 @@ func (b *PrimaryGraphStreamBuilder) StageWindow(
 		end := min(consumed+maxRows, len(records))
 		window := records[consumed:end]
 		if b.lastKeyLen != 0 &&
-			bytes.Compare(b.lastKey[:b.lastKeyLen], window[0].keyBytes()) >= 0 {
+			bytes.Compare(b.lastKey[:b.lastKeyLen], window[0].KeyBytes()) >= 0 {
 			return fmt.Errorf("%w: primary stream order", ErrInvalidWrite)
 		}
 		var windowPlacements []PrimaryGraphPlacement
@@ -240,8 +240,8 @@ func TestPrimaryGraphLeafWindowPlannerStagesDirectly(t *testing.T) {
 	}
 	wantBucket, _ := MakeTabletLocalIdentityBucket(3, 17)
 	if emission.Bucket != BucketID(wantBucket) ||
-		!bytes.Equal(emission.FirstKey, records[0].keyBytes()) ||
-		!bytes.Equal(emission.LastKey, records[emission.Count-1].keyBytes()) {
+		!bytes.Equal(emission.FirstKey, records[0].KeyBytes()) ||
+		!bytes.Equal(emission.LastKey, records[emission.Count-1].KeyBytes()) {
 		t.Fatalf("bad routing witness: %#v", emission)
 	}
 	for row := range emission.Count {

@@ -32,13 +32,13 @@ func (v *CompactPrimaryStripeView) resolveIntegerGroupHoles(
 	if !ok {
 		return compactPrimaryShapeView{}, -1, -1, false
 	}
-	groupHole = groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
+	groupHole = resolveProjectionTemplate(groupResolver, entry.template, keyScratch)
 	if groupHole < 0 || groupHole >= entry.template.holes {
 		return compactPrimaryShapeView{}, -1, -1, false
 	}
 	sumHole = -1
 	if sumResolver != nil {
-		sumHole = sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
+		sumHole = resolveProjectionTemplate(sumResolver, entry.template, keyScratch)
 		if sumHole < 0 || sumHole >= entry.template.holes {
 			return compactPrimaryShapeView{}, -1, -1, false
 		}

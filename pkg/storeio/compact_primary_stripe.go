@@ -695,7 +695,7 @@ func (v *CompactPrimaryStripeView) validate(
 	}
 	for row := 0; row < v.rows; row++ {
 		if v.stamped {
-			if stamp := v.stamps.at(row); stamp.IsZero() || !stamp.valid() {
+			if stamp := v.stamps.at(row); stamp.IsZero() || !stamp.Valid() {
 				return corrupt("row stamp")
 			}
 		}

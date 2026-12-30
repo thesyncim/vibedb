@@ -26,7 +26,7 @@ func (b *UnifiedPrimaryLeafBuilder) beginColumns(base *CompactPrimaryStripeView,
 	m := &b.merge
 	m.columns = m.columns[:0]
 	if !compactprimary.ShouldKeepCodecs(
-		m.keep, b.opaqueValues, base.shapeCount, base.hasUnion, base.HasOverflowRows(),
+		m.keep, b.planner.OpaqueValues, base.shapeCount, base.hasUnion, base.HasOverflowRows(),
 		len(m.source), base.rows, header.Generation, uint32(header.Bucket),
 	) {
 		return false
@@ -53,33 +53,34 @@ func (b *UnifiedPrimaryLeafBuilder) beginColumns(base *CompactPrimaryStripeView,
 // It parses the changed rows and leaves the stored values encoded. It reports
 // false when a change has another shape than the leaf.
 func (b *UnifiedPrimaryLeafBuilder) loadColumns(base *CompactPrimaryStripeView) (bool, error) {
+	p := b.planner
 	m := &b.merge
 	holes := len(m.columns)
 	m.first = append(m.first[:0], 0)
 	m.mapped = append(m.mapped[:0], -1)
-	b.spans = slices.Grow(b.spans[:0], base.rows*holes)[:base.rows*holes]
+	p.Spans = slices.Grow(p.Spans[:0], base.rows*holes)[:base.rows*holes]
 	entry, _ := base.shapeEntry(0)
 	shape := unifiedPrimaryLeafShape{
-		holes: holes, staticBytes: len(entry.template.static),
-		entryBytes: len(entry.template.raw), template: entry.template.raw,
+		Holes: holes, StaticBytes: len(entry.template.static),
+		EntryBytes: len(entry.template.raw), Template: entry.template.raw,
 	}
 	for at, source := range m.source {
 		if source >= 0 {
 			start := source * int32(holes)
-			b.rows = append(b.rows, unifiedPrimaryLeafRow{
-				heapOff: unifiedRowInWholeHeap, spanStart: start, spanEnd: start + int32(holes),
+			p.Rows = append(p.Rows, unifiedPrimaryLeafRow{
+				HeapOff: unifiedRowInWholeHeap, SpanStart: start, SpanEnd: start + int32(holes),
 			})
 			continue
 		}
-		b.shapes = b.shapes[:0]
-		if err := b.extractRow(at, len(m.source)); err != nil {
+		p.Shapes = p.Shapes[:0]
+		if err := b.extractMergeRow(at, len(m.source)); err != nil {
 			return false, err
 		}
-		if b.rows[at].shape != 0 || !b.rowMatchesTemplate(at, &shape) {
+		if p.Rows[at].Shape != 0 || !b.rowMatchesTemplate(at, &shape) {
 			return false, nil
 		}
 	}
-	b.shapes = append(b.shapes[:0], shape)
+	p.Shapes = append(p.Shapes[:0], shape)
 	return true, nil
 }
 
@@ -91,7 +92,7 @@ func (b *UnifiedPrimaryLeafBuilder) spellColumn(base *CompactPrimaryStripeView, 
 		m.shapeOf = slices.Grow(m.shapeOf[:0], base.rows)[:base.rows]
 		clear(m.shapeOf)
 	}
-	return b.decodeMergeColumn(base, nil, &m.columns[hole], 0, hole, base.rows, len(m.columns), b.spans[hole:])
+	return b.decodeMergeColumn(base, nil, &m.columns[hole], 0, hole, base.rows, len(m.columns), b.planner.Spans[hole:])
 }
 
 // keepKeys encodes the keys of a merge with the codec they have.
@@ -124,7 +125,7 @@ func (b *UnifiedPrimaryLeafBuilder) mergeColumn(hole int, ranks []uint16) (compa
 	if err := b.spellColumn(b.merge.from, hole); err != nil {
 		return compactStreamEncoding{}, err
 	}
-	return b.compact.stream.encodeShape(b.columnValues(hole, ranks), ranks, len(b.rows)), nil
+	return b.compact.stream.encodeShape(b.columnValues(hole, ranks), ranks, len(b.planner.Rows)), nil
 }
 
 // keepsColumn reports whether the changes leave every value of a column as it
@@ -162,7 +163,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepColumn(
 		if ok = b.spellDictionary(stored, hole); !ok {
 			return stream, false, nil
 		}
-		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.rows))
+		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.planner.Rows))
 	case compactStreamFront, compactStreamAlphabet, compactStreamPrefixInt:
 		if stored.kind == compactStreamPrefixInt && stored.data[0]&2 != 0 {
 			return stream, false, nil // a progression that the change most likely ends
@@ -170,7 +171,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepColumn(
 		if err = b.spellColumn(base, hole); err != nil {
 			return stream, false, err
 		}
-		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.rows))
+		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.planner.Rows))
 	default:
 		return stream, false, nil
 	}
@@ -189,7 +190,7 @@ func (b *UnifiedPrimaryLeafBuilder) columnValues(hole int, ranks []uint16) [][]b
 }
 
 func (b *UnifiedPrimaryLeafBuilder) columnValue(row, hole int) []byte {
-	span := b.spans[int(b.rows[row].spanStart)+hole]
+	span := b.planner.Spans[int(b.planner.Rows[row].SpanStart)+hole]
 	return b.canonicalOf(row)[span.Start:span.End]
 }
 
@@ -271,15 +272,15 @@ func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView, h
 	count := stored.count
 	m.cpSpans = slices.Grow(m.cpSpans[:0], count)[:count]
 	var ok bool
-	b.heap, b.compact.stream.dictRowIDs, ok = compactprimary.SpellDictionary(
-		b.heap, &cs, 0, 1, m.cpSpans, b.compact.stream.dictRowIDs,
+	b.planner.Heap, b.compact.stream.dictRowIDs, ok = compactprimary.SpellDictionary(
+		b.planner.Heap, &cs, 0, 1, m.cpSpans, b.compact.stream.dictRowIDs,
 	)
 	if !ok {
 		return false
 	}
 	holes := len(m.columns)
 	for row := range count {
-		b.spans[row*holes+hole] = UnifiedTokenSpan(m.cpSpans[row])
+		b.planner.Spans[row*holes+hole] = UnifiedTokenSpan(m.cpSpans[row])
 	}
 	return true
 }

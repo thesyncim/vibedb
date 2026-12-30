@@ -263,7 +263,7 @@ func (v *CompactPrimaryStripeView) resolveShapeHoleStream(
 	if !found {
 		return entry, stream, false, false
 	}
-	hole := resolver.resolveCompactTemplate(entry.template)
+	hole := resolveCompactTemplate(resolver, entry.template)
 	if hole == UnifiedHoleAbsent {
 		return entry, stream, true, true
 	}
@@ -593,7 +593,7 @@ func (v *CompactPrimaryStripeView) ResolveHoles(
 		if !ok {
 			return dst[:mark], false
 		}
-		dst = append(dst, resolver.resolveCompactTemplate(entry.template))
+		dst = append(dst, resolveCompactTemplate(resolver, entry.template))
 	}
 	return dst, true
 }

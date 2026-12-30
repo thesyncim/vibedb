@@ -154,7 +154,7 @@ func (p *PrimaryGraphLeafWindowPlanner) Stage(
 	}
 	emission, err := stageCompactPrimaryLeafPayload(
 		sink, tabletID, localID, extent, count, payload,
-		records[0].keyBytes(), records[count-1].keyBytes(),
+		records[0].KeyBytes(), records[count-1].KeyBytes(),
 	)
 	if err != nil {
 		return PrimaryGraphLeafEmission{}, err

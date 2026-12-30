@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+
+	"github.com/thesyncim/vibecodec/primaryleaf"
 )
 
 // PatchStableCanonicalReplacementScalarPatch consumes the scalar spans already
@@ -28,8 +30,8 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 	out = scratch[:0]
 	// The certificate covers only the value. A stamped stripe's new stamp
 	// travels in the replacement and is patched with the stamp section.
-	if v == nil || v.hasUnion || len(key) == 0 || !canonical.valid ||
-		len(canonical.canonical) == 0 {
+	if v == nil || v.hasUnion || len(key) == 0 || !canonical.Valid() ||
+		len(canonical.Bytes()) == 0 {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 	}
 	rank, found := v.FindKey(key)
@@ -63,7 +65,8 @@ func (v *CompactPrimaryStripeView) matchCompactSingleHole(
 	err error,
 ) {
 	out = scratch[:0]
-	spans := canonical.spans
+	spans := canonical.Spans()
+	canonBytes := canonical.Bytes()
 	if len(spans) != entry.template.holes {
 		return singleHoleDeclined, -1, nil, 0, 0, out, nil
 	}
@@ -79,10 +82,10 @@ func (v *CompactPrimaryStripeView) matchCompactSingleHole(
 		span := spans[hole]
 		if staticEnd < previousStatic || span.Start < previousCanonical ||
 			span.End < span.Start || int(staticEnd) > len(entry.template.static) ||
-			int(span.End) > len(canonical.canonical) ||
+			int(span.End) > len(canonBytes) ||
 			!bytes.Equal(
 				entry.template.static[previousStatic:staticEnd],
-				canonical.canonical[previousCanonical:span.Start],
+				canonBytes[previousCanonical:span.Start],
 			) {
 			return singleHoleDeclined, -1, nil, 0, 0, out, nil
 		}
@@ -106,7 +109,7 @@ func (v *CompactPrimaryStripeView) matchCompactSingleHole(
 		if !admitted {
 			return singleHoleDeclined, -1, nil, 0, 0, out, fmt.Errorf("%w: compact patch source value", ErrCommonPrimaryLeafCorrupt)
 		}
-		newValue := canonical.canonical[span.Start:span.End]
+		newValue := canonBytes[span.Start:span.End]
 		if !bytes.Equal(out, newValue) {
 			if changedHole >= 0 {
 				return singleHoleDeclined, -1, nil, 0, 0, out, nil
@@ -132,8 +135,8 @@ func (v *CompactPrimaryStripeView) matchCompactSingleHole(
 	}
 	lastStatic := binary.LittleEndian.Uint32(entry.template.ends[entry.template.holes*4:])
 	if lastStatic < previousStatic || int(lastStatic) != len(entry.template.static) ||
-		int(previousCanonical) > len(canonical.canonical) ||
-		!bytes.Equal(entry.template.static[previousStatic:lastStatic], canonical.canonical[previousCanonical:]) {
+		int(previousCanonical) > len(canonBytes) ||
+		!bytes.Equal(entry.template.static[previousStatic:lastStatic], canonBytes[previousCanonical:]) {
 		return singleHoleDeclined, -1, nil, 0, 0, out, nil
 	}
 	if changedHole < 0 {
@@ -181,8 +184,8 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 	err error,
 ) {
 	out = scratch[:0]
-	if v == nil || v.hasUnion || rank < 0 || rank >= v.rows || !canonical.valid ||
-		len(canonical.canonical) == 0 || v.IsOverflow(rank) {
+	if v == nil || v.hasUnion || rank < 0 || rank >= v.rows || !canonical.Valid() ||
+		len(canonical.Bytes()) == 0 || v.IsOverflow(rank) {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 	}
 	if slotOK, slotErr := v.verifyReplacementSlot(rank, slot, true); slotErr != nil || !slotOK {
@@ -212,14 +215,11 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 		return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
 	}
 	if status == singleHoleUnchanged {
-		return CommonPrimaryUnifiedScalarPatch{bodyLength: commonPrimaryUnifiedScalarPatchValid}, out, true, nil
+		return primaryleaf.NewCommonPrimaryUnifiedScalarPatch(0, 0, 0, 0), out, true, nil
 	}
-	return CommonPrimaryUnifiedScalarPatch{
-		bodyOffset:      uint16(changedHole),
-		canonicalOffset: uint16(spanStart),
-		bodyLength:      commonPrimaryUnifiedScalarPatchValid | uint8(oldLen),
-		canonicalLength: uint8(len(changedValue)),
-	}, out, true, nil
+	return primaryleaf.NewCommonPrimaryUnifiedScalarPatch(
+		uint16(changedHole), uint16(spanStart), uint8(oldLen), uint8(len(changedValue)),
+	), out, true, nil
 }
 
 func readShapeStreamAt(entry compactPrimaryShapeView, dict *TableDict, hole int, hasVCC1 bool, refs *[vccMaxRefHoles]compactStreamView) (stream compactStreamView, offset int, ok bool) {
@@ -315,7 +315,7 @@ func (v *CompactPrimaryStripeView) collectReplacementPatches(
 		// A stripe is stamped as a whole. An unstamped replacement on a
 		// stamped stripe, or the reverse, declines to the complete planner,
 		// which refuses the mix; it never keeps the old stamp.
-		if replacement.Stamp.IsZero() == v.stamped || !replacement.Stamp.valid() {
+		if replacement.Stamp.IsZero() == v.stamped || !replacement.Stamp.Valid() {
 			return false, false, nil
 		}
 		if v.stamped {
@@ -324,14 +324,14 @@ func (v *CompactPrimaryStripeView) collectReplacementPatches(
 				stampChanged = true
 			}
 		}
-		if replacement.ScalarPatch.valid() {
+		if replacement.ScalarPatch.Valid() {
 			patch.patchHeap = patch.patchHeap[:0]
 			var decoded bool
 			patch.patchHeap, decoded = v.AppendValue(patch.patchHeap, rank)
 			if !decoded {
 				return false, false, compactPatchCorrupt("certified base value")
 			}
-			if replacement.ScalarPatch.exact() {
+			if replacement.ScalarPatch.Exact() {
 				if !bytes.Equal(patch.patchHeap, replacement.Value) {
 					return false, false, nil
 				}
@@ -339,9 +339,9 @@ func (v *CompactPrimaryStripeView) collectReplacementPatches(
 			}
 			shape := v.rowShape(rank)
 			candidate, entryOK := v.shapeEntry(shape)
-			hole := int(replacement.ScalarPatch.bodyOffset)
-			start := int(replacement.ScalarPatch.canonicalOffset)
-			end := start + int(replacement.ScalarPatch.canonicalLength)
+			hole := int(replacement.ScalarPatch.BodyOffset())
+			start := int(replacement.ScalarPatch.CanonicalOffset())
+			end := start + int(replacement.ScalarPatch.CanonicalLength())
 			ordinal := v.shapeOrdinal(rank, shape)
 			if !entryOK || hole < 0 || hole >= candidate.template.holes ||
 				ordinal < 0 || ordinal > int(^uint16(0)) ||
@@ -356,10 +356,10 @@ func (v *CompactPrimaryStripeView) collectReplacementPatches(
 				return false, false, compactPatchCorrupt("certified source stream")
 			}
 			baseBytes := len(patch.patchHeap)
-			oldLength := replacement.ScalarPatch.oldBodyLength()
+			oldLength := replacement.ScalarPatch.OldBodyLength()
 			if oldLength <= 0 || start > baseBytes ||
 				oldLength > baseBytes-start || len(replacement.Value) !=
-				baseBytes-oldLength+int(replacement.ScalarPatch.canonicalLength) ||
+				baseBytes-oldLength+int(replacement.ScalarPatch.CanonicalLength()) ||
 				!bytes.Equal(patch.patchHeap[:start], replacement.Value[:start]) ||
 				!bytes.Equal(
 					patch.patchHeap[start+oldLength:], replacement.Value[end:],

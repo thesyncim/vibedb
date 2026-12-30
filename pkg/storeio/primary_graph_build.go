@@ -159,8 +159,8 @@ func buildPrimaryLeaves(
 			return nil, err
 		}
 		built[rank] = primaryBuiltLeaf{
-			firstKey: input[plans[rank].first].keyBytes(),
-			lastKey:  input[plans[rank].last-1].keyBytes(),
+			firstKey: input[plans[rank].first].KeyBytes(),
+			lastKey:  input[plans[rank].last-1].KeyBytes(),
 			ref:      page.Ref(),
 		}
 	}

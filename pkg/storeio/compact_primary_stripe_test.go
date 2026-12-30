@@ -11,6 +11,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibecodec/primaryleaf"
 	"github.com/thesyncim/vibedb/internal/benchcorpus"
 	"github.com/thesyncim/vibejson"
 )
@@ -354,10 +355,10 @@ func TestCompactPrimaryStripeScalarReplacementMatchesFullPlanner(t *testing.T) {
 			records[rank].Key, rank, certificate,
 			make([]byte, 0, len(updated)),
 		)
-	if err != nil || !resolved || !scalarPatch.valid() || scalarPatch.exact() {
+	if err != nil || !resolved || !scalarPatch.Valid() || scalarPatch.Exact() {
 		t.Fatalf(
 			"compact admission patch = valid %v exact %v resolved %v err %v",
-			scalarPatch.valid(), scalarPatch.exact(), resolved, err,
+			scalarPatch.Valid(), scalarPatch.Exact(), resolved, err,
 		)
 	}
 	builder := NewUnifiedPrimaryLeafBuilder()
@@ -372,8 +373,8 @@ func TestCompactPrimaryStripeScalarReplacementMatchesFullPlanner(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("compact scalar patch = ok %v, err %v", ok, err)
 	}
-	if len(builder.rows) != 0 {
-		t.Fatalf("certified compact patch rebuilt %d replacement rows", len(builder.rows))
+	if len(builder.ensurePlanner().Rows) != 0 {
+		t.Fatalf("certified compact patch rebuilt %d replacement rows", len(builder.planner.Rows))
 	}
 	fullRecords := append([]CommonPrimaryLeafRecord(nil), records...)
 	fullRecords[rank].Value.Inline = updated
@@ -416,23 +417,30 @@ func TestCompactPrimaryStripeScalarCertificateDamageDeclines(t *testing.T) {
 	patch, _, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(
 		records[rank].Key, rank, certificate, make([]byte, 0, len(updated)),
 	)
-	if err != nil || !resolved || !patch.valid() || patch.exact() {
+	if err != nil || !resolved || !patch.Valid() || patch.Exact() {
 		t.Fatalf("scalar certificate = %#v resolved=%v err=%v", patch, resolved, err)
 	}
 
 	tests := []struct {
 		name string
-		edit func(*CommonPrimaryUnifiedScalarPatch)
+		edit func(CommonPrimaryUnifiedScalarPatch) CommonPrimaryUnifiedScalarPatch
 	}{
-		{name: "hole", edit: func(p *CommonPrimaryUnifiedScalarPatch) { p.bodyOffset++ }},
-		{name: "canonical-offset", edit: func(p *CommonPrimaryUnifiedScalarPatch) { p.canonicalOffset++ }},
-		{name: "old-length", edit: func(p *CommonPrimaryUnifiedScalarPatch) { p.bodyLength++ }},
-		{name: "new-length", edit: func(p *CommonPrimaryUnifiedScalarPatch) { p.canonicalLength++ }},
+		{name: "hole", edit: func(p CommonPrimaryUnifiedScalarPatch) CommonPrimaryUnifiedScalarPatch {
+			return primaryleaf.NewCommonPrimaryUnifiedScalarPatch(p.BodyOffset()+1, p.CanonicalOffset(), uint8(p.OldBodyLength()), p.CanonicalLength())
+		}},
+		{name: "canonical-offset", edit: func(p CommonPrimaryUnifiedScalarPatch) CommonPrimaryUnifiedScalarPatch {
+			return primaryleaf.NewCommonPrimaryUnifiedScalarPatch(p.BodyOffset(), p.CanonicalOffset()+1, uint8(p.OldBodyLength()), p.CanonicalLength())
+		}},
+		{name: "old-length", edit: func(p CommonPrimaryUnifiedScalarPatch) CommonPrimaryUnifiedScalarPatch {
+			return primaryleaf.NewCommonPrimaryUnifiedScalarPatch(p.BodyOffset(), p.CanonicalOffset(), uint8(p.OldBodyLength()+1), p.CanonicalLength())
+		}},
+		{name: "new-length", edit: func(p CommonPrimaryUnifiedScalarPatch) CommonPrimaryUnifiedScalarPatch {
+			return primaryleaf.NewCommonPrimaryUnifiedScalarPatch(p.BodyOffset(), p.CanonicalOffset(), uint8(p.OldBodyLength()), p.CanonicalLength()+1)
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			damaged := patch
-			test.edit(&damaged)
+			damaged := test.edit(patch)
 			_, ok, patchErr := view.PatchCompactPrimaryStripeReplacements(
 				make([]byte, CommonPrimaryLeafMaxExtentBytes), 2,
 				[]CommonPrimaryUnifiedReplacement{{
@@ -450,7 +458,7 @@ func TestCompactPrimaryStripeScalarCertificateDamageDeclines(t *testing.T) {
 	exact, _, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(
 		records[rank].Key, rank, unifiedScalarCanonicalIndex(t, base), nil,
 	)
-	if err != nil || !resolved || !exact.exact() {
+	if err != nil || !resolved || !exact.Exact() {
 		t.Fatalf("exact certificate = %#v resolved=%v err=%v", exact, resolved, err)
 	}
 	_, ok, err := view.PatchCompactPrimaryStripeReplacements(

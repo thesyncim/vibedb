@@ -79,10 +79,10 @@ func compactPrimaryBatchBoundReplace(
 	patch, _, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(
 		records[rank].Key, uint8(rank), certificate, nil,
 	)
-	if err != nil || !resolved || !patch.valid() || patch.exact() {
+	if err != nil || !resolved || !patch.Valid() || patch.Exact() {
 		t.Fatalf(
 			"compact bound scalar certificate rank=%d valid=%v exact=%v resolved=%v err=%v",
-			rank, patch.valid(), patch.exact(), resolved, err,
+			rank, patch.Valid(), patch.Exact(), resolved, err,
 		)
 	}
 	return CommonPrimaryUnifiedReplacement{
@@ -202,7 +202,7 @@ func TestConservativeScalarReplacementBatchPayloadRejectsUnboundedMixedScalarStr
 	replacement := compactPrimaryBatchBoundReplace(
 		t, &view, records, rank, `"v":`, "999999999999999999",
 	)
-	stream := compactPrimaryBatchBoundStream(t, &view, rank, int(replacement.ScalarPatch.bodyOffset))
+	stream := compactPrimaryBatchBoundStream(t, &view, rank, int(replacement.ScalarPatch.BodyOffset()))
 	var ints, trues, nulls int
 	shape := view.rowShape(rank)
 	entry, ok := view.shapeEntry(shape)
@@ -314,7 +314,7 @@ func TestConservativeScalarReplacementBatchPayloadChargesChangedIntegerColumnOnl
 		t.Fatalf("integer-column bound=%d is below recompressed payload=%d", bound, len(actual))
 	}
 
-	stream := compactPrimaryBatchBoundStream(t, &view, rank, int(replacement.ScalarPatch.bodyOffset))
+	stream := compactPrimaryBatchBoundStream(t, &view, rank, int(replacement.ScalarPatch.BodyOffset()))
 	streamBound, ok := conservativeIntegerStreamBytes(stream.count)
 	if !ok {
 		t.Fatal("integer stream bound overflow")

@@ -255,8 +255,8 @@ func TestCompactProjectionResolverNeverGrowsFilter(t *testing.T) {
 			if allocs != 0 {
 				t.Fatalf("projection allocations=%v", allocs)
 			}
-			r := &f.resolvers[0]
-			if cap(r.filled) != 0 || cap(r.entries) != 0 || cap(r.keyScratch) != 0 {
+			rv := reflect.ValueOf(&f.resolvers[0]).Elem()
+			if rv.FieldByName("filled").Cap() != 0 || rv.FieldByName("entries").Cap() != 0 || rv.FieldByName("keyScratch").Cap() != 0 {
 				t.Fatal("projection grew retained resolver arenas")
 			}
 		})

@@ -201,7 +201,7 @@ func (v *CompactPrimaryStripeView) prepareProjectionShape(
 		}
 		meta.raw = true
 		for field := range resolvers {
-			if len(resolvers[field].segments) == 0 {
+			if resolvers[field].SegmentCount() == 0 {
 				meta.unsupported = true
 				return false
 			}
@@ -271,24 +271,134 @@ func buildBoundedTemplateIndex(
 // Projection admission must not grow the reusable filter when a later
 // snapshot contains a wider template. Use fixed stack arenas and the existing
 // path walker; shapes exceeding either arena use the generic reader.
-func (resolver *UnifiedHoleResolver) resolveProjectionTemplate(entry compactPrimaryTemplateView, keyScratch []byte) int {
+func resolveProjectionTemplate(resolver *UnifiedHoleResolver, entry compactPrimaryTemplateView, keyScratch []byte) int {
 	var skeleton [1024]byte
 	var tape [128]vibejson.IndexEntry
 	filled, index, ok := buildBoundedTemplateIndex(entry, keyScratch, skeleton[:], tape[:])
 	if !ok {
 		return UnifiedHoleContainer
 	}
-	local := *resolver
-	// Decoded keys cannot exceed their admitted spellings. Reuse the caller's
-	// value arena during shape preparation so keyEquals cannot allocate.
-	local.keyScratch = keyScratch[:0]
-	_, result, matched, ok := local.resolveWalkLast(
-		filled, index.Entries, 0, 0, 0,
+	_, result, matched, ok := resolveWalkLastWithScratch(
+		resolver, filled, index.Entries, 0, 0, 0, keyScratch[:0],
 	)
 	if !ok || !matched {
 		return UnifiedHoleAbsent
 	}
 	return result
+}
+
+func resolveWalkLastWithScratch(
+	r *UnifiedHoleResolver,
+	src []byte, entries []vibejson.IndexEntry, i, seg, hole int,
+	keyScratch []byte,
+) (nextHole, result int, matched, ok bool) {
+	if r == nil || i < 0 || i >= len(entries) {
+		return hole, UnifiedHoleAbsent, false, false
+	}
+	e := &entries[i]
+	kind := e.Kind()
+	if kind != document.Array && kind != document.Object {
+		if e.Next != 1 {
+			return hole, UnifiedHoleAbsent, false, false
+		}
+		if seg == r.SegmentCount() {
+			return hole + 1, hole, true, true
+		}
+		return hole + 1, UnifiedHoleAbsent, true, true
+	}
+	if seg == r.SegmentCount() {
+		count, ok := compactProjectionSubtreeHoles(entries, i)
+		if !ok {
+			return hole, UnifiedHoleAbsent, false, false
+		}
+		return hole + count, UnifiedHoleContainer, true, true
+	}
+	switch kind {
+	case document.Array:
+		count := int(e.Count())
+		target := r.SegmentIndex(seg)
+		if target < 0 || target >= count {
+			n, ok := compactProjectionSubtreeHoles(entries, i)
+			if !ok {
+				return hole, UnifiedHoleAbsent, false, false
+			}
+			return hole + n, UnifiedHoleAbsent, true, true
+		}
+		child := i + 1
+		var resultValue int
+		for m := 0; m < count; m++ {
+			if child < 0 || child >= len(entries) {
+				return hole, UnifiedHoleAbsent, false, false
+			}
+			value := child
+			if m == target {
+				next, candidate, found, childOK := resolveWalkLastWithScratch(
+					r, src, entries, value, seg+1, hole, keyScratch,
+				)
+				if !childOK || !found {
+					return hole, UnifiedHoleAbsent, false, false
+				}
+				hole, resultValue = next, candidate
+			} else {
+				n, childOK := compactProjectionSubtreeHoles(entries, value)
+				if !childOK {
+					return hole, UnifiedHoleAbsent, false, false
+				}
+				hole += n
+			}
+			step := int(entries[value].Next)
+			if step <= 0 || step > len(entries)-value {
+				return hole, UnifiedHoleAbsent, false, false
+			}
+			child = value + step
+		}
+		return hole, resultValue, true, true
+	case document.Object:
+		count := int(e.Count())
+		child := i + 1
+		foundKey := false
+		resultValue := UnifiedHoleAbsent
+		targetSeg := r.Segment(seg)
+		for range count {
+			if child < 0 || child+1 >= len(entries) {
+				return hole, UnifiedHoleAbsent, false, false
+			}
+			key := &entries[child]
+			value := child + 1
+			if key.Flags()&document.TapeFlagKey == 0 {
+				return hole, UnifiedHoleAbsent, false, false
+			}
+			keyBytes, keyOK := compactProjectionKeyBytes(src, key, keyScratch)
+			if !keyOK {
+				return hole, UnifiedHoleAbsent, false, false
+			}
+			if bytes.Equal(keyBytes, targetSeg) {
+				next, candidate, found, childOK := resolveWalkLastWithScratch(
+					r, src, entries, value, seg+1, hole, keyScratch,
+				)
+				if !childOK || !found {
+					return hole, UnifiedHoleAbsent, false, false
+				}
+				hole, resultValue, foundKey = next, candidate, true
+			} else {
+				n, childOK := compactProjectionSubtreeHoles(entries, value)
+				if !childOK {
+					return hole, UnifiedHoleAbsent, false, false
+				}
+				hole += n
+			}
+			step := int(entries[value].Next)
+			if step <= 0 || step > len(entries)-value {
+				return hole, UnifiedHoleAbsent, false, false
+			}
+			child = value + step
+		}
+		if !foundKey {
+			resultValue = UnifiedHoleAbsent
+		}
+		return hole, resultValue, true, true
+	}
+	return hole, UnifiedHoleAbsent, false, false
 }
 
 // compactProjectionTemplateIndex fills one compact shape's holes with null
@@ -349,7 +459,7 @@ func resolveCompactProjectionFieldsLast(
 	}
 	allTopLevel := true
 	for field := range resolvers {
-		if _, ok := resolvers[field].topLevelSegment(); !ok {
+		if _, ok := resolvers[field].TopLevelSegment(); !ok {
 			allTopLevel = false
 			break
 		}
@@ -360,10 +470,8 @@ func resolveCompactProjectionFieldsLast(
 		)
 	}
 	for field := range resolvers {
-		local := resolvers[field]
-		local.keyScratch = keyScratch[:0]
-		_, result, matched, ok := local.resolveWalkLast(
-			src, index.Entries, 0, 0, 0,
+		_, result, matched, ok := resolveWalkLastWithScratch(
+			&resolvers[field], src, index.Entries, 0, 0, 0, keyScratch[:0],
 		)
 		if !ok || !matched {
 			return false
@@ -414,7 +522,7 @@ func resolveCompactProjectionTopLevelLast(
 			candidate = UnifiedHoleContainer
 		}
 		for field := range resolvers {
-			name, nameOK := resolvers[field].topLevelSegment()
+			name, nameOK := resolvers[field].TopLevelSegment()
 			if nameOK && bytes.Equal(keyBytes, name) {
 				streams[field].hole = candidate
 			}

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibecodec/primaryleaf"
 	"github.com/thesyncim/vibedb/internal/benchcorpus"
 	"github.com/thesyncim/vibejson"
 )
@@ -813,10 +814,7 @@ func TestCompactPrimaryUnionShapeEntryFallback(t *testing.T) {
 	}
 
 	// Also verify the scalar-patch-certified branches in batch bound and replacement column.
-	fakePatch := CommonPrimaryUnifiedScalarPatch{
-		bodyOffset: 0, canonicalOffset: 0,
-		bodyLength: commonPrimaryUnifiedScalarPatchValid | 1, canonicalLength: 1,
-	}
+	fakePatch := primaryleaf.NewCommonPrimaryUnifiedScalarPatch(0, 0, 1, 1)
 	if shape, hole, colOK, colErr := view.ScalarReplacementColumn(recs[0].Key, slot0, fakePatch); colErr != nil || colOK || shape != 0 || hole != 0 {
 		t.Fatalf("ScalarReplacementColumn on union stripe: shape=%d hole=%d ok=%v err=%v, want 0,0,false,nil", shape, hole, colOK, colErr)
 	}

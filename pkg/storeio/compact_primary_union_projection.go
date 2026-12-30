@@ -26,10 +26,10 @@ func (w *ColumnBlockWorkspace) loadUnion(
 	dict := leaf.dict.rawTableDict()
 
 	for i := range fields {
-		if len(resolvers[i].segments) != 1 {
+		if resolvers[i].SegmentCount() != 1 {
 			return false
 		}
-		target := resolvers[i].segment(0)
+		target := resolvers[i].Segment(0)
 		var loc compactprimary.UnionColumnLocator
 		loc, _, ok = compactprimary.LocateUnionColumn(&u.inner, dict, target, w.keys[:0])
 		if !ok {
@@ -128,11 +128,11 @@ func (v *CompactPrimaryStripeView) prepareUnionProjectionShape(
 		specs = make([]compactprimary.UnionProjectionFieldSpec, len(resolvers))
 	}
 	for field := range resolvers {
-		if len(resolvers[field].segments) == 0 {
+		if resolvers[field].SegmentCount() == 0 {
 			meta.unsupported = true
 			return false
 		}
-		firstSegs[field] = resolvers[field].segment(0)
+		firstSegs[field] = resolvers[field].Segment(0)
 	}
 	if _, ok = compactprimary.PrepareUnionProjectionColumns(&u.inner, v.dict.rawTableDict(), firstSegs, specs, keyScratch[:0]); !ok {
 		meta.unsupported = true
@@ -181,7 +181,7 @@ func (v *CompactPrimaryStripeView) compactProjectionUnionFieldAt(
 		denseOrd = u.denseOrdinal(rowOrdinal, varIdx)
 	}
 	start := len(valueScratch)
-	if len(resolver.segments) == 1 {
+	if resolver.SegmentCount() == 1 {
 		var fieldOK bool
 		valueScratch, fieldOK = stream.view.projectionFieldAt(
 			denseOrd, valueScratch, field, &stream.state,
@@ -226,13 +226,14 @@ func (stream *compactStreamView) projectCanonicalObjectField(
 	}
 	var segStack [16][]byte
 	var segs [][]byte
-	if len(resolver.segments) <= len(segStack) {
-		segs = segStack[:len(resolver.segments)]
+	segCount := resolver.SegmentCount()
+	if segCount <= len(segStack) {
+		segs = segStack[:segCount]
 	} else {
-		segs = make([][]byte, len(resolver.segments))
+		segs = make([][]byte, segCount)
 	}
-	for i := firstSeg; i < len(resolver.segments); i++ {
-		segs[i] = resolver.segment(i)
+	for i := firstSeg; i < segCount; i++ {
+		segs[i] = resolver.Segment(i)
 	}
 	cs := stream.toCodec()
 	out, val, missing, ok := compactprimary.ProjectCanonicalObjectField(&cs, rowOrdinal, segs, firstSeg, valueScratch)

@@ -10,11 +10,7 @@ func AppendFastCanonicalASCIISpans(
 	spanStorage []UnifiedTokenSpan,
 	maxDepth int,
 ) ([]byte, CanonicalSpanIndex, bool) {
-	out, c, ok := canonical.AppendFastASCIISpans(dst, src, spanStorage, maxDepth)
-	if !ok {
-		return out, CanonicalSpanIndex{}, false
-	}
-	return out, wrapCanonicalSpanIndex(c), true
+	return canonical.AppendFastASCIISpans(dst, src, spanStorage, maxDepth)
 }
 
 // AppendFastCanonicalASCII delegates to vibejson/x/canonical.AppendFastASCII.

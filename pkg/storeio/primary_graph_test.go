@@ -15,7 +15,7 @@ func TestPrimaryGraphRecordIsCompactBorrowedView(t *testing.T) {
 	key := []byte("borrowed-key")
 	value := []byte(`{"borrowed":true}`)
 	record := BorrowPrimaryGraphRecord(key, value)
-	keyView, valueView := record.keyBytes(), record.valueBytes()
+	keyView, valueView := record.KeyBytes(), record.ValueBytes()
 	if !bytes.Equal(keyView, key) || !bytes.Equal(valueView, value) ||
 		&keyView[0] != &key[0] || &valueView[0] != &value[0] {
 		t.Fatal("primary graph record copied or changed its borrowed bytes")
@@ -311,8 +311,8 @@ func TestBuildPrimaryGraphRoundTrip(t *testing.T) {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			image, records := buildPrimaryGraphTestImage(t, count)
 			for at := range records {
-				value, ok := image.lookup(t, records[at].keyBytes())
-				if !ok || !bytes.Equal(value, records[at].valueBytes()) {
+				value, ok := image.lookup(t, records[at].KeyBytes())
+				if !ok || !bytes.Equal(value, records[at].ValueBytes()) {
 					t.Fatalf("lookup %d = %q,%v", at, value, ok)
 				}
 			}
@@ -349,8 +349,8 @@ func TestBuildPrimaryGraphRoundTrip(t *testing.T) {
 						t.Fatal("compact leaf iteration")
 					}
 					if at >= len(records) ||
-						!bytes.Equal(key, records[at].keyBytes()) ||
-						!bytes.Equal(value, records[at].valueBytes()) {
+						!bytes.Equal(key, records[at].KeyBytes()) ||
+						!bytes.Equal(value, records[at].ValueBytes()) {
 						t.Fatalf("iteration row %d = %q/%q", at, key, value)
 					}
 					at++

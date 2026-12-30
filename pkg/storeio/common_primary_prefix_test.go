@@ -62,12 +62,12 @@ func TestCommonPrimaryPrefixMatchesCandidateOrder(t *testing.T) {
 			records[i].Key = key
 		}
 		class := CommonPrimaryLeafWide
-		for _, size := range []int{1, 32, 191, 192, 193, class.slots()} {
+		for _, size := range []int{1, 32, 191, 192, 193, class.Slots()} {
 			rows := records[:size]
 			for i := range rows {
 				rows[i].Slot = 239
 			}
-			want, slots := referenceLeafPlacement(seed, rows, class.slots())
+			want, slots := referenceLeafPlacement(seed, rows, class.Slots())
 			if want < size {
 				if err := PlaceCommonPrimaryLeafRecords(class, seed, rows); !errors.Is(err, ErrCommonPrimaryLeafFull) {
 					t.Fatalf("expected full leaf, got %v", err)

@@ -72,17 +72,17 @@ func (u *compactPrimaryUnionScratch) collectEligibleDocs(
 	clear(u.shapeCounts)
 	singletonShapes := 0
 	for row := range rowCount {
-		if builder.rows[row].length == math.MaxInt32 {
+		if builder.planner.Rows[row].Length == math.MaxInt32 {
 			// Merge rows store value spans rather than whole canonical documents.
 			return false
 		}
-		if s := int(builder.rows[row].shape); s >= 0 && s < shapeCount {
+		if s := int(builder.planner.Rows[row].Shape); s >= 0 && s < shapeCount {
 			u.shapeCounts[s]++
 		}
 	}
 	eligibleShapes := 0
 	for s := range shapeCount {
-		firstRow := builder.shapes[s].firstRow
+		firstRow := builder.planner.Shapes[s].FirstRow
 		if firstRow < 0 || firstRow >= rowCount {
 			continue
 		}
@@ -104,7 +104,7 @@ func (u *compactPrimaryUnionScratch) collectEligibleDocs(
 		return false
 	}
 	for row := range rowCount {
-		shape := int(builder.rows[row].shape)
+		shape := int(builder.planner.Rows[row].Shape)
 		if shape < 0 || !u.eligible[shape] {
 			continue
 		}
@@ -120,7 +120,7 @@ func (u *compactPrimaryUnionScratch) collectEligibleDocs(
 	}
 	u.unionDocs = u.unionDocs[:0]
 	for row := range rowCount {
-		if shape := int(builder.rows[row].shape); shape >= 0 && u.eligible[shape] {
+		if shape := int(builder.planner.Rows[row].Shape); shape >= 0 && u.eligible[shape] {
 			u.unionDocs = append(u.unionDocs, builder.canonicalOf(row))
 		}
 	}
@@ -171,7 +171,7 @@ func tryBuildUnionStripePayload(
 		u.counts, u.shapeEnds, u.shapeOrder, u.shapeCodes,
 		rowCount, outShapeCount, shapeWidth,
 		func(row int) int {
-			if s := int(builder.rows[row].shape); s >= 0 {
+			if s := int(builder.planner.Rows[row].Shape); s >= 0 {
 				return int(u.shapeRemap[s])
 			}
 			return -1
@@ -260,16 +260,16 @@ func tryBuildUnionStripePayload(
 		shapeRows := u.shapeOrder[shapeStart:u.shapeEnds[out]]
 		entryStart := len(payload)
 		payload = appendZeroBytes(payload, compactPrimaryShapeHeader)
-		plan := &builder.shapes[srcShape]
+		plan := &builder.planner.Shapes[srcShape]
 		binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
-		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
+		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.Holes))
 		templateStart := len(payload)
 		payload = appendCompactPrimaryTemplate(payload, builder, plan)
 		payload = maybeCompactDictTemplate(payload, entryStart, templateStart, compactShapeDictTpl, dict, &hasTableDict)
 		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-templateStart))
 		streamsStart := len(payload)
 		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
-		for hole := range plan.holes {
+		for hole := range plan.Holes {
 			fillShapeHoleValues(scratch.streamValues, builder, shapeRows, hole)
 			var ok bool
 			var err error
