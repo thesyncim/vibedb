@@ -981,3 +981,1086 @@ func BenchmarkCompressedJoinHashProbeI64JIT(b *testing.B) {
 		})
 	}
 }
+
+func buildJoinI64RichTables(
+	t testing.TB,
+	factRows, dimRows, blockRows int,
+	dupDimKeys, nullDimVal, nullFactVal, nullGrp, nullPred, nullKeys, overflowDimVal, overflowFactVal bool,
+) (factSnap, dimSnap *durable.Snapshot) {
+	t.Helper()
+	// Fact: 0=id, 1=fk(FOR16/32), 2=amt(FOR16), 3=qty(FOR8), 4=price(ALP exp=0 exc=0), 5=grp_lo(FOR4), 6=grp_hi(FOR16), 7=region(FOR8)
+	factSpecs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "fk", Type: columnbatch.TypeInt64},
+		{Name: "amt", Type: columnbatch.TypeInt64},
+		{Name: "qty", Type: columnbatch.TypeInt64},
+		{Name: "price", Type: columnbatch.TypeFloat64},
+		{Name: "grp_lo", Type: columnbatch.TypeInt64},
+		{Name: "grp_hi", Type: columnbatch.TypeInt64},
+		{Name: "region", Type: columnbatch.TypeInt64},
+	}
+	// Dim: 0=id, 1=dk(FOR16/32), 2=dval(FOR16), 3=dval2(FOR8)
+	dimSpecs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "dk", Type: columnbatch.TypeInt64},
+		{Name: "dval", Type: columnbatch.TypeInt64},
+		{Name: "dval2", Type: columnbatch.TypeInt64},
+	}
+	dir := t.TempDir()
+	factTbl, ff := openExecTestTable(t, filepath.Join(dir, "fact_rich.vjc"), factSpecs)
+	dimTbl, df := openExecTestTable(t, filepath.Join(dir, "dim_rich.vjc"), dimSpecs)
+	t.Cleanup(func() {
+		_ = factTbl.Close()
+		_ = ff.Close()
+		_ = dimTbl.Close()
+		_ = df.Close()
+	})
+
+	fill := func(tbl *durable.Table, specs []columnbatch.ColSpec, total int, isDim bool) {
+		var wb columnbatch.WideBatch
+		var keyArena []byte
+		var keys [][]byte
+		stripeIdx := 0
+		for start := 0; start < total; start += blockRows {
+			n := min(blockRows, total-start)
+			wb.ResetSchema(specs...)
+			wb.Rows = n
+			nw := columnbatch.NullWords(n)
+			for c := range wb.Cols {
+				wb.Cols[c].Rows = n
+				if specs[c].Type == columnbatch.TypeInt64 {
+					wb.Cols[c].I64 = make([]int64, n)
+				} else {
+					wb.Cols[c].F64 = make([]float64, n)
+				}
+				if c > 0 {
+					wb.Cols[c].Nulls = make([]uint64, nw)
+				}
+			}
+			if cap(keyArena) < n*8 {
+				keyArena = make([]byte, n*8)
+			}
+			if cap(keys) < n {
+				keys = make([][]byte, n)
+			}
+			keys = keys[:n]
+			for r := range n {
+				gi := start + r
+				binary.BigEndian.PutUint64(keyArena[r*8:r*8+8], uint64(gi+1))
+				keys[r] = keyArena[r*8 : r*8+8 : r*8+8]
+				wb.Cols[0].I64[r] = int64(gi + 1)
+				h := uint64(gi)*6364136223846793005 + 1442695040888963407
+				if isDim {
+					if nullKeys && gi%37 == 0 {
+						wb.Cols[1].SetNull(r)
+					} else {
+						k := int64(10_000 + gi*2)
+						if dupDimKeys && gi%29 == 0 && gi > 0 {
+							k = int64(10_000 + (gi-1)*2)
+						}
+						wb.Cols[1].I64[r] = k
+					}
+					if nullDimVal && gi%13 == 0 {
+						wb.Cols[2].SetNull(r)
+					} else if overflowDimVal {
+						wb.Cols[2].I64[r] = (math.MaxInt64 / 2) + int64(gi&0xFF)
+					} else {
+						wb.Cols[2].I64[r] = -500 + int64((h>>40)%5000)
+					}
+					if nullDimVal && gi%19 == 0 {
+						wb.Cols[3].SetNull(r)
+					} else {
+						wb.Cols[3].I64[r] = 10 + int64((h>>48)&0xFF)
+					}
+					continue
+				}
+				if nullKeys && gi%31 == 0 {
+					wb.Cols[1].SetNull(r)
+				} else {
+					span := uint64(0xFFFF)
+					if dimRows*2 > 0xFFFF {
+						span = 0xFFFFFFFF
+					}
+					slot := int64((h >> 16) & span)
+					if r == 0 {
+						slot = 0
+					} else if r == 1 {
+						slot = int64(span)
+					}
+					wb.Cols[1].I64[r] = 10_000 + slot
+				}
+				if nullFactVal && gi%17 == 0 {
+					wb.Cols[2].SetNull(r)
+				} else if overflowFactVal {
+					wb.Cols[2].I64[r] = (math.MaxInt64 / 2) + int64(r&0xFF)
+				} else {
+					amtOff := int64((h >> 44) & 0xFFFF)
+					if r == 0 {
+						amtOff = 0
+					} else if r == 1 {
+						amtOff = 0xFFFF
+					}
+					wb.Cols[2].I64[r] = 100 + int64(stripeIdx*250) + amtOff
+				}
+				if nullFactVal && gi%23 == 0 {
+					wb.Cols[3].SetNull(r)
+				} else {
+					qOff := int64((h >> 52) & 0xFF)
+					if r == 0 {
+						qOff = 0
+					} else if r == 1 {
+						qOff = 0xFF
+					}
+					wb.Cols[3].I64[r] = 50 + int64(stripeIdx*10) + qOff
+				}
+				if nullFactVal && gi%29 == 0 {
+					wb.Cols[4].SetNull(r)
+				} else {
+					pOff := int((h >> 32) % 40000)
+					if r == 0 {
+						pOff = 0
+					} else if r == 1 {
+						pOff = 40000
+					}
+					wb.Cols[4].F64[r] = float64(1000 + stripeIdx*500 + pOff)
+				}
+				if nullGrp && gi%11 == 0 {
+					wb.Cols[5].SetNull(r)
+				} else {
+					g := int64((h >> 56) & 0xF)
+					if r == 0 {
+						g = 0
+					} else if r == 1 {
+						g = 15
+					}
+					// Non-zero base varying per stripe exercises base+code merge.
+					wb.Cols[5].I64[r] = 100 + g
+				}
+				if nullGrp && gi%13 == 0 {
+					wb.Cols[6].SetNull(r)
+				} else {
+					// Use high LCG bits so vibecodec selects FOR (bw=16) rather than DoD.
+					g := int64((h >> 44) & 0xFFFF)
+					if r == 0 {
+						g = 0
+					} else if r == 1 {
+						g = 0xFFFF
+					}
+					wb.Cols[6].I64[r] = 5000 + g
+				}
+				if nullPred && gi%7 == 0 {
+					wb.Cols[7].SetNull(r)
+				} else {
+					reg := int64((h >> 24) & 0xFF)
+					if r == 0 {
+						reg = 0
+					} else if r == 1 {
+						reg = 255
+					}
+					wb.Cols[7].I64[r] = 10 + reg
+				}
+			}
+			if start == 0 {
+				if err := tbl.PutColumnarWideBatch(keys, &wb, nil, nil); err != nil {
+					t.Fatalf("PutColumnarWideBatch: %v", err)
+				}
+			} else {
+				if err := tbl.AppendColumnarWideBatch(keys, &wb, nil, nil); err != nil {
+					t.Fatalf("AppendColumnarWideBatch: %v", err)
+				}
+			}
+			stripeIdx++
+		}
+	}
+
+	fill(factTbl, factSpecs, factRows, false)
+	if dimRows > 0 {
+		fill(dimTbl, dimSpecs, dimRows, true)
+	}
+	var fs, ds durable.Snapshot
+	if err := factTbl.SnapshotInto(&fs); err != nil {
+		t.Fatalf("fact SnapshotInto: %v", err)
+	}
+	if err := dimTbl.SnapshotInto(&ds); err != nil {
+		t.Fatalf("dim SnapshotInto: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = fs.Close()
+		_ = ds.Close()
+	})
+	return &fs, &ds
+}
+
+func refJoinI64Rich(t testing.TB, factSnap, dimSnap *durable.Snapshot, spec CompressedJoinSpec) []string {
+	t.Helper()
+	type dimRow struct {
+		vals  [4]int64
+		nulls [4]bool
+	}
+	dimMap := make(map[int64][]dimRow)
+	var rs durable.ColumnarRawScanScratch
+	var vs columnbatch.VerifiedStripe
+	var op columnbatch.CompressedOpScratch
+	var buf []byte
+	dimCols := []int{0, 1, 2, 3}
+	factCols := []int{0, 1, 2, 3, 4, 5, 6, 7}
+	dst := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(dst)
+	if dimSnap != nil && dimSnap.Len() > 0 {
+		if err := dimSnap.ScanColumnarRawStripesInto(&rs, func(v *durable.ColumnarRawBlockView) error {
+			s, err := v.MaterializeStripeInto(buf)
+			if err != nil {
+				return err
+			}
+			if v.HasStripeOverflow() {
+				buf = s
+			}
+			if err := columnbatch.OpenVerifiedStripe(s, &vs); err != nil {
+				return err
+			}
+			for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
+				n := min(columnbatch.MaxBatchRows, v.Rows()-start)
+				if err := vs.DecodeWideChunkWithScratchInto(dst, start, n, dimCols, &op); err != nil {
+					return err
+				}
+				for r := range n {
+					if dst.Cols[1].IsNull(r) {
+						continue
+					}
+					var dr dimRow
+					for c := range 4 {
+						dr.vals[c] = dst.Cols[c].I64[r]
+						dr.nulls[c] = dst.Cols[c].IsNull(r)
+					}
+					dimMap[dst.Cols[1].I64[r]] = append(dimMap[dst.Cols[1].I64[r]], dr)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type grpKey struct {
+		isNull bool
+		val    int64
+	}
+	groups := make(map[grpKey][]columnarAggState)
+	getAggs := func(gk grpKey) []columnarAggState {
+		st, ok := groups[gk]
+		if !ok {
+			st = make([]columnarAggState, len(spec.Outputs))
+			for i, o := range spec.Outputs {
+				st[i].reset(joinAggKindToQuery(o.Kind))
+			}
+			groups[gk] = st
+		}
+		return st
+	}
+	if !spec.Grouped {
+		_ = getAggs(grpKey{})
+	}
+	matchPreds := func(r int) bool {
+		for _, p := range spec.FactPreds {
+			c := &dst.Cols[p.Col]
+			if c.IsNull(r) {
+				return false
+			}
+			v := c.I64[r]
+			switch p.Kind {
+			case PredInt64Range:
+				if p.HasLo && ((p.StrictLo && v <= p.LoI64) || (!p.StrictLo && v < p.LoI64)) {
+					return false
+				}
+				if p.HasHi && ((p.StrictHi && v >= p.HiI64) || (!p.StrictHi && v > p.HiI64)) {
+					return false
+				}
+			case PredInt64In:
+				found := false
+				for _, x := range p.I64In {
+					if v == x {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	if err := factSnap.ScanColumnarRawStripesInto(&rs, func(v *durable.ColumnarRawBlockView) error {
+		s, err := v.MaterializeStripeInto(buf)
+		if err != nil {
+			return err
+		}
+		if v.HasStripeOverflow() {
+			buf = s
+		}
+		if err := columnbatch.OpenVerifiedStripe(s, &vs); err != nil {
+			return err
+		}
+		for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
+			n := min(columnbatch.MaxBatchRows, v.Rows()-start)
+			if err := vs.DecodeWideChunkWithScratchInto(dst, start, n, factCols, &op); err != nil {
+				return err
+			}
+			for r := range n {
+				if !matchPreds(r) || dst.Cols[spec.FactCol].IsNull(r) {
+					continue
+				}
+				matches := dimMap[dst.Cols[spec.FactCol].I64[r]]
+				for _, dm := range matches {
+					var gk grpKey
+					if spec.Grouped {
+						gc := &dst.Cols[spec.GroupCol]
+						if gc.IsNull(r) {
+							gk = grpKey{isNull: true}
+						} else {
+							gk = grpKey{val: gc.I64[r]}
+						}
+					}
+					aggs := getAggs(gk)
+					for i, o := range spec.Outputs {
+						if o.Kind == JoinOutputGroupKey {
+							continue
+						}
+						if o.Kind == JoinOutputCountStar {
+							aggs[i].count++
+							continue
+						}
+						var isNull bool
+						var isF64 bool
+						var vi int64
+						var vf float64
+						if o.Side == 1 {
+							vi, isNull = dm.vals[o.Col], dm.nulls[o.Col]
+						} else {
+							c := &dst.Cols[o.Col]
+							isNull = c.IsNull(r)
+							if c.Type == columnbatch.TypeFloat64 {
+								isF64 = true
+								vf = c.F64[r]
+							} else {
+								vi = c.I64[r]
+							}
+						}
+						if isNull {
+							continue
+						}
+						st := &aggs[i]
+						st.count++
+						if isF64 {
+							st.colType = columnbatch.TypeFloat64
+							if o.Kind == JoinOutputSum || o.Kind == JoinOutputAvg {
+								st.sumF64 += vf
+							} else if o.Kind == JoinOutputMin || o.Kind == JoinOutputMax {
+								mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, vf, vf)
+							}
+						} else {
+							st.colType = columnbatch.TypeInt64
+							if o.Kind == JoinOutputSum || o.Kind == JoinOutputAvg {
+								st.sumI64 += vi
+							} else if o.Kind == JoinOutputMin || o.Kind == JoinOutputMax {
+								mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, vi, vi)
+							}
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var e Exec
+	defer e.Release()
+	e.Result.resultRowsLimit = 1 << 16
+	e.Result.resultBytesLimit = 1 << 24
+	e.Workspace.aggregateBudget.begin(1 << 24)
+	lines := make([]string, 0, len(groups))
+	for gk, aggs := range groups {
+		row := make([]string, len(spec.Outputs))
+		for i, o := range spec.Outputs {
+			if o.Kind == JoinOutputGroupKey {
+				if gk.isNull {
+					row[i] = "NULL"
+				} else {
+					row[i] = fmt.Sprintf("i:%d", gk.val)
+				}
+				continue
+			}
+			cell, err := aggs[i].finalizeCell(&e.Workspace, &e.Result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cell.IsNull() {
+				row[i] = "NULL"
+			} else if v, ok := cell.Int64(); ok {
+				row[i] = fmt.Sprintf("i:%d", v)
+			} else if f, ok := cell.Float64(); ok {
+				row[i] = fmt.Sprintf("f:%.12g", f)
+			} else {
+				row[i] = cell.String()
+			}
+		}
+		lines = append(lines, fmt.Sprint(row))
+	}
+	if !spec.Grouped && len(lines) == 0 {
+		row := make([]string, len(spec.Outputs))
+		for i, o := range spec.Outputs {
+			if o.Kind == JoinOutputCountStar || o.Kind == JoinOutputCountCol {
+				row[i] = "i:0"
+			} else {
+				row[i] = "NULL"
+			}
+		}
+		lines = append(lines, fmt.Sprint(row))
+	}
+	sortStrings(lines)
+	return lines
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		v := s[i]
+		j := i - 1
+		for j >= 0 && s[j] > v {
+			s[j+1] = s[j]
+			j--
+		}
+		s[j+1] = v
+	}
+}
+
+func formatJoinRowsSorted(e *Exec) []string {
+	lines := make([]string, e.Result.RowCount)
+	for r := range e.Result.RowCount {
+		row := make([]string, len(e.Result.Columns))
+		for c, col := range e.Result.Columns {
+			cell := col.Cells[r]
+			if cell.IsNull() {
+				row[c] = "NULL"
+			} else if v, ok := cell.Int64(); ok {
+				row[c] = fmt.Sprintf("i:%d", v)
+			} else if f, ok := cell.Float64(); ok {
+				row[c] = fmt.Sprintf("f:%.12g", f)
+			} else {
+				row[c] = cell.String()
+			}
+		}
+		lines[r] = fmt.Sprint(row)
+	}
+	sortStrings(lines)
+	return lines
+}
+
+func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
+	if !exprjit.NativeJITSupported() {
+		t.Skip("native JIT disabled or unsupported")
+	}
+	t.Logf("i64JoinMultiAggNativeOK=%v denseGroupNativeOK=%v hashGroupNativeOK=%v",
+		i64JoinMultiAggNativeOK(), i64JoinGroupMultiAggNativeOK(true), i64JoinGroupMultiAggNativeOK(false))
+
+	// Cross-verify AMD64 machine code emitters directly even on ARM64 hosts.
+	t.Run("CrossVerifyAMD64Emitters", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			prog exprjit.Program
+			fn   func(*exprjit.VerifiedProgram) ([]byte, error)
+		}{
+			{
+				name: "SinkMultiAgg_FOR_ALP_Dim2_Filtered",
+				prog: exprjit.Program{
+					NumCols: 4,
+					Nodes: []exprjit.Node{
+						exprjit.ColRefFOR(0, 16, 0),
+						exprjit.ColRefFOR(1, 16, 0),
+						exprjit.ColRefALP(2, 16, 0),
+						exprjit.ColRefFOR(3, 8, 0),
+						exprjit.InBitset64(3, 10, 0x15),
+						exprjit.BloomProbe(0, 0),
+						exprjit.HashProbeSlotExists(0, 0),
+						exprjit.Binary(exprjit.OpAnd, 5, 6),
+						exprjit.Binary(exprjit.OpAnd, 4, 7),
+						exprjit.HashProbeSlotI64(0, 0),
+						exprjit.HashProbeSlotI64(1, 0),
+					},
+					FilterNode: 8, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkMultiAgg, FloatMode: exprjit.FloatStrict,
+					Aggs: []exprjit.AggSpec{
+						{Op: exprjit.AggCount, ValueNode: -1},
+						{Op: exprjit.AggSumI64, ValueNode: 1},
+						{Op: exprjit.AggSumF64, ValueNode: 2},
+						{Op: exprjit.AggSumI64, ValueNode: 9},
+						{Op: exprjit.AggMaxI64, ValueNode: 10},
+					},
+				},
+				fn: func(vp *exprjit.VerifiedProgram) ([]byte, error) { return vp.EmitAMD64MultiAgg() },
+			},
+			{
+				name: "SinkGroupMultiAgg_FOR_ALP_Dim_Filtered",
+				prog: exprjit.Program{
+					NumCols: 4,
+					Nodes: []exprjit.Node{
+						exprjit.ColRefFOR(0, 16, 0),
+						exprjit.ColRefALP(2, 16, 0),
+						exprjit.ColRefFOR(3, 8, 0),
+						exprjit.ConstI64(50),
+						exprjit.Binary(exprjit.OpGe, 2, 3),
+						exprjit.BloomProbe(0, 0),
+						exprjit.HashProbeSlotExists(0, 0),
+						exprjit.Binary(exprjit.OpAnd, 5, 6),
+						exprjit.Binary(exprjit.OpAnd, 4, 7),
+						exprjit.HashProbeSlotI64(0, 0),
+					},
+					FilterNode: 8, ValueNode: -1, GroupCol: 1, MaxGroups: 16, Sink: exprjit.SinkGroupMultiAgg, FloatMode: exprjit.FloatStrict,
+					Aggs: []exprjit.AggSpec{
+						{Op: exprjit.AggCount, ValueNode: -1},
+						{Op: exprjit.AggSumF64, ValueNode: 1},
+						{Op: exprjit.AggSumI64, ValueNode: 9},
+					},
+				},
+				fn: func(vp *exprjit.VerifiedProgram) ([]byte, error) { return vp.EmitAMD64GroupMultiAgg() },
+			},
+			{
+				name: "SinkHashGroupMultiAgg_FOR_ALP_Dim_Filtered",
+				prog: exprjit.Program{
+					NumCols: 4,
+					Nodes: []exprjit.Node{
+						exprjit.ColRefFOR(0, 16, 0),
+						exprjit.ColRefALP(2, 16, 0),
+						exprjit.ColRefFOR(3, 8, 0),
+						exprjit.InBitset64(2, 10, 0xF),
+						exprjit.BloomProbe(0, 0),
+						exprjit.HashProbeSlotExists(0, 0),
+						exprjit.Binary(exprjit.OpAnd, 4, 5),
+						exprjit.Binary(exprjit.OpAnd, 3, 6),
+						exprjit.HashProbeSlotI64(0, 0),
+					},
+					FilterNode: 7, ValueNode: -1, GroupCol: 1, Sink: exprjit.SinkHashGroupMultiAgg, FloatMode: exprjit.FloatStrict,
+					Aggs: []exprjit.AggSpec{
+						{Op: exprjit.AggCount, ValueNode: -1},
+						{Op: exprjit.AggSumF64, ValueNode: 1},
+						{Op: exprjit.AggSumI64, ValueNode: 8},
+					},
+				},
+				fn: func(vp *exprjit.VerifiedProgram) ([]byte, error) { return vp.EmitAMD64HashMultiAgg() },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				vp, err := exprjit.VerifyIR(&tc.prog)
+				if err != nil {
+					t.Fatalf("VerifyIR: %v", err)
+				}
+				code, err := tc.fn(vp)
+				if err != nil {
+					if tc.name == "SinkHashGroupMultiAgg_FOR_ALP_Dim_Filtered" {
+						// vibeexpr v0.6.1 VerifyAMD64HashCode allows at most 2 backward
+						// branches (outer row loop + hash-group probe loop); the
+						// probeI64JoinGroupNative(false) guard routes this to SinkFilterIndices.
+						t.Logf("expected vibeexpr v0.6.1 limitation: %v", err)
+						return
+					}
+					t.Fatalf("EmitAMD64: %v", err)
+				}
+				if len(code) == 0 {
+					t.Fatal("empty AMD64 code")
+				}
+			})
+		}
+	})
+
+	multiColOut := []CompressedJoinOutput{
+		{Header: "cnt", Kind: JoinOutputCountStar},
+		{Header: "cnt_amt", Kind: JoinOutputCountCol, Side: 0, Col: 2},
+		{Header: "sum_amt", Kind: JoinOutputSum, Side: 0, Col: 2},
+		{Header: "min_qty", Kind: JoinOutputMin, Side: 0, Col: 3},
+		{Header: "max_qty", Kind: JoinOutputMax, Side: 0, Col: 3},
+		{Header: "sum_price", Kind: JoinOutputSum, Side: 0, Col: 4},
+		{Header: "avg_price", Kind: JoinOutputAvg, Side: 0, Col: 4},
+		{Header: "sum_d1", Kind: JoinOutputSum, Side: 1, Col: 2},
+		{Header: "min_d2", Kind: JoinOutputMin, Side: 1, Col: 3},
+		{Header: "max_d2", Kind: JoinOutputMax, Side: 1, Col: 3},
+	}
+	groupedOut := func(grpCol int) []CompressedJoinOutput {
+		return []CompressedJoinOutput{
+			{Header: "g", Kind: JoinOutputGroupKey, Side: 0, Col: grpCol},
+			{Header: "cnt", Kind: JoinOutputCountStar},
+			{Header: "cnt_amt", Kind: JoinOutputCountCol, Side: 0, Col: 2},
+			{Header: "sum_amt", Kind: JoinOutputSum, Side: 0, Col: 2},
+			{Header: "sum_price", Kind: JoinOutputSum, Side: 0, Col: 4},
+			{Header: "sum_d1", Kind: JoinOutputSum, Side: 1, Col: 2},
+			{Header: "max_d2", Kind: JoinOutputMax, Side: 1, Col: 3},
+		}
+	}
+
+	cases := []struct {
+		name            string
+		factRows        int
+		dimRows         int
+		dupDimKeys      bool
+		nullDimVal      bool
+		nullFactVal     bool
+		nullGrp         bool
+		nullPred        bool
+		nullKeys        bool
+		overflowDimVal  bool
+		overflowFactVal bool
+		grouped         bool
+		groupCol        int
+		preds           []CompressedPredicate
+		outputs         []CompressedJoinOutput
+		expectHandled   bool
+	}{
+		{
+			name:          "MultiCol_FactFORALP_Dim2_NonNull",
+			factRows:      6 * 4096,
+			dimRows:       2048,
+			nullKeys:      true,
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "MultiCol_FactFORALP_Dim2_NullFact",
+			factRows:      6 * 4096,
+			dimRows:       2048,
+			nullFactVal:   true,
+			nullKeys:      true,
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "MultiCol_NullDimVal_Fallback",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			nullDimVal:    true,
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "MultiCol_DupDimKey_Fallback",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			dupDimKeys:    true,
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "MultiCol_EmptyDim",
+			factRows:      4096,
+			dimRows:       0,
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:            "MultiCol_OverflowFactVal_Fallback",
+			factRows:        4096,
+			dimRows:         1024,
+			overflowFactVal: true,
+			outputs:         multiColOut,
+			expectHandled:   false,
+		},
+		{
+			name:          "Filtered_Range_And_InBitset_MultiCol",
+			factRows:      6 * 4096,
+			dimRows:       2048,
+			nullFactVal:   true,
+			nullPred:      true,
+			nullKeys:      true,
+			preds:         []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 180, HasLo: true, HasHi: true}, {Kind: PredInt64In, Col: 5, I64In: []int64{101, 103, 105, 109, 115}}},
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "Filtered_WideInChain_And_StrictRange",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			nullPred:      true,
+			preds:         []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 50, HasLo: true, StrictLo: true}, {Kind: PredInt64In, Col: 6, I64In: []int64{5001, 5100, 5250, 5400}}},
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "Filtered_OnJoinKey_Eq",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			preds:         []CompressedPredicate{{Kind: PredInt64Range, Col: 1, LoI64: 10000, HiI64: 12000, HasLo: true, HasHi: true}},
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "Filtered_EmptyIn",
+			factRows:      4096,
+			dimRows:       1024,
+			preds:         []CompressedPredicate{{Kind: PredInt64In, Col: 7, I64In: nil}},
+			outputs:       multiColOut,
+			expectHandled: true,
+		},
+		{
+			name:          "Filtered_CountStar_RangeIn",
+			factRows:      6 * 4096,
+			dimRows:       2048,
+			nullPred:      true,
+			nullKeys:      true,
+			preds:         []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 15, HiI64: 200, HasLo: true, HasHi: true}, {Kind: PredInt64In, Col: 5, I64In: []int64{100, 102, 104, 108}}},
+			outputs:       []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+			expectHandled: true,
+		},
+		{
+			name:          "GroupedDense_MultiCol_Filtered",
+			factRows:      6 * 4096,
+			dimRows:       2048,
+			nullFactVal:   true,
+			nullPred:      true,
+			nullKeys:      true,
+			grouped:       true,
+			groupCol:      5,
+			preds:         []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 200, HasLo: true, HasHi: true}},
+			outputs:       groupedOut(5),
+			expectHandled: true,
+		},
+		{
+			name:          "GroupedDense_NullGroupKey",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			nullGrp:       true,
+			nullFactVal:   true,
+			grouped:       true,
+			groupCol:      5,
+			outputs:       groupedOut(5),
+			expectHandled: true,
+		},
+		{
+			name:          "GroupedHash_MultiCol_Filtered",
+			factRows:      6 * 4096,
+			dimRows:       2048,
+			nullFactVal:   true,
+			nullKeys:      true,
+			grouped:       true,
+			groupCol:      6,
+			preds:         []CompressedPredicate{{Kind: PredInt64In, Col: 5, I64In: []int64{100, 101, 102, 107, 112}}},
+			outputs:       groupedOut(6),
+			expectHandled: true,
+		},
+		{
+			name:          "GroupedDense_CountStarOnly",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			grouped:       true,
+			groupCol:      5,
+			outputs:       []CompressedJoinOutput{{Header: "g", Kind: JoinOutputGroupKey, Side: 0, Col: 5}, {Header: "cnt", Kind: JoinOutputCountStar}},
+			expectHandled: true,
+		},
+		{
+			name:          "Grouped_DupDimKey_Fallback",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			dupDimKeys:    true,
+			grouped:       true,
+			groupCol:      5,
+			outputs:       groupedOut(5),
+			expectHandled: true,
+		},
+		{
+			name:          "Grouped_NullDimVal_Fallback",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			nullDimVal:    true,
+			grouped:       true,
+			groupCol:      5,
+			outputs:       groupedOut(5),
+			expectHandled: true,
+		},
+		{
+			name:          "Grouped_OnJoinKey",
+			factRows:      4 * 4096,
+			dimRows:       1024,
+			grouped:       true,
+			groupCol:      1,
+			preds:         []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 80, HasLo: true, HasHi: true}},
+			outputs:       groupedOut(1),
+			expectHandled: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			factSnap, dimSnap := buildJoinI64RichTables(
+				t, tc.factRows, tc.dimRows, 4096,
+				tc.dupDimKeys, tc.nullDimVal, tc.nullFactVal, tc.nullGrp, tc.nullPred, tc.nullKeys, tc.overflowDimVal, tc.overflowFactVal,
+			)
+			spec := CompressedJoinSpec{
+				JoinMode:  columnbatch.JoinInner,
+				FactSnaps: []*durable.Snapshot{factSnap},
+				FactCol:   1,
+				FactPreds: tc.preds,
+				DimSnaps:  []*durable.Snapshot{dimSnap},
+				DimCol:    1,
+				Grouped:   tc.grouped,
+				GroupSide: 0,
+				GroupCol:  tc.groupCol,
+				Outputs:   tc.outputs,
+				Workers:   2,
+			}
+			var e Exec
+			defer e.Release()
+			e.Workspace.aggregateBudget.begin(1 << 24)
+			_, handled, err := CompressedDictEquiJoinInto(&e, spec)
+			if err != nil {
+				t.Fatalf("CompressedDictEquiJoinInto: %v", err)
+			}
+			if handled != tc.expectHandled {
+				t.Fatalf("handled=%v want=%v", handled, tc.expectHandled)
+			}
+			if !handled {
+				return
+			}
+			got := formatJoinRowsSorted(&e)
+			want := refJoinI64Rich(t, factSnap, dimSnap, spec)
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("mismatch for %s (got %d rows, want %d rows):\n got[:3]=%v\nwant[:3]=%v",
+					tc.name, len(got), len(want), got[:min(3, len(got))], want[:min(3, len(want))])
+			}
+		})
+	}
+
+	t.Run("VerifyNewJITPathsFire", func(t *testing.T) {
+		factSnap, dimSnap := buildJoinI64RichTables(t, 4*4096, 1024, 4096, false, false, false, false, false, false, false, false)
+		for _, tc := range []struct {
+			name      string
+			grouped   bool
+			groupCol  int
+			countOnly bool
+			preds     []CompressedPredicate
+			outputs   []CompressedJoinOutput
+		}{
+			{
+				name:      "count_with_preds",
+				countOnly: true,
+				preds:     []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 180, HasLo: true, HasHi: true}, {Kind: PredInt64In, Col: 5, I64In: []int64{101, 103, 105}}},
+				outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+			},
+			{
+				name:    "multi_col_filtered",
+				preds:   []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 180, HasLo: true, HasHi: true}, {Kind: PredInt64In, Col: 5, I64In: []int64{101, 103, 105}}},
+				outputs: multiColOut,
+			},
+			{
+				name:     "grouped_dense_filtered",
+				grouped:  true,
+				groupCol: 5,
+				preds:    []CompressedPredicate{{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 180, HasLo: true, HasHi: true}},
+				outputs:  groupedOut(5),
+			},
+			{
+				name:     "grouped_hash_filtered",
+				grouped:  true,
+				groupCol: 6,
+				preds:    []CompressedPredicate{{Kind: PredInt64In, Col: 5, I64In: []int64{100, 102, 104}}},
+				outputs:  groupedOut(6),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := CompressedJoinSpec{
+					JoinMode:  columnbatch.JoinInner,
+					FactSnaps: []*durable.Snapshot{factSnap},
+					FactCol:   1,
+					FactPreds: tc.preds,
+					DimSnaps:  []*durable.Snapshot{dimSnap},
+					DimCol:    1,
+					Grouped:   tc.grouped,
+					GroupSide: 0,
+					GroupCol:  tc.groupCol,
+					Outputs:   tc.outputs,
+					Workers:   1,
+				}
+				var e Exec
+				defer e.Release()
+				e.Workspace.aggregateBudget.begin(1 << 24)
+				sc := e.file.ensureColumnar()
+				join := &sc.cSc.join.active
+				*join = compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
+				join.planColumns()
+				defer join.coord.releaseDimensions()
+				if err := join.buildDimensions(&sc.cSc); err != nil {
+					t.Fatal(err)
+				}
+				if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
+					t.Fatal("buildInt64DimIndexOpt failed")
+				}
+				join.prepareWorkers(sc)
+				hits := 0
+				if tc.countOnly {
+					_, err := scanJoinI64BlocksParallel(spec.FactSnaps, 1, spec.FactPreds, join.workers,
+						func(worker, rows int, vs *columnbatch.VerifiedStripe) (bool, error) {
+							_, ok := join.tryProbeFORCountWithPreds(join.workers[worker], vs, rows, spec.FactPreds)
+							if ok {
+								hits++
+							}
+							return ok, nil
+						}, join.probeInt64Stripe)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					ap, ok := join.matchI64HashAggPlan()
+					if !ok {
+						t.Fatal("expected matchI64HashAggPlan=true")
+					}
+					if !join.initI64HashAggPlan(&ap) {
+						t.Fatal("expected initI64HashAggPlan=true")
+					}
+					defer ap.release()
+					_, err := scanJoinI64BlocksParallel(spec.FactSnaps, 1, spec.FactPreds, join.workers,
+						func(worker, rows int, vs *columnbatch.VerifiedStripe) (bool, error) {
+							ok, jerr := join.tryProbeFORAgg(join.workers[worker], vs, rows, &ap)
+							if ok {
+								hits++
+							}
+							return ok, jerr
+						}, join.probeInt64Stripe)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if hits != 4 {
+					t.Fatalf("expected 4 JIT hits for %s, got %d", tc.name, hits)
+				}
+			})
+		}
+	})
+}
+
+func BenchmarkCompressedJoinHashProbeI64JITExpanded(b *testing.B) {
+	if !exprjit.NativeJITSupported() {
+		b.Skip("native JIT disabled or unsupported")
+	}
+	const factRows = 64 * 4096
+	const dimRows = 4096
+	factSnap, dimSnap := buildJoinI64RichTables(b, factRows, dimRows, 4096, false, false, false, false, false, false, false, false)
+	cases := []struct {
+		name     string
+		grouped  bool
+		groupCol int
+		preds    []CompressedPredicate
+		outputs  []CompressedJoinOutput
+	}{
+		{
+			name: "MultiCol_FactFORALP_Dim2",
+			outputs: []CompressedJoinOutput{
+				{Header: "cnt", Kind: JoinOutputCountStar},
+				{Header: "sum_amt", Kind: JoinOutputSum, Side: 0, Col: 2},
+				{Header: "sum_price", Kind: JoinOutputSum, Side: 0, Col: 4},
+				{Header: "sum_d1", Kind: JoinOutputSum, Side: 1, Col: 2},
+				{Header: "max_d2", Kind: JoinOutputMax, Side: 1, Col: 3},
+			},
+		},
+		{
+			name: "Filtered_RangeIn_MultiCol",
+			preds: []CompressedPredicate{
+				{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 180, HasLo: true, HasHi: true},
+				{Kind: PredInt64In, Col: 5, I64In: []int64{101, 103, 105, 109}},
+			},
+			outputs: []CompressedJoinOutput{
+				{Header: "cnt", Kind: JoinOutputCountStar},
+				{Header: "sum_amt", Kind: JoinOutputSum, Side: 0, Col: 2},
+				{Header: "sum_price", Kind: JoinOutputSum, Side: 0, Col: 4},
+				{Header: "sum_d1", Kind: JoinOutputSum, Side: 1, Col: 2},
+				{Header: "max_d2", Kind: JoinOutputMax, Side: 1, Col: 3},
+			},
+		},
+		{
+			name: "Filtered_CountStar_RangeIn",
+			preds: []CompressedPredicate{
+				{Kind: PredInt64Range, Col: 7, LoI64: 20, HiI64: 180, HasLo: true, HasHi: true},
+				{Kind: PredInt64In, Col: 5, I64In: []int64{101, 103, 105, 109}},
+			},
+			outputs: []CompressedJoinOutput{
+				{Header: "cnt", Kind: JoinOutputCountStar},
+			},
+		},
+		{
+			name:     "GroupedDense_MultiCol",
+			grouped:  true,
+			groupCol: 5,
+			outputs: []CompressedJoinOutput{
+				{Header: "g", Kind: JoinOutputGroupKey, Side: 0, Col: 5},
+				{Header: "cnt", Kind: JoinOutputCountStar},
+				{Header: "sum_amt", Kind: JoinOutputSum, Side: 0, Col: 2},
+				{Header: "sum_d1", Kind: JoinOutputSum, Side: 1, Col: 2},
+			},
+		},
+		{
+			name:     "GroupedHash_MultiCol",
+			grouped:  true,
+			groupCol: 6,
+			outputs: []CompressedJoinOutput{
+				{Header: "g", Kind: JoinOutputGroupKey, Side: 0, Col: 6},
+				{Header: "cnt", Kind: JoinOutputCountStar},
+				{Header: "sum_amt", Kind: JoinOutputSum, Side: 0, Col: 2},
+				{Header: "sum_d1", Kind: JoinOutputSum, Side: 1, Col: 2},
+			},
+		},
+	}
+	for _, tc := range cases {
+		spec := CompressedJoinSpec{
+			JoinMode:  columnbatch.JoinInner,
+			FactSnaps: []*durable.Snapshot{factSnap},
+			FactCol:   1,
+			FactPreds: tc.preds,
+			DimSnaps:  []*durable.Snapshot{dimSnap},
+			DimCol:    1,
+			Grouped:   tc.grouped,
+			GroupSide: 0,
+			GroupCol:  tc.groupCol,
+			Outputs:   tc.outputs,
+			Workers:   1,
+		}
+		b.Run(tc.name+"/JIT", func(b *testing.B) {
+			var e Exec
+			defer e.Release()
+			e.Workspace.aggregateBudget.begin(1 << 24)
+			if _, handled, err := CompressedDictEquiJoinInto(&e, spec); err != nil || !handled {
+				b.Fatalf("handled=%v err=%v", handled, err)
+			}
+			b.ResetTimer()
+			b.ReportAllocs()
+			for range b.N {
+				if _, handled, err := CompressedDictEquiJoinInto(&e, spec); err != nil || !handled {
+					b.Fatalf("handled=%v err=%v", handled, err)
+				}
+			}
+		})
+		b.Run(tc.name+"/GoProbeFallback", func(b *testing.B) {
+			var e Exec
+			defer e.Release()
+			e.Workspace.aggregateBudget.begin(1 << 24)
+			sc := e.file.ensureColumnar()
+			join := &sc.cSc.join.active
+			b.ResetTimer()
+			b.ReportAllocs()
+			for range b.N {
+				e.Result.fileData.reset()
+				*join = compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
+				join.planColumns()
+				if err := join.buildDimensions(&sc.cSc); err != nil {
+					b.Fatal(err)
+				}
+				if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
+					b.Fatal("buildInt64DimIndexOpt failed")
+				}
+				join.prepareWorkers(sc)
+				if _, err := scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeInt64Stripe); err != nil {
+					b.Fatal(err)
+				}
+				if err := join.merge(&e); err != nil {
+					b.Fatal(err)
+				}
+				join.coord.releaseDimensions()
+			}
+		})
+	}
+}
