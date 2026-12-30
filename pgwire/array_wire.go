@@ -35,6 +35,7 @@ type arrayEncoder struct {
 	op      wireOp // for each element
 	scratch []byte
 	field   []byte
+	rawBuf  []byte
 }
 
 func newArrayEncoder(oid int32, format int16) *arrayEncoder {
@@ -141,10 +142,7 @@ func (a *arrayEncoder) value(element []byte) ([]byte, error) {
 		case a.op == opString:
 			dst = appendField(dst, text)
 		case a.op == opUUIDBinary:
-			dst = append(dst, make([]byte, 20)...)
-			if !parseCanonicalUUIDBytes(text, dst[4:20]) {
-				return nil, cellNotBinary()
-			}
+			dst, err = appendUUIDBinaryField(dst, text)
 		default:
 			dst, err = appendParsedField(dst, text, a.op, maxDataRowBytes)
 		}
@@ -159,7 +157,8 @@ func (a *arrayEncoder) value(element []byte) ([]byte, error) {
 func (a *arrayEncoder) appendArray(dst []byte, cell *query.Cell, end int) ([]byte, error) {
 	raw := query.CellPayload(cell)
 	if raw == nil {
-		raw = cell.AppendJSON(nil)
+		a.rawBuf = cell.AppendJSON(a.rawBuf[:0])
+		raw = a.rawBuf
 	}
 	if len(raw) < 2 || raw[0] != '[' {
 		return dst, cellTypeMismatch()

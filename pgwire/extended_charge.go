@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"slices"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/query"
@@ -199,7 +200,7 @@ func fillStatementLiteralCharges(
 	values []any,
 	stmt *prepared,
 ) []int {
-	dst = dst[:0]
+	dst = slices.Grow(dst[:0], len(values))
 	for i, value := range values {
 		if stmt != nil && stmt.paramKind(i) == sqldriver.ParamDocument {
 			// A whole document is validated and written directly. It never

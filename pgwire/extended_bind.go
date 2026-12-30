@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -27,6 +28,26 @@ import (
 // of its parameter count. wireArgs is the crucial intermediate representation:
 // repeated $n placeholders append another interface header to args, not another
 // copy of the parameter bytes.
+// maxRecycledBindStore bounds the capacity of a portal's retained argStore and
+// decodeStore across idle cycles while still allowing geometric growth below
+// this threshold to eliminate per-Bind reallocations on variable-length inputs.
+const maxRecycledBindStore = 16 << 10
+
+func growBindStore(cur []byte, need, slack int) ([]byte, int) {
+	if cap(cur) >= need {
+		return cur, slack
+	}
+	target := need
+	if need <= maxRecycledBindStore && slack > 0 {
+		geom := min(maxRecycledBindStore, max(128, 2*cap(cur), need))
+		if geom > need {
+			target = min(geom, need+slack)
+			slack -= target - need
+		}
+	}
+	return make([]byte, 0, target), slack
+}
+
 func bindArgs(
 	args, wireArgs []any,
 	valueSlots []boundValueSlot,
@@ -34,6 +55,19 @@ func bindArgs(
 	decodeStore []byte,
 	m *frontendMessage,
 	stmt *prepared,
+	check func() error,
+) ([]any, []any, []boundValueSlot, []byte, []byte, error) {
+	return bindArgsWithSlack(args, wireArgs, valueSlots, store, decodeStore, m, stmt, maxRecycledBindStore, check)
+}
+
+func bindArgsWithSlack(
+	args, wireArgs []any,
+	valueSlots []boundValueSlot,
+	store []byte,
+	decodeStore []byte,
+	m *frontendMessage,
+	stmt *prepared,
+	storeSlack int,
 	check func() error,
 ) ([]any, []any, []boundValueSlot, []byte, []byte, error) {
 	if check != nil {
@@ -47,20 +81,32 @@ func bindArgs(
 	clear(args[:cap(args)])
 	clear(wireArgs[:cap(wireArgs)])
 	clear(valueSlots[:cap(valueSlots)])
-	args = args[:0]
-	wireArgs = wireArgs[:0]
-	if cap(valueSlots) < len(m.params) {
-		valueSlots = make([]boundValueSlot, len(m.params))
+	nParams := len(m.params)
+	needArgs := nParams
+	if stmt.paramOrder != nil {
+		needArgs = len(stmt.paramOrder)
+	}
+	args = slices.Grow(args[:0], needArgs)
+	wireArgs = slices.Grow(wireArgs[:0], nParams)
+	if cap(valueSlots) < nParams {
+		valueSlots = make([]boundValueSlot, nParams)
 	} else {
-		valueSlots = valueSlots[:len(m.params)]
+		valueSlots = valueSlots[:nParams]
 	}
 	store = store[:0]
 	decodeStore = decodeStore[:0]
-	// Reserve the whole store up front so the views taken below cannot be
-	// invalidated by a later append growing the backing array. Summing wire
-	// values, rather than placeholder occurrences, is what prevents a repeated
-	// $1 from amplifying one bounded Bind message into an unbounded allocation.
+	// Hoist uniform format codes (0 or 1 entries cover almost all Bind traffic).
+	uniformFmt := len(m.paramFormats) <= 1
+	singleFmt := int16(formatText)
+	if len(m.paramFormats) == 1 {
+		singleFmt = m.paramFormats[0]
+	}
+	// Reserve both contiguous arenas in a single pass so views taken below
+	// cannot be invalidated by a later append growing a backing array. Summing
+	// wire values, rather than placeholder occurrences, prevents a repeated $1
+	// from amplifying one bounded Bind message into an unbounded allocation.
 	total := 0
+	decoded := 0
 	for i, raw := range m.params {
 		if check != nil && i&255 == 0 {
 			if err := check(); err != nil {
@@ -68,25 +114,30 @@ func bindArgs(
 			}
 		}
 		total += len(raw)
+		if raw != nil {
+			fmtCode := singleFmt
+			if !uniformFmt {
+				fmtCode = formatFor(m.paramFormats, i)
+			}
+			need := paramDecodeNeed(raw, fmtCode, stmt.parameterOID(i), stmt.paramKind(i))
+			if need > maxPortalBytes-decoded {
+				decoded = maxPortalBytes + 1
+			} else {
+				decoded += need
+			}
+		}
 	}
-	if cap(store) < total {
-		store = make([]byte, 0, total)
-	}
-	// Reserve one contiguous destination before taking any string or Number
-	// views into decodeStore, so a later append cannot move the backing array
-	// out from under an earlier argument.
-	decoded := m.paramDecodeReserve(stmt)
-	if cap(decodeStore) < decoded {
-		decodeStore = make([]byte, 0, decoded)
-	}
+	store, storeSlack = growBindStore(store, total, storeSlack)
+	decodeStore, _ = growBindStore(decodeStore, decoded, storeSlack)
 	for wire, raw := range m.params {
 		if check != nil && wire&255 == 0 {
 			if err := check(); err != nil {
 				return args, wireArgs, valueSlots, store, decodeStore, err
 			}
 		}
+		kind := stmt.paramKind(wire)
 		if raw == nil {
-			if stmt.paramKind(wire) == sqldriver.ParamDocument {
+			if kind == sqldriver.ParamDocument {
 				return args, wireArgs, valueSlots, store, decodeStore,
 					stmt.documentBindError(wire,
 						newError(sqlstateInvalidParameterValue,
@@ -108,9 +159,13 @@ func bindArgs(
 				raw = raw[chunk:]
 			}
 		}
+		fmtCode := singleFmt
+		if !uniformFmt {
+			fmtCode = formatFor(m.paramFormats, wire)
+		}
 		value, err := bindParameterWithJSONContainer(store[start:len(store):len(store)],
-			formatFor(m.paramFormats, wire), stmt.parameterOID(wire),
-			stmt.paramKind(wire), stmt.paramType(wire),
+			fmtCode, stmt.parameterOID(wire),
+			kind, stmt.paramType(wire),
 			stmt.allowsJSONContainerParam(wire),
 			&valueSlots[wire], &decodeStore)
 		if err != nil {
@@ -340,8 +395,12 @@ func bindParameterWithJSONContainer(
 	return bindValue(raw, format, oid, allowJSONContainer, slot, decodeStore)
 }
 
+func isValidPGUTF8(raw []byte) bool {
+	return utf8.Valid(raw) && !containsNUL(raw)
+}
+
 func validateTextParameter(raw []byte) error {
-	if !utf8.Valid(raw) || containsNUL(raw) {
+	if !isValidPGUTF8(raw) {
 		return newError(sqlstateCharacterNotInRepertoire,
 			"a text-format parameter is not valid PostgreSQL UTF-8 text")
 	}
@@ -362,7 +421,7 @@ func coerceDeclaredStringParameter(
 	oid int32,
 	target sqldriver.ParamType,
 ) ([]byte, error) {
-	if format == formatBinary && (!utf8.Valid(raw) || containsNUL(raw)) {
+	if format == formatBinary && !isValidPGUTF8(raw) {
 		return nil, newError(sqlstateCharacterNotInRepertoire,
 			"a binary string parameter is not valid PostgreSQL UTF-8 text")
 	}
@@ -445,7 +504,7 @@ func bindJSONDocument(
 				withHint("bind the document as json, jsonb, text, or bytea")
 		}
 	}
-	if !utf8.Valid(document) || containsNUL(document) {
+	if !isValidPGUTF8(document) {
 		return nil, newError(sqlstateCharacterNotInRepertoire,
 			"value is not valid UTF-8")
 	}
@@ -498,7 +557,7 @@ func bindValue(
 	if format == formatBinary {
 		return bindBinary(raw, oid, allowJSONContainer, slot, decodeStore)
 	}
-	if !utf8.Valid(raw) || containsNUL(raw) {
+	if !isValidPGUTF8(raw) {
 		return nil, newError(sqlstateCharacterNotInRepertoire,
 			"a text-format parameter is not valid UTF-8")
 	}
@@ -713,7 +772,7 @@ func bindBinary(
 		return &slot.floating, nil
 	case oidText, oidVarchar, oidName, oidBPChar, oidUnknown:
 		// These types' binary encoding is their text bytes unchanged.
-		if !utf8.Valid(raw) || containsNUL(raw) {
+		if !isValidPGUTF8(raw) {
 			return nil, newError(sqlstateCharacterNotInRepertoire,
 				"a binary text parameter is not valid UTF-8")
 		}

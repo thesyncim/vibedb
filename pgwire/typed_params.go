@@ -36,38 +36,41 @@ const (
 // Reserving the aggregate bound up front lets charge reject amplifying
 // inputs before conversion allocates and prevents decodeStore growth from
 // reallocating out from under earlier byteview.String views.
+func paramDecodeNeed(raw []byte, format int16, oid int32, kind sqldriver.ParamKind) int {
+	if raw == nil || kind == sqldriver.ParamDocument {
+		return 0
+	}
+	switch oid {
+	case oidJSON, oidJSONB:
+		return len(raw)
+	case oidNumeric:
+		if format == formatBinary {
+			return pgv3enc.BinaryNumericMaxLen(raw)
+		}
+	case oidDate:
+		return 10 // "YYYY-MM-DD"
+	case oidTime:
+		return 16 // "HH:MM:SS.ffffff"
+	case oidTimestamp, oidTimestamptz:
+		return 32 // "YYYY-MM-DDTHH:MM:SS.ffffffZ"
+	case oidUUID:
+		return 36 // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+	case oidBytea:
+		if format == formatText && len(raw) >= 2 && raw[0] == '\\' && (raw[1] == 'x' || raw[1] == 'X') {
+			return len(raw)
+		}
+		if len(raw) > (maxPortalBytes-2)/2 {
+			return maxPortalBytes + 1
+		}
+		return 2 + 2*len(raw)
+	}
+	return 0
+}
+
 func (m *frontendMessage) paramDecodeReserve(stmt *prepared) int {
 	total := 0
 	for i, raw := range m.params {
-		if raw == nil || stmt.paramKind(i) == sqldriver.ParamDocument {
-			continue
-		}
-		format := formatFor(m.paramFormats, i)
-		need := 0
-		switch stmt.parameterOID(i) {
-		case oidJSON, oidJSONB:
-			need = len(raw)
-		case oidNumeric:
-			if format == formatBinary {
-				need = pgv3enc.BinaryNumericMaxLen(raw)
-			}
-		case oidDate:
-			need = 10 // "YYYY-MM-DD"
-		case oidTime:
-			need = 16 // "HH:MM:SS.ffffff"
-		case oidTimestamp, oidTimestamptz:
-			need = 32 // "YYYY-MM-DDTHH:MM:SS.ffffffZ"
-		case oidUUID:
-			need = 36 // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-		case oidBytea:
-			if format == formatText && len(raw) >= 2 && raw[0] == '\\' && (raw[1] == 'x' || raw[1] == 'X') {
-				need = len(raw)
-			} else if len(raw) > (maxPortalBytes-2)/2 {
-				return maxPortalBytes + 1
-			} else {
-				need = 2 + 2*len(raw)
-			}
-		}
+		need := paramDecodeNeed(raw, formatFor(m.paramFormats, i), stmt.parameterOID(i), stmt.paramKind(i))
 		if need > maxPortalBytes-total {
 			return maxPortalBytes + 1
 		}

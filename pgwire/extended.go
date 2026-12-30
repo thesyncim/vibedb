@@ -426,10 +426,11 @@ func (s *session) handleBind() error {
 // publishes only after the separate compiler-retention budget also succeeds.
 func (s *session) bindInto(p *portal, m *frontendMessage, stmt *prepared) error {
 	p.formats = append(p.formats[:0], m.resultFormats...)
+	storeSlack := max(0, maxPortalBytes-s.portalBytes-p.retainedBytes)
 	var err error
-	if p.args, p.wireArgs, p.valueSlots, p.argStore, p.decodeStore, err = bindArgs(
+	if p.args, p.wireArgs, p.valueSlots, p.argStore, p.decodeStore, err = bindArgsWithSlack(
 		p.args, p.wireArgs, p.valueSlots, p.argStore, p.decodeStore, m, stmt,
-		s.cancelCheck,
+		storeSlack, s.cancelCheck,
 	); err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibekit/pgv3enc"
@@ -212,13 +213,20 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 }
 
 // parseCanonicalUUIDBytes decodes an RFC 4122 UUID directly into dst (16 bytes).
-func parseCanonicalUUIDBytes(text []byte, dst []byte) bool {
-	var value [16]byte
-	if !pgv3enc.ParseCanonicalUUIDBytes(text, &value) {
-		return false
+func parseCanonicalUUIDBytes(text []byte, dst *[16]byte) bool {
+	return pgv3enc.ParseCanonicalUUIDBytes(text, dst)
+}
+
+// appendUUIDBinaryField appends the 4-byte length prefix (16) and decoded
+// RFC 4122 UUID bytes directly into dst without a temporary buffer copy.
+func appendUUIDBinaryField(dst, text []byte) ([]byte, error) {
+	at := len(dst)
+	dst = slices.Grow(dst, 20)[:at+20]
+	dst[at], dst[at+1], dst[at+2], dst[at+3] = 0, 0, 0, 16
+	if !parseCanonicalUUIDBytes(text, (*[16]byte)(dst[at+4:at+20])) {
+		return dst[:at], cellNotBinary()
 	}
-	copy(dst, value[:])
-	return true
+	return dst, nil
 }
 
 // appendIntField appends v's length word and decimal digits, writing the

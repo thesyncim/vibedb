@@ -146,11 +146,7 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 		return append(append(dst, 0, 0, 0, 16), value[:]...), err
 
 	case opUUIDBinary:
-		var value [16]byte
-		if !parseCanonicalUUIDBytes(text, value[:]) {
-			return dst, cellNotBinary()
-		}
-		return append(append(dst, 0, 0, 0, 16), value[:]...), nil
+		return appendUUIDBinaryField(dst, text)
 
 	case opBytea, opByteaBinary:
 		return appendByteaField(dst, text, op == opByteaBinary, end)

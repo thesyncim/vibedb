@@ -319,11 +319,11 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		}
 		switch kind {
 		case copyBinInt2:
-			return binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32(dst, 2), uint16(int16(v))), scratch, nil
+			return pgv3enc.AppendInt16Bin(dst, int16(v)), scratch, nil
 		case copyBinInt4:
-			return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(dst, 4), uint32(int32(v))), scratch, nil
+			return pgv3enc.AppendInt32Bin(dst, int32(v)), scratch, nil
 		default:
-			return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, 8), uint64(v)), scratch, nil
+			return pgv3enc.AppendInt64Bin(dst, v), scratch, nil
 		}
 	case copyBinFloat4, copyBinFloat8, copyBinFloatAny:
 		v, ok := copyCellFloat64(cell)
@@ -337,16 +337,13 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		if kind == copyBinFloat4 {
 			return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(dst, 4), math.Float32bits(float32(v))), scratch, nil
 		}
-		return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, 8), math.Float64bits(v)), scratch, nil
+		return pgv3enc.AppendFloat64Bin(dst, v), scratch, nil
 	case copyBinBool:
 		b, ok := cell.Bool()
 		if !ok {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-boolean cell as binary bool")
 		}
-		if b {
-			return append(dst, 0, 0, 0, 1, 1), scratch, nil
-		}
-		return append(dst, 0, 0, 0, 1, 0), scratch, nil
+		return pgv3enc.AppendBoolBin(dst, b), scratch, nil
 	case copyBinBytea:
 		raw := copyCellRawBytes(cell)
 		if pgv3enc.IsHexBytea(raw) {
@@ -359,11 +356,14 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		return append(dst, raw...), scratch, nil
 	case copyBinUUID:
 		raw := copyCellRawBytes(cell)
+		if out, err := appendUUIDBinaryField(dst, raw); err == nil {
+			return out, scratch, nil
+		}
 		var u [16]byte
 		if !parsePGUUIDText(raw, &u) {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid uuid value for COPY binary output")
 		}
-		dst = binary.BigEndian.AppendUint32(dst, 16)
+		dst = appendUint32(dst, 16)
 		return append(dst, u[:]...), scratch, nil
 	case copyBinDate:
 		y, m, d, okD := pgv3enc.ParseISODateStrict(pgv3enc.TrimASCIIBytes(copyCellRawBytes(cell)))
