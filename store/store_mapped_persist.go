@@ -30,6 +30,8 @@ var persistNativeLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
 // requirement and the record after it starts aligned.
 func persistAlign8(n uint64) uint64 { return (n + 7) &^ 7 }
 
+var _ [8 % unsafe.Alignof(vibejson.IndexEntry{})]byte
+
 // openEntries returns a view of count 16-byte index entries starting at off in
 // data. When the host is little-endian and the address is aligned the mapped
 // bytes are aliased in place; otherwise each record is decoded word by word. The

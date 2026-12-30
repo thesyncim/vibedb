@@ -158,10 +158,10 @@ const (
 // txn.vtm is paired by the same directory.
 type Database struct {
 	dir        string
-	fileMode   os.FileMode
 	registryID uint64
 
 	mu            sync.RWMutex
+	fileMode      os.FileMode
 	state         databaseCloseState
 	closeErr      error
 	collectionIdx bytemap.Table[uint32]

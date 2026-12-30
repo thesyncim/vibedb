@@ -130,6 +130,11 @@ var _ [storeDocRefSourceLengthOffset - unsafe.Offsetof(storeOwnedDocRef{}.srcLen
 var _ [unsafe.Offsetof(storeOwnedDocRef{}.srcLen) - storeDocRefSourceLengthOffset]byte
 var _ [storeDocRefSourceLengthOffset - unsafe.Offsetof(storeCompactDocRef{}.srcLen)]byte
 var _ [unsafe.Offsetof(storeCompactDocRef{}.srcLen) - storeDocRefSourceLengthOffset]byte
+var _ [unsafe.Offsetof(storeMappedDocRef{}.sourceOff) % unsafe.Alignof(uint64(0))]byte
+var _ [storeDocRefSourceLengthOffset % unsafe.Alignof(uint32(0))]byte
+var _ [storeMappedDocRefBytes % unsafe.Alignof(storeMappedDocRef{})]byte
+var _ [storeOwnedDocRefBytes % unsafe.Alignof(storeOwnedDocRef{})]byte
+var _ [storeCompactDocRefBytes % unsafe.Alignof(storeCompactDocRef{})]byte
 
 // storeMappedDocs owns every row descriptor in one pointer-free anonymous
 // region. Open borrows source/tape bytes from its caller-owned image;
@@ -236,10 +241,12 @@ func (m *storeMappedDocs) setRef(index uint64, r storeMappedDocRef) {
 			sourceOff: r.sourceOff, srcLen: r.srcLen, meta: meta,
 			kind: r.kind, flags: flags,
 		}
+		runtime.KeepAlive(m)
 		return
 	}
 	if m.ownedRefs == nil {
 		m.refs[index] = r
+		runtime.KeepAlive(m)
 		return
 	}
 	shapeID := uint16(r.shapeID)
@@ -255,6 +262,7 @@ func (m *storeMappedDocs) setRef(index uint64, r storeMappedDocRef) {
 		shapeID: shapeID, start: uint16(r.start), end: uint16(r.end),
 		kind: r.kind, flags: flags,
 	}
+	runtime.KeepAlive(m)
 }
 
 func externalBlockBytes(b *storemem.Block) uint64 {

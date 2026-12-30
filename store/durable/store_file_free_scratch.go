@@ -137,8 +137,15 @@ func fileFreeScratchSlice[T any](bytes []byte, at, count uintptr) []T {
 	if count == 0 {
 		return nil
 	}
+	var zero T
+	size := unsafe.Sizeof(zero)
+	align := unsafe.Alignof(zero)
+	tail := bytes[at:]
+	if size != 0 && (at%align != 0 || uintptr(len(tail))/size < count) {
+		panic("vibedb: free scratch slice alignment or bounds invariant")
+	}
 	return unsafe.Slice(
-		(*T)(unsafe.Pointer(unsafe.SliceData(bytes[at:]))),
+		(*T)(unsafe.Pointer(unsafe.SliceData(tail))),
 		int(count),
 	)
 }
