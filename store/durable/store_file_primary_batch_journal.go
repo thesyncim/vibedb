@@ -65,49 +65,47 @@ func (c *Table) tryStagePrimaryBatchOverlayPreludeLocked(batch *WriteBatch, cond
 	return stagedPrimaryBatch{}, false, nil
 }
 
-func (c *Table) stagePrimaryBatchForJournalLocked(
+func (c *Table) preparePrimaryBatchOverlayBeforeStageLocked(
 	batch *WriteBatch, conditional bool,
-) (stagedPrimaryBatch, error) {
+) (suppressTailOnce bool, staged stagedPrimaryBatch, handled bool, err error) {
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
-		return stagedPrimaryBatch{}, err
+		return false, stagedPrimaryBatch{}, true, err
 	}
 	if c.primaryTailSplit != nil && !conditional && !c.canSplitIndexedOverlay() {
 		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
-			return stagedPrimaryBatch{}, err
+			return false, stagedPrimaryBatch{}, true, err
 		}
 	}
-	suppressTailOnce := c.primaryTailFallbackOnce && c.primaryTailSplit == nil
+	suppressTailOnce = c.primaryTailFallbackOnce && c.primaryTailSplit == nil
 	if suppressTailOnce {
 		c.primaryTailFallbackOnce = false
 	}
 	if staged, handled, err := c.tryStagePrimaryBatchOverlayPreludeLocked(batch, conditional); handled {
-		return staged, err
+		return suppressTailOnce, staged, true, err
 	}
-	c.absorbOverlayOnCOW = false
-	c.absorbTouchedOnly = false
+	c.absorbOverlayOnCOW, c.absorbTouchedOnly = false, false
 	single := c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
 		c.canAbsorbOverlayIntoBatchCOW(c.batchPrimaryLeaves[0].resident.Bucket)
 	touchedCOW := !single && c.canAbsorbTouchedOverlayIntoBatchCOW()
 	if c.packedLogicalCutPending() {
 		if !conditional && (single || touchedCOW) && c.useSyncPointCut() {
 			if err := c.expandSyncCutLocked(); err != nil {
-				return stagedPrimaryBatch{}, err
+				return suppressTailOnce, stagedPrimaryBatch{}, true, err
 			}
 		} else if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
-			return stagedPrimaryBatch{}, err
+			return suppressTailOnce, stagedPrimaryBatch{}, true, err
 		}
 	}
 	if overlay := c.overlay(); overlay != nil && overlay.runs.count != 0 {
 		if err := c.materializePrimaryParentsLocked(primaryMaterializationPressure); err != nil {
-			return stagedPrimaryBatch{}, err
+			return suppressTailOnce, stagedPrimaryBatch{}, true, err
 		}
 	}
 	if c.overlay().hasPending() {
 		if single {
 			c.absorbOverlayOnCOW = true
 		} else if touchedCOW {
-			c.absorbOverlayOnCOW = true
-			c.absorbTouchedOnly = true
+			c.absorbOverlayOnCOW, c.absorbTouchedOnly = true, true
 		} else if c.canAbsorbAllOverlayIntoBatchCOW() {
 			c.absorbOverlayOnCOW = true
 		} else {
@@ -116,9 +114,125 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 				reason = primaryMaterializationPressure
 			}
 			if err := c.materializePrimaryParentsLocked(reason); err != nil {
-				return stagedPrimaryBatch{}, err
+				return suppressTailOnce, stagedPrimaryBatch{}, true, err
 			}
 		}
+	}
+	return suppressTailOnce, stagedPrimaryBatch{}, false, nil
+}
+
+func (c *Table) handlePrimaryBatchLeafSplitLocked(
+	state *fileStoreState,
+	batch *WriteBatch,
+	splitKey []byte,
+	buildErr error,
+	conditional, tailCandidate bool,
+	suppressTailOnce, splitRelieved *bool,
+) (stagedPrimaryBatch, bool, error) {
+	wasAbsorb, wasTouchedOnly := c.absorbOverlayOnCOW, c.absorbTouchedOnly
+	c.absorbOverlayOnCOW, c.absorbTouchedOnly = false, false
+	if wasAbsorb && !wasTouchedOnly && c.overlay().hasPending() && c.overlay().bucketCount.Load() > 1 {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return stagedPrimaryBatch{}, false, err
+		}
+		return stagedPrimaryBatch{}, true, nil
+	}
+	if tailCandidate {
+		staged, tailErr := c.preparePrimaryTailBatchSplitLocked(state, state.root.Generation+1)
+		if tailErr == nil {
+			return staged, false, nil
+		}
+		if errors.Is(tailErr, ErrCheckpointGroupPressure) {
+			if c.deviceSilentStructuralLane() {
+				if c.primaryTailSplit != nil || len(c.primaryPendingParents) != 0 {
+					if err := c.materializePrimaryParentsLocked(primaryMaterializationStructural); err != nil {
+						return stagedPrimaryBatch{}, false, err
+					}
+				} else {
+					*suppressTailOnce = true
+				}
+				return stagedPrimaryBatch{}, true, nil
+			}
+			if group := c.checkpointGroup.Load(); c.primaryTailSplit == nil &&
+				len(c.primaryPendingParents) == 0 && group.foldedAtVisibleCut() {
+				*suppressTailOnce = true
+				return stagedPrimaryBatch{}, true, nil
+			}
+			c.primaryTailFallbackOnce = true
+		}
+		return stagedPrimaryBatch{}, false, tailErr
+	}
+	if group := c.checkpointGroup.Load(); group != nil && !c.deviceSilentStructuralLane() &&
+		group.visibleTxn.Load() > group.certTxn.Load() {
+		return stagedPrimaryBatch{}, false, errCheckpointGroupCertificationRequired
+	}
+	if splitErr := c.preparePrimaryBatchTopology(state, batch, splitKey); splitErr != nil {
+		if (splitErr == storeio.ErrCheckpointRequired || errors.Is(splitErr, storeio.ErrPageCachePinned)) &&
+			!*splitRelieved && c.primaryFoldReliefAvailableLocked() {
+			*splitRelieved = true
+			if err := c.checkpointPrimaryBatchLocked(); err != nil {
+				return stagedPrimaryBatch{}, false, err
+			}
+			return stagedPrimaryBatch{}, true, nil
+		}
+		return stagedPrimaryBatch{}, false, errors.Join(buildErr, splitErr)
+	}
+	if !conditional && c.canSplitIndexedOverlay() && !c.overlay().hasPending() {
+		c.absorbOverlayOnCOW, c.absorbTouchedOnly = false, false
+		if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
+			return staged, false, err
+		}
+	}
+	if c.overlay().hasPending() {
+		c.absorbPendingOverlayModeLocked()
+	}
+	return stagedPrimaryBatch{}, true, nil
+}
+
+func (c *Table) finalizePrimaryBatchStageLocked(
+	state *fileStoreState, generation uint64, conditional bool,
+) (stagedPrimaryBatch, bool, error) {
+	if err := c.validatePrimaryUniqueBatch(); err != nil {
+		return stagedPrimaryBatch{}, false, err
+	}
+	checkpointed, err := c.ensurePrimaryBatchCapacity(conditional)
+	if err != nil {
+		return stagedPrimaryBatch{}, false, err
+	}
+	if checkpointed {
+		return stagedPrimaryBatch{}, true, nil
+	}
+	c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
+	if err := c.admitPrimaryBatchOverflow(); err != nil {
+		c.unadmitPrimaryBatchLeaves()
+		return stagedPrimaryBatch{}, false, err
+	}
+	preparedExact, err := c.preparePrimaryBatchExact(state, generation)
+	if errors.Is(err, errPrimaryBatchExactCheckpointRequired) {
+		c.unadmitPrimaryBatchLeaves()
+		if checkpointErr := c.checkpointPrimaryBatchLocked(); checkpointErr != nil {
+			return stagedPrimaryBatch{}, false, checkpointErr
+		}
+		return stagedPrimaryBatch{}, true, err
+	}
+	if err != nil {
+		c.unadmitPrimaryBatchLeaves()
+		return stagedPrimaryBatch{}, false, err
+	}
+	if err := c.admitPrimaryBatchLeaves(); err != nil {
+		c.unwindPrimaryExactPrepared(&preparedExact)
+		c.unadmitPrimaryBatchLeaves()
+		return stagedPrimaryBatch{}, false, err
+	}
+	return stagedPrimaryBatch{state: state, generation: generation, preparedExact: preparedExact, live: true}, false, nil
+}
+
+func (c *Table) stagePrimaryBatchForJournalLocked(
+	batch *WriteBatch, conditional bool,
+) (stagedPrimaryBatch, error) {
+	suppressTailOnce, staged, handled, err := c.preparePrimaryBatchOverlayBeforeStageLocked(batch, conditional)
+	if handled {
+		return staged, err
 	}
 	budget, ok := primaryBatchStageAttemptBudget(len(batch.entries))
 	if !ok {
@@ -148,8 +262,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		tailCandidate := conditional && !c.isColumnar() && !c.absorbOverlayOnCOW && !suppressTailOnce &&
 			c.primaryTailBatchCandidate(state, conditional)
 		indexedTail := !conditional && !suppressTailOnce && c.primaryTailBatchCandidate(state, false)
-		multiLeafTail := !conditional && !suppressTailOnce && !indexedTail &&
-			c.multiLeafLineageCandidate(state, conditional)
+		multiLeafTail := !conditional && !suppressTailOnce && !indexedTail && c.multiLeafLineageCandidate(state, conditional)
 		if !conditional && !suppressTailOnce && !indexedTail && !multiLeafTail &&
 			c.primaryTailSplit == nil && len(c.primaryPendingParents) > 1 &&
 			c.canSplitIndexedOverlay() && !c.overlay().hasPending() &&
@@ -206,64 +319,13 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		}
 		if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
 			lastErr = buildErr
-			wasAbsorb, wasTouchedOnly := c.absorbOverlayOnCOW, c.absorbTouchedOnly
-			c.absorbOverlayOnCOW, c.absorbTouchedOnly = false, false
-			if wasAbsorb && !wasTouchedOnly && c.overlay().hasPending() && c.overlay().bucketCount.Load() > 1 {
-				if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
-					return stagedPrimaryBatch{}, err
-				}
+			staged, retry, err := c.handlePrimaryBatchLeafSplitLocked(
+				state, batch, splitKey, buildErr, conditional, tailCandidate, &suppressTailOnce, &splitRelieved,
+			)
+			if retry {
 				continue
 			}
-			if tailCandidate {
-				staged, tailErr := c.preparePrimaryTailBatchSplitLocked(state, state.root.Generation+1)
-				if tailErr == nil {
-					return staged, nil
-				}
-				if errors.Is(tailErr, ErrCheckpointGroupPressure) {
-					if c.deviceSilentStructuralLane() {
-						if c.primaryTailSplit != nil || len(c.primaryPendingParents) != 0 {
-							if err := c.materializePrimaryParentsLocked(primaryMaterializationStructural); err != nil {
-								return stagedPrimaryBatch{}, err
-							}
-						} else {
-							suppressTailOnce = true
-						}
-						continue
-					}
-					if group := c.checkpointGroup.Load(); c.primaryTailSplit == nil &&
-						len(c.primaryPendingParents) == 0 && group.foldedAtVisibleCut() {
-						suppressTailOnce = true
-						continue
-					}
-					c.primaryTailFallbackOnce = true
-				}
-				return stagedPrimaryBatch{}, tailErr
-			}
-			if group := c.checkpointGroup.Load(); group != nil && !c.deviceSilentStructuralLane() &&
-				group.visibleTxn.Load() > group.certTxn.Load() {
-				return stagedPrimaryBatch{}, errCheckpointGroupCertificationRequired
-			}
-			if splitErr := c.preparePrimaryBatchTopology(state, batch, splitKey); splitErr != nil {
-				if (splitErr == storeio.ErrCheckpointRequired || errors.Is(splitErr, storeio.ErrPageCachePinned)) &&
-					!splitRelieved && c.primaryFoldReliefAvailableLocked() {
-					splitRelieved = true
-					if err := c.checkpointPrimaryBatchLocked(); err != nil {
-						return stagedPrimaryBatch{}, err
-					}
-					continue
-				}
-				return stagedPrimaryBatch{}, errors.Join(buildErr, splitErr)
-			}
-			if !conditional && c.canSplitIndexedOverlay() && !c.overlay().hasPending() {
-				c.absorbOverlayOnCOW, c.absorbTouchedOnly = false, false
-				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
-					return staged, err
-				}
-			}
-			if c.overlay().hasPending() {
-				c.absorbPendingOverlayModeLocked()
-			}
-			continue
+			return staged, err
 		}
 		if buildErr != nil {
 			return stagedPrimaryBatch{}, buildErr
@@ -284,42 +346,14 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			}
 			return stagedPrimaryBatch{}, tailErr
 		}
-		if err := c.validatePrimaryUniqueBatch(); err != nil {
-			return stagedPrimaryBatch{}, err
-		}
-		checkpointed, err := c.ensurePrimaryBatchCapacity(conditional)
-		if err != nil {
-			return stagedPrimaryBatch{}, err
-		}
-		if checkpointed {
-			continue
-		}
-		c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
-		if err := c.admitPrimaryBatchOverflow(); err != nil {
-			c.unadmitPrimaryBatchLeaves()
-			return stagedPrimaryBatch{}, err
-		}
-		preparedExact, err := c.preparePrimaryBatchExact(state, generation)
-		if errors.Is(err, errPrimaryBatchExactCheckpointRequired) {
-			c.unadmitPrimaryBatchLeaves()
-			if checkpointErr := c.checkpointPrimaryBatchLocked(); checkpointErr != nil {
-				return stagedPrimaryBatch{}, checkpointErr
+		staged, retry, err := c.finalizePrimaryBatchStageLocked(state, generation, conditional)
+		if retry {
+			if err != nil {
+				lastErr = err
 			}
-			lastErr = err
 			continue
 		}
-		if err != nil {
-			c.unadmitPrimaryBatchLeaves()
-			return stagedPrimaryBatch{}, err
-		}
-		if err := c.admitPrimaryBatchLeaves(); err != nil {
-			c.unwindPrimaryExactPrepared(&preparedExact)
-			c.unadmitPrimaryBatchLeaves()
-			return stagedPrimaryBatch{}, err
-		}
-		return stagedPrimaryBatch{
-			state: state, generation: generation, preparedExact: preparedExact, live: true,
-		}, nil
+		return staged, err
 	}
 	if lastErr == nil {
 		lastErr = ErrPrimaryLeafSplitRequired

@@ -84,6 +84,189 @@ func (c *Table) deletePrimary(key []byte) (bool, error) {
 	return c.mutatePrimary(key, nil, nil, true, true)
 }
 
+func (c *Table) preparePrimaryMutationLocked(
+	key, src []byte, deleting bool,
+) ([]byte, bool, uint16, error) {
+	if ownerErr := c.rejectCheckpointGroupOwner(); ownerErr != nil {
+		return nil, false, 0, ownerErr
+	}
+	if c.closed {
+		return nil, false, 0, ErrClosed
+	}
+	if failure := c.PersistenceError(); failure != nil {
+		return nil, false, 0, failure
+	}
+	if deleting {
+		if err := c.settleUnheldLocked(); err != nil {
+			return nil, false, 0, err
+		}
+	}
+	if len(key) == 0 || len(key) > c.options.MaxKeyBytes || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+		return nil, false, 0, ErrKeyTooLarge
+	}
+	if !deleting && (len(src) == 0 || len(src) > c.options.MaxDocumentBytes) {
+		return nil, false, 0, ErrDocumentTooLarge
+	}
+	// Single-row planning expects one physical parent per bucket.
+	if c.primaryTailSplit != nil {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return nil, false, 0, err
+		}
+	}
+	canonicalReady := deleting || c.options.Table.Schema == nil
+	if !deleting {
+		var err error
+		if canonicalReady {
+			if src, err = c.canonicalPrimaryMutationValue(src); err != nil {
+				return nil, false, 0, err
+			}
+		} else if err := c.validatePrimarySchema(src); err != nil {
+			return nil, false, 0, err
+		}
+	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return nil, false, 0, err
+	}
+	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
+		return nil, false, 0, err
+	}
+	recKind := storeio.RecoveryRecordKindPut
+	if deleting {
+		recKind = storeio.RecoveryRecordKindDelete
+	}
+	return src, canonicalReady, recKind, nil
+}
+
+type primaryOverlayOutcome uint8
+
+const (
+	primaryOverlayDone primaryOverlayOutcome = iota
+	primaryOverlayRetry
+	primaryOverlayFallThrough
+)
+
+func (c *Table) mutatePrimaryOverlayLocked(
+	state *fileStoreState,
+	resident storeio.ResidentPrimaryRoute,
+	keyBytes, src []byte,
+	canonicalReady, canonicalPath, mayFold, deleting bool,
+	recKind uint16,
+	canonicalCapacityEnsured *bool,
+	journalTarget *uint64,
+) (changed bool, outcome primaryOverlayOutcome, err error) {
+	router := c.primaryRouter.Load()
+	leafLease, acquireErr := router.AcquireLeaf(c.cache, resident)
+	if acquireErr != nil {
+		return false, primaryOverlayDone, acquireErr
+	}
+	var handled, opChanged, pressure bool
+	var overlayErr error
+	if deleting {
+		handled, opChanged, pressure, overlayErr = c.tryPrimaryUnifiedOverlayDelete(state, resident, &leafLease, keyBytes)
+	} else {
+		handled, opChanged, pressure, overlayErr = c.tryPrimaryUnifiedOverlayPut(state, resident, &leafLease, keyBytes, src, canonicalReady)
+	}
+	if overlayErr != nil {
+		leafLease.Release()
+		if deleting {
+			return false, primaryOverlayDone, fmt.Errorf("delete unified overlay: %w", overlayErr)
+		}
+		return false, primaryOverlayDone, overlayErr
+	}
+	if handled {
+		leafLease.Release()
+		if !deleting || opChanged {
+			target, ackErr := c.depositPrimaryJournalIfBufferedLocked(recKind, state.root.Generation+1, keyBytes, src)
+			if ackErr != nil {
+				return opChanged, primaryOverlayDone, ackErr
+			}
+			*journalTarget = target
+		}
+		return opChanged, primaryOverlayDone, nil
+	}
+	if pressure || c.overlay().hasPending() {
+		leafLease.Release()
+		wrap := ""
+		if deleting {
+			wrap = "materialize before unified delete"
+		}
+		if err := c.materializeOrPressureLocked(mayFold, wrap); err != nil {
+			return false, primaryOverlayDone, err
+		}
+		return false, primaryOverlayRetry, nil
+	}
+	if !canonicalPath {
+		leafLease.Release()
+		return false, primaryOverlayFallThrough, nil
+	}
+	if !*canonicalCapacityEnsured {
+		leafLease.Release()
+		need := len(src)
+		if deleting {
+			need = 0
+		}
+		if err := c.ensureBufferedPrimaryMutationCapacity(resident, need); err != nil {
+			return false, primaryOverlayDone, err
+		}
+		*canonicalCapacityEnsured = true
+		if !deleting {
+			return false, primaryOverlayRetry, nil
+		}
+		if state, resident, err = c.primaryMutationRouteAt(keyBytes); err != nil {
+			return false, primaryOverlayDone, err
+		}
+		router = c.primaryRouter.Load()
+		if leafLease, acquireErr = router.AcquireLeaf(c.cache, resident); acquireErr != nil {
+			return false, primaryOverlayDone, acquireErr
+		}
+	}
+	if !canonicalReady {
+		if src, err = c.canonicalPrimaryMutationValue(src); err != nil {
+			leafLease.Release()
+			return false, primaryOverlayDone, err
+		}
+	}
+	leaf, ok := storeio.AdmittedCachedCompactPrimaryStripePage(leafLease.Header(), leafLease.Page(), c.storeID, resident.Bucket)
+	if !ok || leaf.HasStamps() {
+		leafLease.Release()
+		workspaceErr := fmt.Errorf("%w: non-compact primary leaf", storeio.ErrCommonPrimaryLeafCorrupt)
+		if ok {
+			workspaceErr = fmt.Errorf("%w: %w: stamped stripe in a mutation workspace", storeio.ErrInvalidWrite, storeio.ErrPrimaryLeafStampUnsupported)
+		}
+		if deleting {
+			return false, primaryOverlayDone, fmt.Errorf("admit unified delete fallback: %w", workspaceErr)
+		}
+		return false, primaryOverlayDone, workspaceErr
+	}
+	rank, found := leaf.FindKey(keyBytes)
+	var slot uint8
+	if found {
+		slot, _ = leaf.PostingSlot(rank)
+	}
+	if deleting && !found {
+		leafLease.Release()
+		return false, primaryOverlayDone, nil
+	}
+	changed = deleting || !found
+	_, becameEmpty, filledEmpty, mutationErr := c.cowBufferedPrimaryMutation(
+		state, keyBytes, src, deleting, found, slot, resident, &leaf, leafLease.Page(),
+	)
+	leafLease.Release()
+	if mutationErr != nil {
+		if errors.Is(mutationErr, ErrPrimaryLeafSplitRequired) && c.primaryPendingTablet(resident.Bucket) {
+			mutationErr = errors.Join(mutationErr, c.checkpointBufferedLocked())
+		}
+		return false, primaryOverlayDone, mutationErr
+	}
+	c.updatePrimaryEmptyLeafCount(router, resident, becameEmpty, !deleting && filledEmpty)
+	target, ackErr := c.depositPrimaryJournalIfBufferedLocked(recKind, state.root.Generation+1, keyBytes, src)
+	if ackErr != nil {
+		return changed, primaryOverlayDone, ackErr
+	}
+	*journalTarget = target
+	return changed, primaryOverlayDone, nil
+}
+
 func (c *Table) mutatePrimary(
 	key []byte,
 	src []byte,
@@ -102,254 +285,77 @@ func (c *Table) mutatePrimary(
 		sc.SetPendingTyped(typedCols)
 		defer sc.ClearPendingTyped()
 	}
-	if ownerErr := c.rejectCheckpointGroupOwner(); ownerErr != nil {
-		return false, ownerErr
-	}
-	if c.closed {
-		return false, ErrClosed
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		return false, failure
-	}
-	if deleting {
-		if err := c.settleUnheldLocked(); err != nil {
-			return false, err
-		}
-	}
-	if len(key) == 0 ||
-		len(key) > c.options.MaxKeyBytes ||
-		len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
-		return false, ErrKeyTooLarge
-	}
-	if !deleting && (len(src) == 0 || len(src) > c.options.MaxDocumentBytes) {
-		return false, ErrDocumentTooLarge
-	}
-	// Single-row planning expects one physical parent per bucket.
-	if c.primaryTailSplit != nil {
-		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
-			return false, err
-		}
-	}
-	canonicalReady := deleting || c.options.Table.Schema == nil
-	if !deleting {
-		if canonicalReady {
-			src, err = c.canonicalPrimaryMutationValue(src)
-			if err != nil {
-				return false, err
-			}
-		} else if err := c.validatePrimarySchema(src); err != nil {
-			return false, err
-		}
-	}
-	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
-		return false, err
-	}
-	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
-		return false, err
-	}
-	recKind := storeio.RecoveryRecordKindPut
-	if deleting {
-		recKind = storeio.RecoveryRecordKindDelete
-	}
-
-retryAfterUnifiedFold:
-	if c.packedLogicalCutPending() {
-		if handled, ok, err := c.mutateOnSyncCut(key, src, canonicalReady, deleting); handled || err != nil {
-			return ok, err
-		}
-		if err := c.materializeOrPressureLocked(mayFold, ""); err != nil {
-			return false, err
-		}
-		goto retryAfterUnifiedFold
-	}
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		if deleting {
-			return false, nil
-		}
-		return false, ErrClosed
-	}
-	keyBytes := key
-	resident, err := c.currentPrimaryResidentRoute(state, keyBytes)
+	src, canonicalReady, recKind, err := c.preparePrimaryMutationLocked(key, src, deleting)
 	if err != nil {
 		return false, err
 	}
-	if !deleting {
-		if err := c.validatePrimaryUniquePutCurrent(keyBytes, src, resident); err != nil {
-			return false, err
+	for {
+		if c.packedLogicalCutPending() {
+			if handled, ok, err := c.mutateOnSyncCut(key, src, canonicalReady, deleting); handled || err != nil {
+				return ok, err
+			}
+			if err := c.materializeOrPressureLocked(mayFold, ""); err != nil {
+				return false, err
+			}
+			continue
 		}
-	}
-	canonicalPath := c.canonicalFramePathEligible()
-	overlayPath := canonicalPath || state.root.IndexCount == 0 &&
-		(c.bufferedJournalAckLane() || c.bufferedJournalDeltaLane())
-	journalCheckpointed := false
-	if canonicalPath {
-		journalCheckpointed, err = c.ensureSyncJournalMutationRoomLocked(len(src))
+		state := c.state.Load()
+		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+			if deleting {
+				return false, nil
+			}
+			return false, ErrClosed
+		}
+		resident, err := c.currentPrimaryResidentRoute(state, key)
 		if err != nil {
 			return false, err
 		}
-	}
-	if !deleting && canonicalPath && !c.primaryUnifiedSeen && !canonicalCapacityEnsured {
-		if err := c.ensureBufferedPrimaryMutationCapacity(resident, len(src)); err != nil {
-			return false, err
-		}
-		canonicalCapacityEnsured = true
-		journalCheckpointed = true
-	}
-	if journalCheckpointed {
-		state, resident, err = c.primaryMutationRouteAt(keyBytes)
-		if err != nil {
-			return false, err
-		}
-	}
-	if !overlayPath && c.overlay().hasPending() {
-		if err := c.materializeOrPressureLocked(mayFold, ""); err != nil {
-			return false, err
-		}
-		goto retryAfterUnifiedFold
-	}
-	if overlayPath {
-		router := c.primaryRouter.Load()
-		leafLease, acquireErr := router.AcquireLeaf(c.cache, resident)
-		if acquireErr != nil {
-			return false, acquireErr
-		}
-		var handled, opChanged, pressure bool
-		var overlayErr error
-		if deleting {
-			handled, opChanged, pressure, overlayErr = c.tryPrimaryUnifiedOverlayDelete(
-				state, resident, &leafLease, keyBytes,
-			)
-		} else {
-			handled, opChanged, pressure, overlayErr = c.tryPrimaryUnifiedOverlayPut(
-				state, resident, &leafLease, keyBytes, src, canonicalReady,
-			)
-		}
-		if overlayErr != nil {
-			leafLease.Release()
-			if deleting {
-				return false, fmt.Errorf("delete unified overlay: %w", overlayErr)
-			}
-			return false, overlayErr
-		}
-		if handled {
-			leafLease.Release()
-			if !deleting || opChanged {
-				target, ackErr := c.depositPrimaryJournalIfBufferedLocked(
-					recKind, state.root.Generation+1, keyBytes, src,
-				)
-				if ackErr != nil {
-					return opChanged, ackErr
-				}
-				journalTarget = target
-			}
-			return opChanged, nil
-		}
-		if pressure || c.overlay().hasPending() {
-			leafLease.Release()
-			wrap := ""
-			if deleting {
-				wrap = "materialize before unified delete"
-			}
-			if err := c.materializeOrPressureLocked(mayFold, wrap); err != nil {
+		if !deleting {
+			if err := c.validatePrimaryUniquePutCurrent(key, src, resident); err != nil {
 				return false, err
 			}
-			goto retryAfterUnifiedFold
 		}
-		if !canonicalPath {
-			leafLease.Release()
-			goto transactionalPrimaryMutation
-		}
-		if !canonicalCapacityEnsured {
-			if deleting {
-				leafLease.Release()
-				if err := c.ensureBufferedPrimaryMutationCapacity(resident, 0); err != nil {
-					return false, err
-				}
-				state, resident, err = c.primaryMutationRouteAt(keyBytes)
-				if err != nil {
-					return false, err
-				}
-				canonicalCapacityEnsured = true
-				router = c.primaryRouter.Load()
-				leafLease, acquireErr = router.AcquireLeaf(c.cache, resident)
-				if acquireErr != nil {
-					return false, acquireErr
-				}
-			} else {
-				leafLease.Release()
-				if err := c.ensureBufferedPrimaryMutationCapacity(resident, len(src)); err != nil {
-					return false, err
-				}
-				canonicalCapacityEnsured = true
-				goto retryAfterUnifiedFold
-			}
-		}
-		if !canonicalReady {
-			src, err = c.canonicalPrimaryMutationValue(src)
-			if err != nil {
-				leafLease.Release()
+		canonicalPath := c.canonicalFramePathEligible()
+		overlayPath := canonicalPath || state.root.IndexCount == 0 && (c.bufferedJournalAckLane() || c.bufferedJournalDeltaLane())
+		journalCheckpointed := false
+		if canonicalPath {
+			if journalCheckpointed, err = c.ensureSyncJournalMutationRoomLocked(len(src)); err != nil {
 				return false, err
 			}
-			canonicalReady = true
 		}
-		leaf, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
-			leafLease.Header(), leafLease.Page(), c.storeID, resident.Bucket,
-		)
-		if !ok || leaf.HasStamps() {
-			leafLease.Release()
-			var workspaceErr error
-			if !ok {
-				workspaceErr = fmt.Errorf("%w: non-compact primary leaf", storeio.ErrCommonPrimaryLeafCorrupt)
-			} else {
-				workspaceErr = fmt.Errorf(
-					"%w: %w: stamped stripe in a mutation workspace",
-					storeio.ErrInvalidWrite, storeio.ErrPrimaryLeafStampUnsupported,
-				)
+		if !deleting && canonicalPath && !c.primaryUnifiedSeen && !canonicalCapacityEnsured {
+			if err := c.ensureBufferedPrimaryMutationCapacity(resident, len(src)); err != nil {
+				return false, err
 			}
-			if deleting {
-				return false, fmt.Errorf("admit unified delete fallback: %w", workspaceErr)
+			canonicalCapacityEnsured, journalCheckpointed = true, true
+		}
+		if journalCheckpointed {
+			if state, resident, err = c.primaryMutationRouteAt(key); err != nil {
+				return false, err
 			}
-			return false, workspaceErr
 		}
-		rank, found := leaf.FindKey(keyBytes)
-		var slot uint8
-		if found {
-			slot, _ = leaf.PostingSlot(rank)
-		}
-		if deleting && !found {
-			leafLease.Release()
-			return false, nil
-		}
-		changed = deleting || !found
-		_, becameEmpty, filledEmpty, mutationErr := c.cowBufferedPrimaryMutation(
-			state, keyBytes, src, deleting, found, slot,
-			resident, &leaf, leafLease.Page(),
-		)
-		leafLease.Release()
-		if mutationErr != nil {
-			if errors.Is(mutationErr, ErrPrimaryLeafSplitRequired) &&
-				c.primaryPendingTablet(resident.Bucket) {
-				mutationErr = errors.Join(mutationErr, c.checkpointBufferedLocked())
+		if !overlayPath && c.overlay().hasPending() {
+			if err := c.materializeOrPressureLocked(mayFold, ""); err != nil {
+				return false, err
 			}
-			return false, mutationErr
+			continue
 		}
-		c.updatePrimaryEmptyLeafCount(router, resident, becameEmpty, !deleting && filledEmpty)
-		target, ackErr := c.depositPrimaryJournalIfBufferedLocked(
-			recKind, state.root.Generation+1, keyBytes, src,
+		if overlayPath {
+			changed, outcome, err := c.mutatePrimaryOverlayLocked(
+				state, resident, key, src, canonicalReady, canonicalPath, mayFold, deleting,
+				recKind, &canonicalCapacityEnsured, &journalTarget,
+			)
+			if outcome == primaryOverlayRetry {
+				continue
+			}
+			if outcome == primaryOverlayDone {
+				return changed, err
+			}
+		}
+		return c.mutatePrimaryTransactionalLocked(
+			state, resident, key, src, canonicalReady, deleting, recKind, &generation, &journalTarget,
 		)
-		if ackErr != nil {
-			return changed, ackErr
-		}
-		journalTarget = target
-		return changed, nil
 	}
-
-transactionalPrimaryMutation:
-	return c.mutatePrimaryTransactionalLocked(
-		state, resident, keyBytes, src, canonicalReady, deleting, recKind,
-		&generation, &journalTarget,
-	)
 }
 
 func (c *Table) mutatePrimaryTransactionalLocked(

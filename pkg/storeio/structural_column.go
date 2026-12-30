@@ -60,17 +60,18 @@ func hasStructuralHeader(src []byte) bool {
 // while exposing the lightweight metadata fields read directly by storeio's
 // zero-alloc predicate pushdown and column_block_text.go fast paths.
 type StructuralColumn struct {
-	inner structural.StructuralColumn
-	kind  StructuralKind
-	rows  int
-	raw   []byte
+	inner   structural.StructuralColumn
+	kind    StructuralKind
+	tsWidth uint8
+	tsSep   byte
+	tsFrac  uint8
+	ipSize  uint8
+	rows    int
+	raw     []byte
 
 	// Timestamp metadata.
 	tsBase     int64
 	tsScale    int64
-	tsWidth    uint8
-	tsSep      byte
-	tsFrac     uint8
 	tsSuffix   []byte
 	tsData     []byte
 	tsMinDelta uint64
@@ -80,7 +81,6 @@ type StructuralColumn struct {
 	uuidData []byte
 
 	// IP metadata.
-	ipSize uint8
 	ipData []byte
 
 	// ALP exact JSON decimal metadata.

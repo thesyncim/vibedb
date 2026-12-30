@@ -145,6 +145,131 @@ func Open(file *os.File, options Options) (*Table, error) {
 	return openTable(file, options, collectionOpenConfig{})
 }
 
+func prepareOpenTableExactRoot(file *os.File, cfg collectionOpenConfig) error {
+	if cfg.exactRoot == nil {
+		return nil
+	}
+	if cfg.exactRootStoreID != ([16]byte{}) && cfg.exactRoot.StoreID != cfg.exactRootStoreID {
+		return fmt.Errorf("%w: exact-root member identity", storeio.ErrRootVectorMember)
+	}
+	if cfg.exactRecoveryFloor == 0 ||
+		cfg.exactRecoveryFloor > cfg.exactRoot.Generation ||
+		cfg.exactRoot.State.MaxPageSize < cfg.exactRoot.PageSize ||
+		cfg.exactRoot.State.MaxPageSize > storeio.MaxPhysicalPageSize {
+		return fmt.Errorf("%w: exact-root recovery bounds", storeio.ErrRootVectorMember)
+	}
+	exactScratch := make([]byte, int(cfg.exactRoot.State.MaxPageSize))
+	if err := storeio.ValidateInlineSuperblockForRecovery(file, *cfg.exactRoot, exactScratch); err != nil {
+		return fmt.Errorf("%w: exact-root file identity: %w", storeio.ErrRootVectorMember, err)
+	}
+	return storeio.RewriteInlineSuperblockCopies(file, *cfg.exactRoot)
+}
+
+func validateOpenTableBootstrap(file *os.File, options Options) (storeio.MutableInlineBootstrap, uint64, error) {
+	bootstrap, err := storeio.DiscoverMutableInlineBootstrap(file)
+	if err != nil {
+		return storeio.MutableInlineBootstrap{}, 0, err
+	}
+	if bootstrap.PhysicalCapacityBytes != 0 &&
+		(options.Durability != DurabilityAsyncVisible || options.RecoveryJournal ||
+			options.MaterializationDamageGranule != 0 ||
+			bootstrap.MaterializationDamageGranule != 0) {
+		return storeio.MutableInlineBootstrap{}, 0, fmt.Errorf(
+			"%w: sealed physical capacity requires rooted DurabilityAsyncVisible without a recovery journal or canonical materialization",
+			ErrPhysicalCapacity,
+		)
+	}
+	if options.MaterializationDamageGranule != 0 || bootstrap.MaterializationDamageGranule != 0 {
+		return storeio.MutableInlineBootstrap{}, 0, fmt.Errorf("vibedb: canonical materialization is retired")
+	}
+	if options.PageSize != 0 && options.PageSize != int(bootstrap.PageSize) ||
+		options.MaxPageSize != 0 && options.MaxPageSize != int(bootstrap.MaxPageSize) ||
+		options.MaterializationDamageGranule != int(bootstrap.MaterializationDamageGranule) ||
+		options.PhysicalCapacityBytes != 0 && options.PhysicalCapacityBytes != bootstrap.PhysicalCapacityBytes {
+		return storeio.MutableInlineBootstrap{}, 0, fmt.Errorf("vibedb: table persisted geometry mismatch")
+	}
+	physicalHighWater, err := restorePhysicalAllocation(
+		file, bootstrap.FileEnd, bootstrap.PhysicalCapacityBytes, uint64(bootstrap.PageSize),
+	)
+	return bootstrap, physicalHighWater, err
+}
+
+func (c *Table) initOpenedTableStateLocked(
+	file *os.File,
+	inline storeio.InlineSuperblock,
+	root storeio.StateRoot,
+	rootSlot int,
+	fallbackGeneration uint64,
+	cfg collectionOpenConfig,
+) error {
+	if cfg.exactRecoveryFloor != 0 {
+		var floorErr error
+		if cfg.exactRecoveryMaxFileEnd != 0 {
+			floorErr = c.installExactRootRecoveryFloorAndFileEnd(cfg.exactRecoveryFloor, cfg.exactRecoveryMaxFileEnd)
+		} else {
+			floorErr = c.installExactRootRecoveryFloor(cfg.exactRecoveryFloor)
+		}
+		if floorErr != nil {
+			return floorErr
+		}
+	}
+	if err := c.committer.InitializeRecovery(root.Generation, rootSlot, fallbackGeneration); err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	fallbackFileEnd := inline.FileEnd
+	if info.Size() > 0 {
+		fileBytes := uint64(info.Size())
+		c.observedFileSize = fileBytes
+		if fallbackGeneration != root.Generation && fileBytes > fallbackFileEnd {
+			fallbackFileEnd = fileBytes
+		}
+	}
+	c.committer.InitializeRecoveryFileEnd(rootSlot, inline.FileEnd, fallbackFileEnd)
+	c.lastFlushReclaimGen = root.Generation
+	state := &fileStoreState{
+		root: root, fileEnd: inline.FileEnd, freeHead: inline.FreeDelta.ExternalPrev(),
+	}
+	c.inlineFree = inline.FreeDelta
+	c.pageValidator.update(state)
+	if err := validateOpenedPrimaryGraph(c.cache, root, state.fileEnd); err != nil {
+		return err
+	}
+	if err := c.setupResidentPrimaryLocked(state); err != nil {
+		return err
+	}
+	c.initializeFileState(state)
+	return c.reconcileOnlineMigrationOnOpenLocked(state)
+}
+
+func (c *Table) openAndReplayTableJournalLocked(
+	file *os.File, root storeio.StateRoot, cfg collectionOpenConfig,
+) (deferred bool, err error) {
+	if root.JournalID == ([16]byte{}) || cfg.skipRecoveryJournal {
+		return false, nil
+	}
+	if !c.buffered() && !c.synchronous() {
+		return false, fmt.Errorf("vibedb: journaled store must reopen buffered-visible or synchronous")
+	}
+	if err := c.openRecoveryJournalLocked(root.JournalID, root.Generation); err != nil {
+		return false, err
+	}
+	if cfg.deferJournalReplay {
+		return true, nil
+	}
+	if cfg.decisions != nil || cfg.absentLog {
+		resolve, markerEpoch, resolveErr := collectionOpenResolver(cfg, c.storeID, root.JournalID, file.Name())
+		if resolveErr != nil {
+			return false, resolveErr
+		}
+		return false, c.replayRecoveryJournalResolvedLocked(root.Generation, resolve, markerEpoch)
+	}
+	return false, c.replayRecoveryJournalLocked(root.Generation)
+}
+
 func openTable(
 	file *os.File, options Options, cfg collectionOpenConfig,
 ) (*Table, error) {
@@ -155,11 +280,7 @@ func openTable(
 		if checkpointGroupGenericOpenBeforeNamespaceHook != nil {
 			checkpointGroupGenericOpenBeforeNamespaceHook()
 		}
-	}
-	var releaseNamespace func()
-	if !cfg.checkpointGroupRecovery && !cfg.checkpointGroupNamespaceHeld {
-		var err error
-		releaseNamespace, err = acquireCheckpointGroupGenericNamespace(file)
+		releaseNamespace, err := acquireCheckpointGroupGenericNamespace(file)
 		if err != nil {
 			return nil, err
 		}
@@ -174,86 +295,24 @@ func openTable(
 			_ = storeio.UnlockWriter(file)
 		}
 	}()
-	if cfg.exactRoot != nil {
-		if cfg.exactRootStoreID != ([16]byte{}) &&
-			cfg.exactRoot.StoreID != cfg.exactRootStoreID {
-			return nil, fmt.Errorf("%w: exact-root member identity", storeio.ErrRootVectorMember)
-		}
-		if cfg.exactRecoveryFloor == 0 ||
-			cfg.exactRecoveryFloor > cfg.exactRoot.Generation ||
-			cfg.exactRoot.State.MaxPageSize < cfg.exactRoot.PageSize ||
-			cfg.exactRoot.State.MaxPageSize > storeio.MaxPhysicalPageSize {
-			return nil, fmt.Errorf("%w: exact-root recovery bounds", storeio.ErrRootVectorMember)
-		}
-		exactScratch := make([]byte, int(cfg.exactRoot.State.MaxPageSize))
-		if err := storeio.ValidateInlineSuperblockForRecovery(
-			file, *cfg.exactRoot, exactScratch,
-		); err != nil {
-			return nil, fmt.Errorf("%w: exact-root file identity: %w", storeio.ErrRootVectorMember, err)
-		}
-		// The vector has already authenticated this complete image. Repair before
-		// DiscoverMutableInlineBootstrap so no ordinary root/resource/allocator
-		// selector can observe a different member generation.
-		if err := storeio.RewriteInlineSuperblockCopies(file, *cfg.exactRoot); err != nil {
-			return nil, err
-		}
+	if err := prepareOpenTableExactRoot(file, cfg); err != nil {
+		return nil, err
 	}
-	// A catalog-held opener already owns the process namespace lease but still
-	// proves that this caller descriptor names an entry in the pinned catalog
-	// directory. A standalone opener performed the same proof atomically inside
-	// acquireCheckpointGroupGenericNamespace and retains that lease here.
 	if !cfg.checkpointGroupRecovery && cfg.checkpointGroupNamespaceHeld {
 		if err := rejectCheckpointGroupCertificateForFile(file); err != nil {
 			return nil, err
 		}
 	}
-	bootstrap, err := storeio.DiscoverMutableInlineBootstrap(file)
-	if err != nil {
-		return nil, err
-	}
-	if bootstrap.PhysicalCapacityBytes != 0 &&
-		(options.Durability != DurabilityAsyncVisible || options.RecoveryJournal ||
-			options.MaterializationDamageGranule != 0 ||
-			bootstrap.MaterializationDamageGranule != 0) {
-		return nil, fmt.Errorf(
-			"%w: sealed physical capacity requires rooted DurabilityAsyncVisible without a recovery journal or canonical materialization",
-			ErrPhysicalCapacity,
-		)
-	}
-	if options.MaterializationDamageGranule != 0 ||
-		bootstrap.MaterializationDamageGranule != 0 {
-		return nil, fmt.Errorf("vibedb: canonical materialization is retired")
-	}
-	if options.PageSize != 0 &&
-		options.PageSize != int(bootstrap.PageSize) ||
-		options.MaxPageSize != 0 &&
-			options.MaxPageSize != int(bootstrap.MaxPageSize) ||
-		options.MaterializationDamageGranule !=
-			int(bootstrap.MaterializationDamageGranule) ||
-		options.PhysicalCapacityBytes != 0 &&
-			options.PhysicalCapacityBytes != bootstrap.PhysicalCapacityBytes {
-		return nil, fmt.Errorf(
-			"vibedb: table persisted geometry mismatch",
-		)
-	}
-	physicalHighWater, err := restorePhysicalAllocation(
-		file, bootstrap.FileEnd, bootstrap.PhysicalCapacityBytes,
-		uint64(bootstrap.PageSize),
-	)
+	bootstrap, physicalHighWater, err := validateOpenTableBootstrap(file, options)
 	if err != nil {
 		return nil, err
 	}
 	scratch := make([]byte, int(bootstrap.MaxPageSize))
-	inline, root, rootSlot, fallbackGeneration, err :=
-		storeio.RecoverInlineStateRootWithFallback(
-			file, bootstrap.PageSize, scratch,
-		)
+	inline, root, rootSlot, fallbackGeneration, err := storeio.RecoverInlineStateRootWithFallback(file, bootstrap.PageSize, scratch)
 	if err != nil {
 		return nil, err
 	}
-	catalog, err := storeio.OpenStatePageCatalog(
-		file, root, inline.FileEnd, scratch,
-	)
+	catalog, err := storeio.OpenStatePageCatalog(file, root, inline.FileEnd, scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -271,35 +330,22 @@ func openTable(
 			share.Release(grant)
 		}
 	}()
-	if normalized.SealedRecoveryJournalBytes != 0 &&
-		root.JournalID == ([16]byte{}) {
-		return nil, fmt.Errorf(
-			"%w: sealed recovery-journal profile requires a rooted journal identity",
-			ErrSealedJournalCapacity,
-		)
+	if normalized.SealedRecoveryJournalBytes != 0 && root.JournalID == ([16]byte{}) {
+		return nil, fmt.Errorf("%w: sealed recovery-journal profile requires a rooted journal identity", ErrSealedJournalCapacity)
 	}
-	// The ordered-primary root is mandatory in the sole current format.
 	if root.PrimaryRoot == (storeio.PageRef{}) {
-		return nil, fmt.Errorf(
-			"vibedb: table has no ordered-primary root",
-		)
+		return nil, fmt.Errorf("vibedb: table has no ordered-primary root")
 	}
-	if root.PageSize != uint32(normalized.PageSize) ||
-		root.MaxPageSize != uint32(normalized.MaxPageSize) {
+	if root.PageSize != uint32(normalized.PageSize) || root.MaxPageSize != uint32(normalized.MaxPageSize) {
 		return nil, fmt.Errorf("vibedb: table options or unsupported durable catalog mismatch")
 	}
-	collection, err := newTableResources(
-		file, normalized, root.StoreID,
-		root.JournalID != ([16]byte{}),
-	)
+	collection, err := newTableResources(file, normalized, root.StoreID, root.JournalID != ([16]byte{}))
 	if err != nil {
 		return nil, err
 	}
 	collection.residentShare, collection.residentGrant = share, grant
 	collection.registerResidentHolder()
-	granted = true
-	collection.writerLocked = true
-	locked = false
+	granted, collection.writerLocked, locked = true, true, false
 	collectionReady := false
 	defer func() {
 		if !collectionReady {
@@ -307,100 +353,16 @@ func openTable(
 		}
 	}()
 	collection.physicalHighWater = physicalHighWater
-	if cfg.exactRecoveryFloor != 0 {
-		var floorErr error
-		if cfg.exactRecoveryMaxFileEnd != 0 {
-			floorErr = collection.installExactRootRecoveryFloorAndFileEnd(
-				cfg.exactRecoveryFloor, cfg.exactRecoveryMaxFileEnd,
-			)
-		} else {
-			floorErr = collection.installExactRootRecoveryFloor(cfg.exactRecoveryFloor)
-		}
-		if floorErr != nil {
-			return nil, floorErr
-		}
-	}
-	if err := collection.committer.InitializeRecovery(
-		root.Generation, rootSlot, fallbackGeneration,
-	); err != nil {
+	if err := collection.initOpenedTableStateLocked(file, inline, root, rootSlot, fallbackGeneration, cfg); err != nil {
 		return nil, err
 	}
-	info, err := file.Stat()
+	deferred, err := collection.openAndReplayTableJournalLocked(file, root, cfg)
 	if err != nil {
 		return nil, err
 	}
-	fallbackFileEnd := inline.FileEnd
-	if info.Size() > 0 {
-		fileBytes := uint64(info.Size())
-		collection.observedFileSize = fileBytes
-		if fallbackGeneration != root.Generation && fileBytes > fallbackFileEnd {
-			fallbackFileEnd = fileBytes
-		}
-	}
-	collection.committer.InitializeRecoveryFileEnd(rootSlot, inline.FileEnd, fallbackFileEnd)
-	collection.lastFlushReclaimGen = root.Generation
-	freeHead := inline.FreeDelta.ExternalPrev()
-	state := &fileStoreState{
-		root: root, fileEnd: inline.FileEnd,
-		freeHead: freeHead,
-	}
-	collection.inlineFree = inline.FreeDelta
-	collection.pageValidator.update(state)
-	if err := validateOpenedPrimaryGraph(
-		collection.cache, root, state.fileEnd,
-	); err != nil {
-		return nil, err
-	}
-	if err := collection.setupResidentPrimaryLocked(state); err != nil {
-		return nil, err
-	}
-	collection.initializeFileState(state)
-	if err := collection.reconcileOnlineMigrationOnOpenLocked(state); err != nil {
-		return nil, err
-	}
-	// A root that names a journal must pair, replay, and recycle it before the
-	// table is reachable. A non-zero JournalID is authoritative regardless of
-	// the caller's option: the store may have acknowledged mutations only the
-	// journal records, so a missing or mismatched file fails closed here.
-	if root.JournalID != ([16]byte{}) && !cfg.skipRecoveryJournal {
-		// A journaled root reopens only on a lane that consults the journal:
-		// buffered-visible (its opt-in) or the synchronous lane (where the journal
-		// is how sync acknowledges). Async-visible has no journal lane, so it must
-		// not adopt a root that may reference acknowledgements only the journal
-		// records.
-		if !collection.buffered() && !collection.synchronous() {
-			return nil, fmt.Errorf(
-				"vibedb: journaled store must reopen buffered-visible or synchronous")
-		}
-		if err := collection.openRecoveryJournalLocked(
-			root.JournalID, root.Generation,
-		); err != nil {
-			return nil, err
-		}
-		if cfg.deferJournalReplay {
-			collectionReady = true
-			return collection, nil
-		}
-		// Catalog-owned opens thread an explicit resolver. Standalone Open
-		// goes through replayRecoveryJournalLocked so the test resolver hook
-		// (and nil-resolver ErrTableInDoubt) remain the single path.
-		if cfg.decisions != nil || cfg.absentLog {
-			resolve, markerEpoch, resolveErr := collectionOpenResolver(
-				cfg, collection.storeID, root.JournalID, file.Name(),
-			)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			if err := collection.replayRecoveryJournalResolvedLocked(
-				root.Generation, resolve, markerEpoch,
-			); err != nil {
-				return nil, err
-			}
-		} else if err := collection.replayRecoveryJournalLocked(
-			root.Generation,
-		); err != nil {
-			return nil, err
-		}
+	if deferred {
+		collectionReady = true
+		return collection, nil
 	}
 	if len(collection.options.tinIndexes) != 0 && file.Name() != "" {
 		collection.setTinSidecarPath(tinSidecarPath(file.Name()))
@@ -410,7 +372,6 @@ func openTable(
 		collection.tryLoadAutoSidecar()
 	}
 	if !cfg.checkpointGroupRecovery {
-		// A WAL-backed group releases its members' regions once it owns them.
 		if err := collection.releaseStagingRegionAtOpen(indexDDLOwner{}); err != nil {
 			return nil, err
 		}
