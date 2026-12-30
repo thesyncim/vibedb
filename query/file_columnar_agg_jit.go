@@ -191,12 +191,19 @@ type compressedColMeta struct {
 	isALP   [4]bool
 }
 
+var vcsbColNodeIdxInit = [exprjit.MaxCols]int32{
+	-1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1,
+}
+
 type vcsbExprBuilder struct {
 	valToBatch []int
 	slots      []int
 	types      []columnbatch.ColType
 	nodes      []exprjit.Node
-	colNodeIdx [4]int32
+	colNodeIdx [exprjit.MaxCols]int32
 	in         *exprjit.EvalInput
 	comp       *compressedColMeta
 	nI64P      int
@@ -239,6 +246,9 @@ func (b *vcsbExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, boo
 		}
 		return b.push(node)
 	}
+	if idx < 0 || idx >= len(b.comp.isALP) {
+		return -1, false
+	}
 	if b.comp.isALP[idx] {
 		return b.push(exprjit.ColRefALP(uint8(idx), uint64(b.comp.forBW[idx]), b.comp.forBase[idx]))
 	}
@@ -277,20 +287,21 @@ func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
 }
 
 func (b *vcsbExprBuilder) paramVal(isF64 bool, i64 int64, f64 float64) (int32, bool) {
-	if isF64 {
-		if math.IsNaN(f64) || math.IsInf(f64, 0) || b.nF64P >= exprjit.MaxParams {
-			return -1, false
-		}
-		b.in.ParamsF64[b.nF64P] = f64
-		b.nF64P++
-		return b.push(exprjit.ParamF64(b.nF64P - 1))
-	}
-	if b.nI64P >= exprjit.MaxParams {
+	slot := max(b.nI64P, b.nF64P)
+	if slot >= exprjit.MaxParams {
 		return -1, false
 	}
-	b.in.ParamsI64[b.nI64P] = i64
-	b.nI64P++
-	return b.push(exprjit.ParamI64(b.nI64P - 1))
+	if isF64 {
+		if math.IsNaN(f64) || math.IsInf(f64, 0) {
+			return -1, false
+		}
+		b.in.ParamsF64[slot] = f64
+		b.nF64P = slot + 1
+		return b.push(exprjit.ParamF64(slot))
+	}
+	b.in.ParamsI64[slot] = i64
+	b.nI64P = slot + 1
+	return b.push(exprjit.ParamI64(slot))
 }
 
 func (b *vcsbExprBuilder) paramLit(isF64 bool, lit scalar) (int32, bool) {
@@ -451,10 +462,25 @@ func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 	return -1, false
 }
 
+func (b *vcsbExprBuilder) emitColRefCached(idx int, t columnbatch.ColType) (int32, bool) {
+	if idx < 0 || idx >= b.nCols || (t != columnbatch.TypeInt64 && t != columnbatch.TypeFloat64) {
+		return -1, false
+	}
+	if b.colNodeIdx[idx] >= 0 {
+		return b.colNodeIdx[idx], true
+	}
+	ni, ok := b.emitColRef(idx, t)
+	if !ok {
+		return -1, false
+	}
+	b.colNodeIdx[idx] = ni
+	return ni, true
+}
+
 func newVCSBExprBuilder(valToBatch []int, slots []int, types []columnbatch.ColType, nCols int, nodesBuf []exprjit.Node, in *exprjit.EvalInput) vcsbExprBuilder {
 	return vcsbExprBuilder{
 		valToBatch: valToBatch, slots: slots, types: types, nCols: nCols,
-		nodes: nodesBuf[:0], colNodeIdx: [4]int32{-1, -1, -1, -1}, in: in,
+		nodes: nodesBuf[:0], colNodeIdx: vcsbColNodeIdxInit, in: in,
 	}
 }
 
@@ -481,8 +507,8 @@ func (p *plan) mergeVCSBAggResult(aggs []columnarAggState, hasVal bool, valType 
 }
 
 type vcsbJITScratch struct {
-	slots    [4]int
-	types    [4]columnbatch.ColType
+	slots    [exprjit.MaxCols]int
+	types    [exprjit.MaxCols]columnbatch.ColType
 	nodesBuf [exprjit.MaxOps]exprjit.Node
 	in       exprjit.EvalInput
 	res      exprjit.EvalResult
@@ -544,9 +570,18 @@ func bindVCSBCachedCols(s *vcsbJITScratch, cols []*vcsbCachedCol) bool {
 		}
 		if c.hasNulls {
 			s.in.ColNulls[i] = c.nulls
+		} else {
+			s.in.ColNoNullMask |= uint32(1) << uint(i)
 		}
 	}
 	return true
+}
+
+func vcsbColRowCount(c *vcsbCachedCol, t columnbatch.ColType) int {
+	if t == columnbatch.TypeFloat64 {
+		return len(c.f64)
+	}
+	return len(c.vals)
 }
 
 func resolveVCSBPhysCols(slots []int, projCols []int, phys []int) bool {
@@ -562,8 +597,8 @@ func resolveVCSBPhysCols(slots []int, projCols []int, phys []int) bool {
 func evalVCSBCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, rowCount int) (int, bool) {
 	s := vcsbJITPool.Get()
 	defer vcsbJITPool.Put(s)
-	var fPhys [4]int
-	var fCols [4]*vcsbCachedCol
+	var fPhys [exprjit.MaxCols]int
+	var fCols [exprjit.MaxCols]*vcsbCachedCol
 	nf := 0
 	if !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nf) || !resolveVCSBPhysCols(s.slots[:nf], projCols, fPhys[:nf]) {
 		return 0, false
@@ -722,8 +757,8 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 	}
 	s := vcsbJITPool.Get()
 	defer vcsbJITPool.Put(s)
-	var physBuf [4]int
-	var cols [4]*vcsbCachedCol
+	var physBuf [exprjit.MaxCols]int
+	var cols [exprjit.MaxCols]*vcsbCachedCol
 	nCols, valIdx := 0, -1
 	if !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
 		return false, nil
@@ -757,16 +792,243 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 			return false, nil
 		}
 	}
-	s.in.RowCount = len(cols[0].vals)
-	if s.types[0] == columnbatch.TypeFloat64 {
-		s.in.RowCount = len(cols[0].f64)
-	}
+	s.in.RowCount = vcsbColRowCount(cols[0], s.types[0])
 	res, ok := p.evalVCSBFilterAgg(sc.valToBatch, s, nCols, valIdx, hasVal, hasMinMax)
 	if !ok {
 		return false, nil
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
 	p.mergeVCSBAggResult(sc.aggs, hasVal, valType, &res)
+	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
+		return true, err
+	}
+	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(s.in.RowCount), batches, peakRows)
+	return true, nil
+}
+
+func aggSpecOp(kind aggKind, t columnbatch.ColType) (exprjit.AggOp, bool) {
+	switch kind {
+	case aggCount:
+		return exprjit.AggCount, true
+	case aggSum, aggAvg:
+		if t == columnbatch.TypeFloat64 {
+			return exprjit.AggSumF64, true
+		}
+		return exprjit.AggSumI64, true
+	case aggMin:
+		if t == columnbatch.TypeFloat64 {
+			return exprjit.AggMinF64, true
+		}
+		return exprjit.AggMinI64, true
+	case aggMax:
+		if t == columnbatch.TypeFloat64 {
+			return exprjit.AggMaxF64, true
+		}
+		return exprjit.AggMaxI64, true
+	default:
+		return exprjit.AggNone, false
+	}
+}
+
+func collectVCSBMultiAggCols(
+	p *plan, sc *fileColumnarScratch, projCols []int,
+	s *vcsbJITScratch, nCols *int, aggColIdx []int,
+) bool {
+	for ci, pc := range p.columns {
+		aggColIdx[ci] = -1
+		switch pc.agg {
+		case aggCount:
+			if pc.value < 0 {
+				continue
+			}
+			if pc.value >= len(sc.valToBatch) {
+				return false
+			}
+			vSlot := sc.valToBatch[pc.value]
+			if vSlot < 0 || vSlot >= len(projCols) {
+				return false
+			}
+			idx, ok := internVCSBValSlot(s, nCols, vSlot)
+			if !ok {
+				return false
+			}
+			aggColIdx[ci] = idx
+		case aggSum, aggAvg, aggMin, aggMax:
+			if pc.num < 0 || pc.num >= len(sc.numToBatch) {
+				return false
+			}
+			vSlot := sc.numToBatch[pc.num]
+			if vSlot < 0 || vSlot >= len(projCols) {
+				return false
+			}
+			idx, ok := internVCSBValSlot(s, nCols, vSlot)
+			if !ok {
+				return false
+			}
+			aggColIdx[ci] = idx
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validateVCSBMultiAggCols(p *plan, aggColIdx []int, types []columnbatch.ColType, cols []*vcsbCachedCol) bool {
+	for ci, pc := range p.columns {
+		idx := aggColIdx[ci]
+		if idx < 0 {
+			continue
+		}
+		c := cols[idx]
+		t := types[idx]
+		switch pc.agg {
+		case aggSum, aggAvg:
+			if t == columnbatch.TypeInt64 && !c.safeSum {
+				return false
+			}
+			if t == columnbatch.TypeFloat64 && (c.hasNaN || c.hasInf) {
+				return false
+			}
+		case aggMin, aggMax:
+			if t == columnbatch.TypeFloat64 && (c.hasNaN || c.hasInf) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func buildVCSBMultiAggSpecs(
+	p *plan, b *vcsbExprBuilder, aggColIdx []int, types []columnbatch.ColType, dst []exprjit.AggSpec,
+) bool {
+	for ci, pc := range p.columns {
+		idx := aggColIdx[ci]
+		if pc.agg == aggCount && idx < 0 {
+			dst[ci] = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
+			continue
+		}
+		if idx < 0 {
+			return false
+		}
+		t := types[idx]
+		op, ok := aggSpecOp(pc.agg, t)
+		if !ok {
+			return false
+		}
+		vn, ok := b.emitColRefCached(idx, t)
+		if !ok {
+			return false
+		}
+		dst[ci] = exprjit.AggSpec{Op: op, ValueNode: vn}
+	}
+	return true
+}
+
+func (p *plan) tryRunFileColumnarMultiAggJIT(
+	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats,
+) (bool, error) {
+	if p == nil || len(p.columns) == 0 || len(p.columns) > exprjit.MaxAggs {
+		return false, nil
+	}
+	s := vcsbJITPool.Get()
+	defer vcsbJITPool.Put(s)
+
+	var physBuf [exprjit.MaxCols]int
+	var cols [exprjit.MaxCols]*vcsbCachedCol
+	var aggColIdx [exprjit.MaxAggs]int
+	var aggSpecs [exprjit.MaxAggs]exprjit.AggSpec
+
+	nCols := 0
+	if p.where != nil && !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
+		return false, nil
+	}
+	if !collectVCSBMultiAggCols(p, sc, projCols, s, &nCols, aggColIdx[:len(p.columns)]) || nCols == 0 {
+		return false, nil
+	}
+	if !resolveVCSBPhysCols(s.slots[:nCols], projCols, physBuf[:nCols]) {
+		return false, nil
+	}
+	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, physBuf[:nCols], cols[:nCols])
+	if !hit {
+		return false, nil
+	}
+	defer releaseVCSBCols(cols[:nCols])
+	if !bindVCSBCachedCols(s, cols[:nCols]) || !validateVCSBMultiAggCols(p, aggColIdx[:len(p.columns)], s.types[:nCols], cols[:nCols]) {
+		return false, nil
+	}
+	s.in.RowCount = vcsbColRowCount(cols[0], s.types[0])
+	if s.in.RowCount == 0 {
+		return false, nil
+	}
+
+	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
+	filtNode := -1
+	if p.where != nil {
+		fn, ok := b.lower(p.where)
+		if !ok {
+			return false, nil
+		}
+		filtNode = int(fn)
+	}
+	if !buildVCSBMultiAggSpecs(p, &b, aggColIdx[:len(p.columns)], s.types[:nCols], aggSpecs[:len(p.columns)]) {
+		return false, nil
+	}
+
+	prog := exprjit.Program{
+		Nodes:      b.nodes,
+		NumCols:    nCols,
+		FilterNode: filtNode,
+		ValueNode:  -1,
+		Sink:       exprjit.SinkMultiAgg,
+		FloatMode:  exprjit.FloatStrict,
+		Aggs:       aggSpecs[:len(p.columns)],
+	}
+	s.res = exprjit.EvalResult{}
+	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+		return false, nil
+	}
+
+	sc.aggs = p.resetColumnarAggs(sc.aggs)
+	for ci, pc := range p.columns {
+		ar := &s.res.AggResults[ci]
+		st := &sc.aggs[ci]
+		if pc.agg == aggCount {
+			st.count = int64(ar.Count)
+			continue
+		}
+		t := s.types[aggColIdx[ci]]
+		if aggSpecs[ci].Op == exprjit.AggSumF64 && math.IsInf(ar.SumF64, 0) {
+			return false, nil
+		}
+		st.colType = t
+		st.count = int64(ar.Count)
+		switch pc.agg {
+		case aggSum, aggAvg:
+			if t == columnbatch.TypeFloat64 {
+				st.sumF64 = ar.SumF64
+			} else {
+				st.sumI64 = ar.SumI64
+			}
+		case aggMin:
+			if ar.HasVal {
+				st.hasExtreme = true
+				if t == columnbatch.TypeFloat64 {
+					st.minF64 = ar.MinF64
+				} else {
+					st.minI64 = ar.MinI64
+				}
+			}
+		case aggMax:
+			if ar.HasVal {
+				st.hasExtreme = true
+				if t == columnbatch.TypeFloat64 {
+					st.maxF64 = ar.MaxF64
+				} else {
+					st.maxI64 = ar.MaxI64
+				}
+			}
+		}
+	}
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}

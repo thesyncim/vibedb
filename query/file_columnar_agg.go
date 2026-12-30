@@ -226,6 +226,9 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	if handled, err := p.tryRunFileColumnarFilterAggJIT(e, snapshot, projCols, sc, stats); handled || err != nil {
 		return handled, err
 	}
+	if handled, err := p.tryRunFileColumnarMultiAggJIT(e, snapshot, projCols, sc, stats); handled || err != nil {
+		return handled, err
+	}
 
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
 
