@@ -49,13 +49,6 @@ func (b *UnifiedPrimaryLeafBuilder) invalidateCompactPrimarySummaries() {
 	clear(b.compactSummaryValid)
 }
 
-func (b *UnifiedPrimaryLeafBuilder) updateSummaryTerm(i int, pointer vibejson.CompiledPointer, raw []byte) error {
-	st := b.summaryState()
-	err := st.UpdateTerm(i, pointer, raw, compactPrimarySummaryTermCodec)
-	b.compactSummaryProbe = st.Probe
-	return err
-}
-
 func (b *UnifiedPrimaryLeafBuilder) addCompactPrimarySummaryRow(raw []byte) error {
 	st := b.summaryState()
 	err := st.AddRow(b.compactSummaryPointers, raw, compactPrimarySummaryTermCodec)
@@ -87,10 +80,6 @@ func appendCompactPrimarySummaryTerm(dst []byte, raw vibejson.RawValue) ([]byte,
 	return AppendIndexTermKey(dst, component[:])
 }
 
-func writeCompactPrimarySummaryEntry(entry, minTerm, maxTerm []byte, valid bool) {
-	compactprimary.WriteSummaryEntry(entry, minTerm, maxTerm, valid)
-}
-
 func appendPreparedCompactPrimarySummaries(
 	dst []byte,
 	b *UnifiedPrimaryLeafBuilder,
@@ -110,13 +99,6 @@ func validateCompactPrimarySummaries(raw []byte, count int) error {
 
 func compactPrimarySummaryAt(raw []byte, index int) (minTerm, maxTerm []byte, valid bool) {
 	return compactprimary.SummaryAt(raw, index)
-}
-
-func compactPrimarySummaryEntryAt(
-	raw []byte,
-	index int,
-) (offset, entryBytes int, minTerm, maxTerm []byte, valid bool) {
-	return compactprimary.SummaryEntryAt(raw, index)
 }
 
 // prepareCompactPrimarySummaryWiden derives a conservative after-replacement

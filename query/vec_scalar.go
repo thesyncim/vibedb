@@ -58,9 +58,6 @@ func vecAddInt64Scalar(dst, a, b []int64) {
 func vecSubInt64Scalar(dst, a, b []int64) {
 	vecBinOpScalar(dst, a, b, func(x, y int64) int64 { return x - y })
 }
-func vecMulInt64Scalar(dst, a, b []int64) {
-	vecBinOpScalar(dst, a, b, func(x, y int64) int64 { return x * y })
-}
 func vecAddFloat64Scalar(dst, a, b []float64) {
 	vecBinOpScalar(dst, a, b, func(x, y float64) float64 { return x + y })
 }

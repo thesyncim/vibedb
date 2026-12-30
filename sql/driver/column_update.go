@@ -136,19 +136,6 @@ func MaterializePreparedUpdateAssignmentsWithDefaults(
 	)
 }
 
-// materializeConflictUpdate applies the shared conflict selector before any
-// assignment. The false/unknown branch returns the original row and matched=false;
-// callers still own publication, key/ownership fences, affected rows and RETURNING.
-func materializeConflictUpdate(
-	statement *query.DMLStatement,
-	exec *query.Exec,
-	document, excluded []byte,
-	args []any,
-	maxBytes int,
-) ([]byte, bool, error) {
-	return materializeConflictUpdateWithMeta(statement, exec, document, excluded, args, maxBytes, nil, ExprEnv{})
-}
-
 func materializeConflictUpdateWithMeta(
 	statement *query.DMLStatement,
 	exec *query.Exec,

@@ -59,17 +59,6 @@ type GenerationMigrationManifest struct {
 	Cursor                                                      []byte
 }
 
-func (m *GenerationMigrationManifest) clearPendingExtent() {
-	m.PendingExtentOffset, m.PendingExtentBytes = 0, 0
-	m.PendingFirstLogicalID, m.PendingLogicalIDCount = 0, 0
-}
-
-func (m *GenerationMigrationManifest) clearRetirementIntent() {
-	m.RetirementIntentGeneration = 0
-	m.RetirementIntentCursor = GenerationMigrationRetirementCursor{}
-	m.RetirementIntentOrdinal = 0
-}
-
 func (m GenerationMigrationManifest) RetirementListWritten() bool {
 	return m.RetirementList.Tail != (PageRef{})
 }

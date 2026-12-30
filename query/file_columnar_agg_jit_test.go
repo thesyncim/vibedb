@@ -398,3 +398,64 @@ func TestVCSBFilterAggJITNullsAndOverflowAndInvalidation(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestFileColumnarAggInstantJITAndOffHeapCache(t *testing.T) {
+	_, colSnap, docSnap, schema := buildColAndDocOrders(t, 2048, func(id int64) (int64, bool, int64, bool) {
+		return id % 10, id%13 == 0, id * 7, id%17 == 0
+	})
+	colSrc := query.FromFileColumnar(colSnap, schema)
+	docSrc := query.FromFile(docSnap)
+
+	queries := []string{
+		`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE status = 1`,
+		`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE status = 3`,
+		`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE status = 7`,
+		`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE status >= 4`,
+		`SELECT MIN(amount), MAX(amount), SUM(amount), COUNT(*) FROM orders WHERE status = 2`,
+		`SELECT COUNT(*) FROM orders WHERE status = 5`,
+		`SELECT COUNT(*) FROM orders WHERE status = 99`,
+	}
+	for _, sql := range queries {
+		stmt, err := query.PrepareStatement(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got, want query.Exec
+		defer got.Release()
+		defer want.Release()
+		for run := range 2 {
+			if _, err := stmt.RunInto(&got, colSrc, nil); err != nil {
+				t.Fatalf("%s col run %d: %v", sql, run, err)
+			}
+			if _, err := stmt.RunInto(&want, docSrc, nil); err != nil {
+				t.Fatalf("%s doc run %d: %v", sql, run, err)
+			}
+			if formatTestResult(&got.Result) != formatTestResult(&want.Result) {
+				t.Fatalf("%s run %d mismatch: got=%s want=%s", sql, run, formatTestResult(&got.Result), formatTestResult(&want.Result))
+			}
+		}
+	}
+
+	// Concurrent snapshot cache eviction stress (tests refcounted off-heap slice release).
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			stmt, err := query.PrepareStatement(fmt.Sprintf(`SELECT MIN(amount), MAX(amount), SUM(amount) FROM orders WHERE status = %d`, id))
+			if err != nil {
+				t.Errorf("prepare: %v", err)
+				return
+			}
+			var ex query.Exec
+			defer ex.Release()
+			for range 15 {
+				if _, err := stmt.RunInto(&ex, colSrc, nil); err != nil {
+					t.Errorf("run: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

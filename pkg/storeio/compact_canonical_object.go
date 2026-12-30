@@ -252,35 +252,3 @@ func scanCanonicalObjectMembers(src []byte, out []unionMember) ([]unionMember, b
 		pos = next + 1
 	}
 }
-
-func findCanonicalObjectMember(src, target []byte) (val []byte, found, valid bool) {
-	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' {
-		return nil, false, false
-	}
-	if len(src) == 2 {
-		return nil, false, true
-	}
-	var keyBuf [256]byte
-	pos, end := 1, len(src)-1
-	for {
-		m, next, ok := nextCanonicalObjectMember(src, pos, end)
-		if !ok {
-			return nil, false, false
-		}
-		unquoted, ok := unquoteUnionKey(src[m.keyStart:m.keyEnd], keyBuf[:0])
-		if !ok {
-			return nil, false, false
-		}
-		if bytes.Equal(unquoted, target) {
-			val = src[m.valStart:m.valEnd]
-			found = true
-		}
-		if next == end {
-			return val, found, true
-		}
-		if src[next] != ',' {
-			return nil, false, false
-		}
-		pos = next + 1
-	}
-}

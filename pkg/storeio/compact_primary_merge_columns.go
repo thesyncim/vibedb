@@ -309,8 +309,3 @@ func (b *UnifiedPrimaryLeafBuilder) keepFSST(stored *compactStreamView, hole int
 func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
 	compactprimary.OverwriteBits(dst, bit, width, value)
 }
-
-func (stream *compactStreamView) findDictionaryID(needle []byte) (int, bool) {
-	cs := stream.toCodec()
-	return compactprimary.FindDictionaryID(&cs, needle)
-}

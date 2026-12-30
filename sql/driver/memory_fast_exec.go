@@ -33,6 +33,7 @@ type MemoryFastExecutor struct {
 	gCnts    []uint64
 	optNodes []exprjit.Node
 	wireProg exprjit.Program
+	wireIn   exprjit.WireBinaryInput
 	wireCols [exprjit.MaxCols]int
 	radix    pipe.FastRadixScratch
 }
@@ -151,6 +152,131 @@ func (e *MemoryFastExecutor) ensureJIT() *query.TieredExprExecutor {
 	return e.jit
 }
 
+const memoryRadixParallelRows = 65536
+
+var memoryRadixGroupPool = exprjit.NewRadixGroupAggPool(exprjit.RadixGroupAggConfig{})
+
+func (e *MemoryFastExecutor) tryEvalExprCompressedPages(
+	m *memoryRows,
+	colIndices []int,
+	nulls [exprjit.MaxCols][]uint64,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) (bool, error) {
+	d := m.columns
+	if m.count == 0 || d == nil || len(colIndices) == 0 {
+		return false, nil
+	}
+	switch prog.Sink {
+	case exprjit.SinkCount, exprjit.SinkSumI64, exprjit.SinkMinMaxSumCount, exprjit.SinkFilterIndices:
+	default:
+		return false, nil
+	}
+	for i := range prog.Nodes {
+		switch prog.Nodes[i].Op {
+		case exprjit.OpColRef:
+		case exprjit.OpF64ColRef, exprjit.OpColRefBitPacked, exprjit.OpColRefZigZagW, exprjit.OpColRefFOR, exprjit.OpColRefALP, exprjit.OpColRefRLE, exprjit.OpColRefByteSlice:
+			return false, nil
+		}
+	}
+	nPages := -1
+	for _, slot := range colIndices {
+		if slot < 0 || slot >= len(d.fields) || slot == d.primary {
+			return false, nil
+		}
+		np := len(d.fields[slot].pages)
+		if np == 0 || (nPages >= 0 && np != nPages) {
+			return false, nil
+		}
+		nPages = np
+	}
+	rowBase := 0
+	for pIdx := range nPages {
+		pRows := 0
+		for c, slot := range colIndices {
+			pg := &d.fields[slot].pages[pIdx]
+			if pg.rows == 0 || (pRows != 0 && int(pg.rows) != pRows) || rowBase+int(pg.rows) > m.count {
+				return false, nil
+			}
+			pRows = int(pg.rows)
+			if pg.width != 2 && pg.width != 4 && pg.width != 8 && pg.width != 16 && pg.width != 32 {
+				return false, nil
+			}
+			if len(pg.data) < (pRows*int(pg.width)+7)/8 {
+				return false, nil
+			}
+			if len(nulls[c]) > 0 && (rowBase&63 != 0 || len(nulls[c]) < (rowBase+pRows+63)>>6) {
+				return false, nil
+			}
+		}
+		rowBase += pRows
+	}
+	if rowBase != m.count {
+		return false, nil
+	}
+	if prog.Sink == exprjit.SinkFilterIndices {
+		e.idxOut = growSlice(e.idxOut, m.count)
+	}
+	jit := e.ensureJIT()
+	var out exprjit.EvalResult
+	var nodesBuf [exprjit.MaxOps]exprjit.Node
+	rowBase, outOff := 0, 0
+	for pIdx := range nPages {
+		pRows := int(d.fields[colIndices[0]].pages[pIdx].rows)
+		copy(nodesBuf[:len(prog.Nodes)], prog.Nodes)
+		for i := range prog.Nodes {
+			if nodesBuf[i].Op != exprjit.OpColRef {
+				continue
+			}
+			c := nodesBuf[i].Col
+			f := &d.fields[colIndices[c]]
+			w := uint64(f.pages[pIdx].width)
+			if f.text == nil {
+				nodesBuf[i] = exprjit.ColRefZigZagW(c, w)
+			} else {
+				nodesBuf[i] = exprjit.ColRefBitPacked(c, w)
+			}
+		}
+		pageProg := *prog
+		pageProg.Nodes = nodesBuf[:len(prog.Nodes)]
+		var in exprjit.EvalInput
+		in.RowCount, in.RowBase = pRows, rowBase
+		for c, slot := range colIndices {
+			in.CompressedCols[c] = d.fields[slot].pages[pIdx].data
+			if len(nulls[c]) > 0 {
+				in.ColNulls[c] = nulls[c][rowBase>>6:]
+			}
+		}
+		if prog.Sink == exprjit.SinkFilterIndices {
+			in.OutIndices = e.idxOut[outOff:]
+		}
+		var pageRes exprjit.EvalResult
+		if err := jit.Eval(&pageProg, &in, &pageRes); err != nil {
+			return false, err
+		}
+		out.Count += pageRes.Count
+		out.Sum += pageRes.Sum
+		if pageRes.HasMin {
+			if !out.HasMin {
+				out.Min, out.Max, out.HasMin = pageRes.Min, pageRes.Max, true
+			} else {
+				if pageRes.Min < out.Min {
+					out.Min = pageRes.Min
+				}
+				if pageRes.Max > out.Max {
+					out.Max = pageRes.Max
+				}
+			}
+		}
+		if prog.Sink == exprjit.SinkFilterIndices {
+			outOff += int(pageRes.Count)
+		}
+		rowBase += pRows
+	}
+	*res = out
+	return true, nil
+}
+
 // EvalExpr evaluates a verified exprjit.Program directly over columnar pages of
 // tbl using query.TieredExprExecutor (auto-promoting hot/large scans to verified
 // native machine code with clean -tags nojit fallback). Allocates 0 B/op warm.
@@ -168,6 +294,9 @@ func (e *MemoryFastExecutor) EvalExpr(
 		return exprjit.ErrInvalidIR
 	}
 	m := &tbl.rows
+	if ok, err := e.tryEvalExprCompressedPages(m, colIndices, nulls, prog, res); ok {
+		return err
+	}
 	var cols [exprjit.MaxCols][]int64
 	for c, slot := range colIndices {
 		buf, ok := m.decodeInt64ColumnInto(slot, e.cols[c])
@@ -252,6 +381,20 @@ func (e *MemoryFastExecutor) GroupByRadixInto(
 			out++
 		}
 		keys, vals = keys[:out], vals[:out]
+	}
+	if len(keys) >= memoryRadixParallelRows {
+		exec := memoryRadixGroupPool.Get()
+		res, err := exec.Execute(keys, vals, nil, nil)
+		if err == nil {
+			n := len(res.Keys)
+			e.radix.Groups = growSlice(e.radix.Groups, n)
+			for i := range n {
+				e.radix.Groups[i] = pipe.GroupAgg{Key: res.Keys[i], Count: int64(res.Counts[i]), Sum: res.Sums[i], Min: res.Mins[i], Max: res.Maxs[i]}
+			}
+			memoryRadixGroupPool.Put(exec)
+			return e.radix.Groups, nil
+		}
+		memoryRadixGroupPool.Put(exec)
 	}
 	return pipe.FastRadixGroupSumInto(keys, vals, &e.radix), nil
 }

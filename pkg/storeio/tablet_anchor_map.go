@@ -119,28 +119,3 @@ func (c *TabletAnchorMapCursor) Ordinal() (int, bool) {
 func (c *TabletAnchorMapCursor) Next() bool {
 	return c.inner.Next()
 }
-
-// tabletAnchorMapApplyBatch adapts storeio edits for tablet.TabletAnchorMapView.ApplyBatch.
-func tabletAnchorMapApplyBatch(
-	v TabletAnchorMapView,
-	dst, scratch []byte,
-	generation uint64,
-	edits []TabletAnchorMapEdit,
-) ([]byte, error) {
-	var stack [8]tablet.TabletAnchorMapEdit
-	var converted []tablet.TabletAnchorMapEdit
-	if len(edits) <= len(stack) {
-		converted = stack[:len(edits)]
-	} else {
-		converted = make([]tablet.TabletAnchorMapEdit, len(edits))
-	}
-	for i, e := range edits {
-		converted[i] = tablet.TabletAnchorMapEdit{
-			Operation: e.Operation,
-			Fence:     e.Fence,
-			Bucket:    tablet.BucketID(e.Bucket),
-		}
-	}
-	out, err := v.ApplyBatch(dst, scratch, generation, converted)
-	return out, mapTabletErr(err)
-}

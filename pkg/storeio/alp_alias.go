@@ -1,17 +1,11 @@
 package storeio
 
 import (
-	"bytes"
 	"github.com/thesyncim/vibecodec/alp"
 	"github.com/thesyncim/vibemem/memlife"
-	"math"
-	"strconv"
 )
 
-const (
-	alpHdrLen   = alp.HeaderLen
-	alpMaxScale = 18
-)
+const alpHdrLen = alp.HeaderLen
 
 // ALPMode identifies the internal lossless encoding chosen inside an ALP1 block.
 type ALPMode = alp.ALPMode
@@ -55,18 +49,6 @@ type ALPScratch = alp.ALPScratch
 var (
 	ErrALPCorrupt   = alp.ErrALPCorrupt
 	ErrALPWrongMode = alp.ErrALPWrongMode
-)
-
-var (
-	alpPow10 = [19]float64{
-		1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-		1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
-	}
-	alpIntPow10 = [19]int64{
-		1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
-		10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
-		1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000,
-	}
 )
 
 // ALPView wraps vibecodec/alp.ALPView while caching scalar/slice header fields
@@ -139,12 +121,6 @@ func (v *ALPView) ExcLenAt(i int) uint16 {
 func (v *ALPView) FindExcIndex(row uint32) int {
 	return v.inner.FindExcIndex(row)
 }
-func (v *ALPView) excPosAt(i int) uint32 {
-	return v.inner.ExcPosAt(i)
-}
-func (v *ALPView) findExcIndex(row uint32) int {
-	return v.inner.FindExcIndex(row)
-}
 
 func (v *ALPView) DecodeALPFloat64Into(dst []float64, sc *ALPScratch) ([]float64, error) {
 	return v.inner.DecodeALPFloat64Into(dst, sc)
@@ -202,131 +178,4 @@ func formatCanonicalDecimal(dst []byte, mant int64, scale uint8) []byte {
 
 func alpCountRangeInt64SIMD(src []int64, loU, span uint64) int {
 	return alp.CountRangeInt64(src, loU, span)
-}
-
-// decimalSpellingInRange checks whether raw JSON decimal bytes fall within
-// [lo, hi] with zero allocations on canonical spellings.
-func decimalSpellingInRange(raw []byte, lo, hi ALPDecimal, loIncl, hiIncl bool) bool {
-	if m, sc, ok := parseCanonicalDecimalStrict(raw); ok {
-		return decimalValInRange(m, sc, lo, hi, loIncl, hiIncl)
-	}
-	f, err := strconv.ParseFloat(string(bytes.TrimSpace(raw)), 64)
-	if err != nil || math.IsNaN(f) {
-		return false
-	}
-	loF := float64(lo.Mant) / alpPow10[lo.Scale]
-	hiF := float64(hi.Mant) / alpPow10[hi.Scale]
-	return (f > loF || (loIncl && f == loF)) && (f < hiF || (hiIncl && f == hiF))
-}
-
-func parseCanonicalDecimalStrict(b []byte) (mant int64, scale uint8, ok bool) {
-	if len(b) == 0 || len(b) > 22 {
-		return 0, 0, false
-	}
-	neg := false
-	i := 0
-	if b[0] == '-' {
-		neg = true
-		i = 1
-		if i >= len(b) {
-			return 0, 0, false
-		}
-	}
-	intStart := i
-	var m int64
-	digits := 0
-	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-		if digits >= 18 {
-			return 0, 0, false
-		}
-		m = m*10 + int64(b[i]-'0')
-		digits++
-		i++
-	}
-	intDigits := i - intStart
-	if intDigits == 0 || (intDigits > 1 && b[intStart] == '0') {
-		return 0, 0, false
-	}
-	if i < len(b) {
-		if b[i] != '.' {
-			return 0, 0, false
-		}
-		i++
-		fracStart := i
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			if digits >= 18 {
-				return 0, 0, false
-			}
-			m = m*10 + int64(b[i]-'0')
-			digits++
-			i++
-		}
-		fracDigits := i - fracStart
-		if fracDigits == 0 || fracDigits > alpMaxScale || i != len(b) {
-			return 0, 0, false
-		}
-		scale = uint8(fracDigits)
-	}
-	if neg {
-		if m == 0 {
-			return 0, 0, false
-		}
-		m = -m
-	}
-	return m, scale, true
-}
-
-func decimalValInRange(m int64, sc uint8, lo, hi ALPDecimal, loIncl, hiIncl bool) bool {
-	cur := ALPDecimal{Mant: m, Scale: sc}
-	cl := cmpALPDecimal(cur, lo)
-	if cl < 0 || (!loIncl && cl == 0) {
-		return false
-	}
-	ch := cmpALPDecimal(cur, hi)
-	return ch < 0 || (hiIncl && ch == 0)
-}
-
-func cmpALPDecimal(a, b ALPDecimal) int {
-	switch {
-	case a.Scale == b.Scale:
-		return cmpInt64(a.Mant, b.Mant)
-	case a.Scale < b.Scale:
-		if am, dir := scaleDecimalMant(a.Mant, int(b.Scale-a.Scale)); dir == 0 {
-			return cmpInt64(am, b.Mant)
-		} else {
-			return dir
-		}
-	default:
-		if bm, dir := scaleDecimalMant(b.Mant, int(a.Scale-b.Scale)); dir == 0 {
-			return cmpInt64(a.Mant, bm)
-		} else {
-			return -dir
-		}
-	}
-}
-
-func scaleDecimalMant(m int64, diff int) (int64, int) {
-	if diff <= alpMaxScale {
-		mult := alpIntPow10[diff]
-		if m >= 0 && m <= math.MaxInt64/mult {
-			return m * mult, 0
-		}
-		if m < 0 && m >= math.MinInt64/mult {
-			return m * mult, 0
-		}
-	}
-	if m < 0 {
-		return 0, -1
-	}
-	return 0, 1
-}
-
-func cmpInt64(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
 }

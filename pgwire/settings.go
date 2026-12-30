@@ -340,20 +340,6 @@ func (a *sessionSettingAdapter) SetConfig(name, value string, valueValid, isLoca
 	return out.val, out.valid, nil
 }
 
-// parseSettingSelectCancelable recognizes SELECT followed by one or more
-// [pg_catalog.]set_config / current_setting calls, each optionally aliased.
-// It is how clients carry session state (PostgREST sends one SELECT of
-// several set_config calls with bound values), so every call runs at Execute
-// against the session's parameter registry. A list naming these functions
-// with an argument this server cannot evaluate is refused rather than left
-// to the SQL engine, whose set_config only echoes its value.
-func parseSettingSelectCancelable(
-	src string,
-	check func() error,
-) (calls []settingCall, wireParams int, recognized bool, err error) {
-	return parseSettingSelectMode(src, check, false)
-}
-
 func parseSettingSelectMode(
 	src string,
 	check func() error,
