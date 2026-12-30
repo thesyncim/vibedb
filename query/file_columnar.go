@@ -45,16 +45,16 @@ func (ps *columnarPredScratch) release() {
 // fileColumnarWorker holds per-worker reusable scratch for parallel columnar
 // scans, aggregations, and top-N heaps so warm executions avoid reallocations.
 type fileColumnarWorker struct {
-	pred          columnarPredScratch
-	hashes        []uint64
-	aggs          []columnarAggState
-	groups        columnarGroupTable
-	topN          columnarTopNHeap
-	aggOps        []columnarAggOp
-	cSc           CompressedExecScratch
-	sel16Buf      []uint16
-	fallbackSeg   store.Segment
-	rowJSON       []byte
+	pred              columnarPredScratch
+	hashes            []uint64
+	aggs              []columnarAggState
+	groups            columnarGroupTable
+	topN              columnarTopNHeap
+	aggOps            []columnarAggOp
+	cSc               CompressedExecScratch
+	sel16Buf          []uint16
+	fallbackSeg       store.Segment
+	rowJSON           []byte
 	rowsScanned       uint64
 	rowsMatched       uint64
 	batches           uint64

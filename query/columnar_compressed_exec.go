@@ -97,29 +97,29 @@ func (dst *CompressedExecStats) add(src CompressedExecStats) {
 // compressed-domain skip/filter/join/aggregate runs execute at 0 allocs/op.
 // Not safe for concurrent use by multiple goroutines.
 type CompressedExecScratch struct {
-	rawScan     durable.ColumnarRawScanScratch
-	stripeBuf   []byte
-	dimStripe   []byte
-	opScratch   columnbatch.CompressedOpScratch
-	verified    columnbatch.VerifiedStripe
-	jitNullBuf  [4][]uint64
-	sel         []uint32
-	predSel     []uint32
-	nextSel     []uint32
-	chunkSel    []uint32
-	codeMap     columnbatch.EncodedDictCodeMap
-	joinPairs   []columnbatch.JoinPair
-	timeBuckets []columnbatch.TimeBucketCount
-	decodeBatch *columnbatch.Batch
-	i64FactKeys *columnbatch.Batch
-	projCols    []int
-	residual    []CompressedPredicate
-	join        joinExecScratch
-	tbResult    columnbatch.TimeBucketDictResult
-	tbDeclined  bool
-	tbScratch   tbMergeScratch
-	parArena    []byte
-	parOffs     []uint64
+	rawScan               durable.ColumnarRawScanScratch
+	stripeBuf             []byte
+	dimStripe             []byte
+	opScratch             columnbatch.CompressedOpScratch
+	verified              columnbatch.VerifiedStripe
+	jitNullBuf            [4][]uint64
+	sel                   []uint32
+	predSel               []uint32
+	nextSel               []uint32
+	chunkSel              []uint32
+	codeMap               columnbatch.EncodedDictCodeMap
+	joinPairs             []columnbatch.JoinPair
+	timeBuckets           []columnbatch.TimeBucketCount
+	decodeBatch           *columnbatch.Batch
+	i64FactKeys           *columnbatch.Batch
+	projCols              []int
+	residual              []CompressedPredicate
+	join                  joinExecScratch
+	tbResult              columnbatch.TimeBucketDictResult
+	tbDeclined            bool
+	tbScratch             tbMergeScratch
+	parArena              []byte
+	parOffs               []uint64
 	parRows               []int
 	topKCache             *columnarTopKCache
 	stripeValidations     uint64
