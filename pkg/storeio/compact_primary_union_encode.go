@@ -193,25 +193,29 @@ func appendUnionShapeSection(
 				u.payload = payload
 				return payload, false, false, false, nil
 			}
-			binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+outIdx*4:], uint32(len(payload)-0))
+			binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+outIdx*4:], uint32(len(payload)))
 			continue
-		}
-		srcShape := -1
-		for s := range shapeCount {
-			if !u.eligible[s] && int(u.shapeRemap[s]) == outIdx {
-				srcShape = s
-				break
-			}
-		}
-		if srcShape < 0 {
-			u.payload = payload
-			return payload, false, false, false, fmt.Errorf("%w: union remap source", ErrInvalidWrite)
 		}
 		shapeStart := uint16(0)
 		if outIdx != 0 {
 			shapeStart = u.shapeEnds[outIdx-1]
 		}
 		shapeRows := u.shapeOrder[shapeStart:u.shapeEnds[outIdx]]
+		srcShape := -1
+		if len(shapeRows) > 0 {
+			srcShape = int(builder.planner.Rows[shapeRows[0]].Shape)
+		} else {
+			for s := range shapeCount {
+				if !u.eligible[s] && int(u.shapeRemap[s]) == outIdx {
+					srcShape = s
+					break
+				}
+			}
+		}
+		if srcShape < 0 {
+			u.payload = payload
+			return payload, false, false, false, fmt.Errorf("%w: union remap source", ErrInvalidWrite)
+		}
 		entryStart := len(payload)
 		payload = appendZeroBytes(payload, compactPrimaryShapeHeader)
 		plan := &builder.planner.Shapes[srcShape]
@@ -238,7 +242,7 @@ func appendUnionShapeSection(
 	return payload, hasStructural, hasTableDict, true, nil
 }
 
-func initUnionHeader(dst []byte, rowCount, outShapeCount, shapeWidth int) []byte {
+func initCompactPrimaryHeader(dst []byte, rowCount, outShapeCount, shapeWidth int) []byte {
 	headerBytes := compactPrimaryHeaderBytes + 4*outShapeCount
 	dst = slices.Grow(dst[:0], headerBytes)[:headerBytes]
 	clear(dst)
@@ -271,7 +275,7 @@ func buildUnionFirstStripePayload(
 	for row := range rowCount {
 		keys[row] = builder.keyAt(row)
 	}
-	payload := initUnionHeader(u.payload, rowCount, outShapeCount, shapeWidth)
+	payload := initCompactPrimaryHeader(u.payload, rowCount, outShapeCount, shapeWidth)
 	flags := byte(compactPrimaryHasUnion)
 	if hasOverflow {
 		flags |= compactPrimaryHasOverflow
@@ -287,9 +291,10 @@ func buildUnionFirstStripePayload(
 		return nil, false, err
 	}
 	slotStart := len(payload)
-	if payload, err = appendUnionSlots(payload, rowCount, builder.slotAt); err != nil {
+	var slotsOK bool
+	if payload, slotsOK = appendCompactPrimarySlots(payload, rowCount, builder.slotAt); !slotsOK {
 		u.payload = payload
-		return nil, false, err
+		return nil, false, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
 	}
 	binary.LittleEndian.PutUint32(payload[12:], uint32(slotStart-keyStart))
 	binary.LittleEndian.PutUint32(payload[16:], uint32(shapeCodeBytes))
@@ -398,13 +403,10 @@ func tryBuildUnionStripePayload(
 	stdTail := standardPayload[stdOverflowStart+stdOverflowBytes+stdShapeCodeBytes+stdRankBytes+stdShapeBytes:]
 
 	headerBytes := compactPrimaryHeaderBytes + 4*outShapeCount
-	u.payload = slices.Grow(u.payload[:0], headerBytes+len(standardPayload))[:headerBytes]
-	clear(u.payload)
-	payload := u.payload
-	copy(payload, compactPrimaryMagic)
-	binary.LittleEndian.PutUint32(payload[4:], uint32(rowCount))
-	binary.LittleEndian.PutUint16(payload[8:], uint16(outShapeCount))
-	payload[10] = byte(shapeWidth)
+	payload := initCompactPrimaryHeader(
+		slices.Grow(u.payload[:0], headerBytes+len(standardPayload)),
+		rowCount, outShapeCount, shapeWidth,
+	)
 	payload[11] = (standardPayload[11] &^ (compactPrimaryHasStructural | compactPrimaryHasTableDict)) | compactPrimaryHasUnion
 	binary.LittleEndian.PutUint32(payload[12:], uint32(stdKeyBytes))
 	binary.LittleEndian.PutUint32(payload[16:], uint32(shapeCodeBytes))
@@ -444,34 +446,35 @@ func tryBuildUnionStripePayload(
 	return payload, true, nil
 }
 
-func appendUnionSlots(payload []byte, count int, slotAt func(int) uint8) ([]byte, error) {
+func appendCompactPrimarySlots(payload []byte, count int, slotAt func(int) uint8) ([]byte, bool) {
 	if count > CommonPrimaryLeafWideSlots {
-		return payload, nil
+		return payload, true
 	}
-	writeSlots := false
+	anyNonZero, writeSlots := false, false
 	for row := range count {
-		if slotAt(row) != 0 {
-			for r := range count {
-				if slotAt(r) != uint8(r) {
-					writeSlots = true
-					break
-				}
-			}
+		slot := slotAt(row)
+		if slot != 0 {
+			anyNonZero = true
+		}
+		if slot != uint8(row) {
+			writeSlots = true
+		}
+		if anyNonZero && writeSlots {
 			break
 		}
 	}
-	if !writeSlots {
-		return payload, nil
+	if !anyNonZero || !writeSlots {
+		return payload, true
 	}
 	var used [4]uint64
 	for row := range count {
 		slot := slotAt(row)
 		bit := uint64(1) << uint(slot&63)
 		if used[slot>>6]&bit != 0 {
-			return payload, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
+			return payload, false
 		}
 		used[slot>>6] |= bit
 		payload = append(payload, slot)
 	}
-	return payload, nil
+	return payload, true
 }

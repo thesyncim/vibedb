@@ -1,9 +1,14 @@
 package pgwire
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 )
 
 func errorCodeOf(msgs []backendMessage) string {
@@ -316,5 +321,86 @@ func TestCurrentSettingAndSetConfigExpressions(t *testing.T) {
 	commandTagOf(t, c.query(`COMMIT`))
 	if got := firstCellStr(t, c.query(`SELECT current_setting('app.sp')`)); got != "before" {
 		t.Fatalf("after COMMIT app.sp = %q, want before", got)
+	}
+}
+
+func TestPopulateVirtualStatsJSONStringEscaping(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", `""`},
+		{"html_verbatim", `<a href="x">&amp;</a>`, `"<a href=\"x\">&amp;</a>"`},
+		{"escapes", "\\\"\b\f\n\r\t", `"\\\"\b\f\n\r\t"`},
+		{"ctrl_00_07", "\x00\x01\x02\x03\x04\x05\x06\x07", `"\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007"`},
+		{"ctrl_0b_0e_1f", "\x0b\x0e\x1f", `"\u000b\u000e\u001f"`},
+		{"valid_utf8", "café€🚀", `"café€🚀"`},
+		{"line_seps", "a\u2028b\u2029c", `"a\u2028b\u2029c"`},
+		{"invalid_utf8", "x\xff\xfez", "\"x\xef\xbf\xbd\xef\xbf\xbdz\""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(vibejson.AppendString([]byte("pre:"), tc.in))
+			want := "pre:" + tc.want
+			if got != want {
+				t.Fatalf("AppendString(%q) = %q, want %q", tc.in, got, want)
+			}
+			raw := got[len("pre:"):]
+			if !vibejson.Valid([]byte(raw)) {
+				t.Fatalf("invalid JSON produced: %q", raw)
+			}
+			var decoded string
+			if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+				t.Fatalf("json.Unmarshal(%q) failed: %v", raw, err)
+			}
+			if tc.name != "invalid_utf8" && decoded != tc.in {
+				t.Fatalf("decoded = %q, want %q", decoded, tc.in)
+			}
+		})
+	}
+
+	// Verify end-to-end through populateVirtualStats.
+	srv := newTestServer(t, Options{})
+	rawApp := "<tag>&\"\\\b\f\n\r\t\x01é🚀\u2028\u2029\xff"
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "alice", "database": "appdb", "application_name": "esc-test"})
+	srv.mu.Lock()
+	var sess *session
+	srv.sessions.forEach(func(s *session) bool {
+		sess = s
+		return false
+	})
+	srv.mu.Unlock()
+	if sess == nil {
+		t.Fatal("expected active session")
+	}
+	sess.cancelMu.Lock()
+	sess.activityAppName = rawApp
+	sess.cancelMu.Unlock()
+
+	col, err := store.New(store.Options{})
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	if err := sess.populateVirtualStats("pg_stat_activity", col); err != nil {
+		t.Fatalf("populateVirtualStats: %v", err)
+	}
+	var keyBuf [8]byte
+	binary.BigEndian.PutUint64(keyBuf[:], 1)
+	idx, ok := col.Get(keyBuf[:])
+	if !ok {
+		t.Fatal("expected row 1 in pg_stat_activity table")
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(idx.Src, &doc); err != nil {
+		t.Fatalf("json.Unmarshal(%q): %v", string(idx.Src), err)
+	}
+	wantApp := "<tag>&\"\\\b\f\n\r\t\x01é🚀\u2028\u2029\ufffd"
+	if got, _ := doc["application_name"].(string); got != wantApp {
+		t.Fatalf("application_name = %q, want %q", got, wantApp)
+	}
+	if !strings.Contains(string(idx.Src), `"<tag>&\"\\`) {
+		t.Fatalf("expected non-HTML escaped output in raw JSON: %q", string(idx.Src))
 	}
 }

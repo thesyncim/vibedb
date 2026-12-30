@@ -43,14 +43,17 @@ func AppendOrderedInt64Key(dst []byte, v int64) []byte {
 // CompactPrimaryTypedIngestEncoder wraps compactprimary.TypedIngestEncoder
 // with storeio's page envelope and canonical float formatter.
 type CompactPrimaryTypedIngestEncoder struct {
-	inner compactprimary.TypedIngestEncoder
+	inner       compactprimary.TypedIngestEncoder
+	initialized bool
 }
 
 func (e *CompactPrimaryTypedIngestEncoder) ensureInit() {
+	if e.initialized {
+		return
+	}
 	e.inner.SetEnvelope(PageHeaderSize, PageTrailerSize, CommonPrimaryLeafMaxExtentBytes)
-	e.inner.SetFloatFormatter(func(dst []byte, v float64) []byte {
-		return pginput.AppendFloat8(dst, v)
-	})
+	e.inner.SetFloatFormatter(pginput.AppendFloat8)
+	e.initialized = true
 }
 
 func (e *CompactPrimaryTypedIngestEncoder) Reset(quotedKeys []string) error {
