@@ -1,64 +1,16 @@
 package storeio
 
 import (
-	"bytes"
-	"encoding/binary"
-
+	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-type maskProjectMember struct {
-	keyStart  uint32
-	keyEnd    uint32
-	valStart  uint32
-	valEnd    uint32
-	holeStart uint16
-	holeEnd   uint16
-	isDirect  bool
-}
-
-type maskShapeTemplate struct {
-	static      []byte
-	ends        []byte
-	holes       int
-	memberCount int
-	keyArena    []byte
-	members     []maskProjectMember
-
-	// Cached top-level field-to-hole mapping for repeated point queries.
-	whereKey    string
-	whereMember int
-	projValid   bool
-	projCount   int
-	projKeys    [maxCompactPointCols]string
-	projMembers [maxCompactPointCols]int
-	maxHole     int
-	needed      [maxCompactPointCols]uint8
-	subValid    bool
-	subCount    int
-	subSpecs    [maxMaskSubfields]MaskSubfieldSpec
-	subKind     [maxCompactPointCols]uint8
-	subConst    [maxCompactPointCols]CompactPointValue
-	subHole     [maxCompactPointCols]uint16
-	valid       bool
-}
+type maskProjectMember = compactprimary.MaskProjectMember
+type maskShapeTemplate = compactprimary.MaskShapeTemplate
 
 func lookupMaskTemplateCache(cache []maskShapeTemplate, next *int, tpl *compactPrimaryTemplateView) int {
-	for i := range cache {
-		c := &cache[i]
-		if c.valid && c.holes == tpl.holes &&
-			bytes.Equal(c.static, tpl.static) &&
-			bytes.Equal(c.ends, tpl.ends) {
-			return i
-		}
-	}
-	idx := *next
-	*next = (idx + 1) % len(cache)
-	if !cache[idx].parse(tpl) {
-		cache[idx].valid = false
-		return -1
-	}
-	return idx
+	cp := toCPTemplateView(*tpl)
+	return compactprimary.LookupMaskTemplateCache(cache, next, &cp)
 }
 
 func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeView, projKeys []string) int {
@@ -67,19 +19,19 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 		return -1
 	}
 	c := &sc.cache[idx]
-	subMatch := c.subValid && c.subCount == len(sc.subfields)
+	subMatch := c.SubValid && c.SubCount == len(sc.subfields)
 	if subMatch {
 		for i, sf := range sc.subfields {
-			if c.subSpecs[i] != sf {
+			if c.SubSpecs[i] != sf {
 				subMatch = false
 				break
 			}
 		}
 	}
-	if subMatch && c.projValid && c.projCount == len(projKeys) {
+	if subMatch && c.ProjValid && c.ProjCount == len(projKeys) {
 		match := true
 		for i, k := range projKeys {
-			if c.projKeys[i] != k {
+			if c.ProjKeys[i] != k {
 				match = false
 				break
 			}
@@ -89,8 +41,8 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 		}
 	}
 	maxHole := -1
-	clear(c.needed[:min(c.holes, len(c.needed))])
-	clear(c.subKind[:min(len(projKeys), len(c.subKind))])
+	clear(c.Needed[:min(c.Holes, len(c.Needed))])
+	clear(c.SubKind[:min(len(projKeys), len(c.SubKind))])
 	for i, pk := range projKeys {
 		mi := -1
 		subKey := ""
@@ -100,21 +52,24 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 				break
 			}
 		}
-		for m := 0; m < c.memberCount; m++ {
-			k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
+		for m := 0; m < c.MemberCount; m++ {
+			k := byteview.String(c.KeyArena[c.Members[m].KeyStart:c.Members[m].KeyEnd])
 			if k == pk {
 				mi = m
-				mem := &c.members[m]
-				if subKey != "" && !mem.isDirect {
-					sk, cv, sh := resolveTemplateSubfield(c.static, c.ends, mem, subKey)
+				mem := &c.Members[m]
+				if subKey != "" && !mem.IsDirect {
+					sk, cv, sh := compactprimary.ResolveTemplateSubfield(c.Static, c.Ends, mem, subKey)
+					if sk == compactprimary.MaskSubConst && cv.Kind == compactprimary.PointRaw {
+						sk = compactprimary.MaskSubNone
+					}
 					if sk != maskSubNone {
-						c.subKind[i] = sk
-						c.subConst[i] = cv
-						c.subHole[i] = sh
+						c.SubKind[i] = sk
+						c.SubConst[i] = cv
+						c.SubHole[i] = sh
 						if sk == maskSubDirectHole {
 							hi := int(sh)
-							if hi < len(c.needed) {
-								c.needed[hi] = 1
+							if hi < len(c.Needed) {
+								c.Needed[hi] = 1
 							}
 							if hi > maxHole {
 								maxHole = hi
@@ -123,312 +78,29 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 						break
 					}
 				}
-				for h := int(mem.holeStart); h < int(mem.holeEnd); h++ {
-					if h < len(c.needed) {
-						c.needed[h] = 1
+				for h := int(mem.HoleStart); h < int(mem.HoleEnd); h++ {
+					if h < len(c.Needed) {
+						c.Needed[h] = 1
 					}
 				}
-				if int(mem.holeEnd)-1 > maxHole {
-					maxHole = int(mem.holeEnd) - 1
+				if int(mem.HoleEnd)-1 > maxHole {
+					maxHole = int(mem.HoleEnd) - 1
 				}
 				break
 			}
 		}
-		c.projMembers[i] = mi
-		c.projKeys[i] = pk
+		c.ProjMembers[i] = mi
+		c.ProjKeys[i] = pk
 	}
-	c.projCount = len(projKeys)
-	c.subCount = len(sc.subfields)
-	copy(c.subSpecs[:], sc.subfields)
-	c.subValid = true
-	c.maxHole = maxHole
-	c.projValid = true
+	c.ProjCount = len(projKeys)
+	c.SubCount = len(sc.subfields)
+	copy(c.SubSpecs[:], sc.subfields)
+	c.SubValid = true
+	c.MaxHole = maxHole
+	c.ProjValid = true
 	return idx
 }
 
-func scanMaskMemberKey(static, ends []byte, pos, end, h, hEnd int) (kStart, kEnd, valPos int, ok bool) {
-	if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
-		return 0, 0, 0, false
-	}
-	if static[pos] != '"' {
-		return 0, 0, 0, false
-	}
-	kStart = pos + 1
-	pos++
-	for pos < end {
-		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
-			return 0, 0, 0, false
-		}
-		ch := static[pos]
-		if ch == '\\' || ch < 0x20 {
-			return 0, 0, 0, false
-		}
-		if ch == '"' {
-			break
-		}
-		pos++
-	}
-	if pos >= end || static[pos] != '"' {
-		return 0, 0, 0, false
-	}
-	kEnd = pos
-	pos = skipMaskWS(static, pos+1)
-	if pos >= end || static[pos] != ':' {
-		return 0, 0, 0, false
-	}
-	return kStart, kEnd, pos + 1, true
-}
-
-func scanMaskNestedValue(static, ends []byte, pos, end, h, hEnd int) (nextPos, nextH int, ok bool) {
-	depth := 0
-	for pos < end {
-		for h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
-			if depth == 0 {
-				return 0, 0, false
-			}
-			h++
-		}
-		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) < pos {
-			return 0, 0, false
-		}
-		switch static[pos] {
-		case '"':
-			pos++
-			for pos < end {
-				if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
-					return 0, 0, false
-				}
-				sc := static[pos]
-				if sc == '\\' {
-					pos += 2
-					continue
-				}
-				if sc == '"' {
-					pos++
-					break
-				}
-				pos++
-			}
-		case '{', '[':
-			depth++
-			pos++
-		case '}', ']':
-			if depth == 0 {
-				return pos, h, true
-			}
-			depth--
-			pos++
-		case ',':
-			if depth == 0 {
-				return pos, h, true
-			}
-			pos++
-		default:
-			pos++
-		}
-	}
-	return 0, 0, false
-}
-
-func scanMaskMemberValue(static, ends []byte, pos, end, h, hEnd int) (valStart, valEnd, nextPos, nextH int, isDirect, ok bool) {
-	valStart = pos
-	if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
-		afterWS := skipMaskWS(static, pos)
-		if afterWS >= end || (static[afterWS] != ',' && static[afterWS] != '}') {
-			return 0, 0, 0, 0, false, false
-		}
-		return valStart, pos, afterWS, h + 1, true, true
-	}
-	nextPos, nextH, ok = scanMaskNestedValue(static, ends, pos, end, h, hEnd)
-	if !ok || (static[nextPos] != ',' && static[nextPos] != '}') {
-		return 0, 0, 0, 0, false, false
-	}
-	valEnd = nextPos
-	for valEnd > valStart && isMaskWS(static[valEnd-1]) {
-		valEnd--
-	}
-	if valEnd == valStart && nextH == h {
-		return 0, 0, 0, 0, false, false
-	}
-	return valStart, valEnd, nextPos, nextH, false, true
-}
-
-// resolveTemplateSubfield looks up top-level member subKey inside a nested
-// JSON object template span static[m.valStart:m.valEnd) over holes
-// [m.holeStart, m.holeEnd). Returns maskSubNone on any non-object, escape,
-// duplicate key, or dynamic/nested value so callers fall back to raw JSON.
-func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey string) (uint8, CompactPointValue, uint16) {
-	pos := skipMaskWS(static, int(m.valStart))
-	end := int(m.valEnd)
-	if pos >= end || static[pos] != '{' {
-		return maskSubNone, CompactPointValue{}, 0
-	}
-	pos++
-	h := int(m.holeStart)
-	hEnd := int(m.holeEnd)
-	found := false
-	foundKind := maskSubNone
-	var foundConst CompactPointValue
-	var foundHole uint16
-	for {
-		pos = skipMaskWS(static, pos)
-		if pos >= end {
-			return maskSubNone, CompactPointValue{}, 0
-		}
-		if static[pos] == '}' {
-			if h != hEnd || skipMaskWS(static, pos+1) != end {
-				return maskSubNone, CompactPointValue{}, 0
-			}
-			if !found {
-				return maskSubMissing, CompactPointValue{}, 0
-			}
-			return foundKind, foundConst, foundHole
-		}
-		kStart, kEnd, vPos, ok := scanMaskMemberKey(static, ends, pos, end, h, hEnd)
-		if !ok {
-			return maskSubNone, CompactPointValue{}, 0
-		}
-		keyMatch := byteview.String(static[kStart:kEnd]) == subKey
-		vHoleStart := h
-		var vStart, vEnd int
-		var isDirect bool
-		vStart, vEnd, pos, h, isDirect, ok = scanMaskMemberValue(static, ends, vPos, end, h, hEnd)
-		if !ok {
-			return maskSubNone, CompactPointValue{}, 0
-		}
-		if keyMatch {
-			if found {
-				return maskSubNone, CompactPointValue{}, 0
-			}
-			if isDirect {
-				found = true
-				foundKind = maskSubDirectHole
-				foundHole = uint16(vHoleStart)
-			} else if h != vHoleStart {
-				return maskSubNone, CompactPointValue{}, 0
-			} else {
-				parsed, pok := parseCompactPointRaw(static[skipMaskWS(static, vStart):vEnd])
-				if !pok {
-					return maskSubNone, CompactPointValue{}, 0
-				}
-				found = true
-				foundKind = maskSubConst
-				foundConst = parsed
-			}
-		}
-		if static[pos] == ',' {
-			pos++
-			continue
-		}
-		if static[pos] == '}' {
-			if h != hEnd || skipMaskWS(static, pos+1) != end {
-				return maskSubNone, CompactPointValue{}, 0
-			}
-			if !found {
-				return maskSubMissing, CompactPointValue{}, 0
-			}
-			return foundKind, foundConst, foundHole
-		}
-		return maskSubNone, CompactPointValue{}, 0
-	}
-}
-
-// parse reads top-level JSON members from static bytes and hole ends without
-// allocating an index. It rejects escaped or duplicate keys, holes inside
-// strings or keys, and non-object roots.
-func (dst *maskShapeTemplate) parse(tpl *compactPrimaryTemplateView) bool {
-	dst.valid = false
-	dst.projValid = false
-	if tpl.holes < 0 || len(tpl.static) == 0 || len(tpl.ends) < (tpl.holes+1)*4 {
-		return false
-	}
-	static := tpl.static
-	ends := tpl.ends
-	holes := tpl.holes
-
-	pos := skipMaskWS(static, 0)
-	if pos >= len(static) || static[pos] != '{' {
-		return false
-	}
-	pos++
-	h := 0
-	dst.keyArena = dst.keyArena[:0]
-	dst.members = dst.members[:0]
-
-	for {
-		pos = skipMaskWS(static, pos)
-		if pos >= len(static) {
-			return false
-		}
-		if static[pos] == '}' {
-			if h != holes {
-				return false
-			}
-			break
-		}
-		if len(dst.members) >= maxMaskProjectMembers {
-			return false
-		}
-		keyStart, keyEnd, vPos, ok := scanMaskMemberKey(static, ends, pos, len(static), h, holes)
-		if !ok {
-			return false
-		}
-		holeStart := h
-		var valStart, valEnd int
-		var isDirect bool
-		valStart, valEnd, pos, h, isDirect, ok = scanMaskMemberValue(static, ends, vPos, len(static), h, holes)
-		if !ok {
-			return false
-		}
-
-		// Reject duplicate top-level keys to keep member mapping exact.
-		kBytes := static[keyStart:keyEnd]
-		for prev := range dst.members {
-			if bytes.Equal(dst.keyArena[dst.members[prev].keyStart:dst.members[prev].keyEnd], kBytes) {
-				return false
-			}
-		}
-		ks := uint32(len(dst.keyArena))
-		dst.keyArena = append(dst.keyArena, kBytes...)
-		ke := uint32(len(dst.keyArena))
-		dst.members = append(dst.members, maskProjectMember{
-			keyStart:  ks,
-			keyEnd:    ke,
-			valStart:  uint32(valStart),
-			valEnd:    uint32(valEnd),
-			holeStart: uint16(holeStart),
-			holeEnd:   uint16(h),
-			isDirect:  isDirect,
-		})
-
-		if static[pos] == ',' {
-			pos++
-			continue
-		}
-		if static[pos] == '}' {
-			if h != holes {
-				return false
-			}
-			break
-		}
-		return false
-	}
-
-	dst.static = append(dst.static[:0], static...)
-	dst.ends = append(dst.ends[:0], ends...)
-	dst.holes = holes
-	dst.memberCount = len(dst.members)
-	dst.valid = true
-	return true
-}
-
 func skipMaskWS(b []byte, i int) int {
-	for i < len(b) && isMaskWS(b[i]) {
-		i++
-	}
-	return i
-}
-
-func isMaskWS(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	return compactprimary.SkipJSONWS(b, i)
 }

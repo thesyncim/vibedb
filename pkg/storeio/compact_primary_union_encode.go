@@ -1,13 +1,15 @@
 package storeio
 
 import (
-	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"slices"
-	"strconv"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
 )
 
 type unionMember struct {
@@ -15,138 +17,18 @@ type unionMember struct {
 	valStart, valEnd uint32
 }
 
-type unionKeyEntry struct {
-	quoted   []byte
-	unquoted []byte
-}
-
-type unionKeySpan struct {
-	qStart, qEnd uint32
-	uStart, uEnd uint32
-}
-
 type compactPrimaryUnionScratch struct {
-	payload      []byte
-	eligible     []bool
-	shapeRemap   []int32
-	shapeCounts  []int
-	counts       []uint16
-	shapeEnds    []uint16
-	shapeOrder   []uint16
-	shapeCodes   []byte
-	members      []unionMember
-	rowMemStart  []uint32
-	rowMemEnd    []uint32
-	keyHeap      []byte
-	keySpans     []unionKeySpan
-	keyBuckets   []int32
-	keys         []unionKeyEntry
-	unquotedHeap []byte
-	order        []int
-	oldToNew     []uint16
-	unionRows    []int
-	denseMap     []int
-	rowCols      []uint16 // column id for each member in union rows
-	colPop       []int
-	varIndex     []int // col -> variable bit index (-1 if always present)
-	always       []byte
-	rawMasks     []byte
-	dictMasks    []byte
-	dictBuckets  []int32
-	dictCodes    []byte
-	dictCodeList []uint16
-	denseValues  [][]byte
-	colOffsets   []int
-	cursor       []int
-	kvCountsRaw  [][]byte
-	kvKeysRaw    [][]byte
-	kvValsRaw    [][]byte
-	kvCountArena []byte
-	kvCountEnds  []uint32
-	keyBlock     []byte
-}
-
-func resetUnionBuckets(buf []int32, entries int) []int32 {
-	size := 16
-	target := entries*2 + 16
-	for size < target {
-		size <<= 1
-	}
-	buf = slices.Grow(buf[:0], size)[:size]
-	for i := range buf {
-		buf[i] = -1
-	}
-	return buf
-}
-
-func (u *compactPrimaryUnionScratch) findKeySlot(unquoted []byte) (slot int, bucket uint64) {
-	mask := uint64(len(u.keyBuckets) - 1)
-	bucket = inplaceKeyHash(unquoted) & mask
-	for {
-		s := u.keyBuckets[bucket]
-		if s < 0 {
-			return -1, bucket
-		}
-		ks := u.keySpans[s]
-		if bytes.Equal(u.unquotedHeap[ks.uStart:ks.uEnd], unquoted) {
-			return int(s), bucket
-		}
-		bucket = (bucket + 1) & mask
-	}
-}
-
-func (u *compactPrimaryUnionScratch) lookupKey(unquoted []byte) int {
-	slot, _ := u.findKeySlot(unquoted)
-	return slot
-}
-
-func (u *compactPrimaryUnionScratch) insertKey(quoted, unquoted []byte) int {
-	if len(u.keySpans)*2+1 >= len(u.keyBuckets) {
-		newSize := max(len(u.keyBuckets)*2, 64)
-		u.keyBuckets = resetUnionBuckets(u.keyBuckets, newSize/2)
-		mask := uint64(len(u.keyBuckets) - 1)
-		for i, ks := range u.keySpans {
-			idx := inplaceKeyHash(u.unquotedHeap[ks.uStart:ks.uEnd]) & mask
-			for u.keyBuckets[idx] >= 0 {
-				idx = (idx + 1) & mask
-			}
-			u.keyBuckets[idx] = int32(i)
-		}
-	}
-	slot, bucket := u.findKeySlot(unquoted)
-	if slot >= 0 {
-		return slot
-	}
-	qStart := uint32(len(u.keyHeap))
-	u.keyHeap = append(u.keyHeap, quoted...)
-	uStart := uint32(len(u.unquotedHeap))
-	u.unquotedHeap = append(u.unquotedHeap, unquoted...)
-	id := len(u.keySpans)
-	u.keySpans = append(u.keySpans, unionKeySpan{
-		qStart: qStart, qEnd: uint32(len(u.keyHeap)),
-		uStart: uStart, uEnd: uint32(len(u.unquotedHeap)),
-	})
-	u.keyBuckets[bucket] = int32(id)
-	return id
-}
-
-func (u *compactPrimaryUnionScratch) findOrInsertDictMask(m []byte, varMaskBytes int) uint16 {
-	mask := uint64(len(u.dictBuckets) - 1)
-	idx := inplaceKeyHash(m) & mask
-	for {
-		slot := u.dictBuckets[idx]
-		if slot < 0 {
-			code := len(u.dictMasks) / varMaskBytes
-			u.dictMasks = append(u.dictMasks, m...)
-			u.dictBuckets[idx] = int32(code)
-			return uint16(code)
-		}
-		off := int(slot) * varMaskBytes
-		if bytes.Equal(u.dictMasks[off:off+varMaskBytes], m) {
-			return uint16(slot)
-		}
-		idx = (idx + 1) & mask
-	}
+	core        compactprimary.UnionScratch
+	payload     []byte
+	eligible    []bool
+	shapeRemap  []int32
+	shapeCounts []int
+	counts      []uint16
+	shapeEnds   []uint16
+	shapeOrder  []uint16
+	shapeCodes  []byte
+	members     []compactprimary.UnionMember
+	unionDocs   [][]byte
 }
 
 func appendEncodedUnionStream(
@@ -180,10 +62,10 @@ func maybeCompactDictTemplate(
 	return payload
 }
 
-func (u *compactPrimaryUnionScratch) collectEligibleAndMembers(
+func (u *compactPrimaryUnionScratch) collectEligibleDocs(
 	rowCount, shapeCount int,
 	builder *UnifiedPrimaryLeafBuilder,
-) (eligibleRows, eligibleShapes int, ok bool) {
+) bool {
 	u.eligible = slices.Grow(u.eligible[:0], shapeCount)[:shapeCount]
 	clear(u.eligible)
 	u.shapeCounts = slices.Grow(u.shapeCounts[:0], shapeCount)[:shapeCount]
@@ -192,12 +74,13 @@ func (u *compactPrimaryUnionScratch) collectEligibleAndMembers(
 	for row := range rowCount {
 		if builder.rows[row].length == math.MaxInt32 {
 			// Merge rows store value spans rather than whole canonical documents.
-			return 0, 0, false
+			return false
 		}
 		if s := int(builder.rows[row].shape); s >= 0 && s < shapeCount {
 			u.shapeCounts[s]++
 		}
 	}
+	eligibleShapes := 0
 	for s := range shapeCount {
 		firstRow := builder.shapes[s].firstRow
 		if firstRow < 0 || firstRow >= rowCount {
@@ -218,240 +101,30 @@ func (u *compactPrimaryUnionScratch) collectEligibleAndMembers(
 	// Keep standard VCS1 for dense multi-shape leaves; engage union templates
 	// when a leaf has genuine shape sparsity (>= 4 singleton object shapes).
 	if eligibleShapes < 2 || singletonShapes < 4 {
-		return 0, 0, false
+		return false
 	}
-	u.members = u.members[:0]
-	u.rowMemStart = slices.Grow(u.rowMemStart[:0], rowCount)[:rowCount]
-	u.rowMemEnd = slices.Grow(u.rowMemEnd[:0], rowCount)[:rowCount]
-	u.unquotedHeap = u.unquotedHeap[:0]
-	u.keyHeap = u.keyHeap[:0]
-	u.keys = u.keys[:0]
 	for row := range rowCount {
 		shape := int(builder.rows[row].shape)
 		if shape < 0 || !u.eligible[shape] {
 			continue
 		}
-		mStart := len(u.members)
 		var memOK bool
-		u.members, memOK = scanCanonicalObjectMembers(builder.canonicalOf(row), u.members)
+		u.members, memOK = compactprimary.ScanCanonicalObjectMembers(builder.canonicalOf(row), u.members[:0])
 		if !memOK {
 			u.eligible[shape] = false
 			eligibleShapes--
 			if eligibleShapes < 2 {
-				return 0, 0, false
+				return false
 			}
-			continue
 		}
-		u.rowMemStart[row] = uint32(mStart)
-		u.rowMemEnd[row] = uint32(len(u.members))
 	}
+	u.unionDocs = u.unionDocs[:0]
 	for row := range rowCount {
 		if shape := int(builder.rows[row].shape); shape >= 0 && u.eligible[shape] {
-			eligibleRows++
+			u.unionDocs = append(u.unionDocs, builder.canonicalOf(row))
 		}
 	}
-	return eligibleRows, eligibleShapes, eligibleRows >= 2 && eligibleShapes >= 2
-}
-
-func (u *compactPrimaryUnionScratch) collectSortedKeys(
-	rowCount int,
-	builder *UnifiedPrimaryLeafBuilder,
-	keyBuf *[256]byte,
-) (int, bool) {
-	u.keySpans = u.keySpans[:0]
-	u.keyBuckets = resetUnionBuckets(u.keyBuckets, 32)
-	for row := range rowCount {
-		if shape := int(builder.rows[row].shape); shape < 0 || !u.eligible[shape] {
-			continue
-		}
-		canonical := builder.canonicalOf(row)
-		for m := u.rowMemStart[row]; m < u.rowMemEnd[row]; m++ {
-			quoted := canonical[u.members[m].keyStart:u.members[m].keyEnd]
-			unquoted, valid := unquoteUnionKey(quoted, keyBuf[:0])
-			if !valid {
-				return 0, false
-			}
-			u.insertKey(quoted, unquoted)
-		}
-	}
-	cols := len(u.keySpans)
-	if cols > compactUnionMaxCols {
-		return 0, false
-	}
-	u.order = slices.Grow(u.order[:0], cols)[:cols]
-	for i := range cols {
-		u.order[i] = i
-	}
-	keySpans := u.keySpans
-	slices.SortFunc(u.order, func(a, b int) int {
-		return bytes.Compare(
-			u.unquotedHeap[keySpans[a].uStart:keySpans[a].uEnd],
-			u.unquotedHeap[keySpans[b].uStart:keySpans[b].uEnd],
-		)
-	})
-	u.oldToNew = slices.Grow(u.oldToNew[:0], cols)[:cols]
-	u.keys = slices.Grow(u.keys[:0], cols)[:cols]
-	for newCol, oldCol := range u.order {
-		u.oldToNew[oldCol] = uint16(newCol)
-		ks := keySpans[oldCol]
-		u.keys[newCol] = unionKeyEntry{
-			quoted:   u.keyHeap[ks.qStart:ks.qEnd],
-			unquoted: u.unquotedHeap[ks.uStart:ks.uEnd],
-		}
-	}
-	return cols, true
-}
-
-func (u *compactPrimaryUnionScratch) buildPresenceMasks(nUnion, varCols, varMaskBytes int) (maskMode uint8, maskPayload []byte) {
-	if varCols == 0 {
-		return unionMaskAllPresent, nil
-	}
-	rawBytes := nUnion * varMaskBytes
-	u.rawMasks = slices.Grow(u.rawMasks[:0], rawBytes)[:rawBytes]
-	clear(u.rawMasks)
-	for ord, row := range u.unionRows {
-		base := ord * varMaskBytes
-		for m := u.rowMemStart[row]; m < u.rowMemEnd[row]; m++ {
-			dc := u.denseMap[u.rowCols[m]]
-			if dc < 0 {
-				continue
-			}
-			if vIdx := u.varIndex[dc]; vIdx >= 0 {
-				u.rawMasks[base+(vIdx>>3)] |= byte(1) << uint(vIdx&7)
-			}
-		}
-	}
-	if varMaskBytes > 0 {
-		u.dictBuckets = resetUnionBuckets(u.dictBuckets, nUnion)
-		u.dictMasks = u.dictMasks[:0]
-		u.dictCodeList = slices.Grow(u.dictCodeList[:0], nUnion)[:nUnion]
-		for ord := range nUnion {
-			u.dictCodeList[ord] = u.findOrInsertDictMask(u.rawMasks[ord*varMaskBytes:(ord+1)*varMaskBytes], varMaskBytes)
-		}
-		dictCount := len(u.dictMasks) / varMaskBytes
-		if dictCount >= 2 && dictCount < nUnion {
-			dictWidth := bits.Len(uint(dictCount - 1))
-			codeBytes := (nUnion*dictWidth + 7) / 8
-			totalDict := 2 + len(u.dictMasks) + codeBytes
-			if totalDict < rawBytes {
-				u.dictCodes = slices.Grow(u.dictCodes[:0], totalDict)[:totalDict]
-				clear(u.dictCodes)
-				binary.LittleEndian.PutUint16(u.dictCodes, uint16(dictCount))
-				copy(u.dictCodes[2:], u.dictMasks)
-				codeDst := u.dictCodes[2+len(u.dictMasks):]
-				for ord, code := range u.dictCodeList {
-					compactPutBits(codeDst, ord*dictWidth, dictWidth, uint64(code))
-				}
-				return unionMaskDict, u.dictCodes
-			}
-		}
-	}
-	return unionMaskRaw, u.rawMasks
-}
-
-func (u *compactPrimaryUnionScratch) encodeUnionShapePayload(
-	payload []byte,
-	builder *UnifiedPrimaryLeafBuilder,
-	scratch *compactPrimaryBuildScratch,
-	cols, denseCols, singletonCols, nUnion int,
-	hasKV bool,
-	maskMode uint8,
-	maskPayload []byte,
-	stdTailLen, stdPayloadLen int,
-	dict *TableDict,
-	hasStructural, hasTableDict *bool,
-) ([]byte, bool, error) {
-	entryStart := len(payload)
-	var zeroHdr [compactPrimaryShapeHeader]byte
-	payload = append(payload, zeroHdr[:]...)
-	binary.LittleEndian.PutUint32(payload[entryStart:], uint32(nUnion))
-	binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(denseCols))
-	payload[entryStart+6] = compactShapeUnion
-	modeByte := maskMode
-	if hasKV {
-		modeByte |= unionFlagHasKV
-	}
-	payload[entryStart+7] = modeByte
-
-	tmplStart := len(payload)
-	var kLenBuf [4]byte
-	binary.LittleEndian.PutUint32(kLenBuf[:], uint32(len(u.keyBlock)))
-	payload = append(payload, kLenBuf[:]...)
-	payload = append(payload, u.keyBlock...)
-	payload = append(payload, u.always...)
-	payload = maybeCompactDictTemplate(payload, entryStart, tmplStart, compactShapeUnionDictTpl, dict, hasTableDict)
-	payload = append(payload, maskPayload...)
-	binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-tmplStart))
-
-	streamsStart := len(payload)
-	u.colOffsets = slices.Grow(u.colOffsets[:0], denseCols+1)[:denseCols+1]
-	colOffsets := u.colOffsets
-	colOffsets[0] = 0
-	for col := range cols {
-		if dc := u.denseMap[col]; dc >= 0 {
-			colOffsets[dc+1] = colOffsets[dc] + u.colPop[col]
-		}
-	}
-	totalVals := colOffsets[denseCols]
-	u.denseValues = slices.Grow(u.denseValues[:0], totalVals)[:totalVals]
-	u.cursor = slices.Grow(u.cursor[:0], denseCols)[:denseCols]
-	copy(u.cursor, colOffsets[:denseCols])
-	if hasKV {
-		u.kvCountsRaw = slices.Grow(u.kvCountsRaw[:0], nUnion)[:nUnion]
-		u.kvKeysRaw = slices.Grow(u.kvKeysRaw[:0], singletonCols)[:0]
-		u.kvValsRaw = slices.Grow(u.kvValsRaw[:0], singletonCols)[:0]
-		u.kvCountArena = slices.Grow(u.kvCountArena[:0], nUnion*2)[:0]
-		u.kvCountEnds = slices.Grow(u.kvCountEnds[:0], nUnion)[:0]
-	}
-	for _, row := range u.unionRows {
-		canonical := builder.canonicalOf(row)
-		rowKVCnt := 0
-		for m := u.rowMemStart[row]; m < u.rowMemEnd[row]; m++ {
-			col := u.rowCols[m]
-			val := canonical[u.members[m].valStart:u.members[m].valEnd]
-			if dc := u.denseMap[col]; dc >= 0 {
-				u.denseValues[u.cursor[dc]] = val
-				u.cursor[dc]++
-			} else {
-				u.kvKeysRaw = append(u.kvKeysRaw, canonical[u.members[m].keyStart:u.members[m].keyEnd])
-				u.kvValsRaw = append(u.kvValsRaw, val)
-				rowKVCnt++
-			}
-		}
-		if hasKV {
-			u.kvCountArena = strconv.AppendInt(u.kvCountArena, int64(rowKVCnt), 10)
-			u.kvCountEnds = append(u.kvCountEnds, uint32(len(u.kvCountArena)))
-		}
-	}
-	if hasKV {
-		prevEnd := uint32(0)
-		for ord, end := range u.kvCountEnds {
-			u.kvCountsRaw[ord] = u.kvCountArena[prevEnd:end]
-			prevEnd = end
-		}
-	}
-	var ok bool
-	var err error
-	for dc := range denseCols {
-		vals := u.denseValues[colOffsets[dc]:colOffsets[dc+1]]
-		payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encode(vals), hasStructural, hasTableDict)
-		if err != nil || !ok || len(payload)+stdTailLen >= stdPayloadLen {
-			return payload, false, err
-		}
-	}
-	if hasKV {
-		var kvTotalBuf [4]byte
-		binary.LittleEndian.PutUint32(kvTotalBuf[:], uint32(len(u.kvKeysRaw)))
-		payload = append(payload, kvTotalBuf[:]...)
-		for _, kvVals := range [3][][]byte{u.kvCountsRaw, u.kvKeysRaw, u.kvValsRaw} {
-			payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encode(kvVals), hasStructural, hasTableDict)
-			if err != nil || !ok {
-				return payload, false, err
-			}
-		}
-	}
-	binary.LittleEndian.PutUint32(payload[entryStart+12:], uint32(len(payload)-streamsStart))
-	return payload, true, nil
+	return len(u.unionDocs) >= 2 && eligibleShapes >= 2
 }
 
 // tryBuildUnionStripePayload attempts to merge overlapping top-level JSON
@@ -470,13 +143,7 @@ func tryBuildUnionStripePayload(
 	scratch.stream.tableDict = dict
 	defer func() { scratch.stream.tableDict = prevDict }()
 	u := &scratch.union
-	eligibleRows, _, ok := u.collectEligibleAndMembers(rowCount, shapeCount, builder)
-	if !ok {
-		return standardPayload, false, nil
-	}
-	var keyBuf [256]byte
-	cols, ok := u.collectSortedKeys(rowCount, builder, &keyBuf)
-	if !ok {
+	if !u.collectEligibleDocs(rowCount, shapeCount, builder) {
 		return standardPayload, false, nil
 	}
 
@@ -494,84 +161,6 @@ func tryBuildUnionStripePayload(
 			u.shapeRemap[s] = int32(outShapeCount)
 			outShapeCount++
 		}
-	}
-
-	u.rowCols = slices.Grow(u.rowCols[:0], len(u.members))[:len(u.members)]
-	u.colPop = slices.Grow(u.colPop[:0], cols)[:cols]
-	clear(u.colPop)
-	u.unionRows = slices.Grow(u.unionRows[:0], eligibleRows)[:0]
-	for row := range rowCount {
-		if shape := int(builder.rows[row].shape); shape < 0 || !u.eligible[shape] {
-			continue
-		}
-		u.unionRows = append(u.unionRows, row)
-		canonical := builder.canonicalOf(row)
-		prevCol := -1
-		for m := u.rowMemStart[row]; m < u.rowMemEnd[row]; m++ {
-			unquoted, _ := unquoteUnionKey(canonical[u.members[m].keyStart:u.members[m].keyEnd], keyBuf[:0])
-			col := int(u.oldToNew[u.lookupKey(unquoted)])
-			if col <= prevCol {
-				return standardPayload, false, nil
-			}
-			prevCol = col
-			u.rowCols[m] = uint16(col)
-			u.colPop[col]++
-		}
-	}
-	nUnion := len(u.unionRows)
-
-	singletonCols := 0
-	for col := range cols {
-		if u.colPop[col] == 1 {
-			singletonCols++
-		}
-	}
-	hasKV := singletonCols >= unionKVThreshold
-	denseCols := cols
-	u.denseMap = slices.Grow(u.denseMap[:0], cols)[:cols]
-	if hasKV {
-		denseCols = 0
-		for col := range cols {
-			if u.colPop[col] == 1 {
-				u.denseMap[col] = -1
-			} else {
-				u.denseMap[col] = denseCols
-				denseCols++
-			}
-		}
-	} else {
-		for col := range cols {
-			u.denseMap[col] = col
-		}
-	}
-
-	allMaskBytes := (denseCols + 7) / 8
-	u.always = slices.Grow(u.always[:0], allMaskBytes)[:allMaskBytes]
-	clear(u.always)
-	u.varIndex = slices.Grow(u.varIndex[:0], denseCols)[:denseCols]
-	varCols := 0
-	for col := range cols {
-		dc := u.denseMap[col]
-		if dc < 0 {
-			continue
-		}
-		if u.colPop[col] == nUnion {
-			u.always[dc>>3] |= byte(1) << uint(dc&7)
-			u.varIndex[dc] = -1
-		} else {
-			u.varIndex[dc] = varCols
-			varCols++
-		}
-	}
-	maskMode, maskPayload := u.buildPresenceMasks(nUnion, varCols, (varCols+7)/8)
-
-	u.keyBlock = u.keyBlock[:0]
-	for col := range cols {
-		if u.denseMap[col] < 0 {
-			continue
-		}
-		u.keyBlock = binary.AppendUvarint(u.keyBlock, uint64(len(u.keys[col].quoted)))
-		u.keyBlock = append(u.keyBlock, u.keys[col].quoted...)
 	}
 
 	shapeWidth := compactShapeWidth(outShapeCount, hasOverflow)
@@ -631,17 +220,25 @@ func tryBuildUnionStripePayload(
 	shapeDataStart := len(payload)
 	hasStructural := false
 	hasTableDict := false
-	var err error
 	for out := range outShapeCount {
 		if out == unionOutShape {
-			payload, ok, err = u.encodeUnionShapePayload(
-				payload, builder, scratch, cols, denseCols, singletonCols, nUnion,
-				hasKV, maskMode, maskPayload, len(stdTail), len(standardPayload), dict,
-				&hasStructural, &hasTableDict,
-			)
-			if err != nil || !ok {
+			var unionFlags uint8
+			var err error
+			payload, unionFlags, err = u.core.EncodeUnionObjects(payload, u.unionDocs, dict.rawTableDict())
+			if err != nil {
 				u.payload = payload
+				if errors.Is(err, compactprimary.ErrInvalidWrite) ||
+					errors.Is(err, compactprimary.ErrFull) ||
+					errors.Is(err, compactstream.ErrFull) {
+					return standardPayload, false, nil
+				}
 				return standardPayload, false, err
+			}
+			hasStructural = hasStructural || unionFlags&compactprimary.FlagHasStructural != 0
+			hasTableDict = hasTableDict || unionFlags&compactprimary.FlagHasTableDict != 0
+			if len(payload)+len(stdTail) >= len(standardPayload) {
+				u.payload = payload
+				return standardPayload, false, nil
 			}
 			binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+out*4:], uint32(len(payload)-shapeDataStart))
 			continue
@@ -674,8 +271,11 @@ func tryBuildUnionStripePayload(
 		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
 		for hole := range plan.holes {
 			fillShapeHoleValues(scratch.streamValues, builder, shapeRows, hole)
+			var ok bool
+			var err error
 			payload, ok, err = appendEncodedUnionStream(payload, scratch.stream.encodeShape(scratch.streamValues, shapeRows, rowCount), &hasStructural, &hasTableDict)
 			if err != nil || !ok {
+				u.payload = payload
 				return standardPayload, false, err
 			}
 		}
@@ -695,25 +295,4 @@ func tryBuildUnionStripePayload(
 		return standardPayload, false, nil
 	}
 	return payload, true, nil
-}
-
-func inplaceKeyHash(key []byte) uint64 {
-	const (
-		offset64 = uint64(14695981039346656037)
-		prime64  = uint64(1099511628211)
-	)
-	h := offset64
-	i := 0
-	for ; i+8 <= len(key); i += 8 {
-		h ^= binary.LittleEndian.Uint64(key[i:])
-		h *= prime64
-	}
-	for ; i < len(key); i++ {
-		h ^= uint64(key[i])
-		h *= prime64
-	}
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	return h
 }

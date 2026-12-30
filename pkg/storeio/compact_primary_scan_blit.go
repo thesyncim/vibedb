@@ -1,125 +1,41 @@
 package storeio
 
-import "encoding/binary"
+import "github.com/thesyncim/vibecodec/compactprimary"
 
 func scanBlitSmall(dst, src []byte) int {
-	return scanCopyFast(dst, src)
+	return compactprimary.ScanBlitSmall(dst, src)
 }
 
 func scanBlitLarge(dst, src []byte) int {
-	n := len(src)
-	if n <= 32 {
-		return scanCopyFast(dst, src)
-	}
-	if n <= 64 {
-		*(*[32]byte)(dst) = *(*[32]byte)(src)
-		*(*[32]byte)(dst[n-32:]) = *(*[32]byte)(src[n-32:])
-		return n
-	}
-	if n <= 128 {
-		*(*[32]byte)(dst) = *(*[32]byte)(src)
-		*(*[32]byte)(dst[32:]) = *(*[32]byte)(src[32:])
-		if n > 96 {
-			*(*[32]byte)(dst[64:]) = *(*[32]byte)(src[64:])
-		}
-		*(*[32]byte)(dst[n-32:]) = *(*[32]byte)(src[n-32:])
-		return n
-	}
-	if n <= 256 {
-		_ = dst[n-1]
-		i := 0
-		for ; i+32 < n; i += 32 {
-			*(*[32]byte)(dst[i:]) = *(*[32]byte)(src[i:])
-		}
-		*(*[32]byte)(dst[n-32:]) = *(*[32]byte)(src[n-32:])
-		return n
-	}
-	return copy(dst[:n], src)
+	return compactprimary.ScanBlitLarge(dst, src)
 }
 
 func scanBlitBytes(dst, src []byte) int {
-	return scanCopyFast(dst, src)
+	return compactprimary.ScanBlitBytes(dst, src)
 }
 
 func scanWriteFixedUint8(dst []byte, v uint32) {
-	writeFixedUint8Fast(dst, v)
+	compactprimary.ScanWriteFixedUint8(dst, v)
 }
 
 func scanWriteCanonicalUint6(dst []byte, v uint64) int {
-	return writeCanonicalUint6Fast(dst, v)
+	return compactprimary.ScanWriteCanonicalUint6(dst, v)
 }
 
 func scanWriteCanonicalInt(dst []byte, v int64) int {
-	return writeCanonicalIntFast(dst, v)
+	return compactprimary.ScanWriteCanonicalInt(dst, v)
 }
 
 func scanWriteCompactDate12(dst []byte, ordinal int32) {
-	writeCompactDate12Fast(dst, ordinal)
+	compactprimary.ScanWriteCompactDate12(dst, ordinal)
 }
 
 func scanReadBitsAt(data []byte, bitPos, width int) (uint64, bool) {
-	if width == 0 {
-		return 0, true
-	}
-	byteAt := bitPos >> 3
-	shift := uint(bitPos & 7)
-	mask := uint64(1)<<uint(width) - 1
-	if byteAt+8 <= len(data) {
-		return (binary.LittleEndian.Uint64(data[byteAt:]) >> shift) & mask, true
-	}
-	var out uint64
-	rem := width
-	got := uint(0)
-	cur := byteAt
-	s := shift
-	for rem > 0 {
-		if cur >= len(data) {
-			return 0, false
-		}
-		out |= uint64(data[cur]>>s) << got
-		take := 8 - int(s)
-		if take > rem {
-			take = rem
-		}
-		got += uint(take)
-		rem -= take
-		s = 0
-		cur++
-	}
-	return out & mask, true
+	return compactprimary.ScanReadBitsAt(data, bitPos, width)
 }
 
 func scanCopyFast(dst, src []byte) int {
-	n := len(src)
-	if n == 0 {
-		return 0
-	}
-	if n <= 16 {
-		if n >= 8 {
-			binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src))
-			binary.LittleEndian.PutUint64(dst[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
-			return n
-		}
-		if n >= 4 {
-			binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
-			binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
-			return n
-		}
-		dst[0] = src[0]
-		if n > 1 {
-			dst[n-1] = src[n-1]
-			if n == 3 {
-				dst[1] = src[1]
-			}
-		}
-		return n
-	}
-	if n <= 32 {
-		*(*[16]byte)(dst) = *(*[16]byte)(src)
-		*(*[16]byte)(dst[n-16:]) = *(*[16]byte)(src[n-16:])
-		return n
-	}
-	return scanBlitLarge(dst, src)
+	return compactprimary.ScanBlitSmall(dst, src)
 }
 
 func (d *CompactPrimaryScanDecoder) appendFastRow(

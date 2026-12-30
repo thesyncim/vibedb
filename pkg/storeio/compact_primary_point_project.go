@@ -454,18 +454,18 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 
 	var whereMember int
 	var maxHole int
-	projMatch := c.projValid && c.whereKey == whereKey && c.projCount == len(projKeys)
+	projMatch := c.ProjValid && c.WhereKey == whereKey && c.ProjCount == len(projKeys)
 	if projMatch {
 		for i, pk := range projKeys {
-			if c.projKeys[i] != pk {
+			if c.ProjKeys[i] != pk {
 				projMatch = false
 				break
 			}
 		}
 	}
 	if projMatch {
-		whereMember = c.whereMember
-		maxHole = c.maxHole
+		whereMember = c.WhereMember
+		maxHole = c.MaxHole
 		if whereKey != "" && whereMember < 0 {
 			for i := range projKeys {
 				dst[i] = CompactPointValue{Kind: CompactPointMissing}
@@ -475,20 +475,20 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 	} else {
 		maxHole = -1
 		whereMember = -1
-		clear(c.needed[:min(c.holes, len(c.needed))])
+		clear(c.Needed[:min(c.Holes, len(c.Needed))])
 		findMember := func(target string) (int, bool) {
-			for m := 0; m < c.memberCount; m++ {
-				if byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd]) != target {
+			for m := 0; m < c.MemberCount; m++ {
+				if byteview.String(c.KeyArena[c.Members[m].KeyStart:c.Members[m].KeyEnd]) != target {
 					continue
 				}
-				mem := c.members[m]
-				if mem.holeEnd > mem.holeStart {
-					if !mem.isDirect {
+				mem := c.Members[m]
+				if mem.HoleEnd > mem.HoleStart {
+					if !mem.IsDirect {
 						return -1, false
 					}
-					h := int(mem.holeStart)
-					if h < len(c.needed) {
-						c.needed[h] = 1
+					h := int(mem.HoleStart)
+					if h < len(c.Needed) {
+						c.Needed[h] = 1
 					}
 					if h > maxHole {
 						maxHole = h
@@ -503,8 +503,8 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 			if !mOK {
 				return CompactPointValue{}, false, false
 			}
-			c.projMembers[i] = mi
-			c.projKeys[i] = pk
+			c.ProjMembers[i] = mi
+			c.ProjKeys[i] = pk
 		}
 		if whereKey != "" {
 			var mOK bool
@@ -513,11 +513,11 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 				return CompactPointValue{}, false, false
 			}
 		}
-		c.whereKey = whereKey
-		c.whereMember = whereMember
-		c.projCount = len(projKeys)
-		c.maxHole = maxHole
-		c.projValid = true
+		c.WhereKey = whereKey
+		c.WhereMember = whereMember
+		c.ProjCount = len(projKeys)
+		c.MaxHole = maxHole
+		c.ProjValid = true
 		if whereKey != "" && whereMember < 0 {
 			for i := range projKeys {
 				dst[i] = CompactPointValue{Kind: CompactPointMissing}
@@ -534,7 +534,7 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 		var vccRefs [vccMaxRefHoles]compactStreamView
 		var vccParsed uint32
 		for h := 0; h <= maxHole; h++ {
-			needed := h < len(c.needed) && c.needed[h] != 0
+			needed := h < len(c.Needed) && c.Needed[h] != 0
 			if !needed {
 				encLen, okLen := compactStreamEncodedLen(streamRaw)
 				if !okLen {
@@ -573,18 +573,18 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 	}
 
 	for i := range projKeys {
-		mi := c.projMembers[i]
+		mi := c.ProjMembers[i]
 		if mi < 0 {
 			dst[i] = CompactPointValue{Kind: CompactPointMissing}
 			continue
 		}
 		var ok bool
-		if dst[i], ok = staticOrResultPointValue(tpl.static, c.members[mi], sc.results[:]); !ok {
+		if dst[i], ok = staticOrResultPointValue(tpl.static, c.Members[mi], sc.results[:]); !ok {
 			return CompactPointValue{}, false, false
 		}
 	}
 	if whereKey != "" {
-		val, ok := staticOrResultPointValue(tpl.static, c.members[whereMember], sc.results[:])
+		val, ok := staticOrResultPointValue(tpl.static, c.Members[whereMember], sc.results[:])
 		if !ok {
 			return CompactPointValue{}, false, false
 		}
@@ -594,10 +594,10 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 }
 
 func staticOrResultPointValue(static []byte, mem maskProjectMember, results []CompactPointValue) (CompactPointValue, bool) {
-	if mem.holeEnd != mem.holeStart {
-		return results[mem.holeStart], true
+	if mem.HoleEnd != mem.HoleStart {
+		return results[mem.HoleStart], true
 	}
-	raw := static[mem.valStart:mem.valEnd]
+	raw := static[mem.ValStart:mem.ValEnd]
 	if val, ok := parseCompactPointRaw(raw); ok {
 		return val, true
 	}
