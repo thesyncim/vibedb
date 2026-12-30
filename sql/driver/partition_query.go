@@ -414,6 +414,11 @@ func derefParamArg(op sqlast.Operand, args []any) (any, bool) {
 			return nil, false
 		}
 		return *v, true
+	case *bool:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
 	case *[]byte:
 		if v == nil {
 			return nil, false
@@ -502,6 +507,23 @@ func parseOperandString(op sqlast.Operand, args []any) (string, bool) {
 	return "", false
 }
 
+func parseOperandBool(op sqlast.Operand, args []any) (bool, bool) {
+	switch op.Kind {
+	case sqlast.OperandBool:
+		return op.Bool, true
+	case sqlast.OperandParam:
+		raw, ok := derefParamArg(op, args)
+		if !ok {
+			return false, false
+		}
+		switch v := raw.(type) {
+		case bool:
+			return v, true
+		}
+	}
+	return false, false
+}
+
 func extractJoinCompressedPreds(
 	where *sqlast.Expr,
 	tbls [2]*table,
@@ -536,10 +558,11 @@ func extractJoinCompressedPreds(
 			return false
 		}
 		ct := t.columnarCols[ci].Type
+		isIntLike := ct == columnbatch.TypeInt64 || (ct == columnbatch.TypeDecimal && t.columnarCols[ci].Scale == 0)
 		switch e.Kind {
 		case sqlast.ExprCompare:
-			switch ct {
-			case columnbatch.TypeInt64:
+			switch {
+			case isIntLike:
 				v, vok := parseOperandInt64(e.Value, args)
 				if !vok {
 					return false
@@ -565,7 +588,7 @@ func extractJoinCompressedPreds(
 					return false
 				}
 				return true
-			case columnbatch.TypeFloat64:
+			case ct == columnbatch.TypeFloat64:
 				f, fok := parseOperandFloat64(e.Value, args)
 				if !fok {
 					return false
@@ -581,7 +604,17 @@ func extractJoinCompressedPreds(
 					return false
 				}
 				return true
-			case columnbatch.TypeBytes:
+			case ct == columnbatch.TypeBool:
+				if e.Op != sqlast.OpEq {
+					return false
+				}
+				bv, bok := parseOperandBool(e.Value, args)
+				if !bok {
+					return false
+				}
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBoolEq, Col: ci, BoolVal: bv})
+				return true
+			case ct == columnbatch.TypeBytes:
 				sv, sok := parseOperandString(e.Value, args)
 				if !sok {
 					return false
@@ -605,8 +638,8 @@ func extractJoinCompressedPreds(
 			if len(e.List) != 2 {
 				return false
 			}
-			switch ct {
-			case columnbatch.TypeInt64:
+			switch {
+			case isIntLike:
 				lo, okLo := parseOperandInt64(e.List[0], args)
 				hi, okHi := parseOperandInt64(e.List[1], args)
 				if !okLo || !okHi {
@@ -614,7 +647,7 @@ func extractJoinCompressedPreds(
 				}
 				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: lo, HiI64: hi, HasLo: true, HasHi: true})
 				return true
-			case columnbatch.TypeFloat64:
+			case ct == columnbatch.TypeFloat64:
 				lo, okLo := parseOperandFloat64(e.List[0], args)
 				hi, okHi := parseOperandFloat64(e.List[1], args)
 				if !okLo || !okHi {
@@ -622,7 +655,7 @@ func extractJoinCompressedPreds(
 				}
 				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredFloat64Range, Col: ci, LoF64: lo, HiF64: hi, HasLo: true, HasHi: true})
 				return true
-			case columnbatch.TypeBytes:
+			case ct == columnbatch.TypeBytes:
 				lo, okLo := parseOperandString(e.List[0], args)
 				hi, okHi := parseOperandString(e.List[1], args)
 				if !okLo || !okHi {
@@ -649,6 +682,52 @@ func extractJoinCompressedPreds(
 				CaseInsensitive: e.Insensitive,
 			})
 			return true
+		case sqlast.ExprIn:
+			if len(e.List) == 0 || len(e.List) > 64 {
+				return false
+			}
+			switch {
+			case ct == columnbatch.TypeBytes:
+				if len(e.List) == 1 {
+					sv, sok := parseOperandString(e.List[0], args)
+					if !sok {
+						return false
+					}
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesEq, Col: ci, BytesVal: []byte(sv)})
+					return true
+				}
+				needles := make([][]byte, len(e.List))
+				for i, op := range e.List {
+					sv, sok := parseOperandString(op, args)
+					if !sok {
+						return false
+					}
+					needles[i] = []byte(sv)
+				}
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesIn, Col: ci, BytesIn: needles})
+				return true
+			case isIntLike:
+				if len(e.List) == 1 {
+					v, vok := parseOperandInt64(e.List[0], args)
+					if !vok {
+						return false
+					}
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HiI64: v, HasLo: true, HasHi: true})
+					return true
+				}
+				needles := make([]int64, len(e.List))
+				for i, op := range e.List {
+					v, vok := parseOperandInt64(op, args)
+					if !vok {
+						return false
+					}
+					needles[i] = v
+				}
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64In, Col: ci, I64In: needles})
+				return true
+			default:
+				return false
+			}
 		default:
 			return false
 		}
@@ -739,9 +818,6 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 	if f1.Join != sqlast.JoinInner || f1.On == nil || len(f1.On.Keys) != 1 {
 		return nil, false, nil
 	}
-	if f1.On.Expr != nil && (f1.On.Expr.Kind != sqlast.ExprCompare || f1.On.Expr.Op != sqlast.OpEq || f1.On.Expr.Negated) {
-		return nil, false, nil
-	}
 	if len(sel.GroupBy) > 1 {
 		return nil, false, nil
 	}
@@ -782,6 +858,9 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 	if !predsOK {
 		return nil, false, nil
 	}
+	if !extractJoinOnFilterPreds(f1.On.Expr, tbls, factJoinCol, dimJoinCol, args, &preds) {
+		return nil, false, nil
+	}
 
 	grouped := len(sel.GroupBy) == 1
 	var groupSide uint8
@@ -794,65 +873,12 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 		}
 	}
 
-	headers := s.query.Columns()
-	if len(headers) != len(sel.Columns) {
+	outputs, ok := s.buildColumnarOutputs(sel, tbls, grouped, groupSide, groupCol)
+	if !ok {
 		return nil, false, nil
 	}
-	outputs := make([]query.CompressedJoinOutput, len(sel.Columns))
-	for i := range sel.Columns {
-		rc := &sel.Columns[i]
-		if rc.AggDistinct || rc.AggFilter != nil || rc.Window != nil || rc.Scalar != nil {
-			return nil, false, nil
-		}
-		out := query.CompressedJoinOutput{Header: headers[i]}
-		switch rc.Agg {
-		case sqlast.AggNone:
-			var cok bool
-			out.Side, out.Col, cok = resolveJoinSideCol(tbls, rc.Path)
-			if !cok {
-				return nil, false, nil
-			}
-			out.Kind = query.JoinOutputGroupKey
-			if grouped && (out.Side != groupSide || out.Col != groupCol) {
-				return nil, false, nil
-			}
-		case sqlast.AggCount:
-			if rc.Path == nil || len(rc.Path.Segments) == 0 {
-				out.Kind = query.JoinOutputCountStar
-			} else {
-				var cok bool
-				out.Side, out.Col, cok = resolveJoinSideCol(tbls, rc.Path)
-				if !cok {
-					return nil, false, nil
-				}
-				out.Kind = query.JoinOutputCountCol
-			}
-		case sqlast.AggSum, sqlast.AggAvg, sqlast.AggMin, sqlast.AggMax:
-			var cok bool
-			out.Side, out.Col, cok = resolveJoinSideCol(tbls, rc.Path)
-			if !cok {
-				return nil, false, nil
-			}
-			ct := tbls[out.Side].columnarCols[out.Col].Type
-			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeFloat64 {
-				return nil, false, nil
-			}
-			switch rc.Agg {
-			case sqlast.AggSum:
-				out.Kind = query.JoinOutputSum
-			case sqlast.AggAvg:
-				out.Kind = query.JoinOutputAvg
-			case sqlast.AggMin:
-				out.Kind = query.JoinOutputMin
-			case sqlast.AggMax:
-				out.Kind = query.JoinOutputMax
-			}
-		default:
-			return nil, false, nil
-		}
-		outputs[i] = out
-	}
 
+	headers := s.query.Columns()
 	var orders []query.CompressedJoinOrder
 	for i := range sel.OrderBy {
 		ot := &sel.OrderBy[i]
@@ -935,11 +961,9 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 
 	s.conn.db.mu.RUnlock()
 
-	var totalFactRows uint64
-	for _, sn := range factSnaps {
-		totalFactRows += sn.Len()
-	}
-	workers := driverDynamicWorkers(s.conn.exec.Options.Workers, totalFactRows, false)
+	totalRows0 := orientColumnarJoinSides(&factSnaps, &dimSnaps, &factJoinCol, &dimJoinCol, &preds, grouped, &groupSide, groupCol, outputs)
+
+	workers := driverDynamicWorkers(s.conn.exec.Options.Workers, totalRows0, false)
 	cur, handled, err := query.CompressedDictEquiJoinInto(&s.conn.exec, query.CompressedJoinSpec{
 		FactSnaps: factSnaps,
 		FactCol:   factJoinCol,
@@ -973,6 +997,93 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 	}
 	s.conn.open = true
 	return s.conn.resetRows(s, cur, nil), true, nil
+}
+
+func extractJoinOnFilterPreds(
+	onExpr *sqlast.Expr,
+	tbls [2]*table,
+	factJoinCol, dimJoinCol int,
+	args []any,
+	preds *[2][]query.CompressedPredicate,
+) bool {
+	if onExpr == nil {
+		return true
+	}
+	var onTermsBuf [16]*sqlast.Expr
+	onTerms := flattenAndExprs(onExpr, onTermsBuf[:0])
+	for _, term := range onTerms {
+		if term.Kind == sqlast.ExprCompare && term.Op == sqlast.OpEq && !term.Negated && term.RightPath != nil && term.Subquery == nil {
+			ls, lc, lok := resolveJoinSideCol(tbls, term.Path)
+			rs, rc, rok := resolveJoinSideCol(tbls, term.RightPath)
+			if !lok || !rok || ls == rs {
+				return false
+			}
+			fc, dc := lc, rc
+			if ls == 1 {
+				fc, dc = rc, lc
+			}
+			if fc != factJoinCol || dc != dimJoinCol {
+				return false
+			}
+			continue
+		}
+		onPreds, onOK := extractJoinCompressedPreds(term, tbls, args)
+		if !onOK {
+			return false
+		}
+		preds[0] = append(preds[0], onPreds[0]...)
+		preds[1] = append(preds[1], onPreds[1]...)
+	}
+	return true
+}
+
+func orientColumnarJoinSides(
+	factSnaps, dimSnaps *[]*durable.Snapshot,
+	factJoinCol, dimJoinCol *int,
+	preds *[2][]query.CompressedPredicate,
+	grouped bool,
+	groupSide *uint8,
+	groupCol int,
+	outputs []query.CompressedJoinOutput,
+) uint64 {
+	var totalRows0, totalRows1 uint64
+	for _, sn := range *factSnaps {
+		totalRows0 += sn.Len()
+	}
+	for _, sn := range *dimSnaps {
+		totalRows1 += sn.Len()
+	}
+	var needsNonKey [2]bool
+	joinCols := [2]int{*factJoinCol, *dimJoinCol}
+	if grouped && groupCol != joinCols[*groupSide] {
+		needsNonKey[*groupSide] = true
+	}
+	for i := range outputs {
+		out := &outputs[i]
+		if out.Kind == query.JoinOutputCountStar {
+			continue
+		}
+		if out.Col != joinCols[out.Side] {
+			needsNonKey[out.Side] = true
+		}
+	}
+	swapSides := (!needsNonKey[0] && needsNonKey[1]) ||
+		(!needsNonKey[0] && !needsNonKey[1] && totalRows0 < totalRows1)
+	if swapSides {
+		*factSnaps, *dimSnaps = *dimSnaps, *factSnaps
+		*factJoinCol, *dimJoinCol = *dimJoinCol, *factJoinCol
+		preds[0], preds[1] = preds[1], preds[0]
+		if grouped {
+			*groupSide ^= 1
+		}
+		for i := range outputs {
+			if outputs[i].Kind != query.JoinOutputCountStar {
+				outputs[i].Side ^= 1
+			}
+		}
+		return totalRows1
+	}
+	return totalRows0
 }
 
 // queryPartitionedJoinRowsLocked executes any general SQL JOIN referencing at

@@ -10,6 +10,8 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+const maxCompressedInList = 64
+
 func (sc *CompressedExecScratch) mergeSelection(matched []uint32, hasSel bool) bool {
 	sc.predSel = matched
 	if !hasSel {
@@ -116,6 +118,13 @@ func intersectSortedU32(dst, a, b []uint32) []uint32 {
 
 func predSelectivityCost(kind CompressedPredKind, enc columnbatch.Encoding) int {
 	switch kind {
+	case PredBoolEq:
+		switch enc {
+		case columnbatch.EncConst, columnbatch.EncRLE:
+			return 0
+		default:
+			return 2
+		}
 	case PredBytesEq:
 		switch enc {
 		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict:
@@ -123,7 +132,14 @@ func predSelectivityCost(kind CompressedPredKind, enc columnbatch.Encoding) int 
 		default:
 			return 3
 		}
-	case PredInt64Range:
+	case PredBytesIn:
+		switch enc {
+		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict:
+			return 1
+		default:
+			return 4
+		}
+	case PredInt64Range, PredInt64In:
 		switch enc {
 		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict, columnbatch.EncDoD, columnbatch.EncDeltaFOR:
 			return 1
@@ -225,11 +241,17 @@ func evalSingleCompressedPred(
 		matched, handled, err = vs.FilterFloat64Range(p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 		// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
 		keepResidual = p.StrictLo || p.StrictHi
+	case PredBoolEq:
+		matched, handled, err = vs.FilterBoolEq(p.Col, p.BoolVal, sc.predSel, &sc.opScratch)
 	case PredBytesEq:
 		matched, handled, err = vs.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 		if err == nil && !handled {
 			matched, handled, err = vs.MatchTextEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
 		}
+	case PredBytesIn:
+		matched, handled, err = vs.FilterDictInBytes(p.Col, p.BytesIn, sc.predSel, &sc.opScratch)
+	case PredInt64In:
+		matched, handled, err = vs.FilterInt64In(p.Col, p.I64In, sc.predSel, &sc.opScratch)
 	case PredBytesRange:
 		matched, handled, err = vs.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
 		keepResidual = p.StrictLo || p.StrictHi
@@ -343,6 +365,30 @@ func evalResidualRow(b *columnbatch.Batch, row int, cols []int, preds []Compress
 				if !containsFoldASCII(v, tok) {
 					return false
 				}
+			}
+		case PredBytesIn:
+			v := col.Bytes(row)
+			found := false
+			for _, needle := range p.BytesIn {
+				if bytes.Equal(v, needle) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		case PredInt64In:
+			v := col.I64[row]
+			found := false
+			for _, needle := range p.I64In {
+				if v == needle {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
 			}
 		}
 	}
@@ -513,6 +559,10 @@ func extractCompressedPredicates(
 				preds, uh = appendBytesCmpPred(preds, ci, n.op, byteview.Bytes(n.lit.sval))
 				hasUnhandled = hasUnhandled || uh
 			case kindBool:
+				if n.op == Eq && ct == columnbatch.TypeBool {
+					preds = append(preds, CompressedPredicate{Kind: PredBoolEq, Col: ci, BoolVal: n.lit.bval})
+					return
+				}
 				if n.op == Eq {
 					preds = append(preds, CompressedPredicate{Kind: PredBoolEq, Col: ci, BoolVal: n.lit.bval})
 				}
@@ -548,6 +598,42 @@ func extractCompressedPredicates(
 				case kindString:
 					preds = append(preds, CompressedPredicate{Kind: PredBytesEq, Col: ci, BytesVal: byteview.Bytes(lit.sval)})
 					return
+				}
+			}
+			if len(n.lits) > 1 && len(n.lits) <= maxCompressedInList {
+				switch ct {
+				case columnbatch.TypeBytes:
+					allStr := true
+					for i := range n.lits {
+						if n.lits[i].kind != kindString {
+							allStr = false
+							break
+						}
+					}
+					if allStr {
+						needles := make([][]byte, len(n.lits))
+						for i := range n.lits {
+							needles[i] = byteview.Bytes(n.lits[i].sval)
+						}
+						preds = append(preds, CompressedPredicate{Kind: PredBytesIn, Col: ci, BytesIn: needles})
+						return
+					}
+				case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+					allInt := true
+					for i := range n.lits {
+						if n.lits[i].kind != kindNumber || !n.lits[i].isInt {
+							allInt = false
+							break
+						}
+					}
+					if allInt {
+						needles := make([]int64, len(n.lits))
+						for i := range n.lits {
+							needles[i] = n.lits[i].ival
+						}
+						preds = append(preds, CompressedPredicate{Kind: PredInt64In, Col: ci, I64In: needles})
+						return
+					}
 				}
 			}
 			// Multi-element IN: push min/max hull for sound block skip pruning & range narrowing; keep exact IN check in residual.
@@ -641,6 +727,25 @@ func extractASTCompressedPreds(
 		}
 		return "", false
 	}
+	resolveBool := func(op sqlast.Operand) (bool, bool) {
+		switch op.Kind {
+		case sqlast.OperandBool:
+			return op.Bool, true
+		case sqlast.OperandParam:
+			if op.Ordinal < 0 || op.Ordinal >= len(args) {
+				return false, false
+			}
+			switch v := args[op.Ordinal].(type) {
+			case bool:
+				return v, true
+			case *bool:
+				if v != nil {
+					return *v, true
+				}
+			}
+		}
+		return false, false
+	}
 	colIdx := func(p *sqlast.PathExpr) (int, columnbatch.ColType, bool) {
 		if p == nil || len(p.Segments) != 1 || p.Segments[0].Key == "" {
 			return -1, columnbatch.TypeDynamic, false
@@ -702,6 +807,10 @@ func extractASTCompressedPreds(
 				hasUnhandled = hasUnhandled || uh
 				return
 			}
+			if bv, bok := resolveBool(e.Value); bok && ct == columnbatch.TypeBool && qOp == Eq {
+				preds = append(preds, CompressedPredicate{Kind: PredBoolEq, Col: ci, BoolVal: bv})
+				return
+			}
 			hasUnhandled = true
 		case sqlast.ExprBetween:
 			if len(e.List) != 2 || e.ScalarLeft != nil {
@@ -747,7 +856,7 @@ func extractASTCompressedPreds(
 			}
 			preds = appendBytesLikePred(preds, ci, pat, e.Insensitive)
 		case sqlast.ExprIn:
-			if len(e.List) != 1 || e.Subquery != nil {
+			if len(e.List) == 0 || len(e.List) > maxCompressedInList || e.Subquery != nil {
 				hasUnhandled = true
 				return
 			}
@@ -756,14 +865,50 @@ func extractASTCompressedPreds(
 				hasUnhandled = true
 				return
 			}
-			if isInt, iv, fv, nok := resolveNum(e.List[0]); nok {
-				if ((ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && isInt) || ct == columnbatch.TypeFloat64 {
-					preds, _ = appendSingleNumEq(preds, ci, ct, isInt, iv, fv)
+			if len(e.List) == 1 {
+				if isInt, iv, fv, nok := resolveNum(e.List[0]); nok {
+					if ((ct == columnbatch.TypeInt64 || ct == columnbatch.TypeDecimal) && isInt) || ct == columnbatch.TypeFloat64 {
+						preds, _ = appendSingleNumEq(preds, ci, ct, isInt, iv, fv)
+						return
+					}
+				} else if s, sok := resolveStr(e.List[0]); sok && ct == columnbatch.TypeBytes {
+					preds = append(preds, CompressedPredicate{Kind: PredBytesEq, Col: ci, BytesVal: byteview.Bytes(s)})
 					return
 				}
-			} else if s, sok := resolveStr(e.List[0]); sok && ct == columnbatch.TypeBytes {
-				preds = append(preds, CompressedPredicate{Kind: PredBytesEq, Col: ci, BytesVal: byteview.Bytes(s)})
+				hasUnhandled = true
 				return
+			}
+			switch ct {
+			case columnbatch.TypeBytes:
+				needles := make([][]byte, 0, len(e.List))
+				allOK := true
+				for _, op := range e.List {
+					s, sok := resolveStr(op)
+					if !sok {
+						allOK = false
+						break
+					}
+					needles = append(needles, byteview.Bytes(s))
+				}
+				if allOK {
+					preds = append(preds, CompressedPredicate{Kind: PredBytesIn, Col: ci, BytesIn: needles})
+					return
+				}
+			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+				needles := make([]int64, 0, len(e.List))
+				allOK := true
+				for _, op := range e.List {
+					isInt, iv, _, nok := resolveNum(op)
+					if !nok || !isInt {
+						allOK = false
+						break
+					}
+					needles = append(needles, iv)
+				}
+				if allOK {
+					preds = append(preds, CompressedPredicate{Kind: PredInt64In, Col: ci, I64In: needles})
+					return
+				}
 			}
 			hasUnhandled = true
 		default:

@@ -45,24 +45,40 @@ func (ps *columnarPredScratch) release() {
 // fileColumnarWorker holds per-worker reusable scratch for parallel columnar
 // scans, aggregations, and top-N heaps so warm executions avoid reallocations.
 type fileColumnarWorker struct {
-	pred              columnarPredScratch
-	hashes            []uint64
-	aggs              []columnarAggState
-	groups            columnarGroupTable
-	topN              columnarTopNHeap
-	aggOps            []columnarAggOp
-	cSc               CompressedExecScratch
-	sel16Buf          []uint16
-	fallbackSeg       store.Segment
-	rowJSON           []byte
-	rowsScanned       uint64
-	rowsMatched       uint64
-	batches           uint64
-	peakRows          int
-	jitUnsupported    [8]uint64
-	jitUnsupportedLen uint8
-	jitHits           uint64
-	jitDeclines       uint64
+	pred                    columnarPredScratch
+	hashes                  []uint64
+	aggs                    []columnarAggState
+	groups                  columnarGroupTable
+	topN                    columnarTopNHeap
+	aggOps                  []columnarAggOp
+	cSc                     CompressedExecScratch
+	sel16Buf                []uint16
+	fallbackSeg             store.Segment
+	rowJSON                 []byte
+	rowsScanned             uint64
+	rowsMatched             uint64
+	batches                 uint64
+	peakRows                int
+	jitUnsupported          [8]uint64
+	jitUnsupportedLen       uint8
+	jitHits                 uint64
+	jitDeclines             uint64
+	directEncodedAggStripes uint64
+	numericUnpacked         uint64
+	fullColsDecoded         uint64
+	dictEntriesEval         uint64
+	grpRows                 []uint32
+	grpCodes                []uint32
+	grpNulls                []uint8
+	grpLocalAggs            []columnarAggState
+	grpLocalSeen            []uint32
+	grpLocalGen             uint32
+	grpLocalTouched         []uint32
+	grpMeasureI64           []int64
+	grpMeasureF64           []float64
+	grpMeasureNulls         []uint8
+	grpMeasureCodes         []uint32
+	dictGroupAggs           []columnbatch.DictGroupAgg
 }
 
 func (w *fileColumnarWorker) hasJITUnsupported(sig uint64) bool {
@@ -122,6 +138,7 @@ type fileColumnarScratch struct {
 	cPreds          []CompressedPredicate
 	cWorkerScs      []*CompressedExecScratch
 	singleSnap      [1]*durable.Snapshot
+	singleSnapWide  bool
 	sel16Buf        []uint16
 	strSelIdx       []uint32
 	topKIdx         []int32
@@ -292,19 +309,22 @@ func (p *plan) tryRunFileColumnar(
 		colNames = names
 	}
 
-	// Route wide VCSB blocks through the unified compressed-domain executor
-	// (WSK1/VTT1 skip pruning + zero-decompress WHERE + late materialization).
-	if isWide {
+	// Route wide VCSB blocks and all aggregate/group-by plans through the unified
+	// compressed-domain executor (skip pruning + zero-decompress WHERE + direct
+	// encoded agg/group). Keep !isWide TopN/Projection on runFileColumnarFast so
+	// existing TopK tie-break parity and VCSB projection JIT stay untouched.
+	if isWide || p.singleRow || p.grouped {
 		sc.singleSnap[0] = snapshot
+		sc.singleSnapWide = isWide
 		err := p.runMultiFileColumnarSnapshots(e, sc.singleSnap[:], colNames, schema, sc, stats)
 		sc.singleSnap[0] = nil
+		sc.singleSnapWide = false
 		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
 			return false, nil
 		}
 		return true, err
 	}
 
-	// Legacy 4096-row VCSB leaves: retain existing parallel SIMD fast path.
 	if p.canRunColumnarFastPlan() {
 		handled, err := p.runFileColumnarFast(e, snapshot, colNames, sc, stats)
 		if handled {
@@ -315,7 +335,6 @@ func (p *plan) tryRunFileColumnar(
 		}
 	}
 
-	// General fallback for "VCSB" snapshots (ORDER BY, complex predicates, etc.).
 	err := p.runFileColumnarFallback(e, snapshot, sc, stats)
 	if errors.Is(err, durable.ErrColumnarLeafMismatch) {
 		return false, nil
@@ -529,6 +548,10 @@ func resetColumnarWorkerStats(ws []fileColumnarWorker) {
 		ws[w].jitUnsupportedLen = 0
 		ws[w].jitHits = 0
 		ws[w].jitDeclines = 0
+		ws[w].directEncodedAggStripes = 0
+		ws[w].numericUnpacked = 0
+		ws[w].fullColsDecoded = 0
+		ws[w].dictEntriesEval = 0
 		ws[w].cSc.stripeValidations = 0
 		ws[w].cSc.stripeValidationBytes = 0
 	}

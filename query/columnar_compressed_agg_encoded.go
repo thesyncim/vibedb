@@ -1,0 +1,602 @@
+package query
+
+import (
+	"math"
+
+	"github.com/thesyncim/vibecodec/columnbatch"
+)
+
+// tryEvalCompressedDirectScalarAgg evaluates an unfiltered (or already
+// compressed-filtered with zero residual) single-row aggregate directly over
+// encoded TypeInt64 columns via VerifiedStripe.AggEncodedInt64, caching per
+// physical column so SUM/MIN/MAX/AVG/COUNT on the same column scan it once.
+// Returns (false, nil) without mutating ww.aggs if any column declines or
+// overflows.
+func (p *plan) tryEvalCompressedDirectScalarAgg(
+	sc *fileColumnarScratch,
+	vs *columnbatch.VerifiedStripe,
+	blockRows int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	ww *fileColumnarWorker,
+) (bool, error) {
+	if p == nil || !p.singleRow || len(p.columns) == 0 || len(p.columns) > 16 || blockRows <= 0 {
+		return false, nil
+	}
+
+	var wantSum [16]bool
+	var colPhys [16]int
+	for ci, pc := range p.columns {
+		switch pc.agg {
+		case aggCount:
+			if pc.value < 0 {
+				colPhys[ci] = -1
+				continue
+			}
+			slot := sc.valToBatch[pc.value]
+			if slot < 0 || slot >= len(projCols) {
+				return false, nil
+			}
+			phys := projCols[slot]
+			if vs.ColType(phys) != columnbatch.TypeInt64 {
+				return false, nil
+			}
+			colPhys[ci] = phys
+		case aggSum, aggAvg, aggMin, aggMax:
+			if pc.num < 0 || pc.num >= len(p.numPaths) {
+				return false, nil
+			}
+			slot := sc.numToBatch[pc.num]
+			if slot < 0 || slot >= len(projCols) {
+				return false, nil
+			}
+			phys := projCols[slot]
+			if vs.ColType(phys) != columnbatch.TypeInt64 {
+				return false, nil
+			}
+			colPhys[ci] = phys
+			if pc.agg == aggSum || pc.agg == aggAvg {
+				wantSum[ci] = true
+			}
+		default:
+			return false, nil
+		}
+	}
+
+	// Deduplicate physical columns and determine whether each needs checked SUM.
+	var uniquePhys [16]int
+	var uniqueWantSum [16]bool
+	var uniqueRes [16]columnbatch.EncodedInt64AggResult
+	nUnique := 0
+	for ci := range p.columns {
+		phys := colPhys[ci]
+		if phys < 0 {
+			continue
+		}
+		ui := -1
+		for j := range nUnique {
+			if uniquePhys[j] == phys {
+				ui = j
+				break
+			}
+		}
+		if ui < 0 {
+			ui = nUnique
+			uniquePhys[ui] = phys
+			nUnique++
+		}
+		if wantSum[ci] {
+			uniqueWantSum[ui] = true
+		}
+	}
+
+	var unpacked uint64
+	for ui := range nUnique {
+		res, ok, err := vs.AggEncodedInt64(uniquePhys[ui], sel, hasSel, uniqueWantSum[ui], &ww.cSc.opScratch)
+		if err != nil {
+			return false, err
+		}
+		if !ok || res.Overflow || res.Count > math.MaxInt64 {
+			return false, nil
+		}
+		uniqueRes[ui] = res
+		unpacked += res.Unpacked
+	}
+
+	matched := int64(blockRows)
+	if hasSel {
+		matched = int64(len(sel))
+	}
+
+	// Pre-merge into a stack copy so ww.aggs is untouched on overflow.
+	var nextAggs [16]columnarAggState
+	for ci, pc := range p.columns {
+		nextAggs[ci] = ww.aggs[ci]
+		var tmp columnarAggState
+		tmp.reset(pc.agg)
+		if colPhys[ci] < 0 {
+			tmp.count = matched
+		} else {
+			ui := 0
+			for j := range nUnique {
+				if uniquePhys[j] == colPhys[ci] {
+					ui = j
+					break
+				}
+			}
+			res := uniqueRes[ui]
+			tmp.colType = columnbatch.TypeInt64
+			tmp.count = int64(res.Count)
+			switch pc.agg {
+			case aggSum, aggAvg:
+				tmp.sumI64 = res.Sum
+			case aggMin, aggMax:
+				if res.HasValue {
+					tmp.hasExtreme = true
+					tmp.minI64 = res.Min
+					tmp.maxI64 = res.Max
+				}
+			}
+		}
+		if !nextAggs[ci].merge(&tmp) {
+			return false, nil
+		}
+	}
+
+	copy(ww.aggs[:len(p.columns)], nextAggs[:len(p.columns)])
+	ww.directEncodedAggStripes++
+	ww.numericUnpacked += unpacked
+	ww.batches++
+	return true, nil
+}
+
+// tryEvalCompressedEncodedDictGroupAgg runs single-column GROUP BY directly
+// over EncDict/EncRLE/EncConst group keys without decoding group-key strings:
+//   - Single COUNT(*)/int64 SUM/MIN/MAX uses VerifiedStripe.GroupByEncodedDict.
+//   - General multi-aggregate queries (COUNT/SUM/AVG/MIN/MAX over int64/float64
+//     with exact PostgreSQL NaN ordering) gather local dict codes + measure
+//     values column-at-a-time into generation-stamped local accumulators, then
+//     merge only touched slots into ww.groups.
+//
+// Returns (false, nil) before mutating ww.groups if unsupported or overflowing.
+// Returns (false, errColumnarNeedFallback) if merging into ww.groups overflows.
+func (p *plan) tryEvalCompressedEncodedDictGroupAgg(
+	sc *fileColumnarScratch,
+	vs *columnbatch.VerifiedStripe,
+	blockRows int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	ww *fileColumnarWorker,
+) (bool, error) {
+	if p == nil || !p.grouped || len(p.groupCols) != 1 || len(p.columns) == 0 || blockRows <= 0 {
+		return false, nil
+	}
+	grpSlot := sc.valToBatch[p.groupCols[0]]
+	if grpSlot < 0 || grpSlot >= len(projCols) {
+		return false, nil
+	}
+	grpPhys := projCols[grpSlot]
+
+	// Validate outputs and check eligibility for the single-agg kernel.
+	nAggs := 0
+	singleAggIdx := -1
+	for ci, pc := range p.columns {
+		switch pc.agg {
+		case aggNone:
+			if pc.value != p.groupCols[0] {
+				return false, nil
+			}
+		case aggCount:
+			if pc.value >= 0 {
+				slot := sc.valToBatch[pc.value]
+				if slot < 0 || slot >= len(projCols) {
+					return false, nil
+				}
+			}
+			nAggs++
+			singleAggIdx = ci
+		case aggSum, aggAvg, aggMin, aggMax:
+			if pc.num < 0 || pc.num >= len(p.numPaths) {
+				return false, nil
+			}
+			slot := sc.numToBatch[pc.num]
+			if slot < 0 || slot >= len(projCols) {
+				return false, nil
+			}
+			ct := vs.ColType(projCols[slot])
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeFloat64 {
+				return false, nil
+			}
+			nAggs++
+			singleAggIdx = ci
+		default:
+			return false, nil
+		}
+	}
+
+	if nAggs == 1 && len(p.columns) <= 2 {
+		if handled, err := p.trySingleEncodedDictGroupAgg(sc, vs, grpPhys, singleAggIdx, projCols, sel, hasSel, ww); handled || err != nil {
+			return handled, err
+		}
+	}
+
+	return p.tryMultiEncodedDictGroupAgg(sc, vs, grpPhys, blockRows, projCols, sel, hasSel, ww)
+}
+
+func (p *plan) trySingleEncodedDictGroupAgg(
+	sc *fileColumnarScratch,
+	vs *columnbatch.VerifiedStripe,
+	grpPhys int,
+	aggIdx int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	ww *fileColumnarWorker,
+) (bool, error) {
+	pc := p.columns[aggIdx]
+	aggCol := -1
+	var op columnbatch.DictAggOp
+	switch pc.agg {
+	case aggCount:
+		if pc.value >= 0 {
+			return false, nil
+		}
+		op = columnbatch.DictAggCount
+	case aggSum:
+		slot := sc.numToBatch[pc.num]
+		aggCol = projCols[slot]
+		if vs.ColType(aggCol) != columnbatch.TypeInt64 {
+			return false, nil
+		}
+		op = columnbatch.DictAggSumInt64
+	case aggMin:
+		slot := sc.numToBatch[pc.num]
+		aggCol = projCols[slot]
+		if vs.ColType(aggCol) != columnbatch.TypeInt64 {
+			return false, nil
+		}
+		op = columnbatch.DictAggMinInt64
+	case aggMax:
+		slot := sc.numToBatch[pc.num]
+		aggCol = projCols[slot]
+		if vs.ColType(aggCol) != columnbatch.TypeInt64 {
+			return false, nil
+		}
+		op = columnbatch.DictAggMaxInt64
+	default:
+		return false, nil
+	}
+
+	if pc.agg != aggCount {
+		_, _, hasNulls, allNull, _, layoutOK := vs.ColLayout(aggCol)
+		if !layoutOK || hasNulls || allNull {
+			return false, nil
+		}
+	}
+
+	out, gView, nullGroup, hasNull, overflow, ok, err := vs.GroupByEncodedDict(grpPhys, aggCol, op, sel, hasSel, ww.dictGroupAggs, &ww.cSc.opScratch)
+	ww.dictGroupAggs = out
+	if err != nil {
+		return false, err
+	}
+	if !ok || overflow {
+		return false, nil
+	}
+	if gView.ColType != columnbatch.TypeBytes && gView.ColType != columnbatch.TypeInt64 && gView.ColType != columnbatch.TypeDecimal {
+		return false, nil
+	}
+
+	mergeOne := func(kv columnarGroupKeyVal, raw []byte, ga columnbatch.DictGroupAgg) error {
+		if ga.Count == 0 {
+			return nil
+		}
+		if ga.Count > math.MaxInt64 {
+			return errColumnarNeedFallback
+		}
+		gIdx, gOK := ww.groups.findOrInsertEncodedKey(kv, raw, p.columns)
+		if !gOK {
+			return errColumnarNeedFallback
+		}
+		var src columnarAggState
+		src.reset(pc.agg)
+		src.count = int64(ga.Count)
+		if pc.agg != aggCount {
+			src.colType = columnbatch.TypeInt64
+			switch pc.agg {
+			case aggSum:
+				src.sumI64 = ga.IntVal
+			case aggMin, aggMax:
+				src.hasExtreme = true
+				src.minI64 = ga.IntVal
+				src.maxI64 = ga.IntVal
+			}
+		}
+		dst := &ww.groups.aggs[ww.groups.entries[gIdx].aggStart+aggIdx]
+		if !dst.merge(&src) {
+			return errColumnarNeedFallback
+		}
+		return nil
+	}
+
+	isBytes := gView.ColType == columnbatch.TypeBytes
+	for _, ga := range out {
+		if ga.Count == 0 {
+			continue
+		}
+		var kv columnarGroupKeyVal
+		var raw []byte
+		kv.typ = gView.ColType
+		kv.scale = gView.Scale
+		if isBytes {
+			raw = gView.BytesAt(ga.Code)
+		} else {
+			kv.i64 = gView.Int64At(ga.Code)
+		}
+		if merr := mergeOne(kv, raw, ga); merr != nil {
+			return false, merr
+		}
+	}
+	if hasNull && nullGroup.Count > 0 {
+		kv := columnarGroupKeyVal{isNull: true, typ: gView.ColType, scale: gView.Scale}
+		if merr := mergeOne(kv, nil, nullGroup); merr != nil {
+			return false, merr
+		}
+	}
+	ww.dictEntriesEval += uint64(gView.DictCount())
+	ww.directEncodedAggStripes++
+	ww.batches++
+	return true, nil
+}
+
+func (p *plan) tryMultiEncodedDictGroupAgg(
+	sc *fileColumnarScratch,
+	vs *columnbatch.VerifiedStripe,
+	grpPhys int,
+	blockRows int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	ww *fileColumnarWorker,
+) (bool, error) {
+	rows := sel
+	if !hasSel {
+		if cap(ww.grpRows) < blockRows {
+			ww.grpRows = make([]uint32, blockRows)
+			for i := range blockRows {
+				ww.grpRows[i] = uint32(i)
+			}
+		} else {
+			prev := len(ww.grpRows)
+			ww.grpRows = ww.grpRows[:blockRows]
+			for i := prev; i < blockRows; i++ {
+				ww.grpRows[i] = uint32(i)
+			}
+		}
+		rows = ww.grpRows
+	}
+	if len(rows) == 0 {
+		ww.directEncodedAggStripes++
+		ww.batches++
+		return true, nil
+	}
+
+	gView, gCodes, gNulls, gHasNull, gOK, err := vs.GatherDictLikeCodesInto(grpPhys, rows, ww.grpCodes, ww.grpNulls, &ww.cSc.opScratch)
+	ww.grpCodes = gCodes
+	ww.grpNulls = gNulls
+	if err != nil {
+		return false, err
+	}
+	if !gOK {
+		return false, nil
+	}
+	if gView.ColType != columnbatch.TypeBytes && gView.ColType != columnbatch.TypeInt64 && gView.ColType != columnbatch.TypeDecimal {
+		return false, nil
+	}
+
+	numSlots := gView.DictCount()
+	nullSlot := uint32(numSlots)
+	if gHasNull {
+		numSlots++
+	}
+	if numSlots == 0 {
+		return true, nil
+	}
+
+	nCols := len(p.columns)
+	ww.grpLocalGen++
+	if ww.grpLocalGen == 0 {
+		clear(ww.grpLocalSeen)
+		ww.grpLocalGen = 1
+	}
+	gen := ww.grpLocalGen
+	ww.grpLocalSeen = resize(ww.grpLocalSeen, numSlots)
+	ww.grpLocalAggs = resize(ww.grpLocalAggs, numSlots*nCols)
+	ww.grpLocalTouched = ww.grpLocalTouched[:0]
+	localAggs := ww.grpLocalAggs
+	seen := ww.grpLocalSeen
+
+	initSlot := func(s uint32) {
+		if seen[s] == gen {
+			return
+		}
+		seen[s] = gen
+		ww.grpLocalTouched = append(ww.grpLocalTouched, s)
+		base := int(s) * nCols
+		for k, pc := range p.columns {
+			localAggs[base+k].reset(pc.agg)
+		}
+	}
+
+	needCountStar := false
+	for _, pc := range p.columns {
+		if pc.agg == aggCount && pc.value < 0 {
+			needCountStar = true
+			break
+		}
+	}
+	for i := range rows {
+		slot := gCodes[i]
+		if gHasNull && gNulls[i] != 0 {
+			slot = nullSlot
+		}
+		initSlot(slot)
+		if needCountStar {
+			base := int(slot) * nCols
+			for k, pc := range p.columns {
+				if pc.agg == aggCount && pc.value < 0 {
+					localAggs[base+k].count++
+				}
+			}
+		}
+	}
+
+	lastGatheredCol := -1
+	var lastGatheredType columnbatch.ColType
+	var lastHasNull bool
+	var lastNulls []uint8
+	var lastI64 []int64
+	var lastF64 []float64
+	var stripeUnpacked uint64
+
+	for ci, pc := range p.columns {
+		if pc.agg == aggNone || (pc.agg == aggCount && pc.value < 0) {
+			continue
+		}
+		var physCol int
+		if pc.agg == aggCount {
+			physCol = projCols[sc.valToBatch[pc.value]]
+		} else {
+			physCol = projCols[sc.numToBatch[pc.num]]
+		}
+		if physCol != lastGatheredCol {
+			ct := vs.ColType(physCol)
+			switch ct {
+			case columnbatch.TypeInt64:
+				var unpacked uint64
+				var ok bool
+				lastI64, lastNulls, lastHasNull, unpacked, ok, err = vs.GatherEncodedInt64Into(physCol, rows, ww.grpMeasureI64, ww.grpMeasureNulls, &ww.cSc.opScratch)
+				ww.grpMeasureI64 = lastI64
+				ww.grpMeasureNulls = lastNulls
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					return false, nil
+				}
+				stripeUnpacked += unpacked
+				lastGatheredCol = physCol
+				lastGatheredType = ct
+			case columnbatch.TypeFloat64:
+				var unpacked uint64
+				var ok bool
+				lastF64, lastNulls, lastHasNull, unpacked, ok, err = vs.GatherEncodedFloat64Into(physCol, rows, ww.grpMeasureF64, ww.grpMeasureNulls, &ww.cSc.opScratch)
+				ww.grpMeasureF64 = lastF64
+				ww.grpMeasureNulls = lastNulls
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					return false, nil
+				}
+				stripeUnpacked += unpacked
+				lastGatheredCol = physCol
+				lastGatheredType = ct
+			default:
+				if pc.agg != aggCount {
+					return false, nil
+				}
+				var mCodes []uint32
+				var ok bool
+				_, mCodes, lastNulls, lastHasNull, ok, err = vs.GatherDictLikeCodesInto(physCol, rows, ww.grpMeasureCodes, ww.grpMeasureNulls, &ww.cSc.opScratch)
+				ww.grpMeasureCodes = mCodes
+				ww.grpMeasureNulls = lastNulls
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					return false, nil
+				}
+				lastGatheredCol = physCol
+				lastGatheredType = ct
+			}
+		}
+
+		for i := range rows {
+			if lastHasNull && lastNulls[i] != 0 {
+				continue
+			}
+			slot := gCodes[i]
+			if gHasNull && gNulls[i] != 0 {
+				slot = nullSlot
+			}
+			st := &localAggs[int(slot)*nCols+ci]
+			switch pc.agg {
+			case aggCount:
+				st.count++
+			case aggSum, aggAvg:
+				if lastGatheredType == columnbatch.TypeInt64 {
+					st.colType = columnbatch.TypeInt64
+					total, okAdd := checkedAddInt64(st.sumI64, lastI64[i])
+					if !okAdd {
+						return false, nil
+					}
+					st.sumI64 = total
+					st.count++
+				} else {
+					st.colType = columnbatch.TypeFloat64
+					sum, okAdd := checkedAddFloat64(st.sumF64, lastF64[i])
+					if !okAdd {
+						return false, nil
+					}
+					st.sumF64 = sum
+					st.count++
+				}
+			case aggMin, aggMax:
+				if lastGatheredType == columnbatch.TypeInt64 {
+					st.colType = columnbatch.TypeInt64
+					mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, lastI64[i], lastI64[i])
+				} else {
+					st.colType = columnbatch.TypeFloat64
+					mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, lastF64[i], lastF64[i])
+				}
+				st.count++
+			}
+		}
+	}
+
+	isBytes := gView.ColType == columnbatch.TypeBytes
+	for _, slot := range ww.grpLocalTouched {
+		var kv columnarGroupKeyVal
+		var raw []byte
+		kv.typ = gView.ColType
+		kv.scale = gView.Scale
+		if gHasNull && slot == nullSlot {
+			kv.isNull = true
+		} else if isBytes {
+			raw = gView.BytesAt(slot)
+		} else {
+			kv.i64 = gView.Int64At(slot)
+		}
+		gIdx, ok := ww.groups.findOrInsertEncodedKey(kv, raw, p.columns)
+		if !ok {
+			return false, errColumnarNeedFallback
+		}
+		dst := ww.groups.aggs[ww.groups.entries[gIdx].aggStart:]
+		src := localAggs[int(slot)*nCols : (int(slot)+1)*nCols]
+		for ci, pc := range p.columns {
+			if pc.agg == aggNone {
+				continue
+			}
+			if !dst[ci].merge(&src[ci]) {
+				return false, errColumnarNeedFallback
+			}
+		}
+	}
+	ww.dictEntriesEval += uint64(gView.DictCount())
+	ww.numericUnpacked += stripeUnpacked
+	ww.directEncodedAggStripes++
+	ww.batches++
+	return true, nil
+}

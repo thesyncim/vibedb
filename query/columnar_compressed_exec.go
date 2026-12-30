@@ -22,6 +22,8 @@ const (
 	PredBytesRange
 	PredBytesLike
 	PredBytesTokens
+	PredBytesIn
+	PredInt64In
 )
 
 // CompressedPredicate describes one conjunctive (AND) filter pushed into
@@ -38,6 +40,8 @@ type CompressedPredicate struct {
 	BytesVal        []byte
 	LoBytes         []byte
 	HiBytes         []byte
+	BytesIn         [][]byte
+	I64In           []int64
 	Pattern         string
 	PatternBytes    []byte // optional pre-converted bytes for 0-alloc skip probes
 	CaseInsensitive bool
@@ -47,22 +51,28 @@ type CompressedPredicate struct {
 // CompressedExecStats reports block-skip and row-selectivity counters for a
 // compressed-domain query execution.
 type CompressedExecStats struct {
-	BlocksTotal           int
-	BlocksSkippedMinMax   int
-	BlocksSkippedVTT1     int
-	BlocksScanned         int
-	OverflowBlocksRead    int
-	InlineBlocksRead      int
-	RowsTotal             uint64
-	RowsSkipped           uint64
-	RowsScanned           uint64
-	RowsMatched           uint64
-	StripeValidations     uint64
-	StripeValidationBytes uint64
-	JITHits               uint64
-	JITDeclines           uint64
-	JoinFreqFastPath      uint64
-	JoinPairsEmitted      uint64
+	BlocksTotal             int
+	BlocksSkippedMinMax     int
+	BlocksSkippedVTT1       int
+	BlocksScanned           int
+	OverflowBlocksRead      int
+	InlineBlocksRead        int
+	RowsTotal               uint64
+	RowsSkipped             uint64
+	RowsScanned             uint64
+	RowsMatched             uint64
+	StripeValidations       uint64
+	StripeValidationBytes   uint64
+	JITHits                 uint64
+	JITDeclines             uint64
+	JoinFreqFastPath        uint64
+	JoinPairsEmitted        uint64
+	DictEntriesEvaluated    uint64
+	FactStringsExpanded     uint64
+	FullColumnsDecoded      uint64
+	NumericValuesUnpacked   uint64
+	DirectEncodedAggStripes uint64
+	OutputGroups            uint64
 }
 
 // ColumnarCompressedStats returns the block-skip and row-selectivity counters
@@ -91,6 +101,12 @@ func (dst *CompressedExecStats) add(src CompressedExecStats) {
 	dst.JITDeclines += src.JITDeclines
 	dst.JoinFreqFastPath += src.JoinFreqFastPath
 	dst.JoinPairsEmitted += src.JoinPairsEmitted
+	dst.DictEntriesEvaluated += src.DictEntriesEvaluated
+	dst.FactStringsExpanded += src.FactStringsExpanded
+	dst.FullColumnsDecoded += src.FullColumnsDecoded
+	dst.NumericValuesUnpacked += src.NumericValuesUnpacked
+	dst.DirectEncodedAggStripes += src.DirectEncodedAggStripes
+	dst.OutputGroups += src.OutputGroups
 }
 
 // CompressedExecScratch owns reusable scratch buffers so steady-state
@@ -196,6 +212,32 @@ func canSkipBlock(sm storeio.WideBlockSkipView, preds []CompressedPredicate) (sk
 		case PredBytesTokens:
 			if sm.CanSkipTokens(p.Col, p.Tokens) {
 				return true, true
+			}
+		case PredBytesIn:
+			if len(p.BytesIn) > 0 {
+				allSkip := true
+				for _, b := range p.BytesIn {
+					if !sm.CanSkipBytesEq(p.Col, b) {
+						allSkip = false
+						break
+					}
+				}
+				if allSkip {
+					return true, false
+				}
+			}
+		case PredInt64In:
+			if len(p.I64In) > 0 {
+				allSkip := true
+				for _, v := range p.I64In {
+					if !sm.CanSkipInt64Range(p.Col, v, v, true, true) {
+						allSkip = false
+						break
+					}
+				}
+				if allSkip {
+					return true, false
+				}
 			}
 		}
 	}
@@ -469,6 +511,22 @@ func scanWideSnapshotsParallel(
 		return st, err
 	}
 
+	if workers == 1 {
+		sc := workerScratches[0]
+		for i := range snaps {
+			st, err := runOne(0, sc, snaps[i])
+			totalStats.add(st)
+			if err != nil {
+				totalStats.StripeValidations += sc.stripeValidations
+				totalStats.StripeValidationBytes += sc.stripeValidationBytes
+				return totalStats, err
+			}
+		}
+		totalStats.StripeValidations += sc.stripeValidations
+		totalStats.StripeValidationBytes += sc.stripeValidationBytes
+		return totalStats, nil
+	}
+
 	var statsBuf [64]CompressedExecStats
 	perWorkerStats := stackOrAlloc(statsBuf[:], workers)
 	firstErr := runWideWorkers(workers, len(snaps), func(wIdx, i int) error {
@@ -638,6 +696,7 @@ func (p *plan) runMultiFileColumnarSourceInto(
 	}
 	sc := e.file.ensureColumnar()
 	sc.compressedStats = CompressedExecStats{}
+	sc.singleSnapWide = false
 
 	totalRows, nonEmpty := countNonEmptySnaps(snaps)
 	stats := ExecStats{Workers: n.workers, RowsTotal: totalRows}

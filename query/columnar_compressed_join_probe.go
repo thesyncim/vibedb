@@ -19,6 +19,9 @@ func (j *compressedJoin) prepareWorkers(sc *fileColumnarScratch) {
 		w := &worker.join
 		w.pairs = 0
 		w.freqFastPath = 0
+		w.dictEntriesEval = 0
+		w.numericUnpacked = 0
+		w.fullColsDecoded = 0
 		w.arena = w.arena[:0]
 		w.projVals = w.projVals[:0]
 		w.groups = w.groups[:0]

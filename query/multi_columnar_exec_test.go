@@ -335,8 +335,8 @@ func TestCompressedDictEquiJoinIntoMultiPartition(t *testing.T) {
 	spec.DimPreds = []CompressedPredicate{{Kind: PredInt64Range, Col: 1, LoI64: 2, HasLo: true}}
 	spec.Outputs = []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}}
 	run()
-	if got, ok := exec.Result.Columns[0].Cells[0].Int64(); !ok || got != int64(len(projectedIDs)) || exec.Stats.JoinPairs != uint64(len(projectedIDs)) {
-		t.Fatalf("count=%d pairs=%d want %d", got, exec.Stats.JoinPairs, len(projectedIDs))
+	if got, ok := exec.Result.Columns[0].Cells[0].Int64(); !ok || got != int64(len(projectedIDs)) || exec.Stats.JoinPairs != 0 || exec.ColumnarCompressedStats().JoinFreqFastPath == 0 {
+		t.Fatalf("count=%d pairs=%d freqFast=%d want count=%d pairs=0", got, exec.Stats.JoinPairs, exec.ColumnarCompressedStats().JoinFreqFastPath, len(projectedIDs))
 	}
 
 	// Repeated dimension partitions give each selected fact row two matches.

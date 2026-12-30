@@ -30,6 +30,7 @@ type ExplainAnalysis struct {
 	ActualAccessPath   string
 	Stats              ExecStats
 	EngineStats        *ExplainEngineStats
+	CompressedStats    *CompressedExecStats
 }
 
 // Explain renders the prepared logical plan as compact, versioned JSON. It
@@ -187,52 +188,67 @@ type explainStatementContext struct {
 }
 
 type explainAnalyze struct {
-	ElapsedNS               int64  `json:"elapsed_ns"`
-	Rows                    int    `json:"rows"`
-	ActualAccessPath        string `json:"actual_access_path,omitempty"`
-	Engine                  string `json:"engine,omitempty"`
-	WireCodec               string `json:"wire_codec,omitempty"`
-	WireBytes               uint64 `json:"wire_bytes,omitempty"`
-	ZonemapSkippedLeaves    uint64 `json:"zonemap_skipped_leaves,omitempty"`
-	ZonemapScannedLeaves    uint64 `json:"zonemap_scanned_leaves,omitempty"`
-	FallbackReason          string `json:"fallback_reason,omitempty"`
-	BuffersHit              uint64 `json:"buffers_hit,omitempty"`
-	BuffersRead             uint64 `json:"buffers_read,omitempty"`
-	Allocs                  uint64 `json:"allocs,omitempty"`
-	AllocBytes              uint64 `json:"alloc_bytes,omitempty"`
-	Workers                 int    `json:"workers"`
-	RowsTotal               uint64 `json:"rows_total"`
-	RowsScanned             uint64 `json:"rows_scanned"`
-	ProjectedRows           uint64 `json:"projected_rows"`
-	Batches                 uint64 `json:"batches"`
-	PeakBatchRows           int    `json:"peak_batch_rows"`
-	PeakBatchBytes          int64  `json:"peak_batch_bytes"`
-	BufferedBytes           int64  `json:"buffered_bytes"`
-	SpillRuns               uint64 `json:"spill_runs"`
-	SpilledBytes            int64  `json:"spilled_bytes"`
-	PrimaryRangeBounded     bool   `json:"primary_range_bounded"`
-	IndexBounded            bool   `json:"index_bounded"`
-	IndexLookups            int    `json:"index_lookups"`
-	IndexPostingPages       int    `json:"index_posting_pages"`
-	IndexCertificateRows    uint64 `json:"index_certificate_rows"`
-	IndexRecheckRows        uint64 `json:"index_recheck_rows"`
-	CandidateRows           uint64 `json:"candidate_rows"`
-	CandidateChunks         int    `json:"candidate_chunks"`
-	CoveringColumns         int    `json:"covering_columns"`
-	ColumnarScan            bool   `json:"columnar_scan,omitempty"`
-	ColumnarProjectedCols   int    `json:"columnar_projected_cols,omitempty"`
-	TokenFilterRows         uint64 `json:"token_filter_rows"`
-	TokenFilterFallbackRows uint64 `json:"token_filter_fallback_rows"`
-	JoinMemberships         int    `json:"join_memberships"`
-	JoinLookups             int    `json:"join_lookups"`
-	JoinKeys                uint64 `json:"join_keys"`
-	JoinProbes              uint64 `json:"join_probes"`
-	JoinFilters             int    `json:"join_filters"`
-	JoinFilterKeys          uint64 `json:"join_filter_keys"`
-	JoinFilterRejected      uint64 `json:"join_filter_rejected"`
-	JoinBuilds              int    `json:"join_builds"`
-	JoinBuildRows           uint64 `json:"join_build_rows"`
-	JoinPairs               uint64 `json:"join_pairs"`
+	ElapsedNS               int64              `json:"elapsed_ns"`
+	Rows                    int                `json:"rows"`
+	ActualAccessPath        string             `json:"actual_access_path,omitempty"`
+	Engine                  string             `json:"engine,omitempty"`
+	WireCodec               string             `json:"wire_codec,omitempty"`
+	WireBytes               uint64             `json:"wire_bytes,omitempty"`
+	ZonemapSkippedLeaves    uint64             `json:"zonemap_skipped_leaves,omitempty"`
+	ZonemapScannedLeaves    uint64             `json:"zonemap_scanned_leaves,omitempty"`
+	FallbackReason          string             `json:"fallback_reason,omitempty"`
+	BuffersHit              uint64             `json:"buffers_hit,omitempty"`
+	BuffersRead             uint64             `json:"buffers_read,omitempty"`
+	Allocs                  uint64             `json:"allocs,omitempty"`
+	AllocBytes              uint64             `json:"alloc_bytes,omitempty"`
+	Workers                 int                `json:"workers"`
+	RowsTotal               uint64             `json:"rows_total"`
+	RowsScanned             uint64             `json:"rows_scanned"`
+	ProjectedRows           uint64             `json:"projected_rows"`
+	Batches                 uint64             `json:"batches"`
+	PeakBatchRows           int                `json:"peak_batch_rows"`
+	PeakBatchBytes          int64              `json:"peak_batch_bytes"`
+	BufferedBytes           int64              `json:"buffered_bytes"`
+	SpillRuns               uint64             `json:"spill_runs"`
+	SpilledBytes            int64              `json:"spilled_bytes"`
+	PrimaryRangeBounded     bool               `json:"primary_range_bounded"`
+	IndexBounded            bool               `json:"index_bounded"`
+	IndexLookups            int                `json:"index_lookups"`
+	IndexPostingPages       int                `json:"index_posting_pages"`
+	IndexCertificateRows    uint64             `json:"index_certificate_rows"`
+	IndexRecheckRows        uint64             `json:"index_recheck_rows"`
+	CandidateRows           uint64             `json:"candidate_rows"`
+	CandidateChunks         int                `json:"candidate_chunks"`
+	CoveringColumns         int                `json:"covering_columns"`
+	ColumnarScan            bool               `json:"columnar_scan,omitempty"`
+	ColumnarProjectedCols   int                `json:"columnar_projected_cols,omitempty"`
+	TokenFilterRows         uint64             `json:"token_filter_rows"`
+	TokenFilterFallbackRows uint64             `json:"token_filter_fallback_rows"`
+	JoinMemberships         int                `json:"join_memberships"`
+	JoinLookups             int                `json:"join_lookups"`
+	JoinKeys                uint64             `json:"join_keys"`
+	JoinProbes              uint64             `json:"join_probes"`
+	JoinFilters             int                `json:"join_filters"`
+	JoinFilterKeys          uint64             `json:"join_filter_keys"`
+	JoinFilterRejected      uint64             `json:"join_filter_rejected"`
+	JoinBuilds              int                `json:"join_builds"`
+	JoinBuildRows           uint64             `json:"join_build_rows"`
+	JoinPairs               uint64             `json:"join_pairs"`
+	Compressed              *explainCompressed `json:"compressed,omitempty"`
+}
+
+type explainCompressed struct {
+	StripesSkipped          int    `json:"stripes_skipped"`
+	DictEntriesEvaluated    uint64 `json:"dict_entries_evaluated"`
+	FactStringsExpanded     uint64 `json:"fact_strings_expanded"`
+	JoinPairsMaterialized   uint64 `json:"join_pairs_materialized"`
+	FullColumnsDecoded      uint64 `json:"full_columns_decoded"`
+	NumericValuesUnpacked   uint64 `json:"numeric_values_unpacked"`
+	JITHits                 uint64 `json:"jit_hits"`
+	JITFallbacks            uint64 `json:"jit_fallbacks"`
+	DirectEncodedAggStripes uint64 `json:"direct_encoded_agg_stripes"`
+	JoinFreqFastPath        uint64 `json:"join_freq_fast_path"`
+	OutputGroups            uint64 `json:"output_groups"`
 }
 
 func (analysis *ExplainAnalysis) explainAnalyze() *explainAnalyze {
@@ -292,6 +308,21 @@ func (analysis *ExplainAnalysis) explainAnalyze() *explainAnalyze {
 		out.BuffersRead = es.BuffersRead
 		out.Allocs = es.Allocs
 		out.AllocBytes = es.AllocBytes
+	}
+	if cs := analysis.CompressedStats; cs != nil {
+		out.Compressed = &explainCompressed{
+			StripesSkipped:          cs.BlocksSkippedMinMax + cs.BlocksSkippedVTT1,
+			DictEntriesEvaluated:    cs.DictEntriesEvaluated,
+			FactStringsExpanded:     cs.FactStringsExpanded,
+			JoinPairsMaterialized:   cs.JoinPairsEmitted,
+			FullColumnsDecoded:      cs.FullColumnsDecoded,
+			NumericValuesUnpacked:   cs.NumericValuesUnpacked,
+			JITHits:                 cs.JITHits,
+			JITFallbacks:            cs.JITDeclines,
+			DirectEncodedAggStripes: cs.DirectEncodedAggStripes,
+			JoinFreqFastPath:        cs.JoinFreqFastPath,
+			OutputGroups:            cs.OutputGroups,
+		}
 	}
 	return out
 }
