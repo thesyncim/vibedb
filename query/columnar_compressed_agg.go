@@ -72,6 +72,19 @@ func columnarWorkerCount(want, numSnaps int) int {
 	return min(want, numSnaps)
 }
 
+func columnarBlockWorkerCount(want, numSnaps int, rows uint64) int {
+	if want <= 1 {
+		return 1
+	}
+	if numSnaps > 1 {
+		return min(want, numSnaps)
+	}
+	if rows <= 65536 {
+		return 1
+	}
+	return want
+}
+
 func decodeWideOrSparse(
 	e *Exec,
 	dst *columnbatch.Batch,
@@ -145,7 +158,7 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
 
-	workers := columnarWorkerCount(stats.Workers, len(snaps))
+	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
 	ws := sc.ensureWorkers(workers)
 	cScs := sc.ensureCompressedWorkers(workers)
 	resetColumnarWorkerStats(ws)
@@ -269,7 +282,7 @@ func (p *plan) runMultiColumnarGroupedAgg(
 
 	sc.groups.reset()
 
-	workers := columnarWorkerCount(stats.Workers, len(snaps))
+	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
 	ws := sc.ensureWorkers(workers)
 	cScs := sc.ensureCompressedWorkers(workers)
 	resetColumnarWorkerStats(ws)
@@ -277,16 +290,19 @@ func (p *plan) runMultiColumnarGroupedAgg(
 		ws[w].groups.reset()
 	}
 
-	cs, scanErr := scanWideSnapshotsParallel(snaps, workers, preds, cScs,
-		func(wIdx int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
+		func(wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			ww := &ws[wIdx]
 			if err := e.Workspace.cancel.err(); err != nil {
 				return err
 			}
+			if p.tryEvalCompressedDenseFORGroupAgg(sc, vs, blockRows, projCols, sel, hasSel, hasUnhandled, residual, ww) {
+				return nil
+			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
 			var err error
-			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					return p.processColumnarGroupBatch(sc, b, &ww.groups, where, &ww.pred, sel16, &ww.hashes, &ww.aggOps)
 				})
@@ -363,7 +379,7 @@ func (p *plan) runMultiColumnarTopN(
 	var projSlotsBuf [32]int
 	orderSlots, projSlots := p.fillTopNSlots(sc, orderSlotsBuf[:], projSlotsBuf[:])
 
-	workers := columnarWorkerCount(stats.Workers, len(snaps))
+	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
 	ws := sc.ensureWorkers(workers)
 	cScs := sc.ensureCompressedWorkers(workers)
 	resetColumnarWorkerStats(ws)

@@ -398,6 +398,9 @@ func tryProcessColumnarDenseBatchInto(
 	if b.Rows == 0 {
 		return true
 	}
+	if spec.hasMinMax || spec.hasAvg {
+		return false
+	}
 	gSlot := sc.valToBatch[spec.groupValPath]
 	if gSlot < 0 || gSlot >= len(b.Cols) {
 		return false
