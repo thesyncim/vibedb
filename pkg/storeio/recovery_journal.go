@@ -47,26 +47,19 @@ func recoveryBatchEntryArenaFits(entryCount uint64) bool {
 type RecoveryJournal struct {
 	// Invalidate outstanding image reads before a recycled window can be
 	// overwritten. Ordinary appends and capacity growth preserve the prefix.
+	// Keep at offset 0 for 8-byte alignment on 32-bit architectures.
 	imageEpoch atomic.Uint64
 	// Only the opening scan sets this witness. It never advances on write.
-	openedProof  [32]byte
-	openedEnd    uint64
-	foldOnReplay bool
-	imageAnchor  *imageAnchor
-	file         *os.File
-	header       RecoveryJournalHeader
-	// family is derived exclusively from authenticated live record kinds. One
-	// unrecycled window is either atomic (kinds 1/2/3/4) or delta (kind 5), never
-	// both; Recycle resets it with the window.
-	family recoveryRecordFamily
+	openedEnd   uint64
+	imageAnchor *imageAnchor
+	file        *os.File
+	header      RecoveryJournalHeader
 	// deltaEndGeneration is the authenticated end of the current contiguous
 	// kind-5 chain. It advances only after a successful append and resets to the
 	// new base on recycle.
 	deltaEndGeneration   uint64
 	atomicLastGeneration uint64
-	atomicLastKind       uint16
 	conditionalChain     recoveryConditionalChain
-	windowEnded          bool // see EndWindow
 	// cursor is the in-memory byte offset within the record region (0-based
 	// from the region start) where the next record will be appended. It is
 	// derived by scanning on Open and reset to zero on Recycle; it is never
@@ -74,11 +67,14 @@ type RecoveryJournal struct {
 	cursor uint64
 	// nextSequence is the sequence the next appended record will carry.
 	nextSequence uint64
-	// headerSlot is the alternating slot the live header occupies. Recycle and
-	// GrowCapacity write the opposite slot and flip this after sync succeeds.
-	headerSlot    uint32
+	// adaptiveWorkingCapacity tracks the journal's working capacity tier.
+	adaptiveWorkingCapacity uint64
+	// writeBufOff is the file offset of buffered write bytes.
+	writeBufOff   int64
 	scratch       []byte
 	vjwRaw        []byte
+	writeBuf      []byte
+	writeBufErr   error // of the last flush that failed
 	vjwCompressor *lz4.Compressor
 	replayScratch recoveryReplayScratch
 	// journalSync and journalDataSync are injected so a fault seam can wrap the
@@ -101,14 +97,21 @@ type RecoveryJournal struct {
 	bufferedWrites   atomic.Bool
 	hasBufferedBytes atomic.Bool
 	writeBufMu       sync.Mutex
-	writeBuf         []byte
-	writeBufOff      int64
-	writeBufErr      error // of the last flush that failed
+	// headerSlot is the alternating slot the live header occupies. Recycle and
+	// GrowCapacity write the opposite slot and flip this after sync succeeds.
+	headerSlot     uint32
+	atomicLastKind uint16
+	foldOnReplay   bool
+	// family is derived exclusively from authenticated live record kinds. One
+	// unrecycled window is either atomic (kinds 1/2/3/4) or delta (kind 5), never
+	// both; Recycle resets it with the window.
+	family      recoveryRecordFamily
+	windowEnded bool // see EndWindow
 	// adaptivePowerSafe selects the header-sync barrier strength used when an
 	// AdaptiveCapacity journal grows automatically on append. Defaults to true
 	// (power-safe barrier) so tier transitions preserve full durability.
-	adaptivePowerSafe       bool
-	adaptiveWorkingCapacity uint64
+	adaptivePowerSafe bool
+	openedProof       [32]byte
 }
 
 // RecoveryJournalPairing is an external exact identity and recovery-epoch

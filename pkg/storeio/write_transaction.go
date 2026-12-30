@@ -72,10 +72,10 @@ type WriteTransaction struct {
 	allocated      int
 	writeLimit     int // includes any materialization patch descriptors
 	reuseEdits     []ReuseEdit
+	buildPageMask  uint32
 	reuseEnabled   bool
 	active         bool
 	buildPageSlots [SegmentedTabletRouterMaxPages + 2]txBuildPage
-	buildPageMask  uint32
 }
 
 // UnrootedGenerationReservation is an append-only physical/logical namespace

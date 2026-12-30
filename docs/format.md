@@ -204,7 +204,7 @@ modification.
 ### Find the root
 
 The first 16 KiB of a primary file are reserved; at the fixed 4 KiB
-base page size, the [layout](../pkg/storeio/mutable_file_layout.go)
+base page size, the [layout](../pkg/storeio/free_log.go)
 allocates four slots:
 
 | File offset | Length | Contents |

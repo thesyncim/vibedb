@@ -166,19 +166,6 @@ func (s *compactStreamScratch) encodeDelta(slot int, values []int64) compactStre
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDelta(slot, values))
 }
 
-// checkedSizeInt admits a byte count only when both the serialized format and
-// the current architecture can represent it.
-func checkedSizeInt(size, formatLimit uint64) (int, bool) {
-	limit := formatLimit
-	if intLimit := uint64(maxIntValue); intLimit < limit {
-		limit = intLimit
-	}
-	if size > limit {
-		return 0, false
-	}
-	return int(size), true
-}
-
 func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxBytes int, sc *fsstScratch) ([]byte, bool) {
 	if sc == nil {
 		return structuralfsst.EncodeBoundedInto(dst, rows, maxBytes, nil)

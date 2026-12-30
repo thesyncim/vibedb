@@ -18,6 +18,9 @@ type mmapPlatformHandle struct {
 func (h mmapPlatformHandle) isOSMapped() bool { return h.mapped }
 
 func mmapFileReadOnly(f *os.File, size int) ([]byte, mmapPlatformHandle, error) {
+	if size <= 0 {
+		return nil, mmapPlatformHandle{}, ErrJournalGap
+	}
 	h, err := windows.CreateFileMapping(windows.Handle(f.Fd()), nil, windows.PAGE_READONLY, 0, 0, nil)
 	if err != nil {
 		return nil, mmapPlatformHandle{}, err

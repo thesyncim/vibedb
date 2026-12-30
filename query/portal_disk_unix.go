@@ -49,6 +49,7 @@ func anonymousPortalFile(dir string) (portalDisk, error) {
 				v >>= 4
 			}
 			fd, _, errno := unix.Syscall6(unix.SYS_OPENAT, uintptr(cwd), uintptr(unsafe.Pointer(&buf[0])), unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600, 0, 0)
+			runtime.KeepAlive(&buf)
 			if errno == unix.EEXIST || errno == unix.EINTR {
 				continue
 			}

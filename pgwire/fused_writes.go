@@ -215,7 +215,7 @@ func (s *session) appendDMLComplete(kind sqlast.Kind, affected int64) {
 func (s *session) writeDMLError(err error, sql string, remapShape bool) *pgError {
 	pg := s.backendError(err, sql)
 	if remapShape {
-		_ = s.shapeError(pg, "")
+		_ = s.shapeError(pg, sql)
 	}
 	s.w.errorResponse(pg)
 	if pg.severity == "FATAL" {
@@ -483,7 +483,7 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 				}
 				err := f.dmlErrs[0]
 				f.dmlErrs[0] = nil
-				return true, s.finishDMLReply(kind, f.dmlAffected[0], err, stmt.sql, true, false)
+				return true, s.finishDMLReply(kind, f.dmlAffected[0], err, text, false, false)
 			}
 		}
 	}
@@ -513,5 +513,5 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 	if err == nil && stats != nil {
 		stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), res.RowsAffected)
 	}
-	return true, s.finishDMLReply(kind, res.RowsAffected, err, stmt.sql, true, false)
+	return true, s.finishDMLReply(kind, res.RowsAffected, err, text, false, false)
 }

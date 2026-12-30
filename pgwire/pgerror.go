@@ -604,7 +604,17 @@ func asPGErrorIn(err error, src string) *pgError {
 		}
 		if invText.Target == "REAL" || invText.Target == "DOUBLE PRECISION" {
 			typ := strings.ToLower(invText.Target)
+			bits := 64
+			if typ == "real" {
+				bits = 32
+			}
 			if lit, pos, ok := extractLeadingLiteralCast(src, typ); ok {
+				if floatTextOutOfRange(lit, bits) {
+					e := newError(sqlstateNumericValueOutOfRange,
+						`"`+lit+`" is out of range for type `+typ)
+					e.position = pos
+					return e
+				}
 				e := newError(sqlstateInvalidTextRepresentation,
 					`invalid input syntax for type `+typ+`: "`+lit+`"`)
 				e.position = pos
@@ -621,7 +631,9 @@ func asPGErrorIn(err error, src string) *pgError {
 			e.position = pos
 			return e
 		}
-		return newError(sqlstateNumericValueOutOfRange, typ+" out of range").withCause(err)
+		e := newError(sqlstateNumericValueOutOfRange, typ+" out of range").withCause(err)
+		formatSingleInsertError(e, src)
+		return e
 	}
 	e := asPGErrorAcyclic(err)
 	if e.code == sqlstateDivisionByZero {
@@ -662,25 +674,40 @@ func asPGErrorIn(err error, src string) *pgError {
 	if e.position == 0 && errors.As(err, &parse) {
 		e.position = charPosition(src, parse.Pos)
 	}
-	if e.position == 0 && (e.code == sqlstateInvalidTextRepresentation || e.code == sqlstateNumericValueOutOfRange || e.code == "22007") {
-		if strings.Contains(e.message, "for type oid") {
-			if pos := findSingleInsertLiteralPos(src); pos > 0 {
-				e.position = pos
-			}
-		} else if typ, ok := singleInsertValueErrorType(e.message); ok {
-			if lit, pos, found := extractSingleInsertLiteral(src); found {
-				if e.code == sqlstateInvalidTextRepresentation || e.code == "22007" {
-					e.message = `invalid input syntax for type ` + typ + `: "` + lit + `"`
-				} else if typ == "real" || typ == "double precision" {
-					e.message = `"` + lit + `" is out of range for type ` + typ
-				} else {
-					e.message = `value "` + lit + `" is out of range for type ` + typ
-				}
-				e.position = pos
-			}
-		}
+	if e.position == 0 {
+		formatSingleInsertError(e, src)
 	}
 	return e
+}
+
+func formatSingleInsertError(e *pgError, src string) bool {
+	if e.code != sqlstateInvalidTextRepresentation && e.code != sqlstateNumericValueOutOfRange && e.code != "22007" {
+		return false
+	}
+	if strings.Contains(e.message, "for type oid") {
+		if pos := findSingleInsertLiteralPos(src); pos > 0 {
+			e.position = pos
+			return true
+		}
+		return false
+	}
+	typ, ok := singleInsertValueErrorType(e.message)
+	if !ok {
+		return false
+	}
+	lit, pos, found := extractSingleInsertLiteral(src)
+	if !found {
+		return false
+	}
+	if e.code == sqlstateInvalidTextRepresentation || e.code == "22007" {
+		e.message = `invalid input syntax for type ` + typ + `: "` + lit + `"`
+	} else if typ == "real" || typ == "double precision" {
+		e.message = `"` + lit + `" is out of range for type ` + typ
+	} else {
+		e.message = `value "` + lit + `" is out of range for type ` + typ
+	}
+	e.position = pos
+	return true
 }
 
 func singleInsertValueErrorType(msg string) (string, bool) {
@@ -692,75 +719,53 @@ func singleInsertValueErrorType(msg string) (string, bool) {
 	return "", false
 }
 
-// extractLeadingLiteralCast recognizes `SELECT '<lit>'::<int type>` so
-// out-of-range literal casts report PG's value-bearing message and caret
-// position without exposing arbitrary runtime CAST inputs from query.
+func parseTypeCast(s *scanner) (string, bool) {
+	if !s.symbol(':') || s.Pos >= len(s.Src) || s.Src[s.Pos] != ':' {
+		return "", false
+	}
+	s.Pos++
+	cast := s.word()
+	if eqUpperASCII(cast, "PG_CATALOG") && s.symbol('.') {
+		cast = s.word()
+	}
+	if eqUpperASCII(cast, "DOUBLE") {
+		if !eqUpperASCII(s.word(), "PRECISION") {
+			return "", false
+		}
+		cast = "DOUBLE PRECISION"
+	}
+	return cast, cast != ""
+}
+
+// extractLeadingLiteralCast recognizes `SELECT '<lit>'::<type>` so
+// out-of-range/invalid literal casts report PG's value-bearing message and
+// caret position without exposing arbitrary runtime CAST inputs from query.
 func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
-	i := 0
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i++
-	}
-	if i+6 > len(src) || !strings.EqualFold(src[i:i+6], "SELECT") {
+	s := newScanner(src, nil)
+	if !eqUpperASCII(s.word(), "SELECT") {
 		return "", 0, false
 	}
-	i += 6
-	if i >= len(src) || (src[i] != ' ' && src[i] != '\t' && src[i] != '\n' && src[i] != '\r') {
+	s.skip()
+	quotePos := s.Pos
+	lit, ok = s.quoted()
+	if !ok {
 		return "", 0, false
 	}
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i++
-	}
-	if i >= len(src) || src[i] != '\'' {
-		return "", 0, false
-	}
-	quotePos := i
-	i++
-	start := i
-	for i < len(src) && src[i] != '\'' {
-		i++
-	}
-	if i >= len(src) {
-		return "", 0, false
-	}
-	lit = src[start:i]
-	i++
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i++
-	}
-	if i+2 > len(src) || src[i] != ':' || src[i+1] != ':' {
-		return "", 0, false
-	}
-	i += 2
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i++
-	}
-	rest := src[i:]
-	if len(rest) >= 11 && strings.EqualFold(rest[:11], "pg_catalog.") {
-		rest = rest[11:]
-	}
-	end := 0
-	for end < len(rest) && ((rest[end] >= 'a' && rest[end] <= 'z') || (rest[end] >= 'A' && rest[end] <= 'Z') || (rest[end] >= '0' && rest[end] <= '9') || rest[end] == '_') {
-		end++
-	}
-	castName := strings.ToLower(rest[:end])
-	tail := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest[end:]), ";"))
-	if castName == "double" && strings.EqualFold(tail, "precision") {
-		castName, tail = "double precision", ""
-	}
-	if tail != "" {
+	cast, ok := parseTypeCast(&s)
+	if !ok || !s.atEnd() {
 		return "", 0, false
 	}
 	switch typ {
 	case "smallint":
-		ok = castName == "int2" || castName == "smallint"
+		ok = eqUpperASCII(cast, "INT2") || eqUpperASCII(cast, "SMALLINT")
 	case "integer":
-		ok = castName == "int4" || castName == "int" || castName == "integer"
+		ok = eqUpperASCII(cast, "INT4") || eqUpperASCII(cast, "INT") || eqUpperASCII(cast, "INTEGER")
 	case "bigint":
-		ok = castName == "int8" || castName == "bigint"
+		ok = eqUpperASCII(cast, "INT8") || eqUpperASCII(cast, "BIGINT")
 	case "real":
-		ok = castName == "float4" || castName == "real"
+		ok = eqUpperASCII(cast, "FLOAT4") || eqUpperASCII(cast, "REAL")
 	case "double precision":
-		ok = castName == "float8" || castName == "float" || castName == "double precision"
+		ok = eqUpperASCII(cast, "FLOAT8") || eqUpperASCII(cast, "FLOAT") || eqUpperASCII(cast, "DOUBLE PRECISION")
 	default:
 		ok = false
 	}
@@ -770,15 +775,21 @@ func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
 	return lit, charPosition(src, quotePos), true
 }
 
-// reformatShapedLiteralCastError re-formats a literal cast/range error from a
-// shaped statement whose parameterized stmt.sql ($1) failed
-// extractLeadingLiteralCast, using the original simple query text while
-// preserving parameter redaction for non-literal casts.
+// reformatShapedLiteralCastError re-formats a literal cast/range or single-row
+// INSERT value error from a shaped statement whose parameterized stmt.sql ($1)
+// failed literal extraction, using the original simple query text while
+// preserving parameter redaction for non-literal values.
 func reformatShapedLiteralCastError(pg *pgError, text string) *pgError {
-	if text == "" || pg == nil || pg.cause == nil {
+	if text == "" || pg == nil {
 		return nil
 	}
-	if pg.code != sqlstateInvalidTextRepresentation && pg.code != sqlstateNumericValueOutOfRange {
+	if pg.code != sqlstateInvalidTextRepresentation && pg.code != sqlstateNumericValueOutOfRange && pg.code != "22007" {
+		return nil
+	}
+	if pg.position == 0 && formatSingleInsertError(pg, text) {
+		return pg
+	}
+	if pg.cause == nil {
 		return nil
 	}
 	var invText *query.ScalarInvalidTextError
@@ -799,56 +810,28 @@ func reformatShapedLiteralCastError(pg *pgError, text string) *pgError {
 }
 
 func scanSingleInsertLiteral(src string, wantLit bool) (lit string, pos int, ok bool) {
-	upper := strings.ToUpper(src)
-	idx := strings.Index(upper, "VALUES")
+	idx := strings.Index(strings.ToUpper(src), "VALUES")
 	if idx < 0 {
 		return "", 0, false
 	}
-	i := idx + len("VALUES")
-	for i < len(src) && src[i] != '(' {
-		i++
-	}
-	if i >= len(src) {
+	s := newScanner(src, nil)
+	s.Pos = idx + len("VALUES")
+	if !s.symbol('(') {
 		return "", 0, false
 	}
-	i++
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i++
-	}
-	if i >= len(src) || src[i] != '\'' {
+	s.skip()
+	start := s.Pos
+	if start >= len(src) || src[start] != '\'' {
 		return "", 0, false
 	}
-	start := i
 	if !wantLit {
 		return "", charPosition(src, start), true
 	}
-	i++
-	var buf strings.Builder
-	closed := false
-	for i < len(src) {
-		if src[i] == '\'' {
-			if i+1 < len(src) && src[i+1] == '\'' {
-				buf.WriteByte('\'')
-				i += 2
-				continue
-			}
-			closed = true
-			i++
-			break
-		}
-		buf.WriteByte(src[i])
-		i++
-	}
-	if !closed {
+	lit, ok = s.quoted()
+	if !ok || !s.symbol(')') {
 		return "", 0, false
 	}
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i++
-	}
-	if i >= len(src) || src[i] != ')' {
-		return "", 0, false
-	}
-	return buf.String(), charPosition(src, start), true
+	return lit, charPosition(src, start), true
 }
 
 func extractSingleInsertLiteral(src string) (lit string, pos int, ok bool) {

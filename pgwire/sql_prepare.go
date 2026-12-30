@@ -209,55 +209,51 @@ func skipDollarQuotedAt(src string, pos int) (int, bool) {
 	return endTag + 1 + closeIdx + len(tag), true
 }
 
-func parseSQLPrepareCancelable(src string, check func() error) (cmd *sqlPrepareCommand, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.CancelErr != nil {
-			cmd, err = nil, s.CancelErr
+func parseSQLPrepareCancelable(src string, check func() error) (*sqlPrepareCommand, error) {
+	return scanWithCancel(src, check, func(s *scanner) (*sqlPrepareCommand, error) {
+		s.word() // PREPARE
+		name, err := parseSQLStatementName(s, "PREPARE")
+		if err != nil {
+			return nil, err
 		}
-	}()
-	s.word() // PREPARE
-	name, err := parseSQLStatementName(&s, "PREPARE")
-	if err != nil {
-		return nil, err
-	}
-	var paramOIDs []int32
-	if s.symbol('(') {
-		if s.symbol(')') {
-			return nil, newError(sqlstateSyntaxError, "PREPARE parameter type list cannot be empty")
+		var paramOIDs []int32
+		if s.symbol('(') {
+			if s.symbol(')') {
+				return nil, newError(sqlstateSyntaxError, "PREPARE parameter type list cannot be empty")
+			}
+			for {
+				oid, err := parseSQLTypeName(s)
+				if err != nil {
+					return nil, err
+				}
+				if paramOIDs = append(paramOIDs, oid); len(paramOIDs) > maxParameters {
+					return nil, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+						"a PostgreSQL prepared statement may hold at most %d parameters", maxParameters))
+				}
+				if s.symbol(',') {
+					continue
+				}
+				if !s.symbol(')') {
+					return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in PREPARE parameter type list")
+				}
+				break
+			}
 		}
-		for {
-			oid, err := parseSQLTypeName(&s)
-			if err != nil {
-				return nil, err
-			}
-			if paramOIDs = append(paramOIDs, oid); len(paramOIDs) > maxParameters {
-				return nil, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
-					"a PostgreSQL prepared statement may hold at most %d parameters", maxParameters))
-			}
-			if s.symbol(',') {
-				continue
-			}
-			if !s.symbol(')') {
-				return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in PREPARE parameter type list")
-			}
-			break
+		if !eqUpperASCII(s.word(), "AS") {
+			return nil, newError(sqlstateSyntaxError, "PREPARE requires AS before the statement")
 		}
-	}
-	if !eqUpperASCII(s.word(), "AS") {
-		return nil, newError(sqlstateSyntaxError, "PREPARE requires AS before the statement")
-	}
-	body, err := scanSQLStatementBody(&s)
-	if err != nil {
-		return nil, err
-	}
-	if body == "" {
-		return nil, newError(sqlstateSyntaxError, "PREPARE requires a statement after AS")
-	}
-	if err := validatePreparableBody(body, check); err != nil {
-		return nil, err
-	}
-	return &sqlPrepareCommand{name: name, paramOIDs: paramOIDs, query: body, fullSQL: src}, nil
+		body, err := scanSQLStatementBody(s)
+		if err != nil {
+			return nil, err
+		}
+		if body == "" {
+			return nil, newError(sqlstateSyntaxError, "PREPARE requires a statement after AS")
+		}
+		if err := validatePreparableBody(body, check); err != nil {
+			return nil, err
+		}
+		return &sqlPrepareCommand{name: name, paramOIDs: paramOIDs, query: body, fullSQL: src}, nil
+	})
 }
 
 func validatePreparableBody(body string, check func() error) error {
@@ -419,49 +415,45 @@ func consumeTypeCasts(s *scanner, arg *sqlExecuteArg) error {
 	return s.CancelErr
 }
 
-func parseSQLExecuteCancelable(src string, check func() error) (cmd *sqlExecuteCommand, err error) {
-	s := newScanner(src, check)
-	defer func() {
-		if s.CancelErr != nil {
-			cmd, err = nil, s.CancelErr
+func parseSQLExecuteCancelable(src string, check func() error) (*sqlExecuteCommand, error) {
+	return scanWithCancel(src, check, func(s *scanner) (*sqlExecuteCommand, error) {
+		s.word() // EXECUTE
+		name, err := parseSQLStatementName(s, "EXECUTE")
+		if err != nil {
+			return nil, err
 		}
-	}()
-	s.word() // EXECUTE
-	name, err := parseSQLStatementName(&s, "EXECUTE")
-	if err != nil {
-		return nil, err
-	}
-	var args []sqlExecuteArg
-	if s.symbol('(') {
-		if s.symbol(')') {
-			return nil, newError(sqlstateSyntaxError, "EXECUTE argument list cannot be empty")
+		var args []sqlExecuteArg
+		if s.symbol('(') {
+			if s.symbol(')') {
+				return nil, newError(sqlstateSyntaxError, "EXECUTE argument list cannot be empty")
+			}
+			for {
+				raw, err := scanSQLExecuteArg(s)
+				if err != nil {
+					return nil, err
+				}
+				arg, err := parseSQLExecuteArg(raw, check)
+				if err != nil {
+					return nil, err
+				}
+				if args = append(args, arg); len(args) > maxParameters {
+					return nil, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+						"a PostgreSQL prepared statement may hold at most %d parameters", maxParameters))
+				}
+				if s.symbol(',') {
+					continue
+				}
+				if !s.symbol(')') {
+					return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in EXECUTE argument list")
+				}
+				break
+			}
 		}
-		for {
-			raw, err := scanSQLExecuteArg(&s)
-			if err != nil {
-				return nil, err
-			}
-			arg, err := parseSQLExecuteArg(raw, check)
-			if err != nil {
-				return nil, err
-			}
-			if args = append(args, arg); len(args) > maxParameters {
-				return nil, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
-					"a PostgreSQL prepared statement may hold at most %d parameters", maxParameters))
-			}
-			if s.symbol(',') {
-				continue
-			}
-			if !s.symbol(')') {
-				return nil, newError(sqlstateSyntaxError, "expected ',' or ')' in EXECUTE argument list")
-			}
-			break
+		if !s.atEnd() {
+			return nil, newError(sqlstateSyntaxError, "EXECUTE has unexpected tokens after the statement")
 		}
-	}
-	if !s.atEnd() {
-		return nil, newError(sqlstateSyntaxError, "EXECUTE has unexpected tokens after the statement")
-	}
-	return &sqlExecuteCommand{name: name, args: args}, nil
+		return &sqlExecuteCommand{name: name, args: args}, nil
+	})
 }
 
 func scanSQLExecuteArg(s *scanner) (string, error) {

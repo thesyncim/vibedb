@@ -18,6 +18,16 @@ func newScanner(src string, check func() error) scanner {
 	return scanner{Scanner: pgscan.New(src, check), check: check}
 }
 
+func scanWithCancel[T any](src string, check func() error, fn func(*scanner) (T, error)) (T, error) {
+	s := newScanner(src, check)
+	v, err := fn(&s)
+	if s.CancelErr != nil {
+		var zero T
+		return zero, s.CancelErr
+	}
+	return v, err
+}
+
 func (s *scanner) canceledAt(at int) bool {
 	if s.CancelErr != nil {
 		return true

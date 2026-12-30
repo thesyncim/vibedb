@@ -215,12 +215,12 @@ type txSavepointDDLBackup struct {
 	graphRecords ddlRecordMap[ddlPropGraphRecord]
 	seqRecords   ddlRecordMap[ddlSeqRecord]
 
-	viewsCloned          bool
-	views                []namedMetaEntry[*viewMeta]
-	propertyGraphsCloned bool
-	propertyGraphs       []namedMetaEntry[*propertyGraphMeta]
+	views          []namedMetaEntry[*viewMeta]
+	propertyGraphs []namedMetaEntry[*propertyGraphMeta]
+	tables         []txTableDDLSnapshotEntry
 
-	tables []txTableDDLSnapshotEntry
+	viewsCloned          bool
+	propertyGraphsCloned bool
 }
 
 var txDDLStatePool = memlife.NewPool[txDDLState](nil, (*txDDLState).resetForPool)
@@ -926,7 +926,7 @@ func (src *table) cloneShadow() *table {
 	if src == nil {
 		return nil
 	}
-	dst := &table{
+	return &table{
 		meta:           src.meta.clone(),
 		schema:         src.schema,
 		primary:        src.primary,
@@ -935,17 +935,11 @@ func (src *table) cloneShadow() *table {
 		columnarSchema: src.columnarSchema,
 		schemaRev:      src.schemaRev,
 	}
-	return dst
 }
 
 func appendUniqueSnapshot(list []*durable.Snapshot, snap *durable.Snapshot) []*durable.Snapshot {
-	if snap == nil {
+	if snap == nil || slices.Contains(list, snap) {
 		return list
-	}
-	for _, existing := range list {
-		if existing == snap {
-			return list
-		}
 	}
 	return append(list, snap)
 }
