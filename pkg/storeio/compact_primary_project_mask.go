@@ -4,18 +4,19 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/bits"
+
+	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
 const (
-	maxMaskProjectMembers = 128
-	maxMaskCachedShapes   = 16
-	maxMaskSelectedRows   = CommonPrimaryLeafWideSlots
-	maxMaskSubfields      = 4
+	maxMaskCachedShapes = 16
+	maxMaskSelectedRows = CommonPrimaryLeafWideSlots
+	maxMaskSubfields    = 4
 
-	maskSubNone       uint8 = 0
-	maskSubMissing    uint8 = 1
-	maskSubConst      uint8 = 2
-	maskSubDirectHole uint8 = 3
+	maskSubNone       = compactprimary.MaskSubNone
+	maskSubMissing    = compactprimary.MaskSubMissing
+	maskSubConst      = compactprimary.MaskSubConst
+	maskSubDirectHole = compactprimary.MaskSubDirectHole
 )
 
 // MaskSubfieldSpec requests extracting one top-level JSON object member from a
@@ -25,10 +26,7 @@ const (
 // direct hole, only that hole is decoded. For any non-object, escaped or
 // duplicate key, or nested dynamic value, extraction falls back cleanly to the
 // full column as CompactPointRaw.
-type MaskSubfieldSpec struct {
-	ColIdx int
-	SubKey string
-}
+type MaskSubfieldSpec = compactprimary.MaskSubfieldSpec
 
 // MaskProjectScratch owns all reusable buffers and per-shape template caches
 // for ExtractMaskColumnsInto. Safe for repeated zero-alloc calls across leaves
@@ -435,7 +433,7 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 			return false
 		}
 		tpl := &sc.cache[tplIdx]
-		maxHole := tpl.maxHole
+		maxHole := tpl.MaxHole
 		if maxHole >= 0 {
 			needCount := maxHole + 1
 			if cap(sc.shapeStreams[s]) < needCount {
@@ -448,7 +446,7 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 			var rawRefs [vccMaxRefHoles][]byte
 			var vccParsed uint32
 			for h := 0; h <= maxHole; h++ {
-				if h >= len(tpl.needed) || tpl.needed[h] == 0 {
+				if h >= len(tpl.Needed) || tpl.Needed[h] == 0 {
 					encLen, okLen := compactStreamEncodedLen(streamRaw)
 					if !okLen {
 						return false
@@ -484,27 +482,27 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 
 func (sc *MaskProjectScratch) decodeMaskSingleShapeColumn(ci, commonShape, colBase, nRows int, hasVCC1 bool) (handled, ok bool) {
 	tpl := &sc.cache[sc.shapeTplIdx[commonShape]]
-	mi := tpl.projMembers[ci]
-	if mi < 0 || tpl.subKind[ci] == maskSubMissing {
+	mi := tpl.ProjMembers[ci]
+	if mi < 0 || tpl.SubKind[ci] == maskSubMissing {
 		for ri := range nRows {
 			sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointMissing}
 		}
 		return true, true
 	}
-	m := &tpl.members[mi]
-	if tpl.subKind[ci] == maskSubConst {
-		val := sc.copyConstVal(tpl.subConst[ci])
+	m := &tpl.Members[mi]
+	if tpl.SubKind[ci] == maskSubConst {
+		val := sc.copyConstVal(fromCPPointValue(tpl.SubConst[ci]))
 		for ri := range nRows {
 			sc.cols[colBase+ri] = val
 		}
 		return true, true
 	}
-	if tpl.subKind[ci] == maskSubDirectHole {
-		h := int(tpl.subHole[ci])
+	if tpl.SubKind[ci] == maskSubDirectHole {
+		h := int(tpl.SubHole[ci])
 		return true, sc.decodeSingleShapeDirectColumn(commonShape, &sc.shapeStreams[commonShape][h], h, hasVCC1, colBase, nRows)
 	}
-	if m.isDirect {
-		h := int(m.holeStart)
+	if m.IsDirect {
+		h := int(m.HoleStart)
 		return true, sc.decodeSingleShapeDirectColumn(commonShape, &sc.shapeStreams[commonShape][h], h, hasVCC1, colBase, nRows)
 	}
 	return false, true
@@ -590,11 +588,11 @@ func (sc *MaskProjectScratch) decodeMaskMultiShapeColumn(ci, colBase, nRows int,
 			dictSeen = 0
 			ti = sc.shapeTplIdx[s]
 			tpl = &sc.cache[ti]
-			mi = tpl.projMembers[ci]
+			mi = tpl.ProjMembers[ci]
 			if mi >= 0 {
-				m = &tpl.members[mi]
-				if m.isDirect {
-					h = int(m.holeStart)
+				m = &tpl.Members[mi]
+				if m.IsDirect {
+					h = int(m.HoleStart)
 					st = &sc.shapeStreams[s][h]
 					packedAt = st.packedDeltaOffset()
 					uvAt = st.uvarintDeltaOffset()
@@ -608,17 +606,17 @@ func (sc *MaskProjectScratch) decodeMaskMultiShapeColumn(ci, colBase, nRows int,
 			continue
 		}
 		rank, ord := sc.ranks[ri], sc.ordinals[ri]
-		if subK := tpl.subKind[ci]; subK != maskSubNone {
+		if subK := tpl.SubKind[ci]; subK != maskSubNone {
 			if subK == maskSubMissing {
 				sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointMissing}
 				continue
 			}
 			if subK == maskSubConst {
-				sc.cols[colBase+ri] = sc.copyConstVal(tpl.subConst[ci])
+				sc.cols[colBase+ri] = sc.copyConstVal(fromCPPointValue(tpl.SubConst[ci]))
 				continue
 			}
 			if subK == maskSubDirectHole {
-				sh := int(tpl.subHole[ci])
+				sh := int(tpl.SubHole[ci])
 				sst := &sc.shapeStreams[s][sh]
 				coord := sst.shapeCoordinate(rank, ord)
 				var val CompactPointValue
@@ -637,7 +635,7 @@ func (sc *MaskProjectScratch) decodeMaskMultiShapeColumn(ci, colBase, nRows int,
 				continue
 			}
 		}
-		if m.isDirect {
+		if m.IsDirect {
 			coord := st.shapeCoordinate(rank, ord)
 			var val CompactPointValue
 			var ok bool
@@ -699,11 +697,11 @@ func (sc *MaskProjectScratch) decodeMaskMultiShapeColumn(ci, colBase, nRows int,
 		}
 		streams := sc.shapeStreams[s]
 		start := len(sc.valueBuf)
-		prev := m.valStart
+		prev := m.ValStart
 		ok := true
-		for h := int(m.holeStart); h < int(m.holeEnd); h++ {
-			end := binary.LittleEndian.Uint32(tpl.ends[h*4:])
-			sc.valueBuf = append(sc.valueBuf, tpl.static[prev:end]...)
+		for h := int(m.HoleStart); h < int(m.HoleEnd); h++ {
+			end := binary.LittleEndian.Uint32(tpl.Ends[h*4:])
+			sc.valueBuf = append(sc.valueBuf, tpl.Static[prev:end]...)
 			prev = end
 			st := streams[h]
 			coord := st.shapeCoordinate(rank, ord)
@@ -716,7 +714,7 @@ func (sc *MaskProjectScratch) decodeMaskMultiShapeColumn(ci, colBase, nRows int,
 				return false
 			}
 		}
-		sc.valueBuf = append(sc.valueBuf, tpl.static[prev:m.valEnd]...)
+		sc.valueBuf = append(sc.valueBuf, tpl.Static[prev:m.ValEnd]...)
 		raw := sc.valueBuf[start:]
 		if len(raw) == 0 {
 			return false
