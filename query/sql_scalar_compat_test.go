@@ -324,8 +324,8 @@ func TestTypedZeroAllocScalarEvalParityAndZeroAllocs(t *testing.T) {
 	// 4. requireInt64Arg / requireNumberArg exact cellInteger fast path (> 2^53).
 	const bigInt int64 = 9007199254740993 // 2^53 + 1
 	exactBig := statementScalarValue{
-		exact: true,
-		cell:  Cell{kind: TypeNumber, flag: cellInteger, word: uint64(bigInt)},
+		Exact: true,
+		Cell:  toQCell(Cell{kind: TypeNumber, flag: cellInteger, word: uint64(bigInt)}),
 	}
 	if got, err := requireInt64Arg("f", exactBig); err != nil || got != bigInt {
 		t.Fatalf("requireInt64Arg(exactBig) = (%d, %v), want (%d, nil)", got, err, bigInt)
@@ -361,7 +361,7 @@ func TestTypedZeroAllocScalarEvalParityAndZeroAllocs(t *testing.T) {
 	// 6. Strict warm 0 allocs/run gates.
 	var dst [64]byte
 	rawNum := []byte("-9223372036854775808")
-	lazyMin := statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: math.MinInt64}}
+	lazyMin := statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, isInt: true, ival: math.MinInt64})}
 	assertZero := func(label string, fn func()) {
 		t.Helper()
 		fn()
@@ -431,8 +431,8 @@ func BenchmarkScalarClassifyAndFormatHelpers(b *testing.B) {
 	var buf [64]byte
 	raw := []byte("-123456789012345")
 	exact := statementScalarValue{
-		exact: true,
-		cell:  Cell{kind: TypeNumber, flag: cellInteger, word: uint64(424242)},
+		Exact: true,
+		Cell:  toQCell(Cell{kind: TypeNumber, flag: cellInteger, word: uint64(424242)}),
 	}
 	var sink int64
 	b.ReportAllocs()

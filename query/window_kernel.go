@@ -153,11 +153,11 @@ func toQCell(c Cell) qcell.Cell {
 		if c.flag&cellInteger != 0 {
 			return qcell.Cell{Kind: qcell.KindNumber, IsInt: true, Int: int64(c.word), Word: c.word, Raw: c.raw}
 		}
-		return qcell.NumberCell(c.raw)
+		return qcell.Cell{Kind: qcell.KindNumber, Word: c.word, Raw: c.raw}
 	case TypeString:
 		return qcell.Cell{Kind: qcell.KindString, Text: c.text, Raw: c.raw}
 	case TypeJSON:
-		return qcell.RawCell(qcell.KindContainer, c.raw)
+		return qcell.Cell{Kind: qcell.KindContainer, Raw: c.raw, Text: c.text}
 	default:
 		return qcell.NullCell()
 	}
@@ -180,11 +180,14 @@ func fromQCell(c qcell.Cell) Cell {
 		if c.IsInt {
 			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.Int), raw: c.Raw}
 		}
-		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: c.Raw}
+		if len(c.Raw) == 0 && c.Word != 0 {
+			return Cell{kind: TypeNumber, word: c.Word}
+		}
+		return Cell{kind: TypeNumber, flag: cellNumberRaw, word: c.Word, raw: c.Raw}
 	case qcell.KindString:
 		return Cell{kind: TypeString, text: c.Text, raw: c.Raw}
 	default:
-		return Cell{kind: TypeJSON, raw: c.Raw}
+		return Cell{kind: TypeJSON, raw: c.Raw, text: c.Text}
 	}
 }
 

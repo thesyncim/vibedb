@@ -6,6 +6,7 @@ import (
 	"math"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -46,7 +47,7 @@ func (e *ParameterTypeConflictError) Position() int {
 }
 
 // ErrInvalidPattern reports a malformed literal or bound LIKE/ILIKE pattern.
-var ErrInvalidPattern = errors.New("query: invalid LIKE pattern")
+var ErrInvalidPattern = sqlscalar.ErrInvalidPattern
 
 // lower rebuilds and compiles the plan for one binding of args.
 //

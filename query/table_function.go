@@ -76,6 +76,7 @@ func (owner *Statement) prepareTableFunction(
 			ref.Alias, len(fn.Columns), len(fn.Args))
 	}
 	t := &statementTableFunction{fn: fn}
+	t.prog.scalar.ensureState()
 	t.args = make([]statementScalarRange, len(fn.Args))
 	for i, arg := range fn.Args {
 		rng, err := t.prog.scalar.compileCaseRange(owner, arg)
@@ -164,20 +165,19 @@ func (t *statementTableFunction) evalRow(
 	if frame != nil {
 		intermediate = &frame.intermediate
 	}
-	var charge int64
-	defer func() { intermediate.release(charge) }()
+	p.scalar.qCharge = 0
+	defer func() {
+		intermediate.release(p.scalar.qCharge)
+		p.scalar.qCharge = 0
+	}()
 	rows := 0
-	ctx := scalarEvalCtx{
-		result: &p.rowResult, arena: &p.evalArena, budget: &p.aggBudget,
-		intermediate: intermediate, charge: &charge, cancel: cancel,
-	}
 	for k, rng := range t.args {
 		t.raws[k] = t.raws[k][:0]
-		if err := p.scalar.evalCaseRange(&ctx, rng); err != nil {
+		if err := p.scalar.evalNodes(&p.rowResult, 0, int(rng.Start), int(rng.End), &p.evalArena, &p.aggBudget, intermediate, &p.scalar.qCharge, cancel); err != nil {
 			return 0, err
 		}
-		value := p.scalar.values[rng.root]
-		raw, err := tableFunctionArray(value, t.fn.Args[k].Pos, &p.evalArena, intermediate, &charge)
+		value := p.scalar.state.Values[rng.Root]
+		raw, err := tableFunctionArray(value, t.fn.Args[k].Pos, &p.evalArena, intermediate, &p.scalar.qCharge)
 		if err != nil {
 			return 0, err
 		}
@@ -217,7 +217,7 @@ func tableFunctionArray(
 	intermediate *intermediateBudget,
 	charge *int64,
 ) ([]byte, error) {
-	switch value.value.kind {
+	switch value.Value.Kind {
 	case kindNull:
 		return nil, nil
 	case kindString:
@@ -227,12 +227,12 @@ func tableFunctionArray(
 		}
 		value = cast
 	}
-	raw := value.value.raw
-	if len(raw) == 0 && value.direct {
-		raw = value.cell.raw
+	raw := value.Value.Raw
+	if len(raw) == 0 && value.Direct {
+		raw = value.Cell.Raw
 	}
-	if value.value.kind != kindContainer || len(raw) == 0 || raw[0] != '[' {
-		return nil, &TableFunctionArgumentError{Pos: pos, Kind: valueTypeOfScalar(value.value)}
+	if value.Value.Kind != kindContainer || len(raw) == 0 || raw[0] != '[' {
+		return nil, &TableFunctionArgumentError{Pos: pos, Kind: valueTypeOfScalar(fromSScalar(value.Value))}
 	}
 	return raw, nil
 }

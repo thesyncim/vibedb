@@ -1,88 +1,29 @@
 package query
 
 import (
-	"errors"
-	"fmt"
 	"math/big"
 
 	"github.com/thesyncim/vibedb-ext/scalardec"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 )
 
 var (
-	ErrScalarDivisionByZero = errors.New("query: scalar division by zero")
-	ErrScalarNumericRange   = errors.New("query: scalar numeric range exceeded")
+	ErrScalarDivisionByZero = sqlscalar.ErrScalarDivisionByZero
+	ErrScalarNumericRange   = sqlscalar.ErrScalarNumericRange
 )
 
-// ScalarDivisionByZeroError is the exact runtime error for / and % with a
-// numeric zero divisor. Pos is the UTF-8 source byte position of the authored
-// operator, retained for database/sql and pgwire SQLSTATE/position mapping.
-type ScalarDivisionByZeroError struct{ Pos int }
-
-func (e *ScalarDivisionByZeroError) Error() string {
-	return fmt.Sprintf("query: division or modulo by zero at byte %d: %v", e.Pos, ErrScalarDivisionByZero)
-}
-func (e *ScalarDivisionByZeroError) Unwrap() error { return ErrScalarDivisionByZero }
-func (e *ScalarDivisionByZeroError) Position() int { return e.Pos }
-
-// ScalarNumericRangeError reports an exact decimal operation whose required
-// coefficient/exponent workspace cannot be represented or admitted under the
-// execution's exact-decimal budget. It never substitutes float64 or infinity.
-type ScalarNumericRangeError struct {
-	Pos       int
-	Operation string
-	Requested int64
-	Limit     int64
-}
-
-func (e *ScalarNumericRangeError) Error() string {
-	return fmt.Sprintf(
-		"query: scalar %s at byte %d needs %d exact-decimal bytes with limit %d: %v",
-		e.Operation, e.Pos, e.Requested, e.Limit, ErrScalarNumericRange,
-	)
-}
-func (e *ScalarNumericRangeError) Unwrap() error { return ErrScalarNumericRange }
-func (e *ScalarNumericRangeError) Position() int { return e.Pos }
-
-// ScalarAggregateBudgetError positions an exact-decimal resource failure at
-// the scalar operator that requested the storage. It deliberately unwraps the
-// existing AggregateBudgetError: a caller-configured execution bound is a
-// program/resource limit, not mathematical numeric overflow.
-type ScalarAggregateBudgetError struct {
-	Pos       int
-	Operation string
-	Err       error
-}
-
-func (e *ScalarAggregateBudgetError) Error() string {
-	if e == nil {
-		return ErrAggregateBudget.Error()
-	}
-	return fmt.Sprintf("query: scalar %s at byte %d: %v", e.Operation, e.Pos, e.Err)
-}
-
-func (e *ScalarAggregateBudgetError) Unwrap() error {
-	if e == nil {
-		return ErrAggregateBudget
-	}
-	return e.Err
-}
-
-func (e *ScalarAggregateBudgetError) Position() int {
-	if e == nil {
-		return 0
-	}
-	return e.Pos
-}
+type (
+	ScalarDivisionByZeroError  = sqlscalar.ScalarDivisionByZeroError
+	ScalarNumericRangeError    = sqlscalar.ScalarNumericRangeError
+	ScalarAggregateBudgetError = sqlscalar.ScalarAggregateBudgetError
+	sqlScalarArithmeticOp      = sqlscalar.ArithmeticOp
+)
 
 const (
 	scalarDecimalBaseBytes = scalardec.BaseBytes
 	numericMinSigDigits    = 16
 	numericDecDigits       = 4
-)
 
-type sqlScalarArithmeticOp = scalardec.Op
-
-const (
 	sqlScalarAdd           = scalardec.Add
 	sqlScalarSubtract      = scalardec.Subtract
 	sqlScalarMultiply      = scalardec.Multiply
@@ -92,73 +33,14 @@ const (
 )
 
 func scalarDecimalDigitsUpper(value *big.Int) int64 {
-	return scalardec.DigitsUpper(value)
+	return sqlscalar.ScalarDecimalDigitsUpper(value)
 }
 
 // sqlScalarDecimal wraps github.com/thesyncim/vibedb-ext/scalardec.Decimal so
-// warmed operations reuse all math/big.Int receivers and scratch buffers with
+// numeric aggregates reuse all math/big.Int receivers and scratch buffers with
 // zero heap allocations.
 type sqlScalarDecimal struct {
 	inner scalardec.Decimal
-}
-
-func initScalarDecBudget(sb *scalardec.Budget, budget *aggregateBudget) *scalardec.Budget {
-	if budget == nil {
-		sb.Begin(-1)
-		return sb
-	}
-	rem := budget.limit
-	if rem >= 0 {
-		rem = max(rem-budget.used.Load(), 0)
-	}
-	sb.Begin(rem)
-	return sb
-}
-
-func mapScalarDecErr(err error, budget *aggregateBudget) error {
-	if err == nil {
-		return nil
-	}
-	var divErr *scalardec.DivisionByZeroError
-	if errors.As(err, &divErr) {
-		return &ScalarDivisionByZeroError{Pos: divErr.Pos}
-	}
-	var rangeErr *scalardec.NumericRangeError
-	if errors.As(err, &rangeErr) {
-		return &ScalarNumericRangeError{
-			Pos:       rangeErr.Pos,
-			Operation: rangeErr.Operation,
-			Requested: rangeErr.Requested,
-			Limit:     rangeErr.Limit,
-		}
-	}
-	var budgetErr *scalardec.BudgetError
-	if errors.As(err, &budgetErr) {
-		var inner error
-		if budget != nil {
-			inner = budget.budgetError(budget.limit + 1)
-		} else {
-			inner = ErrAggregateBudget
-		}
-		return &ScalarAggregateBudgetError{
-			Pos:       budgetErr.Pos,
-			Operation: budgetErr.Operation,
-			Err:       inner,
-		}
-	}
-	if errors.Is(err, scalardec.ErrBudget) {
-		if budget != nil {
-			return budget.budgetError(budget.limit + 1)
-		}
-		return ErrAggregateBudget
-	}
-	if errors.Is(err, scalardec.ErrNumericRange) {
-		return ErrScalarNumericRange
-	}
-	if errors.Is(err, scalardec.ErrDivisionByZero) {
-		return ErrScalarDivisionByZero
-	}
-	return err
 }
 
 func (d *sqlScalarDecimal) binary(
@@ -169,24 +51,63 @@ func (d *sqlScalarDecimal) binary(
 	budget *aggregateBudget,
 ) ([]byte, int, error) {
 	var sb scalardec.Budget
-	out, start, err := d.inner.Binary(op, left, right, pos, dst, initScalarDecBudget(&sb, budget))
+	var qb qAggBuf
+	var sd sqlscalar.Decimal
+	if b := qb.init(budget); b != nil {
+		sb.Begin(b.Limit())
+		out, start, err := d.inner.Binary(op, left, right, pos, dst, &sb)
+		_ = sd
+		return out, start, mapScalarDecErr(err, budget)
+	}
+	out, start, err := d.inner.Binary(op, left, right, pos, dst, nil)
 	return out, start, mapScalarDecErr(err, budget)
 }
 
-func (d *sqlScalarDecimal) reserve(
-	need int64,
-	pos int,
-	operation string,
-	budget *aggregateBudget,
-) error {
+func mapScalarDecErr(err error, budget *aggregateBudget) error {
+	if err == nil {
+		return nil
+	}
+	if divErr, ok := err.(*scalardec.DivisionByZeroError); ok {
+		return &ScalarDivisionByZeroError{Pos: divErr.Pos}
+	}
+	if rangeErr, ok := err.(*scalardec.NumericRangeError); ok {
+		return &ScalarNumericRangeError{
+			Pos:       rangeErr.Pos,
+			Operation: rangeErr.Operation,
+			Requested: rangeErr.Requested,
+			Limit:     rangeErr.Limit,
+		}
+	}
+	if budgetErr, ok := err.(*scalardec.BudgetError); ok {
+		inner := ErrAggregateBudget
+		if budget != nil {
+			inner = budget.budgetError(budget.limit + 1)
+		}
+		return &ScalarAggregateBudgetError{Pos: budgetErr.Pos, Operation: budgetErr.Operation, Err: inner}
+	}
+	return err
+}
+
+func (d *sqlScalarDecimal) reserve(need int64, pos int, operation string, budget *aggregateBudget) error {
+	var qb qAggBuf
 	var sb scalardec.Budget
-	return mapScalarDecErr(d.inner.Reserve(need, pos, operation, initScalarDecBudget(&sb, budget)), budget)
+	if b := qb.init(budget); b != nil {
+		sb.Begin(b.Limit())
+		return mapScalarDecErr(d.inner.Reserve(need, pos, operation, &sb), budget)
+	}
+	return mapScalarDecErr(d.inner.Reserve(need, pos, operation, nil), budget)
 }
 
 func (d *sqlScalarDecimal) divide(pos int, budget *aggregateBudget) (int64, error) {
 	var sb scalardec.Budget
-	scale, err := d.inner.Divide(pos, initScalarDecBudget(&sb, budget))
-	return scale, mapScalarDecErr(err, budget)
+	var qb qAggBuf
+	if b := qb.init(budget); b != nil {
+		sb.Begin(b.Limit())
+		s, err := d.inner.Divide(pos, &sb)
+		return s, mapScalarDecErr(err, budget)
+	}
+	s, err := d.inner.Divide(pos, nil)
+	return s, mapScalarDecErr(err, budget)
 }
 
 func (d *sqlScalarDecimal) parseNumber(dst *big.Int, raw []byte) (int64, error) {
@@ -199,4 +120,10 @@ func (d *sqlScalarDecimal) appendBigDecimal(dst []byte, value *big.Int) []byte {
 
 func (d *sqlScalarDecimal) mulPow10(value *big.Int, shift int64) error {
 	return d.inner.MulPow10(value, shift)
+}
+
+// roundToInt64 implements PostgreSQL's numeric-to-integer rounding via
+// scalardec scratch receivers.
+func (d *sqlScalarDecimal) roundToInt64(raw []byte, halfEven bool) (int64, bool) {
+	return sqlscalar.RoundNumberToInt64(raw)
 }

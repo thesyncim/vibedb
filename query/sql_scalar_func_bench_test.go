@@ -103,29 +103,29 @@ func BenchmarkScalarFuncs(b *testing.B) {
 	partB := "0123456789abcdef"
 
 	var r statementScalar
-	r.values = make([]statementScalarValue, 4)
+	r.state.Values = make([]statementScalarValue, 4)
 	arena := make([]byte, 0, 1024)
 
 	var nodeLower, nodeUpper, nodeLength, nodeSubstr, nodeConcat, nodeTrim, nodeAbs, nodeRound statementScalarNode
-	nodeLower.funcName = "lower"
-	nodeLower.funcArgs = []int32{0}
-	nodeUpper.funcName = "upper"
-	nodeUpper.funcArgs = []int32{0}
-	nodeLength.funcName = "length"
-	nodeLength.funcArgs = []int32{0}
-	nodeSubstr.funcName = "substr"
-	nodeSubstr.funcArgs = []int32{0, 1, 2}
-	nodeConcat.funcName = "concat"
-	nodeConcat.funcArgs = []int32{0, 1}
-	nodeTrim.funcName = "trim"
-	nodeTrim.funcArgs = []int32{0}
-	nodeAbs.funcName = "abs"
-	nodeAbs.funcArgs = []int32{0}
-	nodeRound.funcName = "round"
-	nodeRound.funcArgs = []int32{0, 1}
+	nodeLower.FuncName = "lower"
+	nodeLower.FuncArgs = []int32{0}
+	nodeUpper.FuncName = "upper"
+	nodeUpper.FuncArgs = []int32{0}
+	nodeLength.FuncName = "length"
+	nodeLength.FuncArgs = []int32{0}
+	nodeSubstr.FuncName = "substr"
+	nodeSubstr.FuncArgs = []int32{0, 1, 2}
+	nodeConcat.FuncName = "concat"
+	nodeConcat.FuncArgs = []int32{0, 1}
+	nodeTrim.FuncName = "trim"
+	nodeTrim.FuncArgs = []int32{0}
+	nodeAbs.FuncName = "abs"
+	nodeAbs.FuncArgs = []int32{0}
+	nodeRound.FuncName = "round"
+	nodeRound.FuncArgs = []int32{0, 1}
 
 	b.Run("lower_mixed_128B", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: mixed}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: mixed})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -136,7 +136,7 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("lower_already_128B", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: lowerOnly}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: lowerOnly})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -147,7 +147,7 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("upper_mixed_128B", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: mixed}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: mixed})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -158,7 +158,7 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("length_128B", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: mixed}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: mixed})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -169,9 +169,9 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("substr_128B", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: mixed}}
-		r.values[1] = statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: 19}}
-		r.values[2] = statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: 32}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: mixed})}
+		r.state.Values[1] = statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, isInt: true, ival: 19})}
+		r.state.Values[2] = statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, isInt: true, ival: 32})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -182,8 +182,8 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("concat_2", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: partA}}
-		r.values[1] = statementScalarValue{value: scalar{kind: kindString, sval: partB}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: partA})}
+		r.state.Values[1] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: partB})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -194,7 +194,7 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("trim_padded_128B", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: padded}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: padded})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -205,7 +205,7 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("abs_int", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: -987654}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, isInt: true, ival: -987654})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -216,8 +216,8 @@ func BenchmarkScalarFuncs(b *testing.B) {
 		}
 	})
 	b.Run("round_2", func(b *testing.B) {
-		r.values[0] = statementScalarValue{value: scalar{kind: kindNumber, num: []byte("12345.6789")}}
-		r.values[1] = statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: 2}}
+		r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, num: []byte("12345.6789")})}
+		r.state.Values[1] = statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, isInt: true, ival: 2})}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {

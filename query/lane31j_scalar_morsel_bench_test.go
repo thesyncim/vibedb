@@ -5,26 +5,31 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb-ext/qcell"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 )
 
 func TestLane31JJSONBZeroAlloc(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
+	leftRaw := []byte(buildBenchJSONObject(32, "a"))
+	rightRaw := []byte(buildBenchJSONObject(32, "b"))
 	leftLarge := statementScalarValue{
-		value:  scalar{kind: kindContainer, raw: []byte(buildBenchJSONObject(32, "a"))},
-		cell:   Cell{raw: []byte(buildBenchJSONObject(32, "a"))},
-		direct: true,
+		Value:  sqlscalar.Scalar{Kind: kindContainer, Raw: leftRaw},
+		Cell:   qcell.RawCell(qcell.KindContainer, leftRaw),
+		Direct: true,
 	}
 	rightLarge := statementScalarValue{
-		value:  scalar{kind: kindContainer, raw: []byte(buildBenchJSONObject(32, "b"))},
-		cell:   Cell{raw: []byte(buildBenchJSONObject(32, "b"))},
-		direct: true,
+		Value:  sqlscalar.Scalar{Kind: kindContainer, Raw: rightRaw},
+		Cell:   qcell.RawCell(qcell.KindContainer, rightRaw),
+		Direct: true,
 	}
 	objLargeRaw := []byte(buildBenchJSONObject(32, "k"))
 	keysLargeRaw := []byte(`["k1","k3","k5","k7","k9","k11","k13","k15","k17","k19","k21","k23"]`)
-	objLarge := statementScalarValue{value: scalar{kind: kindContainer, raw: objLargeRaw}, cell: Cell{raw: objLargeRaw}, direct: true}
-	keysLarge := statementScalarValue{value: scalar{kind: kindContainer, raw: keysLargeRaw}, cell: Cell{raw: keysLargeRaw}, direct: true}
+	objLarge := statementScalarValue{Value: sqlscalar.Scalar{Kind: kindContainer, Raw: objLargeRaw}, Cell: qcell.RawCell(qcell.KindContainer, objLargeRaw), Direct: true}
+	keysLarge := statementScalarValue{Value: sqlscalar.Scalar{Kind: kindContainer, Raw: keysLargeRaw}, Cell: qcell.RawCell(qcell.KindContainer, keysLargeRaw), Direct: true}
 
 	arena := make([]byte, 0, 4096)
 	var charge int64
@@ -59,64 +64,65 @@ func TestLane31JJSONBZeroAlloc(t *testing.T) {
 
 func TestLane31JJSONBDeleteArrayIntAndExtract(t *testing.T) {
 	arrRaw := []byte(`["a","b","c","d","e"]`)
-	arrVal := statementScalarValue{value: scalar{kind: kindContainer, raw: arrRaw}, cell: Cell{raw: arrRaw}, direct: true}
+	arrVal := statementScalarValue{Value: sqlscalar.Scalar{Kind: kindContainer, Raw: arrRaw}, Cell: qcell.RawCell(qcell.KindContainer, arrRaw), Direct: true}
 	arena := make([]byte, 0, 256)
 	var charge int64
-	gotPos, err := evalJSONBDelete(0, arrVal, statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: 2}}, &arena, nil, &charge)
+	gotPos, err := evalJSONBDelete(0, arrVal, statementScalarValue{Value: sqlscalar.Scalar{Kind: kindNumber, IsInt: true, IVal: 2}}, &arena, nil, &charge)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(gotPos.value.raw) != `["a","b","d","e"]` {
-		t.Fatalf("delete pos 2 = %q", gotPos.value.raw)
+	if string(gotPos.Value.Raw) != `["a","b","d","e"]` {
+		t.Fatalf("delete pos 2 = %q", gotPos.Value.Raw)
 	}
 	arena = arena[:0]
-	gotNeg, err := evalJSONBDelete(0, arrVal, statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: -1}}, &arena, nil, &charge)
+	gotNeg, err := evalJSONBDelete(0, arrVal, statementScalarValue{Value: sqlscalar.Scalar{Kind: kindNumber, IsInt: true, IVal: -1}}, &arena, nil, &charge)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(gotNeg.value.raw) != `["a","b","c","d"]` {
-		t.Fatalf("delete neg -1 = %q", gotNeg.value.raw)
+	if string(gotNeg.Value.Raw) != `["a","b","c","d"]` {
+		t.Fatalf("delete neg -1 = %q", gotNeg.Value.Raw)
 	}
 	arena = arena[:0]
-	gotOOB, err := evalJSONBDelete(0, arrVal, statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: 99}}, &arena, nil, &charge)
+	gotOOB, err := evalJSONBDelete(0, arrVal, statementScalarValue{Value: sqlscalar.Scalar{Kind: kindNumber, IsInt: true, IVal: 99}}, &arena, nil, &charge)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(gotOOB.value.raw) != `["a","b","c","d","e"]` {
-		t.Fatalf("delete oob = %q", gotOOB.value.raw)
+	if string(gotOOB.Value.Raw) != `["a","b","c","d","e"]` {
+		t.Fatalf("delete oob = %q", gotOOB.Value.Raw)
 	}
 }
 
 func TestLane31JDateTimeHelpers(t *testing.T) {
 	var r statementScalar
-	r.clock.Transaction = 1766776768_000000 // 2025-12-26T19:19:28Z
-	r.values = []statementScalarValue{
-		{value: scalar{kind: kindString, sval: "MONTH"}},
-		{value: scalar{kind: kindString, sval: "2026-12-26T19:19:28Z"}},
+	r.ensureState()
+	r.state.Clock.Transaction = 1766776768_000000 // 2025-12-26T19:19:28Z
+	r.state.Values = []statementScalarValue{
+		{Value: sqlscalar.Scalar{Kind: kindString, SVal: "MONTH"}},
+		{Value: sqlscalar.Scalar{Kind: kindString, SVal: "2026-12-26T19:19:28Z"}},
 	}
 	arena := make([]byte, 0, 128)
-	out, err := r.evalDateTimeNonStrictFunc("current_date", nil, 0, &arena)
+	out, err := r.evalFunc(&statementScalarNode{Kind: statementScalarFunc, FuncName: "current_date"}, &arena, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.value.sval != "2025-12-26" {
-		t.Fatalf("current_date = %q, want 2025-12-26", out.value.sval)
+	if out.Value.SVal != "2025-12-26" {
+		t.Fatalf("current_date = %q, want 2025-12-26", out.Value.SVal)
 	}
 	arena = arena[:0]
-	trunc, err := r.evalDateTimeFunc("date_trunc", []int32{0, 1}, 2, &arena)
+	trunc, err := r.evalFunc(&statementScalarNode{Kind: statementScalarFunc, FuncName: "date_trunc", FuncArgs: []int32{0, 1}}, &arena, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(trunc.value.sval, "2026-12-01") {
-		t.Fatalf("date_trunc(MONTH) = %q", trunc.value.sval)
+	if !strings.HasPrefix(trunc.Value.SVal, "2026-12-01") {
+		t.Fatalf("date_trunc(MONTH) = %q", trunc.Value.SVal)
 	}
 	arena = arena[:0]
-	ext, err := r.evalDateTimeFunc("extract", []int32{0, 1}, 2, &arena)
+	ext, err := r.evalFunc(&statementScalarNode{Kind: statementScalarFunc, FuncName: "extract", FuncArgs: []int32{0, 1}}, &arena, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ext.value.isInt || ext.value.ival != 12 {
-		t.Fatalf("extract(MONTH) = %+v, want 12", ext.value)
+	if !ext.Value.IsInt || ext.Value.IVal != 12 {
+		t.Fatalf("extract(MONTH) = %+v, want 12", ext.Value)
 	}
 }
 
@@ -132,17 +138,18 @@ func BenchmarkLane31JJSONExtractPathWideArray(b *testing.B) {
 	sb.WriteByte(']')
 	raw := []byte(sb.String())
 	var r statementScalar
-	r.values = []statementScalarValue{
-		{value: scalar{kind: kindContainer, raw: raw}, cell: Cell{raw: raw}, direct: true},
-		{value: scalar{kind: kindString, sval: "2"}},
+	r.ensureState()
+	r.state.Values = []statementScalarValue{
+		{Value: sqlscalar.Scalar{Kind: kindContainer, Raw: raw}, Cell: qcell.RawCell(qcell.KindContainer, raw), Direct: true},
+		{Value: sqlscalar.Scalar{Kind: kindString, SVal: "2"}},
 	}
-	args := []int32{0, 1}
+	node := statementScalarNode{Kind: statementScalarFunc, FuncName: "json_extract_path_text", FuncArgs: []int32{0, 1}}
 	arena := make([]byte, 0, 256)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		arena = arena[:0]
-		if _, err := r.evalJSONFunc("json_extract_path_text", args, 2, &arena, nil, nil, nil); err != nil {
+		if _, err := r.evalFunc(&node, &arena, nil, nil, nil); err != nil {
 			b.Fatal(err)
 		}
 	}

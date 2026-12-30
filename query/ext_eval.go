@@ -9,6 +9,7 @@ import (
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb-ext/extops"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -226,7 +227,7 @@ func (r *statementScalar) callExtScalarDef(
 
 func (r *statementScalar) anyArgNull(argIdx []int32) bool {
 	for _, idx := range argIdx {
-		if r.values[idx].isNull() {
+		if r.state.Values[idx].Value.Kind == kindNull {
 			return true
 		}
 	}
@@ -273,21 +274,21 @@ func (r *statementScalar) evalExtOrCustomFunc(
 		if r.anyArgNull(argIdx) {
 			return nullScalarValue(), nil
 		}
-		srcArg := scalarValueToExtArg(r.values[argIdx[len(argIdx)-1]])
+		srcArg := scalarValueToExtArg(r.state.Values[argIdx[len(argIdx)-1]])
 		start := len(*arena)
 		*arena = ext.AppendUnaccent(*arena, srcArg.Bytes)
 		return arenaStringValue(arena, start), nil
 	}
 	if isPGCoreExtFallback(name) {
 		if name == "to_char" && len(argIdx) == 2 {
-			first, second := r.values[argIdx[0]], r.values[argIdx[1]]
-			if first.isNull() || second.isNull() {
+			first, second := r.state.Values[argIdx[0]], r.state.Values[argIdx[1]]
+			if first.Value.Kind == kindNull || second.Value.Kind == kindNull {
 				return nullScalarValue(), nil
 			}
-			if first.value.kind == kindNumber && second.value.kind == kindString {
+			if first.Value.Kind == kindNumber && second.Value.Kind == kindString {
 				start := len(*arena)
 				var err error
-				if *arena, err = appendPGToCharNumber(*arena, first, second.value.sval); err != nil {
+				if *arena, err = appendPGToCharNumber(*arena, first, second.Value.SVal); err != nil {
 					return statementScalarValue{}, err
 				}
 				return arenaStringValue(arena, start), nil
@@ -437,7 +438,7 @@ func (r *statementScalar) evalVectorBinaryOp(
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return nullScalarValue(), nil
 		}
-		return statementScalarValue{value: arenaFloatScalar(arena, f)}, nil
+		return statementScalarValue{Value: arenaFloatScalar(arena, f)}, nil
 	}
 	return decodeExtResult(out, kind, isNull, arena)
 }
@@ -455,56 +456,56 @@ func (r *statementScalar) buildExtArgs(argIdx []int32) []ext.Arg {
 		dst = st.argsSlice[:argc]
 	}
 	for i, idx := range argIdx {
-		dst[i] = scalarValueToExtArg(r.values[idx])
+		dst[i] = scalarValueToExtArg(r.state.Values[idx])
 	}
 	return dst
 }
 
 func scalarValueToExtArg(v statementScalarValue) ext.Arg {
-	if v.isNull() {
+	if v.Value.Kind == kindNull {
 		return ext.NullArg()
 	}
-	if v.direct || v.exact {
-		switch v.cell.kind {
+	if v.Direct || v.Exact {
+		switch fromQCell(v.Cell).kind {
 		case TypeNull:
 			return ext.NullArg()
 		case TypeBool:
-			return ext.BoolArg(v.cell.flag&cellTrue != 0)
+			return ext.BoolArg(fromQCell(v.Cell).flag&cellTrue != 0)
 		case TypeString:
-			return ext.TextArg(byteview.Bytes(v.cell.text))
+			return ext.TextArg(byteview.Bytes(v.Cell.Text))
 		case TypeNumber:
-			if n, ok := v.cell.Int64(); ok {
+			if n, ok := v.Cell.Int64(); ok {
 				return ext.Int64Arg(n)
 			}
-			if len(v.cell.raw) > 0 {
-				if f, err := strconv.ParseFloat(byteview.String(v.cell.raw), 64); err == nil {
+			if len(v.Cell.Raw) > 0 {
+				if f, err := strconv.ParseFloat(byteview.String(v.Cell.Raw), 64); err == nil {
 					return ext.Float64Arg(f)
 				}
 			}
 			var buf [64]byte
-			raw := v.cell.AppendJSON(buf[:0])
+			raw := v.Cell.AppendJSON(buf[:0])
 			if f, err := strconv.ParseFloat(byteview.String(raw), 64); err == nil {
 				return ext.Float64Arg(f)
 			}
 			return ext.NullArg()
 		case TypeJSON:
 			// Raw JSON arrays like [0.1, 0.2, 0.3] parse directly in ext/vector.go!
-			return ext.TextArg(v.cell.raw)
+			return ext.TextArg(v.Cell.Raw)
 		default:
 			return ext.NullArg()
 		}
 	}
-	switch v.value.kind {
+	switch v.Value.Kind {
 	case kindNull:
 		return ext.NullArg()
 	case kindBool:
-		return ext.BoolArg(v.value.bval)
+		return ext.BoolArg(v.Value.BVal)
 	case kindNumber:
-		if v.value.isInt {
-			return ext.Int64Arg(v.value.ival)
+		if v.Value.IsInt {
+			return ext.Int64Arg(v.Value.IVal)
 		}
-		if len(v.value.num) > 0 {
-			s := byteview.String(v.value.num)
+		if len(v.Value.Num) > 0 {
+			s := byteview.String(v.Value.Num)
 			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
 				return ext.Int64Arg(n)
 			}
@@ -514,10 +515,10 @@ func scalarValueToExtArg(v statementScalarValue) ext.Arg {
 		}
 		return ext.NullArg()
 	case kindString:
-		return ext.TextArg(byteview.Bytes(v.value.sval))
+		return ext.TextArg(byteview.Bytes(v.Value.SVal))
 	default:
-		if len(v.value.raw) > 0 {
-			return ext.TextArg(v.value.raw)
+		if len(v.Value.Raw) > 0 {
+			return ext.TextArg(v.Value.Raw)
 		}
 		return ext.NullArg()
 	}
@@ -621,7 +622,7 @@ func (r *statementScalar) tryFastVectorBinaryNeg(
 	if math.IsNaN(d) || math.IsInf(d, 0) {
 		return nullScalarValue(), true
 	}
-	return statementScalarValue{value: arenaFloatScalar(arena, d)}, true
+	return statementScalarValue{Value: arenaFloatScalar(arena, d)}, true
 }
 
 const extHexDigits = "0123456789abcdef"
@@ -637,15 +638,15 @@ func decodeExtResult(
 	}
 	switch kind {
 	case ext.KindBool:
-		return statementScalarValue{value: scalar{kind: kindBool, bval: ext.DecodeBool(payload)}}, nil
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: ext.DecodeBool(payload)}}, nil
 	case ext.KindInt64:
-		return statementScalarValue{value: arenaIntScalar(arena, ext.DecodeInt64(payload))}, nil
+		return statementScalarValue{Value: arenaIntScalar(arena, ext.DecodeInt64(payload))}, nil
 	case ext.KindFloat64:
 		f := ext.DecodeFloat64(payload)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return nullScalarValue(), nil
 		}
-		return statementScalarValue{value: arenaFloatScalar(arena, f)}, nil
+		return statementScalarValue{Value: arenaFloatScalar(arena, f)}, nil
 	case ext.KindText, ext.KindUUID:
 		start := len(*arena)
 		*arena = append(*arena, payload...)

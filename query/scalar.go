@@ -1,47 +1,24 @@
 package query
 
 import (
-	"bytes"
 	"strconv"
 
-	"github.com/thesyncim/vibedb-ext/filterterm"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// The scalar value model and the total order the executor compares, groups,
-// and sorts by. Every WHERE comparison, GROUP BY key, and ORDER BY key funnels
-// through one classification (classifyRaw / classifyLiteral) and one total
-// order (compareScalar), so the three operations can never disagree about
-// which values are equal — a property the exhaustive differential leans on
-// when it checks that GROUP BY's partition matches the reference's.
-//
-// Numbers are compared by exact decimal value, never by rounding through
-// float64: 1, 1.0, and 1e0 are one value, and two integers that differ past
-// float64's 53-bit mantissa (9007199254740992 and 9007199254740993) are two.
-// This mirrors the exact-decimal contract the core's containment kernel
-// (number_equal.go) applies to `@>`; that kernel is package-private, so the
-// query package reproduces the minimum decomposition it needs to *order* as
-// well as compare, and the differential cross-checks it against math/big.
-
-// scalarKind is a value's place in the query's total order over JSON values.
-// The constant order is the cross-type order used when a comparison, group, or
-// sort mixes kinds: null sorts first, then bools, numbers, strings, and
-// finally containers.
-type scalarKind uint8
+// scalarKind is a value's place in the query's total order over JSON values:
+// null < bool < number < string < container.
+type scalarKind = sqlscalar.ScalarKind
 
 const (
-	// kindNull is JSON null or an absent path. The two are one value: "the
-	// value at an absent path is null" is the query's defining rule.
-	kindNull scalarKind = iota
-	kindBool
-	kindNumber
-	kindString
-	// kindContainer is a JSON array or object. Containers are not compared by
-	// structure here; they sort and group by exact source bytes, a defined —
-	// if not semantic — total order sufficient for a basic surface.
-	kindContainer
+	kindNull      = sqlscalar.KindNull
+	kindBool      = sqlscalar.KindBool
+	kindNumber    = sqlscalar.KindNumber
+	kindString    = sqlscalar.KindString
+	kindContainer = sqlscalar.KindContainer
 )
 
 // A scalar is one classified JSON value: a WHERE literal, or the value a path
@@ -49,17 +26,13 @@ const (
 // document arena for a cell, the compiled literal for a literal) and stays
 // valid for the extraction pass that produced it.
 type scalar struct {
-	kind scalarKind
-	bval bool // kindBool
-
-	// num holds a number's exact source spelling; isInt/ival cache the plain
-	// integer fast path so the common comparison never decomposes digits.
+	kind  scalarKind
+	bval  bool // kindBool
 	num   []byte
 	isInt bool
 	ival  int64
-
-	sval string // kindString: decoded content (escapes resolved)
-	raw  []byte // original JSON bytes, for projection passthrough and containers
+	sval  string // kindString: decoded content (escapes resolved)
+	raw   []byte // original JSON bytes, for projection passthrough and containers
 }
 
 // classifyRawInto classifies one extracted cell using caller-owned scratch.
@@ -93,17 +66,13 @@ func classifyRawInto(r vibejson.RawValue, scratch *[]byte) scalar {
 			*scratch = decoded
 			return scalar{kind: kindString, sval: byteview.String(decoded[mark:]), raw: b}
 		}
-		// Stored documents are validated, so this is defensive only. Preserve
-		// a total classification without retaining a transient error.
 		return scalar{kind: kindString, sval: byteview.String(b), raw: b}
 	default:
 		return scalar{kind: kindContainer, raw: b}
 	}
 }
 
-// classifyLiteral builds the scalar for a typed WHERE literal. A numeric
-// literal carries a canonical spelling so it compares exactly against document
-// numbers of any spelling.
+// classifyLiteral builds the scalar for a typed WHERE literal.
 func classifyLiteral(l literal) scalar {
 	switch l.kind {
 	case kindBool:
@@ -120,68 +89,9 @@ func classifyLiteral(l literal) scalar {
 }
 
 // compareScalar returns the sign of a - b under the query's total order over
-// JSON values: null < bool < number < string < container across kinds, and
-// within a kind by value — bools false < true, numbers by exact decimal value,
-// strings by decoded byte content, containers by exact source bytes. It is a
-// genuine total order (reflexive, antisymmetric, transitive), which is what
-// lets GROUP BY key by "compareScalar == 0" and ORDER BY sort stably.
+// JSON values, delegating to github.com/thesyncim/vibedb-ext/sqlscalar.
 func compareScalar(a, b scalar) int {
-	if a.kind != b.kind {
-		if a.kind < b.kind {
-			return -1
-		}
-		return 1
-	}
-	switch a.kind {
-	case kindNull:
-		return 0
-	case kindBool:
-		switch {
-		case a.bval == b.bval:
-			return 0
-		case !a.bval:
-			return -1
-		default:
-			return 1
-		}
-	case kindNumber:
-		if a.isInt && b.isInt {
-			switch {
-			case a.ival < b.ival:
-				return -1
-			case a.ival > b.ival:
-				return 1
-			default:
-				return 0
-			}
-		}
-		// Native compact integer streams deliberately omit a JSON spelling.
-		// Keep the common int/int path above, but compare a missing spelling to
-		// an exact decimal without forcing every native value through a format
-		// and parse round trip. The bounded stack spelling is used only for the
-		// mixed representation case; ordinary classified integers retain their
-		// existing decimal-byte path.
-		if a.isInt && len(a.num) == 0 {
-			var raw [20]byte
-			return filterterm.CompareValidatedJSONNumbers(strconv.AppendInt(raw[:0], a.ival, 10), b.num)
-		}
-		if b.isInt && len(b.num) == 0 {
-			var raw [20]byte
-			return -filterterm.CompareValidatedJSONNumbers(strconv.AppendInt(raw[:0], b.ival, 10), a.num)
-		}
-		return filterterm.CompareValidatedJSONNumbers(a.num, b.num)
-	case kindString:
-		switch {
-		case a.sval < b.sval:
-			return -1
-		case a.sval > b.sval:
-			return 1
-		default:
-			return 0
-		}
-	default:
-		return bytes.Compare(a.raw, b.raw)
-	}
+	return sqlscalar.CompareScalar(toSScalar(a), toSScalar(b))
 }
 
 // float64OfNumber returns a number cell's float64 value for aggregation, and

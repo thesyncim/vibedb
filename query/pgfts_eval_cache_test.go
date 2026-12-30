@@ -9,7 +9,8 @@ import (
 
 func TestPGFTSFuncCacheParityAndZeroAllocs(t *testing.T) {
 	var r statementScalar
-	r.values = make([]statementScalarValue, 4)
+	r.ensureState()
+	r.state.Values = make([]statementScalarValue, 4)
 	var arena []byte
 
 	// Helper to evaluate a 1- or 2-arg PG FTS query builder function.
@@ -17,14 +18,14 @@ func TestPGFTSFuncCacheParityAndZeroAllocs(t *testing.T) {
 		arena = arena[:0]
 		argIdx := make([]int32, len(args))
 		for i, a := range args {
-			r.values[i] = statementScalarValue{value: scalar{kind: kindString, sval: a}}
+			r.state.Values[i] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: a})}
 			argIdx[i] = int32(i)
 		}
 		v, err := r.evalPGFTSFunc(name, argIdx, &arena)
 		if err != nil {
 			return "", err
 		}
-		return v.value.sval, nil
+		return v.Value.SVal, nil
 	}
 
 	// 1. Verify miss + hit return identical output and keep sc.tsq valid.
@@ -108,16 +109,16 @@ func TestPGFTSFuncCacheParityAndZeroAllocs(t *testing.T) {
 	pgfts.ToTSVectorBytesInto(&tsv, pgfts.ConfigEnglish, []byte("the consensus and raft of systems"))
 	tsvFormatted := string(pgfts.FormatTSVectorAppend(nil, &tsv))
 	if m, err := r.evalTSMatch(
-		statementScalarValue{value: scalar{kind: kindString, sval: tsvFormatted}},
-		statementScalarValue{value: scalar{kind: kindString, sval: emptyOut}},
-	); err != nil || m.value.bval {
+		statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: tsvFormatted})},
+		statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: emptyOut})},
+	); err != nil || m.Value.BVal {
 		t.Fatalf("empty query match: %+v err=%v", m, err)
 	}
 
 	// 5. Warm zero-alloc gate for hoisted evalPGFTSFunc + evalTSMatch.
-	r.values[0] = statementScalarValue{value: scalar{kind: kindString, sval: "english"}}
-	r.values[1] = statementScalarValue{value: scalar{kind: kindString, sval: "consensus & raft"}}
-	r.values[2] = statementScalarValue{value: scalar{kind: kindString, sval: tsvFormatted}}
+	r.state.Values[0] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: "english"})}
+	r.state.Values[1] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: "consensus & raft"})}
+	r.state.Values[2] = statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: tsvFormatted})}
 	argIdx := []int32{0, 1}
 	run := func() {
 		arena = arena[:0]
@@ -125,8 +126,8 @@ func TestPGFTSFuncCacheParityAndZeroAllocs(t *testing.T) {
 		if qErr != nil {
 			t.Fatalf("evalPGFTSFunc: %v", qErr)
 		}
-		mVal, mErr := r.evalTSMatch(r.values[2], qVal)
-		if mErr != nil || !mVal.value.bval {
+		mVal, mErr := r.evalTSMatch(r.state.Values[2], qVal)
+		if mErr != nil || !mVal.Value.BVal {
 			t.Fatalf("evalTSMatch: %+v err=%v", mVal, mErr)
 		}
 	}

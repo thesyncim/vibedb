@@ -67,11 +67,11 @@ func (s *Statement) decideTinTopK(p *plan, r *statementScalar, match *compiledPr
 	// Scalar-stage WHERE predicates (e.g. LENGTH(body) > 10 or SCORE() < 1.5)
 	// drop rows after the scan, so scan-level Top-K must not truncate ahead of
 	// them.
-	if r.predicateNodes > 0 || len(r.predRoots) > 0 {
+	if r.predicateNodes > 0 || len(r.state.PredRoots) > 0 {
 		return tinTopKSpec{}
 	}
 	o := &r.ordered.order[0]
-	if o.root < 0 || int(o.root) >= len(r.nodes) || r.nodes[o.root].kind != statementScalarScore {
+	if o.root < 0 || int(o.root) >= len(r.state.Nodes) || r.state.Nodes[o.root].Kind != statementScalarScore {
 		return tinTopKSpec{}
 	}
 	// Without a LIMIT the sort still needs every row's key, so there is no

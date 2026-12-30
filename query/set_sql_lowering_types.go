@@ -531,7 +531,7 @@ func validateUnknownStringBooleanCast(expr *sqlast.ScalarExpr, target OutputRepr
 	if target != OutputSQLBool {
 		return nil
 	}
-	_, err := castScalarBoolean(expr.Value.Pos, statementScalarValue{value: scalar{kind: kindString, sval: expr.Value.Text}})
+	_, err := castScalarBoolean(expr.Value.Pos, statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: expr.Value.Text})})
 	return err
 }
 

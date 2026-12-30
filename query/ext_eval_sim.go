@@ -19,13 +19,13 @@ func (r *statementScalar) evalTrgmSimilarityOp(left, right statementScalarValue)
 		threshold = st.trgmThreshold
 	}
 	st.trgmOps.SetThreshold(threshold)
-	return statementScalarValue{value: scalar{kind: kindBool, bval: st.trgmOps.Matches(left.value.sval, right.value.sval)}}, nil
+	return statementScalarValue{Value: toSScalar(scalar{kind: kindBool, bval: st.trgmOps.Matches(left.Value.SVal, right.Value.SVal)})}, nil
 }
 
 func (r *statementScalar) evalTrgmDistanceOp(aBytes, bBytes []byte, arena *[]byte) (statementScalarValue, error) {
 	st := r.ensureExtState()
 	dist := st.trgmOps.Distance(aBytes, bBytes)
-	return statementScalarValue{value: arenaFloatScalar(arena, dist)}, nil
+	return statementScalarValue{Value: arenaFloatScalar(arena, dist)}, nil
 }
 
 // evalSparseVectorBinaryOp evaluates pgvector sparsevec infix operators
@@ -54,5 +54,5 @@ func (r *statementScalar) evalSparseVectorBinaryOp(
 	if !valid {
 		return nullScalarValue(), nil
 	}
-	return statementScalarValue{value: arenaFloatScalar(arena, f)}, nil
+	return statementScalarValue{Value: arenaFloatScalar(arena, f)}, nil
 }

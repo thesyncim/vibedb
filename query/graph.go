@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb-ext/graphfn"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibegraph/graphwalk"
 )
 
@@ -19,25 +20,25 @@ func (s *Statement) ReferencesGraph(match func(string) bool) bool {
 	if r == nil || r.extState == nil {
 		return false
 	}
-	for i := range r.nodes {
-		n := &r.nodes[i]
-		if n.kind != statementScalarFunc {
+	for i := range r.state.Nodes {
+		n := &r.state.Nodes[i]
+		if n.Kind != statementScalarFunc {
 			continue
 		}
-		switch n.funcName {
+		switch n.FuncName {
 		case "graph_cost", "graph_edges", "graph_path":
 		case "graph_node_count":
-			if len(n.funcArgs) != 1 {
+			if len(n.FuncArgs) != 1 {
 				continue
 			}
 		case "graph_distance", "graph_reachable":
-			if len(n.funcArgs) != 3 {
+			if len(n.FuncArgs) != 3 {
 				continue
 			}
 		default:
 			continue
 		}
-		if match(r.nodes[n.funcArgs[0]].operand.Text) {
+		if match(r.state.Nodes[n.FuncArgs[0]].Operand.Text) {
 			return true
 		}
 	}
@@ -126,7 +127,7 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 	named := len(args) == want+1
 	if named {
 		var err error
-		graphName, err = requireStringArg(name, r.values[args[0]])
+		graphName, err = requireStringArg(name, r.state.Values[args[0]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -142,12 +143,12 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 			return statementScalarValue{}, err
 		}
 		v := arenaIntScalar(arena, int64(count))
-		return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
+		return statementScalarValue{Value: v, Cell: sqlscalar.CellFromScalar(v), Exact: true}, nil
 	}
 	var ids [2]uint32
 	for i, j := range args[:2] {
-		v := r.values[j]
-		if v.isNull() {
+		v := r.state.Values[j]
+		if v.Value.Kind == kindNull {
 			return nullScalarValue(), nil
 		}
 		n, err := requireInt64Arg(name, v)
@@ -171,13 +172,13 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 		q := graphfn.Route{Edges: r.extState.graphEdges, Src: ids[0], Dst: ids[1]}
 		opts := args[2:]
 		if len(opts)%2 != 0 {
-			q.Weight = r.nodes[opts[0]].operand.Text
+			q.Weight = r.state.Nodes[opts[0]].Operand.Text
 			opts = opts[1:]
 		}
 		if len(opts) == 2 {
-			q.Filter = r.nodes[opts[0]].operand.Text
-			v := r.values[opts[1]]
-			if v.isNull() {
+			q.Filter = r.state.Nodes[opts[0]].Operand.Text
+			v := r.state.Values[opts[1]]
+			if v.Value.Kind == kindNull {
 				return nullScalarValue(), nil
 			}
 			value, err := requireStringArg(name, v)
@@ -199,7 +200,7 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 		}
 		if name == "graph_cost" {
 			v := arenaIntScalar(arena, cost)
-			return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
+			return statementScalarValue{Value: v, Cell: sqlscalar.CellFromScalar(v), Exact: true}, nil
 		}
 		*arena = out
 		return arenaJSONValue(arena, start), nil
@@ -209,11 +210,11 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 		return statementScalarValue{}, err
 	}
 	if name == "graph_reachable" {
-		return statementScalarValue{value: scalar{kind: kindBool, bval: ok}}, nil
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: ok}}, nil
 	}
 	if !ok {
 		return nullScalarValue(), nil
 	}
 	v := arenaIntScalar(arena, int64(d))
-	return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
+	return statementScalarValue{Value: v, Cell: sqlscalar.CellFromScalar(v), Exact: true}, nil
 }

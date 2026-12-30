@@ -8,12 +8,13 @@ import (
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
 	"github.com/thesyncim/vibedb-ext/filterterm"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibedb/store"
 )
 
 func TestSQLScalarNodeProgramObservesCancellation(t *testing.T) {
 	runtime := statementScalar{
-		nodes: []statementScalarNode{{kind: statementScalarNull}},
+		state: &sqlscalar.State{Nodes: []statementScalarNode{{Kind: statementScalarNull}}},
 	}
 	var cancel CancelFlag
 	cancel.Cancel()
@@ -94,7 +95,7 @@ func TestSQLScalarStatementTypeErrorPositionNoPartialAndRecovery(t *testing.T) {
 	if !errors.As(err, &typed) || !errors.Is(err, ErrScalarType) || typed.Position() != 9 {
 		t.Fatalf("type error = %T %v", err, err)
 	}
-	if got, want := err.Error(), "query: scalar concatenation at byte 9 does not accept number and string: query: scalar expression type mismatch"; got != want {
+	if got, want := err.Error(), "sqlscalar: scalar concatenation at byte 9 does not accept number and string: sqlscalar: scalar expression type mismatch"; got != want {
 		t.Fatalf("type error text = %q, want %q", got, want)
 	}
 	if exec.Result.RowCount != 0 {

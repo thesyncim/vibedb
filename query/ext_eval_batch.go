@@ -17,15 +17,15 @@ type batchColPlan struct {
 
 func (r *statementScalar) planBatchCustomCols(customFuncs CustomFuncProvider, plans []batchColPlan) (hasBatch, ok bool) {
 	for outIdx, root := range r.outputs {
-		if root < 0 || int(root) >= len(r.nodes) {
+		if root < 0 || int(root) >= len(r.state.Nodes) {
 			return false, false
 		}
-		node := &r.nodes[root]
-		switch node.kind {
+		node := &r.state.Nodes[root]
+		switch node.Kind {
 		case statementScalarDependency:
-			plans[outIdx] = batchColPlan{depCol: node.dependency}
+			plans[outIdx] = batchColPlan{depCol: node.Dependency}
 		case statementScalarFunc:
-			cf, found := customFuncs.LookupCustomFunc(node.funcName)
+			cf, found := customFuncs.LookupCustomFunc(node.FuncName)
 			if !found {
 				return false, false
 			}
@@ -40,20 +40,20 @@ func (r *statementScalar) planBatchCustomCols(customFuncs CustomFuncProvider, pl
 			} else if bk != "i64" && bk != "f64" && bk != "f32" && bk != "bytes" {
 				return false, false
 			}
-			if len(node.funcArgs) != needArgs {
+			if len(node.FuncArgs) != needArgs {
 				return false, false
 			}
-			argA := &r.nodes[node.funcArgs[0]]
-			if argA.kind != statementScalarDependency {
+			argA := &r.state.Nodes[node.FuncArgs[0]]
+			if argA.Kind != statementScalarDependency {
 				return false, false
 			}
-			plan := batchColPlan{isBatch: true, depCol: argA.dependency, batchKind: bk, fn: bf}
+			plan := batchColPlan{isBatch: true, depCol: argA.Dependency, batchKind: bk, fn: bf}
 			if needArgs == 2 {
-				argB := &r.nodes[node.funcArgs[1]]
-				if argB.kind != statementScalarDependency {
+				argB := &r.state.Nodes[node.FuncArgs[1]]
+				if argB.Kind != statementScalarDependency {
 					return false, false
 				}
-				plan.depColB = argB.dependency
+				plan.depColB = argB.Dependency
 			}
 			plans[outIdx] = plan
 			hasBatch = true

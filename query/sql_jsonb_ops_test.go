@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb-ext/qcell"
 )
 
 func testJSONObjValue(raw string) statementScalarValue {
 	b := []byte(raw)
-	return statementScalarValue{value: scalar{kind: kindContainer, raw: b}, cell: Cell{raw: b}, direct: true}
+	return statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: b}), Cell: qcell.RawCell(qcell.KindContainer, b), Direct: true}
 }
 
 func TestJSONBConcatThresholds(t *testing.T) {
@@ -24,8 +26,8 @@ func TestJSONBConcatThresholds(t *testing.T) {
 			t.Fatal(err)
 		}
 		const want = `{"a":1,"b":"much_longer_value","c":3,"d":4}`
-		if string(got.cell.raw) != want {
-			t.Fatalf("got %s, want %s", got.cell.raw, want)
+		if string(got.Cell.Raw) != want {
+			t.Fatalf("got %s, want %s", got.Cell.Raw, want)
 		}
 	})
 
@@ -66,8 +68,8 @@ func TestJSONBConcatThresholds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(got.cell.raw) != wb.String() {
-			t.Fatalf("got %s, want %s", got.cell.raw, wb.String())
+		if string(got.Cell.Raw) != wb.String() {
+			t.Fatalf("got %s, want %s", got.Cell.Raw, wb.String())
 		}
 	})
 }
@@ -87,15 +89,15 @@ func TestJSONBDeleteKeySetThresholds(t *testing.T) {
 	t.Run("single_key", func(t *testing.T) {
 		var arena []byte
 		var charge int64
-		got, err := evalJSONBDelete(0, obj, statementScalarValue{value: scalar{kind: kindString, sval: "k10"}}, &arena, nil, &charge)
+		got, err := evalJSONBDelete(0, obj, statementScalarValue{Value: toSScalar(scalar{kind: kindString, sval: "k10"})}, &arena, nil, &charge)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(got.cell.raw), `"k10":`) {
-			t.Fatalf("expected k10 deleted: %s", got.cell.raw)
+		if strings.Contains(string(got.Cell.Raw), `"k10":`) {
+			t.Fatalf("expected k10 deleted: %s", got.Cell.Raw)
 		}
-		if !strings.Contains(string(got.cell.raw), `"k9":9`) || !strings.Contains(string(got.cell.raw), `"k11":11`) {
-			t.Fatalf("unexpected neighbors missing: %s", got.cell.raw)
+		if !strings.Contains(string(got.Cell.Raw), `"k9":9`) || !strings.Contains(string(got.Cell.Raw), `"k11":11`) {
+			t.Fatalf("unexpected neighbors missing: %s", got.Cell.Raw)
 		}
 	})
 
@@ -107,13 +109,13 @@ func TestJSONBDeleteKeySetThresholds(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, dropped := range []string{`"k1":`, `"k3":`, `"k18":`} {
-			if strings.Contains(string(got.cell.raw), dropped) {
-				t.Fatalf("expected %s deleted: %s", dropped, got.cell.raw)
+			if strings.Contains(string(got.Cell.Raw), dropped) {
+				t.Fatalf("expected %s deleted: %s", dropped, got.Cell.Raw)
 			}
 		}
 		for _, kept := range []string{`"k0":0`, `"k2":2`, `"k19":19`} {
-			if !strings.Contains(string(got.cell.raw), kept) {
-				t.Fatalf("expected %s kept: %s", kept, got.cell.raw)
+			if !strings.Contains(string(got.Cell.Raw), kept) {
+				t.Fatalf("expected %s kept: %s", kept, got.Cell.Raw)
 			}
 		}
 	})
@@ -148,8 +150,8 @@ func TestJSONBDeleteKeySetThresholds(t *testing.T) {
 			fmt.Fprintf(&wantB, `"k%d":%d`, i, i)
 		}
 		wantB.WriteByte('}')
-		if string(got.cell.raw) != wantB.String() {
-			t.Fatalf("got %s, want %s", got.cell.raw, wantB.String())
+		if string(got.Cell.Raw) != wantB.String() {
+			t.Fatalf("got %s, want %s", got.Cell.Raw, wantB.String())
 		}
 	})
 
@@ -163,8 +165,8 @@ func TestJSONBDeleteKeySetThresholds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(got.cell.raw) != `{"keep":2}` {
-			t.Fatalf("got %s, want {\"keep\":2}", got.cell.raw)
+		if string(got.Cell.Raw) != `{"keep":2}` {
+			t.Fatalf("got %s, want {\"keep\":2}", got.Cell.Raw)
 		}
 	})
 
@@ -176,8 +178,8 @@ func TestJSONBDeleteKeySetThresholds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(got.cell.raw) != `["a","b","c","d","e","f","g","h","i","j"]` {
-			t.Fatalf("empty delete altered array: %s", got.cell.raw)
+		if string(got.Cell.Raw) != `["a","b","c","d","e","f","g","h","i","j"]` {
+			t.Fatalf("empty delete altered array: %s", got.Cell.Raw)
 		}
 		arena = arena[:0]
 		charge = 0
@@ -185,8 +187,8 @@ func TestJSONBDeleteKeySetThresholds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(got.cell.raw) != `["j"]` {
-			t.Fatalf("got %s, want [\"j\"]", got.cell.raw)
+		if string(got.Cell.Raw) != `["j"]` {
+			t.Fatalf("got %s, want [\"j\"]", got.Cell.Raw)
 		}
 	})
 }

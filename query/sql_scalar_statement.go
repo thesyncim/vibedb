@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/thesyncim/vibedb-ext/qcell"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibetin/tin"
 )
 
@@ -16,8 +18,6 @@ var (
 	scalarCellBytes       = int64(reflect.TypeFor[Cell]().Size())
 	scalarStmtValueBytes  = int64(reflect.TypeFor[statementScalarValue]().Size())
 )
-
-var ErrScalarType = errors.New("query: scalar expression type mismatch")
 
 var ErrScalarResultShape = errors.New("query: malformed scalar dependency result")
 
@@ -38,122 +38,10 @@ func (e *ScalarResultShapeError) Error() string {
 }
 func (e *ScalarResultShapeError) Unwrap() error { return ErrScalarResultShape }
 
-// ScalarTypeError is a positioned runtime type failure. JSON containers never
-// participate in SQL arithmetic implicitly, and concatenation accepts decoded
-// strings only; callers can therefore distinguish bad data from bad syntax.
-type ScalarTypeError struct {
-	Pos       int
-	Operation string
-	Left      ValueType
-	Right     ValueType
-}
-
-func (e *ScalarTypeError) Error() string {
-	if e.Right == TypeAny {
-		return fmt.Sprintf("query: scalar %s at byte %d does not accept %s: %v",
-			e.Operation, e.Pos, scalarValueTypeName(e.Left), ErrScalarType)
-	}
-	return fmt.Sprintf("query: scalar %s at byte %d does not accept %s and %s: %v",
-		e.Operation, e.Pos, scalarValueTypeName(e.Left), scalarValueTypeName(e.Right), ErrScalarType)
-}
-func (e *ScalarTypeError) Unwrap() error { return ErrScalarType }
-func (e *ScalarTypeError) Position() int { return e.Pos }
-
-type statementScalarNodeKind uint8
-
-const (
-	statementScalarDependency statementScalarNodeKind = iota
-	statementScalarLiteral
-	statementScalarNull
-	statementScalarUnary
-	statementScalarBinary
-	statementScalarCast
-	statementScalarCaseNode
-	statementScalarConditionalNode
-	statementScalarBooleanNode
-	// statementScalarScore is SQL's SCORE(): the BM25 relevance of the row
-	// against the statement's single ==> query. dependency names the hidden
-	// result column carrying the match path's text; the slot lives once on
-	// the program (scoreSlot), since SCORE() binds exactly one ==> node.
-	// Appended last so existing node numbering never shifts.
-	statementScalarScore
-	statementScalarFunc
-	statementScalarPredicateNode
-	statementScalarSubqueryNode
-)
-
-type statementScalarNode struct {
-	kind              statementScalarNodeKind
-	op                sqlast.ScalarOp
-	cast              sqlast.ScalarCastTarget
-	left              int32
-	right             int32
-	dependency        int32
-	caseIndex         int32
-	conditionalIndex  int32
-	skip              int32
-	operand           sqlast.Operand
-	pos               int
-	bound             scalar
-	known             bool
-	representation    OutputRepresentation
-	funcName          string
-	funcArgs          []int32
-	compiledRegex     *compiledPGRegexp
-	boundRegex        *compiledPGRegexp
-	arrayParam        bool
-	boundArray        []scalar
-	boundArrayHasNull bool
-	boundArrayIsNull  bool
-	isJSON            bool
-	isJSONB           bool
-	isQChar           bool
-	isOID             bool
-	isName            bool
-	isInterval        bool
-	isTimestamp       bool
-	timestampKind     sqlast.TimestampTypeKind
-	typeMod           int32
-	subqueryIndex     int32
-	// sqlType is the node's static SQL type, resolved at compile time from
-	// literal spellings, cast targets, catalog-bound path types, and
-	// PostgreSQL's operator result rules. Arithmetic semantics follow it,
-	// never the runtime value: an integer-typed / truncates and an
-	// integer-typed result is range checked against its width.
-	sqlType  sqlast.SQLType
-	jsonStep bool
-}
-
 type statementScalarDependencySpec struct {
 	path *sqlast.PathExpr
 	agg  sqlast.AggKind
 	spec string
-}
-
-type statementScalarPredicate struct {
-	kind        sqlast.ExprKind
-	op          sqlast.CmpOp
-	sem         semanticOrder
-	left        int32
-	right       int32
-	kids        []int32
-	negated     bool
-	pathCompare bool
-	insensitive bool
-	pos         int
-	start       int32
-	end         int32
-	leftDom     scalarCaseDomain
-	rightDom    scalarCaseDomain
-}
-
-type statementScalarValue struct {
-	value  scalar
-	cell   Cell
-	direct bool
-	// exact retains a newly parsed JSON cast's authored representation. Unlike
-	// direct, its cell borrows evalArena and must be copied at publication.
-	exact bool
 }
 
 type statementScalarOrder struct {
@@ -203,64 +91,45 @@ type scalarOrderEntry struct {
 // program and its single-consumer warmed storage; ordinary Statements retain
 // only the pre-existing nil nested pointer and never execute this code.
 type statementScalar struct {
+	state          *sqlscalar.State
 	deps           []statementScalarDependencySpec
 	semanticDeps   []statementScalarDependencySpec
-	nodes          []statementScalarNode
-	predicates     []statementScalarPredicate
-	predRoots      []int32
-	cases          []statementScalarCase
-	caseArms       []statementScalarCaseArm
 	conditionals   []statementScalarConditional
 	predicateNodes int
 	outputs        []int32
 	types          []ValueType
 	ordered        *statementScalarOrdered
 
-	values             []statementScalarValue
-	outputValues       []statementScalarValue
-	evalArena          []byte
 	resultArena        byteSlabArena
-	decimal            sqlScalarDecimal
 	cardinality        bool
 	groupedCardinality bool
 	hasAggregate       bool
 	hasExtOrCustom     bool
-	replay             bool // [ExecOptions.Replay] of the current execution
+	hasTSMatch         bool
+	hasConditional     bool
+	hasPredNode        bool
 	// scoreSlot is the ==> slot every SCORE() node evaluates against, or -1
-	// when the statement uses no SCORE(). The query package's post-compile
-	// score pass sets it once SCORE()'s exactly-one-==> rule is proven;
-	// like the plan, it names where per-execution values live but never
-	// holds them, so the prepared program stays shareable.
-	scoreSlot int
-	// scoreQuery and scoreStats are the execution's bound ==> query and its
-	// BM25 statistics, borrowed read-only from the executing Workspace for
-	// the synchronous execution (the same aliasing discipline as
-	// evalScratch.matchQueries: no appends happen between bindScore and the
-	// last row, so the backing array cannot move). scoreScratch is this
-	// execution's serial transient scratch, reused across rows so warm
-	// scoring allocates nothing.
+	// when the statement uses no SCORE().
+	scoreSlot    int
 	scoreQuery   *tin.Query
 	scoreStats   *tin.ScoreStats
 	scoreScratch tin.TextScratch
-	// tinTopKPlan is the plan an index-driven top-K restriction was
-	// decided for, or nil. executeOrdered skips key evaluation and the
-	// sort only when the executing Workspace names this same plan,
-	// so a restriction can never skip work for a foreign plan.
-	tinTopKPlan *plan
-	// sequences and catalogFuncs are borrowed from ExecOptions for the duration
-	// of execute and cleared on return.
-	sequences    SequenceProvider
-	catalogFuncs CatalogFuncProvider
-	// clock is the execution's resolved [Clock], set for the synchronous
-	// execution like sequences and catalogFuncs.
-	clock Clock
-	// subqueries is allocated lazily at prepare time only for statements that
-	// contain scalar subqueries, keeping ordinary statementScalar footprints
-	// compact and avoiding per-execution context zeroing when unused.
-	subqueries *statementScalarSubqueries
-	// extState is allocated lazily only for statements invoking ext/ built-ins,
-	// runtime WASM UDFs, graph reads or vector distance operators.
-	extState *extEvalState
+	tinTopKPlan  *plan
+	subqueries   *statementScalarSubqueries
+	extState     *extEvalState
+
+	// Transient execution-scoped bridges for sqlscalar.Host callbacks.
+	depSrc       resultDepSource
+	qAgg         qcell.AggregateBudget
+	qInt         qcell.IntermediateBudget
+	qCancel      qcell.CancelFlag
+	qCharge      int64
+	qEvalCtx     sqlscalar.EvalCtx
+	curResult    *Result
+	curRow       int
+	curAggBudget *aggregateBudget
+	curIntBudget *intermediateBudget
+	curCancel    *CancelFlag
 }
 
 // bindColumnarGroupPostOrder attaches a post-aggregation ORDER BY + LIMIT/OFFSET
@@ -283,7 +152,7 @@ func (s *Statement) bindColumnarGroupPostOrder(p *plan) {
 		s.tree == nil || s.tree.Distinct || s.tree.FetchWithTies() ||
 		r == nil || r.ordered == nil ||
 		r.cardinality || r.groupedCardinality ||
-		r.predicateNodes != 0 || len(r.predRoots) != 0 || r.scoreSlot >= 0 ||
+		r.predicateNodes != 0 || len(r.state.PredRoots) != 0 || r.scoreSlot >= 0 ||
 		r.ordered.having != nil || r.ordered.havingEnd != r.ordered.projectionEnd ||
 		len(r.ordered.order) == 0 {
 		return
@@ -292,23 +161,23 @@ func (s *Statement) bindColumnarGroupPostOrder(p *plan) {
 		return
 	}
 	for i, root := range r.outputs {
-		if root < 0 || int(root) >= len(r.nodes) {
+		if root < 0 || int(root) >= len(r.state.Nodes) {
 			return
 		}
-		n := &r.nodes[root]
-		if n.kind != statementScalarDependency || int(n.dependency) != i {
+		n := &r.state.Nodes[root]
+		if n.Kind != statementScalarDependency || int(n.Dependency) != i {
 			return
 		}
 	}
 	for _, ord := range r.ordered.order {
-		if ord.root < 0 || int(ord.root) >= len(r.nodes) {
+		if ord.root < 0 || int(ord.root) >= len(r.state.Nodes) {
 			return
 		}
-		n := &r.nodes[ord.root]
-		if n.kind != statementScalarDependency {
+		n := &r.state.Nodes[ord.root]
+		if n.Kind != statementScalarDependency {
 			return
 		}
-		colIdx := int(n.dependency)
+		colIdx := int(n.Dependency)
 		if colIdx < 0 || colIdx >= len(p.columns) {
 			return
 		}
@@ -318,7 +187,7 @@ func (s *Statement) bindColumnarGroupPostOrder(p *plan) {
 		postOrder = make([]planGroupPostOrder, 0, len(r.ordered.order))
 	}
 	for _, ord := range r.ordered.order {
-		colIdx := int(r.nodes[ord.root].dependency)
+		colIdx := int(r.state.Nodes[ord.root].Dependency)
 		postOrder = append(postOrder, planGroupPostOrder{
 			colIdx: colIdx,
 			dir:    sqlOrderDirection(ord.desc, ord.nulls),
@@ -447,13 +316,14 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 			"computed scalar WHERE expressions must be staged before grouping")
 	}
 	runtime := new(statementScalar)
+	runtime.state = &sqlscalar.State{Host: runtime}
 	// Slot zero is a bound ==> node, so SCORE()'s slot starts unbound; the
 	// post-compile score pass resolves it or fails the prepare.
 	runtime.scoreSlot = -1
 	if err := runtime.compileWhere(s, s.tree.Where); err != nil {
 		return err
 	}
-	runtime.predicateNodes = len(runtime.nodes)
+	runtime.predicateNodes = len(runtime.state.Nodes)
 	var outputStarts []int32
 	var authoredOutputs []int
 	if postOrder {
@@ -467,7 +337,7 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 	for i := range s.tree.Columns {
 		column := &s.tree.Columns[i]
 		if postOrder {
-			outputStarts = append(outputStarts, int32(len(runtime.nodes)))
+			outputStarts = append(outputStarts, int32(len(runtime.state.Nodes)))
 			authoredOutputs = append(authoredOutputs, len(runtime.outputs))
 		}
 		if column.Scalar == nil && column.Agg == sqlast.AggNone && column.Path != nil &&
@@ -499,16 +369,16 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 		runtime.types = append(runtime.types, runtime.nodeType(root))
 	}
 	if postOrder {
-		runtime.ordered.projectionEnd = len(runtime.nodes)
+		runtime.ordered.projectionEnd = len(runtime.state.Nodes)
 		runtime.ordered.havingEnd = runtime.ordered.projectionEnd
 		if exprHasScalar(s.tree.Having) {
-			runtime.predRoots = append(runtime.predRoots, -1)
+			runtime.state.PredRoots = append(runtime.state.PredRoots, -1)
 			root, err := runtime.compileFilterPredicate(s, s.tree.Having)
 			if err != nil {
 				return err
 			}
-			runtime.predRoots = append(runtime.predRoots, root)
-			runtime.ordered.havingEnd = len(runtime.nodes)
+			runtime.state.PredRoots = append(runtime.state.PredRoots, root)
+			runtime.ordered.havingEnd = len(runtime.state.Nodes)
 		} else if err := runtime.compileHavingDependencies(s, s.tree.Having); err != nil {
 			return err
 		}
@@ -516,13 +386,13 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 			term := &s.tree.OrderBy[i]
 			var start, end, root int32
 			if term.Scalar != nil {
-				start = int32(len(runtime.nodes))
+				start = int32(len(runtime.state.Nodes))
 				var err error
 				root, err = runtime.compileExpr(s, term.Scalar)
 				if err != nil {
 					return err
 				}
-				end = int32(len(runtime.nodes))
+				end = int32(len(runtime.state.Nodes))
 			} else if term.Output != 0 {
 				output := term.Output - 1
 				if output < 0 || output >= len(authoredOutputs) || authoredOutputs[output] >= len(runtime.outputs) {
@@ -537,7 +407,7 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 				if term.Path == nil {
 					return fmt.Errorf("query: malformed scalar ORDER BY path")
 				}
-				start = int32(len(runtime.nodes))
+				start = int32(len(runtime.state.Nodes))
 				var err error
 				root, err = runtime.compileDependency(s, term.Path, sqlast.AggNone, term.Pos)
 				if err != nil {
@@ -559,6 +429,15 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 		runtime.cardinality = true
 	}
 	runtime.groupedCardinality = runtime.cardinality && len(s.tree.GroupBy) != 0
+	for i := range runtime.state.Nodes {
+		switch runtime.state.Nodes[i].Kind {
+		case sqlscalar.NodePredicate, sqlscalar.NodeCase, sqlscalar.NodeScore, sqlscalar.NodeSubquery:
+			runtime.hasPredNode = true
+		}
+		if runtime.hasPredNode {
+			break
+		}
+	}
 	s.ensureNested().scalar = runtime
 	return nil
 }
@@ -593,28 +472,28 @@ func (r *statementScalar) finalizeUnknownScalarOutput(
 	expr *sqlast.ScalarExpr,
 	s *Statement,
 ) {
-	if r == nil || expr == nil || root < 0 || int(root) >= len(r.nodes) {
+	if r == nil || expr == nil || root < 0 || int(root) >= len(r.state.Nodes) {
 		return
 	}
-	node := &r.nodes[root]
+	node := &r.state.Nodes[root]
 	switch expr.Kind {
 	case sqlast.ScalarNull:
-		node.representation = OutputSQLText
+		node.Representation = toScalarRep(OutputSQLText)
 	case sqlast.ScalarLiteral:
 		switch expr.Value.Kind {
 		case sqlast.OperandString:
-			node.representation = OutputSQLText
+			node.Representation = toScalarRep(OutputSQLText)
 		case sqlast.OperandNumber:
 			// PostgreSQL types a numeric constant by its spelling: int4 when
 			// it fits, then int8, else numeric.
-			node.representation = numericRepresentation(sqlast.ScalarType(expr))
+			node.Representation = toScalarRep(numericRepresentation(sqlast.ScalarType(expr)))
 		case sqlast.OperandBool:
-			node.representation = OutputSQLBool
+			node.Representation = toScalarRep(OutputSQLBool)
 		case sqlast.OperandParam:
 			if s != nil {
-				node.representation = parameterTypeOutputRepresentation(
+				node.Representation = toScalarRep(parameterTypeOutputRepresentation(
 					s.ParameterType(expr.Value.Ordinal),
-				)
+				))
 			}
 		}
 	}

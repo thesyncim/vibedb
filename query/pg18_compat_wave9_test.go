@@ -106,10 +106,10 @@ func TestPG18Wave9CastFloatRangeArrayAndSubscript(t *testing.T) {
 
 	// Large 64-bit array subscript must not wrap on 32-bit architectures.
 	var arena []byte
-	arrVal := statementScalarValue{value: scalar{kind: kindContainer, raw: []byte(`["first","second"]`)}}
-	idxVal := statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: (1 << 32) + 1}}
+	arrVal := statementScalarValue{Value: toSScalar(scalar{kind: kindContainer, raw: []byte(`["first","second"]`)})}
+	idxVal := statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, isInt: true, ival: (1 << 32) + 1})}
 	sub, err := evalScalarSubscript(arrVal, idxVal, &arena)
-	if err != nil || !sub.isNull() {
+	if err != nil || sub.Value.Kind != kindNull {
 		t.Fatalf("evalScalarSubscript(large idx) = (%+v, %v), want NULL", sub, err)
 	}
 

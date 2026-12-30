@@ -5,7 +5,9 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/thesyncim/vibedb-ext/qcell"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -88,7 +90,7 @@ func (r *statementScalar) compileScalarSubquery(s *Statement, expr *sqlast.Scala
 				if depErr != nil {
 					return 0, depErr
 				}
-				depIndices[i], bindingPos[i] = r.nodes[nodeIdx].dependency, b.Pos
+				depIndices[i], bindingPos[i] = r.state.Nodes[nodeIdx].Dependency, b.Pos
 			}
 			childOuterParams[i] = outerParamBinding{depth: b.Depth, source: b.Source, segments: b.Segments, argIdx: sub.Params + i}
 		}
@@ -140,11 +142,11 @@ func (r *statementScalar) compileScalarSubquery(s *Statement, expr *sqlast.Scala
 	if len(depIndices) > 0 {
 		entry.slots = make([]scalarSubqueryArgSlot, len(depIndices))
 	}
-	r.nodes = append(r.nodes, statementScalarNode{
-		kind: statementScalarSubqueryNode, left: -1, right: -1,
-		subqueryIndex: subIdx, pos: expr.Pos,
+	r.state.Nodes = append(r.state.Nodes, statementScalarNode{
+		Kind: statementScalarSubqueryNode, Left: -1, Right: -1,
+		SubqueryIndex: subIdx, Pos: expr.Pos,
 	})
-	return int32(len(r.nodes) - 1), nil
+	return int32(len(r.state.Nodes) - 1), nil
 }
 
 func (r *statementScalar) requiresCatalog() bool {
@@ -171,7 +173,7 @@ func (r *statementScalar) resetSubqueryCache() {
 func (r *statementScalar) evalScalarSubqueryNode(
 	node *statementScalarNode, result *Result, row int, arena *[]byte,
 ) (statementScalarValue, error) {
-	sub := &r.subqueries.entries[node.subqueryIndex]
+	sub := &r.subqueries.entries[node.SubqueryIndex]
 	if sub.correlated {
 		return sub.runSingle(&r.subqueries.ctx, result, row, arena)
 	}
@@ -246,10 +248,10 @@ func (sub *statementScalarSubquery) runSingle(
 		return statementScalarValue{}, err
 	}
 	if sub.exists {
-		return statementScalarValue{value: scalar{kind: kindBool, bval: hasFirst}}, nil
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: hasFirst}}, nil
 	}
 	if !hasFirst {
-		return statementScalarValue{value: scalar{kind: kindNull}}, nil
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindNull}}, nil
 	}
 	val := copyScalarSubqueryCell(cursor.Cell(0), arena)
 	hasSecond, err := cursor.NextWithCancel(cancel)
@@ -308,38 +310,38 @@ func copyScalarSubqueryCell(cell Cell, arena *[]byte) statementScalarValue {
 	start := len(*arena)
 	switch cell.Kind() {
 	case TypeNull:
-		return statementScalarValue{value: scalar{kind: kindNull}}
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindNull}}
 	case TypeBool:
 		b, _ := cell.Bool()
-		return statementScalarValue{value: scalar{kind: kindBool, bval: b}}
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: b}}
 	case TypeNumber:
 		if i, ok := cell.Int64(); ok {
 			*arena = strconv.AppendInt(*arena, i, 10)
 			raw := (*arena)[start:len(*arena):len(*arena)]
 			return statementScalarValue{
-				value: scalar{kind: kindNumber, isInt: true, ival: i, num: raw, raw: raw},
-				cell:  Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i), raw: raw},
-				exact: true,
+				Value: sqlscalar.Scalar{Kind: kindNumber, IsInt: true, IVal: i, Num: raw, Raw: raw},
+				Cell:  qcell.Cell{Kind: qcell.KindNumber, IsInt: true, Int: i, Word: uint64(i), Raw: raw},
+				Exact: true,
 			}
 		}
 		*arena = cell.AppendJSON(*arena)
 		raw := (*arena)[start:len(*arena):len(*arena)]
 		return statementScalarValue{
-			value: classifyComputedNumber(raw),
-			cell:  Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw},
-			exact: true,
+			Value: toSScalar(classifyComputedNumber(raw)),
+			Cell:  qcell.NumberCell(raw),
+			Exact: true,
 		}
 	case TypeString:
 		s, _ := cell.Text()
 		*arena = append(*arena, s...)
-		return statementScalarValue{value: scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}}
+		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindString, SVal: byteview.String((*arena)[start:len(*arena):len(*arena)])}}
 	default:
 		*arena = cell.AppendJSON(*arena)
 		raw := (*arena)[start:len(*arena):len(*arena)]
 		return statementScalarValue{
-			value: scalar{kind: kindContainer, raw: raw},
-			cell:  Cell{kind: TypeJSON, raw: raw},
-			exact: true,
+			Value: sqlscalar.Scalar{Kind: kindContainer, Raw: raw},
+			Cell:  qcell.RawCell(qcell.KindContainer, raw),
+			Exact: true,
 		}
 	}
 }

@@ -5,14 +5,14 @@ import (
 )
 
 func appendPGToCharNumber(dst []byte, num statementScalarValue, fmtStr string) ([]byte, error) {
-	v := num.value
+	v := num.Value
 	in := ext.PGNumberValue{
-		IsInt:  v.isInt,
-		IntVal: v.ival,
-		Num:    v.num,
-		Str:    v.sval,
+		IsInt:  v.IsInt,
+		IntVal: v.IVal,
+		Num:    v.Num,
+		Str:    v.SVal,
 	}
-	switch v.kind {
+	switch v.Kind {
 	case kindNumber:
 		in.Kind = ext.PGNumberKindDecimal
 	case kindString:

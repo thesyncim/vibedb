@@ -390,7 +390,7 @@ func TestSQLScalarFuncNumericEdgeCases(t *testing.T) {
 
 	// Direct NaN / Inf / invalid Number parameter rejection in requireNumberArg.
 	for _, bad := range []string{"NaN", "Inf", "-Inf", "1e400", "notanumber"} {
-		v := statementScalarValue{value: scalar{kind: kindNumber, num: []byte(bad)}}
+		v := statementScalarValue{Value: toSScalar(scalar{kind: kindNumber, num: []byte(bad)})}
 		if _, err := requireNumberArg("abs", v); !errors.Is(err, ErrScalarNumericRange) {
 			t.Fatalf("requireNumberArg(%q) = %v, want ErrScalarNumericRange", bad, err)
 		}
@@ -406,14 +406,14 @@ func TestSQLScalarFuncNilRawCells(t *testing.T) {
 	nullC := Cell{kind: TypeNull}
 
 	var arena []byte
-	vStr := statementScalarValue{cell: strCell, direct: true, value: scalarFromResultCell(strCell, &arena)}
-	vTrue := statementScalarValue{cell: boolTrue, direct: true, value: scalarFromResultCell(boolTrue, &arena)}
-	vFalse := statementScalarValue{cell: boolFalse, direct: true, value: scalarFromResultCell(boolFalse, &arena)}
-	vNull := statementScalarValue{cell: nullC, direct: true, value: scalarFromResultCell(nullC, &arena)}
+	vStr := statementScalarValue{Cell: toQCell(strCell), Direct: true, Value: toSScalar(scalarFromResultCell(strCell, &arena))}
+	vTrue := statementScalarValue{Cell: toQCell(boolTrue), Direct: true, Value: toSScalar(scalarFromResultCell(boolTrue, &arena))}
+	vFalse := statementScalarValue{Cell: toQCell(boolFalse), Direct: true, Value: toSScalar(scalarFromResultCell(boolFalse, &arena))}
+	vNull := statementScalarValue{Cell: toQCell(nullC), Direct: true, Value: toSScalar(scalarFromResultCell(nullC, &arena))}
 
-	if vStr.isNull() || vTrue.isNull() || vFalse.isNull() || !vNull.isNull() {
+	if vStr.Value.Kind == kindNull || vTrue.Value.Kind == kindNull || vFalse.Value.Kind == kindNull || vNull.Value.Kind != kindNull {
 		t.Fatalf("unexpected isNull results: str=%v true=%v false=%v null=%v",
-			vStr.isNull(), vTrue.isNull(), vFalse.isNull(), vNull.isNull())
+			vStr.Value.Kind == kindNull, vTrue.Value.Kind == kindNull, vFalse.Value.Kind == kindNull, vNull.Value.Kind == kindNull)
 	}
 	if got := string(appendScalarDisplay(nil, vStr)); got != "hello\nworld" {
 		t.Fatalf("appendScalarDisplay(str) = %q", got)

@@ -1,12 +1,13 @@
 package query
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"strconv"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb-ext/qcell"
 )
 
 const (
@@ -45,7 +46,7 @@ func normalizeAggregateBytes(opts ExecOptions) (int64, error) {
 // ErrAggregateBudget is matched by [AggregateBudgetError]. Exact decimal
 // reduction returns this error instead of allocating a coefficient whose
 // retained representation would exceed ExecOptions.AggregateBytes.
-var ErrAggregateBudget = errors.New("query: exact aggregate budget exceeded")
+var ErrAggregateBudget = qcell.ErrAggregateBudget
 
 // AggregateBudgetError reports a bounded exact-decimal reduction that could
 // not reserve enough of the caller's whole-execution aggregate budget.
