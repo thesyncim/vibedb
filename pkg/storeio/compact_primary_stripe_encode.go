@@ -748,14 +748,8 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		keys[row] = builder.keyAt(row)
 	}
 
-	headerBytes := compactPrimaryHeaderBytes + 4*outShapeCount
-	scratch.payload = slices.Grow(scratch.payload[:0], headerBytes)[:headerBytes]
-	clear(scratch.payload)
-	payload := scratch.payload
-	copy(payload, compactPrimaryMagic)
-	binary.LittleEndian.PutUint32(payload[4:], uint32(rowCount))
-	binary.LittleEndian.PutUint16(payload[8:], uint16(outShapeCount))
-	payload[10] = byte(shapeWidth)
+	payload := initCompactPrimaryHeader(scratch.payload, rowCount, outShapeCount, shapeWidth)
+	scratch.payload = payload
 	if hasOverflow {
 		payload[11] = compactPrimaryHasOverflow
 	}
@@ -771,31 +765,9 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	binary.LittleEndian.PutUint32(payload[12:], uint32(len(payload)-keyStart))
 
 	slotStart := len(payload)
-	if rowCount <= CommonPrimaryLeafWideSlots {
-		writeSlots := false
-		for row := range rowCount {
-			if builder.slotAt(row) != 0 {
-				for r := range rowCount {
-					if builder.slotAt(r) != uint8(r) {
-						writeSlots = true
-						break
-					}
-				}
-				break
-			}
-		}
-		if writeSlots {
-			var used [4]uint64
-			for row := range rowCount {
-				slot := builder.slotAt(row)
-				bit := uint64(1) << uint(slot&63)
-				if used[slot>>6]&bit != 0 {
-					return nil, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
-				}
-				used[slot>>6] |= bit
-				payload = append(payload, slot)
-			}
-		}
+	var slotsOK bool
+	if payload, slotsOK = appendCompactPrimarySlots(payload, rowCount, builder.slotAt); !slotsOK {
+		return nil, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
 	}
 	binary.LittleEndian.PutUint32(payload[16:], uint32(shapeCodeBytes))
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))

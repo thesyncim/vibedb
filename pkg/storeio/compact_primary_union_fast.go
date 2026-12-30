@@ -257,7 +257,7 @@ func buildDirectUnionStripePayload(
 	for row := range count {
 		scratch.streamValues[row] = records[row].Key
 	}
-	payload := initUnionHeader(u.payload, count, outShapeCount, shapeWidth)
+	payload := initCompactPrimaryHeader(u.payload, count, outShapeCount, shapeWidth)
 	flags := byte(compactPrimaryHasUnion)
 	keyStart := len(payload)
 	var err error
@@ -266,9 +266,10 @@ func buildDirectUnionStripePayload(
 		return nil, err
 	}
 	slotStart := len(payload)
-	if payload, err = appendUnionSlots(payload, count, func(r int) uint8 { return records[r].Slot }); err != nil {
+	var slotsOK bool
+	if payload, slotsOK = appendCompactPrimarySlots(payload, count, func(r int) uint8 { return records[r].Slot }); !slotsOK {
 		u.payload = payload
-		return nil, err
+		return nil, fmt.Errorf("%w: compact stripe duplicate slot", ErrInvalidWrite)
 	}
 	binary.LittleEndian.PutUint32(payload[12:], uint32(slotStart-keyStart))
 	binary.LittleEndian.PutUint32(payload[20:], uint32(restarts*2))
@@ -284,9 +285,12 @@ func buildDirectUnionStripePayload(
 
 	allMaskBytes := (numCols + 7) / 8
 	u.fastAlways = slices.Grow(u.fastAlways[:0], allMaskBytes)[:allMaskBytes]
-	clear(u.fastAlways)
-	for c := range numCols {
-		u.fastAlways[c>>3] |= byte(1) << uint(c&7)
+	fullBytes := numCols >> 3
+	for i := range fullBytes {
+		u.fastAlways[i] = 0xff
+	}
+	if rem := numCols & 7; rem != 0 {
+		u.fastAlways[fullBytes] = byte((1 << uint(rem)) - 1)
 	}
 	hasStructural, hasTableDict := false, false
 	tmplStart := len(payload)
@@ -319,14 +323,13 @@ func buildDirectUnionStripePayload(
 				}
 			}
 		}
-		hasStructural = hasStructural || stream.kind == compactStreamStructural
-		hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
-		if payload, err = stream.appendBinary(payload); err != nil || len(payload) > maxPayload {
+		var streamOK bool
+		if payload, streamOK, err = appendEncodedUnionStream(payload, stream, &hasStructural, &hasTableDict); err != nil {
 			u.payload = payload
-			if err == nil {
-				err = ErrCommonPrimaryLeafFull
-			}
 			return nil, err
+		} else if !streamOK || len(payload) > maxPayload {
+			u.payload = payload
+			return nil, ErrCommonPrimaryLeafFull
 		}
 	}
 	shapeBytes := uint32(len(payload) - shapeDataStart)

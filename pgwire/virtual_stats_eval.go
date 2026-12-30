@@ -5,12 +5,12 @@ import (
 	"encoding/binary"
 	"math"
 	"strconv"
-	"unicode/utf8"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 )
 
 // BackendSessionSettingsSetter is optionally implemented by a BackendSession
@@ -123,19 +123,19 @@ func (s *session) populateVirtualStats(canonical string, col *store.Table) error
 			buf = append(buf, `{"pid":`...)
 			buf = strconv.AppendInt(buf, int64(a.pid), 10)
 			buf = append(buf, `,"datname":`...)
-			buf = appendJSONString(buf, a.datname)
+			buf = vibejson.AppendString(buf, a.datname)
 			buf = append(buf, `,"usename":`...)
-			buf = appendJSONString(buf, a.usename)
+			buf = vibejson.AppendString(buf, a.usename)
 			buf = append(buf, `,"application_name":`...)
-			buf = appendJSONString(buf, a.appName)
+			buf = vibejson.AppendString(buf, a.appName)
 			buf = append(buf, `,"client_addr":`...)
-			buf = appendJSONString(buf, a.clientAddr)
+			buf = vibejson.AppendString(buf, a.clientAddr)
 			buf = append(buf, `,"backend_start":`...)
-			buf = appendJSONString(buf, a.backendStart)
+			buf = vibejson.AppendString(buf, a.backendStart)
 			buf = append(buf, `,"state":`...)
-			buf = appendJSONString(buf, a.state)
+			buf = vibejson.AppendString(buf, a.state)
 			buf = append(buf, `,"query":`...)
-			buf = appendJSONString(buf, a.query)
+			buf = vibejson.AppendString(buf, a.query)
 			buf = append(buf, '}')
 			binary.BigEndian.PutUint64(keyBuf[:], uint64(i+1))
 			if _, err := col.Put(keyBuf[:], buf); err != nil {
@@ -149,9 +149,9 @@ func (s *session) populateVirtualStats(canonical string, col *store.Table) error
 			buf = append(buf, `{"queryid":`...)
 			buf = strconv.AppendInt(buf, st.queryID, 10)
 			buf = append(buf, `,"datname":`...)
-			buf = appendJSONString(buf, st.datname)
+			buf = vibejson.AppendString(buf, st.datname)
 			buf = append(buf, `,"usename":`...)
-			buf = appendJSONString(buf, st.usename)
+			buf = vibejson.AppendString(buf, st.usename)
 			buf = append(buf, `,"calls":`...)
 			buf = strconv.AppendUint(buf, st.calls, 10)
 			buf = append(buf, `,"total_exec_time":`...)
@@ -165,7 +165,7 @@ func (s *session) populateVirtualStats(canonical string, col *store.Table) error
 			buf = append(buf, `,"rows":`...)
 			buf = strconv.AppendInt(buf, st.rows, 10)
 			buf = append(buf, `,"query":`...)
-			buf = appendJSONString(buf, st.query)
+			buf = vibejson.AppendString(buf, st.query)
 			buf = append(buf, '}')
 			binary.BigEndian.PutUint64(keyBuf[:], uint64(i+1))
 			if _, err := col.Put(keyBuf[:], buf); err != nil {
@@ -181,51 +181,4 @@ func appendStatFloat(buf []byte, v float64) []byte {
 		v = 0
 	}
 	return strconv.AppendFloat(buf, v, 'f', 3, 64)
-}
-
-const jsonHex = "0123456789abcdef"
-
-func appendJSONString(buf []byte, s string) []byte {
-	buf = append(buf, '"')
-	start := 0
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b >= 0x20 && b != '\\' && b != '"' {
-				i++
-				continue
-			}
-			buf = append(buf, s[start:i]...)
-			switch b {
-			case '\\', '"':
-				buf = append(buf, '\\', b)
-			case '\b':
-				buf = append(buf, '\\', 'b')
-			case '\f':
-				buf = append(buf, '\\', 'f')
-			case '\n':
-				buf = append(buf, '\\', 'n')
-			case '\r':
-				buf = append(buf, '\\', 'r')
-			case '\t':
-				buf = append(buf, '\\', 't')
-			default:
-				buf = append(buf, '\\', 'u', '0', '0', jsonHex[b>>4], jsonHex[b&0xf])
-			}
-			i++
-			start = i
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			buf = append(buf, s[start:i]...)
-			buf = append(buf, `\ufffd`...)
-			i++
-			start = i
-			continue
-		}
-		i += size
-	}
-	buf = append(buf, s[start:]...)
-	return append(buf, '"')
 }
