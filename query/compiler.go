@@ -1,6 +1,7 @@
 package query
 
 import (
+	"math"
 	"reflect"
 	"slices"
 
@@ -100,6 +101,13 @@ type compiler struct {
 	plan   *plan
 	result *compileResult
 
+	// paths memoizes compiled paths across compiles. It is deliberately not
+	// rewound, because compilePath is a pure function of its spec and a
+	// compiledPath is immutable, which makes the pointer tokens
+	// vibejson.CompilePointer allocates the one part of a plan that can safely
+	// outlive the compile that produced it.
+	paths pathCache
+
 	// oneShot marks the compiler a programmatic builder Query creates for its lazy
 	// first compile: it compiles exactly once and is then unreachable except
 	// through the plan it produced, so nothing can ever rewind it.
@@ -109,37 +117,23 @@ type compiler struct {
 	// later compile; a compiler that will never compile again wants each
 	// object sized exactly, because every unused byte of a chunk is waste it
 	// has no second compile to recover. The split is confined to where storage
-	// comes from — see chunkArena.direct — and the lowering above it is one
+	// comes from — see chunkArena.at (< 0) — and the lowering above it is one
 	// implementation either way, which is the only reason having two
 	// strategies is safe at all.
 	oneShot bool
-
-	// paths memoizes compiled paths across compiles. It is deliberately not
-	// rewound, because compilePath is a pure function of its spec and a
-	// compiledPath is immutable, which makes the pointer tokens
-	// vibejson.CompilePointer allocates the one part of a plan that can safely
-	// outlive the compile that produced it.
-	paths pathCache
 }
 
 // forOneShot puts c in the strategy a programmatic builder Query needs: exact
 // allocation instead of chunking, no path memo, and a heap-allocated plan.
 //
-// The flag is pushed down into each arena rather than consulted through c on
-// every reservation, so the arenas stay self-contained and the branch is one
-// predictable load next to the storage it decides about.
+// The flag is pushed down into each arena (via the at = -1 sentinel) rather
+// than consulted through c on every reservation, so the arenas stay
+// self-contained and the branch is one predictable load next to the storage
+// it decides about.
 func (c *compiler) forOneShot() {
 	c.oneShot = true
-	c.text.direct = true
-	c.tape.direct = true
-	c.nodes.direct = true
-	c.kids.direct = true
-	c.lits.direct = true
-	c.idxs.direct = true
-	c.boxes.direct = true
-	c.nums.direct = true
-	c.strs.direct = true
-	c.tree.direct = true
+	c.text.at, c.tape.at, c.nodes.at, c.kids.at, c.lits.at = -1, -1, -1, -1, -1
+	c.idxs.at, c.boxes.at, c.nums.at, c.strs.at, c.tree.at = -1, -1, -1, -1, -1
 }
 
 // release drops every chunk c retains, returning it to its zero state and
@@ -283,8 +277,7 @@ func (a *chunkArena[T]) scrubReadReuse() {
 	if cap(a.chunks) != len(a.chunks) {
 		clear(a.chunks[len(a.chunks):cap(a.chunks)])
 	}
-	a.at = 0
-	a.used = 0
+	a.rewind()
 }
 
 // outcome publishes a compile result. A reusable compiler overwrites its own,
@@ -540,17 +533,17 @@ func (a *chunkArena[T]) firstChunk() int {
 // The zero chunkArena is ready to use.
 type chunkArena[T any] struct {
 	chunks [][]T
-	at     int // index of the chunk being carved from
-	used   int // elements carved from chunks[at]
 
-	// direct switches off chunking entirely: every reservation is its own
-	// exactly sized allocation. Chunking is a bet that a later compile will
-	// use the rest of the chunk, and a one-shot compiler is the case where
-	// that bet is known to lose — the leftover of every partly filled chunk is
-	// pure waste on a one-shot builder compile's bill. Both strategies satisfy
-	// the same contract, an issued slice stays valid until rewind, which is
-	// why the callers above cannot tell them apart.
-	direct bool
+	// at is the index of the chunk being carved from, or -1 to switch off
+	// chunking entirely so every reservation is its own exactly sized
+	// allocation. Chunking is a bet that a later compile will use the rest of
+	// the chunk, and a one-shot compiler is the case where that bet is known
+	// to lose — the leftover of every partly filled chunk is pure waste on a
+	// one-shot builder compile's bill. Both strategies satisfy the same
+	// contract, an issued slice stays valid until rewind, which is why the
+	// callers above cannot tell them apart.
+	at   int32
+	used int32 // elements carved from chunks[at]
 }
 
 // alloc reserves n zeroed elements. Zeroing matters: chunk storage is reused
@@ -558,7 +551,7 @@ type chunkArena[T any] struct {
 // query, say — would compile into a plan that silently answers the wrong
 // question rather than failing.
 func (a *chunkArena[T]) alloc(n int) []T {
-	if a.direct {
+	if a.at < 0 {
 		if n <= 0 {
 			return nil
 		}
@@ -575,14 +568,15 @@ func (a *chunkArena[T]) allocDirty(n int) []T {
 	if n <= 0 {
 		return nil
 	}
-	if a.direct {
+	if a.at < 0 {
 		return make([]T, n)
 	}
-	for a.at < len(a.chunks) {
+	for int(a.at) < len(a.chunks) {
 		chunk := a.chunks[a.at]
-		if a.used+n <= len(chunk) {
-			out := chunk[a.used : a.used+n : a.used+n]
-			a.used += n
+		used := int(a.used)
+		if n <= len(chunk)-used {
+			out := chunk[used : used+n : used+n]
+			a.used = int32(used + n)
 			return out
 		}
 		// The tail of this chunk is too small for the request. Skip to the
@@ -593,17 +587,24 @@ func (a *chunkArena[T]) allocDirty(n int) []T {
 		a.at++
 		a.used = 0
 	}
+	if n > math.MaxInt32 || len(a.chunks) >= math.MaxInt32 {
+		return make([]T, n)
+	}
 	size := a.firstChunk()
 	if len(a.chunks) > 0 {
-		size = len(a.chunks[len(a.chunks)-1]) * 2
+		size = min(len(a.chunks[len(a.chunks)-1]), math.MaxInt32/2) * 2
 	}
 	for size < n {
+		if size > math.MaxInt32/2 {
+			size = n
+			break
+		}
 		size *= 2
 	}
 	chunk := make([]T, size)
 	a.chunks = append(a.chunks, chunk)
-	a.at = len(a.chunks) - 1
-	a.used = n
+	a.at = int32(len(a.chunks) - 1)
+	a.used = int32(n)
 	return chunk[0:n:n]
 }
 
@@ -617,6 +618,9 @@ func (a *chunkArena[T]) one() *T {
 // and pointer previously handed out is invalid from here on; that invalidation
 // is the compiler's documented contract.
 func (a *chunkArena[T]) rewind() {
+	if a.at < 0 {
+		return
+	}
 	a.at = 0
 	a.used = 0
 }
