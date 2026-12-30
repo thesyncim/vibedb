@@ -1215,7 +1215,7 @@ func TestCompressedTelemetryHonesty(t *testing.T) {
 	for i := range uniqueOffers {
 		// 64 unique long strings encourage EncPlain/EncFSST rather than EncDict.
 		uniqueOffers[i] = pipelineOfferRow{
-			sku:    fmt.Sprintf("unique-non-dict-sku-%04d-payload-%08x", i, i*2654435761),
+			sku:    fmt.Sprintf("unique-non-dict-sku-%04d-payload-%08x", i, uint64(i)*2654435761),
 			active: true,
 		}
 	}
