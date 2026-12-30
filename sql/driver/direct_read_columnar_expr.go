@@ -261,6 +261,18 @@ func (b *durableWhereBuilder) lowerStrCompare(ex *sqlast.Expr, phys int) (int32,
 	return b.negateIf(idx, ok, ex.Negated)
 }
 
+func (b *durableWhereBuilder) lowerStrIsNull(phys int, negated bool) (int32, bool) {
+	colSlot, ok := b.bindStrCol(phys)
+	if !ok {
+		return -1, false
+	}
+	sop := exprjit.StrOpIsNull
+	if negated {
+		sop = exprjit.StrOpIsNotNull
+	}
+	return b.push(exprjit.StrView16Cmp(colSlot, sop, 0))
+}
+
 func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
 	if ex.Insensitive || ex.RightPath != nil {
 		return -1, false
@@ -700,6 +712,58 @@ func scalarIsFloatHint(se *sqlast.ScalarExpr, cSchema *query.ColumnarSchema) boo
 	return false
 }
 
+func scalarFloatOp(op sqlast.ScalarOp) (exprjit.Op, bool) {
+	switch op {
+	case sqlast.ScalarAdd:
+		return exprjit.OpF64Add, true
+	case sqlast.ScalarSubtract:
+		return exprjit.OpF64Sub, true
+	case sqlast.ScalarMultiply:
+		return exprjit.OpF64Mul, true
+	case sqlast.ScalarDivide:
+		return exprjit.OpF64Div, true
+	default:
+		return 0, false
+	}
+}
+
+func scalarIntOp(op sqlast.ScalarOp) (exprjit.Op, bool) {
+	switch op {
+	case sqlast.ScalarAdd:
+		return exprjit.OpAdd, true
+	case sqlast.ScalarSubtract:
+		return exprjit.OpSub, true
+	case sqlast.ScalarMultiply:
+		return exprjit.OpMul, true
+	default:
+		return 0, false
+	}
+}
+
+func aggOpForKind(agg sqlast.AggKind, isFloat bool) (exprjit.AggOp, bool) {
+	switch agg {
+	case sqlast.AggCount:
+		return exprjit.AggCount, true
+	case sqlast.AggSum, sqlast.AggAvg:
+		if isFloat {
+			return exprjit.AggSumF64, true
+		}
+		return exprjit.AggSumI64, true
+	case sqlast.AggMin:
+		if isFloat {
+			return exprjit.AggMinF64, true
+		}
+		return exprjit.AggMinI64, true
+	case sqlast.AggMax:
+		if isFloat {
+			return exprjit.AggMaxF64, true
+		}
+		return exprjit.AggMaxI64, true
+	default:
+		return 0, false
+	}
+}
+
 func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat bool) (durableExprVal, bool) {
 	switch se.Op {
 	case sqlast.ScalarAdd, sqlast.ScalarSubtract, sqlast.ScalarMultiply, sqlast.ScalarDivide:
@@ -721,21 +785,14 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 		if rhs, ok = b.promoteToFloat(rhs); !ok {
 			return durableExprVal{}, false
 		}
-		var op exprjit.Op
-		switch se.Op {
-		case sqlast.ScalarAdd:
-			op = exprjit.OpF64Add
-		case sqlast.ScalarSubtract:
-			op = exprjit.OpF64Sub
-		case sqlast.ScalarMultiply:
-			op = exprjit.OpF64Mul
-		case sqlast.ScalarDivide:
-			// Only allow finite non-zero constant divisor so x / 0.0 falls back
-			// cleanly to SQL error 22012 instead of producing IEEE Inf.
-			if !rhs.isConst || rhs.constF == 0 || math.IsNaN(rhs.constF) || math.IsInf(rhs.constF, 0) {
-				return durableExprVal{}, false
-			}
-			op = exprjit.OpF64Div
+		// Only allow finite non-zero constant divisor so x / 0.0 falls back
+		// cleanly to SQL error 22012 instead of producing IEEE Inf.
+		if se.Op == sqlast.ScalarDivide && (!rhs.isConst || rhs.constF == 0 || math.IsNaN(rhs.constF) || math.IsInf(rhs.constF, 0)) {
+			return durableExprVal{}, false
+		}
+		op, okOp := scalarFloatOp(se.Op)
+		if !okOp {
+			return durableExprVal{}, false
 		}
 		ni, ok := b.push(exprjit.Binary(op, lhs.node, rhs.node))
 		if !ok {
@@ -757,14 +814,9 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 		bi, ok := b.pushBound(durableBoundNode{kind: dBoundBinI64, op: se.Op, a: lhs.bound, b: rhs.bound, constI: rhs.constI})
 		return durableExprVal{node: ni, bound: bi}, ok
 	}
-	var op exprjit.Op
-	switch se.Op {
-	case sqlast.ScalarAdd:
-		op = exprjit.OpAdd
-	case sqlast.ScalarSubtract:
-		op = exprjit.OpSub
-	case sqlast.ScalarMultiply:
-		op = exprjit.OpMul
+	op, okOp := scalarIntOp(se.Op)
+	if !okOp {
+		return durableExprVal{}, false
 	}
 	ni, ok := b.push(exprjit.Binary(op, lhs.node, rhs.node))
 	if !ok {
@@ -1088,6 +1140,121 @@ func floatColsClean(cc *directColumnarCache, floatCols []int) bool {
 	return true
 }
 
+func prepareDurableEvalInput(
+	cc *directColumnarCache,
+	cols, floatCols []int,
+	usesFloat, maxPrec bool,
+	params []durableParamBind,
+	decs []durableDecimalBind,
+	strCols []int,
+	strTgts []durableStrTargetBind,
+	bounds []durableBoundNode,
+	boundBuf *[]durableBoundInterval,
+	strTargetBuf *[exprjit.MaxStrViewCols][]byte,
+	args []any,
+	in *exprjit.EvalInput,
+) bool {
+	if usesFloat && !floatColsClean(cc, floatCols) {
+		return false
+	}
+	if maxPrec {
+		for _, pos := range cols {
+			col := &cc.cols[pos]
+			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
+				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
+					return false
+				}
+			}
+		}
+	}
+	if !bindDurableParams(params, args, in) || !bindDurableDecimals(decs, cc, args, in) {
+		return false
+	}
+	if !bindDurableStrViews(cc, strCols, strTgts, args, in, strTargetBuf) {
+		return false
+	}
+	if len(bounds) > 0 {
+		if cap(*boundBuf) < len(bounds) {
+			*boundBuf = make([]durableBoundInterval, len(bounds))
+		}
+		if !evalBoundNodes(bounds, cc, in, (*boundBuf)[:len(bounds)]) {
+			return false
+		}
+	}
+	in.RowCount = cc.rows
+	_, ok := bindDurableInputCols(cc, cols, in)
+	return ok
+}
+
+func validateMultiAggFloatResults(aggs []sqlast.AggKind, isFloat []bool, res *exprjit.EvalResult) bool {
+	for ai, agg := range aggs {
+		if !isFloat[ai] {
+			continue
+		}
+		ar := &res.AggResults[ai]
+		if ar.Count == 0 {
+			continue
+		}
+		if agg == sqlast.AggSum || agg == sqlast.AggAvg {
+			if math.IsInf(ar.SumF64, 0) || math.IsNaN(ar.SumF64) {
+				return false
+			}
+			if agg == sqlast.AggAvg {
+				avg := ar.SumF64 / float64(ar.Count)
+				if math.IsInf(avg, 0) || math.IsNaN(avg) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func appendPGDirectMultiAggCell(
+	dst []byte, agg sqlast.AggKind, isFloat, isDecimal bool, scale int8,
+	ar *exprjit.AggResult, oid int32, fmtCode int16,
+) ([]byte, bool) {
+	if agg == sqlast.AggCount {
+		return appendPGDirectInt64(dst, int64(ar.Count), oid, fmtCode)
+	}
+	if ar.Count == 0 {
+		return pgv3enc.AppendNull(dst), true
+	}
+	switch agg {
+	case sqlast.AggSum:
+		if isFloat {
+			return appendPGDirectFloat64(dst, ar.SumF64, oid, fmtCode)
+		}
+		if isDecimal {
+			return appendPGDirectDecimal(dst, ar.SumI64, scale, oid, fmtCode)
+		}
+		return appendPGDirectInt64(dst, ar.SumI64, oid, fmtCode)
+	case sqlast.AggAvg:
+		if isFloat {
+			return appendPGDirectFloat64(dst, ar.SumF64/float64(ar.Count), oid, fmtCode)
+		}
+		return appendPGDirectFloat64(dst, float64(ar.SumI64)/float64(ar.Count), oid, fmtCode)
+	case sqlast.AggMin:
+		if isFloat {
+			return appendPGDirectFloat64(dst, ar.MinF64, oid, fmtCode)
+		}
+		if isDecimal {
+			return appendPGDirectDecimal(dst, ar.MinI64, scale, oid, fmtCode)
+		}
+		return appendPGDirectInt64(dst, ar.MinI64, oid, fmtCode)
+	case sqlast.AggMax:
+		if isFloat {
+			return appendPGDirectFloat64(dst, ar.MaxF64, oid, fmtCode)
+		}
+		if isDecimal {
+			return appendPGDirectDecimal(dst, ar.MaxI64, scale, oid, fmtCode)
+		}
+		return appendPGDirectInt64(dst, ar.MaxI64, oid, fmtCode)
+	default:
+		return dst, false
+	}
+}
+
 func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
 	for i, pos := range exprCols {
 		col := &cc.cols[pos]
@@ -1228,30 +1395,11 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		}
 		aggSpecs[i] = durableMultiAggCol{agg: agg, isFloat: ev.isFloat, isDecimal: isDecimal, colPos: colPhys}
 		aggBounds[i] = ev.bound
-		switch agg {
-		case sqlast.AggCount:
-			jitAggs[i] = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: ev.node}
-		case sqlast.AggSum, sqlast.AggAvg:
-			op := exprjit.AggSumI64
-			if ev.isFloat {
-				op = exprjit.AggSumF64
-			}
-			jitAggs[i] = exprjit.AggSpec{Op: op, ValueNode: ev.node}
-		case sqlast.AggMin:
-			op := exprjit.AggMinI64
-			if ev.isFloat {
-				op = exprjit.AggMinF64
-			}
-			jitAggs[i] = exprjit.AggSpec{Op: op, ValueNode: ev.node}
-		case sqlast.AggMax:
-			op := exprjit.AggMaxI64
-			if ev.isFloat {
-				op = exprjit.AggMaxF64
-			}
-			jitAggs[i] = exprjit.AggSpec{Op: op, ValueNode: ev.node}
-		default:
+		op, okOp := aggOpForKind(agg, ev.isFloat)
+		if !okOp {
 			return nil, false
 		}
+		jitAggs[i] = exprjit.AggSpec{Op: op, ValueNode: ev.node}
 	}
 	// SinkMultiAgg requires at least one column in NumCols for valid IR.
 	if len(wb.exprPhys) == 0 {
@@ -1380,23 +1528,12 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 		cc.rows = 0
 	}
 	if cc.rows > 0 {
-		if !floatColsClean(cc, mp.floatCols) {
-			return dst, 0, false
-		}
 		in := durableWhereInputPool.Get()
-		ok := bindDurableParams(mp.params, args, in)
-		if ok {
-			ok = bindDurableDecimals(mp.decs, cc, args, in)
-		}
-		if ok {
-			ok = bindDurableStrViews(cc, mp.strCols, mp.strTgts, args, in, &sc.strTargetBuf)
-		}
-		if ok && len(mp.bounds) > 0 {
-			if cap(sc.boundBuf) < len(mp.bounds) {
-				sc.boundBuf = make([]durableBoundInterval, len(mp.bounds))
-			}
-			ok = evalBoundNodes(mp.bounds, cc, in, sc.boundBuf[:len(mp.bounds)])
-		}
+		ok := prepareDurableEvalInput(
+			cc, mp.cols, mp.floatCols, true, false,
+			mp.params, mp.decs, mp.strCols, mp.strTgts, mp.bounds,
+			&sc.boundBuf, &sc.strTargetBuf, args, in,
+		)
 		if ok {
 			for ai, sp := range mp.aggSpecs {
 				if (sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat {
@@ -1408,10 +1545,6 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 				}
 			}
 		}
-		if ok {
-			in.RowCount = cc.rows
-			_, ok = bindDurableInputCols(cc, mp.cols, in)
-		}
 		if !ok {
 			durableWhereInputPool.Put(in)
 			return dst, 0, false
@@ -1422,72 +1555,23 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 			return dst, 0, false
 		}
 	}
-	// Validate float64 SUM/AVG results against overflow to Inf/NaN before emitting.
+	var aggKinds [exprjit.MaxAggs]sqlast.AggKind
+	var aggFloats [exprjit.MaxAggs]bool
 	for ai, sp := range mp.aggSpecs {
-		ar := &res.AggResults[ai]
-		if !sp.isFloat || ar.Count == 0 {
-			continue
-		}
-		if sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg {
-			if math.IsInf(ar.SumF64, 0) || math.IsNaN(ar.SumF64) {
-				return dst, 0, false
-			}
-			if sp.agg == sqlast.AggAvg {
-				avg := ar.SumF64 / float64(ar.Count)
-				if math.IsInf(avg, 0) || math.IsNaN(avg) {
-					return dst, 0, false
-				}
-			}
-		}
+		aggKinds[ai], aggFloats[ai] = sp.agg, sp.isFloat
+	}
+	if !validateMultiAggFloatResults(aggKinds[:len(mp.aggSpecs)], aggFloats[:len(mp.aggSpecs)], &res) {
+		return dst, 0, false
 	}
 	baseLen := len(dst)
 	out, rowStart := pgv3enc.BeginDataRow(dst, uint16(len(colOIDs)))
 	for i, sp := range mp.aggSpecs {
-		ar := &res.AggResults[i]
-		oid, fmtCode := colOIDs[i], pgDirectFormatFor(formats, i)
-		var ok bool
-		switch sp.agg {
-		case sqlast.AggCount:
-			out, ok = appendPGDirectInt64(out, int64(ar.Count), oid, fmtCode)
-		case sqlast.AggSum:
-			if ar.Count == 0 {
-				out, ok = pgv3enc.AppendNull(out), true
-			} else if sp.isFloat {
-				out, ok = appendPGDirectFloat64(out, ar.SumF64, oid, fmtCode)
-			} else if sp.isDecimal {
-				out, ok = appendPGDirectDecimal(out, ar.SumI64, cc.cols[sp.colPos].scale, oid, fmtCode)
-			} else {
-				out, ok = appendPGDirectInt64(out, ar.SumI64, oid, fmtCode)
-			}
-		case sqlast.AggAvg:
-			if ar.Count == 0 {
-				out, ok = pgv3enc.AppendNull(out), true
-			} else if sp.isFloat {
-				out, ok = appendPGDirectFloat64(out, ar.SumF64/float64(ar.Count), oid, fmtCode)
-			} else {
-				out, ok = appendPGDirectFloat64(out, float64(ar.SumI64)/float64(ar.Count), oid, fmtCode)
-			}
-		case sqlast.AggMin:
-			if ar.Count == 0 {
-				out, ok = pgv3enc.AppendNull(out), true
-			} else if sp.isFloat {
-				out, ok = appendPGDirectFloat64(out, ar.MinF64, oid, fmtCode)
-			} else if sp.isDecimal {
-				out, ok = appendPGDirectDecimal(out, ar.MinI64, cc.cols[sp.colPos].scale, oid, fmtCode)
-			} else {
-				out, ok = appendPGDirectInt64(out, ar.MinI64, oid, fmtCode)
-			}
-		case sqlast.AggMax:
-			if ar.Count == 0 {
-				out, ok = pgv3enc.AppendNull(out), true
-			} else if sp.isFloat {
-				out, ok = appendPGDirectFloat64(out, ar.MaxF64, oid, fmtCode)
-			} else if sp.isDecimal {
-				out, ok = appendPGDirectDecimal(out, ar.MaxI64, cc.cols[sp.colPos].scale, oid, fmtCode)
-			} else {
-				out, ok = appendPGDirectInt64(out, ar.MaxI64, oid, fmtCode)
-			}
+		var scale int8
+		if sp.isDecimal {
+			scale = cc.cols[sp.colPos].scale
 		}
+		var ok bool
+		out, ok = appendPGDirectMultiAggCell(out, sp.agg, sp.isFloat, sp.isDecimal, scale, &res.AggResults[i], colOIDs[i], pgDirectFormatFor(formats, i))
 		if !ok {
 			return dst[:baseLen], 0, false
 		}
