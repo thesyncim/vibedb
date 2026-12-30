@@ -44,24 +44,30 @@ func exprjitCmpOp(op Op, isF64 bool) (exprjit.Op, bool) {
 var strView16CmpOps = [6]exprjit.StrView16Op{Eq: exprjit.StrOpEq, Ne: exprjit.StrOpNe, Lt: exprjit.StrOpLt, Le: exprjit.StrOpLe, Gt: exprjit.StrOpGt, Ge: exprjit.StrOpGe}
 
 func strView16OpOf(w *compiledPredicate) (exprjit.StrView16Op, []byte, bool) {
-	if w == nil || w.sem != semanticDefault || len(w.kids) != 0 {
+	if w == nil || w.sem != semanticDefault {
 		return exprjit.StrOpNone, nil, false
 	}
-	if w.kind == predCmp && w.lit.kind == kindString && int(w.op) < len(strView16CmpOps) {
-		if op := strView16CmpOps[w.op]; op != exprjit.StrOpNone {
-			return op, byteview.Bytes(w.lit.sval), true
+	if len(w.kids) == 0 {
+		if w.kind == predCmp && w.lit.kind == kindString && int(w.op) < len(strView16CmpOps) {
+			if op := strView16CmpOps[w.op]; op != exprjit.StrOpNone {
+				return op, byteview.Bytes(w.lit.sval), true
+			}
+		} else if w.kind == predLike {
+			if pfx, ok := likePurePrefix(w.pattern, w.insensitive); ok {
+				return exprjit.StrOpPrefix, byteview.Bytes(pfx), true
+			}
+		} else if w.kind == predIsNull {
+			return exprjit.StrOpIsNull, nil, true
 		}
-	} else if w.kind == predLike {
-		if pfx, ok := likePurePrefix(w.pattern, w.insensitive); ok {
-			return exprjit.StrOpPrefix, byteview.Bytes(pfx), true
-		}
+	} else if w.kind == predNot && len(w.kids) == 1 && w.kids[0].kind == predIsNull && w.kids[0].sem == semanticDefault {
+		return exprjit.StrOpIsNotNull, nil, true
 	}
 	return exprjit.StrOpNone, nil, false
 }
 
 var (
 	vcsbStrView16Mu    sync.Mutex
-	vcsbStrView16Cache [8][2]atomic.Pointer[exprjit.CompiledStrView16]
+	vcsbStrView16Cache [10][2]atomic.Pointer[exprjit.CompiledStrView16]
 )
 
 func getVCSBStrView16(op exprjit.StrView16Op, filterIndices bool) *exprjit.CompiledStrView16 {
@@ -374,6 +380,25 @@ func (b *vcsbExprBuilder) push(n exprjit.Node) (int32, bool) {
 }
 
 func (b *vcsbExprBuilder) isNullOp(vp int, negated bool) (int32, bool) {
+	if b.strColSlot != nil && vp >= 0 && vp < len(b.valToBatch) {
+		if idx := slices.Index(b.slots[:b.nCols], b.valToBatch[vp]); idx >= 0 && idx < len(b.strColSlot) && b.types[idx] == columnbatch.TypeBytes {
+			strSlot := b.strColSlot[idx]
+			if strSlot < 0 || int(strSlot) >= exprjit.MaxStrViewCols {
+				return -1, false
+			}
+			// Reserve tail spill slots MaxOps-3..MaxOps-1 when using StrView16 nodes.
+			if len(b.nodes) >= exprjit.MaxOps-3 {
+				return -1, false
+			}
+			op := exprjit.StrOpIsNull
+			if negated {
+				op = exprjit.StrOpIsNotNull
+			}
+			// StrOpIsNull / StrOpIsNotNull do not consume a target slot and always return non-NULL 0/1.
+			b.usesStrView = true
+			return b.push(exprjit.StrView16Cmp(uint8(strSlot), op, 0))
+		}
+	}
 	cn, t, ok := b.colRef(vp)
 	if !ok {
 		return -1, false
@@ -863,7 +888,7 @@ func (p *plan) evalVCSBFilterAgg(
 		valueNode = int(vn)
 		sink = columnarAggJITSink(valType, hasMinMax)
 	}
-	prog := exprjit.Program{Nodes: b.nodes, NumCols: nCols, FilterNode: int(filtNode), ValueNode: valueNode, Sink: sink, FloatMode: exprjit.FloatStrict}
+	prog := exprjit.Program{Nodes: b.nodes, NumCols: nCols, FilterNode: int(filtNode), ValueNode: valueNode, GroupCol: -1, Sink: sink, FloatMode: exprjit.FloatStrict}
 	s.res = exprjit.EvalResult{}
 	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return exprjit.EvalResult{}, false
@@ -966,7 +991,7 @@ func evalVCSBCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []
 	}
 	sc.strSelIdx = growKeepCap(sc.strSelIdx, rowCount)
 	s.in.OutIndices = sc.strSelIdx[:rowCount]
-	prog := exprjit.Program{Nodes: eb.nodes, NumCols: nf, FilterNode: int(fn), ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+	prog := exprjit.Program{Nodes: eb.nodes, NumCols: nf, FilterNode: int(fn), ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
 	s.res = exprjit.EvalResult{}
 	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return 0, false
@@ -1002,7 +1027,7 @@ func evalVCSBCachedWhereIndicesLimited(
 	if !ok {
 		return 0, false
 	}
-	prog := exprjit.Program{Nodes: eb.nodes, NumCols: nf, FilterNode: int(fn), ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+	prog := exprjit.Program{Nodes: eb.nodes, NumCols: nf, FilterNode: int(fn), ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
 	jit := getVCSBInstantJIT()
 	sc.strSelIdx = growKeepCap(sc.strSelIdx, rowCount)
 	out := sc.strSelIdx[:rowCount]
@@ -1102,10 +1127,17 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 	hasVal, hasMinMax, hasCountStar bool, valNumPath int,
 ) (bool, error) {
 	op, target, ok := strView16OpOf(p.where)
-	if !ok || p.where.col < 0 || p.where.col >= len(sc.valToBatch) {
+	if !ok {
 		return false, nil
 	}
-	fSlot := sc.valToBatch[p.where.col]
+	wCol := p.where.col
+	if p.where.kind == predNot && len(p.where.kids) == 1 {
+		wCol = p.where.kids[0].col
+	}
+	if wCol < 0 || wCol >= len(sc.valToBatch) {
+		return false, nil
+	}
+	fSlot := sc.valToBatch[wCol]
 	if fSlot < 0 || fSlot >= len(projCols) {
 		return false, nil
 	}
@@ -1432,6 +1464,7 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 		NumCols:    nCols,
 		FilterNode: filtNode,
 		ValueNode:  -1,
+		GroupCol:   -1,
 		Sink:       exprjit.SinkMultiAgg,
 		FloatMode:  exprjit.FloatStrict,
 		Aggs:       aggSpecs[:len(p.columns)],

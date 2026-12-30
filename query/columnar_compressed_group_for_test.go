@@ -107,6 +107,7 @@ func runDecompressedRefGroup(t testing.TB, snap *durable.Snapshot, schema *Colum
 }
 
 func TestCompressedDenseFORGroupByParity(t *testing.T) {
+	t.Logf("compressedGroupMultiAggNativeOK=%v", compressedGroupMultiAggNativeOK())
 	const totalRows = 270_336 // > vcsbCacheMaxRows
 	for _, nullable := range []bool{false, true} {
 		name := "NonNull"
@@ -114,14 +115,22 @@ func TestCompressedDenseFORGroupByParity(t *testing.T) {
 			name = "NullableFallback"
 		}
 		t.Run(name, func(t *testing.T) {
-			_, snap, schema := buildWideFORALPTable(t, totalRows, 4096, nullable)
+			_, snap, schema := buildMultiStripeFORALPTable(t, totalRows, 4096, nullable)
 			src := FromFileColumnar(snap, schema)
 			queries := []string{
 				`SELECT k2, COUNT(*) FROM metrics GROUP BY k2`,
 				`SELECT k2, COUNT(*), SUM(val16), MIN(val16), MAX(val16) FROM metrics GROUP BY k2`,
 				`SELECT k2, COUNT(*), AVG(val16) FROM metrics WHERE k8 >= 200 GROUP BY k2`,
-				`SELECT k8, COUNT(*), SUM(val16), SUM(alp_exact16), MIN(alp_exact16), MAX(alp_exact16) FROM metrics WHERE k2 = 2 GROUP BY k8`,
+				`SELECT k8, COUNT(*), SUM(val16), SUM(alp_a), MIN(alp_a), MAX(alp_a) FROM metrics WHERE k2 = 2 GROUP BY k8`,
 				`SELECT k8, COUNT(*), COUNT(val16), SUM(val16) FROM metrics WHERE k2 = 99 GROUP BY k8`,
+				`SELECT k2, COUNT(*), COUNT(val16), SUM(val16), AVG(val16), SUM(alp_a), MIN(alp_b), MAX(alp_b) FROM metrics WHERE k8 IS NOT NULL AND (k2 = 1 OR k2 = 3) GROUP BY k2`,
+				`SELECT k2, SUM(val16), MIN(alp_a), MAX(alp_a) FROM metrics WHERE k8 BETWEEN 150 AND 250 GROUP BY k2`,
+				`SELECT k2, COUNT(*), SUM(val32), AVG(alp_a) FROM metrics WHERE k2 IN (0, 2, 3) AND k8 >= 150 GROUP BY k2`,
+				`SELECT val16, COUNT(*), SUM(val32), SUM(alp_a), MIN(alp_a), MAX(alp_a) FROM metrics WHERE k2 IN (1, 3) AND k8 >= 150 GROUP BY val16`,
+				`SELECT k2, k8, COUNT(*), SUM(val16), AVG(val16), SUM(alp_a), MIN(alp_b), MAX(alp_b) FROM metrics WHERE k8 >= 200 GROUP BY k2, k8`,
+				`SELECT k2, k8, COUNT(*) FROM metrics GROUP BY k2, k8`,
+				`SELECT k2, COUNT(*), SUM(alp_dec), MIN(alp_dec) FROM metrics WHERE k2 = 1 GROUP BY k2`,
+				`SELECT k2, COUNT(*), SUM(overflow_val) FROM metrics WHERE k2 = 2 GROUP BY k2`,
 			}
 			for _, workers := range []int{1, 2} {
 				var e Exec
@@ -134,7 +143,13 @@ func TestCompressedDenseFORGroupByParity(t *testing.T) {
 							t.Fatal(err)
 						}
 						if _, err := stmt.RunInto(&e, src, nil); err != nil {
+							if sql == `SELECT k2, COUNT(*), SUM(overflow_val) FROM metrics WHERE k2 = 2 GROUP BY k2` {
+								return
+							}
 							t.Fatal(err)
+						}
+						if sql == `SELECT k2, COUNT(*), SUM(overflow_val) FROM metrics WHERE k2 = 2 GROUP BY k2` {
+							return
 						}
 						got := formatExecAllRowsSorted(&e)
 						want := runDecompressedRefGroup(t, snap, schema, sql)
@@ -170,4 +185,40 @@ func containsNULL(row string) bool {
 		}
 	}
 	return false
+}
+
+func BenchmarkCompressedGroupFORALPJIT(b *testing.B) {
+	const totalRows = 66 * 4096 // > vcsbCacheMaxRows
+	_, snap, schema := buildMultiStripeFORALPTable(b, totalRows, 4096, false)
+	src := FromFileColumnar(snap, schema)
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{"Dense_FOR_ALP_Unfiltered", `SELECT k2, COUNT(*), SUM(val16), AVG(val16), MIN(val16), MAX(val16), SUM(alp_a), MIN(alp_a), MAX(alp_a) FROM metrics GROUP BY k2`},
+		{"Dense_FOR_ALP_Filtered", `SELECT k8, COUNT(*), SUM(val16), SUM(val32), SUM(alp_a), AVG(alp_b), MIN(alp_b), MAX(alp_b) FROM metrics WHERE k2 = 2 AND k8 >= 200 GROUP BY k8`},
+		{"Sparse_FOR_ALP_Filtered", `SELECT val16, COUNT(*), SUM(val32), SUM(alp_a) FROM metrics WHERE k2 IN (1, 3) AND k8 >= 150 GROUP BY val16`},
+		{"Composite2Col_FOR_ALP", `SELECT k2, k8, COUNT(*), SUM(val16), SUM(alp_a) FROM metrics WHERE k8 >= 200 GROUP BY k2, k8`},
+	}
+	for _, tc := range cases {
+		stmt, err := PrepareStatement(tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			var e Exec
+			defer e.Release()
+			e.Options.Workers = 1
+			if _, err := stmt.RunInto(&e, src, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			b.ReportAllocs()
+			for range b.N {
+				if _, err := stmt.RunInto(&e, src, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

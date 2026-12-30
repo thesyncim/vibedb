@@ -539,3 +539,183 @@ func TestFileColumnarWaveBCRadixCompoundAndTopK(t *testing.T) {
 		}
 	}
 }
+
+func TestFileColumnarStrViewIsNullIsNotNullAnd3VL(t *testing.T) {
+	dir := t.TempDir()
+	colFile, err := os.OpenFile(filepath.Join(dir, "col.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	t.Cleanup(func() { _ = colFile.Close() })
+	colColl, err := durable.Create(colFile, durable.Options{})
+	if err != nil {
+		t.Fatalf("create col: %v", err)
+	}
+	t.Cleanup(func() { _ = colColl.Close() })
+
+	docFile, err := os.OpenFile(filepath.Join(dir, "doc.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("open doc: %v", err)
+	}
+	t.Cleanup(func() { _ = docFile.Close() })
+	docColl, err := durable.Create(docFile, durable.Options{})
+	if err != nil {
+		t.Fatalf("create doc: %v", err)
+	}
+	t.Cleanup(func() { _ = docColl.Close() })
+
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "status", Type: columnbatch.TypeBytes},
+		{Name: "region", Type: columnbatch.TypeBytes},
+		{Name: "amount", Type: columnbatch.TypeInt64},
+		{Name: "price", Type: columnbatch.TypeFloat64},
+	}
+	statuses := []string{"paid", "void", "pending", "paid_long_settlement_status"}
+	regions := []string{"eu-west", "us-east", "ap-south-long-region", "eu-central-long"}
+
+	// > 16384 rows to exercise multi-morsel DynamicTopKExecutor with StrView16 + IsNull/IsNotNull.
+	const totalRows = 18000
+	const chunk = 64
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	for start := 0; start < totalRows; start += chunk {
+		end := min(start+chunk, totalRows)
+		b.ResetSchema(specs...)
+		keys := make([][]byte, 0, end-start)
+		if err := docColl.Update(func(wb *durable.WriteBatch) error {
+			for i := start; i < end; i++ {
+				id := int64(i + 1)
+				var kb [8]byte
+				binary.BigEndian.PutUint64(kb[:], uint64(id))
+				keys = append(keys, append([]byte(nil), kb[:]...))
+				b.Cols[0].AppendInt64(id)
+				stJSON := "null"
+				if i%7 == 0 {
+					b.Cols[1].AppendNull()
+				} else {
+					st := statuses[i%len(statuses)]
+					b.Cols[1].AppendBytes([]byte(st))
+					stJSON = fmt.Sprintf("%q", st)
+				}
+				rgJSON := "null"
+				if i%11 == 0 {
+					b.Cols[2].AppendNull()
+				} else {
+					rg := regions[i%len(regions)]
+					b.Cols[2].AppendBytes([]byte(rg))
+					rgJSON = fmt.Sprintf("%q", rg)
+				}
+				amt := int64((i*37)%1000 - 200)
+				amtJSON := "null"
+				if i%13 == 0 {
+					b.Cols[3].AppendNull()
+				} else {
+					b.Cols[3].AppendInt64(amt)
+					amtJSON = fmt.Sprintf("%d", amt)
+				}
+				price := float64(i%500) * 0.5
+				b.Cols[4].AppendFloat64(price)
+				doc := fmt.Sprintf(`{"id":%d,"status":%s,"region":%s,"amount":%s,"price":%.1f}`, id, stJSON, rgJSON, amtJSON, price)
+				if err := wb.Put(kb[:], []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("doc update: %v", err)
+		}
+		b.Rows = end - start
+		if err := colColl.PutColumnarBatches(keys, []*columnbatch.Batch{b}); err != nil {
+			t.Fatalf("PutColumnarBatches: %v", err)
+		}
+	}
+
+	colSnap, err := colColl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = colSnap.Close() })
+	docSnap, err := docColl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = docSnap.Close() })
+
+	schema := &query.ColumnarSchema{Columns: []string{"id", "status", "region", "amount", "price"}}
+	colSrc := query.FromFileColumnar(colSnap, schema)
+	docSrc := query.FromFile(docSnap)
+
+	queries := []string{
+		// FilterAgg standalone StrOpIsNull / StrOpIsNotNull
+		`SELECT COUNT(*) FROM t WHERE status IS NULL`,
+		`SELECT COUNT(*) FROM t WHERE status IS NOT NULL`,
+		`SELECT SUM(amount), MIN(amount), MAX(amount) FROM t WHERE status IS NULL`,
+		`SELECT SUM(price), MIN(price), MAX(price) FROM t WHERE status IS NOT NULL`,
+		// 3VL NOT (status = 'void') must exclude NULL status rows!
+		`SELECT COUNT(*) FROM t WHERE NOT (status = 'void')`,
+		`SELECT SUM(amount), MIN(amount), MAX(amount) FROM t WHERE NOT (status = 'void')`,
+		`SELECT COUNT(*) FROM t WHERE status IS NULL OR NOT (status = 'void')`,
+		// MultiAgg with StrOpIsNull / StrOpIsNotNull / NOT(status='void')
+		`SELECT COUNT(*), COUNT(amount), SUM(amount), SUM(price), MIN(price), MAX(price) FROM t WHERE status IS NULL`,
+		`SELECT COUNT(*), COUNT(amount), SUM(amount), SUM(price), MIN(price), MAX(price) FROM t WHERE status IS NOT NULL AND region IS NOT NULL`,
+		`SELECT COUNT(*), COUNT(amount), SUM(amount), SUM(price) FROM t WHERE NOT (status = 'void') AND region LIKE 'eu%'`,
+		// TopK (multi-morsel > 16384 rows) with StrOpIsNull / StrOpIsNotNull / NOT(status='void')
+		`SELECT id, status, price FROM t WHERE status IS NULL ORDER BY id DESC LIMIT 15`,
+		`SELECT id, status, price FROM t WHERE status IS NOT NULL AND region LIKE 'eu%' ORDER BY id ASC LIMIT 15`,
+		`SELECT id, status, price FROM t WHERE NOT (status = 'void') AND region IS NOT NULL ORDER BY id DESC LIMIT 15`,
+		// Projection with StrOpIsNull / StrOpIsNotNull / NOT(status='void')
+		`SELECT id, status, region FROM t WHERE status IS NULL AND region IS NULL LIMIT 20`,
+		`SELECT id, status, region FROM t WHERE status IS NOT NULL AND NOT (status = 'void') LIMIT 20`,
+	}
+
+	formatNumericNormalized := func(r *query.Result) string {
+		var out string
+		for row := range r.RowCount {
+			if row > 0 {
+				out += "|"
+			}
+			for ci := range r.Columns {
+				if ci > 0 {
+					out += ","
+				}
+				c := r.Columns[ci].Cells[row]
+				if c.Type() == query.TypeNumber {
+					if f, ok := c.Float64(); ok {
+						out += fmt.Sprintf("%.4f", f)
+						continue
+					}
+				}
+				out += c.String()
+			}
+		}
+		return out
+	}
+
+	for _, sql := range queries {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := query.PrepareStatement(sql)
+			if err != nil {
+				t.Fatalf("PrepareStatement: %v", err)
+			}
+			defer stmt.Release()
+			var got, want query.Exec
+			defer got.Release()
+			defer want.Release()
+			got.Options.Workers = 1
+			for run := range 2 {
+				if _, err := stmt.RunInto(&got, colSrc, nil); err != nil {
+					t.Fatalf("col run %d: %v", run, err)
+				}
+				if _, err := stmt.RunInto(&want, docSrc, nil); err != nil {
+					t.Fatalf("doc run %d: %v", run, err)
+				}
+				g := formatNumericNormalized(&got.Result)
+				w := formatNumericNormalized(&want.Result)
+				if g != w {
+					t.Fatalf("run %d mismatch:\n got=%s\nwant=%s", run, g, w)
+				}
+			}
+		})
+	}
+}

@@ -59,6 +59,17 @@ func absUint64I64(v int64) uint64 {
 
 var exactPow10 = [10]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000}
 
+func forRawSumSafe(bw uint8, rows int) bool {
+	if rows <= 0 || bw == 0 {
+		return true
+	}
+	if bw >= 63 {
+		return false
+	}
+	span := (uint64(1) << bw) - 1
+	return uint64(rows) <= uint64(math.MaxInt64)/span
+}
+
 func alpRangeSafeInt53Sum(base int64, bw uint8, fac uint8, rows int) bool {
 	if rows <= 0 || fac >= uint8(len(exactPow10)) {
 		return false
@@ -334,6 +345,7 @@ func tryEvalCompressedStripeAggJIT(
 		NumCols:    spec.nCols,
 		FilterNode: filtNode,
 		ValueNode:  valueNode,
+		GroupCol:   -1,
 		Sink:       sink,
 		FloatMode:  exprjit.FloatStrict,
 	}
@@ -611,8 +623,7 @@ var (
 
 // compressedMultiAggNativeOK checks once whether the linked vibeexpr version
 // compiles SinkMultiAgg with OpColRefFOR and OpColRefALP natively on this arch.
-// On amd64 (v0.6.0) this is true; on arm64 (v0.6.0) EmitARM64MultiAgg returns
-// ErrUnsupported and we run grouped zero-decompression per-target native passes.
+// On vibeexpr v0.6.1+ this is true on both AMD64 and ARM64.
 func compressedMultiAggNativeOK() bool {
 	compressedMultiAggProbeOnce.Do(func() {
 		if !exprjit.NativeJITSupported() {
@@ -630,6 +641,7 @@ func compressedMultiAggNativeOK() bool {
 			},
 			FilterNode: -1,
 			ValueNode:  -1,
+			GroupCol:   -1,
 			Sink:       exprjit.SinkMultiAgg,
 			Aggs: []exprjit.AggSpec{
 				{Op: exprjit.AggCount, ValueNode: -1},
@@ -1173,10 +1185,10 @@ func tryEvalCompressedStripeMultiAggJIT(
 			return 0, false, nil
 		}
 	}
-	if compressedMultiAggNativeOK() {
-		return evalCompressedMultiAggDirect(spec, sig, blockRows, ww, s)
+	if !compressedMultiAggNativeOK() {
+		return 0, false, nil
 	}
-	return evalCompressedMultiAggPerTarget(spec, sig, blockRows, ww, s)
+	return evalCompressedMultiAggDirect(spec, sig, blockRows, ww, s)
 }
 
 func evalCompressedMultiAggDirect(
@@ -1197,23 +1209,62 @@ func evalCompressedMultiAggDirect(
 		}
 		filtNode = int(fn)
 	}
+	var promotedALP [exprjit.MaxCols]bool
+	var hoistedFORBase [exprjit.MaxCols]bool
+	var hoistedNode [exprjit.MaxCols]int32
+	for i := range spec.nCols {
+		hoistedNode[i] = -1
+	}
 	for ci := range spec.nAggs {
 		tIdx := spec.aggColIdx[ci]
 		if tIdx < 0 {
 			s.aggs[ci] = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
 			continue
 		}
+		tType := s.types[tIdx]
 		vn := s.colNodeIdx[tIdx]
-		if vn < 0 {
+		if hoistedNode[tIdx] >= 0 {
+			vn = hoistedNode[tIdx]
+		} else if vn < 0 && tType == columnbatch.TypeFloat64 && s.isALP[tIdx] &&
+			alpRangeSafeInt53Sum(s.forBase[tIdx], s.forBW[tIdx], s.alpFac[tIdx], blockRows) &&
+			forRawSumSafe(s.forBW[tIdx], blockRows) {
 			var okV bool
-			vn, okV = b.emitColRef(tIdx, s.types[tIdx])
+			vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(s.forBW[tIdx]), 0))
+			if !okV {
+				ww.markJITUnsupported(sig)
+				return 0, false, nil
+			}
+			promotedALP[tIdx] = true
+			hoistedNode[tIdx] = vn
+		} else if vn < 0 && tType == columnbatch.TypeInt64 && !s.isALP[tIdx] && s.forBase[tIdx] != 0 &&
+			forRangeSafeSum(s.forBase[tIdx], s.forBW[tIdx], blockRows) &&
+			forRawSumSafe(s.forBW[tIdx], blockRows) {
+			if s.rawColNodeIdx[tIdx] >= 0 {
+				vn = s.rawColNodeIdx[tIdx]
+			} else {
+				var okV bool
+				vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(s.forBW[tIdx]), 0))
+				if !okV {
+					ww.markJITUnsupported(sig)
+					return 0, false, nil
+				}
+			}
+			hoistedFORBase[tIdx] = true
+			hoistedNode[tIdx] = vn
+		} else if vn < 0 {
+			var okV bool
+			vn, okV = b.emitColRef(tIdx, tType)
 			if !okV {
 				ww.markJITUnsupported(sig)
 				return 0, false, nil
 			}
 			s.colNodeIdx[tIdx] = vn
 		}
-		op, okOp := multiAggOpOf(spec.aggKind[ci], s.types[tIdx])
+		opType := tType
+		if promotedALP[tIdx] {
+			opType = columnbatch.TypeInt64
+		}
+		op, okOp := multiAggOpOf(spec.aggKind[ci], opType)
 		if !okOp {
 			ww.markJITUnsupported(sig)
 			return 0, false, nil
@@ -1225,6 +1276,7 @@ func evalCompressedMultiAggDirect(
 		NumCols:    spec.nCols,
 		FilterNode: filtNode,
 		ValueNode:  -1,
+		GroupCol:   -1,
 		Sink:       exprjit.SinkMultiAgg,
 		Aggs:       s.aggs[:spec.nAggs],
 		FloatMode:  exprjit.FloatStrict,
@@ -1242,21 +1294,46 @@ func evalCompressedMultiAggDirect(
 			continue
 		}
 		tType := s.types[tIdx]
+		if ar.Count == 0 {
+			continue
+		}
+		if promotedALP[tIdx] {
+			base := s.forBase[tIdx]
+			scale := s.in.ALPScale[tIdx]
+			st.colType = tType
+			st.count += int64(ar.Count)
+			if spec.aggIsSumAvg[ci] {
+				sumF := float64(ar.SumI64+int64(ar.Count)*base) * scale
+				if math.IsInf(sumF, 0) || math.IsNaN(sumF) {
+					return 0, false, nil
+				}
+				total, ok := checkedAddFloat64(st.sumF64, sumF)
+				if !ok {
+					return 0, false, nil
+				}
+				st.sumF64 = total
+			} else if spec.aggKind[ci] == aggMin {
+				minF := float64(ar.MinI64+base) * scale
+				mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, minF, minF)
+			} else {
+				maxF := float64(ar.MaxI64+base) * scale
+				mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, maxF, maxF)
+			}
+			continue
+		}
 		if tType == columnbatch.TypeFloat64 {
 			if spec.aggIsSumAvg[ci] {
 				if math.IsInf(ar.SumF64, 0) || math.IsNaN(ar.SumF64) {
 					return 0, false, nil
 				}
-				if ar.Count > 0 {
-					total, ok := checkedAddFloat64(st.sumF64, ar.SumF64)
-					if !ok {
-						return 0, false, nil
-					}
-					st.sumF64 = total
-					st.colType = tType
-					st.count += int64(ar.Count)
+				total, ok := checkedAddFloat64(st.sumF64, ar.SumF64)
+				if !ok {
+					return 0, false, nil
 				}
-			} else if ar.Count > 0 {
+				st.sumF64 = total
+				st.colType = tType
+				st.count += int64(ar.Count)
+			} else {
 				st.colType = tType
 				st.count += int64(ar.Count)
 				if spec.aggKind[ci] == aggMin {
@@ -1267,23 +1344,28 @@ func evalCompressedMultiAggDirect(
 			}
 			continue
 		}
+		base := int64(0)
+		if hoistedFORBase[tIdx] {
+			base = s.forBase[tIdx]
+		}
 		if spec.aggIsSumAvg[ci] {
-			if ar.Count > 0 {
-				total, ok := checkedAddInt64(st.sumI64, ar.SumI64)
-				if !ok {
-					return 0, false, nil
-				}
-				st.sumI64 = total
-				st.colType = tType
-				st.count += int64(ar.Count)
+			sumI := ar.SumI64 + int64(ar.Count)*base
+			total, ok := checkedAddInt64(st.sumI64, sumI)
+			if !ok {
+				return 0, false, nil
 			}
-		} else if ar.Count > 0 {
+			st.sumI64 = total
+			st.colType = tType
+			st.count += int64(ar.Count)
+		} else {
 			st.colType = tType
 			st.count += int64(ar.Count)
 			if spec.aggKind[ci] == aggMin {
-				mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, ar.MinI64, ar.MinI64)
+				minI := ar.MinI64 + base
+				mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, minI, minI)
 			} else {
-				mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, ar.MaxI64, ar.MaxI64)
+				maxI := ar.MaxI64 + base
+				mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, maxI, maxI)
 			}
 		}
 	}
@@ -1296,236 +1378,6 @@ func evalCompressedMultiAggDirect(
 	matched := uint64(blockRows)
 	if spec.p.where != nil {
 		matched = s.res.Count
-	}
-	return matched, true, nil
-}
-
-// evalCompressedMultiAggPerTarget runs zero-decompression native JIT passes
-// grouped by target column (with promotedALP/hoistedFORBase and runtime
-// CompressedBase) when SinkMultiAgg lacks native FOR/ALP codegen on the host.
-func evalCompressedMultiAggPerTarget(
-	spec *compressedMultiAggSpec,
-	sig uint64,
-	blockRows int,
-	ww *fileColumnarWorker,
-	s *compressedMultiAggScratch,
-) (uint64, bool, error) {
-	copy(s.tmpAggs[:spec.nAggs], ww.aggs[:spec.nAggs])
-	var matched uint64
-	haveMatched := spec.p.where == nil
-	if haveMatched {
-		matched = uint64(blockRows)
-	}
-	b := compressedMultiBuilder{spec: spec, s: s}
-	for ti := range spec.nTargets {
-		tIdx := spec.targetCols[ti]
-		tType := s.types[tIdx]
-		hasMM := spec.targetMinMax[ti]
-		hasSA := spec.targetSumAvg[ti]
-		needVal := hasMM || hasSA
-		b.reset()
-		filtNode := -1
-		if spec.p.where != nil {
-			fn, ok := b.lower(spec.p.where)
-			if !ok {
-				ww.markJITUnsupported(sig)
-				return 0, false, nil
-			}
-			filtNode = int(fn)
-		}
-		valueNode := -1
-		sink := exprjit.SinkCount
-		promotedALP := false
-		hoistedFORBase := false
-		var hoistedBase int64
-		var promotedScale float64
-		if needVal {
-			vn := s.colNodeIdx[tIdx]
-			valBase := s.forBase[tIdx]
-			valBW := s.forBW[tIdx]
-			valFac := s.alpFac[tIdx]
-			if vn < 0 && tType == columnbatch.TypeFloat64 && s.isALP[tIdx] &&
-				alpRangeSafeInt53Sum(valBase, valBW, valFac, blockRows) {
-				var okV bool
-				vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(valBW), 0))
-				if !okV {
-					ww.markJITUnsupported(sig)
-					return 0, false, nil
-				}
-				promotedALP = true
-				hoistedBase = valBase
-				promotedScale = s.in.ALPScale[tIdx]
-				sink = columnarAggJITSink(columnbatch.TypeInt64, hasMM)
-			} else if vn < 0 && tType == columnbatch.TypeInt64 && valBase != 0 &&
-				forRangeSafeSum(valBase, valBW, blockRows) {
-				var okV bool
-				vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(valBW), 0))
-				if !okV {
-					ww.markJITUnsupported(sig)
-					return 0, false, nil
-				}
-				hoistedFORBase = true
-				hoistedBase = valBase
-				sink = columnarAggJITSink(columnbatch.TypeInt64, hasMM)
-			} else {
-				if vn < 0 {
-					var okV bool
-					if vn, okV = b.emitColRef(tIdx, tType); !okV {
-						ww.markJITUnsupported(sig)
-						return 0, false, nil
-					}
-				}
-				sink = columnarAggJITSink(tType, hasMM)
-			}
-			valueNode = int(vn)
-		} else {
-			// COUNT(col)-only target: filter on WHERE AND col IS NOT NULL.
-			cn := s.colNodeIdx[tIdx]
-			if cn < 0 {
-				var okV bool
-				if cn, okV = b.emitColRef(tIdx, tType); !okV {
-					ww.markJITUnsupported(sig)
-					return 0, false, nil
-				}
-			}
-			if s.hasNulls[tIdx] {
-				nnOp := exprjit.OpIsNotNull
-				if tType == columnbatch.TypeFloat64 {
-					nnOp = exprjit.OpF64IsNotNull
-				}
-				nn, okN := b.push(exprjit.Unary(nnOp, cn))
-				if !okN {
-					ww.markJITUnsupported(sig)
-					return 0, false, nil
-				}
-				if filtNode < 0 {
-					filtNode = int(nn)
-				} else {
-					comb, okC := b.push(exprjit.Binary(exprjit.OpAnd, int32(filtNode), nn))
-					if !okC {
-						ww.markJITUnsupported(sig)
-						return 0, false, nil
-					}
-					filtNode = int(comb)
-				}
-			}
-		}
-		s.res = exprjit.EvalResult{}
-		prog := exprjit.Program{
-			Nodes:      b.nodes,
-			NumCols:    spec.nCols,
-			FilterNode: filtNode,
-			ValueNode:  valueNode,
-			Sink:       sink,
-			FloatMode:  exprjit.FloatStrict,
-		}
-		if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
-			return 0, false, nil
-		}
-		if promotedALP {
-			if s.res.Count > 0 {
-				sumI64 := s.res.Sum + int64(s.res.Count)*hoistedBase
-				s.res.SumF64 = float64(sumI64) * promotedScale
-				if hasMM {
-					s.res.MinF64 = float64(s.res.Min+hoistedBase) * promotedScale
-					s.res.MaxF64 = float64(s.res.Max+hoistedBase) * promotedScale
-				}
-			} else {
-				s.res.SumF64, s.res.MinF64, s.res.MaxF64 = 0, 0, 0
-			}
-		} else if hoistedFORBase && s.res.Count > 0 {
-			s.res.Sum += int64(s.res.Count) * hoistedBase
-			if hasMM {
-				s.res.Min += hoistedBase
-				s.res.Max += hoistedBase
-			}
-		}
-		if hasSA && tType == columnbatch.TypeFloat64 && (math.IsInf(s.res.SumF64, 0) || math.IsNaN(s.res.SumF64)) {
-			return 0, false, nil
-		}
-		if !haveMatched && !s.hasNulls[tIdx] {
-			matched = s.res.Count
-			haveMatched = true
-		}
-		for ci := range spec.nAggs {
-			if spec.aggColIdx[ci] != tIdx {
-				continue
-			}
-			st := &s.tmpAggs[ci]
-			if spec.aggKind[ci] == aggCount {
-				st.count += int64(s.res.Count)
-				continue
-			}
-			if s.res.Count == 0 {
-				continue
-			}
-			if tType == columnbatch.TypeFloat64 {
-				if spec.aggIsSumAvg[ci] {
-					total, ok := checkedAddFloat64(st.sumF64, s.res.SumF64)
-					if !ok {
-						return 0, false, nil
-					}
-					st.sumF64 = total
-				}
-				st.colType = tType
-				st.count += int64(s.res.Count)
-				if spec.aggKind[ci] == aggMin || spec.aggKind[ci] == aggMax {
-					if s.res.HasMin {
-						mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, s.res.MinF64, s.res.MaxF64)
-					}
-				}
-			} else {
-				if spec.aggIsSumAvg[ci] {
-					total, ok := checkedAddInt64(st.sumI64, s.res.Sum)
-					if !ok {
-						return 0, false, nil
-					}
-					st.sumI64 = total
-				}
-				st.colType = tType
-				st.count += int64(s.res.Count)
-				if spec.aggKind[ci] == aggMin || spec.aggKind[ci] == aggMax {
-					if s.res.HasMin {
-						mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, s.res.Min, s.res.Max)
-					}
-				}
-			}
-		}
-	}
-	if spec.hasCountStar {
-		if !haveMatched {
-			b.reset()
-			fn, ok := b.lower(spec.p.where)
-			if !ok {
-				ww.markJITUnsupported(sig)
-				return 0, false, nil
-			}
-			s.res = exprjit.EvalResult{}
-			prog := exprjit.Program{
-				Nodes:      b.nodes,
-				NumCols:    spec.nCols,
-				FilterNode: int(fn),
-				ValueNode:  -1,
-				Sink:       exprjit.SinkCount,
-				FloatMode:  exprjit.FloatStrict,
-			}
-			if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
-				return 0, false, nil
-			}
-			matched = s.res.Count
-			haveMatched = true
-		}
-		for ci := range spec.nAggs {
-			if spec.aggColIdx[ci] < 0 {
-				s.tmpAggs[ci].count += int64(matched)
-			}
-		}
-	}
-	copy(ww.aggs[:spec.nAggs], s.tmpAggs[:spec.nAggs])
-	ww.batches++
-	ww.rowsScanned += uint64(blockRows)
-	if blockRows > ww.peakRows {
-		ww.peakRows = blockRows
 	}
 	return matched, true, nil
 }
