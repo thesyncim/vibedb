@@ -159,38 +159,36 @@ var (
 // The directory lives in an off-heap mapping that the garbage collector does
 // not scan, so a bucket must hold no Go pointer.
 type primaryUnifiedOverlayBucket struct {
-	bucket         atomic.Uint32
-	head           atomic.Uint32
-	reservedBytes  atomic.Uint32
-	fixedBytes     atomic.Uint32
-	wideKeys       atomic.Int32
-	rawBytes       atomic.Int64
-	waitingBytes   atomic.Int64
-	rows           atomic.Int32
-	insertSlots    [4]atomic.Uint64
-	usedSlots      [4]atomic.Uint64
-	usedSlotsEpoch atomic.Uint64 // folded + 1; 0 means invalid/untracked
-	// scalarBase/shape/hole bind the conservative compact fold envelope to one
-	// immutable source leaf and one numeric column for the current pending epoch.
-	// They are writer-owned admission metadata; no durable record grammar or
-	// lock-free reader state depends on them.
+	bucket           atomic.Uint32
+	head             atomic.Uint32
+	reservedBytes    atomic.Uint32
+	fixedBytes       atomic.Uint32
+	wideKeys         atomic.Int32
+	rows             atomic.Int32
+	rawBytes         atomic.Int64
+	waitingBytes     atomic.Int64
+	insertSlots      [4]atomic.Uint64
+	usedSlots        [4]atomic.Uint64
+	usedSlotsEpoch   atomic.Uint64 // folded + 1; 0 means invalid/untracked
 	scalarBase       storeio.PageRef
+	scalarFixedBytes uint32
 	scalarShape      uint16
 	scalarHole       uint16
-	scalarFixedBytes uint32
-	scalarSet        bool
 	// Per-leaf fold state: records folded into this bucket's leaf page are
 	// skipped for newer generations while older concurrent readers keep seeing
 	// records up to their own generation. Cleared on full overlay recycle.
 	// Boundaries past foldInline live in the overlay's bucketFoldOverflow.
 	foldedGen  atomic.Uint64
-	foldCount  atomic.Uint32
 	foldInline [4]atomic.Uint64
+	foldCount  atomic.Uint32
 	// multiSlot is set when a largeUnindexed bucket exceeds 256 distinct pending
 	// keys in one overlay window. Readers and folds then deduplicate by full key
 	// instead of the 256-entry uint8 slot table. Cleared only on full recycle so
 	// older snapshot readers always observe it.
 	multiSlot atomic.Bool
+	// scalarSet binds the conservative compact fold envelope to one immutable
+	// source leaf and one numeric column for the current pending epoch.
+	scalarSet bool
 }
 
 type primaryUnifiedOverlay struct {
@@ -212,8 +210,9 @@ type primaryUnifiedOverlay struct {
 	backingBytes int
 	backingOnce  sync.Once
 	closed       atomic.Bool
-	// Only tables have a close barrier for epochs, leases and writers.
-	tableOwned  bool
+	// partial is set from the first part of a checkpoint to its last commit. The
+	// checkpoint needs that commit even when no more rows wait.
+	partial     atomic.Bool
 	block       *storemem.Block
 	arenaRegion *memlife.Region
 	// bucketCount belongs to the writer, but an atomic keeps the directory's
@@ -227,11 +226,8 @@ type primaryUnifiedOverlay struct {
 	// allowance that one fold may stage inside ResidentBytes. Same-shape native
 	// patch certificates reserve the routed extent's exact length; every other
 	// mutation reserves maxLeafBytes and upgrades an existing bucket if needed.
-	dirtyByteLimit uint64
-	dirtyBytes     atomic.Uint64
-	// inParts lets dirtyBytes pass dirtyByteLimit, for a table whose next
-	// checkpoint can take several commits.
-	inParts          bool
+	dirtyByteLimit   uint64
+	dirtyBytes       atomic.Uint64
 	waitingByteLimit uint64
 	waitingBytes     atomic.Int64
 	maxLeafBytes     uint32
@@ -255,10 +251,14 @@ type primaryUnifiedOverlay struct {
 	// so at most primaryUnifiedOverlayRecords boundaries accumulate between
 	// recycles. A reader at generation G <= folded skips records at or below
 	// the largest recorded boundary strictly less than G.
-	foldCount     atomic.Uint32
-	foldInline    [64]atomic.Uint64
-	foldOverflow  atomic.Pointer[[]uint64]
-	hasBucketFold atomic.Bool
+	foldInline [64]atomic.Uint64
+	foldCount  atomic.Uint32
+	// Only tables have a close barrier for epochs, leases and writers.
+	tableOwned bool
+	// inParts lets dirtyBytes pass dirtyByteLimit, for a table whose next
+	// checkpoint can take several commits.
+	inParts      bool
+	foldOverflow atomic.Pointer[[]uint64]
 	// bucketFoldOverflow holds, by directory slot, the fold boundaries that do
 	// not fit in a bucket. It is allocated when the first bucket needs it.
 	bucketFoldOverflow atomic.Pointer[[primaryUnifiedOverlayBucketTable]atomic.Pointer[[]uint64]]
@@ -270,14 +270,16 @@ type primaryUnifiedOverlay struct {
 	prepareBatchBuckets   []primaryUnifiedOverlayBatchBucket
 	prepareBatchHashes    []primaryUnifiedOverlayBatchHash
 	prepareBatchKeys      []primaryUnifiedOverlayBatchKey
-	prepareBatchEpoch     uint32
 	prepareBatchBucketMap []uint64 // direct-indexed by directory slot: (epoch<<32)|(idx+1)
 	prepareBatchHashMap   []uint64 // open-addressed by headSlot: (epoch<<32)|(idx+1)
 	prepareBatchKeyMap    []uint64 // open-addressed by mutation.hash: (epoch<<32)|(idx+1)
+	prepareBatchEpoch     uint32
+	hasBucketFold         atomic.Bool
 
 	// Readers may probe an empty directory concurrently with the first
 	// writer. Publish the immutable slice header before any bucket head.
 	directoryReady atomic.Bool
+	ramSplitActive atomic.Bool
 	buckets        []primaryUnifiedOverlayBucket
 	// bucketsUsed has a bit for every place in buckets that got a head since the
 	// last full recycle, so that a visit of the waiting leaves costs what they
@@ -295,11 +297,7 @@ type primaryUnifiedOverlay struct {
 
 	// Writer-owned RAM-only split tracking for sync-journal multi-bucket
 	// overlay bursts. Flushed to disk before any checkpoint/snapshot/close.
-	ramSplits      []overlayRAMSplitTablet
-	ramSplitActive atomic.Bool
-	// partial is set from the first part of a checkpoint to its last commit. The
-	// checkpoint needs that commit even when no more rows wait.
-	partial atomic.Bool
+	ramSplits []overlayRAMSplitTablet
 	// ramSplitStart is the durable file end below which no pending split leaf
 	// lives. Every leaf at or above it exists only in memory.
 	ramSplitStart uint64
@@ -315,6 +313,7 @@ type ramSplitLeaf struct {
 }
 
 type primaryUnifiedOverlayPrepared struct {
+	dirtyAfter    uint64
 	index         uint32
 	usedAfter     uint32
 	headSlot      uint32
@@ -322,7 +321,6 @@ type primaryUnifiedOverlayPrepared struct {
 	reservedBytes uint32
 	fixedBytes    uint32
 	wideKeys      int32
-	dirtyAfter    uint64
 	newBucket     bool
 }
 
@@ -332,26 +330,26 @@ type primaryUnifiedOverlayPrepared struct {
 // within the compact geometry envelope. Every mutation in a batch receives the
 // same generation; the private cursors below are what make that safe.
 type primaryUnifiedOverlayBatchMutation struct {
-	bucket          storeio.BucketID
-	hash            uint64
-	key             []byte
-	value           []byte
-	rawDelta        int
-	countDelta      int
-	kind            uint8
-	stableSlot      uint8
-	fixedLeafBytes  uint32
-	reservationWide bool
+	hash     uint64
+	key      []byte
+	value    []byte
+	rawDelta int
 	// leafPayload, if not 0, is the size of the stored leaf's payload. The
 	// overlay then reserves a bound on the folded leaf instead of
 	// fixedLeafBytes.
-	leafPayload int
+	leafPayload     int
+	countDelta      int
+	scalarBase      storeio.PageRef
+	scalarShape     int
+	scalarHole      int
+	bucket          storeio.BucketID
+	fixedLeafBytes  uint32
+	scalarPatch     storeio.CommonPrimaryUnifiedScalarPatch
+	kind            uint8
+	stableSlot      uint8
+	reservationWide bool
 	// sharedSlot marks a row whose stableSlot another key of the leaf may have.
-	sharedSlot  bool
-	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch
-	scalarBase  storeio.PageRef
-	scalarShape int
-	scalarHole  int
+	sharedSlot bool
 }
 
 type primaryUnifiedOverlayBatchRecord struct {
@@ -372,6 +370,13 @@ type primaryUnifiedOverlayBatchKey struct {
 }
 
 type primaryUnifiedOverlayBatchBucket struct {
+	rawBytes         int64
+	waitingDelta     int64
+	waitingBytes     int64
+	leafPayload      int
+	insertSlots      [4]uint64
+	usedSlots        [4]uint64
+	scalarBase       storeio.PageRef
 	bucket           uint32
 	slot             uint32
 	head             uint32
@@ -379,19 +384,12 @@ type primaryUnifiedOverlayBatchBucket struct {
 	reservedBytes    uint32
 	fixedBytes       uint32
 	wideKeys         int32
-	rawBytes         int64
 	rows             int32
-	waitingDelta     int64
-	waitingBytes     int64
-	leafPayload      int
-	insertSlots      [4]uint64
-	usedSlots        [4]uint64
-	newBucket        bool
-	multiSlot        bool
-	scalarBase       storeio.PageRef
+	scalarFixedBytes uint32
 	scalarShape      uint16
 	scalarHole       uint16
-	scalarFixedBytes uint32
+	newBucket        bool
+	multiSlot        bool
 	scalarSet        bool
 }
 
@@ -496,6 +494,24 @@ func newLazyPrimaryUnifiedOverlay(
 	}
 }
 
+// Off-heap overlay metadata region offsets and compile-time alignment proofs.
+const (
+	primaryUnifiedOverlayHeadsAt   = primaryUnifiedOverlayRecords * primaryUnifiedOverlayRecordBytes
+	primaryUnifiedOverlayBucketsAt = primaryUnifiedOverlayHeadsAt + primaryUnifiedOverlayTable*int(unsafe.Sizeof(atomic.Uint32{}))
+	primaryUnifiedOverlayUsedAt    = primaryUnifiedOverlayBucketsAt + primaryUnifiedOverlayBucketTable*int(unsafe.Sizeof(primaryUnifiedOverlayBucket{}))
+	primaryUnifiedOverlayDirectAt  = primaryUnifiedOverlayUsedAt + primaryUnifiedOverlayBucketTable/8
+	primaryUnifiedOverlayScalarAt  = primaryUnifiedOverlayDirectAt + primaryUnifiedOverlayDirectSlots*int(unsafe.Sizeof(primaryUnifiedOverlayDirectSlot{}))
+	primaryUnifiedOverlayMetaBytes = primaryUnifiedOverlayScalarAt + primaryUnifiedOverlayScalarSlots*int(unsafe.Sizeof(primaryUnifiedOverlayScalarSlot{}))
+)
+
+var (
+	_ [primaryUnifiedOverlayHeadsAt % int(unsafe.Alignof(atomic.Uint32{}))]byte
+	_ [primaryUnifiedOverlayBucketsAt % int(unsafe.Alignof(primaryUnifiedOverlayBucket{}))]byte
+	_ [primaryUnifiedOverlayUsedAt % int(unsafe.Alignof(atomic.Uint64{}))]byte
+	_ [primaryUnifiedOverlayDirectAt % int(unsafe.Alignof(primaryUnifiedOverlayDirectSlot{}))]byte
+	_ [primaryUnifiedOverlayScalarAt % int(unsafe.Alignof(primaryUnifiedOverlayScalarSlot{}))]byte
+)
+
 func (o *primaryUnifiedOverlay) ensureBacking() {
 	if o == nil || o.closed.Load() {
 		return
@@ -510,14 +526,8 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		// (TagStorageSlab), eliminating Go heap arena retention during live
 		// write churn. Keep standalone overlays and a failed optional mapping
 		// on the heap.
-		const headsAt = primaryUnifiedOverlayRecords * primaryUnifiedOverlayRecordBytes
-		const bucketsAt = headsAt + primaryUnifiedOverlayTable*int(unsafe.Sizeof(atomic.Uint32{}))
-		const usedAt = bucketsAt + primaryUnifiedOverlayBucketTable*int(unsafe.Sizeof(primaryUnifiedOverlayBucket{}))
-		const directAt = usedAt + primaryUnifiedOverlayBucketTable/8
-		const scalarAt = directAt + primaryUnifiedOverlayDirectSlots*int(unsafe.Sizeof(primaryUnifiedOverlayDirectSlot{}))
-		const metaBytes = scalarAt + primaryUnifiedOverlayScalarSlots*int(unsafe.Sizeof(primaryUnifiedOverlayScalarSlot{}))
 		if o.tableOwned {
-			if block, err := storemem.Allocate(metaBytes); err == nil {
+			if block, err := storemem.Allocate(primaryUnifiedOverlayMetaBytes); err == nil {
 				arenaReg, arenaErr := overlayArenaMmap.Alloc(o.backingBytes, memlife.TagStorageSlab)
 				if arenaErr == nil {
 					if arenaBytes, bytesErr := arenaReg.Bytes(); bytesErr == nil {
@@ -525,11 +535,11 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 						o.block = block
 						o.arenaRegion = arenaReg
 						o.records = unsafe.Slice((*primaryUnifiedOverlayRecord)(unsafe.Pointer(&data[0])), primaryUnifiedOverlayRecords)
-						o.heads = unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(&data[headsAt])), primaryUnifiedOverlayTable)
-						o.buckets = unsafe.Slice((*primaryUnifiedOverlayBucket)(unsafe.Pointer(&data[bucketsAt])), primaryUnifiedOverlayBucketTable)
-						o.bucketsUsed = unsafe.Slice((*atomic.Uint64)(unsafe.Pointer(&data[usedAt])), primaryUnifiedOverlayBucketTable/64)
-						o.directSlots = unsafe.Slice((*primaryUnifiedOverlayDirectSlot)(unsafe.Pointer(&data[directAt])), primaryUnifiedOverlayDirectSlots)
-						o.scalarSlots = unsafe.Slice((*primaryUnifiedOverlayScalarSlot)(unsafe.Pointer(&data[scalarAt])), primaryUnifiedOverlayScalarSlots)
+						o.heads = unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(&data[primaryUnifiedOverlayHeadsAt])), primaryUnifiedOverlayTable)
+						o.buckets = unsafe.Slice((*primaryUnifiedOverlayBucket)(unsafe.Pointer(&data[primaryUnifiedOverlayBucketsAt])), primaryUnifiedOverlayBucketTable)
+						o.bucketsUsed = unsafe.Slice((*atomic.Uint64)(unsafe.Pointer(&data[primaryUnifiedOverlayUsedAt])), primaryUnifiedOverlayBucketTable/64)
+						o.directSlots = unsafe.Slice((*primaryUnifiedOverlayDirectSlot)(unsafe.Pointer(&data[primaryUnifiedOverlayDirectAt])), primaryUnifiedOverlayDirectSlots)
+						o.scalarSlots = unsafe.Slice((*primaryUnifiedOverlayScalarSlot)(unsafe.Pointer(&data[primaryUnifiedOverlayScalarAt])), primaryUnifiedOverlayScalarSlots)
 						o.arena = arenaBytes[:o.backingBytes:cap(arenaBytes)]
 						o.directoryReady.Store(true)
 						return
