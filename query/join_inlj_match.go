@@ -126,14 +126,9 @@ func appendOperandProjectedKeys(
 		if len(p.Segments) != 1 || p.Segments[0].IsIndex || p.Segments[0].Key == "" {
 			return false
 		}
-		name := p.Segments[0].Key
-		for _, k := range keys {
-			if k == name {
-				return true
-			}
-		}
-		keys = append(keys, name)
-		return len(keys) <= MaxProjectedJoinFields
+		var ok bool
+		keys, _, ok = addUniqueKey(keys, p.Segments[0].Key)
+		return ok
 	}
 	checkCol := func(col *sqlast.ResultColumn) bool {
 		return col.Window == nil && col.AggFilter == nil && len(col.AggOrder) == 0

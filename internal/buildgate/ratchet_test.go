@@ -22,7 +22,7 @@ const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
 	// files. Ratcheted after delegating compact stripe decode/validate,
 	// predicate/spool dedup, and hot struct padding packing.
-	maxProdLibLOC = 474_778
+	maxProdLibLOC = 474_636
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
