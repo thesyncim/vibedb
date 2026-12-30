@@ -45,6 +45,7 @@ type joinExecScratch struct {
 	mergedAggs   []columnarAggState
 	mergedTab    []uint32
 	mergedArena  []byte
+<<<<<<< HEAD
 	// Pointer-free int64 hash/Bloom join state for TypeInt64 equi/semi/anti joins.
 	i64SlotKeys   []int64
 	i64SlotOcc    []uint64
@@ -56,10 +57,16 @@ type joinExecScratch struct {
 	i64DimMax     int64
 	i64DimUnique  bool
 	i64DimNonNull int
+=======
+	freq         joinFreqTable
+	freqView     columnbatch.DictFreqView
+	freqSel      []uint32
+>>>>>>> 946dc3219 (query: add zero-pair selected key frequency count join fast path)
 
 	rowCells  []Cell
 	rowSlices [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
+<<<<<<< HEAD
 	matched      []columnbatch.JoinPair
 	matchedDim   []uint32
 	sortIdx      []int
@@ -77,6 +84,27 @@ type joinExecScratch struct {
 	probeSel     []uint32
 	i64ProbeOut  []uint32
 	pairs        uint64
+=======
+	matched       []columnbatch.JoinPair
+	matchedDim    []uint32
+	sortIdx       []int
+	sortMatched   []columnbatch.JoinPair
+	sortDim       []uint32
+	arena         []byte
+	single        []columnarAggState
+	groups        []joinGroupEntry
+	groupAggs     []columnarAggState
+	groupTab      []uint32
+	projVals      []columnarGroupKeyVal
+	dimKeysBytes  [][]byte
+	dimKeysI64    []int64
+	dimBuildRows  []uint32
+	probeSel      []uint32
+	probeDict     columnbatch.DictLikeView
+	probeCodeFreq []uint64
+	pairs         uint64
+	freqFastPath  uint64
+>>>>>>> 946dc3219 (query: add zero-pair selected key frequency count join fast path)
 }
 
 // probeOpenTable finds or reserves a slot in a 1-based power-of-two open-addressed
@@ -248,21 +276,45 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	*join = compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
 	join.planColumns()
 	defer join.coord.releaseDimensions()
-	if err := join.buildDimensions(&sc.cSc); err != nil {
-		return joinFailure(err)
+
+	// Eligible ungrouped COUNT(*) inner equi-JOIN builds selected key frequencies
+	// once and emits zero pairs.
+	usedFreq := false
+	if spec.JoinMode == columnbatch.JoinInner && join.countOnly {
+		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
+		if ferr != nil {
+			return joinFailure(ferr)
+		}
+		if okFreq {
+			usedFreq = true
+			if join.coord.freq.keyCount() == 0 {
+				return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+			}
+		}
 	}
-	if len(join.coord.dimBlocks) == 0 && spec.JoinMode != columnbatch.JoinAnti {
-		return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
-	}
-	if join.canRunInt64HashJoin(&sc.cSc) {
-		return join.runInt64HashJoin(e, sc)
-	}
-	if spec.JoinMode != columnbatch.JoinInner {
-		return Cursor{}, false, nil
+	if !usedFreq {
+		if err := join.buildDimensions(&sc.cSc); err != nil {
+			return joinFailure(err)
+		}
+		if len(join.coord.dimBlocks) == 0 && spec.JoinMode != columnbatch.JoinAnti {
+			return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
+		}
+		if join.canRunInt64HashJoin(&sc.cSc) {
+			return join.runInt64HashJoin(e, sc)
+		}
+		if spec.JoinMode != columnbatch.JoinInner {
+			return Cursor{}, false, nil
+		}
 	}
 
 	join.prepareWorkers(sc)
-	stats, err := scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
+	var stats CompressedExecStats
+	var err error
+	if usedFreq {
+		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeFreq)
+	} else {
+		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
+	}
 	if err != nil {
 		return joinFailure(err)
 	}
@@ -272,6 +324,17 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	if !join.directPublished {
 		join.publish(&e.Result)
 	}
+	joinBuilds := len(join.coord.dimBlocks)
+	if usedFreq {
+		joinBuilds = 1
+	}
+	var totalPairs, totalFreqFast uint64
+	for _, worker := range join.workers {
+		totalPairs += worker.join.pairs
+		totalFreqFast += worker.join.freqFastPath
+	}
+	stats.JoinFreqFastPath = totalFreqFast
+	stats.JoinPairsEmitted = totalPairs
 	sc.compressedStats = stats
 	e.Stats = ExecStats{
 		Workers:            len(join.workers),
@@ -280,11 +343,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		DataSkippedStripes: uint64(stats.BlocksSkippedMinMax + stats.BlocksSkippedVTT1),
 		DataSkippedRows:    stats.RowsSkipped,
 		ColumnarScan:       true,
-		JoinBuilds:         len(join.coord.dimBlocks),
+		JoinBuilds:         joinBuilds,
 		JoinProbes:         stats.RowsScanned,
-	}
-	for _, worker := range join.workers {
-		e.Stats.JoinPairs += worker.join.pairs
+		JoinPairs:          totalPairs,
 	}
 	cur, err := NewResultCursor(&e.Result)
 	return cur, true, err
@@ -368,6 +429,7 @@ func (sc *joinExecScratch) releaseDimensions() {
 	sc.dimBlocks = sc.dimBlocks[:0]
 	sc.dimArena = sc.dimArena[:0]
 	sc.dimSelMap = sc.dimSelMap[:0]
+	sc.freq.reset()
 }
 
 func (j *compressedJoin) buildDimensions(sc *CompressedExecScratch) error {
