@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math"
+	"sync"
 
 	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibedb/store"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -75,6 +77,16 @@ type joinBuildInt64Entry struct {
 	buildLoc uint32
 }
 
+type joinBuildAux struct {
+	bloomHashes     []uint64
+	nativeOnce      sync.Once
+	nativeReady     bool
+	nativeKeys      []int64
+	nativeOcc       []uint64
+	nativeBloom     []uint32
+	nativeBloomMask uint32
+}
+
 type joinBuild struct {
 	// values, rows, and next are parallel per-entry arrays. Keeping them
 	// separate rather than as one slice of structs is what lets the probe walk
@@ -118,8 +130,12 @@ type joinBuild struct {
 	// bloom is a read-only blocked SIMD Bloom filter populated in index using
 	// the exact canonical hashes stored in the bucket directory. It is
 	// pointer-free (noscan) and safe for concurrent reads during parallel probe.
-	bloom       joinBloom
-	bloomHashes []uint64
+	bloom joinBloom
+	// aux lazily stores bloomHashes and the read-only open-addressed hash table
+	// + blocked Bloom filter matching vibeexpr OpBloomProbe / OpHashProbeSlotExists.
+	// Keeping these behind a single pointer shrinks joinBinding (-16 B on 64-bit,
+	// -8 B on 32-bit).
+	aux *joinBuildAux
 }
 
 // joinBuildBloomMinEntries is the minimum build cardinality for which index
@@ -143,7 +159,91 @@ func (b *joinBuild) reset() {
 	b.allInt64 = true
 	b.packedLocs = true
 	b.bloom.disable()
-	b.bloomHashes = b.bloomHashes[:0]
+	if b.aux != nil {
+		b.aux.bloomHashes = b.aux.bloomHashes[:0]
+		b.aux.nativeOnce = sync.Once{}
+		b.aux.nativeReady = false
+		b.aux.nativeKeys = b.aux.nativeKeys[:0]
+		b.aux.nativeOcc = b.aux.nativeOcc[:0]
+		b.aux.nativeBloom = b.aux.nativeBloom[:0]
+		b.aux.nativeBloomMask = 0
+	}
+}
+
+func (b *joinBuild) ensureAux() *joinBuildAux {
+	if b.aux == nil {
+		b.aux = &joinBuildAux{}
+	}
+	return b.aux
+}
+
+func (b *joinBuild) nativeSemiReady() bool {
+	return b.aux != nil && b.aux.nativeReady
+}
+
+// ensureNativeSemiTables lazily builds pointer-free, deduplicated open-addressed
+// probe tables and a cache-line-blocked Bloom filter matching vibeexpr's
+// OpBloomProbe and OpHashProbeSlotExists layout, reusing slice capacities.
+func (b *joinBuild) ensureNativeSemiTables() *joinBuildAux {
+	aux := b.aux
+	if aux == nil {
+		return nil
+	}
+	aux.nativeOnce.Do(func() {
+		n := len(b.int64Keys)
+		if !b.active || !b.allInt64 || b.sem != semanticDefault || n == 0 {
+			return
+		}
+		capSz := 16
+		for capSz < n*2 {
+			capSz <<= 1
+		}
+		occWords := (capSz + 63) >> 6
+		aux.nativeKeys = resize(aux.nativeKeys, capSz)
+		aux.nativeOcc = resize(aux.nativeOcc, occWords)
+		clear(aux.nativeOcc)
+		slotMask := uint64(capSz - 1)
+
+		wantBits := n * 16
+		wantBlocks := max((wantBits+255)/256, 1)
+		numBlocks := 1
+		for numBlocks < wantBlocks {
+			numBlocks <<= 1
+		}
+		aux.nativeBloom = resize(aux.nativeBloom, numBlocks*8)
+		clear(aux.nativeBloom)
+		bloomMask := uint32(numBlocks - 1)
+
+		for _, k := range b.int64Keys {
+			h := exprjit.HashMix64(uint64(k))
+			s := h & slotMask
+			dup := false
+			for (aux.nativeOcc[s>>6]>>(s&63))&1 != 0 {
+				if aux.nativeKeys[s] == k {
+					dup = true
+					break
+				}
+				s = (s + 1) & slotMask
+			}
+			if !dup {
+				aux.nativeKeys[s] = k
+				aux.nativeOcc[s>>6] |= uint64(1) << (s & 63)
+			}
+			base := uint64(uint32(h)&bloomMask) << 3
+			h2 := uint32(h >> 32)
+			for p := range uint(4) {
+				w := uint64((h2 >> (p * 3)) & 7)
+				bit := (h2 >> (12 + p*5)) & 31
+				aux.nativeBloom[base+w] |= uint32(1) << bit
+			}
+		}
+		aux.nativeBloomMask = bloomMask
+		aux.nativeReady = true
+	})
+	if !aux.nativeReady {
+		return nil
+	}
+	return aux
 }
 
 // add records one surviving joined row. cell is the row's join value, already
@@ -189,11 +289,21 @@ func (b *joinBuild) index() error {
 	b.mask = uint32(buckets - 1)
 	b.next = resize(b.next, len(b.values))
 	useBloom := b.sem == semanticDefault && !b.bloomDisabled && len(b.values) >= joinBuildBloomMinEntries
-	if useBloom {
-		b.bloomHashes = resize(b.bloomHashes, len(b.values))
+	var bloomHashes []uint64
+	if useBloom || (b.allInt64 && b.sem == semanticDefault && len(b.values) >= 64) {
+		aux := b.ensureAux()
+		if useBloom {
+			aux.bloomHashes = resize(aux.bloomHashes, len(b.values))
+			bloomHashes = aux.bloomHashes
+		} else {
+			aux.bloomHashes = aux.bloomHashes[:0]
+			b.bloom.disable()
+		}
 	} else {
 		b.bloom.disable()
-		b.bloomHashes = b.bloomHashes[:0]
+		if b.aux != nil {
+			b.aux.bloomHashes = b.aux.bloomHashes[:0]
+		}
 	}
 	if b.allInt64 && b.sem == semanticDefault {
 		n := len(b.values)
@@ -205,7 +315,7 @@ func (b *joinBuild) index() error {
 			b.int64Keys[i] = k
 			h := hashExactJoinInt64(b.seed, k)
 			if useBloom {
-				b.bloomHashes[i] = h
+				bloomHashes[i] = h
 			}
 			slot := uint32(h) & b.mask
 			prev := b.buckets[slot]
@@ -232,7 +342,7 @@ func (b *joinBuild) index() error {
 		for i := len(b.values) - 1; i >= 0; i-- {
 			h := hashSemanticValue(b.seed, b.sem, b.values[i])
 			if useBloom {
-				b.bloomHashes[i] = h
+				bloomHashes[i] = h
 			}
 			slot := uint32(h) & b.mask
 			b.next[i] = b.buckets[slot]
@@ -241,7 +351,7 @@ func (b *joinBuild) index() error {
 	}
 	if useBloom {
 		b.bloom.reset(len(b.values))
-		b.bloom.insertBatch(b.bloomHashes)
+		b.bloom.insertBatch(bloomHashes)
 	}
 	b.active = true
 	return nil

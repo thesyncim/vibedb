@@ -154,6 +154,53 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	}
 
 	isCountStarOnly := p.allColumnarCountStar()
+	if !isCountStarOnly {
+		if spec, ok := p.matchCompressedStripeAgg(sc, projCols); ok {
+			cs, scanErr := scanWideBlocksForAggJIT(snaps, workers, preds, cScs,
+				func(wIdx int, blockRows int, stripe []byte) error {
+					ww := &ws[wIdx]
+					if err := e.Workspace.cancel.err(); err != nil {
+						return err
+					}
+					if ww.jitMissStreak < 2 {
+						if matched, ok := tryEvalCompressedStripeAggJIT(&spec, stripe, blockRows, ww); ok {
+							ww.jitMissStreak = 0
+							ww.rowsMatched += matched
+							return nil
+						}
+						ww.jitMissStreak++
+					}
+					sel, hasSel, residual, matched, merr := evalStripePreds(stripe, blockRows, preds, &ww.cSc)
+					if merr != nil || (hasSel && len(sel) == 0) {
+						return merr
+					}
+					ww.rowsMatched += matched
+					dst := ww.cSc.ensureDecodeBatch()
+					where := p.columnarResidual(hasUnhandled, residual)
+					var err error
+					ww.sel16Buf, err = decodeWideOrSparse(e, dst, stripe, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+						func(b *columnbatch.Batch, sel16 []uint16) error {
+							return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
+						})
+					return err
+				})
+			if scanErr != nil {
+				return columnarScanErr(scanErr)
+			}
+			for w := range workers {
+				cs.RowsMatched += ws[w].rowsMatched
+			}
+			_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
+			if !p.mergeColumnarWorkerAggs(sc, ws, workers) {
+				return false, nil
+			}
+			if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
+				return true, err
+			}
+			e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
+			return true, nil
+		}
+	}
 	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
 		func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			ww := &ws[wIdx]

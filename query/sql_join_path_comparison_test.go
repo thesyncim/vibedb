@@ -325,8 +325,10 @@ func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 3704 before joinBuild's flat integer keys and entries (two slices,
 		// 48 bytes), which probes read without scanning scalars.
 		// 3744 after removing the dead liveComplex pointer (-8 B).
-		if got := unsafe.Sizeof(joinBinding{}); got != 3744 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3744", got)
+		// 3728 after moving bloomHashes (24 B) and native semi-join state into
+		// a lazy *joinBuildAux pointer (8 B, -16 B net).
+		if got := unsafe.Sizeof(joinBinding{}); got != 3728 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3728", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
@@ -372,8 +374,10 @@ func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 1984 before joinBuild Bloom pushdown (#1485), lazy topKScratch
 		// (*vecTopKScratch, +4 B), and lazy liveComplex pointer (#1621, +4 B).
 		// 2020 after removing the dead liveComplex pointer (-4 B).
-		if got := unsafe.Sizeof(joinBinding{}); got != 2020 {
-			t.Fatalf("joinBinding size = %d, want unchanged 2020", got)
+		// 2012 after moving bloomHashes (12 B) and native semi-join state into
+		// a lazy *joinBuildAux pointer (4 B, -8 B net).
+		if got := unsafe.Sizeof(joinBinding{}); got != 2012 {
+			t.Fatalf("joinBinding size = %d, want unchanged 2012", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 4 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 4", got)

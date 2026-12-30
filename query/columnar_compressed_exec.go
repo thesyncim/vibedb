@@ -90,6 +90,7 @@ type CompressedExecScratch struct {
 	dimStripe   []byte
 	opScratch   columnbatch.CompressedOpScratch
 	verified    columnbatch.VerifiedStripe
+	jitNullBuf  [4][]uint64
 	sel         []uint32
 	predSel     []uint32
 	nextSel     []uint32
