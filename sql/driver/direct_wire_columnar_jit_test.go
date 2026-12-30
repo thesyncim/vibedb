@@ -7,6 +7,7 @@ import (
 	"math"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	exprjit "github.com/thesyncim/vibeexpr"
@@ -621,6 +622,609 @@ func BenchmarkDurableWriteDirectPGv3TextInt8(b *testing.B) {
 		b.ResetTimer()
 		for range b.N {
 			_, _ = encodeQueryAnyRef(b, sess, q, oids, fmts)
+		}
+	})
+}
+
+func setupColumnarJITItemsDB(tb testing.TB, rows int, nullable bool) (*Database, *Session) {
+	tb.Helper()
+	return setupColumnarJITItemsDBOpt(tb, rows, nullable, false)
+}
+
+func setupColumnarJITItemsDBOpt(tb testing.TB, rows int, nullable, withRowRef bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "jit_items.vdb"))
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatalf("session: %v", err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE items (
+		id BIGINT PRIMARY KEY,
+		qty BIGINT,
+		bonus BIGINT,
+		price DOUBLE PRECISION,
+		cost DOUBLE PRECISION
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("create: %v", err)
+	}
+	if withRowRef {
+		if _, err := sess.Exec(ctx, `CREATE TABLE items_ref (
+			id BIGINT PRIMARY KEY,
+			qty BIGINT,
+			bonus BIGINT,
+			price DOUBLE PRECISION,
+			cost DOUBLE PRECISION
+		)`); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("create ref: %v", err)
+		}
+	}
+	const chunk = 64
+	var buf bytes.Buffer
+	for start := 1; start <= rows; start += chunk {
+		end := min(start+chunk-1, rows)
+		buf.Reset()
+		buf.WriteString(`INSERT INTO items (id, qty, bonus, price, cost) VALUES `)
+		for id := start; id <= end; id++ {
+			if id > start {
+				buf.WriteByte(',')
+			}
+			qty := fmt.Sprintf("%d", (id%25)+1)
+			bonus := fmt.Sprintf("%d", (id%11)-5)
+			price := fmt.Sprintf("%.2f", float64((id%50)+10)*1.5)
+			cost := fmt.Sprintf("%.2f", float64((id%30)+5)*0.75)
+			if nullable && id%7 == 0 {
+				qty = "NULL"
+			}
+			if nullable && id%9 == 0 {
+				bonus = "NULL"
+			}
+			if nullable && id%5 == 0 {
+				price = "NULL"
+			}
+			if nullable && id%13 == 0 {
+				cost = "NULL"
+			}
+			fmt.Fprintf(&buf, "(%d, %s, %s, %s, %s)", id, qty, bonus, price, cost)
+		}
+		ins := buf.String()
+		if _, err := sess.Exec(ctx, ins); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("insert %d..%d: %v", start, end, err)
+		}
+		if withRowRef {
+			refIns := strings.Replace(ins, "INTO items ", "INTO items_ref ", 1)
+			if _, err := sess.Exec(ctx, refIns); err != nil {
+				_ = sess.Close()
+				_ = db.Close()
+				tb.Fatalf("insert ref %d..%d: %v", start, end, err)
+			}
+		}
+	}
+	return db, sess
+}
+
+func runDirectParityCase(t *testing.T, sess *Session, sql string, oids []int32, fmts []int16, args []any, stream bool) *Prepared {
+	t.Helper()
+	ctx := context.Background()
+	p, err := sess.Prepare(ctx, sql)
+	if err != nil {
+		t.Fatalf("Prepare(%s): %v", sql, err)
+	}
+	// Reference query runs against the identical row-store items_ref table when
+	// present so dual-DOUBLE PRECISION scalar expressions are not affected by
+	// vibedb's pre-existing columnar statementScalar cell-aliasing bug.
+	refSQL := strings.ReplaceAll(sql, "FROM items", "FROM items_ref")
+	want, wantRows := encodeQueryAnyRef(t, sess, refSQL, oids, fmts, args...)
+	var got, work []byte
+	var flush func([]byte) error
+	if stream {
+		flush = func(b []byte) error {
+			got = append(got, b...)
+			return nil
+		}
+	}
+	work, gotRows, handled, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, flush)
+	if err != nil || !handled || gotRows != wantRows {
+		p.Close()
+		t.Fatalf("WriteDirectPGv3(%s): handled=%v rows=%d want=%d err=%v", sql, handled, gotRows, wantRows, err)
+	}
+	got = append(got, work...)
+	if !bytes.Equal(got, want) {
+		p.Close()
+		t.Fatalf("byte mismatch for %s:\n got=%x\nwant=%x", sql, got[:min(len(got), 128)], want[:min(len(want), 128)])
+	}
+	return p
+}
+
+func TestDurableColumnarArithmeticWhereParityAndSafety(t *testing.T) {
+	ctx := context.Background()
+	baseOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	wantNative := exprjit.NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64")
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupColumnarJITItemsDBOpt(t, 600, nullable, true)
+			defer db.Close()
+			defer sess.Close()
+
+			cases := []struct {
+				name string
+				sql  string
+				fmts []int16
+				args []any
+			}{
+				{"PriceMulQtyGtLit", `SELECT id, qty, bonus, price, cost FROM items WHERE price * qty > 1000`, binFmt, nil},
+				{"QtyAddBonusGeParam", `SELECT id, qty, bonus, price, cost FROM items WHERE qty + bonus >= $1`, binFmt, []any{int64(15)}},
+				{"MarginMulQtyGtFloat", `SELECT id, qty, bonus, price, cost FROM items WHERE (price - cost) * qty > 500.0`, binFmt, nil},
+				{"MarginMulQtyNot", `SELECT id, qty, bonus, price, cost FROM items WHERE NOT ((price - cost) * qty > 500.0)`, binFmt, nil},
+				{"IntSubMulParam", `SELECT id, qty, bonus, price, cost FROM items WHERE (qty - bonus) * 3 >= $1`, binFmt, []any{int64(40)}},
+				{"IntNegLtParam", `SELECT id, qty, bonus, price, cost FROM items WHERE -qty < $1`, binFmt, []any{int64(-10)}},
+				{"IntDivConst", `SELECT id, qty, bonus, price, cost FROM items WHERE qty / 4 > 3`, binFmt, nil},
+				{"FloatDivConst", `SELECT id, qty, bonus, price, cost FROM items WHERE price / 2.0 > 35.0`, binFmt, nil},
+				{"MixedIntColFloatLit", `SELECT id, qty, bonus, price, cost FROM items WHERE qty > 10.5`, binFmt, nil},
+				{"CombinedArithParamsTxt", `SELECT id, qty, bonus, price, cost FROM items WHERE price * qty > $1 AND qty + bonus >= $2`, txtFmt, []any{float64(400.0), int64(10)}},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					p := runDirectParityCase(t, sess, tc.sql, baseOIDs, tc.fmts, tc.args, false)
+					defer p.Close()
+					if wantNative {
+						sc := p.statement.directColumnarScan()
+						if sc == nil || sc.whereProg == nil || !sc.whereProg.IsNative() {
+							t.Fatalf("expected native whereProg for %s", tc.name)
+						}
+					}
+				})
+			}
+
+			// Warm 0 allocs/op on arithmetic WHERE.
+			pWarm, err := sess.Prepare(ctx, `SELECT id, qty, bonus, price, cost FROM items WHERE (price - cost) * qty > $1 AND qty + bonus >= $2`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pWarm.Close()
+			wArgs := []any{float64(300.0), int64(10)}
+			work := make([]byte, 0, 65536)
+			if _, _, h, err := pWarm.WriteDirectPGv3(ctx, work[:0], baseOIDs, binFmt, wArgs, nil); err != nil || !h {
+				t.Fatalf("warmup arith WHERE: h=%v err=%v", h, err)
+			}
+			assertZeroAllocs(t, "arith WHERE WriteDirectPGv3", 50, func() {
+				var h bool
+				var werr error
+				work, _, h, werr = pWarm.WriteDirectPGv3(ctx, work[:0], baseOIDs, binFmt, wArgs, nil)
+				if werr != nil || !h {
+					t.Fatalf("arith WHERE alloc run: h=%v err=%v", h, werr)
+				}
+			})
+
+			// Division by zero must fail closed and preserve SQL error 22012.
+			for _, qDiv := range []struct {
+				sql  string
+				args []any
+			}{
+				{`SELECT id, qty, bonus, price, cost FROM items WHERE qty / 0 > 1`, nil},
+				{`SELECT id, qty, bonus, price, cost FROM items WHERE price / 0.0 > 1`, nil},
+				{`SELECT id, qty, bonus, price, cost FROM items WHERE qty / $1 > 1`, []any{int64(0)}},
+			} {
+				pDiv, err := sess.Prepare(ctx, qDiv.sql)
+				if err != nil {
+					t.Fatalf("Prepare(%s): %v", qDiv.sql, err)
+				}
+				if _, _, h, err := pDiv.WriteDirectPGv3(ctx, work[:0], baseOIDs, binFmt, qDiv.args, nil); err != nil || h {
+					pDiv.Close()
+					t.Fatalf("expected handled=false for %s, got h=%v err=%v", qDiv.sql, h, err)
+				}
+				pDiv.Close()
+				if _, qErr := sess.Query(ctx, qDiv.sql, qDiv.args...); qErr == nil || !strings.Contains(qErr.Error(), "division by zero") {
+					t.Fatalf("Query(%s) err = %v, want division by zero", qDiv.sql, qErr)
+				}
+			}
+
+			// NaN / Inf params fail closed.
+			pF, err := sess.Prepare(ctx, `SELECT id, qty, bonus, price, cost FROM items WHERE price * qty > $1`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pF.Close()
+			for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+				if _, _, h, err := pF.WriteDirectPGv3(ctx, work[:0], baseOIDs, binFmt, []any{bad}, nil); err != nil || h {
+					t.Fatalf("expected handled=false for bad float param %v, got h=%v err=%v", bad, h, err)
+				}
+			}
+
+			// Overflow fallback for int64 arithmetic WHERE.
+			if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO items (id, qty, bonus, price, cost) VALUES (9999, %d, %d, 10.0, 5.0)`, int64(math.MaxInt64/2+10), int64(math.MaxInt64/2+10))); err != nil {
+				t.Fatal(err)
+			}
+			pOv, err := sess.Prepare(ctx, `SELECT id, qty, bonus, price, cost FROM items WHERE qty + bonus >= $1`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pOv.Close()
+			if _, _, h, err := pOv.WriteDirectPGv3(ctx, work[:0], baseOIDs, binFmt, []any{int64(1)}, nil); err != nil || h {
+				t.Fatalf("expected handled=false on int64 overflow in WHERE, got h=%v err=%v", h, err)
+			}
+		})
+	}
+}
+
+func TestDurableColumnarProjectJITParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	wantNative := exprjit.NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64")
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupColumnarJITItemsDBOpt(t, 500, nullable, true)
+			defer db.Close()
+			defer sess.Close()
+
+			cases := []struct {
+				name   string
+				sql    string
+				oids   []int32
+				fmts   []int16
+				args   []any
+				stream bool
+			}{
+				{"I64Bin", `SELECT id, qty + bonus, (qty - bonus) * 3 FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, binFmt, nil, true},
+				{"I64Txt", `SELECT id, qty + bonus, (qty - bonus) * 3 FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, txtFmt, nil, false},
+				{"F64Bin", `SELECT id, price * qty, (price - cost) * qty FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}, binFmt, nil, true},
+				{"F64Txt", `SELECT id, price * qty, (price - cost) * qty FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}, txtFmt, nil, false},
+				{"MixedWithArithWhere", `SELECT id, price * qty, qty + bonus FROM items WHERE (price - cost) * qty > $1`, []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDInt8}, binFmt, []any{float64(250.0)}, true},
+				{"DivConstAndNeg", `SELECT id, qty / 3, -bonus FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, binFmt, nil, false},
+				{"FloatDivLimit", `SELECT id, price / 2.0 FROM items LIMIT 50`, []int32{pgDirectOIDInt8, pgDirectOIDFloat8}, binFmt, nil, false},
+				{"OnlyComputed", `SELECT price * qty FROM items`, []int32{pgDirectOIDFloat8}, binFmt, nil, false},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					p := runDirectParityCase(t, sess, tc.sql, tc.oids, tc.fmts, tc.args, tc.stream)
+					defer p.Close()
+					if wantNative {
+						sc := p.statement.directColumnarScan()
+						if sc == nil || len(sc.projs) == 0 {
+							t.Fatalf("expected SinkProject plan for %s", tc.name)
+						}
+						for j := range sc.projs {
+							if !sc.projs[j].prog.IsNative() {
+								t.Fatalf("expected native proj[%d] for %s", j, tc.name)
+							}
+						}
+					}
+				})
+			}
+
+			// Warm 0 allocs/op on SinkProjectI64 and SinkProjectF64 streaming binary output.
+			work := make([]byte, 0, 65536)
+			sink := make([]byte, 0, 128*1024)
+			flushReuse := func(b []byte) error {
+				sink = append(sink[:0], b...)
+				return nil
+			}
+			for _, zc := range []struct {
+				name string
+				sql  string
+				oids []int32
+			}{
+				{"SinkProjectI64", `SELECT id, qty + bonus, (qty - bonus) * 3 FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+				{"SinkProjectF64", `SELECT id, price * qty, (price - cost) * qty FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}},
+			} {
+				p, err := sess.Prepare(ctx, zc.sql)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], zc.oids, binFmt, nil, flushReuse); err != nil || !h {
+					p.Close()
+					t.Fatalf("warmup %s: h=%v err=%v", zc.name, h, err)
+				}
+				assertZeroAllocs(t, zc.name+" WriteDirectPGv3", 50, func() {
+					var h bool
+					var werr error
+					work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], zc.oids, binFmt, nil, flushReuse)
+					if werr != nil || !h {
+						t.Fatalf("%s alloc run: h=%v err=%v", zc.name, h, werr)
+					}
+				})
+				p.Close()
+			}
+
+			// Overflow and division-by-zero fallback.
+			if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO items (id, qty, bonus, price, cost) VALUES (9998, %d, %d, 10.0, 5.0)`, int64(math.MaxInt64/2+10), int64(math.MaxInt64/2+10))); err != nil {
+				t.Fatal(err)
+			}
+			for _, qBad := range []struct {
+				sql  string
+				oids []int32
+			}{
+				{`SELECT id, qty + bonus FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDInt8}},
+				{`SELECT id, qty / 0 FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDInt8}},
+				{`SELECT id, price / 0.0 FROM items`, []int32{pgDirectOIDInt8, pgDirectOIDFloat8}},
+			} {
+				pBad, err := sess.Prepare(ctx, qBad.sql)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, h, err := pBad.WriteDirectPGv3(ctx, work[:0], qBad.oids, binFmt, nil, nil); err != nil || h {
+					pBad.Close()
+					t.Fatalf("expected handled=false for %s, got h=%v err=%v", qBad.sql, h, err)
+				}
+				pBad.Close()
+			}
+		})
+	}
+}
+
+func TestDurableColumnarDirectMultiAggParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	wantNative := exprjit.NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64")
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupColumnarJITItemsDBOpt(t, 500, nullable, true)
+			defer db.Close()
+			defer sess.Close()
+
+			aggSQL := `SELECT COUNT(*), SUM(qty), SUM(price * qty), AVG(bonus), MIN(qty), MAX(qty) FROM items`
+			aggOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDInt8, pgDirectOIDInt8}
+			aggFiltSQL := `SELECT COUNT(*), COUNT(qty), COUNT(price), SUM(price), AVG(price), MIN(price), MAX(price) FROM items WHERE (price - cost) * qty > $1`
+			aggFiltOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDFloat8}
+			aggCompSQL := `SELECT SUM(qty + bonus), SUM((price - cost) * qty), AVG(price - cost) FROM items WHERE qty > $1`
+			aggCompOIDs := []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}
+
+			cases := []struct {
+				name string
+				sql  string
+				oids []int32
+				fmts []int16
+				args []any
+			}{
+				{"AllAggsBin", aggSQL, aggOIDs, binFmt, nil},
+				{"AllAggsTxt", aggSQL, aggOIDs, txtFmt, nil},
+				{"FilteredFloatAggsBin", aggFiltSQL, aggFiltOIDs, binFmt, []any{float64(300.0)}},
+				{"FilteredFloatAggsTxt", aggFiltSQL, aggFiltOIDs, txtFmt, []any{float64(300.0)}},
+				{"ZeroMatchFilterBin", aggFiltSQL, aggFiltOIDs, binFmt, []any{float64(1e9)}},
+				{"ComputedAggsBin", aggCompSQL, aggCompOIDs, binFmt, []any{int64(5)}},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					p := runDirectParityCase(t, sess, tc.sql, tc.oids, tc.fmts, tc.args, false)
+					defer p.Close()
+					if wantNative {
+						sc := p.statement.directColumnarScan()
+						if sc == nil || sc.multiAgg == nil || !sc.multiAgg.prog.IsNative() {
+							t.Fatalf("expected native SinkMultiAgg for %s", tc.name)
+						}
+					}
+				})
+			}
+
+			// Warm 0 allocs/op on SinkMultiAgg.
+			pAgg, err := sess.Prepare(ctx, aggSQL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pAgg.Close()
+			work := make([]byte, 0, 256)
+			if _, _, h, err := pAgg.WriteDirectPGv3(ctx, work[:0], aggOIDs, binFmt, nil, nil); err != nil || !h {
+				t.Fatalf("warmup multiAgg: h=%v err=%v", h, err)
+			}
+			assertZeroAllocs(t, "SinkMultiAgg WriteDirectPGv3", 100, func() {
+				var h bool
+				var werr error
+				work, _, h, werr = pAgg.WriteDirectPGv3(ctx, work[:0], aggOIDs, binFmt, nil, nil)
+				if werr != nil || !h {
+					t.Fatalf("multiAgg alloc run: h=%v err=%v", h, werr)
+				}
+			})
+
+			// LIMIT 0 returns 0 rows.
+			pLim0, err := sess.Prepare(ctx, `SELECT COUNT(*), SUM(qty) FROM items LIMIT 0`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, rows, h, err := pLim0.WriteDirectPGv3(ctx, work[:0], []int32{pgDirectOIDInt8, pgDirectOIDInt8}, binFmt, nil, nil); err != nil || !h || rows != 0 {
+				pLim0.Close()
+				t.Fatalf("LIMIT 0 agg: rows=%d h=%v err=%v", rows, h, err)
+			}
+			pLim0.Close()
+
+			// Overflow fallback for int64 SUM and float64 SUM.
+			if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO items (id, qty, bonus, price, cost) VALUES (9991, %d, 1, 1e308, 0.0), (9992, %d, 1, 1e308, 0.0)`, int64(math.MaxInt64/2+10), int64(math.MaxInt64/2+10))); err != nil {
+				t.Fatal(err)
+			}
+			pSumOvI, err := sess.Prepare(ctx, `SELECT SUM(qty) FROM items`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, h, err := pSumOvI.WriteDirectPGv3(ctx, work[:0], []int32{pgDirectOIDInt8}, binFmt, nil, nil); err != nil || h {
+				pSumOvI.Close()
+				t.Fatalf("expected handled=false on int64 SUM overflow, got h=%v err=%v", h, err)
+			}
+			pSumOvI.Close()
+
+			pSumOvF, err := sess.Prepare(ctx, `SELECT SUM(price) FROM items`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, h, err := pSumOvF.WriteDirectPGv3(ctx, work[:0], []int32{pgDirectOIDFloat8}, binFmt, nil, nil); err != nil || h {
+				pSumOvF.Close()
+				t.Fatalf("expected handled=false on float64 SUM Inf overflow, got h=%v err=%v", h, err)
+			}
+			pSumOvF.Close()
+		})
+	}
+
+	// Empty table parity: COUNT(*) = 0, SUM/AVG/MIN/MAX = NULL.
+	t.Run("empty", func(t *testing.T) {
+		db, sess := setupColumnarJITItemsDBOpt(t, 0, false, true)
+		defer db.Close()
+		defer sess.Close()
+		aggSQL := `SELECT COUNT(*), COUNT(qty), SUM(qty), SUM(price * qty), AVG(bonus), MIN(qty), MAX(price) FROM items`
+		aggOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDInt8, pgDirectOIDFloat8}
+		p := runDirectParityCase(t, sess, aggSQL, aggOIDs, binFmt, nil, false)
+		p.Close()
+		p = runDirectParityCase(t, sess, aggSQL, aggOIDs, txtFmt, nil, false)
+		p.Close()
+	})
+}
+
+func BenchmarkDurableColumnarArithmeticWhere(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupColumnarJITItemsDB(b, 50_000, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}
+	fmts := []int16{1}
+	q := `SELECT id, qty, bonus, price, cost FROM items WHERE (price - cost) * qty > $1 AND qty + bonus >= $2`
+	args := []any{float64(300.0), int64(10)}
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	work := make([]byte, 0, 65536)
+	sink := make([]byte, 0, 65536)
+	flush := func(chunk []byte) error {
+		sink = append(sink[:0], chunk...)
+		return nil
+	}
+	b.Run("WriteDirectPGv3JIT", func(b *testing.B) {
+		if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, flush); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, flush)
+			if werr != nil || !h {
+				b.Fatalf("exec: h=%v err=%v", h, werr)
+			}
+		}
+	})
+	b.Run("QueryScan", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _ = encodeQueryAnyRef(b, sess, q, oids, fmts, args...)
+		}
+	})
+}
+
+func BenchmarkDurableColumnarProjectJIT(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupColumnarJITItemsDB(b, 50_000, false)
+	defer db.Close()
+	defer sess.Close()
+	fmts := []int16{1}
+	work := make([]byte, 0, 65536)
+	sink := make([]byte, 0, 65536)
+	flush := func(chunk []byte) error {
+		sink = append(sink[:0], chunk...)
+		return nil
+	}
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{"I64_10kLimit", `SELECT id, qty + bonus, (qty - bonus) * 3 FROM items LIMIT 10000`, []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+		{"F64_10kLimit", `SELECT id, price * qty, (price - cost) * qty FROM items LIMIT 10000`, []int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}},
+	}
+	for _, tc := range cases {
+		p, err := sess.Prepare(ctx, tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name+"/WriteDirectPGv3JIT", func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], tc.oids, fmts, nil, flush); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], tc.oids, fmts, nil, flush)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(tc.name+"/QueryScan", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _ = encodeQueryAnyRef(b, sess, tc.sql, tc.oids, fmts)
+			}
+		})
+		p.Close()
+	}
+}
+
+func BenchmarkDurableColumnarDirectMultiAgg(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupColumnarJITItemsDB(b, 50_000, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDInt8, pgDirectOIDInt8}
+	fmts := []int16{1}
+	q := `SELECT COUNT(*), SUM(qty), SUM(price * qty), AVG(bonus), MIN(qty), MAX(qty) FROM items WHERE (price - cost) * qty > $1`
+	args := []any{float64(300.0)}
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	work := make([]byte, 0, 256)
+	b.Run("WriteDirectPGv3JIT", func(b *testing.B) {
+		if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, nil); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], oids, fmts, args, nil)
+			if werr != nil || !h {
+				b.Fatalf("exec: h=%v err=%v", h, werr)
+			}
+		}
+	})
+	b.Run("QueryScan", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _ = encodeQueryAnyRef(b, sess, q, oids, fmts, args...)
 		}
 	})
 }
