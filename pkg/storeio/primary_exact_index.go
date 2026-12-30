@@ -288,16 +288,29 @@ func (v PrimaryExactCatalogView) Child(index uint32) (PageRef, bool) {
 func (v PrimaryExactCatalogView) ForEachEntry(
 	fn func(entry PrimaryExactCatalogEntry) error,
 ) error {
-	return mapPrimaryExactErr(v.inner.ForEachEntry(func(e primaryexact.CatalogEntry) error {
-		return fn(PrimaryExactCatalogEntry{
+	it, err := v.inner.Iter()
+	if err != nil {
+		return mapPrimaryExactErr(err)
+	}
+	for {
+		e, ok, err := it.Next()
+		if err != nil {
+			return mapPrimaryExactErr(err)
+		}
+		if !ok {
+			return nil
+		}
+		if err := fn(PrimaryExactCatalogEntry{
 			LegacyCuts: e.LegacyCuts,
 			Leaf:       fromFramePageRef(e.Leaf),
 			Member:     e.Member,
 			FirstTile:  e.FirstTile,
 			Flags:      e.Flags,
 			Prefix:     e.Prefix,
-		})
-	}))
+		}); err != nil {
+			return err
+		}
+	}
 }
 
 func validPrimaryExactRef(
@@ -325,8 +338,21 @@ func VisitPrimaryLeafPostingRows(
 
 // VisitPostingRows visits a validated posting stripe in lexical order.
 func (stripe *CompactPrimaryStripeView) VisitPostingRows(scratch []byte, fn func(uint8, []byte, []byte, bool) error) ([]byte, error) {
-	out, err := primaryexact.VisitPostingRows(stripe, CommonPrimaryLeafWideSlots, scratch, fn)
-	return out, mapPrimaryExactErr(err)
+	if stripe == nil || stripe.Len() > CommonPrimaryLeafWideSlots {
+		return scratch, primaryExactCorrupt("compact indexed leaf")
+	}
+	var err error
+	for rank := 0; rank < stripe.Len(); rank++ {
+		slot, ok := stripe.PostingSlot(rank)
+		if !ok {
+			return scratch, primaryExactCorrupt("compact posting slot")
+		}
+		scratch, err = stripe.visitPostingRow(rank, slot, scratch, fn)
+		if err != nil {
+			return scratch, err
+		}
+	}
+	return scratch, nil
 }
 
 // OpenPostingStripe checks the indexed leaf identity and posting slot bound.
@@ -353,6 +379,32 @@ func VisitPrimaryLeafSelectedPostingRows(
 
 // VisitSelectedPostingRows visits a selection in lexical order.
 func (stripe *CompactPrimaryStripeView) VisitSelectedPostingRows(selected [4]uint64, scratch []byte, fn func(uint8, []byte, []byte, bool) error) ([]byte, error) {
-	out, err := primaryexact.VisitSelectedPostingRows(stripe, CommonPrimaryLeafWideSlots, selected, scratch, fn)
-	return out, mapPrimaryExactErr(err)
+	if stripe == nil || stripe.Len() > CommonPrimaryLeafWideSlots {
+		return scratch, primaryExactCorrupt("compact indexed leaf")
+	}
+	it := primaryexact.NewSelectedSlotIter(selected, stripe.slots, stripe.Len())
+	var err error
+	for {
+		rank, slot, ok := it.Next()
+		if !ok {
+			return scratch, nil
+		}
+		scratch, err = stripe.visitPostingRow(rank, slot, scratch, fn)
+		if err != nil {
+			return scratch, err
+		}
+	}
+}
+
+func (stripe *CompactPrimaryStripeView) visitPostingRow(rank int, id uint8, scratch []byte, fn func(uint8, []byte, []byte, bool) error) ([]byte, error) {
+	scratch, ok := stripe.AppendKey(scratch[:0], rank)
+	if !ok {
+		return scratch, primaryExactCorrupt("compact posting key")
+	}
+	end := len(scratch)
+	scratch, overflow, ok := stripe.AppendRawValue(scratch, rank)
+	if !ok {
+		return scratch, primaryExactCorrupt("compact posting row")
+	}
+	return scratch, fn(id, scratch[:end], scratch[end:], overflow)
 }

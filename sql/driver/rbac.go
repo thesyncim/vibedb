@@ -2,6 +2,7 @@ package driver
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/thesyncim/vibedb-ext/rbac"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -174,13 +175,16 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 	return append(reqs, rbacRequirement{table: table, priv: mask})
 }
 
+var rbacPlanPool = sync.Pool{New: func() any { return new(rbac.StatementRBACPlan) }}
+
 // populateRBAC computes the statement's privilege requirements from the
 // authored AST (before view expansion so GRANT SELECT ON view works).
 func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 	if tree == nil {
 		return
 	}
-	plan := rbac.ExtractStatementRBACWithVirtualCheck(tree, isVirtualRBACTable)
+	plan := rbacPlanPool.Get().(*rbac.StatementRBACPlan)
+	rbac.PopulateStatementRBACInto(plan, tree, isVirtualRBACTable)
 	for _, c := range plan.Checks {
 		s.rbacChecks = addRBACRequirement(s.rbacChecks, c.Table, sqlast.TablePrivilege(c.Priv))
 	}
@@ -188,4 +192,7 @@ func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 		s.rbacSuperuser = true
 		s.rbacAction = plan.Action
 	}
+	clear(plan.Checks)
+	plan.Checks = plan.Checks[:0]
+	rbacPlanPool.Put(plan)
 }
