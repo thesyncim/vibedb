@@ -20,10 +20,6 @@ const (
 	compactUnionMaxCols = compactprimary.UnionMaxCols
 )
 
-func parseASCIIUint(b []byte) (int, bool) {
-	return compactprimary.ParseASCIIUint(b)
-}
-
 type compactPrimaryUnionView struct {
 	inner        compactprimary.UnionView
 	rows         int
@@ -97,10 +93,6 @@ func (u *compactPrimaryUnionView) nextKey(keyCursor int) (quoted []byte, next in
 
 func (u *compactPrimaryUnionView) denseOrdinal(row, varIdx int) int {
 	return u.inner.DenseOrdinal(row, varIdx)
-}
-
-func (v *CompactPrimaryStripeView) validUnionStreamFlags(kind uint8) bool {
-	return compactprimary.ValidUnionStreamFlags(kind, v.payload[11])
 }
 
 func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) error {

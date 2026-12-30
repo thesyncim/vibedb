@@ -71,6 +71,8 @@ type MaskProjectScratch struct {
 	dictVals [64]CompactPointValue
 	// Optional single-level JSON object subfield extraction specs.
 	subfields []MaskSubfieldSpec
+	// Optional VRT1 binary row decoder for typed SQL tables stored as opaque rows.
+	Typed TypedRowProjector
 }
 
 // SetSubfields configures optional top-level JSON object member extraction for
@@ -516,6 +518,9 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 	if nRows == 0 {
 		return 0, true, nil
 	}
+	if sc.Typed != nil && v.hasUnion {
+		return v.decodeMaskTypedColumns(projKeys, sc)
+	}
 	hasVCC1 := v.hasVCC1()
 	if !v.resolveMaskRowShapes(sc) || !v.openMaskShapeStreams(projKeys, hasVCC1, sc) {
 		sc.rowCount = 0
@@ -556,6 +561,39 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 			}
 		}
 		if !sc.decodeMaskMultiShapeColumn(ci, colBase, nRows, hasVCC1) {
+			sc.rowCount = 0
+			return 0, false, nil
+		}
+	}
+	return nRows, true, nil
+}
+
+func (v *CompactPrimaryStripeView) decodeMaskTypedColumns(
+	projKeys []string, sc *MaskProjectScratch,
+) (int, bool, error) {
+	nRows := len(sc.ranks)
+	totalCells := len(projKeys) * nRows
+	if cap(sc.cols) < totalCells {
+		sc.cols = make([]CompactPointValue, totalCells)
+	}
+	sc.cols, sc.rowCount = sc.cols[:totalCells], nRows
+	sc.valueBuf, sc.waitingText, sc.shapes, sc.ordinals = sc.valueBuf[:0], sc.waitingText[:0], sc.shapes[:0], sc.ordinals[:0]
+	for _, rank := range sc.ranks {
+		start := len(sc.valueBuf)
+		buf, ok := v.AppendValue(sc.valueBuf, rank)
+		if !ok || !isVRT1Row(buf[start:]) {
+			sc.rowCount = 0
+			return 0, false, nil
+		}
+		sc.valueBuf, sc.shapes, sc.ordinals = buf, append(sc.shapes, start), append(sc.ordinals, len(buf))
+	}
+	var text *[]byte
+	if sc.KeepRaw {
+		text = &sc.waitingText
+	}
+	for ri := range nRows {
+		raw := sc.valueBuf[sc.shapes[ri]:sc.ordinals[ri]:sc.ordinals[ri]]
+		if !sc.Typed.ProjectRow(raw, projKeys, sc.cols[ri:], nRows, text) {
 			sc.rowCount = 0
 			return 0, false, nil
 		}

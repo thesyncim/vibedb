@@ -204,12 +204,3 @@ func catalogSegmentRef(head PageRef, pageSize uint32, ordinal uint64) PageRef {
 		Kind:       PageCatalogSegment,
 	}
 }
-
-func pageCatalogCommonPrefix(a, b string) int {
-	limit := min(len(a), len(b))
-	n := 0
-	for n < limit && a[n] == b[n] {
-		n++
-	}
-	return n
-}

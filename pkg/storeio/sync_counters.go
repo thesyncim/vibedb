@@ -81,20 +81,6 @@ func (s *SyncCounters) rootSyncs() *atomic.Uint64 {
 	return &s.RootSyncs
 }
 
-func (s *SyncCounters) materializationBarriers() *atomic.Uint64 {
-	if s == nil {
-		return nil
-	}
-	return &s.MaterializationBarriers
-}
-
-func (s *SyncCounters) materializationRootSyncs() *atomic.Uint64 {
-	if s == nil {
-		return nil
-	}
-	return &s.MaterializationRootSyncs
-}
-
 func (s *SyncCounters) journalSyncs() *atomic.Uint64 {
 	if s == nil {
 		return nil

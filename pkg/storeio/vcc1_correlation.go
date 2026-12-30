@@ -90,13 +90,6 @@ func (v *CrossDeltaView) HasNulls() bool { return v.inner.HasNulls() }
 // NullBM returns the validated NULL row bitmap (empty if !HasNulls()).
 func (v *CrossDeltaView) NullBM() *RoaringView { return &v.nullBM }
 
-func vccPackedBytes(rows int, bw uint8) int {
-	if bw == 0 || rows == 0 {
-		return 0
-	}
-	return int((uint64(rows)*uint64(bw) + 7) >> 3)
-}
-
 func mapVCD1Err(err error) error {
 	switch {
 	case err == nil:

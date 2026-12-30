@@ -71,28 +71,8 @@ func fromFSSTOffsets(idx structuralfsst.OffsetIndex) rawOffsetIndex {
 	}
 }
 
-func fsstMask(l uint8) uint64 {
-	return structuralfsst.Mask(l)
-}
-
-func loadUpTo8(src []byte) uint64 {
-	return structuralfsst.LoadUpTo8(src)
-}
-
-func fsstSymbolHeaderSize(body []byte) int {
-	return structuralfsst.SymbolHeaderSize(body)
-}
-
 func fsstSerializedHeader(src []byte) ([]byte, bool) {
 	return structuralfsst.SerializedHeader(src)
-}
-
-func fsstDecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) []byte {
-	return structuralfsst.DecodeWithTables(dst, src, syms, lens)
-}
-
-func buildFSSTSampleInto(dst, rows [][]byte) [][]byte {
-	return structuralfsst.BuildSampleInto(dst, rows)
 }
 
 func (t *fsstTable) reset() {
@@ -193,8 +173,4 @@ func lookupOrCacheFSSTDecoderInto(body []byte, rowCount int, dst *fsstCachedDeco
 	dst.syms = *dec.Syms()
 	dst.lens = *dec.Lens()
 	return dst, fromFSSTOffsets(off), data, true, nil
-}
-
-func appendStructuralFSSTQuotedAdmitted(dst, src []byte, row int) (out []byte, handled bool, ok bool) {
-	return structuralfsst.AppendQuotedAdmitted(dst, src, row)
 }

@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 
@@ -29,11 +28,6 @@ const (
 	// compact flags/reserved bytes around the bounded 16-bit component length.
 	TermPostingInlineHeaderBytes  = termposting.InlineHeaderBytes
 	TermPostingManifestEntryBytes = termposting.ManifestEntryBytes
-
-	// termPostingComponentDomain binds content identities to this component
-	// type and format version. A future incompatible payload cannot alias a
-	// component admitted by this decoder even when its trailing bytes match.
-	termPostingComponentDomain = "VJTP\x00"
 )
 
 // TermPostingCodec is the canonical physical encoding of one term in one
@@ -281,17 +275,6 @@ func termPostingRangeMask(start, end int) uint64 {
 	return upper &^ lower
 }
 
-func canonicalTermPostingUvarint(src []byte) (uint64, int) {
-	if len(src) > 0 && src[0] < 0x80 {
-		return uint64(src[0]), 1
-	}
-	value, n := binary.Uvarint(src)
-	if n <= 0 || n != termPostingUvarintSize(value) {
-		return 0, 0
-	}
-	return value, n
-}
-
 // trustedTermPostingUvarint is used only after OpenTermPosting has admitted
 // the complete payload. Posting deltas overwhelmingly fit one byte; keeping
 // that path inline avoids paying the general decoder on every emitted mask.
@@ -309,23 +292,4 @@ func termPostingUvarintSize(value uint64) int {
 		size++
 	}
 	return size
-}
-
-func termPostingComponentID(
-	codec TermPostingCodec,
-	rows uint16,
-	payload []byte,
-) TermPostingComponentID {
-	const headerBytes = len(termPostingComponentDomain) + 1 + 2 + 2
-	var material [headerBytes + TermPostingMaxPayloadBytes]byte
-	copy(material[:], termPostingComponentDomain)
-	offset := len(termPostingComponentDomain)
-	material[offset] = byte(codec)
-	binary.LittleEndian.PutUint16(material[offset+1:offset+3], rows)
-	binary.LittleEndian.PutUint16(material[offset+3:offset+5], uint16(len(payload)))
-	copy(material[headerBytes:], payload)
-	sum := sha256.Sum256(material[:headerBytes+len(payload)])
-	var id TermPostingComponentID
-	copy(id[:], sum[:len(id)])
-	return id
 }

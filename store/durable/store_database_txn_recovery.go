@@ -669,20 +669,6 @@ type conditionalPrepareIdentity struct {
 	generation uint64
 }
 
-func (c *Table) conditionalPrepares() (map[conditionalPrepareIdentity]struct{}, error) {
-	var prepares map[conditionalPrepareIdentity]struct{}
-	err := c.visitConditionalPrepares(func(id conditionalPrepareIdentity) {
-		if prepares == nil {
-			prepares = make(map[conditionalPrepareIdentity]struct{})
-		}
-		prepares[id] = struct{}{}
-	})
-	if err != nil {
-		return nil, err
-	}
-	return prepares, nil
-}
-
 func (c *Table) visitConditionalPrepares(visit func(conditionalPrepareIdentity)) error {
 	if c == nil || c.journal == nil || c.journal.Cursor() == 0 {
 		return nil

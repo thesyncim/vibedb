@@ -31,10 +31,6 @@ func mapCompactPrimaryErr(err error) error {
 	return err
 }
 
-func appendFastShortFloat(dst []byte, v float64) ([]byte, bool) {
-	return compactprimary.AppendFastShortFloat(dst, v)
-}
-
 func BuildCompactPrimaryTypedTemplate(quotedKeys []string) ([]byte, int, error) {
 	out, n, err := compactprimary.BuildTypedTemplate(quotedKeys)
 	return out, n, mapCompactPrimaryErr(err)

@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb-ext/alloctest"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibekit/pageio"
 )
@@ -296,4 +297,124 @@ func typedRowInt64(raw []byte, schema *TypedTupleSchema, col int) (int64, bool, 
 	}
 	number, err := strconv.ParseInt(value, 10, 64)
 	return number, false, err == nil
+}
+
+func TestVRT1OrderedTopKAndMaskProjection(t *testing.T) {
+	schema, err := CompileTypedTupleSchema([]TypedColumnSpec{
+		{Name: "grp", Kind: TypedColInt64, NotNull: true},
+		{Name: "ts", Kind: TypedColInt64, NotNull: true},
+		{Name: "body", Kind: TypedColText},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "vrt1_topk.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(f, Options{
+		Durability:      DurabilitySync,
+		RecoveryJournal: true,
+		Indexes:         []store.IndexDefinition{{Name: "idx_grp_ts", Paths: []string{"/grp", "/ts"}}},
+	})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+	tbl.SetTypedTupleSchema(schema)
+
+	const total = 400
+	var buf []byte
+	for i := 1; i <= total; i++ {
+		grp := int64(1)
+		if i%5 == 0 {
+			grp = 2
+		}
+		text := fmt.Sprintf("plain-%d", i)
+		if i%2 == 0 {
+			text = fmt.Sprintf(`quoted "%d"`, i)
+		}
+		var err error
+		buf, err = EncodeTypedTupleInto(buf[:0], schema, []TypedValue{
+			{Kind: TypedColInt64, Int64: grp},
+			{Kind: TypedColInt64, Int64: int64(1000 + i)},
+			{Kind: TypedColText, Text: []byte(text)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := orderedkey.AppendInt64Ascending(nil, int64(i))
+		if _, err := tbl.SubmitTypedInsert(key, buf, nil, tbl.Generation()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.CheckpointRedoOwned(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	prefixIdx, err := vibejson.BuildIndex([]byte("1"), make([]vibejson.IndexEntry, 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runTopK := func(desc bool) []int64 {
+		t.Helper()
+		var sc OrderedTopKScratch
+		var gotTS []int64
+		res, err := snap.VisitIndexPrefixOrderedTopKWithOptions(
+			"idx_grp_ts", []vibejson.Index{prefixIdx}, store.IndexRange{}, 1, desc, desc,
+			[]string{"ts", "body"}, 5, nil, nil, false,
+			OrderedTopKOptions{SkipPrimaryKeys: true}, &sc,
+			func(_ []byte, vals []storeio.CompactPointValue) (bool, error) {
+				if vals[0].Kind != storeio.CompactPointInt64 {
+					t.Fatalf("expected int64 ts, got %+v", vals[0])
+				}
+				if vals[1].Kind != storeio.CompactPointString && vals[1].Kind != storeio.CompactPointRaw {
+					t.Fatalf("expected string/raw body, got %+v", vals[1])
+				}
+				gotTS = append(gotTS, vals[0].IntVal)
+				return true, nil
+			},
+		)
+		if err != nil || !res.Supported {
+			t.Fatalf("desc=%v topk err=%v res=%+v", desc, err, res)
+		}
+		return gotTS
+	}
+	if got, want := runTopK(true), []int64{1399, 1398, 1397, 1396, 1394}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("DESC got %v, want %v", got, want)
+	}
+	if got, want := runTopK(false), []int64{1001, 1002, 1003, 1004, 1006}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("ASC got %v, want %v", got, want)
+	}
+
+	// Verify VisitMasksProjectedBounds projects VRT1 rows directly.
+	masks, _, err := snap.AppendIndexPrefixCandidateMasks(nil, "idx_grp_ts", prefixIdx)
+	if err != nil || len(masks) == 0 {
+		t.Fatalf("masks err=%v len=%d", err, len(masks))
+	}
+	var mSc storeio.MaskProjectScratch
+	mSc.KeepRaw = true
+	projRows, rawRows := 0, 0
+	if _, err := snap.VisitMasksProjectedBounds(
+		masks, []string{"ts", "body"}, nil, nil, false, false, &mSc, nil,
+		func(sc *storeio.MaskProjectScratch) error {
+			projRows += sc.RowCount()
+			return nil
+		},
+		func(_, _ []byte) error {
+			rawRows++
+			return nil
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if projRows != 320 || rawRows != 0 {
+		t.Fatalf("VisitMasksProjectedBounds projRows=%d rawRows=%d, want (320, 0)", projRows, rawRows)
+	}
 }

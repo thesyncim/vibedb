@@ -620,12 +620,18 @@ func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.Compac
 			case storeio.CompactPointInt64:
 				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cv.IntVal)}
 			case storeio.CompactPointString:
-				raw := res.fileData.appendBytes(cv.Raw)
+				var raw []byte
 				var txt string
-				if len(raw) == len(cv.Text)+2 {
+				if len(cv.Raw) == 0 {
+					raw = res.fileData.appendQuotedSimple(byteview.String(cv.Text))
 					txt = byteview.String(raw[1 : len(raw)-1])
 				} else {
-					txt = byteview.String(res.fileData.appendBytes(cv.Text))
+					raw = res.fileData.appendBytes(cv.Raw)
+					if len(raw) == len(cv.Text)+2 {
+						txt = byteview.String(raw[1 : len(raw)-1])
+					} else {
+						txt = byteview.String(res.fileData.appendBytes(cv.Text))
+					}
 				}
 				cell = Cell{kind: TypeString, raw: raw, text: txt}
 				if err := res.admitResultCell(cell); err != nil {

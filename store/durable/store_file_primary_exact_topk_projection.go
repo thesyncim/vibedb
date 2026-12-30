@@ -273,7 +273,13 @@ func (q *orderedTopKScan) project(chunk []orderedTopKPosting, nextLocal *[256]in
 					continue
 				}
 				st := uint32(len(sc.batchText))
-				sc.batchText = append(sc.batchText, cv.Raw...)
+				if cv.Kind == storeio.CompactPointString && len(cv.Raw) == 0 {
+					sc.batchText = append(sc.batchText, '"')
+					sc.batchText = append(sc.batchText, cv.Text...)
+					sc.batchText = append(sc.batchText, '"')
+				} else {
+					sc.batchText = append(sc.batchText, cv.Raw...)
+				}
 				sc.batchSpans = append(sc.batchSpans, orderedTopKCellSpan{idx: base + ci, start: st, end: uint32(len(sc.batchText)), isStr: cv.Kind == storeio.CompactPointString})
 				sc.batchVals[base+ci] = storeio.CompactPointValue{Kind: cv.Kind}
 			}

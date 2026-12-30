@@ -1,17 +1,8 @@
 package query
 
 import (
-	"math/bits"
-
 	"github.com/thesyncim/vibedb-ext/asofwindow"
 )
-
-func nextPow2Deque(need int) int {
-	if need < 64 {
-		return 64
-	}
-	return 1 << bits.Len(uint(need-1))
-}
 
 // ASOFDirection selects candidate matching direction for ASOFJoinInto.
 type ASOFDirection = asofwindow.ASOFDirection
