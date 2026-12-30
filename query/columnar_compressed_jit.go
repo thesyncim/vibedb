@@ -26,8 +26,11 @@ type compressedStripeAggSpec struct {
 type compressedStripeJITScratch struct {
 	nodesBuf [exprjit.MaxOps]exprjit.Node
 	types    [4]columnbatch.ColType
+	compMeta compressedColMeta
 	in       exprjit.EvalInput
 	res      exprjit.EvalResult
+	nI64P    int
+	nF64P    int
 }
 
 var compressedStripeJITPool = memlife.NewPool(
@@ -35,6 +38,9 @@ var compressedStripeJITPool = memlife.NewPool(
 	func(s *compressedStripeJITScratch) bool {
 		s.in = exprjit.EvalInput{}
 		s.res = exprjit.EvalResult{}
+		s.compMeta = compressedColMeta{}
+		s.nI64P = 0
+		s.nF64P = 0
 		return true
 	},
 )
@@ -64,42 +70,21 @@ func forRangeSafeSum(base int64, bw uint8, rows int) bool {
 }
 
 func (p *plan) matchCompressedStripeAgg(sc *fileColumnarScratch, projCols []int) (compressedStripeAggSpec, bool) {
-	if p == nil || len(p.columns) == 0 || !exprjit.NativeJITSupported() {
+	if !exprjit.NativeJITSupported() {
 		return compressedStripeAggSpec{}, false
 	}
-	var spec compressedStripeAggSpec
-	spec.p = p
-	spec.valToBatch = sc.valToBatch
-	spec.valIdx = -1
-	valNumPath := -1
-	for _, pc := range p.columns {
-		switch pc.agg {
-		case aggCount:
-			if pc.value >= 0 {
-				return compressedStripeAggSpec{}, false
-			}
-			spec.hasCountStar = true
-		case aggSum, aggAvg, aggMin, aggMax:
-			if pc.num < 0 || pc.num >= len(p.numPaths) {
-				return compressedStripeAggSpec{}, false
-			}
-			if !spec.hasVal {
-				spec.hasVal, valNumPath = true, pc.num
-			} else if valNumPath != pc.num {
-				return compressedStripeAggSpec{}, false
-			}
-			if pc.agg == aggMin || pc.agg == aggMax {
-				spec.hasMinMax = true
-			}
-			if pc.agg == aggSum || pc.agg == aggAvg {
-				spec.hasSumOrAvg = true
-			}
-		default:
-			return compressedStripeAggSpec{}, false
-		}
-	}
-	if p.where == nil && !spec.hasVal {
+	hasVal, hasMinMax, hasSumOrAvg, hasCountStar, valNumPath, ok := p.matchColumnarAggSinks()
+	if !ok || (p.where == nil && !hasVal) {
 		return compressedStripeAggSpec{}, false // COUNT(*) already hits zero-decode path
+	}
+	spec := compressedStripeAggSpec{
+		p:            p,
+		valToBatch:   sc.valToBatch,
+		valIdx:       -1,
+		hasVal:       hasVal,
+		hasMinMax:    hasMinMax,
+		hasSumOrAvg:  hasSumOrAvg,
+		hasCountStar: hasCountStar,
 	}
 	if p.where != nil && !collectVCSBWhereSlots(p.where, sc.valToBatch, spec.slots[:], &spec.nCols) {
 		return compressedStripeAggSpec{}, false
@@ -126,218 +111,12 @@ func (p *plan) matchCompressedStripeAgg(sc *fileColumnarScratch, projCols []int)
 	return spec, true
 }
 
-type compressedExprBuilder struct {
-	vcsbExprBuilder
-	forBase [4]int64
-	forBW   [4]uint8
-	isALP   [4]bool
-}
-
-func (b *compressedExprBuilder) emitColExpr(idx int) (int32, bool) {
-	if b.isALP[idx] {
-		return b.push(exprjit.ColRefALP(uint8(idx), uint64(b.forBW[idx]), b.forBase[idx]))
-	}
-	ni, ok := b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.forBW[idx]), 0))
-	if ok && b.forBase[idx] != 0 {
-		pn, okP := b.paramVal(false, b.forBase[idx], 0)
-		if !okP {
-			return -1, false
-		}
-		ni, ok = b.push(exprjit.Binary(exprjit.OpAdd, ni, pn))
-	}
-	return ni, ok
-}
-
-func (b *compressedExprBuilder) bindCol(vp int) (int32, columnbatch.ColType, bool) {
-	if vp < 0 || vp >= len(b.valToBatch) {
-		return -1, 0, false
-	}
-	idx := slices.Index(b.slots[:b.nCols], b.valToBatch[vp])
-	if idx < 0 {
-		return -1, 0, false
-	}
-	t := b.types[idx]
-	if b.colNodeIdx[idx] >= 0 {
-		return b.colNodeIdx[idx], t, true
-	}
-	ni, ok := b.emitColExpr(idx)
-	if !ok {
-		return -1, 0, false
-	}
-	b.colNodeIdx[idx] = ni
-	return ni, t, true
-}
-
-func (b *compressedExprBuilder) lowerCmp(vp int, op Op, lit scalar) (int32, bool) {
-	cn, t, ok := b.bindCol(vp)
-	isF64 := t == columnbatch.TypeFloat64
-	jOp, okOp := exprjitCmpOp(op, isF64)
-	if !ok || !okOp {
-		return -1, false
-	}
-	pn, ok := b.paramLit(isF64, lit)
-	if !ok {
-		return -1, false
-	}
-	return b.push(exprjit.Binary(jOp, cn, pn))
-}
-
-func (b *compressedExprBuilder) lower(w *compiledPredicate) (int32, bool) {
-	if w == nil || w.sem != semanticDefault {
-		return -1, false
-	}
-	switch w.kind {
-	case predCmp:
-		if len(w.kids) != 0 {
-			return -1, false
-		}
-		return b.lowerCmp(w.col, w.op, w.lit)
-	case predCmpPath:
-		ln, lt, ok1 := b.bindCol(w.col)
-		rn, rt, ok2 := b.bindCol(w.slot)
-		if !ok1 || !ok2 || lt != rt {
-			return -1, false
-		}
-		jOp, ok := exprjitCmpOp(w.op, lt == columnbatch.TypeFloat64)
-		if !ok {
-			return -1, false
-		}
-		return b.push(exprjit.Binary(jOp, ln, rn))
-	case predIsNull:
-		cn, t, ok := b.bindCol(w.col)
-		if !ok {
-			return -1, false
-		}
-		op := exprjit.OpIsNull
-		if t == columnbatch.TypeFloat64 {
-			op = exprjit.OpF64IsNull
-		}
-		return b.push(exprjit.Unary(op, cn))
-	case predIn:
-		return b.lowerIn(w)
-	case predNot:
-		if len(w.kids) != 1 {
-			return -1, false
-		}
-		if w.kids[0].kind == predIsNull {
-			cn, t, ok := b.bindCol(w.kids[0].col)
-			if !ok {
-				return -1, false
-			}
-			op := exprjit.OpIsNotNull
-			if t == columnbatch.TypeFloat64 {
-				op = exprjit.OpF64IsNotNull
-			}
-			return b.push(exprjit.Unary(op, cn))
-		}
-		sub, ok := b.lower(w.kids[0])
-		if !ok {
-			return -1, false
-		}
-		return b.push(exprjit.Unary(exprjit.OpNot, sub))
-	case predAnd, predOr:
-		return b.lowerLogic(w)
-	}
-	return -1, false
-}
-
-func (b *compressedExprBuilder) lowerIn(w *compiledPredicate) (int32, bool) {
-	if len(w.lits) == 0 {
-		return -1, false
-	}
-	cn, t, ok := b.bindCol(w.col)
-	if !ok {
-		return -1, false
-	}
-	if t == columnbatch.TypeInt64 {
-		var minV, maxV int64
-		for i, l := range w.lits {
-			if l.kind != kindNumber || !l.isInt {
-				return -1, false
-			}
-			if i == 0 || l.ival < minV {
-				minV = l.ival
-			}
-			if i == 0 || l.ival > maxV {
-				maxV = l.ival
-			}
-		}
-		if uint64(maxV)-uint64(minV) < 64 {
-			var mask uint64
-			for _, l := range w.lits {
-				mask |= 1 << (uint64(l.ival) - uint64(minV))
-			}
-			return b.push(exprjit.InBitset64(cn, minV, mask))
-		}
-	}
-	if len(w.lits) > 8 {
-		return -1, false
-	}
-	acc := int32(-1)
-	for _, l := range w.lits {
-		eq, ok := b.lowerCmp(w.col, Eq, l)
-		if !ok {
-			return -1, false
-		}
-		if acc < 0 {
-			acc = eq
-		} else if acc, ok = b.push(exprjit.Binary(exprjit.OpOr, acc, eq)); !ok {
-			return -1, false
-		}
-	}
-	return acc, true
-}
-
-func (b *compressedExprBuilder) lowerLogic(w *compiledPredicate) (int32, bool) {
-	if len(w.kids) == 0 {
-		return -1, false
-	}
-	if w.kind == predAnd && len(w.kids) == 2 {
-		k0, k1 := w.kids[0], w.kids[1]
-		if k0.kind == predCmp && k1.kind == predCmp && k0.col == k1.col {
-			if k1.op == Ge && k0.op == Le {
-				k0, k1 = k1, k0
-			}
-			if k0.op == Ge && k1.op == Le {
-				cn, t, ok := b.bindCol(k0.col)
-				isF64 := t == columnbatch.TypeFloat64
-				ln, ok1 := b.paramLit(isF64, k0.lit)
-				hn, ok2 := b.paramLit(isF64, k1.lit)
-				if ok && ok1 && ok2 {
-					op := exprjit.OpBetween
-					if isF64 {
-						op = exprjit.OpF64Between
-					}
-					return b.push(exprjit.Ternary(op, cn, ln, hn))
-				}
-			}
-		}
-	}
-	comb := exprjit.OpAnd
-	if w.kind == predOr {
-		comb = exprjit.OpOr
-	}
-	acc := int32(-1)
-	for _, kid := range w.kids {
-		sub, ok := b.lower(kid)
-		if !ok {
-			return -1, false
-		}
-		if acc < 0 {
-			acc = sub
-		} else if acc, ok = b.push(exprjit.Binary(comb, acc, sub)); !ok {
-			return -1, false
-		}
-	}
-	return acc, true
-}
-
 func bindStripeColFORALP(
 	vs *columnbatch.VerifiedStripe,
 	physCol, slot int,
 	blockRows int,
 	s *compressedStripeJITScratch,
-	b *compressedExprBuilder,
+	meta *compressedColMeta,
 	nullBuf *[4][]uint64,
 ) (hasNulls bool, ok bool) {
 	ct := vs.ColType(physCol)
@@ -348,7 +127,7 @@ func bindStripeColFORALP(
 			return false, false
 		}
 		s.types[slot] = ct
-		b.forBase[slot], b.forBW[slot], b.isALP[slot] = fv.Base, fv.BitWidth, false
+		meta.forBase[slot], meta.forBW[slot], meta.isALP[slot] = fv.Base, fv.BitWidth, false
 		s.in.CompressedCols[slot] = fv.Packed
 		if fv.HasNulls {
 			nullBuf[slot] = columnbatch.DecodeNullWordsInto(nullBuf[slot], fv.NullData, blockRows)
@@ -366,7 +145,7 @@ func bindStripeColFORALP(
 			return false, false
 		}
 		s.types[slot] = ct
-		b.forBase[slot], b.forBW[slot], b.isALP[slot] = av.Base, av.BitWidth, true
+		meta.forBase[slot], meta.forBW[slot], meta.isALP[slot] = av.Base, av.BitWidth, true
 		s.in.CompressedCols[slot] = av.Packed
 		s.in.ALPScale[slot] = av.Scale
 		if av.HasNulls {
@@ -387,6 +166,7 @@ func tryEvalCompressedStripeAggJIT(
 	stripe []byte,
 	blockRows int,
 	ww *fileColumnarWorker,
+	s *compressedStripeJITScratch,
 ) (uint64, bool) {
 	if err := columnbatch.OpenVerifiedStripe(stripe, &ww.cSc.verified); err != nil {
 		return 0, false
@@ -395,15 +175,21 @@ func tryEvalCompressedStripeAggJIT(
 	if vs.Rows() != blockRows {
 		return 0, false
 	}
-	s := compressedStripeJITPool.Get()
-	defer compressedStripeJITPool.Put(s)
-	s.in.RowCount = blockRows
-	b := compressedExprBuilder{
-		vcsbExprBuilder: newVCSBExprBuilder(spec.valToBatch, spec.slots[:spec.nCols], s.types[:spec.nCols], spec.nCols, s.nodesBuf[:], &s.in),
+	for i := range spec.nCols {
+		s.in.CompressedCols[i] = nil
+		s.in.ColNulls[i] = nil
+		s.in.ALPScale[i] = 0
 	}
+	clear(s.in.ParamsI64[:s.nI64P])
+	clear(s.in.ParamsF64[:s.nF64P])
+	s.nI64P, s.nF64P = 0, 0
+	s.in.RowCount = blockRows
+	s.res = exprjit.EvalResult{}
+	b := newVCSBExprBuilder(spec.valToBatch, spec.slots[:spec.nCols], s.types[:spec.nCols], spec.nCols, s.nodesBuf[:], &s.in)
+	b.comp = &s.compMeta
 	var valHasNulls bool
 	for i := range spec.nCols {
-		hasNulls, ok := bindStripeColFORALP(vs, spec.physCols[i], i, blockRows, s, &b, &ww.cSc.jitNullBuf)
+		hasNulls, ok := bindStripeColFORALP(vs, spec.physCols[i], i, blockRows, s, &s.compMeta, &ww.cSc.jitNullBuf)
 		if !ok {
 			return 0, false
 		}
@@ -417,7 +203,7 @@ func tryEvalCompressedStripeAggJIT(
 	var valType columnbatch.ColType
 	if spec.hasVal {
 		valType = s.types[spec.valIdx]
-		if spec.hasSumOrAvg && valType == columnbatch.TypeInt64 && !forRangeSafeSum(b.forBase[spec.valIdx], b.forBW[spec.valIdx], blockRows) {
+		if spec.hasSumOrAvg && valType == columnbatch.TypeInt64 && !forRangeSafeSum(s.compMeta.forBase[spec.valIdx], s.compMeta.forBW[spec.valIdx], blockRows) {
 			return 0, false
 		}
 	}
@@ -425,6 +211,7 @@ func tryEvalCompressedStripeAggJIT(
 	if spec.p.where != nil {
 		fn, ok := b.lower(spec.p.where)
 		if !ok {
+			s.nI64P, s.nF64P = b.nI64P, b.nF64P
 			return 0, false
 		}
 		filtNode = int(fn)
@@ -434,22 +221,15 @@ func tryEvalCompressedStripeAggJIT(
 		vn := b.colNodeIdx[spec.valIdx]
 		if vn < 0 {
 			var okV bool
-			if vn, okV = b.emitColExpr(spec.valIdx); !okV {
+			if vn, okV = b.emitColRef(spec.valIdx, valType); !okV {
+				s.nI64P, s.nF64P = b.nI64P, b.nF64P
 				return 0, false
 			}
 		}
 		valueNode = int(vn)
-		switch {
-		case valType == columnbatch.TypeFloat64 && spec.hasMinMax:
-			sink = exprjit.SinkMinMaxSumCountF64
-		case valType == columnbatch.TypeFloat64:
-			sink = exprjit.SinkSumF64
-		case spec.hasMinMax:
-			sink = exprjit.SinkMinMaxSumCount
-		default:
-			sink = exprjit.SinkSumI64
-		}
+		sink = columnarAggJITSink(valType, spec.hasMinMax)
 	}
+	s.nI64P, s.nF64P = b.nI64P, b.nF64P
 	prog := exprjit.Program{
 		Nodes:      b.nodes,
 		NumCols:    spec.nCols,
@@ -458,7 +238,6 @@ func tryEvalCompressedStripeAggJIT(
 		Sink:       sink,
 		FloatMode:  exprjit.FloatStrict,
 	}
-	s.res = exprjit.EvalResult{}
 	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return 0, false
 	}
@@ -496,13 +275,15 @@ func scanWideBlocksForAggJIT(
 	workers int,
 	preds []CompressedPredicate,
 	workerScratches []*CompressedExecScratch,
-	onBlock func(wIdx, blockRows int, stripe []byte) error,
+	onBlock func(wIdx, blockRows int, stripe []byte, s *compressedStripeJITScratch) error,
 ) (CompressedExecStats, error) {
 	var total CompressedExecStats
 	if len(snaps) == 0 {
 		return total, nil
 	}
 	if workers <= 1 || len(workerScratches) <= 1 {
+		jitSc := compressedStripeJITPool.Get()
+		defer compressedStripeJITPool.Put(jitSc)
 		sc := workerScratches[0]
 		for _, snap := range snaps {
 			if snap == nil || snap.Len() == 0 {
@@ -513,7 +294,7 @@ func scanWideBlocksForAggJIT(
 				if merr != nil || skip {
 					return merr
 				}
-				return onBlock(0, v.Rows(), stripe)
+				return onBlock(0, v.Rows(), stripe, jitSc)
 			})
 			if err != nil {
 				return total, err
@@ -525,18 +306,29 @@ func scanWideBlocksForAggJIT(
 		workers = max(1, min(workers, len(snaps)))
 		var statsBuf [64]CompressedExecStats
 		perW := stackOrAlloc(statsBuf[:], workers)
+		var jitBuf [64]*compressedStripeJITScratch
+		perWJIT := stackOrAlloc(jitBuf[:], workers)
+		for w := range workers {
+			perWJIT[w] = compressedStripeJITPool.Get()
+		}
+		defer func() {
+			for w := range workers {
+				compressedStripeJITPool.Put(perWJIT[w])
+			}
+		}()
 		firstErr := runWideWorkers(workers, len(snaps), func(wIdx, i int) error {
 			snap := snaps[i]
 			if snap == nil || snap.Len() == 0 {
 				return nil
 			}
 			sc := workerScratches[wIdx]
+			jitSc := perWJIT[wIdx]
 			return snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
 				stripe, skip, merr := recordAndMaterializeBlock(&perW[wIdx], sc, v, preds)
 				if merr != nil || skip {
 					return merr
 				}
-				return onBlock(wIdx, v.Rows(), stripe)
+				return onBlock(wIdx, v.Rows(), stripe, jitSc)
 			})
 		})
 		for w := range workers {
@@ -567,8 +359,18 @@ func scanWideBlocksForAggJIT(
 		return total, err
 	}
 	effWorkers := min(workers, len(bRows), len(workerScratches))
+	var jitBuf [64]*compressedStripeJITScratch
+	perWJIT := stackOrAlloc(jitBuf[:], effWorkers)
+	for w := range effWorkers {
+		perWJIT[w] = compressedStripeJITPool.Get()
+	}
+	defer func() {
+		for w := range effWorkers {
+			compressedStripeJITPool.Put(perWJIT[w])
+		}
+	}()
 	firstErr := runWideWorkers(effWorkers, len(bRows), func(wIdx, bi int) error {
-		return onBlock(wIdx, bRows[bi], parArena[parOffs[bi]:parOffs[bi+1]])
+		return onBlock(wIdx, bRows[bi], parArena[parOffs[bi]:parOffs[bi+1]], perWJIT[wIdx])
 	})
 	return total, firstErr
 }
