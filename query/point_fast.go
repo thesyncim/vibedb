@@ -1,8 +1,10 @@
 package query
 
 import (
+	"bytes"
 	"math"
 
+	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -103,6 +105,223 @@ func (s *Statement) DirectPointSpec() (whereKey string, whereParam int, projKeys
 	}
 	p := &s.directPoint
 	return p.whereKey, p.whereParam, p.projKeys[:p.colCount], true
+}
+
+// FillDirectPointEmpty populates an empty 0-row Exec.Result for an authoritative
+// primary-key miss without invoking the full statement executor. Returns
+// (Cursor{}, false, nil) if the bound parameter requires fallback error/coercion
+// handling by the general executor.
+func (s *Statement) FillDirectPointEmpty(e *Exec, args []any) (Cursor, bool, error) {
+	if s == nil || !s.hasDirectPoint || e == nil || e.Result.rootIntermediateActive {
+		return Cursor{}, false, nil
+	}
+	if e.Options.Cancel != nil && e.Options.Cancel.Canceled() {
+		return Cursor{}, false, nil
+	}
+	prog := &s.directPoint
+	if len(args) != s.params {
+		return Cursor{}, false, nil
+	}
+	if !directPointEmptyArgValid(prog.paramType, args[prog.whereParam]) {
+		return Cursor{}, false, nil
+	}
+	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
+	if limitErr != nil {
+		return Cursor{}, true, limitErr
+	}
+	e.clearBorrowedViews()
+	res := &e.Result
+	res.borrowed = resultBorrow{}
+	res.beginResultBudget(resultRows, resultBytes)
+	prepareEmptyColumns(res, prog.projHeaders[:prog.colCount])
+	res.RowCount = 0
+	e.Stats = ExecStats{Workers: 1}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
+	return s.cursor(res), true, nil
+}
+
+func directPointIntArgOK(pt ParameterType, v int64) bool {
+	switch pt {
+	case ParameterTypeUnspecified, ParameterTypeInt8:
+		return true
+	case ParameterTypeInt4:
+		return v == int64(int32(v))
+	case ParameterTypeInt2:
+		return v == int64(int16(v))
+	default:
+		return false
+	}
+}
+
+func directPointEmptyArgValid(pt ParameterType, arg any) bool {
+	if arg == nil {
+		return true
+	}
+	switch v := arg.(type) {
+	case int64:
+		return directPointIntArgOK(pt, v)
+	case *int64:
+		return v == nil || directPointIntArgOK(pt, *v)
+	case float64:
+		return pt == ParameterTypeUnspecified
+	case *float64:
+		return v == nil || pt == ParameterTypeUnspecified
+	case string:
+		return pt == ParameterTypeUnspecified || parameterTypeIsString(pt)
+	case *string:
+		return v == nil || pt == ParameterTypeUnspecified || parameterTypeIsString(pt)
+	case bool:
+		return pt == ParameterTypeUnspecified || pt == ParameterTypeBool
+	case *bool:
+		return v == nil || pt == ParameterTypeUnspecified || pt == ParameterTypeBool
+	default:
+		return false
+	}
+}
+
+func directPointColumnarWhereMatch(pt ParameterType, whereCol *columnbatch.Column, arg any) bool {
+	if whereCol.IsNull(0) || arg == nil {
+		return false
+	}
+	switch v := arg.(type) {
+	case int64:
+		if !directPointIntArgOK(pt, v) {
+			return false
+		}
+		return whereCol.Type == columnbatch.TypeInt64 && whereCol.I64[0] == v
+	case *int64:
+		if v == nil || !directPointIntArgOK(pt, *v) {
+			return false
+		}
+		return whereCol.Type == columnbatch.TypeInt64 && whereCol.I64[0] == *v
+	case float64:
+		if pt != ParameterTypeUnspecified || math.IsNaN(v) {
+			return false
+		}
+		if whereCol.Type == columnbatch.TypeFloat64 {
+			return whereCol.F64[0] == v
+		}
+		return false
+	case *float64:
+		if v == nil || pt != ParameterTypeUnspecified || math.IsNaN(*v) {
+			return false
+		}
+		if whereCol.Type == columnbatch.TypeFloat64 {
+			return whereCol.F64[0] == *v
+		}
+		return false
+	case string:
+		if pt != ParameterTypeUnspecified && !parameterTypeIsString(pt) {
+			return false
+		}
+		return whereCol.Type == columnbatch.TypeBytes && bytes.Equal(whereCol.Bytes(0), byteview.Bytes(v))
+	case *string:
+		if v == nil || (pt != ParameterTypeUnspecified && !parameterTypeIsString(pt)) {
+			return false
+		}
+		return whereCol.Type == columnbatch.TypeBytes && bytes.Equal(whereCol.Bytes(0), byteview.Bytes(*v))
+	case bool:
+		if pt != ParameterTypeUnspecified && pt != ParameterTypeBool {
+			return false
+		}
+		return whereCol.Type == columnbatch.TypeBool && whereCol.Bool(0) == v
+	case *bool:
+		if v == nil || (pt != ParameterTypeUnspecified && pt != ParameterTypeBool) {
+			return false
+		}
+		return whereCol.Type == columnbatch.TypeBool && whereCol.Bool(0) == *v
+	default:
+		return false
+	}
+}
+
+// FillDirectPointColumnar populates Exec.Result directly from a 1-row projected
+// columnbatch.Batch without JSON encoding or vibejson re-parsing.
+func (s *Statement) FillDirectPointColumnar(
+	e *Exec,
+	batch *columnbatch.Batch,
+	wherePos int,
+	projPos []int,
+	args []any,
+) (Cursor, bool, error) {
+	if s == nil || !s.hasDirectPoint || e == nil || e.Result.rootIntermediateActive {
+		return Cursor{}, false, nil
+	}
+	if e.Options.Cancel != nil && e.Options.Cancel.Canceled() {
+		return Cursor{}, false, nil
+	}
+	prog := &s.directPoint
+	nCols := prog.colCount
+	if len(args) != s.params || batch == nil || batch.Rows != 1 ||
+		wherePos < 0 || wherePos >= len(batch.Cols) || len(projPos) < nCols {
+		return Cursor{}, false, nil
+	}
+	if !directPointColumnarWhereMatch(prog.paramType, &batch.Cols[wherePos], args[prog.whereParam]) {
+		return Cursor{}, false, nil
+	}
+	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
+	if limitErr != nil {
+		return Cursor{}, true, limitErr
+	}
+	if resultRows >= 0 && resultRows < 1 {
+		return Cursor{}, false, nil
+	}
+	// Pre-validate column types (and optional byte budget) before mutating e.Result.
+	var used int64
+	for i := 0; i < nCols; i++ {
+		pIdx := projPos[i]
+		if pIdx < 0 || pIdx >= len(batch.Cols) {
+			return Cursor{}, false, nil
+		}
+		col := &batch.Cols[pIdx]
+		switch col.Type {
+		case columnbatch.TypeInt64:
+			used += 20
+		case columnbatch.TypeFloat64:
+			if !col.IsNull(0) {
+				f := col.F64[0]
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return Cursor{}, false, nil
+				}
+			}
+			used += 24
+		case columnbatch.TypeDecimal:
+			used += 24
+		case columnbatch.TypeBool:
+			used += int64(len(nullBytes))
+		case columnbatch.TypeBytes:
+			if col.IsNull(0) {
+				used += int64(len(nullBytes))
+			} else {
+				used += int64(len(col.Bytes(0)))
+			}
+		default:
+			return Cursor{}, false, nil
+		}
+	}
+	if resultBytes >= 0 && used > resultBytes {
+		return Cursor{}, false, nil
+	}
+
+	e.clearBorrowedViews()
+	res := &e.Result
+	res.borrowed = resultBorrow{}
+	res.fileData.reset()
+	res.beginResultBudget(resultRows, resultBytes)
+	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
+	for i := 0; i < nCols; i++ {
+		res.Columns[i].Cells[0] = columnarCellAt(&batch.Cols[projPos[i]], 0, res)
+	}
+	res.RowCount = 1
+	e.Stats = ExecStats{
+		Workers:       1,
+		RowsTotal:     1,
+		RowsScanned:   1,
+		CandidateRows: 1,
+		PeakBatchRows: 1,
+	}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
+	return s.cursor(res), true, nil
 }
 
 // FillDirectPointValues populates Exec.Result directly from typed scalar values
@@ -450,6 +669,20 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 	}
 	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
 	return s.cursor(res), true, nil
+}
+
+func prepareEmptyColumns(res *Result, headers []string) {
+	nCols := len(headers)
+	if cap(res.Columns) < nCols {
+		res.Columns = make([]ResultColumn, nCols)
+	} else {
+		res.Columns = res.Columns[:nCols]
+	}
+	for i := range nCols {
+		col := &res.Columns[i]
+		col.Header = headers[i]
+		col.Cells = col.Cells[:0]
+	}
 }
 
 func prepareSingleRowColumns(res *Result, headers []string) {

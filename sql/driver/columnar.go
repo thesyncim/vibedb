@@ -17,7 +17,9 @@ import (
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibemem/memlife"
+	"slices"
 )
 
 const (
@@ -395,6 +397,178 @@ func appendNodeToColumn(col *columnbatch.Column, node vibejson.Node, textBuf []b
 		return textBuf, fmt.Errorf("vibedb: unsupported columnar type %v", col.Type)
 	}
 	return textBuf, nil
+}
+
+// columnarPointPlan is the shared projection-aware point lookup primitive for
+// embedded SQL (stmt_point.go) and PostgreSQL wire execution
+// (direct_read_columnar.go / direct_read_columnar_scan.go). It fetches ONLY
+// the required columns into a reusable 1-row batch (0 allocs/op warm) with no
+// JSON reconstruction and no full-table cache rebuild.
+type columnarPointPlan struct {
+	schema    *query.ColumnarSchema
+	whereKey  string
+	wherePos  int // index inside fetchCols (-1 when WHERE column is not requested)
+	fetchCols []int
+	projPos   []int
+	projTypes []columnbatch.ColType
+	allInt8   bool
+	batch     columnbatch.Batch
+}
+
+func (p *columnarPointPlan) bind(schema *query.ColumnarSchema, whereKey string, projKeys []string) bool {
+	if schema == nil || len(schema.Columns) == 0 || len(projKeys) == 0 {
+		return false
+	}
+	if p.schema == schema && p.whereKey == whereKey && len(p.projPos) == len(projKeys) {
+		return true
+	}
+	whereIdx := -1
+	if whereKey != "" {
+		whereIdx = schema.IndexOf(whereKey)
+		if whereIdx < 0 || whereIdx >= len(schema.Types) || !isDirectColumnarTypeSupported(schema.Types[whereIdx]) {
+			return false
+		}
+	}
+	var stackFetch [16]int
+	var fetch []int
+	if len(projKeys)+1 <= len(stackFetch) {
+		fetch = stackFetch[:0]
+	} else {
+		fetch = make([]int, 0, len(projKeys)+1)
+	}
+	if whereIdx >= 0 {
+		fetch = append(fetch, whereIdx)
+	}
+	projPhys := make([]int, len(projKeys))
+	projTypes := make([]columnbatch.ColType, len(projKeys))
+	allInt8 := true
+	for i, name := range projKeys {
+		idx := schema.IndexOf(name)
+		if idx < 0 || idx >= len(schema.Types) || !isDirectColumnarTypeSupported(schema.Types[idx]) {
+			return false
+		}
+		projPhys[i] = idx
+		projTypes[i] = schema.Types[idx]
+		if projTypes[i] != columnbatch.TypeInt64 {
+			allInt8 = false
+		}
+		if !slices.Contains(fetch, idx) {
+			fetch = append(fetch, idx)
+		}
+	}
+	slices.Sort(fetch)
+	fetchCols := make([]int, len(fetch))
+	copy(fetchCols, fetch)
+	projPos := make([]int, len(projPhys))
+	for i, idx := range projPhys {
+		projPos[i] = slices.Index(fetchCols, idx)
+	}
+	wherePos := -1
+	if whereIdx >= 0 {
+		wherePos = slices.Index(fetchCols, whereIdx)
+	}
+	p.schema = schema
+	p.whereKey = whereKey
+	p.wherePos = wherePos
+	p.fetchCols = fetchCols
+	p.projPos = projPos
+	p.projTypes = projTypes
+	p.allInt8 = allInt8
+	return true
+}
+
+func (p *columnarPointPlan) lookup(col *durable.Table, key []byte) (durable.PointStatus, error) {
+	if col == nil {
+		return durable.PointAbsent, nil
+	}
+	return col.GetColumnarStatusInto(key, p.fetchCols, &p.batch)
+}
+
+func appendOrderedPrimaryScalarKey(dst []byte, pkType columnbatch.ColType, arg any, maxKeyBytes int) ([]byte, bool, bool) {
+	start := len(dst)
+	switch pkType {
+	case columnbatch.TypeInt64:
+		var v int64
+		switch x := arg.(type) {
+		case int64:
+			v = x
+		case *int64:
+			if x == nil {
+				return dst, false, true
+			}
+			v = *x
+		case int:
+			v = int64(x)
+		case *int:
+			if x == nil {
+				return dst, false, true
+			}
+			v = int64(*x)
+		case int32:
+			v = int64(x)
+		case *int32:
+			if x == nil {
+				return dst, false, true
+			}
+			v = int64(*x)
+		default:
+			return dst, false, false
+		}
+		out := orderedkey.AppendInt64Ascending(dst, v)
+		if len(out)-start > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case columnbatch.TypeBytes:
+		var s []byte
+		switch x := arg.(type) {
+		case string:
+			s = byteview.Bytes(x)
+		case *string:
+			if x == nil {
+				return dst, false, true
+			}
+			s = byteview.Bytes(*x)
+		case []byte:
+			if x == nil {
+				return dst, false, true
+			}
+			s = x
+		default:
+			return dst, false, false
+		}
+		if len(s)+2 > maxKeyBytes {
+			return dst, false, false
+		}
+		out, ok := orderedkey.AppendString(dst, s, orderedkey.Ascending)
+		if !ok || len(out)-start > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case columnbatch.TypeBool:
+		var b bool
+		switch x := arg.(type) {
+		case bool:
+			b = x
+		case *bool:
+			if x == nil {
+				return dst, false, true
+			}
+			b = *x
+		default:
+			return dst, false, false
+		}
+		if maxKeyBytes < 1 {
+			return dst, false, false
+		}
+		out, ok := orderedkey.AppendBool(dst, b, orderedkey.Ascending)
+		if !ok || len(out)-start > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	default:
+		return dst, false, false
+	}
 }
 
 // getColumnarRowJSONFromTable performs a point lookup on a "VCSB"

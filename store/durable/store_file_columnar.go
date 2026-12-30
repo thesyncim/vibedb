@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -510,6 +510,26 @@ func (c *Table) GetColumnarInto(
 	return snap.GetColumnarInto(key, cols, dst)
 }
 
+// GetColumnarStatusInto performs a projected single-row columnar lookup and
+// classifies the outcome using the shared four-state PointStatus contract.
+func (c *Table) GetColumnarStatusInto(
+	key []byte,
+	cols []int,
+	dst *columnbatch.Batch,
+) (PointStatus, error) {
+	found, err := c.GetColumnarInto(key, cols, dst)
+	if errors.Is(err, ErrColumnarLeafMismatch) {
+		return PointUnsupported, nil
+	}
+	if err != nil {
+		return PointError, err
+	}
+	if !found || dst.Rows == 0 {
+		return PointAbsent, nil
+	}
+	return PointHit, nil
+}
+
 // GetColumnarInto performs a snapshot-isolated point lookup for key in this
 // Snapshot's pinned generation, decoding ONLY the requested columns for the
 // matched row into dst.
@@ -536,6 +556,10 @@ func (s *Snapshot) GetColumnarInto(
 var (
 	columnarInlineStripePool = memlife.NewBytePool(0, storeio.CommonPrimaryLeafMaxExtentBytes)
 	columnarOverflowPool     = memlife.NewBytePool(0, 4<<20)
+	columnarWidePointScratch = memlife.NewPool(
+		func() *columnbatch.CompressedOpScratch { return &columnbatch.CompressedOpScratch{} },
+		nil,
+	)
 )
 
 func (c *Table) getColumnarAtState(
@@ -631,11 +655,11 @@ func (c *Table) getColumnarAtState(
 				return false, err
 			}
 			defer keyOv.release()
-			keys, _, ok := storeio.DecodeKeyBlockInto(keyOv.data, rows, nil, nil)
+			var ok bool
+			rowIdx, found, ok = storeio.FindKeyInKeyBlock(keyOv.data, rows, key)
 			if !ok {
 				return false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
-			rowIdx, found = sort.Find(len(keys), func(i int) int { return bytes.Compare(key, keys[i]) })
 		}
 		if !found {
 			return false, nil
@@ -649,8 +673,16 @@ func (c *Table) getColumnarAtState(
 			defer stripeOv.release()
 			stripe = stripeOv.data
 		}
-		if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, rowIdx, 1, cols); err != nil {
-			return false, err
+		if rows <= columnbatch.MaxBatchRows {
+			if err := columnbatch.DecodeRowProjectedInto(dst, stripe, rowIdx, cols); err != nil {
+				return false, err
+			}
+		} else {
+			sc := columnarWidePointScratch.Get()
+			defer columnarWidePointScratch.Put(sc)
+			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, rowIdx, 1, cols, sc); err != nil {
+				return false, err
+			}
 		}
 		return true, nil
 	}
@@ -766,23 +798,72 @@ func (c *Table) containsAnyColumnarKeyAtState(
 	}
 	tailLease.Release()
 
-	// General path: check keys leaf-by-leaf.
+	// General path: check keys leaf-by-leaf, sorting an index permutation when
+	// unsorted so each leaf and overflow keyBlock is acquired at most once.
+	var keyOrder []int
+	iterKeys := len(keys)
+	if iterKeys > 1 {
+		sorted := true
+		for i := 1; i < iterKeys; i++ {
+			if bytes.Compare(keys[i-1], keys[i]) > 0 {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			var stackOrder [64]int
+			if iterKeys <= len(stackOrder) {
+				keyOrder = stackOrder[:iterKeys]
+			} else {
+				keyOrder = make([]int, iterKeys)
+			}
+			for i := range iterKeys {
+				keyOrder[i] = i
+			}
+			slices.SortFunc(keyOrder, func(i, j int) int {
+				return bytes.Compare(keys[i], keys[j])
+			})
+		}
+	}
+
 	var (
-		curRef   storeio.PageRef
-		hasRoute bool
-		lease    storeio.PageLease
-		view     storeio.ColumnarPrimaryLeafView
+		curRef     storeio.PageRef
+		hasRoute   bool
+		hasLease   bool
+		lease      storeio.PageLease
+		view       storeio.ColumnarPrimaryLeafView
+		keyOv      columnarOverflowBuf
+		keyOvReady bool
+		keyOvRows  int
+		keyOvFirst []byte
+		keyOvLast  []byte
+		firstBuf   [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+		lastBuf    [storeio.CommonPrimaryLeafMaxKeyBytes]byte
 	)
 	releaseCur := func() {
-		if hasRoute {
+		if keyOvReady {
+			keyOv.release()
+			keyOv = columnarOverflowBuf{}
+			keyOvReady = false
+		}
+		if hasLease {
 			lease.Release()
 			lease = storeio.PageLease{}
+			hasLease = false
 		}
+		keyOvRows = 0
+		keyOvFirst = nil
+		keyOvLast = nil
 		hasRoute = false
 	}
 	defer releaseCur()
 
-	for _, key := range keys {
+	for idx := range iterKeys {
+		keyIdx := idx
+		if keyOrder != nil {
+			keyIdx = keyOrder[idx]
+		}
+		key := keys[keyIdx]
 		if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
 			continue
 		}
@@ -832,10 +913,60 @@ func (c *Table) containsAnyColumnarKeyAtState(
 				l.Release()
 				continue
 			}
-			lease = l
-			view = v
 			curRef = nextRef
 			hasRoute = true
+			if v.HasKeysOverflow() {
+				// Copy bounds and overflow metadata and release the leaf PageLease
+				// BEFORE acquiring overflow pages (prevents pin exhaustion/deadlock).
+				kHead := v.KeyOverflowHead()
+				kTotal := v.KeyBlockTotalBytes()
+				rows := v.Len()
+				var hasFirst, hasLast bool
+				if fk, ok := v.FirstKey(); ok {
+					keyOvFirst = append(firstBuf[:0], fk...)
+					hasFirst = true
+				}
+				if lk, ok := v.ExtLastKey(); ok {
+					keyOvLast = append(lastBuf[:0], lk...)
+					hasLast = true
+				}
+				l.Release()
+				if hasFirst && bytes.Compare(key, keyOvFirst) < 0 {
+					releaseCur()
+					continue
+				}
+				if hasLast && bytes.Compare(key, keyOvLast) > 0 {
+					releaseCur()
+					continue
+				}
+				ov, ovErr := c.readColumnarOverflowBuf(kHead, kTotal, state)
+				if ovErr != nil {
+					return nil, false, ovErr
+				}
+				keyOv = ov
+				keyOvReady = true
+				keyOvRows = rows
+			} else {
+				lease = l
+				hasLease = true
+				view = v
+			}
+		}
+		if keyOvReady {
+			if len(keyOvFirst) > 0 && bytes.Compare(key, keyOvFirst) < 0 {
+				continue
+			}
+			if len(keyOvLast) > 0 && bytes.Compare(key, keyOvLast) > 0 {
+				continue
+			}
+			_, found, ok := storeio.FindKeyInKeyBlock(keyOv.data, keyOvRows, key)
+			if !ok {
+				return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			if found {
+				return key, true, nil
+			}
+			continue
 		}
 		if _, found := view.FindKey(key); found {
 			return key, true, nil

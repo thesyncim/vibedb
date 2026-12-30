@@ -332,6 +332,8 @@ type conn struct {
 	pointKeyRaw      []byte
 	pointKeyEnds     []int
 	pointKeys        []string
+	pointKeyOrder    []int
+	batchProbe       durable.BatchProbeScratch
 	fileRange        query.FileRangeSource
 	// columns, set for one execution, takes the rows of a plain projection of
 	// stored rows as columns instead of result cells; streamed reports it did.

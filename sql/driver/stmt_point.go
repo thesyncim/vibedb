@@ -3,89 +3,298 @@ package driver
 import (
 	"context"
 	"errors"
+	"slices"
 
+	"github.com/thesyncim/vibecodec/columnbatch"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
+
+type fastPointPlan struct {
+	epoch       *catalogLayoutEpoch
+	collection  *durable.Table
+	columnar    bool
+	eligible    bool
+	simpleParam bool
+	maxKeyBytes int
+	whereKey    string
+	whereParam  int
+	projKeys    []string
+	colPlan     columnarPointPlan
+}
+
+func (s *stmt) bindFastPointPlan(db *database) *fastPointPlan {
+	if db.closedAtomic.Load() {
+		return nil
+	}
+	epoch := db.layoutEpoch.Load()
+	if epoch == nil {
+		return nil
+	}
+	fp := s.fastPoint
+	if fp == nil || fp.epoch != epoch {
+		db.mu.RLock()
+		prev := fp
+		fp = &fastPointPlan{epoch: db.layoutEpoch.Load()}
+		if t, ok := db.tables.find(s.query.Table()); ok && t != nil &&
+			t.meta != nil && t.meta.Partitioning == nil &&
+			!t.meta.isUnpopulatedMatView() && t.collection != nil &&
+			s.pointPath == t.rowKeyPath() {
+			if limits, limitErr := t.mutationLimits(); limitErr == nil {
+				if whereKey, whereParam, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= 8 {
+					fp.collection = t.collection
+					fp.columnar = t.isColumnar()
+					fp.maxKeyBytes = limits.MaxKeyBytes
+					fp.whereKey = whereKey
+					fp.whereParam = whereParam
+					fp.projKeys = projKeys
+					fp.simpleParam = s.pointPredicate != nil &&
+						s.pointPredicate.Kind == sqlast.ExprCompare &&
+						s.pointPredicate.Value.Kind == sqlast.OperandParam &&
+						s.computed == nil &&
+						len(s.paramColumnTypes) == 0
+					if fp.columnar {
+						if prev != nil && prev.columnar {
+							fp.colPlan = prev.colPlan
+						}
+						if !fp.colPlan.bind(t.columnarSchema, whereKey, projKeys) {
+							fp.colPlan = columnarPointPlan{}
+						}
+					}
+					fp.eligible = true
+				}
+			}
+		}
+		db.mu.RUnlock()
+		s.fastPoint = fp
+	}
+	if !fp.eligible {
+		return nil
+	}
+	return fp
+}
+
+func encodeDirectPointScalarKey(dst []byte, arg any, maxKeyBytes int) ([]byte, bool, bool) {
+	switch v := arg.(type) {
+	case int64:
+		out := orderedkey.AppendInt64Ascending(dst, v)
+		if len(out) > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case *int64:
+		if v == nil {
+			return dst, false, false
+		}
+		out := orderedkey.AppendInt64Ascending(dst, *v)
+		if len(out) > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case string:
+		b := byteview.Bytes(v)
+		if len(b)+2 > maxKeyBytes {
+			return dst, false, false
+		}
+		out, ok := orderedkey.AppendString(dst, b, orderedkey.Ascending)
+		if !ok || len(out) > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case *string:
+		if v == nil {
+			return dst, false, false
+		}
+		b := byteview.Bytes(*v)
+		if len(b)+2 > maxKeyBytes {
+			return dst, false, false
+		}
+		out, ok := orderedkey.AppendString(dst, b, orderedkey.Ascending)
+		if !ok || len(out) > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case bool:
+		if maxKeyBytes < 1 {
+			return dst, false, false
+		}
+		out, ok := orderedkey.AppendBool(dst, v, orderedkey.Ascending)
+		if !ok || len(out) > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case *bool:
+		if v == nil {
+			return dst, false, false
+		}
+		if maxKeyBytes < 1 {
+			return dst, false, false
+		}
+		out, ok := orderedkey.AppendBool(dst, *v, orderedkey.Ascending)
+		if !ok || len(out) > maxKeyBytes {
+			return dst, false, false
+		}
+		return out, true, true
+	case nil:
+		return dst, false, true
+	default:
+		return dst, false, false
+	}
+}
 
 func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, bool, error) {
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, true, err
 	}
-	args, err := s.completeArgs(args)
-	if err != nil {
-		return nil, true, err
+	if s.computed != nil || len(s.paramColumnTypes) != 0 {
+		var err error
+		args, err = s.completeArgs(args)
+		if err != nil {
+			return nil, true, err
+		}
 	}
 	if err := s.checkQueryReady(ctx); err != nil {
 		return nil, true, err
 	}
 	c := s.conn
-	c.db.mu.RLock()
-	t, ok := c.db.tables.find(s.query.Table())
-	if !ok || t == nil || t.meta.Partitioning != nil || t.meta.isUnpopulatedMatView() || t.collection == nil || s.pointPath != t.rowKeyPath() {
-		c.db.mu.RUnlock()
-		return nil, false, nil
-	}
-	limits, limitErr := t.mutationLimits()
-	if limitErr != nil {
-		c.db.mu.RUnlock()
-		return nil, false, nil
-	}
-	keys, keyErr := c.bindPointPredicateKeys(s.pointPredicate, args, limits.MaxKeyBytes)
-	if keyErr != nil || len(keys) != 1 {
-		c.db.mu.RUnlock()
-		return nil, false, nil
-	}
 	memLimit, memErr := driverQueryMemory(c.exec.Options)
 	if memErr != nil {
-		c.db.mu.RUnlock()
 		return nil, false, nil
 	}
-	if !t.isColumnar() {
-		var values [8]durable.PointFieldValue
-		if whereKey, _, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= len(values) {
-			if s.pointProjSc == nil {
-				s.pointProjSc = new(durable.PointFieldScratch)
+	fp := s.bindFastPointPlan(c.db)
+	if fp == nil {
+		return nil, false, nil
+	}
+	var keyStack [128]byte
+	var keyBytes []byte
+	if fp.simpleParam && fp.whereParam >= 0 && fp.whereParam < len(args) {
+		var matchable, ok bool
+		keyBytes, matchable, ok = encodeDirectPointScalarKey(keyStack[:0], args[fp.whereParam], fp.maxKeyBytes)
+		if ok {
+			if !matchable {
+				if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+					if fillErr != nil {
+						return nil, true, fillErr
+					}
+					c.open = true
+					return c.resetRows(s, cur, nil), true, nil
+				}
+				return nil, false, nil
 			}
-			whereVal, pFound, pSupported, pErr := t.collection.ProjectPointFields(
-				byteview.Bytes(keys[0]), whereKey, projKeys, values[:len(projKeys)], s.pointProjSc,
-			)
-			c.db.mu.RUnlock()
-			if pErr == nil && pSupported && pFound {
-				cur, filled, fillErr := s.query.FillDirectPointValues(&c.exec, whereVal, values[:len(projKeys)], args)
+		} else {
+			keys, keyErr := c.bindPointPredicateKeys(s.pointPredicate, args, fp.maxKeyBytes)
+			if keyErr != nil || len(keys) != 1 {
+				return nil, false, nil
+			}
+			keyBytes = byteview.Bytes(keys[0])
+		}
+	} else {
+		keys, keyErr := c.bindPointPredicateKeys(s.pointPredicate, args, fp.maxKeyBytes)
+		if keyErr != nil || len(keys) != 1 {
+			return nil, false, nil
+		}
+		keyBytes = byteview.Bytes(keys[0])
+	}
+
+	if fp.columnar {
+		if fp.colPlan.schema != nil {
+			status, pErr := fp.colPlan.lookup(fp.collection, keyBytes)
+			switch status {
+			case durable.PointHit:
+				cur, filled, fillErr := s.query.FillDirectPointColumnar(
+					&c.exec, &fp.colPlan.batch, fp.colPlan.wherePos, fp.colPlan.projPos, args,
+				)
 				if filled {
 					if fillErr != nil {
 						return nil, true, fillErr
 					}
-					r, err := s.openRowsChecked(ctx, cur)
-					return r, true, err
+					c.open = true
+					return c.resetRows(s, cur, nil), true, nil
 				}
-			}
-			// Re-acquire RLock for fallback path only when direct projection declined.
-			c.db.mu.RLock()
-			t, ok = c.db.tables.find(s.query.Table())
-			if !ok || t == nil || t.meta.isUnpopulatedMatView() || t.collection == nil || s.pointPath != t.rowKeyPath() {
-				c.db.mu.RUnlock()
+			case durable.PointAbsent:
+				if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+					if fillErr != nil {
+						return nil, true, fillErr
+					}
+					c.open = true
+					return c.resetRows(s, cur, nil), true, nil
+				}
 				return nil, false, nil
+			case durable.PointError:
+				if errors.Is(pErr, durable.ErrClosed) || c.db.layoutEpoch.Load() != fp.epoch {
+					s.fastPoint = nil
+					return nil, false, nil
+				}
+				return nil, true, pErr
 			}
 		}
+	} else {
+		var values [8]durable.PointFieldValue
+		if s.pointProjSc == nil {
+			s.pointProjSc = new(durable.PointFieldScratch)
+		}
+		whereVal, status, pErr := fp.collection.ProjectPointFieldsStatus(
+			keyBytes, fp.whereKey, fp.projKeys, values[:len(fp.projKeys)], s.pointProjSc,
+		)
+		switch status {
+		case durable.PointHit:
+			cur, filled, fillErr := s.query.FillDirectPointValues(&c.exec, whereVal, values[:len(fp.projKeys)], args)
+			if filled {
+				if fillErr != nil {
+					return nil, true, fillErr
+				}
+				c.open = true
+				return c.resetRows(s, cur, nil), true, nil
+			}
+		case durable.PointAbsent:
+			if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+				if fillErr != nil {
+					return nil, true, fillErr
+				}
+				c.open = true
+				return c.resetRows(s, cur, nil), true, nil
+			}
+			return nil, false, nil
+		case durable.PointError:
+			if errors.Is(pErr, durable.ErrClosed) || c.db.layoutEpoch.Load() != fp.epoch {
+				s.fastPoint = nil
+				return nil, false, nil
+			}
+			return nil, true, pErr
+		}
 	}
+
 	document := c.pointRaw[:0]
 	var found bool
 	var readErr error
-	if t.isColumnar() {
-		document, found, readErr = getColumnarRowJSONFromTable(document, t.collection, byteview.Bytes(keys[0]))
+	if fp.columnar {
+		document, found, readErr = getColumnarRowJSONFromTable(document, fp.collection, keyBytes)
 	} else {
-		document, found, readErr = t.collection.AppendDocument(document, byteview.Bytes(keys[0]))
+		document, found, readErr = fp.collection.AppendDocument(document, keyBytes)
 	}
 	c.pointRaw = document
-	c.db.mu.RUnlock()
-	if readErr != nil || !found {
+	if readErr != nil {
+		if errors.Is(readErr, durable.ErrClosed) || c.db.layoutEpoch.Load() != fp.epoch {
+			s.fastPoint = nil
+			return nil, false, nil
+		}
+		return nil, true, readErr
+	}
+	if !found {
+		if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+			if fillErr != nil {
+				return nil, true, fillErr
+			}
+			c.open = true
+			return c.resetRows(s, cur, nil), true, nil
+		}
 		return nil, false, nil
 	}
-	if memLimit >= 0 && int64(len(keys[0]))+int64(len(document)) > memLimit {
+	if memLimit >= 0 && int64(len(keyBytes))+int64(len(document)) > memLimit {
 		return nil, false, nil
 	}
 	c.pointSource.Bind(document)
@@ -96,8 +305,8 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	if runErr != nil {
 		return nil, true, runErr
 	}
-	r, err := s.openRowsChecked(ctx, cur)
-	return r, true, err
+	c.open = true
+	return c.resetRows(s, cur, nil), true, nil
 }
 
 // pointTableSource copies only the primary-key candidates into a
@@ -179,6 +388,90 @@ func (c *conn) pointSourceInto(
 			c.pointSource.Bind(document)
 			return query.FromValidatedRaw(&c.pointSource), nil
 		}
+	}
+	if state == nil && len(keys) > 1 {
+		var order []int
+		var stackOrder [64]int
+		if len(keys) <= len(stackOrder) {
+			order = stackOrder[:len(keys)]
+		} else {
+			if cap(c.pointKeyOrder) < len(keys) {
+				c.pointKeyOrder = make([]int, len(keys))
+			}
+			order = c.pointKeyOrder[:len(keys)]
+		}
+		for i := range keys {
+			order[i] = i
+		}
+		sorted := true
+		for i := 1; i < len(keys); i++ {
+			if keys[i-1] > keys[i] {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			slices.SortFunc(order, func(i, j int) int {
+				if keys[i] < keys[j] {
+					return -1
+				}
+				if keys[i] > keys[j] {
+					return 1
+				}
+				return 0
+			})
+		}
+		if err := collection.SnapshotInto(&c.insertSnapshot); err != nil {
+			return query.Source{}, err
+		}
+		defer c.insertSnapshot.Close()
+		bs := c.insertSnapshot.BeginBatchProbe(&c.batchProbe)
+		defer bs.End()
+		var colBatch *columnbatch.Batch
+		if columnar {
+			colBatch = columnbatch.GetBatch()
+			defer columnbatch.PutBatch(colBatch)
+		}
+		document := c.pointRaw[:0]
+		for _, idx := range order {
+			if err := contextCheckpoint(ctx); err != nil {
+				c.pointRaw = document
+				c.pointDocs.Reset()
+				return query.Source{}, err
+			}
+			key := keys[idx]
+			var found bool
+			if columnar {
+				found, err = bs.ProbeColumnarInto(byteview.Bytes(key), nil, colBatch)
+				if err == nil && found && colBatch.Rows > 0 {
+					document = appendColumnarBatchRowJSON(document[:0], colBatch, 0)
+				} else {
+					found = false
+				}
+			} else {
+				document, found, err = bs.ProbeDocument(byteview.Bytes(key), document[:0])
+			}
+			if err != nil {
+				c.pointRaw = document
+				return query.Source{}, err
+			}
+			if found {
+				if err := budget.add(key, document); err != nil {
+					c.pointRaw = document
+					c.pointDocs.Reset()
+					return query.Source{}, err
+				}
+				if !columnar && c.pointDocs.Len() == 0 {
+					c.pointDocs.Reserve(1, len(document), 16)
+				}
+				if _, err := c.pointDocs.Append(document); err != nil {
+					c.pointRaw = document
+					return query.Source{}, err
+				}
+			}
+		}
+		c.pointRaw = document
+		return query.FromSegment(&c.pointDocs), nil
 	}
 	document := c.pointRaw[:0]
 	for _, key := range keys {

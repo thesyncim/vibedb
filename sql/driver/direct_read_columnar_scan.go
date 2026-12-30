@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibemem/memlife"
@@ -53,9 +54,52 @@ type directColumnarScan struct {
 	multiAgg       *durableMultiAggPlan
 	topK           *durableTopKPlan
 	groupBy        *durableGroupByPlan
+	point          *durableColumnarPointPlan
 	boundBuf       []durableBoundInterval
 	selBuf         []uint32
 	strTargetBuf   [exprjit.MaxStrViewCols][]byte
+}
+
+type durableColumnarPointPlan struct {
+	pkType      columnbatch.ColType
+	maxKeyBytes int
+	paramIdx    int // -1 for literal
+	literalKey  []byte
+	plan        columnarPointPlan
+}
+
+func resolveDirectSelectCols(sel *sqlast.SelectStmt, cSchema *query.ColumnarSchema, headers []string) ([]string, bool) {
+	if len(sel.Columns) == 1 && sel.Columns[0].Agg == sqlast.AggNone && sel.Columns[0].Window == nil &&
+		sel.Columns[0].Scalar == nil && sel.Columns[0].Path != nil && len(sel.Columns[0].Path.Segments) == 0 {
+		if len(headers) != len(cSchema.Columns) {
+			return nil, false
+		}
+		for i, name := range cSchema.Columns {
+			if headers[i] != name || i >= len(cSchema.Types) || !isDirectColumnarTypeSupported(cSchema.Types[i]) {
+				return nil, false
+			}
+		}
+		return cSchema.Columns, true
+	}
+	cols := make([]string, 0, len(sel.Columns))
+	for _, c := range sel.Columns {
+		if c.Agg != sqlast.AggNone || c.Window != nil || c.Scalar != nil || c.Path == nil {
+			return nil, false
+		}
+		name, ok := directColumn(c.Path)
+		if !ok {
+			return nil, false
+		}
+		idx := cSchema.IndexOf(name)
+		if idx < 0 || idx >= len(cSchema.Types) || !isDirectColumnarTypeSupported(cSchema.Types[idx]) {
+			return nil, false
+		}
+		cols = append(cols, name)
+	}
+	if len(cols) == 0 || len(cols) != len(headers) {
+		return nil, false
+	}
+	return cols, true
 }
 
 func resolveDirectParamIdx(s *stmt, ordinal int) (int, bool) {
@@ -353,6 +397,66 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if sel.Offset != nil {
 		return
 	}
+	if len(sel.OrderBy) == 0 && len(sel.GroupBy) == 0 && sel.Where != nil &&
+		sel.Where.Kind == sqlast.ExprCompare && sel.Where.Op == sqlast.OpEq &&
+		!sel.Where.Negated && sel.Where.Subquery == nil && sel.Where.RightPath == nil &&
+		sel.Where.ScalarLeft == nil && sel.Where.ScalarRight == nil &&
+		sel.Where.Agg == sqlast.AggNone && t.meta.Schema != nil &&
+		t.meta.PrimaryKey != "" && len(t.meta.PrimaryKeys) == 0 &&
+		t.meta.PrimaryKey[0] == '/' && len(headers) > 0 && len(headers) <= dirtyJSONMaxProjCols {
+		pkName := t.meta.PrimaryKey[1:]
+		if wName, wOK := directColumn(sel.Where.Path); wOK && wName == pkName {
+			pkIdx := cSchema.IndexOf(pkName)
+			if pkIdx >= 0 && pkIdx < len(cSchema.Types) {
+				pkType := cSchema.Types[pkIdx]
+				if pkType == columnbatch.TypeInt64 || pkType == columnbatch.TypeBytes || pkType == columnbatch.TypeBool {
+					if limits, lErr := t.mutationLimits(); lErr == nil {
+						projCols, pOK := resolveDirectSelectCols(sel, cSchema, headers)
+						if pOK {
+							pt := &durableColumnarPointPlan{
+								pkType:      pkType,
+								maxKeyBytes: limits.MaxKeyBytes,
+								paramIdx:    -1,
+							}
+							boundOK := false
+							if sel.Where.Value.Kind == sqlast.OperandParam {
+								if idx, ok := resolveDirectParamIdx(s, sel.Where.Value.Ordinal); ok {
+									pt.paramIdx = idx
+									boundOK = true
+								}
+							} else if sel.Where.Value.Kind == sqlast.OperandString && pkType == columnbatch.TypeBytes {
+								var keyBuf [256]byte
+								if k, match, ok := appendOrderedPrimaryScalarKey(keyBuf[:0], pkType, sel.Where.Value.Text, limits.MaxKeyBytes); ok && match {
+									pt.literalKey = append([]byte(nil), k...)
+									boundOK = true
+								}
+							} else if sel.Where.Value.Kind == sqlast.OperandNumber && pkType == columnbatch.TypeInt64 {
+								if v, err := strconv.ParseInt(sel.Where.Value.Text, 10, 64); err == nil {
+									var keyBuf [16]byte
+									if k, match, ok := appendOrderedPrimaryScalarKey(keyBuf[:0], pkType, v, limits.MaxKeyBytes); ok && match {
+										pt.literalKey = append([]byte(nil), k...)
+										boundOK = true
+									}
+								}
+							} else if sel.Where.Value.Kind == sqlast.OperandBool && pkType == columnbatch.TypeBool {
+								var keyBuf [4]byte
+								if k, match, ok := appendOrderedPrimaryScalarKey(keyBuf[:0], pkType, sel.Where.Value.Bool, limits.MaxKeyBytes); ok && match {
+									pt.literalKey = append([]byte(nil), k...)
+									boundOK = true
+								}
+							}
+							if boundOK && pt.plan.bind(cSchema, "", projCols) {
+								sc.point = pt
+								sc.limit = sel.Limit
+								sc.table = t.collection
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	var projPhys, scanCols []int
 	hasComputed := false
 	for _, c := range sel.Columns {
@@ -523,16 +627,10 @@ func (p *Prepared) checkDurableColumnarIdleSelect(
 		return p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, nArgs, false)
 	}
 	s, c := p.statement, p.session.conn
-	if c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
-		c.pointExecution() != nil || s.mutationCTE || s.mutation != nil ||
-		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
-		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+	if !s.directIdleEligible || c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointExecution() != nil || s.outputProcedure() != nil ||
 		c.exec.Options.Graph != nil ||
 		(c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
-		return false, false, nil
-	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
-		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
 		return false, false, nil
 	}
 	if s.computed != nil || nArgs != s.NumInput() {
@@ -583,6 +681,53 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	}
 	if sc.topK != nil {
 		return sc.execTopK(ctx, dst, colOIDs, formats, args, anyFallible, flush)
+	}
+	if pt := sc.point; pt != nil {
+		if len(colOIDs) != len(pt.plan.projPos) {
+			return dst, 0, false, nil
+		}
+		if sc.limit != nil {
+			lim, okL := resolveDurableIntArg(s, sc.limit, args)
+			if !okL || lim < 0 {
+				return dst, 0, false, nil
+			}
+			if lim == 0 {
+				return dst, 0, true, nil
+			}
+		}
+		var keyBuf [256]byte
+		var key []byte
+		if pt.paramIdx >= 0 {
+			if pt.paramIdx >= len(args) {
+				return dst, 0, false, nil
+			}
+			var match, keyOK bool
+			key, match, keyOK = appendOrderedPrimaryScalarKey(keyBuf[:0], pt.pkType, args[pt.paramIdx], pt.maxKeyBytes)
+			if !keyOK {
+				return dst, 0, false, nil
+			}
+			if !match {
+				return dst, 0, true, nil
+			}
+		} else {
+			key = pt.literalKey
+		}
+		status, pErr := pt.plan.lookup(sc.table, key)
+		if pErr != nil {
+			return dst, 0, false, nil
+		}
+		switch status {
+		case durable.PointAbsent:
+			return dst, 0, true, nil
+		case durable.PointHit:
+			out, encOK := appendColumnarBatchRowPGv3(dst, &pt.plan.batch, pt.plan.projPos, colOIDs, formats)
+			if !encOK {
+				return dst, 0, false, nil
+			}
+			return out, 1, true, nil
+		default:
+			return dst, 0, false, nil
+		}
 	}
 	if len(colOIDs) != len(sc.cache.projPos) {
 		return dst, 0, false, nil
