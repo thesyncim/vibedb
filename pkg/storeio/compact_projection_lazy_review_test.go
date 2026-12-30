@@ -47,7 +47,7 @@ func TestCompactProjectionPreparesOnlyVisitedShapesReview(t *testing.T) {
 			}
 			prepared := 0
 			for _, shape := range shapes {
-				if shape.prepared {
+				if shape.Prepared {
 					prepared++
 				}
 			}

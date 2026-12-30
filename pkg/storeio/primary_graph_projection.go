@@ -3,6 +3,8 @@ package storeio
 import (
 	"errors"
 	"fmt"
+
+	"github.com/thesyncim/vibecodec/compactstream"
 )
 
 // ErrUnifiedProjectionFallbackUnsupported asks the cursor to decline the
@@ -107,19 +109,19 @@ func (v *CompactPrimaryStripeView) decodeProjectionField(
 	out *UnifiedProjectionField,
 ) ([]byte, bool) {
 	switch {
-	case meta.union:
+	case meta.Union:
 		return v.compactProjectionUnionFieldAt(shape, rowOrdinal, resolver, stream, valueScratch, out)
-	case meta.raw:
+	case meta.Raw:
 		return compactProjectionRawFieldAt(rowOrdinal, resolver, stream, valueScratch, out)
-	case stream.hole == UnifiedHoleAbsent:
+	case stream.Hole == UnifiedHoleAbsent:
 		*out = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
 		return valueScratch, true
 	}
-	coord := stream.view.shapeCoordinate(row, rowOrdinal)
-	if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-		return v.projectionVCCFieldAt(shape, &stream.view, coord, vcc, valueScratch, out)
+	coord := stream.View.ShapeCoordinate(row, rowOrdinal)
+	if stream.View.Kind() == compactstream.KindCrossDelta || stream.View.Kind() == compactstream.KindCrossFD {
+		return v.projectionVCCFieldAt(shape, &stream.View, coord, vcc, valueScratch, out)
 	}
-	return stream.view.projectionFieldAt(coord, valueScratch, out, &stream.state)
+	return compactProjectionFieldAt(&stream.View, coord, valueScratch, out, &stream.State)
 }
 
 func (c *PrimaryGraphCursor) decodeProjectionFieldRange(f *UnifiedProjectionFilter, meta *UnifiedProjectionShapeWorkspace, shape, row, rowOrdinal, base, from, to int, streamWork []UnifiedProjectionStreamWorkspace, fields []UnifiedProjectionField, vcc *compactProjectionVCCState, valueScratch []byte) ([]byte, bool) {
@@ -198,17 +200,17 @@ func (c *PrimaryGraphCursor) evalProjectedRow(
 	}
 	meta := &shapeWork[shape]
 	base := shape * fieldCount
-	if !meta.prepared {
-		meta.prepared = true
+	if !meta.Prepared {
+		meta.Prepared = true
 		if !c.leaf.prepareProjectionShape(shape, f.resolvers, meta, streamWork[base:base+fieldCount], valueScratch) {
-			meta.unsupported = true
+			meta.Unsupported = true
 		}
 	}
-	if meta.unsupported {
+	if meta.Unsupported {
 		return shape, false, false, valueScratch, nil
 	}
 	rowOrdinal := c.leaf.shapeOrdinal(row, shape)
-	if rowOrdinal < 0 || rowOrdinal >= meta.rows {
+	if rowOrdinal < 0 || rowOrdinal >= meta.Rows {
 		return shape, false, false, valueScratch, nil
 	}
 	valueScratch = valueScratch[:0]
@@ -298,7 +300,7 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		shapeCount := c.leaf.ShapeCount()
 		boundedShapes := shapeCount <= len(shapeSeen) && shapeCount <= len(shapeWork) &&
 			(shapeCount == 0 || fieldCount <= len(streamWork)/shapeCount)
-		vcc := compactProjectionVCCState{shape: -1}
+		vcc := compactProjectionVCCState{Shape: -1}
 		if boundedShapes {
 			clear(shapeSeen[:shapeCount])
 			clear(shapeWork[:shapeCount])
@@ -307,15 +309,16 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 			// projection once, then consume integer blocks without per-row shape lookups.
 			if shapeCount == 1 && len(c.leaf.overflow) == 0 && fieldCount == 1 && match == nil && c.row < leafLimit {
 				meta := &shapeWork[0]
-				meta.prepared = true
-				meta.unsupported = !c.leaf.prepareProjectionShape(0, f.resolvers, meta, streamWork[:1], valueScratch)
+				meta.Prepared = true
+				meta.Unsupported = !c.leaf.prepareProjectionShape(0, f.resolvers, meta, streamWork[:1], valueScratch)
 				stream := &streamWork[0]
-				if !meta.unsupported && !meta.union && !meta.raw && stream.hole != UnifiedHoleAbsent &&
-					(stream.view.kind == compactStreamDeltaPack || batch != nil && stream.view.kind == compactStreamPrefixInt) &&
-					meta.rows == c.leaf.Len() && stream.view.count == meta.rows {
+				if !meta.Unsupported && !meta.Union && !meta.Raw && stream.Hole != UnifiedHoleAbsent &&
+					(stream.View.Kind() == compactstream.KindDeltaPack || batch != nil && stream.View.Kind() == compactstream.KindPrefixInt) &&
+					meta.Rows == c.leaf.Len() && stream.View.Count() == meta.Rows {
 					valueScratch = valueScratch[:0]
 					start := c.row
-					stopped, err = c.visitIntegerProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit, batch)
+					cv := compactStreamViewFromCodec(stream.View, c.leaf.dict)
+					stopped, err = c.visitIntegerProjection(&cv, leafLimit, limit, progress, fields[:1], visit, batch)
 					shapeSeen[0] = c.row - start
 					if err != nil {
 						return false, false, valueScratch, err
@@ -368,7 +371,7 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		}
 		if boundedShapes {
 			for shape := 0; shape < shapeCount; shape++ {
-				if shapeSeen[shape] > shapeWork[shape].rows {
+				if shapeSeen[shape] > shapeWork[shape].Rows {
 					c.Close()
 					return false, false, valueScratch, nil
 				}
@@ -424,7 +427,7 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 	// leaf transition/defer, so each leaf starts with fresh shape metadata.
 	clear(shapeWork[:v.shapeCount])
 	clear(streamWork[:v.shapeCount*len(resolvers)])
-	vcc := compactProjectionVCCState{shape: -1}
+	vcc := compactProjectionVCCState{Shape: -1}
 	for row := start; row < end; row++ {
 		if v.IsOverflow(row) {
 			return false, false, valueScratch, nil
@@ -433,22 +436,22 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 		if shape < 0 || shape >= v.shapeCount {
 			return false, false, valueScratch, nil
 		}
-		if !shapeWork[shape].prepared {
+		if !shapeWork[shape].Prepared {
 			base := shape * len(resolvers)
-			shapeWork[shape].prepared = true
+			shapeWork[shape].Prepared = true
 			if !v.prepareProjectionShape(
 				shape, resolvers, &shapeWork[shape],
 				streamWork[base:base+len(resolvers)], valueScratch,
 			) {
-				shapeWork[shape].unsupported = true
+				shapeWork[shape].Unsupported = true
 				return false, false, valueScratch, nil
 			}
 		}
-		if shapeWork[shape].unsupported {
+		if shapeWork[shape].Unsupported {
 			return false, false, valueScratch, nil
 		}
 		ordinal := v.shapeOrdinal(row, shape)
-		if ordinal < 0 || ordinal >= shapeWork[shape].rows {
+		if ordinal < 0 || ordinal >= shapeWork[shape].Rows {
 			return false, false, valueScratch, nil
 		}
 		base := shape * len(resolvers)
@@ -469,7 +472,7 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 		shapeSeen[shape]++
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
-		if shapeSeen[shape] > shapeWork[shape].rows {
+		if shapeSeen[shape] > shapeWork[shape].Rows {
 			return false, false, valueScratch, nil
 		}
 	}
@@ -499,20 +502,21 @@ func (c *PrimaryGraphCursor) visitIntegerProjection(v *compactStreamView, end, l
 			return c.visitLinearProjection(first, step, end, limit, p, batch)
 		}
 		var block compactProjectionSequentialState
-		if !block.seed(v, c.row) {
+		cv := v.toCodec()
+		if !block.Seed(&cv, c.row) {
 			return false, nil
 		}
-		data := v.data[block.cursor:]
-		value := block.value
-		stop := min(end, block.next+compactStreamRestart)
+		data := v.data[block.Cursor:]
+		value := block.Value
+		stop := min(end, block.Next+compactStreamRestart)
 		if limit > 0 && limit-p.Matched < stop-c.row {
 			stop = c.row + (limit - p.Matched)
 		}
 		var values [compactStreamRestart]int64
 		start := c.row
-		for row := block.next; row < stop; row++ {
-			if row != block.next {
-				u := compactReadBits(data, (row-block.next-1)*block.width, block.width)
+		for row := block.Next; row < stop; row++ {
+			if row != block.Next {
+				u := compactReadBits(data, (row-block.Next-1)*block.Width, block.Width)
 				var ok bool
 				value, ok = unifiedCheckedIntegerAdd(value, int64(u>>1)^-int64(u&1))
 				if !ok {

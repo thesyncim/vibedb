@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
 )
 
 // loadUnion projects top-level scalar columns directly from a single-shape
@@ -107,14 +108,14 @@ func (v *CompactPrimaryStripeView) prepareUnionProjectionShape(
 ) bool {
 	u, ok := v.unionShapeEntry(shape)
 	if !ok || u.rows < 0 || len(resolvers) == 0 || len(streams) < len(resolvers) {
-		meta.unsupported = true
+		meta.Unsupported = true
 		return false
 	}
-	meta.rows = u.rows
-	meta.start = 0
-	meta.unsupported = false
-	meta.union = true
-	meta.raw = false
+	meta.Rows = u.rows
+	meta.Start = 0
+	meta.Unsupported = false
+	meta.Union = true
+	meta.Raw = false
 
 	var segStack [16][]byte
 	var specStack [16]compactprimary.UnionProjectionFieldSpec
@@ -129,23 +130,23 @@ func (v *CompactPrimaryStripeView) prepareUnionProjectionShape(
 	}
 	for field := range resolvers {
 		if resolvers[field].SegmentCount() == 0 {
-			meta.unsupported = true
+			meta.Unsupported = true
 			return false
 		}
 		firstSegs[field] = resolvers[field].Segment(0)
 	}
 	if _, ok = compactprimary.PrepareUnionProjectionColumns(&u.inner, v.dict.rawTableDict(), firstSegs, specs, keyScratch[:0]); !ok {
-		meta.unsupported = true
+		meta.Unsupported = true
 		return false
 	}
 	for field := range resolvers {
-		streams[field].hole = specs[field].Hole
+		streams[field].Hole = specs[field].Hole
 		if specs[field].Hole >= 0 {
-			streams[field].view = compactStreamViewFromCodec(specs[field].Stream, v.dict)
+			streams[field].View = specs[field].Stream
 		} else {
-			streams[field].view = compactStreamView{}
+			streams[field].View = compactstream.View{}
 		}
-		streams[field].state = compactProjectionSequentialState{next: -1}
+		streams[field].State = compactProjectionSequentialState{Next: -1}
 	}
 	return true
 }
@@ -157,11 +158,11 @@ func (v *CompactPrimaryStripeView) compactProjectionUnionFieldAt(
 	valueScratch []byte,
 	field *UnifiedProjectionField,
 ) ([]byte, bool) {
-	if stream.hole == UnifiedHoleAbsent {
+	if stream.Hole == UnifiedHoleAbsent {
 		*field = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
 		return valueScratch, true
 	}
-	if stream.hole == UnifiedHoleContainer || stream.hole < 0 {
+	if stream.Hole == UnifiedHoleContainer || stream.Hole < 0 {
 		return valueScratch, false
 	}
 	u, ok := v.unionShapeEntry(shape)
@@ -169,8 +170,8 @@ func (v *CompactPrimaryStripeView) compactProjectionUnionFieldAt(
 		return valueScratch, false
 	}
 	denseOrd := rowOrdinal
-	if stream.hole > 0 {
-		varIdx := stream.hole - 1
+	if stream.Hole > 0 {
+		varIdx := stream.Hole - 1
 		if varIdx >= u.varCols {
 			return valueScratch, false
 		}
@@ -183,8 +184,8 @@ func (v *CompactPrimaryStripeView) compactProjectionUnionFieldAt(
 	start := len(valueScratch)
 	if resolver.SegmentCount() == 1 {
 		var fieldOK bool
-		valueScratch, fieldOK = stream.view.projectionFieldAt(
-			denseOrd, valueScratch, field, &stream.state,
+		valueScratch, fieldOK = compactProjectionFieldAt(
+			&stream.View, denseOrd, valueScratch, field, &stream.State,
 		)
 		if !fieldOK {
 			return valueScratch[:start], false
@@ -195,7 +196,7 @@ func (v *CompactPrimaryStripeView) compactProjectionUnionFieldAt(
 		}
 		return valueScratch, true
 	}
-	return stream.view.projectCanonicalObjectField(denseOrd, resolver, 1, valueScratch, field)
+	return projectCanonicalObjectField(&stream.View, denseOrd, resolver, 1, valueScratch, field)
 }
 
 func compactProjectionRawFieldAt(
@@ -205,22 +206,23 @@ func compactProjectionRawFieldAt(
 	valueScratch []byte,
 	field *UnifiedProjectionField,
 ) ([]byte, bool) {
-	if stream.hole == UnifiedHoleContainer || stream.hole < 0 {
+	if stream.Hole == UnifiedHoleContainer || stream.Hole < 0 {
 		return valueScratch, false
 	}
-	return stream.view.projectCanonicalObjectField(rowOrdinal, resolver, 0, valueScratch, field)
+	return projectCanonicalObjectField(&stream.View, rowOrdinal, resolver, 0, valueScratch, field)
 }
 
 // A union column has already consumed the first path segment. A raw
 // document starts at the root. Both use the same bounded rendering buffer.
-func (stream *compactStreamView) projectCanonicalObjectField(
+func projectCanonicalObjectField(
+	stream *compactstream.View,
 	rowOrdinal int,
 	resolver *UnifiedHoleResolver,
 	firstSeg int,
 	valueScratch []byte,
 	field *UnifiedProjectionField,
 ) ([]byte, bool) {
-	_, peak, bounded := stream.projectionValueLen(rowOrdinal)
+	_, peak, bounded := compactprimary.ProjectionValueLen(stream, rowOrdinal)
 	if !bounded || peak > 1024 {
 		return valueScratch, false
 	}
@@ -235,8 +237,7 @@ func (stream *compactStreamView) projectCanonicalObjectField(
 	for i := firstSeg; i < segCount; i++ {
 		segs[i] = resolver.Segment(i)
 	}
-	cs := stream.toCodec()
-	out, val, missing, ok := compactprimary.ProjectCanonicalObjectField(&cs, rowOrdinal, segs, firstSeg, valueScratch)
+	out, val, missing, ok := compactprimary.ProjectCanonicalObjectField(stream, rowOrdinal, segs, firstSeg, valueScratch)
 	if !ok {
 		return valueScratch, false
 	}

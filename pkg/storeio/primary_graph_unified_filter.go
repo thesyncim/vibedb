@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/thesyncim/vibecodec/primaryleaf"
 	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
@@ -70,14 +71,8 @@ type UnifiedIntegerExtremaFilter struct {
 	resolver UnifiedHoleResolver
 }
 
-// UnifiedIntegerExtremaResult is one exact signed-integer stream result.
-// Found is false when every resolved row is absent (the SQL aggregate is
-// NULL), while Min and Max remain zero so an unsupported result can be
-// discarded without exposing partial progress.
-type UnifiedIntegerExtremaResult struct {
-	Min, Max int64
-	Found    bool
-}
+// UnifiedIntegerExtremaResult aliases primaryleaf.UnifiedIntegerExtremaResult.
+type UnifiedIntegerExtremaResult = primaryleaf.UnifiedIntegerExtremaResult
 
 // NewUnifiedIntegerOrderFilter builds an exact ordered integer filter over a
 // unified field path. The caller proves the query literal is an int64 before

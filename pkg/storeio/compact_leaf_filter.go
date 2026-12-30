@@ -6,6 +6,8 @@ import (
 	"github.com/thesyncim/vibecodec/alp"
 	"github.com/thesyncim/vibecodec/bloom"
 	"github.com/thesyncim/vibecodec/compactleaf"
+	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/compactstream"
 )
 
 // LeafPredicateOp aliases compactleaf.LeafPredicateOp.
@@ -340,145 +342,24 @@ func loadVCC1RefStreams(
 	refs *[vccMaxRefHoles]compactStreamView,
 	refCount *int,
 ) bool {
-	n := entry.template.holes
-	if n > vccMaxRefHoles {
-		n = vccMaxRefHoles
+	var cpRefs [compactstream.VCCMaxRefHoles]compactstream.View
+	if !compactprimary.LoadVCC1RefStreams(entry.toCodec(), leafRows, &cpRefs, refCount) {
+		return false
 	}
-	raw := entry.streamRaw
-	for h := range n {
-		st, admitted := admittedCompactStreamWithDict(raw, entry.dict)
-		if !admitted || !st.matchesShapeRows(entry.rows, leafRows) {
-			*refCount = 0
-			return false
-		}
-		if st.kind == compactStreamCrossDelta {
-			if len(st.data) < vccCrossDeltaHdrBytes {
-				*refCount = 0
-				return false
-			}
-			refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-			if refHole >= h || refHole >= vccMaxRefHoles {
-				*refCount = 0
-				return false
-			}
-			ref := &refs[refHole]
-			if st.data[3]&vccStreamFlagDate != 0 {
-				if ref.kind != compactStreamDate {
-					*refCount = 0
-					return false
-				}
-			} else if !isVCCIntBaseKind(ref.kind) {
-				*refCount = 0
-				return false
-			}
-		} else if st.kind == compactStreamCrossFD {
-			if len(st.data) < vccCrossFDHdrBytes || st.dictCount == 0 {
-				*refCount = 0
-				return false
-			}
-			refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-			refDictCount := int(binary.LittleEndian.Uint16(st.data[2:]))
-			if refHole >= h || refHole >= vccMaxRefHoles {
-				*refCount = 0
-				return false
-			}
-			ref := &refs[refHole]
-			if ref.kind != compactStreamDictionary || ref.dictCount != refDictCount {
-				*refCount = 0
-				return false
-			}
-		}
-		refs[h] = st
-		raw = raw[st.encoded:]
+	for i := range *refCount {
+		refs[i] = compactStreamViewFromCodec(cpRefs[i], entry.dict)
 	}
-	*refCount = n
 	return true
 }
 
-func walkVCC1Chain(refs *[vccMaxRefHoles]compactStreamView, refCount, hole int, depKind uint8, minHdr int, chain *[vccMaxRefHoles]int) (base, depth int, ok bool) {
-	if hole < 0 || hole >= refCount || hole >= vccMaxRefHoles {
-		return 0, 0, false
-	}
-	cur := hole
-	for {
-		st := &refs[cur]
-		if st.kind != depKind {
-			return cur, depth, true
-		}
-		if depth >= vccMaxRefHoles || len(st.data) < minHdr {
-			return 0, 0, false
-		}
-		refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-		if refHole >= cur || refHole >= refCount {
-			return 0, 0, false
-		}
-		chain[depth] = cur
-		depth++
-		cur = refHole
-	}
-}
-
-func resolveVCC1IntAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, row int) (val int64, isDate, ok bool) {
-	var chain [vccMaxRefHoles]int
-	base, depth, ok := walkVCC1Chain(refs, refCount, hole, compactStreamCrossDelta, vccCrossDeltaHdrBytes, &chain)
-	if !ok {
-		return 0, false, false
-	}
-	val, ok = refs[base].vccIntAt(row)
-	if !ok {
-		return 0, false, false
-	}
-	isDate = refs[base].kind == compactStreamDate
-	for i := depth - 1; i >= 0; i-- {
-		if val, isDate, ok = refs[chain[i]].decodeCrossDeltaAt(row, val); !ok {
-			return 0, false, false
-		}
-	}
-	return val, isDate, true
-}
-
-func resolveVCC1DictIDAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, row int) (uint32, bool) {
-	var chain [vccMaxRefHoles]int
-	base, depth, ok := walkVCC1Chain(refs, refCount, hole, compactStreamCrossFD, vccCrossFDHdrBytes, &chain)
-	if !ok {
-		return 0, false
-	}
-	refID, ok := refs[base].vccDictIDAt(row)
-	if !ok {
-		return 0, false
-	}
-	for i := depth - 1; i >= 0; i-- {
-		bID, bOK := refs[chain[i]].crossFDIDAt(row, refID)
-		if !bOK {
-			return 0, false
-		}
-		refID = uint32(bID)
-	}
-	return refID, true
-}
-
 func (st *compactStreamView) decodeCrossDeltaValueAt(refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (val int64, isDate, ok bool) {
-	if st.kind != compactStreamCrossDelta || len(st.data) < vccCrossDeltaHdrBytes {
-		return 0, false, false
-	}
-	refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-	refVal, _, refOK := resolveVCC1IntAt(refs, refCount, refHole, row)
-	if !refOK {
-		return 0, false, false
-	}
-	return st.decodeCrossDeltaAt(row, refVal)
+	cs := st.toCodec()
+	return compactprimary.DecodeCrossDeltaValueAt(&cs, toCPRefs(refs), refCount, row)
 }
 
 func (st *compactStreamView) decodeCrossFDValueIDAt(refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (int, bool) {
-	if st.kind != compactStreamCrossFD || len(st.data) < vccCrossFDHdrBytes {
-		return 0, false
-	}
-	refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-	refID, refOK := resolveVCC1DictIDAt(refs, refCount, refHole, row)
-	if !refOK {
-		return 0, false
-	}
-	return st.crossFDIDAt(row, refID)
+	cs := st.toCodec()
+	return compactprimary.DecodeCrossFDValueIDAt(&cs, toCPRefs(refs), refCount, row)
 }
 
 func vcc1SeekRow(excData []byte, excCount, stride, targetRow int, curIdx *int) (int, bool) {

@@ -6,7 +6,6 @@ import (
 
 	"github.com/thesyncim/vibecodec/primaryleaf"
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/canonical"
 )
 
 // CanonicalWorkspace aliases github.com/thesyncim/vibecodec/primaryleaf.CanonicalWorkspace.
@@ -17,11 +16,10 @@ func NewCanonicalWorkspace(memberCapacity, scratchCapacity int) CanonicalWorkspa
 	return primaryleaf.NewCanonicalWorkspace(memberCapacity, scratchCapacity)
 }
 
-// CanonicalSpanIndex aliases vibejson/x/canonical.SpanIndex so both
-// primaryleaf-backed canonical checks and the zero-alloc SWAR fast path
-// (AppendFastCanonicalASCIISpans) share one certificate type without
-// re-indexing.
-type CanonicalSpanIndex = canonical.SpanIndex
+// CanonicalSpanIndex aliases primaryleaf.CanonicalSpanIndex (which itself
+// aliases vibejson/x/canonical.SpanIndex) so canonical checks and the
+// zero-alloc SWAR fast path share one certificate type without re-indexing.
+type CanonicalSpanIndex = primaryleaf.CanonicalSpanIndex
 
 // AppendCanonicalIndexed renders index in canonical JSON form into dst.
 func AppendCanonicalIndexed(dst []byte, index vibejson.Index, ws *CanonicalWorkspace) ([]byte, error) {
@@ -39,7 +37,7 @@ func CanonicalSpanIndexOf(
 	ws *CanonicalWorkspace,
 	spanStorage []UnifiedTokenSpan,
 ) (CanonicalSpanIndex, bool) {
-	return canonical.SpanIndexOf(index, ws, spanStorage)
+	return primaryleaf.CanonicalSpanIndexOf(index, ws, spanStorage)
 }
 
 // AppendCanonicalIndexedSpans renders index in canonical JSON form and returns
@@ -50,8 +48,8 @@ func AppendCanonicalIndexedSpans(
 	ws *CanonicalWorkspace,
 	spanStorage []UnifiedTokenSpan,
 ) ([]byte, CanonicalSpanIndex, error) {
-	out, c, err := canonical.AppendIndexedSpans(dst, index, ws, spanStorage)
-	if errors.Is(err, canonical.ErrEmptyTape) {
+	out, c, err := primaryleaf.AppendCanonicalIndexedSpans(dst, index, ws, spanStorage)
+	if errors.Is(err, primaryleaf.ErrInvalidWrite) {
 		return out, CanonicalSpanIndex{}, fmt.Errorf("%w: canonical render of empty tape", ErrInvalidWrite)
 	}
 	if err != nil {

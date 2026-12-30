@@ -51,15 +51,7 @@ func maybeCompactDictTemplate(
 	payload []byte, entryStart, templateStart int, dictFlag byte,
 	dict *TableDict, hasTableDict *bool,
 ) []byte {
-	if dict != nil {
-		if tplID, ok := dict.LookupTemplate(payload[templateStart:]); ok {
-			payload = payload[:templateStart]
-			payload[entryStart+6] = dictFlag
-			payload = binary.LittleEndian.AppendUint16(payload, tplID)
-			*hasTableDict = true
-		}
-	}
-	return payload
+	return compactprimary.MaybeDictTemplate(payload, entryStart, templateStart, dictFlag, dict.rawTableDict(), hasTableDict)
 }
 
 func (u *compactPrimaryUnionScratch) collectEligibleDocs(
