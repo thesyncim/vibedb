@@ -150,10 +150,10 @@ func (c *conn) matchingKeysTransaction(
 	}
 	for wi := range state.writes.count() {
 		key, mutation := state.writes.at(wi)
-		if mutation.remove {
+		if mutation.Remove {
 			continue
 		}
-		if err := filter.Add(byteview.Bytes(key), mutation.document()); err != nil {
+		if err := filter.Add(byteview.Bytes(key), mutation.Document()); err != nil {
 			return nil, err
 		}
 	}
@@ -203,7 +203,7 @@ func (b *transactionMatchBudget) admit(key string) error {
 	nextDistinct := b.distinct
 	nextBytes := b.bytes
 	if previous, present := b.state.writes.get(key); present {
-		nextBytes -= len(key) + len(previous.document())
+		nextBytes -= len(key) + len(previous.Document())
 	} else {
 		nextDistinct++
 	}

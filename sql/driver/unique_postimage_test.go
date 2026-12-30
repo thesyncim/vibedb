@@ -259,7 +259,7 @@ func TestSota9TransactionAndStagedUnique(t *testing.T) {
 		k100, _ := primaryScalarKey(int64(100))
 		k101, _ := primaryScalarKey(int64(101))
 		var w txWriteSet
-		w.insertValue(k100, txMutation{bytes: []byte(`{"id":100,"email":"dup_run@example.com"}`)})
+		w.insertValue(k100, txMutation{Bytes: []byte(`{"id":100,"email":"dup_run@example.com"}`)})
 		state := &txTable{snapshot: snap, uniqueIndexes: metas, writes: w}
 		scope := &uniqueRunScope{
 			state:   state,

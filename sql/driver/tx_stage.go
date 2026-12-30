@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Spill stages (staging file format 1).
@@ -163,6 +163,7 @@ type txStageMark struct {
 // txStage is a committed spill stage being applied.
 type txStage struct {
 	sp      *txSpill
+	path    string
 	tables  []txStageTable
 	mark    txStageMark
 	markSeq uint64
@@ -179,14 +180,14 @@ func (d *database) stageHasDerivedIndexesLocked(name string) bool {
 
 // sealHeapWriteSet copies a heap write set into a new spilled set of sp, so a
 // stage holds every table of a transaction in one file.
-func (sp *txSpill) sealHeapWriteSet(writes *txWriteSet) (*txSpillSet, error) {
-	set, err := sp.newSet()
+func sealHeapWriteSet(sp *txSpill, writes *txWriteSet) (*txSpillSet, error) {
+	set, err := sp.NewSet()
 	if err != nil {
 		return nil, err
 	}
 	for i := range writes.count() {
 		key, m := writes.at(i)
-		if _, _, err := set.put(key, m.bytes, m.remove, m.existed, m.conflictRevision); err != nil {
+		if _, _, err := set.Put(key, m.Bytes, m.Remove, m.Existed, m.ConflictRevision); err != nil {
 			return nil, err
 		}
 	}
@@ -198,53 +199,53 @@ func (sp *txSpill) sealHeapWriteSet(writes *txWriteSet) (*txSpillSet, error) {
 func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 	d := t.conn.db
 	sp := t.spill
-	stage := &txStage{sp: sp, punch: true}
+	stage := &txStage{sp: sp, path: sp.Path(), punch: true}
 	var growth, dataBytes uint64
 	for i := range dirty {
 		state, meta := dirty[i].state, dirty[i].table.meta
-		set := state.writes.spill
+		set := state.writes.Spill()
 		if set == nil {
 			var err error
-			if set, err = sp.sealHeapWriteSet(&state.writes); err != nil {
+			if set, err = sealHeapWriteSet(sp, &state.writes); err != nil {
 				return err
 			}
 		}
 		// The stage describes and reads the file itself: write the
 		// set's buffered appends before anything else looks at it.
-		if err := set.flush(); err != nil {
+		if err := set.Flush(); err != nil {
 			return err
 		}
 		inline, page, maxPage := dirty[i].table.collection.ValueGeometry()
 		indexes := uint64(len(meta.Indexes))
-		for wi := range set.count {
-			e := set.entry(wi)
-			if e.flags&txSpillFlagRemove == 0 {
-				growth = satAdd(growth, txStageRowGrowth(uint64(e.keyLen), e.docLen, inline, page, maxPage))
+		for wi := range set.Count() {
+			e := set.Entry(wi)
+			if e.Flags&txSpillFlagRemove == 0 {
+				growth = satAdd(growth, txStageRowGrowth(uint64(e.KeyLen), e.DocLen, inline, page, maxPage))
 				// Each index entry holds at most a bounded term of the
 				// document plus its posting, in leaves cut at half full.
-				growth = satAdd(growth, satMul(indexes, 2*(min(e.docLen, txStageIndexTermBytes)+32)))
+				growth = satAdd(growth, satMul(indexes, 2*(min(e.DocLen, txStageIndexTermBytes)+32)))
 			}
 		}
 		// Derived-index hooks read the write set after apply; a set
 		// sealed from the heap keeps its heap copy for them.
-		reclaim := state.writes.spill == nil || !d.stageHasDerivedIndexesLocked(dirty[i].name)
+		reclaim := state.writes.Spill() == nil || !d.stageHasDerivedIndexesLocked(dirty[i].name)
 		// Sorted ingest applies large validated final images in one merge,
 		// unique indexes included; small batches use bounded Update chunks to
 		// avoid external-sorting and flushing primaryUnifiedOverlay per commit.
 		// On the chunk path, unique tables must free every moved unique value
 		// before it is written again.
-		ingest := txStageSortedIngest &&
-			set.count > txStageSortedIngestMinRows &&
+		ingest := txspill.StageSortedIngest &&
+			set.Count() > txStageSortedIngestMinRows &&
 			dirty[i].table.collection.CanIngestSorted()
 		unique := !ingest && meta.hasUniqueIndex()
-		if ingest && !set.ascending {
+		if ingest && !set.Ascending() {
 			// The external sort's runs and the order region. Sorted rows
 			// come from every data region until the last fence, so none of
 			// them is given back early.
-			growth = satAdd(growth, satMul(set.count, txStageSortRecordBytes+8))
+			growth = satAdd(growth, satMul(set.Count(), txStageSortRecordBytes+8))
 		} else {
-			for _, region := range set.data {
-				dataBytes += uint64(len(region.mem))
+			for _, region := range set.DataRegions() {
+				dataBytes += uint64(len(region.Mem))
 			}
 		}
 		stage.tables = append(stage.tables, txStageTable{
@@ -256,13 +257,12 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 	// also tells whether the file system can deallocate ranges.
 	for i := range stage.tables {
 		set := stage.tables[i].set
-		if len(set.table.mem) == 0 {
+		if len(set.TableRegion().Mem) == 0 {
 			continue
 		}
-		if !sp.releaseTable(set.table.off, set.table.mem) {
+		if !sp.ReleaseTable(set.TableRegion().Off, set.TableRegion().Mem) {
 			stage.punch = false
 		}
-		set.table = txSpillRegion{}
 	}
 	if err := stage.checkDiskSpace(filepath.Dir(d.path), growth, dataBytes); err != nil {
 		return err
@@ -289,7 +289,7 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 	if applyErr != nil {
 		return d.failStagedCommit(applyErr)
 	}
-	if err := d.removeStagedCommitLocked(sp.path); err != nil {
+	if err := d.removeStagedCommitLocked(stage.path); err != nil {
 		return d.failStagedCommit(err)
 	}
 	return nil
@@ -330,13 +330,13 @@ func (s *txStage) checkDiskSpace(dir string, growth, dataBytes uint64) error {
 func (s *txStage) seal(d *database) error {
 	sp := s.sp
 	footer := s.encodeFooter()
-	footerOff := sp.end
-	if err := sp.writeAt(footer, footerOff); err != nil {
+	footerOff := sp.End()
+	if err := sp.WriteAt(footer, footerOff); err != nil {
 		return err
 	}
-	sp.end += uint64(len(footer))
-	if err := storeio.DataSync(sp.file); err != nil {
-		return sp.fail(fmt.Errorf("sync stage: %w", err))
+	sp.SetEnd(footerOff + uint64(len(footer)))
+	if err := storeio.DataSync(sp.File()); err != nil {
+		return sp.Fail(fmt.Errorf("sync stage: %w", err))
 	}
 	var record [txStageRecordBytes]byte
 	copy(record[:8], stagedCommitMagic)
@@ -345,11 +345,11 @@ func (s *txStage) seal(d *database) error {
 	binary.LittleEndian.PutUint64(record[24:], uint64(len(footer)))
 	binary.LittleEndian.PutUint32(record[32:], crc32.Checksum(footer, stagedCRCTable))
 	binary.LittleEndian.PutUint32(record[40:], crc32.Checksum(record[:40], stagedCRCTable))
-	if err := sp.writeAt(record[:], 0); err != nil {
+	if err := sp.WriteAt(record[:], 0); err != nil {
 		return err
 	}
-	if err := storeio.DataSync(sp.file); err != nil {
-		return sp.fail(fmt.Errorf("sync stage commit record: %w", err))
+	if err := storeio.DataSync(sp.File()); err != nil {
+		return sp.Fail(fmt.Errorf("sync stage commit record: %w", err))
 	}
 	path := d.stagedCommitPath()
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
@@ -357,10 +357,11 @@ func (s *txStage) seal(d *database) error {
 	}
 	// Until the rename lands the file is a spill file: a crash removes it
 	// and the transaction never happened.
-	if err := os.Rename(sp.path, path); err != nil {
+	if err := os.Rename(sp.Path(), path); err != nil {
 		return fmt.Errorf("vibedb: publish staged transaction: %w", err)
 	}
-	sp.path, sp.keep = path, true
+	sp.Keep(true)
+	s.path = path
 	if err := d.directorySync(filepath.Dir(path)); err != nil {
 		return d.failStagedCommit(fmt.Errorf("sync staged transaction directory: %w", err))
 	}
@@ -388,19 +389,22 @@ func (s *txStage) encodeFooter() []byte {
 		}
 		b = binary.AppendUvarint(b, flags)
 		if st.ordered {
-			b = binary.AppendUvarint(b, st.order.off)
+			b = binary.AppendUvarint(b, st.order.Off)
 		}
 		set := st.set
-		b = binary.AppendUvarint(b, set.count)
-		b = binary.AppendUvarint(b, uint64(len(set.data)))
-		for r, region := range set.data {
-			b = binary.AppendUvarint(b, region.off)
-			b = binary.AppendUvarint(b, uint64(len(region.mem)))
-			b = binary.AppendUvarint(b, set.dataLast[r])
+		b = binary.AppendUvarint(b, set.Count())
+		data := set.DataRegions()
+		dataLast := set.DataLast()
+		b = binary.AppendUvarint(b, uint64(len(data)))
+		for r, region := range data {
+			b = binary.AppendUvarint(b, region.Off)
+			b = binary.AppendUvarint(b, uint64(len(region.Mem)))
+			b = binary.AppendUvarint(b, dataLast[r])
 		}
-		b = binary.AppendUvarint(b, uint64(len(set.entries)))
-		for _, region := range set.entries {
-			b = binary.AppendUvarint(b, region.off)
+		entries := set.EntryRegions()
+		b = binary.AppendUvarint(b, uint64(len(entries)))
+		for _, region := range entries {
+			b = binary.AppendUvarint(b, region.Off)
 		}
 	}
 	return b
@@ -578,10 +582,11 @@ func (d *database) openTxStage(path string) (stage *txStage, committed bool, err
 	if err != nil {
 		return nil, false, err
 	}
-	sp := &txSpill{path: path, file: file, keep: true}
+	sp := txspill.OpenExisting(path, file, 0)
+	sp.Keep(true)
 	defer func() {
 		if stage == nil {
-			_ = sp.close()
+			_ = sp.Close()
 		}
 	}()
 	info, err := file.Stat()
@@ -618,36 +623,40 @@ func (d *database) openTxStage(path string) (stage *txStage, committed bool, err
 			stage = nil
 			return nil, true, fmt.Errorf("%w: table %q is not the staged incarnation", errStagedCommitCorrupt, ft.name)
 		}
-		set := &txSpillSet{sp: sp, count: ft.count}
+		dataRegions := make([]txSpillRegion, 0, len(ft.data))
+		dataLast := make([]uint64, 0, len(ft.data))
 		for _, reg := range ft.data {
-			mem, err := sp.mapExisting(reg.off, reg.length)
+			mem, err := sp.MapExisting(reg.off, reg.length)
 			if err != nil {
 				stage = nil
 				return nil, true, err
 			}
-			set.data = append(set.data, txSpillRegion{off: reg.off, mem: mem})
-			set.dataLast = append(set.dataLast, reg.last)
+			dataRegions = append(dataRegions, txSpillRegion{Off: reg.off, Mem: mem})
+			dataLast = append(dataLast, reg.last)
 		}
+		entryRegions := make([]txSpillRegion, 0, len(ft.entries))
 		for k, off := range ft.entries {
-			mem, err := sp.mapExisting(off, uint64(txSpillEntryBase)<<k*txSpillEntryBytes)
+			mem, err := sp.MapExisting(off, uint64(txSpillEntryBase)<<k*txSpillEntryBytes)
 			if err != nil {
 				stage = nil
 				return nil, true, err
 			}
-			set.entries = append(set.entries, txSpillRegion{off: off, mem: mem})
+			entryRegions = append(entryRegions, txSpillRegion{Off: off, Mem: mem})
 		}
+		set := txspill.NewRecoverySet(sp, ft.count, false, dataRegions, entryRegions, txSpillRegion{}, 0, 0, 0)
+		set.SetDataLast(dataLast)
 		st := txStageTable{
 			name: ft.name, storage: ft.storage, unique: ft.flags&txStageFlagUnique != 0,
 			set: set, table: table, reclaim: true,
 			ingest: ft.flags&txStageFlagIngest != 0, ordered: ft.flags&txStageFlagOrdered != 0,
 		}
 		if st.ordered {
-			mem, err := sp.mapExisting(ft.order, alignSpill(ft.count*8))
+			mem, err := sp.MapExisting(ft.order, alignSpill(ft.count*8))
 			if err != nil {
 				stage = nil
 				return nil, true, err
 			}
-			st.order = txSpillRegion{off: ft.order, mem: mem}
+			st.order = txSpillRegion{Off: ft.order, Mem: mem}
 		}
 		stage.tables = append(stage.tables, st)
 	}
@@ -695,11 +704,11 @@ func (s *txStage) fence(mark txStageMark) error {
 	if seq%2 == 0 {
 		off = txStageSlotB
 	}
-	if err := s.sp.writeAt(slot[:], off); err != nil {
+	if err := s.sp.WriteAt(slot[:], off); err != nil {
 		return err
 	}
-	if err := storeio.DataSync(s.sp.file); err != nil {
-		return s.sp.fail(fmt.Errorf("sync stage fence: %w", err))
+	if err := storeio.DataSync(s.sp.File()); err != nil {
+		return s.sp.Fail(fmt.Errorf("sync stage fence: %w", err))
 	}
 	s.mark, s.markSeq = mark, seq
 	if s.punch {
@@ -720,26 +729,30 @@ func (s *txStage) release(mark txStageMark) {
 		done := uint64(ti) < mark.table
 		// Keys and documents are read again by the final pass, so only its
 		// progress frees them.
+		set := st.set
+		count := set.Count()
 		var below uint64
 		switch {
 		case done:
-			below = st.set.count
+			below = count
 		case mark.pass == st.finalPass():
-			below = min(mark.ordinal, st.set.count)
+			below = min(mark.ordinal, count)
 		default:
 			continue
 		}
-		set := st.set
+		data := set.DataRegions()
+		dataLast := set.DataLast()
+		entries := set.EntryRegions()
 		if st.dataFreed == nil {
-			st.dataFreed = make([]bool, len(set.data))
-			st.entryFreed = make([]bool, len(set.entries))
+			st.dataFreed = make([]bool, len(data))
+			st.entryFreed = make([]bool, len(entries))
 		}
-		for r := range set.data {
-			last := min(set.dataLast[r], set.count)
+		for r := range data {
+			last := min(dataLast[r], count)
 			if st.dataFreed[r] || (!done && last > below) {
 				continue
 			}
-			if !s.punchRegion(set.data[r]) {
+			if !s.punchRegion(data[r]) {
 				return
 			}
 			st.dataFreed[r] = true
@@ -756,13 +769,13 @@ func (s *txStage) release(mark txStageMark) {
 				st.orderFreed = true
 			}
 		}
-		for k := range set.entries {
+		for k := range entries {
 			first := uint64(txSpillEntryBase) * ((uint64(1) << k) - 1)
 			end := first + uint64(txSpillEntryBase)<<k
 			if st.entryFreed[k] || (!done && end > below) {
 				continue
 			}
-			if !s.punchRegion(set.entries[k]) {
+			if !s.punchRegion(entries[k]) {
 				return
 			}
 			st.entryFreed[k] = true
@@ -771,7 +784,7 @@ func (s *txStage) release(mark txStageMark) {
 }
 
 func (s *txStage) punchRegion(region txSpillRegion) bool {
-	if err := punchSpill(s.sp.file, region.off, uint64(len(region.mem))); err != nil {
+	if err := punchSpill(s.sp.File(), region.Off, uint64(len(region.Mem))); err != nil {
 		s.punch = false
 		return false
 	}
@@ -806,7 +819,7 @@ func (d *database) applyStageLocked(s *txStage) error {
 		// to fold the overlay after every commit. The sealed stage file still
 		// guarantees whole-statement crash atomicity until removed.
 		collection := st.table.collection
-		redoOwned := st.ingest || st.unique || st.table.isColumnar() || set.count > txStageSortedIngestMinRows
+		redoOwned := st.ingest || st.unique || st.table.isColumnar() || set.Count() > txStageSortedIngestMinRows
 		if redoOwned {
 			if err := collection.BeginRedoOwned(); err != nil {
 				return err
@@ -832,8 +845,8 @@ func (d *database) applyStageLocked(s *txStage) error {
 					start = s.mark.ordinal
 				}
 			}
-			for i := start; i < set.count; i++ {
-				key, doc, remove, existed, err := set.stageEntry(i)
+			for i := start; i < set.Count(); i++ {
+				key, doc, remove, existed, err := set.StageEntry(i)
 				if err != nil {
 					return err
 				}
@@ -898,27 +911,6 @@ func (d *database) applyStageLocked(s *txStage) error {
 	return nil
 }
 
-// stageEntry returns entry i for apply after checking it against its region
-// and its checksum. key and doc point into the mapping.
-func (w *txSpillSet) stageEntry(i uint64) (key, doc []byte, remove, existed bool, err error) {
-	e := w.entry(i)
-	if e.region >= uint64(len(w.data)) {
-		return nil, nil, false, false, fmt.Errorf("%w: entry %d names data region %d", errStagedCommitCorrupt, i, e.region)
-	}
-	mem := w.data[e.region].mem
-	keyEnd, c1 := bits.Add64(e.off, uint64(e.keyLen), 0)
-	docEnd, c2 := bits.Add64(keyEnd, e.docLen, 0)
-	if c1 != 0 || c2 != 0 || docEnd > uint64(len(mem)) {
-		return nil, nil, false, false, fmt.Errorf("%w: entry %d lies outside its region", errStagedCommitCorrupt, i)
-	}
-	key, doc = mem[e.off:keyEnd:keyEnd], mem[keyEnd:docEnd:docEnd]
-	w.sp.touch(uint64(e.keyLen) + e.docLen)
-	if w.spillImageSum(byteview.String(key), doc, e.flags) != e.sum {
-		return nil, nil, false, false, fmt.Errorf("%w: entry %d checksum", errStagedCommitCorrupt, i)
-	}
-	return key, doc, e.flags&txSpillFlagRemove != 0, e.flags&txSpillFlagExisted != 0, nil
-}
-
 // recoverTxStageLocked rolls a format-1 stage forward from its newest fence,
 // or discards it when it never committed.
 func (d *database) recoverTxStageLocked(path string) error {
@@ -928,7 +920,7 @@ func (d *database) recoverTxStageLocked(path string) error {
 	}
 	if committed {
 		applyErr := d.applyStageLocked(stage)
-		closeErr := stage.sp.close()
+		closeErr := stage.sp.Close()
 		if applyErr != nil || closeErr != nil {
 			return fmt.Errorf("vibedb: roll forward staged transaction: %w", errors.Join(applyErr, closeErr))
 		}

@@ -168,7 +168,7 @@ func TestUniqueClaimsMatchesRowByRowModel(t *testing.T) {
 				continue
 			}
 			rows[key] = document
-			state.writes.insert(key, &txMutation{bytes: document})
+			state.writes.insert(key, &txMutation{Bytes: document})
 			memory.put(key, document)
 		}
 		changes := make([]stagedTxMutation, 1+rng.Intn(6))

@@ -20,7 +20,7 @@ func TestUniqueClaimsAllocateNothing(t *testing.T) {
 	changes := make([]stagedTxMutation, 100)
 	for i := range changes {
 		key := fmt.Sprint(i)
-		writes.insert(key, &txMutation{bytes: fmt.Appendf(nil, `{"a":%d}`, i)})
+		writes.insert(key, &txMutation{Bytes: fmt.Appendf(nil, `{"a":%d}`, i)})
 		changes[i] = stagedTxMutation{key: key, document: fmt.Appendf(nil, `{"a":%d}`, i+1000)}
 	}
 	ctx := context.Background()

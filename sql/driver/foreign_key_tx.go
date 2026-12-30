@@ -264,8 +264,8 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 				if oldNull {
 					continue
 				}
-				if !m.remove {
-					newVals, newNull, err := extractFKRawValues(m.document(), refPtrs[ri], newBuf[:0])
+				if !m.Remove {
+					newVals, newNull, err := extractFKRawValues(m.Document(), refPtrs[ri], newBuf[:0])
 					if err != nil {
 						return err
 					}

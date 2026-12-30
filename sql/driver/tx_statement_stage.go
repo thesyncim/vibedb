@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -10,7 +11,7 @@ import (
 
 func (t *tx) resolveKeyExistence(state *txTable, key string) (bool, error) {
 	if entry, present := state.writes.get(key); present {
-		return entry.existed, nil
+		return entry.Existed, nil
 	}
 	t.trackSerializablePointRead(state, key)
 	if state.truncated {
@@ -125,8 +126,8 @@ func (t *tx) stageKnown(
 	if err := t.maybeSpill(state, len(key)+len(document)); err != nil {
 		return err
 	}
-	if spill := state.writes.spill; spill != nil {
-		previous, present := spill.get(key)
+	if spill := state.writes.Spill(); spill != nil {
+		previous, present := spill.Get(key)
 		if present {
 			t.recordSavepointOverwrite(state, key, 0, &previous)
 			if state.writes.unique != nil {
@@ -134,17 +135,17 @@ func (t *tx) stageKnown(
 					state.writes.replace(at, &previous, document, remove)
 				}
 			}
-			state.stagedBytes -= len(key) + len(previous.document())
-			state.writes.delta -= rowDelta(previous)
+			state.stagedBytes -= len(key) + len(previous.Document())
+			state.writes.AddDelta(-rowDelta(previous))
 		}
-		if _, _, err := spill.put(key, document, remove, existed, state.statementRevision); err != nil {
+		if _, _, err := spill.Put(key, document, remove, existed, state.statementRevision); err != nil {
 			return err
 		}
-		next := txMutation{remove: remove, existed: existed}
+		next := txMutation{Remove: remove, Existed: existed}
 		if present {
-			next.existed = previous.existed
+			next.Existed = previous.Existed
 		}
-		state.writes.delta += rowDelta(next)
+		state.writes.AddDelta(rowDelta(next))
 		if !remove {
 			state.stagedBytes += len(document)
 		}
@@ -155,18 +156,18 @@ func (t *tx) stageKnown(
 	idx, present := state.writes.findIndex(key)
 	if !present {
 		idx = state.writes.insertValue(key, txMutation{
-			existed:          existed,
-			conflictRevision: state.statementRevision,
+			Existed:          existed,
+			ConflictRevision: state.statementRevision,
 		})
 	} else {
-		entry := &state.writes.entries[idx]
+		entry := &state.writes.Entries()[idx]
 		t.recordSavepointOverwrite(state, key, idx, entry)
 		state.writes.replace(idx, entry, document, remove)
-		state.stagedBytes -= len(key) + len(entry.document())
+		state.stagedBytes -= len(key) + len(entry.Document())
 	}
-	entry := &state.writes.entries[idx]
+	entry := &state.writes.Entries()[idx]
 	state.setMutationDocument(entry, document, remove)
-	state.stagedBytes += len(key) + len(entry.document())
+	state.stagedBytes += len(key) + len(entry.Document())
 	t.trackHighWater(state)
 	return nil
 }
@@ -188,7 +189,7 @@ func (t *tx) spillFailure() error {
 		return t.stagingErr
 	}
 	if t.spill != nil {
-		return t.spill.err
+		return t.spill.Err()
 	}
 	return nil
 }
@@ -198,12 +199,12 @@ func (t *tx) spillFailure() error {
 var txSpillPastBatch = true
 
 // maybeSpill moves state's write set to disk once its estimated heap
-// footprint, including the incoming bytes, passes txSpillThreshold. Only tables
+// footprint, including the incoming bytes, passes txspill.Threshold. Only tables
 // that commit through a staging file spill: every other target keeps its
 // native single-publication bound, which already caps the heap set.
 func (t *tx) maybeSpill(state *txTable, incoming int) error {
 	w := &state.writes
-	if w.spill != nil || !txSpillSupported || t.conn == nil || t.conn.db == nil ||
+	if w.Spill() != nil || !txSpillSupported || t.conn == nil || t.conn.db == nil ||
 		state.readCut != nil || state.pointBacked || !state.incarnation.stagedCommitEligible() {
 		return nil
 	}
@@ -211,7 +212,7 @@ func (t *tx) maybeSpill(state *txTable, incoming int) error {
 	// batch updates; spilled, it commits through sorted ingest.
 	overBatch := txSpillPastBatch && state.batchDocuments > 0 &&
 		(w.count() >= state.batchDocuments || state.stagedBytes > state.batchBytes-incoming)
-	if !overBatch && state.stagedBytes+incoming+txSpillHeapBytesPerKey*(w.count()+1) <= txSpillThreshold {
+	if !overBatch && state.stagedBytes+incoming+txSpillHeapBytesPerKey*(w.count()+1) <= txspill.Threshold {
 		return nil
 	}
 	return t.spillWrites(state)
@@ -228,19 +229,19 @@ func (t *tx) spillWrites(state *txTable) error {
 		}
 		t.spill = spill
 	}
-	set, err := t.spill.newSet()
+	set, err := t.spill.NewSet()
 	if err != nil {
 		return err
 	}
 	var delta int64
 	for i := range w.count() {
 		key, m := w.at(i)
-		if _, _, err := set.put(key, m.bytes, m.remove, m.existed, m.conflictRevision); err != nil {
+		if _, _, err := set.Put(key, m.Bytes, m.Remove, m.Existed, m.ConflictRevision); err != nil {
 			return err
 		}
 		delta += rowDelta(m)
 	}
-	w.index, w.entries, w.keyArena, w.keySpans, w.spill, w.delta = nil, nil, nil, nil, set, delta
+	w.SetSpill(set, delta)
 	return nil
 }
 
@@ -249,17 +250,17 @@ func (t *tx) spillWrites(state *txTable) error {
 // it in place; otherwise bytes are appended into the table's geometric
 // transaction arena to avoid one heap allocation per staged row.
 func (s *txTable) setMutationDocument(entry *txMutation, document []byte, remove bool) {
-	entry.remove = remove
+	entry.Remove = remove
 	if remove {
-		entry.bytes = nil
+		entry.Bytes = nil
 		return
 	}
 	if len(document) == 0 {
-		entry.bytes = entry.bytes[:0]
+		entry.Bytes = entry.Bytes[:0]
 		return
 	}
-	if cap(entry.bytes) >= len(document) {
-		entry.bytes = append(entry.bytes[:0], document...)
+	if cap(entry.Bytes) >= len(document) {
+		entry.Bytes = append(entry.Bytes[:0], document...)
 		return
 	}
 	if cap(s.docChunk)-len(s.docChunk) < len(document) {
@@ -267,7 +268,7 @@ func (s *txTable) setMutationDocument(entry *txMutation, document []byte, remove
 	}
 	start := len(s.docChunk)
 	s.docChunk = append(s.docChunk, document...)
-	entry.bytes = s.docChunk[start:len(s.docChunk):len(s.docChunk)]
+	entry.Bytes = s.docChunk[start:len(s.docChunk):len(s.docChunk)]
 }
 
 // Keep implements visibility filtering for the RF3 read cut. Ordinary local

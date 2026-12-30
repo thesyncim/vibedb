@@ -166,7 +166,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		return nil, false, nil
 	}
 	// If the table already has writes or spilled state in this tx, fall back.
-	if existing := t.tables.get(layout.name); existing != nil && (existing.writes.spill != nil || existing.writes.count() > 0) {
+	if existing := t.tables.get(layout.name); existing != nil && (existing.writes.Spill() != nil || existing.writes.count() > 0) {
 		db.mu.Unlock()
 		return nil, false, nil
 	}
@@ -289,7 +289,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	pk := &colMeta[pkPos]
 	kind := pk.typed.kind
 	canDirectSlab := !checkDisk && t.distributedTarget == nil &&
-		state.writes.spill == nil && state.writes.count() == 0 && state.copySlab == nil &&
+		state.writes.Spill() == nil && state.writes.count() == 0 && state.copySlab == nil &&
 		pk.schemaTyp == store.SchemaInteger &&
 		(kind == typedNone || kind == typedInt2 || kind == typedInt4 || kind == typedInt8) &&
 		(layout.incarnation.collection == nil || layout.incarnation.collection.IsEmpty())
@@ -479,14 +479,14 @@ func appendOrderedCopyPKBytes(dst, raw []byte, maxKeyBytes int) ([]byte, error) 
 }
 
 func (state *txTable) stageCopySpill(keyArena, docArena []byte, keyOffs, docOffs []uint32, rows int, rev uint64) error {
-	set := state.writes.spill
+	set := state.writes.Spill()
 	for r := range rows {
 		ks := byteview.String(keyArena[keyOffs[r]:keyOffs[r+1]])
 		doc := docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
-		if _, existed, err := set.put(ks, doc, false, false, rev); err != nil {
+		if _, existed, err := set.Put(ks, doc, false, false, rev); err != nil {
 			return err
 		} else if !existed {
-			state.writes.delta++
+			state.writes.AddDelta(1)
 		}
 	}
 	return nil

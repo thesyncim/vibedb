@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -255,8 +256,8 @@ func TestSeedBatchOverlayCrashReopenParity(t *testing.T) {
 
 	// Fail immediately after chunk 1 (256 rows) of a 300-row staged batch.
 	// Disable sorted ingest so applyStageLocked uses the bounded chunk path.
-	prevIngest := txStageSortedIngest
-	txStageSortedIngest = false
+	prevIngest := txspill.StageSortedIngest
+	txspill.StageSortedIngest = false
 	injected := errors.New("injected mid-batch failure")
 	prevHook := stagedChunkAppliedHook
 	fired := false
@@ -269,7 +270,7 @@ func TestSeedBatchOverlayCrashReopenParity(t *testing.T) {
 	}
 	_, execErr := sess.Exec(ctx, buildMembershipBatchInsert(200, 300, keyAt))
 	stagedChunkAppliedHook = prevHook
-	txStageSortedIngest = prevIngest
+	txspill.StageSortedIngest = prevIngest
 	if !fired {
 		_ = sess.Close()
 		_ = db.Close()
@@ -446,7 +447,7 @@ func TestSeedZeroSpill256BatchAndDocArena(t *testing.T) {
 		state.reset("members", layout, true)
 		for i := range keys {
 			idx := state.writes.insertValue(keys[i], txMutation{})
-			state.setMutationDocument(&state.writes.entries[idx], doc, false)
+			state.setMutationDocument(&state.writes.Entries()[idx], doc, false)
 			state.stagedBytes += len(keys[i]) + len(doc)
 		}
 	}

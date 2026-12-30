@@ -350,13 +350,13 @@ func (c *conn) snapshotTables(ctx context.Context, deps []physicalDependency, in
 				}
 				for wi := range state.writes.count() {
 					key, mut := state.writes.at(wi)
-					if mut.remove {
+					if mut.Remove {
 						continue
 					}
-					if err := checkRow(len(key), len(mut.document())); err != nil {
+					if err := checkRow(len(key), len(mut.Document())); err != nil {
 						return err
 					}
-					if err := rows.add(key, mut.document()); err != nil {
+					if err := rows.add(key, mut.Document()); err != nil {
 						return err
 					}
 				}

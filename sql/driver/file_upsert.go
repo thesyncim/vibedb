@@ -122,8 +122,8 @@ func (a *fileChanges) Get(ctx context.Context, keys [][]byte, dst *tableaccess.R
 			}
 		}
 		if m, written := a.writes.get(byteview.String(key)); written {
-			if found[i] = !m.remove; found[i] {
-				dst.Append(key, m.document())
+			if found[i] = !m.Remove; found[i] {
+				dst.Append(key, m.Document())
 			}
 			continue
 		}
@@ -149,7 +149,7 @@ func (a *fileChanges) Exists(ctx context.Context, keys [][]byte, found []bool) e
 			}
 		}
 		if m, written := a.writes.get(byteview.String(key)); written {
-			found[i] = !m.remove
+			found[i] = !m.Remove
 			continue
 		}
 		if found[i] = false; a.base.snapshot == nil {
@@ -231,7 +231,7 @@ func (a *fileChanges) Apply(ctx context.Context, c *tableaccess.Changes) (int, e
 func (a *fileChanges) stage(key, document []byte, remove, stored bool) {
 	name := byteview.String(key)
 	if entry, written := a.writes.get(name); written {
-		stored = entry.existed
+		stored = entry.Existed
 	}
 	a.staged = append(a.staged, stagedTxMutation{key: name, document: document, remove: remove, existed: stored})
 }
@@ -239,7 +239,7 @@ func (a *fileChanges) stage(key, document []byte, remove, stored bool) {
 func (a *fileChanges) write(m *stagedTxMutation) error {
 	idx, written := a.writes.findIndex(m.key)
 	if written {
-		a.size -= len(a.writes.entries[idx].bytes)
+		a.size -= len(a.writes.Entries()[idx].Bytes)
 	} else {
 		if a.writes.count() >= a.limits.MaxBatchDocuments {
 			return fmt.Errorf("vibedb: INSERT changes more than %d rows of table %q: %w",
@@ -254,14 +254,14 @@ func (a *fileChanges) write(m *stagedTxMutation) error {
 	doc := a.keep(m.document)
 	if !written {
 		a.writes.insertValue(m.key, txMutation{
-			bytes:   doc,
-			remove:  m.remove,
-			existed: m.existed,
+			Bytes:   doc,
+			Remove:  m.remove,
+			Existed: m.existed,
 		})
 		return nil
 	}
-	entry := &a.writes.entries[idx]
-	entry.bytes, entry.remove = doc, m.remove
+	entry := &a.writes.Entries()[idx]
+	entry.Bytes, entry.Remove = doc, m.remove
 	return nil
 }
 
@@ -277,10 +277,10 @@ func (a *fileChanges) keep(b []byte) []byte {
 func (a *fileChanges) Commit(ctx context.Context) error {
 	for i := range a.writes.count() {
 		key, m := a.writes.at(i)
-		if m.remove {
+		if m.Remove {
 			a.removed = append(a.removed, key)
 		} else {
-			a.seeds = append(a.seeds, seedDocument{key: key, document: m.document()})
+			a.seeds = append(a.seeds, seedDocument{key: key, document: m.Document()})
 		}
 	}
 	if len(a.seeds) == 0 && len(a.removed) == 0 {
@@ -317,12 +317,12 @@ func (a *fileChanges) commitUpdates(ctx context.Context) error {
 	for i := range a.writes.count() {
 		key, m := a.writes.at(i)
 		var old []byte
-		if m.existed && snapshot != nil {
+		if m.Existed && snapshot != nil {
 			if old, _, err = a.table.snapshotAppendRaw(snapshot, nil, byteview.Bytes(key)); err != nil {
 				return err
 			}
 		}
-		plan.recordEdit(a.name, key, old, m.document(), m.remove, m.existed)
+		plan.recordEdit(a.name, key, old, m.Document(), m.Remove, m.Existed)
 	}
 	if err := plan.propagateUpdateBatch(ctx, a.name, a.updated, 0); err != nil {
 		return err

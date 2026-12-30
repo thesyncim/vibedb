@@ -127,7 +127,7 @@ func BenchmarkDriverTxConflictRecord(b *testing.B) {
 	var writes txWriteSet
 	writes.reserve(8)
 	for i := range 8 {
-		writes.insertValue(fmt.Sprintf("k%04d", i), txMutation{existed: true})
+		writes.insertValue(fmt.Sprintf("k%04d", i), txMutation{Existed: true})
 	}
 	state := &txTable{writes: writes}
 

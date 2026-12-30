@@ -3,6 +3,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"testing"
 )
 
@@ -66,9 +67,9 @@ func TestInsertSelectStreamUpsert(t *testing.T) {
 // past one chunk and past the spool's memory buffer.
 func TestInsertSelectStreamTriggersAndReturning(t *testing.T) {
 	const rows = 5_000
-	old := ingestSpoolLimit
-	ingestSpoolLimit = 16 << 10
-	t.Cleanup(func() { ingestSpoolLimit = old })
+	old := txspill.IngestSpoolLimit
+	txspill.IngestSpoolLimit = 16 << 10
+	t.Cleanup(func() { txspill.IngestSpoolLimit = old })
 	db := openInsertStreamDB(t, true)
 	seedInsertStreamSource(t, db, rows)
 	for _, q := range []string{

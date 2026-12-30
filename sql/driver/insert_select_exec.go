@@ -750,7 +750,7 @@ func (t *tx) stageInsertSelect(
 		nextDistinct := prospectiveDistinct
 		nextBytes := prospectiveBytes
 		if previous, present := state.writes.get(key); present {
-			nextBytes -= len(key) + len(previous.document())
+			nextBytes -= len(key) + len(previous.Document())
 		} else {
 			nextDistinct++
 		}

@@ -734,7 +734,7 @@ func (state *txTable) hasLivePendingRows() bool {
 		return false
 	}
 	for wi := range state.writes.count() {
-		if _, m := state.writes.at(wi); !m.remove {
+		if _, m := state.writes.at(wi); !m.Remove {
 			return true
 		}
 	}
@@ -765,10 +765,10 @@ func (d *database) buildTxDDLStorageLocked(
 							return cpErr
 						}
 						if m, shadowed := state.writes.get(byteview.String(key)); shadowed {
-							if m.remove {
+							if m.Remove {
 								return nil
 							}
-							return batch.add(candidate, collection, append([]byte(nil), key...), m.document())
+							return batch.add(candidate, collection, append([]byte(nil), key...), m.Document())
 						}
 						return batch.add(candidate, collection, append([]byte(nil), key...), append([]byte(nil), document...))
 					})
@@ -780,10 +780,10 @@ func (d *database) buildTxDDLStorageLocked(
 			if err == nil {
 				for wi := range state.writes.count() {
 					key, m := state.writes.at(wi)
-					if m.remove || (copyExisting && old != nil && old.collection != nil && m.existed) {
+					if m.Remove || (copyExisting && old != nil && old.collection != nil && m.Existed) {
 						continue
 					}
-					if err = batch.add(candidate, collection, byteview.Bytes(key), m.document()); err != nil {
+					if err = batch.add(candidate, collection, byteview.Bytes(key), m.Document()); err != nil {
 						break
 					}
 				}

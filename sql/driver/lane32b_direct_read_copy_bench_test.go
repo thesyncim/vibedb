@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"math/rand/v2"
 	"runtime/debug"
 	"testing"
@@ -76,26 +77,26 @@ func BenchmarkLane32BIngestSortInMem(b *testing.B) {
 	pay := []byte("0123456789abcdef0123456789abcdef")
 
 	var s ingestSorter
-	old := ingestSortRunLimit
-	ingestSortRunLimit = 1 << 30
+	old := txspill.IngestSortRunLimit
+	txspill.IngestSortRunLimit = 1 << 30
 	defer func() {
-		ingestSortRunLimit = old
-		s.close()
+		txspill.IngestSortRunLimit = old
+		s.Close()
 	}()
 
 	b.ReportAllocs()
 	for b.Loop() {
-		s.reset(0)
+		s.Reset(0)
 		for i := range n {
-			if err := s.add(keys[i][:], pay); err != nil {
+			if err := s.Add(keys[i][:], pay); err != nil {
 				b.Fatal(err)
 			}
 		}
-		if err := s.finish(); err != nil {
+		if err := s.Finish(); err != nil {
 			b.Fatal(err)
 		}
 		for {
-			_, _, ok, err := s.next()
+			_, _, ok, err := s.Next()
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -117,26 +118,26 @@ func BenchmarkLane32BIngestSortSpill(b *testing.B) {
 	pay := []byte("0123456789abcdef")
 
 	var s ingestSorter
-	old := ingestSortRunLimit
-	ingestSortRunLimit = 64 << 10
+	old := txspill.IngestSortRunLimit
+	txspill.IngestSortRunLimit = 64 << 10
 	defer func() {
-		ingestSortRunLimit = old
-		s.close()
+		txspill.IngestSortRunLimit = old
+		s.Close()
 	}()
 
 	b.ReportAllocs()
 	for b.Loop() {
-		s.reset(0)
+		s.Reset(0)
 		for i := range n {
-			if err := s.add(keys[i][:], pay); err != nil {
+			if err := s.Add(keys[i][:], pay); err != nil {
 				b.Fatal(err)
 			}
 		}
-		if err := s.finish(); err != nil {
+		if err := s.Finish(); err != nil {
 			b.Fatal(err)
 		}
 		for {
-			_, _, ok, err := s.next()
+			_, _, ok, err := s.Next()
 			if err != nil {
 				b.Fatal(err)
 			}

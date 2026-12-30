@@ -86,7 +86,7 @@ func (m *mutationImages) finish() error {
 	}
 	for i := range m.writes.count() {
 		key, w := m.writes.at(i)
-		after, err := canonicalMutationCapturePostimage(w.document(), m.limits.MaxDocumentBytes)
+		after, err := canonicalMutationCapturePostimage(w.Document(), m.limits.MaxDocumentBytes)
 		if err != nil {
 			return err
 		}

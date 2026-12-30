@@ -321,10 +321,10 @@ func (c *conn) buildPartitionedTxSource(
 		} else {
 			for wi := range st.writes.count() {
 				_, mutation := st.writes.at(wi)
-				if mutation.remove {
+				if mutation.Remove {
 					continue
 				}
-				if _, err := seg.Append(mutation.document()); err != nil {
+				if _, err := seg.Append(mutation.Document()); err != nil {
 					return true, query.Source{}, err
 				}
 			}

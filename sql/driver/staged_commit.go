@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibekit/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -15,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -78,7 +78,7 @@ const (
 	stagedTransactionMaxBytes     = 1 << 30
 )
 
-var stagedCRCTable = crc32c.Table
+var stagedCRCTable = txspill.StagedCRCTable
 
 // stagedChunkAppliedHook is a test seam called after each applied chunk.
 // Production leaves it nil.
@@ -86,7 +86,7 @@ var stagedChunkAppliedHook func() error
 
 // errStagedCommitCorrupt reports a staging file whose committed contents do not
 // decode. It is never produced by a torn tail: those read as uncommitted.
-var errStagedCommitCorrupt = errors.New("vibedb: corrupt staged transaction")
+var errStagedCommitCorrupt = txspill.ErrStagedCommitCorrupt
 
 // stagedCommitEligible reports whether t commits through a staging file when
 // its write set exceeds the single-publication bounds. Columnar and
@@ -147,13 +147,13 @@ func (t *tx) stagedFits(dirty []commitDirtyTable) bool {
 		n, b := 0, 0
 		for wi := range state.writes.count() {
 			key, entry := state.writes.at(wi)
-			if !entry.existed && entry.remove {
+			if !entry.Existed && entry.Remove {
 				continue
 			}
 			n++
 			b += len(key)
-			if !entry.remove {
-				b += len(entry.document())
+			if !entry.Remove {
+				b += len(entry.Document())
 			}
 		}
 		if n > collection.MaxBatchDocuments() || b > collection.MaxBatchBytes() {
@@ -224,14 +224,14 @@ func (d *database) writeStagedCommit(path string, dirty []commitDirtyTable) (err
 			// BEGIN constrains this apply too.
 			if meta.hasUniqueIndex() {
 				for wi := range state.writes.count() {
-					if key, m := state.writes.at(wi); m.existed {
+					if key, m := state.writes.at(wi); m.Existed {
 						w.delete(index, byteview.Bytes(key))
 					}
 				}
 				w.barrier()
 				for wi := range state.writes.count() {
-					if key, entry := state.writes.at(wi); !entry.remove {
-						w.put(index, byteview.Bytes(key), entry.document())
+					if key, entry := state.writes.at(wi); !entry.Remove {
+						w.put(index, byteview.Bytes(key), entry.Document())
 					}
 				}
 				continue
@@ -239,11 +239,11 @@ func (d *database) writeStagedCommit(path string, dirty []commitDirtyTable) (err
 			for wi := range state.writes.count() {
 				key, entry := state.writes.at(wi)
 				switch {
-				case !entry.existed && entry.remove:
-				case entry.remove:
+				case !entry.Existed && entry.Remove:
+				case entry.Remove:
 					w.delete(index, byteview.Bytes(key))
 				default:
-					w.put(index, byteview.Bytes(key), entry.document())
+					w.put(index, byteview.Bytes(key), entry.Document())
 				}
 			}
 		}

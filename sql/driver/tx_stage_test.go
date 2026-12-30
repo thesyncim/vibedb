@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -520,10 +521,10 @@ func BenchmarkTxStageApply(b *testing.B) {
 	if n, err := strconv.Atoi(os.Getenv("VIBEDB_STAGE_BENCH_WIDTH")); err == nil && n > 0 {
 		width = n
 	}
-	old, oldIngest := txSpillThreshold, txStageSortedIngest
-	txSpillThreshold = 0
-	txStageSortedIngest = os.Getenv("VIBEDB_STAGE_BENCH_CHUNKS") == ""
-	defer func() { txSpillThreshold, txStageSortedIngest = old, oldIngest }()
+	old, oldIngest := txspill.Threshold, txspill.StageSortedIngest
+	txspill.Threshold = 0
+	txspill.StageSortedIngest = os.Getenv("VIBEDB_STAGE_BENCH_CHUNKS") == ""
+	defer func() { txspill.Threshold, txspill.StageSortedIngest = old, oldIngest }()
 	// VIBEDB_STAGE_BENCH_ORDER=random inserts the keys in a random order,
 	// which makes COMMIT sort them.
 	order := make([]int, rows)

@@ -73,8 +73,8 @@ func TestSavepointUndoReuseZeroAlloc(t *testing.T) {
 		tables:    testNameTable(map[string]*txTable{"docs": {name: "docs"}}),
 	}
 	st := txState.tables.get("docs")
-	st.writes.insertValue("k1", txMutation{bytes: []byte(`{"v":1}`), existed: true, conflictRevision: 1})
-	st.writes.insertValue("k2", txMutation{bytes: []byte(`{"v":2}`), existed: true, conflictRevision: 1})
+	st.writes.insertValue("k1", txMutation{Bytes: []byte(`{"v":1}`), Existed: true, ConflictRevision: 1})
+	st.writes.insertValue("k2", txMutation{Bytes: []byte(`{"v":2}`), Existed: true, ConflictRevision: 1})
 
 	// Warm scratch frame and undo bytemap table.
 	txState.pushMark("sp")
@@ -84,7 +84,7 @@ func TestSavepointUndoReuseZeroAlloc(t *testing.T) {
 	if err := txState.restoreMark(0); err != nil {
 		t.Fatalf("restoreMark: %v", err)
 	}
-	if got := string(entry.document()); got != `{"v":1}` {
+	if got := string(entry.Document()); got != `{"v":1}` {
 		t.Fatalf("restored doc = %s, want {\"v\":1}", got)
 	}
 	if err := txState.releaseSavepoint("sp"); err != nil {
@@ -173,7 +173,7 @@ func BenchmarkSavepointOverwriteRestore(b *testing.B) {
 	keys := make([]string, 32)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("pk-%04d", i)
-		st.writes.insertValue(keys[i], txMutation{bytes: []byte(`{"v":1}`), existed: true, conflictRevision: 1})
+		st.writes.insertValue(keys[i], txMutation{Bytes: []byte(`{"v":1}`), Existed: true, ConflictRevision: 1})
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

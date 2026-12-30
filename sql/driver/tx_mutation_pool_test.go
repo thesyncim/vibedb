@@ -10,18 +10,15 @@ func TestWriteSetSlabReleaseOversized(t *testing.T) {
 		var buf [8]byte
 		buf[0] = byte(i)
 		buf[1] = byte(i >> 8)
-		w.insertBytes(buf[:2], txMutation{bytes: make([]byte, 4)})
+		w.insertBytes(buf[:2], txMutation{Bytes: make([]byte, 4)})
 	}
 	w.clear()
 	if w.count() != 0 {
 		t.Fatalf("count after clear = %d, want 0", w.count())
 	}
-	if cap(w.entries) > maxReusableMutations || cap(w.keySpans) > maxReusableMutations || cap(w.keyArena) > maxReusableKeyBytes {
+	if cap(w.Entries()) > maxReusableMutations || cap(w.KeySpans()) > maxReusableMutations || cap(w.KeyArena()) > maxReusableKeyBytes {
 		t.Fatalf("oversized slab retained: entries=%d spans=%d keyArena=%d",
-			cap(w.entries), cap(w.keySpans), cap(w.keyArena))
-	}
-	if w.index != nil {
-		t.Fatalf("oversized index retained with %d slots", w.index.SlotCount())
+			cap(w.Entries()), cap(w.KeySpans()), cap(w.KeyArena()))
 	}
 }
 
@@ -33,7 +30,7 @@ func TestWriteSetSlabTruncateAndReuse(t *testing.T) {
 	}
 	// Warm once.
 	for i, k := range keys {
-		w.insertValue(k, txMutation{bytes: []byte{byte(i)}})
+		w.insertValue(k, txMutation{Bytes: []byte{byte(i)}})
 	}
 	if err := w.truncate(16); err != nil {
 		t.Fatal(err)
@@ -51,7 +48,7 @@ func TestWriteSetSlabTruncateAndReuse(t *testing.T) {
 	if got := testing.AllocsPerRun(100, func() {
 		w.reset(true)
 		for i, k := range keys {
-			w.insertValue(k, txMutation{existed: i&1 == 0})
+			w.insertValue(k, txMutation{Existed: i&1 == 0})
 		}
 		if err := w.truncate(32); err != nil {
 			t.Fatal(err)

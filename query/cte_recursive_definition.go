@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb-ext/cte"
 )
 
-var errStatementRecursiveDefinition = errors.New(
-	"query: invalid owning Statement recursive CTE definition",
-)
+var errStatementRecursiveDefinition = cte.ErrInvalidRecursiveDefinition
 
 // statementRecursiveDefinition is the cold, lowering-neutral publication
 // sidecar for one future WITH RECURSIVE definition. The ordinary statementCTE

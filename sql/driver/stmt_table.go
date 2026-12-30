@@ -117,10 +117,10 @@ func (s *txTableMarkView) Lookup(key []byte) ([]byte, bool, bool) {
 			m = prev
 		}
 	}
-	if m.remove {
+	if m.Remove {
 		return nil, false, true
 	}
-	return m.document(), true, true
+	return m.Document(), true, true
 }
 
 func (s *txTableMarkView) RangePresent(visit func(key, doc []byte) error) error {
@@ -134,10 +134,10 @@ func (s *txTableMarkView) RangePresent(visit func(key, doc []byte) error) error 
 				m = prev
 			}
 		}
-		if m.remove {
+		if m.Remove {
 			continue
 		}
-		if err := visit(byteview.Bytes(key), m.document()); err != nil {
+		if err := visit(byteview.Bytes(key), m.Document()); err != nil {
 			return err
 		}
 	}
@@ -536,7 +536,7 @@ func (w *txTableAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int,
 func (w *txTableAccess) stage(key, document []byte, remove, stored bool) {
 	name := byteview.String(key)
 	if entry, written := w.state.writes.get(name); written {
-		stored = entry.existed
+		stored = entry.Existed
 	}
 	w.staged = append(w.staged, stagedTxMutation{key: name, document: document, remove: remove, existed: stored})
 }

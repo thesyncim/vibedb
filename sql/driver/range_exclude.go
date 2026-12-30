@@ -392,10 +392,10 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 				if stagedByKey.Has(byteview.Bytes(k)) {
 					continue
 				}
-				if mut.remove || len(mut.document()) == 0 {
+				if mut.Remove || len(mut.Document()) == 0 {
 					continue
 				}
-				pk, dr, inc, err := e.extractTuple(mut.document())
+				pk, dr, inc, err := e.extractTuple(mut.Document())
 				if err != nil {
 					e.mu.Unlock()
 					return err
@@ -451,10 +451,10 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 			pendingParts.Reset()
 			for wi := range state.writes.count() {
 				_, mut := state.writes.at(wi)
-				if mut.remove || len(mut.document()) == 0 {
+				if mut.Remove || len(mut.Document()) == 0 {
 					continue
 				}
-				if err := checkDoc(mut.document()); err != nil {
+				if err := checkDoc(mut.Document()); err != nil {
 					e.mu.Unlock()
 					return err
 				}

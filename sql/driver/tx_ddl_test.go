@@ -631,20 +631,20 @@ func TestTxDDLStageCreateMaterializedViewSpillNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sp.close()
-	set, err := sp.newSet()
+	defer sp.Close()
+	set, err := sp.NewSet()
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.writes.spill = set
+	st.writes.SetSpill(set, 0)
 
 	err = testRuntimeExec(s, `CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM src`, nil)
 	if !errors.Is(err, errSpilledWriteSetClone) {
-		st.writes.spill = nil
+		st.writes.SetSpill(nil, 0)
 		_ = s.Rollback(ctx)
 		t.Fatalf("CREATE MATERIALIZED VIEW with spilled write set = %v, want errSpilledWriteSetClone", err)
 	}
-	st.writes.spill = nil
+	st.writes.SetSpill(nil, 0)
 	if err := s.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}

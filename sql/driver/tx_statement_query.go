@@ -444,10 +444,10 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	state.emptyDocs.Reset()
 	for wi := range state.writes.count() {
 		_, mutation := state.writes.at(wi)
-		if mutation.remove {
+		if mutation.Remove {
 			continue
 		}
-		if _, err := state.emptyDocs.Append(mutation.document()); err != nil {
+		if _, err := state.emptyDocs.Append(mutation.Document()); err != nil {
 			return query.Source{}, err
 		}
 	}
@@ -466,10 +466,10 @@ func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
 	if !ok {
 		return nil, false, false
 	}
-	if mutation.remove {
+	if mutation.Remove {
 		return nil, false, true
 	}
-	return mutation.document(), true, true
+	return mutation.Document(), true, true
 }
 
 func (s *txTable) RangeInserts(visit func(value []byte) error) error {
@@ -480,10 +480,10 @@ func (s *txTable) RangeInserts(visit func(value []byte) error) error {
 	}
 	for wi := range s.writes.count() {
 		_, mutation := s.writes.at(wi)
-		if mutation.existed || mutation.remove {
+		if mutation.Existed || mutation.Remove {
 			continue
 		}
-		if err := visit(mutation.document()); err != nil {
+		if err := visit(mutation.Document()); err != nil {
 			return err
 		}
 	}
@@ -498,10 +498,10 @@ func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
 	}
 	for wi := range s.writes.count() {
 		key, mutation := s.writes.at(wi)
-		if mutation.remove {
+		if mutation.Remove {
 			continue
 		}
-		if err := visit(byteview.Bytes(key), mutation.document()); err != nil {
+		if err := visit(byteview.Bytes(key), mutation.Document()); err != nil {
 			return err
 		}
 	}
@@ -532,10 +532,10 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 		}
 	}
 	if mutation, ok := s.writes.get(key); ok {
-		if mutation.remove {
+		if mutation.Remove {
 			return dst, false, nil
 		}
-		return append(dst, mutation.document()...), true, nil
+		return append(dst, mutation.Document()...), true, nil
 	}
 	if s.truncated {
 		return dst, false, nil
@@ -562,7 +562,7 @@ func (s *txTable) contains(key string) (bool, error) {
 		}
 	}
 	if mutation, ok := s.writes.get(key); ok {
-		return !mutation.remove, nil
+		return !mutation.Remove, nil
 	}
 	if s.truncated {
 		return false, nil

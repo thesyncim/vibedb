@@ -200,7 +200,7 @@ func (rt *ReadCutTable) InsertUndoMutation(key, before []byte, remove, existed b
 	if rt == nil || rt.t == nil {
 		return
 	}
-	rt.t.writes.insertBytes(key, txMutation{bytes: before, remove: remove, existed: existed})
+	rt.t.writes.insertBytes(key, txMutation{Bytes: before, Remove: remove, Existed: existed})
 }
 
 // ReadSessionHandle owns one single-consumer read-only Session, conn, and
@@ -765,7 +765,7 @@ func (h *GlobalIndexMutationHandle) AdmitStaged(relation string, entries []Globa
 	for i := range entries {
 		e := &entries[i]
 		if prev, present := h.state.writes.get(e.Key); present {
-			probeBytes -= len(e.Key) + len(prev.document())
+			probeBytes -= len(e.Key) + len(prev.Document())
 		} else {
 			distinct++
 		}

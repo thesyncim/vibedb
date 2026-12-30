@@ -36,8 +36,8 @@ func validateForeignKeyRun(
 	if sorter == nil {
 		sorter = new(ingestSorter)
 	}
-	sorter.reset(spillLimit)
-	defer sorter.close()
+	sorter.Reset(spillLimit)
+	defer sorter.Close()
 
 	type fkRunKey struct {
 		ptrs []vibejson.CompiledPointer
@@ -70,7 +70,7 @@ func validateForeignKeyRun(
 			}
 		}
 		key, m := w.at(i)
-		if m.remove {
+		if m.Remove {
 			continue
 		}
 		if mark != nil && i < mark.orderLen {
@@ -78,7 +78,7 @@ func validateForeignKeyRun(
 				continue
 			}
 		}
-		doc := m.document()
+		doc := m.Document()
 		for f := range keys {
 			raw, hasNull, err := extractFKRawValues(doc, keys[f].ptrs, rawBuf[:0])
 			if err != nil {
@@ -99,15 +99,15 @@ func validateForeignKeyRun(
 				recPay = binary.AppendUvarint(recPay, uint64(len(v)))
 				recPay = append(recPay, v...)
 			}
-			if err := sorter.add(recKey, recPay); err != nil {
+			if err := sorter.Add(recKey, recPay); err != nil {
 				return err
 			}
 		}
 	}
-	if sorter.empty() {
+	if sorter.Empty() {
 		return nil
 	}
-	if err := sorter.finish(); err != nil {
+	if err := sorter.Finish(); err != nil {
 		return err
 	}
 	var last []byte
@@ -118,7 +118,7 @@ func validateForeignKeyRun(
 				return err
 			}
 		}
-		key, payload, ok, err := sorter.next()
+		key, payload, ok, err := sorter.Next()
 		if err != nil || !ok {
 			return err
 		}

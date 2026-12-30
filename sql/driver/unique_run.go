@@ -68,8 +68,8 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 	if sorter == nil {
 		sorter = new(ingestSorter)
 	}
-	sorter.reset(scope.spillLimit)
-	defer sorter.close()
+	sorter.Reset(scope.spillLimit)
+	defer sorter.Close()
 
 	// Which indexes the store holds physically. A transactional CREATE
 	// UNIQUE INDEX is checked by scanning the store instead of probing it.
@@ -122,7 +122,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 			return err
 		}
 		recPay = append(append(recPay[:0], kind), key...)
-		return sorter.add(recKey, recPay)
+		return sorter.Add(recKey, recPay)
 	}
 	emitRow := func(document []byte, kind byte, key string) error {
 		for i := range compiled {
@@ -163,12 +163,12 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 		if _, shadowed := lookupStaged(key); shadowed {
 			continue
 		}
-		if m.existed {
+		if m.Existed {
 			if err := emitOld(key); err != nil {
 				return err
 			}
 		}
-		if m.remove {
+		if m.Remove {
 			continue
 		}
 		kind := byte(uniqueRunCandidate)
@@ -177,14 +177,14 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 				kind = uniqueRunLive
 			}
 		}
-		if err := emitRow(m.document(), kind, key); err != nil {
+		if err := emitRow(m.Document(), kind, key); err != nil {
 			return err
 		}
 	}
 	for i := range scope.staged {
 		st := &scope.staged[i]
 		if prev, ok := w.get(st.key); ok {
-			if prev.existed {
+			if prev.Existed {
 				if err := emitOld(st.key); err != nil {
 					return err
 				}
@@ -216,10 +216,10 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 			}
 		}
 	}
-	if sorter.empty() {
+	if sorter.Empty() {
 		return nil
 	}
-	if err := sorter.finish(); err != nil {
+	if err := sorter.Finish(); err != nil {
 		return err
 	}
 
@@ -228,7 +228,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 			return scope.staged[i].document
 		}
 		m, _ := w.get(key)
-		return m.document()
+		return m.Document()
 	}
 	var workspace durable.IndexWorkspace
 	defer workspace.Release()
@@ -273,7 +273,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 				return err
 			}
 		}
-		key, payload, ok, err := sorter.next()
+		key, payload, ok, err := sorter.Next()
 		if err != nil {
 			return err
 		}

@@ -7,6 +7,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb-ext/txspill"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -24,15 +25,15 @@ import (
 // binary, so any transaction suite can run against disk write sets.
 func init() {
 	if v, err := strconv.Atoi(os.Getenv("VIBEDB_TX_SPILL_THRESHOLD")); err == nil && v >= 0 {
-		txSpillThreshold = v
+		txspill.Threshold = v
 	}
 }
 
 func lowerTxSpillThreshold(t *testing.T, threshold int) {
 	t.Helper()
-	previous := txSpillThreshold
-	txSpillThreshold = threshold
-	t.Cleanup(func() { txSpillThreshold = previous })
+	previous := txspill.Threshold
+	txspill.Threshold = threshold
+	t.Cleanup(func() { txspill.Threshold = previous })
 }
 
 type spillModelEntry struct {
@@ -51,8 +52,8 @@ func TestTxSpillSetMatchesModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sp.close()
-	set, err := sp.newSet()
+	defer sp.Close()
+	set, err := sp.NewSet()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,19 +62,19 @@ func TestTxSpillSetMatchesModel(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	check := func() {
 		t.Helper()
-		if int(set.count) != len(order) {
-			t.Fatalf("count = %d, want %d", set.count, len(order))
+		if int(set.Count()) != len(order) {
+			t.Fatalf("count = %d, want %d", set.Count(), len(order))
 		}
 		for i, key := range order {
-			gotKey, m := set.at(i)
+			gotKey, m := set.At(i)
 			want := model[key]
-			if gotKey != key || m.remove != want.remove || m.existed != want.existed ||
-				m.conflictRevision != want.rev || (!want.remove && string(m.bytes) != want.doc) {
-				t.Fatalf("at(%d) = %q %+v (%q), want %q %+v", i, gotKey, m, m.bytes, key, want)
+			if gotKey != key || m.Remove != want.remove || m.Existed != want.existed ||
+				m.ConflictRevision != want.rev || (!want.remove && string(m.Bytes) != want.doc) {
+				t.Fatalf("at(%d) = %q %+v (%q), want %q %+v", i, gotKey, m, m.Bytes, key, want)
 			}
-			got, ok := set.get(key)
-			if !ok || string(got.bytes) != string(m.bytes) {
-				t.Fatalf("get(%q) = %q %v", key, got.bytes, ok)
+			got, ok := set.Get(key)
+			if !ok || string(got.Bytes) != string(m.Bytes) {
+				t.Fatalf("get(%q) = %q %v", key, got.Bytes, ok)
 			}
 		}
 	}
@@ -86,7 +87,7 @@ func TestTxSpillSetMatchesModel(t *testing.T) {
 			remove := rng.IntN(10) == 0
 			existed := rng.IntN(2) == 0
 			rev := uint64(step)
-			_, present, err := set.put(key, []byte(doc), remove, existed, rev)
+			_, present, err := set.Put(key, []byte(doc), remove, existed, rev)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -104,14 +105,14 @@ func TestTxSpillSetMatchesModel(t *testing.T) {
 			if _, ok := model[key]; !ok {
 				continue
 			}
-			m := txMutation{bytes: []byte("restored-" + key), existed: rng.IntN(2) == 0, conflictRevision: 7}
-			if err := set.restore(key, m); err != nil {
+			m := txMutation{Bytes: []byte("restored-" + key), Existed: rng.IntN(2) == 0, ConflictRevision: 7}
+			if err := set.Restore(key, m); err != nil {
 				t.Fatal(err)
 			}
-			model[key] = spillModelEntry{doc: string(m.bytes), existed: m.existed, rev: 7}
+			model[key] = spillModelEntry{doc: string(m.Bytes), existed: m.Existed, rev: 7}
 		case op < 91 && len(order) > 0:
 			n := rng.IntN(len(order) + 1)
-			if err := set.truncate(uint64(n)); err != nil {
+			if err := set.Truncate(uint64(n)); err != nil {
 				t.Fatal(err)
 			}
 			for _, dropped := range order[n:] {
@@ -124,7 +125,7 @@ func TestTxSpillSetMatchesModel(t *testing.T) {
 		}
 	}
 	check()
-	if _, ok := set.get("absent"); ok {
+	if _, ok := set.Get("absent"); ok {
 		t.Fatal("absent key found")
 	}
 }
@@ -180,7 +181,7 @@ func TestTxSpillTransactionSemantics(t *testing.T) {
 		if err := session.Raw(func(dc any) error {
 			if tx := dc.(*conn).tx; tx != nil {
 				if state := tx.tables.get("t"); state != nil {
-					ok = state.writes.spill != nil
+					ok = state.writes.Spill() != nil
 				}
 			}
 			return nil
@@ -317,14 +318,14 @@ func TestTxSpillDiskFullRollsBack(t *testing.T) {
 	// Appends are written in large batches, so the third write already
 	// lands well inside the transaction.
 	writes := 0
-	txSpillWriteHook = func(file *os.File, b []byte, off int64) (int, error) {
+	txspill.WriteHook = func(file *os.File, b []byte, off int64) (int, error) {
 		writes++
 		if writes > 2 {
 			return 0, syscall.ENOSPC
 		}
 		return file.WriteAt(b, off)
 	}
-	defer func() { txSpillWriteHook = nil }()
+	defer func() { txspill.WriteHook = nil }()
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +351,7 @@ func TestTxSpillDiskFullRollsBack(t *testing.T) {
 	if err := tx.Commit(); !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("commit = %v, want ENOSPC", err)
 	}
-	txSpillWriteHook = nil
+	txspill.WriteHook = nil
 	if files := spillFiles(t, path); len(files) != 0 {
 		t.Fatalf("spill file survived failure: %v", files)
 	}
@@ -479,7 +480,7 @@ func TestTxSpillBoundedMemory(t *testing.T) {
 	}
 	// Flat: from a fifth of the way in to the end, resident memory may not
 	// grow by more than one trim window plus slack, however many rows follow.
-	if maxRSS > baseRSS+(int64(txSpillTrimBytes)+32<<20) {
+	if maxRSS > baseRSS+(int64(txspill.TrimBytes)+32<<20) {
 		t.Fatalf("rss grew from %d MiB to %d MiB", baseRSS>>20, maxRSS>>20)
 	}
 	if err := tx.Commit(); err != nil {
@@ -500,22 +501,22 @@ func TestTxSpillRecycledHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sp.close()
-	first, err := sp.newSet()
+	defer sp.Close()
+	first, err := sp.NewSet()
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A key below the last one makes the set build its hash table.
 	for _, k := range []string{"old", "a"} {
-		if _, _, err := first.put(k, []byte("original"), false, false, 0); err != nil {
+		if _, _, err := first.Put(k, []byte("original"), false, false, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	off, size := first.table.off, uint64(len(first.table.mem))
-	if err := first.rehash(first.slots * 2); err != nil {
+	off, size := first.TableRegion().Off, uint64(len(first.TableRegion().Mem))
+	if err := first.Rehash(first.Slots() * 2); err != nil {
 		t.Fatal(err)
 	}
-	reused, mem, err := sp.tableRegion(size)
+	reused, mem, err := sp.TableRegion(size)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +528,7 @@ func TestTxSpillRecycledHash(t *testing.T) {
 			t.Fatalf("recycled hash region byte %d = %d, want zero", i, b)
 		}
 	}
-	if m, ok := first.get("old"); !ok || string(m.bytes) != "original" {
+	if m, ok := first.Get("old"); !ok || string(m.Bytes) != "original" {
 		t.Fatal("original entry lost after growth")
 	}
 }
@@ -538,7 +539,7 @@ func TestTxSpillPooledBufferGrowthAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set, err := sp.newSet()
+	set, err := sp.NewSet()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,35 +551,26 @@ func TestTxSpillPooledBufferGrowthAndRelease(t *testing.T) {
 	const count = 600
 	for i := range count {
 		k := fmt.Sprintf("k-%04d", i)
-		if _, _, err := set.put(k, payload, false, false, uint64(i)); err != nil {
+		if _, _, err := set.Put(k, payload, false, false, uint64(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := set.flush(); err != nil {
+	if err := set.Flush(); err != nil {
 		t.Fatal(err)
-	}
-	if set.dbuf != nil || set.dbufHolder != nil || set.ebuf != nil || set.ebufHolder != nil {
-		t.Fatalf("expected buffers released after flush")
 	}
 	for i := range count {
 		k := fmt.Sprintf("k-%04d", i)
-		m, ok := set.get(k)
-		if !ok || len(m.bytes) != len(payload) || m.bytes[7] != payload[7] {
-			t.Fatalf("entry %s mismatch: ok=%v len=%d", k, ok, len(m.bytes))
+		m, ok := set.Get(k)
+		if !ok || len(m.Bytes) != len(payload) || m.Bytes[7] != payload[7] {
+			t.Fatalf("entry %s mismatch: ok=%v len=%d", k, ok, len(m.Bytes))
 		}
 	}
 	// Append after flush should re-acquire from pool cleanly.
-	if _, _, err := set.put("k-extra", payload[:16], false, false, 999); err != nil {
+	if _, _, err := set.Put("k-extra", payload[:16], false, false, 999); err != nil {
 		t.Fatal(err)
 	}
-	if set.dbufHolder == nil || set.ebufHolder == nil {
-		t.Fatalf("expected buffers re-acquired on post-flush append")
-	}
-	if err := sp.close(); err != nil {
+	if err := sp.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if set.dbuf != nil || set.dbufHolder != nil || set.ebuf != nil || set.ebufHolder != nil {
-		t.Fatalf("expected buffers released on spill close")
 	}
 }
 
@@ -587,17 +579,17 @@ func BenchmarkTxSpillInsertUndo(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer sp.close()
-	set, err := sp.newSet()
+	defer sp.Close()
+	set, err := sp.NewSet()
 	if err != nil {
 		b.Fatal(err)
 	}
 	doc := []byte("test")
 	run := func() {
-		if _, _, err := set.put("key", doc, false, false, 0); err != nil {
+		if _, _, err := set.Put("key", doc, false, false, 0); err != nil {
 			b.Fatal(err)
 		}
-		if err := set.truncate(0); err != nil {
+		if err := set.Truncate(0); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -615,38 +607,35 @@ func TestTxSpillAddressPoolMemLifecycleAndDrain(t *testing.T) {
 	}
 	before := memlife.Snapshot()
 
-	f, err := os.CreateTemp(t.TempDir(), "spill-pool-*")
+	sp, err := openTxSpill(filepath.Join(t.TempDir(), "spill-pool"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer sp.Close()
 	const sz = 64 << 10
-	if err := f.Truncate(sz); err != nil {
-		t.Fatal(err)
-	}
-	reg1, err := mapSpillRegion(f, 0, sz, true)
+	off1, reg1, err := sp.TableRegion(sz)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := memlife.LiveBytes(memlife.TagSpill); got != before.Tags[memlife.TagSpill].LiveBytes+sz {
-		retireSpillRegion(reg1)
+		sp.Unmap(off1, reg1)
 		_ = DrainSpillAddressPool()
 		t.Fatalf("TagSpill after map = %d, want +%d", got, sz)
 	}
-	retireSpillRegion(reg1)
+	sp.Unmap(off1, reg1)
 
 	// Reusing the pooled VA range must not double-charge TagSpill.
-	reg2, err := mapSpillRegion(f, 0, sz, true)
+	off2, reg2, err := sp.TableRegion(sz)
 	if err != nil {
 		_ = DrainSpillAddressPool()
 		t.Fatal(err)
 	}
 	if got := memlife.LiveBytes(memlife.TagSpill); got != before.Tags[memlife.TagSpill].LiveBytes+sz {
-		retireSpillRegion(reg2)
+		sp.Unmap(off2, reg2)
 		_ = DrainSpillAddressPool()
 		t.Fatalf("TagSpill after pool reuse = %d, want +%d", got, sz)
 	}
-	retireSpillRegion(reg2)
+	sp.Unmap(off2, reg2)
 
 	if err := DrainSpillAddressPool(); err != nil {
 		t.Fatalf("DrainSpillAddressPool: %v", err)

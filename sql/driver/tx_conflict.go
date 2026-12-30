@@ -161,9 +161,9 @@ func (c *txConflictClock) recordWriteIfNoActive() bool {
 // spilledWriteKeys presents a spilled write set's keys to the clock.
 type spilledWriteKeys struct{ set *txSpillSet }
 
-func (s spilledWriteKeys) Len() int { return int(s.set.count) }
+func (s spilledWriteKeys) Len() int { return int(s.set.Count()) }
 func (s spilledWriteKeys) Key(index int) []byte {
-	return byteview.Bytes(s.set.keyOf(s.set.entry(uint64(index))))
+	return byteview.Bytes(s.set.KeyOf(s.set.Entry(uint64(index))))
 }
 
 type seedBinaryKeys []seedDocument
@@ -202,17 +202,17 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 	if len(c.clock.Active) == 0 {
 		for wi := range state.writes.count() {
 			_, mutation := state.writes.at(wi)
-			if mutation.existed || !mutation.remove {
+			if mutation.Existed || !mutation.Remove {
 				c.recordWriteIfNoActive()
 				return
 			}
 		}
 		return
 	}
-	if state.writes.spill != nil {
+	if state.writes.Spill() != nil {
 		// Recording every key, including ones the transaction inserted and
 		// then deleted, is conservative and holds no per-key memory.
-		c.recordBinary(spilledWriteKeys{state.writes.spill})
+		c.recordBinary(spilledWriteKeys{state.writes.Spill()})
 		return
 	}
 	n := state.writes.count()
@@ -220,7 +220,7 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 		allLive := true
 		for wi := range n {
 			_, mutation := state.writes.at(wi)
-			if !mutation.existed && mutation.remove {
+			if !mutation.Existed && mutation.Remove {
 				allLive = false
 				break
 			}
@@ -234,7 +234,7 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 	keys := stack[:0]
 	for wi := range n {
 		key, mutation := state.writes.at(wi)
-		if mutation.existed || !mutation.remove {
+		if mutation.Existed || !mutation.Remove {
 			keys = append(keys, key)
 		}
 	}
