@@ -1,8 +1,6 @@
 package storeio
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"net/netip"
 
@@ -24,13 +22,12 @@ const (
 )
 
 const (
-	structuralMagic0  = 'V'
-	structuralMagic1  = 'S'
-	structuralVersion = 1
-	structuralHdrLen  = 8
-
+	structuralMagic0          = structural.Magic0
+	structuralMagic1          = structural.Magic1
+	structuralVersion         = structural.Version
+	structuralHdrLen          = structural.HeaderLen
 	structuralOffsetBlockRows = structural.OffsetBlockRows
-	structuralMaxRows         = 1 << 24
+	structuralMaxRows         = structural.MaxRows
 )
 
 var (
@@ -55,10 +52,7 @@ func mapStructuralErr(err error) error {
 }
 
 func hasStructuralHeader(src []byte) bool {
-	return len(src) >= structuralHdrLen &&
-		src[0] == structuralMagic0 &&
-		src[1] == structuralMagic1 &&
-		src[2] == structuralVersion
+	return structural.HasHeader(src)
 }
 
 // StructuralColumn wraps github.com/thesyncim/vibecodec/structural.StructuralColumn
@@ -70,7 +64,7 @@ type StructuralColumn struct {
 	rows  int
 	raw   []byte
 
-	// Timestamp metadata (read directly by compact_leaf_filter_predicate.go).
+	// Timestamp metadata.
 	tsBase     int64
 	tsScale    int64
 	tsWidth    uint8
@@ -91,7 +85,7 @@ type StructuralColumn struct {
 	// ALP exact JSON decimal metadata.
 	alp ALPView
 
-	// Raw / FSST metadata for rowLen size hints.
+	// Raw / FSST metadata.
 	rawOff  rawOffsetIndex
 	rawData []byte
 	fsst    fsstDecoder
@@ -129,14 +123,10 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 }
 
 func encodeStructuralBestInto(dst []byte, rows [][]byte, limit int, scratch *StructuralScratch) ([]byte, StructuralKind) {
-	if len(rows) == 0 || limit <= structuralHdrLen {
-		return dst, StructuralRaw
+	if scratch == nil {
+		return structural.EncodeBestInto(dst, rows, limit, nil)
 	}
-	enc, kind := EncodeStructuralStringsInto(dst[:0], rows, scratch)
-	if kind == StructuralRaw || len(enc) >= limit {
-		return dst, StructuralRaw
-	}
-	return enc, kind
+	return structural.EncodeBestInto(dst, rows, limit, &scratch.inner)
 }
 
 func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
@@ -156,45 +146,63 @@ func (c *StructuralColumn) open(src []byte, validate bool) error {
 		return ErrStructuralCorrupt
 	}
 	c.resetMetadata()
-	if !hasStructuralHeader(src) {
-		return ErrStructuralCorrupt
+	var err error
+	if validate {
+		err = structural.DecodeStructuralColumnInto(&c.inner, src)
+	} else {
+		err = structural.DecodeStructuralColumnAdmittedInto(&c.inner, src)
 	}
-	kind := StructuralKind(src[3])
-	rowCount := binary.LittleEndian.Uint32(src[4:8])
-	if rowCount > structuralMaxRows {
-		return ErrStructuralCorrupt
-	}
-	if err := structural.DecodeStructuralColumnInto(&c.inner, src); err != nil {
+	if err != nil {
 		return mapStructuralErr(err)
 	}
-	c.kind = kind
-	c.rows = int(rowCount)
-	c.raw = src
-	body := src[structuralHdrLen:]
-	var err error
-	switch kind {
+	c.kind = c.inner.Kind()
+	c.rows = c.inner.Len()
+	c.raw = c.inner.Raw()
+	switch c.kind {
 	case StructuralRaw:
-		c.rawOff, c.rawData, err = parseRawOffsets(body, c.rows)
+		off := c.inner.RawOffsets()
+		c.rawOff = rawOffsetIndex{
+			lenWidth: off.LenWidth(),
+			rows:     off.Rows(),
+			bases:    off.Bases(),
+			lens:     off.Lens(),
+		}
+		c.rawData = c.inner.RawData()
 	case StructuralTimestamp:
-		err = c.parseTimestampMeta(body)
+		c.tsBase = c.inner.TimestampBase()
+		c.tsScale = c.inner.TimestampScale()
+		c.tsWidth = c.inner.TimestampWidth()
+		c.tsSep = c.inner.TimestampSep()
+		c.tsFrac = c.inner.TimestampFrac()
+		c.tsSuffix = c.inner.TimestampSuffix()
+		c.tsData = c.inner.TimestampData()
+		c.tsMinDelta = c.inner.TimestampMinDelta()
+		c.tsMaxDelta = c.inner.TimestampMaxDelta()
 	case StructuralUUID:
-		err = c.parseUUIDMeta(body)
+		c.uuidData = c.inner.UUIDData()
 	case StructuralIP:
-		err = c.parseIPMeta(body)
+		c.ipSize = c.inner.IPSize()
+		c.ipData = c.inner.IPData()
 	case StructuralFSST:
-		err = c.parseFSSTMode(body, false)
+		dec := c.inner.FSST()
+		c.fsst.symCnt = dec.SymCount()
+		c.fsst.syms = *dec.Syms()
+		c.fsst.lens = *dec.Lens()
+		c.fsst.offsets = fromFSSTOffsets(dec.Offsets())
+		c.fsst.data = dec.Data()
 	case StructuralALP:
-		err = c.parseALP(body)
+		rest, alpErr := OpenALP(c.raw[structuralHdrLen:], &c.alp)
+		if alpErr != nil || len(rest) != 0 || c.alp.Rows() != c.rows ||
+			(c.alp.mode != ALPModeDecimalFOR && c.alp.mode != ALPModeDecimalDelta) {
+			c.resetMetadata()
+			return ErrStructuralCorrupt
+		}
 	case StructuralVRT1:
 		// Decoded directly via c.inner.
 	default:
-		err = ErrStructuralCorrupt
-	}
-	if err != nil {
 		c.resetMetadata()
-		return err
+		return ErrStructuralCorrupt
 	}
-	_ = validate
 	return nil
 }
 
@@ -223,117 +231,8 @@ func (c *StructuralColumn) resetMetadata() {
 	c.alp = ALPView{}
 }
 
-func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
-	if len(rows) == 0 {
-		return dst, false
-	}
-	start := len(dst)
-	dst = appendStructuralHeader(dst, StructuralALP, len(rows))
-	var mode ALPMode
-	dst, mode = EncodeALPDecimalStringsInto(dst, rows, false, sc)
-	if mode != ALPModeDecimalFOR && mode != ALPModeDecimalDelta {
-		return dst[:start], false
-	}
-	return dst, true
-}
-
-func (c *StructuralColumn) parseALP(body []byte) error {
-	rest, err := OpenALP(body, &c.alp)
-	if err != nil || len(rest) != 0 || c.alp.Rows() != c.rows ||
-		(c.alp.mode != ALPModeDecimalFOR && c.alp.mode != ALPModeDecimalDelta) {
-		return ErrStructuralCorrupt
-	}
-	return nil
-}
-
-func (c *StructuralColumn) parseUUIDMeta(body []byte) error {
-	if len(body) < 1 {
-		return ErrStructuralCorrupt
-	}
-	mode := body[0]
-	body = body[1:]
-	if mode > 2 {
-		return ErrStructuralCorrupt
-	}
-	if mode == 2 {
-		bmBytes := (c.rows + 7) / 8
-		if len(body) < bmBytes {
-			return ErrStructuralCorrupt
-		}
-		body = body[bmBytes:]
-	}
-	if len(body) != c.rows*16 {
-		return ErrStructuralCorrupt
-	}
-	c.uuidData = body
-	return nil
-}
-
-func (c *StructuralColumn) parseIPMeta(body []byte) error {
-	if len(body) < 1 {
-		return ErrStructuralCorrupt
-	}
-	sz := body[0]
-	if sz != 4 && sz != 16 {
-		return ErrStructuralCorrupt
-	}
-	data := body[1:]
-	if len(data) != c.rows*int(sz) {
-		return ErrStructuralCorrupt
-	}
-	c.ipSize = sz
-	c.ipData = data
-	return nil
-}
-
 func (c *StructuralColumn) rowLen(row int) (int, bool) {
-	if row < 0 || row >= c.rows {
-		return 0, false
-	}
-	switch c.kind {
-	case StructuralRaw:
-		s, e, err := c.rawOff.rowSpan(row, len(c.rawData))
-		return e - s, err == nil
-	case StructuralTimestamp:
-		n := 19 + len(c.tsSuffix)
-		if c.tsFrac > 0 {
-			n += 1 + int(c.tsFrac)
-		}
-		return n, true
-	case StructuralUUID:
-		return 36, true
-	case StructuralIP:
-		var buf [40]byte
-		sz := int(c.ipSize)
-		off := row * sz
-		if sz == 4 {
-			var b [4]byte
-			copy(b[:], c.ipData[off:off+4])
-			return len(netip.AddrFrom4(b).AppendTo(buf[:0])), true
-		}
-		var b [16]byte
-		copy(b[:], c.ipData[off:off+16])
-		return len(netip.AddrFrom16(b).AppendTo(buf[:0])), true
-	case StructuralFSST:
-		s, e, err := c.fsst.offsets.rowSpan(row, len(c.fsst.data))
-		if err != nil {
-			return 0, false
-		}
-		return c.fsst.decodedLen(c.fsst.data[s:e]), true
-	case StructuralALP:
-		if idx := c.alp.findExcIndex(uint32(row)); idx >= 0 {
-			return int(c.alp.ExcLenAt(idx)), true
-		}
-		var buf [64]byte
-		b, err := c.alp.DecodeALPDecimalStringInto(buf[:0], row)
-		return len(b), err == nil
-	case StructuralVRT1:
-		var buf [256]byte
-		b, err := c.inner.DecodeRow(buf[:0], row)
-		return len(b), err == nil
-	default:
-		return 0, false
-	}
+	return c.inner.RowLen(row)
 }
 
 func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
@@ -356,8 +255,11 @@ func (c *StructuralColumn) DecodeAllInto(dst []byte, out [][]byte, scratch *Stru
 }
 
 func appendStructuralHeader(dst []byte, kind StructuralKind, rows int) []byte {
-	dst = append(dst, structuralMagic0, structuralMagic1, structuralVersion, byte(kind))
-	return binary.LittleEndian.AppendUint32(dst, uint32(rows))
+	return structural.AppendHeader(dst, kind, rows)
+}
+
+func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
+	return structural.TryEncodeALP(dst, rows, sc)
 }
 
 // rawOffsetIndex encodes per-row byte lengths using 16-row uint32 checkpoints
@@ -389,7 +291,10 @@ func parseRawOffsets(src []byte, rows int) (rawOffsetIndex, []byte, error) {
 func (idx rawOffsetIndex) rowSpan(row, dataLen int) (int, int, error) {
 	block := row / structuralOffsetBlockRows
 	startInBlock := block * structuralOffsetBlockRows
-	off := uint64(binary.LittleEndian.Uint32(idx.bases[block*4:]))
+	off := uint64(idx.bases[block*4]) |
+		uint64(idx.bases[block*4+1])<<8 |
+		uint64(idx.bases[block*4+2])<<16 |
+		uint64(idx.bases[block*4+3])<<24
 	var rlen uint64
 	switch idx.lenWidth {
 	case 1:
@@ -399,14 +304,20 @@ func (idx rawOffsetIndex) rowSpan(row, dataLen int) (int, int, error) {
 		rlen = uint64(idx.lens[row])
 	case 2:
 		for i := startInBlock; i < row; i++ {
-			off += uint64(binary.LittleEndian.Uint16(idx.lens[i*2:]))
+			off += uint64(idx.lens[i*2]) | uint64(idx.lens[i*2+1])<<8
 		}
-		rlen = uint64(binary.LittleEndian.Uint16(idx.lens[row*2:]))
+		rlen = uint64(idx.lens[row*2]) | uint64(idx.lens[row*2+1])<<8
 	case 4:
 		for i := startInBlock; i < row; i++ {
-			off += uint64(binary.LittleEndian.Uint32(idx.lens[i*4:]))
+			off += uint64(idx.lens[i*4]) |
+				uint64(idx.lens[i*4+1])<<8 |
+				uint64(idx.lens[i*4+2])<<16 |
+				uint64(idx.lens[i*4+3])<<24
 		}
-		rlen = uint64(binary.LittleEndian.Uint32(idx.lens[row*4:]))
+		rlen = uint64(idx.lens[row*4]) |
+			uint64(idx.lens[row*4+1])<<8 |
+			uint64(idx.lens[row*4+2])<<16 |
+			uint64(idx.lens[row*4+3])<<24
 	default:
 		return 0, 0, ErrStructuralCorrupt
 	}
@@ -416,174 +327,18 @@ func (idx rawOffsetIndex) rowSpan(row, dataLen int) (int, int, error) {
 	return int(off), int(off + rlen), nil
 }
 
-func (idx rawOffsetIndex) rowLen(r int) int {
-	switch idx.lenWidth {
-	case 1:
-		return int(idx.lens[r])
-	case 2:
-		return int(binary.LittleEndian.Uint16(idx.lens[r*2:]))
-	case 4:
-		return int(binary.LittleEndian.Uint32(idx.lens[r*4:]))
-	default:
-		return 0
-	}
-}
-
-func (idx rawOffsetIndex) validate(dataLen int) error {
-	total := uint64(0)
-	for i := range idx.rows {
-		if i%structuralOffsetBlockRows == 0 {
-			want := uint64(binary.LittleEndian.Uint32(idx.bases[(i/structuralOffsetBlockRows)*4:]))
-			if want != total {
-				return ErrStructuralCorrupt
-			}
-		}
-		rlen := uint64(idx.rowLen(i))
-		if rlen > uint64(dataLen)-total {
-			return ErrStructuralCorrupt
-		}
-		total += rlen
-	}
-	if total != uint64(dataLen) {
-		return ErrStructuralCorrupt
-	}
-	return nil
-}
-
-const (
-	hexLower = "0123456789abcdef"
-	hexUpper = "0123456789ABCDEF"
-)
-
 func parseUUIDStrict(dst, src []byte) (upper bool, ok bool) {
-	if len(src) != 36 || src[8] != '-' || src[13] != '-' || src[18] != '-' || src[23] != '-' {
-		return false, false
-	}
-	sawLower, sawUpper := false, false
-	di := 0
-	for i := 0; i < 36; {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			i++
-			continue
-		}
-		hi, l1, u1, ok1 := parseHexNibble(src[i])
-		lo, l2, u2, ok2 := parseHexNibble(src[i+1])
-		if !ok1 || !ok2 {
-			return false, false
-		}
-		sawLower = sawLower || l1 || l2
-		sawUpper = sawUpper || u1 || u2
-		if sawLower && sawUpper {
-			return false, false
-		}
-		dst[di] = hi<<4 | lo
-		di++
-		i += 2
-	}
-	return sawUpper, true
-}
-
-func parseHexNibble(c byte) (val byte, isLower, isUpper, ok bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', false, false, true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true, false, true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, false, true, true
-	default:
-		return 0, false, false, false
-	}
+	return structural.ParseUUIDStrict(dst, src)
 }
 
 func formatUUID(dst, src []byte, upper bool) []byte {
-	digits := hexLower
-	if upper {
-		digits = hexUpper
-	}
-	var buf [36]byte
-	si := 0
-	for i := 0; i < 36; {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			buf[i] = '-'
-			i++
-			continue
-		}
-		b := src[si]
-		si++
-		buf[i] = digits[b>>4]
-		buf[i+1] = digits[b&15]
-		i += 2
-	}
-	return append(dst, buf[:]...)
+	return structural.FormatUUID(dst, src, upper)
 }
 
 func parseIPStrict(b []byte) (netip.Addr, bool) {
-	if len(b) < 2 || len(b) > 39 {
-		return netip.Addr{}, false
-	}
-	if len(b) <= 15 {
-		if a4, ok := parseIPv4Strict(b); ok {
-			return netip.AddrFrom4(a4), true
-		}
-	}
-	colons := 0
-	for _, c := range b {
-		switch {
-		case c == ':':
-			colons++
-		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '.':
-		default:
-			return netip.Addr{}, false
-		}
-	}
-	if colons < 2 {
-		return netip.Addr{}, false
-	}
-	addr, err := netip.ParseAddr(string(b))
-	if err != nil || addr.Zone() != "" || addr.Is4In6() {
-		return netip.Addr{}, false
-	}
-	var buf [40]byte
-	if !bytes.Equal(addr.AppendTo(buf[:0]), b) {
-		return netip.Addr{}, false
-	}
-	return addr, true
+	return structural.ParseIPStrict(b)
 }
 
 func parseIPv4Strict(b []byte) ([4]byte, bool) {
-	var out [4]byte
-	at := 0
-	for part := range 4 {
-		if at >= len(b) {
-			return out, false
-		}
-		c := b[at]
-		if c < '0' || c > '9' {
-			return out, false
-		}
-		v := int(c - '0')
-		at++
-		if v == 0 {
-			if at < len(b) && b[at] >= '0' && b[at] <= '9' {
-				return out, false
-			}
-		} else {
-			for at < len(b) && b[at] >= '0' && b[at] <= '9' {
-				v = v*10 + int(b[at]-'0')
-				if v > 255 {
-					return out, false
-				}
-				at++
-			}
-		}
-		out[part] = byte(v)
-		if part < 3 {
-			if at >= len(b) || b[at] != '.' {
-				return out, false
-			}
-			at++
-		}
-	}
-	return out, at == len(b)
+	return structural.ParseIPv4Strict(b)
 }

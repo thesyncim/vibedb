@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"github.com/thesyncim/vibecodec/storeframe"
 )
 
 const (
@@ -295,15 +297,7 @@ func (h *PageHeader) validate() error {
 // overflow extents have end-to-end exact-quantum allocation, validation,
 // caching, retirement, and recovery support.
 func validPageExtentSize(kind PageKind, size uint32) bool {
-	if validPhysicalPageSize(size) {
-		return true
-	}
-	switch kind {
-	case PageOverflow, PagePrimaryLeaf, PagePrimaryExactPack, PagePrimaryExactInventory:
-		return size >= physicalPageQuantum && size%physicalPageQuantum == 0
-	default:
-		return false
-	}
+	return storeframe.ValidPageExtentSize(storeframe.PageKind(kind), size)
 }
 
 func validPageKind(kind PageKind) bool {

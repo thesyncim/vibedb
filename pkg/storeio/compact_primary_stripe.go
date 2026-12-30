@@ -957,6 +957,13 @@ func (v *CompactPrimaryStripeView) RankAtSlot(slot uint8) (int, bool) {
 	return 0, false
 }
 
+func (v *CompactPrimaryStripeView) ExplicitSlots() []byte {
+	if v == nil {
+		return nil
+	}
+	return v.slots
+}
+
 func (v *CompactPrimaryStripeView) PostingSlot(rank int) (uint8, bool) {
 	if v == nil || rank < 0 || rank >= v.rows || v.rows > CommonPrimaryLeafWideSlots {
 		return 0, false
