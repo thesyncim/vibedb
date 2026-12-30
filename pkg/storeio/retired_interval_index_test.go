@@ -31,6 +31,89 @@ func TestRetiredIntervalIndexNodeSize(t *testing.T) {
 	}
 }
 
+func TestRetiredIntervalIndexAlignmentAndBounds(t *testing.T) {
+	nodeAlign := int(unsafe.Alignof(retiredIntervalNode{}))
+	extentAlign := int(unsafe.Alignof(FreeExtent{}))
+	if unsafe.Sizeof(FreeExtent{}) != 24 || nodeAlign != extentAlign || nodeAlign != int(unsafe.Alignof(uint64(0))) {
+		t.Fatalf("unexpected layout: node=%d/%d extent=%d/%d",
+			unsafe.Sizeof(retiredIntervalNode{}), nodeAlign,
+			unsafe.Sizeof(FreeExtent{}), extentAlign)
+	}
+
+	const capacity = 4
+	idxReq := RetiredIntervalIndexStorageBytes(capacity)
+	extReq := RetiredExtentStorageBytes(capacity)
+	idxBuf := make([]byte, idxReq+nodeAlign)
+	extBuf := make([]byte, extReq+extentAlign)
+
+	for _, badCap := range []int{-1, 0, 1<<24 + 1} {
+		if _, ok := newRetiredIntervalIndexIn(badCap, idxBuf); ok {
+			t.Fatalf("newRetiredIntervalIndexIn accepted capacity %d", badCap)
+		}
+		if _, ok := newRetiredExtentArenaIn(badCap, extBuf); ok {
+			t.Fatalf("newRetiredExtentArenaIn accepted capacity %d", badCap)
+		}
+	}
+	if _, ok := newRetiredIntervalIndexIn(capacity, nil); ok {
+		t.Fatal("newRetiredIntervalIndexIn accepted nil storage")
+	}
+	if _, ok := newRetiredExtentArenaIn(capacity, nil); ok {
+		t.Fatal("newRetiredExtentArenaIn accepted nil storage")
+	}
+	if _, ok := newRetiredIntervalIndexIn(capacity, idxBuf[:idxReq-1]); ok {
+		t.Fatal("newRetiredIntervalIndexIn accepted short storage")
+	}
+	if _, ok := newRetiredExtentArenaIn(capacity, extBuf[:extReq-1]); ok {
+		t.Fatal("newRetiredExtentArenaIn accepted short storage")
+	}
+
+	// Align base pointers deterministically, then reject every misaligned shift.
+	idxBase := 0
+	for uintptr(unsafe.Pointer(&idxBuf[idxBase]))%uintptr(nodeAlign) != 0 {
+		idxBase++
+	}
+	extBase := 0
+	for uintptr(unsafe.Pointer(&extBuf[extBase]))%uintptr(extentAlign) != 0 {
+		extBase++
+	}
+	if idx, ok := newRetiredIntervalIndexIn(capacity, idxBuf[idxBase:idxBase+idxReq]); !ok || len(idx.nodes) != capacity {
+		t.Fatal("aligned interval index storage rejected")
+	}
+	if arena, ok := newRetiredExtentArenaIn(capacity, extBuf[extBase:extBase+extReq]); !ok || cap(arena) != capacity || len(arena) != 0 {
+		t.Fatal("aligned extent arena storage rejected")
+	}
+	for shift := 1; shift < nodeAlign; shift++ {
+		if idxBase+shift+idxReq <= len(idxBuf) {
+			if _, ok := newRetiredIntervalIndexIn(capacity, idxBuf[idxBase+shift:idxBase+shift+idxReq]); ok {
+				t.Fatalf("misaligned interval index shift=%d accepted", shift)
+			}
+		}
+		if extBase+shift+extReq <= len(extBuf) {
+			if _, ok := newRetiredExtentArenaIn(capacity, extBuf[extBase+shift:extBase+shift+extReq]); ok {
+				t.Fatalf("misaligned extent arena shift=%d accepted", shift)
+			}
+		}
+	}
+
+	var backing [64]byte
+	if !fixedStorageRangesOverlap(backing[:32], 32, backing[16:48], 32) {
+		t.Fatal("overlapping ranges not detected")
+	}
+	if fixedStorageRangesOverlap(backing[:32], 32, backing[32:64], 32) {
+		t.Fatal("adjacent non-overlapping ranges reported overlap")
+	}
+	if fixedStorageRangesOverlap(backing[:16], 32, backing[:32], 32) {
+		t.Fatal("short left slice reported overlap")
+	}
+	if fixedStorageRangesOverlap(backing[:32], 32, backing[:16], 32) {
+		t.Fatal("short right slice reported overlap")
+	}
+	if fixedStorageRangesOverlap(backing[:32], 0, backing[:32], 32) ||
+		fixedStorageRangesOverlap(backing[:32], -1, backing[:32], 32) {
+		t.Fatal("non-positive length reported overlap")
+	}
+}
+
 func TestRetiredIntervalIndexBoundariesAndReuse(t *testing.T) {
 	index := newRetiredIntervalIndex(3)
 	if !index.insert(100, 20) || !index.insert(200, 40) {

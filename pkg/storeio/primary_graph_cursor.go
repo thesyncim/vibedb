@@ -2,7 +2,6 @@ package storeio
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 )
 
@@ -47,7 +46,6 @@ type PrimaryGraphCursor struct {
 	anchor      GlobalTabletCatalogAnchorView
 	rowRank     int
 	leafLease   PageLease
-	leafBucket  BucketID
 	leaf        CompactPrimaryStripeView
 	row         int
 	shapeBlock  int
@@ -63,25 +61,21 @@ type PrimaryGraphCursor struct {
 	// root's document count at one addition per leaf.
 	drainedRows uint64
 
+	leafBucket BucketID
 	// keysOnly skips value reconstruction, including overflow chains, and
 	// passes a nil value to the visitor.
 	keysOnly bool
-
 	// unread moves between leaves without reading them; see SkipLeaves.
 	unread bool
-
-	done bool
+	done   bool
 }
 
 // InitPrimaryGraphCursor is the zero-allocation initializer for callers that
 // keep the cursor in their own stack frame. dst must not be copied until it
 // has been closed because its page leases are single-owner values.
 func InitPrimaryGraphCursor(
-	dst *PrimaryGraphCursor,
-	cache *PageCache,
-	root PageRef,
-	bounds GlobalTabletCatalogBounds,
-	leafBounds CommonPrimaryLeafBounds,
+	dst *PrimaryGraphCursor, cache *PageCache, root PageRef,
+	bounds GlobalTabletCatalogBounds, leafBounds CommonPrimaryLeafBounds,
 	lower, upper []byte,
 ) error {
 	if dst == nil {
@@ -102,9 +96,7 @@ func InitPrimaryGraphCursor(
 		if !ok {
 			return fmt.Errorf("%w: direct primary cursor leaf identity", ErrGlobalTabletCatalogCorrupt)
 		}
-		if err := dst.openLeaf(SegmentedTabletRouterRoute{
-			Bucket: BucketID(bucketU), Ref: root,
-		}, true); err != nil {
+		if err := dst.openLeaf(SegmentedTabletRouterRoute{Bucket: BucketID(bucketU), Ref: root}, true); err != nil {
 			dst.Close()
 			return err
 		}
@@ -129,11 +121,8 @@ func InitPrimaryGraphCursor(
 // with a lower bound it can stop inside a leaf, so an overlay-aware scan can
 // merge the leaf's edits.
 func InitPrimaryGraphCursorFrom(
-	dst *PrimaryGraphCursor,
-	cache *PageCache,
-	root PageRef,
-	bounds GlobalTabletCatalogBounds,
-	leafBounds CommonPrimaryLeafBounds,
+	dst *PrimaryGraphCursor, cache *PageCache, root PageRef,
+	bounds GlobalTabletCatalogBounds, leafBounds CommonPrimaryLeafBounds,
 	seek []byte,
 ) error {
 	if err := InitPrimaryGraphCursor(dst, cache, root, bounds, leafBounds, seek, nil); err != nil {
@@ -153,11 +142,8 @@ type PrimaryLeafSource interface {
 // InitPrimaryGraphCursorOver is InitPrimaryGraphCursorFrom over the leaves of
 // source from rank on, where the first one covers seek.
 func InitPrimaryGraphCursorOver(
-	dst *PrimaryGraphCursor,
-	source PrimaryLeafSource,
-	rank int,
-	storeID [16]byte,
-	seek []byte,
+	dst *PrimaryGraphCursor, source PrimaryLeafSource, rank int,
+	storeID [16]byte, seek []byte,
 ) error {
 	*dst = PrimaryGraphCursor{
 		bounds: GlobalTabletCatalogBounds{StoreID: storeID},
@@ -193,16 +179,11 @@ func (c *PrimaryGraphCursor) TakeLeaf() PageLease {
 
 // InitPrimaryGraphPrefixCursor is the zero-allocation prefix initializer.
 func InitPrimaryGraphPrefixCursor(
-	dst *PrimaryGraphCursor,
-	cache *PageCache,
-	root PageRef,
-	bounds GlobalTabletCatalogBounds,
-	leafBounds CommonPrimaryLeafBounds,
+	dst *PrimaryGraphCursor, cache *PageCache, root PageRef,
+	bounds GlobalTabletCatalogBounds, leafBounds CommonPrimaryLeafBounds,
 	prefix []byte,
 ) error {
-	if err := InitPrimaryGraphCursor(
-		dst, cache, root, bounds, leafBounds, prefix, nil,
-	); err != nil {
+	if err := InitPrimaryGraphCursor(dst, cache, root, bounds, leafBounds, prefix, nil); err != nil {
 		return err
 	}
 	dst.prefix = prefix
@@ -220,15 +201,12 @@ func (c *PrimaryGraphCursor) validate() error {
 	return nil
 }
 
-func (c *PrimaryGraphCursor) admittedCatalog(
-	ref PageRef,
-) (PageLease, GlobalTabletCatalogNodeView, error) {
+func (c *PrimaryGraphCursor) admittedCatalog(ref PageRef) (PageLease, GlobalTabletCatalogNodeView, error) {
 	lease, err := c.cache.Acquire(ref)
 	if err != nil {
 		return PageLease{}, GlobalTabletCatalogNodeView{}, err
 	}
-	view := AdmittedGlobalTabletCatalogNode(lease.Page(), c.bounds)
-	return lease, view, nil
+	return lease, AdmittedGlobalTabletCatalogNode(lease.Page(), c.bounds), nil
 }
 
 func (c *PrimaryGraphCursor) openCatalog(key []byte) (PageRef, error) {
@@ -241,33 +219,20 @@ func (c *PrimaryGraphCursor) openCatalog(key []byte) (PageRef, error) {
 		if c.depth == 0 {
 			if view.Level() != GlobalTabletCatalogRoot {
 				lease.Release()
-				return PageRef{}, fmt.Errorf(
-					"%w: primary cursor catalog root",
-					ErrGlobalTabletCatalogCorrupt,
-				)
+				return PageRef{}, fmt.Errorf("%w: primary cursor catalog root", ErrGlobalTabletCatalogCorrupt)
 			}
-		} else {
-			parent := c.path[c.depth-1]
-			if view.Level() != parent.childLevel {
-				lease.Release()
-				return PageRef{}, fmt.Errorf(
-					"%w: primary cursor catalog level",
-					ErrGlobalTabletCatalogCorrupt,
-				)
-			}
+		} else if view.Level() != c.path[c.depth-1].childLevel {
+			lease.Release()
+			return PageRef{}, fmt.Errorf("%w: primary cursor catalog level", ErrGlobalTabletCatalogCorrupt)
 		}
 		nodeCursor := view.LowerBound(key)
 		route, routeOK := nodeCursor.Route()
 		if !routeOK || route.Ref == (PageRef{}) || c.depth == len(c.path) {
 			lease.Release()
-			return PageRef{}, fmt.Errorf(
-				"%w: primary cursor catalog route",
-				ErrGlobalTabletCatalogCorrupt,
-			)
+			return PageRef{}, fmt.Errorf("%w: primary cursor catalog route", ErrGlobalTabletCatalogCorrupt)
 		}
 		c.path[c.depth] = primaryGraphCatalogPathEntry{
-			ref: ref, level: view.Level(), childLevel: view.ChildLevel(),
-			ordinal: route.Ordinal,
+			ref: ref, level: view.Level(), childLevel: view.ChildLevel(), ordinal: route.Ordinal,
 		}
 		c.depth++
 		level := view.Level()
@@ -279,9 +244,7 @@ func (c *PrimaryGraphCursor) openCatalog(key []byte) (PageRef, error) {
 	}
 }
 
-func (c *PrimaryGraphCursor) openTablet(
-	ref PageRef, key []byte, lowerBound bool,
-) error {
+func (c *PrimaryGraphCursor) openTablet(ref PageRef, key []byte, lowerBound bool) error {
 	c.releaseTablet()
 	lease, err := c.cache.Acquire(ref)
 	if err != nil {
@@ -297,25 +260,18 @@ func (c *PrimaryGraphCursor) openTablet(
 	}
 	if !ok {
 		lease.Release()
-		return fmt.Errorf(
-			"%w: primary cursor tablet anchor",
-			ErrGlobalTabletCatalogCorrupt,
-		)
+		return fmt.Errorf("%w: primary cursor tablet anchor", ErrGlobalTabletCatalogCorrupt)
 	}
 	anchorRank := 0
 	if lowerBound {
 		for ; anchorRank < tablet.AnchorCount(); anchorRank++ {
-			candidate, candidateOK := tablet.AnchorAt(anchorRank)
-			if candidateOK && candidate.PageID == anchorRoute.PageID {
+			if candidate, candidateOK := tablet.AnchorAt(anchorRank); candidateOK && candidate.PageID == anchorRoute.PageID {
 				break
 			}
 		}
 		if anchorRank == tablet.AnchorCount() {
 			lease.Release()
-			return fmt.Errorf(
-				"%w: primary cursor anchor rank",
-				ErrGlobalTabletCatalogCorrupt,
-			)
+			return fmt.Errorf("%w: primary cursor anchor rank", ErrGlobalTabletCatalogCorrupt)
 		}
 	}
 	c.tabletLease = lease
@@ -324,17 +280,13 @@ func (c *PrimaryGraphCursor) openTablet(
 	return c.openAnchor(anchorRoute, key, lowerBound)
 }
 
-func (c *PrimaryGraphCursor) openAnchor(
-	route GlobalTabletCatalogAnchorRoute, key []byte, lowerBound bool,
-) error {
+func (c *PrimaryGraphCursor) openAnchor(route GlobalTabletCatalogAnchorRoute, key []byte, lowerBound bool) error {
 	c.releaseAnchor()
 	lease, err := c.cache.Acquire(route.Ref)
 	if err != nil {
 		return err
 	}
-	anchor := AdmittedGlobalTabletCatalogAnchor(
-		lease.Page(), &c.tablet, route.PageID,
-	)
+	anchor := AdmittedGlobalTabletCatalogAnchor(lease.Page(), &c.tablet, route.PageID)
 	rowRank := 0
 	var leafRoute SegmentedTabletRouterRoute
 	var ok bool
@@ -345,10 +297,7 @@ func (c *PrimaryGraphCursor) openAnchor(
 	}
 	if !ok {
 		lease.Release()
-		return fmt.Errorf(
-			"%w: primary cursor anchor row",
-			ErrGlobalTabletCatalogCorrupt,
-		)
+		return fmt.Errorf("%w: primary cursor anchor row", ErrGlobalTabletCatalogCorrupt)
 	}
 	c.anchorLease = lease
 	c.anchor = anchor
@@ -356,9 +305,7 @@ func (c *PrimaryGraphCursor) openAnchor(
 	return c.openLeaf(leafRoute, lowerBound)
 }
 
-func (c *PrimaryGraphCursor) openLeaf(
-	route SegmentedTabletRouterRoute, lowerBound bool,
-) error {
+func (c *PrimaryGraphCursor) openLeaf(route SegmentedTabletRouterRoute, lowerBound bool) error {
 	c.leafLease.Release()
 	if c.unread {
 		return nil
@@ -370,17 +317,13 @@ func (c *PrimaryGraphCursor) openLeaf(
 	return c.installLeaf(lease, route.Bucket, lowerBound)
 }
 
-func (c *PrimaryGraphCursor) installLeaf(
-	lease PageLease, bucket BucketID, lowerBound bool,
-) error {
+func (c *PrimaryGraphCursor) installLeaf(lease PageLease, bucket BucketID, lowerBound bool) error {
 	c.leafLease = lease
 	// The lease pins the immutable frame. Reuse its key validation across
 	// range, projection and reduction cursors, retaining identity checks.
 	view, ok := c.leafLease.CompactPrimaryStripe(c.bounds.StoreID, bucket)
 	if !ok {
-		return fmt.Errorf(
-			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
-		)
+		return fmt.Errorf("%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt)
 	}
 	c.leaf = view
 	c.leafBucket = bucket
@@ -391,286 +334,6 @@ func (c *PrimaryGraphCursor) installLeaf(
 		c.row = 0
 	}
 	return nil
-}
-
-// CurrentUnifiedLeaf returns the admitted compact leaf selected by the cursor.
-// The old name remains temporarily while mutation callers are converted.
-func (c *PrimaryGraphCursor) CurrentUnifiedLeaf() (
-	BucketID, CompactPrimaryStripeView, bool,
-) {
-	if c == nil || c.done || c.leafLease.Page() == nil {
-		return 0, CompactPrimaryStripeView{}, false
-	}
-	return c.leafBucket, c.leaf, true
-}
-
-// CurrentUnifiedLeafRange returns the [start, end) row slice inside the
-// cursor's current leaf bounded by the cursor's lower and upper keys.
-func (c *PrimaryGraphCursor) CurrentUnifiedLeafRange() (start, end int, ok bool) {
-	if c == nil || c.done || c.leafLease.Page() == nil {
-		return 0, 0, false
-	}
-	end = c.leaf.Len()
-	if len(c.upper) != 0 {
-		var err error
-		if end, err = c.upperRankFromCurrent(c.upper); err != nil {
-			return 0, 0, false
-		}
-	}
-	if c.row < 0 || end < c.row || end > c.leaf.Len() {
-		return 0, 0, false
-	}
-	return c.row, end, true
-}
-
-// CurrentUnifiedLeafPage returns the admitted bytes selected by the cursor and
-// their stable bucket identity. The page borrows the cursor's current lease and
-// remains valid only until NextLeaf or Close. It is the rooted sparse-scan
-// counterpart to CurrentUnifiedLeaf for helpers that already accept an
-// admitted page image.
-func (c *PrimaryGraphCursor) CurrentUnifiedLeafPage() (
-	BucketID, []byte, bool,
-) {
-	if c == nil || c.done || c.leafLease.Page() == nil {
-		return 0, nil, false
-	}
-	return c.leafBucket, c.leafLease.Page(), true
-}
-
-// CurrentUnifiedLeafHeaderPayload returns the admitted PageHeader and
-// capacity-clipped payload for the cursor's currently pinned leaf.
-func (c *PrimaryGraphCursor) CurrentUnifiedLeafHeaderPayload() (
-	BucketID, PageHeader, []byte, bool,
-) {
-	if c == nil || c.done || c.leafLease.Page() == nil {
-		return 0, PageHeader{}, nil, false
-	}
-	return c.leafBucket, c.leafLease.Header(), c.leafLease.Payload(), true
-}
-
-// VisitCurrentLeafInlineUntil drains the current unbounded leaf's base rows up
-// to the exact lexical rank limit through the fused sequential decoder. An
-// overflow row stops the drain and returns its borrowed key and chain head;
-// re-enter with the same limit to continue. A zero ref means limit was reached.
-// Overlay-aware scans apply one sorted edit at that boundary, then continue
-// with the next untouched base span.
-func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntil(
-	limit int,
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	return c.VisitCurrentLeafInlineUntilDecoded(nil, limit, fn)
-}
-
-// VisitCurrentLeafInlineUntilFast is VisitCurrentLeafInlineUntilDecoded with
-// caller-owned pooled skeleton/dictOL side state kept outside
-// CompactPrimaryScanDecoder.
-func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntilFast(
-	decoder *CompactPrimaryScanDecoder,
-	fast *CompactPrimaryScanFast,
-	limit int,
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	if c == nil || c.done || fn == nil {
-		return nil, PageRef{}, nil
-	}
-	if len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 {
-		return nil, PageRef{}, fmt.Errorf(
-			"%w: bounded current-leaf drain", ErrInvalidWrite,
-		)
-	}
-	if c.row >= limit && limit <= c.leaf.Len() {
-		return nil, PageRef{}, nil
-	}
-	if fast != nil && !c.keysOnly && c.accumulate == nil && decoder != nil &&
-		len(c.leaf.overflow) == 0 && limit >= c.row && limit <= c.leaf.Len() {
-		buf, nextRow, handled, err := fast.drainLeafWithBlock(
-			decoder, c.spliceScratch, &c.leaf, c.leafBucket, c.row, limit,
-			&c.shapeBlock, &c.shapeSeen, fn,
-		)
-		c.spliceScratch = buf
-		c.row = nextRow
-		if err != nil {
-			return nil, PageRef{}, err
-		}
-		if handled {
-			return nil, PageRef{}, nil
-		}
-	}
-	return c.visitCurrentLeafInlineUntil(decoder, limit, fn)
-}
-
-// VisitInlineFast is VisitInlineDecoded with caller-owned pooled
-// skeleton/dictOL side state kept outside CompactPrimaryScanDecoder.
-func (c *PrimaryGraphCursor) VisitInlineFast(
-	decoder *CompactPrimaryScanDecoder,
-	fast *CompactPrimaryScanFast,
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	if c == nil || c.done || fn == nil {
-		return nil, PageRef{}, nil
-	}
-	if len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 || fast == nil {
-		return c.VisitInlineDecoded(decoder, fn)
-	}
-	return c.visitAllInlineFast(decoder, fast, fn)
-}
-
-// VisitCurrentLeafInlineUntilDecoded is VisitCurrentLeafInlineUntil with
-// caller-owned sequential scalar state for repeated ordered scans.
-func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntilDecoded(
-	decoder *CompactPrimaryScanDecoder,
-	limit int,
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	if c == nil || c.done || fn == nil {
-		return nil, PageRef{}, nil
-	}
-	if len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 {
-		return nil, PageRef{}, fmt.Errorf(
-			"%w: bounded current-leaf drain", ErrInvalidWrite,
-		)
-	}
-	return c.visitCurrentLeafInlineUntil(decoder, limit, fn)
-}
-
-// ConsumeCurrentLeafBase validates and advances exactly one base row without
-// rendering its old value. It is the replacement/delete companion to
-// VisitCurrentLeafInlineUntil and fails closed without advancing on a stale
-// key certificate.
-func (c *PrimaryGraphCursor) ConsumeCurrentLeafBase(expectedKey []byte) error {
-	return c.consumeCurrentLeafBase(nil, expectedKey)
-}
-
-// ConsumeCurrentLeafBaseDecoded is ConsumeCurrentLeafBase with the ordered
-// decoder kept in step with the consumed row. The old value is reconstructed
-// only into cursor-owned splice scratch and is never exposed to a callback.
-// This matters for overlay replacements and deletes: leaving one shape's
-// scalar streams behind would force every later row of that shape in the leaf
-// onto bounded random-rank decoding.
-func (c *PrimaryGraphCursor) ConsumeCurrentLeafBaseDecoded(
-	decoder *CompactPrimaryScanDecoder,
-	expectedKey []byte,
-) error {
-	if decoder == nil {
-		return ErrInvalidWrite
-	}
-	return c.consumeCurrentLeafBase(decoder, expectedKey)
-}
-
-// ConsumeCurrentLeafBaseFast advances past one overwritten or deleted base row
-// using fast's cached arithmetic key check and shape ordinals without
-// reconstructing or discarding its value, falling back to
-// consumeCurrentLeafBase on unsupported shapes or non-arithmetic keys.
-func (c *PrimaryGraphCursor) ConsumeCurrentLeafBaseFast(
-	decoder *CompactPrimaryScanDecoder,
-	fast *CompactPrimaryScanFast,
-	expectedKey []byte,
-) error {
-	if decoder == nil {
-		return ErrInvalidWrite
-	}
-	if c == nil || c.done || len(expectedKey) == 0 ||
-		len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 {
-		return ErrInvalidWrite
-	}
-	if fast != nil && !c.keysOnly && c.accumulate == nil {
-		handled, err := fast.skipBaseRow(
-			decoder, &c.leaf, c.leafBucket, c.row, expectedKey,
-			&c.shapeBlock, &c.shapeSeen,
-		)
-		if err != nil {
-			return err
-		}
-		if handled {
-			c.row++
-			return nil
-		}
-	}
-	return c.consumeCurrentLeafBase(decoder, expectedKey)
-}
-
-func (c *PrimaryGraphCursor) appendCurrentKey(dst []byte, decoder *CompactPrimaryScanDecoder) ([]byte, bool) {
-	if decoder == nil {
-		return c.leaf.AppendKey(dst, c.row)
-	}
-	return decoder.appendKey(dst, &c.leaf, c.leafBucket, c.row)
-}
-
-func (c *PrimaryGraphCursor) consumeCurrentLeafBase(
-	decoder *CompactPrimaryScanDecoder,
-	expectedKey []byte,
-) error {
-	if c == nil || c.done || len(expectedKey) == 0 ||
-		len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 {
-		return ErrInvalidWrite
-	}
-	if c.row >= c.leaf.Len() {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	var keyScratch [CommonPrimaryLeafMaxKeyBytes]byte
-	key, ok := c.leaf.AppendKey(keyScratch[:0], c.row)
-	if !ok || !bytes.Equal(key, expectedKey) {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	shape := c.leaf.rowShape(c.row)
-	if shape < 0 || shape >= c.leaf.shapeCount {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	ordinal := c.sequentialShapeOrdinal(c.row, shape)
-	if ordinal < 0 {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	if decoder != nil {
-		c.spliceScratch, ok = decoder.appendKey(
-			c.spliceScratch[:0], &c.leaf, c.leafBucket, c.row,
-		)
-		if !ok || !bytes.Equal(c.spliceScratch, key) ||
-			!decoder.skipValue(&c.leaf, c.leafBucket, c.row, shape, ordinal) {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-	}
-	c.row++
-	return nil
-}
-
-// sequentialShapeOrdinal returns this row's ordinal within its shape while a
-// cursor advances in lexical order. For the common <=64-shape leaf, it scans
-// the restart prefix only once and then advances one byte counter per row.
-// More diverse leaves retain the bounded random-rank decoder.
-func (c *PrimaryGraphCursor) sequentialShapeOrdinal(row, shape int) int {
-	if c == nil || row < 0 || row >= c.leaf.rows ||
-		shape < 0 || shape >= c.leaf.shapeCount {
-		return -1
-	}
-	if c.leaf.shapeCount > len(c.shapeSeen) {
-		return c.leaf.shapeOrdinal(row, shape)
-	}
-	block := row / compactStreamRestart
-	if c.shapeBlock != block {
-		clear(c.shapeSeen[:c.leaf.shapeCount])
-		start := block * compactStreamRestart
-		for at := start; at < row; at++ {
-			prior := c.leaf.rowShape(at)
-			if prior == c.leaf.shapeCount && c.leaf.IsOverflow(at) {
-				continue
-			}
-			if prior < 0 || prior >= c.leaf.shapeCount ||
-				c.shapeSeen[prior] == compactStreamRestart {
-				return -1
-			}
-			c.shapeSeen[prior]++
-		}
-		c.shapeBlock = block
-	}
-	seen := c.shapeSeen[shape]
-	if seen == compactStreamRestart {
-		return -1
-	}
-	c.shapeSeen[shape]++
-	base := int(binary.LittleEndian.Uint16(
-		c.leaf.rankTable[(block*c.leaf.shapeCount+shape)*2:],
-	))
-	return base + int(seen)
 }
 
 // NextLeaf releases the current leaf and selects its rooted lexical successor.
@@ -685,315 +348,6 @@ func (c *PrimaryGraphCursor) NextLeaf() error {
 	}
 	return nil
 }
-
-// VisitInline is the scan hot path for inline primary graphs. It keeps the
-// sequential rank decoder inside the leaf loop instead of paying a
-// row-at-a-time cursor call. When an overflow row is encountered the drain stops
-// and returns that row's borrowed key and 32-byte descriptor without invoking fn
-// for it; the caller resolves the out-of-line value and re-enters to continue.
-// A nil key and zero PageRef mean the scan is complete.
-func (c *PrimaryGraphCursor) VisitInline(
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	return c.VisitInlineDecoded(nil, fn)
-}
-
-// VisitInlineKeys visits keys in the same order and bounds as VisitInline
-// but never decodes or resolves values. Every row, inline or overflow, reaches
-// fn with a nil value, so the drain completes in one call. Use it when the key
-// alone carries the answer, such as a non-unique index entry.
-func (c *PrimaryGraphCursor) VisitInlineKeys(
-	decoder *CompactPrimaryScanDecoder,
-	fn func(key, value []byte) error,
-) error {
-	if c == nil {
-		return nil
-	}
-	c.keysOnly = true
-	defer func() { c.keysOnly = false }()
-	key, _, err := c.VisitInlineDecoded(decoder, fn)
-	if err == nil && key != nil {
-		return ErrCommonPrimaryLeafCorrupt
-	}
-	return err
-}
-
-// VisitInlineDecoded is VisitInline with a bounded sequential scalar decoder.
-// It preserves the same overflow stop/re-entry contract.
-func (c *PrimaryGraphCursor) VisitInlineDecoded(
-	decoder *CompactPrimaryScanDecoder,
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	if c == nil || c.done || fn == nil {
-		return nil, PageRef{}, nil
-	}
-	if len(c.upper) == 0 && len(c.prefix) == 0 {
-		return c.visitAllInlineFast(decoder, nil, fn)
-	}
-	// Prefix scans are the half-open range [prefix, successor(prefix)).
-	// Derive the upper fence once per drain; an all-0xff prefix has no upper
-	// fence. Valid stored keys are bounded, so an oversized prefix is empty.
-	upper := c.upper
-	var prefixUpper [CommonPrimaryLeafMaxKeyBytes]byte
-	if len(c.prefix) != 0 {
-		if len(c.prefix) > len(prefixUpper) {
-			c.Close()
-			return nil, PageRef{}, nil
-		}
-		n := copy(prefixUpper[:], c.prefix)
-		for n > 0 && prefixUpper[n-1] == 0xff {
-			n--
-		}
-		if n > 0 {
-			prefixUpper[n-1]++
-			if len(upper) == 0 || bytes.Compare(prefixUpper[:n], upper) < 0 {
-				upper = prefixUpper[:n]
-			}
-		}
-	}
-	for {
-		limit := c.leaf.Len()
-		if len(upper) != 0 {
-			var err error
-			limit, err = c.upperRankFromCurrent(upper)
-			if err != nil {
-				return nil, PageRef{}, err
-			}
-		}
-		// Resolve the fence once per leaf and drain through the same sequential
-		// decoder as a full scan. The previous per-row path restarted scalar
-		// decoding for every bounded/prefix result, preventing range partitioning
-		// from using the full scan's throughput.
-		if limit <= c.row && limit < c.leaf.Len() {
-			c.Close()
-			return nil, PageRef{}, nil
-		}
-		// Short spans cannot amortize preparing every scalar stream in a leaf.
-		// Use the bounded random-rank decoder for a restart block's worth of
-		// rows, preserving the same values without the sequential setup cost.
-		spanDecoder := decoder
-		if limit-c.row <= compactStreamRestart {
-			spanDecoder = nil
-		}
-		key, ref, err := c.visitCurrentLeafInlineUntil(spanDecoder, limit, fn)
-		if err != nil || key != nil {
-			return key, ref, err
-		}
-		if limit < c.leaf.Len() {
-			c.Close()
-			return nil, PageRef{}, nil
-		}
-		if err := c.advanceLeaf(); err != nil {
-			c.Close()
-			return nil, PageRef{}, err
-		}
-		if c.done {
-			return nil, PageRef{}, nil
-		}
-	}
-}
-
-// upperRankFromCurrent brackets the upper fence from the current row before
-// binary searching. A lookup-sized range should not search the entire leaf;
-// a long range still needs only logarithmically many key decodes.
-func (c *PrimaryGraphCursor) upperRankFromCurrent(upper []byte) (int, error) {
-	rows := c.leaf.Len()
-	if c.row >= rows {
-		return rows, nil
-	}
-	if c.leaf.key.kind == compactStreamFront {
-		rank, _ := c.leaf.frontLowerBound(upper)
-		if rank < 0 {
-			return 0, ErrCommonPrimaryLeafCorrupt
-		}
-		return max(c.row, rank), nil
-	}
-	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
-	lo, hi := c.row, rows
-	for step := 1; ; step = min(step*2, rows-c.row) {
-		probe := c.row + step - 1
-		key, ok := c.leaf.AppendKey(scratch[:0], probe)
-		if !ok {
-			return 0, ErrCommonPrimaryLeafCorrupt
-		}
-		if bytes.Compare(key, upper) >= 0 {
-			hi = probe
-			break
-		}
-		lo = probe + 1
-		if lo == rows {
-			return rows, nil
-		}
-	}
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		key, ok := c.leaf.AppendKey(scratch[:0], mid)
-		if !ok {
-			return 0, ErrCommonPrimaryLeafCorrupt
-		}
-		if bytes.Compare(key, upper) >= 0 {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	return lo, nil
-}
-
-func (c *PrimaryGraphCursor) visitAllInlineFast(
-	decoder *CompactPrimaryScanDecoder,
-	fast *CompactPrimaryScanFast,
-	fn func(key, value []byte) error,
-) ([]byte, PageRef, error) {
-	for {
-		var (
-			key []byte
-			ref PageRef
-			err error
-		)
-		if fast != nil {
-			key, ref, err = c.VisitCurrentLeafInlineUntilFast(decoder, fast, c.leaf.Len(), fn)
-		} else {
-			key, ref, err = c.visitCurrentLeafInlineUntil(decoder, c.leaf.Len(), fn)
-		}
-		if err != nil {
-			return nil, PageRef{}, err
-		}
-		if key != nil {
-			return key, ref, nil
-		}
-		c.drainedRows += uint64(c.leaf.Len())
-		if err := c.advanceLeaf(); err != nil {
-			c.Close()
-			return nil, PageRef{}, err
-		}
-		if c.done {
-			return nil, PageRef{}, nil
-		}
-	}
-}
-
-// DrainedRows is the number of rows in the leaves an unbounded
-// VisitInline/VisitInlineDecoded drain has finished. After a drain of a
-// cursor opened without bounds completes, it is every row the graph holds.
-func (c *PrimaryGraphCursor) DrainedRows() uint64 {
-	if c == nil {
-		return 0
-	}
-	return c.drainedRows
-}
-
-// visitCurrentLeafInlineUntil reconstructs one exact compact base span.
-func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
-	decoder *CompactPrimaryScanDecoder,
-	limit int,
-	fn func(key, value []byte) error,
-) (overflowKey []byte, overflow PageRef, err error) {
-	if limit < c.row || limit > c.leaf.Len() {
-		return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
-	}
-	if !c.keysOnly && c.accumulate == nil && decoder != nil && len(c.leaf.overflow) == 0 {
-		singleShape := c.leaf.shapeCount == 1
-		buf := c.spliceScratch
-		for c.row < limit {
-			buf = buf[:0]
-			var ok bool
-			var shape, ordinal int
-			if singleShape {
-				shape = 0
-				ordinal = c.row
-			} else {
-				shape = c.leaf.rowShape(c.row)
-				ordinal = c.sequentialShapeOrdinal(c.row, shape)
-			}
-			var keyEnd int
-			buf, keyEnd, ok = decoder.appendKeyAndValue(
-				buf, &c.leaf, c.leafBucket,
-				c.row, shape, ordinal,
-			)
-			if !ok {
-				c.spliceScratch = buf
-				return nil, PageRef{}, fmt.Errorf(
-					"%w: compact value bucket=%d row=%d shape=%d ordinal=%d",
-					ErrCommonPrimaryLeafCorrupt, c.leafBucket, c.row, shape, ordinal,
-				)
-			}
-			c.row++
-			if err := fn(buf[:keyEnd:keyEnd], buf[keyEnd:]); err != nil {
-				c.spliceScratch = buf
-				return nil, PageRef{}, err
-			}
-		}
-		c.spliceScratch = buf
-		return nil, PageRef{}, nil
-	}
-	for c.row < limit {
-		if c.keysOnly {
-			var ok bool
-			if c.spliceScratch, ok = c.appendCurrentKey(c.spliceScratch[:0], decoder); !ok {
-				return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
-			}
-			c.row++
-			if err := fn(c.spliceScratch, nil); err != nil {
-				return nil, PageRef{}, err
-			}
-			continue
-		}
-		if ref, overflow := c.leaf.OverflowRef(c.row); overflow {
-			var ok bool
-			if c.spliceScratch, ok = c.appendCurrentKey(c.spliceScratch[:0], decoder); !ok {
-				return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
-			}
-			c.row++
-			return c.spliceScratch, ref, nil
-		}
-		// Rows are reconstructed into the splice scratch, or appended to the
-		// caller's accumulation buffer so a batch reader keeps them without
-		// a second copy.
-		buf := c.spliceScratch[:0]
-		if c.accumulate != nil {
-			buf = *c.accumulate
-		}
-		start := len(buf)
-		var ok bool
-		if buf, ok = c.appendCurrentKey(buf, decoder); !ok {
-			return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
-		}
-		keyEnd := len(buf)
-		shape := c.leaf.rowShape(c.row)
-		ordinal := c.sequentialShapeOrdinal(c.row, shape)
-		if decoder == nil {
-			buf, ok = c.leaf.appendValueOrdinal(buf, c.row, shape, ordinal)
-		} else {
-			buf, ok = decoder.appendValue(
-				buf, &c.leaf, c.leafBucket,
-				c.row, shape, ordinal,
-			)
-		}
-		if !ok {
-			return nil, PageRef{}, fmt.Errorf(
-				"%w: compact value bucket=%d row=%d shape=%d ordinal=%d",
-				ErrCommonPrimaryLeafCorrupt, c.leafBucket, c.row, shape, ordinal,
-			)
-		}
-		if c.accumulate != nil {
-			*c.accumulate = buf
-		} else {
-			c.spliceScratch = buf
-		}
-		c.row++
-		if err := fn(buf[start:keyEnd:keyEnd], buf[keyEnd:]); err != nil {
-			return nil, PageRef{}, err
-		}
-	}
-	return nil, PageRef{}, nil
-}
-
-// AccumulateInto makes inline scan rows append to *dst instead of a
-// per-row scratch: each callback's key and value are the last bytes of
-// *dst, which the caller may truncate between rows. Nil restores the
-// per-row scratch.
-func (c *PrimaryGraphCursor) AccumulateInto(dst *[]byte) { c.accumulate = dst }
 
 // SkipLeaves moves the cursor n leaves on without reading any, and further if
 // the leaf there has no lower key of its own. It returns that leaf's lower key
@@ -1017,9 +371,7 @@ func (c *PrimaryGraphCursor) SkipLeaves(n int, dst []byte) ([]byte, bool, error)
 		var ok bool
 		if dst, ok = c.anchor.AppendFenceAt(dst[:0], c.rowRank); !ok {
 			c.Close()
-			return dst, false, fmt.Errorf(
-				"%w: primary cursor leaf fence", ErrGlobalTabletCatalogCorrupt,
-			)
+			return dst, false, fmt.Errorf("%w: primary cursor leaf fence", ErrGlobalTabletCatalogCorrupt)
 		}
 		if len(dst) != 0 {
 			return dst, true, nil
@@ -1042,10 +394,7 @@ func (c *PrimaryGraphCursor) advanceLeaf() error {
 		c.rowRank++
 		route, ok := c.anchor.RouteAt(c.rowRank, 0)
 		if !ok {
-			return fmt.Errorf(
-				"%w: primary cursor leaf successor",
-				ErrGlobalTabletCatalogCorrupt,
-			)
+			return fmt.Errorf("%w: primary cursor leaf successor", ErrGlobalTabletCatalogCorrupt)
 		}
 		return c.openLeaf(route, false)
 	}
@@ -1054,10 +403,7 @@ func (c *PrimaryGraphCursor) advanceLeaf() error {
 		c.anchorRank++
 		route, ok := c.tablet.AnchorAt(c.anchorRank)
 		if !ok {
-			return fmt.Errorf(
-				"%w: primary cursor anchor successor",
-				ErrGlobalTabletCatalogCorrupt,
-			)
+			return fmt.Errorf("%w: primary cursor anchor successor", ErrGlobalTabletCatalogCorrupt)
 		}
 		return c.openAnchor(route, nil, false)
 	}
@@ -1080,14 +426,9 @@ func (c *PrimaryGraphCursor) nextTablet() (PageRef, bool, error) {
 		if err != nil {
 			return PageRef{}, false, err
 		}
-		if view.Level() != entry.level ||
-			view.ChildLevel() != entry.childLevel ||
-			int(entry.ordinal) >= view.Count() {
+		if view.Level() != entry.level || view.ChildLevel() != entry.childLevel || int(entry.ordinal) >= view.Count() {
 			lease.Release()
-			return PageRef{}, false, fmt.Errorf(
-				"%w: primary cursor successor path",
-				ErrGlobalTabletCatalogCorrupt,
-			)
+			return PageRef{}, false, fmt.Errorf("%w: primary cursor successor path", ErrGlobalTabletCatalogCorrupt)
 		}
 		if int(entry.ordinal)+1 >= view.Count() {
 			lease.Release()
@@ -1095,21 +436,16 @@ func (c *PrimaryGraphCursor) nextTablet() (PageRef, bool, error) {
 		}
 		entry.ordinal++
 		route, routeOK := view.RouteAt(int(entry.ordinal))
-		nodeLevel := view.Level()
-		childLevel := view.ChildLevel()
+		nodeLevel, childLevel := view.Level(), view.ChildLevel()
 		lease.Release()
 		if !routeOK {
-			return PageRef{}, false, fmt.Errorf(
-				"%w: primary cursor successor route",
-				ErrGlobalTabletCatalogCorrupt,
-			)
+			return PageRef{}, false, fmt.Errorf("%w: primary cursor successor route", ErrGlobalTabletCatalogCorrupt)
 		}
 		c.depth = level + 1
 		if nodeLevel == GlobalTabletCatalogLeaf {
 			return route.Ref, true, nil
 		}
-		ref := route.Ref
-		expected := childLevel
+		ref, expected := route.Ref, childLevel
 		for {
 			childLease, child, childErr := c.admittedCatalog(ref)
 			if childErr != nil {
@@ -1117,25 +453,18 @@ func (c *PrimaryGraphCursor) nextTablet() (PageRef, bool, error) {
 			}
 			if child.Level() != expected || c.depth == len(c.path) {
 				childLease.Release()
-				return PageRef{}, false, fmt.Errorf(
-					"%w: primary cursor successor descent",
-					ErrGlobalTabletCatalogCorrupt,
-				)
+				return PageRef{}, false, fmt.Errorf("%w: primary cursor successor descent", ErrGlobalTabletCatalogCorrupt)
 			}
 			first, firstOK := child.RouteAt(0)
 			c.path[c.depth] = primaryGraphCatalogPathEntry{
-				ref: ref, level: child.Level(),
-				childLevel: child.ChildLevel(), ordinal: 0,
+				ref: ref, level: child.Level(), childLevel: child.ChildLevel(), ordinal: 0,
 			}
 			c.depth++
 			childNodeLevel := child.Level()
 			expected = child.ChildLevel()
 			childLease.Release()
 			if !firstOK {
-				return PageRef{}, false, fmt.Errorf(
-					"%w: primary cursor successor child",
-					ErrGlobalTabletCatalogCorrupt,
-				)
+				return PageRef{}, false, fmt.Errorf("%w: primary cursor successor child", ErrGlobalTabletCatalogCorrupt)
 			}
 			if childNodeLevel == GlobalTabletCatalogLeaf {
 				return first.Ref, true, nil
