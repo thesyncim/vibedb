@@ -23,6 +23,15 @@ type retiredIntervalNode struct {
 	right      int32
 }
 
+// Compile-time layout invariants for caller-supplied arena backing views.
+// Alignment follows uint64 (8 bytes on 64-bit targets, 4 bytes on 32-bit).
+var (
+	_ [24]byte                        = [unsafe.Sizeof(retiredIntervalNode{})]byte{}
+	_ [24]byte                        = [unsafe.Sizeof(FreeExtent{})]byte{}
+	_ [unsafe.Alignof(uint64(0))]byte = [unsafe.Alignof(retiredIntervalNode{})]byte{}
+	_ [unsafe.Alignof(uint64(0))]byte = [unsafe.Alignof(FreeExtent{})]byte{}
+)
+
 // MaxRetiredExtents needs 24 bits of node rank. Encoding rank+1 in 25 bits
 // leaves zero as nil and the upper seven bits for an AVL height (the maximum
 // possible configured tree is under 36 levels).
@@ -129,11 +138,16 @@ func fixedStorageRangesOverlap(
 	left []byte, leftBytes int,
 	right []byte, rightBytes int,
 ) bool {
-	if leftBytes <= 0 || rightBytes <= 0 {
+	if leftBytes <= 0 || rightBytes <= 0 ||
+		len(left) < leftBytes || len(right) < rightBytes {
 		return false
 	}
 	leftStart := uintptr(unsafe.Pointer(unsafe.SliceData(left)))
 	rightStart := uintptr(unsafe.Pointer(unsafe.SliceData(right)))
+	if uintptr(leftBytes) > ^uintptr(0)-leftStart ||
+		uintptr(rightBytes) > ^uintptr(0)-rightStart {
+		return false
+	}
 	leftEnd := leftStart + uintptr(leftBytes)
 	rightEnd := rightStart + uintptr(rightBytes)
 	return leftStart < rightEnd && rightStart < leftEnd

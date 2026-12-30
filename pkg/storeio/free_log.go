@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibecodec/storeframe"
 	"github.com/thesyncim/vibekit/freeext"
+	"github.com/thesyncim/vibekit/holepunch"
 )
 
 const (
@@ -214,4 +216,97 @@ func decodeFreeDelta(record []byte) (FreeDelta, bool) {
 		Length:            binary.LittleEndian.Uint64(record[16:24]),
 		RetiredGeneration: binary.LittleEndian.Uint64(record[24:32]),
 	}}, true
+}
+
+// FreeExtent is one page-aligned physical range retired by a copy-on-write
+// publication. RetiredGeneration is the last Store generation that may reach
+// it; reuse additionally waits for every read lease and protected recovery
+// root to advance beyond that generation.
+//
+// Coalescing two adjacent extents keeps the greater RetiredGeneration, never
+// the lesser: the merged range is reachable from every generation either input
+// was reachable from, so taking the minimum would advertise the older half for
+// reuse while a recovery root could still dereference the newer one.
+type FreeExtent = holepunch.Extent
+
+func validateFreeExtent(extent FreeExtent, pageSize uint32, fileEnd uint64) error {
+	quantum := uint64(pageSize)
+	layout, err := MutableStoreLayout(pageSize)
+	if err != nil {
+		return err
+	}
+	if extent.Length == 0 || extent.Offset < layout.DataStart ||
+		extent.Offset%quantum != 0 || extent.Length%quantum != 0 ||
+		extent.Offset > maxSuperblockFileOffset || extent.Length > fileEnd || extent.Offset > fileEnd-extent.Length ||
+		extent.RetiredGeneration == 0 {
+		return fmt.Errorf("%w: invalid free extent", ErrInvalidWrite)
+	}
+	return nil
+}
+
+// FreeExtentIndex is a caller-backed 64-way max-length hierarchy over an
+// offset-ordered FreeExtent slice providing exact lowest-offset first-fit
+// allocation with zero heap allocations.
+type FreeExtentIndex = freeext.FreeExtentIndex
+
+// FreeExtentIndexCapacity returns the number of uint64 elements required to
+// index extentCount extents.
+func FreeExtentIndexCapacity(extentCount int) int {
+	return freeext.FreeExtentIndexCapacity(extentCount)
+}
+
+const (
+	// MaterializationJournalSize preserves the fixed 4-KiB reserved slot size
+	// in the mutable file prefix so DataStart stays compatible with existing
+	// format-0 files after retirement of the in-place undo capsule writer.
+	MaterializationJournalSize = storeframe.MaterializationJournalSize
+)
+
+// MutableStoreFileLayout is the allocator-excluded prefix of a mutable Store
+// page file, shared with github.com/thesyncim/vibecodec/storeframe.
+type MutableStoreFileLayout = storeframe.MutableStoreFileLayout
+
+// MutableStoreLayout returns the authoritative fixed layout for a mutable
+// Store page file. No PageRef or free extent may start below DataStart.
+func MutableStoreLayout(pageSize uint32) (MutableStoreFileLayout, error) {
+	layout, err := storeframe.MutableStoreLayout(pageSize)
+	if err != nil {
+		return MutableStoreFileLayout{}, fmt.Errorf(
+			"%w: mutable Store page size=%d", ErrInvalidWrite, pageSize,
+		)
+	}
+	return layout, nil
+}
+
+const maxIntValue = int(^uint(0) >> 1)
+
+// checkedSizeAdd adds two non-negative byte counts without wrapping and keeps
+// the result within limit.
+func checkedSizeAdd(total, addition, limit uint64) (uint64, bool) {
+	if total > limit || addition > limit-total {
+		return 0, false
+	}
+	return total + addition, true
+}
+
+// checkedSizeMul multiplies two non-negative byte counts without wrapping and
+// keeps the result within limit.
+func checkedSizeMul(count, width, limit uint64) (uint64, bool) {
+	if count != 0 && width > limit/count {
+		return 0, false
+	}
+	return count * width, true
+}
+
+// checkedSizeInt admits a byte count only when both the serialized format and
+// the current architecture can represent it.
+func checkedSizeInt(size, formatLimit uint64) (int, bool) {
+	limit := formatLimit
+	if intLimit := uint64(maxIntValue); intLimit < limit {
+		limit = intLimit
+	}
+	if size > limit {
+		return 0, false
+	}
+	return int(size), true
 }
