@@ -52,7 +52,9 @@ const (
 	// OID: unsigned 32-bit identifier; accepts [-2147483648, 4294967295] with
 	// negative int32 wrapping modulo 2^32 per PostgreSQL oidin.
 	typedOID
-	// DOUBLE PRECISION, REAL and FLOAT: stored as float8out spells the value.
+	// REAL / FLOAT4: stored as float4out spells the value.
+	typedFloat4
+	// DOUBLE PRECISION and FLOAT / FLOAT8: stored as float8out spells the value.
 	typedFloat8
 	// NAME: internal PostgreSQL identifier type truncated to 63 bytes.
 	typedName
@@ -77,6 +79,7 @@ var typedColumnLabels = [...]string{
 	typedInt4:        "integer",
 	typedInt8:        "bigint",
 	typedOID:         "oid",
+	typedFloat4:      "real",
 	typedFloat8:      "double precision",
 	typedName:        "name",
 }
@@ -112,6 +115,8 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 			return typedUUID, 0
 		case eqFoldASCII(sqlType, "NAME"):
 			return typedName, 0
+		case eqFoldASCII(sqlType, "REAL"):
+			return typedFloat4, 0
 		}
 	case 5:
 		if eqFoldASCII(sqlType, "BYTEA") {
@@ -123,6 +128,10 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 			return typedTimeTZ, 0
 		case eqFoldASCII(sqlType, "BIGINT"):
 			return typedInt8, 0
+		case eqFoldASCII(sqlType, "FLOAT4"):
+			return typedFloat4, 0
+		case eqFoldASCII(sqlType, "FLOAT8"):
+			return typedFloat8, 0
 		}
 	case 7:
 		if eqFoldASCII(sqlType, "INTEGER") {
@@ -585,7 +594,7 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			switch col.kind {
 			case typedBool:
 				out, changed, err = col.assignBool(&val, textScratch[:0])
-			case typedFloat8:
+			case typedFloat4, typedFloat8:
 				out, changed, err = col.assignFloat(val.Src, &val, textScratch[:0], outScratch[:0])
 			case typedInt2, typedInt4, typedInt8:
 				out, changed, err = col.assignInteger(val.Src, &val, textScratch[:0], outScratch[:0])
@@ -817,12 +826,19 @@ func (col *typedColumn) assignInteger(src []byte, val *vibejson.RawValue, textBu
 	return nil, false, col.assignmentMismatch(src)
 }
 
-// assignFloat is PostgreSQL's assignment of a number or text to a float8
-// column. A number already spelled as float8out spells it is stored as written.
-// NaN and the infinities have no JSON spelling; the schema check refuses them.
+// assignFloat is PostgreSQL's assignment of a number or text to a float4 or
+// float8 column. A float8 number already spelled as float8out spells it is
+// stored as written; float4 always parses and formats at 32-bit precision so
+// rounding and overflow/underflow checks run. NaN and the infinities have no
+// JSON spelling; the schema check refuses them.
 func (col *typedColumn) assignFloat(src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
 	if len(src) == 0 || src[0] != '"' && src[0] != '-' && (src[0] < '0' || src[0] > '9') {
 		return nil, false, col.assignmentMismatch(src)
+	}
+	isFloat4 := col.kind == typedFloat4
+	bits := 64
+	if isFloat4 {
+		bits = 32
 	}
 	text, isText := src, src[0] == '"'
 	if isText {
@@ -831,18 +847,22 @@ func (col *typedColumn) assignFloat(src []byte, val *vibejson.RawValue, textBuf,
 			return nil, false, err
 		}
 		text = bytes.TrimSpace(decoded)
-	} else if pginput.IsPlainFloat8(src) {
+	} else if !isFloat4 && pginput.IsPlainFloat8(src) {
 		return nil, false, nil
 	}
-	v, ok := fastconv.ParseFloat64Fast(text)
+	var v float64
+	var ok bool
+	if !isFloat4 {
+		v, ok = fastconv.ParseFloat64Fast(text)
+	}
 	if !ok {
 		var err error
-		if v, err = strconv.ParseFloat(byteview.String(text), 64); errors.Is(err, strconv.ErrRange) || v == 0 && err == nil && bytes.ContainsAny(text, "123456789") {
+		if v, err = strconv.ParseFloat(byteview.String(text), bits); errors.Is(err, strconv.ErrRange) || v == 0 && err == nil && bytes.ContainsAny(text, "123456789") {
 			return nil, false, col.floatRangeError()
 		}
 	}
 	if isText && !ok {
-		if valid, err := pginput.Float(byteview.String(text), 64, nil); err != nil || !valid {
+		if valid, err := pginput.Float(byteview.String(text), bits, nil); err != nil || !valid {
 			return nil, false, col.syntaxError()
 		}
 	}
@@ -852,7 +872,11 @@ func (col *typedColumn) assignFloat(src []byte, val *vibejson.RawValue, textBuf,
 	if v == 0 {
 		v = 0 // not -0
 	}
-	dst = pginput.AppendFloat8(dst, v)
+	if isFloat4 {
+		dst = pginput.AppendFloat4(dst, float32(v))
+	} else {
+		dst = pginput.AppendFloat8(dst, v)
+	}
 	return dst, isText || !bytes.Equal(dst, src), nil
 }
 

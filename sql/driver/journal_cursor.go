@@ -22,20 +22,19 @@ var ErrColumnarImageChanged = errors.Join(storeio.ErrJournalGap, errors.New("col
 // JournalCursor tracks one snapshot producer. Close it to release the
 // columnar redo path. Do not copy a live cursor.
 type JournalCursor struct {
-	db       *database
-	epoch    *catalogLayoutEpoch
-	revision uint64
-
-	members            []journalMember
-	pending            int
-	next               storeio.RecoveryPosition
-	order              []*durable.Table
-	marker, nextMarker storeio.MarkerPosition
-	delta              storeio.ImageDelta
+	db                 *database
+	epoch              *catalogLayoutEpoch
 	spool              *storeio.ImageSpool
 	overflow           JournalOverflowWriter
-	emptyCut           bool
+	members            []journalMember
+	order              []*durable.Table
 	stage              journalStage
+	delta              storeio.ImageDelta
+	next               storeio.RecoveryPosition
+	marker, nextMarker storeio.MarkerPosition
+	revision           uint64
+	pending            int
+	emptyCut           bool
 	pinned             bool
 }
 

@@ -49,12 +49,12 @@ const (
 )
 
 type simpleMultiPKPart struct {
-	kind    simpleMultiPKValKind
 	docOff  int // byte offset in docArena for raw JSON number or unescaped string
 	docLen  int
-	fromStr bool // when true, bytes live in strArena/src slice stored via rawOff/rawLen
 	rawOff  int
 	rawLen  int
+	kind    simpleMultiPKValKind
+	fromStr bool // when true, bytes live in strArena/src slice stored via rawOff/rawLen
 	boolVal bool
 }
 
@@ -263,8 +263,7 @@ func classifySimpleMultiCol(sqlType string) (kind simpleMultiColKind, bits int, 
 	if eqFoldASCII(trimmed, "tsvector") {
 		return smColTSVector, 0, textLimit
 	}
-	if eqFoldASCII(trimmed, "real") || eqFoldASCII(trimmed, "float") || eqFoldASCII(trimmed, "float4") ||
-		eqFoldASCII(trimmed, "float8") || eqFoldASCII(trimmed, "double precision") {
+	if eqFoldASCII(trimmed, "float") || eqFoldASCII(trimmed, "float8") || eqFoldASCII(trimmed, "double precision") {
 		return smColFloat, 0, textLimit
 	}
 	tk, limit := classifyTypedSQLType(trimmed)
@@ -365,6 +364,9 @@ func (sc *simpleMultiInsertScratch) compileColumns(
 			return false
 		}
 		matched[si] = true
+		if tk, _ := classifyTypedSQLType(f.SQLType); tk == typedFloat4 {
+			return false
+		}
 		kind, bits, limit := classifySimpleMultiCol(f.SQLType)
 		sc.colName[si] = colName
 		sc.colKind[si] = kind
