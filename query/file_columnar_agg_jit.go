@@ -88,35 +88,59 @@ func getVCSBStrView16(op exprjit.StrView16Op, filterIndices bool) *exprjit.Compi
 	return cp
 }
 
-func (p *plan) matchVCSBAggSinks() (hasVal, hasMinMax, hasCountStar bool, valNumPath int, ok bool) {
+func (p *plan) matchColumnarAggSinks() (hasVal, hasMinMax, hasSumOrAvg, hasCountStar bool, valNumPath int, ok bool) {
 	valNumPath = -1
-	if p == nil || p.where == nil || len(p.columns) == 0 {
-		return false, false, false, -1, false
+	if p == nil || len(p.columns) == 0 {
+		return false, false, false, false, -1, false
 	}
 	for _, pc := range p.columns {
 		switch pc.agg {
 		case aggCount:
 			if pc.value >= 0 {
-				return false, false, false, -1, false
+				return false, false, false, false, -1, false
 			}
 			hasCountStar = true
 		case aggSum, aggAvg, aggMin, aggMax:
 			if pc.num < 0 || pc.num >= len(p.numPaths) {
-				return false, false, false, -1, false
+				return false, false, false, false, -1, false
 			}
 			if !hasVal {
 				hasVal, valNumPath = true, pc.num
 			} else if valNumPath != pc.num {
-				return false, false, false, -1, false
+				return false, false, false, false, -1, false
 			}
 			if pc.agg == aggMin || pc.agg == aggMax {
 				hasMinMax = true
 			}
+			if pc.agg == aggSum || pc.agg == aggAvg {
+				hasSumOrAvg = true
+			}
 		default:
-			return false, false, false, -1, false
+			return false, false, false, false, -1, false
 		}
 	}
-	return hasVal, hasMinMax, hasCountStar, valNumPath, true
+	return hasVal, hasMinMax, hasSumOrAvg, hasCountStar, valNumPath, true
+}
+
+func (p *plan) matchVCSBAggSinks() (hasVal, hasMinMax, hasCountStar bool, valNumPath int, ok bool) {
+	if p == nil || p.where == nil {
+		return false, false, false, -1, false
+	}
+	hasVal, hasMinMax, _, hasCountStar, valNumPath, ok = p.matchColumnarAggSinks()
+	return hasVal, hasMinMax, hasCountStar, valNumPath, ok
+}
+
+func columnarAggJITSink(valType columnbatch.ColType, hasMinMax bool) exprjit.SinkKind {
+	switch {
+	case valType == columnbatch.TypeFloat64 && hasMinMax:
+		return exprjit.SinkMinMaxSumCountF64
+	case valType == columnbatch.TypeFloat64:
+		return exprjit.SinkSumF64
+	case hasMinMax:
+		return exprjit.SinkMinMaxSumCount
+	default:
+		return exprjit.SinkSumI64
+	}
 }
 
 func collectVCSBWhereSlots(w *compiledPredicate, valToBatch []int, slots []int, n *int) bool {
@@ -161,6 +185,12 @@ func collectVCSBWhereSlots(w *compiledPredicate, valToBatch []int, slots []int, 
 	return false
 }
 
+type compressedColMeta struct {
+	forBase [4]int64
+	forBW   [4]uint8
+	isALP   [4]bool
+}
+
 type vcsbExprBuilder struct {
 	valToBatch []int
 	slots      []int
@@ -168,6 +198,7 @@ type vcsbExprBuilder struct {
 	nodes      []exprjit.Node
 	colNodeIdx [4]int32
 	in         *exprjit.EvalInput
+	comp       *compressedColMeta
 	nI64P      int
 	nF64P      int
 	nCols      int
@@ -200,6 +231,28 @@ func (b *vcsbExprBuilder) isNullOp(vp int, negated bool) (int32, bool) {
 	return b.push(exprjit.Unary(op, cn))
 }
 
+func (b *vcsbExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, bool) {
+	if b.comp == nil {
+		node := exprjit.ColRef(uint8(idx))
+		if t == columnbatch.TypeFloat64 {
+			node = exprjit.F64ColRef(uint8(idx))
+		}
+		return b.push(node)
+	}
+	if b.comp.isALP[idx] {
+		return b.push(exprjit.ColRefALP(uint8(idx), uint64(b.comp.forBW[idx]), b.comp.forBase[idx]))
+	}
+	ni, ok := b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
+	if ok && b.comp.forBase[idx] != 0 {
+		pn, okP := b.paramVal(false, b.comp.forBase[idx], 0)
+		if !okP {
+			return -1, false
+		}
+		ni, ok = b.push(exprjit.Binary(exprjit.OpAdd, ni, pn))
+	}
+	return ni, ok
+}
+
 func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
 	if vp < 0 || vp >= len(b.valToBatch) {
 		return -1, 0, false
@@ -215,11 +268,7 @@ func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
 	if b.colNodeIdx[idx] >= 0 {
 		return b.colNodeIdx[idx], t, true
 	}
-	node := exprjit.ColRef(uint8(idx))
-	if t == columnbatch.TypeFloat64 {
-		node = exprjit.F64ColRef(uint8(idx))
-	}
-	ni, ok := b.push(node)
+	ni, ok := b.emitColRef(idx, t)
 	if !ok {
 		return -1, 0, false
 	}
@@ -463,26 +512,13 @@ func (p *plan) evalVCSBFilterAgg(
 		valType = s.types[valIdx]
 		vn := b.colNodeIdx[valIdx]
 		if vn < 0 {
-			node := exprjit.ColRef(uint8(valIdx))
-			if valType == columnbatch.TypeFloat64 {
-				node = exprjit.F64ColRef(uint8(valIdx))
-			}
 			var okV bool
-			if vn, okV = b.push(node); !okV {
+			if vn, okV = b.emitColRef(valIdx, valType); !okV {
 				return exprjit.EvalResult{}, false
 			}
 		}
 		valueNode = int(vn)
-		switch {
-		case valType == columnbatch.TypeFloat64 && hasMinMax:
-			sink = exprjit.SinkMinMaxSumCountF64
-		case valType == columnbatch.TypeFloat64:
-			sink = exprjit.SinkSumF64
-		case hasMinMax:
-			sink = exprjit.SinkMinMaxSumCount
-		default:
-			sink = exprjit.SinkSumI64
-		}
+		sink = columnarAggJITSink(valType, hasMinMax)
 	}
 	prog := exprjit.Program{Nodes: b.nodes, NumCols: nCols, FilterNode: int(filtNode), ValueNode: valueNode, Sink: sink, FloatMode: exprjit.FloatStrict}
 	s.res = exprjit.EvalResult{}

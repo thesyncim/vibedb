@@ -157,13 +157,13 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	if !isCountStarOnly {
 		if spec, ok := p.matchCompressedStripeAgg(sc, projCols); ok {
 			cs, scanErr := scanWideBlocksForAggJIT(snaps, workers, preds, cScs,
-				func(wIdx int, blockRows int, stripe []byte) error {
+				func(wIdx int, blockRows int, stripe []byte, jitSc *compressedStripeJITScratch) error {
 					ww := &ws[wIdx]
 					if err := e.Workspace.cancel.err(); err != nil {
 						return err
 					}
 					if ww.jitMissStreak < 2 {
-						if matched, ok := tryEvalCompressedStripeAggJIT(&spec, stripe, blockRows, ww); ok {
+						if matched, ok := tryEvalCompressedStripeAggJIT(&spec, stripe, blockRows, ww, jitSc); ok {
 							ww.jitMissStreak = 0
 							ww.rowsMatched += matched
 							return nil
