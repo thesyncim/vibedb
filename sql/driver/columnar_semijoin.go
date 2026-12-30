@@ -189,8 +189,18 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 	if !foundSub {
 		return m, false
 	}
-	if factTbl.columnarCols[m.factJoinCol].Type != columnbatch.TypeInt64 ||
-		m.dimTable.columnarCols[m.dimJoinCol].Type != columnbatch.TypeInt64 {
+	ft := factTbl.columnarCols[m.factJoinCol].Type
+	dt := m.dimTable.columnarCols[m.dimJoinCol].Type
+	if ft != dt {
+		return m, false
+	}
+	switch ft {
+	case columnbatch.TypeInt64, columnbatch.TypeBytes:
+	case columnbatch.TypeDecimal:
+		if factTbl.columnarCols[m.factJoinCol].Scale != 0 || m.dimTable.columnarCols[m.dimJoinCol].Scale != 0 {
+			return m, false
+		}
+	default:
 		return m, false
 	}
 	return m, true
@@ -258,6 +268,48 @@ func (s *stmt) buildColumnarOutputs(sel *sqlast.SelectStmt, tbls [2]*table, grou
 	return outputs, true
 }
 
+func buildColumnarOrders(sel *sqlast.SelectStmt, tbls [2]*table, outputs []query.CompressedJoinOutput, headers []string) ([]query.CompressedJoinOrder, bool) {
+	var orders []query.CompressedJoinOrder
+	for i := range sel.OrderBy {
+		ot := &sel.OrderBy[i]
+		if ot.Nulls != 0 || ot.Scalar != nil {
+			return nil, false
+		}
+		outIdx := -1
+		if ot.Output > 0 {
+			if ot.Output <= len(outputs) {
+				outIdx = ot.Output - 1
+			}
+		} else if ot.Path != nil && len(ot.Path.Segments) == 1 && !ot.Path.Segments[0].IsIndex {
+			if ot.Path.Source == 0 || ot.Path.Source == 1 {
+				ci, cok := tbls[ot.Path.Source].resolveTopLevelColumnIndex(ot.Path)
+				if cok {
+					for oi := range outputs {
+						if outputs[oi].Kind == query.JoinOutputGroupKey && outputs[oi].Side == uint8(ot.Path.Source) && outputs[oi].Col == ci {
+							outIdx = oi
+							break
+						}
+					}
+				}
+			}
+			if outIdx < 0 {
+				name := ot.Path.Segments[0].Key
+				for oi := range headers {
+					if headers[oi] == name {
+						outIdx = oi
+						break
+					}
+				}
+			}
+		}
+		if outIdx < 0 {
+			return nil, false
+		}
+		orders = append(orders, query.CompressedJoinOrder{OutCol: outIdx, Desc: ot.Desc})
+	}
+	return orders, true
+}
+
 // tryExecColumnarSemiJoinLocked intercepts single-table USING columnar SELECTs
 // whose WHERE contains one EXISTS, NOT EXISTS, or IN (SELECT ...) int64
 // semi/anti-join against another USING columnar table, executing directly via
@@ -315,7 +367,8 @@ func (s *stmt) tryExecColumnarSemiJoinLocked(ctx context.Context, args []any) (*
 		}
 		offset = int(v)
 	}
-	if len(sel.OrderBy) > 0 {
+	orders, ordersOK := buildColumnarOrders(sel, tbls, outputs, s.query.Columns())
+	if !ordersOK {
 		return nil, false, nil
 	}
 
@@ -356,6 +409,7 @@ func (s *stmt) tryExecColumnarSemiJoinLocked(ctx context.Context, args []any) (*
 		GroupSide: groupSide,
 		GroupCol:  groupCol,
 		Outputs:   outputs,
+		Order:     orders,
 		HasLimit:  hasLimit,
 		Limit:     limit,
 		Offset:    offset,

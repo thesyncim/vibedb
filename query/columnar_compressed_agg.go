@@ -101,7 +101,7 @@ func decodeWideOrSparse(
 	fullColsDecoded *uint64,
 	fn func(b *columnbatch.Batch, sel16 []uint16) error,
 ) ([]uint16, error) {
-	if hasSel && len(sel) <= sparseDecodeThreshold && where == nil {
+	if hasSel && shouldSparseDecode(totalRows, len(sel)) && where == nil {
 		if err := vs.DecodeSelectedRowsInto(dst, sel, projCols, opScratch); err != nil {
 			return sel16Buf, err
 		}
@@ -190,14 +190,30 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 						return err
 					}
 					vs := &ww.cSc.verified
-					if matched, ok, jerr := tryEvalCompressedStripeAggJIT(&spec, vs, blockRows, ww, jitSc); jerr != nil {
-						return jerr
-					} else if ok {
-						ww.jitHits++
-						ww.rowsMatched += matched
-						return nil
+					strat := chooseScalarAggStrategy(vs, spec.physCols[:spec.nCols], blockRows, p.where != nil, spec.hasSumOrAvg, true)
+					if strat == aggStrategyDirect && !hasUnhandled {
+						if p.where == nil {
+							okDirect, derr := p.tryEvalCompressedDirectScalarAgg(sc, vs, blockRows, projCols, nil, false, ww)
+							if derr != nil {
+								return derr
+							}
+							if okDirect {
+								ww.rowsMatched += uint64(blockRows)
+								return nil
+							}
+						}
+					} else if strat == aggStrategyJIT {
+						if matched, ok, jerr := tryEvalCompressedStripeAggJIT(&spec, vs, blockRows, ww, jitSc); jerr != nil {
+							return jerr
+						} else if ok {
+							ww.jitHits++
+							ww.rowsMatched += matched
+							return nil
+						}
+						ww.jitDeclines++
+					} else {
+						ww.jitDeclines++
 					}
-					ww.jitDeclines++
 					sel, hasSel, residual, matched, merr := evalStripePreds(vs, blockRows, preds, &ww.cSc)
 					if merr != nil || (hasSel && len(sel) == 0) {
 						return merr
@@ -257,14 +273,35 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 						return err
 					}
 					vs := &ww.cSc.verified
-					if matched, ok, jerr := tryEvalCompressedStripeMultiAggJIT(&mspec, vs, blockRows, ww, mSc); jerr != nil {
-						return jerr
-					} else if ok {
-						ww.jitHits++
-						ww.rowsMatched += matched
-						return nil
+					hasSumOrAvg := false
+					for ti := range mspec.nTargets {
+						if mspec.targetSumAvg[ti] {
+							hasSumOrAvg = true
+							break
+						}
 					}
-					ww.jitDeclines++
+					strat := chooseScalarAggStrategy(vs, mspec.physCols[:mspec.nCols], blockRows, p.where != nil, hasSumOrAvg, true)
+					if strat == aggStrategyDirect && !hasUnhandled && p.where == nil {
+						okDirect, derr := p.tryEvalCompressedDirectScalarAgg(sc, vs, blockRows, projCols, nil, false, ww)
+						if derr != nil {
+							return derr
+						}
+						if okDirect {
+							ww.rowsMatched += uint64(blockRows)
+							return nil
+						}
+					} else if strat == aggStrategyJIT {
+						if matched, ok, jerr := tryEvalCompressedStripeMultiAggJIT(&mspec, vs, blockRows, ww, mSc); jerr != nil {
+							return jerr
+						} else if ok {
+							ww.jitHits++
+							ww.rowsMatched += matched
+							return nil
+						}
+						ww.jitDeclines++
+					} else {
+						ww.jitDeclines++
+					}
 					sel, hasSel, residual, matched, merr := evalStripePreds(vs, blockRows, preds, &ww.cSc)
 					if merr != nil || (hasSel && len(sel) == 0) {
 						return merr
@@ -655,7 +692,7 @@ func (p *plan) runMultiColumnarProjection(
 				}
 				return p.appendColumnarBatch(r, b, sc, where, sel16, limit)
 			}
-			if hasSel && len(sel) <= sparseDecodeThreshold && where == nil && limit >= 0 && r.RowCount+len(sel) > limit {
+			if hasSel && shouldSparseDecode(v.Rows(), len(sel)) && where == nil && limit >= 0 && r.RowCount+len(sel) > limit {
 				if derr := vs.DecodeSelectedRowsInto(dst, sel[:limit-r.RowCount], projCols, &cScs[0].opScratch); derr != nil {
 					return derr
 				}

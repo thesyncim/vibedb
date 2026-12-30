@@ -740,7 +740,7 @@ func (j *compressedJoin) translateFactJoinCodes(
 ) (touched []uint32, sparse bool, dc int, ok bool, err error) {
 	dc = w.probeDict.DictCount()
 	w.probeCodeFreq = resize(w.probeCodeFreq, dc)
-	if hasSel && len(sel) < dc/2 {
+	if hasSel && shouldSparseDictTranslate(len(sel), dc) {
 		if w.probeCodeFreqDirtyLen > 0 {
 			n := min(cap(w.probeCodeFreq), w.probeCodeFreqDirtyLen)
 			clear(w.probeCodeFreq[:n])
@@ -1013,9 +1013,26 @@ func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch
 		w.freqFastPath++
 		return nil
 	}
+	return j.finishWeightedRows(sc, vs, mRows, mWeights)
+}
 
+func (j *compressedJoin) finishWeightedRows(
+	sc *CompressedExecScratch,
+	vs *columnbatch.VerifiedStripe,
+	mRows []uint32,
+	mWeights []uint64,
+) error {
+	w := &sc.join
 	outputs := j.spec.Outputs
 	nOut := len(outputs)
+	grouped := j.spec.Grouped
+	gCol := -1
+	if grouped {
+		gCol = j.spec.GroupCol
+		if j.spec.GroupSide == 1 {
+			gCol = j.spec.FactCol
+		}
+	}
 
 	var (
 		gView    columnbatch.DictLikeView
@@ -1024,6 +1041,7 @@ func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch
 		gHasNull bool
 		nullSlot uint32
 		numSlots = 1
+		err      error
 	)
 	if grouped {
 		var gOK bool
@@ -1081,6 +1099,183 @@ func (j *compressedJoin) probeFreqWeighted(worker int, rows int, vs *columnbatch
 	}
 	w.freqFastPath++
 	return nil
+}
+
+func (j *compressedJoin) translateFactSemiAntiCodes(
+	vs *columnbatch.VerifiedStripe,
+	sc *CompressedExecScratch,
+	w *joinExecScratch,
+	freq *joinFreqTable,
+	sel []uint32,
+	hasSel bool,
+) (touched []uint32, sparse bool, ok bool, err error) {
+	dc := w.probeDict.DictCount()
+	w.probeCodePresent = resize(w.probeCodePresent, dc)
+	if freq.keyCount() == 0 {
+		if w.probeCodePresentDirtyLen > 0 {
+			n := min(cap(w.probeCodePresent), w.probeCodePresentDirtyLen)
+			clear(w.probeCodePresent[:n])
+			w.probeCodePresentDirtyLen = 0
+		}
+		return nil, false, true, nil
+	}
+	if hasSel && shouldSparseDictTranslate(len(sel), dc) {
+		if w.probeCodePresentDirtyLen > 0 {
+			n := min(cap(w.probeCodePresent), w.probeCodePresentDirtyLen)
+			clear(w.probeCodePresent[:n])
+			w.probeCodePresentDirtyLen = 0
+		}
+		touched, ok, err = vs.CollectTouchedDictCodes(j.spec.FactCol, sel, w.wTouchedJoinCodes, &sc.opScratch)
+		w.wTouchedJoinCodes = touched
+		if err != nil || !ok {
+			return touched, false, ok, err
+		}
+		if freq.colType == columnbatch.TypeBytes {
+			for _, u := range touched {
+				if freq.lookupBytes(w.probeDict.BytesAt(u), w.probeDict.HashAt(u)) > 0 {
+					w.probeCodePresent[u] = 1
+				}
+			}
+		} else {
+			for _, u := range touched {
+				if freq.lookupI64(w.probeDict.Int64At(u), w.probeDict.HashAt(u)) > 0 {
+					w.probeCodePresent[u] = 1
+				}
+			}
+		}
+		w.dictEntriesEval += uint64(len(touched))
+		return touched, true, true, nil
+	}
+	if freq.colType == columnbatch.TypeBytes {
+		for d := range dc {
+			u := uint32(d)
+			if freq.lookupBytes(w.probeDict.BytesAt(u), w.probeDict.HashAt(u)) > 0 {
+				w.probeCodePresent[d] = 1
+			} else {
+				w.probeCodePresent[d] = 0
+			}
+		}
+	} else {
+		for d := range dc {
+			u := uint32(d)
+			if freq.lookupI64(w.probeDict.Int64At(u), w.probeDict.HashAt(u)) > 0 {
+				w.probeCodePresent[d] = 1
+			} else {
+				w.probeCodePresent[d] = 0
+			}
+		}
+	}
+	if dc > w.probeCodePresentDirtyLen {
+		w.probeCodePresentDirtyLen = dc
+	}
+	w.dictEntriesEval += uint64(dc)
+	return nil, false, true, nil
+}
+
+func (j *compressedJoin) probeFreqSemiAnti(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	if err := j.cancel.err(); err != nil {
+		return err
+	}
+	if len(residual) > 0 {
+		return errColumnarNeedFallback
+	}
+	if rows == 0 || (hasSel && len(sel) == 0) {
+		return nil
+	}
+	sc := j.workers[worker]
+	w := &sc.join
+	freq := &j.coord.freq
+	isAnti := j.spec.JoinMode == columnbatch.JoinAnti
+	if freq.keyCount() == 0 && !isAnti {
+		w.freqFastPath++
+		return nil
+	}
+	ok, err := vs.OpenDictLikeView(j.spec.FactCol, &w.probeDict, &sc.opScratch)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errColumnarNeedFallback
+	}
+	if w.probeDict.DictCount() == 0 {
+		// All-null column: emit zero rows for SEMI, all selected rows for ANTI.
+		if !isAnti {
+			w.freqFastPath++
+			return nil
+		}
+		var emptyPresent [0]uint8
+		mRows, _, mOK, merr := vs.ExtractFactSemiAntiRowsInto(j.spec.FactCol, sel, hasSel, emptyPresent[:], true, w.wMatchedRows, &sc.opScratch)
+		w.wMatchedRows = mRows
+		if merr != nil {
+			return merr
+		}
+		if !mOK {
+			return errColumnarNeedFallback
+		}
+		if len(mRows) == 0 {
+			w.freqFastPath++
+			return nil
+		}
+		if !j.spec.Grouped && j.countOnly {
+			for k := range w.single {
+				next, okAdd := checkedAddInt64(w.single[k].count, int64(len(mRows)))
+				if !okAdd {
+					return errColumnarNeedFallback
+				}
+				w.single[k].count = next
+			}
+			w.freqFastPath++
+			return nil
+		}
+		w.wMatchedWeights = resize(w.wMatchedWeights, len(mRows))
+		for i := range w.wMatchedWeights {
+			w.wMatchedWeights[i] = 1
+		}
+		return j.finishWeightedRows(sc, vs, mRows, w.wMatchedWeights)
+	}
+	if freq.keyCount() > 0 && (w.probeDict.ColType != freq.colType || w.probeDict.Scale != freq.scale) {
+		return errColumnarNeedFallback
+	}
+	touchedJoin, sparseJoin, tOK, terr := j.translateFactSemiAntiCodes(vs, sc, w, freq, sel, hasSel)
+	if terr != nil {
+		return terr
+	}
+	if !tOK {
+		return errColumnarNeedFallback
+	}
+	mRows, _, mOK, merr := vs.ExtractFactSemiAntiRowsInto(j.spec.FactCol, sel, hasSel, w.probeCodePresent, isAnti, w.wMatchedRows, &sc.opScratch)
+	if sparseJoin {
+		for _, c := range touchedJoin {
+			w.probeCodePresent[c] = 0
+		}
+	}
+	w.wMatchedRows = mRows
+	if merr != nil {
+		return merr
+	}
+	if !mOK {
+		return errColumnarNeedFallback
+	}
+	if len(mRows) == 0 {
+		w.freqFastPath++
+		return nil
+	}
+	if !j.spec.Grouped && j.countOnly {
+		for k := range w.single {
+			next, okAdd := checkedAddInt64(w.single[k].count, int64(len(mRows)))
+			if !okAdd {
+				return errColumnarNeedFallback
+			}
+			w.single[k].count = next
+		}
+		w.freqFastPath++
+		return nil
+	}
+	w.wMatchedWeights = resize(w.wMatchedWeights, len(mRows))
+	for i := range w.wMatchedWeights {
+		w.wMatchedWeights[i] = 1
+	}
+	return j.finishWeightedRows(sc, vs, mRows, w.wMatchedWeights)
 }
 
 func (j *compressedJoin) accumulateWeightedMeasures(

@@ -1468,3 +1468,515 @@ func BenchmarkWeightedFusedJoin(b *testing.B) {
 		}
 	}
 }
+
+func makeDoDAndALPSnap(t testing.TB, name string, rows int, includeNaN bool) (*durable.Snapshot, []int64, []float64, func()) {
+	t.Helper()
+	spec := []columnbatch.ColSpec{
+		{Name: "ts", Type: columnbatch.TypeInt64},
+		{Name: "lat", Type: columnbatch.TypeFloat64},
+		{Name: "grp", Type: columnbatch.TypeBytes},
+	}
+	path := filepath.Join(t.TempDir(), name+".vjc")
+	tbl, f := openExecTestTable(t, path, spec)
+	var wb columnbatch.WideBatch
+	wb.ResetSchema(spec...)
+	nw := columnbatch.NullWords(rows)
+	for ci := range spec {
+		wb.Cols[ci].Nulls = make([]uint64, nw)
+		wb.Cols[ci].Rows = rows
+	}
+	tsVals := make([]int64, rows)
+	latVals := make([]float64, rows)
+	wb.Cols[0].I64 = tsVals
+	wb.Cols[1].F64 = latVals
+	wb.Cols[2].Refs = make([]uint64, rows)
+	wb.Rows = rows
+	rks := make([][]byte, rows)
+	grps := []string{"a", "b", "c", "d"}
+	for r := range rows {
+		rk := make([]byte, 8)
+		binary.BigEndian.PutUint64(rk, uint64(r+1))
+		rks[r] = rk
+		// Periodic large jump forces EncDoD over DeltaFOR.
+		tsVals[r] = int64(1_700_000_000) + int64(r)*1000 + int64(r/64)*1_000_000
+		if includeNaN && r == 17 {
+			latVals[r] = math.NaN()
+		} else {
+			latVals[r] = float64(1000 + (r*73)%400)
+		}
+		g := grps[r%len(grps)]
+		off := len(wb.Cols[2].Arena)
+		wb.Cols[2].Arena = append(wb.Cols[2].Arena, g...)
+		wb.Cols[2].Refs[r] = columnbatch.PackRef(off, len(g))
+	}
+	if err := tbl.PutColumnarWideBatch(rks, &wb, nil, nil); err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		t.Fatalf("put %s: %v", name, err)
+	}
+	snap := new(durable.Snapshot)
+	if err := tbl.SnapshotInto(snap); err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		t.Fatalf("snapshot %s: %v", name, err)
+	}
+	return snap, tsVals, latVals, func() {
+		snap.Close()
+		_ = tbl.Close()
+		_ = f.Close()
+	}
+}
+
+func TestWave4NullNotInAndNeFilters(t *testing.T) {
+	sales, _ := makePipelineSalesData(512, false)
+	snap, closeSnap := makePipelineSalesSnap(t, "w4_filters", sales)
+	defer closeSnap()
+	schema := &ColumnarSchema{
+		Columns: []string{"sku", "region", "status", "active", "cents", "score"},
+		Types:   []columnbatch.ColType{columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBool, columnbatch.TypeInt64, columnbatch.TypeFloat64},
+	}
+
+	var ex Exec
+	defer ex.Release()
+	ex.Options.Workers = 1
+
+	cases := []struct {
+		name string
+		sql  string
+		want func(s pipelineSaleRow) bool
+	}{
+		{
+			name: "is_null",
+			sql:  `SELECT COUNT(*) FROM sales WHERE sku IS NULL`,
+			want: func(s pipelineSaleRow) bool { return s.skuNull },
+		},
+		{
+			name: "is_not_null_and_not_in_bytes",
+			sql:  `SELECT COUNT(*) FROM sales WHERE sku IS NOT NULL AND status NOT IN ('pending', 'refunded') AND region != 'ap-south'`,
+			want: func(s pipelineSaleRow) bool {
+				return !s.skuNull && !s.regionNull && s.status != "pending" && s.status != "refunded" && s.region != "ap-south"
+			},
+		},
+		{
+			name: "int64_not_in_and_ne",
+			sql:  `SELECT COUNT(*) FROM sales WHERE cents IS NOT NULL AND cents NOT IN (100, 200) AND active != false`,
+			want: func(s pipelineSaleRow) bool {
+				return !s.centsNull && s.cents != 100 && s.cents != 200 && s.active
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wantCnt int64
+			for _, s := range sales {
+				if tc.want(s) {
+					wantCnt++
+				}
+			}
+			q, err := PrepareStatement(tc.sql)
+			if err != nil {
+				t.Fatalf("PrepareStatement: %v", err)
+			}
+			cur, err := q.RunInto(&ex, FromFileColumnar(snap, schema), nil)
+			if err != nil || !cur.Next() {
+				t.Fatalf("run: err=%v", err)
+			}
+			got, _ := cur.Cell(0).Int64()
+			if got != wantCnt {
+				t.Fatalf("got=%d want=%d", got, wantCnt)
+			}
+			if cs := ex.ColumnarCompressedStats(); cs.FullColumnsDecoded != 0 {
+				t.Fatalf("expected FullColumnsDecoded==0, got %+v", cs)
+			}
+		})
+	}
+}
+
+func TestWave4DirectScalarAggDoDAndFloat64(t *testing.T) {
+	const rows = 512
+	snap, tsVals, latVals, closeSnap := makeDoDAndALPSnap(t, "w4_dod_alp", rows, false)
+	defer closeSnap()
+	schema := &ColumnarSchema{
+		Columns: []string{"ts", "lat", "grp"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBytes},
+	}
+	var wantTsMin, wantTsMax, wantTsSum int64
+	var wantLatMin, wantLatMax, wantLatSum float64
+	for i := range rows {
+		v := tsVals[i]
+		fv := latVals[i]
+		wantTsSum += v
+		wantLatSum += fv
+		if i == 0 {
+			wantTsMin, wantTsMax = v, v
+			wantLatMin, wantLatMax = fv, fv
+		} else {
+			wantTsMin = min(wantTsMin, v)
+			wantTsMax = max(wantTsMax, v)
+			wantLatMin = min(wantLatMin, fv)
+			wantLatMax = max(wantLatMax, fv)
+		}
+	}
+
+	var ex Exec
+	defer ex.Release()
+	ex.Options.Workers = 1
+
+	// 1. Header-only EncDoD MIN/MAX/COUNT (0 unpacked, 0 full decode).
+	qDoDHdr, err := PrepareStatement(`SELECT COUNT(ts), MIN(ts), MAX(ts) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err := qDoDHdr.RunInto(&ex, FromFileColumnar(snap, schema), nil)
+	if err != nil || !cur.Next() {
+		t.Fatalf("dod header agg: err=%v", err)
+	}
+	cnt, _ := cur.Cell(0).Int64()
+	mn, _ := cur.Cell(1).Int64()
+	mx, _ := cur.Cell(2).Int64()
+	if cnt != rows || mn != wantTsMin || mx != wantTsMax {
+		t.Fatalf("dod hdr got=(%d,%d,%d) want=(%d,%d,%d)", cnt, mn, mx, rows, wantTsMin, wantTsMax)
+	}
+	if cs := ex.ColumnarCompressedStats(); cs.DirectEncodedAggStripes == 0 || cs.NumericValuesUnpacked != 0 || cs.FullColumnsDecoded != 0 {
+		t.Fatalf("expected header-only DoD direct agg, got %+v", cs)
+	}
+
+	// 2. EncDoD SUM.
+	qDoDSum, err := PrepareStatement(`SELECT SUM(ts) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err = qDoDSum.RunInto(&ex, FromFileColumnar(snap, schema), nil)
+	if err != nil || !cur.Next() {
+		t.Fatalf("dod sum: err=%v", err)
+	}
+	if got, _ := cur.Cell(0).Int64(); got != wantTsSum {
+		t.Fatalf("dod sum got=%d want=%d", got, wantTsSum)
+	}
+	if cs := ex.ColumnarCompressedStats(); cs.DirectEncodedAggStripes == 0 || cs.FullColumnsDecoded != 0 {
+		t.Fatalf("expected direct DoD sum, got %+v", cs)
+	}
+
+	// 3. EncALP exp==0 exact float64 SUM/MIN/MAX/AVG.
+	qALP, err := PrepareStatement(`SELECT COUNT(lat), SUM(lat), MIN(lat), MAX(lat), AVG(lat) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err = qALP.RunInto(&ex, FromFileColumnar(snap, schema), nil)
+	if err != nil || !cur.Next() {
+		t.Fatalf("alp agg: err=%v", err)
+	}
+	gSum, _ := cur.Cell(1).Float64()
+	gMin, _ := cur.Cell(2).Float64()
+	gMax, _ := cur.Cell(3).Float64()
+	gAvg, _ := cur.Cell(4).Float64()
+	if gSum != wantLatSum || gMin != wantLatMin || gMax != wantLatMax || gAvg != wantLatSum/rows {
+		t.Fatalf("alp got=(%v,%v,%v,%v) want=(%v,%v,%v,%v)", gSum, gMin, gMax, gAvg, wantLatSum, wantLatMin, wantLatMax, wantLatSum/rows)
+	}
+	if cs := ex.ColumnarCompressedStats(); cs.DirectEncodedAggStripes == 0 || cs.FullColumnsDecoded != 0 {
+		t.Fatalf("expected direct ALP agg, got %+v", cs)
+	}
+
+	// 4. PG NaN ordering for float64 MIN/MAX (NaN > all non-NaN).
+	nanSnap, _, _, closeNaN := makeDoDAndALPSnap(t, "w4_alp_nan", rows, true)
+	defer closeNaN()
+	qNaN, err := PrepareStatement(`SELECT MIN(lat), MAX(lat) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err = qNaN.RunInto(&ex, FromFileColumnar(nanSnap, schema), nil)
+	if err != nil || !cur.Next() {
+		t.Fatalf("alp nan agg: err=%v", err)
+	}
+	nMin, _ := cur.Cell(0).Float64()
+	nMax, _ := cur.Cell(1).Float64()
+	if math.IsNaN(nMin) || nMin != wantLatMin || !math.IsNaN(nMax) {
+		t.Fatalf("PG NaN min/max got=(%v,%v) want=(%v,NaN)", nMin, nMax, wantLatMin)
+	}
+	if cs := ex.ColumnarCompressedStats(); cs.DirectEncodedAggStripes == 0 || cs.FullColumnsDecoded != 0 {
+		t.Fatalf("expected direct ALP NaN minmax, got %+v", cs)
+	}
+}
+
+func TestWave4CompressedDictSemiAntiJoin(t *testing.T) {
+	sales, _ := makePipelineSalesData(512, false)
+	// Dict-encoded dim table (64 rows repeating 4 SKUs, with NULL and duplicate active keys).
+	offers := make([]pipelineOfferRow, 64)
+	dSKUs := []string{"sku-a", "sku-b", "sku-c", "sku-d"}
+	activeSet := map[string]bool{}
+	for i := range offers {
+		if i%17 == 0 {
+			offers[i] = pipelineOfferRow{skuNull: true, active: true}
+			continue
+		}
+		sku := dSKUs[i%len(dSKUs)]
+		act := sku == "sku-a" || sku == "sku-b" || sku == "sku-d"
+		offers[i] = pipelineOfferRow{sku: sku, active: act}
+		if act {
+			activeSet[sku] = true
+		}
+	}
+	salesSnap, closeSales := makePipelineSalesSnap(t, "w4_sa_sales", sales)
+	defer closeSales()
+	dimSnap, closeDim := makePipelineOffersSnap(t, "w4_sa_dim", offers)
+	defer closeDim()
+
+	for _, mode := range []columnbatch.JoinMode{columnbatch.JoinSemi, columnbatch.JoinAnti} {
+		label := "semi"
+		if mode == columnbatch.JoinAnti {
+			label = "anti"
+		}
+		t.Run(label, func(t *testing.T) {
+			type gAgg struct {
+				cnt, sum, mn, mx int64
+				has              bool
+			}
+			want := map[string]*gAgg{}
+			var wantTotal int64
+			for _, s := range sales {
+				if s.status != "paid" && s.status != "settled" {
+					continue
+				}
+				inDim := !s.skuNull && activeSet[s.sku]
+				if (mode == columnbatch.JoinSemi && !inDim) || (mode == columnbatch.JoinAnti && inDim) {
+					continue
+				}
+				wantTotal++
+				k := "<NULL>"
+				if !s.regionNull {
+					k = s.region
+				}
+				g := want[k]
+				if g == nil {
+					g = &gAgg{}
+					want[k] = g
+				}
+				g.cnt++
+				if !s.centsNull {
+					g.sum += s.cents
+					if !g.has {
+						g.mn, g.mx, g.has = s.cents, s.cents, true
+					} else {
+						g.mn = min(g.mn, s.cents)
+						g.mx = max(g.mx, s.cents)
+					}
+				}
+			}
+
+			var ex Exec
+			defer ex.Release()
+			// Ungrouped COUNT(*)
+			cntSpec := CompressedJoinSpec{
+				JoinMode:  mode,
+				FactSnaps: []*durable.Snapshot{salesSnap},
+				FactCol:   0,
+				FactPreds: []CompressedPredicate{{Kind: PredBytesIn, Col: 2, BytesIn: [][]byte{[]byte("paid"), []byte("settled")}}},
+				DimSnaps:  []*durable.Snapshot{dimSnap},
+				DimCol:    0,
+				DimPreds:  []CompressedPredicate{{Kind: PredBoolEq, Col: 1, BoolVal: true}},
+				Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+				Workers:   1,
+			}
+			cur, ok, err := CompressedDictEquiJoinInto(&ex, cntSpec)
+			if err != nil || !ok || !cur.Next() {
+				t.Fatalf("%s count failed: ok=%v err=%v", label, ok, err)
+			}
+			if got, _ := cur.Cell(0).Int64(); got != wantTotal {
+				t.Fatalf("%s count got=%d want=%d", label, got, wantTotal)
+			}
+			if cs := ex.ColumnarCompressedStats(); ex.Stats.JoinPairs != 0 || cs.FactStringsExpanded != 0 || cs.JoinFreqFastPath == 0 || cs.FullColumnsDecoded != 0 {
+				t.Fatalf("%s count bad telemetry: stats=%+v cs=%+v", label, ex.Stats, cs)
+			}
+			if allocs := testing.AllocsPerRun(50, func() {
+				c, ok, err := CompressedDictEquiJoinInto(&ex, cntSpec)
+				if err != nil || !ok {
+					t.Fatalf("%s warm count err=%v", label, err)
+				}
+				for c.Next() {
+				}
+			}); allocs != 0 {
+				t.Fatalf("%s count warm allocs=%.2f want 0", label, allocs)
+			}
+
+			// Grouped SUM/MIN/MAX
+			grpSpec := cntSpec
+			grpSpec.Grouped = true
+			grpSpec.GroupSide = 0
+			grpSpec.GroupCol = 1
+			grpSpec.Outputs = []CompressedJoinOutput{
+				{Header: "region", Kind: JoinOutputGroupKey, Side: 0, Col: 1},
+				{Header: "cnt", Kind: JoinOutputCountStar},
+				{Header: "sum_c", Kind: JoinOutputSum, Side: 0, Col: 4},
+				{Header: "min_c", Kind: JoinOutputMin, Side: 0, Col: 4},
+				{Header: "max_c", Kind: JoinOutputMax, Side: 0, Col: 4},
+			}
+			cur, ok, err = CompressedDictEquiJoinInto(&ex, grpSpec)
+			if err != nil || !ok {
+				t.Fatalf("%s grp failed: ok=%v err=%v", label, ok, err)
+			}
+			seen := 0
+			for cur.Next() {
+				seen++
+				k := "<NULL>"
+				if !cur.Cell(0).IsNull() {
+					k = cur.Cell(0).text
+				}
+				w := want[k]
+				if w == nil {
+					t.Fatalf("%s unexpected group %q", label, k)
+				}
+				gc, _ := cur.Cell(1).Int64()
+				gs, _ := cur.Cell(2).Int64()
+				gmn, _ := cur.Cell(3).Int64()
+				gmx, _ := cur.Cell(4).Int64()
+				if gc != w.cnt || gs != w.sum || (w.has && (gmn != w.mn || gmx != w.mx)) {
+					t.Fatalf("%s group %q got=(%d,%d,%d,%d) want=%+v", label, k, gc, gs, gmn, gmx, *w)
+				}
+			}
+			if seen != len(want) {
+				t.Fatalf("%s groups got=%d want=%d", label, seen, len(want))
+			}
+			if cs := ex.ColumnarCompressedStats(); ex.Stats.JoinPairs != 0 || cs.FactStringsExpanded != 0 || cs.JoinFreqFastPath == 0 || cs.FullColumnsDecoded != 0 {
+				t.Fatalf("%s grp bad telemetry: stats=%+v cs=%+v", label, ex.Stats, cs)
+			}
+		})
+	}
+}
+
+func TestAdaptiveStripeCostModel(t *testing.T) {
+	if !shouldSparseDecode(4096, 32) || !shouldSparseDecode(4096, 256) || shouldSparseDecode(4096, 2000) || shouldSparseDecode(4096, 0) {
+		t.Fatal("shouldSparseDecode boundary mismatch")
+	}
+	if !shouldSparseDictTranslate(10, 100) || shouldSparseDictTranslate(60, 100) {
+		t.Fatal("shouldSparseDictTranslate boundary mismatch")
+	}
+
+	// Unfiltered EncRLE prefers Direct over JIT with 0 JIT declines.
+	rleSnap, closeRLE := makeRLEIntSalesSnap(t, "adaptive_rle", 4096)
+	defer closeRLE()
+	schema := &ColumnarSchema{
+		Columns: []string{"region", "cents"},
+		Types:   []columnbatch.ColType{columnbatch.TypeBytes, columnbatch.TypeInt64},
+	}
+	q, err := PrepareStatement(`SELECT SUM(cents), MIN(cents), MAX(cents) FROM sales`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ex Exec
+	defer ex.Release()
+	ex.Options.Workers = 1
+	cur, err := q.RunInto(&ex, FromFileColumnar(rleSnap, schema), nil)
+	if err != nil || !cur.Next() {
+		t.Fatalf("adaptive rle run: err=%v", err)
+	}
+	cs := ex.ColumnarCompressedStats()
+	if cs.DirectEncodedAggStripes == 0 || cs.JITHits != 0 || cs.JITDeclines != 0 || cs.FullColumnsDecoded != 0 {
+		t.Fatalf("expected unfiltered RLE to pick Direct with 0 JIT declines, got %+v", cs)
+	}
+}
+
+func BenchmarkWave4Phase2(b *testing.B) {
+	var tb testing.T
+	sales, _ := makePipelineSalesData(16384, false)
+	offers := make([]pipelineOfferRow, 64)
+	dSKUs := []string{"sku-a", "sku-b", "sku-c", "sku-d"}
+	for i := range offers {
+		offers[i] = pipelineOfferRow{sku: dSKUs[i%len(dSKUs)], active: i%4 != 2}
+	}
+	salesSnap, closeSales := makePipelineSalesSnap(&tb, "bw4p2_sales", sales)
+	defer closeSales()
+	dimSnap, closeDim := makePipelineOffersSnap(&tb, "bw4p2_dim", offers)
+	defer closeDim()
+	schema := &ColumnarSchema{
+		Columns: []string{"sku", "region", "status", "active", "cents", "score"},
+		Types:   []columnbatch.ColType{columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBytes, columnbatch.TypeBool, columnbatch.TypeInt64, columnbatch.TypeFloat64},
+	}
+	dodSnap, _, _, closeDoD := makeDoDAndALPSnap(&tb, "bw4p2_dod", 16384, false)
+	defer closeDoD()
+	dodSchema := &ColumnarSchema{
+		Columns: []string{"ts", "lat", "grp"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBytes},
+	}
+
+	b.Run("DictSemiJoinBytes_16384", func(b *testing.B) {
+		var ex Exec
+		defer ex.Release()
+		spec := CompressedJoinSpec{
+			JoinMode:  columnbatch.JoinSemi,
+			FactSnaps: []*durable.Snapshot{salesSnap},
+			FactCol:   0,
+			DimSnaps:  []*durable.Snapshot{dimSnap},
+			DimCol:    0,
+			DimPreds:  []CompressedPredicate{{Kind: PredBoolEq, Col: 1, BoolVal: true}},
+			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+			Workers:   1,
+		}
+		_, _, _ = CompressedDictEquiJoinInto(&ex, spec)
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			c, _, _ := CompressedDictEquiJoinInto(&ex, spec)
+			for c.Next() {
+			}
+		}
+	})
+
+	b.Run("DictAntiJoinBytes_16384", func(b *testing.B) {
+		var ex Exec
+		defer ex.Release()
+		spec := CompressedJoinSpec{
+			JoinMode:  columnbatch.JoinAnti,
+			FactSnaps: []*durable.Snapshot{salesSnap},
+			FactCol:   0,
+			DimSnaps:  []*durable.Snapshot{dimSnap},
+			DimCol:    0,
+			DimPreds:  []CompressedPredicate{{Kind: PredBoolEq, Col: 1, BoolVal: true}},
+			Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+			Workers:   1,
+		}
+		_, _, _ = CompressedDictEquiJoinInto(&ex, spec)
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			c, _, _ := CompressedDictEquiJoinInto(&ex, spec)
+			for c.Next() {
+			}
+		}
+	})
+
+	b.Run("FilterIsNotNullAndNotIn_16384", func(b *testing.B) {
+		q, err := PrepareStatement(`SELECT COUNT(*) FROM sales WHERE sku IS NOT NULL AND status NOT IN ('pending', 'refunded') AND region != 'ap-south'`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Options.Workers = 1
+		_, _ = q.RunInto(&ex, FromFileColumnar(salesSnap, schema), nil)
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			c, _ := q.RunInto(&ex, FromFileColumnar(salesSnap, schema), nil)
+			for c.Next() {
+			}
+		}
+	})
+
+	b.Run("DirectAggDoDHeaderOnly_16384", func(b *testing.B) {
+		q, err := PrepareStatement(`SELECT COUNT(ts), MIN(ts), MAX(ts) FROM t`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Options.Workers = 1
+		_, _ = q.RunInto(&ex, FromFileColumnar(dodSnap, dodSchema), nil)
+		b.ResetTimer()
+		b.ReportAllocs()
+		for b.Loop() {
+			c, _ := q.RunInto(&ex, FromFileColumnar(dodSnap, dodSchema), nil)
+			for c.Next() {
+			}
+		}
+	})
+}

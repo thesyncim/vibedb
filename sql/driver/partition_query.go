@@ -545,7 +545,10 @@ func extractJoinCompressedPreds(
 			}
 			return true
 		}
-		if e.Negated || e.RightPath != nil || e.Subquery != nil || e.Path == nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+		if e.RightPath != nil || e.Subquery != nil || e.Path == nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+			return false
+		}
+		if e.Negated && e.Kind != sqlast.ExprIsNull && e.Kind != sqlast.ExprIn {
 			return false
 		}
 		src := e.Path.Source
@@ -560,6 +563,13 @@ func extractJoinCompressedPreds(
 		ct := t.columnarCols[ci].Type
 		isIntLike := ct == columnbatch.TypeInt64 || (ct == columnbatch.TypeDecimal && t.columnarCols[ci].Scale == 0)
 		switch e.Kind {
+		case sqlast.ExprIsNull:
+			if e.Negated {
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredIsNotNull, Col: ci})
+			} else {
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredIsNull, Col: ci})
+			}
+			return true
 		case sqlast.ExprCompare:
 			switch {
 			case isIntLike:
@@ -570,6 +580,8 @@ func extractJoinCompressedPreds(
 				switch e.Op {
 				case sqlast.OpEq:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HiI64: v, HasLo: true, HasHi: true})
+				case sqlast.OpNe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64NotIn, Col: ci, I64In: []int64{v}})
 				case sqlast.OpGe:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HasLo: true})
 				case sqlast.OpGt:
@@ -605,12 +617,15 @@ func extractJoinCompressedPreds(
 				}
 				return true
 			case ct == columnbatch.TypeBool:
-				if e.Op != sqlast.OpEq {
+				if e.Op != sqlast.OpEq && e.Op != sqlast.OpNe {
 					return false
 				}
 				bv, bok := parseOperandBool(e.Value, args)
 				if !bok {
 					return false
+				}
+				if e.Op == sqlast.OpNe {
+					bv = !bv
 				}
 				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBoolEq, Col: ci, BoolVal: bv})
 				return true
@@ -623,6 +638,8 @@ func extractJoinCompressedPreds(
 				switch e.Op {
 				case sqlast.OpEq:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesEq, Col: ci, BytesVal: b})
+				case sqlast.OpNe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesNotIn, Col: ci, BytesIn: [][]byte{b}})
 				case sqlast.OpGe:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesRange, Col: ci, LoBytes: b, HasLo: true})
 				case sqlast.OpLe:
@@ -685,6 +702,35 @@ func extractJoinCompressedPreds(
 		case sqlast.ExprIn:
 			if len(e.List) == 0 || len(e.List) > 64 {
 				return false
+			}
+			if e.Negated {
+				// Decline NULL in NOT IN list to preserve SQL 3VL via fallback executor.
+				switch {
+				case ct == columnbatch.TypeBytes:
+					needles := make([][]byte, len(e.List))
+					for i, op := range e.List {
+						sv, sok := parseOperandString(op, args)
+						if !sok {
+							return false
+						}
+						needles[i] = []byte(sv)
+					}
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesNotIn, Col: ci, BytesIn: needles})
+					return true
+				case isIntLike:
+					needles := make([]int64, len(e.List))
+					for i, op := range e.List {
+						v, vok := parseOperandInt64(op, args)
+						if !vok {
+							return false
+						}
+						needles[i] = v
+					}
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64NotIn, Col: ci, I64In: needles})
+					return true
+				default:
+					return false
+				}
 			}
 			switch {
 			case ct == columnbatch.TypeBytes:
@@ -879,43 +925,9 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 	}
 
 	headers := s.query.Columns()
-	var orders []query.CompressedJoinOrder
-	for i := range sel.OrderBy {
-		ot := &sel.OrderBy[i]
-		if ot.Nulls != 0 || ot.Scalar != nil {
-			return nil, false, nil
-		}
-		outIdx := -1
-		if ot.Output > 0 {
-			if ot.Output <= len(outputs) {
-				outIdx = ot.Output - 1
-			}
-		} else if ot.Path != nil && len(ot.Path.Segments) == 1 && !ot.Path.Segments[0].IsIndex {
-			if ot.Path.Source == 0 || ot.Path.Source == 1 {
-				ci, cok := tbls[ot.Path.Source].resolveTopLevelColumnIndex(ot.Path)
-				if cok {
-					for oi := range outputs {
-						if outputs[oi].Kind == query.JoinOutputGroupKey && outputs[oi].Side == uint8(ot.Path.Source) && outputs[oi].Col == ci {
-							outIdx = oi
-							break
-						}
-					}
-				}
-			}
-			if outIdx < 0 {
-				name := ot.Path.Segments[0].Key
-				for oi := range headers {
-					if headers[oi] == name {
-						outIdx = oi
-						break
-					}
-				}
-			}
-		}
-		if outIdx < 0 {
-			return nil, false, nil
-		}
-		orders = append(orders, query.CompressedJoinOrder{OutCol: outIdx, Desc: ot.Desc})
+	orders, ordersOK := buildColumnarOrders(sel, tbls, outputs, headers)
+	if !ordersOK {
+		return nil, false, nil
 	}
 
 	hasLimit := false
