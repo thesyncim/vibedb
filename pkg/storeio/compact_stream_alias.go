@@ -534,7 +534,6 @@ func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit
 }
 
 func compactCommonPrefix(a, b []byte) int           { return compactstream.CompactCommonPrefix(a, b) }
-func compactDecimalDigits(value uint64) int         { return compactstream.CompactDecimalDigits(value) }
 func compactPutBits(dst []byte, b, w int, v uint64) { compactstream.CompactPutBits(dst, b, w, v) }
 func compactReadBits(data []byte, b, w int) uint64  { return compactstream.ReadBits(data, b, w) }
 func readCompactUvarint(src []byte) (uint64, int, bool) {
