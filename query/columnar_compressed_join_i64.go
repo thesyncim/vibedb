@@ -319,9 +319,28 @@ func (j *compressedJoin) tryProbeFORAgg(
 	return true, nil
 }
 
+// needsDimRow reports whether execution requires the exact matched
+// (dimBlock, buildRow) identity (true for INNER JOINs that group by or
+// read any non-COUNT(*) output column from side 1).
+func (j *compressedJoin) needsDimRow() bool {
+	if j.spec.JoinMode != columnbatch.JoinInner {
+		return false
+	}
+	if j.spec.Grouped && j.spec.GroupSide == 1 {
+		return true
+	}
+	for _, out := range j.spec.Outputs {
+		if out.Kind != JoinOutputCountStar && out.Side == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cursor, bool, error) {
 	ap, hasAggPlan := j.matchI64HashAggPlan()
-	if !j.buildInt64DimIndexOpt(&sc.cSc, !hasAggPlan) {
+	allowBitset := !hasAggPlan && !j.needsDimRow()
+	if !j.buildInt64DimIndexOpt(&sc.cSc, allowBitset) {
 		return Cursor{}, false, nil
 	}
 	if j.coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
@@ -462,7 +481,7 @@ func (j *compressedJoin) buildInt64DimIndexOpt(sc *CompressedExecScratch, allowB
 		}
 		dimMinU := uint64(coord.i64DimMin)
 		dimSpan := uint64(coord.i64DimMax) - dimMinU
-		if allowBitset && dimSpan <= maxI64BitsetSpan {
+		if allowBitset && !j.needsDimRow() && dimSpan <= maxI64BitsetSpan {
 			words := int((dimSpan >> 6) + 1)
 			coord.i64Bitset = resize(coord.i64Bitset, words)
 			clear(coord.i64Bitset)

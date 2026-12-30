@@ -898,6 +898,223 @@ func BenchmarkCompressedStripeMultiAggJIT(b *testing.B) {
 	}
 }
 
+func TestCompressedJoinInt64GroupedDimPayloadNoBitsetCorruption(t *testing.T) {
+	dir := t.TempDir()
+	factSpecs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "dim_id", Type: columnbatch.TypeInt64},
+		{Name: "grp", Type: columnbatch.TypeInt64},
+		{Name: "val", Type: columnbatch.TypeInt64},
+		{Name: "score", Type: columnbatch.TypeFloat64},
+	}
+	dimSpecs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "code", Type: columnbatch.TypeBytes},
+		{Name: "weight", Type: columnbatch.TypeInt64},
+	}
+	factTbl, ff := openExecTestTable(t, filepath.Join(dir, "items.vjc"), factSpecs)
+	dimTbl, df := openExecTestTable(t, filepath.Join(dir, "dims.vjc"), dimSpecs)
+	t.Cleanup(func() {
+		_ = factTbl.Close()
+		_ = ff.Close()
+		_ = dimTbl.Close()
+		_ = df.Close()
+	})
+
+	codes := []string{"alpha", "beta", "gamma", "delta"}
+	weights := []int64{10, 25, -5, 100}
+	type dimRow struct {
+		code   string
+		weight int64
+	}
+	dimByID := make(map[int64]dimRow, 8)
+	var dimWB columnbatch.WideBatch
+	dimWB.ResetSchema(dimSpecs...)
+	dimWB.Rows = 8
+	for c := range dimWB.Cols {
+		dimWB.Cols[c].Rows = 8
+	}
+	dimWB.Cols[0].I64 = make([]int64, 8)
+	dimWB.Cols[1].Refs = make([]uint64, 8)
+	dimWB.Cols[2].I64 = make([]int64, 8)
+	dimKeys := make([][]byte, 8)
+	var dimKeyArena [64]byte
+	for r := range 8 {
+		id := int64(r + 1)
+		code := codes[r%len(codes)]
+		w := weights[r%len(weights)]
+		dimByID[id] = dimRow{code: code, weight: w}
+		dimWB.Cols[0].I64[r] = id
+		off := len(dimWB.Cols[1].Arena)
+		dimWB.Cols[1].Arena = append(dimWB.Cols[1].Arena, code...)
+		dimWB.Cols[1].Refs[r] = columnbatch.PackRef(off, len(code))
+		dimWB.Cols[2].I64[r] = w
+		binary.BigEndian.PutUint64(dimKeyArena[r*8:r*8+8], uint64(id))
+		dimKeys[r] = dimKeyArena[r*8 : r*8+8 : r*8+8]
+	}
+	if err := dimTbl.PutColumnarWideBatch(dimKeys, &dimWB, nil, nil); err != nil {
+		t.Fatalf("put dims: %v", err)
+	}
+	var dimSnap durable.Snapshot
+	if err := dimTbl.SnapshotInto(&dimSnap); err != nil {
+		t.Fatalf("dim snapshot: %v", err)
+	}
+	defer func() { _ = dimSnap.Close() }()
+
+	const factRows = 64
+	type refGroup struct {
+		cnt      int64
+		sumVal   int64
+		minScore float64
+		maxW     int64
+		init     bool
+	}
+	want := make(map[string]*refGroup)
+	var factWB columnbatch.WideBatch
+	factWB.ResetSchema(factSpecs...)
+	factWB.Rows = factRows
+	for c := range factWB.Cols {
+		factWB.Cols[c].Rows = factRows
+		if factSpecs[c].Type == columnbatch.TypeInt64 {
+			factWB.Cols[c].I64 = make([]int64, factRows)
+		} else {
+			factWB.Cols[c].F64 = make([]float64, factRows)
+		}
+	}
+	factKeys := make([][]byte, factRows)
+	factKeyArena := make([]byte, factRows*8)
+	scores := []float64{-20.0, -12.5, 0.5, 10.0, 100.75, 150.0}
+	for r := range factRows {
+		dimID := int64((r % 8) + 1)
+		grp := int64(r % 4)
+		val := int64((r - 20) * 3)
+		score := scores[r%len(scores)]
+		factWB.Cols[0].I64[r] = int64(r + 1)
+		factWB.Cols[1].I64[r] = dimID
+		factWB.Cols[2].I64[r] = grp
+		factWB.Cols[3].I64[r] = val
+		factWB.Cols[4].F64[r] = score
+		binary.BigEndian.PutUint64(factKeyArena[r*8:r*8+8], uint64(r+1))
+		factKeys[r] = factKeyArena[r*8 : r*8+8 : r*8+8]
+		if score >= -12.5 && score <= 100.75 && (grp == 1 || grp == 2) {
+			dr := dimByID[dimID]
+			rg := want[dr.code]
+			if rg == nil {
+				rg = &refGroup{minScore: score, maxW: dr.weight, init: true}
+				want[dr.code] = rg
+			}
+			rg.cnt++
+			rg.sumVal += val
+			if score < rg.minScore {
+				rg.minScore = score
+			}
+			if dr.weight > rg.maxW {
+				rg.maxW = dr.weight
+			}
+		}
+	}
+	if err := factTbl.PutColumnarWideBatch(factKeys, &factWB, nil, nil); err != nil {
+		t.Fatalf("put items: %v", err)
+	}
+	var factSnap durable.Snapshot
+	if err := factTbl.SnapshotInto(&factSnap); err != nil {
+		t.Fatalf("fact snapshot: %v", err)
+	}
+	defer func() { _ = factSnap.Close() }()
+
+	preds := []CompressedPredicate{
+		{Kind: PredFloat64Range, Col: 4, LoF64: -12.5, HiF64: 100.75, HasLo: true, HasHi: true},
+		{Kind: PredInt64In, Col: 2, I64In: []int64{1, 2}},
+	}
+	spec := CompressedJoinSpec{
+		JoinMode:  columnbatch.JoinInner,
+		FactSnaps: []*durable.Snapshot{&factSnap},
+		FactCol:   1,
+		FactPreds: preds,
+		DimSnaps:  []*durable.Snapshot{&dimSnap},
+		DimCol:    0,
+		Grouped:   true,
+		GroupSide: 1,
+		GroupCol:  1,
+		Outputs: []CompressedJoinOutput{
+			{Header: "code", Kind: JoinOutputGroupKey, Side: 1, Col: 1},
+			{Header: "cnt", Kind: JoinOutputCountStar},
+			{Header: "sum_val", Kind: JoinOutputSum, Side: 0, Col: 3},
+			{Header: "min_score", Kind: JoinOutputMin, Side: 0, Col: 4},
+			{Header: "max_w", Kind: JoinOutputMax, Side: 1, Col: 2},
+		},
+		Order:   []CompressedJoinOrder{{OutCol: 0, Desc: false}},
+		Workers: 1,
+	}
+	var e Exec
+	defer e.Release()
+	e.Workspace.aggregateBudget.begin(1 << 20)
+	_, handled, err := CompressedDictEquiJoinInto(&e, spec)
+	if err != nil {
+		t.Fatalf("CompressedDictEquiJoinInto: %v", err)
+	}
+	if !handled {
+		t.Fatalf("expected handled=true")
+	}
+	if e.file.ensureColumnar().cSc.join.i64UseBitset {
+		t.Fatalf("i64UseBitset must be false when dim payload rows are needed")
+	}
+	if e.Result.RowCount != len(want) {
+		t.Fatalf("row count mismatch: got %d want %d", e.Result.RowCount, len(want))
+	}
+	for row := range e.Result.RowCount {
+		code, ok := e.Result.Columns[0].Cells[row].Text()
+		if !ok {
+			t.Fatalf("expected text group key at row %d, got %v", row, e.Result.Columns[0].Cells[row])
+		}
+		rg := want[code]
+		if rg == nil {
+			t.Fatalf("unexpected group %q at row %d", code, row)
+		}
+		gotCnt, _ := e.Result.Columns[1].Cells[row].Int64()
+		gotSum, _ := e.Result.Columns[2].Cells[row].Int64()
+		gotMin, _ := e.Result.Columns[3].Cells[row].Float64()
+		gotMaxW, _ := e.Result.Columns[4].Cells[row].Int64()
+		if gotCnt != rg.cnt || gotSum != rg.sumVal || gotMin != rg.minScore || gotMaxW != rg.maxW {
+			t.Fatalf("group %q mismatch: got (%d,%d,%g,%d) want (%d,%d,%g,%d)",
+				code, gotCnt, gotSum, gotMin, gotMaxW, rg.cnt, rg.sumVal, rg.minScore, rg.maxW)
+		}
+		delete(want, code)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing groups: %v", want)
+	}
+
+	// Verify fact-side weighted join with non-dict FOR keys and predicates falls
+	// back cleanly from freqWeighted to runInt64HashJoin instead of returning handled=false.
+	t.Run("FactNonDictWithPredicatesFallback", func(t *testing.T) {
+		factSnap2, dimSnap2 := buildJoinI64Tables(t, 4*4096, 1024, 4096, false, false, false, false, false)
+		spec2 := CompressedJoinSpec{
+			JoinMode:  columnbatch.JoinInner,
+			FactSnaps: []*durable.Snapshot{factSnap2},
+			FactCol:   1,
+			FactPreds: []CompressedPredicate{{Kind: PredInt64In, Col: 1, I64In: []int64{10_000, 10_002, 10_004}}},
+			DimSnaps:  []*durable.Snapshot{dimSnap2},
+			DimCol:    1,
+			Outputs: []CompressedJoinOutput{
+				{Header: "cnt", Kind: JoinOutputCountStar},
+				{Header: "sum", Kind: JoinOutputSum, Side: 0, Col: 2},
+			},
+			Workers: 2,
+		}
+		var e2 Exec
+		defer e2.Release()
+		e2.Workspace.aggregateBudget.begin(1 << 20)
+		_, handled2, err2 := CompressedDictEquiJoinInto(&e2, spec2)
+		if err2 != nil {
+			t.Fatalf("CompressedDictEquiJoinInto: %v", err2)
+		}
+		if !handled2 {
+			t.Fatalf("expected handled=true for non-dict fact join with predicates")
+		}
+	})
+}
+
 func BenchmarkCompressedJoinHashProbeI64JIT(b *testing.B) {
 	if !exprjit.NativeJITSupported() {
 		b.Skip("native JIT disabled or unsupported")

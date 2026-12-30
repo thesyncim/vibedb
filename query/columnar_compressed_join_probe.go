@@ -247,7 +247,10 @@ func (j *compressedJoin) consume(sc *CompressedExecScratch, vs *columnbatch.Veri
 			}
 			w.pairs++
 		}
-		db := &j.coord.dimBlocks[w.matchedDim[i]]
+		var db *joinDimBlock
+		if int(w.matchedDim[i]) < len(j.coord.dimBlocks) {
+			db = &j.coord.dimBlocks[w.matchedDim[i]]
+		}
 		row := joinInputRow{join: j, fact: &f, factRow: local, buildRow: int(pair.BuildRow), block: db}
 		if !row.emit(w) {
 			return errColumnarNeedFallback
