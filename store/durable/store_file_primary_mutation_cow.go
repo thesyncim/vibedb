@@ -35,102 +35,64 @@ func (c *Table) collectOldPrimaryOverflowExtents(
 	return head, true, nil
 }
 
-func (c *Table) cowBufferedPrimaryMutation(
+func (c *Table) resolveBufferedPrimaryPendingParent(
+	state *fileStoreState, key []byte, resident storeio.ResidentPrimaryRoute,
+) (filePrimaryPendingParent, int, error) {
+	if pendingIndex := c.primaryPendingParentIndex(resident.Bucket); pendingIndex >= 0 {
+		return c.primaryPendingParents[pendingIndex], pendingIndex, nil
+	}
+	if !c.reservePrimaryParents(len(c.primaryPendingParents) + 1) {
+		return filePrimaryPendingParent{}, -1, storeio.ErrCheckpointRequired
+	}
+	var path filePrimaryMutationPath
+	if err := c.acquirePrimaryRoutingPath(&path, state, key, resident); err != nil {
+		return filePrimaryPendingParent{}, -1, err
+	}
+	pending := filePrimaryPendingParentFromPath(resident, &path)
+	path.Release()
+	return pending, -1, nil
+}
+
+type bufferedPrimaryLeafResult struct {
+	leafImage           []byte
+	leafOffset          uint64
+	leafBytes           int
+	overflowPages       int
+	oldOverflowVolatile bool
+	becameEmpty         bool
+	filledEmpty         bool
+}
+
+func (c *Table) prepareBufferedPrimaryLeaf(
 	state *fileStoreState,
+	generation, baseOffset uint64,
 	key, src []byte,
 	deleting, found bool,
 	slot uint8,
-	resident storeio.ResidentPrimaryRoute,
 	leaf *storeio.CompactPrimaryStripeView,
 	compactSource []byte,
-) (
-	nextLeaf storeio.PageRef,
-	becameEmpty bool,
-	filledEmpty bool,
-	err error,
-) {
-	if state == nil || leaf == nil || !c.deferredCanonicalLane() {
-		return storeio.PageRef{}, false, false,
-			storeio.ErrInvalidWrite
-	}
-	generation := state.root.Generation + 1
-	if generation == 0 || generation >= uint64(1)<<48 {
-		return storeio.PageRef{}, false, false,
-			storeio.ErrGenerationOrder
-	}
-
-	pendingIndex := c.primaryPendingParentIndex(resident.Bucket)
-	var pending filePrimaryPendingParent
-	if pendingIndex < 0 {
-		if !c.reservePrimaryParents(len(c.primaryPendingParents) + 1) {
-			return storeio.PageRef{}, false, false,
-				storeio.ErrCheckpointRequired
-		}
-		var path filePrimaryMutationPath
-		if err := c.acquirePrimaryRoutingPath(
-			&path, state, key, resident,
-		); err != nil {
-			return storeio.PageRef{}, false, false, err
-		}
-		pending = filePrimaryPendingParentFromPath(
-			resident, &path,
-		)
-		path.Release()
-	} else {
-		pending = c.primaryPendingParents[pendingIndex]
-	}
-
-	// The new pages this mutation admits occupy the table's volatile file
-	// region above the current FileEnd. The first pending parent reserves the
-	// byte-exact worst-case checkpoint append span below it, so a later
-	// materialize allocates its durable pages from the checkpoint base's FileEnd
-	// without colliding with any volatile page.
-	baseOffset, reserveErr := c.primaryVolatileBaseOffset(state)
-	if reserveErr != nil {
-		return storeio.PageRef{}, false, false, reserveErr
-	}
-
-	// Every frame admitted from here to the publish is tracked so any error
-	// return before the point of no return hands it back to the cache; the
-	// tracking slice must therefore start empty for this mutation.
-	c.primaryMutationAdmitted = c.primaryMutationAdmitted[:0]
-
-	// An oversized value is stored out of line as a VOLATILE overflow chain minted
-	// just below the new leaf. The leaf then carries only the chain head, exactly
-	// as the transactional path does; the visible FileEnd/NextLogicalID advance to
-	// cover the chain so the head and every link validate, and the checkpoint
-	// re-mints the chain durable and patches the head in place. No device bytes are
-	// written at Put.
+) (bufferedPrimaryLeafResult, error) {
 	value := storeio.CommonPrimaryLeafValue{Inline: src}
 	var overflowBytes uint64
 	var overflowPages int
-	preparePath := filePrimaryMutationPath{
-		leaf: *leaf, compactSource: compactSource,
-	}
+	preparePath := filePrimaryMutationPath{leaf: *leaf, compactSource: compactSource}
 	leafBounds := c.primaryLeafBounds(state)
 	if !deleting && !c.primaryOverflowValueIsInline(len(src)) {
 		head, ovBytes, ovPages, mintErr := c.mintBufferedPrimaryOverflowChain(
 			src, generation, baseOffset, state.root.NextLogicalID,
 		)
 		if mintErr != nil {
-			// A mid-chain mint failure has already admitted the earlier extents;
-			// hand them back so the failed attempt leaves no dirty-capacity residue.
 			c.unadmitPrimaryMutationFrames()
-			return storeio.PageRef{}, false, false, mintErr
+			return bufferedPrimaryLeafResult{}, mintErr
 		}
 		value = storeio.CommonPrimaryLeafValue{Overflow: head}
 		overflowBytes, overflowPages = ovBytes, ovPages
-		// The leaf embeds the freshly minted head, so it must be encoded against
-		// ceilings that already cover the chain rather than the published state's.
-		// The chain ends at the leaf offset, so a FileEnd there and a NextLogicalID
-		// past the last extent validate the head and every forward link.
 		leafBounds = storeio.CommonPrimaryLeafBounds{
 			FileEnd:           baseOffset + overflowBytes,
 			NextLogicalID:     state.root.NextLogicalID + uint64(overflowPages),
 			AllocationQuantum: state.root.PageSize,
 		}
 	}
-
 	leafImage, leafBytes, _, prepareErr := c.preparePrimaryLeafMutation(
 		&preparePath, generation, key, value, deleting, found, slot, leafBounds,
 		!primarySlotGeometryMaintained(state.root),
@@ -138,163 +100,62 @@ func (c *Table) cowBufferedPrimaryMutation(
 	if prepareErr != nil {
 		c.unadmitPrimaryMutationFrames()
 		if prepareErr == errPrimaryLeafCapacity {
-			return storeio.PageRef{}, false, false, errBufferedLeafCapacity
+			return bufferedPrimaryLeafResult{}, errBufferedLeafCapacity
 		}
-		return storeio.PageRef{}, false, false, fmt.Errorf(
-			"prepare buffered compact primary leaf: %w", prepareErr,
-		)
+		return bufferedPrimaryLeafResult{}, fmt.Errorf("prepare buffered compact primary leaf: %w", prepareErr)
 	}
-	becameEmpty = deleting && leaf.Len() == 1
-	filledEmpty = !deleting && !found && leaf.Len() == 0
-
-	// A replaced or deleted out-of-line value's old chain retires. A chain still
-	// volatile (minted since the checkpoint base) drops with the superseded leaf as
-	// a memory-only frame set; a chain the checkpoint base already made durable is
-	// retired against that base at the next materialize.
 	oldOverflowVolatile := false
 	c.overflowRetireScratch = c.overflowRetireScratch[:0]
 	if found {
 		oldHead, hasOldOverflow, cErr := c.collectOldPrimaryOverflowExtents(state, leaf, key)
 		if cErr != nil {
 			c.unadmitPrimaryMutationFrames()
-			return storeio.PageRef{}, false, false, cErr
+			return bufferedPrimaryLeafResult{}, cErr
 		}
 		if hasOldOverflow {
-			extents := c.overflowRetireScratch
 			base := c.primaryCheckpointBaseState()
-			oldOverflowVolatile = base != nil &&
-				oldHead.Offset >= base.fileEnd
+			oldOverflowVolatile = base != nil && oldHead.Offset >= base.fileEnd
 			if !oldOverflowVolatile {
 				if capErr := c.ensurePrimaryPendingOverflowRetireCapacityLocked(
-					len(c.primaryPendingOverflowRetire) + len(extents),
+					len(c.primaryPendingOverflowRetire) + len(c.overflowRetireScratch),
 				); capErr != nil {
-					// This is a retryable pressure error — the caller checkpoints and
-					// retries — so the minted chain must be handed back or every retry
-					// would strand another chain's worth of dirty frames.
 					c.unadmitPrimaryMutationFrames()
-					return storeio.PageRef{}, false, false, capErr
+					return bufferedPrimaryLeafResult{}, capErr
 				}
 			}
 		}
 	}
-
 	leafOffset := baseOffset + overflowBytes
 	if leafOffset > math.MaxUint64-uint64(leafBytes) {
 		c.unadmitPrimaryMutationFrames()
-		return storeio.PageRef{}, false, false,
-			storeio.ErrInvalidWrite
+		return bufferedPrimaryLeafResult{}, storeio.ErrInvalidWrite
 	}
-	nextLeaf = storeio.PageRef{
-		Offset: leafOffset, LogicalID: resident.Ref.LogicalID,
-		Generation: generation, Length: uint32(leafBytes),
-		Kind: storeio.PagePrimaryLeaf,
-	}
-	if !c.primaryRouter.Load().CanUpdateLeaf(
-		resident, nextLeaf, generation,
-	) {
-		c.unadmitPrimaryMutationFrames()
-		return storeio.PageRef{}, false, false,
-			storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	if err := c.cache.AdmitBufferedDirty(
-		nextLeaf, leafImage, math.MaxUint64,
-	); err != nil {
-		c.unadmitPrimaryMutationFrames()
-		return storeio.PageRef{}, false, false, fmt.Errorf(
-			"admit buffered compact primary leaf: %w", err,
-		)
-	}
-	c.primaryMutationAdmitted = append(c.primaryMutationAdmitted, nextLeaf)
+	return bufferedPrimaryLeafResult{
+		leafImage: leafImage, leafOffset: leafOffset, leafBytes: leafBytes,
+		overflowPages: overflowPages, oldOverflowVolatile: oldOverflowVolatile,
+		becameEmpty: deleting && leaf.Len() == 1,
+		filledEmpty: !deleting && !found && leaf.Len() == 0,
+	}, nil
+}
 
-	nextRoot := state.root
-	nextRoot.Generation = generation
-	nextRoot.NextLogicalID = state.root.NextLogicalID + uint64(overflowPages)
-	nextRoot.DocumentCount = documentCountAfterMutation(state.root.DocumentCount, deleting, found)
-	nextState := &fileStoreState{
-		root: nextRoot, fileEnd: leafOffset + uint64(leafBytes),
-		freeHead: state.freeHead,
-	}
-
-	// Prepare this mutation's exact-index overlay records
-	// as a fallible step: the point-of-no-return install below only links
-	// prepared chain heads, so it cannot fail and leave a journaled mutation
-	// with a stale index. The durable posting pages are not written now — a
-	// buffered leaf frame is volatile until checkpoint, and the checkpoint
-	// fold resolves the overlay into durable pages then. On recovery the
-	// journaled Put/Delete replays through this same path, so the records
-	// regenerate and the fold rebuilds the index identically.
-	preparedExact, err := c.preparePrimaryExactBufferedMutation(
-		leafImage, resident,
-		generation, c.primaryLeafBounds(nextState),
-	)
-	if err != nil {
-		c.unadmitPrimaryMutationFrames()
-		return storeio.PageRef{}, false, false, fmt.Errorf(
-			"prepare buffered compact exact index: %w", err,
-		)
-	}
-	volatileRetirements := 0
-	if pending.volatileRef != (storeio.PageRef{}) {
-		volatileRetirements++
-	}
-	if oldOverflowVolatile {
-		for _, ref := range c.overflowRetireScratch {
-			if ref != (storeio.PageRef{}) {
-				volatileRetirements++
-			}
-		}
-	}
-	if err := c.reservePrimaryVolatileRetiredCapacityLocked(
-		len(c.primaryVolatileRetired) + volatileRetirements,
-	); err != nil {
-		// The leaf and any new overflow chain are still unreferenced, so return
-		// them before surfacing bounded retirement pressure. This reservation is
-		// the last fallible step before the journal fence and router publish.
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		c.unadmitPrimaryMutationFrames()
-		return storeio.PageRef{}, false, false, c.absorbRetirementPressure(
-			primaryVolatileRetiredCapacityError(
-				c.options.MaxRetiredExtents,
-			),
-		)
-	}
-
-	// Point of no return: every fallible prepare step above has succeeded, the
-	// dirty frame is admitted, and nothing is reader-visible or committed to the
-	// pending-parent set yet. The journal-backed sync lane appends and syncs its
-	// redo record here, so a reader never observes this mutation before it is
-	// durable; a sync failure poisons and publishes nothing. Buffered-visible is
-	// a no-op here and journals after publishing.
-	if err := c.journalBeforePublishLocked(
-		deleting, generation, key, src,
-	); err != nil {
-		// The fence failed with nothing published, so the admitted frames are
-		// still unreferenced and must not survive as unowned dirty capacity,
-		// and the prepared overlay records return to their bump allocator.
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		c.unadmitPrimaryMutationFrames()
-		return storeio.PageRef{}, false, false, err
-	}
-	// Point of no return passed: the frames are about to be published, so the
-	// tracking slice is retired without unadmitting.
+func (c *Table) publishBufferedPrimaryMutationLocked(
+	pending filePrimaryPendingParent, pendingIndex int,
+	resident storeio.ResidentPrimaryRoute, nextLeaf storeio.PageRef,
+	generation uint64, nextState *fileStoreState,
+	preparedExact primaryExactPrepared, oldOverflowVolatile bool,
+) {
 	c.primaryMutationAdmitted = c.primaryMutationAdmitted[:0]
-
 	previousVolatile := pending.volatileRef
 	pending.volatileRef = nextLeaf
 	if pendingIndex < 0 {
-		c.primaryPendingParents = append(
-			c.primaryPendingParents, pending,
-		)
+		c.primaryPendingParents = append(c.primaryPendingParents, pending)
 		c.primaryPendingParentsNonEmpty.Store(true)
 	} else {
 		c.primaryPendingParents[pendingIndex] = pending
 	}
-
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	c.primaryRouter.Load().UpdateLeaf(
-		resident, nextLeaf, generation,
-	)
+	c.primaryRouter.Load().UpdateLeaf(resident, nextLeaf, generation)
 	c.installPrimaryExactInRAMLocked(preparedExact)
 	c.pageValidator.update(nextState)
 	c.publishFileState(nextState)
@@ -307,11 +168,100 @@ func (c *Table) cowBufferedPrimaryMutation(
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	if !oldOverflowVolatile && len(c.overflowRetireScratch) != 0 {
-		c.primaryPendingOverflowRetire = append(
-			c.primaryPendingOverflowRetire, c.overflowRetireScratch...,
+		c.primaryPendingOverflowRetire = append(c.primaryPendingOverflowRetire, c.overflowRetireScratch...)
+	}
+}
+
+func (c *Table) cowBufferedPrimaryMutation(
+	state *fileStoreState,
+	key, src []byte,
+	deleting, found bool,
+	slot uint8,
+	resident storeio.ResidentPrimaryRoute,
+	leaf *storeio.CompactPrimaryStripeView,
+	compactSource []byte,
+) (nextLeaf storeio.PageRef, becameEmpty, filledEmpty bool, err error) {
+	if state == nil || leaf == nil || !c.deferredCanonicalLane() {
+		return storeio.PageRef{}, false, false, storeio.ErrInvalidWrite
+	}
+	generation := state.root.Generation + 1
+	if generation == 0 || generation >= uint64(1)<<48 {
+		return storeio.PageRef{}, false, false, storeio.ErrGenerationOrder
+	}
+	pending, pendingIndex, err := c.resolveBufferedPrimaryPendingParent(state, key, resident)
+	if err != nil {
+		return storeio.PageRef{}, false, false, err
+	}
+	baseOffset, reserveErr := c.primaryVolatileBaseOffset(state)
+	if reserveErr != nil {
+		return storeio.PageRef{}, false, false, reserveErr
+	}
+	c.primaryMutationAdmitted = c.primaryMutationAdmitted[:0]
+	prep, err := c.prepareBufferedPrimaryLeaf(
+		state, generation, baseOffset, key, src, deleting, found, slot, leaf, compactSource,
+	)
+	if err != nil {
+		return storeio.PageRef{}, false, false, err
+	}
+	nextLeaf = storeio.PageRef{
+		Offset: prep.leafOffset, LogicalID: resident.Ref.LogicalID,
+		Generation: generation, Length: uint32(prep.leafBytes),
+		Kind: storeio.PagePrimaryLeaf,
+	}
+	if !c.primaryRouter.Load().CanUpdateLeaf(resident, nextLeaf, generation) {
+		c.unadmitPrimaryMutationFrames()
+		return storeio.PageRef{}, false, false, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	if err := c.cache.AdmitBufferedDirty(nextLeaf, prep.leafImage, math.MaxUint64); err != nil {
+		c.unadmitPrimaryMutationFrames()
+		return storeio.PageRef{}, false, false, fmt.Errorf("admit buffered compact primary leaf: %w", err)
+	}
+	c.primaryMutationAdmitted = append(c.primaryMutationAdmitted, nextLeaf)
+
+	nextRoot := state.root
+	nextRoot.Generation = generation
+	nextRoot.NextLogicalID = state.root.NextLogicalID + uint64(prep.overflowPages)
+	nextRoot.DocumentCount = documentCountAfterMutation(state.root.DocumentCount, deleting, found)
+	nextState := &fileStoreState{
+		root: nextRoot, fileEnd: prep.leafOffset + uint64(prep.leafBytes), freeHead: state.freeHead,
+	}
+	preparedExact, err := c.preparePrimaryExactBufferedMutation(
+		prep.leafImage, resident, generation, c.primaryLeafBounds(nextState),
+	)
+	if err != nil {
+		c.unadmitPrimaryMutationFrames()
+		return storeio.PageRef{}, false, false, fmt.Errorf("prepare buffered compact exact index: %w", err)
+	}
+	volatileRetirements := 0
+	if pending.volatileRef != (storeio.PageRef{}) {
+		volatileRetirements++
+	}
+	if prep.oldOverflowVolatile {
+		for _, ref := range c.overflowRetireScratch {
+			if ref != (storeio.PageRef{}) {
+				volatileRetirements++
+			}
+		}
+	}
+	if err := c.reservePrimaryVolatileRetiredCapacityLocked(
+		len(c.primaryVolatileRetired) + volatileRetirements,
+	); err != nil {
+		c.unwindPrimaryExactPrepared(&preparedExact)
+		c.unadmitPrimaryMutationFrames()
+		return storeio.PageRef{}, false, false, c.absorbRetirementPressure(
+			primaryVolatileRetiredCapacityError(c.options.MaxRetiredExtents),
 		)
 	}
-	return nextLeaf, becameEmpty, filledEmpty, nil
+	if err := c.journalBeforePublishLocked(deleting, generation, key, src); err != nil {
+		c.unwindPrimaryExactPrepared(&preparedExact)
+		c.unadmitPrimaryMutationFrames()
+		return storeio.PageRef{}, false, false, err
+	}
+	c.publishBufferedPrimaryMutationLocked(
+		pending, pendingIndex, resident, nextLeaf, generation, nextState,
+		preparedExact, prep.oldOverflowVolatile,
+	)
+	return nextLeaf, prep.becameEmpty, prep.filledEmpty, nil
 }
 
 func (c *Table) rewritePrimaryCatalogNodeAt(

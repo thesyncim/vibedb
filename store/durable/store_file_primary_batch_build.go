@@ -76,13 +76,121 @@ var errBatchLeafFull = errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommo
 // rows with the leaf's sorted, deduplicated mutations, places the complete final
 // set once, and encodes one final image. Work is O(base rows + mutations): no
 // intermediate image exists and generation advances exactly once for the leaf.
+func (c *Table) classifyPrimaryBatchLeafAfterMerge(
+	state *fileStoreState,
+	leaf *primaryBatchLeaf,
+	baseRows, final []storeio.CommonPrimaryLeafRecord,
+	replayStableSlots bool,
+) (tailAppendOnly bool, splitKey []byte, err error) {
+	if lineage := c.primaryTailSplit; lineage != nil && len(lineage.leaves) > 0 &&
+		leaf.tailLineageIndex == len(lineage.leaves)-1 {
+		tailAppendOnly = c.validatePrimaryTailAppendOnly(leaf, baseRows) == nil
+	}
+	if c.canSplitIndexedOverlay() {
+		tailAppendOnly = c.validatePrimaryTailAppendOnly(leaf, baseRows) == nil
+		for i := range baseRows {
+			if int(baseRows[i].Slot) != i {
+				tailAppendOnly = false
+				break
+			}
+		}
+		leaf.tailAppendOnly = tailAppendOnly
+	}
+	if replayStableSlots {
+		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
+			if !c.batchPrimaryMutations[mutationAt].found {
+				leaf.stableSlots = false
+				break
+			}
+		}
+	} else if state.root.IndexCount != 0 && len(final) == len(baseRows) {
+		leaf.stableSlots = true
+		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
+			mutation := &c.batchPrimaryMutations[mutationAt]
+			if !mutation.found || mutation.remove {
+				leaf.stableSlots = false
+				break
+			}
+		}
+	}
+	leaf.docDelta, leaf.finalLen = len(final)-len(baseRows), len(final)
+	maintainSlots := c.primaryBatchMaintainOverlaySlots(state.root)
+	if len(final) > storeio.CompactPrimaryStripeMaxRows ||
+		(len(final) > storeio.CommonPrimaryLeafWideSlots && maintainSlots) {
+		c.primaryLeafSplitRequired.Add(1)
+		return false, c.primaryBatchProspectiveSplitKey(final), errBatchLeafFull
+	}
+	if !leaf.stableSlots && (len(final) <= storeio.CommonPrimaryLeafWideSlots || maintainSlots) {
+		placeCompactSlots(final)
+	}
+	return tailAppendOnly, nil, nil
+}
+
+func (c *Table) encodePrimaryBatchLeafImage(
+	baseGen uint64,
+	leaf *primaryBatchLeaf,
+	stripe *storeio.CompactPrimaryStripeView,
+	page []byte,
+	final []storeio.CommonPrimaryLeafRecord,
+	overlayApplied, tailAppendOnly bool,
+) ([]byte, error) {
+	leaf.frameGen = baseGen + 1
+	var image []byte
+	// A leaf that absorbed overlay rows must take the complete planner over final.
+	if leaf.stableSlots && !overlayApplied {
+		c.batchPrimaryReplacements = c.batchPrimaryReplacements[:0]
+		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
+			mutation := &c.batchPrimaryMutations[mutationAt]
+			c.batchPrimaryReplacements = append(c.batchPrimaryReplacements, storeio.CommonPrimaryUnifiedReplacement{
+				Key: mutation.key, Value: mutation.value, Slot: mutation.oldSlot,
+			})
+		}
+		patched, ok, patchErr := stripe.PatchCompactPrimaryStripeReplacements(
+			c.primaryLeafScratch, leaf.frameGen, c.batchPrimaryReplacements, c.primaryUnifiedBuilder,
+		)
+		c.primaryCompactColumnPatchAttempts.Add(1)
+		if patchErr != nil {
+			return nil, patchErr
+		}
+		if ok {
+			c.primaryCompactColumnPatches.Add(1)
+			image = patched
+		}
+	}
+	if image == nil {
+		encoded, err := storeio.EncodeBestCompactPrimaryStripe(
+			c.primaryLeafScratch,
+			storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: leaf.frameGen, Bucket: leaf.resident.Bucket},
+			c.storeID, final, c.primaryUnifiedBuilder,
+		)
+		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+			c.primaryLeafSplitRequired.Add(1)
+			return c.primaryBatchProspectiveSplitKey(final), errors.Join(ErrPrimaryLeafSplitRequired, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		image = encoded
+	}
+	var firstKey []byte
+	if len(final) > 0 {
+		firstKey = final[0].Key
+	}
+	c.keepPrimaryBatchLeafImage(leaf, stripe, image, firstKey)
+	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW &&
+		(c.primaryTailSplit == nil || !leaf.tailAppendOnly) {
+		leaf.basePage = append(leaf.basePage[:0], page...)
+	}
+	leaf.tailAppendOnly = tailAppendOnly
+	return nil, nil
+}
+
 func (c *Table) buildPrimaryBatchLeaf(
 	state *fileStoreState, baseGen uint64, li int,
 ) ([]byte, error) {
 	leaf := &c.batchPrimaryLeaves[li]
 	leaf.tailAppendOnly, leaf.columnMerged = false, false
-	replayStableSlots := c.journalReplaying && c.primaryUniqueReplayValidated &&
-		state.root.IndexCount != 0
+	replayStableSlots := c.journalReplaying && c.primaryUniqueReplayValidated && state.root.IndexCount != 0
 	leaf.stableSlots = replayStableSlots
 	inputBounds := c.primaryLeafBounds(state)
 	var (
@@ -107,21 +215,15 @@ func (c *Table) buildPrimaryBatchLeaf(
 		lease = acquired
 		defer lease.Release()
 		leaf.pending = lineage.source
-		// Capacity preflight needs the one superseded volatile tail image. The
-		// published representative retains no single-descendant volatile ref.
 		leaf.pending.volatileRef = tailLeaf.volatile
-		page = lease.Page()
-		leafLease = &lease
+		page, leafLease = lease.Page(), &lease
 	} else if leaf.pendingIndex < 0 {
-		if err := c.acquirePrimaryRoutingPath(
-			&path, state, leaf.firstKey, leaf.resident,
-		); err != nil {
+		if err := c.acquirePrimaryRoutingPath(&path, state, leaf.firstKey, leaf.resident); err != nil {
 			return nil, err
 		}
 		defer path.Release()
 		leaf.pending = filePrimaryPendingParentFromPath(leaf.resident, &path)
-		page = path.leafLease.Page()
-		leafLease = &path.leafLease
+		page, leafLease = path.leafLease.Page(), &path.leafLease
 	} else {
 		acquired, err := c.cache.Acquire(leaf.resident.Ref)
 		if err != nil {
@@ -130,8 +232,7 @@ func (c *Table) buildPrimaryBatchLeaf(
 		lease = acquired
 		defer lease.Release()
 		leaf.pending = c.primaryPendingParents[leaf.pendingIndex]
-		page = lease.Page()
-		leafLease = &lease
+		page, leafLease = lease.Page(), &lease
 	}
 	if c.isColumnar() {
 		return c.buildColumnarPrimaryBatchLeaf(baseGen, leaf, leafLease)
@@ -141,14 +242,11 @@ func (c *Table) buildPrimaryBatchLeaf(
 	}
 	stripe := &c.batchPrimaryStripe
 	var ok bool
-	*stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
-		leafLease.Header(), page, c.storeID, leaf.resident.Bucket,
-	)
+	*stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(leafLease.Header(), page, c.storeID, leaf.resident.Bucket)
 	if !ok {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	defer func() { *stripe = storeio.CompactPrimaryStripeView{} }()
-	// A batch that adds many rows fills its leaves and pays for rewriting them.
 	if !c.journalReplaying && leaf.resident.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
 		stripe.Len() >= primarySplitFullLeafRows &&
 		leaf.mutationEnd-leaf.mutationAt <= primarySplitFullLeafRows && c.primaryBatchLeafChanges(leaf, stripe) {
@@ -161,174 +259,44 @@ func (c *Table) buildPrimaryBatchLeaf(
 		return key, errBatchLeafFull
 	}
 	if c.canMergePrimaryBatchColumns(state, leaf, stripe) {
-		return c.mergePrimaryBatchColumns(
-			baseGen, leaf, stripe, inputBounds, c.primaryBatchMaintainOverlaySlots(state.root),
-		)
+		return c.mergePrimaryBatchColumns(baseGen, leaf, stripe, inputBounds, c.primaryBatchMaintainOverlaySlots(state.root))
 	}
 	baseRows, err := stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.collectPrimaryBatchOverflowRetirements(
-		baseRows, leaf, inputBounds,
-	); err != nil {
+	if err := c.collectPrimaryBatchOverflowRetirements(baseRows, leaf, inputBounds); err != nil {
 		return nil, err
 	}
 	overlayApplied := false
 	if c.absorbOverlayOnCOW && c.overlay().pendingBucket(leaf.resident.Bucket) {
 		overlayApplied = true
-		baseRows = slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots)
-		appliedRows, applyErr := c.overlay().applyBucket(
-			baseRows, leaf.resident.Bucket, state.root.Generation,
-		)
+		appliedRows, applyErr := c.overlay().applyBucket(slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots), leaf.resident.Bucket, state.root.Generation)
 		if applyErr != nil {
+			c.absorbOverlayOnCOW = false
 			if errors.Is(applyErr, storeio.ErrCommonPrimaryLeafFull) {
 				c.primaryLeafSplitRequired.Add(1)
-				c.absorbOverlayOnCOW = false
-				return c.primaryBatchProspectiveSplitKey(appliedRows), errors.Join(
-					ErrPrimaryLeafSplitRequired, applyErr,
-				)
+				return c.primaryBatchProspectiveSplitKey(appliedRows), errors.Join(ErrPrimaryLeafSplitRequired, applyErr)
 			}
-			c.absorbOverlayOnCOW = false
 			return nil, applyErr
 		}
 		baseRows = appliedRows
 	}
-	leaf.initialLen = len(baseRows)
-	leaf.docDelta = 0
-	final, applied, err := c.mergePrimaryBatchLeafRows(
-		baseRows, leaf, c.structuralRows[:0],
-	)
+	leaf.initialLen, leaf.docDelta = len(baseRows), 0
+	final, applied, err := c.mergePrimaryBatchLeafRows(baseRows, leaf, c.structuralRows[:0])
 	if err != nil {
 		return nil, err
 	}
-	leaf.applied = applied
-	c.structuralRows = final
+	leaf.applied, c.structuralRows = applied, final
 	if leaf.applied == 0 && !overlayApplied {
 		leaf.skip = true
 		return nil, nil
 	}
-	// The fit helper may reuse this build's source proof only for the active
-	// lineage's trailing descendant. Merge has now populated each mutation's
-	// found bit, so the proof can require genuine inserts strictly beyond the
-	// source maximum. Publish the boolean only after the new image is complete.
-	tailAppendOnly := false
-	if lineage := c.primaryTailSplit; lineage != nil &&
-		len(lineage.leaves) > 0 &&
-		leaf.tailLineageIndex == len(lineage.leaves)-1 {
-		tailAppendOnly = c.validatePrimaryTailAppendOnly(leaf, baseRows) == nil
+	tailAppendOnly, splitKey, err := c.classifyPrimaryBatchLeafAfterMerge(state, leaf, baseRows, final, replayStableSlots)
+	if err != nil {
+		return splitKey, err
 	}
-	if c.canSplitIndexedOverlay() {
-		tailAppendOnly = c.validatePrimaryTailAppendOnly(leaf, baseRows) == nil
-		for i := range baseRows {
-			if int(baseRows[i].Slot) != i {
-				tailAppendOnly = false
-				break
-			}
-		}
-		leaf.tailAppendOnly = tailAppendOnly
-	}
-	if replayStableSlots {
-		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
-			if !c.batchPrimaryMutations[mutationAt].found {
-				leaf.stableSlots = false
-				break
-			}
-		}
-	} else if state.root.IndexCount != 0 && len(final) == len(baseRows) {
-		// An ordinary all-existing PUT batch can retain every row's posting
-		// slot. Inserts, deletes, and mixed topology keep the established
-		// placement and exact-rebase path below.
-		leaf.stableSlots = true
-		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
-			mutation := &c.batchPrimaryMutations[mutationAt]
-			if !mutation.found || mutation.remove {
-				leaf.stableSlots = false
-				break
-			}
-		}
-	}
-	leaf.docDelta = len(final) - len(baseRows)
-	leaf.finalLen = len(final)
-	if len(final) > storeio.CompactPrimaryStripeMaxRows {
-		c.primaryLeafSplitRequired.Add(1)
-		return c.primaryBatchProspectiveSplitKey(final), errBatchLeafFull
-	}
-	maintainSlots := c.primaryBatchMaintainOverlaySlots(state.root)
-	if len(final) > storeio.CommonPrimaryLeafWideSlots && maintainSlots {
-		c.primaryLeafSplitRequired.Add(1)
-		return c.primaryBatchProspectiveSplitKey(final), errBatchLeafFull
-	}
-	if !leaf.stableSlots &&
-		(len(final) <= storeio.CommonPrimaryLeafWideSlots || maintainSlots) {
-		placeCompactSlots(final)
-	}
-	leaf.frameGen = baseGen + 1
-	var image []byte
-	// The column patcher rewrites the published base stripe in place of a full
-	// encode, so it sees only this batch's replacements. A leaf that absorbed
-	// overlay rows must take the complete planner over final instead: the
-	// overlay is marked folded when this image publishes, and a patched base
-	// stripe would drop every absorbed row.
-	if leaf.stableSlots && !overlayApplied {
-		c.batchPrimaryReplacements = c.batchPrimaryReplacements[:0]
-		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
-			mutation := &c.batchPrimaryMutations[mutationAt]
-			c.batchPrimaryReplacements = append(
-				c.batchPrimaryReplacements,
-				storeio.CommonPrimaryUnifiedReplacement{
-					Key: mutation.key, Value: mutation.value, Slot: mutation.oldSlot,
-				},
-			)
-		}
-		patched, ok, patchErr := stripe.PatchCompactPrimaryStripeReplacements(
-			c.primaryLeafScratch, leaf.frameGen,
-			c.batchPrimaryReplacements, c.primaryUnifiedBuilder,
-		)
-		c.primaryCompactColumnPatchAttempts.Add(1)
-		if patchErr != nil {
-			return nil, patchErr
-		}
-		if ok {
-			c.primaryCompactColumnPatches.Add(1)
-			image = patched
-		}
-	}
-	if image == nil {
-		encoded, err := storeio.EncodeBestCompactPrimaryStripe(
-			c.primaryLeafScratch,
-			storeio.CommonPrimaryLeafHeader{
-				StoreID: c.storeID, Generation: leaf.frameGen,
-				Bucket: leaf.resident.Bucket,
-			},
-			c.storeID, final, c.primaryUnifiedBuilder,
-		)
-		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-			c.primaryLeafSplitRequired.Add(1)
-			return c.primaryBatchProspectiveSplitKey(final), errors.Join(
-				ErrPrimaryLeafSplitRequired, err,
-			)
-		}
-		if err != nil {
-			return nil, err
-		}
-		image = encoded
-	}
-	var firstKey []byte
-	if len(final) > 0 {
-		firstKey = final[0].Key
-	}
-	c.keepPrimaryBatchLeafImage(leaf, stripe, image, firstKey)
-	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW &&
-		(c.primaryTailSplit == nil || !leaf.tailAppendOnly) {
-		// Slot-rewriting batch on an indexed table: retain the base
-		// page so exact preparation can diff contributions. Overlay-absorbed
-		// leaves keep the whole-bucket rebase (the base image alone no
-		// longer describes the read-rule state once overlay rows merge in).
-		leaf.basePage = append(leaf.basePage[:0], page...)
-	}
-	leaf.tailAppendOnly = tailAppendOnly
-	return nil, nil
+	return c.encodePrimaryBatchLeafImage(baseGen, leaf, stripe, page, final, overlayApplied, tailAppendOnly)
 }
 
 // keepPrimaryBatchLeafImage copies a leaf's new page into the batch arena and
