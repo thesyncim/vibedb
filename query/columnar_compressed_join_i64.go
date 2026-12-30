@@ -105,8 +105,11 @@ func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 	return cur, true, err
 }
 
+const maxI64BitsetSpan = 4_194_304 // 512 KiB max L2-resident exact bitset
+
 func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 	coord := j.coord
+	coord.i64UseBitset = false
 	coord.i64DimUnique = true
 	coord.i64DimNonNull = 0
 	coord.i64DimMin = 0
@@ -125,6 +128,148 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 	for i := range coord.dimBlocks {
 		totalRows += coord.dimBlocks[i].rows
 	}
+	trackDup := j.spec.JoinMode == columnbatch.JoinInner
+	keyBatch := sc.ensureI64FactKeys()
+	if len(keyBatch.Cols) == 0 {
+		keyBatch.Cols = make([]columnbatch.Column, 1)
+	}
+
+	// Fast build path: when no dim payload columns are needed and dim fits in
+	// <= 65k rows, decode all surviving keys once; use a direct exact bitset
+	// when span <= 4M (512 KiB) and (for INNER JOIN) keys are unique.
+	if j.dimJoinSlot < 0 && totalRows <= 65_536 {
+		coord.i64BuildKeys = coord.i64BuildKeys[:0]
+		if trackDup {
+			coord.i64BuildPos = coord.i64BuildPos[:0]
+		}
+		for bi := range coord.dimBlocks {
+			db := &coord.dimBlocks[bi]
+			dimVS := &coord.dimVerified[bi]
+			if dimVS.ColType(j.spec.DimCol) != columnbatch.TypeInt64 {
+				return false
+			}
+			for start := 0; start < db.rows; start += columnbatch.MaxBatchRows {
+				n := min(columnbatch.MaxBatchRows, db.rows-start)
+				vals, nulls, hasNulls, err := dimVS.DecodeInt64RangeInto(j.spec.DimCol, start, n, keyBatch.Cols[0].I64, keyBatch.Cols[0].Nulls, &sc.opScratch)
+				if err != nil {
+					return false
+				}
+				keyBatch.Cols[0].I64 = vals
+				keyBatch.Cols[0].Nulls = nulls
+				for local := range n {
+					row := start + local
+					if db.selOff >= 0 && !coord.dimSelMap[db.selOff+row] {
+						continue
+					}
+					if hasNulls && (nulls[local>>6]>>(uint(local)&63))&1 != 0 {
+						continue
+					}
+					k := vals[local]
+					coord.i64DimNonNull++
+					if coord.i64DimNonNull == 1 {
+						coord.i64DimMin, coord.i64DimMax = k, k
+					} else if k < coord.i64DimMin {
+						coord.i64DimMin = k
+					} else if k > coord.i64DimMax {
+						coord.i64DimMax = k
+					}
+					coord.i64BuildKeys = append(coord.i64BuildKeys, k)
+					if trackDup {
+						coord.i64BuildPos = append(coord.i64BuildPos, (uint64(bi)<<32)|uint64(row))
+					}
+				}
+			}
+		}
+		if coord.i64DimNonNull == 0 {
+			return true
+		}
+		dimMinU := uint64(coord.i64DimMin)
+		dimSpan := uint64(coord.i64DimMax) - dimMinU
+		if dimSpan <= maxI64BitsetSpan {
+			words := int((dimSpan >> 6) + 1)
+			coord.i64Bitset = resize(coord.i64Bitset, words)
+			clear(coord.i64Bitset)
+			bs := coord.i64Bitset
+			dupFound := false
+			for _, k := range coord.i64BuildKeys {
+				d := uint64(k) - dimMinU
+				w, bit := d>>6, uint64(1)<<(d&63)
+				if trackDup && (bs[w]&bit) != 0 {
+					coord.i64DimUnique = false
+					dupFound = true
+					break
+				}
+				bs[w] |= bit
+			}
+			if !dupFound {
+				coord.i64UseBitset = true
+				return true
+			}
+		}
+		// Fallback to Hash+Bloom from the already-decoded keys (single decode).
+		capSz := 16
+		for capSz < len(coord.i64BuildKeys)*2 {
+			capSz <<= 1
+		}
+		coord.i64SlotKeys = resize(coord.i64SlotKeys, capSz)
+		coord.i64SlotOcc = resize(coord.i64SlotOcc, (capSz+63)>>6)
+		clear(coord.i64SlotOcc)
+		if trackDup {
+			coord.i64SlotFirst = resize(coord.i64SlotFirst, capSz)
+			fillSlice(coord.i64SlotFirst, -1)
+		}
+		wantBits := max(len(coord.i64BuildKeys), 1) * 16
+		wantBlocks := max((wantBits+255)/256, 1)
+		numBlocks := 1
+		for numBlocks < wantBlocks {
+			numBlocks <<= 1
+		}
+		coord.i64Bloom = resize(coord.i64Bloom, numBlocks*8)
+		clear(coord.i64Bloom)
+		coord.i64BloomMask = uint32(numBlocks - 1)
+		slotMask := uint64(capSz - 1)
+		for i, k := range coord.i64BuildKeys {
+			var dimIdx, row uint32
+			if trackDup {
+				p := coord.i64BuildPos[i]
+				dimIdx, row = uint32(p>>32), uint32(p)
+			}
+			h := exprjit.HashMix64(uint64(k))
+			s := h & slotMask
+			dup := false
+			for (coord.i64SlotOcc[s>>6]>>(s&63))&1 != 0 {
+				if coord.i64SlotKeys[s] == k {
+					if trackDup {
+						coord.i64DimUnique = false
+						ent := colJoinDimEntry{dimBlock: dimIdx, buildRow: row, next: coord.i64SlotFirst[s]}
+						coord.i64SlotFirst[s] = int32(len(coord.i64Entries))
+						coord.i64Entries = append(coord.i64Entries, ent)
+					}
+					dup = true
+					break
+				}
+				s = (s + 1) & slotMask
+			}
+			if dup {
+				continue
+			}
+			coord.i64SlotKeys[s] = k
+			coord.i64SlotOcc[s>>6] |= uint64(1) << (s & 63)
+			if trackDup {
+				coord.i64SlotFirst[s] = int32(len(coord.i64Entries))
+				coord.i64Entries = append(coord.i64Entries, colJoinDimEntry{dimBlock: dimIdx, buildRow: row, next: -1})
+			}
+			base := uint64(uint32(h)&coord.i64BloomMask) << 3
+			h2 := uint32(h >> 32)
+			for p := range uint(4) {
+				w := uint64((h2 >> (p * 3)) & 7)
+				bit := (h2 >> (12 + p*5)) & 31
+				coord.i64Bloom[base+w] |= uint32(1) << bit
+			}
+		}
+		return true
+	}
+
 	capSz := 16
 	for capSz < totalRows*2 {
 		capSz <<= 1
@@ -132,7 +277,6 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 	coord.i64SlotKeys = resize(coord.i64SlotKeys, capSz)
 	coord.i64SlotOcc = resize(coord.i64SlotOcc, (capSz+63)>>6)
 	clear(coord.i64SlotOcc)
-	trackDup := j.spec.JoinMode == columnbatch.JoinInner
 	if trackDup {
 		coord.i64SlotFirst = resize(coord.i64SlotFirst, capSz)
 		fillSlice(coord.i64SlotFirst, -1)
@@ -147,10 +291,6 @@ func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
 	clear(coord.i64Bloom)
 	coord.i64BloomMask = uint32(numBlocks - 1)
 	slotMask := uint64(capSz - 1)
-	keyBatch := sc.ensureI64FactKeys()
-	if len(keyBatch.Cols) == 0 {
-		keyBatch.Cols = make([]columnbatch.Column, 1)
-	}
 
 	insertKey := func(k int64, dimIdx, row uint32) {
 		coord.i64DimNonNull++
@@ -299,6 +439,74 @@ func (j *compressedJoin) tryProbeFORCount(sc *CompressedExecScratch, vs *columnb
 	return res.Count, true
 }
 
+func (j *compressedJoin) tryProbeDoDBitset(
+	vs *columnbatch.VerifiedStripe,
+	mode columnbatch.JoinMode,
+) (uint64, bool) {
+	dv, ok := vs.RawDoDCol(j.spec.FactCol)
+	if !ok {
+		return 0, false
+	}
+	coord := j.coord
+	dimMin := coord.i64DimMin
+	dimMax := coord.i64DimMax
+	dimMinU := uint64(dimMin)
+	dimSpan := uint64(dimMax) - dimMinU
+	bs := coord.i64Bitset
+	isAnti := mode == columnbatch.JoinAnti
+	var tmp [64]int64
+	var totalCount uint64
+
+	for b := range dv.NumBlocks {
+		_, blockRows, minVal, maxVal, allNull, err := dv.BlockHeader(b)
+		if err != nil {
+			return 0, false
+		}
+		if allNull || maxVal < dimMin || minVal > dimMax {
+			if isAnti {
+				totalCount += uint64(blockRows)
+			}
+			continue
+		}
+		if err := dv.DecodeBlockInto(b, tmp[:blockRows]); err != nil {
+			return 0, false
+		}
+		nw := dv.BlockNullWord(b)
+		if nw == 0 {
+			var m uint64
+			for k := range blockRows {
+				if d := uint64(tmp[k]) - dimMinU; d <= dimSpan {
+					m += (bs[d>>6] >> (d & 63)) & 1
+				}
+			}
+			if isAnti {
+				totalCount += uint64(blockRows) - m
+			} else {
+				totalCount += m
+			}
+		} else {
+			for k := range blockRows {
+				if (nw>>uint(k))&1 != 0 {
+					if isAnti {
+						totalCount++
+					}
+					continue
+				}
+				var hit uint64
+				if d := uint64(tmp[k]) - dimMinU; d <= dimSpan {
+					hit = (bs[d>>6] >> (d & 63)) & 1
+				}
+				if isAnti {
+					totalCount += 1 - hit
+				} else {
+					totalCount += hit
+				}
+			}
+		}
+	}
+	return totalCount, true
+}
+
 func (j *compressedJoin) tryProbeDoDCount(
 	sc *CompressedExecScratch,
 	vs *columnbatch.VerifiedStripe,
@@ -326,6 +534,10 @@ func (j *compressedJoin) tryProbeDoDCount(
 	in.ColNulls[0] = nil
 
 	coord := j.coord
+	dimMin := coord.i64DimMin
+	dimMax := coord.i64DimMax
+	dimMinU := uint64(dimMin)
+	dimSpan := uint64(dimMax) - dimMinU
 	isAnti := mode == columnbatch.JoinAnti
 	var tmp [64]int64
 	var totalCount uint64
@@ -352,7 +564,7 @@ func (j *compressedJoin) tryProbeDoDCount(
 		if err != nil {
 			return 0, false
 		}
-		if allNull || maxVal < coord.i64DimMin || minVal > coord.i64DimMax {
+		if allNull || maxVal < dimMin || minVal > dimMax {
 			if isAnti {
 				totalCount += uint64(blockRows)
 			}
@@ -364,7 +576,8 @@ func (j *compressedJoin) tryProbeDoDCount(
 			}
 		}
 		nw := dv.BlockNullWord(b)
-		if nw == 0 {
+		// Fast path: whole mini-block is strictly inside [dimMin, dimMax] with no NULLs.
+		if nw == 0 && minVal >= dimMin && maxVal <= dimMax {
 			if err := dv.DecodeBlockInto(b, buf[pos:pos+blockRows]); err != nil {
 				return 0, false
 			}
@@ -372,20 +585,30 @@ func (j *compressedJoin) tryProbeDoDCount(
 			if isAnti {
 				nonNullEvaluated += uint64(blockRows)
 			}
-		} else {
-			if err := dv.DecodeBlockInto(b, tmp[:blockRows]); err != nil {
-				return 0, false
-			}
-			for k := range blockRows {
-				if (nw>>uint(k))&1 == 0 {
-					buf[pos] = tmp[k]
-					pos++
-					if isAnti {
-						nonNullEvaluated++
-					}
-				} else if isAnti {
+			continue
+		}
+		if err := dv.DecodeBlockInto(b, tmp[:blockRows]); err != nil {
+			return 0, false
+		}
+		for k := range blockRows {
+			if nw != 0 && (nw>>uint(k))&1 != 0 {
+				if isAnti {
 					totalCount++
 				}
+				continue
+			}
+			v := tmp[k]
+			// Inline range prefilter: never hash/Bloom keys outside [dimMin, dimMax].
+			if uint64(v)-dimMinU > dimSpan {
+				if isAnti {
+					totalCount++
+				}
+				continue
+			}
+			buf[pos] = v
+			pos++
+			if isAnti {
+				nonNullEvaluated++
 			}
 		}
 	}
@@ -445,8 +668,19 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, vs *columnbatch.Veri
 		return j.consume(sc, vs, rows, residual)
 	}
 
+	// Fast path A0: direct exact bitset over EncDoD 64-row mini-blocks in L1 stack.
+	if j.coord.i64UseBitset && countOnly && !hasSel {
+		if cnt, ok := j.tryProbeDoDBitset(vs, mode); ok {
+			w.pairs += cnt
+			for k := range w.single {
+				w.single[k].count += int64(cnt)
+			}
+			return nil
+		}
+	}
+
 	// Fast path A: zero-decompression FOR + native Bloom/Hash COUNT(*).
-	if countOnly && !hasSel && (mode == columnbatch.JoinSemi || (mode == columnbatch.JoinInner && j.coord.i64DimUnique)) {
+	if !j.coord.i64UseBitset && countOnly && !hasSel && (mode == columnbatch.JoinSemi || (mode == columnbatch.JoinInner && j.coord.i64DimUnique)) {
 		if cnt, ok := j.tryProbeFORCount(sc, vs, rows); ok {
 			w.pairs += cnt
 			for k := range w.single {
@@ -456,25 +690,29 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, vs *columnbatch.Veri
 		}
 	}
 
-	countProg, filterProg := getColI64JoinProgs()
-	if filterProg == nil || countProg == nil {
-		return errColumnarNeedFallback
-	}
-
-	// Fast path B: EncDoD mini-block min/max pruning + word-at-a-time decode + native Bloom/Hash COUNT(*).
-	if countOnly && !hasSel && (mode == columnbatch.JoinSemi || mode == columnbatch.JoinAnti || (mode == columnbatch.JoinInner && j.coord.i64DimUnique)) {
-		if cnt, ok := j.tryProbeDoDCount(sc, vs, mode, countProg); ok {
-			w.pairs += cnt
-			for k := range w.single {
-				w.single[k].count += int64(cnt)
+	var countProg, filterProg *exprjit.CompiledProgram
+	if !j.coord.i64UseBitset {
+		countProg, filterProg = getColI64JoinProgs()
+		if filterProg == nil || countProg == nil {
+			return errColumnarNeedFallback
+		}
+		// Fast path B: EncDoD mini-block min/max pruning + inline range prefilter + native Bloom/Hash COUNT(*).
+		if countOnly && !hasSel && (mode == columnbatch.JoinSemi || mode == columnbatch.JoinAnti || (mode == columnbatch.JoinInner && j.coord.i64DimUnique)) {
+			if cnt, ok := j.tryProbeDoDCount(sc, vs, mode, countProg); ok {
+				w.pairs += cnt
+				for k := range w.single {
+					w.single[k].count += int64(cnt)
+				}
+				return nil
 			}
-			return nil
 		}
 	}
 
 	in := colI64JoinInputPool.Get()
 	defer colI64JoinInputPool.Put(in)
-	j.bindI64ProbeTables(in)
+	if !j.coord.i64UseBitset {
+		j.bindI64ProbeTables(in)
+	}
 	keyBatch := sc.ensureI64FactKeys()
 	if len(keyBatch.Cols) == 0 {
 		keyBatch.Cols = make([]columnbatch.Column, 1)
@@ -493,6 +731,72 @@ func (j *compressedJoin) probeInt64Stripe(worker, rows int, vs *columnbatch.Veri
 		}
 		keyBatch.Cols[0].I64 = vals
 		keyBatch.Cols[0].Nulls = nulls
+
+		// Direct exact bitset probe for non-DoD encodings or filtered/materialized joins.
+		if j.coord.i64UseBitset {
+			dimMinU := uint64(j.coord.i64DimMin)
+			dimSpan := uint64(j.coord.i64DimMax) - dimMinU
+			bs := j.coord.i64Bitset
+			isAnti := mode == columnbatch.JoinAnti
+			if countOnly && !hasSel {
+				if !hasNulls {
+					var m uint64
+					for li := range n {
+						if d := uint64(vals[li]) - dimMinU; d <= dimSpan {
+							m += (bs[d>>6] >> (d & 63)) & 1
+						}
+					}
+					if isAnti {
+						totalCount += uint64(n) - m
+					} else {
+						totalCount += m
+					}
+				} else {
+					for li := range n {
+						if (nulls[li>>6]>>(uint(li)&63))&1 != 0 {
+							if isAnti {
+								totalCount++
+							}
+							continue
+						}
+						var hit uint64
+						if d := uint64(vals[li]) - dimMinU; d <= dimSpan {
+							hit = (bs[d>>6] >> (d & 63)) & 1
+						}
+						if isAnti {
+							totalCount += 1 - hit
+						} else {
+							totalCount += hit
+						}
+					}
+				}
+				continue
+			}
+			for li := range n {
+				pr := uint32(start + li)
+				if hasSel {
+					if _, found := slices.BinarySearch(sel, pr); !found {
+						continue
+					}
+				}
+				matched := false
+				if !(hasNulls && (nulls[li>>6]>>(uint(li)&63))&1 != 0) {
+					if d := uint64(vals[li]) - dimMinU; d <= dimSpan {
+						matched = (bs[d>>6]>>(d&63))&1 != 0
+					}
+				}
+				if matched != isAnti {
+					if countOnly {
+						totalCount++
+					} else {
+						w.matched = append(w.matched, columnbatch.JoinPair{ProbeRow: pr})
+						w.matchedDim = append(w.matchedDim, 0)
+					}
+				}
+			}
+			continue
+		}
+
 		in.RowCount = n
 		in.Cols[0] = vals[:n]
 		if hasNulls {

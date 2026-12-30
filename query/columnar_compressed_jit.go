@@ -488,22 +488,33 @@ func scanWideBlocksForAggJIT(
 		return firstErr
 	}
 	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
-		stripe, skip, merr := recordAndMaterializeBlock(&total, coord, v, preds)
-		if merr != nil || skip {
-			return merr
+		if recordBlockMeta(&total, v, preds) {
+			return nil
 		}
-		if len(stripe) > budget {
+		estBytes := int(v.StripeTotalBytes())
+		if estBytes > budget {
 			if ferr := flush(); ferr != nil {
 				return ferr
+			}
+			stripe, merr := v.MaterializeStripeInto(coord.stripeBuf)
+			if merr != nil {
+				return merr
+			}
+			if v.HasStripeOverflow() {
+				coord.stripeBuf = stripe
 			}
 			return onBlock(0, v.Rows(), stripe, perWJIT[0])
 		}
-		if len(bRows) > 0 && len(parArena)+len(stripe) > budget {
+		if len(bRows) > 0 && len(parArena)+estBytes > budget {
 			if ferr := flush(); ferr != nil {
 				return ferr
 			}
 		}
-		parArena = append(parArena, stripe...)
+		var merr error
+		parArena, merr = v.AppendStripeInto(parArena)
+		if merr != nil {
+			return merr
+		}
 		parOffs = append(parOffs, uint64(len(parArena)))
 		bRows = append(bRows, v.Rows())
 		return nil

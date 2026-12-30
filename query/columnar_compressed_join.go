@@ -46,7 +46,11 @@ type joinExecScratch struct {
 	mergedTab    []uint32
 	mergedArena  []byte
 	dimVerified  []columnbatch.VerifiedStripe
-	// Pointer-free int64 hash/Bloom join state for TypeInt64 equi/semi/anti joins.
+	// Pointer-free int64 hash/Bloom/bitset join state for TypeInt64 equi/semi/anti joins.
+	i64BuildKeys  []int64
+	i64BuildPos   []uint64
+	i64Bitset     []uint64
+	i64UseBitset  bool
 	i64SlotKeys   []int64
 	i64SlotOcc    []uint64
 	i64SlotFirst  []int32
