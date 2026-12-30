@@ -1,6 +1,8 @@
 package storeio
 
-import "bytes"
+import (
+	"github.com/thesyncim/vibecodec/compactprimary"
+)
 
 // loadUnion projects top-level scalar columns directly from a single-shape
 // sparse union stripe without reconstructing JSON rows or decoding unused
@@ -13,7 +15,7 @@ func (w *ColumnBlockWorkspace) loadUnion(
 	if !ok || end > u.rows {
 		return false
 	}
-	fields, rows := len(resolvers), end-start
+	fields := len(resolvers)
 	w.blocks = columnGrow(w.blocks, fields)
 	if cap(w.columns) < fields {
 		next := make([]columnBlockScratch, fields)
@@ -21,157 +23,63 @@ func (w *ColumnBlockWorkspace) loadUnion(
 		w.columns = next
 	}
 	w.columns = w.columns[:fields]
-	words := (rows + 63) / 64
+	dict := leaf.dict.rawTableDict()
 
 	for i := range fields {
 		if len(resolvers[i].segments) != 1 {
 			return false
 		}
 		target := resolvers[i].segment(0)
-		// Locate target column in sorted union keys and its stream offset.
-		foundCol := -1
-		foundVarIdx := -1
-		foundAlways := false
-		var foundStream compactStreamView
-		keyCursor := 0
-		streamRaw := u.streamRaw
-		varIdx := 0
-		for col := range u.cols {
-			quoted, nextKey, valid := u.nextKey(keyCursor)
-			if !valid {
-				return false
-			}
-			keyCursor = nextKey
-			unquoted, valid := unquoteUnionKey(quoted, w.keys[:0])
-			if !valid {
-				return false
-			}
-			always := u.colAlways(col)
-			stream, admitted := admittedCompactStreamWithDict(streamRaw, leaf.dict)
-			if !admitted {
-				return false
-			}
-			streamRaw = streamRaw[stream.encoded:]
-			if bytes.Equal(unquoted, target) {
-				foundCol = col
-				foundAlways = always
-				foundVarIdx = varIdx
-				foundStream = stream
-				break
-			}
-			if !always {
-				varIdx++
-			}
+		var loc compactprimary.UnionColumnLocator
+		loc, _, ok = compactprimary.LocateUnionColumn(&u.inner, dict, target, w.keys[:0])
+		if !ok {
+			return false
 		}
-		if foundCol < 0 {
+		dst := &w.columns[i]
+		if !loc.Found {
 			if !u.hasKV {
 				w.blocks[i] = ColumnBlock{Kind: ColumnBlockMissing}
 				continue
 			}
-			// Search the sparse KV bag trailer directly (no JSON reconstruction).
-			kv, valid := openUnionKVWithDict(streamRaw, u.rows, leaf.dict)
+			kv, valid := compactprimary.OpenUnionKVWithDict(loc.AfterStreamsRaw, u.rows, dict)
 			if !valid {
 				return false
 			}
-			dst := &w.columns[i]
-			nulls := columnGrow(dst.nulls, words)
-			clear(nulls)
-			dst.data = dst.data[:0]
-			dst.spans = columnGrow(dst.spans, rows)[:0]
-			denseCount := 0
-			var cBuf [32]byte
-			var kBuf [256]byte
-			pos, _, okRange := kv.rowRange(start)
-			if !okRange {
-				return false
-			}
-			for r := range rows {
-				c, ok := kv.countAt(start+r, &cBuf)
-				if !ok {
-					return false
-				}
-				found := false
-				for j := range c {
-					kq, valid := kv.keys.appendValue(kBuf[:0], pos+j)
-					if !valid {
-						return false
-					}
-					ku, valid := unquoteUnionKey(kq, w.keys[:0])
-					if !valid {
-						return false
-					}
-					if bytes.Equal(ku, target) {
-						vStart := len(dst.data)
-						dst.data, valid = kv.vals.appendValue(dst.data, pos+j)
-						if !valid {
-							return false
-						}
-						dst.spans = append(dst.spans, ColumnSpan{Start: uint32(vStart), End: uint32(len(dst.data))})
-						denseCount++
-						found = true
-						break
-					}
-				}
-				if !found {
-					nulls[r>>6] |= uint64(1) << uint(r&63)
-				}
-				pos += c
-			}
-			dst.nulls = nulls
-			w.blocks[i] = finishUnionBlock(dst, nulls, denseCount, rows)
-			continue
-		}
-		dst := &w.columns[i]
-		var nulls []uint64
-		denseCount := rows
-		firstDense := start
-		if !foundAlways {
-			nulls = columnGrow(dst.nulls, words)
-			clear(nulls)
-			firstDense = u.denseOrdinal(start, foundVarIdx)
-			byteOff := foundVarIdx >> 3
-			bit := byte(1) << uint(foundVarIdx&7)
-			denseCount = 0
-			for r := range rows {
-				if u.rowMask(start + r)[byteOff]&bit != 0 {
-					denseCount++
-				} else {
-					nulls[r>>6] |= uint64(1) << uint(r&63)
-				}
-			}
-			dst.nulls = nulls
-			if denseCount == 0 {
-				w.blocks[i] = ColumnBlock{Kind: ColumnBlockMissing}
-				continue
-			}
-			if denseCount == rows {
-				nulls = nil
-			}
-		}
-		// Decode the denseCount values directly from the column stream.
-		dst.data = dst.data[:0]
-		dst.spans = columnGrow(dst.spans, denseCount)[:0]
-		var state compactStreamSequentialState
-		for d := range denseCount {
-			vStart := len(dst.data)
-			var ok bool
-			dst.data, ok = state.appendValue(dst.data, &foundStream, firstDense+d)
+			var nulls []uint64
+			var denseCount int
+			var missing bool
+			dst.data, dst.spans, nulls, _, denseCount, missing, ok = compactprimary.ProjectUnionKVColumn(
+				&kv, u.rows, start, end, target, w.keys[:0], dst.data, dst.spans, dst.nulls,
+			)
 			if !ok {
 				return false
 			}
-			dst.spans = append(dst.spans, ColumnSpan{Start: uint32(vStart), End: uint32(len(dst.data))})
+			if nulls != nil {
+				dst.nulls = nulls
+			}
+			w.blocks[i] = finishUnionBlock(dst, nulls, denseCount, missing)
+			continue
 		}
-		w.blocks[i] = finishUnionBlock(dst, nulls, denseCount, rows)
+		var nulls []uint64
+		var denseCount int
+		var missing bool
+		dst.data, dst.spans, nulls, denseCount, missing, ok = compactprimary.ProjectUnionColumnDense(
+			&u.inner, &loc, start, end, dst.data, dst.spans, dst.nulls,
+		)
+		if !ok {
+			return false
+		}
+		if nulls != nil {
+			dst.nulls = nulls
+		}
+		w.blocks[i] = finishUnionBlock(dst, nulls, denseCount, missing)
 	}
 	return true
 }
 
-func finishUnionBlock(dst *columnBlockScratch, nulls []uint64, denseCount, rows int) ColumnBlock {
-	if denseCount == 0 {
+func finishUnionBlock(dst *columnBlockScratch, nulls []uint64, denseCount int, missing bool) ColumnBlock {
+	if missing || denseCount == 0 {
 		return ColumnBlock{Kind: ColumnBlockMissing}
-	}
-	if denseCount == rows {
-		nulls = nil
 	}
 	return ColumnBlock{Kind: ColumnBlockJSON, Nulls: nulls, Count: denseCount, Data: dst.data, Spans: dst.spans}
 }
@@ -198,57 +106,37 @@ func (v *CompactPrimaryStripeView) prepareUnionProjectionShape(
 	meta.unsupported = false
 	meta.union = true
 	meta.raw = false
+
+	var segStack [16][]byte
+	var specStack [16]compactprimary.UnionProjectionFieldSpec
+	var firstSegs [][]byte
+	var specs []compactprimary.UnionProjectionFieldSpec
+	if len(resolvers) <= len(segStack) {
+		firstSegs = segStack[:len(resolvers)]
+		specs = specStack[:len(resolvers)]
+	} else {
+		firstSegs = make([][]byte, len(resolvers))
+		specs = make([]compactprimary.UnionProjectionFieldSpec, len(resolvers))
+	}
 	for field := range resolvers {
 		if len(resolvers[field].segments) == 0 {
 			meta.unsupported = true
 			return false
 		}
-		streams[field].hole = UnifiedHoleAbsent
-		streams[field].view = compactStreamView{}
+		firstSegs[field] = resolvers[field].segment(0)
+	}
+	if _, ok = compactprimary.PrepareUnionProjectionColumns(&u.inner, v.dict.rawTableDict(), firstSegs, specs, keyScratch[:0]); !ok {
+		meta.unsupported = true
+		return false
+	}
+	for field := range resolvers {
+		streams[field].hole = specs[field].Hole
+		if specs[field].Hole >= 0 {
+			streams[field].view = compactStreamViewFromCodec(specs[field].Stream, v.dict)
+		} else {
+			streams[field].view = compactStreamView{}
+		}
 		streams[field].state = compactProjectionSequentialState{next: -1}
-	}
-	keyCursor := 0
-	streamRaw := u.streamRaw
-	varIdx := 0
-	for col := range u.cols {
-		quoted, nextKey, valid := u.nextKey(keyCursor)
-		if !valid {
-			meta.unsupported = true
-			return false
-		}
-		keyCursor = nextKey
-		always := u.colAlways(col)
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-		if !admitted {
-			meta.unsupported = true
-			return false
-		}
-		streamRaw = streamRaw[stream.encoded:]
-		unquoted, valid := unquoteUnionKey(quoted, keyScratch[:0])
-		if !valid {
-			meta.unsupported = true
-			return false
-		}
-		for field := range resolvers {
-			if bytes.Equal(unquoted, resolvers[field].segment(0)) {
-				if always {
-					streams[field].hole = 0
-				} else {
-					streams[field].hole = varIdx + 1
-				}
-				streams[field].view = stream
-			}
-		}
-		if !always {
-			varIdx++
-		}
-	}
-	if u.hasKV {
-		for field := range resolvers {
-			if streams[field].hole == UnifiedHoleAbsent {
-				streams[field].hole = UnifiedHoleContainer
-			}
-		}
 	}
 	return true
 }
@@ -323,41 +211,32 @@ func (stream *compactStreamView) projectCanonicalObjectField(
 	valueScratch []byte,
 	field *UnifiedProjectionField,
 ) ([]byte, bool) {
-	var rawBuf [1024]byte
-	required, peak, bounded := stream.projectionValueLen(rowOrdinal)
-	if !bounded || peak > len(rawBuf) {
+	_, peak, bounded := stream.projectionValueLen(rowOrdinal)
+	if !bounded || peak > 1024 {
 		return valueScratch, false
 	}
-	cur, rendered := stream.appendValue(rawBuf[:0], rowOrdinal)
-	if !rendered || len(cur) != required {
+	var segStack [16][]byte
+	var segs [][]byte
+	if len(resolver.segments) <= len(segStack) {
+		segs = segStack[:len(resolver.segments)]
+	} else {
+		segs = make([][]byte, len(resolver.segments))
+	}
+	for i := firstSeg; i < len(resolver.segments); i++ {
+		segs[i] = resolver.segment(i)
+	}
+	cs := stream.toCodec()
+	out, val, missing, ok := compactprimary.ProjectCanonicalObjectField(&cs, rowOrdinal, segs, firstSeg, valueScratch)
+	if !ok {
 		return valueScratch, false
 	}
-	start := len(valueScratch)
-	for segIdx := firstSeg; segIdx < len(resolver.segments); segIdx++ {
-		if len(cur) < 2 || cur[0] != '{' || cur[len(cur)-1] != '}' {
-			*field = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
-			return valueScratch, true
-		}
-		var found, valid bool
-		cur, found, valid = findCanonicalObjectMember(cur, resolver.segment(segIdx))
-		if !valid {
-			return valueScratch, false
-		}
-		if !found {
-			*field = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
-			return valueScratch, true
-		}
+	if missing {
+		*field = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
+		return out, true
 	}
-	if len(cur) > 0 && (cur[0] == '{' || cur[0] == '[') {
-		return valueScratch, false
-	}
-	if len(cur) > cap(valueScratch)-start {
-		return valueScratch, false
-	}
-	valueScratch = append(valueScratch, cur...)
 	*field = UnifiedProjectionField{
-		JSON: valueScratch[start:],
+		JSON: val,
 		Kind: UnifiedProjectionFieldJSON,
 	}
-	return valueScratch, true
+	return out, true
 }

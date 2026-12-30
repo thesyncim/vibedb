@@ -1,11 +1,10 @@
 package storeio
 
 import (
-	"bytes"
-	"encoding/binary"
+	"errors"
 	"fmt"
-	"slices"
 
+	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -14,21 +13,29 @@ const (
 	// CompactPrimarySummaryMaxKeyBytes bounds one canonical scalar extremum.
 	// Longer values simply make that stripe/path unprunable; row correctness is
 	// unchanged and metadata can never scale with an adversarial string.
-	CompactPrimarySummaryMaxKeyBytes = 256
+	CompactPrimarySummaryMaxKeyBytes = compactprimary.SummaryMaxKeyBytes
 	// CompactPrimarySummaryMaxBytes is the complete trailing metadata ceiling
 	// per stripe, including entry headers.
-	CompactPrimarySummaryMaxBytes = 4 << 10
-	compactPrimarySummaryHeader   = 8
-	compactPrimarySummaryValid    = byte(1)
-	// Raw scalar spellings above this ceiling cannot enter a 256-byte ordered
-	// term cheaply enough to justify parsing. The larger fixed probe covers the
-	// ordered-key codec's tag, exponent, escaping, and terminator overhead for
-	// every admitted source without a transient growth allocation.
-	compactPrimarySummaryMaxSourceBytes = 2 * CompactPrimarySummaryMaxKeyBytes
-	compactPrimarySummaryProbeBytes     = 4 * CompactPrimarySummaryMaxKeyBytes
+	CompactPrimarySummaryMaxBytes       = compactprimary.SummaryMaxBytes
+	compactPrimarySummaryHeader         = compactprimary.SummaryHeaderBytes
+	compactPrimarySummaryValid          = compactprimary.SummaryValidFlag
+	compactPrimarySummaryMaxSourceBytes = compactprimary.SummaryMaxSourceBytes
+	compactPrimarySummaryProbeBytes     = compactprimary.SummaryProbeBytes
 )
 
-var compactPrimarySummaryNull = []byte("null")
+var compactPrimarySummaryTermCodec = compactprimary.SummaryTermCodec{
+	Append: appendCompactPrimarySummaryTerm,
+	Valid:  ValidIndexTermKey,
+}
+
+func (b *UnifiedPrimaryLeafBuilder) summaryState() compactprimary.SummaryState {
+	return compactprimary.SummaryState{
+		Min:   b.compactSummaryMin,
+		Max:   b.compactSummaryMax,
+		Valid: b.compactSummaryValid,
+		Probe: b.compactSummaryProbe,
+	}
+}
 
 func (b *UnifiedPrimaryLeafBuilder) resetCompactPrimarySummaries() {
 	for i := range b.compactSummaryPointers {
@@ -43,38 +50,17 @@ func (b *UnifiedPrimaryLeafBuilder) invalidateCompactPrimarySummaries() {
 }
 
 func (b *UnifiedPrimaryLeafBuilder) updateSummaryTerm(i int, pointer vibejson.CompiledPointer, raw []byte) error {
-	value, found, err := pointer.GetRawTrusted(raw)
-	if err != nil {
-		return err
-	}
-	if !found {
-		value = vibejson.RawValue{Src: compactPrimarySummaryNull}
-	}
-	term, ok := appendCompactPrimarySummaryTerm(b.compactSummaryProbe[:0], value)
-	if !ok || len(term) > CompactPrimarySummaryMaxKeyBytes {
-		b.compactSummaryValid[i] = false
-		return nil
-	}
-	b.compactSummaryProbe = term
-	if len(b.compactSummaryMin[i]) == 0 || bytes.Compare(term, b.compactSummaryMin[i]) < 0 {
-		b.compactSummaryMin[i] = append(b.compactSummaryMin[i][:0], term...)
-	}
-	if len(b.compactSummaryMax[i]) == 0 || bytes.Compare(term, b.compactSummaryMax[i]) > 0 {
-		b.compactSummaryMax[i] = append(b.compactSummaryMax[i][:0], term...)
-	}
-	return nil
+	st := b.summaryState()
+	err := st.UpdateTerm(i, pointer, raw, compactPrimarySummaryTermCodec)
+	b.compactSummaryProbe = st.Probe
+	return err
 }
 
 func (b *UnifiedPrimaryLeafBuilder) addCompactPrimarySummaryRow(raw []byte) error {
-	for i, pointer := range b.compactSummaryPointers {
-		if !b.compactSummaryValid[i] {
-			continue
-		}
-		if err := b.updateSummaryTerm(i, pointer, raw); err != nil {
-			return err
-		}
-	}
-	return nil
+	st := b.summaryState()
+	err := st.AddRow(b.compactSummaryPointers, raw, compactPrimarySummaryTermCodec)
+	b.compactSummaryProbe = st.Probe
+	return err
 }
 
 func appendCompactPrimarySummaryTerm(dst []byte, raw vibejson.RawValue) ([]byte, bool) {
@@ -102,17 +88,7 @@ func appendCompactPrimarySummaryTerm(dst []byte, raw vibejson.RawValue) ([]byte,
 }
 
 func writeCompactPrimarySummaryEntry(entry, minTerm, maxTerm []byte, valid bool) {
-	clear(entry)
-	binary.LittleEndian.PutUint16(entry[2:], uint16(len(entry)))
-	if !valid {
-		return
-	}
-	entry[0] = compactPrimarySummaryValid
-	binary.LittleEndian.PutUint16(entry[4:], uint16(len(minTerm)))
-	binary.LittleEndian.PutUint16(entry[6:], uint16(len(maxTerm)))
-	cursor := compactPrimarySummaryHeader
-	cursor += copy(entry[cursor:], minTerm)
-	copy(entry[cursor:], maxTerm)
+	compactprimary.WriteSummaryEntry(entry, minTerm, maxTerm, valid)
 }
 
 func appendPreparedCompactPrimarySummaries(
@@ -120,103 +96,27 @@ func appendPreparedCompactPrimarySummaries(
 	b *UnifiedPrimaryLeafBuilder,
 	rowCount int,
 ) ([]byte, error) {
-	start := len(dst)
-	for i := range b.compactSummaryPointers {
-		valid := rowCount != 0 && b.compactSummaryValid[i] &&
-			len(b.compactSummaryMin[i]) != 0 && len(b.compactSummaryMax[i]) != 0
-		entryBytes := compactPrimarySummaryHeader
-		if valid {
-			entryBytes += len(b.compactSummaryMin[i]) + len(b.compactSummaryMax[i])
-		}
-		if len(dst)-start+entryBytes > CompactPrimarySummaryMaxBytes ||
-			entryBytes > int(^uint16(0)) {
-			valid = false
-			entryBytes = compactPrimarySummaryHeader
-		}
-		entry := len(dst)
-		dst = slices.Grow(dst, entryBytes)[:entry+entryBytes]
-		writeCompactPrimarySummaryEntry(dst[entry:], b.compactSummaryMin[i], b.compactSummaryMax[i], valid)
-	}
-	return dst, nil
+	st := b.summaryState()
+	return compactprimary.AppendPreparedSummaries(dst, &st, len(b.compactSummaryPointers), rowCount), nil
 }
 
 func validateCompactPrimarySummaries(raw []byte, count int) error {
-	cursor := 0
-	for i := 0; i < count; i++ {
-		if len(raw)-cursor < compactPrimarySummaryHeader {
-			return fmt.Errorf("%w: compact summary header", ErrCommonPrimaryLeafCorrupt)
-		}
-		flags := raw[cursor]
-		reserved := raw[cursor+1]
-		entryBytes := int(binary.LittleEndian.Uint16(raw[cursor+2:]))
-		minBytes := int(binary.LittleEndian.Uint16(raw[cursor+4:]))
-		maxBytes := int(binary.LittleEndian.Uint16(raw[cursor+6:]))
-		if flags&^compactPrimarySummaryValid != 0 || reserved != 0 ||
-			entryBytes < compactPrimarySummaryHeader || entryBytes > len(raw)-cursor ||
-			minBytes > CompactPrimarySummaryMaxKeyBytes ||
-			maxBytes > CompactPrimarySummaryMaxKeyBytes ||
-			minBytes+maxBytes > entryBytes-compactPrimarySummaryHeader {
-			return fmt.Errorf("%w: compact summary geometry", ErrCommonPrimaryLeafCorrupt)
-		}
-		body := raw[cursor+compactPrimarySummaryHeader : cursor+entryBytes]
-		if flags == 0 {
-			if minBytes != 0 || maxBytes != 0 || !allZero(body) {
-				return fmt.Errorf("%w: compact summary disabled entry", ErrCommonPrimaryLeafCorrupt)
-			}
-		} else {
-			if minBytes == 0 || maxBytes == 0 ||
-				!allZero(body[minBytes+maxBytes:]) {
-				return fmt.Errorf("%w: compact summary bounds", ErrCommonPrimaryLeafCorrupt)
-			}
-			minTerm := body[:minBytes]
-			maxTerm := body[minBytes : minBytes+maxBytes]
-			if !ValidIndexTermKey(minTerm) || !ValidIndexTermKey(maxTerm) ||
-				bytes.Compare(minTerm, maxTerm) > 0 {
-				return fmt.Errorf("%w: compact summary term", ErrCommonPrimaryLeafCorrupt)
-			}
-		}
-		cursor += entryBytes
+	err := compactprimary.ValidateSummaries(raw, count, ValidIndexTermKey)
+	if errors.Is(err, compactprimary.ErrCorrupt) {
+		return fmt.Errorf("%w: %v", ErrCommonPrimaryLeafCorrupt, err)
 	}
-	if cursor != len(raw) {
-		return fmt.Errorf("%w: compact summary tail", ErrCommonPrimaryLeafCorrupt)
-	}
-	return nil
+	return err
 }
 
 func compactPrimarySummaryAt(raw []byte, index int) (minTerm, maxTerm []byte, valid bool) {
-	_, _, minTerm, maxTerm, valid = compactPrimarySummaryEntryAt(raw, index)
-	return minTerm, maxTerm, valid
+	return compactprimary.SummaryAt(raw, index)
 }
 
 func compactPrimarySummaryEntryAt(
 	raw []byte,
 	index int,
 ) (offset, entryBytes int, minTerm, maxTerm []byte, valid bool) {
-	cursor := 0
-	for i := 0; i <= index; i++ {
-		if len(raw)-cursor < compactPrimarySummaryHeader {
-			return 0, 0, nil, nil, false
-		}
-		entryBytes := int(binary.LittleEndian.Uint16(raw[cursor+2:]))
-		if entryBytes < compactPrimarySummaryHeader || entryBytes > len(raw)-cursor {
-			return 0, 0, nil, nil, false
-		}
-		if i == index {
-			if raw[cursor] != compactPrimarySummaryValid {
-				return cursor, entryBytes, nil, nil, false
-			}
-			minBytes := int(binary.LittleEndian.Uint16(raw[cursor+4:]))
-			maxBytes := int(binary.LittleEndian.Uint16(raw[cursor+6:]))
-			body := raw[cursor+compactPrimarySummaryHeader : cursor+entryBytes]
-			if minBytes == 0 || maxBytes == 0 || minBytes+maxBytes > len(body) {
-				return 0, 0, nil, nil, false
-			}
-			return cursor, entryBytes,
-				body[:minBytes], body[minBytes : minBytes+maxBytes], true
-		}
-		cursor += entryBytes
-	}
-	return 0, 0, nil, nil, false
+	return compactprimary.SummaryEntryAt(raw, index)
 }
 
 // prepareCompactPrimarySummaryWiden derives a conservative after-replacement
@@ -234,33 +134,31 @@ func (v *CompactPrimaryStripeView) prepareCompactPrimarySummaryWiden(
 	if b == nil || len(b.compactSummaryPointers) != v.summaryCount {
 		return false, nil
 	}
+	st := b.summaryState()
+	defer func() { b.compactSummaryProbe = st.Probe }()
 	for summary := 0; summary < v.summaryCount; summary++ {
-		_, entryBytes, minimum, maximum, valid := compactPrimarySummaryEntryAt(
+		_, entryBytes, minimum, maximum, valid := compactprimary.SummaryEntryAt(
 			v.summaryRaw, summary,
 		)
-		b.compactSummaryValid[summary] = valid
-		b.compactSummaryMin[summary] = b.compactSummaryMin[summary][:0]
-		b.compactSummaryMax[summary] = b.compactSummaryMax[summary][:0]
+		st.Valid[summary] = valid
+		st.Min[summary] = st.Min[summary][:0]
+		st.Max[summary] = st.Max[summary][:0]
 		if !valid {
 			continue
 		}
-		b.compactSummaryMin[summary] = append(
-			b.compactSummaryMin[summary], minimum...,
-		)
-		b.compactSummaryMax[summary] = append(
-			b.compactSummaryMax[summary], maximum...,
-		)
+		st.Min[summary] = append(st.Min[summary], minimum...)
+		st.Max[summary] = append(st.Max[summary], maximum...)
 		pointer := b.compactSummaryPointers[summary]
 		for i := range replacements {
-			if err := b.updateSummaryTerm(summary, pointer, replacements[i].Value); err != nil {
+			if err := st.UpdateTerm(summary, pointer, replacements[i].Value, compactPrimarySummaryTermCodec); err != nil {
 				return false, err
 			}
-			if !b.compactSummaryValid[summary] {
+			if !st.Valid[summary] {
 				break
 			}
 		}
-		if b.compactSummaryValid[summary] &&
-			len(b.compactSummaryMin[summary])+len(b.compactSummaryMax[summary]) >
+		if st.Valid[summary] &&
+			len(st.Min[summary])+len(st.Max[summary]) >
 				entryBytes-compactPrimarySummaryHeader {
 			return false, nil
 		}
@@ -276,23 +174,6 @@ func (v *CompactPrimaryStripeView) rewriteCompactPrimarySummaries(
 		len(b.compactSummaryPointers) != v.summaryCount {
 		return false
 	}
-	for summary := 0; summary < v.summaryCount; summary++ {
-		offset, entryBytes, _, _, _ := compactPrimarySummaryEntryAt(raw, summary)
-		if entryBytes < compactPrimarySummaryHeader || offset+entryBytes > len(raw) {
-			return false
-		}
-		entry := raw[offset : offset+entryBytes]
-		valid := b.compactSummaryValid[summary]
-		if valid {
-			minimum, maximum := b.compactSummaryMin[summary], b.compactSummaryMax[summary]
-			if len(minimum) == 0 || len(maximum) == 0 ||
-				len(minimum)+len(maximum) > entryBytes-compactPrimarySummaryHeader {
-				return false
-			}
-			writeCompactPrimarySummaryEntry(entry, minimum, maximum, true)
-			continue
-		}
-		writeCompactPrimarySummaryEntry(entry, nil, nil, false)
-	}
-	return true
+	st := b.summaryState()
+	return compactprimary.RewriteSummaries(raw, v.summaryCount, &st)
 }
