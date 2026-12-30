@@ -296,7 +296,7 @@ func TestORMCompatEdge_PGCatalogFKSetNullAndCTEAndSubquery(t *testing.T) {
 	// 2. CTE over pg_catalog.pg_class.
 	rows, err = db.QueryContext(ctx, `
 		WITH rels AS (
-			SELECT relname FROM pg_catalog.pg_class WHERE relkind = 'r'
+			SELECT relname FROM pg_catalog.pg_class WHERE relkind = 'r' AND relnamespace = 2200
 		)
 		SELECT relname FROM rels ORDER BY relname
 	`)

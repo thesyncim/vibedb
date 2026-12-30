@@ -81,6 +81,7 @@ func populatePGType(col *store.Table) error {
 func populatePGClass(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
+	relNS := pgNamespaceCatalogOID
 	emit := func(oid int64, relname, relkind string, relhasindex, relispopulated bool, relnatts, relchecks int, reltuples float64) error {
 		seq++
 		var relam int64
@@ -90,10 +91,9 @@ func populatePGClass(col *store.Table, snap *pgCatalogSnapshot) error {
 		case "i":
 			relam = 403 // btree
 		}
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"oid":`).Int(oid).
+		buf = newPGJSONBuilder(buf[:0]).RawUnchecked(`{"oid":`).Int(oid).
 			RawUnchecked(`,"relname":`).String(relname).
-			RawUnchecked(`,"relnamespace":`).Int(pgNamespacePublicOID).
+			RawUnchecked(`,"relnamespace":`).Int(relNS).
 			RawUnchecked(`,"reltype":0,"relowner":`).Int(pgSuperuserOID).
 			RawUnchecked(`,"relam":`).Int(relam).
 			RawUnchecked(`,"relfilenode":`).Int(oid).
@@ -103,10 +103,13 @@ func populatePGClass(col *store.Table, snap *pgCatalogSnapshot) error {
 			RawUnchecked(`,"relnatts":`).Int(int64(relnatts)).
 			RawUnchecked(`,"relchecks":`).Int(int64(relchecks)).
 			RawUnchecked(`,"relhasrules":false,"relhastriggers":false,"relhassubclass":false,"relrowsecurity":false,"relforcerowsecurity":false,"relispopulated":`).Bool(relispopulated).
-			RawUnchecked(`,"relreplident":"d","relispartition":false}`)
-		buf = w.Bytes()
+			RawUnchecked(`,"relreplident":"d","relispartition":false}`).Bytes()
 		return putCatalogRow(col, seq, buf)
 	}
+	if err := emit(1259, "pg_class", "r", true, true, 34, 0, 0); err != nil {
+		return err
+	}
+	relNS = pgNamespacePublicOID
 
 	for i := range snap.tables {
 		t := &snap.tables[i]

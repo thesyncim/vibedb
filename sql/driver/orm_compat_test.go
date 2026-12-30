@@ -761,11 +761,18 @@ func TestPGCatalogORMIntrospectionJoins(t *testing.T) {
 		t.Fatalf("SET ROLE: %v", err)
 	}
 	var relCount int64
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relkind = 'r'`).Scan(&relCount); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relkind = 'r' AND relnamespace = 2200`).Scan(&relCount); err != nil {
 		t.Fatalf("reader_only pg_catalog.pg_class: %v", err)
 	}
 	if relCount != 2 {
 		t.Fatalf("reader_only relCount = %d, want 2", relCount)
+	}
+	var pgClassOID int64
+	if err := conn.QueryRowContext(ctx, `SELECT oid::int8 FROM pg_class WHERE relname = 'pg_class' AND relnamespace = 11 AND relkind = 'r'`).Scan(&pgClassOID); err != nil {
+		t.Fatalf("pg_class self-entry: %v", err)
+	}
+	if pgClassOID != 1259 {
+		t.Fatalf("pg_class oid = %d, want 1259", pgClassOID)
 	}
 	_, _ = conn.ExecContext(ctx, `RESET ROLE`)
 }

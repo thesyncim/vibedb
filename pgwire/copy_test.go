@@ -1410,3 +1410,15 @@ func TestCopyFromBinaryChunkRollback(t *testing.T) {
 		t.Fatalf("committed rows = %q, want 1 and 2", rows)
 	}
 }
+
+func TestCopySyntaxErrorPreservesPosition(t *testing.T) {
+	c := connect(t)
+	msgs := c.query(`copy (select * from test1) from stdin;`)
+	fields := errorFields(find(t, msgs, msgErrorResponse).body)
+	if fields['C'] != sqlstateSyntaxError {
+		t.Fatalf("SQLSTATE = %q, want %q", fields['C'], sqlstateSyntaxError)
+	}
+	if fields['P'] != "28" {
+		t.Fatalf("Position = %q, want \"28\" (fields: %v)", fields['P'], fields)
+	}
+}

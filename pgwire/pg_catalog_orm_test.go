@@ -237,6 +237,13 @@ func TestPGCatalogORMCompatibilityMatrix(t *testing.T) {
 					t.Fatalf("psql \\ds = %v, want >=2 sequences", ds)
 				}
 			})
+
+			t.Run("pg_class_self_entry", func(t *testing.T) {
+				got := queryTextRows(t, c, `SELECT oid::int8 FROM pg_class WHERE relname = 'pg_class'`)
+				if len(got) != 1 || len(got[0]) != 1 || got[0][0] != "1259" {
+					t.Fatalf("pg_class oid::int8 = %v, want [[1259]]", got)
+				}
+			})
 		})
 	}
 }
