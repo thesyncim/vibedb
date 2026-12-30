@@ -54,9 +54,9 @@ var (
 type ALPView struct {
 	inner    alp.ALPView
 	mode     ALPMode
-	rows     int
 	scale    uint8
 	width    uint8
+	rows     int
 	base     int64
 	dBase    int64
 	minVal   int64

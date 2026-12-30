@@ -11,9 +11,6 @@ import (
 	"github.com/thesyncim/vibekit/cores"
 )
 
-// ErrBulkStreamFallback reports that a row cannot be appended through the
-// direct bulk leaf stream (out-of-order key or out-of-line overflow value) and
-// the caller must drain into the standard write path.
 var ErrBulkStreamFallback = errors.New("vibedb: bulk leaf stream fallback required")
 
 const (
@@ -23,80 +20,54 @@ const (
 )
 
 type bulkPrewrittenLeaf struct {
-	tabletID       uint32
-	localID        uint16
-	rows           uint32
-	firstS, firstE uint32
-	lastS, lastE   uint32
-	ref            storeio.PageRef
+	tabletID                     uint32
+	localID                      uint16
+	rows                         uint32
+	firstS, firstE, lastS, lastE uint32
+	ref                          storeio.PageRef
 }
 
 type bulkTabletSpan struct {
 	tabletID   uint32
-	start, end int // indices into s.leaves
+	start, end int
 	rows       int64
 }
 
 type bulkSealTask struct {
-	dstOff  int
-	extent  int
-	header  storeio.CommonPrimaryLeafHeader
-	payload []byte
+	dstOff, extent int
+	header         storeio.CommonPrimaryLeafHeader
+	payload        []byte
 }
 
-// BulkLeafStream streams strictly ascending inline rows directly into sealed
-// compact primary leaves appended past baseFileEnd in parallel across worker
-// cores, bypassing intermediate spill files. Leaves remain unpublished until
-// Commit attaches their tablet routing graph inside commitPrimaryStructural.
-//
-// Safe only while Table.SyncsDeferred() is true and no other writer touches
-// the table.
+// BulkLeafStream streams strictly ascending inline rows into sealed compact
+// primary leaves appended past baseFileEnd while Table.SyncsDeferred() is true.
 type BulkLeafStream struct {
-	table     *Table
-	canonical bool
-	baseState *fileStoreState
-	baseEnd   uint64
-	leafGen   uint64
-	nextOff   uint64
-	maxDoc    int
-	maxKey    int
-
-	// Producer-owned fields (caller serializes Append/Commit/Abort/DrainRecords).
-	waves    [2]ingestAppendWave
-	cur      *ingestAppendWave
-	lastKey  []byte
-	workCh   chan *ingestAppendWave
-	freeCh   chan *ingestAppendWave
-	doneCh   chan struct{}
-	closed   bool
-	finished bool
-	bgErrVal atomic.Pointer[error]
-	rowsIn   uint64
-
-	// Coordinator-owned fields (accessed by producer only after doneCh closes).
-	builder       *storeio.UnifiedPrimaryLeafBuilder
-	crew          *primaryFoldCrew
-	warmed        bool
-	hint          int
-	writeBuf      []byte
-	sealTasks     []bulkSealTask
-	keyArena      []byte
-	leaves        []bulkPrewrittenLeaf
-	tablets       []bulkTabletSpan
-	curTabletID   uint32
-	curLocalID    uint16
-	curFenceBytes int
-	totalRows     uint64
-	pubStarted    bool
+	table                               *Table
+	canonical, closed, finished, warmed bool
+	pubStarted                          bool
+	baseState                           *fileStoreState
+	baseEnd, leafGen, nextOff           uint64
+	rowsIn, totalRows                   uint64
+	maxDoc, maxKey, hint, curFenceBytes int
+	curTabletID                         uint32
+	curLocalID                          uint16
+	waves                               [2]ingestAppendWave
+	cur                                 *ingestAppendWave
+	lastKey, writeBuf, keyArena         []byte
+	workCh, freeCh                      chan *ingestAppendWave
+	doneCh                              chan struct{}
+	bgErrVal                            atomic.Pointer[error]
+	builder                             *storeio.UnifiedPrimaryLeafBuilder
+	crew                                *primaryFoldCrew
+	sealTasks                           []bulkSealTask
+	leaves                              []bulkPrewrittenLeaf
+	tablets                             []bulkTabletSpan
 }
 
 func alignBulkOffset(off uint64) uint64 {
-	const mask = bulkStreamPageAlign - 1
-	return (off + mask) &^ mask
+	return (off + bulkStreamPageAlign - 1) &^ (bulkStreamPageAlign - 1)
 }
 
-// BeginBulkLeafStream opens a direct parallel leaf writer on an empty,
-// unindexed table whose durability barriers are deferred.
 func (c *Table) BeginBulkLeafStream(canonical bool) (*BulkLeafStream, error) {
 	if c == nil || c.committer == nil {
 		return nil, ErrClosed
@@ -106,10 +77,7 @@ func (c *Table) BeginBulkLeafStream(canonical bool) (*BulkLeafStream, error) {
 	if err := c.ingestSupportedLocked(); err != nil {
 		return nil, err
 	}
-	if !c.syncDeferral.Deferred() {
-		return nil, ErrIngestUnsupported
-	}
-	if c.primaryExactActive() {
+	if !c.syncDeferral.Deferred() || c.primaryExactActive() {
 		return nil, ErrIngestUnsupported
 	}
 	if err := c.flushPendingForStructural(); err != nil {
@@ -125,7 +93,6 @@ func (c *Table) BeginBulkLeafStream(canonical bool) (*BulkLeafStream, error) {
 	if state.root.Generation+1 == 0 || state.root.Generation+1 >= uint64(1)<<48 {
 		return nil, storeio.ErrGenerationOrder
 	}
-	baseEnd := state.fileEnd
 	b := storeio.NewUnifiedPrimaryLeafBuilder()
 	b.SetTypedDocument(c.appendTypedDocument)
 	b.SetBulkFSSTHints(true)
@@ -134,18 +101,11 @@ func (c *Table) BeginBulkLeafStream(canonical bool) (*BulkLeafStream, error) {
 		return nil, err
 	}
 	s := &BulkLeafStream{
-		table:     c,
-		canonical: canonical,
-		baseState: state,
-		baseEnd:   baseEnd,
-		leafGen:   state.root.Generation + 1,
-		nextOff:   alignBulkOffset(baseEnd),
-		maxDoc:    c.options.MaxDocumentBytes,
-		maxKey:    min(c.options.MaxKeyBytes, storeio.CommonPrimaryLeafMaxKeyBytes),
-		workCh:    make(chan *ingestAppendWave, 1),
-		freeCh:    make(chan *ingestAppendWave, 2),
-		doneCh:    make(chan struct{}),
-		builder:   b,
+		table: c, canonical: canonical, baseState: state, baseEnd: state.fileEnd,
+		leafGen: state.root.Generation + 1, nextOff: alignBulkOffset(state.fileEnd),
+		maxDoc: c.options.MaxDocumentBytes, maxKey: min(c.options.MaxKeyBytes, storeio.CommonPrimaryLeafMaxKeyBytes),
+		workCh: make(chan *ingestAppendWave, 1), freeCh: make(chan *ingestAppendWave, 2), doneCh: make(chan struct{}),
+		builder: b,
 	}
 	s.waves[0].arena = make([]byte, 0, bulkStreamWaveBytes)
 	s.waves[1].arena = make([]byte, 0, bulkStreamWaveBytes)
@@ -157,8 +117,7 @@ func (c *Table) BeginBulkLeafStream(canonical bool) (*BulkLeafStream, error) {
 
 func (s *BulkLeafStream) setBgErr(err error) {
 	if err != nil {
-		e := err
-		s.bgErrVal.CompareAndSwap(nil, &e)
+		s.bgErrVal.CompareAndSwap(nil, &err)
 	}
 }
 
@@ -169,19 +128,12 @@ func (s *BulkLeafStream) bgErr() error {
 	return nil
 }
 
-// IsKeyAboveLast reports whether key sorts strictly after the last key
-// accepted by Append (or true if no rows have been appended yet).
 func (s *BulkLeafStream) IsKeyAboveLast(key []byte) bool {
 	return len(s.lastKey) == 0 || bytes.Compare(key, s.lastKey) > 0
 }
 
-// Rows returns the total number of rows accepted so far.
-func (s *BulkLeafStream) Rows() uint64 {
-	return s.rowsIn
-}
+func (s *BulkLeafStream) Rows() uint64 { return s.rowsIn }
 
-// Append validates framing and ordering and buffers one row into the active
-// wave, dispatching full waves to the background parallel encoder.
 func (s *BulkLeafStream) Append(key, value []byte) error {
 	if err := s.bgErr(); err != nil {
 		return err
@@ -195,22 +147,16 @@ func (s *BulkLeafStream) Append(key, value []byte) error {
 	if len(value) == 0 || len(value) > s.maxDoc {
 		return ErrDocumentTooLarge
 	}
-	if !s.table.primaryOverflowValueIsInline(len(value)) {
+	if !s.table.primaryOverflowValueIsInline(len(value)) || (len(s.lastKey) > 0 && bytes.Compare(s.lastKey, key) >= 0) {
 		return ErrBulkStreamFallback
 	}
-	if len(s.lastKey) > 0 && bytes.Compare(s.lastKey, key) >= 0 {
-		return ErrBulkStreamFallback
-	}
-
 	w := s.cur
-	need := len(w.arena) + len(key) + len(value)
-	if len(w.rows) > 0 && (need > bulkStreamWaveBytes || len(w.rows) >= bulkStreamMaxRows) {
+	if len(w.rows) > 0 && (len(w.arena)+len(key)+len(value) > bulkStreamWaveBytes || len(w.rows) >= bulkStreamMaxRows) {
 		if err := s.dispatchActiveWave(); err != nil {
 			return err
 		}
 		w = s.cur
 	}
-
 	row := ingestAheadRow{key: len(w.arena)}
 	w.arena = append(w.arena, key...)
 	row.keyEnd = len(w.arena)
@@ -223,23 +169,17 @@ func (s *BulkLeafStream) Append(key, value []byte) error {
 }
 
 func (s *BulkLeafStream) dispatchActiveWave() error {
-	w := s.cur
-	if len(w.rows) == 0 {
+	if len(s.cur.rows) == 0 {
 		return nil
 	}
 	if err := s.bgErr(); err != nil {
 		return err
 	}
-	s.workCh <- w
+	s.workCh <- s.cur
 	next := <-s.freeCh
-	if err := s.bgErr(); err != nil {
-		s.cur = next
-		s.cur.reset(0)
-		return err
-	}
 	next.reset(0)
 	s.cur = next
-	return nil
+	return s.bgErr()
 }
 
 func (s *BulkLeafStream) runCoordinator() {
