@@ -247,8 +247,10 @@ func bindVCSBCachedGroupCols(
 	for gi := range spec.nGroupCols {
 		groupMask |= uint32(1) << uint(spec.groupColIdx[gi])
 	}
+	nStr := 0
 	for i, c := range cols {
 		bit := uint32(1) << uint(i)
+		s.strColSlot[i] = -1
 		s.scales[i] = 0
 		switch c.colType {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
@@ -278,22 +280,42 @@ func bindVCSBCachedGroupCols(
 				s.in.ColNoNullMask |= bit
 			}
 		case columnbatch.TypeBytes:
-			if groupMask&bit == 0 || spec.nonGroupMask&bit != 0 || c.hasNulls || len(p.groupOrders) != 0 {
+			isGroup := groupMask&bit != 0
+			isNonGroup := spec.nonGroupMask&bit != 0
+			if !isGroup && !isNonGroup {
 				return false
 			}
-			codes, views, ok := c.ensureGroupDict()
-			if !ok {
-				return false
-			}
-			s.types[i] = columnbatch.TypeInt64
-			s.in.Cols[i] = codes
-			s.in.ColNoNullMask |= bit
-			for gi := range spec.nGroupCols {
-				if spec.groupColIdx[gi] == i {
-					spec.groupTypes[gi] = columnbatch.TypeBytes
-					spec.groupDictViews[gi] = views
-					spec.groupDictArena[gi] = c.strArena
+			if isGroup {
+				if c.hasNulls || len(p.groupOrders) != 0 {
+					return false
 				}
+				codes, views, ok := c.ensureGroupDict()
+				if !ok {
+					return false
+				}
+				s.types[i] = columnbatch.TypeInt64
+				s.in.Cols[i] = codes
+				s.in.ColNoNullMask |= bit
+				for gi := range spec.nGroupCols {
+					if spec.groupColIdx[gi] == i {
+						spec.groupTypes[gi] = columnbatch.TypeBytes
+						spec.groupDictViews[gi] = views
+						spec.groupDictArena[gi] = c.strArena
+					}
+				}
+			}
+			if isNonGroup {
+				if nStr >= exprjit.MaxStrViewCols {
+					return false
+				}
+				s.types[i] = columnbatch.TypeBytes
+				s.strColSlot[i] = int8(nStr)
+				s.in.StrViewCols[nStr] = c.strViews
+				s.in.StrViewArenas[nStr] = c.strArena
+				if c.hasNulls {
+					s.in.StrViewNulls[nStr] = c.nulls
+				}
+				nStr++
 			}
 		default:
 			return false
@@ -832,9 +854,12 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	if !ok {
 		return false, nil
 	}
-	if s.types[0] == columnbatch.TypeFloat64 {
+	switch s.types[0] {
+	case columnbatch.TypeFloat64:
 		s.in.RowCount = len(s.in.F64Cols[0])
-	} else {
+	case columnbatch.TypeBytes:
+		s.in.RowCount = len(cols[0].strViews)
+	default:
 		s.in.RowCount = len(s.in.Cols[0])
 	}
 	if s.in.RowCount == 0 {
@@ -842,6 +867,7 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	}
 
 	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
+	b.setStrViewSlots(s.strColSlot[:nCols])
 	b.setScales(s.scales[:nCols])
 	filtNode := -1
 	if p.where != nil {

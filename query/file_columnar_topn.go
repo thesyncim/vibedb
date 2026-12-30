@@ -782,11 +782,13 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 	outIdx := sc.topKIdx[:k]
 	var nWin int
 	if b.usesStrView && filtNode >= 0 {
-		// On vibeexpr v0.6.1, DynamicTopKExecutor.EvalTopKF64 falls back to
-		// per-row interpreted evalSingleRowScore when FilterNode >= 0
-		// (measured 577 µs vs 272 µs on BenchmarkFileColumnarTopNJIT/JIT).
-		// Filter with native SinkFilterIndices and maintain a zero-alloc heap
-		// over passing row indices.
+		// On vibeexpr v0.6.2, DynamicTopKExecutor compiles warmup/cutoff filters
+		// natively, but without ZoneMaps it is still slower than a single native
+		// SinkFilterIndices pass + zero-alloc heap on filtered StrView16 Top-K
+		// (interleaved A/B: 827 vs 610 µs on BenchmarkFileColumnarTopNJIT,
+		// 269 vs 175 µs on isnull_f64, 1345 vs 487 µs on isnotnull_i64,
+		// 814 vs 686 µs on not_eq_f64) due to per-morsel slicing and extra
+		// score-cutoff + OpAnd nodes on the scalar StrView loop.
 		sc.strSelIdx = growKeepCap(sc.strSelIdx, s.in.RowCount)
 		s.in.OutIndices = sc.strSelIdx[:s.in.RowCount]
 		fProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
