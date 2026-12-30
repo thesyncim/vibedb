@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibeexpr/pginput"
 )
 
@@ -129,7 +130,7 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 	checkFloat := func(bits int, name string) (string, string, bool, bool) {
 		if ok, err := pginput.Float(val, bits, nil); err == nil && ok {
 			return "", "", false, true
-		} else if err == nil && floatTextOutOfRange(val, bits) {
+		} else if err == nil && query.FloatTextOutOfRange(val, bits) {
 			return fmt.Sprintf("%q is out of range for type %s", val, name), "22003", true, true
 		}
 		return badSyntax(val, name)

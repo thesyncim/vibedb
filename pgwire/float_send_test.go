@@ -113,4 +113,29 @@ func TestPG18ShapedFloat4InsertAndUnderflow(t *testing.T) {
 		f['P'] != "8" {
 		t.Fatalf("float8 underflow got %v", f)
 	}
+	if f := run(`INSERT INTO FLOAT4_TBL(f1) VALUES ('10e70'::float8);`); f == nil ||
+		f['C'] != sqlstateNumericValueOutOfRange ||
+		f['M'] != `value out of range: overflow` {
+		t.Fatalf("float8->float4 overflow got %v", f)
+	}
+	if f := run(`INSERT INTO FLOAT4_TBL(f1) VALUES ('10e-70'::float8);`); f == nil ||
+		f['C'] != sqlstateNumericValueOutOfRange ||
+		f['M'] != `value out of range: underflow` {
+		t.Fatalf("float8->float4 underflow got %v", f)
+	}
+	if f := run(`SELECT float4send(f1) FROM FLOAT4_TBL;`); f != nil {
+		t.Fatalf("native float4send(col) failed: %v", f)
+	}
+	if f := run(`CREATE TABLE FLOAT8_TBL (f1 float8);`); f != nil {
+		t.Fatalf("CREATE FLOAT8_TBL failed: %v", f)
+	}
+	if f := run(`INSERT INTO FLOAT8_TBL(f1) VALUES (0), (-34.84);`); f != nil {
+		t.Fatalf("INSERT FLOAT8_TBL failed: %v", f)
+	}
+	if f := run(`SELECT float8send(f1) FROM FLOAT8_TBL;`); f != nil {
+		t.Fatalf("native float8send(col) failed: %v", f)
+	}
+	if f := run(`SELECT getdatabaseencoding() FROM FLOAT8_TBL LIMIT 1;`); f != nil {
+		t.Fatalf("native getdatabaseencoding() in query failed: %v", f)
+	}
 }

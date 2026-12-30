@@ -102,11 +102,12 @@ func TestFloat4PrecisionAndRange(t *testing.T) {
 				t.Fatalf("expected canonical +0, got %v (signbit=%v)", negZero, math.Signbit(negZero))
 			}
 
-			// Overflow: 1e40 exceeds float32 max (~3.4e38).
+			// Overflow: 1e40 exceeds float32 max (~3.4e38). Text input uses
+			// "real out of range"; numeric cast distinguishes overflow vs underflow.
 			_, err = db.ExecContext(ctx, `INSERT INTO f4t (id, r) VALUES (3, '1e40')`)
 			requireSQLState(t, err, "22003", "real out of range")
 			_, err = db.ExecContext(ctx, `INSERT INTO f4t (id, r) VALUES (4, 1e40)`)
-			requireSQLState(t, err, "22003", "real out of range")
+			requireSQLState(t, err, "22003", "value out of range: overflow")
 			_, err = db.ExecContext(ctx, `INSERT INTO f4t (id, f4) VALUES (5, '-1e40')`)
 			requireSQLState(t, err, "22003", "real out of range")
 
@@ -114,7 +115,22 @@ func TestFloat4PrecisionAndRange(t *testing.T) {
 			_, err = db.ExecContext(ctx, `INSERT INTO f4t (id, r) VALUES (6, '1e-50')`)
 			requireSQLState(t, err, "22003", "real out of range")
 			_, err = db.ExecContext(ctx, `INSERT INTO f4t (id, r) VALUES (7, 1e-50)`)
-			requireSQLState(t, err, "22003", "real out of range")
+			requireSQLState(t, err, "22003", "value out of range: underflow")
+
+			// Explicit float8 -> float4 cast overflow/underflow parity (PG 18.6).
+			for _, tc := range []struct {
+				id   int
+				expr string
+				want string
+			}{
+				{13, `'10e70'::float8`, "value out of range: overflow"},
+				{14, `'-10e70'::float8`, "value out of range: overflow"},
+				{15, `'10e-70'::float8`, "value out of range: underflow"},
+				{16, `'-10e-70'::float8`, "value out of range: underflow"},
+			} {
+				_, err = db.ExecContext(ctx, `INSERT INTO f4t (id, r) VALUES (?, `+tc.expr+`)`, tc.id)
+				requireSQLState(t, err, "22003", tc.want)
+			}
 
 			// Invalid syntax -> 22P02.
 			_, err = db.ExecContext(ctx, `INSERT INTO f4t (id, r) VALUES (8, 'not-a-float')`)
@@ -142,7 +158,7 @@ func TestFloat4PrecisionAndRange(t *testing.T) {
 				t.Fatalf("prepared float4 = %v, want %v", got10, wantF32)
 			}
 			_, err = ps.ExecContext(ctx, 11, 1e40)
-			requireSQLState(t, err, "22003", "real out of range")
+			requireSQLState(t, err, "22003", "value out of range: overflow")
 			_, err = ps.ExecContext(ctx, 12, "bad-float")
 			requireSQLState(t, err, "22P02", "invalid input syntax for type real")
 		})
@@ -179,7 +195,7 @@ func TestFloat4AlterColumnAndCopy(t *testing.T) {
 		t.Fatalf("INSERT af_big: %v", err)
 	}
 	_, err := db.ExecContext(ctx, `ALTER TABLE af_big ALTER COLUMN x TYPE real`)
-	requireSQLState(t, err, "22003", "real out of range")
+	requireSQLState(t, err, "22003", "value out of range: overflow")
 
 	// COPY path via direct Session.CopyIn / CopyBulkWriter.
 	path := t.TempDir() + "/copy_f4.db"

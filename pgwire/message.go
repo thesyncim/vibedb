@@ -9,7 +9,6 @@ import (
 )
 
 var (
-	errUnknownMessage           = pgproto.ErrUnknownMessage
 	errUnimplementedSubprotocol = pgproto.ErrUnimplementedSubprotocol
 	errBadTarget                = pgproto.ErrBadTarget
 	errBadFormat                = pgproto.ErrBadFormat
