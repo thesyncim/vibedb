@@ -653,6 +653,59 @@ func (p *plan) tryRunFileColumnarProjectionJIT(
 	return true, nil
 }
 
+func topKRowWorse[T cmp.Ordered](si T, ii int32, sj T, ij int32, minMode bool) bool {
+	if minMode {
+		return si > sj || (si == sj && ii > ij)
+	}
+	return si < sj || (si == sj && ii > ij)
+}
+
+func evalTopKOverIndices[T cmp.Ordered](vals []T, sel []uint32, k int, minMode bool, outIdx []int32, outScore []T) int {
+	n := 0
+	for _, r := range sel {
+		ri := int32(r)
+		v := vals[r]
+		if n < k {
+			outIdx[n], outScore[n] = ri, v
+			pos := n
+			n++
+			for pos > 0 {
+				parent := (pos - 1) >> 1
+				if !topKRowWorse(outScore[pos], outIdx[pos], outScore[parent], outIdx[parent], minMode) {
+					break
+				}
+				outIdx[pos], outIdx[parent] = outIdx[parent], outIdx[pos]
+				outScore[pos], outScore[parent] = outScore[parent], outScore[pos]
+				pos = parent
+			}
+			continue
+		}
+		if !topKRowWorse(outScore[0], outIdx[0], v, ri, minMode) {
+			continue
+		}
+		outIdx[0], outScore[0] = ri, v
+		pos := 0
+		for {
+			l := (pos << 1) + 1
+			if l >= k {
+				break
+			}
+			w := l
+			if rIdx := l + 1; rIdx < k && topKRowWorse(outScore[rIdx], outIdx[rIdx], outScore[l], outIdx[l], minMode) {
+				w = rIdx
+			}
+			if !topKRowWorse(outScore[w], outIdx[w], outScore[pos], outIdx[pos], minMode) {
+				break
+			}
+			outIdx[pos], outIdx[w] = outIdx[w], outIdx[pos]
+			outScore[pos], outScore[w] = outScore[w], outScore[pos]
+			pos = w
+		}
+	}
+	sortTopKWinners(outIdx[:n], outScore[:n], !minMode)
+	return n
+}
+
 func (p *plan) tryRunFileColumnarTopNJIT(
 	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats,
 ) (bool, error) {
@@ -727,27 +780,50 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 	desc := p.order[0].dir.descending()
 	sc.topKIdx = growKeepCap(sc.topKIdx, k)
 	outIdx := sc.topKIdx[:k]
-	ex := getVCSBTopKExecutor(k, !desc)
-	if ex == nil {
-		return false, nil
-	}
-	scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), GroupCol: -1, Sink: sink, FloatMode: exprjit.FloatStrict}
 	var nWin int
-	var err error
-	if isF64 {
-		sc.topKF64 = growKeepCap(sc.topKF64, k)
-		nWin, _, err = ex.EvalTopKF64(&scoreProg, &s.in, outIdx, sc.topKF64[:k])
-		if err != nil {
+	if b.usesStrView && filtNode >= 0 {
+		// On vibeexpr v0.6.1, DynamicTopKExecutor.EvalTopKF64 falls back to
+		// per-row interpreted evalSingleRowScore when FilterNode >= 0
+		// (measured 577 µs vs 272 µs on BenchmarkFileColumnarTopNJIT/JIT).
+		// Filter with native SinkFilterIndices and maintain a zero-alloc heap
+		// over passing row indices.
+		sc.strSelIdx = growKeepCap(sc.strSelIdx, s.in.RowCount)
+		s.in.OutIndices = sc.strSelIdx[:s.in.RowCount]
+		fProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+		s.res = exprjit.EvalResult{}
+		if err := getVCSBInstantJIT().Eval(&fProg, &s.in, &s.res); err != nil {
 			return false, nil
 		}
-		sortTopKWinners(outIdx[:nWin], sc.topKF64[:nWin], desc)
+		sel := sc.strSelIdx[:s.res.Count]
+		if isF64 {
+			sc.topKF64 = growKeepCap(sc.topKF64, k)
+			nWin = evalTopKOverIndices(oCol.f64, sel, k, !desc, outIdx, sc.topKF64[:k])
+		} else {
+			sc.topKI64 = growKeepCap(sc.topKI64, k)
+			nWin = evalTopKOverIndices(oCol.vals, sel, k, !desc, outIdx, sc.topKI64[:k])
+		}
 	} else {
-		sc.topKI64 = growKeepCap(sc.topKI64, k)
-		nWin, _, err = ex.EvalTopKI64(&scoreProg, &s.in, outIdx, sc.topKI64[:k])
-		if err != nil {
+		ex := getVCSBTopKExecutor(k, !desc)
+		if ex == nil {
 			return false, nil
 		}
-		sortTopKWinners(outIdx[:nWin], sc.topKI64[:nWin], desc)
+		scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), GroupCol: -1, Sink: sink, FloatMode: exprjit.FloatStrict}
+		var err error
+		if isF64 {
+			sc.topKF64 = growKeepCap(sc.topKF64, k)
+			nWin, _, err = ex.EvalTopKF64(&scoreProg, &s.in, outIdx, sc.topKF64[:k])
+			if err != nil {
+				return false, nil
+			}
+			sortTopKWinners(outIdx[:nWin], sc.topKF64[:nWin], desc)
+		} else {
+			sc.topKI64 = growKeepCap(sc.topKI64, k)
+			nWin, _, err = ex.EvalTopKI64(&scoreProg, &s.in, outIdx, sc.topKI64[:k])
+			if err != nil {
+				return false, nil
+			}
+			sortTopKWinners(outIdx[:nWin], sc.topKI64[:nWin], desc)
+		}
 	}
 	r := &e.Result
 	if err := r.prepare(p, nWin); err != nil {
