@@ -241,10 +241,6 @@ func commonPrimaryLeafHash(seed [16]byte, key []byte) uint64 {
 	return primaryleaf.LeafHash(seed, key)
 }
 
-func commonPrimaryLeafValidateBounds(bounds CommonPrimaryLeafBounds) bool {
-	return primaryleaf.ValidateBounds(bounds)
-}
-
 func commonPrimaryLeafValidateOverflow(
 	ref PageRef,
 	leafLogicalID, leafGeneration uint64,

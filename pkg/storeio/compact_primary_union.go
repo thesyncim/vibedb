@@ -107,21 +107,6 @@ func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) e
 	return err
 }
 
-func openUnionKVWithDict(raw []byte, rows int, dict *TableDict) (unionKVView, bool) {
-	kv, ok := compactprimary.OpenUnionKVWithDict(raw, rows, dict.rawTableDict())
-	return unionKVView{
-		inner:  kv,
-		total:  kv.Total,
-		counts: compactStreamViewFromCodec(kv.Counts, dict),
-		keys:   compactStreamViewFromCodec(kv.Keys, dict),
-		vals:   compactStreamViewFromCodec(kv.Vals, dict),
-	}, ok
-}
-
-func (kv *unionKVView) countAt(row int, buf *[32]byte) (int, bool) {
-	return kv.inner.CountAt(row, buf)
-}
-
 func (kv *unionKVView) rowRange(row int) (start, count int, ok bool) {
 	return kv.inner.RowRange(row)
 }

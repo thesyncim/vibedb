@@ -2,6 +2,7 @@ package query
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -215,6 +216,29 @@ func lookupVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsbCac
 	return buildVCSBCachedCols(snap, router, gen, rows, colA, colB)
 }
 
+func lookupVCSBCachedColsN(snap *durable.Snapshot, physCols []int, out []*vcsbCachedCol) (batches uint64, peakRows int, ok bool) {
+	if len(physCols) == 0 || len(physCols) > len(out) {
+		return 0, 0, false
+	}
+	for i := 0; i < len(physCols); i += 2 {
+		colB := -1
+		if i+1 < len(physCols) {
+			colB = physCols[i+1]
+		}
+		a, b, bt, pr, hit := lookupVCSBCachedCols(snap, physCols[i], colB)
+		if !hit {
+			releaseVCSBCols(out[:i])
+			clear(out[:i])
+			return 0, 0, false
+		}
+		out[i], batches, peakRows = a, bt, pr
+		if i+1 < len(physCols) {
+			out[i+1] = b
+		}
+	}
+	return batches, peakRows, true
+}
+
 func allocVCSBInt64(n int) (*exprjit.OffHeapInt64Slice, []int64) {
 	if oh, err := exprjit.NewOffHeapInt64Slice(nil, n); err == nil {
 		_ = oh.SetLen(n)
@@ -386,8 +410,41 @@ type vcsbSimpleFilterAgg struct {
 	valNumPath    int
 }
 
-func (p *plan) matchVCSBSimpleFilterAgg() (vcsbSimpleFilterAgg, bool) {
+func (p *plan) matchVCSBAggSinks() (hasVal, hasMinMax, hasCountStar bool, valNumPath int, ok bool) {
+	valNumPath = -1
 	if p == nil || p.where == nil || len(p.columns) == 0 {
+		return false, false, false, -1, false
+	}
+	for _, pc := range p.columns {
+		switch pc.agg {
+		case aggCount:
+			if pc.value >= 0 {
+				return false, false, false, -1, false
+			}
+			hasCountStar = true
+		case aggSum, aggAvg, aggMin, aggMax:
+			if pc.num < 0 || pc.num >= len(p.numPaths) {
+				return false, false, false, -1, false
+			}
+			if !hasVal {
+				hasVal = true
+				valNumPath = pc.num
+			} else if valNumPath != pc.num {
+				return false, false, false, -1, false
+			}
+			if pc.agg == aggMin || pc.agg == aggMax {
+				hasMinMax = true
+			}
+		default:
+			return false, false, false, -1, false
+		}
+	}
+	return hasVal, hasMinMax, hasCountStar, valNumPath, true
+}
+
+func (p *plan) matchVCSBSimpleFilterAgg() (vcsbSimpleFilterAgg, bool) {
+	hasVal, hasMinMax, hasCountStar, valNumPath, ok := p.matchVCSBAggSinks()
+	if !ok {
 		return vcsbSimpleFilterAgg{}, false
 	}
 	w := p.where
@@ -398,37 +455,102 @@ func (p *plan) matchVCSBSimpleFilterAgg() (vcsbSimpleFilterAgg, bool) {
 	if _, ok := exprjitCmpOp(w.op); !ok {
 		return vcsbSimpleFilterAgg{}, false
 	}
-	out := vcsbSimpleFilterAgg{
+	return vcsbSimpleFilterAgg{
 		filterValPath: w.col,
 		op:            w.op,
 		lit:           w.lit.ival,
-		valNumPath:    -1,
+		hasVal:        hasVal,
+		hasMinMax:     hasMinMax,
+		hasCountStar:  hasCountStar,
+		valNumPath:    valNumPath,
+	}, true
+}
+
+func lowerVCSBWhereExpr(
+	w *compiledPredicate,
+	valToBatch []int,
+	projCols []int,
+	nodes []exprjit.Node,
+	physCols []int,
+	params *[exprjit.MaxParams]int64,
+	nCols, nParams *int,
+) (int32, []exprjit.Node, bool) {
+	if w == nil || w.sem != semanticDefault {
+		return -1, nodes, false
 	}
-	for _, pc := range p.columns {
-		switch pc.agg {
-		case aggCount:
-			if pc.value >= 0 {
-				return vcsbSimpleFilterAgg{}, false
-			}
-			out.hasCountStar = true
-		case aggSum, aggAvg, aggMin, aggMax:
-			if pc.num < 0 || pc.num >= len(p.numPaths) {
-				return vcsbSimpleFilterAgg{}, false
-			}
-			if !out.hasVal {
-				out.hasVal = true
-				out.valNumPath = pc.num
-			} else if out.valNumPath != pc.num {
-				return vcsbSimpleFilterAgg{}, false
-			}
-			if pc.agg == aggMin || pc.agg == aggMax {
-				out.hasMinMax = true
-			}
-		default:
-			return vcsbSimpleFilterAgg{}, false
+	push := func(n exprjit.Node) (int32, bool) {
+		if len(nodes) >= exprjit.MaxOps {
+			return -1, false
 		}
+		nodes = append(nodes, n)
+		return int32(len(nodes) - 1), true
 	}
-	return out, true
+	switch w.kind {
+	case predCmp:
+		jOp, ok := exprjitCmpOp(w.op)
+		if !ok || len(w.kids) != 0 || w.lit.kind != kindNumber || !w.lit.isInt || w.col < 0 || w.col >= len(valToBatch) {
+			return -1, nodes, false
+		}
+		slot := valToBatch[w.col]
+		if slot < 0 || slot >= len(projCols) || *nParams >= exprjit.MaxParams {
+			return -1, nodes, false
+		}
+		phys := projCols[slot]
+		colIdx := slices.Index(physCols[:*nCols], phys)
+		if colIdx < 0 {
+			if *nCols >= len(physCols) {
+				return -1, nodes, false
+			}
+			colIdx = *nCols
+			physCols[colIdx] = phys
+			*nCols++
+		}
+		pSlot := *nParams
+		params[pSlot] = w.lit.ival
+		*nParams++
+		cNode, ok1 := push(exprjit.ColRef(uint8(colIdx)))
+		pNode, ok2 := push(exprjit.ParamI64(pSlot))
+		if !ok1 || !ok2 {
+			return -1, nodes, false
+		}
+		idx, ok := push(exprjit.Binary(jOp, cNode, pNode))
+		return idx, nodes, ok
+	case predNot:
+		if len(w.kids) != 1 {
+			return -1, nodes, false
+		}
+		sub, next, ok := lowerVCSBWhereExpr(w.kids[0], valToBatch, projCols, nodes, physCols, params, nCols, nParams)
+		if !ok {
+			return -1, next, false
+		}
+		nodes = next
+		idx, ok := push(exprjit.Unary(exprjit.OpNot, sub))
+		return idx, nodes, ok
+	case predAnd, predOr:
+		if len(w.kids) == 0 {
+			return -1, nodes, false
+		}
+		comb := exprjit.OpAnd
+		if w.kind == predOr {
+			comb = exprjit.OpOr
+		}
+		var acc int32 = -1
+		for _, kid := range w.kids {
+			sub, next, ok := lowerVCSBWhereExpr(kid, valToBatch, projCols, nodes, physCols, params, nCols, nParams)
+			if !ok {
+				return -1, next, false
+			}
+			nodes = next
+			if acc < 0 {
+				acc = sub
+			} else if acc, ok = push(exprjit.Binary(comb, acc, sub)); !ok {
+				return -1, nodes, false
+			}
+		}
+		return acc, nodes, true
+	default:
+		return -1, nodes, false
+	}
 }
 
 func (p *plan) tryRunFileColumnarFilterAggJIT(
@@ -438,71 +560,58 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 	sc *fileColumnarScratch,
 	stats ExecStats,
 ) (bool, error) {
-	spec, ok := p.matchVCSBSimpleFilterAgg()
+	hasVal, hasMinMax, hasCountStar, valNumPath, ok := p.matchVCSBAggSinks()
 	if !ok {
 		return false, nil
 	}
-	jOp, ok := exprjitCmpOp(spec.op)
-	if !ok {
+	var nodesBuf [exprjit.MaxOps]exprjit.Node
+	var physBuf [4]int
+	var in exprjit.EvalInput
+	nCols, nParams := 0, 0
+	filtNode, nodes, ok := lowerVCSBWhereExpr(p.where, sc.valToBatch, projCols, nodesBuf[:0], physBuf[:], &in.ParamsI64, &nCols, &nParams)
+	if !ok || nCols == 0 {
 		return false, nil
 	}
-	fSlot := sc.valToBatch[spec.filterValPath]
-	if fSlot < 0 || fSlot >= len(projCols) {
-		return false, nil
-	}
-	fPhys := projCols[fSlot]
-	vPhys := -1
-	if spec.hasVal {
-		vSlot := sc.numToBatch[spec.valNumPath]
+	valIdx, valueNode, sink := -1, -1, exprjit.SinkCount
+	if hasVal {
+		vSlot := sc.numToBatch[valNumPath]
 		if vSlot < 0 || vSlot >= len(projCols) {
 			return false, nil
 		}
-		vPhys = projCols[vSlot]
-	}
-	fCol, vCol, batches, peakRows, hit := lookupVCSBCachedCols(snapshot, fPhys, vPhys)
-	if !hit {
-		return false, nil
-	}
-	defer fCol.release()
-	if vCol != fCol {
-		defer vCol.release()
-	}
-	if spec.hasVal && (!vCol.safeSum || (spec.hasCountStar && vCol.hasNulls)) {
-		return false, nil
-	}
-	valIsFilter := spec.hasVal && vPhys == fPhys
-	var nodesBuf [4]exprjit.Node
-	nodesBuf[0] = exprjit.ColRef(0)
-	nodesBuf[1] = exprjit.ParamI64(0)
-	nodesBuf[2] = exprjit.Binary(jOp, 0, 1)
-	nNodes, numCols, valueNode, sink := 3, 1, -1, exprjit.SinkCount
-	if spec.hasVal {
-		if spec.hasMinMax {
+		vPhys := projCols[vSlot]
+		if valIdx = slices.Index(physBuf[:nCols], vPhys); valIdx < 0 {
+			if nCols >= len(physBuf) || len(nodes) >= exprjit.MaxOps {
+				return false, nil
+			}
+			valIdx = nCols
+			physBuf[valIdx] = vPhys
+			nCols++
+		}
+		if hasMinMax {
 			sink = exprjit.SinkMinMaxSumCount
 		} else {
 			sink = exprjit.SinkSumI64
 		}
-		if valIsFilter {
-			valueNode = 0
-		} else {
-			nodesBuf[3] = exprjit.ColRef(1)
-			nNodes, numCols, valueNode = 4, 2, 3
+		valueNode = len(nodes)
+		nodes = append(nodes, exprjit.ColRef(uint8(valIdx)))
+	}
+	var cols [4]*vcsbCachedCol
+	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, physBuf[:nCols], cols[:nCols])
+	if !hit {
+		return false, nil
+	}
+	defer releaseVCSBCols(cols[:nCols])
+	if hasVal && (!cols[valIdx].safeSum || (hasCountStar && cols[valIdx].hasNulls)) {
+		return false, nil
+	}
+	in.RowCount = len(cols[0].vals)
+	for i := range nCols {
+		in.Cols[i] = cols[i].vals
+		if cols[i].hasNulls {
+			in.ColNulls[i] = cols[i].nulls
 		}
 	}
-	prog := exprjit.Program{Nodes: nodesBuf[:nNodes], NumCols: numCols, FilterNode: 2, ValueNode: valueNode, Sink: sink}
-	var in exprjit.EvalInput
-	in.RowCount = len(fCol.vals)
-	in.ParamsI64[0] = spec.lit
-	in.Cols[0] = fCol.vals
-	if fCol.hasNulls {
-		in.ColNulls[0] = fCol.nulls
-	}
-	if spec.hasVal && !valIsFilter {
-		in.Cols[1] = vCol.vals
-		if vCol.hasNulls {
-			in.ColNulls[1] = vCol.nulls
-		}
-	}
+	prog := exprjit.Program{Nodes: nodes, NumCols: nCols, FilterNode: int(filtNode), ValueNode: valueNode, Sink: sink}
 	var res exprjit.EvalResult
 	if err := getVCSBInstantJIT().Eval(&prog, &in, &res); err != nil {
 		return false, nil
@@ -512,7 +621,7 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 	for ci, pc := range p.columns {
 		st := &sc.aggs[ci]
 		st.count = cnt
-		if spec.hasVal && pc.agg != aggCount {
+		if hasVal && pc.agg != aggCount {
 			st.colType = columnbatch.TypeInt64
 			st.sumI64 = res.Sum
 			if res.HasMin {
@@ -523,7 +632,7 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}
-	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(len(fCol.vals)), batches, peakRows)
+	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(in.RowCount), batches, peakRows)
 	return true, nil
 }
 

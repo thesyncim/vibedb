@@ -5,8 +5,6 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-const alpHdrLen = alp.HeaderLen
-
 // ALPMode identifies the internal lossless encoding chosen inside an ALP1 block.
 type ALPMode = alp.ALPMode
 

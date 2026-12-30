@@ -274,33 +274,28 @@ func (e *pgftsIndexEntry) ensureTINLoadedLocked(t *table) {
 		}
 	}
 	idx := tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
-	if t != nil && t.collection != nil && e.keyToDocID.Len() > 0 {
-		if limits, err := t.mutationLimits(); err == nil {
-			if snap, sErr := t.collection.Snapshot(); sErr == nil {
-				_ = t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
-					docID, ok := e.keyToDocID.Get(key)
-					if !ok || docID == 0 {
-						return nil
-					}
-					var hasStr bool
-					var exErr error
-					e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
-					if exErr != nil || !hasStr || len(e.strBuf) == 0 {
-						return nil
-					}
-					if pErr := pgfts.ParseTSVectorInto(&e.tsvScratch, byteview.String(e.strBuf)); pErr != nil {
-						return nil
-					}
-					tokens := e.appendTSVectorLexemeStream(&e.tsvScratch)
-					if len(tokens) == 0 {
-						return nil
-					}
-					idx.AddBytes(tin.DocID(docID), tokens)
-					return nil
-				})
-				snap.Close()
+	if e.keyToDocID.Len() > 0 {
+		_ = t.forEachSnapshotRaw(func(key, doc []byte) error {
+			docID, ok := e.keyToDocID.Get(key)
+			if !ok || docID == 0 {
+				return nil
 			}
-		}
+			var hasStr bool
+			var exErr error
+			e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
+			if exErr != nil || !hasStr || len(e.strBuf) == 0 {
+				return nil
+			}
+			if pErr := pgfts.ParseTSVectorInto(&e.tsvScratch, byteview.String(e.strBuf)); pErr != nil {
+				return nil
+			}
+			tokens := e.appendTSVectorLexemeStream(&e.tsvScratch)
+			if len(tokens) == 0 {
+				return nil
+			}
+			idx.AddBytes(tin.DocID(docID), tokens)
+			return nil
+		})
 	}
 	if idx.Docs() >= 256 {
 		idx.Seal()
@@ -452,17 +447,8 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		e.releaseRedundantTINLocked()
 		return nil
 	}
-	limits, err := t.mutationLimits()
-	if err != nil {
-		return err
-	}
-	snap, err := t.collection.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snap.Close()
 	sorted := true
-	err = t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	err := t.forEachSnapshotRaw(func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
 		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)

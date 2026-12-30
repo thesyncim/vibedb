@@ -332,34 +332,34 @@ func drainFastTopK[T cmp.Ordered](h []topKFastItem[T], winners []uint32, desc bo
 	return h, out
 }
 
-func (tc *columnarTopKCache) scanFastInt64NoNull(k int, desc bool) (winners []uint32, stats TopKStats) {
-	blocks := tc.zm.Blocks
-	vals := tc.colView.Ints
+func scanFastNoNullTyped[T int64 | float64](
+	blocks []BlockZoneMap,
+	order []uint32,
+	vals []T,
+	heap []topKFastItem[T],
+	winners []uint32,
+	rowCount, k int,
+	desc bool,
+	bound func(BlockZoneMap) T,
+) ([]topKFastItem[T], []uint32, TopKStats) {
+	var stats TopKStats
 	stats.TotalBlocks = len(blocks)
-	k = min(k, tc.colView.RowCount)
-	h := tc.fastIntHeap
-	if cap(h) < k {
-		h = make([]topKFastItem[int64], 0, k)
+	k = min(k, rowCount)
+	if cap(heap) < k {
+		heap = make([]topKFastItem[T], 0, k)
 	} else {
-		h = h[:0]
-	}
-	order := tc.blockOrderAsc
-	if desc {
-		order = tc.blockOrderDesc
+		heap = heap[:0]
 	}
 	for _, bi := range order {
 		z := blocks[bi]
-		if len(h) == k {
-			zb := z.MinInt
-			if desc {
-				zb = z.MaxInt
-			}
-			if (desc && zb < h[0].key) || (!desc && zb > h[0].key) {
+		if len(heap) == k {
+			zb := bound(z)
+			if (desc && zb < heap[0].key) || (!desc && zb > heap[0].key) {
 				stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
 				stats.EarlyStopped = true
 				break
 			}
-			if zb == h[0].key && z.Start >= h[0].row {
+			if zb == heap[0].key && z.Start >= heap[0].row {
 				stats.BlocksSkipped++
 				continue
 			}
@@ -368,57 +368,30 @@ func (tc *columnarTopKCache) scanFastInt64NoNull(k int, desc bool) (winners []ui
 		start, end := int(z.Start), int(z.End)
 		stats.RowsScanned += end - start
 		if desc {
-			h = scanFastNoNullDesc(h, vals, start, end, k)
+			heap = scanFastNoNullDesc(heap, vals, start, end, k)
 		} else {
-			h = scanFastNoNullAsc(h, vals, start, end, k)
+			heap = scanFastNoNullAsc(heap, vals, start, end, k)
 		}
 	}
-	tc.fastIntHeap, tc.winners = drainFastTopK(h, tc.winners, desc)
+	heap, winners = drainFastTopK(heap, winners, desc)
+	return heap, winners, stats
+}
+
+func (tc *columnarTopKCache) scanFastInt64NoNull(k int, desc bool) (winners []uint32, stats TopKStats) {
+	order, bound := tc.blockOrderAsc, func(z BlockZoneMap) int64 { return z.MinInt }
+	if desc {
+		order, bound = tc.blockOrderDesc, func(z BlockZoneMap) int64 { return z.MaxInt }
+	}
+	tc.fastIntHeap, tc.winners, stats = scanFastNoNullTyped(tc.zm.Blocks, order, tc.colView.Ints, tc.fastIntHeap, tc.winners, tc.colView.RowCount, k, desc, bound)
 	return tc.winners, stats
 }
 
 func (tc *columnarTopKCache) scanFastFloat64NoNullNoNaN(k int, desc bool) (winners []uint32, stats TopKStats) {
-	blocks := tc.zm.Blocks
-	vals := tc.colView.Floats
-	stats.TotalBlocks = len(blocks)
-	k = min(k, tc.colView.RowCount)
-	h := tc.fastFltHeap
-	if cap(h) < k {
-		h = make([]topKFastItem[float64], 0, k)
-	} else {
-		h = h[:0]
-	}
-	order := tc.blockOrderAsc
+	order, bound := tc.blockOrderAsc, func(z BlockZoneMap) float64 { return z.MinFlt }
 	if desc {
-		order = tc.blockOrderDesc
+		order, bound = tc.blockOrderDesc, func(z BlockZoneMap) float64 { return z.MaxFlt }
 	}
-	for _, bi := range order {
-		z := blocks[bi]
-		if len(h) == k {
-			zb := z.MinFlt
-			if desc {
-				zb = z.MaxFlt
-			}
-			if (desc && zb < h[0].key) || (!desc && zb > h[0].key) {
-				stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
-				stats.EarlyStopped = true
-				break
-			}
-			if zb == h[0].key && z.Start >= h[0].row {
-				stats.BlocksSkipped++
-				continue
-			}
-		}
-		stats.BlocksVisited++
-		start, end := int(z.Start), int(z.End)
-		stats.RowsScanned += end - start
-		if desc {
-			h = scanFastNoNullDesc(h, vals, start, end, k)
-		} else {
-			h = scanFastNoNullAsc(h, vals, start, end, k)
-		}
-	}
-	tc.fastFltHeap, tc.winners = drainFastTopK(h, tc.winners, desc)
+	tc.fastFltHeap, tc.winners, stats = scanFastNoNullTyped(tc.zm.Blocks, order, tc.colView.Floats, tc.fastFltHeap, tc.winners, tc.colView.RowCount, k, desc, bound)
 	return tc.winners, stats
 }
 
