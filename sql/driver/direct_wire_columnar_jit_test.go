@@ -346,6 +346,7 @@ func encodeQueryAnyRef(tb testing.TB, sess *Session, q string, oids []int32, fmt
 func TestDurableColumnarWriteDirectPGv3ParityAndZeroAlloc(t *testing.T) {
 	ctx := context.Background()
 	binOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	intOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
 	txtOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDText}
 	binFmt := []int16{1}
 	txtFmt := []int16{0}
@@ -370,6 +371,7 @@ func TestDurableColumnarWriteDirectPGv3ParityAndZeroAlloc(t *testing.T) {
 				wantNative bool
 			}{
 				{"UnfilteredBinStream", `SELECT id, status, amount, price FROM orders_wd`, binOIDs, binFmt, nil, true, false},
+				{"UnfilteredAllInt8TxtStream", `SELECT id, status, amount FROM orders_wd`, intOIDs, txtFmt, nil, true, false},
 				{"UnfilteredTxtStream", `SELECT id, status, amount, price, note FROM orders_wd`, txtOIDs, txtFmt, nil, true, false},
 				{"UnfilteredLimit50", `SELECT id, status, amount, price FROM orders_wd LIMIT 50`, binOIDs, binFmt, nil, false, false},
 				{"FilteredParamBin", `SELECT id, status, amount, price FROM orders_wd WHERE status = $1 AND amount >= $2`, binOIDs, binFmt, []any{int64(1), int64(25000)}, true, true},
@@ -573,6 +575,52 @@ func BenchmarkDurableWriteDirectPGv3Binary(b *testing.B) {
 		b.ResetTimer()
 		for range b.N {
 			_, _ = encodeQueryAnyRef(b, sess, qFilt, oids, fmts, fArgs...)
+		}
+	})
+}
+
+func BenchmarkDurableWriteDirectPGv3TextInt8(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupWireDirectTextOrdersDB(b, 50_000, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	fmts := []int16{0}
+
+	q := `SELECT id, status, amount FROM orders_wd LIMIT 10000`
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+
+	work := make([]byte, 0, 65536)
+	sink := make([]byte, 0, 65536)
+	flush := func(chunk []byte) error {
+		sink = append(sink[:0], chunk...)
+		return nil
+	}
+
+	b.Run("Full10kLimit/AllInt8TextFastPath", func(b *testing.B) {
+		if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, flush); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], oids, fmts, nil, flush)
+			if werr != nil || !h {
+				b.Fatalf("exec: h=%v err=%v", h, werr)
+			}
+		}
+	})
+	b.Run("Full10kLimit/QueryScan", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _ = encodeQueryAnyRef(b, sess, q, oids, fmts)
 		}
 	})
 }

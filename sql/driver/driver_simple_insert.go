@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -349,27 +348,40 @@ func matchSimpleInsertFields(fields []schemaFieldMeta, spec *simpleInsertSpec) b
 		lit := &spec.values[matched]
 		switch lit.kind {
 		case simpleInsertLitInt:
-			kind, _ := classifyTypedSQLType(f.SQLType)
-			if f.SQLType != "" && kind != typedFloat8 && !strings.EqualFold(f.SQLType, "int") &&
-				!strings.EqualFold(f.SQLType, "integer") &&
-				!strings.EqualFold(f.SQLType, "bigint") &&
-				!strings.EqualFold(f.SQLType, "smallint") {
-				return false
-			}
-			if kind == typedFloat8 && !isPlainFloatInt(lit.i64) {
-				return false
+			if f.SQLType != "" {
+				kind, _ := classifyTypedSQLType(f.SQLType)
+				switch kind {
+				case typedInt2, typedInt4, typedInt8:
+					if !typedIntFits(kind, lit.i64) {
+						return false
+					}
+				case typedFloat8:
+					if !isPlainFloatInt(lit.i64) {
+						return false
+					}
+				case typedFloat4:
+					if !isPlainFloat4Int(lit.i64) {
+						return false
+					}
+				default:
+					bits := fastIntBits(f.SQLType)
+					if bits == 0 {
+						return false
+					}
+					if spare := 64 - bits; lit.i64<<spare>>spare != lit.i64 {
+						return false
+					}
+				}
 			}
 		case simpleInsertLitText:
-			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
-				!strings.EqualFold(f.SQLType, "varchar") {
-				return false
-			}
-			// Bail out if JSON escaping is required or text is invalid UTF-8.
-			for k := 0; k < len(lit.text); k++ {
-				b := lit.text[k]
-				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+			if f.SQLType != "" && !eqFoldASCII(f.SQLType, "text") && !eqFoldASCII(f.SQLType, "varchar") {
+				kind, dim := classifyTypedSQLType(f.SQLType)
+				if kind != typedText && (kind != typedVarchar || (dim > 0 && len(lit.text) > dim)) {
 					return false
 				}
+			}
+			if !isCleanJSONText(lit.text) {
+				return false
 			}
 		default:
 			return false
@@ -379,22 +391,5 @@ func matchSimpleInsertFields(fields []schemaFieldMeta, spec *simpleInsertSpec) b
 }
 
 func appendSimpleInsertJSON(dst []byte, spec *simpleInsertSpec) []byte {
-	dst = append(dst, '{')
-	for si := range spec.nCols {
-		if si > 0 {
-			dst = append(dst, ',')
-		}
-		dst = append(dst, '"')
-		dst = append(dst, spec.cols[si]...)
-		dst = append(dst, '"', ':')
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitInt {
-			dst = strconv.AppendInt(dst, lit.i64, 10)
-		} else {
-			dst = append(dst, '"')
-			dst = append(dst, lit.text...)
-			dst = append(dst, '"')
-		}
-	}
-	return append(dst, '}')
+	return append(appendSimpleInsertJSONFields(append(dst, '{'), spec), '}')
 }

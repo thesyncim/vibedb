@@ -265,8 +265,7 @@ func appendQuotedField(dst []byte, name string) []byte {
 	return append(append(append(dst, '"'), name...), '"', ':')
 }
 
-func appendSimpleInsertJSONDoc(dst []byte, spec *simpleInsertSpec, plan *simpleInsertDirectPlan, tsvFmt []byte) []byte {
-	dst = append(dst, '{')
+func appendSimpleInsertJSONFields(dst []byte, spec *simpleInsertSpec) []byte {
 	for si := range spec.nCols {
 		if si > 0 {
 			dst = append(dst, ',')
@@ -278,6 +277,11 @@ func appendSimpleInsertJSONDoc(dst []byte, spec *simpleInsertSpec, plan *simpleI
 			dst = append(append(append(dst, '"'), lit.text...), '"')
 		}
 	}
+	return dst
+}
+
+func appendSimpleInsertJSONDoc(dst []byte, spec *simpleInsertSpec, plan *simpleInsertDirectPlan, tsvFmt []byte) []byte {
+	dst = appendSimpleInsertJSONFields(append(dst, '{'), spec)
 	if plan.hasGen {
 		if spec.nCols > 0 {
 			dst = append(dst, ',')
@@ -454,12 +458,7 @@ func (p *simpleInsertDirectPlan) accepts(spec *simpleInsertSpec) bool {
 
 // plainInsertText reports whether a JSON string holds text as it is.
 func plainInsertText[T string | []byte](text T) bool {
-	for i := range len(text) {
-		if b := text[i]; b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
-			return false
-		}
-	}
-	return true
+	return isCleanJSONText(text)
 }
 
 // encodeDirectInsertRow encodes a single row (VRT1 or JSON) into docBuf/keyBuf,

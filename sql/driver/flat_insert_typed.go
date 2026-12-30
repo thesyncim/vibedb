@@ -9,7 +9,6 @@ import (
 	"github.com/thesyncim/vibeexpr/pginput"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
-	"github.com/thesyncim/vibejson/x/scanner"
 )
 
 const maxInlineFlatInsertFields = 32
@@ -289,7 +288,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			float:     float,
 			textLimit: textLimit,
 			numeric:   numeric,
-			keyClean:  isCleanJSONString(key),
+			keyClean:  isCleanJSONText(key),
 		})
 	}
 	// Merge omitted static defaults.
@@ -318,7 +317,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			key:        df.key,
 			ordinal:    -1,
 			staticJSON: df.staticJSON,
-			keyClean:   isCleanJSONString(df.key),
+			keyClean:   isCleanJSONText(df.key),
 		})
 	}
 	// Attach top-level schema constraints from the authoritative compiled
@@ -403,9 +402,41 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	plan.ok = true
 }
 
-func isCleanJSONString(s string) bool {
-	raw := byteview.Bytes(s)
-	return scanner.IndexHTMLStringSpecial(raw, 0) == len(raw)
+// jsonPlainUnsafeLUT marks bytes that cannot appear verbatim inside an
+// HTML-safe RFC 8259 JSON string: control chars (< 0x20), non-ASCII (>= 0x80),
+// '"', '\\', '<', '>', and '&'.
+var jsonPlainUnsafeLUT = func() [256]byte {
+	var t [256]byte
+	for b := range 0x20 {
+		t[b] = 1
+	}
+	for b := 0x80; b < 256; b++ {
+		t[b] = 1
+	}
+	t['"'] = 1
+	t['\\'] = 1
+	t['<'] = 1
+	t['>'] = 1
+	t['&'] = 1
+	return t
+}()
+
+// isCleanJSONText reports whether s holds only bytes safe to embed verbatim
+// inside an HTML-safe RFC 8259 JSON string (no escaping or UTF-8 check needed).
+func isCleanJSONText[T string | []byte](s T) bool {
+	i, n := 0, len(s)
+	for i+4 <= n {
+		if jsonPlainUnsafeLUT[s[i]]|jsonPlainUnsafeLUT[s[i+1]]|jsonPlainUnsafeLUT[s[i+2]]|jsonPlainUnsafeLUT[s[i+3]] != 0 {
+			return false
+		}
+		i += 4
+	}
+	for ; i < n; i++ {
+		if jsonPlainUnsafeLUT[s[i]] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func staticJSONMatchesSchema(raw []byte, types store.SchemaType) bool {
@@ -589,7 +620,7 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 		if !ok || f.float {
 			return dst, false
 		}
-		if !typedIntFits(f.typedKind, v) {
+		if !typedIntFits(f.typedKind, v) || f.typedKind == typedFloat4 && !isPlainFloat4Int(v) {
 			return dst, false
 		}
 		if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
@@ -656,7 +687,7 @@ func appendFlatInt(dst []byte, v int64, f *flatInsertField) ([]byte, bool) {
 		var digits [20]byte
 		return appendFlatNumeric(dst, strconv.AppendInt(digits[:0], v, 10), f)
 	}
-	if !typedIntFits(f.typedKind, v) || f.float && !isPlainFloatInt(v) {
+	if !typedIntFits(f.typedKind, v) || f.float && !isPlainFloatInt(v) || f.typedKind == typedFloat4 && !isPlainFloat4Int(v) {
 		return dst, false
 	}
 	if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
@@ -728,7 +759,7 @@ func appendFlatString(dst []byte, v string, f *flatInsertField) ([]byte, bool) {
 	if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
 		return dst, false
 	}
-	if !isCleanJSONString(v) {
+	if !isCleanJSONText(v) {
 		return dst, false
 	}
 	dst = append(dst, '"')
@@ -750,12 +781,19 @@ func appendFlatCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
 	return append(out, '"'), true
 }
 
+// isPlainFloat4Int reports whether float4out spells integer v with plain digits.
+// All integers with |v| < 1_000_000 are both exact in float32 (1e6 < 2^24) and
+// formatted with 'f' rather than 'e' by pginput.AppendFloat4.
+func isPlainFloat4Int(v int64) bool { return v > -1_000_000 && v < 1_000_000 }
+
 func typedIntFits(kind typedColumnKind, v int64) bool {
 	switch kind {
 	case typedInt2:
 		return v >= -32768 && v <= 32767
 	case typedInt4:
 		return v >= -2147483648 && v <= 2147483647
+	case typedFloat4:
+		return v >= -(1<<24) && v <= (1<<24)
 	default:
 		return true
 	}
