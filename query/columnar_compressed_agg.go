@@ -98,6 +98,7 @@ func decodeWideOrSparse(
 	opScratch *columnbatch.CompressedOpScratch,
 	rowsScanned, batches *uint64,
 	peakRows *int,
+	fullColsDecoded *uint64,
 	fn func(b *columnbatch.Batch, sel16 []uint16) error,
 ) ([]uint16, error) {
 	if hasSel && len(sel) <= sparseDecodeThreshold && where == nil {
@@ -111,8 +112,13 @@ func decodeWideOrSparse(
 		}
 		return sel16Buf, fn(dst, nil)
 	}
+	decodedChunk := false
 	return decodeSelectedWideChunks(dst, vs, totalRows, projCols, sel, hasSel, sel16Buf, opScratch,
 		func(b *columnbatch.Batch, sel16 []uint16) error {
+			if !decodedChunk && fullColsDecoded != nil {
+				decodedChunk = true
+				*fullColsDecoded += uint64(len(projCols))
+			}
 			if rowsScanned != nil {
 				if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, rowsScanned, batches, peakRows); !ok {
 					return err
@@ -208,9 +214,8 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 					}
 					dst := ww.cSc.ensureDecodeBatch()
 					where := p.columnarResidual(hasUnhandled, residual)
-					ww.fullColsDecoded += uint64(len(projCols))
 					var err error
-					ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+					ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows, &ww.fullColsDecoded,
 						func(b *columnbatch.Batch, sel16 []uint16) error {
 							return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
 						})
@@ -265,10 +270,19 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 						return merr
 					}
 					ww.rowsMatched += matched
+					if !hasUnhandled && len(residual) == 0 {
+						okDirect, derr := p.tryEvalCompressedDirectScalarAgg(sc, vs, blockRows, projCols, sel, hasSel, ww)
+						if derr != nil {
+							return derr
+						}
+						if okDirect {
+							return nil
+						}
+					}
 					dst := ww.cSc.ensureDecodeBatch()
 					where := p.columnarResidual(hasUnhandled, residual)
 					var err error
-					ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+					ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows, &ww.fullColsDecoded,
 						func(b *columnbatch.Batch, sel16 []uint16) error {
 							return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
 						})
@@ -283,7 +297,12 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 				cs.StripeValidationBytes += ws[w].cSc.stripeValidationBytes
 				cs.JITHits += ws[w].jitHits
 				cs.JITDeclines += ws[w].jitDeclines
+				cs.DirectEncodedAggStripes += ws[w].directEncodedAggStripes
+				cs.NumericValuesUnpacked += ws[w].numericUnpacked
+				cs.FullColumnsDecoded += ws[w].fullColsDecoded
+				cs.DictEntriesEvaluated += ws[w].dictEntriesEval
 			}
+			cs.OutputGroups = 1
 			_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 			if !p.mergeColumnarWorkerAggs(sc, ws, workers) {
 				return false, nil
@@ -325,9 +344,8 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
-			ww.fullColsDecoded += uint64(len(projCols))
 			var err error
-			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows, &ww.fullColsDecoded,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
 				})
@@ -402,9 +420,8 @@ func (p *plan) runMultiColumnarGroupedAgg(
 			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
-			ww.fullColsDecoded += uint64(len(projCols))
 			var err error
-			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+			ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows, &ww.fullColsDecoded,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					return p.processColumnarGroupBatch(sc, b, &ww.groups, where, &ww.pred, sel16, &ww.hashes, &ww.aggOps)
 				})
@@ -507,7 +524,7 @@ func (p *plan) runMultiColumnarTopN(
 		dst := ww.cSc.ensureDecodeBatch()
 		where := p.columnarResidual(hasUnhandled, residual)
 		var err error
-		ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
+		ww.sel16Buf, err = decodeWideOrSparse(e, dst, vs, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows, &ww.fullColsDecoded,
 			func(b *columnbatch.Batch, sel16 []uint16) error {
 				if hasDynamicTopNCol(b, orderSlots, projSlots) {
 					return errColumnarNeedFallback
@@ -577,6 +594,9 @@ func (p *plan) runMultiColumnarTopN(
 	if scanErr != nil {
 		return columnarScanErr(scanErr)
 	}
+	for w := range workers {
+		cs.FullColumnsDecoded += ws[w].fullColsDecoded
+	}
 
 	h := &ws[0].topN
 	totalBatches, peakRows, ok := mergeTopNWorkers(h, ws, unbounded)
@@ -620,6 +640,7 @@ func (p *plan) runMultiColumnarProjection(
 	var rowsScanned uint64
 	var batches uint64
 	var peakRows int
+	var fullColsDecoded uint64
 	cScs := sc.ensureCompressedWorkers(1)
 	cs, scanErr := scanWideSnapshotsParallel(snaps, 1, preds, cScs,
 		func(_ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
@@ -642,6 +663,7 @@ func (p *plan) runMultiColumnarProjection(
 			}
 			if !hasSel && limit >= 0 {
 				totalRows := v.Rows()
+				decodedChunk := false
 				for start := 0; start < totalRows; start += columnbatch.MaxBatchRows {
 					rem := limit - r.RowCount
 					if rem <= 0 {
@@ -651,6 +673,10 @@ func (p *plan) runMultiColumnarProjection(
 					if derr := vs.DecodeWideChunkWithScratchInto(dst, start, chunkRows, projCols, &cScs[0].opScratch); derr != nil {
 						return derr
 					}
+					if !decodedChunk {
+						decodedChunk = true
+						fullColsDecoded += uint64(len(projCols))
+					}
 					if perr := processBatch(dst, nil); perr != nil {
 						return perr
 					}
@@ -658,12 +684,13 @@ func (p *plan) runMultiColumnarProjection(
 				return nil
 			}
 			var err error
-			sc.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), projCols, sel, hasSel, where, sc.sel16Buf, &cScs[0].opScratch, &rowsScanned, &batches, &peakRows,
+			sc.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), projCols, sel, hasSel, where, sc.sel16Buf, &cScs[0].opScratch, &rowsScanned, &batches, &peakRows, &fullColsDecoded,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					return p.appendColumnarBatch(r, b, sc, where, sel16, limit)
 				})
 			return err
 		})
+	cs.FullColumnsDecoded += fullColsDecoded
 	if errors.Is(scanErr, errColumnarNeedFallback) {
 		return false, nil
 	}
@@ -697,6 +724,7 @@ func (p *plan) runMultiColumnarFallback(
 	}
 	var batches uint64
 	var peakRows int
+	var fullColsDecoded uint64
 	cScs := sc.ensureCompressedWorkers(1)
 	cs, scanErr := scanWideSnapshotsParallel(snaps, 1, preds, cScs,
 		func(_ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, _ []CompressedPredicate) error {
@@ -709,7 +737,7 @@ func (p *plan) runMultiColumnarFallback(
 				cols = nil
 			}
 			var err error
-			sc.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), cols, sel, hasSel, nil, sc.sel16Buf, &cScs[0].opScratch, nil, nil, nil,
+			sc.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), cols, sel, hasSel, nil, sc.sel16Buf, &cScs[0].opScratch, nil, nil, nil, &fullColsDecoded,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					batches++
 					peakRows = max(peakRows, b.Rows)
@@ -719,6 +747,7 @@ func (p *plan) runMultiColumnarFallback(
 				})
 			return err
 		})
+	cs.FullColumnsDecoded += fullColsDecoded
 	if scanErr != nil {
 		return scanErr
 	}

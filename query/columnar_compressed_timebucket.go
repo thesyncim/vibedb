@@ -100,11 +100,16 @@ func CompressedTimeBucketAgg(
 		var singleCol [1]int
 		singleCol[0] = tsCol
 		si := 0
+		decodedChunk := false
 		for si < len(sel) {
 			chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
 			chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, v.Rows())
 			if merr := vs.DecodeWideChunkWithScratchInto(batch, chunkStart, chunkEnd-chunkStart, singleCol[:], &sc.opScratch); merr != nil {
 				return merr
+			}
+			if !decodedChunk {
+				decodedChunk = true
+				stats.FullColumnsDecoded++
 			}
 			col := &batch.Cols[0]
 			for si < len(sel) && int(sel[si]) < chunkEnd {

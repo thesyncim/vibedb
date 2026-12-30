@@ -342,8 +342,9 @@ func TestWeightedZeroPairJoinAndOracle(t *testing.T) {
 			t.Fatalf("workers=%d: handled=%v err=%v", workers, handled, err)
 		}
 		cs := exec.ColumnarCompressedStats()
+		// Note: small plain-encoded offers dim decodes its 1 join-key col honestly.
 		if exec.Stats.JoinPairs != 0 || cs.JoinPairsEmitted != 0 || cs.JoinFreqFastPath != 2 ||
-			cs.FactStringsExpanded != 0 || cs.FullColumnsDecoded != 0 || cs.DictEntriesEvaluated == 0 ||
+			cs.FactStringsExpanded != 0 || cs.FullColumnsDecoded != 1 || cs.DictEntriesEvaluated == 0 ||
 			cs.OutputGroups != uint64(len(oracle)) {
 			t.Fatalf("workers=%d bad telemetry: stats=%+v cs=%+v wantGroups=%d", workers, exec.Stats, cs, len(oracle))
 		}
@@ -462,7 +463,8 @@ func TestWeightedZeroPairJoinAndOracle(t *testing.T) {
 			t.Fatalf("small dim: handled=%v err=%v", handled, err)
 		}
 		cs := ex.ColumnarCompressedStats()
-		if ex.Stats.JoinPairs != 0 || cs.JoinFreqFastPath == 0 || cs.FullColumnsDecoded != 0 {
+		// Plain-encoded dim decodes its 1 join-key col honestly.
+		if ex.Stats.JoinPairs != 0 || cs.JoinFreqFastPath == 0 || cs.FullColumnsDecoded != 1 {
 			t.Fatalf("small dim expected zero-pair freq fast path, got stats=%+v cs=%+v", ex.Stats, cs)
 		}
 		seen := 0
@@ -1011,6 +1013,458 @@ func TestInt64JoinWithDimPayloadDoesNotCollapseBitset(t *testing.T) {
 		if row[0] != wantCnt[i] || row[1] != wantSum[i] || row[2] != weights[i] {
 			t.Fatalf("group %q got (cnt=%d, sum=%d, max_w=%d), want (%d, %d, %d)",
 				code, row[0], row[1], row[2], wantCnt[i], wantSum[i], weights[i])
+		}
+	}
+}
+
+func TestWeightedFloat64JoinStrictParity(t *testing.T) {
+	// Unit-level IEEE-754 bit-exact parity checks for checkedWeightedAddFloat64.
+	seqAdd := func(sum, v float64, wt uint64) (float64, bool) {
+		acc := sum
+		for range wt {
+			next, ok := checkedAddFloat64(acc, v)
+			if !ok {
+				return 0, false
+			}
+			acc = next
+		}
+		return acc, true
+	}
+	cases := []struct {
+		name   string
+		sum, v float64
+		wt     uint64
+		wantOK bool
+	}{
+		{"zero_weight", 1.5, 0.1, 0, true},
+		{"point1_x1", 0, 0.1, 1, true},
+		{"point1_x2", 0, 0.1, 2, true},
+		{"point1_x3", 0, 0.1, 3, true},
+		{"point1_x6", 0, 0.1, 6, true},
+		{"point1_x7", 0, 0.1, 7, true},
+		{"point1_x10", 0, 0.1, 10, true},
+		{"point1_x100", 0, 0.1, 100, true},
+		{"exact_boundary_2p53_p1", 0, float64(uint64(1)<<53) + 1.0, 3, true},
+		{"neg_zero", math.Copysign(0, -1), math.Copysign(0, -1), 5, true},
+		{"pos_zero", 0, 0, 5, true},
+		{"subnormal", 0, math.SmallestNonzeroFloat64, 7, true},
+		{"nan_val", 1.0, math.NaN(), 4, true},
+		{"nan_sum", math.NaN(), 1.0, 4, true},
+		{"pos_inf", 1.0, math.Inf(1), 4, true},
+		{"neg_inf", 1.0, math.Inf(-1), 4, true},
+		{"overflow_max", math.MaxFloat64, math.MaxFloat64, 2, false},
+		{"exact_int_wt2000", 0, 10.0, 2000, true},
+		{"non_exact_wt1100_fallback", 0, 0.1, 1100, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := checkedWeightedAddFloat64(tc.sum, tc.v, tc.wt)
+			if ok != tc.wantOK {
+				t.Fatalf("ok=%v want=%v (got=%v)", ok, tc.wantOK, got)
+			}
+			if !ok {
+				return
+			}
+			if tc.wt <= 1024 {
+				want, wantOK := seqAdd(tc.sum, tc.v, tc.wt)
+				if wantOK != ok {
+					t.Fatalf("seq ok=%v got ok=%v", wantOK, ok)
+				}
+				if math.IsNaN(want) != math.IsNaN(got) ||
+					(!math.IsNaN(want) && math.Float64bits(got) != math.Float64bits(want)) {
+					t.Fatalf("bit mismatch: got=%.17g (0x%x) want=%.17g (0x%x)",
+						got, math.Float64bits(got), want, math.Float64bits(want))
+				}
+				if tc.name == "point1_x6" && got != 0.6 {
+					t.Fatalf("0.1 * 6 sequential addition must be 0.6, got %.17g", got)
+				}
+			} else if tc.name == "exact_int_wt2000" && got != 20000.0 {
+				t.Fatalf("10.0 * 2000 got %.17g want 20000", got)
+			}
+		})
+	}
+
+	// End-to-end join check: 0.1 repeated across weight-6 dim produces exact 0.6 (not 0.6000000000000001).
+	sales := make([]pipelineSaleRow, 64)
+	for i := range sales {
+		sales[i] = pipelineSaleRow{
+			sku:    "s1",
+			region: "eu",
+			status: "paid",
+			active: true,
+			cents:  10,
+			score:  0.1,
+		}
+	}
+	offers := make([]pipelineOfferRow, 6)
+	for i := range offers {
+		offers[i] = pipelineOfferRow{sku: "s1", active: true}
+	}
+	salesSnap, closeSales := makePipelineSalesSnap(t, "f64_sales", sales)
+	defer closeSales()
+	offersSnap, closeOffers := makePipelineOffersSnap(t, "f64_offers", offers)
+	defer closeOffers()
+
+	var ex Exec
+	defer ex.Release()
+	cur, handled, err := CompressedDictEquiJoinInto(&ex, CompressedJoinSpec{
+		JoinMode:  columnbatch.JoinInner,
+		FactSnaps: []*durable.Snapshot{salesSnap},
+		FactCol:   0,
+		DimSnaps:  []*durable.Snapshot{offersSnap},
+		DimCol:    0,
+		Grouped:   true,
+		GroupSide: 0,
+		GroupCol:  1,
+		Outputs: []CompressedJoinOutput{
+			{Header: "region", Kind: JoinOutputGroupKey, Side: 0, Col: 1},
+			{Header: "sum_score", Kind: JoinOutputSum, Side: 0, Col: 5},
+		},
+		Workers: 1,
+	})
+	if err != nil || !handled || !cur.Next() {
+		t.Fatalf("f64 weighted join failed: handled=%v err=%v", handled, err)
+	}
+	var want float64
+	for range 64 * 6 {
+		want += 0.1
+	}
+	got, _ := cur.Cell(1).Float64()
+	if math.Float64bits(got) != math.Float64bits(want) {
+		t.Fatalf("end-to-end 0.1*(64*6) got=%.17g (0x%x) want=%.17g (0x%x)",
+			got, math.Float64bits(got), want, math.Float64bits(want))
+	}
+}
+
+func TestCompressedTelemetryHonesty(t *testing.T) {
+	// 1. Sparse decode (len(sel) <= 256, no residual) reports FullColumnsDecoded == 0;
+	//    wide decode (len(sel) > 256) reports FullColumnsDecoded > 0.
+	const rows = 1024
+	spec := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "v", Type: columnbatch.TypeInt64},
+	}
+	path := filepath.Join(t.TempDir(), "telemetry.vjc")
+	tbl, f := openExecTestTable(t, path, spec)
+	defer func() { _ = tbl.Close(); _ = f.Close() }()
+	var wb columnbatch.WideBatch
+	wb.ResetSchema(spec...)
+	nw := columnbatch.NullWords(rows)
+	for ci := range spec {
+		wb.Cols[ci].Nulls = make([]uint64, nw)
+		wb.Cols[ci].Rows = rows
+		wb.Cols[ci].I64 = make([]int64, rows)
+	}
+	wb.Rows = rows
+	rks := make([][]byte, rows)
+	for r := range rows {
+		rk := make([]byte, 8)
+		binary.BigEndian.PutUint64(rk, uint64(r+1))
+		rks[r] = rk
+		// Non-monotonic bijection forces EncDeltaFOR mode 0 (plain FOR) for FilterInt64Range.
+		wb.Cols[0].I64[r] = int64((r * 37) % rows)
+		// Force EncRaw/non-FOR for v so fallback decodes v when direct agg declines.
+		x := uint64(r+1) * 0x9e3779b97f4a7c15
+		wb.Cols[1].I64[r] = int64((x ^ (x >> 30)) & 0x0000ffffffffffff)
+	}
+	if err := tbl.PutColumnarWideBatch(rks, &wb, nil, nil); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	snap := new(durable.Snapshot)
+	if err := tbl.SnapshotInto(snap); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	defer snap.Close()
+
+	schema := &ColumnarSchema{Columns: []string{"id", "v"}, Types: []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeInt64}}
+	var ex Exec
+	defer ex.Release()
+	ex.Options.Workers = 1
+
+	qSparse, err := PrepareStatement(`SELECT id, v FROM t WHERE id >= 0 AND id < 16`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err := qSparse.RunInto(&ex, FromFileColumnar(snap, schema), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cur.Next() {
+	}
+	if cs := ex.ColumnarCompressedStats(); cs.FullColumnsDecoded != 0 {
+		t.Fatalf("sparse projection expected FullColumnsDecoded==0, got %+v", cs)
+	}
+
+	qWide, err := PrepareStatement(`SELECT id, v FROM t WHERE id >= 0 AND id < 600`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err = qWide.RunInto(&ex, FromFileColumnar(snap, schema), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cur.Next() {
+	}
+	if cs := ex.ColumnarCompressedStats(); cs.FullColumnsDecoded == 0 {
+		t.Fatalf("wide projection expected FullColumnsDecoded>0, got %+v", cs)
+	}
+
+	// 2. Non-dictionary dim build key reports FullColumnsDecoded > 0 honestly.
+	sales, _ := makePipelineSalesData(64, false)
+	uniqueOffers := make([]pipelineOfferRow, 64)
+	for i := range uniqueOffers {
+		// 64 unique long strings encourage EncPlain/EncFSST rather than EncDict.
+		uniqueOffers[i] = pipelineOfferRow{
+			sku:    fmt.Sprintf("unique-non-dict-sku-%04d-payload-%08x", i, i*2654435761),
+			active: true,
+		}
+	}
+	salesSnap, closeSales := makePipelineSalesSnap(t, "tel_sales", sales)
+	defer closeSales()
+	dimSnap, closeDim := makePipelineOffersSnap(t, "tel_dim", uniqueOffers)
+	defer closeDim()
+	var dimVS columnbatch.VerifiedStripe
+	var cSc CompressedExecScratch
+	defer cSc.Release()
+	var dimEnc columnbatch.Encoding
+	_ = dimSnap.ScanColumnarRawStripesInto(&cSc.rawScan, func(v *durable.ColumnarRawBlockView) error {
+		st, err := v.MaterializeStripeInto(cSc.stripeBuf)
+		if err != nil {
+			return err
+		}
+		if err := columnbatch.OpenVerifiedStripe(st, &dimVS); err != nil {
+			return err
+		}
+		dimEnc = dimVS.ColEncoding(0)
+		return nil
+	})
+	cur, handled, err := CompressedDictEquiJoinInto(&ex, CompressedJoinSpec{
+		JoinMode:  columnbatch.JoinInner,
+		FactSnaps: []*durable.Snapshot{salesSnap},
+		FactCol:   0,
+		DimSnaps:  []*durable.Snapshot{dimSnap},
+		DimCol:    0,
+		Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+		Workers:   1,
+	})
+	if err != nil || !handled {
+		t.Fatalf("dim telemetry join failed: handled=%v err=%v", handled, err)
+	}
+	for cur.Next() {
+	}
+	cs := ex.ColumnarCompressedStats()
+	if dimEnc != columnbatch.EncDict && dimEnc != columnbatch.EncRLE && dimEnc != columnbatch.EncConst {
+		if cs.FullColumnsDecoded == 0 {
+			t.Fatalf("non-dict dim (enc=%v) expected FullColumnsDecoded>0, got %+v", dimEnc, cs)
+		}
+	}
+}
+
+func TestEncodedJoinWarmZeroAllocs(t *testing.T) {
+	sales, offers := makePipelineSalesData(1024, false)
+	salesSnap, closeSales := makePipelineSalesSnap(t, "zalloc_sales", sales)
+	defer closeSales()
+	offersSnap, closeOffers := makePipelineOffersSnap(t, "zalloc_offers", offers)
+	defer closeOffers()
+
+	specs := []struct {
+		name string
+		spec CompressedJoinSpec
+	}{
+		{
+			name: "ungrouped_count",
+			spec: CompressedJoinSpec{
+				JoinMode:  columnbatch.JoinInner,
+				FactSnaps: []*durable.Snapshot{salesSnap},
+				FactCol:   0,
+				DimSnaps:  []*durable.Snapshot{offersSnap},
+				DimCol:    0,
+				Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+				Workers:   1,
+			},
+		},
+		{
+			name: "grouped_join_key",
+			spec: CompressedJoinSpec{
+				JoinMode:  columnbatch.JoinInner,
+				FactSnaps: []*durable.Snapshot{salesSnap},
+				FactCol:   0,
+				DimSnaps:  []*durable.Snapshot{offersSnap},
+				DimCol:    0,
+				Grouped:   true,
+				GroupSide: 0,
+				GroupCol:  0,
+				Outputs: []CompressedJoinOutput{
+					{Header: "sku", Kind: JoinOutputGroupKey, Side: 0, Col: 0},
+					{Header: "cnt", Kind: JoinOutputCountStar},
+				},
+				Workers: 1,
+			},
+		},
+		{
+			name: "fused_weighted_group_agg",
+			spec: CompressedJoinSpec{
+				JoinMode:  columnbatch.JoinInner,
+				FactSnaps: []*durable.Snapshot{salesSnap},
+				FactCol:   0,
+				DimSnaps:  []*durable.Snapshot{offersSnap},
+				DimCol:    0,
+				Grouped:   true,
+				GroupSide: 0,
+				GroupCol:  1,
+				Outputs: []CompressedJoinOutput{
+					{Header: "region", Kind: JoinOutputGroupKey, Side: 0, Col: 1},
+					{Header: "cnt", Kind: JoinOutputCountStar},
+					{Header: "sum_c", Kind: JoinOutputSum, Side: 0, Col: 4},
+					{Header: "min_c", Kind: JoinOutputMin, Side: 0, Col: 4},
+					{Header: "max_c", Kind: JoinOutputMax, Side: 0, Col: 4},
+				},
+				Workers: 1,
+			},
+		},
+	}
+
+	for _, tc := range specs {
+		t.Run(tc.name, func(t *testing.T) {
+			var ex Exec
+			defer ex.Release()
+			cur, ok, err := CompressedDictEquiJoinInto(&ex, tc.spec)
+			if err != nil || !ok {
+				t.Fatalf("warmup failed: ok=%v err=%v", ok, err)
+			}
+			for cur.Next() {
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				c, ok, err := CompressedDictEquiJoinInto(&ex, tc.spec)
+				if err != nil || !ok {
+					t.Fatalf("join failed: ok=%v err=%v", ok, err)
+				}
+				for c.Next() {
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s warm allocs=%.2f want 0", tc.name, allocs)
+			}
+		})
+	}
+}
+
+func TestSparseDictTranslationEvaluatesOnlyTouched(t *testing.T) {
+	const rows = 4096
+	const nSKUs = 512
+	spec := []columnbatch.ColSpec{
+		{Name: "sku", Type: columnbatch.TypeBytes},
+		{Name: "id", Type: columnbatch.TypeInt64},
+	}
+	factPath := filepath.Join(t.TempDir(), "sparse_fact.vjc")
+	factTbl, factF := openExecTestTable(t, factPath, spec)
+	defer func() { _ = factTbl.Close(); _ = factF.Close() }()
+	var wb columnbatch.WideBatch
+	wb.ResetSchema(spec...)
+	nw := columnbatch.NullWords(rows)
+	for ci := range spec {
+		wb.Cols[ci].Nulls = make([]uint64, nw)
+		wb.Cols[ci].Rows = rows
+	}
+	wb.Cols[0].Refs = make([]uint64, rows)
+	wb.Cols[1].I64 = make([]int64, rows)
+	wb.Rows = rows
+	rks := make([][]byte, rows)
+	for r := range rows {
+		rk := make([]byte, 8)
+		binary.BigEndian.PutUint64(rk, uint64(r+1))
+		rks[r] = rk
+		// Non-monotonic bijection onto 0..4095 forces EncDeltaFOR mode 0 (plain FOR).
+		id := int64((uint64(r) * 2654435761) & (rows - 1))
+		sku := fmt.Sprintf("sku-%03d", id%nSKUs)
+		off := len(wb.Cols[0].Arena)
+		wb.Cols[0].Arena = append(wb.Cols[0].Arena, sku...)
+		wb.Cols[0].Refs[r] = columnbatch.PackRef(off, len(sku))
+		wb.Cols[1].I64[r] = id
+	}
+	if err := factTbl.PutColumnarWideBatch(rks, &wb, nil, nil); err != nil {
+		t.Fatalf("put fact: %v", err)
+	}
+	factSnap := new(durable.Snapshot)
+	if err := factTbl.SnapshotInto(factSnap); err != nil {
+		t.Fatalf("snap fact: %v", err)
+	}
+	defer factSnap.Close()
+
+	offers := make([]pipelineOfferRow, 32)
+	for i := range offers {
+		offers[i] = pipelineOfferRow{sku: fmt.Sprintf("sku-%03d", i), active: true}
+	}
+	dimSnap, closeDim := makePipelineOffersSnap(t, "sparse_dim", offers)
+	defer closeDim()
+
+	var ex Exec
+	defer ex.Release()
+	cur, handled, err := CompressedDictEquiJoinInto(&ex, CompressedJoinSpec{
+		JoinMode:  columnbatch.JoinInner,
+		FactSnaps: []*durable.Snapshot{factSnap},
+		FactCol:   0,
+		FactPreds: []CompressedPredicate{{Kind: PredInt64Range, Col: 1, LoI64: 0, HiI64: 15, HasLo: true, HasHi: true}},
+		DimSnaps:  []*durable.Snapshot{dimSnap},
+		DimCol:    0,
+		Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+		Workers:   1,
+	})
+	if err != nil || !handled || !cur.Next() {
+		t.Fatalf("sparse dict join failed: handled=%v err=%v", handled, err)
+	}
+	cnt, _ := cur.Cell(0).Int64()
+	if cnt != 16 {
+		t.Fatalf("count got=%d want 16", cnt)
+	}
+	cs := ex.ColumnarCompressedStats()
+	if cs.DictEntriesEvaluated == 0 || cs.DictEntriesEvaluated > 16 {
+		t.Fatalf("expected DictEntriesEvaluated in [1,16], got %+v", cs)
+	}
+}
+
+func BenchmarkWeightedFusedJoin(b *testing.B) {
+	var tb testing.T
+	sales, offers := makePipelineSalesData(65536, false)
+	salesSnap, closeSales := makePipelineSalesSnap(&tb, "bwfused_sales", sales)
+	defer closeSales()
+	offersSnap, closeOffers := makePipelineOffersSnap(&tb, "bwfused_offers", offers)
+	defer closeOffers()
+
+	spec := CompressedJoinSpec{
+		JoinMode:  columnbatch.JoinInner,
+		FactSnaps: []*durable.Snapshot{salesSnap},
+		FactCol:   0,
+		DimSnaps:  []*durable.Snapshot{offersSnap},
+		DimCol:    0,
+		Grouped:   true,
+		GroupSide: 0,
+		GroupCol:  1,
+		Outputs: []CompressedJoinOutput{
+			{Header: "region", Kind: JoinOutputGroupKey, Side: 0, Col: 1},
+			{Header: "cnt", Kind: JoinOutputCountStar},
+			{Header: "sum_c", Kind: JoinOutputSum, Side: 0, Col: 4},
+			{Header: "min_c", Kind: JoinOutputMin, Side: 0, Col: 4},
+			{Header: "max_c", Kind: JoinOutputMax, Side: 0, Col: 4},
+		},
+		Workers: 1,
+	}
+	var ex Exec
+	defer ex.Release()
+	cur, ok, err := CompressedDictEquiJoinInto(&ex, spec)
+	if err != nil || !ok {
+		b.Fatalf("warmup: ok=%v err=%v", ok, err)
+	}
+	for cur.Next() {
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		c, ok, err := CompressedDictEquiJoinInto(&ex, spec)
+		if err != nil || !ok {
+			b.Fatalf("join: ok=%v err=%v", ok, err)
+		}
+		for c.Next() {
 		}
 	}
 }

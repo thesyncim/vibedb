@@ -176,14 +176,15 @@ func (w *joinExecScratch) sortMatches() {
 // factDecoder follows ordered matches, decoding either a sparse selection or
 // one chunk at a time. Consecutive pairs may refer to the same probe row.
 type factDecoder struct {
-	sc         *CompressedExecScratch
-	vs         *columnbatch.VerifiedStripe
-	cols       []int
-	rows       int
-	batch      *columnbatch.Batch
-	chunkStart int
-	sparse     []uint32
-	index      int
+	sc           *CompressedExecScratch
+	vs           *columnbatch.VerifiedStripe
+	cols         []int
+	rows         int
+	batch        *columnbatch.Batch
+	chunkStart   int
+	decodedChunk bool
+	sparse       []uint32
+	index        int
 }
 
 func (f *factDecoder) decodeSparse() error {
@@ -212,6 +213,10 @@ func (f *factDecoder) row(probe uint32) (int, error) {
 		f.batch = f.sc.ensureDecodeBatch()
 		if err := f.vs.DecodeWideChunkWithScratchInto(f.batch, start, n, f.cols, &f.sc.opScratch); err != nil {
 			return 0, err
+		}
+		if !f.decodedChunk {
+			f.decodedChunk = true
+			f.sc.join.fullColsDecoded += uint64(len(f.cols))
 		}
 		f.chunkStart = start
 	}
