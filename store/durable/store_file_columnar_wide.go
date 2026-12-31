@@ -87,11 +87,12 @@ func (c *Table) writeWideBlocks(blocks []PreparedWideBlock, appendExisting bool)
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return ErrClosed
+	state, err := c.materializeWideWriteStateLocked()
+	if err != nil {
+		return err
 	}
 
-	_, err := c.publishWideBlocksLocked(c.state.Load(), blocks, appendExisting)
+	_, err = c.publishWideBlocksLocked(state, blocks, appendExisting)
 	return err
 }
 
@@ -140,12 +141,12 @@ func (c *Table) writeWideBatch(
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return ErrClosed
+	state, err := c.materializeWideWriteStateLocked()
+	if err != nil {
+		return err
 	}
 	w := acquireWideBlockWriter()
 	defer w.release()
-	state := c.state.Load()
 	blockBase := uint64(1)
 	if appendExisting && len(clusterByCols) > 0 && state.root.PrimaryRoot != (storeio.PageRef{}) {
 		catBounds := c.primaryCatalogBounds(state)
@@ -188,11 +189,11 @@ func (c *Table) writeWideBatch(
 	if err := w.nextBlock().Prepare(keys, wb, clusterByCols, skipTextCols, blockBase, &w.scratch); err != nil {
 		return err
 	}
-	_, err := c.publishWideBlocksLocked(state, w.blocks, appendExisting)
+	_, err = c.publishWideBlocksLocked(state, w.blocks, appendExisting)
 	return err
 }
 
-func (c *Table) prepareWideColumnarRewriteLocked() (*fileStoreState, error) {
+func (c *Table) materializeWideWriteStateLocked() (*fileStoreState, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
@@ -204,9 +205,13 @@ func (c *Table) prepareWideColumnarRewriteLocked() (*fileStoreState, error) {
 			return nil, err
 		}
 	}
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return nil, nil
+	return c.state.Load(), nil
+}
+
+func (c *Table) prepareWideColumnarRewriteLocked() (*fileStoreState, error) {
+	state, err := c.materializeWideWriteStateLocked()
+	if err != nil || state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+		return nil, err
 	}
 	return state, nil
 }
@@ -275,7 +280,7 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 		if err != nil {
 			return err
 		}
-		_, err = c.decodeColumnarLeafLease(&lease, route.Bucket, nil, scanBatch, scanKeys, func(b *columnbatch.Batch) error {
+		_, err = c.decodeColumnarLeafLease(state, &lease, route.Bucket, nil, scanBatch, scanKeys, func(b *columnbatch.Batch) error {
 			for r := 0; r < b.Rows; r++ {
 				if curWB.Rows == storeio.ColumnarWideLeafMaxRows {
 					if ferr := flushBlock(); ferr != nil {
@@ -459,7 +464,7 @@ func (c *Table) ExpireWideColumnarBefore(
 			filteredKeys.Keys = filteredKeys.Keys[:0]
 			filteredKeys.arena = filteredKeys.arena[:0]
 			var droppedInLeaf uint64
-			_, err = c.decodeColumnarLeafLease(&lease, lp.bucket, nil, scanBatch, &w.scanKeys, func(b *columnbatch.Batch) error {
+			_, err = c.decodeColumnarLeafLease(state, &lease, lp.bucket, nil, scanBatch, &w.scanKeys, func(b *columnbatch.Batch) error {
 				pCol := &b.Cols[partCol]
 				for r := 0; r < b.Rows; r++ {
 					if !pCol.IsNull(r) && pCol.I64[r] < cutoff {

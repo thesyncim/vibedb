@@ -432,6 +432,11 @@ func paramToExtAggCell(v any) (Cell, bool) {
 		return extAggNumberCell(string(x))
 	case *Number:
 		return extPtrCell(x, func(n Number) (Cell, bool) { return extAggNumberCell(string(n)) })
+	case *[]byte:
+		return extPtrCell(x, func(b []byte) (Cell, bool) {
+			c, err := ParseJSONCell(b)
+			return c, err == nil
+		})
 	case []byte:
 		c, err := ParseJSONCell(x)
 		return c, err == nil

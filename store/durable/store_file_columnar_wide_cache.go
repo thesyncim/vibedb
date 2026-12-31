@@ -201,18 +201,18 @@ func (c *Table) cloneColumnImmutable(src *columnbatch.Column, ci int) *columnbat
 	}
 	switch src.Type {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		if len(src.I64) > 0 {
-			dst.I64 = make([]int64, len(src.I64))
+		if n := max(len(src.I64), src.Rows); n > 0 {
+			dst.I64 = make([]int64, n)
 			copy(dst.I64, src.I64)
 		}
 	case columnbatch.TypeFloat64:
-		if len(src.F64) > 0 {
-			dst.F64 = make([]float64, len(src.F64))
+		if n := max(len(src.F64), src.Rows); n > 0 {
+			dst.F64 = make([]float64, n)
 			copy(dst.F64, src.F64)
 		}
 	case columnbatch.TypeBool:
-		if len(src.Bools) > 0 {
-			dst.Bools = make([]uint64, len(src.Bools))
+		if n := max(len(src.Bools), columnbatch.NullWords(src.Rows)); n > 0 {
+			dst.Bools = make([]uint64, n)
 			copy(dst.Bools, src.Bools)
 		}
 	case columnbatch.TypeBytes:
@@ -361,10 +361,17 @@ func copyColumnRangeInto(dc, src *columnbatch.Column, startRow, rowCount int) {
 		} else {
 			dc.I64 = dc.I64[:rowCount]
 		}
-		if rowCount == 1 {
-			dc.I64[0] = src.I64[startRow]
+		if endRow <= len(src.I64) {
+			if rowCount == 1 {
+				dc.I64[0] = src.I64[startRow]
+			} else {
+				copy(dc.I64, src.I64[startRow:endRow])
+			}
 		} else {
-			copy(dc.I64, src.I64[startRow:endRow])
+			clear(dc.I64)
+			if startRow < len(src.I64) {
+				copy(dc.I64, src.I64[startRow:])
+			}
 		}
 	case columnbatch.TypeFloat64:
 		if cap(dc.F64) < rowCount {
@@ -372,10 +379,17 @@ func copyColumnRangeInto(dc, src *columnbatch.Column, startRow, rowCount int) {
 		} else {
 			dc.F64 = dc.F64[:rowCount]
 		}
-		if rowCount == 1 {
-			dc.F64[0] = src.F64[startRow]
+		if endRow <= len(src.F64) {
+			if rowCount == 1 {
+				dc.F64[0] = src.F64[startRow]
+			} else {
+				copy(dc.F64, src.F64[startRow:endRow])
+			}
 		} else {
-			copy(dc.F64, src.F64[startRow:endRow])
+			clear(dc.F64)
+			if startRow < len(src.F64) {
+				copy(dc.F64, src.F64[startRow:])
+			}
 		}
 	case columnbatch.TypeBool:
 		if cap(dc.Bools) < nw {
@@ -383,7 +397,16 @@ func copyColumnRangeInto(dc, src *columnbatch.Column, startRow, rowCount int) {
 		} else {
 			dc.Bools = dc.Bools[:nw]
 		}
-		copyBitRange(dc.Bools, src.Bools, startRow, rowCount)
+		if endWord := columnbatch.NullWords(endRow); endWord <= len(src.Bools) {
+			copyBitRange(dc.Bools, src.Bools, startRow, rowCount)
+		} else {
+			clear(dc.Bools)
+			if len(src.Bools) > 0 && (startRow>>6) < len(src.Bools) {
+				if avail := min(rowCount, len(src.Bools)*64-startRow); avail > 0 {
+					copyBitRange(dc.Bools[:columnbatch.NullWords(avail)], src.Bools, startRow, avail)
+				}
+			}
+		}
 	case columnbatch.TypeBytes:
 		copyBytesColumnRangeInto(dc, src, startRow, rowCount)
 	case columnbatch.TypeDynamic:

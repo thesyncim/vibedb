@@ -340,7 +340,7 @@ func (p *packet) bind(s *bindSlot) (any, error) {
 		}
 		switch tag[0] {
 		case argBytes:
-			s.b = b
+			s.b = b[:len(b):len(b)]
 			return &s.b, nil
 		case argRaw:
 			return vibejson.RawValue{Src: b}, nil

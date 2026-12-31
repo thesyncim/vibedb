@@ -657,13 +657,13 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return false, storeio.ErrGenerationOrder
 	}
-	c.retireScratch = c.retireScratch[:0]
 	opts := c.primaryWriteTxOptions(state, generation)
 	opts.ReusablePromoter = nil
 	tx, err := c.beginWriteTransaction(c.options.maxTransactionPages, opts)
 	if err != nil {
 		return false, err
 	}
+	c.retireScratch = c.retireScratch[:0]
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, tx.Abort())
@@ -770,11 +770,11 @@ func (c *Table) advanceFreeReclaimRootLocked() (err error) {
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return storeio.ErrGenerationOrder
 	}
-	c.retireScratch = c.retireScratch[:0]
 	tx, err := c.beginWriteTransaction(c.options.singleDocumentTransactionPages, c.primaryWriteTxOptions(state, generation))
 	if err != nil {
 		return err
 	}
+	c.retireScratch = c.retireScratch[:0]
 	reserved := false
 	defer func() {
 		if err != nil {

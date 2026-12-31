@@ -345,6 +345,11 @@ func setSQLParameterInput(arg any) (kind scalarKind, text string, known bool, er
 			return kindNull, "", false, nil
 		}
 		return kindString, *value, true, nil
+	case *[]byte:
+		if value == nil {
+			return kindNull, "", false, nil
+		}
+		return kindString, byteview.String(*value), true, nil
 	case []byte:
 		return kindString, byteview.String(value), true, nil
 	case Number:

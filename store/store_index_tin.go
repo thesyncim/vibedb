@@ -317,10 +317,11 @@ func (c *Table) cacheTinIndexLocked(state *State, name, path string, ix *tin.Ind
 // maxTinCacheStates bounds state-pinned tin builds retained by a table.
 const maxTinCacheStates = 4
 
-// tinSegKey names one cached segmented build: the index name plus the
-// segment count it was partitioned into.
+// tinSegKey names one cached segmented build: the index name, its target
+// path, and the segment count it was partitioned into.
 type tinSegKey struct {
 	name string
+	path string
 	n    int
 }
 
@@ -361,7 +362,7 @@ func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index,
 	if uint64(n) > uint64(state.ChunkCount) {
 		n = int(state.ChunkCount)
 	}
-	key := tinSegKey{name, n}
+	key := tinSegKey{name: name, path: tdef.path, n: n}
 	if si := c.findTinSegCacheLocked(state); si >= 0 {
 		for _, entry := range c.tinSegCache[si].entries {
 			if entry.key == key {

@@ -114,6 +114,10 @@ func (c *Table) absorbRetirementPressure(err error) error {
 // set, and retries the retirement once. It reports ErrRetiredExtentCapacity
 // when no reader is present to free anything.
 func (c *Table) retryRetirementAfterPressure() error {
+	return c.retryRetirementAfterPressureLocked(true)
+}
+
+func (c *Table) retryRetirementAfterPressureLocked(allowCheckpoint bool) error {
 	if err := c.checkpointGroupPhysicalFence(); err != nil {
 		return err
 	}
@@ -124,7 +128,11 @@ func (c *Table) retryRetirementAfterPressure() error {
 	c.retirementPressureCheckpoints.Add(1)
 	var err error
 	if c.deferredCanonicalLane() {
-		err = c.checkpointBufferedLocked()
+		if allowCheckpoint {
+			err = c.checkpointBufferedLocked()
+		} else {
+			err = c.flushBufferedPublishedLocked()
+		}
 	} else {
 		err = c.committer.Flush()
 		if err == nil {
@@ -134,18 +142,20 @@ func (c *Table) retryRetirementAfterPressure() error {
 	if err != nil {
 		return err
 	}
+	room := cap(c.retirementAbsorbed) - len(c.retirementAbsorbed)
+	if room == 0 {
+		return storeio.ErrRetiredExtentCapacity
+	}
+	prevLen := len(c.retirementAbsorbed)
 	absorbed, err := c.reclaimer.AppendReusable(
-		c.retirementAbsorbed[:0], current,
-		c.effectiveRecoveryFloor(current), cap(c.retirementAbsorbed),
+		c.retirementAbsorbed, current,
+		c.effectiveRecoveryFloor(current), room,
 	)
 	if err != nil {
 		return err
 	}
 	c.retirementAbsorbed = absorbed
-	// AppendReusable replaced the prior absorbed window rather than extending
-	// it, so restart its tiny linear hole-punch source at the new prefix.
-	c.holePunchScheduler.ResetAbsorbedCursor()
-	if len(absorbed) == 0 {
+	if len(absorbed) == prevLen {
 		return storeio.ErrRetiredExtentCapacity
 	}
 	return c.reclaimer.RetireBatch(c.retireScratch)
@@ -154,7 +164,7 @@ func (c *Table) retryRetirementAfterPressure() error {
 func (c *Table) reserveFileRetirements() error {
 	if err := c.reclaimer.RetireBatch(c.retireScratch); err != nil {
 		if errors.Is(err, storeio.ErrRetiredExtentCapacity) {
-			if retryErr := c.retryRetirementAfterPressure(); retryErr == nil {
+			if retryErr := c.retryRetirementAfterPressureLocked(false); retryErr == nil {
 				return nil
 			} else if !errors.Is(retryErr, storeio.ErrRetiredExtentCapacity) {
 				return retryErr
