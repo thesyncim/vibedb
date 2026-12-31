@@ -75,17 +75,20 @@ func (s *session) tryExecuteDirectPGv3(p *portal, kind sqlast.Kind, limit int32)
 
 	w.out = written
 	if !handled {
-		if !sentAny {
-			w.out = w.out[:base]
+		if sentAny {
+			w.out = w.out[:0]
+			_ = s.takeCancel()
+			return true, newError(sqlstateInternalError, "direct wire encoding aborted after partial flush")
 		}
+		w.out = w.out[:base]
 		return false, nil
 	}
 	if err != nil {
 		if sentAny {
 			w.out = w.out[:0]
-			return true, asPGErrorIn(err, p.stmt.sql)
+		} else {
+			w.out = w.out[:base]
 		}
-		w.out = w.out[:base]
 		_ = s.takeCancel()
 		return true, s.backendError(err, p.stmt.sql)
 	}

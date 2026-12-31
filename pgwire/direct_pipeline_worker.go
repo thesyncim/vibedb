@@ -287,6 +287,7 @@ func (p *directPooledSession) close() error {
 
 func (s *session) canDeferPipeline(stmt *prepared) bool {
 	return stmt != nil && stmt.pipelineDeferred && !s.activeRoleSet &&
+		s.defaultTransactionMode().autocommits() &&
 		(s.sql == nil || s.sql.State() == sqldriver.SessionIdle)
 }
 
@@ -360,9 +361,12 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	// ordinary synchronous executeRuntimeExec, though, is about to write a
 	// CommandComplete directly — exactly the write answerOrDefer would drain
 	// for, so it must drain here for the same reason.
-	if p.state == portalExhausted || s.activeRoleSet || (s.sql != nil && s.sql.State() != sqldriver.SessionIdle) {
+	if p.state == portalExhausted || s.activeRoleSet || !s.defaultTransactionMode().autocommits() || (s.sql != nil && s.sql.State() != sqldriver.SessionIdle) {
 		if err := s.drainDirectPendingIfAny(); err != nil {
 			return true, err
+		}
+		if s.failed {
+			return true, nil
 		}
 		return false, nil
 	}
@@ -374,6 +378,9 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 		if err := s.drainDirectPendingIfAny(); err != nil {
 			return true, err
 		}
+		if s.failed {
+			return true, nil
+		}
 	}
 	pooled, err := s.acquireDirectSession()
 	if err != nil {
@@ -382,6 +389,9 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	if pooled == nil {
 		if err := s.drainDirectPendingIfAny(); err != nil {
 			return true, err
+		}
+		if s.failed {
+			return true, nil
 		}
 		return false, nil
 	}
@@ -450,17 +460,26 @@ func (s *session) drainDirectPending() error {
 		item := s.directPending[i]
 		switch item.kind {
 		case pendingDirectParseComplete:
-			s.w.parseComplete()
+			if !s.failed {
+				s.w.parseComplete()
+			}
 		case pendingDirectBindComplete:
-			s.w.bindComplete()
+			if !s.failed {
+				s.w.bindComplete()
+			}
 		case pendingDirectNoData:
-			s.w.noData()
+			if !s.failed {
+				s.w.noData()
+			}
 		case pendingDirectExecResult:
 			<-item.pooled.doneCh
 			resKind := item.pooled.resKind
 			resRows := item.pooled.resRows
 			resErr := item.pooled.resErr
 			s.directPool <- item.pooled
+			if s.failed {
+				continue
+			}
 			if resErr != nil {
 				if !isUnknownOutcomeError(resErr) {
 					if errors.Is(resErr, context.DeadlineExceeded) {
@@ -479,11 +498,21 @@ func (s *session) drainDirectPending() error {
 					s.resetDirectPipelineContext()
 					return resErr
 				}
+				s.failed = true
 				s.w.errorResponse(pg)
+				if pg.severity == "FATAL" {
+					s.drainRemainingDirectPending(s.directPending[i+1:])
+					clear(s.directPending)
+					s.directPending = s.directPending[:0]
+					s.resetDirectPipelineContext()
+					_ = s.flush()
+					return pg
+				}
 			} else {
 				s.w.commandCompleteRuntime(resKind, resRows, "")
 			}
 		case pendingDirectReadyForQuery:
+			s.failed = false
 			if item.txStatus == statusIdle {
 				s.writePendingNotifications()
 			}
