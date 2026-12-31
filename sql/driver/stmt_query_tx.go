@@ -130,7 +130,8 @@ func (s *stmt) transactionReadSource(ctx context.Context, args []any, state *txT
 		}
 	} else {
 		var used bool
-		if fullTextBase {
+		if fullTextBase && state.incarnation.collection != nil &&
+			state.snapshot.Generation() == state.incarnation.collection.LatestGeneration() {
 			source, used, txNeedVectorExt, err = s.queryIndexSource(ctx, args, state.incarnation, state.snapshot)
 		}
 		if !used && err == nil {

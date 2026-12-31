@@ -73,6 +73,11 @@ func (d *database) createPartitionChildLockedContextJob(
 		if err != nil {
 			return nil, err
 		}
+		if pm.DefaultChild != "" {
+			if err := d.validateDefaultPartitionExcludesLocked(ctx, spec.Parent, pm, desc); err != nil {
+				return nil, err
+			}
+		}
 	}
 	columnar, err := parseTableAccessMethod(ct.AccessMethod, parent.meta.Columnar)
 	if err != nil {
@@ -311,6 +316,11 @@ func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 	if err := validateAttachPartitionRowsLocked(ctx, parentName, childName, child, pm, desc, spec.Default); err != nil {
 		return err
 	}
+	if !spec.Default && pm.DefaultChild != "" {
+		if err := d.validateDefaultPartitionExcludesLocked(ctx, parentName, pm, desc); err != nil {
+			return err
+		}
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
@@ -431,6 +441,40 @@ func validateAttachPartitionRowsLocked(
 			return newPartitionError("23514", ErrCheckViolation,
 				"vibedb: partition constraint of relation %q is violated by some row: key %q is outside partition bound",
 				childName, kStr)
+		}
+		return nil
+	})
+}
+
+func (d *database) validateDefaultPartitionExcludesLocked(
+	ctx context.Context,
+	parentName string,
+	pm *tablePartitionMeta,
+	newChild childPartitionMeta,
+) error {
+	defTbl, ok := d.tables.find(pm.DefaultChild)
+	if !ok || defTbl.collection == nil {
+		return nil
+	}
+	snapshot, err := defTbl.collection.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	var keyScratch []byte
+	return defTbl.rangeSnapshotRaw(snapshot, defTbl.collection.MaxKeyBytes(), func(_, doc []byte) error {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		kNum, kStr, kIsNum, kerr := extractDocPartitionKey(doc, pm, &keyScratch)
+		if kerr != nil {
+			return newPartitionError("23514", ErrCheckViolation,
+				"vibedb: updated partition constraint for default partition %q would be violated by some row: %s", pm.DefaultChild, kerr.Error())
+		}
+		if childContainsKey(newChild, kNum, kStr, kIsNum) {
+			return newPartitionError("23514", ErrCheckViolation,
+				"vibedb: updated partition constraint for default partition %q would be violated by some row: key %q belongs to new partition %q of %q",
+				pm.DefaultChild, kStr, newChild.Name, parentName)
 		}
 		return nil
 	})

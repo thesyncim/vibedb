@@ -10,6 +10,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	dml "github.com/thesyncim/vibedb/pkg/stmt"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -84,6 +85,9 @@ func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStateme
 		w.after = append(w.after, &w.keys)
 		access.keys = &w.keys
 	}
+	if update && t.meta.Partitioning != nil && t.meta.Partitioning.isChild() {
+		w.after = append(w.after, &partitionChildUpdateGuard{db: c.db, table: t})
+	}
 	if returning != nil {
 		w.returning = changedReturning{returningRows: returningRows{conn: c, statement: returning}}
 		if len(w.joined.source.ends) != 0 {
@@ -113,19 +117,71 @@ func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStateme
 
 // assignsKey reports whether an UPDATE can store rows under other keys.
 func assignsKey(update *sqlast.UpdateStmt, meta *tableMeta) bool {
-	for i := range update.Assignments {
-		column := update.Assignments[i].Column
-		if len(meta.PrimaryKeys) == 0 && column == strings.TrimPrefix(meta.PrimaryKey, "/") {
+	if len(meta.PrimaryKeys) == 0 {
+		return assignsKeyPointer(update, meta, meta.PrimaryKey)
+	}
+	for _, key := range meta.PrimaryKeys {
+		if assignsKeyPointer(update, meta, key) {
 			return true
-		}
-		for _, key := range meta.PrimaryKeys {
-			if column == strings.TrimPrefix(key, "/") {
-				return true
-			}
 		}
 	}
 	return false
 }
+
+func assignsKeyPointer(update *sqlast.UpdateStmt, meta *tableMeta, pointer string) bool {
+	if len(pointer) > 1 {
+		if i := strings.IndexByte(pointer[1:], '/'); i >= 0 {
+			pointer = pointer[:i+1]
+		}
+	}
+	column := columnNameFromPointer(pointer)
+	for i := range update.Assignments {
+		if update.Assignments[i].Column == column {
+			return true
+		}
+	}
+	if meta.Schema == nil {
+		return false
+	}
+	for i := range meta.Schema.Fields {
+		if field := &meta.Schema.Fields[i]; field.Path == pointer && field.GeneratedExpr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// partitionChildUpdateGuard enforces child partition bounds on direct child UPDATEs.
+type partitionChildUpdateGuard struct {
+	db    *database
+	table *table
+}
+
+func (g *partitionChildUpdateGuard) Changed(ctx context.Context, changes *tableaccess.Changes) error {
+	pm := g.table.meta.Partitioning
+	parent := g.db.tables.get(pm.Parent)
+	isDefault := len(pm.Children) == 0
+	var keyScratch []byte
+	for i := range changes.Len() {
+		if changes.Kind(i) == tableaccess.Delete {
+			continue
+		}
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		_, doc := changes.New(i)
+		kNum, kStr, kIsNum, err := extractDocPartitionKey(doc, pm, &keyScratch)
+		if err != nil {
+			return newPartitionError("23514", ErrCheckViolation, "vibedb: %s", err.Error())
+		}
+		if err := checkChildPartitionBound(pm, parent, isDefault, kNum, kStr, kIsNum); err != nil {
+			return newPartitionError("23514", ErrCheckViolation, "%s", err.Error())
+		}
+	}
+	return nil
+}
+
+func (g *partitionChildUpdateGuard) Done(context.Context) error { return nil }
 
 func resolveCompositePKPointKey(
 	where *sqlast.Expr,

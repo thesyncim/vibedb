@@ -383,7 +383,15 @@ func (c *conn) execPartitionedUpdateWithMovement(
 				return true, nil, err
 			}
 		}
-		cur, cerr := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+		var retArgs []any
+		if n := returning.NumParams(); n > 0 {
+			if n < len(args) {
+				retArgs = args[:n]
+			} else {
+				retArgs = args
+			}
+		}
+		cur, cerr := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), retArgs)
 		if cerr != nil {
 			return true, nil, cerr
 		}

@@ -207,7 +207,10 @@ func (c *conn) alterTempAddColumn(ctx context.Context, next *tempTable, bare str
 
 func (c *conn) alterTempDropColumn(next *tempTable, bare string, def query.AlterTableDefinition, limits durable.Options) (bool, error) {
 	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
-		return false, fmt.Errorf("%w: cannot drop PRIMARY KEY column %q", ErrInvalidTableDefinition, def.Field.Path)
+		return false, fmt.Errorf("%w: cannot DROP PRIMARY KEY column %q", ErrInvalidTableDefinition, def.Field.Path)
+	}
+	if err := next.meta.checkGeneratedColumnDependency(bare, def.Field.Path, "drop"); err != nil {
+		return false, err
 	}
 	if next.meta.Schema == nil {
 		if def.IfExists {
@@ -238,6 +241,10 @@ func (c *conn) alterTempDropColumn(next *tempTable, bare string, def query.Alter
 		}
 	}
 	next.installCompiledSchema(schema, "", -1, schemaFieldMeta{})
+	next.meta.Indexes = slices.DeleteFunc(next.meta.Indexes, func(idx indexMeta) bool {
+		return slices.Contains(idx.Paths, def.Field.Path)
+	})
+	next.rows.unique = nil
 	colName, ok := unescapeTopLevelPointerKey(def.Field.Path)
 	if !ok {
 		return false, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
@@ -275,12 +282,33 @@ func (c *conn) alterTempSetType(next *tempTable, def query.AlterTableDefinition,
 			}
 		}
 	}
-	return c.revalidateTempTableRows(next, limits)
+	if err := c.revalidateTempTableRows(next, limits); err != nil {
+		return err
+	}
+	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
+		var rekeyed memoryRows
+		for _, doc := range next.rows.all {
+			newKey, err := next.documentKey(doc, limits.MaxKeyBytes)
+			if err != nil {
+				return err
+			}
+			if _, idx := rekeyed.probe(newKey); idx >= 0 {
+				return c.duplicateKey(newKey)
+			}
+			rekeyed.put(newKey, doc)
+		}
+		next.rows = rekeyed
+	}
+	next.rows.unique = nil
+	return next.validateUniqueIndexOverDocs(next.meta.Indexes, &next.rows)
 }
 
 func (c *conn) alterTempRenameColumn(next *tempTable, bare string, def query.AlterTableDefinition, limits durable.Options) error {
 	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
 		return fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", def.Field.Path)
+	}
+	if err := next.meta.checkGeneratedColumnDependency(bare, def.Field.Path, "rename"); err != nil {
+		return err
 	}
 	oldCol, ok := unescapeTopLevelPointerKey(def.Field.Path)
 	if !ok {
@@ -300,6 +328,10 @@ func (c *conn) alterTempRenameColumn(next *tempTable, bare string, def query.Alt
 		}
 		next.rows.put(k, updated)
 	}
+	replaceIndexPaths(next.meta.Indexes, def.Field.Path, newPtr)
+	replaceFKColumnPaths(next.meta.ForeignKeys, def.Field.Path, newPtr)
+	next.rows.unique = nil
+	next.meta.invalidateCompiledConstraints()
 	if c.memory != nil {
 		c.temps.alterOwnedSequenceColumn(bare, oldCol, def.NewName)
 	}

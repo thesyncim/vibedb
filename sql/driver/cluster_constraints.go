@@ -36,6 +36,7 @@ type ClusterTableConstraints struct {
 	hasGenerated  bool
 	hasCheck      bool
 	hasJSONCols   bool
+	hasArrayCols  bool
 	hasTypedCols  bool
 	hasSeqDefault bool        // explicit DEFAULT calling nextval(...)
 	identitySeqs  bytemap.Set // SERIAL/IDENTITY implicit sequence names
@@ -103,6 +104,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	hasIdentity := false
 	hasSeqDefault := false
 	hasJSONCols := false
+	hasArrayCols := false
 	hasTypedCols := false
 	markAuto := func(ptr string) {
 		autoPaths.AddString(ptr)
@@ -175,6 +177,15 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 					f.Types = uint16(store.SchemaBool | store.SchemaNull)
 					hasTypedCols, include = true, true
 				}
+			}
+			if (col.Type&^vibesql.TypeNull) == vibesql.TypeArray &&
+				!eqFoldASCII(trimmedSQLType, "JSON") && !eqFoldASCII(trimmedSQLType, "JSONB") &&
+				!isVectorSQLType(trimmedSQLType) {
+				f.Types = uint16(store.SchemaArray | store.SchemaNull)
+				if trimmedSQLType != "" && f.SQLType == "" {
+					f.SQLType = upperASCIIOwned(trimmedSQLType)
+				}
+				hasArrayCols, include = true, true
 			}
 			if include {
 				fields = append(fields, f)
@@ -285,6 +296,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		hasGenerated:  hasGenerated,
 		hasCheck:      len(cc.checks) != 0,
 		hasJSONCols:   hasJSONCols,
+		hasArrayCols:  hasArrayCols,
 		hasTypedCols:  hasTypedCols,
 		hasSeqDefault: hasSeqDefault,
 		identitySeqs:  identitySeqs,
@@ -332,7 +344,7 @@ func (c *ClusterTableConstraints) WriteRefusal() error {
 // SERIAL/IDENTITY, GENERATED ALWAYS AS (...) STORED, JSON/JSONB, or
 // TIMESTAMP/TIMESTAMPTZ column that must be materialized or coerced on INSERT.
 func (c *ClusterTableConstraints) HasDefaults() bool {
-	return c != nil && (c.hasDefault || c.hasIdentity || c.hasGenerated || c.hasJSONCols || c.hasTypedCols)
+	return c != nil && (c.hasDefault || c.hasIdentity || c.hasGenerated || c.hasJSONCols || c.hasArrayCols || c.hasTypedCols)
 }
 
 // HasIdentity reports whether the table declares a SERIAL or IDENTITY column.
@@ -527,7 +539,7 @@ func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 	overriding vibesql.InsertOverriding,
 	env ExprEnv,
 ) ([]byte, error) {
-	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated && !c.hasJSONCols && !c.hasTypedCols) {
+	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated && !c.hasJSONCols && !c.hasArrayCols && !c.hasTypedCols) {
 		return document, nil
 	}
 	resolved := c.resolveSequenceProvider(env)
@@ -537,7 +549,7 @@ func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 // ApplyGenerated recomputes all GENERATED ALWAYS AS (...) STORED columns on
 // document after an UPDATE (and coerces JSON/JSONB and timestamp string literals when present).
 func (c *ClusterTableConstraints) ApplyGenerated(document []byte, maxDocumentBytes int) ([]byte, error) {
-	if c == nil || (!c.hasGenerated && !c.hasJSONCols && !c.hasTypedCols) {
+	if c == nil || (!c.hasGenerated && !c.hasJSONCols && !c.hasArrayCols && !c.hasTypedCols) {
 		return document, nil
 	}
 	return applyGeneratedColumns(document, c.meta, maxDocumentBytes, false)

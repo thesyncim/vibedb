@@ -593,6 +593,11 @@ func (s *txTable) contains(key string) (bool, error) {
 			return false, err
 		}
 	}
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return false, err
+		}
+	}
 	if mutation, ok := s.writes.get(key); ok {
 		return !mutation.Remove, nil
 	}

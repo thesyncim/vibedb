@@ -138,6 +138,9 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 				}
 			}
 		}
+		if len(create.Excludes) != 0 {
+			return refuse(create.Pos, "EXCLUDE constraints are not supported on the cluster endpoint")
+		}
 		if len(create.UniqueConstraints) != 0 {
 			for _, uq := range create.UniqueConstraints {
 				if len(uq) < 1 || len(uq) > 4 {
@@ -171,7 +174,11 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			}
 		}
 		if create.AsQuery == nil {
-			if compiled, err := CompileClusterTableConstraints(text); err == nil && compiled != nil {
+			compiled, err := CompileClusterTableConstraints(text)
+			if err != nil {
+				return err
+			}
+			if compiled != nil {
 				return compiled.meta.validateRules()
 			}
 		}
