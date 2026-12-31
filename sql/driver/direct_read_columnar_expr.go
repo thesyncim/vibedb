@@ -129,14 +129,11 @@ type durableProbeSet struct {
 	tmpKeys     []int64
 }
 
-type durableBitsetBind struct {
+type durableStrProbeSet struct {
 	slot    uint8
-	colPos  int // physical col index during build, remapped to cc.cols index after sort
-	litSet  map[string]struct{}
-	built   bool
-	gen     uint64
-	numDict int
-	bits    []uint64
+	argIdx  int // >= 0 for = ANY($1) / != ALL($1) slice param, -1 for literal set
+	tbl     exprjit.StrProbeTable
+	tmpStrs []string
 }
 
 type durableMultiAggPlan struct {
@@ -148,7 +145,7 @@ type durableMultiAggPlan struct {
 	strCols    []int // strViewCol -> index in cc.cols
 	strTgts    []durableStrTargetBind
 	probeSets  []durableProbeSet
-	bitsets    []durableBitsetBind
+	strProbes  []durableStrProbeSet
 	bounds     []durableBoundNode
 	aggBounds  []int // bound index per agg (-1 for COUNT(*))
 	aggSpecs   []durableMultiAggCol
@@ -168,7 +165,7 @@ type durableWhereBuilder struct {
 	strPhys      []int
 	strTgts      []durableStrTargetBind
 	probeSets    []durableProbeSet
-	bitsets      []durableBitsetBind
+	strProbes    []durableStrProbeSet
 	bounds       []durableBoundNode
 	nParam       uint8
 	usesFloat    bool
@@ -1279,24 +1276,24 @@ func (b *durableWhereBuilder) lowerStrIn(path *sqlast.PathExpr, phys int, list [
 		}
 		return b.negateIf(acc, true, negated)
 	}
-	if !b.allowInSets || len(b.bitsets) >= exprjit.MaxBitsets {
+	if !b.allowInSets || len(b.strProbes) >= exprjit.MaxStrProbeTables {
 		return -1, false
 	}
-	lhs, _, typ, ok := b.groupColNode(path)
-	if !ok || typ != columnbatch.TypeBytes {
+	colSlot, ok := b.bindStrCol(phys)
+	if !ok {
 		return -1, false
 	}
-	litSet := make(map[string]struct{}, len(list))
+	lits := make([][]byte, len(list))
 	for i := range list {
-		litSet[list[i].Text] = struct{}{}
+		lits[i] = []byte(list[i].Text)
 	}
-	slot := uint8(len(b.bitsets))
-	b.bitsets = append(b.bitsets, durableBitsetBind{
+	slot := uint8(len(b.strProbes))
+	b.strProbes = append(b.strProbes, durableStrProbeSet{
 		slot:   slot,
-		colPos: phys,
-		litSet: litSet,
+		argIdx: -1,
+		tbl:    exprjit.BuildStrProbeTable(lits),
 	})
-	idx, ok := b.push(exprjit.BitsetSlot(slot, lhs))
+	idx, ok := b.push(exprjit.StrViewHashProbe(colSlot, int(slot)))
 	return b.negateIf(idx, ok, negated)
 }
 
@@ -1327,7 +1324,7 @@ func (b *durableWhereBuilder) lowerIn(ex *sqlast.Expr) (int32, bool) {
 }
 
 func (b *durableWhereBuilder) lowerArrayQuantParam(ex *sqlast.Expr) (int32, bool) {
-	if !b.allowInSets || len(b.probeSets) >= exprjit.MaxProbeTables {
+	if !b.allowInSets {
 		return -1, false
 	}
 	if ex.ScalarLeft != nil || ex.Path == nil || ex.ScalarRight == nil ||
@@ -1344,6 +1341,25 @@ func (b *durableWhereBuilder) lowerArrayQuantParam(ex *sqlast.Expr) (int32, bool
 	}
 	argIdx, ok := resolveDirectParamIdx(b.s, ex.ScalarRight.Value.Ordinal)
 	if !ok {
+		return -1, false
+	}
+	if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
+		if len(b.strProbes) >= exprjit.MaxStrProbeTables {
+			return -1, false
+		}
+		colSlot, okC := b.bindStrCol(phys)
+		if !okC {
+			return -1, false
+		}
+		slot := uint8(len(b.strProbes))
+		b.strProbes = append(b.strProbes, durableStrProbeSet{
+			slot:   slot,
+			argIdx: argIdx,
+		})
+		idx, okN := b.push(exprjit.StrViewHashProbe(colSlot, int(slot)))
+		return b.negateIf(idx, okN, negated)
+	}
+	if len(b.probeSets) >= exprjit.MaxProbeTables {
 		return -1, false
 	}
 	lhs, typ, ok := b.colNode(ex.Path)
@@ -1450,7 +1466,116 @@ func coerceDurableIntSliceArg(raw any, dst *[]int64) bool {
 	}
 }
 
-func bindDurableInSets(probeSets []durableProbeSet, bitsets []durableBitsetBind, cc *directColumnarCache, args []any, in *exprjit.EvalInput) bool {
+func parseSimpleStrArrayString(s string, dst *[]string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	openB, closeB := s[0], s[len(s)-1]
+	if !((openB == '{' && closeB == '}') || (openB == '[' && closeB == ']')) {
+		return false
+	}
+	isJSON := openB == '['
+	body := s[1 : len(s)-1]
+	out := (*dst)[:0]
+	for len(body) > 0 {
+		for len(body) > 0 && (body[0] == ' ' || body[0] == '\t') {
+			body = body[1:]
+		}
+		if len(body) == 0 {
+			return false
+		}
+		var tok string
+		if isJSON {
+			if body[0] != '"' {
+				return false
+			}
+			body = body[1:]
+			end := -1
+			for i := range len(body) {
+				if body[i] == '\\' {
+					return false
+				}
+				if body[i] == '"' {
+					end = i
+					break
+				}
+			}
+			if end < 0 {
+				return false
+			}
+			tok = body[:end]
+			body = body[end+1:]
+			for len(body) > 0 && (body[0] == ' ' || body[0] == '\t') {
+				body = body[1:]
+			}
+			if len(body) > 0 {
+				if body[0] != ',' {
+					return false
+				}
+				body = body[1:]
+				if len(body) == 0 {
+					return false
+				}
+			}
+		} else {
+			if body[0] == '"' {
+				return false
+			}
+			comma := len(body)
+			for i := range len(body) {
+				if body[i] == '\\' || body[i] == '"' || body[i] == '{' || body[i] == '}' {
+					return false
+				}
+				if body[i] == ',' {
+					comma = i
+					break
+				}
+			}
+			tok = body[:comma]
+			for len(tok) > 0 && (tok[len(tok)-1] == ' ' || tok[len(tok)-1] == '\t') {
+				tok = tok[:len(tok)-1]
+			}
+			if strings.EqualFold(tok, "NULL") {
+				return false
+			}
+			if comma == len(body) {
+				body = ""
+			} else {
+				body = body[comma+1:]
+				if len(body) == 0 {
+					return false
+				}
+			}
+		}
+		out = append(out, tok)
+	}
+	if len(out) == 0 {
+		return false
+	}
+	*dst = out
+	return true
+}
+
+func coerceDurableStrSliceArg(raw any, dst *[]string) bool {
+	switch xs := raw.(type) {
+	case string:
+		return parseSimpleStrArrayString(xs, dst)
+	case []string:
+		if len(xs) == 0 {
+			return false
+		}
+		if cap(*dst) < len(xs) {
+			*dst = make([]string, len(xs))
+		}
+		*dst = (*dst)[:len(xs)]
+		copy(*dst, xs)
+		return true
+	default:
+		return false
+	}
+}
+
+func bindDurableInSets(probeSets []durableProbeSet, strProbes []durableStrProbeSet, cc *directColumnarCache, args []any, in *exprjit.EvalInput) bool {
 	for i := range probeSets {
 		ps := &probeSets[i]
 		if ps.argIdx >= 0 {
@@ -1481,34 +1606,15 @@ func bindDurableInSets(probeSets []durableProbeSet, bitsets []durableBitsetBind,
 		in.ProbeSlotKeys[ps.slot] = ps.keys
 		in.ProbeSlotOccupied[ps.slot] = ps.occ
 	}
-	for i := range bitsets {
-		bs := &bitsets[i]
-		col := cc.cols[bs.colPos]
-		_, dictViews, ok := col.ensureGroupDict(cc.rows)
-		if !ok {
-			return false
-		}
-		if !bs.built || bs.gen != cc.gen {
-			words := max(1, columnbatch.NullWords(len(dictViews)))
-			if cap(bs.bits) < words {
-				bs.bits = make([]uint64, words)
+	for i := range strProbes {
+		sp := &strProbes[i]
+		if sp.argIdx >= 0 {
+			if sp.argIdx >= len(args) || !coerceDurableStrSliceArg(args[sp.argIdx], &sp.tmpStrs) {
+				return false
 			}
-			bs.bits = bs.bits[:words]
-			clear(bs.bits)
-			viewArena := col.strArena.Bytes()
-			var buf [exprjit.StringView16MaxInline]byte
-			for code, sv := range dictViews {
-				raw := strView16Bytes(sv, viewArena, &buf)
-				if _, hit := bs.litSet[string(raw)]; hit {
-					bs.bits[code>>6] |= uint64(1) << uint(code&63)
-				}
-			}
-			bs.built = true
-			bs.gen = cc.gen
-			bs.numDict = len(dictViews)
+			exprjit.BuildStrProbeTableStringsInto(&sp.tbl, sp.tmpStrs)
 		}
-		in.Bitsets[bs.slot] = bs.bits
-		in.BitsetSlotsBits[bs.slot] = uint64(bs.numDict)
+		in.StrProbeTables[sp.slot] = sp.tbl
 	}
 	return true
 }
@@ -1520,13 +1626,6 @@ func remapProbeSets(ps []durableProbeSet, scanCols []int) []durableProbeSet {
 		}
 	}
 	return ps
-}
-
-func remapBitsets(bs []durableBitsetBind, scanCols []int) []durableBitsetBind {
-	for i := range bs {
-		bs[i].colPos = slices.Index(scanCols, bs[i].colPos)
-	}
-	return bs
 }
 
 func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool) (durableExprVal, bool) {
@@ -2547,7 +2646,7 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 		}
 		wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
 		ev, ok := wb.lowerScalar(c.Scalar, false)
-		if !ok || len(wb.strPhys) > 0 || len(wb.decs) > 0 || len(wb.probeSets) > 0 || len(wb.bitsets) > 0 {
+		if !ok || len(wb.strPhys) > 0 || len(wb.decs) > 0 || len(wb.probeSets) > 0 || len(wb.strProbes) > 0 {
 			return nil, false
 		}
 		sink := exprjit.SinkProjectI64
@@ -2769,7 +2868,7 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		strCols:    remapIndices(wb.strPhys, scanCols),
 		strTgts:    wb.strTgts,
 		probeSets:  remapProbeSets(wb.probeSets, scanCols),
-		bitsets:    remapBitsets(wb.bitsets, scanCols),
+		strProbes:  wb.strProbes,
 		bounds:     remapBounds(wb.bounds, scanCols),
 		aggBounds:  aggBounds,
 		aggSpecs:   aggSpecs,
@@ -2874,7 +2973,7 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 			cc, mp.cols, mp.floatCols, true, mp.maxPrec,
 			mp.params, mp.decs, mp.strCols, mp.strTgts, mp.bounds,
 			&sc.boundBuf, &sc.strTargetBuf, args, in,
-		) && bindDurableInSets(mp.probeSets, mp.bitsets, cc, args, in)
+		) && bindDurableInSets(mp.probeSets, mp.strProbes, cc, args, in)
 		if ok {
 			for ai, sp := range mp.aggSpecs {
 				if ((sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat) || sp.isFilteredCount {

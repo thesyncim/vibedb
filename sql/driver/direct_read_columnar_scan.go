@@ -47,7 +47,7 @@ type directColumnarScan struct {
 	whereStrCols   []int // strViewCol -> index in cache.cols
 	whereStrTgts   []durableStrTargetBind
 	whereProbeSets []durableProbeSet
-	whereBitsets   []durableBitsetBind
+	whereStrProbes []durableStrProbeSet
 	whereBounds    []durableBoundNode
 	whereMaxPrec   bool
 	usesFloatWhere bool
@@ -541,7 +541,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.whereDecs = wb.decs
 		sc.whereStrTgts = wb.strTgts
 		sc.whereProbeSets = wb.probeSets
-		sc.whereBitsets = wb.bitsets
+		sc.whereStrProbes = wb.strProbes
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
 			whereBounds = wb.bounds
@@ -564,9 +564,6 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		}
 		if len(sc.whereProbeSets) > 0 {
 			sc.whereProbeSets = remapProbeSets(sc.whereProbeSets, scanCols)
-		}
-		if len(sc.whereBitsets) > 0 {
-			sc.whereBitsets = remapBitsets(sc.whereBitsets, scanCols)
 		}
 		if len(whereBounds) > 0 {
 			sc.whereBounds = remapBounds(whereBounds, scanCols)
@@ -601,7 +598,7 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 		cc, sc.whereCols, sc.whereFloatCols, sc.usesFloatWhere, sc.whereMaxPrec,
 		sc.whereParams, sc.whereDecs, sc.whereStrCols, sc.whereStrTgts, sc.whereBounds,
 		&sc.boundBuf, &sc.strTargetBuf, args, in,
-	) || !bindDurableInSets(sc.whereProbeSets, sc.whereBitsets, cc, args, in) {
+	) || !bindDurableInSets(sc.whereProbeSets, sc.whereStrProbes, cc, args, in) {
 		return nil, false
 	}
 	if cap(sc.selBuf) < cc.rows {

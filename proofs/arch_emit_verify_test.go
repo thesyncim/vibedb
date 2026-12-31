@@ -382,3 +382,84 @@ func TestWireBinaryNoNullEmitAndVerifyAllArchs(t *testing.T) {
 		})
 	}
 }
+
+func TestStrViewHashProbeEmitAndVerifyAllArchs(t *testing.T) {
+	prog := exprjit.Program{
+		NumCols: 0,
+		Nodes: []exprjit.Node{
+			exprjit.StrViewHashProbe(0, 0),
+		},
+		FilterNode: 0,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkFilterIndices,
+		FloatMode:  exprjit.FloatStrict,
+	}
+	vp, err := exprjit.VerifyIR(&prog)
+	if err != nil {
+		t.Fatalf("VerifyIR: %v", err)
+	}
+	a64, _, err := vp.EmitARM64()
+	if err != nil || len(a64) == 0 {
+		t.Fatalf("EmitARM64 failed: len=%d err=%v", len(a64), err)
+	}
+	if err := exprjit.VerifyARM64Code(a64); err != nil {
+		t.Fatalf("VerifyARM64Code rejected OpStrViewHashProbe: %v", err)
+	}
+	x64, err := vp.EmitAMD64()
+	if err != nil || len(x64) == 0 {
+		t.Fatalf("EmitAMD64 failed: len=%d err=%v", len(x64), err)
+	}
+	if err := exprjit.VerifyAMD64Code(x64); err != nil {
+		t.Fatalf("VerifyAMD64Code rejected OpStrViewHashProbe: %v", err)
+	}
+
+	var arena exprjit.StringArena
+	raws := []string{
+		"", "hit", "miss", "123456789012", "1234567890123",
+		"550e8400-e29b-41d4-a716-446655440000",
+		"550e8400-e29b-41d4-a716-446655440001",
+		"null_row_ignored",
+	}
+	views := make([]exprjit.StringView16, len(raws))
+	for i, s := range raws {
+		views[i] = arena.Append([]byte(s))
+	}
+	tbl := exprjit.BuildStrProbeTable([][]byte{
+		[]byte(""),
+		[]byte("hit"),
+		[]byte("123456789012"),
+		[]byte("550e8400-e29b-41d4-a716-446655440000"),
+	})
+	nulls := []uint64{1 << 7}
+	gotIdx := make([]uint32, len(raws))
+	wantIdx := make([]uint32, len(raws))
+	var inGot, inWant exprjit.EvalInput
+	inGot.RowCount, inWant.RowCount = len(raws), len(raws)
+	inGot.StrViewCols[0], inWant.StrViewCols[0] = views, views
+	inGot.StrViewArenas[0], inWant.StrViewArenas[0] = arena.Bytes(), arena.Bytes()
+	inGot.StrViewNulls[0], inWant.StrViewNulls[0] = nulls, nulls
+	inGot.StrProbeTables[0], inWant.StrProbeTables[0] = tbl, tbl
+	inGot.OutIndices, inWant.OutIndices = gotIdx, wantIdx
+
+	jit, err := exprjit.NewInstantJITExecutor(nil)
+	if err != nil {
+		t.Fatalf("NewInstantJITExecutor: %v", err)
+	}
+	defer func() { _ = jit.Close() }()
+	var resGot, resWant exprjit.EvalResult
+	if err := jit.Eval(&prog, &inGot, &resGot); err != nil {
+		t.Fatalf("jit.Eval: %v", err)
+	}
+	if err := exprjit.EvalInterpreted(&prog, &inWant, &resWant); err != nil {
+		t.Fatalf("EvalInterpreted: %v", err)
+	}
+	if resGot.Count != resWant.Count || resGot.Count != 4 {
+		t.Fatalf("count mismatch: got=%d want=%d (expected 4)", resGot.Count, resWant.Count)
+	}
+	for i := range int(resGot.Count) {
+		if gotIdx[i] != wantIdx[i] {
+			t.Fatalf("idx[%d] mismatch: got=%d want=%d", i, gotIdx[i], wantIdx[i])
+		}
+	}
+}

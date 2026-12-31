@@ -153,6 +153,7 @@ var smtCoverageManifest = map[string]string{
 	// Set membership & hash/bitset probes
 	"exprjit.OpBitsetSlot":          "vibeexpr_bridge/sql_conditionals_3vl.smt2",
 	"exprjit.OpHashProbeSlotExists": "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.OpStrViewHashProbe":    "vibeexpr_bridge/string_ops.smt2",
 
 	// German 16-byte string comparison operations (ALL 12)
 	"exprjit.StrOpEq":        "vibeexpr_bridge/string_ops.smt2",

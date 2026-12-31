@@ -2081,7 +2081,7 @@ func TestMemoryDirectWave13InAndAnyAllParityAndZeroAlloc(t *testing.T) {
 		{"Dict_In_Large", "SELECT COUNT(*), SUM(qty) FROM items WHERE status IN ('active', 'pending', 'paused', 'missing1', 'missing2', 'missing3', 'missing4', 'missing5', 'missing6')", i8x2, binFmt, false, true},
 		{"Dict_NotIn_WithNull_Bail", "SELECT id, qty FROM items WHERE status NOT IN ('active', NULL)", i8x2, binFmt, true, false},
 		{"StrPK_In8_MaxSlots", "SELECT label, qty FROM records WHERE label IN ('Item-000000-Alpha','item-000001-beta','Item-000002-Alpha','item-000003-beta','Item-000004-Alpha','item-000005-beta','Item-000006-Alpha','item-000007-beta')", txtI8, txtFmt, false, true},
-		{"StrPK_In9_Bail", "SELECT label, qty FROM records WHERE label IN ('k0','k1','k2','k3','k4','k5','k6','k7','k8')", txtI8, txtFmt, true, false},
+		{"StrPK_In9_HashProbe", "SELECT label, qty FROM records WHERE label IN ('k0','k1','k2','k3','k4','k5','k6','k7','k8')", txtI8, txtFmt, false, true},
 		{"StrPK_In_WithNull", "SELECT label, qty FROM records WHERE label IN ('Item-000000-Alpha', NULL, 'item-000001-beta')", txtI8, txtFmt, false, true},
 		{"StrPK_NotIn_WithNull_Bail", "SELECT label, qty FROM records WHERE label NOT IN ('Item-000000-Alpha', NULL)", txtI8, txtFmt, true, false},
 	}

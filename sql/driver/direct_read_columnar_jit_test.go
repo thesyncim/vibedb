@@ -627,3 +627,281 @@ func TestDurableAndMemoryNewExprJITOopsParityAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestDurableAndMemoryStrViewHashProbeParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	i8 := []int32{pgDirectOIDInt8}
+	i8x2 := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+
+	makeUUID := func(i int) string {
+		return fmt.Sprintf("550e8400-e29b-41d4-a716-%012x", i)
+	}
+	makeCode := func(i int) string {
+		return fmt.Sprintf("c%04d", i)
+	}
+	buildSQLIn := func(items []string) string {
+		var b strings.Builder
+		for i, s := range items {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteByte('\'')
+			b.WriteString(s)
+			b.WriteByte('\'')
+		}
+		return b.String()
+	}
+
+	t.Run("durable_columnar", func(t *testing.T) {
+		db, err := Open(filepath.Join(t.TempDir(), "wave_e_strprobe.vdb"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		sess, err := db.NewSession(ctx)
+		if err != nil {
+			t.Fatalf("session: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if _, err := sess.Exec(ctx, `CREATE TABLE we_dur (
+			id BIGINT PRIMARY KEY,
+			uuid_col TEXT,
+			code TEXT,
+			val BIGINT
+		) USING columnar`); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		const nRows = 500
+		var sb strings.Builder
+		for start := 0; start < nRows; start += 100 {
+			end := min(start+100, nRows)
+			sb.Reset()
+			sb.WriteString(`INSERT INTO we_dur (id, uuid_col, code, val) VALUES `)
+			for i := start; i < end; i++ {
+				if i > start {
+					sb.WriteByte(',')
+				}
+				if i%19 == 0 {
+					fmt.Fprintf(&sb, "(%d, NULL, NULL, %d)", i+1, i*3)
+				} else {
+					fmt.Fprintf(&sb, "(%d, '%s', '%s', %d)", i+1, makeUUID(i), makeCode(i), i*3)
+				}
+			}
+			if _, err := sess.Exec(ctx, sb.String()); err != nil {
+				t.Fatalf("insert %d..%d: %v", start, end, err)
+			}
+		}
+
+		uuids := make([]string, 24)
+		for i := range uuids {
+			uuids[i] = makeUUID(i*17 + 1)
+		}
+		uuids[23] = makeUUID(99999) // non-existent entry
+		codes := make([]string, 16)
+		for i := range codes {
+			codes[i] = makeCode(i*23 + 2)
+		}
+		pgArr := "{" + strings.Join(uuids, ",") + "}"
+		jsonArr := `["` + strings.Join(uuids, `","`) + `"]`
+
+		cases := []struct {
+			name    string
+			sql     string
+			oids    []int32
+			args    []any
+			refArgs []any
+		}{
+			{"uuid_in_24", fmt.Sprintf(`SELECT id FROM we_dur WHERE uuid_col IN (%s)`, buildSQLIn(uuids)), i8, nil, nil},
+			{"uuid_not_in_24", fmt.Sprintf(`SELECT id FROM we_dur WHERE uuid_col NOT IN (%s)`, buildSQLIn(uuids)), i8, nil, nil},
+			{"code_in_16", fmt.Sprintf(`SELECT id FROM we_dur WHERE code IN (%s)`, buildSQLIn(codes)), i8, nil, nil},
+			{"uuid_eq_any_slice", `SELECT id FROM we_dur WHERE uuid_col = ANY($1)`, i8, []any{uuids}, []any{pgArr}},
+			{"uuid_eq_any_pgarr", `SELECT id FROM we_dur WHERE uuid_col = ANY($1)`, i8, []any{pgArr}, []any{pgArr}},
+			{"uuid_eq_any_json", `SELECT id FROM we_dur WHERE uuid_col = ANY($1)`, i8, []any{jsonArr}, []any{jsonArr}},
+			{"uuid_ne_all_slice", `SELECT id FROM we_dur WHERE uuid_col != ALL($1)`, i8, []any{uuids}, []any{pgArr}},
+			{"agg_uuid_in_24", fmt.Sprintf(`SELECT COUNT(*), SUM(val) FROM we_dur WHERE uuid_col IN (%s)`, buildSQLIn(uuids)), i8x2, nil, nil},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := sess.Prepare(ctx, tc.sql)
+				if err != nil {
+					t.Fatalf("prepare (%s): %v", tc.sql, err)
+				}
+				defer func() { _ = p.Close() }()
+				buf := make([]byte, 0, 16384)
+				got, gotRows, handled, err := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil)
+				if err != nil || !handled {
+					t.Fatalf("WriteDirectPGv3: handled=%v err=%v", handled, err)
+				}
+				want, wantRows := encodeQueryAnyRef(t, sess, tc.sql, tc.oids, binFmt, tc.refArgs...)
+				if gotRows != wantRows || !bytes.Equal(got, want) {
+					t.Fatalf("parity mismatch: gotRows=%d wantRows=%d got=%x want=%x", gotRows, wantRows, got, want)
+				}
+				// Promote on call #2 and verify warm 0 allocs/op.
+				if _, _, h2, err2 := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil); err2 != nil || !h2 {
+					t.Fatalf("call 2: h=%v err=%v", h2, err2)
+				}
+				if !raceDetectorEnabled() {
+					allocs := testing.AllocsPerRun(50, func() {
+						var h bool
+						var werr error
+						buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil)
+						if werr != nil || !h {
+							t.Fatalf("alloc run: h=%v err=%v", h, werr)
+						}
+					})
+					if allocs != 0 {
+						t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("memory_text_pk", func(t *testing.T) {
+		s := NewMemorySession()
+		defer func() { _ = s.Close() }()
+		columnExec(t, s, `CREATE TABLE we_mem (
+			label TEXT PRIMARY KEY,
+			val BIGINT NOT NULL
+		)`)
+		const nRows = 500
+		labels := make([]string, nRows)
+		vals := make([]int64, nRows)
+		for i := range nRows {
+			labels[i] = makeUUID(i)
+			vals[i] = int64(i * 5)
+		}
+		bw, ok, err := s.BeginMemoryCopyBulk(ctx, "we_mem", []string{"label", "val"})
+		if err != nil || !ok {
+			t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+		}
+		if err := bw.WriteBatch([]CopyColumnBatch{makeCopyBytesBatch(labels), makeCopyIntBatch(vals)}, nRows); err != nil {
+			bw.Close()
+			t.Fatalf("WriteBatch: %v", err)
+		}
+		bw.Close()
+
+		want24 := make([]string, 24)
+		for i := range want24 {
+			want24[i] = makeUUID(i*19 + 3)
+		}
+		want24[23] = makeUUID(88888)
+		want16 := want24[:16]
+
+		memCases := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"mem_in_24", fmt.Sprintf(`SELECT val FROM we_mem WHERE label IN (%s)`, buildSQLIn(want24)), i8},
+			{"mem_not_in_24", fmt.Sprintf(`SELECT val FROM we_mem WHERE label NOT IN (%s)`, buildSQLIn(want24)), i8},
+			{"mem_in_16_with_null", fmt.Sprintf(`SELECT val FROM we_mem WHERE label IN (%s, NULL)`, buildSQLIn(want16)), i8},
+		}
+		for _, tc := range memCases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := s.Prepare(ctx, tc.sql)
+				if err != nil {
+					t.Fatalf("prepare: %v", err)
+				}
+				defer func() { _ = p.Close() }()
+				buf := make([]byte, 0, 16384)
+				got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+				if err != nil || !handled {
+					t.Fatalf("WriteMemoryDirectPGv3: handled=%v err=%v", handled, err)
+				}
+				want, wantRows := encodeQueryAnyRef(t, s, tc.sql, tc.oids, binFmt)
+				if gotRows != wantRows || !bytes.Equal(got, want) {
+					t.Fatalf("parity mismatch: gotRows=%d wantRows=%d", gotRows, wantRows)
+				}
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("warm alloc: h=%v err=%v", h, werr)
+					}
+				})
+			})
+		}
+	})
+}
+
+func BenchmarkDurableHighCardStrInHashProbe(b *testing.B) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(b.TempDir(), "bench_strprobe.vdb"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+	if _, err := sess.Exec(ctx, `CREATE TABLE we_bench (id BIGINT PRIMARY KEY, uuid_col TEXT NOT NULL, val BIGINT NOT NULL) USING columnar`); err != nil {
+		b.Fatal(err)
+	}
+	const nRows = 10_000
+	var sb strings.Builder
+	for start := 0; start < nRows; start += 250 {
+		end := min(start+250, nRows)
+		sb.Reset()
+		sb.WriteString(`INSERT INTO we_bench (id, uuid_col, val) VALUES `)
+		for i := start; i < end; i++ {
+			if i > start {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, "(%d, '550e8400-e29b-41d4-a716-%012x', %d)", i+1, i, i*7)
+		}
+		if _, err := sess.Exec(ctx, sb.String()); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var inList strings.Builder
+	for i := range 32 {
+		if i > 0 {
+			inList.WriteString(", ")
+		}
+		fmt.Fprintf(&inList, "'550e8400-e29b-41d4-a716-%012x'", i*271+5)
+	}
+	q := fmt.Sprintf(`SELECT id, val FROM we_bench WHERE uuid_col IN (%s)`, inList.String())
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+	fmts := []int16{1}
+	buf := make([]byte, 0, 8192)
+	for range 3 {
+		if buf, _, _, err = p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.Run("WriteDirectPGv3_StrViewHashProbe", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var h bool
+			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+			if err != nil || !h {
+				b.Fatalf("h=%v err=%v", h, err)
+			}
+		}
+	})
+	b.Run("ReferenceQuery", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			cur, qErr := sess.Query(ctx, q)
+			if qErr != nil {
+				b.Fatal(qErr)
+			}
+			for cur.Next() {
+			}
+			if cErr := cur.Close(); cErr != nil {
+				b.Fatal(cErr)
+			}
+		}
+	})
+}

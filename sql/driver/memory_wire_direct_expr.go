@@ -60,7 +60,9 @@ type memoryF64Scratch struct {
 	strArena   exprjit.StringArena
 	strTgts    [exprjit.MaxStrViewCols][]byte
 	probes     [exprjit.MaxProbeTables]memoryProbeScratch
+	strProbes  [exprjit.MaxStrProbeTables]exprjit.StrProbeTable
 	tmpKeys    []int64
+	tmpStrs    []string
 	colF64Mask uint32
 }
 
@@ -70,6 +72,7 @@ var memoryF64ScratchPool = memlife.NewPool(
 		ms.colF64Mask = 0
 		ms.strArena.Reset()
 		ms.tmpKeys = ms.tmpKeys[:0]
+		ms.tmpStrs = ms.tmpStrs[:0]
 		return true
 	},
 )
@@ -89,6 +92,11 @@ type memoryStrTgtBind struct {
 }
 
 type memoryProbeBind struct {
+	list []sqlast.Operand
+	slot uint8
+}
+
+type memoryStrProbeBind struct {
 	list []sqlast.Operand
 	slot uint8
 }
@@ -179,6 +187,8 @@ type memoryExprBuilder struct {
 	nStrTgts     int
 	probes       [exprjit.MaxProbeTables]memoryProbeBind
 	nProbes      int
+	strProbes    [exprjit.MaxStrProbeTables]memoryStrProbeBind
+	nStrProbes   int
 	nullI64Node  int32
 	nullF64Node  int32
 	nullBoolNode int32
@@ -507,6 +517,28 @@ func (b *memoryExprBuilder) populateStrKeys(ms *memoryF64Scratch, in *exprjit.Ev
 				}
 			}
 			in.StrViewTargets[tb.slot] = val
+		}
+	}
+	if b.nStrProbes > 0 {
+		for i := range b.nStrProbes {
+			sp := &b.strProbes[i]
+			strs := ms.tmpStrs[:0]
+			for j := range sp.list {
+				if sp.list[j].Kind == sqlast.OperandNull {
+					continue
+				}
+				s, ok := columnText(&sp.list[j], b.args)
+				if !ok {
+					return false
+				}
+				strs = append(strs, s)
+			}
+			ms.tmpStrs = strs
+			if len(strs) == 0 {
+				return false
+			}
+			exprjit.BuildStrProbeTableStringsInto(&ms.strProbes[sp.slot], strs)
+			in.StrProbeTables[sp.slot] = ms.strProbes[sp.slot]
 		}
 	}
 	if b.nProbes > 0 {
@@ -1480,20 +1512,49 @@ func (b *memoryExprBuilder) wrapInWithNull(hit int32, hasNull, ok bool) (int32, 
 
 func (b *memoryExprBuilder) lowerInStrKey(ex *sqlast.Expr) (int32, bool) {
 	hasNull := false
-	acc := int32(-1)
+	nNonNull := 0
 	for i := range ex.List {
-		if ex.List[i].Kind == sqlast.OperandNull {
+		op := &ex.List[i]
+		if op.Kind == sqlast.OperandNull {
 			if ex.Negated {
 				return -1, false
 			}
 			hasNull = true
 			continue
 		}
+		if op.Kind != sqlast.OperandString && (op.Kind != sqlast.OperandParam || op.Ordinal < 0 || op.Ordinal >= len(b.args)) {
+			return -1, false
+		}
+		nNonNull++
+	}
+	if nNonNull == 0 {
+		if hasNull {
+			return b.nullBool()
+		}
+		return b.boolConst(ex.Negated)
+	}
+	if (nNonNull > exprjit.MaxStrViewCols || b.nStrTgts+nNonNull > exprjit.MaxStrViewCols) && b.nStrProbes < exprjit.MaxStrProbeTables {
+		slot := uint8(b.nStrProbes)
+		b.strProbes[slot] = memoryStrProbeBind{list: ex.List, slot: slot}
+		b.nStrProbes++
+		b.usesStrKeys = true
+		b.usesStrCol = true
+		hit, ok := b.push(exprjit.StrViewHashProbe(0, int(slot)))
+		if hasNull {
+			return b.wrapInWithNull(hit, true, ok)
+		}
+		return b.negateIf(hit, ok, ex.Negated)
+	}
+	acc := int32(-1)
+	for i := range ex.List {
+		if ex.List[i].Kind == sqlast.OperandNull {
+			continue
+		}
 		var idx int32
 		var ok bool
 		if ex.List[i].Kind == sqlast.OperandString {
 			idx, ok = b.emitStrKeyCmp(exprjit.StrOpEq, ex.List[i].Text, -1, strTgtExact, false, false)
-		} else if ex.List[i].Kind == sqlast.OperandParam && ex.List[i].Ordinal >= 0 && ex.List[i].Ordinal < len(b.args) {
+		} else {
 			idx, ok = b.emitStrKeyCmp(exprjit.StrOpEq, "", ex.List[i].Ordinal, strTgtExact, false, false)
 		}
 		if !ok {
@@ -1502,12 +1563,6 @@ func (b *memoryExprBuilder) lowerInStrKey(ex *sqlast.Expr) (int32, bool) {
 		if acc, ok = b.chainOp(exprjit.OpOr, acc, idx); !ok {
 			return -1, false
 		}
-	}
-	if acc < 0 {
-		if hasNull {
-			return b.nullBool()
-		}
-		return b.boolConst(ex.Negated)
 	}
 	if hasNull {
 		return b.wrapInWithNull(acc, true, true)
