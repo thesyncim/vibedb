@@ -16,6 +16,8 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibeexpr/pginput"
+	"github.com/thesyncim/vibeexpr/sqldatetime"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibekit/orderedkey"
@@ -107,6 +109,7 @@ type wideColumnarCopyWriter struct {
 
 	specs          []columnbatch.ColSpec
 	colTypes       []columnbatch.ColType
+	colTyped       []typedColumn
 	dynSpecs       []wideDynSpec
 	inputForPhys   []int
 	nullable       []bool
@@ -119,12 +122,14 @@ type wideColumnarCopyWriter struct {
 	partKeyType    columnbatch.ColType
 	clusterByCols  []int
 	skipTextCols   []int
+	now            time.Time
 
 	firstBatch bool
 	rowsTotal  int64
 	bufIndex   bytemap.Table[uint32]
 	bufs       []*widePartitionBuf
 	numBuf     [64]byte
+	valBuf     []byte
 	dynScratch []byte
 	discarded  bool
 	flushed    bool
@@ -279,6 +284,7 @@ func (s *Session) beginWideColumnarCopyLocked(
 	inputForPhys := make([]int, nCols)
 	nullable := make([]bool, nCols)
 	colTypes := make([]columnbatch.ColType, nCols)
+	colTyped := make([]typedColumn, nCols)
 	var dynSpecs []wideDynSpec
 	matched := 0
 	for pi, spec := range tbl.columnarCols {
@@ -286,6 +292,11 @@ func (s *Session) beginWideColumnarCopyLocked(
 			return nil, false, nil
 		}
 		colTypes[pi] = spec.Type
+		tk, dim := classifyTypedSQLType(fields[pi].SQLType)
+		if tk == typedNumeric && dim == 0 {
+			tk = typedNone
+		}
+		colTyped[pi] = typedColumn{key: spec.Name, kind: tk, dim: dim}
 		if spec.Type == columnbatch.TypeDynamic {
 			ds, okDyn := classifyWideDynCol(&fields[pi])
 			if !okDyn {
@@ -364,6 +375,12 @@ func (s *Session) beginWideColumnarCopyLocked(
 	if err != nil {
 		return nil, false, err
 	}
+	nowTime := time.Now().UTC()
+	if clk := c.sqlClock(); clk.Statement != 0 {
+		nowTime = time.UnixMicro(clk.Statement).UTC()
+	} else if clk.Transaction != 0 {
+		nowTime = time.UnixMicro(clk.Transaction).UTC()
+	}
 	ww := &wideColumnarCopyWriter{
 		ctx:            ctx,
 		db:             db,
@@ -376,6 +393,7 @@ func (s *Session) beginWideColumnarCopyLocked(
 		limits:         layout.limits,
 		specs:          tbl.columnarCols,
 		colTypes:       colTypes,
+		colTyped:       colTyped,
 		dynSpecs:       dynSpecs,
 		inputForPhys:   inputForPhys,
 		nullable:       nullable,
@@ -388,6 +406,7 @@ func (s *Session) beginWideColumnarCopyLocked(
 		partKeyType:    partKeyType,
 		clusterByCols:  clusterByCols,
 		skipTextCols:   skipTextCols,
+		now:            nowTime,
 		firstBatch:     true,
 		poolWorkers:    min(max(cores.Count(), 1), maxWideCopyWorkers),
 	}
@@ -483,6 +502,54 @@ func (w *wideColumnarCopyWriter) validateBatchKinds(cols []CopyColumnBatch) erro
 	return nil
 }
 
+func (w *wideColumnarCopyWriter) canonicalizeWideBytes(typed *typedColumn, raw []byte) ([]byte, error) {
+	switch typed.kind {
+	case typedNone, typedVarchar, typedBPChar, typedName:
+		return raw, nil
+	case typedTimestamp, typedTimestampTZ:
+		needUTC := typed.kind == typedTimestampTZ
+		if sqldatetime.IsCanonicalTimestamptzASCII(raw) {
+			return raw, nil
+		}
+		if len(raw) >= 19 && (!needUTC || (len(raw) > 19 && (raw[len(raw)-1] == 'Z' || bytes.IndexAny(raw[19:], "+-") >= 0))) {
+			if out, ok := parseFastCanonicalTimestamp(w.valBuf[:0], raw, needUTC); ok {
+				w.valBuf = out
+				return out, nil
+			}
+		}
+		out, err := appendCanonicalTypedText(w.valBuf[:0], typed, byteview.String(raw), w.now)
+		if err != nil {
+			return nil, err
+		}
+		w.valBuf = out
+		return out, nil
+	case typedUUID:
+		if isCanonicalLowerUUID(raw) {
+			return raw, nil
+		}
+		out, err := appendCanonicalTypedText(w.valBuf[:0], typed, byteview.String(raw), w.now)
+		if err != nil {
+			return nil, err
+		}
+		w.valBuf = out
+		return out, nil
+	case typedDate, typedTime, typedTimeTZ:
+		out, err := appendCanonicalDateTime(w.valBuf[:0], typed, string(raw), w.now)
+		if err != nil {
+			return nil, err
+		}
+		w.valBuf = out
+		return out, nil
+	default:
+		out, err := appendCanonicalTypedText(w.valBuf[:0], typed, byteview.String(raw), w.now)
+		if err != nil {
+			return nil, err
+		}
+		w.valBuf = out
+		return out, nil
+	}
+}
+
 func (w *wideColumnarCopyWriter) encodeCompositePK(pb *widePartitionBuf, cols []CopyColumnBatch, row int) (start, end uint32, err error) {
 	kStart := len(pb.keyArena)
 	for k, pi := range w.pkPhysIdxs {
@@ -514,7 +581,14 @@ func (w *wideColumnarCopyWriter) encodeCompositePK(pb *widePartitionBuf, cols []
 				return 0, 0, fmt.Errorf("invalid input syntax for type uuid: %q", raw)
 			}
 		case pkKindText:
-			pb.keyArena, err = appendOrderedCopyPKBytes(pb.keyArena, cb.BytesAt(row), rem)
+			raw := cb.BytesAt(row)
+			if pi < len(w.colTyped) {
+				raw, err = w.canonicalizeWideBytes(&w.colTyped[pi], raw)
+				if err != nil {
+					return 0, 0, err
+				}
+			}
+			pb.keyArena, err = appendOrderedCopyPKBytes(pb.keyArena, raw, rem)
 			if err != nil {
 				return 0, 0, err
 			}
@@ -565,7 +639,14 @@ func (w *wideColumnarCopyWriter) encodePK(pb *widePartitionBuf, cols []CopyColum
 		}
 		pb.keyArena, _ = orderedkey.AppendBool(pb.keyArena, cb.Bools[row], orderedkey.Ascending)
 	case columnbatch.TypeBytes:
-		pb.keyArena, err = appendOrderedCopyPKBytes(pb.keyArena, cb.BytesAt(row), w.limits.MaxKeyBytes)
+		raw := cb.BytesAt(row)
+		if w.pkPhysIdx < len(w.colTyped) {
+			raw, err = w.canonicalizeWideBytes(&w.colTyped[w.pkPhysIdx], raw)
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+		pb.keyArena, err = appendOrderedCopyPKBytes(pb.keyArena, raw, w.limits.MaxKeyBytes)
 		if err != nil {
 			return 0, 0, err
 		}

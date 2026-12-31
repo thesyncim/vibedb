@@ -1,13 +1,16 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 func makeWideBytesBatch(vals []string, isNull []bool) CopyColumnBatch {
@@ -739,4 +742,362 @@ func BenchmarkWideCopyCompositePK50k(b *testing.B) {
 		_ = db.Close()
 		b.StartTimer()
 	}
+}
+
+func mustQueryAllText(tb testing.TB, sess *Session, sql string, nCols int) [][]string {
+	tb.Helper()
+	ctx := context.Background()
+	st, err := sess.Prepare(ctx, sql)
+	if err != nil {
+		tb.Fatalf("prepare %q: %v", sql, err)
+	}
+	defer st.Close()
+	rows, err := st.Query(ctx, nil)
+	if err != nil {
+		tb.Fatalf("query %q: %v", sql, err)
+	}
+	defer rows.Close()
+	var out [][]string
+	for rows.Next() {
+		row := make([]string, nCols)
+		for i := range nCols {
+			c := rows.Cell(i)
+			if c.IsNull() {
+				row[i] = "<NULL>"
+			} else if s, ok := c.Text(); ok {
+				row[i] = s
+			} else if p := c.Payload(); len(p) > 0 {
+				row[i] = string(p)
+			} else {
+				row[i] = c.String()
+			}
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func TestWideCopyCanonicalizesTypedBytes(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "wide_canon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	ddlFmt := `CREATE TABLE %s (
+		id BIGINT PRIMARY KEY,
+		grp BIGINT NOT NULL,
+		score BIGINT NOT NULL,
+		ext_id UUID NOT NULL,
+		d_col DATE NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL,
+		local_ts TIMESTAMP NOT NULL,
+		deleted_at TIMESTAMPTZ
+	)%s`
+	mustExecSQL(t, sess, fmt.Sprintf(ddlFmt, "ev_col", " USING columnar"))
+	mustExecSQL(t, sess, fmt.Sprintf(ddlFmt, "ev_ref", ""))
+
+	const totalDays = 12
+	const perDay = 4
+	const totalRows = totalDays * perDay
+	base := time.Date(2025, 6, 5, 0, 0, 3, 0, time.UTC)
+	plusTwo := time.FixedZone("UTC+2", 2*3600)
+
+	ids := make([]int64, totalRows)
+	grps := make([]int64, totalRows)
+	scores := make([]int64, totalRows)
+	extIDs := make([]string, totalRows)
+	dates := make([]string, totalRows)
+	created := make([]string, totalRows)
+	locals := make([]string, totalRows)
+	deleted := make([]string, totalRows)
+	deletedNull := make([]bool, totalRows)
+
+	for d := range totalDays {
+		for j := range perDay {
+			i := d*perDay + j
+			tm := base.AddDate(0, 0, d).Add(time.Duration(j*3) * time.Hour)
+			ids[i] = int64(i + 1)
+			grps[i] = int64(i % 4)
+			scores[i] = int64((i + 1) * 10)
+			extIDs[i] = fmt.Sprintf("550E8400-E29B-41D4-A716-%012X", i+1)
+			if j%2 == 0 {
+				dates[i] = tm.Format("2006/01/02")
+				created[i] = tm.Format("2006-01-02 15:04:05.000000+00")
+				locals[i] = tm.Format("2006-01-02 15:04:05.000000")
+			} else {
+				dates[i] = tm.Format("2006-01-02")
+				created[i] = tm.In(plusTwo).Format("2006-01-02 15:04:05.000000-07:00")
+				locals[i] = tm.Format("2006-01-02 15:04:05.000000") + "+02:00"
+			}
+			if i%5 == 0 {
+				deleted[i] = tm.Add(time.Hour).Format("2006-01-02 15:04:05.000000+00")
+			} else {
+				deletedNull[i] = true
+			}
+			delSQL := "NULL"
+			if !deletedNull[i] {
+				delSQL = fmt.Sprintf("'%s'", deleted[i])
+			}
+			mustExecSQL(t, sess, fmt.Sprintf(
+				`INSERT INTO ev_ref (id, grp, score, ext_id, d_col, created_at, local_ts, deleted_at) VALUES (%d, %d, %d, '%s', '%s', '%s', '%s', %s)`,
+				ids[i], grps[i], scores[i], extIDs[i], dates[i], created[i], locals[i], delSQL,
+			))
+		}
+	}
+	// Pre-1970 edge rows for DATE_TRUNC Euclidean floor parity.
+	preRow := []string{
+		"1969-12-28 23:59:59.500000+00",
+		"1969-12-29 00:00:00.000001+00",
+		"1969-12-31 23:59:59.999999+00",
+	}
+	preDDL := `CREATE TABLE %s (id BIGINT PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL, local_ts TIMESTAMP NOT NULL)%s`
+	mustExecSQL(t, sess, fmt.Sprintf(preDDL, "pre_col", " USING columnar"))
+	mustExecSQL(t, sess, fmt.Sprintf(preDDL, "pre_ref", ""))
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pbw, ok, err := sess.BeginCopyBulk(ctx, "pre_col", []string{"id", "created_at", "local_ts"})
+	if err != nil || !ok || pbw.wide == nil {
+		t.Fatalf("BeginCopyBulk(pre_col): ok=%v err=%v", ok, err)
+	}
+	if err := pbw.WriteBatch([]CopyColumnBatch{
+		makeWideIntBatch([]int64{1, 2, 3}, nil),
+		makeWideBytesBatch(preRow, nil),
+		makeWideBytesBatch([]string{"1969-12-28 23:59:59.500000", "1969-12-29 00:00:00.000001", "1969-12-31 23:59:59.999999"}, nil),
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+	pbw.Close()
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, ts := range preRow {
+		mustExecSQL(t, sess, fmt.Sprintf(`INSERT INTO pre_ref (id, created_at, local_ts) VALUES (%d, '%s', '%s')`, i+1, ts, ts))
+	}
+
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw, ok, err := sess.BeginCopyBulk(ctx, "ev_col", []string{"id", "grp", "score", "ext_id", "d_col", "created_at", "local_ts", "deleted_at"})
+	if err != nil || !ok || bw.wide == nil {
+		t.Fatalf("BeginCopyBulk(ev_col): ok=%v wide=%v err=%v", ok, bw != nil && bw.wide != nil, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeWideIntBatch(ids, nil),
+		makeWideIntBatch(grps, nil),
+		makeWideIntBatch(scores, nil),
+		makeWideBytesBatch(extIDs, nil),
+		makeWideBytesBatch(dates, nil),
+		makeWideBytesBatch(created, nil),
+		makeWideBytesBatch(locals, nil),
+		makeWideBytesBatch(deleted, deletedNull),
+	}, totalRows); err != nil {
+		t.Fatal(err)
+	}
+	bw.Close()
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify stored canonical bytes match RowStore INSERT row-for-row.
+	colAll := mustQueryAllStrings(t, sess, `SELECT id, ext_id, d_col, created_at, local_ts, deleted_at FROM ev_col ORDER BY id`, 6)
+	refAll := mustQueryAllStrings(t, sess, `SELECT id, ext_id, d_col, created_at, local_ts, deleted_at FROM ev_ref ORDER BY id`, 6)
+	if len(colAll) != len(refAll) {
+		t.Fatalf("row count mismatch: col=%d ref=%d", len(colAll), len(refAll))
+	}
+	for i := range colAll {
+		for j := range colAll[i] {
+			if colAll[i][j] != refAll[i][j] {
+				t.Fatalf("row %d col %d mismatch: wide=%q ref=%q", i, j, colAll[i][j], refAll[i][j])
+			}
+		}
+	}
+
+	// Verify range filter >= '2025-06-05 00:00:00+00' does NOT drop day 1 (space vs 'T' bug).
+	if got := mustQueryInt64(t, sess, `SELECT COUNT(*) FROM ev_col WHERE created_at >= '2025-06-05 00:00:00+00' AND created_at < '2025-06-20 00:00:00+00'`); got != totalRows {
+		t.Fatalf("range COUNT(*) = %d, want %d", got, totalRows)
+	}
+
+	// Verify direct wire OIDs 1700 (SUM(BIGINT)) and 25 (DATE_TRUNC TEXT) + 1184/1114 + parity + 0 allocs/op.
+	txtFmt := []int16{0}
+	binFmt := []int16{1}
+	cases := []struct {
+		name      string
+		sql       string
+		refSQL    string
+		oids      []int32
+		fmts      []int16
+		wantRows  int64
+		checkZero bool
+	}{
+		{
+			name:      "Q2_sum_bigint_oid1700",
+			sql:       `SELECT grp, COUNT(*), SUM(score) FROM ev_col WHERE deleted_at IS NULL GROUP BY grp ORDER BY grp`,
+			refSQL:    `SELECT grp, COUNT(*), SUM(score) FROM ev_ref WHERE deleted_at IS NULL GROUP BY grp ORDER BY grp`,
+			oids:      []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDNumeric},
+			fmts:      txtFmt,
+			wantRows:  4,
+			checkZero: true,
+		},
+		{
+			name:      "Q7_date_trunc_day_oid25",
+			sql:       `SELECT DATE_TRUNC('day', created_at) AS d, COUNT(*) FROM ev_col WHERE created_at >= '2025-06-05 00:00:00+00' AND created_at < '2025-06-20 00:00:00+00' GROUP BY 1 ORDER BY 1`,
+			refSQL:    `SELECT DATE_TRUNC('day', created_at) AS d, COUNT(*) FROM ev_ref WHERE created_at >= '2025-06-05 00:00:00+00' AND created_at < '2025-06-20 00:00:00+00' GROUP BY 1 ORDER BY 1`,
+			oids:      []int32{pgDirectOIDText, pgDirectOIDInt8},
+			fmts:      txtFmt,
+			wantRows:  totalDays,
+			checkZero: true,
+		},
+		{
+			name:      "Q7_date_trunc_day_oid1184_text",
+			sql:       `SELECT DATE_TRUNC('day', created_at) AS d, COUNT(*) FROM ev_col WHERE created_at >= '2025-06-05 00:00:00+00' AND created_at < '2025-06-20 00:00:00+00' GROUP BY 1 ORDER BY 1`,
+			refSQL:    `SELECT DATE_TRUNC('day', created_at) AS d, COUNT(*) FROM ev_ref WHERE created_at >= '2025-06-05 00:00:00+00' AND created_at < '2025-06-20 00:00:00+00' GROUP BY 1 ORDER BY 1`,
+			oids:      []int32{pgDirectOIDTimestamptz, pgDirectOIDInt8},
+			fmts:      txtFmt,
+			wantRows:  totalDays,
+			checkZero: true,
+		},
+		{
+			name:     "Q7_date_trunc_day_notz_oid25",
+			sql:      `SELECT DATE_TRUNC('day', local_ts) AS d, COUNT(*) FROM ev_col WHERE local_ts >= '2025-06-05 00:00:00' AND local_ts < '2025-06-20 00:00:00' GROUP BY 1 ORDER BY 1`,
+			refSQL:   `SELECT DATE_TRUNC('day', local_ts) AS d, COUNT(*) FROM ev_ref WHERE local_ts >= '2025-06-05 00:00:00' AND local_ts < '2025-06-20 00:00:00' GROUP BY 1 ORDER BY 1`,
+			oids:     []int32{pgDirectOIDText, pgDirectOIDInt8},
+			fmts:     txtFmt,
+			wantRows: totalDays,
+		},
+		{
+			name:     "Q7_date_trunc_day_notz_oid1114_text",
+			sql:      `SELECT DATE_TRUNC('day', local_ts) AS d, COUNT(*) FROM ev_col WHERE local_ts >= '2025-06-05 00:00:00' AND local_ts < '2025-06-20 00:00:00' GROUP BY 1 ORDER BY 1`,
+			refSQL:   `SELECT DATE_TRUNC('day', local_ts) AS d, COUNT(*) FROM ev_ref WHERE local_ts >= '2025-06-05 00:00:00' AND local_ts < '2025-06-20 00:00:00' GROUP BY 1 ORDER BY 1`,
+			oids:     []int32{pgDirectOIDTimestamp, pgDirectOIDInt8},
+			fmts:     txtFmt,
+			wantRows: totalDays,
+		},
+		{
+			name:     "date_trunc_hour_oid25",
+			sql:      `SELECT DATE_TRUNC('hour', created_at) AS h, COUNT(*) FROM ev_col WHERE created_at < '2025-06-06 00:00:00+00' GROUP BY 1 ORDER BY 1`,
+			refSQL:   `SELECT DATE_TRUNC('hour', created_at) AS h, COUNT(*) FROM ev_ref WHERE created_at < '2025-06-06 00:00:00+00' GROUP BY 1 ORDER BY 1`,
+			oids:     []int32{pgDirectOIDText, pgDirectOIDInt8},
+			fmts:     txtFmt,
+			wantRows: perDay,
+		},
+		{
+			name:     "date_trunc_minute_notz_oid25",
+			sql:      `SELECT DATE_TRUNC('minute', local_ts) AS m, COUNT(*) FROM ev_col WHERE local_ts < '2025-06-06 00:00:00' GROUP BY 1 ORDER BY 1`,
+			refSQL:   `SELECT DATE_TRUNC('minute', local_ts) AS m, COUNT(*) FROM ev_ref WHERE local_ts < '2025-06-06 00:00:00' GROUP BY 1 ORDER BY 1`,
+			oids:     []int32{pgDirectOIDText, pgDirectOIDInt8},
+			fmts:     txtFmt,
+			wantRows: perDay,
+		},
+		{
+			name:     "date_trunc_second_oid25",
+			sql:      `SELECT DATE_TRUNC('second', created_at) AS s, COUNT(*) FROM pre_col GROUP BY 1 ORDER BY 1`,
+			refSQL:   `SELECT DATE_TRUNC('second', created_at) AS s, COUNT(*) FROM pre_ref GROUP BY 1 ORDER BY 1`,
+			oids:     []int32{pgDirectOIDText, pgDirectOIDInt8},
+			fmts:     txtFmt,
+			wantRows: 3,
+		},
+		{
+			name:     "date_trunc_pre1970_day_oid25",
+			sql:      `SELECT DATE_TRUNC('day', created_at) AS d, COUNT(*) FROM pre_col GROUP BY 1 ORDER BY 1`,
+			refSQL:   `SELECT DATE_TRUNC('day', created_at) AS d, COUNT(*) FROM pre_ref GROUP BY 1 ORDER BY 1`,
+			oids:     []int32{pgDirectOIDText, pgDirectOIDInt8},
+			fmts:     txtFmt,
+			wantRows: 3,
+		},
+	}
+
+	buf := make([]byte, 0, 8192)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := sess.Prepare(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer p.Close()
+			got, n, handled, err := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+			if err != nil || !handled {
+				t.Fatalf("WriteDirectPGv3: handled=%v err=%v", handled, err)
+			}
+			if n != tc.wantRows {
+				t.Fatalf("rows=%d, want %d", n, tc.wantRows)
+			}
+			// Compare exact DataRow bytes against RowStore oracle using unquoted text values.
+			refRows := mustQueryAllText(t, sess, tc.refSQL, len(tc.oids))
+			var want []byte
+			for _, row := range refRows {
+				var rs int
+				want, rs = pgv3enc.BeginDataRow(want, uint16(len(tc.oids)))
+				for _, s := range row {
+					if s == "<NULL>" {
+						want = pgv3enc.AppendNull(want)
+					} else {
+						want = pgv3enc.AppendBytes(want, []byte(s))
+					}
+				}
+				want = pgv3enc.FinishDataRow(want, rs)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch:\ngot:  %q\nwant: %q", got, want)
+			}
+			if tc.checkZero && !wave18RaceBuild {
+				allocs := testing.AllocsPerRun(25, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("warm call failed: h=%v err=%v", h, werr)
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("warm allocs = %v, want 0", allocs)
+				}
+			}
+		})
+	}
+
+	// Verify week unit on pre-1970 timestamps with oid=25 matches expected Monday UTC dates.
+	t.Run("date_trunc_week_pre1970_oid25", func(t *testing.T) {
+		p, err := sess.Prepare(ctx, `SELECT DATE_TRUNC('week', created_at) AS w, COUNT(*) FROM pre_col GROUP BY 1 ORDER BY 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		got, n, handled, err := p.WriteDirectPGv3(ctx, buf[:0], []int32{pgDirectOIDText, pgDirectOIDInt8}, txtFmt, nil, nil)
+		if err != nil || !handled || n != 2 {
+			t.Fatalf("week oid25: handled=%v n=%d err=%v", handled, n, err)
+		}
+		rows := decodePGDirectRows(t, got, n, []int32{pgDirectOIDText, pgDirectOIDInt8}, txtFmt)
+		if rows[0][0].(string) != "1969-12-22T00:00:00.000000Z" || rows[0][1].(string) != "1" ||
+			rows[1][0].(string) != "1969-12-29T00:00:00.000000Z" || rows[1][1].(string) != "2" {
+			t.Fatalf("unexpected week rows: %v", rows)
+		}
+	})
+
+	// Binary format declines cleanly for OID 1700 and OID 25 in appendPGDirectTemporalMicros.
+	t.Run("binary_oid_declines", func(t *testing.T) {
+		p2, err := sess.Prepare(ctx, `SELECT grp, COUNT(*), SUM(score) FROM ev_col WHERE deleted_at IS NULL GROUP BY grp ORDER BY grp`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p2.Close()
+		if _, _, h, err := p2.WriteDirectPGv3(ctx, buf[:0], []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDNumeric}, binFmt, nil, nil); err != nil || h {
+			t.Fatalf("binary OID 1700: want handled=false err=nil, got h=%v err=%v", h, err)
+		}
+		p7, err := sess.Prepare(ctx, `SELECT DATE_TRUNC('day', created_at) AS d, COUNT(*) FROM ev_col GROUP BY 1 ORDER BY 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p7.Close()
+		if _, _, h, err := p7.WriteDirectPGv3(ctx, buf[:0], []int32{pgDirectOIDText, pgDirectOIDInt8}, binFmt, nil, nil); err != nil || h {
+			t.Fatalf("binary OID 25 DATE_TRUNC: want handled=false err=nil, got h=%v err=%v", h, err)
+		}
+	})
 }

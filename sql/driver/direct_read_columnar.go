@@ -1114,6 +1114,13 @@ func appendColumnarBatchCellPGv3(dst []byte, col *columnbatch.Column, oid int32,
 }
 
 func appendPGDirectTemporalMicros(dst []byte, us int64, oid int32, fmtCode int16) ([]byte, bool) {
+	if oid == pgDirectOIDText {
+		if fmtCode != 0 {
+			return dst, false
+		}
+		var buf [64]byte
+		return pgv3enc.AppendBytes(dst, sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], time.UnixMicro(us).UTC())), true
+	}
 	if oid != pgDirectOIDTimestamp && oid != pgDirectOIDTimestamptz {
 		return dst, false
 	}
