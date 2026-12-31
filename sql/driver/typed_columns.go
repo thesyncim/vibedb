@@ -334,7 +334,7 @@ func parseFastCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
 	y, okY := parseASCII4Digits(raw[0:4])
 	m, okM := parseASCII2Digits(raw[5:7])
 	d, okD := parseASCII2Digits(raw[8:10])
-	if !okY || !okM || !okD || m < 1 || m > 12 || d < 1 || d > fastDaysInMonth(y, m) {
+	if !okY || !okM || !okD || y < 1 || m < 1 || m > 12 || d < 1 || d > fastDaysInMonth(y, m) {
 		return dst, false
 	}
 	if n == 10 {
@@ -351,22 +351,33 @@ func parseFastCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
 	}
 	pos := 19
 	micro := 0
+	roundUp := false
 	if pos < n && raw[pos] == '.' {
 		pos++
 		fracStart := pos
 		mul := 100000
 		for pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
-			if pos-fracStart >= 9 {
+			idx := pos - fracStart
+			if idx >= 9 {
 				return dst, false
 			}
 			if mul > 0 {
 				micro += int(raw[pos]-'0') * mul
 				mul /= 10
+			} else if idx == 6 && raw[pos] >= '5' {
+				roundUp = true
 			}
 			pos++
 		}
 		if pos == fracStart {
 			return dst, false
+		}
+		if roundUp {
+			if micro < 999999 {
+				micro++
+			} else {
+				return dst, false
+			}
 		}
 	}
 	offSec := 0
@@ -414,7 +425,7 @@ func parseFastCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
 			days--
 		}
 		y, m, d = fastCivilFromDays(days)
-		if y < 0 || y > 9999 {
+		if y < 1 || y > 9999 {
 			return dst, false
 		}
 		h = int(remSec / 3600)

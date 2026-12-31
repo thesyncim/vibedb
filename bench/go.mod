@@ -4,15 +4,12 @@ go 1.27
 
 replace github.com/thesyncim/vibedb => ..
 
-// Temporary local replace pointing to vibeexpr perf/jit-codegen-sota until tagged/pushed.
-replace github.com/thesyncim/vibeexpr => /Users/thesyncim/GolandProjects/vibedb-handoff/wt/vibeexpr-jit-sota
-
 require (
 	github.com/pierrec/lz4/v4 v4.1.28
 	github.com/thesyncim/vibecodec v0.13.10
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibedb-ext v0.12.7
-	github.com/thesyncim/vibeexpr v0.7.0
+	github.com/thesyncim/vibeexpr v0.9.0
 	github.com/thesyncim/vibekit v0.10.0
 )
 
