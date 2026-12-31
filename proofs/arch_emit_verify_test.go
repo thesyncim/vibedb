@@ -316,6 +316,15 @@ func TestWireBinaryNoNullEmitAndVerifyAllArchs(t *testing.T) {
 				{Kind: exprjit.WireColBool, ColIdx: 2},
 			},
 		},
+		{
+			name: "int4_int2",
+			specs: []exprjit.WireColSpec{
+				{Kind: exprjit.WireColInt64, ColIdx: 0},
+				{Kind: exprjit.WireColInt4, ColIdx: 1},
+				{Kind: exprjit.WireColInt2, ColIdx: 2},
+				{Kind: exprjit.WireColBool, ColIdx: 3},
+			},
+		},
 	}
 
 	const rows = 16
@@ -360,8 +369,19 @@ func TestWireBinaryNoNullEmitAndVerifyAllArchs(t *testing.T) {
 					in.Cols[0], in.Cols[1] = i2, i2
 				case "mixed":
 					in.Cols[0], in.F64Cols[1], in.Cols[2] = i0, f1, i2
+				case "int4_int2":
+					in.Cols[0], in.Cols[1], in.Cols[2], in.Cols[3] = i0, i1, i0, i2
 				}
 				return in
+			}
+
+			a64Null, _, err := exprjit.EmitARM64WireBinary(sc.specs)
+			if err != nil || len(a64Null) == 0 {
+				t.Fatalf("EmitARM64WireBinary(%s) failed: len=%d err=%v", sc.name, len(a64Null), err)
+			}
+			x64Null, err := exprjit.EmitAMD64WireBinary(sc.specs)
+			if err != nil || len(x64Null) == 0 {
+				t.Fatalf("EmitAMD64WireBinary(%s) failed: len=%d err=%v", sc.name, len(x64Null), err)
 			}
 
 			gotBuf := make([]byte, maxBytes)

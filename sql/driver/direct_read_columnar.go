@@ -808,10 +808,22 @@ func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb 
 		anyNulls = anyNulls || col.hasNulls
 		switch col.typ {
 		case columnbatch.TypeInt64:
-			if oids[i] != pgDirectOIDInt8 {
+			switch oids[i] {
+			case pgDirectOIDInt8:
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+			case pgDirectOIDInt4:
+				if !col.hasMinMax || col.loI64 < math.MinInt32 || col.hiI64 > math.MaxInt32 {
+					return nil, false, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+			case pgDirectOIDInt2:
+				if !col.hasMinMax || col.loI64 < math.MinInt16 || col.hiI64 > math.MaxInt16 {
+					return nil, false, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+			default:
 				return nil, false, false
 			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
 		case columnbatch.TypeFloat64:
 			if oids[i] != pgDirectOIDFloat8 {
 				return nil, false, false

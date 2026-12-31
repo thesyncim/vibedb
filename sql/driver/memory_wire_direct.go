@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/pgv3enc"
@@ -586,6 +587,8 @@ func tryWriteMemoryDirectScanBinaryWire(
 	if ms != nil {
 		f64Mask = ms.colF64Mask
 	}
+	var specs [memoryWireBinaryMaxCols]exprjit.WireColSpec
+	hasNarrow := false
 	for i, s := range slots {
 		if pgDirectFormatFor(formats, i) != 1 {
 			return dst[:baseLen], 0, false
@@ -595,20 +598,49 @@ func tryWriteMemoryDirectScanBinaryWire(
 			if colOIDs[i] != pgDirectOIDFloat8 {
 				return dst[:baseLen], 0, false
 			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
 			continue
 		}
-		if colOIDs[i] != pgDirectOIDInt8 {
+		if colOIDs[i] == pgDirectOIDInt8 {
+			if s >= 0 && (!d.isIntCol(s) || d.fields[s].text != nil) {
+				return dst[:baseLen], 0, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+			continue
+		}
+		if s < 0 || !d.isIntCol(s) || d.fields[s].text != nil {
 			return dst[:baseLen], 0, false
 		}
-		if s >= 0 && (!d.isIntCol(s) || d.fields[s].text != nil) {
+		lo, hi, okB := d.intColBounds(s, tbl.rows.first, tbl.rows.count)
+		if !okB {
+			return dst[:baseLen], 0, false
+		}
+		switch colOIDs[i] {
+		case pgDirectOIDInt4:
+			if lo < math.MinInt32 || hi > math.MaxInt32 {
+				return dst[:baseLen], 0, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+			hasNarrow = true
+		case pgDirectOIDInt2:
+			if lo < math.MinInt16 || hi > math.MaxInt16 {
+				return dst[:baseLen], 0, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+			hasNarrow = true
+		default:
 			return dst[:baseLen], 0, false
 		}
 	}
 	var cw *exprjit.CompiledWireBinary
-	if f64Mask == 0 {
+	if f64Mask == 0 && !hasNarrow {
 		cw = getMemoryWireBinaryInt64(len(slots))
 	} else {
-		cw = getCompiledWireBinary(len(slots), f64Mask)
+		var err error
+		cw, err = query.SharedExprJIT().CompileWire(specs[:len(slots)])
+		if err != nil {
+			return dst[:baseLen], 0, false
+		}
 	}
 	if cw == nil {
 		return dst[:baseLen], 0, false

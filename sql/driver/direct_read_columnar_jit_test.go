@@ -1192,3 +1192,272 @@ func TestDurableAndMemoryBitNotAndShiftParityAndZeroAlloc(t *testing.T) {
 		}
 	})
 }
+
+func TestDurableAndMemoryWireBinaryInt4Int2ParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+
+	t.Run("durable_columnar", func(t *testing.T) {
+		db, err := Open(filepath.Join(t.TempDir(), "wave_h.vdb"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		sess, err := db.NewSession(ctx)
+		if err != nil {
+			t.Fatalf("session: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if _, err := sess.Exec(ctx, `CREATE TABLE wh_dur (
+			id BIGINT PRIMARY KEY,
+			i4 INTEGER NOT NULL,
+			i4s INTEGER NOT NULL,
+			i2 SMALLINT NOT NULL,
+			i2s SMALLINT NOT NULL,
+			i4_n INTEGER,
+			i2_n SMALLINT,
+			flag BOOLEAN NOT NULL,
+			f DOUBLE PRECISION NOT NULL
+		) USING columnar`); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO wh_dur (id, i4, i4s, i2, i2s, i4_n, i2_n, flag, f) VALUES `)
+		const nRows = 128
+		for i := range nRows {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			v4 := int64((i - 64) * 100000)
+			if i == 1 {
+				v4 = math.MinInt32
+			}
+			v2 := int64((i - 64) * 300)
+			if i == 2 {
+				v2 = math.MinInt16
+			}
+			if i%17 == 0 {
+				fmt.Fprintf(&sb, "(%d, %d, %d, %d, %d, NULL, NULL, %v, %.2f)", i+1, v4, i-64, v2, i-64, i&1 == 0, float64(i)*0.5)
+			} else {
+				fmt.Fprintf(&sb, "(%d, %d, %d, %d, %d, %d, %d, %v, %.2f)", i+1, v4, i-64, v2, i-64, v4, v2, i&1 == 0, float64(i)*0.5)
+			}
+		}
+		if _, err := sess.Exec(ctx, sb.String()); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		cases := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"nonull_mixed", `SELECT id, i4, i2, flag, f FROM wh_dur`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool, pgDirectOIDFloat8}},
+			{"nullable_mixed", `SELECT id, i4_n, i2_n, flag, f FROM wh_dur`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool, pgDirectOIDFloat8}},
+			{"filtered_mixed", `SELECT id, i4_n, i2_n, flag FROM wh_dur WHERE id > 10 AND id <= 110`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool}},
+			{"computed_narrow", `SELECT id, ~i4, i4s << 2, ~i2, i2s << 2 FROM wh_dur`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDInt2}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := sess.Prepare(ctx, tc.sql)
+				if err != nil {
+					t.Fatalf("prepare: %v", err)
+				}
+				defer func() { _ = p.Close() }()
+				buf := make([]byte, 0, 16384)
+				got, gotRows, handled, err := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+				if err != nil || !handled {
+					t.Fatalf("WriteDirectPGv3: handled=%v err=%v", handled, err)
+				}
+				want, wantRows := encodeQueryAnyRef(t, sess, tc.sql, tc.oids, binFmt)
+				if gotRows != wantRows || !bytes.Equal(got, want) {
+					t.Fatalf("mismatch: gotRows=%d wantRows=%d gotLen=%d wantLen=%d", gotRows, wantRows, len(got), len(want))
+				}
+				// Verify native wire JIT compiles & caches cleanly for these OIDs.
+				if wb, _, ok := p.statement.directColScan.cache.wireBinaryMeta(tc.oids, binFmt); !ok || wb == nil {
+					t.Fatalf("expected wireBinaryMeta ok for %s", tc.name)
+				} else if exprjit.NativeJITSupported() && !wb.IsNative() {
+					t.Fatalf("expected native WireBinary for %s", tc.name)
+				}
+				if _, _, h2, e2 := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil); e2 != nil || !h2 {
+					t.Fatalf("call 2: h=%v err=%v", h2, e2)
+				}
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("warm alloc: h=%v err=%v", h, werr)
+					}
+				})
+			})
+		}
+
+		// Bigint exceeding INT4/INT2 range must safely decline wireBinaryMeta.
+		pBig, err := sess.Prepare(ctx, `SELECT id FROM wh_dur`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pBig.Close() }()
+		if _, err := sess.Exec(ctx, `INSERT INTO wh_dur (id, i4, i4s, i2, i2s, flag, f) VALUES (5000000000, 1, 1, 1, 1, true, 1.0)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := pBig.WriteDirectPGv3(ctx, nil, []int32{pgDirectOIDInt8}, binFmt, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := pBig.statement.directColScan.cache.wireBinaryMeta([]int32{pgDirectOIDInt4}, binFmt); ok {
+			t.Fatalf("expected wireBinaryMeta to decline out-of-range BIGINT as INT4")
+		}
+		if _, _, ok := pBig.statement.directColScan.cache.wireBinaryMeta([]int32{pgDirectOIDInt2}, binFmt); ok {
+			t.Fatalf("expected wireBinaryMeta to decline out-of-range BIGINT as INT2")
+		}
+	})
+
+	t.Run("memory_direct", func(t *testing.T) {
+		s := NewMemorySession()
+		defer func() { _ = s.Close() }()
+		columnExec(t, s, `CREATE TABLE wh_mem (
+			id BIGINT PRIMARY KEY,
+			i4 INTEGER NOT NULL,
+			i2 SMALLINT NOT NULL
+		)`)
+		const nRows = 128
+		ids := make([]int64, nRows)
+		i4s := make([]int64, nRows)
+		i2s := make([]int64, nRows)
+		for i := range nRows {
+			ids[i] = int64(i + 1)
+			v4 := int64((i - 64) * 100000)
+			if i == 1 {
+				v4 = math.MinInt32
+			}
+			i4s[i] = v4
+			v2 := int64((i - 64) * 300)
+			if i == 2 {
+				v2 = math.MinInt16
+			}
+			i2s[i] = v2
+		}
+		bw, ok, err := s.BeginMemoryCopyBulk(ctx, "wh_mem", []string{"id", "i4", "i2"})
+		if err != nil || !ok {
+			t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+		}
+		if err := bw.WriteBatch([]CopyColumnBatch{
+			makeCopyIntBatch(ids), makeCopyIntBatch(i4s), makeCopyIntBatch(i2s),
+		}, nRows); err != nil {
+			bw.Close()
+			t.Fatalf("WriteBatch: %v", err)
+		}
+		bw.Close()
+
+		oids := []int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2}
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{"mem_unfiltered", `SELECT id, i4, i2 FROM wh_mem`},
+			{"mem_filtered", `SELECT id, i4, i2 FROM wh_mem WHERE id > 10 AND id <= 110`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := s.Prepare(ctx, tc.sql)
+				if err != nil {
+					t.Fatalf("prepare: %v", err)
+				}
+				defer func() { _ = p.Close() }()
+				buf := make([]byte, 0, 16384)
+				got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], oids, binFmt, nil, nil)
+				if err != nil || !handled {
+					t.Fatalf("WriteMemoryDirectPGv3: handled=%v err=%v", handled, err)
+				}
+				want, wantRows := encodeQueryAnyRef(t, s, tc.sql, oids, binFmt)
+				if gotRows != wantRows || !bytes.Equal(got, want) {
+					t.Fatalf("mismatch: gotRows=%d wantRows=%d gotLen=%d wantLen=%d", gotRows, wantRows, len(got), len(want))
+				}
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], oids, binFmt, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("warm alloc: h=%v err=%v", h, werr)
+					}
+				})
+			})
+		}
+	})
+}
+
+func BenchmarkDurableWireBinaryInt4Int2(b *testing.B) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(b.TempDir(), "bench_wh.vdb"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+	if _, err := sess.Exec(ctx, `CREATE TABLE wb (
+		id BIGINT PRIMARY KEY, i4 INTEGER NOT NULL, i2 SMALLINT NOT NULL, flag BOOLEAN NOT NULL, f DOUBLE PRECISION NOT NULL
+	) USING columnar`); err != nil {
+		b.Fatal(err)
+	}
+	const nRows = 4096
+	for start := 0; start < nRows; start += 256 {
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO wb (id, i4, i2, flag, f) VALUES `)
+		for i := start; i < start+256; i++ {
+			if i > start {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, "(%d, %d, %d, %v, %.2f)", i+1, i-2048, i%1000, i&1 == 0, float64(i)*0.25)
+		}
+		if _, err := sess.Exec(ctx, sb.String()); err != nil {
+			b.Fatal(err)
+		}
+	}
+	const sqlText = `SELECT id, i4, i2, flag, f FROM wb`
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool, pgDirectOIDFloat8}
+	binFmt := []int16{1}
+	p, err := sess.Prepare(ctx, sqlText)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	buf := make([]byte, 0, nRows*64)
+	if _, _, h, e := p.WriteDirectPGv3(ctx, buf[:0], oids, binFmt, nil, nil); e != nil || !h {
+		b.Fatalf("warmup: h=%v err=%v", h, e)
+	}
+	b.Run("WriteDirectPGv3_NativeJIT", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], oids, binFmt, nil, nil)
+			if werr != nil || !h {
+				b.Fatalf("run: h=%v err=%v", h, werr)
+			}
+		}
+	})
+	b.Run("ReferenceQuery", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			cur, qErr := sess.Query(ctx, sqlText)
+			if qErr != nil {
+				b.Fatal(qErr)
+			}
+			for cur.Next() {
+			}
+			if cErr := cur.Close(); cErr != nil {
+				b.Fatal(cErr)
+			}
+		}
+	})
+}

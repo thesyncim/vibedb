@@ -3135,7 +3135,8 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 			if cap(sc.boundBuf) < len(pp.bounds) {
 				sc.boundBuf = make([]durableBoundInterval, len(pp.bounds))
 			}
-			ok = evalBoundNodes(pp.bounds, cc, in, sc.boundBuf[:len(pp.bounds)])
+			sc.boundBuf = sc.boundBuf[:len(pp.bounds)]
+			ok = evalBoundNodes(pp.bounds, cc, in, sc.boundBuf)
 		}
 		if !ok {
 			durableWhereInputPool.Put(in)
@@ -3177,6 +3178,16 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 			return false
 		}
 		out.hasNulls = needNulls && res.Count < uint64(nRows)
+		if !pp.isFloat && pp.checkRoot >= 0 && pp.checkRoot < len(pp.bounds) && pp.checkRoot < len(sc.boundBuf) {
+			iv := sc.boundBuf[pp.checkRoot]
+			if !iv.isNull {
+				out.loI64, out.hiI64, out.hasMinMax = iv.loI, iv.hiI, true
+			} else {
+				out.loI64, out.hiI64, out.hasMinMax = 0, 0, false
+			}
+		} else {
+			out.hasMinMax = false
+		}
 	}
 	return true
 }
