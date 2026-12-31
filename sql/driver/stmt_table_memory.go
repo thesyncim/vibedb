@@ -437,6 +437,7 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 	}
 	fresh := kind == tableaccess.Insert || c.Moves(i)
 	if fresh && !unique {
+		a.snapshotForWrite()
 		var ok bool
 		if key, document, ok = t.rows.insertIfAbsent(key, document); !ok {
 			return a.c.duplicateKey(byteview.String(raw))

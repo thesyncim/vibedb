@@ -66,6 +66,7 @@ type havingNode struct {
 	kind    sqlast.ExprKind
 	op      Op
 	negated bool
+	sem     semanticOrder
 	// column is the result column this leaf reads, and -1 for a boolean node.
 	column   int32
 	litStart int32
@@ -151,11 +152,11 @@ func (h *havingProgram) eval(idx int32, res *Result, row int) tri {
 	case sqlast.ExprIsNull:
 		out = boolTri(cell.kind == kindNull)
 	case sqlast.ExprCompare:
-		out = compareTri(cell, lits[0], node.op)
+		out = compareTriSemantic(node.sem, cell, lits[0], node.op)
 	case sqlast.ExprBetween:
-		out = andTri(compareTri(cell, lits[0], Ge), compareTri(cell, lits[1], Le))
+		out = andTri(compareTriSemantic(node.sem, cell, lits[0], Ge), compareTriSemantic(node.sem, cell, lits[1], Le))
 	default: // sqlast.ExprIn
-		out = memberTri(cell, lits)
+		out = memberTriSemantic(node.sem, cell, lits)
 	}
 	if node.negated {
 		return notTri(out)
@@ -167,16 +168,20 @@ func (h *havingProgram) eval(idx int32, res *Result, row int) tri {
 // either side is null, and otherwise the sign of the engine's total order read
 // through the operator.
 func compareTri(cell scalar, lit havingLit, op Op) tri {
+	return compareTriSemantic(semanticDefault, cell, lit, op)
+}
+
+func compareTriSemantic(sem semanticOrder, cell scalar, lit havingLit, op Op) tri {
 	if !lit.known || cell.kind == kindNull {
 		return triUnknown
 	}
-	return boolTri(acceptSign(compareScalar(cell, lit.value), op))
+	return boolTri(acceptSign(compareSemantic(sem, cell, lit.value), op))
 }
 
-// memberTri answers IN under three-valued logic. An unmatched NULL alternative
-// leaves the disjunction undecided rather than false, which is what makes
-// "NOT IN" over a list holding NULL match nothing at all.
-func memberTri(cell scalar, lits []havingLit) tri {
+// memberTriSemantic answers IN under three-valued logic. An unmatched NULL
+// alternative leaves the disjunction undecided rather than false, which is what
+// makes "NOT IN" over a list holding NULL match nothing at all.
+func memberTriSemantic(sem semanticOrder, cell scalar, lits []havingLit) tri {
 	if cell.kind == kindNull {
 		return triUnknown
 	}
@@ -186,7 +191,7 @@ func memberTri(cell scalar, lits []havingLit) tri {
 			unknown = true
 			continue
 		}
-		if compareScalar(cell, lit.value) == 0 {
+		if compareSemantic(sem, cell, lit.value) == 0 {
 			return triTrue
 		}
 	}
@@ -240,6 +245,16 @@ func andTri(a, b tri) tri {
 		return triUnknown
 	}
 	return triTrue
+}
+
+func orTri(a, b tri) tri {
+	if a == triTrue || b == triTrue {
+		return triTrue
+	}
+	if a == triUnknown || b == triUnknown {
+		return triUnknown
+	}
+	return triFalse
 }
 
 // cellScalar recovers the classified value a result cell was built from, so
@@ -379,10 +394,15 @@ func (s *Statement) compileHaving(
 			h.lits = append(h.lits, lit)
 		}
 	}
+	var sem semanticOrder
+	if e.Path != nil && (e.Agg == sqlast.AggNone || e.Agg == sqlast.AggMin || e.Agg == sqlast.AggMax) {
+		sem = semanticOrderOf(e.Path.Type)
+	}
 	h.nodes = append(h.nodes, havingNode{
 		kind:     e.Kind,
 		op:       Op(e.Op),
 		negated:  e.Negated,
+		sem:      sem,
 		column:   int32(column),
 		litStart: start,
 		litCount: int32(len(h.lits)) - start,

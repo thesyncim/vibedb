@@ -296,7 +296,6 @@ type bindSlot struct {
 	i int64
 	f float64
 	s string
-	b []byte
 	n query.Number
 }
 
@@ -332,8 +331,7 @@ func (p *packet) bind(s *bindSlot) (any, error) {
 		}
 		switch tag[0] {
 		case argBytes:
-			s.b = b
-			return &s.b, nil
+			return []byte(b), nil
 		case argRaw:
 			return vibejson.RawValue{Src: b}, nil
 		case argNumber:

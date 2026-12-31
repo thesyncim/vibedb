@@ -942,11 +942,11 @@ func (p *plan) canRunColumnarUnboundedOrder() bool {
 	if len(p.order) == 0 || p.grouped || p.singleRow || p.hasLimit {
 		return false
 	}
-	if len(p.joins) != 0 || len(p.marks) != 0 || p.matchCount != 0 || p.correlationSlots != 0 || p.tinTopK.set {
+	if len(p.groupOrders) != 0 || len(p.joins) != 0 || len(p.marks) != 0 || p.matchCount != 0 || p.correlationSlots != 0 || p.tinTopK.set {
 		return false
 	}
 	for i := range p.order {
-		if p.order[i].value < 0 {
+		if p.order[i].value < 0 || p.order[i].sem != semanticDefault {
 			return false
 		}
 	}

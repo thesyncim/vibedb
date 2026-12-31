@@ -153,7 +153,7 @@ func (r *InsertRows) rewrite(doc []byte) ([]byte, error) {
 		if err = validateDocument(nil, doc, r.maxBytes, r.entries()); err != nil {
 			return nil, err
 		}
-		if doc, err = coerceDeclaredColumns(doc, r.meta, r.maxBytes); err != nil {
+		if doc, err = coerceDeclaredColumnsAt(doc, r.meta, r.maxBytes, r.env.transactionNow()); err != nil {
 			return nil, err
 		}
 		if err = rejectGeneratedColumnValues(doc, r.meta); err != nil {
@@ -178,7 +178,7 @@ func (r *InsertRows) rewrite(doc []byte) ([]byte, error) {
 	if !r.completes {
 		return doc, nil
 	}
-	return applyGeneratedColumnsWithRuntime(doc, r.meta, r.maxBytes, !r.triggers, r.extensions, r.functions)
+	return applyGeneratedColumnsWithRuntimeAt(doc, r.meta, r.maxBytes, !r.triggers, r.extensions, r.functions, r.env.transactionNow())
 }
 
 // check applies every rule that only refuses the row. It also refuses doc

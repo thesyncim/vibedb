@@ -55,17 +55,20 @@ func validatePGDirectWireShape(colOIDs []int32, formats []int16) (anyFallible bo
 		return false, false
 	}
 	for i := range width {
+		f := pgDirectFormatFor(formats, i)
+		if f != 0 && f != 1 {
+			return false, false
+		}
 		switch colOIDs[i] {
 		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar,
-			pgDirectOIDUUID:
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName:
+		case pgDirectOIDUUID:
+			if f == 1 {
+				anyFallible = true
+			}
 		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
 			anyFallible = true
 		default:
-			return false, false
-		}
-		f := pgDirectFormatFor(formats, i)
-		if f != 0 && f != 1 {
 			return false, false
 		}
 	}
@@ -152,7 +155,7 @@ func (p *Prepared) WriteDirectPGv3Params(
 	formats []int16,
 	params *[DirectWireMaxParams]DirectWireParam,
 	paramCount int,
-	_ func([]byte) error,
+	flush func([]byte) error,
 ) (written []byte, rows int64, handled bool, err error) {
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
 		p.closed || p.statement == nil || p.session.state != SessionIdle || p.session.current != nil {
@@ -161,7 +164,8 @@ func (p *Prepared) WriteDirectPGv3Params(
 	if params == nil || paramCount < 0 || paramCount > DirectWireMaxParams {
 		return dst, 0, false, nil
 	}
-	if _, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, paramCount, true); cerr != nil {
+	anyFallible, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, paramCount, true)
+	if cerr != nil {
 		return dst, 0, true, cerr
 	} else if !ok {
 		return dst, 0, false, nil
@@ -171,6 +175,9 @@ func (p *Prepared) WriteDirectPGv3Params(
 		if ok {
 			return out, n, true, nil
 		}
+	}
+	if sc := p.statement.directColumnarScan(); sc != nil && sc.prefixRange != nil {
+		return sc.execPrefixRangeWireParams(ctx, dst, colOIDs, formats, p.statement, params, paramCount, anyFallible, flush)
 	}
 	return dst, 0, false, nil
 }
@@ -240,6 +247,11 @@ func appendPGDirectInt64(dst []byte, v int64, oid int32, format int16) ([]byte, 
 		if format == 1 {
 			return pgv3enc.AppendFloat64Bin(dst, float64(v)), true
 		}
+		return pgv3enc.AppendFloat64Text(dst, float64(v)), true
+	case pgDirectOIDNumeric:
+		if format != 0 {
+			return dst, false
+		}
 		return pgv3enc.AppendInt64Text(dst, v), true
 	case pgDirectOIDJSON:
 		return pgv3enc.AppendInt64Text(dst, v), true
@@ -290,9 +302,16 @@ func isSimpleASCIIJSON(s []byte) bool {
 	return true
 }
 
+func appendPGDirectJSONRaw(dst, raw []byte, oid int32, format int16) ([]byte, bool) {
+	if oid != pgDirectOIDJSON || (format != 0 && format != 1) {
+		return dst, false
+	}
+	return pgv3enc.AppendBytes(dst, raw), true
+}
+
 func appendPGDirectText(dst, text []byte, oid int32, format int16) ([]byte, bool) {
 	switch oid {
-	case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
+	case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName:
 		return pgv3enc.AppendBytes(dst, text), true
 	case pgDirectOIDUUID:
 		return appendPGDirectUUID(dst, text, format)

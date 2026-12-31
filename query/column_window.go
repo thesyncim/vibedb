@@ -236,6 +236,12 @@ func (c *colCompiler) window(x *sqlast.WindowExpr) *colWindow {
 			return nil
 		}
 		f.unit, f.start, f.end = frame.Unit, frame.Start.Kind, frame.End.Kind
+		if f.start == sqlast.WindowUnboundedFollowing ||
+			f.end == sqlast.WindowUnboundedPreceding ||
+			(f.start == sqlast.WindowCurrentRow && f.end == sqlast.WindowPreceding) ||
+			(f.start == sqlast.WindowFollowing && (f.end == sqlast.WindowCurrentRow || f.end == sqlast.WindowPreceding)) {
+			return nil
+		}
 		for _, bound := range []struct {
 			ast *sqlast.WindowFrameBound
 			n   *colCount

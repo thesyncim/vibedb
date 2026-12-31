@@ -6,11 +6,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibeexpr/pginput"
+	"github.com/thesyncim/vibeexpr/sqldatetime"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
@@ -43,6 +46,7 @@ const (
 	dBoundModI64
 	dBoundBitwiseI64
 	dBoundShiftI64
+	dBoundJSONBMeta
 )
 
 type durableBoundNode struct {
@@ -54,6 +58,7 @@ type durableBoundNode struct {
 	a, b      int
 	constI    int64
 	constF    float64
+	jsonb     *jsonbBindMeta
 }
 
 type durableBoundInterval struct {
@@ -118,11 +123,46 @@ type durableStrTargetBind struct {
 	lit         []byte
 }
 
+type durableColKind uint8
+
+const (
+	dColDefault durableColKind = iota
+	dColTemporal
+	dColTemporalTrunc
+	dColUUIDHi
+	dColUUIDLo
+	dColJSONB
+)
+
+type durableTemporalBind struct {
+	argIdx int
+	slot   uint8
+	kind   typedColumnKind
+}
+
+type durableUUIDBind struct {
+	argIdx int
+	slotHi uint8
+	slotLo uint8
+}
+
+type durableNowBind struct {
+	slot          uint8
+	isDate        bool
+	preTruncUnit  int64
+	postTruncUnit int64
+	months        int
+	days          int
+	dur           time.Duration
+}
+
 type durableProbeSet struct {
 	slot        uint8
 	argIdx      int // >= 0 for = ANY($1) / != ALL($1) slice param, -1 for literal set
 	colPos      int // physical col index for decimal, remapped to cc.cols index after sort
 	isDecimal   bool
+	isTemporal  bool
+	tempKind    typedColumnKind
 	decBuilt    bool
 	scaleCached int
 	decTexts    []string
@@ -131,54 +171,994 @@ type durableProbeSet struct {
 	tmpKeys     []int64
 }
 
-type durableStrProbeSet struct {
+type durableBitsetBind struct {
 	slot    uint8
-	argIdx  int // >= 0 for = ANY($1) / != ALL($1) slice param, -1 for literal set
-	tbl     exprjit.StrProbeTable
-	tmpStrs []string
+	colPos  int // physical col index during build, remapped to cc.cols index after sort
+	litSet  map[string]struct{}
+	built   bool
+	gen     uint64
+	numDict int
+	bits    []uint64
 }
 
 type durableMultiAggPlan struct {
-	prog       durableExprProg
-	cols       []int // exprCol -> index in cc.cols
-	floatCols  []int // indices in cc.cols needing NaN/Inf check
-	params     []durableParamBind
-	decs       []durableDecimalBind
-	strCols    []int // strViewCol -> index in cc.cols
-	strTgts    []durableStrTargetBind
-	probeSets  []durableProbeSet
-	strProbes  []durableStrProbeSet
-	bounds     []durableBoundNode
-	aggBounds  []int // bound index per agg (-1 for COUNT(*))
-	aggSpecs   []durableMultiAggCol
-	usesFilter bool
-	maxPrec    bool
+	prog          durableExprProg
+	cols          []int // exprCol -> index in cc.cols
+	colKinds      []durableColKind
+	floatCols     []int // indices in cc.cols needing NaN/Inf check
+	maxPrec       bool
+	params        []durableParamBind
+	decs          []durableDecimalBind
+	temporalBinds []durableTemporalBind
+	uuidBinds     []durableUUIDBind
+	nowBinds      []durableNowBind
+	maxTruncUnit  int64
+	strCols       []int // strViewCol -> index in cc.cols
+	strTgts       []durableStrTargetBind
+	probeSets     []durableProbeSet
+	bitsets       []durableBitsetBind
+	arrays        []durableArrayBind
+	strProbes     []durableStrProbeSet
+	bounds        []durableBoundNode
+	aggBounds     []int // bound index per agg (-1 for COUNT(*))
+	aggSpecs      []durableMultiAggCol
+	usesFilter    bool
 }
 
 type durableWhereBuilder struct {
-	s            *stmt
-	cSchema      *query.ColumnarSchema
-	scanCols     []int
-	nodes        []exprjit.Node
-	exprPhys     []int
-	floatPhys    []int
-	params       []durableParamBind
-	decs         []durableDecimalBind
-	strPhys      []int
-	strTgts      []durableStrTargetBind
-	probeSets    []durableProbeSet
-	strProbes    []durableStrProbeSet
-	bounds       []durableBoundNode
-	nParam       uint8
-	usesFloat    bool
-	hasArith     bool
-	hasNullSynth bool
-	allowInSets  bool
-	hasNullI64   bool
-	nullI64Val   durableExprVal
-	hasNullF64   bool
-	nullF64Val   durableExprVal
-	maxI64Prec   bool // require |col| <= 2^53 if promoting i64 col for mixed compare
+	s             *stmt
+	cSchema       *query.ColumnarSchema
+	colKinds      []typedColumnKind
+	scanCols      []int
+	nodes         []exprjit.Node
+	exprPhys      []int
+	exprKinds     []durableColKind
+	floatPhys     []int
+	params        []durableParamBind
+	decs          []durableDecimalBind
+	temporalBinds []durableTemporalBind
+	uuidBinds     []durableUUIDBind
+	nowBinds      []durableNowBind
+	maxTruncUnit  int64
+	strPhys       []int
+	strTgts       []durableStrTargetBind
+	probeSets     []durableProbeSet
+	bitsets       []durableBitsetBind
+	arrays        []durableArrayBind
+	bounds        []durableBoundNode
+	nParam        uint8
+	usesFloat     bool
+	hasArith      bool
+	hasNullSynth  bool
+	allowInSets   bool
+	ext           *durableScanWhereExt
+	hasNullI64    bool
+	nullI64Val    durableExprVal
+	hasNullF64    bool
+	nullF64Val    durableExprVal
+	maxI64Prec    bool // require |col| <= 2^53 if promoting i64 col for mixed compare
+}
+
+func (b *durableWhereBuilder) colTypedKind(phys int) typedColumnKind {
+	if phys >= 0 && phys < len(b.colKinds) {
+		return b.colKinds[phys]
+	}
+	return typedNone
+}
+
+func (b *durableWhereBuilder) typedColPhys(path *sqlast.PathExpr) (int, typedColumnKind, bool) {
+	name, ok := directColumn(path)
+	if !ok {
+		return -1, typedNone, false
+	}
+	phys := b.cSchema.IndexOf(name)
+	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeBytes {
+		return -1, typedNone, false
+	}
+	k := b.colTypedKind(phys)
+	if !isTemporalTypedKind(k) && k != typedUUID {
+		return -1, typedNone, false
+	}
+	return phys, k, true
+}
+
+func (b *durableWhereBuilder) bindTypedCol(phys int, kind durableColKind) (uint8, bool) {
+	for i, p := range b.exprPhys {
+		k := dColDefault
+		if i < len(b.exprKinds) {
+			k = b.exprKinds[i]
+		}
+		if p == phys && k == kind {
+			return uint8(i), true
+		}
+	}
+	if len(b.exprPhys) >= exprjit.MaxCols {
+		return 0, false
+	}
+	idx := len(b.exprPhys)
+	if kind != dColDefault && len(b.exprKinds) < idx {
+		for len(b.exprKinds) < idx {
+			b.exprKinds = append(b.exprKinds, dColDefault)
+		}
+	}
+	b.exprPhys = append(b.exprPhys, phys)
+	if kind != dColDefault || len(b.exprKinds) > 0 {
+		b.exprKinds = append(b.exprKinds, kind)
+	}
+	if !slices.Contains(b.scanCols, phys) {
+		b.scanCols = append(b.scanCols, phys)
+	}
+	return uint8(idx), true
+}
+
+func temporalTruncUnit(field string) (int64, bool) {
+	switch {
+	case sqldatetime.EqualFoldASCII(field, "second"):
+		return 1_000_000, true
+	case sqldatetime.EqualFoldASCII(field, "minute"):
+		return 60_000_000, true
+	case sqldatetime.EqualFoldASCII(field, "hour"):
+		return 3_600_000_000, true
+	case sqldatetime.EqualFoldASCII(field, "day"):
+		return 86_400_000_000, true
+	default:
+		return 0, false
+	}
+}
+
+func floorMulSigned(x, unit int64) (int64, bool) {
+	if unit <= 0 {
+		return 0, false
+	}
+	rem := x % unit
+	if rem < 0 {
+		if x < math.MinInt64+unit+rem {
+			return 0, false
+		}
+		return x - rem - unit, true
+	}
+	return x - rem, true
+}
+
+func groupDateTruncUnit(field string) (unit int64, isWeek bool, ok bool) {
+	switch {
+	case sqldatetime.EqualFoldASCII(field, "microseconds"), sqldatetime.EqualFoldASCII(field, "microsecond"):
+		return 1, false, true
+	case sqldatetime.EqualFoldASCII(field, "milliseconds"), sqldatetime.EqualFoldASCII(field, "millisecond"):
+		return 1_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "second"), sqldatetime.EqualFoldASCII(field, "seconds"):
+		return 1_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "minute"), sqldatetime.EqualFoldASCII(field, "minutes"):
+		return 60_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "hour"), sqldatetime.EqualFoldASCII(field, "hours"):
+		return 3_600_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "day"), sqldatetime.EqualFoldASCII(field, "days"):
+		return 86_400_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "week"), sqldatetime.EqualFoldASCII(field, "weeks"):
+		return 7 * 86_400_000_000, true, true
+	default:
+		return 0, false, false
+	}
+}
+
+func floorTruncMicros(ts, unit int64, isWeek bool) (int64, bool) {
+	if unit <= 0 {
+		return 0, false
+	}
+	if unit == 1 {
+		return ts, true
+	}
+	const weekOffset = 3 * 86_400_000_000 // shifts Monday 1969-12-29 00:00:00Z to 0
+	if isWeek {
+		if ts > math.MaxInt64-weekOffset {
+			return 0, false
+		}
+		floored, ok := floorMulSigned(ts+weekOffset, unit)
+		if !ok || floored < math.MinInt64+weekOffset {
+			return 0, false
+		}
+		return floored - weekOffset, true
+	}
+	return floorMulSigned(ts, unit)
+}
+
+func (b *durableWhereBuilder) temporalColNode(phys int) (int32, bool) {
+	slot, ok := b.bindTypedCol(phys, dColTemporal)
+	if !ok {
+		return -1, false
+	}
+	return b.push(exprjit.ColRef(slot))
+}
+
+func (b *durableWhereBuilder) uuidColNodes(phys int) (hi, lo int32, ok bool) {
+	sHi, ok1 := b.bindTypedCol(phys, dColUUIDHi)
+	sLo, ok2 := b.bindTypedCol(phys, dColUUIDLo)
+	if !ok1 || !ok2 {
+		return -1, -1, false
+	}
+	hi, ok1 = b.push(exprjit.ColRef(sHi))
+	lo, ok2 = b.push(exprjit.ColRef(sLo))
+	return hi, lo, ok1 && ok2
+}
+
+func (b *durableWhereBuilder) bindTemporalParam(argIdx int, kind typedColumnKind) (int32, bool) {
+	for _, tb := range b.temporalBinds {
+		if tb.argIdx == argIdx && tb.kind == kind {
+			return b.push(exprjit.ParamI64(int(tb.slot)))
+		}
+	}
+	if b.nParam >= exprjit.MaxParams {
+		return -1, false
+	}
+	sl := b.nParam
+	b.nParam++
+	b.temporalBinds = append(b.temporalBinds, durableTemporalBind{argIdx: argIdx, slot: sl, kind: kind})
+	return b.push(exprjit.ParamI64(int(sl)))
+}
+
+func computedAllTemporalFoldable(a *computedArgs) bool {
+	if a == nil || len(a.operands) == 0 {
+		return false
+	}
+	for i := range a.operands {
+		o := &a.operands[i]
+		kind := typedTimestampTZ
+		isDate := false
+		switch o.Type {
+		case sqlast.SQLTypeDate:
+			kind = typedDate
+			isDate = true
+		case sqlast.SQLTypeTimestamp:
+			kind = typedTimestamp
+		case sqlast.SQLTypeTimestampTZ, sqlast.SQLTypeUnknown:
+		default:
+			return false
+		}
+		if _, ok := tryFoldNowExpr(o.Expr, isDate); ok {
+			continue
+		}
+		if _, ok := tryFoldLitTemporalExpr(o.Expr, kind); ok {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (b *durableWhereBuilder) bindComputedTemporal(compIdx int, kind typedColumnKind) (int32, bool) {
+	if b.s.computed == nil || compIdx < 0 || compIdx >= len(b.s.computed.operands) {
+		return -1, false
+	}
+	expr := b.s.computed.operands[compIdx].Expr
+	if nb, ok := tryFoldNowExpr(expr, kind == typedDate); ok {
+		if b.nParam >= exprjit.MaxParams {
+			return -1, false
+		}
+		sl := b.nParam
+		b.nParam++
+		nb.slot = sl
+		b.nowBinds = append(b.nowBinds, nb)
+		return b.push(exprjit.ParamI64(int(sl)))
+	}
+	if v, ok := tryFoldLitTemporalExpr(expr, kind); ok {
+		return b.push(exprjit.ConstI64(v))
+	}
+	return -1, false
+}
+
+func (b *durableWhereBuilder) bindTemporalOperand(op *sqlast.Operand, kind typedColumnKind) (int32, bool) {
+	switch op.Kind {
+	case sqlast.OperandString:
+		v, ok := parseTemporalValue(kind, op.Text)
+		if !ok {
+			return -1, false
+		}
+		return b.push(exprjit.ConstI64(v))
+	case sqlast.OperandParam:
+		if b.s.computed != nil && op.Ordinal >= b.s.params {
+			return b.bindComputedTemporal(op.Ordinal-b.s.params, kind)
+		}
+		argIdx, ok := resolveDirectParamIdx(b.s, op.Ordinal)
+		if !ok {
+			return -1, false
+		}
+		return b.bindTemporalParam(argIdx, kind)
+	default:
+		return -1, false
+	}
+}
+
+func (b *durableWhereBuilder) bindUUIDParam(argIdx int) (hi, lo int32, ok bool) {
+	for _, ub := range b.uuidBinds {
+		if ub.argIdx == argIdx {
+			hi, ok1 := b.push(exprjit.ParamI64(int(ub.slotHi)))
+			lo, ok2 := b.push(exprjit.ParamI64(int(ub.slotLo)))
+			return hi, lo, ok1 && ok2
+		}
+	}
+	if b.nParam+2 > exprjit.MaxParams {
+		return -1, -1, false
+	}
+	sHi := b.nParam
+	sLo := b.nParam + 1
+	b.nParam += 2
+	b.uuidBinds = append(b.uuidBinds, durableUUIDBind{argIdx: argIdx, slotHi: sHi, slotLo: sLo})
+	hi, ok1 := b.push(exprjit.ParamI64(int(sHi)))
+	lo, ok2 := b.push(exprjit.ParamI64(int(sLo)))
+	return hi, lo, ok1 && ok2
+}
+
+func (b *durableWhereBuilder) bindUUIDOperand(op *sqlast.Operand) (hi, lo int32, ok bool) {
+	switch op.Kind {
+	case sqlast.OperandString:
+		h, l, okP := parseUUIDAnyBiased(op.Text)
+		if !okP {
+			return -1, -1, false
+		}
+		hi, ok1 := b.push(exprjit.ConstI64(h))
+		lo, ok2 := b.push(exprjit.ConstI64(l))
+		return hi, lo, ok1 && ok2
+	case sqlast.OperandParam:
+		argIdx, okP := resolveDirectParamIdx(b.s, op.Ordinal)
+		if !okP {
+			return -1, -1, false
+		}
+		return b.bindUUIDParam(argIdx)
+	default:
+		return -1, -1, false
+	}
+}
+
+func (b *durableWhereBuilder) emitDateTrunc(colNode int32, unit int64) (int32, bool) {
+	if unit <= 0 {
+		return -1, false
+	}
+	if unit > b.maxTruncUnit {
+		b.maxTruncUnit = unit
+	}
+	rem, ok := b.push(exprjit.Node{Op: exprjit.OpModConst, A: colNode, B: -1, C: -1, Imm: unit})
+	if !ok {
+		return -1, false
+	}
+	trunc0, ok := b.push(exprjit.Binary(exprjit.OpSub, colNode, rem))
+	if !ok {
+		return -1, false
+	}
+	zero, ok := b.push(exprjit.ConstI64(0))
+	if !ok {
+		return -1, false
+	}
+	unitNode, ok := b.push(exprjit.ConstI64(unit))
+	if !ok {
+		return -1, false
+	}
+	isNeg, ok := b.push(exprjit.Binary(exprjit.OpLt, rem, zero))
+	if !ok {
+		return -1, false
+	}
+	adj, ok := b.push(exprjit.Ternary(exprjit.OpSelect, isNeg, unitNode, zero))
+	if !ok {
+		return -1, false
+	}
+	return b.push(exprjit.Binary(exprjit.OpSub, trunc0, adj))
+}
+
+func parseIntervalScalar(se *sqlast.ScalarExpr) (months, days int, dur time.Duration, ok bool) {
+	var raw string
+	switch {
+	case se == nil:
+		return 0, 0, 0, false
+	case se.Kind == sqlast.ScalarCast && se.CastHint == sqlast.ScalarCastHintInterval &&
+		se.Left != nil && se.Left.Kind == sqlast.ScalarLiteral && se.Left.Value.Kind == sqlast.OperandString:
+		raw = se.Left.Value.Text
+	case se.Kind == sqlast.ScalarLiteral && se.Value.Kind == sqlast.OperandString && se.Value.Type == sqlast.SQLTypeInterval:
+		raw = se.Value.Text
+	default:
+		return 0, 0, 0, false
+	}
+	iv, err := pginput.ParseInterval(raw)
+	if err != nil || iv.Micros > math.MaxInt64/1000 || iv.Micros < math.MinInt64/1000 {
+		return 0, 0, 0, false
+	}
+	d := time.Duration(iv.Micros) * time.Microsecond
+	if iv.Months == math.MinInt32 || iv.Days == math.MinInt32 || d == math.MinInt64 {
+		return 0, 0, 0, false
+	}
+	return int(iv.Months), int(iv.Days), d, true
+}
+
+func addNowInterval(nb *durableNowBind, months, days int, dur time.Duration, subtract bool) bool {
+	if nb.postTruncUnit != 0 {
+		return false
+	}
+	if subtract {
+		months, days, dur = -months, -days, -dur
+	}
+	if nb.isDate && dur != 0 {
+		return false
+	}
+	m64 := int64(nb.months) + int64(months)
+	d64 := int64(nb.days) + int64(days)
+	if m64 > math.MaxInt32 || m64 < math.MinInt32 || d64 > math.MaxInt32 || d64 < math.MinInt32 {
+		return false
+	}
+	if (dur > 0 && nb.dur > math.MaxInt64-dur) || (dur < 0 && nb.dur < math.MinInt64-dur) {
+		return false
+	}
+	nb.months, nb.days, nb.dur = int(m64), int(d64), nb.dur+dur
+	return true
+}
+
+func tryFoldNowExpr(se *sqlast.ScalarExpr, isDate bool) (durableNowBind, bool) {
+	if se == nil {
+		return durableNowBind{}, false
+	}
+	switch se.Kind {
+	case sqlast.ScalarFunc:
+		if se.Value.Kind != sqlast.OperandString {
+			return durableNowBind{}, false
+		}
+		fn := se.Value.Text
+		if len(se.Whens) == 0 {
+			switch fn {
+			case "now", "transaction_timestamp", "current_timestamp", "localtimestamp":
+				return durableNowBind{isDate: isDate}, !isDate
+			case "current_date":
+				return durableNowBind{isDate: isDate}, isDate
+			}
+			return durableNowBind{}, false
+		}
+		if fn == "date_trunc" && len(se.Whens) == 2 && se.Whens[0].Result != nil &&
+			se.Whens[0].Result.Kind == sqlast.ScalarLiteral && se.Whens[0].Result.Value.Kind == sqlast.OperandString {
+			if isDate {
+				return durableNowBind{}, false
+			}
+			unit, okU := temporalTruncUnit(se.Whens[0].Result.Value.Text)
+			if !okU {
+				return durableNowBind{}, false
+			}
+			nb, okN := tryFoldNowExpr(se.Whens[1].Result, false)
+			if !okN {
+				return durableNowBind{}, false
+			}
+			if nb.months == 0 && nb.days == 0 && nb.dur == 0 && nb.preTruncUnit == 0 {
+				nb.preTruncUnit = unit
+			} else if nb.postTruncUnit == 0 {
+				nb.postTruncUnit = unit
+			} else {
+				return durableNowBind{}, false
+			}
+			return nb, true
+		}
+		return durableNowBind{}, false
+	case sqlast.ScalarBinary:
+		if se.Op != sqlast.ScalarAdd && se.Op != sqlast.ScalarSubtract {
+			return durableNowBind{}, false
+		}
+		sub := se.Op == sqlast.ScalarSubtract
+		if m, d, dur, okI := parseIntervalScalar(se.Right); okI {
+			nb, okN := tryFoldNowExpr(se.Left, isDate)
+			if !okN || !addNowInterval(&nb, m, d, dur, sub) {
+				return durableNowBind{}, false
+			}
+			return nb, true
+		}
+		if !sub {
+			if m, d, dur, okI := parseIntervalScalar(se.Left); okI {
+				nb, okN := tryFoldNowExpr(se.Right, isDate)
+				if !okN || !addNowInterval(&nb, m, d, dur, false) {
+					return durableNowBind{}, false
+				}
+				return nb, true
+			}
+		}
+	}
+	return durableNowBind{}, false
+}
+
+func extractTemporalLitText(se *sqlast.ScalarExpr) (string, typedColumnKind, bool) {
+	if se == nil {
+		return "", typedNone, false
+	}
+	if se.Kind == sqlast.ScalarLiteral && se.Value.Kind == sqlast.OperandString {
+		switch se.Value.Type {
+		case sqlast.SQLTypeDate:
+			return se.Value.Text, typedDate, true
+		case sqlast.SQLTypeTimestamp:
+			return se.Value.Text, typedTimestamp, true
+		case sqlast.SQLTypeTimestampTZ:
+			return se.Value.Text, typedTimestampTZ, true
+		default:
+			return se.Value.Text, typedNone, true
+		}
+	}
+	if se.Kind == sqlast.ScalarCast && se.Left != nil && se.Left.Kind == sqlast.ScalarLiteral && se.Left.Value.Kind == sqlast.OperandString {
+		switch se.CastHint {
+		case sqlast.ScalarCastHintTimestamp:
+			return se.Left.Value.Text, typedTimestamp, true
+		case sqlast.ScalarCastHintTimestamptz:
+			return se.Left.Value.Text, typedTimestampTZ, true
+		case sqlast.ScalarCastHintOther:
+			if se.Left.Value.Type == sqlast.SQLTypeDate {
+				return se.Left.Value.Text, typedDate, true
+			}
+		}
+	}
+	return "", typedNone, false
+}
+
+func tryFoldLitTemporalExpr(se *sqlast.ScalarExpr, targetKind typedColumnKind) (int64, bool) {
+	if se == nil {
+		return 0, false
+	}
+	if raw, litKind, ok := extractTemporalLitText(se); ok {
+		if litKind != typedNone && litKind != targetKind {
+			return 0, false
+		}
+		return parseTemporalValue(targetKind, raw)
+	}
+	if se.Kind == sqlast.ScalarFunc && se.Value.Kind == sqlast.OperandString &&
+		se.Value.Text == "date_trunc" && len(se.Whens) == 2 && targetKind != typedDate &&
+		se.Whens[0].Result != nil && se.Whens[0].Result.Kind == sqlast.ScalarLiteral &&
+		se.Whens[0].Result.Value.Kind == sqlast.OperandString {
+		unit, okU := temporalTruncUnit(se.Whens[0].Result.Value.Text)
+		if !okU {
+			return 0, false
+		}
+		v, okV := tryFoldLitTemporalExpr(se.Whens[1].Result, targetKind)
+		if !okV {
+			return 0, false
+		}
+		return floorMulSigned(v, unit)
+	}
+	if se.Kind == sqlast.ScalarBinary && (se.Op == sqlast.ScalarAdd || se.Op == sqlast.ScalarSubtract) {
+		sub := se.Op == sqlast.ScalarSubtract
+		var base *sqlast.ScalarExpr
+		var m, d int
+		var dur time.Duration
+		var okI bool
+		if m, d, dur, okI = parseIntervalScalar(se.Right); okI {
+			base = se.Left
+		} else if !sub {
+			if m, d, dur, okI = parseIntervalScalar(se.Left); okI {
+				base = se.Right
+			}
+		}
+		if !okI {
+			return 0, false
+		}
+		v, okV := tryFoldLitTemporalExpr(base, targetKind)
+		if !okV {
+			return 0, false
+		}
+		if sub {
+			m, d, dur = -m, -d, -dur
+		}
+		if targetKind == typedDate {
+			if dur != 0 {
+				return 0, false
+			}
+			ts := time.Unix(v*86400, 0).UTC()
+			res := sqldatetime.AddPGInterval(ts, 0, m, d, 0)
+			return res.Unix() / 86400, true
+		}
+		ts := time.UnixMicro(v).UTC()
+		res := sqldatetime.AddPGInterval(ts, 0, m, d, dur)
+		return timeToUnixMicroChecked(res)
+	}
+	return 0, false
+}
+
+func (b *durableWhereBuilder) lowerTemporalScalar(se *sqlast.ScalarExpr, targetKind typedColumnKind) (int32, bool) {
+	if se == nil {
+		return -1, false
+	}
+	if se.Kind == sqlast.ScalarPath {
+		phys, k, ok := b.typedColPhys(se.Path)
+		if !ok || !isTemporalTypedKind(k) || (targetKind != typedNone && k != targetKind) {
+			return -1, false
+		}
+		return b.temporalColNode(phys)
+	}
+	if se.Kind == sqlast.ScalarFunc && se.Value.Kind == sqlast.OperandString &&
+		se.Value.Text == "date_trunc" && len(se.Whens) == 2 &&
+		se.Whens[1].Result != nil && se.Whens[1].Result.Kind == sqlast.ScalarPath {
+		if se.Whens[0].Result == nil || se.Whens[0].Result.Kind != sqlast.ScalarLiteral || se.Whens[0].Result.Value.Kind != sqlast.OperandString {
+			return -1, false
+		}
+		phys, k, ok := b.typedColPhys(se.Whens[1].Result.Path)
+		if !ok || (k != typedTimestamp && k != typedTimestampTZ) || (targetKind != typedNone && k != targetKind) {
+			return -1, false
+		}
+		unit, okU := temporalTruncUnit(se.Whens[0].Result.Value.Text)
+		if !okU {
+			return -1, false
+		}
+		colNode, okC := b.temporalColNode(phys)
+		if !okC {
+			return -1, false
+		}
+		return b.emitDateTrunc(colNode, unit)
+	}
+	if targetKind == typedNone {
+		return -1, false
+	}
+	if nb, ok := tryFoldNowExpr(se, targetKind == typedDate); ok {
+		if b.nParam >= exprjit.MaxParams {
+			return -1, false
+		}
+		sl := b.nParam
+		b.nParam++
+		nb.slot = sl
+		b.nowBinds = append(b.nowBinds, nb)
+		return b.push(exprjit.ParamI64(int(sl)))
+	}
+	if v, ok := tryFoldLitTemporalExpr(se, targetKind); ok {
+		return b.push(exprjit.ConstI64(v))
+	}
+	if se.Kind == sqlast.ScalarLiteral && se.Value.Kind == sqlast.OperandParam {
+		return b.bindTemporalOperand(&se.Value, targetKind)
+	}
+	return -1, false
+}
+
+func inferTemporalKindFromScalar(b *durableWhereBuilder, se *sqlast.ScalarExpr) typedColumnKind {
+	if se == nil {
+		return typedNone
+	}
+	if se.Kind == sqlast.ScalarPath {
+		if _, k, ok := b.typedColPhys(se.Path); ok && isTemporalTypedKind(k) {
+			return k
+		}
+	}
+	if se.Kind == sqlast.ScalarFunc && se.Value.Kind == sqlast.OperandString &&
+		se.Value.Text == "date_trunc" && len(se.Whens) == 2 &&
+		se.Whens[1].Result != nil && se.Whens[1].Result.Kind == sqlast.ScalarPath {
+		if _, k, ok := b.typedColPhys(se.Whens[1].Result.Path); ok && (k == typedTimestamp || k == typedTimestampTZ) {
+			return k
+		}
+	}
+	return typedNone
+}
+
+func (b *durableWhereBuilder) lowerTemporalCompare(ex *sqlast.Expr, phys int, kind typedColumnKind) (int32, bool) {
+	op, okOp := exprCompareOp(ex.Op)
+	if !okOp {
+		return -1, false
+	}
+	lhs, ok := b.temporalColNode(phys)
+	if !ok {
+		return -1, false
+	}
+	var rhs int32
+	if ex.RightPath != nil {
+		rPhys, rKind, rOK := b.typedColPhys(ex.RightPath)
+		if !rOK || rKind != kind {
+			return -1, false
+		}
+		if rhs, ok = b.temporalColNode(rPhys); !ok {
+			return -1, false
+		}
+	} else if rhs, ok = b.bindTemporalOperand(&ex.Value, kind); !ok {
+		return -1, false
+	}
+	idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func (b *durableWhereBuilder) lowerTemporalBetween(ex *sqlast.Expr, phys int, kind typedColumnKind) (int32, bool) {
+	if len(ex.List) != 2 || ex.RightPath != nil {
+		return -1, false
+	}
+	lhs, ok := b.temporalColNode(phys)
+	if !ok {
+		return -1, false
+	}
+	lo, ok1 := b.bindTemporalOperand(&ex.List[0], kind)
+	hi, ok2 := b.bindTemporalOperand(&ex.List[1], kind)
+	if !ok1 || !ok2 {
+		return -1, false
+	}
+	idx, ok := b.push(exprjit.Ternary(exprjit.OpBetween, lhs, lo, hi))
+	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func (b *durableWhereBuilder) lowerTemporalIn(phys int, kind typedColumnKind, list []sqlast.Operand, negated bool) (int32, bool) {
+	vals := make([]int64, 0, len(list))
+	for i := range list {
+		if list[i].Kind != sqlast.OperandString {
+			return -1, false
+		}
+		v, ok := parseTemporalValue(kind, list[i].Text)
+		if !ok {
+			return -1, false
+		}
+		vals = append(vals, v)
+	}
+	lhs, ok := b.temporalColNode(phys)
+	if !ok {
+		return -1, false
+	}
+	return b.lowerInt64ValsIn(lhs, vals, negated)
+}
+
+func (b *durableWhereBuilder) lowerTemporalIsNull(phys int, negated bool) (int32, bool) {
+	lhs, ok := b.temporalColNode(phys)
+	if !ok {
+		return -1, false
+	}
+	op := exprjit.OpIsNull
+	if negated {
+		op = exprjit.OpIsNotNull
+	}
+	return b.push(exprjit.Unary(op, lhs))
+}
+
+func (b *durableWhereBuilder) lowerTemporalArrayQuantParam(ex *sqlast.Expr, phys int, kind typedColumnKind) (int32, bool) {
+	if !b.allowInSets || len(b.probeSets) >= exprjit.MaxProbeTables {
+		return -1, false
+	}
+	if ex.ScalarLeft != nil || ex.ScalarRight == nil ||
+		ex.ScalarRight.Kind != sqlast.ScalarLiteral || ex.ScalarRight.Value.Kind != sqlast.OperandParam {
+		return -1, false
+	}
+	negated := false
+	switch {
+	case ex.Op == sqlast.OpEq && !ex.Insensitive:
+	case ex.Op == sqlast.OpNe && ex.Insensitive:
+		negated = true
+	default:
+		return -1, false
+	}
+	argIdx, ok := resolveDirectParamIdx(b.s, ex.ScalarRight.Value.Ordinal)
+	if !ok {
+		return -1, false
+	}
+	lhs, ok := b.temporalColNode(phys)
+	if !ok {
+		return -1, false
+	}
+	slot := uint8(len(b.probeSets))
+	b.probeSets = append(b.probeSets, durableProbeSet{
+		slot:       slot,
+		argIdx:     argIdx,
+		colPos:     -1,
+		isTemporal: true,
+		tempKind:   kind,
+	})
+	idx, ok := b.push(exprjit.Node{Op: exprjit.OpHashProbeSlotExists, A: lhs, B: -1, C: -1, Imm: int64(slot)})
+	return b.negateIf(idx, ok, negated)
+}
+
+func (b *durableWhereBuilder) emitUUIDCmp(op sqlast.CmpOp, aHi, aLo, bHi, bLo int32) (int32, bool) {
+	switch op {
+	case sqlast.OpEq:
+		hEq, ok1 := b.push(exprjit.Binary(exprjit.OpEq, aHi, bHi))
+		lEq, ok2 := b.push(exprjit.Binary(exprjit.OpEq, aLo, bLo))
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		return b.push(exprjit.Binary(exprjit.OpAnd, hEq, lEq))
+	case sqlast.OpNe:
+		hNe, ok1 := b.push(exprjit.Binary(exprjit.OpNe, aHi, bHi))
+		lNe, ok2 := b.push(exprjit.Binary(exprjit.OpNe, aLo, bLo))
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		return b.push(exprjit.Binary(exprjit.OpOr, hNe, lNe))
+	case sqlast.OpLt, sqlast.OpLe, sqlast.OpGt, sqlast.OpGe:
+		hiOp, loOp := exprjit.OpLt, exprjit.OpLt
+		switch op {
+		case sqlast.OpLe:
+			hiOp, loOp = exprjit.OpLt, exprjit.OpLe
+		case sqlast.OpGt:
+			hiOp, loOp = exprjit.OpGt, exprjit.OpGt
+		case sqlast.OpGe:
+			hiOp, loOp = exprjit.OpGt, exprjit.OpGe
+		}
+		hStrict, ok1 := b.push(exprjit.Binary(hiOp, aHi, bHi))
+		hEq, ok2 := b.push(exprjit.Binary(exprjit.OpEq, aHi, bHi))
+		lCmp, ok3 := b.push(exprjit.Binary(loOp, aLo, bLo))
+		if !ok1 || !ok2 || !ok3 {
+			return -1, false
+		}
+		tie, ok4 := b.push(exprjit.Binary(exprjit.OpAnd, hEq, lCmp))
+		if !ok4 {
+			return -1, false
+		}
+		return b.push(exprjit.Binary(exprjit.OpOr, hStrict, tie))
+	default:
+		return -1, false
+	}
+}
+
+func (b *durableWhereBuilder) lowerUUIDCompare(ex *sqlast.Expr, phys int) (int32, bool) {
+	aHi, aLo, ok := b.uuidColNodes(phys)
+	if !ok {
+		return -1, false
+	}
+	var bHi, bLo int32
+	if ex.RightPath != nil {
+		rPhys, rKind, rOK := b.typedColPhys(ex.RightPath)
+		if !rOK || rKind != typedUUID {
+			return -1, false
+		}
+		if bHi, bLo, ok = b.uuidColNodes(rPhys); !ok {
+			return -1, false
+		}
+	} else if bHi, bLo, ok = b.bindUUIDOperand(&ex.Value); !ok {
+		return -1, false
+	}
+	idx, ok := b.emitUUIDCmp(ex.Op, aHi, aLo, bHi, bLo)
+	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func (b *durableWhereBuilder) lowerUUIDBetween(ex *sqlast.Expr, phys int) (int32, bool) {
+	if len(ex.List) != 2 || ex.RightPath != nil {
+		return -1, false
+	}
+	aHi, aLo, ok := b.uuidColNodes(phys)
+	if !ok {
+		return -1, false
+	}
+	loHi, loLo, ok1 := b.bindUUIDOperand(&ex.List[0])
+	hiHi, hiLo, ok2 := b.bindUUIDOperand(&ex.List[1])
+	if !ok1 || !ok2 {
+		return -1, false
+	}
+	ge, ok1 := b.emitUUIDCmp(sqlast.OpGe, aHi, aLo, loHi, loLo)
+	le, ok2 := b.emitUUIDCmp(sqlast.OpLe, aHi, aLo, hiHi, hiLo)
+	if !ok1 || !ok2 {
+		return -1, false
+	}
+	idx, ok := b.push(exprjit.Binary(exprjit.OpAnd, ge, le))
+	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func (b *durableWhereBuilder) lowerUUIDIn(phys int, list []sqlast.Operand, negated bool) (int32, bool) {
+	if len(list) > 8 {
+		// Keep exact (hi, lo) comparisons only; never risk hash-collision false positives.
+		return -1, false
+	}
+	type uPair struct{ hi, lo int64 }
+	pairs := make([]uPair, 0, len(list))
+	for i := range list {
+		if list[i].Kind != sqlast.OperandString {
+			return -1, false
+		}
+		hi, lo, ok := parseUUIDAnyBiased(list[i].Text)
+		if !ok {
+			return -1, false
+		}
+		p := uPair{hi, lo}
+		if !slices.Contains(pairs, p) {
+			pairs = append(pairs, p)
+		}
+	}
+	aHi, aLo, ok := b.uuidColNodes(phys)
+	if !ok {
+		return -1, false
+	}
+	acc := int32(-1)
+	for _, p := range pairs {
+		pHi, ok1 := b.push(exprjit.ConstI64(p.hi))
+		pLo, ok2 := b.push(exprjit.ConstI64(p.lo))
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		eq, okE := b.emitUUIDCmp(sqlast.OpEq, aHi, aLo, pHi, pLo)
+		if !okE {
+			return -1, false
+		}
+		if acc < 0 {
+			acc = eq
+		} else if acc, ok = b.push(exprjit.Binary(exprjit.OpOr, acc, eq)); !ok {
+			return -1, false
+		}
+	}
+	return b.negateIf(acc, acc >= 0, negated)
+}
+
+func (b *durableWhereBuilder) lowerUUIDIsNull(phys int, negated bool) (int32, bool) {
+	sHi, ok := b.bindTypedCol(phys, dColUUIDHi)
+	if !ok {
+		return -1, false
+	}
+	colNode, ok := b.push(exprjit.ColRef(sHi))
+	if !ok {
+		return -1, false
+	}
+	op := exprjit.OpIsNull
+	if negated {
+		op = exprjit.OpIsNotNull
+	}
+	return b.push(exprjit.Unary(op, colNode))
+}
+
+func (b *durableWhereBuilder) lowerUUIDScalarVal(se *sqlast.ScalarExpr) (hi, lo int32, ok bool) {
+	if se == nil {
+		return -1, -1, false
+	}
+	switch {
+	case se.Kind == sqlast.ScalarPath:
+		phys, k, okP := b.typedColPhys(se.Path)
+		if !okP || k != typedUUID {
+			return -1, -1, false
+		}
+		return b.uuidColNodes(phys)
+	case se.Kind == sqlast.ScalarLiteral:
+		return b.bindUUIDOperand(&se.Value)
+	case se.Kind == sqlast.ScalarCast && se.Left != nil && se.Left.Kind == sqlast.ScalarLiteral &&
+		se.Left.Value.Kind == sqlast.OperandString && se.Left.Value.Type == sqlast.SQLTypeUUID:
+		return b.bindUUIDOperand(&se.Left.Value)
+	default:
+		return -1, -1, false
+	}
+}
+
+func (b *durableWhereBuilder) lowerTemporalOrUUIDScalarCompare(ex *sqlast.Expr) (int32, bool) {
+	left := ex.ScalarLeft
+	right := ex.ScalarRight
+	if left == nil && ex.Path != nil {
+		left = &sqlast.ScalarExpr{Kind: sqlast.ScalarPath, Path: ex.Path}
+	}
+	if right == nil && ex.RightPath != nil {
+		right = &sqlast.ScalarExpr{Kind: sqlast.ScalarPath, Path: ex.RightPath}
+	} else if right == nil {
+		right = &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: ex.Value}
+	}
+	if left == nil || right == nil {
+		return -1, false
+	}
+	if tKind := inferTemporalKindFromScalar(b, left); tKind != typedNone {
+		op, okOp := exprCompareOp(ex.Op)
+		if !okOp {
+			return -1, false
+		}
+		lhs, ok1 := b.lowerTemporalScalar(left, tKind)
+		rhs, ok2 := b.lowerTemporalScalar(right, tKind)
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+		return b.negateIf(idx, ok, ex.Negated)
+	}
+	if tKind := inferTemporalKindFromScalar(b, right); tKind != typedNone {
+		op, okOp := exprCompareOp(ex.Op)
+		if !okOp {
+			return -1, false
+		}
+		lhs, ok1 := b.lowerTemporalScalar(left, tKind)
+		rhs, ok2 := b.lowerTemporalScalar(right, tKind)
+		if !ok1 || !ok2 {
+			return -1, false
+		}
+		idx, ok := b.push(exprjit.Binary(op, lhs, rhs))
+		return b.negateIf(idx, ok, ex.Negated)
+	}
+	if left.Kind == sqlast.ScalarPath {
+		if _, k, ok := b.typedColPhys(left.Path); ok && k == typedUUID {
+			aHi, aLo, ok1 := b.lowerUUIDScalarVal(left)
+			bHi, bLo, ok2 := b.lowerUUIDScalarVal(right)
+			if !ok1 || !ok2 {
+				return -1, false
+			}
+			idx, okC := b.emitUUIDCmp(ex.Op, aHi, aLo, bHi, bLo)
+			return b.negateIf(idx, okC, ex.Negated)
+		}
+	}
+	if right.Kind == sqlast.ScalarPath {
+		if _, k, ok := b.typedColPhys(right.Path); ok && k == typedUUID {
+			aHi, aLo, ok1 := b.lowerUUIDScalarVal(left)
+			bHi, bLo, ok2 := b.lowerUUIDScalarVal(right)
+			if !ok1 || !ok2 {
+				return -1, false
+			}
+			idx, okC := b.emitUUIDCmp(ex.Op, aHi, aLo, bHi, bLo)
+			return b.negateIf(idx, okC, ex.Negated)
+		}
+	}
+	return -1, false
 }
 
 func (b *durableWhereBuilder) bytesColPhys(path *sqlast.PathExpr) (int, bool) {
@@ -190,7 +1170,115 @@ func (b *durableWhereBuilder) bytesColPhys(path *sqlast.PathExpr) (int, bool) {
 	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeBytes {
 		return -1, false
 	}
+	if !isPlainBytewiseTextKind(b.colTypedKind(phys)) {
+		return -1, false
+	}
 	return phys, true
+}
+
+func (b *durableWhereBuilder) lowerInt64VsDecimalLit(lhs int32, op exprjit.Op, raw string, negated bool) (int32, bool) {
+	v, isExactInt, ok := parseDecimalLitFloorCeil(raw)
+	if !ok {
+		return -1, false
+	}
+	if isExactInt {
+		rhs, okR := b.push(exprjit.ConstI64(v))
+		if !okR {
+			return -1, false
+		}
+		idx, okE := b.push(exprjit.Binary(op, lhs, rhs))
+		return b.negateIf(idx, okE, negated)
+	}
+	var target int64
+	var iOp exprjit.Op
+	switch op {
+	case exprjit.OpLt, exprjit.OpLe:
+		target, iOp = v, exprjit.OpLe
+	case exprjit.OpGt, exprjit.OpGe:
+		if v == math.MaxInt64 {
+			return -1, false
+		}
+		target, iOp = v+1, exprjit.OpGe
+	default:
+		return -1, false
+	}
+	rhs, okR := b.push(exprjit.ConstI64(target))
+	if !okR {
+		return -1, false
+	}
+	idx, okE := b.push(exprjit.Binary(iOp, lhs, rhs))
+	return b.negateIf(idx, okE, negated)
+}
+
+func parseDecimalLitFloorCeil(raw string) (floorVal int64, isExactInt bool, ok bool) {
+	s := raw
+	if len(s) == 0 {
+		return 0, false, false
+	}
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if s[0] == '+' {
+		s = s[1:]
+	}
+	if len(s) == 0 {
+		return 0, false, false
+	}
+	dot := strings.IndexByte(s, '.')
+	intPart := s
+	fracPart := ""
+	if dot >= 0 {
+		intPart = s[:dot]
+		fracPart = s[dot+1:]
+	}
+	if len(intPart) == 0 && len(fracPart) == 0 {
+		return 0, false, false
+	}
+	for i := range len(intPart) {
+		if intPart[i] < '0' || intPart[i] > '9' {
+			return 0, false, false
+		}
+	}
+	hasNonZeroFrac := false
+	for i := range len(fracPart) {
+		c := fracPart[i]
+		if c < '0' || c > '9' {
+			return 0, false, false
+		}
+		if c != '0' {
+			hasNonZeroFrac = true
+		}
+	}
+	var mag int64
+	if len(intPart) > 0 {
+		u, err := strconv.ParseUint(intPart, 10, 64)
+		if err != nil {
+			return 0, false, false
+		}
+		if neg {
+			if hasNonZeroFrac {
+				if u >= 1<<63 {
+					return 0, false, false
+				}
+				return -int64(u) - 1, false, true
+			}
+			if u > 1<<63 {
+				return 0, false, false
+			}
+			return -int64(u), true, true
+		}
+		if u > math.MaxInt64 {
+			return 0, false, false
+		}
+		mag = int64(u)
+	} else if neg && hasNonZeroFrac {
+		return -1, false, true
+	}
+	if !hasNonZeroFrac {
+		return mag, true, true
+	}
+	return mag, false, true
 }
 
 func (b *durableWhereBuilder) bindStrCol(phys int) (uint8, bool) {
@@ -438,6 +1526,13 @@ func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
 	if ex.RightPath != nil || ex.ScalarRight != nil {
 		return -1, false
 	}
+	if ex.ScalarLeft == nil {
+		if phys, key, ok := b.jsonbExtractKey(ex.Path, false); ok {
+			return b.lowerJSONBTextLike(ex, phys, key)
+		}
+	} else if phys, key, ok := b.matchJSONBTextExtractScalar(ex.ScalarLeft); ok {
+		return b.lowerJSONBTextLike(ex, phys, key)
+	}
 	path := ex.Path
 	insensitive := ex.Insensitive
 	lowerOnly := false
@@ -514,11 +1609,34 @@ func bindDurableStrViews(
 	in *exprjit.EvalInput,
 	buf *[exprjit.MaxStrViewCols][]byte,
 ) bool {
+	return bindDurableStrViewsWithJSONB(cc, strCols, strTgts, nil, args, in, buf)
+}
+
+func bindDurableStrViewsWithJSONB(
+	cc *directColumnarCache,
+	strCols []int,
+	strTgts []durableStrTargetBind,
+	bounds []durableBoundNode,
+	args []any,
+	in *exprjit.EvalInput,
+	buf *[exprjit.MaxStrViewCols][]byte,
+) bool {
 	if len(strCols) == 0 {
 		return true
 	}
+	var asciiFlags [exprjit.MaxStrViewCols]bool
 	for i, pos := range strCols {
 		col := cc.cols[pos]
+		if views, arena, nulls, allASCII, isJSONB, okJ := bindJSONBStrViewCol(cc, pos, bounds, i); isJSONB {
+			if !okJ {
+				return false
+			}
+			in.StrViewCols[i] = views
+			in.StrViewArenas[i] = arena
+			in.StrViewNulls[i] = nulls
+			asciiFlags[i] = allASCII
+			continue
+		}
 		if !col.ensureStrViews(cc.rows) {
 			return false
 		}
@@ -527,11 +1645,12 @@ func bindDurableStrViews(
 		if col.hasNulls {
 			in.StrViewNulls[i] = col.nulls
 		}
+		asciiFlags[i] = col.allASCII
 	}
 	for _, tb := range strTgts {
 		if tb.ciColMask != 0 {
 			for c := range len(strCols) {
-				if tb.ciColMask&(uint8(1)<<uint(c)) != 0 && !cc.cols[strCols[c]].allASCII {
+				if tb.ciColMask&(uint8(1)<<uint(c)) != 0 && !asciiFlags[c] {
 					return false
 				}
 			}
@@ -619,21 +1738,14 @@ func (b *durableWhereBuilder) colNodeWithBoundKind(path *sqlast.PathExpr, allowB
 	if typ == columnbatch.TypeFloat64 {
 		b.recordFloatPhys(phys)
 	}
-	idx := slices.Index(b.exprPhys, phys)
-	if idx < 0 {
-		if len(b.exprPhys) >= exprjit.MaxCols {
-			return -1, -1, 0, false
-		}
-		idx = len(b.exprPhys)
-		b.exprPhys = append(b.exprPhys, phys)
-		if !slices.Contains(b.scanCols, phys) {
-			b.scanCols = append(b.scanCols, phys)
-		}
+	idx, ok := b.bindTypedCol(phys, dColDefault)
+	if !ok {
+		return -1, -1, 0, false
 	}
-	node := exprjit.ColRef(uint8(idx))
+	node := exprjit.ColRef(idx)
 	bk := dBoundColI64
 	if typ == columnbatch.TypeFloat64 {
-		node = exprjit.F64ColRef(uint8(idx))
+		node = exprjit.F64ColRef(idx)
 		bk = dBoundColF64
 	}
 	ni, ok := b.push(node)
@@ -795,6 +1907,9 @@ func (b *durableWhereBuilder) promoteToFloat(ev durableExprVal) (durableExprVal,
 		return ev, true
 	}
 	if ev.isConst {
+		if absU64(ev.constI) > 1<<53 {
+			return durableExprVal{}, false
+		}
 		f := float64(ev.constI)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return durableExprVal{}, false
@@ -806,6 +1921,7 @@ func (b *durableWhereBuilder) promoteToFloat(ev durableExprVal) (durableExprVal,
 		bi, ok := b.pushBound(durableBoundNode{kind: dBoundConstF64, constF: f})
 		return durableExprVal{node: ni, bound: bi, isFloat: true, isConst: true, constF: f}, ok
 	}
+	b.maxI64Prec = true
 	ni, ok := b.push(exprjit.Unary(exprjit.OpI64ToF64, ev.node))
 	if !ok {
 		return durableExprVal{}, false
@@ -906,8 +2022,10 @@ func (b *durableWhereBuilder) lowerScalarCase(se *sqlast.ScalarExpr, hintFloat b
 	hasSelVal := false
 	if se.Left != nil {
 		if se.Left.Kind == sqlast.ScalarPath {
-			if phys, isBytes := b.bytesColPhys(se.Left.Path); isBytes {
-				selStrPhys = phys
+			if _, _, isTyped := b.typedColPhys(se.Left.Path); !isTyped {
+				if phys, isBytes := b.bytesColPhys(se.Left.Path); isBytes {
+					selStrPhys = phys
+				}
 			}
 		}
 		if selStrPhys < 0 {
@@ -940,7 +2058,7 @@ func (b *durableWhereBuilder) lowerScalarCase(se *sqlast.ScalarExpr, hintFloat b
 		arm := &se.Whens[i]
 		var cond int32
 		if se.Left == nil {
-			cond, ok = b.lower(arm.Predicate)
+			cond, ok = b.lowerWithJSONB(arm.Predicate)
 		} else {
 			cond, ok = b.lowerCaseMatchCond(se.Left, selVal, selStrPhys, hasSelVal, arm.Match)
 		}
@@ -1130,6 +2248,20 @@ func (b *durableWhereBuilder) lowerScalarTruth(ex *sqlast.Expr) (int32, bool) {
 }
 
 func (b *durableWhereBuilder) lowerScalarIsNull(ex *sqlast.Expr) (int32, bool) {
+	if idx, ok := b.lowerJSONBScalarIsNull(ex); ok {
+		return idx, true
+	}
+	if tKind := inferTemporalKindFromScalar(b, ex.ScalarLeft); tKind != typedNone {
+		lhs, ok := b.lowerTemporalScalar(ex.ScalarLeft, tKind)
+		if !ok {
+			return -1, false
+		}
+		op := exprjit.OpIsNull
+		if ex.Negated {
+			op = exprjit.OpIsNotNull
+		}
+		return b.push(exprjit.Unary(op, lhs))
+	}
 	ev, ok := b.lowerScalar(ex.ScalarLeft, false)
 	if !ok {
 		return -1, false
@@ -1183,7 +2315,6 @@ func fillHashProbeTable(keysDst *[]int64, occDst *[]uint64, vals []int64) {
 
 func (b *durableWhereBuilder) lowerIntIn(lhs int32, list []sqlast.Operand, negated bool) (int32, bool) {
 	vals := make([]int64, 0, len(list))
-	var minV, maxV int64
 	for i := range list {
 		if list[i].Kind != sqlast.OperandNumber {
 			return -1, false
@@ -1192,13 +2323,22 @@ func (b *durableWhereBuilder) lowerIntIn(lhs int32, list []sqlast.Operand, negat
 		if err != nil {
 			return -1, false
 		}
-		if i == 0 || v < minV {
+		vals = append(vals, v)
+	}
+	return b.lowerInt64ValsIn(lhs, vals, negated)
+}
+
+func (b *durableWhereBuilder) lowerInt64ValsIn(lhs int32, vals []int64, negated bool) (int32, bool) {
+	if len(vals) == 0 {
+		return -1, false
+	}
+	minV, maxV := vals[0], vals[0]
+	for _, v := range vals[1:] {
+		if v < minV {
 			minV = v
-		}
-		if i == 0 || v > maxV {
+		} else if v > maxV {
 			maxV = v
 		}
-		vals = append(vals, v)
 	}
 	if uint64(maxV)-uint64(minV) < 64 {
 		var mask uint64
@@ -1278,7 +2418,31 @@ func (b *durableWhereBuilder) lowerStrIn(path *sqlast.PathExpr, phys int, list [
 		}
 		return b.negateIf(acc, true, negated)
 	}
-	if !b.allowInSets || len(b.strProbes) >= exprjit.MaxStrProbeTables {
+	if !b.allowInSets {
+		return -1, false
+	}
+	if b.ext == nil {
+		if len(b.bitsets)+b.topBitsetSlotsUsed() >= exprjit.MaxBitsets {
+			return -1, false
+		}
+		lhs, _, typ, ok := b.groupColNode(path)
+		if !ok || typ != columnbatch.TypeBytes {
+			return -1, false
+		}
+		litSet := make(map[string]struct{}, len(list))
+		for i := range list {
+			litSet[list[i].Text] = struct{}{}
+		}
+		slot := uint8(len(b.bitsets))
+		b.bitsets = append(b.bitsets, durableBitsetBind{
+			slot:   slot,
+			colPos: phys,
+			litSet: litSet,
+		})
+		idx, ok := b.push(exprjit.BitsetSlot(slot, lhs))
+		return b.negateIf(idx, ok, negated)
+	}
+	if len(b.ext.strProbes) >= exprjit.MaxStrProbeTables {
 		return -1, false
 	}
 	colSlot, ok := b.bindStrCol(phys)
@@ -1289,12 +2453,13 @@ func (b *durableWhereBuilder) lowerStrIn(path *sqlast.PathExpr, phys int, list [
 	for i := range list {
 		lits[i] = []byte(list[i].Text)
 	}
-	slot := uint8(len(b.strProbes))
-	b.strProbes = append(b.strProbes, durableStrProbeSet{
+	slot := uint8(len(b.ext.strProbes))
+	b.ext.strProbes = append(b.ext.strProbes, durableStrProbeSet{
 		slot:   slot,
 		argIdx: -1,
 		tbl:    exprjit.BuildStrProbeTable(lits),
 	})
+	b.ext.usesStrView = true
 	idx, ok := b.push(exprjit.StrViewHashProbe(colSlot, int(slot)))
 	return b.negateIf(idx, ok, negated)
 }
@@ -1307,6 +2472,38 @@ func (b *durableWhereBuilder) lowerIn(ex *sqlast.Expr) (int32, bool) {
 		if ex.List[i].Kind == sqlast.OperandNull {
 			return -1, false
 		}
+	}
+	if ex.ScalarLeft != nil {
+		if tKind := inferTemporalKindFromScalar(b, ex.ScalarLeft); tKind != typedNone {
+			vals := make([]int64, 0, len(ex.List))
+			for i := range ex.List {
+				if ex.List[i].Kind != sqlast.OperandString {
+					return -1, false
+				}
+				v, ok := parseTemporalValue(tKind, ex.List[i].Text)
+				if !ok {
+					return -1, false
+				}
+				vals = append(vals, v)
+			}
+			lhs, ok := b.lowerTemporalScalar(ex.ScalarLeft, tKind)
+			if !ok {
+				return -1, false
+			}
+			return b.lowerInt64ValsIn(lhs, vals, ex.Negated)
+		}
+		return -1, false
+	}
+	if phys, k, isTyped := b.typedColPhys(ex.Path); isTyped {
+		if isTemporalTypedKind(k) {
+			return b.lowerTemporalIn(phys, k, ex.List, ex.Negated)
+		}
+		if k == typedUUID {
+			return b.lowerUUIDIn(phys, ex.List, ex.Negated)
+		}
+	}
+	if phys, key, isJSONB := b.jsonbExtractKey(ex.Path, false); isJSONB {
+		return b.lowerJSONBTextIn(phys, key, ex.List, ex.Negated)
 	}
 	if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
 		return b.lowerStrIn(ex.Path, phys, ex.List, ex.Negated)
@@ -1326,6 +2523,9 @@ func (b *durableWhereBuilder) lowerIn(ex *sqlast.Expr) (int32, bool) {
 }
 
 func (b *durableWhereBuilder) lowerArrayQuantParam(ex *sqlast.Expr) (int32, bool) {
+	if phys, k, isTyped := b.typedColPhys(ex.Path); isTyped && isTemporalTypedKind(k) {
+		return b.lowerTemporalArrayQuantParam(ex, phys, k)
+	}
 	if !b.allowInSets {
 		return -1, false
 	}
@@ -1346,18 +2546,19 @@ func (b *durableWhereBuilder) lowerArrayQuantParam(ex *sqlast.Expr) (int32, bool
 		return -1, false
 	}
 	if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
-		if len(b.strProbes) >= exprjit.MaxStrProbeTables {
+		if b.ext == nil || len(b.ext.strProbes) >= exprjit.MaxStrProbeTables {
 			return -1, false
 		}
 		colSlot, okC := b.bindStrCol(phys)
 		if !okC {
 			return -1, false
 		}
-		slot := uint8(len(b.strProbes))
-		b.strProbes = append(b.strProbes, durableStrProbeSet{
+		slot := uint8(len(b.ext.strProbes))
+		b.ext.strProbes = append(b.ext.strProbes, durableStrProbeSet{
 			slot:   slot,
 			argIdx: argIdx,
 		})
+		b.ext.usesStrView = true
 		idx, okN := b.push(exprjit.StrViewHashProbe(colSlot, int(slot)))
 		return b.negateIf(idx, okN, negated)
 	}
@@ -1468,15 +2669,14 @@ func coerceDurableIntSliceArg(raw any, dst *[]int64) bool {
 	}
 }
 
-func parseSimpleStrArrayString(s string, dst *[]string) bool {
+func parseTemporalArrayString(s string, kind typedColumnKind, dst *[]int64) bool {
 	if len(s) < 2 {
 		return false
 	}
 	openB, closeB := s[0], s[len(s)-1]
-	if !((openB == '{' && closeB == '}') || (openB == '[' && closeB == ']')) {
+	if !((openB == '[' && closeB == ']') || (openB == '{' && closeB == '}')) {
 		return false
 	}
-	isJSON := openB == '['
 	body := s[1 : len(s)-1]
 	out := (*dst)[:0]
 	for len(body) > 0 {
@@ -1486,70 +2686,26 @@ func parseSimpleStrArrayString(s string, dst *[]string) bool {
 		if len(body) == 0 {
 			return false
 		}
-		var tok string
-		if isJSON {
-			if body[0] != '"' {
-				return false
-			}
-			body = body[1:]
-			end := -1
-			for i := range len(body) {
-				if body[i] == '\\' {
-					return false
-				}
-				if body[i] == '"' {
-					end = i
-					break
-				}
-			}
-			if end < 0 {
-				return false
-			}
-			tok = body[:end]
-			body = body[end+1:]
-			for len(body) > 0 && (body[0] == ' ' || body[0] == '\t') {
-				body = body[1:]
-			}
-			if len(body) > 0 {
-				if body[0] != ',' {
-					return false
-				}
-				body = body[1:]
-				if len(body) == 0 {
-					return false
-				}
-			}
-		} else {
-			if body[0] == '"' {
-				return false
-			}
-			comma := len(body)
-			for i := range len(body) {
-				if body[i] == '\\' || body[i] == '"' || body[i] == '{' || body[i] == '}' {
-					return false
-				}
-				if body[i] == ',' {
-					comma = i
-					break
-				}
-			}
-			tok = body[:comma]
-			for len(tok) > 0 && (tok[len(tok)-1] == ' ' || tok[len(tok)-1] == '\t') {
-				tok = tok[:len(tok)-1]
-			}
-			if strings.EqualFold(tok, "NULL") {
-				return false
-			}
-			if comma == len(body) {
-				body = ""
-			} else {
-				body = body[comma+1:]
-				if len(body) == 0 {
-					return false
-				}
+		comma := len(body)
+		for i := range len(body) {
+			if body[i] == ',' {
+				comma = i
+				break
 			}
 		}
-		out = append(out, tok)
+		tok := strings.TrimSpace(body[:comma])
+		if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
+			tok = tok[1 : len(tok)-1]
+		}
+		v, ok := parseTemporalValue(kind, tok)
+		if !ok {
+			return false
+		}
+		out = append(out, v)
+		if comma == len(body) {
+			break
+		}
+		body = body[comma+1:]
 	}
 	if len(out) == 0 {
 		return false
@@ -1558,30 +2714,60 @@ func parseSimpleStrArrayString(s string, dst *[]string) bool {
 	return true
 }
 
-func coerceDurableStrSliceArg(raw any, dst *[]string) bool {
+func coerceDurableTemporalSliceArg(raw any, kind typedColumnKind, dst *[]int64) bool {
 	switch xs := raw.(type) {
 	case string:
-		return parseSimpleStrArrayString(xs, dst)
+		return parseTemporalArrayString(xs, kind, dst)
 	case []string:
 		if len(xs) == 0 {
 			return false
 		}
 		if cap(*dst) < len(xs) {
-			*dst = make([]string, len(xs))
+			*dst = make([]int64, len(xs))
 		}
-		*dst = (*dst)[:len(xs)]
-		copy(*dst, xs)
+		out := (*dst)[:len(xs)]
+		for i, s := range xs {
+			v, ok := parseTemporalValue(kind, s)
+			if !ok {
+				return false
+			}
+			out[i] = v
+		}
+		*dst = out
+		return true
+	case []time.Time:
+		if len(xs) == 0 {
+			return false
+		}
+		if cap(*dst) < len(xs) {
+			*dst = make([]int64, len(xs))
+		}
+		out := (*dst)[:len(xs)]
+		for i, t := range xs {
+			v, ok := coerceDurableTemporalArg(t, kind)
+			if !ok {
+				return false
+			}
+			out[i] = v
+		}
+		*dst = out
 		return true
 	default:
 		return false
 	}
 }
 
-func bindDurableInSets(probeSets []durableProbeSet, strProbes []durableStrProbeSet, cc *directColumnarCache, args []any, in *exprjit.EvalInput) bool {
+func bindDurableInSets(probeSets []durableProbeSet, bitsets []durableBitsetBind, cc *directColumnarCache, args []any, in *exprjit.EvalInput) bool {
 	for i := range probeSets {
 		ps := &probeSets[i]
 		if ps.argIdx >= 0 {
-			if ps.argIdx >= len(args) || !coerceDurableIntSliceArg(args[ps.argIdx], &ps.tmpKeys) {
+			var okArg bool
+			if ps.isTemporal {
+				okArg = ps.argIdx < len(args) && coerceDurableTemporalSliceArg(args[ps.argIdx], ps.tempKind, &ps.tmpKeys)
+			} else {
+				okArg = ps.argIdx < len(args) && coerceDurableIntSliceArg(args[ps.argIdx], &ps.tmpKeys)
+			}
+			if !okArg {
 				return false
 			}
 			fillHashProbeTable(&ps.keys, &ps.occ, ps.tmpKeys)
@@ -1608,15 +2794,34 @@ func bindDurableInSets(probeSets []durableProbeSet, strProbes []durableStrProbeS
 		in.ProbeSlotKeys[ps.slot] = ps.keys
 		in.ProbeSlotOccupied[ps.slot] = ps.occ
 	}
-	for i := range strProbes {
-		sp := &strProbes[i]
-		if sp.argIdx >= 0 {
-			if sp.argIdx >= len(args) || !coerceDurableStrSliceArg(args[sp.argIdx], &sp.tmpStrs) {
-				return false
-			}
-			exprjit.BuildStrProbeTableStringsInto(&sp.tbl, sp.tmpStrs)
+	for i := range bitsets {
+		bs := &bitsets[i]
+		col := cc.cols[bs.colPos]
+		_, dictViews, ok := col.ensureGroupDict(cc.rows)
+		if !ok {
+			return false
 		}
-		in.StrProbeTables[sp.slot] = sp.tbl
+		if !bs.built || bs.gen != cc.gen {
+			words := max(1, columnbatch.NullWords(len(dictViews)))
+			if cap(bs.bits) < words {
+				bs.bits = make([]uint64, words)
+			}
+			bs.bits = bs.bits[:words]
+			clear(bs.bits)
+			viewArena := col.strArena.Bytes()
+			var buf [exprjit.StringView16MaxInline]byte
+			for code, sv := range dictViews {
+				raw := strView16Bytes(sv, viewArena, &buf)
+				if _, hit := bs.litSet[string(raw)]; hit {
+					bs.bits[code>>6] |= uint64(1) << uint(code&63)
+				}
+			}
+			bs.built = true
+			bs.gen = cc.gen
+			bs.numDict = len(dictViews)
+		}
+		in.Bitsets[bs.slot] = bs.bits
+		in.BitsetSlotsBits[bs.slot] = uint64(bs.numDict)
 	}
 	return true
 }
@@ -1628,6 +2833,13 @@ func remapProbeSets(ps []durableProbeSet, scanCols []int) []durableProbeSet {
 		}
 	}
 	return ps
+}
+
+func remapBitsets(bs []durableBitsetBind, scanCols []int) []durableBitsetBind {
+	for i := range bs {
+		bs[i].colPos = slices.Index(scanCols, bs[i].colPos)
+	}
+	return bs
 }
 
 func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool) (durableExprVal, bool) {
@@ -2168,6 +3380,9 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 	}
 	b.hasArith = true
 	if lhs.isFloat || rhs.isFloat {
+		if lhs.isFloat != rhs.isFloat && (isUncastDecimalLit(se.Left) || isUncastDecimalLit(se.Right)) {
+			return durableExprVal{}, false
+		}
 		var ok bool
 		if lhs, ok = b.promoteToFloat(lhs); !ok {
 			return durableExprVal{}, false
@@ -2217,6 +3432,15 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 }
 
 func (b *durableWhereBuilder) lowerScalarCompare(ex *sqlast.Expr) (int32, bool) {
+	if ex.ScalarLeft == nil && ex.ScalarRight == nil {
+		return -1, false
+	}
+	if idx, ok := b.lowerJSONBScalarCompare(ex); ok {
+		return idx, true
+	}
+	if idx, ok := b.lowerTemporalOrUUIDScalarCompare(ex); ok {
+		return idx, true
+	}
 	if ex.ScalarLeft == nil || ex.ScalarRight == nil {
 		return -1, false
 	}
@@ -2456,6 +3680,8 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 		iv := &ivs[i]
 		iv.isNull = false
 		switch bn.kind {
+		case dBoundJSONBMeta:
+			continue
 		case dBoundNullI64:
 			iv.loI, iv.hiI, iv.isNull = 0, 0, true
 		case dBoundNullF64:
@@ -2687,8 +3913,38 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 	return true
 }
 
+func isExactNumericParam(raw any) bool {
+	switch x := raw.(type) {
+	case int:
+		return absU64(int64(x)) <= uint64(1)<<53
+	case int8, int16, int32, uint8, uint16, uint32:
+		return true
+	case int64:
+		return absU64(x) <= uint64(1)<<53
+	case uint64:
+		return x <= uint64(1)<<53
+	case uint:
+		return uint64(x) <= uint64(1)<<53
+	case float32:
+		return !math.IsNaN(float64(x)) && !math.IsInf(float64(x), 0)
+	case float64:
+		return !math.IsNaN(x) && !math.IsInf(x, 0)
+	case string:
+		_, _, _, ok := parsePGExactFloat64(strings.TrimSpace(x))
+		return ok
+	case []byte:
+		_, _, _, ok := parsePGExactFloat64(strings.TrimSpace(string(x)))
+		return ok
+	default:
+		return false
+	}
+}
+
 func bindDurableParams(params []durableParamBind, args []any, in *exprjit.EvalInput) bool {
 	for _, pb := range params {
+		if pb.exactNumeric && !isExactNumericParam(args[pb.argIdx]) {
+			return false
+		}
 		if pb.isFloat {
 			f, ok := coerceDurableFloatArg(args[pb.argIdx])
 			if !ok || math.IsInf(f, 0) {
@@ -2715,6 +3971,136 @@ func floatColsClean(cc *directColumnarCache, floatCols []int) bool {
 	return true
 }
 
+func coerceDurableTemporalArg(raw any, kind typedColumnKind) (int64, bool) {
+	switch x := raw.(type) {
+	case time.Time:
+		if kind == typedDate {
+			if x.Hour() != 0 || x.Minute() != 0 || x.Second() != 0 || x.Nanosecond() != 0 {
+				return 0, false
+			}
+			return time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400, true
+		}
+		if kind == typedTimestamp {
+			y, mo, d := x.Date()
+			h, mi, se := x.Clock()
+			return timeToUnixMicroChecked(time.Date(y, mo, d, h, mi, se, x.Nanosecond(), time.UTC))
+		}
+		return timeToUnixMicroChecked(x)
+	case *time.Time:
+		if x != nil {
+			return coerceDurableTemporalArg(*x, kind)
+		}
+	case string:
+		return parseTemporalValue(kind, x)
+	case []byte:
+		return parseTemporalValue(kind, string(x))
+	case *string:
+		if x != nil {
+			return parseTemporalValue(kind, *x)
+		}
+	case *[]byte:
+		if x != nil {
+			return parseTemporalValue(kind, string(*x))
+		}
+	}
+	return 0, false
+}
+
+func coerceDurableUUIDArg(raw any) (hi, lo int64, ok bool) {
+	switch x := raw.(type) {
+	case string:
+		return parseUUIDAnyBiased(x)
+	case []byte:
+		if len(x) == 16 {
+			var u [16]byte
+			copy(u[:], x)
+			hi, lo = uuidBytesToBiased(&u)
+			return hi, lo, true
+		}
+		return parseUUIDAnyBiased(string(x))
+	case [16]byte:
+		hi, lo = uuidBytesToBiased(&x)
+		return hi, lo, true
+	case *string:
+		if x != nil {
+			return parseUUIDAnyBiased(*x)
+		}
+	case *[]byte:
+		if x != nil {
+			return coerceDurableUUIDArg(*x)
+		}
+	}
+	return 0, 0, false
+}
+
+func evalDurableNowBind(nb durableNowBind, nowMicros int64) (int64, bool) {
+	now := time.UnixMicro(nowMicros).UTC()
+	if nb.preTruncUnit != 0 {
+		tm, ok := floorMulSigned(nowMicros, nb.preTruncUnit)
+		if !ok {
+			return 0, false
+		}
+		now = time.UnixMicro(tm).UTC()
+	}
+	if nb.isDate {
+		y, m, d := now.Date()
+		base := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		res := sqldatetime.AddPGInterval(base, 0, nb.months, nb.days, 0)
+		return res.Unix() / 86400, true
+	}
+	if nb.months != 0 || nb.days != 0 || nb.dur != 0 {
+		now = sqldatetime.AddPGInterval(now, 0, nb.months, nb.days, nb.dur)
+	}
+	v, ok := timeToUnixMicroChecked(now)
+	if !ok {
+		return 0, false
+	}
+	if nb.postTruncUnit != 0 {
+		return floorMulSigned(v, nb.postTruncUnit)
+	}
+	return v, true
+}
+
+func bindDurableTemporalParams(binds []durableTemporalBind, args []any, in *exprjit.EvalInput) bool {
+	for _, tb := range binds {
+		if tb.argIdx >= len(args) {
+			return false
+		}
+		v, ok := coerceDurableTemporalArg(args[tb.argIdx], tb.kind)
+		if !ok {
+			return false
+		}
+		in.ParamsI64[tb.slot] = v
+	}
+	return true
+}
+
+func bindDurableUUIDParams(binds []durableUUIDBind, args []any, in *exprjit.EvalInput) bool {
+	for _, ub := range binds {
+		if ub.argIdx >= len(args) {
+			return false
+		}
+		hi, lo, ok := coerceDurableUUIDArg(args[ub.argIdx])
+		if !ok {
+			return false
+		}
+		in.ParamsI64[ub.slotHi] = hi
+		in.ParamsI64[ub.slotLo] = lo
+	}
+	return true
+}
+
+func bindDurableNowParams(binds []durableNowBind, nowMicros int64, in *exprjit.EvalInput) bool {
+	for _, nb := range binds {
+		v, ok := evalDurableNowBind(nb, nowMicros)
+		if !ok {
+			return false
+		}
+		in.ParamsI64[nb.slot] = v
+	}
+	return true
+}
+
 func prepareDurableEvalInput(
 	cc *directColumnarCache,
 	cols, floatCols []int,
@@ -2729,23 +4115,77 @@ func prepareDurableEvalInput(
 	args []any,
 	in *exprjit.EvalInput,
 ) bool {
+	return prepareDurableEvalInputTyped(
+		cc, cols, nil, floatCols, usesFloat, maxPrec,
+		params, decs, nil, nil, nil, 0, 0,
+		strCols, strTgts, bounds, boundBuf, strTargetBuf, args, in,
+	)
+}
+
+func intColsWithinF64Prec(cc *directColumnarCache, cols []int) bool {
+	for _, pos := range cols {
+		if pos < 0 {
+			continue
+		}
+		col := cc.cols[pos]
+		if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
+			if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isUncastDecimalLit(se *sqlast.ScalarExpr) bool {
+	for se != nil && se.Kind == sqlast.ScalarUnary && (se.Op == sqlast.ScalarPositive || se.Op == sqlast.ScalarNegative) {
+		se = se.Left
+	}
+	if se == nil || se.Kind != sqlast.ScalarLiteral || se.Value.Kind != sqlast.OperandNumber {
+		return false
+	}
+	if se.Value.Type == sqlast.SQLTypeFloat8 {
+		return false
+	}
+	return strings.ContainsAny(se.Value.Text, ".eE")
+}
+
+func prepareDurableEvalInputTyped(
+	cc *directColumnarCache,
+	cols []int,
+	colKinds []durableColKind,
+	floatCols []int,
+	usesFloat, maxPrec bool,
+	params []durableParamBind,
+	decs []durableDecimalBind,
+	tempBinds []durableTemporalBind,
+	uuidBinds []durableUUIDBind,
+	nowBinds []durableNowBind,
+	maxTruncUnit int64,
+	nowMicros int64,
+	strCols []int,
+	strTgts []durableStrTargetBind,
+	bounds []durableBoundNode,
+	boundBuf *[]durableBoundInterval,
+	strTargetBuf *[exprjit.MaxStrViewCols][]byte,
+	args []any,
+	in *exprjit.EvalInput,
+) bool {
 	if usesFloat && !floatColsClean(cc, floatCols) {
 		return false
 	}
-	if maxPrec {
-		for _, pos := range cols {
-			col := cc.cols[pos]
-			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
-				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
-					return false
-				}
-			}
-		}
+	if maxPrec && !intColsWithinF64Prec(cc, cols) {
+		return false
 	}
 	if !bindDurableParams(params, args, in) || !bindDurableDecimals(decs, cc, args, in) {
 		return false
 	}
-	if !bindDurableStrViews(cc, strCols, strTgts, args, in, strTargetBuf) {
+	if !bindDurableTemporalParams(tempBinds, args, in) ||
+		!bindDurableUUIDParams(uuidBinds, args, in) ||
+		!bindDurableNowParams(nowBinds, nowMicros, in) {
+		return false
+	}
+	if !bindDurableStrViewsWithJSONB(cc, strCols, strTgts, bounds, args, in, strTargetBuf) {
 		return false
 	}
 	if len(bounds) > 0 {
@@ -2759,7 +4199,7 @@ func prepareDurableEvalInput(
 		}
 	}
 	in.RowCount = cc.rows
-	_, ok := bindDurableInputCols(cc, cols, in)
+	_, ok := bindDurableInputColsFull(cc, cols, colKinds, maxTruncUnit, bounds, args, in)
 	return ok
 }
 
@@ -2833,24 +4273,74 @@ func appendPGDirectMultiAggCell(
 }
 
 func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
+	return bindDurableInputColsTyped(cc, exprCols, nil, 0, in)
+}
+
+func bindDurableInputColsTyped(cc *directColumnarCache, exprCols []int, colKinds []durableColKind, maxTruncUnit int64, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
+	return bindDurableInputColsFull(cc, exprCols, colKinds, maxTruncUnit, nil, nil, in)
+}
+
+func bindDurableInputColsFull(cc *directColumnarCache, exprCols []int, colKinds []durableColKind, maxTruncUnit int64, bounds []durableBoundNode, args []any, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
 	for i, pos := range exprCols {
+		if pos < 0 {
+			continue
+		}
 		col := cc.cols[pos]
-		switch col.typ {
-		case columnbatch.TypeFloat64:
-			in.F64Cols[i] = col.floats[:cc.rows]
-		case columnbatch.TypeBool:
-			if !col.ensureBoolInts(cc.rows) {
+		ck := dColDefault
+		if i < len(colKinds) {
+			ck = colKinds[i]
+		}
+		switch ck {
+		case dColJSONB:
+			jNull, okJ := bindJSONBExprInputCol(cc, pos, i, bounds, args, in)
+			if !okJ {
 				return false, false
 			}
-			in.Cols[i] = col.boolInts[:cc.rows]
-		case columnbatch.TypeBytes:
-			codes, _, dok := col.ensureGroupDict(cc.rows)
-			if !dok {
+			if jNull {
+				anyNulls = true
+			}
+			continue
+		case dColTemporal:
+			if !col.ensureTemporal(cc.colKind(pos), cc.rows) {
 				return false, false
 			}
-			in.Cols[i] = codes
+			if maxTruncUnit > 0 && col.tsKind != typedDate && col.hasMinMaxTS && col.loTS < math.MinInt64+maxTruncUnit {
+				return false, false
+			}
+			in.Cols[i] = col.tsMicros[:cc.rows]
+		case dColTemporalTrunc:
+			if !col.ensureTemporal(cc.colKind(pos), cc.rows) {
+				return false, false
+			}
+			// Actual truncated slice is bound after prepareDurableEvalInputTyped.
+		case dColUUIDHi:
+			if !col.ensureUUID(cc.rows) {
+				return false, false
+			}
+			in.Cols[i] = col.uuidHi[:cc.rows]
+		case dColUUIDLo:
+			if !col.ensureUUID(cc.rows) {
+				return false, false
+			}
+			in.Cols[i] = col.uuidLo[:cc.rows]
 		default:
-			in.Cols[i] = col.ints[:cc.rows]
+			switch col.typ {
+			case columnbatch.TypeFloat64:
+				in.F64Cols[i] = col.floats[:cc.rows]
+			case columnbatch.TypeBool:
+				if !col.ensureBoolInts(cc.rows) {
+					return false, false
+				}
+				in.Cols[i] = col.boolInts[:cc.rows]
+			case columnbatch.TypeBytes:
+				codes, _, dok := col.ensureGroupDict(cc.rows)
+				if !dok {
+					return false, false
+				}
+				in.Cols[i] = codes
+			default:
+				in.Cols[i] = col.ints[:cc.rows]
+			}
 		}
 		if col.hasNulls {
 			in.ColNulls[i] = col.nulls
@@ -2871,7 +4361,9 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 		}
 		wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
 		ev, ok := wb.lowerScalar(c.Scalar, false)
-		if !ok || len(wb.strPhys) > 0 || len(wb.decs) > 0 || len(wb.probeSets) > 0 || len(wb.strProbes) > 0 {
+		if !ok || len(wb.strPhys) > 0 || len(wb.decs) > 0 || len(wb.probeSets) > 0 || len(wb.bitsets) > 0 ||
+			len(wb.exprKinds) > 0 || len(wb.temporalBinds) > 0 || len(wb.uuidBinds) > 0 || len(wb.nowBinds) > 0 ||
+			len(wb.extStrProbes()) > 0 {
 			return nil, false
 		}
 		sink := exprjit.SinkProjectI64
@@ -2948,7 +4440,7 @@ func lowerMultiAggItem(wb *durableWhereBuilder, c *sqlast.ResultColumn) (exprjit
 	var filtCond int32 = -1
 	if filter != nil {
 		var okF bool
-		filtCond, okF = wb.lower(filter)
+		filtCond, okF = wb.lowerWithJSONB(filter)
 		if !okF {
 			return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
 		}
@@ -3027,15 +4519,15 @@ func lowerMultiAggItem(wb *durableWhereBuilder, c *sqlast.ResultColumn) (exprjit
 		durableMultiAggCol{agg: agg, isFloat: ev.isFloat, isDecimal: isDecimal, colPos: colPhys}, ev.bound, true
 }
 
-func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt, headers []string) ([]int, bool) {
+func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchema, colKinds []typedColumnKind, sel *sqlast.SelectStmt, headers []string) ([]int, bool) {
 	width := len(sel.Columns)
 	if width == 0 || width > exprjit.MaxAggs || width != len(headers) {
 		return nil, false
 	}
-	wb := durableWhereBuilder{s: s, cSchema: cSchema, allowInSets: true}
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, allowInSets: true, ext: durableWhereExtForSelect(s, cSchema, sel)}
 	filtNode := -1
 	if sel.Where != nil {
-		fn, ok := wb.lower(sel.Where)
+		fn, ok := wb.lowerWithJSONB(sel.Where)
 		if !ok {
 			return nil, false
 		}
@@ -3051,8 +4543,12 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 			return nil, false
 		}
 	}
-	// SinkMultiAgg requires at least one column in NumCols for valid IR.
-	if len(wb.exprPhys) == 0 {
+	if !wb.extValid() {
+		return nil, false
+	}
+	// SinkMultiAgg requires at least one column in NumCols and at least one
+	// physical column in scanCols so ensureCols loads cc.rows.
+	if len(wb.exprPhys) == 0 || len(wb.scanCols) == 0 {
 		dummy := -1
 		for i, typ := range cSchema.Types {
 			if typ == columnbatch.TypeInt64 || typ == columnbatch.TypeFloat64 {
@@ -3063,8 +4559,10 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		if dummy < 0 {
 			return nil, false
 		}
-		wb.exprPhys = append(wb.exprPhys, dummy)
-		if !slices.Contains(wb.scanCols, dummy) {
+		if len(wb.exprPhys) == 0 {
+			wb.exprPhys = append(wb.exprPhys, dummy)
+		}
+		if len(wb.scanCols) == 0 {
 			wb.scanCols = append(wb.scanCols, dummy)
 		}
 	}
@@ -3084,21 +4582,32 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 			aggSpecs[i].colPos = slices.Index(scanCols, aggSpecs[i].colPos)
 		}
 	}
+	aggCols := remapIndices(wb.exprPhys, scanCols)
+	if len(wb.extArrays()) > 0 {
+		aggCols = remapWhereArrayCols(wb.exprPhys, scanCols)
+	}
 	sc.multiAgg = &durableMultiAggPlan{
-		prog:       prog,
-		cols:       remapIndices(wb.exprPhys, scanCols),
-		floatCols:  remapIndices(wb.floatPhys, scanCols),
-		params:     wb.params,
-		decs:       remapDecBinds(wb.decs, scanCols),
-		strCols:    remapIndices(wb.strPhys, scanCols),
-		strTgts:    wb.strTgts,
-		probeSets:  remapProbeSets(wb.probeSets, scanCols),
-		strProbes:  wb.strProbes,
-		bounds:     remapBounds(wb.bounds, scanCols),
-		aggBounds:  aggBounds,
-		aggSpecs:   aggSpecs,
-		usesFilter: sel.Where != nil,
-		maxPrec:    wb.maxI64Prec,
+		prog:          prog,
+		cols:          aggCols,
+		colKinds:      wb.exprKinds,
+		floatCols:     remapIndices(wb.floatPhys, scanCols),
+		maxPrec:       wb.maxI64Prec,
+		params:        wb.params,
+		decs:          remapDecBinds(wb.decs, scanCols),
+		temporalBinds: wb.temporalBinds,
+		uuidBinds:     wb.uuidBinds,
+		nowBinds:      wb.nowBinds,
+		maxTruncUnit:  wb.maxTruncUnit,
+		strCols:       remapIndices(wb.strPhys, scanCols),
+		strTgts:       wb.strTgts,
+		probeSets:     remapProbeSets(wb.probeSets, scanCols),
+		bitsets:       remapBitsets(wb.bitsets, scanCols),
+		arrays:        wb.extArrays(),
+		strProbes:     wb.extStrProbes(),
+		bounds:        remapBounds(wb.bounds, scanCols),
+		aggBounds:     aggBounds,
+		aggSpecs:      aggSpecs,
+		usesFilter:    sel.Where != nil,
 	}
 	return scanCols, true
 }
@@ -3116,18 +4625,8 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 		} else if oid != pgDirectOIDInt8 && oid != pgDirectOIDInt4 && oid != pgDirectOIDInt2 && oid != pgDirectOIDFloat8 {
 			return false
 		}
-		if !floatColsClean(cc, pp.floatCols) {
+		if !floatColsClean(cc, pp.floatCols) || (pp.maxPrec && !intColsWithinF64Prec(cc, pp.cols)) {
 			return false
-		}
-		if pp.maxPrec {
-			for _, pos := range pp.cols {
-				col := cc.cols[pos]
-				if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
-					if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
-						return false
-					}
-				}
-			}
 		}
 		in := durableWhereInputPool.Get()
 		ok := bindDurableParams(pp.params, args, in)
@@ -3205,11 +4704,14 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 	}
 	if cc.rows > 0 {
 		in := durableWhereInputPool.Get()
-		ok := prepareDurableEvalInput(
-			cc, mp.cols, mp.floatCols, true, mp.maxPrec,
-			mp.params, mp.decs, mp.strCols, mp.strTgts, mp.bounds,
+		ok := prepareDurableEvalInputTyped(
+			cc, mp.cols, mp.colKinds, mp.floatCols, true, mp.maxPrec,
+			mp.params, mp.decs, mp.temporalBinds, mp.uuidBinds, mp.nowBinds, mp.maxTruncUnit, sc.curNowMicros,
+			mp.strCols, mp.strTgts, mp.bounds,
 			&sc.boundBuf, &sc.strTargetBuf, args, in,
-		) && bindDurableInSets(mp.probeSets, mp.strProbes, cc, args, in)
+		) && bindDurableInSets(mp.probeSets, mp.bitsets, cc, args, in) &&
+			bindDurableArrayWhere(sc.table, mp.arrays, cc, args, in, &sc.arrayNeedsReplan) &&
+			bindDurableStrProbes(mp.strProbes, args, in)
 		if ok {
 			for ai, sp := range mp.aggSpecs {
 				if ((sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat) || sp.isFilteredCount {

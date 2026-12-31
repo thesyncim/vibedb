@@ -359,7 +359,14 @@ func (s *Segment) AppendWhereExists(dst []int, path string) []int {
 
 func (s *Segment) appendWhereExistsScan(dst []int, path string) []int {
 	key := vibejson.CompileKey(path)
+	var templateHint storeTemplateFieldHint
 	for i := 0; i < s.Len(); i++ {
+		if template, templateOK := s.TemplateAt(i); templateOK {
+			if templateHint.lookup(template, key) >= 0 {
+				dst = append(dst, i)
+			}
+			continue
+		}
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			if _, ok := r.Rec.fieldOrd(key.Key, key.Hash); ok {
 				dst = append(dst, i)
@@ -451,6 +458,17 @@ func (s *Segment) appendWhereContainsScan(dst []int, path string, needle vibejso
 // compact entry and validated source bytes. Wide shape and classic entries
 // already have stable storage and use the ordinary evaluator.
 func (s *Segment) fieldContainsAt(doc int, key vibejson.CompiledKey, needle vibejson.Node) bool {
+	if template, templateOK := s.TemplateAt(doc); templateOK {
+		node, ok := template.Index.Root().GetCompiled(key)
+		if !ok || node.Kind() != needle.Kind() {
+			return false
+		}
+		if node.Kind() == document.Null {
+			return true
+		}
+		v, ok := s.widenStoreTemplate(doc, template).Root().GetCompiled(key)
+		return ok && v.Contains(needle)
+	}
 	if r := s.ShapeTapeRefAt(doc); r.Rec != nil {
 		ord, ok := r.Rec.fieldOrd(key.Key, key.Hash)
 		if !ok {

@@ -153,6 +153,11 @@ func (s *session) prepareCopyFromMeta(cmd *copyCommand) (*copyFromMeta, error) {
 	}
 	for i, colName := range cols {
 		meta.colInfos[i], _ = colMap.lookup(colName)
+		if cmd.format == copyFormatBinary && isCopyTimeType(meta.colInfos[i]) {
+			var buf [32]byte
+			return nil, newError(sqlstateFeatureNotSupported,
+				fmt.Sprintf("COPY FORMAT BINARY is not supported for column %q of type %s", colName, copySQLTypeBaseUpper(meta.colInfos[i], &buf)))
+		}
 		meta.colKinds[i] = resolveCopyBinaryKind(meta.colInfos[i])
 		meta.colRetains[i] = copyColumnRetainsBytes(meta.colInfos[i])
 	}
@@ -172,7 +177,7 @@ func (s *session) tryCopyFromColumnar(
 	if len(cmd.forceNull) > 0 || len(cmd.forceNotNull) > 0 {
 		return false, nil
 	}
-	specs, specsOK := copyStageSpecsForColumns(meta.colKinds)
+	specs, specsOK := copyStageSpecsForCopy(cmd.format, meta.colKinds, meta.colInfos)
 	if !specsOK {
 		return false, nil
 	}

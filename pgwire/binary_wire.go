@@ -472,6 +472,27 @@ func putBinaryReplyHdr(buf []byte, off int, rows uint32) {
 	binary.BigEndian.PutUint32(buf[off+5:off+9], uint32(len(buf)-off-binReplyHdrLen))
 }
 
+func bindBinaryInt64Args(stmt *prepared, params [2]int64, nParams int, argsBuf *[16]any) ([]any, byte, string) {
+	if stmt.paramOrder != nil {
+		if len(stmt.paramOrder) > len(argsBuf) {
+			return nil, binStatusBadProtocol, "too many bound parameter references"
+		}
+		args := argsBuf[:len(stmt.paramOrder)]
+		for i, ord := range stmt.paramOrder {
+			if ord < 1 || ord > nParams {
+				return nil, binStatusBadProtocol, "parameter ordinal out of range"
+			}
+			args[i] = params[ord-1]
+		}
+		return args, 0, ""
+	}
+	args := argsBuf[:nParams]
+	for i := range nParams {
+		args[i] = params[i]
+	}
+	return args, 0, ""
+}
+
 func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, nParams int) bool {
 	if stmt.runtime == nil {
 		_ = s.writeBinaryError(binStatusError, "statement closed")
@@ -485,24 +506,10 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 			}
 		}
 		var argsBuf [16]any
-		args := argsBuf[:nParams]
-		if stmt.paramOrder != nil {
-			if len(stmt.paramOrder) > len(argsBuf) {
-				_ = s.writeBinaryError(binStatusBadProtocol, "too many bound parameter references")
-				return true
-			}
-			args = argsBuf[:len(stmt.paramOrder)]
-			for i, ord := range stmt.paramOrder {
-				if ord < 1 || ord > nParams {
-					_ = s.writeBinaryError(binStatusBadProtocol, "parameter ordinal out of range")
-					return true
-				}
-				args[i] = params[ord-1]
-			}
-		} else {
-			for i := range nParams {
-				args[i] = params[i]
-			}
+		args, errStatus, errMsg := bindBinaryInt64Args(stmt, params, nParams, &argsBuf)
+		if errMsg != "" {
+			_ = s.writeBinaryError(errStatus, errMsg)
+			return true
 		}
 		res, err := stmt.runtime.Exec(s.operationContext(), args)
 		if err != nil {
@@ -547,17 +554,20 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 	}
 
 	// General cursor fallback.
-	var args [2]any
-	for i := range nParams {
-		args[i] = params[i]
+	var argsBuf [16]any
+	args, errStatus, errMsg := bindBinaryInt64Args(stmt, params, nParams, &argsBuf)
+	if errMsg != "" {
+		_ = s.writeBinaryError(errStatus, errMsg)
+		return true
 	}
 	var br BackendRows
-	if err := stmt.runtime.QueryInto(s.operationContext(), args[:nParams], &br); err != nil {
+	if err := stmt.runtime.QueryInto(s.operationContext(), args, &br); err != nil {
 		_ = s.writeBinaryError(binStatusError, err.Error())
 		return true
 	}
 	defer br.Close()
 	s.rows.reset(stmt.cols, fmts)
+	defer s.rows.release()
 	out := append(s.w.out[:0], 0, 0, 0, 0, 0, 0, 0, 0, 0)
 	var rowCount uint32
 	for {
@@ -570,12 +580,21 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 		if n == 0 {
 			break
 		}
-		rowCount += uint32(n)
-		out, _, err = s.rows.appendRows(out, 0, n, retainedBuffer)
-		if err != nil {
-			s.w.out = out[:0]
-			_ = s.writeBinaryError(binStatusError, err.Error())
-			return true
+		for at := 0; at < n; {
+			var next int
+			out, next, err = s.rows.appendRows(out, at, n, maxMessageBody)
+			if err != nil {
+				s.w.out = out[:0]
+				_ = s.writeBinaryError(binStatusError, err.Error())
+				return true
+			}
+			if next == at {
+				s.w.out = out[:0]
+				_ = s.writeBinaryError(binStatusError, "binary wire response exceeds maximum message size")
+				return true
+			}
+			rowCount += uint32(next - at)
+			at = next
 		}
 	}
 	putBinaryReplyHdr(out, 0, rowCount)

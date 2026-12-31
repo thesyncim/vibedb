@@ -111,7 +111,7 @@ func (u *updateRows) Split(i int) dml.RowUpdater {
 	if lane.statement == nil {
 		lane.statement, lane.args, lane.meta, lane.schema = u.statement, u.args, u.meta, u.schema
 		lane.primary, lane.primaries, lane.limits, lane.synthetic = u.primary, u.primaries, u.limits, u.synthetic
-		lane.conn, lane.plan, lane.tape = u.conn, u.plan, &lane.set.tape
+		lane.conn, lane.env, lane.plan, lane.tape = u.conn, u.env, u.plan, &lane.set.tape
 		lane.joined = u.joined.share()
 	}
 	return lane
@@ -134,7 +134,8 @@ func (u *updateRows) updateAlone(row int, key, old []byte) ([]byte, []byte, erro
 	}
 	u.values = append(u.values, '}')
 	// The other columns had their types applied when they were stored.
-	coerced, err := coerceDeclaredColumns(u.values, u.meta, maxBytes)
+	now := u.env.transactionNow()
+	coerced, err := coerceDeclaredColumnsAt(u.values, u.meta, maxBytes, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -153,7 +154,7 @@ func (u *updateRows) updateAlone(row int, key, old []byte) ([]byte, []byte, erro
 		}
 	}
 	if !bytes.Equal(coerced, u.values) {
-		if document, err = coerceDeclaredColumns(document, u.meta, maxBytes); err != nil {
+		if document, err = coerceDeclaredColumnsAt(document, u.meta, maxBytes, now); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -274,7 +275,7 @@ func (u *updateRows) UpdateRow(ctx context.Context, row int, key, old []byte) ([
 			return nil, nil, err
 		}
 	}
-	document, err = applyGeneratedColumnsWithRuntime(document, u.meta, maxBytes, false, u.extensions, u.functions)
+	document, err = applyGeneratedColumnsWithRuntimeAt(document, u.meta, maxBytes, false, u.extensions, u.functions, u.env.transactionNow())
 	if err != nil {
 		return nil, nil, err
 	}

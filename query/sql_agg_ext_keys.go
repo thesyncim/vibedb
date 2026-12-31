@@ -14,13 +14,14 @@ import (
 )
 
 const (
-	extKeyTagNull   byte = 0x00
-	extKeyTagFalse  byte = 0x01
-	extKeyTagTrue   byte = 0x02
-	extKeyTagString byte = 0x03
-	extKeyTagInt64  byte = 0x04
-	extKeyTagNumber byte = 0x05
-	extKeyTagJSON   byte = 0x06
+	extKeyTagNull     byte = 0x00
+	extKeyTagFalse    byte = 0x01
+	extKeyTagTrue     byte = 0x02
+	extKeyTagString   byte = 0x03
+	extKeyTagInt64    byte = 0x04
+	extKeyTagNumber   byte = 0x05
+	extKeyTagJSON     byte = 0x06
+	extKeyTagSemantic byte = 0x07
 )
 
 type extKeySlot struct {
@@ -438,6 +439,44 @@ func appendExtKeyCell(dst []byte, c Cell) []byte {
 	dst = appendExtKeyPayload(dst, c)
 	binary.LittleEndian.PutUint32(dst[lenAt:lenAt+4], uint32(len(dst)-lenAt-4))
 	return dst
+}
+
+func appendExtKeyCellSemantic(dst []byte, sem semanticOrder, c Cell, scratch *[]byte) []byte {
+	if sem == semanticDefault {
+		return appendExtKeyCell(dst, c)
+	}
+	if c.IsNull() {
+		return append(dst, 0)
+	}
+	base := len(*scratch)
+	dst = append(dst, 1, 0, 0, 0, 0)
+	lenAt := len(dst) - 4
+	dst = appendSemanticGroupKey(dst, sem, scalarFromResultCell(c, scratch))
+	*scratch = (*scratch)[:base]
+	binary.LittleEndian.PutUint32(dst[lenAt:lenAt+4], uint32(len(dst)-lenAt-4))
+	return dst
+}
+
+func (t *extKeyTable) findOrInsertDistinctCellSemantic(
+	gIdx uint32,
+	specIdx uint16,
+	sem semanticOrder,
+	c Cell,
+	scratch *[]byte,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) (int32, bool, error) {
+	if sem == semanticDefault {
+		return t.findOrInsertDistinctCell(gIdx, specIdx, c, scratch, budget, charged, resource)
+	}
+	kb := binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint32((*scratch)[:0], gIdx), specIdx)
+	kb = append(kb, extKeyTagSemantic)
+	var valScratch [64]byte
+	vb := valScratch[:0]
+	kb = appendSemanticGroupKey(kb, sem, scalarFromResultCell(c, &vb))
+	*scratch = kb
+	return t.findOrInsert(kb, budget, charged, resource)
 }
 
 // appendCellNumberKey appends a number cell's value-canonical key. Numeric

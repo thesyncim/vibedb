@@ -209,11 +209,8 @@ func (s *session) resolveFusedSelectStmt(
 			!stmt.paramTypes[i].Unlike() {
 			return nil, nil, nil, params, 0, nil, false
 		}
-		var declaredOID int32
-		if i < len(stmt.paramOIDs) {
-			declaredOID = stmt.paramOIDs[i]
-		}
-		v, isNull, parsed := view.decodeInt64(body, i, declaredOID)
+		declaredOID := stmt.parameterOID(i)
+		v, isNull, parsed := view.decodeFusedInt64Strict(body, i, declaredOID)
 		if !parsed || isNull {
 			return nil, nil, nil, params, 0, nil, false
 		}
@@ -223,7 +220,7 @@ func (s *session) resolveFusedSelectStmt(
 		params[i] = values[stmt.directParam(i)]
 	}
 	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
-	if !ok {
+	if !ok || !validResultFormats(resultFormats) {
 		return nil, nil, nil, params, 0, nil, false
 	}
 	return name, stmt, dw, params, args, resultFormats, true
@@ -286,23 +283,27 @@ func (s *session) resolveFusedParamsSelectStmt(
 			return nil, nil, nil, 0, nil, false
 		}
 		sp := view.params[pIdx]
-		if sp.IsNull {
+		declaredOID := stmt.parameterOID(pIdx)
+		fmtCode := view.paramFormat(body, pIdx)
+		if fmtCode != formatText && (fmtCode != formatBinary || declaredOID == 0) {
 			return nil, nil, nil, 0, nil, false
 		}
-		var declaredOID int32
-		if pIdx < len(stmt.paramOIDs) {
-			declaredOID = stmt.paramOIDs[pIdx]
+		var raw []byte
+		if !sp.IsNull {
+			raw = body[sp.Off : sp.Off+sp.Len]
+			if fmtCode == formatText && !isValidPGUTF8(raw) {
+				return nil, nil, nil, 0, nil, false
+			}
 		}
-		raw := body[sp.Off : sp.Off+sp.Len]
 		outParams[i] = sqldriver.DirectWireParam{
 			OID:    declaredOID,
-			Format: view.paramFormat(body, pIdx),
-			IsNull: false,
+			Format: fmtCode,
+			IsNull: sp.IsNull,
 			Raw:    raw,
 		}
 	}
 	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
-	if !ok {
+	if !ok || !validResultFormats(resultFormats) {
 		return nil, nil, nil, 0, nil, false
 	}
 	return name, stmt, dpw, nArgs, resultFormats, true
@@ -395,6 +396,9 @@ func (s *session) execFusedParamsReadBurst(
 		sentAny = f.sent
 		w.out = written
 		if !handled {
+			if sentAny {
+				return s.finishFusedPartialError(f, consumed+frameUsed, newError(sqlstateInternalError, "direct wire encoding aborted after partial flush"), stmt.sql)
+			}
 			w.out = w.out[:frameStart]
 			if executed == 0 {
 				return s.abortFusedReadBurst(f, false)
@@ -409,12 +413,7 @@ func (s *session) execFusedParamsReadBurst(
 			break
 		}
 		if werr != nil && sentAny {
-			f.reset()
-			w.out = w.out[:0]
-			_ = s.takeCancel()
-			pg := s.backendError(werr, stmt.sql)
-			s.endCancelable()
-			return true, pg
+			return s.finishFusedPartialError(f, consumed+frameUsed, werr, stmt.sql)
 		}
 
 		w.out = appendFusedCommandCompleteSelect(w.out, rows)
@@ -442,6 +441,50 @@ func (s *session) execFusedParamsReadBurst(
 		}
 	}
 	return s.flushFusedReadBurst(base, sentAny)
+}
+
+func validResultFormats(fmts []int16) bool {
+	for _, f := range fmts {
+		if f != formatText && f != formatBinary {
+			return false
+		}
+	}
+	return true
+}
+
+func (view *pgBindView) decodeFusedInt64Strict(body []byte, i int, declaredOID int32) (int64, bool, bool) {
+	fmtCode := view.paramFormat(body, i)
+	switch fmtCode {
+	case formatBinary:
+		if declaredOID == 0 {
+			return 0, false, false
+		}
+	case formatText:
+		switch declaredOID {
+		case 0, oidUnknown, oidInt2, oidInt4, oidInt8:
+		default:
+			return 0, false, false
+		}
+	default:
+		return 0, false, false
+	}
+	v, isNull, parsed := view.decodeInt64(body, i, declaredOID)
+	if !parsed || isNull {
+		return 0, isNull, false
+	}
+	if fmtCode == formatText {
+		switch declaredOID {
+		case oidInt2:
+			if v != int64(int16(v)) {
+				return 0, false, false
+			}
+		case oidInt4:
+			if v != int64(int32(v)) {
+				return 0, false, false
+			}
+		}
+	}
+	return v, false, true
 }
 
 func (s *session) appendDirectParamsRows(
@@ -792,9 +835,15 @@ func (view *pgBindView) decodeFusedInsertArg(body []byte, i int, declaredOID int
 		return false
 	}
 	fmtCode := view.paramFormat(body, i)
+	if fmtCode != formatText && (fmtCode != formatBinary || declaredOID == 0) {
+		return false
+	}
 	if declaredOID == oidInt2 || declaredOID == oidInt4 || declaredOID == oidInt8 {
 		v, ok := decodeFusedInt64Span(body, sp, fmtCode, declaredOID)
 		if !ok {
+			return false
+		}
+		if fmtCode == formatText && ((declaredOID == oidInt2 && v != int64(int16(v))) || (declaredOID == oidInt4 && v != int64(int32(v)))) {
 			return false
 		}
 		out.IntVal = v
@@ -803,12 +852,35 @@ func (view *pgBindView) decodeFusedInsertArg(body []byte, i int, declaredOID int
 		return true
 	}
 	if declaredOID == oidText || declaredOID == oidVarchar || declaredOID == 0 {
+		raw := body[sp.Off : sp.Off+sp.Len]
+		if !isValidPGUTF8(raw) {
+			return false
+		}
 		out.IntVal = 0
-		out.TextVal = body[sp.Off : sp.Off+sp.Len]
+		out.TextVal = raw
 		out.IsText = true
 		return true
 	}
 	return false
+}
+
+func (s *session) finishFusedPartialError(f *fusedBESFlusher, consumed int, err error, sql string) (bool, error) {
+	f.reset()
+	s.w.out = s.w.out[:0]
+	_ = s.takeCancel()
+	pg := s.backendError(err, sql)
+	s.r.advancePending(consumed)
+	s.replaceUnnamedPortal()
+	s.w.errorResponse(pg)
+	if pg.severity == "FATAL" {
+		_ = s.flush()
+		s.endCancelable()
+		return true, pg
+	}
+	s.writeReadyForQuery()
+	ferr := s.flush()
+	s.endCancelable()
+	return true, ferr
 }
 
 func (s *session) abortFusedReadBurst(f *fusedBESFlusher, takeCancel bool) (bool, error) {
@@ -931,6 +1003,9 @@ func (s *session) execFusedReadBurst(
 		sentAny = f.sent
 		w.out = written
 		if !handled {
+			if sentAny {
+				return s.finishFusedPartialError(f, consumed+frameUsed, newError(sqlstateInternalError, "direct wire encoding aborted after partial flush"), stmt.sql)
+			}
 			w.out = w.out[:frameStart]
 			if executed == 0 {
 				return s.abortFusedReadBurst(f, false)
@@ -945,12 +1020,7 @@ func (s *session) execFusedReadBurst(
 			break
 		}
 		if werr != nil && sentAny {
-			f.reset()
-			w.out = w.out[:0]
-			_ = s.takeCancel()
-			pg := s.backendError(werr, stmt.sql)
-			s.endCancelable()
-			return true, pg
+			return s.finishFusedPartialError(f, consumed+frameUsed, werr, stmt.sql)
 		}
 
 		w.out = appendFusedCommandCompleteSelect(w.out, rows)

@@ -163,8 +163,10 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		db.mu.Unlock()
 		return nil, false, nil
 	}
-	// If the table already has writes or spilled state in this tx, fall back.
-	if existing := t.tables.get(layout.name); existing != nil && (existing.writes.Spill() != nil || existing.writes.count() > 0) {
+	// If the table already has writes or spilled/copy state in this tx, fall back.
+	if existing := t.tables.get(layout.name); existing != nil &&
+		(existing.writes.Spill() != nil || existing.writes.count() > 0 ||
+			existing.copySlab != nil || existing.bulkStream != nil || existing.copyWide != nil) {
 		db.mu.Unlock()
 		return nil, false, nil
 	}
@@ -195,8 +197,9 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 			return nil, false, nil
 		}
 		tk, dim := classifyTypedSQLType(f.SQLType)
-		if tk == typedNumeric && dim == 0 {
-			tk = typedNone // a number is stored as written
+		if f.ExactNumeric || tk == typedNumeric {
+			db.mu.Unlock()
+			return nil, false, nil
 		}
 		switch tk {
 		case typedNone, typedInt2, typedInt4, typedInt8, typedFloat4, typedFloat8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ,
@@ -300,9 +303,9 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	pkKind := copyColumnKindForSchema(pk.schemaTyp)
 	nowTime := time.Now().UTC()
 	if clk := c.exprEnv().Clock; clk.Statement != 0 {
-		nowTime = time.Unix(0, clk.Statement).UTC()
+		nowTime = time.UnixMicro(clk.Statement).UTC()
 	} else if clk.Transaction != 0 {
-		nowTime = time.Unix(0, clk.Transaction).UTC()
+		nowTime = time.UnixMicro(clk.Transaction).UTC()
 	}
 	var slab *txCopyBulkSlab
 	if canDirectSlab {
@@ -470,9 +473,13 @@ func appendOrderedCopyPKBytes(dst, raw []byte, maxKeyBytes int) ([]byte, error) 
 		return dst, durable.ErrKeyTooLarge
 	}
 	start := len(dst)
-	dst, _ = orderedkey.AppendString(dst, raw, orderedkey.Ascending)
+	var ok bool
+	dst, ok = orderedkey.AppendString(dst, raw, orderedkey.Ascending)
+	if !ok {
+		return dst[:start], fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
+	}
 	if len(dst)-start > maxKeyBytes {
-		return dst, durable.ErrKeyTooLarge
+		return dst[:start], durable.ErrKeyTooLarge
 	}
 	return dst, nil
 }

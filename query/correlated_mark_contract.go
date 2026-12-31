@@ -23,6 +23,7 @@ type correlatedMarkKey struct {
 	inner       string
 	operatorPos int
 	outerFirst  bool
+	sem         semanticOrder
 }
 
 // correlatedMark is the cold builder form installed only by the SQL
@@ -39,6 +40,7 @@ type correlatedMark struct {
 	op         Op // execution comparison; meaningful only for Scalar
 	authoredOp Op // diagnostic spelling before a direct NOT is normalized
 	valuePos   int
+	valueSem   semanticOrder
 }
 
 // planMark is the immutable compiled address map shared by executions.  Every
@@ -52,11 +54,13 @@ type planMark struct {
 	innerKeys     []int
 	keyPositions  []int
 	keyOuterFirst []bool
+	keySem        []semanticOrder
 	probe         int
 	value         int
 	slot          int
 	kind          correlatedMarkKind
 	op            Op
 	authoredOp    Op
+	valueSem      semanticOrder
 	valuePos      int
 }

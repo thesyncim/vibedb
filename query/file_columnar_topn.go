@@ -469,9 +469,12 @@ func mergeTopNWorkers(dst *columnarTopNHeap, ws []fileColumnarWorker, unbounded 
 	return batches, peakRows, true
 }
 
+const vcsbTopKMaxTieKeys = 15
+
 type vcsbTopKKey struct {
-	k       int
-	minMode bool
+	k          int
+	minMode    bool
+	nullsFirst bool
 }
 
 var vcsbTopKCache struct {
@@ -479,8 +482,8 @@ var vcsbTopKCache struct {
 	m  map[vcsbTopKKey]*exprjit.DynamicTopKExecutor
 }
 
-func getVCSBTopKExecutor(k int, minMode bool) *exprjit.DynamicTopKExecutor {
-	key := vcsbTopKKey{k: k, minMode: minMode}
+func getVCSBTopKExecutor(k int, minMode, nullsFirst bool) *exprjit.DynamicTopKExecutor {
+	key := vcsbTopKKey{k: k, minMode: minMode, nullsFirst: nullsFirst}
 	vcsbTopKCache.mu.RLock()
 	ex := vcsbTopKCache.m[key]
 	vcsbTopKCache.mu.RUnlock()
@@ -494,7 +497,7 @@ func getVCSBTopKExecutor(k int, minMode bool) *exprjit.DynamicTopKExecutor {
 	}
 	var err error
 	if ex, err = exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
-		K: k, MinMode: minMode, Cache: getVCSBInstantJIT().Cache(),
+		K: k, MinMode: minMode, NullsFirst: nullsFirst, Cache: getVCSBInstantJIT().Cache(),
 	}); err != nil {
 		return nil
 	}
@@ -509,6 +512,109 @@ func getVCSBTopKExecutor(k int, minMode bool) *exprjit.DynamicTopKExecutor {
 	}
 	vcsbTopKCache.m[key] = ex
 	return ex
+}
+
+type vcsbTopKTieCtx struct {
+	cols       [vcsbTopKMaxTieKeys]*vcsbCachedCol
+	dirs       [vcsbTopKMaxTieKeys]Direction
+	nKeys      int
+	tieBreakFn func(int32, int32) int
+	execs      map[vcsbTopKKey]*exprjit.DynamicTopKExecutor
+	winNull    []bool
+}
+
+func (tc *vcsbTopKTieCtx) compareTie(rowA, rowB int32) int {
+	ra, rb := int(rowA), int(rowB)
+	for i := range tc.nKeys {
+		c := tc.cols[i]
+		dir := tc.dirs[i]
+		var aNull, bNull bool
+		if c.hasNulls {
+			aNull = (c.nulls[ra>>6] & (uint64(1) << uint(ra&63))) != 0
+			bNull = (c.nulls[rb>>6] & (uint64(1) << uint(rb&63))) != 0
+		}
+		if aNull || bNull {
+			if aNull && bNull {
+				continue
+			}
+			return compareOrderedNulls(aNull, bNull, dir)
+		}
+		var d int
+		switch c.colType {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
+			d = cmp.Compare(c.vals[ra], c.vals[rb])
+		case columnbatch.TypeFloat64:
+			d = cmpFloat64PG(c.f64[ra], c.f64[rb])
+		case columnbatch.TypeBytes:
+			d = vcsbStrViewCompare(c.strViews[ra], c.strViews[rb], c.strArena)
+		}
+		if d != 0 {
+			return applyOrderDir(d, dir)
+		}
+	}
+	return 0
+}
+
+func (tc *vcsbTopKTieCtx) ensureExec(k int, minMode, nullsFirst bool) *exprjit.DynamicTopKExecutor {
+	key := vcsbTopKKey{k: k, minMode: minMode, nullsFirst: nullsFirst}
+	if ex := tc.execs[key]; ex != nil {
+		return ex
+	}
+	ex, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+		K: k, MinMode: minMode, NullsFirst: nullsFirst, TieBreak: tc.tieBreakFn,
+		Cache: getVCSBInstantJIT().Cache(),
+	})
+	if err != nil {
+		return nil
+	}
+	if tc.execs == nil {
+		tc.execs = make(map[vcsbTopKKey]*exprjit.DynamicTopKExecutor, 4)
+	}
+	if len(tc.execs) >= 16 {
+		for old := range tc.execs {
+			delete(tc.execs, old)
+			break
+		}
+	}
+	tc.execs[key] = ex
+	return ex
+}
+
+var vcsbTopKTiePool = sync.Pool{
+	New: func() any {
+		tc := &vcsbTopKTieCtx{}
+		tc.tieBreakFn = tc.compareTie
+		return tc
+	},
+}
+
+func sortVCSBTopKWinnersFull[T cmp.Ordered](idxs []int32, scores []T, nulls []bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) {
+	better := func(ai int32, as T, an bool, bi int32, bs T, bn bool) bool {
+		if an || bn {
+			if an != bn {
+				return an == nullsFirst
+			}
+		} else if as != bs {
+			if desc {
+				return as > bs
+			}
+			return as < bs
+		}
+		if tieBreak != nil {
+			if c := tieBreak(ai, bi); c != 0 {
+				return c < 0
+			}
+		}
+		return ai < bi
+	}
+	for i := 1; i < len(idxs); i++ {
+		iv, sv, nv, j := idxs[i], scores[i], nulls[i], i-1
+		for j >= 0 && better(iv, sv, nv, idxs[j], scores[j], nulls[j]) {
+			idxs[j+1], scores[j+1], nulls[j+1] = idxs[j], scores[j], nulls[j]
+			j--
+		}
+		idxs[j+1], scores[j+1], nulls[j+1] = iv, sv, nv
+	}
 }
 
 func sortTopKWinners[T cmp.Ordered](idxs []int32, scores []T, desc bool) {
@@ -710,8 +816,11 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats,
 ) (bool, error) {
 	k := p.limit
-	if len(p.order) != 1 || k < 1 || k > 1024 ||
+	if len(p.order) == 0 || len(p.order) > 1+vcsbTopKMaxTieKeys || k < 1 || k > 1024 ||
 		snapshot.Len() < 1024 || snapshot.Len() > vcsbCacheMaxRows || len(projCols) == 0 || len(projCols) > 16 {
+		return false, nil
+	}
+	if p.order[0].value < 0 || p.order[0].value >= len(sc.valToBatch) {
 		return false, nil
 	}
 	oSlot := sc.valToBatch[p.order[0].value]
@@ -728,9 +837,44 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 		return false, nil
 	}
 	oCol := cols[oSlot]
-	if oCol.hasNulls || (oCol.colType != columnbatch.TypeInt64 && oCol.colType != columnbatch.TypeDecimal && oCol.colType != columnbatch.TypeFloat64) ||
+	if (oCol.colType != columnbatch.TypeInt64 && oCol.colType != columnbatch.TypeDecimal &&
+		oCol.colType != columnbatch.TypeBool && oCol.colType != columnbatch.TypeFloat64) ||
 		(oCol.colType == columnbatch.TypeFloat64 && oCol.hasNaN) {
 		return false, nil
+	}
+	hasTie := len(p.order) > 1
+	var tc *vcsbTopKTieCtx
+	if hasTie {
+		tc = vcsbTopKTiePool.Get().(*vcsbTopKTieCtx)
+		defer func() {
+			clear(tc.cols[:tc.nKeys])
+			tc.nKeys = 0
+			vcsbTopKTiePool.Put(tc)
+		}()
+		nTie := len(p.order) - 1
+		for i := range nTie {
+			ord := p.order[i+1]
+			if ord.value < 0 || ord.value >= len(sc.valToBatch) {
+				return false, nil
+			}
+			ts := sc.valToBatch[ord.value]
+			if ts < 0 || ts >= len(projCols) {
+				return false, nil
+			}
+			c := cols[ts]
+			switch c.colType {
+			case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool, columnbatch.TypeBytes:
+			case columnbatch.TypeFloat64:
+				if c.hasNaN {
+					return false, nil
+				}
+			default:
+				return false, nil
+			}
+			tc.cols[i] = c
+			tc.dirs[i] = ord.dir
+		}
+		tc.nKeys = nTie
 	}
 	s := vcsbJITPool.Get()
 	defer vcsbJITPool.Put(s)
@@ -778,17 +922,22 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 		sink = exprjit.SinkTopKF64
 	}
 	desc := p.order[0].dir.descending()
+	nullsFirst := p.order[0].dir.nullsFirst()
+	execNullsFirst := oCol.hasNulls && nullsFirst
+	var stackNull [1024]bool
+	var winNull []bool
+	if tc != nil {
+		if cap(tc.winNull) < k {
+			tc.winNull = make([]bool, k)
+		}
+		winNull = tc.winNull[:k]
+	} else {
+		winNull = stackNull[:k]
+	}
 	sc.topKIdx = growKeepCap(sc.topKIdx, k)
 	outIdx := sc.topKIdx[:k]
 	var nWin int
-	if b.usesStrView && filtNode >= 0 {
-		// On vibeexpr v0.6.2, DynamicTopKExecutor compiles warmup/cutoff filters
-		// natively, but without ZoneMaps it is still slower than a single native
-		// SinkFilterIndices pass + zero-alloc heap on filtered StrView16 Top-K
-		// (interleaved A/B: 827 vs 610 µs on BenchmarkFileColumnarTopNJIT,
-		// 269 vs 175 µs on isnull_f64, 1345 vs 487 µs on isnotnull_i64,
-		// 814 vs 686 µs on not_eq_f64) due to per-morsel slicing and extra
-		// score-cutoff + OpAnd nodes on the scalar StrView loop.
+	if !hasTie && !oCol.hasNulls && b.usesStrView && filtNode >= 0 {
 		sc.strSelIdx = growKeepCap(sc.strSelIdx, s.in.RowCount)
 		s.in.OutIndices = sc.strSelIdx[:s.in.RowCount]
 		fProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
@@ -805,11 +954,20 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 			nWin = evalTopKOverIndices(oCol.vals, sel, k, !desc, outIdx, sc.topKI64[:k])
 		}
 	} else {
-		ex := getVCSBTopKExecutor(k, !desc)
+		var ex *exprjit.DynamicTopKExecutor
+		if hasTie {
+			ex = tc.ensureExec(k, !desc, execNullsFirst)
+		} else {
+			ex = getVCSBTopKExecutor(k, !desc, execNullsFirst)
+		}
 		if ex == nil {
 			return false, nil
 		}
 		scoreProg := exprjit.Program{Nodes: b.nodes, NumCols: nExpr, FilterNode: filtNode, ValueNode: int(oNode), GroupCol: -1, Sink: sink, FloatMode: exprjit.FloatStrict}
+		var tb func(int32, int32) int
+		if hasTie {
+			tb = tc.tieBreakFn
+		}
 		var err error
 		if isF64 {
 			sc.topKF64 = growKeepCap(sc.topKF64, k)
@@ -817,14 +975,38 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 			if err != nil {
 				return false, nil
 			}
-			sortTopKWinners(outIdx[:nWin], sc.topKF64[:nWin], desc)
+			if hasTie || oCol.hasNulls {
+				for i, wi := range outIdx[:nWin] {
+					ri := int(wi)
+					isN := oCol.hasNulls && (oCol.nulls[ri>>6]&(1<<uint(ri&63))) != 0
+					winNull[i] = isN
+					if !isN {
+						sc.topKF64[i] = oCol.f64[ri]
+					}
+				}
+				sortVCSBTopKWinnersFull(outIdx[:nWin], sc.topKF64[:nWin], winNull[:nWin], desc, nullsFirst, tb)
+			} else {
+				sortTopKWinners(outIdx[:nWin], sc.topKF64[:nWin], desc)
+			}
 		} else {
 			sc.topKI64 = growKeepCap(sc.topKI64, k)
 			nWin, _, err = ex.EvalTopKI64(&scoreProg, &s.in, outIdx, sc.topKI64[:k])
 			if err != nil {
 				return false, nil
 			}
-			sortTopKWinners(outIdx[:nWin], sc.topKI64[:nWin], desc)
+			if hasTie || oCol.hasNulls {
+				for i, wi := range outIdx[:nWin] {
+					ri := int(wi)
+					isN := oCol.hasNulls && (oCol.nulls[ri>>6]&(1<<uint(ri&63))) != 0
+					winNull[i] = isN
+					if !isN {
+						sc.topKI64[i] = oCol.vals[ri]
+					}
+				}
+				sortVCSBTopKWinnersFull(outIdx[:nWin], sc.topKI64[:nWin], winNull[:nWin], desc, nullsFirst, tb)
+			} else {
+				sortTopKWinners(outIdx[:nWin], sc.topKI64[:nWin], desc)
+			}
 		}
 	}
 	r := &e.Result

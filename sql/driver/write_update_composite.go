@@ -3,6 +3,7 @@ package driver
 import (
 	sqldriver "database/sql/driver"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -85,6 +86,153 @@ func collectCompositePKPointTerms(
 	ops[idx] = expr.Value
 	*matched++
 	return true
+}
+
+// bindTypedCompositePKKeyStack validates and canonicalizes composite PK WHERE
+// operands against t's declared column types before encoding into dst. It
+// returns bail=true when any column or operand requires the full SQL engine.
+func bindTypedCompositePKKeyStack(
+	dst []byte,
+	t *table,
+	ops *[compositePKMaxCols]sqlast.Operand,
+	arity int,
+	args []any,
+	maxKeyBytes int,
+) (key []byte, matchable, bail bool, err error) {
+	if t == nil || t.meta == nil || len(t.meta.PrimaryKeys) != arity {
+		return dst[:0], false, true, nil
+	}
+	out := dst[:0]
+	for i := range arity {
+		ptr := t.meta.PrimaryKeys[i]
+		name, okName := unescapeTopLevelPointerKey(ptr)
+		if !okName {
+			return dst[:0], false, true, nil
+		}
+		kind := resolvePKColKind(t, ptr, name)
+		rem := maxKeyBytes - len(out)
+		if rem <= 0 {
+			return dst[:0], false, false, nil
+		}
+		op := ops[i]
+		if op.Kind == sqlast.OperandNull {
+			return dst[:0], false, false, nil
+		}
+		switch kind {
+		case pkKindUUID:
+			var raw []byte
+			switch op.Kind {
+			case sqlast.OperandString:
+				raw = byteview.Bytes(op.Text)
+			case sqlast.OperandParam:
+				if op.Ordinal < 0 || op.Ordinal >= len(args) {
+					return dst[:0], false, true, nil
+				}
+				switch v := args[op.Ordinal].(type) {
+				case nil:
+					return dst[:0], false, false, nil
+				case string:
+					raw = byteview.Bytes(v)
+				case *string:
+					if v == nil {
+						return dst[:0], false, false, nil
+					}
+					raw = byteview.Bytes(*v)
+				case []byte:
+					raw = v
+				default:
+					return dst[:0], false, true, nil
+				}
+			default:
+				return dst[:0], false, true, nil
+			}
+			var ok bool
+			out, ok = appendCanonicalUUIDTextOrderedKey(out, raw, rem)
+			if !ok {
+				return dst[:0], false, true, nil
+			}
+		case pkKindInt64, pkKindInt4, pkKindInt2:
+			if op.Kind != sqlast.OperandNumber && op.Kind != sqlast.OperandParam {
+				return dst[:0], false, true, nil
+			}
+			if op.Kind == sqlast.OperandNumber {
+				if op.Text == "-0" {
+					return dst[:0], false, true, nil
+				}
+				if kind != pkKindInt64 {
+					v, perr := strconv.ParseInt(op.Text, 10, 64)
+					if perr != nil || !pkIntBoundsOK(kind, v) {
+						return dst[:0], false, true, nil
+					}
+				}
+			} else if kind != pkKindInt64 && op.Ordinal >= 0 && op.Ordinal < len(args) {
+				switch v := args[op.Ordinal].(type) {
+				case nil:
+				case int:
+					if !pkIntBoundsOK(kind, int64(v)) {
+						return dst[:0], false, true, nil
+					}
+				case int64:
+					if !pkIntBoundsOK(kind, v) {
+						return dst[:0], false, true, nil
+					}
+				case int32:
+					if !pkIntBoundsOK(kind, int64(v)) {
+						return dst[:0], false, true, nil
+					}
+				case int16:
+					if !pkIntBoundsOK(kind, int64(v)) {
+						return dst[:0], false, true, nil
+					}
+				case int8:
+					if !pkIntBoundsOK(kind, int64(v)) {
+						return dst[:0], false, true, nil
+					}
+				case *int64:
+					if v != nil && !pkIntBoundsOK(kind, *v) {
+						return dst[:0], false, true, nil
+					}
+				default:
+					return dst[:0], false, true, nil
+				}
+			}
+			var m, isNull bool
+			out, m, isNull, err = appendPrimaryRangeOperand(out, op, args, rem)
+			if err != nil {
+				return dst[:0], false, false, err
+			}
+			if !m || isNull {
+				return dst[:0], false, false, nil
+			}
+		case pkKindText:
+			if op.Kind != sqlast.OperandString && op.Kind != sqlast.OperandParam {
+				return dst[:0], false, true, nil
+			}
+			var m, isNull bool
+			out, m, isNull, err = appendPrimaryRangeOperand(out, op, args, rem)
+			if err != nil {
+				return dst[:0], false, false, err
+			}
+			if !m || isNull {
+				return dst[:0], false, false, nil
+			}
+		case pkKindBool:
+			if op.Kind != sqlast.OperandBool && op.Kind != sqlast.OperandParam {
+				return dst[:0], false, true, nil
+			}
+			var m, isNull bool
+			out, m, isNull, err = appendPrimaryRangeOperand(out, op, args, rem)
+			if err != nil {
+				return dst[:0], false, false, err
+			}
+			if !m || isNull {
+				return dst[:0], false, false, nil
+			}
+		default:
+			return dst[:0], false, true, nil
+		}
+	}
+	return out, true, false, nil
 }
 
 // bindCompositePKKeyStack encodes a composite primary key directly into dst
@@ -372,7 +520,10 @@ func (c *conn) tryExecCompositePKDeleteLocked(
 		return nil, false, nil
 	}
 	var keyBuf [256]byte
-	key, matchable, err := bindCompositePKKeyStack(keyBuf[:], &ops, arity, args, limits.MaxKeyBytes)
+	key, matchable, bail, err := bindTypedCompositePKKeyStack(keyBuf[:], t, &ops, arity, args, limits.MaxKeyBytes)
+	if bail {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, true, err
 	}
@@ -433,6 +584,12 @@ func encodeDirectUpdateScalar(
 		if !validJSONNumber(op.Text) {
 			return dst, 0, false, false
 		}
+		if op.Text == "-0" {
+			if colKind == smColFloat {
+				return append(dst, '0'), 0, false, true
+			}
+			return dst, 0, false, false
+		}
 		if v, err := strconv.ParseInt(op.Text, 10, 64); err == nil {
 			return encodeDirectUpdateInt64(dst, v, colKind, colBits)
 		}
@@ -442,6 +599,13 @@ func encodeDirectUpdateScalar(
 		fv, err := strconv.ParseFloat(op.Text, 64)
 		if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
 			return dst, 0, false, false
+		}
+		if colKind == smColFloat {
+			out, ok = appendStoredFloat(dst, fv)
+			return out, 0, false, ok
+		}
+		if fv == 0 {
+			return append(dst, '0'), 0, false, true
 		}
 		return append(dst, op.Text...), 0, false, true
 	case sqlast.OperandString:
@@ -469,11 +633,31 @@ func encodeDirectUpdateScalar(
 			if colKind != smColFloat && colKind != smColUntyped {
 				return dst, 0, false, false
 			}
+			if colKind == smColFloat {
+				out, ok = appendStoredFloat(dst, float64(v))
+				return out, 0, false, ok
+			}
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return dst, 0, false, false
+			}
+			if v == 0 {
+				v = 0
+			}
 			out, ok = vibejsonsimd.AppendFloat32(dst, v)
 			return out, 0, false, ok
 		case float64:
 			if colKind != smColFloat && colKind != smColUntyped {
 				return dst, 0, false, false
+			}
+			if colKind == smColFloat {
+				out, ok = appendStoredFloat(dst, v)
+				return out, 0, false, ok
+			}
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return dst, 0, false, false
+			}
+			if v == 0 {
+				v = 0
 			}
 			out, ok = vibejsonsimd.AppendFloat64(dst, v)
 			return out, 0, false, ok
@@ -607,20 +791,22 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 		var f *schemaFieldMeta
 		for fi := range fields {
 			cand := &fields[fi]
-			if len(cand.Path) >= 2 && cand.Path[0] == '/' &&
-				(cand.Path[1:] == a.Column || eqFoldASCII(cand.Path[1:], a.Column)) {
+			if len(cand.Path) >= 2 && cand.Path[0] == '/' && cand.Path[1:] == a.Column {
 				f = cand
 				break
 			}
 		}
-		if f == nil {
+		if f == nil || slices.Contains(t.meta.PrimaryKeys, f.Path) {
 			return nil, false, nil
 		}
 		colName := f.Path[1:]
 		if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '"') >= 0 {
 			return nil, false, nil
 		}
-		colKind, colBits, colLimit := classifySimpleMultiCol(f.SQLType)
+		colKind, colBits, colLimit, cok := classifySimpleMultiCol(f)
+		if !cok {
+			return nil, false, nil
+		}
 		valStart[ai] = len(vals)
 		var iv int64
 		var isInt, eok bool
@@ -657,7 +843,10 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 	}
 
 	var keyBuf [256]byte
-	key, matchable, err := bindCompositePKKeyStack(keyBuf[:], &ops, arity, args, limits.MaxKeyBytes)
+	key, matchable, bail, err := bindTypedCompositePKKeyStack(keyBuf[:], t, &ops, arity, args, limits.MaxKeyBytes)
+	if bail {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, true, err
 	}

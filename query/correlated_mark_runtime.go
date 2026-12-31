@@ -342,7 +342,7 @@ func (b *markBinding) addGroup(hash uint64, cols [][]scalar, row int, work *heap
 }
 
 func (b *markBinding) valueHashBuild(group int32, value scalar, work *heapWorkBudget) (uint64, error) {
-	part, err := b.hashBuildScalar(value, work)
+	part, err := b.hashBuildScalar(b.plan.valueSem, value, work)
 	if err != nil {
 		return 0, err
 	}
@@ -356,7 +356,7 @@ func (b *markBinding) hasValueBuild(group int32, hash uint64, value scalar, work
 	for entry := b.valueBuckets[uint32(hash)&b.valueMask]; entry != markEmpty; entry = b.values[entry].next {
 		candidate := &b.values[entry]
 		if candidate.group == group && candidate.hash == hash {
-			if equal, err := b.equalBuildCell(candidate.value, value, work); err != nil || equal {
+			if equal, err := b.equalBuildCell(b.plan.valueSem, candidate.value, value, work); err != nil || equal {
 				return equal, err
 			}
 		}
@@ -365,7 +365,7 @@ func (b *markBinding) hasValueBuild(group int32, hash uint64, value scalar, work
 }
 
 func (b *markBinding) valueHashProbe(group int32, value scalar, scratch *evalScratch) (uint64, bool) {
-	part, ok := scratch.hashMarkScalar(b.seed, value)
+	part, ok := scratch.hashMarkScalar(b.seed, b.plan.valueSem, value)
 	if !ok {
 		return 0, false
 	}
@@ -378,7 +378,7 @@ func (b *markBinding) hasValueProbe(group int32, hash uint64, value scalar, scra
 	}
 	for entry := b.valueBuckets[uint32(hash)&b.valueMask]; entry != markEmpty; entry = b.values[entry].next {
 		candidate := &b.values[entry]
-		if candidate.group == group && candidate.hash == hash && scratch.equalMarkCell(b, candidate.value, value) {
+		if candidate.group == group && candidate.hash == hash && scratch.equalMarkCell(b, b.plan.valueSem, candidate.value, value) {
 			return true
 		}
 	}

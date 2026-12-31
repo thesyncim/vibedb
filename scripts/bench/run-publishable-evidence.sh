@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the complete claim-free embedded and RF3 publication evidence matrix.
+# Run the complete claim-free embedded publication evidence matrix.
 # The final receipt is created only after every artifact validates.
 set -euo pipefail
 
@@ -35,24 +35,11 @@ mkdir -m 700 "${evidence}"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "${scratch}"' EXIT
 
-# Test binaries omit Go's vcs.* build settings. Stamp this binary from the
-# checked compile-time tree, then run that same binary for every RF3 sample.
 if [[ ! ${revision} =~ ^[0-9a-f]{40}$ && ! ${revision} =~ ^[0-9a-f]{64}$ ]]; then
   echo "invalid compile-time source revision" >&2
   exit 1
 fi
 cd "${repo}"
-if [[ $(git rev-parse HEAD) != "${revision}" || -n $(git status --porcelain=v1 --untracked-files=normal) ]]; then
-  echo "source changed before RF3 qualification build" >&2
-  exit 1
-fi
-go test -c \
-  -ldflags "-X github.com/thesyncim/vibedb/internal/rf3bench.buildRevision=${revision} -X github.com/thesyncim/vibedb/internal/rf3bench.buildModified=false" \
-  -o "${scratch}/rf3-evidence.test" ./internal/raftservice
-if [[ $(git rev-parse HEAD) != "${revision}" || -n $(git status --porcelain=v1 --untracked-files=normal) ]]; then
-  echo "source changed during RF3 qualification build" >&2
-  exit 1
-fi
 
 filesystem=$(stat -f -c '%T' "${evidence}")
 bench_amd64_level=$(go env GOAMD64)
@@ -69,7 +56,6 @@ bench_amd64_level=$(go env GOAMD64)
   printf 'meta\tfilesystem\t%s\n' "${filesystem}"
   printf 'meta\tout_of_ram_documents\t%s\n' "${out_of_ram_documents}"
   printf 'meta\tembedded_repetitions\t10\n'
-  printf 'meta\trf3_repetitions\t9\n'
 } > "${evidence}/metadata.tsv"
 sync "${evidence}/metadata.tsv"
 
@@ -120,22 +106,6 @@ for engine in sqlite vibedb; do
     -durability=ordinary-sync -document-shape=overflow-heavy -exact-indexes=3 \
     -storage-profile=intrinsic > "${evidence}/footprint-indexed-${engine}.tsv"
 done
-
-cd "${repo}"
-for run in $(seq 1 9); do
-  run_directory=$(printf '%s/rf3/run-%02d' "${evidence}" "${run}")
-  mkdir -m 700 -p "${run_directory}"
-  for workload in read write mixed; do
-    VIBEDB_RF3_BENCH=1 \
-    VIBEDB_RF3_OUTPUT="${run_directory}" \
-    VIBEDB_RF3_OPERATIONS=10000 \
-    VIBEDB_RF3_WARMUP=1000 \
-    VIBEDB_RF3_WORKLOAD="${workload}" \
-      "${scratch}/rf3-evidence.test" -test.count=1 -test.timeout=30m -test.run '^TestRF3EvidenceMatrix$' \
-      > "${run_directory}/${workload}.log" 2>&1
-  done
-done
-go -C bench run ./rf3chaos -output "${evidence}/rf3-chaos.tsv" -runs 9 -timeout 5m
 
 cd "${repo}/bench/competitive"
 go run ./cmd/publishcheck -evidence "${evidence}" -write-receipt

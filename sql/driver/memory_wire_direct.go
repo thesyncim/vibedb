@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/pgv3enc"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // WriteMemoryDirectPGv3 executes an eligible idle in-memory or temp-table
@@ -30,6 +32,38 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
 		p.closed || p.statement == nil || p.statement.tree == nil || p.statement.tree.Select == nil {
 		return dst, 0, false, nil
+	}
+	if p.statement.explain || p.statement.computed != nil || p.statement.views != nil ||
+		p.statement.portal != nil || p.statement.outputProcedure() != nil ||
+		len(args) != p.statement.NumInput() {
+		return dst, 0, false, nil
+	}
+	if po := p.statement.paramOrder; len(po) > 0 {
+		identity := len(po) == len(args)
+		if identity {
+			for i, num := range po {
+				if num != i+1 {
+					identity = false
+					break
+				}
+			}
+		}
+		if !identity {
+			var reorderedBuf [8]any
+			var reordered []any
+			if len(po) <= len(reorderedBuf) {
+				reordered = reorderedBuf[:len(po)]
+			} else {
+				reordered = make([]any, len(po))
+			}
+			for i, num := range po {
+				if num < 1 || num > len(args) {
+					return dst, 0, false, nil
+				}
+				reordered[i] = args[num-1]
+			}
+			args = reordered
+		}
 	}
 	if p.session.state != SessionIdle || p.session.current != nil {
 		return dst, 0, false, nil
@@ -77,21 +111,25 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 		if !ok || lim < 0 {
 			return dst[:baseLen], 0, false, nil
 		}
-		if len(sel.OrderBy) == 1 {
-			if len(sel.GroupBy) != 0 || isAggSelect(sel) || exec == nil || lim > memoryTopKMaxK {
+		if len(sel.OrderBy) >= 1 {
+			if len(sel.GroupBy) != 0 || isAggSelect(sel) || exec == nil || len(sel.OrderBy) > 1+memoryTopKMaxTieKeys {
+				return dst[:baseLen], 0, false, nil
+			}
+			off := int64(0)
+			if sel.Offset != nil {
+				if off, ok = columnInt(sel.Offset, args); !ok || off < 0 {
+					return dst[:baseLen], 0, false, nil
+				}
+			}
+			if lim > memoryTopKMaxK || off > memoryTopKMaxK || lim+off > memoryTopKMaxK {
 				return dst[:baseLen], 0, false, nil
 			}
 			if lim == 0 {
 				return dst, 0, true, nil
 			}
-			ord := &sel.OrderBy[0]
-			orderSlot := d.colSlot(ord.Path)
-			if ord.Output != 0 || ord.Scalar != nil || !d.isIntCol(orderSlot) {
-				return dst[:baseLen], 0, false, nil
-			}
-			return p.writeMemoryDirectTopK(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, orderSlot, ord.Desc, int(lim), exec, flush)
+			return p.writeMemoryDirectTopK(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, int(lim), int(off), exec, flush)
 		}
-		if sel.Where == nil && len(sel.GroupBy) == 0 && !isAggSelect(sel) {
+		if sel.Offset == nil && sel.Where == nil && len(sel.GroupBy) == 0 && !isAggSelect(sel) {
 			return p.writeMemoryDirectScan(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, int(lim), true, exec, flush)
 		}
 		return dst[:baseLen], 0, false, nil
@@ -120,35 +158,73 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 }
 
 func colAggSpec(c *sqlast.ResultColumn) (agg sqlast.AggKind, path *sqlast.PathExpr, scalar *sqlast.ScalarExpr, ok bool) {
-	if c.Scalar != nil {
-		if c.Scalar.Kind != sqlast.ScalarAggregate || c.Scalar.TypedConstant || c.Scalar.Right != nil || len(c.Scalar.Whens) != 0 {
-			return sqlast.AggNone, nil, nil, false
-		}
-		return c.Scalar.Agg, c.Scalar.Path, c.Scalar.Left, true
-	}
-	return c.Agg, c.Path, nil, c.Agg != sqlast.AggNone
+	agg, path, scalar, _, ok = memoryColAggSpec(c)
+	return agg, path, scalar, ok
 }
 
-func isPureMemoryScalarProj(se *sqlast.ScalarExpr) bool {
-	if se == nil || se.TypedConstant || se.Kind == sqlast.ScalarAggregate {
+func isPureMemoryScalarPred(ex *sqlast.Expr) bool {
+	if ex == nil || ex.Subquery != nil {
+		return false
+	}
+	switch ex.Kind {
+	case sqlast.ExprCompare, sqlast.ExprIsNull, sqlast.ExprIn, sqlast.ExprLike, sqlast.ExprBetween, sqlast.ExprConstant,
+		sqlast.ExprScalarCompare, sqlast.ExprScalarIsNull, sqlast.ExprScalarTruth:
+		return true
+	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
+		for i := range ex.Kids {
+			if !isPureMemoryScalarPred(ex.Kids[i]) {
+				return false
+			}
+		}
+		return len(ex.Kids) > 0
+	default:
+		return false
+	}
+}
+
+func memoryScalarGuaranteedNonNull(se *sqlast.ScalarExpr) bool {
+	if se == nil || se.TypedConstant {
 		return false
 	}
 	switch se.Kind {
-	case sqlast.ScalarPath, sqlast.ScalarLiteral:
+	case sqlast.ScalarPath:
 		return true
+	case sqlast.ScalarLiteral:
+		return se.Value.Kind != sqlast.OperandNull
+	case sqlast.ScalarNull:
+		return false
 	case sqlast.ScalarUnary:
-		return isPureMemoryScalarProj(se.Left)
+		return memoryScalarGuaranteedNonNull(se.Left)
 	case sqlast.ScalarBinary:
-		return isPureMemoryScalarProj(se.Left) && isPureMemoryScalarProj(se.Right)
+		switch se.Op {
+		case sqlast.ScalarCoalesce, sqlast.ScalarLeast, sqlast.ScalarGreatest:
+			return memoryScalarGuaranteedNonNull(se.Left) || memoryScalarGuaranteedNonNull(se.Right)
+		case sqlast.ScalarNullIf:
+			return false
+		case sqlast.ScalarDistinct, sqlast.ScalarNotDistinct:
+			return false // memory_wire_direct_expr emits int64 0/1; PG bool OID is rejected
+		default:
+			return memoryScalarGuaranteedNonNull(se.Left) && memoryScalarGuaranteedNonNull(se.Right)
+		}
+	case sqlast.ScalarCase:
+		if se.Else == nil || !memoryScalarGuaranteedNonNull(se.Else) {
+			return false
+		}
+		for i := range se.Whens {
+			if !memoryScalarGuaranteedNonNull(se.Whens[i].Result) {
+				return false
+			}
+		}
+		return len(se.Whens) > 0
 	case sqlast.ScalarFunc:
 		if se.Value.Kind != sqlast.OperandString {
 			return false
 		}
 		if strings.EqualFold(se.Value.Text, "abs") || strings.EqualFold(se.Value.Text, "sqrt") {
-			return len(se.Whens) == 1 && isPureMemoryScalarProj(se.Whens[0].Result)
+			return len(se.Whens) == 1 && memoryScalarGuaranteedNonNull(se.Whens[0].Result)
 		}
 		if strings.EqualFold(se.Value.Text, "mod") {
-			return len(se.Whens) == 2 && isPureMemoryScalarProj(se.Whens[0].Result) && isPureMemoryScalarProj(se.Whens[1].Result)
+			return len(se.Whens) == 2 && memoryScalarGuaranteedNonNull(se.Whens[0].Result) && memoryScalarGuaranteedNonNull(se.Whens[1].Result)
 		}
 		return false
 	default:
@@ -156,14 +232,89 @@ func isPureMemoryScalarProj(se *sqlast.ScalarExpr) bool {
 	}
 }
 
+func isPureMemoryScalarProjInner(se *sqlast.ScalarExpr) bool {
+	if se == nil || se.TypedConstant || se.Kind == sqlast.ScalarAggregate {
+		return false
+	}
+	switch se.Kind {
+	case sqlast.ScalarPath, sqlast.ScalarLiteral, sqlast.ScalarNull:
+		return true
+	case sqlast.ScalarUnary:
+		return isPureMemoryScalarProjInner(se.Left)
+	case sqlast.ScalarBinary:
+		switch se.Op {
+		case sqlast.ScalarDistinct, sqlast.ScalarNotDistinct:
+			return false
+		default:
+			return isPureMemoryScalarProjInner(se.Left) && isPureMemoryScalarProjInner(se.Right)
+		}
+	case sqlast.ScalarCase:
+		if len(se.Whens) == 0 {
+			return false
+		}
+		if se.Else != nil && !isPureMemoryScalarProjInner(se.Else) {
+			return false
+		}
+		if se.Left != nil && !isPureMemoryScalarProjInner(se.Left) {
+			return false
+		}
+		for i := range se.Whens {
+			arm := &se.Whens[i]
+			if se.Left == nil {
+				if !isPureMemoryScalarPred(arm.Predicate) {
+					return false
+				}
+			} else if !isPureMemoryScalarProjInner(arm.Match) {
+				return false
+			}
+			if !isPureMemoryScalarProjInner(arm.Result) {
+				return false
+			}
+		}
+		return true
+	case sqlast.ScalarFunc:
+		if se.Value.Kind != sqlast.OperandString {
+			return false
+		}
+		if strings.EqualFold(se.Value.Text, "abs") || strings.EqualFold(se.Value.Text, "sqrt") {
+			return len(se.Whens) == 1 && isPureMemoryScalarProjInner(se.Whens[0].Result)
+		}
+		if strings.EqualFold(se.Value.Text, "mod") {
+			return len(se.Whens) == 2 && isPureMemoryScalarProjInner(se.Whens[0].Result) && isPureMemoryScalarProjInner(se.Whens[1].Result)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func isPureMemoryScalarProj(se *sqlast.ScalarExpr) bool {
+	if !isPureMemoryScalarProjInner(se) {
+		return false
+	}
+	// Top-level ScalarNull is emitted directly via nullMask. Any other top-level
+	// scalar runs through evalMemoryDirectProjections (OutNulls == nil), so
+	// require guaranteed non-null output to avoid silently writing 0 for NULL.
+	if se.Kind == sqlast.ScalarNull {
+		return true
+	}
+	return memoryScalarGuaranteedNonNull(se)
+}
+
 func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
-	if sel == nil || sel.With != nil || sel.Distinct || sel.LockMode != 0 ||
+	if sel == nil || sel.With != nil || sel.Set != nil || sel.Distinct || sel.DistinctGrouped ||
+		len(sel.DistinctOnExprs()) != 0 || len(sel.GroupByScalarExprs()) != 0 ||
+		sel.LockMode != 0 ||
 		len(sel.From) != 1 || sel.Having != nil || len(sel.Windows) != 0 ||
-		sel.Offset != nil || sel.Correlation != nil ||
+		sel.Correlation != nil ||
 		len(sel.GroupBy) > 2 {
 		return false
 	}
-	if len(sel.OrderBy) > 1 || (len(sel.OrderBy) == 1 && (sel.Limit == nil || len(sel.GroupBy) != 0 || isAggSelect(sel))) {
+	hasOrder := len(sel.OrderBy) > 0
+	if sel.Offset != nil && (!hasOrder || sel.Limit == nil || len(sel.GroupBy) != 0 || isAggSelect(sel)) {
+		return false
+	}
+	if hasOrder && (sel.Limit == nil || len(sel.GroupBy) != 0 || isAggSelect(sel) || len(sel.OrderBy) > 1+memoryTopKMaxTieKeys) {
 		return false
 	}
 	if sel.From[0].Kind != sqlast.RelationTable || sel.From[0].Name == "" || sel.From[0].Query != nil || sel.From[0].Lateral != nil {
@@ -172,7 +323,7 @@ func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 	hasAgg, hasScalarProj := false, false
 	for i := range sel.Columns {
 		c := &sel.Columns[i]
-		if c.AggDistinct || c.AggFilter != nil || c.Window != nil {
+		if c.AggDistinct || c.Window != nil {
 			return false
 		}
 		if c.Scalar != nil {
@@ -185,6 +336,8 @@ func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
 			}
 		} else if c.Agg != sqlast.AggNone {
 			hasAgg = true
+		} else if c.AggFilter != nil {
+			return false
 		}
 		if c.Path != nil && (len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex) {
 			return false
@@ -253,7 +406,7 @@ func rollbackPGDirect(dst []byte, baseLen, start, outRow int, flushedAny bool) (
 	if !flushedAny {
 		return dst[:baseLen], 0, false, nil
 	}
-	return dst[:start], int64(outRow), false, nil
+	return dst[:0], int64(outRow), true, errColumnarWireFailed
 }
 
 func (p *Prepared) writeMemoryDirectPoint(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any) ([]byte, int64, bool, error) {
@@ -285,29 +438,204 @@ func (p *Prepared) writeMemoryDirectPoint(ctx context.Context, dst []byte, baseL
 	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
-func evalMemoryTopKFiltered(
-	tbl *tempTable, d *memoryColumns, where *sqlast.Expr, args []any,
-	orderSlot int, desc bool, nKeep int, exec *MemoryFastExecutor,
-) (matched []uint32, empty, ok bool) {
-	b := d.newExprBuilder(args, tbl.rows.first, tbl.rows.count, exec)
-	filtRoot, okW := b.lowerPred(where)
-	if !okW {
-		exec.optNodes = b.nodes[:0]
-		return nil, false, false
-	}
-	exec.optNodes = b.nodes
-	if matchAll, isConst := constBoolFilterResult(exec, b.numCols, int(filtRoot)); isConst {
-		if !matchAll {
-			return nil, true, true
+const memoryTopKMaxTieKeys = 15
+
+type memoryTopKKeySpec struct {
+	slot       int
+	isTextPK   bool
+	isDict     bool
+	desc       bool
+	nullsFirst bool
+}
+
+type memoryTopKExecKey struct {
+	k          int
+	minMode    bool
+	nullsFirst bool
+	hasTie     bool
+}
+
+type memoryTopKScratch struct {
+	d          *memoryColumns
+	first      int64
+	keys       [memoryTopKMaxTieKeys]memoryTopKKeySpec
+	nKeys      int
+	tieBreakFn func(int32, int32) int
+	execs      map[memoryTopKExecKey]*exprjit.DynamicTopKExecutor
+	f64Buf     []float64
+	nullBuf    []bool
+}
+
+func (ks *memoryTopKScratch) compareTie(rowA, rowB int32) int {
+	d, first := ks.d, ks.first
+	ra, rb := int(rowA), int(rowB)
+	var bufA, bufB [maxPageKeyBytes]byte
+	for i := range ks.nKeys {
+		tk := &ks.keys[i]
+		var c int
+		if tk.isTextPK {
+			ka := d.keys.appendKey(bufA[:0], ra)
+			kb := d.keys.appendKey(bufB[:0], rb)
+			c = bytes.Compare(ka, kb)
+		} else if tk.isDict {
+			f := &d.fields[tk.slot]
+			ca, cb := f.code(ra), f.code(rb)
+			if ca != cb {
+				sa, _ := f.text.values[ca].Text()
+				sb, _ := f.text.values[cb].Text()
+				if sa < sb {
+					c = -1
+				} else if sa > sb {
+					c = 1
+				}
+			}
+		} else {
+			va := d.integer(tk.slot, ra, first)
+			vb := d.integer(tk.slot, rb, first)
+			if va < vb {
+				c = -1
+			} else if va > vb {
+				c = 1
+			}
 		}
+		if c != 0 {
+			if tk.desc {
+				return -c
+			}
+			return c
+		}
+	}
+	return 0
+}
+
+func (ks *memoryTopKScratch) ensureExec(k int, desc, nullsFirst, hasTie bool, cache *exprjit.CodeCache) (*exprjit.DynamicTopKExecutor, error) {
+	key := memoryTopKExecKey{k: k, minMode: !desc, nullsFirst: nullsFirst, hasTie: hasTie}
+	if ex := ks.execs[key]; ex != nil {
+		return ex, nil
+	}
+	var tb func(int32, int32) int
+	if hasTie {
+		tb = ks.tieBreakFn
+	}
+	ex, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+		K:          k,
+		MinMode:    !desc,
+		NullsFirst: nullsFirst,
+		TieBreak:   tb,
+		Cache:      cache,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ks.execs == nil {
+		ks.execs = make(map[memoryTopKExecKey]*exprjit.DynamicTopKExecutor, 4)
+	}
+	if len(ks.execs) >= 16 {
+		for old := range ks.execs {
+			delete(ks.execs, old)
+			break
+		}
+	}
+	ks.execs[key] = ex
+	return ex, nil
+}
+
+var memoryTopKScratchPool = memlife.NewPool(
+	func() *memoryTopKScratch {
+		ks := &memoryTopKScratch{}
+		ks.tieBreakFn = ks.compareTie
+		return ks
+	},
+	func(ks *memoryTopKScratch) bool {
+		ks.d = nil
+		ks.nKeys = 0
+		return true
+	},
+)
+
+func resolveMemoryTopKTerm(sel *sqlast.SelectStmt, ord *sqlast.OrderTerm) (path *sqlast.PathExpr, scalar *sqlast.ScalarExpr, ok bool) {
+	if ord.Output > 0 {
+		if ord.Output > len(sel.Columns) {
+			return nil, nil, false
+		}
+		rc := &sel.Columns[ord.Output-1]
+		if rc.Agg != sqlast.AggNone || rc.Window != nil {
+			return nil, nil, false
+		}
+		return rc.Path, rc.Scalar, rc.Path != nil || rc.Scalar != nil
+	}
+	return ord.Path, ord.Scalar, ord.Path != nil || ord.Scalar != nil
+}
+
+func resolveMemoryNullProjMask(cols []sqlast.ResultColumn, slots, evalBuf []int) (nullMask uint32, evalSlots []int, hasEvalComputed bool, ok bool) {
+	if len(slots) > 32 {
+		return 0, slots, false, false
+	}
+	for i, s := range slots {
+		if s >= 0 {
+			continue
+		}
+		if cols[i].Scalar != nil && cols[i].Scalar.Kind == sqlast.ScalarNull {
+			nullMask |= uint32(1) << uint(i)
+		} else {
+			hasEvalComputed = true
+		}
+	}
+	if nullMask == 0 {
+		return 0, slots, hasEvalComputed, true
+	}
+	if len(slots) <= len(evalBuf) {
+		evalSlots = evalBuf[:len(slots)]
+		copy(evalSlots, slots)
+	} else {
+		evalSlots = slices.Clone(slots)
+	}
+	for i := range evalSlots {
+		if nullMask&(uint32(1)<<uint(i)) != 0 {
+			evalSlots[i] = 0
+		}
+	}
+	return nullMask, evalSlots, hasEvalComputed, true
+}
+
+func evalMemoryTopK(
+	tbl *tempTable, d *memoryColumns, where *sqlast.Expr, args []any,
+	orderSlot int, ordScalar *sqlast.ScalarExpr, desc, nullsFirst bool,
+	nKeep int, exec *MemoryFastExecutor, ks *memoryTopKScratch,
+) (matched []uint32, empty, ok bool) {
+	hasTie := ks != nil && ks.nKeys > 0
+	isScalarOrder := ordScalar != nil
+	b := d.newExprBuilder(args, tbl.rows.first, tbl.rows.count, exec)
+	filtNode := int32(-1)
+	if where != nil {
+		var okW bool
+		filtNode, okW = b.lowerPred(where)
+		if !okW {
+			exec.optNodes = b.nodes[:0]
+			return nil, false, false
+		}
+		exec.optNodes = b.nodes
+		if matchAll, isConst := constBoolFilterResult(exec, b.numCols, int(filtNode)); isConst {
+			if !matchAll {
+				return nil, true, true
+			}
+			filtNode = -1
+			if !hasTie && !isScalarOrder && !nullsFirst {
+				var err error
+				matched, ok, err = exec.EvalTopKIndicesInto(tbl, orderSlot, desc, nKeep, nil, false)
+				return matched, len(matched) == 0, ok && err == nil
+			}
+		}
+	}
+	// Fast path for single-key unfiltered non-null bare integer column.
+	if filtNode < 0 && !hasTie && !isScalarOrder {
 		var err error
 		matched, ok, err = exec.EvalTopKIndicesInto(tbl, orderSlot, desc, nKeep, nil, false)
 		return matched, len(matched) == 0, ok && err == nil
 	}
-	// Route to 1-pass DynamicTopKExecutor when orderSlot is already decoded for
-	// WHERE (DictWhere: 1.42x faster) or when StrView16 keys are used (StrPK:
-	// parity). Otherwise keep compressed zero-decomp SinkFilterIndices +
-	// topKSelectI64Sel (1.44x faster on 100k compressed non-order filters).
+	// Route to 1-pass DynamicTopKExecutor when multi-key, scalar order,
+	// orderSlot is already decoded for WHERE, or StrView16 keys are used.
+	// Otherwise keep compressed zero-decomp SinkFilterIndices + topKSelectI64Sel.
 	orderInWhere := false
 	for i := range b.numCols {
 		if b.colMap[i] == orderSlot {
@@ -315,14 +643,14 @@ func evalMemoryTopKFiltered(
 			break
 		}
 	}
-	if !b.usesStrKeys && !orderInWhere && !b.usesFloat {
+	if filtNode >= 0 && !hasTie && !isScalarOrder && !b.usesStrKeys && !orderInWhere && !b.usesFloat {
 		numCols := b.numCols
 		if numCols == 0 {
 			if numCols, ok = d.ensureAggDummyCol(exec, 0); !ok {
 				return nil, false, false
 			}
 		}
-		exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: int(filtRoot), ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
+		exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: int(filtNode), ValueNode: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
 		var nulls [exprjit.MaxCols][]uint64
 		filterIdxs, cnt, err := exec.evalFilterIndicesWithArgs(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg, &exec.wireParams, &exec.wireBitsets, &exec.wireBitsetBits, b.nBitsets)
 		if err != nil {
@@ -343,18 +671,44 @@ func evalMemoryTopKFiltered(
 		matched = topKSelectI64Sel(filterIdxs[:cnt], scores[:tbl.rows.count], k, desc, exec.topKIdx[:k], exec.topKScores[:k], exec.topKOut[:k])
 		return matched, len(matched) == 0, true
 	}
-	ordNode, okO := b.colNode(orderSlot, false)
-	if !okO || b.nParams >= exprjit.MaxParams || len(b.nodes) > exprjit.MaxOps-3 {
-		exec.optNodes = b.nodes[:0]
-		return nil, false, false
+	var ordNode int32
+	isFloat := false
+	if isScalarOrder {
+		if !memoryScalarGuaranteedNonNull(ordScalar) {
+			exec.optNodes = b.nodes[:0]
+			return nil, false, false
+		}
+		ev, okO := b.lowerScalarVal(ordScalar, false)
+		if !okO || b.nParams >= exprjit.MaxParams || len(b.nodes) > exprjit.MaxOps-3 {
+			exec.optNodes = b.nodes[:0]
+			return nil, false, false
+		}
+		ordNode, isFloat = ev.node, ev.isFloat
+	} else {
+		var okO bool
+		ordNode, okO = b.colNode(orderSlot, false)
+		if !okO || b.nParams >= exprjit.MaxParams || len(b.nodes) > exprjit.MaxOps-3 {
+			exec.optNodes = b.nodes[:0]
+			return nil, false, false
+		}
 	}
 	exec.optNodes = b.nodes
+	sink := exprjit.SinkTopKI64
+	if isFloat {
+		sink = exprjit.SinkTopKF64
+	}
 	prog := exprjit.Program{
 		Nodes: exec.optNodes, NumCols: b.numCols,
-		FilterNode: int(filtRoot), ValueNode: int(ordNode), GroupCol: -1,
-		Sink: exprjit.SinkTopKI64, FloatMode: exprjit.FloatStrict,
+		FilterNode: int(filtNode), ValueNode: int(ordNode), GroupCol: -1,
+		Sink: sink, FloatMode: exprjit.FloatStrict,
 	}
-	tk, err := exec.ensureTopK(nKeep, desc)
+	var tk *exprjit.DynamicTopKExecutor
+	var err error
+	if hasTie || nullsFirst {
+		tk, err = ks.ensureExec(nKeep, desc, nullsFirst, hasTie, exec.ensureJIT().Cache())
+	} else {
+		tk, err = exec.ensureTopK(nKeep, desc)
+	}
 	if err != nil {
 		return nil, false, false
 	}
@@ -380,68 +734,143 @@ func evalMemoryTopKFiltered(
 			return nil, false, false
 		}
 	}
+	var tb func(int32, int32) int
+	if hasTie {
+		tb = ks.tieBreakFn
+	}
 	exec.topKIdx = growSlice(exec.topKIdx, nKeep)
+	var cnt int
+	if isFloat {
+		ks.f64Buf = growSlice(ks.f64Buf, nKeep)
+		cnt, _, err = tk.EvalTopKF64(&prog, in, exec.topKIdx[:nKeep], ks.f64Buf[:nKeep])
+		if err != nil {
+			return nil, false, false
+		}
+		if cnt == 0 {
+			return nil, true, true
+		}
+		if hasTie {
+			ks.nullBuf = growSlice(ks.nullBuf, cnt)
+			clear(ks.nullBuf[:cnt])
+			sortTopKF64Full(exec.topKIdx[:cnt], ks.f64Buf[:cnt], ks.nullBuf[:cnt], desc, nullsFirst, tb)
+			exec.topKOut = copyTopKIndices(exec.topKIdx[:cnt], 0, exec.topKOut)
+		} else {
+			exec.topKOut = finishTopKF64(exec.topKIdx[:cnt], ks.f64Buf[:cnt], 0, desc, exec.topKOut)
+		}
+		return exec.topKOut, false, true
+	}
 	exec.topKScores = growSlice(exec.topKScores, nKeep)
-	cnt, _, err := tk.EvalTopKI64(&prog, in, exec.topKIdx[:nKeep], exec.topKScores[:nKeep])
+	cnt, _, err = tk.EvalTopKI64(&prog, in, exec.topKIdx[:nKeep], exec.topKScores[:nKeep])
 	if err != nil {
 		return nil, false, false
 	}
 	if cnt == 0 {
 		return nil, true, true
 	}
-	exec.topKOut = finishTopKI64(exec.topKIdx[:cnt], exec.topKScores[:cnt], 0, desc, exec.topKOut)
+	if hasTie {
+		ks.nullBuf = growSlice(ks.nullBuf, cnt)
+		clear(ks.nullBuf[:cnt])
+		sortTopKI64Full(exec.topKIdx[:cnt], exec.topKScores[:cnt], ks.nullBuf[:cnt], desc, nullsFirst, tb)
+		exec.topKOut = copyTopKIndices(exec.topKIdx[:cnt], 0, exec.topKOut)
+	} else {
+		exec.topKOut = finishTopKI64(exec.topKIdx[:cnt], exec.topKScores[:cnt], 0, desc, exec.topKOut)
+	}
 	return exec.topKOut, false, true
 }
 
-func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, orderSlot int, desc bool, limit int, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
+func (p *Prepared) writeMemoryDirectTopK(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, limit, offset int, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
-	var slotsBuf [16]int
+	ord0 := &sel.OrderBy[0]
+	ordPath, ordScalar, okTerm := resolveMemoryTopKTerm(sel, ord0)
+	if !okTerm {
+		return dst[:baseLen], 0, false, nil
+	}
+	orderSlot := -1
+	if ordScalar == nil {
+		orderSlot = d.colSlot(ordPath)
+		if !d.isIntCol(orderSlot) {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	var slotsBuf, evalBuf [16]int
 	slots, hasComputed, ok := d.resolveDirectProjSlots(sel.Columns, slotsBuf[:])
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
-	if tbl.rows.count == 0 {
+	nullMask, evalSlots, hasEvalComputed, okM := resolveMemoryNullProjMask(sel.Columns, slots, evalBuf[:])
+	if !okM {
+		return dst[:baseLen], 0, false, nil
+	}
+	_ = hasComputed
+	if tbl.rows.count == 0 || offset >= tbl.rows.count {
 		return dst, 0, true, nil
 	}
-	var matched []uint32
-	if sel.Where != nil {
-		var empty bool
-		matched, empty, ok = evalMemoryTopKFiltered(tbl, d, sel.Where, args, orderSlot, desc, min(limit, tbl.rows.count), exec)
-		if !ok {
-			return dst[:baseLen], 0, false, nil
-		}
-		if empty {
-			return dst, 0, true, nil
-		}
-	} else {
-		var err error
-		matched, ok, err = exec.EvalTopKIndicesInto(tbl, orderSlot, desc, limit, nil, false)
-		if err != nil || !ok {
-			return dst[:baseLen], 0, false, nil
+	var ks *memoryTopKScratch
+	needKS := len(sel.OrderBy) > 1 || ordScalar != nil || ord0.Nulls != 0 || ord0.Desc
+	if needKS {
+		ks = memoryTopKScratchPool.Get()
+		defer memoryTopKScratchPool.Put(ks)
+		ks.d, ks.first = d, tbl.rows.first
+		ks.nKeys = 0
+		for i := 1; i < len(sel.OrderBy); i++ {
+			ti := &sel.OrderBy[i]
+			tPath, tScalar, okT := resolveMemoryTopKTerm(sel, ti)
+			if !okT || tScalar != nil || tPath == nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			ts := d.colSlot(tPath)
+			if ts < 0 || ts >= len(d.fields) {
+				return dst[:baseLen], 0, false, nil
+			}
+			isTextPK := ts == d.primary && d.keys != nil
+			isDict := !isTextPK && d.fields[ts].text != nil
+			ks.keys[ks.nKeys] = memoryTopKKeySpec{
+				slot:       ts,
+				isTextPK:   isTextPK,
+				isDict:     isDict,
+				desc:       ti.Desc,
+				nullsFirst: durableNullsFirst(ti.Desc, ti.Nulls),
+			}
+			ks.nKeys++
 		}
 	}
+	nKeep := min(limit+offset, tbl.rows.count)
+	// memoryColumns is strictly non-null and ordScalar is checked non-null, so
+	// passing nullsFirst=false keeps DynamicTopKExecutor's native cutoff filter active.
+	matched, empty, okE := evalMemoryTopK(tbl, d, sel.Where, args, orderSlot, ordScalar, ord0.Desc, false, nKeep, exec, ks)
+	if !okE {
+		return dst[:baseLen], 0, false, nil
+	}
+	if empty || offset >= len(matched) {
+		return dst, 0, true, nil
+	}
+	matched = matched[offset:]
 	var ms *memoryF64Scratch
-	if hasComputed && len(matched) > 0 {
+	if hasEvalComputed && len(matched) > 0 {
 		var okP bool
-		if ms, okP = d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec); !okP {
+		if ms, okP = d.evalMemoryDirectProjections(tbl, sel.Columns, evalSlots, colOIDs, args, exec); !okP {
 			return dst[:baseLen], 0, false, nil
 		}
 		if ms != nil {
 			defer memoryF64ScratchPool.Put(ms)
 		}
 	}
-	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, len(matched), exec, ms, flush)
+	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, nullMask, colOIDs, formats, anyFallible, matched, len(matched), exec, ms, flush)
 }
 
 func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, limit int, hasLimit bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
-	var slotsBuf [16]int
-	slots, hasComputed, ok := d.resolveDirectProjSlots(sel.Columns, slotsBuf[:])
+	var slotsBuf, evalBuf [16]int
+	slots, _, ok := d.resolveDirectProjSlots(sel.Columns, slotsBuf[:])
 	if !ok {
+		return dst[:baseLen], 0, false, nil
+	}
+	nullMask, evalSlots, hasEvalComputed, okM := resolveMemoryNullProjMask(sel.Columns, slots, evalBuf[:])
+	if !okM {
 		return dst[:baseLen], 0, false, nil
 	}
 	var matched []uint32
@@ -456,23 +885,25 @@ func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLe
 		total = limit
 	}
 	var ms *memoryF64Scratch
-	if hasComputed && total > 0 {
+	if hasEvalComputed && total > 0 {
 		var okP bool
-		if ms, okP = d.evalMemoryDirectProjections(tbl, sel.Columns, slots, colOIDs, args, exec); !okP {
+		if ms, okP = d.evalMemoryDirectProjections(tbl, sel.Columns, evalSlots, colOIDs, args, exec); !okP {
 			return dst[:baseLen], 0, false, nil
 		}
 		if ms != nil {
 			defer memoryF64ScratchPool.Put(ms)
 		}
 	}
-	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, colOIDs, formats, anyFallible, matched, total, exec, ms, flush)
+	return p.writeMemoryDirectRows(dst, baseLen, tbl, d, slots, nullMask, colOIDs, formats, anyFallible, matched, total, exec, ms, flush)
 }
 
-func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, slots []int, colOIDs []int32, formats []int16, anyFallible bool, matched []uint32, total int, exec *MemoryFastExecutor, ms *memoryF64Scratch, flush func([]byte) error) ([]byte, int64, bool, error) {
+func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, slots []int, nullMask uint32, colOIDs []int32, formats []int16, anyFallible bool, matched []uint32, total int, exec *MemoryFastExecutor, ms *memoryF64Scratch, flush func([]byte) error) ([]byte, int64, bool, error) {
 	width := len(slots)
 	var ok bool
-	if out, n, ok := tryWriteMemoryDirectScanBinaryWire(dst, baseLen, tbl, d, slots, colOIDs, formats, matched, total, exec, ms, flush); ok {
-		return out, n, true, nil
+	if nullMask == 0 {
+		if out, n, ok := tryWriteMemoryDirectScanBinaryWire(dst, baseLen, tbl, d, slots, colOIDs, formats, matched, total, exec, ms, flush); ok {
+			return out, n, true, nil
+		}
 	}
 	var f64Mask uint32
 	if ms != nil {
@@ -481,6 +912,9 @@ func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable
 	if anyFallible && flush != nil {
 		infallible := true
 		for i, s := range slots {
+			if nullMask&(uint32(1)<<uint(i)) != 0 {
+				continue
+			}
 			if s < 0 {
 				switch colOIDs[i] {
 				case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
@@ -527,7 +961,9 @@ func (p *Prepared) writeMemoryDirectRows(dst []byte, baseLen int, tbl *tempTable
 		var start int
 		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i, s := range slots {
-			if s < 0 {
+			if nullMask&(uint32(1)<<uint(i)) != 0 {
+				dst, ok = pgv3enc.AppendNull(dst), true
+			} else if s < 0 {
 				if f64Mask&(uint32(1)<<uint(i)) != 0 {
 					dst, ok = appendPGDirectFloat64(dst, ms.outF64[i][row], colOIDs[i], pgDirectFormatFor(formats, i))
 				} else {

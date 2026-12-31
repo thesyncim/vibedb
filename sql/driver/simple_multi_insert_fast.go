@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -37,6 +38,10 @@ const (
 	smColText
 	smColJSON
 	smColTSVector
+	smColTimestampTZ
+	smColTimestamp
+	smColDate
+	smColUUID
 )
 
 type simpleMultiPKValKind uint8
@@ -88,6 +93,7 @@ type simpleMultiInsertScratch struct {
 	keyArena  []byte
 	pkRawBuf  []byte // raw unescaped PK string bytes for the current row
 	strBuf    []byte // unescape scratch for SQL '' strings & ::jsonb casts
+	canonBuf  []byte // canonicalization scratch for temporal/UUID literals
 	genSrcBuf []byte // preserves escaped generated-column source text across later columns
 	tsv       pgfts.TSVector
 	tsvFmtBuf []byte
@@ -128,6 +134,7 @@ func (sc *simpleMultiInsertScratch) resetForPool() bool {
 	sc.keyArena = memlife.ReuseBytes(sc.keyArena, maxRetainedMultiInsertArena)
 	sc.pkRawBuf = memlife.ReuseBytes(sc.pkRawBuf, 64<<10)
 	sc.strBuf = memlife.ReuseBytes(sc.strBuf, 64<<10)
+	sc.canonBuf = memlife.ReuseBytes(sc.canonBuf, 64<<10)
 	sc.genSrcBuf = memlife.ReuseBytes(sc.genSrcBuf, 64<<10)
 	sc.tsvFmtBuf = memlife.ReuseBytes(sc.tsvFmtBuf, 64<<10)
 	sc.headerBuf = memlife.ReuseBytes(sc.headerBuf, 64<<10)
@@ -242,42 +249,72 @@ func parseSimpleMultiInsertHeader(src string, cols *[simpleInsertMaxCols]string)
 	return tableName, nCols, i, true
 }
 
-func classifySimpleMultiCol(sqlType string) (kind simpleMultiColKind, bits int, textLimit int) {
+func classifySimpleMultiCol(f *schemaFieldMeta) (kind simpleMultiColKind, bits int, textLimit int, ok bool) {
 	textLimit = math.MaxInt
-	trimmed := strings.TrimSpace(sqlType)
+	if f == nil || f.ExactNumeric {
+		return smColUntyped, 0, textLimit, false
+	}
+	trimmed := strings.TrimSpace(f.SQLType)
 	if trimmed == "" {
-		return smColUntyped, 0, textLimit
+		switch store.SchemaType(f.Types) &^ store.SchemaNull {
+		case store.SchemaInteger:
+			return smColInt, 64, textLimit, true
+		case store.SchemaNumber, store.SchemaInteger | store.SchemaNumber:
+			return smColFloat, 0, textLimit, true
+		case store.SchemaBool:
+			return smColBool, 0, textLimit, true
+		case store.SchemaString:
+			return smColText, 0, textLimit, true
+		case 0:
+			return smColUntyped, 0, textLimit, true
+		default:
+			return smColUntyped, 0, textLimit, false
+		}
 	}
 	if b := fastIntBits(trimmed); b != 0 {
-		return smColInt, b, textLimit
+		return smColInt, b, textLimit, true
 	}
 	if eqFoldASCII(trimmed, "text") || eqFoldASCII(trimmed, "varchar") {
-		return smColText, 0, textLimit
+		return smColText, 0, textLimit, true
 	}
 	if eqFoldASCII(trimmed, "bool") || eqFoldASCII(trimmed, "boolean") {
-		return smColBool, 0, textLimit
+		return smColBool, 0, textLimit, true
 	}
 	if eqFoldASCII(trimmed, "json") || eqFoldASCII(trimmed, "jsonb") {
-		return smColJSON, 0, textLimit
+		return smColJSON, 0, textLimit, true
 	}
 	if eqFoldASCII(trimmed, "tsvector") {
-		return smColTSVector, 0, textLimit
+		return smColTSVector, 0, textLimit, true
 	}
 	if eqFoldASCII(trimmed, "float") || eqFoldASCII(trimmed, "float8") || eqFoldASCII(trimmed, "double precision") {
-		return smColFloat, 0, textLimit
+		return smColFloat, 0, textLimit, true
 	}
 	tk, limit := classifyTypedSQLType(trimmed)
 	switch tk {
+	case typedInt2:
+		return smColInt, 16, textLimit, true
+	case typedInt4:
+		return smColInt, 32, textLimit, true
+	case typedInt8:
+		return smColInt, 64, textLimit, true
 	case typedVarchar:
-		return smColText, 0, limit
+		return smColText, 0, limit, true
 	case typedFloat8:
-		return smColFloat, 0, textLimit
+		return smColFloat, 0, textLimit, true
 	case typedBool:
-		return smColBool, 0, textLimit
+		return smColBool, 0, textLimit, true
 	case typedText:
-		return smColText, 0, textLimit
+		return smColText, 0, textLimit, true
+	case typedTimestampTZ:
+		return smColTimestampTZ, 0, textLimit, true
+	case typedTimestamp:
+		return smColTimestamp, 0, textLimit, true
+	case typedDate:
+		return smColDate, 0, textLimit, true
+	case typedUUID:
+		return smColUUID, 0, textLimit, true
 	}
-	return smColUntyped, 0, textLimit
+	return smColUntyped, 0, textLimit, false
 }
 
 func (sc *simpleMultiInsertScratch) compileColumns(
@@ -364,10 +401,10 @@ func (sc *simpleMultiInsertScratch) compileColumns(
 			return false
 		}
 		matched[si] = true
-		if tk, _ := classifyTypedSQLType(f.SQLType); tk == typedFloat4 {
+		kind, bits, limit, ok := classifySimpleMultiCol(f)
+		if !ok {
 			return false
 		}
-		kind, bits, limit := classifySimpleMultiCol(f.SQLType)
 		sc.colName[si] = colName
 		sc.colKind[si] = kind
 		sc.colBits[si] = bits

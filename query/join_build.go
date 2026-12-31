@@ -6,6 +6,7 @@ import (
 	"hash/maphash"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibedb/store"
@@ -77,14 +78,43 @@ type joinBuildInt64Entry struct {
 	buildLoc uint32
 }
 
+// joinCompositeKey identifies a composite (int64, string/UUID) join key.
+type joinCompositeKey struct {
+	id  int64
+	tag string
+}
+
+type joinCompositeEntry struct {
+	id   int64
+	tag  string
+	next int32
+	row  store.Location
+}
+
+type joinNativeKeyKind uint8
+
+const (
+	joinNativeNone joinNativeKeyKind = iota
+	joinNativeInt64
+	joinNativeString
+	joinNativeComposite
+)
+
 type joinBuildAux struct {
 	bloomHashes     []uint64
 	nativeOnce      sync.Once
-	nativeReady     bool
+	nativeReady     atomic.Bool
+	nativeKind      joinNativeKeyKind
 	nativeKeys      []int64
 	nativeOcc       []uint64
 	nativeBloom     []uint32
 	nativeBloomMask uint32
+	// Composite (int64, string/UUID) exact storage and bucket directory.
+	compEntries []joinCompositeEntry
+	compBuckets []int32
+	compMask    uint32
+	compText    []byte
+	compActive  bool
 }
 
 type joinBuild struct {
@@ -127,6 +157,11 @@ type joinBuild struct {
 	// bloomDisabled suppresses automatic Bloom construction in index (used by
 	// tests and benchmarks comparing Bloom-pushed vs direct probes).
 	bloomDisabled bool
+	// allString reports that every entry added to values is a string scalar.
+	// isComposite reports that this build stores (int64, string/UUID) keys in aux.
+	// Both occupy the existing 2-byte tail padding (0 bytes added).
+	allString   bool
+	isComposite bool
 	// bloom is a read-only blocked SIMD Bloom filter populated in index using
 	// the exact canonical hashes stored in the bucket directory. It is
 	// pointer-free (noscan) and safe for concurrent reads during parallel probe.
@@ -157,16 +192,25 @@ func (b *joinBuild) reset() {
 	b.text = b.text[:0]
 	b.active = false
 	b.allInt64 = true
+	b.allString = true
+	b.isComposite = false
 	b.packedLocs = true
 	b.bloom.disable()
 	if b.aux != nil {
 		b.aux.bloomHashes = b.aux.bloomHashes[:0]
 		b.aux.nativeOnce = sync.Once{}
-		b.aux.nativeReady = false
+		b.aux.nativeReady.Store(false)
+		b.aux.nativeKind = joinNativeNone
 		b.aux.nativeKeys = b.aux.nativeKeys[:0]
 		b.aux.nativeOcc = b.aux.nativeOcc[:0]
 		b.aux.nativeBloom = b.aux.nativeBloom[:0]
 		b.aux.nativeBloomMask = 0
+		clear(b.aux.compEntries)
+		b.aux.compEntries = b.aux.compEntries[:0]
+		b.aux.compBuckets = b.aux.compBuckets[:0]
+		b.aux.compMask = 0
+		b.aux.compText = b.aux.compText[:0]
+		b.aux.compActive = false
 	}
 }
 
@@ -178,72 +222,234 @@ func (b *joinBuild) ensureAux() *joinBuildAux {
 }
 
 func (b *joinBuild) nativeSemiReady() bool {
-	return b.aux != nil && b.aux.nativeReady
+	return b.aux != nil && b.aux.nativeReady.Load()
+}
+
+func (b *joinBuild) nativeSemiExact() bool {
+	return b.aux != nil && b.aux.nativeReady.Load() && b.aux.nativeKind == joinNativeInt64
+}
+
+func hashStringJoinDigest(seed maphash.Seed, s string) int64 {
+	return int64(maphash.String(seed, s))
+}
+
+func hashCompositeJoinKey(seed maphash.Seed, id int64, tag string) uint64 {
+	h1 := hashExactJoinInt64(seed, id)
+	h2 := maphash.String(seed, tag)
+	return exprjit.HashMix64(h1 ^ exprjit.HashMix64(h2+0x9e3779b97f4a7c15))
+}
+
+func (aux *joinBuildAux) initNativeBuffers(n int) (slotMask uint64, bloomMask uint32) {
+	capSz := 16
+	for capSz < n*2 {
+		capSz <<= 1
+	}
+	occWords := (capSz + 63) >> 6
+	aux.nativeKeys = resize(aux.nativeKeys, capSz)
+	aux.nativeOcc = resize(aux.nativeOcc, occWords)
+	clear(aux.nativeOcc)
+	slotMask = uint64(capSz - 1)
+
+	wantBits := n * 16
+	wantBlocks := max((wantBits+255)/256, 1)
+	numBlocks := 1
+	for numBlocks < wantBlocks {
+		numBlocks <<= 1
+	}
+	aux.nativeBloom = resize(aux.nativeBloom, numBlocks*8)
+	clear(aux.nativeBloom)
+	bloomMask = uint32(numBlocks - 1)
+	return slotMask, bloomMask
+}
+
+func (aux *joinBuildAux) insertNativeKey(k int64, slotMask uint64, bloomMask uint32) {
+	h := exprjit.HashMix64(uint64(k))
+	s := h & slotMask
+	dup := false
+	for (aux.nativeOcc[s>>6]>>(s&63))&1 != 0 {
+		if aux.nativeKeys[s] == k {
+			dup = true
+			break
+		}
+		s = (s + 1) & slotMask
+	}
+	if !dup {
+		aux.nativeKeys[s] = k
+		aux.nativeOcc[s>>6] |= uint64(1) << (s & 63)
+	}
+	base := uint64(uint32(h)&bloomMask) << 3
+	h2 := uint32(h >> 32)
+	for p := range uint(4) {
+		w := uint64((h2 >> (p * 3)) & 7)
+		bit := (h2 >> (12 + p*5)) & 31
+		aux.nativeBloom[base+w] |= uint32(1) << bit
+	}
 }
 
 // ensureNativeSemiTables lazily builds pointer-free, deduplicated open-addressed
 // probe tables and a cache-line-blocked Bloom filter matching vibeexpr's
 // OpBloomProbe and OpHashProbeSlotExists layout, reusing slice capacities.
+// Supports exact int64 keys as well as 64-bit digests for string and composite
+// (int64, string/UUID) join keys.
 func (b *joinBuild) ensureNativeSemiTables() *joinBuildAux {
 	aux := b.aux
 	if aux == nil {
 		return nil
 	}
 	aux.nativeOnce.Do(func() {
-		n := len(b.int64Keys)
-		if !b.active || !b.allInt64 || b.sem != semanticDefault || n == 0 {
+		if !b.active || b.sem != semanticDefault {
 			return
 		}
-		capSz := 16
-		for capSz < n*2 {
-			capSz <<= 1
-		}
-		occWords := (capSz + 63) >> 6
-		aux.nativeKeys = resize(aux.nativeKeys, capSz)
-		aux.nativeOcc = resize(aux.nativeOcc, occWords)
-		clear(aux.nativeOcc)
-		slotMask := uint64(capSz - 1)
-
-		wantBits := n * 16
-		wantBlocks := max((wantBits+255)/256, 1)
-		numBlocks := 1
-		for numBlocks < wantBlocks {
-			numBlocks <<= 1
-		}
-		aux.nativeBloom = resize(aux.nativeBloom, numBlocks*8)
-		clear(aux.nativeBloom)
-		bloomMask := uint32(numBlocks - 1)
-
-		for _, k := range b.int64Keys {
-			h := exprjit.HashMix64(uint64(k))
-			s := h & slotMask
-			dup := false
-			for (aux.nativeOcc[s>>6]>>(s&63))&1 != 0 {
-				if aux.nativeKeys[s] == k {
-					dup = true
-					break
-				}
-				s = (s + 1) & slotMask
+		switch {
+		case b.allInt64 && len(b.int64Keys) > 0:
+			slotMask, bloomMask := aux.initNativeBuffers(len(b.int64Keys))
+			for _, k := range b.int64Keys {
+				aux.insertNativeKey(k, slotMask, bloomMask)
 			}
-			if !dup {
-				aux.nativeKeys[s] = k
-				aux.nativeOcc[s>>6] |= uint64(1) << (s & 63)
+			aux.nativeBloomMask = bloomMask
+			aux.nativeKind = joinNativeInt64
+			aux.nativeReady.Store(true)
+		case b.allString && len(b.values) > 0:
+			slotMask, bloomMask := aux.initNativeBuffers(len(b.values))
+			for i := range b.values {
+				aux.insertNativeKey(hashStringJoinDigest(b.seed, b.values[i].sval), slotMask, bloomMask)
 			}
-			base := uint64(uint32(h)&bloomMask) << 3
-			h2 := uint32(h >> 32)
-			for p := range uint(4) {
-				w := uint64((h2 >> (p * 3)) & 7)
-				bit := (h2 >> (12 + p*5)) & 31
-				aux.nativeBloom[base+w] |= uint32(1) << bit
+			aux.nativeBloomMask = bloomMask
+			aux.nativeKind = joinNativeString
+			aux.nativeReady.Store(true)
+		case b.isComposite && aux.compActive && len(aux.compEntries) > 0:
+			slotMask, bloomMask := aux.initNativeBuffers(len(aux.compEntries))
+			for i := range aux.compEntries {
+				e := &aux.compEntries[i]
+				aux.insertNativeKey(int64(hashCompositeJoinKey(b.seed, e.id, e.tag)), slotMask, bloomMask)
 			}
+			aux.nativeBloomMask = bloomMask
+			aux.nativeKind = joinNativeComposite
+			aux.nativeReady.Store(true)
 		}
-		aux.nativeBloomMask = bloomMask
-		aux.nativeReady = true
 	})
-	if !aux.nativeReady {
+	if !aux.nativeReady.Load() {
 		return nil
 	}
 	return aux
+}
+
+// resetComposite empties b for a composite (int64, string/UUID) build while
+// retaining allocated capacities for warm reuse.
+func (b *joinBuild) resetComposite() {
+	b.reset()
+	b.allInt64 = false
+	b.allString = false
+	b.isComposite = true
+	b.ensureAux()
+}
+
+// addComposite records one surviving composite (int64, string/UUID) join row,
+// copying tag into the build-owned arena so caller buffers are never pinned.
+func (b *joinBuild) addComposite(id int64, tag string, row store.Location) error {
+	aux := b.ensureAux()
+	if len(aux.compEntries) >= int64ToInt(maxJoinBuildEntries) {
+		return fmt.Errorf(
+			"query: composite join build exceeds %d entries addressable by its int32 chains",
+			maxJoinBuildEntries,
+		)
+	}
+	oldCap := cap(aux.compText)
+	if oldCap < len(aux.compText)+len(tag) {
+		newCap := max(oldCap*2, 64)
+		for newCap < len(aux.compText)+len(tag) {
+			newCap *= 2
+		}
+		grown := make([]byte, len(aux.compText), newCap)
+		copy(grown, aux.compText)
+		aux.compText = grown
+		cursor := 0
+		for i := range aux.compEntries {
+			ln := len(aux.compEntries[i].tag)
+			aux.compEntries[i].tag = byteview.String(aux.compText[cursor : cursor+ln : cursor+ln])
+			cursor += ln
+		}
+	}
+	mark := len(aux.compText)
+	aux.compText = append(aux.compText, tag...)
+	copied := byteview.String(aux.compText[mark:len(aux.compText):len(aux.compText)])
+	aux.compEntries = append(aux.compEntries, joinCompositeEntry{
+		id:   id,
+		tag:  copied,
+		next: joinBuildEmpty,
+		row:  row,
+	})
+	return nil
+}
+
+// indexComposite builds the exact bucket chain directory and optional Bloom
+// filter over the composite (int64, string/UUID) entries collected so far.
+func (b *joinBuild) indexComposite() error {
+	if !b.seeded {
+		b.seed = maphash.MakeSeed()
+		b.seeded = true
+	}
+	aux := b.ensureAux()
+	n := len(aux.compEntries)
+	buckets, err := joinBuildBuckets(n)
+	if err != nil {
+		return err
+	}
+	aux.compBuckets = resize(aux.compBuckets, buckets)
+	fillSlice(aux.compBuckets, relationJoinEmpty)
+	aux.compMask = uint32(buckets - 1)
+	useBloom := !b.bloomDisabled && n >= joinBuildBloomMinEntries
+	var bloomHashes []uint64
+	if useBloom {
+		aux.bloomHashes = resize(aux.bloomHashes, n)
+		bloomHashes = aux.bloomHashes
+	} else {
+		aux.bloomHashes = aux.bloomHashes[:0]
+		b.bloom.disable()
+	}
+	for i := n - 1; i >= 0; i-- {
+		e := &aux.compEntries[i]
+		h := hashCompositeJoinKey(b.seed, e.id, e.tag)
+		if useBloom {
+			bloomHashes[i] = h
+		}
+		slot := uint32(h) & aux.compMask
+		e.next = aux.compBuckets[slot]
+		aux.compBuckets[slot] = int32(i)
+	}
+	if useBloom {
+		b.bloom.reset(n)
+		b.bloom.insertBatch(bloomHashes)
+	}
+	b.isComposite = true
+	b.allInt64 = false
+	b.allString = false
+	aux.compActive = true
+	b.active = true
+	return nil
+}
+
+func (b *joinBuild) hasComposite(id int64, tag string) bool {
+	if !b.active || !b.isComposite || b.aux == nil || !b.aux.compActive {
+		return false
+	}
+	return b.hasCompositeHash(id, tag, hashCompositeJoinKey(b.seed, id, tag))
+}
+
+func (b *joinBuild) hasCompositeHash(id int64, tag string, h uint64) bool {
+	aux := b.aux
+	if aux == nil || !aux.compActive || len(aux.compBuckets) == 0 {
+		return false
+	}
+	entries := aux.compEntries
+	for i := aux.compBuckets[uint32(h)&aux.compMask]; i != joinBuildEmpty; {
+		ent := entries[i]
+		if ent.id == id && ent.tag == tag {
+			return true
+		}
+		i = ent.next
+	}
+	return false
 }
 
 // add records one surviving joined row. cell is the row's join value, already
@@ -257,8 +463,14 @@ func (b *joinBuild) add(cell scalar, row store.Location) error {
 	}
 	if len(b.values) == 0 {
 		b.allInt64 = cell.kind == kindNumber && cell.isInt
-	} else if b.allInt64 && (cell.kind != kindNumber || !cell.isInt) {
-		b.allInt64 = false
+		b.allString = cell.kind == kindString
+	} else {
+		if b.allInt64 && (cell.kind != kindNumber || !cell.isInt) {
+			b.allInt64 = false
+		}
+		if b.allString && cell.kind != kindString {
+			b.allString = false
+		}
 	}
 	b.values = append(b.values, cell)
 	b.rows = append(b.rows, row)
@@ -290,7 +502,7 @@ func (b *joinBuild) index() error {
 	b.next = resize(b.next, len(b.values))
 	useBloom := b.sem == semanticDefault && !b.bloomDisabled && len(b.values) >= joinBuildBloomMinEntries
 	var bloomHashes []uint64
-	if useBloom || (b.allInt64 && b.sem == semanticDefault && len(b.values) >= 64) {
+	if useBloom || ((b.allInt64 || b.allString) && b.sem == semanticDefault && len(b.values) >= 64) {
 		aux := b.ensureAux()
 		if useBloom {
 			aux.bloomHashes = resize(aux.bloomHashes, len(b.values))

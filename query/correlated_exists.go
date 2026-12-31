@@ -234,6 +234,7 @@ func (s *Statement) proveCorrelatedPredicate(
 			inner:       s.localSpec(keys[i].inner),
 			operatorPos: keys[i].operatorPos,
 			outerFirst:  keys[i].outerFirst,
+			sem:         mergeSemanticOrder(semanticOrderOf(keys[i].outer.Type), semanticOrderOf(keys[i].inner.Type)),
 		}
 	}
 	var exists *sqlast.Expr
@@ -333,9 +334,17 @@ func (s *Statement) buildDecorrelatedExists(args []any) error {
 			return local, err == nil, err
 		}
 		if proved.mark {
+			var valueSem semanticOrder
+			if proved.probe != nil {
+				valueSem = mergeSemanticOrder(valueSem, semanticOrderOf(proved.probe.Type))
+			}
+			if proved.project != nil {
+				valueSem = mergeSemanticOrder(valueSem, semanticOrderOf(proved.project.Type))
+			}
 			mark := correlatedMark{
 				collection: proved.collection, keys: proved.markKeys, kind: proved.kind,
 				op: proved.op, authoredOp: Op(proved.predicate.Op), valuePos: proved.predicate.Value.Pos,
+				valueSem: valueSem,
 			}
 			if proved.probe != nil {
 				mark.probe = s.spec(proved.probe)

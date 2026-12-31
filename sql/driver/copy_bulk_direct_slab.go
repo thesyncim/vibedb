@@ -265,8 +265,8 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 
 	s.chunks = append(s.chunks, chunk)
 	if len(s.chunks) == 1 {
-		s.uniformChunks = true
-	} else if s.chunks[len(s.chunks)-2].rows != copySlabChunkRows {
+		s.uniformChunks = rows <= copySlabChunkRows
+	} else if rows > copySlabChunkRows || s.chunks[len(s.chunks)-2].rows != copySlabChunkRows {
 		s.uniformChunks = false
 	}
 	s.rows += rows

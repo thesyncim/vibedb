@@ -417,7 +417,7 @@ func (s *Session) ExecSharedPointPGv3Int64(
 	return out, n, handled, nil
 }
 
-func parseWireParamInt64(p *DirectWireParam) (int64, bool) {
+func parseSharedWireParamInt64(p *DirectWireParam) (int64, bool) {
 	if p == nil || p.IsNull {
 		return 0, false
 	}
@@ -466,14 +466,14 @@ func (s *Session) ExecSharedPointPGv3Params(
 				}
 				return dst, 0, true, nil
 			}
-			v, ok := parseWireParamInt64(&params[0])
+			v, ok := parseSharedWireParamInt64(&params[0])
 			if !ok {
 				return dst, 0, false, nil
 			}
 			iParams[0] = v
 		}
 		if paramCount >= 2 {
-			v, ok := parseWireParamInt64(&params[1])
+			v, ok := parseSharedWireParamInt64(&params[1])
 			if !ok {
 				return dst, 0, false, nil
 			}

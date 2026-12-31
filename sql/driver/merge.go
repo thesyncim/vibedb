@@ -268,8 +268,21 @@ func (c *conn) resolveMergeRelations(m *sqlast.MergeStmt) (*table, durable.Optio
 		return nil, durable.Options{}, false, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
 	}
 	c.db.mu.RLock()
-	targetTbl := c.db.tables.get(m.TargetTable)
-	isView := c.db.catalog.Views.get(m.TargetTable) != nil
+	var targetTbl *table
+	var isView bool
+	if c.tx != nil && c.tx.ddl != nil {
+		targetTbl = c.tx.effectiveTablesLocked().get(m.TargetTable)
+		if c.tx.ddl.viewsCloned {
+			isView = c.tx.views.get(m.TargetTable) != nil
+		} else if c.tx.layoutEpoch != nil {
+			isView = c.tx.layoutEpoch.views.get(m.TargetTable) != nil
+		} else {
+			isView = c.db.catalog.Views.get(m.TargetTable) != nil
+		}
+	} else {
+		targetTbl = c.db.tables.get(m.TargetTable)
+		isView = c.db.catalog.Views.get(m.TargetTable) != nil
+	}
 	c.db.mu.RUnlock()
 	if isView {
 		return nil, durable.Options{}, false, mergeIntoView(m)
@@ -299,6 +312,9 @@ func (c *conn) mergeSourceIsTable(m *sqlast.MergeStmt) bool {
 	}
 	c.db.mu.RLock()
 	defer c.db.mu.RUnlock()
+	if c.tx != nil && c.tx.ddl != nil {
+		return c.tx.effectiveTablesLocked().get(m.SourceTable) != nil
+	}
 	return c.db.tables.get(m.SourceTable) != nil
 }
 
@@ -526,7 +542,13 @@ func (c *conn) mergeSourceTableColumns(tableName string) []string {
 		meta = temp.meta
 	} else if c.db != nil {
 		c.db.mu.RLock()
-		if t := c.db.tables.get(tableName); t != nil {
+		var t *table
+		if c.tx != nil && c.tx.ddl != nil {
+			t = c.tx.effectiveTablesLocked().get(tableName)
+		} else {
+			t = c.db.tables.get(tableName)
+		}
+		if t != nil {
 			meta = t.meta
 		}
 		c.db.mu.RUnlock()

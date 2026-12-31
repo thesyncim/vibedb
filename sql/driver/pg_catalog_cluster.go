@@ -194,6 +194,8 @@ var pgSQLTypeMap = map[string]int{
 	"DATE": 13, "TIME": 19, "TIMETZ": 21, "INTERVAL": 20,
 	"TIMESTAMP": 14, "TIMESTAMPTZ": 15, "NUMERIC": 16,
 	"SMALLINT": 4, "INTEGER": 5, "BIGINT": 3,
+	"REAL": 9, "FLOAT4": 9, "FLOAT8": 10, "DOUBLE PRECISION": 10,
+	"OID": 7, "NAME": 2,
 	"UUID": 17, "BYTEA": 1, "JSON": 8, "JSONB": 18,
 }
 

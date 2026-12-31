@@ -1,11 +1,13 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/store/durable"
@@ -204,6 +206,7 @@ func parseSimpleMultiInsertRow(src string, i int, sc *simpleMultiInsertScratch, 
 	sc.pkRawBuf = sc.pkRawBuf[:0]
 	var pkParts [simpleMultiInsertMaxPKCols]simpleMultiPKPart
 	var genSrcBytes []byte
+	genSrcIsNull := false
 	rowHasIdxTSV := false
 
 	// Ensure tsvSlice slot exists if we are capturing TSVectors for PGFTS.
@@ -227,7 +230,7 @@ func parseSimpleMultiInsertRow(src string, i int, sc *simpleMultiInsertScratch, 
 		}
 		sc.docArena = append(sc.docArena, sc.colHeader[si]...)
 		var ok bool
-		i, genSrcBytes, rowHasIdxTSV, ok = parseSimpleMultiColumnValue(src, i, si, sc, plan, rowCount, &pkParts, genSrcBytes, rowHasIdxTSV)
+		i, genSrcBytes, genSrcIsNull, rowHasIdxTSV, ok = parseSimpleMultiColumnValue(src, i, si, sc, plan, rowCount, &pkParts, genSrcBytes, genSrcIsNull, rowHasIdxTSV)
 		if !ok {
 			return 0, 0, 0, false
 		}
@@ -245,6 +248,9 @@ func parseSimpleMultiInsertRow(src string, i int, sc *simpleMultiInsertScratch, 
 	i++
 
 	if sc.hasGen {
+		if genSrcIsNull {
+			return 0, 0, 0, false
+		}
 		if !appendSimpleMultiGeneratedTSV(sc, plan, rowCount, genSrcBytes, &rowHasIdxTSV) {
 			return 0, 0, 0, false
 		}
@@ -278,8 +284,9 @@ func parseSimpleMultiColumnValue(
 	rowCount int,
 	pkParts *[simpleMultiInsertMaxPKCols]simpleMultiPKPart,
 	genSrcBytes []byte,
+	genSrcIsNull bool,
 	rowHasIdxTSV bool,
-) (int, []byte, bool, bool) {
+) (int, []byte, bool, bool, bool) {
 	pkSlot := sc.colPKSlot[si]
 	cKind := sc.colKind[si]
 	ch := src[i]
@@ -294,13 +301,16 @@ func parseSimpleMultiColumnValue(
 	case ch == 'n' || ch == 'N':
 		if next, ok = matchASCIIKeyword(src, i, "null"); ok && !sc.colReq[si] && pkSlot < 0 {
 			sc.docArena = append(sc.docArena, "null"...)
+			if sc.hasGen && si == sc.genSrcPos {
+				genSrcIsNull = true
+			}
 		} else {
 			ok = false
 		}
 	case ch == 't' || ch == 'T':
 		if next, ok = matchASCIIKeyword(src, i, "true"); ok {
 			if cKind != smColBool && cKind != smColUntyped {
-				return 0, nil, false, false
+				return 0, nil, false, false, false
 			}
 			sc.docArena = append(sc.docArena, "true"...)
 			if pkSlot >= 0 {
@@ -320,12 +330,12 @@ func parseSimpleMultiColumnValue(
 		}
 	}
 	if !ok {
-		return 0, nil, false, false
+		return 0, nil, false, false, false
 	}
 	if si == plan.idxTSVColPos && !hitTSV {
 		plan.idxTSVAllHit = false
 	}
-	return next, genSrcBytes, rowHasIdxTSV || hitTSV, true
+	return next, genSrcBytes, genSrcIsNull, rowHasIdxTSV || hitTSV, true
 }
 
 func parseSimpleMultiStringOrJSON(
@@ -359,7 +369,52 @@ func parseSimpleMultiStringOrJSON(
 		sc.docArena = append(sc.docArena, trimmed...)
 		return castNext, genSrcBytes, true
 	}
-	if cKind != smColText && cKind != smColTSVector && cKind != smColUntyped {
+	switch cKind {
+	case smColText, smColTSVector, smColUntyped:
+	case smColTimestampTZ:
+		if len(raw) <= 19 || (raw[len(raw)-1] != 'Z' && bytes.IndexAny(raw[19:], "+-") < 0) {
+			return 0, nil, false
+		}
+		out, cok := parseFastCanonicalTimestamp(sc.canonBuf[:0], raw, true)
+		if !cok {
+			return 0, nil, false
+		}
+		sc.canonBuf = out
+		raw = out
+		plainASCII = true
+	case smColTimestamp:
+		if len(raw) < 19 {
+			return 0, nil, false
+		}
+		out, cok := parseFastCanonicalTimestamp(sc.canonBuf[:0], raw, false)
+		if !cok {
+			return 0, nil, false
+		}
+		sc.canonBuf = out
+		raw = out
+		plainASCII = true
+	case smColUUID:
+		if !isCanonicalLowerUUID(raw) {
+			out, cerr := appendCanonicalTypedText(sc.canonBuf[:0], &typedColumn{kind: typedUUID}, byteview.String(raw), time.Time{})
+			if cerr != nil {
+				return 0, nil, false
+			}
+			sc.canonBuf = out
+			raw = out
+		}
+		plainASCII = true
+	case smColDate:
+		if len(raw) < 8 || raw[0] < '0' || raw[0] > '9' {
+			return 0, nil, false
+		}
+		out, cerr := appendCanonicalDateTime(sc.canonBuf[:0], &typedColumn{kind: typedDate}, byteview.String(raw), time.Time{})
+		if cerr != nil {
+			return 0, nil, false
+		}
+		sc.canonBuf = out
+		raw = out
+		plainASCII = true
+	default:
 		return 0, nil, false
 	}
 	if sc.colTextLimit[si] < math.MaxInt {
@@ -412,6 +467,9 @@ func parseSimpleMultiNumber(
 		return 0, false
 	}
 	if !isFloat {
+		if tok == "-0" {
+			return 0, false
+		}
 		iv, perr := strconv.ParseInt(tok, 10, 64)
 		if perr != nil {
 			return 0, false
@@ -439,6 +497,25 @@ func parseSimpleMultiNumber(
 		fv, ferr := strconv.ParseFloat(tok, 64)
 		if ferr != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
 			return 0, false
+		}
+		if cKind == smColFloat {
+			numStart := len(sc.docArena)
+			var aok bool
+			sc.docArena, aok = appendStoredFloat(sc.docArena, fv)
+			if !aok {
+				return 0, false
+			}
+			if pkSlot >= 0 {
+				pkParts[pkSlot] = simpleMultiPKPart{
+					kind:   smPKNumber,
+					docOff: numStart,
+					docLen: len(sc.docArena) - numStart,
+				}
+			}
+			return next, true
+		}
+		if fv == 0 {
+			tok = "0"
 		}
 	}
 	numStart := len(sc.docArena)

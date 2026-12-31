@@ -149,6 +149,7 @@ func materializeConflictUpdateWithMeta(
 		return nil, false, errors.New("vibedb: expected a prepared conflict action")
 	}
 	action := statement.Tree().Insert.OnConflictUpdate
+	env.bind(&exec.Options)
 	var evaluated *query.Cursor
 	if statement.HasConflictUpdateExpressions() {
 		cursor, err := statement.EvaluateConflictUpdateExpressions(exec, document, excluded, args, maxBytes)
@@ -244,9 +245,9 @@ func (c *conn) conflictUpdateRow(
 			extensions = c.db.extensions
 			wasmFuncs = c.db.wasmFuncs
 		}
-		finalDoc, err = applyGeneratedColumnsWithRuntime(
+		finalDoc, err = applyGeneratedColumnsWithRuntimeAt(
 			finalDoc, meta, maxBytes, false,
-			extensions, wasmFuncs,
+			extensions, wasmFuncs, env.transactionNow(),
 		)
 		if err != nil {
 			return nil, false, err
@@ -536,8 +537,12 @@ func applyExcludedAssignmentValues(
 		}
 		kind := (vibejson.RawValue{Src: materialized[i].value}).Kind()
 		if kind == jsondoc.Object || kind == jsondoc.Array {
-			if meta != nil && !meta.isJSONColumn(assignments[i].Value.Text) && !meta.isJSONColumn(assignments[i].Column) {
-				return fmt.Errorf("vibedb: EXCLUDED column %q is not a scalar", assignments[i].Value.Text)
+			if meta != nil {
+				srcAllowed, _ := meta.lookupJSONContainerColumn(assignments[i].Value.Text)
+				dstAllowed, _ := meta.lookupJSONContainerColumn(assignments[i].Column)
+				if !srcAllowed && !dstAllowed {
+					return fmt.Errorf("vibedb: EXCLUDED column %q is not a scalar", assignments[i].Value.Text)
+				}
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	sqldriver "database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -385,4 +386,118 @@ func (c *conn) ensureInsertAutoPartitions(ctx context.Context, statement *query.
 		return fmt.Errorf("%w: %q", ErrTableNotFound, targetName)
 	}
 	return c.db.ensureAutoPartitionChildrenLocked(ctx, targetName, liveParent, missingBuckets)
+}
+
+func (c *conn) execAutocommitChildInsertSelectLocked(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	args []any,
+	child *table,
+	source *insertSelectPlan,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	if source == nil {
+		return nil, errors.New("vibedb: expected INSERT ... SELECT source")
+	}
+	pm := child.meta.Partitioning
+	parent := c.db.tables.get(pm.Parent)
+	isDefault := len(pm.Children) == 0
+	tree := statement.Tree().Insert
+	cols := tree.Columns
+	if len(cols) == 0 {
+		cols = buildSchemaColumns(child.meta)
+	}
+	colIdx := findInsertColumnIndex(cols, pm.KeyColumn)
+	if colIdx < 0 {
+		return nil, fmt.Errorf("vibedb: INSERT into partition %q missing partition key column %q", statement.Table(), strings.TrimPrefix(pm.KeyColumn, "/"))
+	}
+	var srcSource query.Source
+	if source.snapshot != nil {
+		srcSource = *source.snapshot
+	} else {
+		srcTable := source.statement.Table()
+		if srcTable != "" {
+			st, ok := c.db.tables.find(srcTable)
+			if !ok {
+				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, srcTable)
+			}
+			if st.collection != nil {
+				snap, err := st.collection.Snapshot()
+				if err != nil {
+					return nil, err
+				}
+				defer snap.Close()
+				if st.isColumnar() {
+					srcSource = query.FromFileColumnar(snap, st.columnarSchema)
+				} else {
+					srcSource = query.FromFile(snap)
+				}
+			}
+		}
+	}
+	cursor, err := source.statement.RunInto(&c.exec, srcSource, args)
+	if err != nil {
+		return nil, err
+	}
+	defer c.exec.Result.Release()
+	numCols := len(cols)
+	if colIdx >= len(source.statement.Columns()) {
+		return nil, fmt.Errorf("vibedb: INSERT into partition %q missing partition key column %q", statement.Table(), strings.TrimPrefix(pm.KeyColumn, "/"))
+	}
+	if numCols > len(source.statement.Columns()) {
+		return nil, fmt.Errorf("vibedb: INSERT has more target columns than expressions")
+	}
+	var rows []sqlast.InsertRow
+	var extraArgs []any
+	baseArgLen := len(args)
+	for {
+		next, nextErr := cursor.NextWithCancel(c.exec.Options.Cancel)
+		if nextErr != nil {
+			return nil, nextErr
+		}
+		if !next {
+			break
+		}
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, err
+		}
+		kNum, kStr, kIsNum, kErr := resolveInsertCellPartitionKey(cursor.Cell(colIdx), pm)
+		if kErr != nil {
+			return nil, newPartitionError("23514", ErrCheckViolation, "%s", kErr.Error())
+		}
+		if err := checkChildPartitionBound(pm, parent, isDefault, kNum, kStr, kIsNum); err != nil {
+			return nil, newPartitionError("23514", ErrCheckViolation, "%s", err.Error())
+		}
+		rowVals := make([]sqlast.Operand, numCols)
+		for i := range numCols {
+			op, opErr := cellToInsertOperand(cursor.Cell(i), &extraArgs, baseArgLen)
+			if opErr != nil {
+				return nil, opErr
+			}
+			rowVals[i] = op
+		}
+		rows = append(rows, sqlast.InsertRow{Values: rowVals})
+	}
+	if len(rows) == 0 {
+		return emptyPartitionResult(returning, returned)
+	}
+	childStmt, err := prepareChildInsertDML(statement, statement.Table(), cols, rows)
+	if err != nil {
+		return nil, err
+	}
+	childArgs := args
+	if len(extraArgs) > 0 {
+		childArgs = make([]any, len(args)+len(extraArgs))
+		copy(childArgs, args)
+		copy(childArgs[len(args):], extraArgs)
+	}
+	return c.insertLocked(ctx, childStmt, childArgs, child, nil, returning, returned)
+}
+
+func emptyPartitionResult(returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
+	if returning != nil && returned != nil {
+		*returned = query.Cursor{}
+	}
+	return result{}, nil
 }

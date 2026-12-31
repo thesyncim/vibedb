@@ -11,8 +11,9 @@ import (
 // On opted-in requests the high nibble is one plus the number of previewed
 // FETCH ALLs consumed since CALL. No extra frame is needed on early close.
 const (
-	remotePreview = 1
-	previewBudget = 8 << 10
+	remotePreview     = 1
+	previewBudget     = 8 << 10
+	maxRemotePreviews = 14
 )
 
 func (out packet) description(names []string, schema []query.OutputColumn) packet {
@@ -31,7 +32,7 @@ func (out packet) description(names []string, schema []query.OutputColumn) packe
 
 func (s *remoteServer) previews(out packet, count int) packet {
 	limit := min(len(out)+previewBudget, remoteHeader+remoteLimit)
-	for i := 0; i < count; i++ {
+	for i := 0; i < min(count, maxRemotePreviews); i++ {
 		names, schema, cells, ok := s.rows.BorrowResultSet(i)
 		if !ok {
 			break

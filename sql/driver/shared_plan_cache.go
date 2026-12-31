@@ -208,7 +208,7 @@ func (s *stmt) resetForSharedPool(epoch *catalogLayoutEpoch) {
 		}
 	}
 	if sc := s.directColScan; sc != nil {
-		if sc.epoch != epoch {
+		if sc.epoch != epoch || sc.arrayNeedsReplan {
 			s.directColScan = nil
 		} else {
 			sc.selBuf = sc.selBuf[:0]

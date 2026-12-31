@@ -141,14 +141,17 @@ func (p *reactorPoller) eventAt(i int) (fd int, kind reactorEventKind) {
 		p.drainWake()
 		return 0, reactorEventWake
 	}
-	if ev.Events&(unix.EPOLLERR|unix.EPOLLHUP|unix.EPOLLRDHUP) != 0 {
+	if ev.Events&unix.EPOLLERR != 0 {
+		return fd, reactorEventClose
+	}
+	if ev.Events&unix.EPOLLIN != 0 {
+		return fd, reactorEventRead
+	}
+	if ev.Events&(unix.EPOLLHUP|unix.EPOLLRDHUP) != 0 {
 		return fd, reactorEventClose
 	}
 	if ev.Events&unix.EPOLLOUT != 0 {
 		return fd, reactorEventWrite
-	}
-	if ev.Events&unix.EPOLLIN != 0 {
-		return fd, reactorEventRead
 	}
 	return fd, reactorEventClose
 }

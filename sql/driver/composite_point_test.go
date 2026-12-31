@@ -543,3 +543,52 @@ func BenchmarkCompositeIntUUIDUUID(b *testing.B) {
 		})
 	}
 }
+
+func TestCompositePointBPCharAndNameDeclineAndTypedUpdate(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "comp_typed.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	mustExecSQL(t, sess, `CREATE TABLE bp_tbl (code CHAR(5) PRIMARY KEY, v BIGINT)`)
+	mustExecSQL(t, sess, `INSERT INTO bp_tbl (code, v) VALUES ('ab', 42)`)
+	if got := mustQueryInt64(t, sess, `SELECT v FROM bp_tbl WHERE code = 'ab   '`); got != 42 {
+		t.Fatalf("CHAR(5) padded lookup = %d, want 42", got)
+	}
+	if tbl := sess.conn.db.tables.get("bp_tbl"); resolvePKColKind(tbl, "/code", "code") != pkKindUnknown {
+		t.Fatal("expected pkKindUnknown for CHAR(5) PK")
+	}
+
+	mustExecSQL(t, sess, `CREATE TABLE nm_tbl (nm NAME PRIMARY KEY, v BIGINT)`)
+	longKey := strings.Repeat("n", 70)
+	mustExecSQL(t, sess, fmt.Sprintf(`INSERT INTO nm_tbl (nm, v) VALUES ('%s', 7)`, longKey))
+	if tbl := sess.conn.db.tables.get("nm_tbl"); resolvePKColKind(tbl, "/nm", "nm") != pkKindUnknown {
+		t.Fatal("expected pkKindUnknown for NAME PK")
+	}
+	if got := mustQueryInt64(t, sess, fmt.Sprintf(`SELECT v FROM nm_tbl WHERE nm = '%s'`, longKey)); got != 7 {
+		t.Fatalf("NAME overlong lookup = %d, want 7", got)
+	}
+
+	// Composite PK UPDATE with uppercase UUID in WHERE hits row, malformed UUID errors.
+	mustExecSQL(t, sess, `CREATE TABLE u_comp (a BIGINT NOT NULL, b UUID NOT NULL, v BIGINT, PRIMARY KEY (a, b))`)
+	mustExecSQL(t, sess, `INSERT INTO u_comp (a, b, v) VALUES (1, '550e8400-e29b-41d4-a716-446655440000', 10)`)
+	if _, err := sess.Exec(ctx, `UPDATE u_comp SET v = 20 WHERE a = 1 AND b = '550E8400-E29B-41D4-A716-446655440000'`); err != nil {
+		t.Fatalf("UPDATE uppercase UUID: %v", err)
+	}
+	if got := mustQueryInt64(t, sess, `SELECT v FROM u_comp WHERE a = 1 AND b = '550e8400-e29b-41d4-a716-446655440000'`); got != 20 {
+		t.Fatalf("updated v = %d, want 20", got)
+	}
+	if _, err := sess.Exec(ctx, `UPDATE u_comp SET v = 30 WHERE a = 1 AND b = 'not-a-uuid'`); err == nil {
+		t.Fatal("expected error for malformed UUID in composite PK UPDATE")
+	}
+	if _, err := sess.Exec(ctx, `DELETE FROM u_comp WHERE a = 1 AND b = 'not-a-uuid'`); err == nil {
+		t.Fatal("expected error for malformed UUID in composite PK DELETE")
+	}
+}

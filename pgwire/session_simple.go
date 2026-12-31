@@ -65,20 +65,22 @@ func (s *session) simpleQuery(sql string) error {
 	// built from it, including named portals; the remaining unnamed portal may
 	// have been built from a named statement and is closed separately.
 	s.destroyUnnamed()
-	if handled, err := s.tryShapedWrite(sql); handled {
-		return err
-	}
-	if s.sql.State() == sqldriver.SessionIdle {
-		fast, okSingle := s.sql.(simpleInsertFastExecutor)
-		multi, okMulti := s.sql.(simpleMultiInsertFastExecutor)
-		if okSingle || okMulti {
-			if s.takeCancel() {
-				s.w.errorResponse(s.queryCanceledError())
-				s.writeReadyForQuery()
-				return s.flush()
-			}
-			if rows, execStart, handled, err := s.execSimpleFastInsert(fast, okSingle, multi, okMulti, sql); handled {
-				return s.replySimpleFastInsert(sql, rows, execStart, err)
+	if s.defaultTransactionMode().autocommits() {
+		if handled, err := s.tryShapedWrite(sql); handled {
+			return err
+		}
+		if s.sql.State() == sqldriver.SessionIdle {
+			fast, okSingle := s.sql.(simpleInsertFastExecutor)
+			multi, okMulti := s.sql.(simpleMultiInsertFastExecutor)
+			if okSingle || okMulti {
+				if s.takeCancel() {
+					s.w.errorResponse(s.queryCanceledError())
+					s.writeReadyForQuery()
+					return s.flush()
+				}
+				if rows, execStart, handled, err := s.execSimpleFastInsert(fast, okSingle, multi, okMulti, sql); handled {
+					return s.replySimpleFastInsert(sql, rows, execStart, err)
+				}
 			}
 		}
 	}
@@ -152,14 +154,18 @@ func (s *session) simpleQuery(sql string) error {
 			}
 			s.discardTxNotifications()
 			s.restoreTxParams(true)
+			s.rollbackHoldCursors()
 		} else if err := s.sql.Commit(s.operationContext()); err != nil {
 			s.reportTransactionCompletionError(err)
 			s.discardTxNotifications()
 			s.restoreTxParams(true)
+			s.rollbackHoldCursors()
 		} else {
 			s.commitTxNotifications()
 			s.restoreTxParams(false)
+			s.commitHoldCursors()
 		}
+		s.syncTransactionReadPolicy()
 		// A cancel racing with the indivisible commit/rollback step cannot
 		// replace the storage outcome that operation returned (including an
 		// explicitly unknown durability outcome) and must not leak into the
@@ -257,7 +263,7 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 		return false, nil
 	}
 	if count <= 1 {
-		if directAutocommit(s.sql) {
+		if directAutocommit(s.sql) && (!dml || s.defaultTransactionMode().autocommits()) {
 			return false, nil
 		}
 		// A simple DML Query is an implicit transaction even when it carries

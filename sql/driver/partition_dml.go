@@ -382,12 +382,26 @@ func (c *conn) tryExecPartitionedInTx(
 			c.db.mu.Lock()
 			if liveParent := c.db.tables.get(targetName); liveParent != nil {
 				err = c.db.ensureAutoPartitionChildrenLocked(ctx, targetName, liveParent, missingBuckets)
+				if err == nil {
+					t.layoutEpoch = c.db.layoutEpoch.Load()
+				}
 			} else {
 				err = fmt.Errorf("%w: %q", ErrTableNotFound, targetName)
 			}
 			c.db.mu.Unlock()
 			if err != nil {
 				return true, nil, err
+			}
+			var newDeps []physicalDependency
+			for _, g := range groups {
+				if t.tables.get(g.name) == nil {
+					newDeps = append(newDeps, physicalDependency{name: g.name})
+				}
+			}
+			if len(newDeps) > 0 {
+				if err := t.refreshStatementCutMode(ctx, newDeps[0].name, newDeps, nil, false, false); err != nil {
+					return true, nil, err
+				}
 			}
 		}
 		childArgs := args

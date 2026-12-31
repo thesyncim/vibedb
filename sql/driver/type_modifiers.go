@@ -94,9 +94,6 @@ func typeModifier(sqlType string) int64 {
 
 // atttypmod is the column's pg_attribute.atttypmod.
 func (c *pgCatalogColSnap) atttypmod() int64 {
-	if c.typmod == 0 {
-		return -1
-	}
 	return c.typmod
 }
 

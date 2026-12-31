@@ -490,7 +490,7 @@ func (s *Statement) lowerArrayQuantParam(e *sqlast.Expr, wantTrue bool, args []a
 	default:
 		return Predicate{}, fmt.Errorf("%w: ANY/ALL right-hand side must be an array parameter or literal", ErrParameterType)
 	}
-	vals, hasNull, isNull, err := s.c.parseArrayParamValues(rawArg)
+	vals, hasNull, isNull, err := s.c.parseArrayParamValuesForType(rawArg, e.Path.Type)
 	if err != nil {
 		return Predicate{}, err
 	}
@@ -508,13 +508,18 @@ func (s *Statement) lowerArrayQuantParam(e *sqlast.Expr, wantTrue bool, args []a
 		return neverTrue(), nil
 	}
 	guard := s.c.not(IsNull(spec))
+	sem := semanticOrderOf(e.Path.Type)
 	if !isAll && e.Op == sqlast.OpEq {
-		form := leafForm{pred: In(spec, vals...), guard: guard, noFalse: hasNull}
+		p := In(spec, vals...)
+		p.sem = sem
+		form := leafForm{pred: p, guard: guard, noFalse: hasNull}
 		return s.resolve(form, want), nil
 	}
 	if isAll && e.Op == sqlast.OpNe {
 		// PostgreSQL: x <> ALL(arr) is 3-valued equivalent to NOT (x = ANY(arr)).
-		form := leafForm{pred: In(spec, vals...), guard: guard, noFalse: hasNull}
+		p := In(spec, vals...)
+		p.sem = sem
+		form := leafForm{pred: p, guard: guard, noFalse: hasNull}
 		return s.resolve(form, !want), nil
 	}
 	// General operator (<, <=, >, >=, <> ANY, = ALL): combine per-element Cmp
@@ -531,7 +536,9 @@ func (s *Statement) lowerArrayQuantParam(e *sqlast.Expr, wantTrue bool, args []a
 	base := len(s.stack)
 	defer func() { s.stack = s.stack[:base] }()
 	for _, v := range vals {
-		form := leafForm{pred: Cmp(spec, Op(e.Op), v), guard: guard}
+		cmpPred := Cmp(spec, Op(e.Op), v)
+		cmpPred.sem = sem
+		form := leafForm{pred: cmpPred, guard: guard}
 		p := s.resolve(form, want)
 		if combineKind == predAnd {
 			if alwaysTrue(p) {

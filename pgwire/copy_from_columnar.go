@@ -3,8 +3,10 @@ package pgwire
 import (
 	"context"
 	"slices"
+	"strings"
 	"time"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/resourceguard"
 	"github.com/thesyncim/vibemem/memlife"
@@ -40,6 +42,13 @@ var copyStageSpecByKind = [...]CopyStageColumnSpec{
 	copyBinDate:        CopyStageColDate(),
 	copyBinTimestamp:   CopyStageColTimestamp(),
 	copyBinTimestamptz: CopyStageColTimestamptz(),
+	copyBinJSON:        CopyStageColJSON(),
+	copyBinJSONB:       CopyStageColJSONB(),
+}
+
+func isCopyJSONSQLType(sqlType string) bool {
+	up := strings.ToUpper(strings.TrimSpace(sqlType))
+	return up == "JSON" || up == "JSONB"
 }
 
 func copyStageSpecsForColumns(kinds []copyBinaryKind) ([]CopyStageColumnSpec, bool) {
@@ -47,6 +56,31 @@ func copyStageSpecsForColumns(kinds []copyBinaryKind) ([]CopyStageColumnSpec, bo
 	for i, k := range kinds {
 		if int(k) >= len(copyStageSpecByKind) {
 			return nil, false
+		}
+		specs[i] = copyStageSpecByKind[k]
+	}
+	return specs, true
+}
+
+func copyStageSpecsForCopy(format copyFormat, kinds []copyBinaryKind, infos []sqldriver.ColumnInfo) ([]CopyStageColumnSpec, bool) {
+	specs := make([]CopyStageColumnSpec, len(kinds))
+	for i, k := range kinds {
+		if int(k) >= len(copyStageSpecByKind) {
+			return nil, false
+		}
+		if i < len(infos) {
+			if isCopyExactDecimalType(infos[i]) || (format == copyFormatBinary && isCopyTimeType(infos[i])) {
+				return nil, false
+			}
+			if (infos[i].Types&^sqlast.TypeNull) == sqlast.TypeArray && !isCopyJSONSQLType(infos[i].SQLType) {
+				// COPY TEXT/CSV sends PostgreSQL array literals (e.g. {a,b}); route
+				// through raw text slabs so the driver can convert them to canonical JSON.
+				if format == copyFormatBinary {
+					return nil, false
+				}
+				specs[i] = CopyStageColText()
+				continue
+			}
 		}
 		specs[i] = copyStageSpecByKind[k]
 	}

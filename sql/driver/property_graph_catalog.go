@@ -314,6 +314,12 @@ func (s *Session) PropertyGraphs(ctx context.Context) ([]PropertyGraphInfo, erro
 		return nil, err
 	}
 	defer c.db.mu.RUnlock()
+	if c.db.closed {
+		return nil, ErrDatabaseClosed
+	}
+	if c.tx != nil && c.tx.layoutEpoch != nil {
+		return appendCatalogPropertyGraphInfos(nil, c.tx.layoutEpoch.propertyGraphs), nil
+	}
 	return appendCatalogPropertyGraphInfos(nil, c.db.catalog.PropertyGraphs), nil
 }
 
@@ -822,6 +828,9 @@ func (t *tx) effectivePropertyGraphsLocked() *nameTable[*propertyGraphMeta] {
 }
 
 func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.Statement) (result, error) {
+	if t.refusesWrites() {
+		return result{}, ErrReadOnlyTransaction
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return result{}, err
 	}

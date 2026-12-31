@@ -26,6 +26,8 @@ type sqlPreparedEntry struct {
 	stmt             *stmt
 	declaredTypes    []ParamType
 	gen              uint64
+	layoutEpoch      *catalogLayoutEpoch
+	tempEpoch        uint64
 	hasDeclaredTypes bool
 }
 
@@ -421,9 +423,42 @@ func (c *conn) resolveSQLPrepareArgs(ctx context.Context, cmd *sqlPrepareCommand
 	return out, nil
 }
 
+func (c *conn) currentPrepareEpochs() (*catalogLayoutEpoch, uint64) {
+	var layoutEpoch *catalogLayoutEpoch
+	if c.tx != nil && c.tx.layoutEpoch != nil {
+		layoutEpoch = c.tx.layoutEpoch
+	} else if c.db != nil {
+		layoutEpoch = c.db.layoutEpoch.Load()
+	}
+	var tempEpoch uint64
+	if c.temps != nil {
+		tempEpoch = c.temps.epoch
+	}
+	return layoutEpoch, tempEpoch
+}
+
 func (c *conn) prepareSQLPrepareExecute(ctx context.Context, cmd *sqlPrepareCommand) ([]any, error) {
-	if c.sqlPrepares.findGen(cmd.name, cmd.targetGen) == nil {
+	entry := c.sqlPrepares.findGen(cmd.name, cmd.targetGen)
+	if entry == nil {
 		return nil, &wasmFuncError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
+	}
+	layoutEpoch, tempEpoch := c.currentPrepareEpochs()
+	if entry.layoutEpoch != layoutEpoch || entry.tempEpoch != tempEpoch {
+		paramHints := prepareParamHintsForBody(entry.sql, entry.declaredTypes)
+		prevRetain := c.retainReadPreparation
+		c.retainReadPreparation = true
+		replanned, err := c.prepareContextMode(ctx, entry.sql, false, paramHints)
+		c.retainReadPreparation = prevRetain
+		if err != nil {
+			return nil, err
+		}
+		if entry.stmt != nil {
+			_ = entry.stmt.Close()
+		}
+		entry.stmt = replanned
+		entry.layoutEpoch = layoutEpoch
+		entry.tempEpoch = tempEpoch
+		cmd.target = replanned
 	}
 	return c.resolveSQLPrepareArgs(ctx, cmd)
 }
@@ -445,6 +480,7 @@ func (c *conn) execSQLPrepare(ctx context.Context, cmd *sqlPrepareCommand) (sqld
 		if err != nil {
 			return nil, err
 		}
+		layoutEpoch, tempEpoch := c.currentPrepareEpochs()
 		c.sqlPrepares.nextGen++
 		c.sqlPrepares.entries = append(c.sqlPrepares.entries, sqlPreparedEntry{
 			name:             cmd.name,
@@ -453,6 +489,8 @@ func (c *conn) execSQLPrepare(ctx context.Context, cmd *sqlPrepareCommand) (sqld
 			declaredTypes:    cmd.declaredTypes,
 			hasDeclaredTypes: cmd.hasDeclaredTypes,
 			gen:              c.sqlPrepares.nextGen,
+			layoutEpoch:      layoutEpoch,
+			tempEpoch:        tempEpoch,
 		})
 		return sqldriver.RowsAffected(0), nil
 

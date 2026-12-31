@@ -509,6 +509,12 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 				tx.markSerializableRead(p.Vertices)
 				tx.markSerializableRead(p.Edges)
 			}
+			if err := materializeGraphTxTable(vt); err != nil {
+				return err
+			}
+			if err := materializeGraphTxTable(et); err != nil {
+				return err
+			}
 			w.vtx, w.etx = vt, et
 			if !vt.truncated {
 				w.vsnap = vt.snapshot
@@ -546,8 +552,28 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 	return nil
 }
 
+func materializeGraphTxTable(txTbl *txTable) error {
+	if txTbl == nil {
+		return nil
+	}
+	if txTbl.livePointCut {
+		if err := txTbl.ensureMaterializedSnapshot(); err != nil {
+			return err
+		}
+	}
+	if txTbl.copySlab != nil {
+		if err := txTbl.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func bindGraphDDLSnapshot(txTbl *txTable, tbl *table, ownSnap *durable.Snapshot) (*txTable, *durable.Snapshot, error) {
 	if txTbl != nil {
+		if err := materializeGraphTxTable(txTbl); err != nil {
+			return nil, nil, err
+		}
 		if !txTbl.truncated {
 			return txTbl, txTbl.snapshot, nil
 		}

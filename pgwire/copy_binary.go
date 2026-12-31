@@ -42,6 +42,37 @@ const (
 	copyBinJSONB       = pgcopy.BinJSONB
 )
 
+func copySQLTypeBaseUpper(col sqldriver.ColumnInfo, buf *[32]byte) string {
+	rawSQL := strings.TrimSpace(col.SQLType)
+	if rawSQL == "" {
+		rawSQL = sqldriver.ColumnSQLType(col).String()
+	}
+	if i := strings.IndexByte(rawSQL, '('); i >= 0 {
+		rawSQL = strings.TrimSpace(rawSQL[:i])
+	}
+	return string(appendASCIIUpper(buf[:0], rawSQL))
+}
+
+func isCopyExactDecimalType(col sqldriver.ColumnInfo) bool {
+	var buf [32]byte
+	switch copySQLTypeBaseUpper(col, &buf) {
+	case "NUMERIC", "DECIMAL", "MONEY":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCopyTimeType(col sqldriver.ColumnInfo) bool {
+	var buf [32]byte
+	switch copySQLTypeBaseUpper(col, &buf) {
+	case "TIME", "TIME WITHOUT TIME ZONE", "TIMETZ", "TIME WITH TIME ZONE":
+		return true
+	default:
+		return false
+	}
+}
+
 func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
 	rawSQL := strings.TrimSpace(col.SQLType)
 	if rawSQL == "" {

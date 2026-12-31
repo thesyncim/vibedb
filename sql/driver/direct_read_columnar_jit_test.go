@@ -1256,7 +1256,7 @@ func TestDurableAndMemoryWireBinaryInt4Int2ParityAndZeroAlloc(t *testing.T) {
 				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool, pgDirectOIDFloat8}},
 			{"nullable_mixed", `SELECT id, i4_n, i2_n, flag, f FROM wh_dur`,
 				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool, pgDirectOIDFloat8}},
-			{"filtered_mixed", `SELECT id, i4_n, i2_n, flag FROM wh_dur WHERE id > 10 AND id <= 110`,
+			{"filtered_mixed", `SELECT id, i4_n, i2_n, flag FROM wh_dur WHERE flag = true`,
 				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool}},
 			{"computed_narrow", `SELECT id, ~i4, i4s << 2, ~i2, i2s << 2 FROM wh_dur`,
 				[]int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDInt2}},

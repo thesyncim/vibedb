@@ -19,13 +19,18 @@ const (
 )
 
 type vcsbGroupMultiAggScratch struct {
-	hashKeys      []int64
-	hashKeys2     []int64
-	hashCounts    []uint64
-	hashTouched   []uint32
-	hashAggVals   [exprjit.MaxAggs][]int64
-	hashAggCounts [exprjit.MaxAggs][]uint64
-	order         []int32
+	hashKeys       []int64
+	hashKeys2      []int64
+	hashCounts     []uint64
+	hashTouched    []uint32
+	hashAggVals    [exprjit.MaxAggs][]int64
+	hashAggCounts  [exprjit.MaxAggs][]uint64
+	hashAggArgRows [exprjit.MaxAggs][]int64
+	order          []int32
+}
+
+func isArgAgg(op exprjit.AggOp) bool {
+	return op == exprjit.AggArgMaxI64 || op == exprjit.AggArgMinI64
 }
 
 var vcsbGroupMultiAggPool = memlife.NewPool(
@@ -47,6 +52,13 @@ func (gs *vcsbGroupMultiAggScratch) ensureAggBufs(size, nAggs int, aggOps []expr
 				gs.hashAggVals[ai] = make([]int64, size)
 			} else {
 				gs.hashAggVals[ai] = gs.hashAggVals[ai][:size]
+			}
+		}
+		if isArgAgg(aggOps[ai]) {
+			if cap(gs.hashAggArgRows[ai]) < size {
+				gs.hashAggArgRows[ai] = make([]int64, size)
+			} else {
+				gs.hashAggArgRows[ai] = gs.hashAggArgRows[ai][:size]
 			}
 		}
 	}
@@ -87,6 +99,9 @@ func (gs *vcsbGroupMultiAggScratch) clearFull(n, nAggs int, aggOps []exprjit.Agg
 		if aggOps[ai] != exprjit.AggCount {
 			clear(gs.hashAggVals[ai][:n])
 		}
+		if isArgAgg(aggOps[ai]) {
+			clear(gs.hashAggArgRows[ai][:n])
+		}
 	}
 }
 
@@ -97,6 +112,9 @@ func (gs *vcsbGroupMultiAggScratch) clearTouched(touched []uint32, nAggs int, ag
 			gs.hashAggCounts[ai][slot] = 0
 			if aggOps[ai] != exprjit.AggCount {
 				gs.hashAggVals[ai][slot] = 0
+			}
+			if isArgAgg(aggOps[ai]) {
+				gs.hashAggArgRows[ai][slot] = 0
 			}
 		}
 	}
@@ -109,6 +127,8 @@ type vcsbGroupMultiAggSpec struct {
 	groupScales    [2]int8
 	groupDictViews [2][]exprjit.StringView16
 	groupDictArena [2][]byte
+	uuidGroup      bool
+	uuidLoColIdx   int
 	colAggSlot     [exprjit.MaxAggs]int
 	colValIdx      [exprjit.MaxAggs]int
 	aggOps         [exprjit.MaxAggs]exprjit.AggOp
@@ -123,6 +143,16 @@ func (spec *vcsbGroupMultiAggSpec) compareGroupKey(slot int, a, b int64) int {
 		return vcsbStrViewCompare(views[a], views[b], spec.groupDictArena[slot])
 	}
 	return cmp.Compare(a, b)
+}
+
+func (spec *vcsbGroupMultiAggSpec) compareGroupKeyPair(slot int, a1, a2, b1, b2 int64) int {
+	if spec.uuidGroup && slot == 0 {
+		if c := cmp.Compare(a1, b1); c != 0 {
+			return c
+		}
+		return cmp.Compare(a2, b2)
+	}
+	return spec.compareGroupKey(slot, a1, b1)
 }
 
 func (p *plan) matchColumnarGroupMultiAgg() bool {
@@ -290,18 +320,46 @@ func bindVCSBCachedGroupCols(
 				if c.hasNulls || len(p.groupOrders) != 0 {
 					return false
 				}
-				codes, views, ok := c.ensureGroupDict()
-				if !ok {
-					return false
+				usedUUID := false
+				if spec.nGroupCols == 1 && len(cols) < exprjit.MaxCols && len(c.strViews) > 0 && c.strViews[0].Len == 36 {
+					var buf [exprjit.StringView16MaxInline]byte
+					if _, _, ok := parseVCSBCanonicalUUID(vcsbStrViewBytes(c.strViews[0], c.strArena, &buf)); ok {
+						if hi, lo, uok := c.ensureUUID(); uok {
+							loIdx := len(cols)
+							if s.nColsUsed > loIdx {
+								loIdx = s.nColsUsed
+							}
+							if loIdx < exprjit.MaxCols {
+								s.types[i] = columnbatch.TypeBytes
+								s.in.Cols[i] = hi
+								s.in.Cols[loIdx] = lo
+								s.in.ColNoNullMask |= (uint32(1) << uint(i)) | (uint32(1) << uint(loIdx))
+								s.bytesMode[i] = vcsbBytesUUID
+								s.uuidLoIdx[i] = int8(loIdx)
+								s.nColsUsed = loIdx + 1
+								spec.groupTypes[0] = columnbatch.TypeBytes
+								spec.uuidGroup = true
+								spec.uuidLoColIdx = loIdx
+								usedUUID = true
+							}
+						}
+					}
 				}
-				s.types[i] = columnbatch.TypeInt64
-				s.in.Cols[i] = codes
-				s.in.ColNoNullMask |= bit
-				for gi := range spec.nGroupCols {
-					if spec.groupColIdx[gi] == i {
-						spec.groupTypes[gi] = columnbatch.TypeBytes
-						spec.groupDictViews[gi] = views
-						spec.groupDictArena[gi] = c.strArena
+				if !usedUUID {
+					codes, views, ok := c.ensureGroupDict()
+					if !ok {
+						return false
+					}
+					s.types[i] = columnbatch.TypeInt64
+					s.in.Cols[i] = codes
+					s.in.ColNoNullMask |= bit
+					s.bytesMode[i] = vcsbBytesDict
+					for gi := range spec.nGroupCols {
+						if spec.groupColIdx[gi] == i {
+							spec.groupTypes[gi] = columnbatch.TypeBytes
+							spec.groupDictViews[gi] = views
+							spec.groupDictArena[gi] = c.strArena
+						}
 					}
 				}
 			}
@@ -502,7 +560,11 @@ func (p *plan) emitVCSBGroupMultiAgg(
 				pc := p.columns[ord.colIdx]
 				var c int
 				if pc.agg == aggNone {
-					c = applyOrderDir(spec.compareGroupKey(pc.slot, keyOf(a, pc.slot), keyOf(b, pc.slot)), ord.dir)
+					if spec.uuidGroup && pc.slot == 0 {
+						c = applyOrderDir(spec.compareGroupKeyPair(0, keys1[a], keys2[a], keys1[b], keys2[b]), ord.dir)
+					} else {
+						c = applyOrderDir(spec.compareGroupKey(pc.slot, keyOf(a, pc.slot), keyOf(b, pc.slot)), ord.dir)
+					}
 				} else {
 					ai := spec.colAggSlot[ord.colIdx]
 					var t columnbatch.ColType
@@ -537,10 +599,15 @@ func (p *plan) emitVCSBGroupMultiAgg(
 		}
 		outRows = end - start
 	} else {
-		if (!isDense || spec.groupDictViews[0] != nil) && len(p.order) > 0 && len(order) > 1 {
+		if (!isDense || spec.groupDictViews[0] != nil || spec.uuidGroup) && len(p.order) > 0 && len(order) > 1 {
 			slices.SortFunc(order, func(a, b int32) int {
 				for _, o := range p.order {
-					c := spec.compareGroupKey(o.slot, keyOf(a, o.slot), keyOf(b, o.slot))
+					var c int
+					if spec.uuidGroup && o.slot == 0 {
+						c = spec.compareGroupKeyPair(0, keys1[a], keys2[a], keys1[b], keys2[b])
+					} else {
+						c = spec.compareGroupKey(o.slot, keyOf(a, o.slot), keyOf(b, o.slot))
+					}
 					if c != 0 {
 						return applyOrderDir(c, o.dir)
 					}
@@ -568,7 +635,15 @@ func (p *plan) emitVCSBGroupMultiAgg(
 		cells := r.Columns[ci].Cells
 		if pc.agg == aggNone {
 			slot := pc.slot
-			if views := spec.groupDictViews[slot]; views != nil {
+			if spec.uuidGroup && slot == 0 {
+				var ubuf [36]byte
+				for row := range outRows {
+					sl := order[start+row]
+					formatVCSBUUID(&ubuf, keys1[sl], keys2[sl])
+					copied := r.fileData.appendBytes(ubuf[:])
+					cells[row] = Cell{kind: TypeString, text: byteview.String(copied)}
+				}
+			} else if views := spec.groupDictViews[slot]; views != nil {
 				arena := spec.groupDictArena[slot]
 				for row := range outRows {
 					k := keyOf(order[start+row], slot)
@@ -669,6 +744,9 @@ func (p *plan) runVCSBDenseGroupMultiAgg(
 		if spec.aggOps[ai] != exprjit.AggCount {
 			s.in.HashAggVals[ai] = gs.hashAggVals[ai][:vcsbDenseGroupCap]
 		}
+		if isArgAgg(spec.aggOps[ai]) {
+			s.in.HashAggArgRows[ai] = gs.hashAggArgRows[ai][:vcsbDenseGroupCap]
+		}
 	}
 	prog := exprjit.Program{
 		Nodes:      nodes,
@@ -687,7 +765,7 @@ func (p *plan) runVCSBDenseGroupMultiAgg(
 	}
 
 	order := gs.order[:0]
-	desc := len(p.groupPostOrder) == 0 && len(p.order) == 1 && p.order[0].dir.descending() && spec.groupDictViews[0] == nil
+	desc := len(p.groupPostOrder) == 0 && len(p.order) > 0 && p.order[0].dir.descending() && spec.groupDictViews[0] == nil
 	checkAll := spec.presenceSlot < 0
 	var pres []uint64
 	if !checkAll {
@@ -728,7 +806,11 @@ func (p *plan) runVCSBHashGroupMultiAgg(
 	aggSpecs []exprjit.AggSpec,
 ) (bool, error) {
 	nAggs := spec.nAggs
-	needKey2 := spec.nGroupCols == 2
+	needKey2 := spec.nGroupCols == 2 || spec.uuidGroup
+	groupCol2 := spec.groupColIdx[1]
+	if spec.uuidGroup {
+		groupCol2 = spec.uuidLoColIdx
+	}
 	hCap := vcsbGroupInitHashCap
 	if cap(gs.hashKeys) >= vcsbGroupInitHashCap {
 		hCap = cap(gs.hashKeys)
@@ -751,6 +833,9 @@ func (p *plan) runVCSBHashGroupMultiAgg(
 			if spec.aggOps[ai] != exprjit.AggCount {
 				s.in.HashAggVals[ai] = gs.hashAggVals[ai][:hCap]
 			}
+			if isArgAgg(spec.aggOps[ai]) {
+				s.in.HashAggArgRows[ai] = gs.hashAggArgRows[ai][:hCap]
+			}
 		}
 		prog := exprjit.Program{
 			Nodes:        nodes,
@@ -764,7 +849,7 @@ func (p *plan) runVCSBHashGroupMultiAgg(
 			Aggs:         aggSpecs[:nAggs],
 		}
 		if needKey2 {
-			prog.GroupCol2 = spec.groupColIdx[1]
+			prog.GroupCol2 = groupCol2
 		}
 		s.res = exprjit.EvalResult{}
 		if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
@@ -893,7 +978,7 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 
 	useDense := false
 	denseLimit := 0
-	if spec.nGroupCols == 1 {
+	if spec.nGroupCols == 1 && !spec.uuidGroup {
 		var maxKey int
 		var denseOK bool
 		if views := spec.groupDictViews[0]; views != nil {
@@ -924,13 +1009,305 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	var handled bool
 	var err error
 	if useDense {
-		handled, err = p.runVCSBDenseGroupMultiAgg(e, s, gs, &spec, b.nodes, nCols, filtNode, aggSpecs[:], denseLimit)
+		handled, err = p.runVCSBDenseGroupMultiAgg(e, s, gs, &spec, b.nodes, b.effectiveNumCols(), filtNode, aggSpecs[:], denseLimit)
 	} else {
-		handled, err = p.runVCSBHashGroupMultiAgg(e, s, gs, &spec, b.nodes, nCols, filtNode, aggSpecs[:])
+		handled, err = p.runVCSBHashGroupMultiAgg(e, s, gs, &spec, b.nodes, b.effectiveNumCols(), filtNode, aggSpecs[:])
 	}
 	if !handled || err != nil {
 		return handled, err
 	}
 	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(s.in.RowCount), batches, peakRows)
 	return true, nil
+}
+
+// --- Partitioned Top-1 / DISTINCT ON via vibeexpr AggArgMaxI64 / AggArgMinI64 ---
+
+// vcsbGroupTop1Row holds the winning row for one partition key under
+// AggArgMaxI64 (DESC) or AggArgMinI64 (ASC). Ties break to the lowest rowID.
+type vcsbGroupTop1Row struct {
+	key   int64
+	key2  int64
+	score int64
+	rowID int64
+}
+
+// vcsbGroupTop1Input configures a grouped Top-1 reduction over columnar slices.
+type vcsbGroupTop1Input struct {
+	groupKeys   []int64
+	groupKeys2  []int64 // optional composite second key
+	scores      []int64
+	scoreNulls  []uint64 // optional LSB-first null bitmap (1 = NULL, skipped)
+	desc        bool     // true = AggArgMaxI64 (DESC), false = AggArgMinI64 (ASC)
+	denseCap    int      // 0 uses vcsbDenseGroupCap; < 0 disables dense path
+	rowBase     int      // global row index offset for tie-breaking across batches
+	filterNodes []exprjit.Node
+	filterNode  int // -1 = no filter
+	numCols     int
+	groupCol    int
+	groupCol2   int
+	scoreCol    int
+	cols        [exprjit.MaxCols][]int64
+	colNulls    [exprjit.MaxCols][]uint64
+}
+
+// evalVCSBGroupTop1Simple runs a single-key grouped Top-1 (DISTINCT ON (k) ...
+// ORDER BY k, sort_col [ASC|DESC]) using vibeexpr v0.8.0 AggArgMaxI64 /
+// AggArgMinI64 with exact lowest-rowID tie-breaking and NULL-score skipping.
+// Falls back to Go cleanly when native JIT is disabled or unavailable.
+func evalVCSBGroupTop1Simple(
+	dst []vcsbGroupTop1Row,
+	groupKeys, scores []int64,
+	scoreNulls []uint64,
+	desc bool,
+	rowBase int,
+) ([]vcsbGroupTop1Row, bool, error) {
+	in := vcsbGroupTop1Input{
+		groupKeys:  groupKeys,
+		scores:     scores,
+		scoreNulls: scoreNulls,
+		desc:       desc,
+		rowBase:    rowBase,
+		filterNode: -1,
+		numCols:    2,
+		groupCol:   0,
+		scoreCol:   1,
+	}
+	return evalVCSBGroupTop1(dst, &in)
+}
+
+// evalVCSBGroupTop1 runs a 1- or 2-column partitioned Top-1 reduction over
+// in using SinkGroupMultiAgg (dense non-negative keys) or
+// SinkHashGroupMultiAgg (general/composite keys) with AggArgMaxI64 or
+// AggArgMinI64. Reuses vcsbGroupMultiAggPool for zero warm allocations.
+func evalVCSBGroupTop1(
+	dst []vcsbGroupTop1Row,
+	in *vcsbGroupTop1Input,
+) ([]vcsbGroupTop1Row, bool, error) {
+	dst = dst[:0]
+	nRows := len(in.groupKeys)
+	if nRows == 0 || len(in.scores) < nRows {
+		return dst, nRows == 0, nil
+	}
+	hasKey2 := len(in.groupKeys2) >= nRows
+	if !exprjit.NativeJITSupported() {
+		return evalVCSBGroupTop1GoFallback(dst, in), false, nil
+	}
+	aggOp := exprjit.AggArgMinI64
+	if in.desc {
+		aggOp = exprjit.AggArgMaxI64
+	}
+	groupCol := in.groupCol
+	scoreCol := in.scoreCol
+	groupCol2 := in.groupCol2
+	numCols := in.numCols
+	if numCols == 0 {
+		groupCol = 0
+		scoreCol = 1
+		numCols = 2
+		if hasKey2 {
+			groupCol2 = 2
+			numCols = 3
+		}
+	}
+	var ei exprjit.EvalInput
+	ei.RowCount = nRows
+	ei.RowBase = in.rowBase
+	for c := range numCols {
+		ei.Cols[c] = in.cols[c]
+		ei.ColNulls[c] = in.colNulls[c]
+		if len(in.colNulls[c]) == 0 {
+			ei.ColNoNullMask |= uint32(1) << uint(c)
+		}
+	}
+	ei.Cols[groupCol] = in.groupKeys[:nRows]
+	ei.ColNulls[groupCol] = nil
+	ei.ColNoNullMask |= uint32(1) << uint(groupCol)
+	ei.Cols[scoreCol] = in.scores[:nRows]
+	if len(in.scoreNulls) > 0 {
+		ei.ColNulls[scoreCol] = in.scoreNulls
+		ei.ColNoNullMask &^= uint32(1) << uint(scoreCol)
+	} else {
+		ei.ColNulls[scoreCol] = nil
+		ei.ColNoNullMask |= uint32(1) << uint(scoreCol)
+	}
+	if hasKey2 {
+		ei.Cols[groupCol2] = in.groupKeys2[:nRows]
+		ei.ColNulls[groupCol2] = nil
+		ei.ColNoNullMask |= uint32(1) << uint(groupCol2)
+	}
+
+	var nodesBuf [exprjit.MaxOps]exprjit.Node
+	nNodes := copy(nodesBuf[:], in.filterNodes)
+	scoreNode := int32(nNodes)
+	nodesBuf[nNodes] = exprjit.ColRef(uint8(scoreCol))
+	nNodes++
+	aggSpecs := [1]exprjit.AggSpec{{Op: aggOp, ValueNode: scoreNode}}
+	aggOps := [1]exprjit.AggOp{aggOp}
+	filtNode := in.filterNode
+	if len(in.filterNodes) == 0 {
+		filtNode = -1
+	}
+
+	gs := vcsbGroupMultiAggPool.Get()
+	defer vcsbGroupMultiAggPool.Put(gs)
+
+	denseCap := in.denseCap
+	if denseCap == 0 {
+		denseCap = vcsbDenseGroupCap
+	}
+	if !hasKey2 && denseCap > 0 {
+		if maxKey, ok := scanDenseGroupBound(in.groupKeys[:nRows], denseCap); ok {
+			limit := maxKey + 1
+			gs.ensureAggBufs(denseCap, 1, aggOps[:])
+			defer gs.clearFull(limit, 1, aggOps[:], false)
+			ei.HashAggCounts[0] = gs.hashAggCounts[0][:denseCap]
+			ei.HashAggVals[0] = gs.hashAggVals[0][:denseCap]
+			ei.HashAggArgRows[0] = gs.hashAggArgRows[0][:denseCap]
+			prog := exprjit.Program{
+				Nodes:      nodesBuf[:nNodes],
+				NumCols:    numCols,
+				FilterNode: filtNode,
+				ValueNode:  -1,
+				GroupCol:   groupCol,
+				MaxGroups:  denseCap,
+				Sink:       exprjit.SinkGroupMultiAgg,
+				FloatMode:  exprjit.FloatStrict,
+				Aggs:       aggSpecs[:],
+			}
+			var res exprjit.EvalResult
+			if err := getVCSBInstantJIT().Eval(&prog, &ei, &res); err == nil {
+				counts := gs.hashAggCounts[0]
+				vals := gs.hashAggVals[0]
+				argRows := gs.hashAggArgRows[0]
+				for g := range limit {
+					if counts[g] == 0 {
+						continue
+					}
+					dst = append(dst, vcsbGroupTop1Row{
+						key:   int64(g),
+						score: vals[g],
+						rowID: argRows[g],
+					})
+				}
+				return dst, true, nil
+			}
+		}
+	}
+
+	hCap := vcsbGroupInitHashCap
+	if cap(gs.hashKeys) >= vcsbGroupInitHashCap && cap(gs.hashKeys)&(cap(gs.hashKeys)-1) == 0 {
+		hCap = cap(gs.hashKeys)
+	}
+	var res exprjit.EvalResult
+	for {
+		gs.ensureHashBufs(hCap, 1, hasKey2, aggOps[:])
+		ei.HashKeys = gs.hashKeys[:hCap]
+		if hasKey2 {
+			ei.HashKeys2 = gs.hashKeys2[:hCap]
+		} else {
+			ei.HashKeys2 = nil
+		}
+		ei.HashCounts = gs.hashCounts[:hCap]
+		ei.HashTouched = gs.hashTouched[:hCap]
+		ei.HashAggCounts[0] = gs.hashAggCounts[0][:hCap]
+		ei.HashAggVals[0] = gs.hashAggVals[0][:hCap]
+		ei.HashAggArgRows[0] = gs.hashAggArgRows[0][:hCap]
+		prog := exprjit.Program{
+			Nodes:        nodesBuf[:nNodes],
+			NumCols:      numCols,
+			FilterNode:   filtNode,
+			ValueNode:    -1,
+			GroupCol:     groupCol,
+			HasGroupCol2: hasKey2,
+			Sink:         exprjit.SinkHashGroupMultiAgg,
+			FloatMode:    exprjit.FloatStrict,
+			Aggs:         aggSpecs[:],
+		}
+		if hasKey2 {
+			prog.GroupCol2 = groupCol2
+		}
+		res = exprjit.EvalResult{}
+		if err := getVCSBInstantJIT().Eval(&prog, &ei, &res); err != nil {
+			gs.clearFull(hCap, 1, aggOps[:], true)
+			return evalVCSBGroupTop1GoFallback(dst, in), false, nil
+		}
+		if !res.HashOverflow {
+			break
+		}
+		gs.clearFull(hCap, 1, aggOps[:], true)
+		if hCap >= vcsbGroupMaxHashCap {
+			return evalVCSBGroupTop1GoFallback(dst, in), false, nil
+		}
+		hCap <<= 1
+	}
+
+	touchedValid := int(res.HashTouchedLen) <= len(gs.hashTouched)
+	if touchedValid {
+		defer gs.clearTouched(gs.hashTouched[:res.HashTouchedLen], 1, aggOps[:])
+	} else {
+		defer gs.clearFull(hCap, 1, aggOps[:], true)
+	}
+	counts := gs.hashAggCounts[0]
+	vals := gs.hashAggVals[0]
+	argRows := gs.hashAggArgRows[0]
+	if touchedValid {
+		for _, sl := range gs.hashTouched[:res.HashTouchedLen] {
+			if counts[sl] == 0 {
+				continue
+			}
+			row := vcsbGroupTop1Row{key: gs.hashKeys[sl], score: vals[sl], rowID: argRows[sl]}
+			if hasKey2 {
+				row.key2 = gs.hashKeys2[sl]
+			}
+			dst = append(dst, row)
+		}
+		return dst, true, nil
+	}
+	for sl := range hCap {
+		if counts[sl] == 0 {
+			continue
+		}
+		row := vcsbGroupTop1Row{key: gs.hashKeys[sl], score: vals[sl], rowID: argRows[sl]}
+		if hasKey2 {
+			row.key2 = gs.hashKeys2[sl]
+		}
+		dst = append(dst, row)
+	}
+	return dst, true, nil
+}
+
+// evalVCSBGroupTop1GoFallback is the portable Go reference implementation for
+// grouped Top-1 matching AggArgMaxI64 / AggArgMinI64 semantics (NULL scores
+// skipped, ties broken by lowest global rowID).
+func evalVCSBGroupTop1GoFallback(dst []vcsbGroupTop1Row, in *vcsbGroupTop1Input) []vcsbGroupTop1Row {
+	dst = dst[:0]
+	nRows := len(in.groupKeys)
+	hasKey2 := len(in.groupKeys2) >= nRows
+	hasNulls := len(in.scoreNulls) > 0
+	type keyPair struct{ k1, k2 int64 }
+	idxByKey := make(map[keyPair]int, min(nRows, 256))
+	for r := range nRows {
+		if hasNulls && (in.scoreNulls[r>>6]>>(uint(r)&63))&1 != 0 {
+			continue
+		}
+		kp := keyPair{k1: in.groupKeys[r]}
+		if hasKey2 {
+			kp.k2 = in.groupKeys2[r]
+		}
+		score := in.scores[r]
+		rowID := int64(in.rowBase + r)
+		if pos, ok := idxByKey[kp]; ok {
+			cur := &dst[pos]
+			better := (!in.desc && score < cur.score) || (in.desc && score > cur.score)
+			tie := score == cur.score && rowID < cur.rowID
+			if better || tie {
+				cur.score = score
+				cur.rowID = rowID
+			}
+			continue
+		}
+		idxByKey[kp] = len(dst)
+		dst = append(dst, vcsbGroupTop1Row{key: kp.k1, key2: kp.k2, score: score, rowID: rowID})
+	}
+	return dst
 }

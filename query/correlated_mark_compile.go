@@ -67,15 +67,18 @@ func (c *compiler) compileMark(m correlatedMark, index int, values *pathRegistry
 	}
 	var outerCols, innerCols, keyPositions []int
 	var keyOuterFirst []bool
+	var keySem []semanticOrder
 	if index < len(c.planMarks) {
 		pm := &c.planMarks[index]
 		outerCols, innerCols = pm.outer[:0], pm.innerKeys[:0]
 		keyPositions, keyOuterFirst = pm.keyPositions[:0], pm.keyOuterFirst[:0]
+		keySem = pm.keySem[:0]
 	}
 	outerCols = reserve(outerCols, len(m.keys))
 	innerCols = reserve(innerCols, len(m.keys))
 	keyPositions = reserve(keyPositions, len(m.keys))
 	keyOuterFirst = reserve(keyOuterFirst, len(m.keys))
+	keySem = reserve(keySem, len(m.keys))
 	innerReg := c.markRegistry(index)
 	for keyIndex, key := range m.keys {
 		if key.outer == "" || key.inner == "" {
@@ -93,6 +96,7 @@ func (c *compiler) compileMark(m correlatedMark, index int, values *pathRegistry
 		innerCols = append(innerCols, inner)
 		keyPositions = append(keyPositions, key.operatorPos)
 		keyOuterFirst = append(keyOuterFirst, key.outerFirst)
+		keySem = append(keySem, key.sem)
 	}
 
 	probe, value := -1, -1
@@ -130,9 +134,9 @@ func (c *compiler) compileMark(m correlatedMark, index int, values *pathRegistry
 	return planMark{
 		collection: m.collection, inner: innerPlan,
 		outer: outerCols, innerKeys: innerCols,
-		keyPositions: keyPositions, keyOuterFirst: keyOuterFirst,
+		keyPositions: keyPositions, keyOuterFirst: keyOuterFirst, keySem: keySem,
 		probe: probe, value: value, slot: index,
-		kind: m.kind, op: m.op, authoredOp: m.authoredOp, valuePos: m.valuePos,
+		kind: m.kind, op: m.op, authoredOp: m.authoredOp, valuePos: m.valuePos, valueSem: m.valueSem,
 	}, nil
 }
 

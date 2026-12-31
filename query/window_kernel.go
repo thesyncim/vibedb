@@ -180,7 +180,7 @@ func fromQCell(c qcell.Cell) Cell {
 		if c.IsInt {
 			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.Int), raw: c.Raw}
 		}
-		if len(c.Raw) == 0 && c.Word != 0 {
+		if len(c.Raw) == 0 {
 			return Cell{kind: TypeNumber, word: c.Word}
 		}
 		return Cell{kind: TypeNumber, flag: cellNumberRaw, word: c.Word, raw: c.Raw}

@@ -40,12 +40,13 @@ type MergeSource struct {
 	// Inserted, Updated and Deleted count the changes.
 	Inserted, Updated, Deleted int64
 
-	meta     *tableMeta
-	schema   *store.Schema
-	env      ExprEnv
-	maxBytes int
-	triggers bool
-	tape     []vibejson.IndexEntry
+	meta        *tableMeta
+	schema      *store.Schema
+	env         ExprEnv
+	maxBytes    int
+	triggers    bool
+	triggerPlan *localTriggerPlan
+	tape        []vibejson.IndexEntry
 
 	exec          query.Exec
 	pair          store.Database // the matched row and the source row, for UPDATE
@@ -199,7 +200,13 @@ func (s *MergeSource) row(cursor *query.Cursor, inserts *InsertRows, c *tableacc
 	}
 	if cl.Action == sqlast.MergeActionDelete {
 		if s.triggers {
-			if _, err := rewriteTriggerImageReusing(&s.image, s.meta, nil, old, sqlast.TriggerDelete, s.maxBytes); err != nil {
+			var txBuf [1]TriggerTransaction
+			var tx []TriggerTransaction
+			if s.triggerPlan != nil {
+				txBuf[0] = s.triggerPlan
+				tx = txBuf[:]
+			}
+			if _, err := rewriteTriggerImageReusing(&s.image, s.meta, nil, old, sqlast.TriggerDelete, s.maxBytes, tx...); err != nil {
 				return err
 			}
 		}
@@ -229,11 +236,18 @@ func (s *MergeSource) updated(cp *mergeClausePlan, doc, old []byte) ([]byte, err
 		return nil, err
 	}
 	if s.triggers {
-		if doc, err = rewriteTriggerImagesInto(nil, s.meta, doc, old, sqlast.TriggerUpdate, s.maxBytes); err != nil {
+		var txBuf [1]TriggerTransaction
+		var tx []TriggerTransaction
+		if s.triggerPlan != nil {
+			txBuf[0] = s.triggerPlan
+			tx = txBuf[:]
+		}
+		if doc, err = rewriteTriggerImagesInto(nil, s.meta, doc, old, sqlast.TriggerUpdate, s.maxBytes, tx...); err != nil {
 			return nil, err
 		}
 	}
-	if doc, err = applyGeneratedColumns(doc, s.meta, s.maxBytes, false); err != nil {
+	extMgr, customFuncs := s.env.runtime()
+	if doc, err = applyGeneratedColumnsWithRuntimeAt(doc, s.meta, s.maxBytes, false, extMgr, customFuncs, s.env.transactionNow()); err != nil {
 		return nil, err
 	}
 	if s.Canonical {

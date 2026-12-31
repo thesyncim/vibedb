@@ -11,11 +11,15 @@ import (
 
 func markHashScalar(
 	seed maphash.Seed,
+	sem semanticOrder,
 	value scalar,
 	entries *[]vibejson.IndexEntry,
 	reserved *int64,
 	work *heapWorkBudget,
 ) (uint64, error) {
+	if sem != semanticDefault {
+		return hashSemanticValue(seed, sem, value), nil
+	}
 	if value.kind != kindContainer {
 		return hashJoinValue(seed, value), nil
 	}
@@ -28,12 +32,16 @@ func markHashScalar(
 
 func markEqualCell(
 	b *markBinding,
+	sem semanticOrder,
 	c markCell,
 	v scalar,
 	leftEntries *[]vibejson.IndexEntry, leftReserved *int64,
 	rightEntries *[]vibejson.IndexEntry, rightReserved *int64,
 	work *heapWorkBudget,
 ) (bool, error) {
+	if sem != semanticDefault {
+		return compareSemantic(sem, b.scalarOf(c), v) == 0, nil
+	}
 	ck := c.kind()
 	if ck != v.kind {
 		return false, nil
@@ -67,16 +75,16 @@ func markEqualCell(
 	}
 }
 
-func (b *markBinding) hashBuildScalar(value scalar, work *heapWorkBudget) (uint64, error) {
-	return markHashScalar(b.seed, value, &b.leftEntries, &b.leftReserved, work)
+func (b *markBinding) hashBuildScalar(sem semanticOrder, value scalar, work *heapWorkBudget) (uint64, error) {
+	return markHashScalar(b.seed, sem, value, &b.leftEntries, &b.leftReserved, work)
 }
 
-func (b *markBinding) equalBuildCell(c markCell, v scalar, work *heapWorkBudget) (bool, error) {
-	return markEqualCell(b, c, v, &b.leftEntries, &b.leftReserved, &b.rightEntries, &b.rightReserved, work)
+func (b *markBinding) equalBuildCell(sem semanticOrder, c markCell, v scalar, work *heapWorkBudget) (bool, error) {
+	return markEqualCell(b, sem, c, v, &b.leftEntries, &b.leftReserved, &b.rightEntries, &b.rightReserved, work)
 }
 
-func (s *evalScratch) hashMarkScalar(seed maphash.Seed, value scalar) (uint64, bool) {
-	hash, err := markHashScalar(seed, value, &s.markLeftEntries, &s.markLeftReserved, s.work)
+func (s *evalScratch) hashMarkScalar(seed maphash.Seed, sem semanticOrder, value scalar) (uint64, bool) {
+	hash, err := markHashScalar(seed, sem, value, &s.markLeftEntries, &s.markLeftReserved, s.work)
 	if err != nil {
 		s.parkError(err)
 		return 0, false
@@ -84,8 +92,8 @@ func (s *evalScratch) hashMarkScalar(seed maphash.Seed, value scalar) (uint64, b
 	return hash, true
 }
 
-func (s *evalScratch) equalMarkCell(b *markBinding, c markCell, v scalar) bool {
-	eq, err := markEqualCell(b, c, v, &s.markLeftEntries, &s.markLeftReserved, &s.markRightEntries, &s.markRightReserved, s.work)
+func (s *evalScratch) equalMarkCell(b *markBinding, sem semanticOrder, c markCell, v scalar) bool {
+	eq, err := markEqualCell(b, sem, c, v, &s.markLeftEntries, &s.markLeftReserved, &s.markRightEntries, &s.markRightReserved, s.work)
 	if err != nil {
 		s.parkError(err)
 		return false

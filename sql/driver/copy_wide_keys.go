@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 func (pb *widePartitionBuf) Len() int { return len(pb.pendingConflictSpans) }
@@ -232,10 +233,171 @@ func (ds *widePKDupSet) findDupInStripe(stripe []byte, rows int, pkCols []int, d
 	return "", false, nil
 }
 
+func encodeCompositeKeyFromBatchRow(
+	dst []byte,
+	cols []columnbatch.Column,
+	row int,
+	pkColKinds []pkColKind,
+	maxKeyBytes int,
+) ([]byte, bool) {
+	start := len(dst)
+	for k, kind := range pkColKinds {
+		col := &cols[k]
+		if col.IsNull(row) {
+			return dst[:start], false
+		}
+		rem := maxKeyBytes - (len(dst) - start)
+		switch kind {
+		case pkKindInt64, pkKindInt4, pkKindInt2:
+			var tmp [16]byte
+			enc := orderedkey.AppendInt64Ascending(tmp[:0], col.I64[row])
+			if len(enc) > rem {
+				return dst[:start], false
+			}
+			dst = append(dst, enc...)
+		case pkKindUUID:
+			var ok bool
+			dst, ok = appendCanonicalUUIDTextOrderedKey(dst, col.Bytes(row), rem)
+			if !ok {
+				return dst[:start], false
+			}
+		case pkKindText:
+			raw := col.Bytes(row)
+			if len(raw)+2 > rem {
+				return dst[:start], false
+			}
+			var ok bool
+			dst, ok = orderedkey.AppendString(dst, raw, orderedkey.Ascending)
+			if !ok || len(dst)-start > maxKeyBytes {
+				return dst[:start], false
+			}
+		case pkKindBool:
+			if rem < 1 {
+				return dst[:start], false
+			}
+			dst, _ = orderedkey.AppendBool(dst, col.Bool(row), orderedkey.Ascending)
+		default:
+			return dst[:start], false
+		}
+	}
+	return dst, true
+}
+
+func buildCompositeKeyDupSet(pb *widePartitionBuf) *bytemap.Set {
+	s := bytemap.NewSet(max(len(pb.keySpans), 16))
+	for _, sp := range pb.keySpans {
+		s.Add(pb.keyArena[sp.start:sp.end])
+	}
+	return s
+}
+
+func (w *wideColumnarCopyWriter) findCompositeDupInStripe(
+	stripe []byte,
+	rows int,
+	dupSet *bytemap.Set,
+	decodeB *columnbatch.Batch,
+	keyBuf []byte,
+) ([]byte, string, bool, error) {
+	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
+		cr := min(columnbatch.MaxBatchRows, rows-start)
+		if err := columnbatch.DecodeWideStripeChunkInto(decodeB, stripe, start, cr, w.pkPhysIdxs); err != nil {
+			return keyBuf, "", false, err
+		}
+		for r := range cr {
+			enc, ok := encodeCompositeKeyFromBatchRow(keyBuf[:0], decodeB.Cols, r, w.pkColKinds, w.limits.MaxKeyBytes)
+			keyBuf = enc
+			if !ok {
+				continue
+			}
+			if dupSet.Has(enc) {
+				return keyBuf, string(enc), true, nil
+			}
+		}
+	}
+	return keyBuf, "", false, nil
+}
+
+func (w *wideColumnarCopyWriter) checkExistingCompositePKDup(tbl *table, pb *widePartitionBuf) error {
+	if tbl == nil || tbl.collection == nil || pb.wb.Rows == 0 {
+		return nil
+	}
+	snap, err := tbl.collection.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+	if snap.Len() == 0 {
+		return nil
+	}
+	dupSet := buildCompositeKeyDupSet(pb)
+	// Build leading-column min/max bounds for skip-meta pruning on wide blocks.
+	leadDS, leadOK := buildWidePKDupSet(&pb.wb.Cols[w.pkPhysIdxs[0]], pb.wb.Rows, w.pkTypes[0], true)
+	decodeB := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(decodeB)
+	var (
+		rawSc     durable.ColumnarRawScanScratch
+		stripeBuf []byte
+		keyBuf    []byte
+		dupFound  bool
+		dupDesc   string
+	)
+	scanErr := snap.ScanColumnarRawStripesInto(&rawSc, func(v *durable.ColumnarRawBlockView) error {
+		if leadOK && leadDS.hasMinMax && leadDS.canSkip(v.SkipMeta(), w.pkPhysIdxs[0]) {
+			return nil
+		}
+		stripe, merr := v.MaterializeStripeInto(stripeBuf)
+		if merr != nil {
+			return merr
+		}
+		if v.HasStripeOverflow() {
+			stripeBuf = stripe
+		}
+		var dup bool
+		var derr error
+		keyBuf, dupDesc, dup, derr = w.findCompositeDupInStripe(stripe, v.Rows(), dupSet, decodeB, keyBuf)
+		if dup {
+			dupFound = true
+			return ErrDuplicatePrimaryKey
+		}
+		return derr
+	})
+	if dupFound {
+		return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, dupDesc)
+	}
+	return scanErr
+}
+
+func (w *wideColumnarCopyWriter) checkPendingCompositePKDup(pb *widePartitionBuf) error {
+	if len(pb.pendingBlocks) == 0 || pb.wb.Rows == 0 {
+		return nil
+	}
+	dupSet := buildCompositeKeyDupSet(pb)
+	decodeB := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(decodeB)
+	var keyBuf []byte
+	for bi := range pb.pendingBlocks {
+		blk := &pb.pendingBlocks[bi]
+		var dup bool
+		var desc string
+		var err error
+		keyBuf, desc, dup, err = w.findCompositeDupInStripe(blk.Stripe(), blk.Rows(), dupSet, decodeB, keyBuf)
+		if err != nil {
+			return err
+		}
+		if dup {
+			return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, desc)
+		}
+	}
+	return nil
+}
+
 // checkExistingPKDup verifies that no PK value in pb.wb.Cols[w.pkPhysIdx]
 // already exists in tbl.collection (works for both legacy VCSB leaves AND wide
 // VCSB blocks whose physical keyBlock was cluster-rekeyed).
 func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitionBuf) error {
+	if len(w.pkPhysIdxs) > 1 {
+		return w.checkExistingCompositePKDup(tbl, pb)
+	}
 	if tbl == nil || tbl.collection == nil || pb.wb.Rows == 0 {
 		return nil
 	}
@@ -297,6 +459,9 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 // checkPendingBlocksPKDup verifies that no PK value in pb.wb.Cols[w.pkPhysIdx]
 // already exists in any in-memory pre-encoded block in pb.pendingBlocks.
 func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) error {
+	if len(w.pkPhysIdxs) > 1 {
+		return w.checkPendingCompositePKDup(pb)
+	}
 	if len(pb.pendingBlocks) == 0 || pb.wb.Rows == 0 {
 		return nil
 	}

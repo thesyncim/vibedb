@@ -378,7 +378,7 @@ func TestFusedBESRawZeroCopyParityAndAllocs(t *testing.T) {
 		{"pt_txt", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, nil, nil, [][]byte{[]byte("42")}, nil, true},
 		{"pt_bin_i64", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, []int32{oidInt8}, []int16{1}, [][]byte{i64(42)}, []int16{1}, true},
 		{"pt_bin_i32", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, []int32{oidInt4}, []int16{1}, [][]byte{i32(42)}, []int16{0, 1, 0, 1, 0}, true},
-		{"pt_null_decline", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, nil, nil, [][]byte{nil}, nil, false},
+		{"pt_null", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, nil, nil, [][]byte{nil}, nil, true},
 		{"rng_txt", `SELECT id, grp, score, active, label FROM vdirect WHERE id BETWEEN $1 AND $2`, nil, nil, [][]byte{[]byte("100"), []byte("163")}, nil, true},
 	}
 
@@ -418,7 +418,7 @@ func TestFusedBESRawZeroCopyParityAndAllocs(t *testing.T) {
 				t.Fatalf("raw vs decoded byte mismatch:\n got=%x\nwant=%x", gotBuf.Bytes(), wantOut)
 			}
 
-			if q.name == "pt_txt" {
+			if q.name == "pt_txt" || q.name == "pt_null" {
 				runRaw := func() {
 					conn.in.Reset(req)
 					tag, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)

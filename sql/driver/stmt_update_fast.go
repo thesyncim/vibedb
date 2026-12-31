@@ -425,7 +425,7 @@ func validateFastIntUpdateCol(
 	epoch *catalogLayoutEpoch,
 ) (fastIntUpdateColEntry, bool) {
 	meta := tbl.meta
-	if meta == nil || meta.Schema == nil || !meta.tableCaps().Has(fastIntUpdateRequiredCaps) {
+	if meta == nil || meta.Schema == nil || meta.Partitioning.isChild() || !meta.tableCaps().Has(fastIntUpdateRequiredCaps) {
 		return fastIntUpdateColEntry{}, false
 	}
 	if len(meta.PrimaryKeys) > 1 {

@@ -101,9 +101,14 @@ var smtCoverageManifest = map[string]string{
 	"exprjit.OpMin2":       "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpMax2":       "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpColRef":     "vibeexpr:semantics/int64.smt2",
+	"exprjit.OpConstI64":   "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
+	"exprjit.OpParamI64":   "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
+	"exprjit.OpInBitset64": "vibeexpr_bridge/interval_bounds_i64.smt2",
 
 	// Float64 arithmetic, unary, minmax, conversion
 	"exprjit.OpF64ColRef":  "vibeexpr_bridge/interval_bounds_real.smt2",
+	"exprjit.OpF64Const":   "vibeexpr_bridge/interval_bounds_real.smt2",
+	"exprjit.OpParamF64":   "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpF64Add":     "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpF64Sub":     "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpF64Mul":     "vibeexpr_bridge/interval_bounds_real.smt2",

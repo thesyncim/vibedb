@@ -343,9 +343,22 @@ func applyGeneratedColumns(
 	return applyGeneratedColumnsWithRuntime(document, meta, maxDocumentBytes, rejectExplicit, nil, nil)
 }
 
+// transactionNow returns the instant 'now' and 'today' name as date and time
+// input: the transaction's start when set, otherwise the system clock.
+func (env ExprEnv) transactionNow() time.Time {
+	if at := env.Clock.Transaction; at != 0 {
+		return time.UnixMicro(at)
+	}
+	return time.Now()
+}
+
 // coerceDeclaredColumns puts JSON, array and typed columns in their stored
 // spelling, refusing input their type rejects.
 func coerceDeclaredColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
+	return coerceDeclaredColumnsAt(document, meta, maxDocumentBytes, time.Time{})
+}
+
+func coerceDeclaredColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int, now time.Time) ([]byte, error) {
 	var err error
 	if meta.hasJSONColumns() {
 		if document, err = coerceJSONColumns(document, meta, maxDocumentBytes); err != nil {
@@ -358,7 +371,7 @@ func coerceDeclaredColumns(document []byte, meta *tableMeta, maxDocumentBytes in
 		}
 	}
 	if meta.hasTypedColumns() {
-		if document, err = coerceTypedColumns(document, meta, maxDocumentBytes); err != nil {
+		if document, err = coerceTypedColumnsAt(document, meta, maxDocumentBytes, now); err != nil {
 			return nil, err
 		}
 	}
@@ -435,7 +448,19 @@ func applyGeneratedColumnsWithRuntime(
 	extMgr *ext.Manager,
 	customFuncs *wasmFuncRegistry,
 ) ([]byte, error) {
-	document, err := coerceDeclaredColumns(document, meta, maxDocumentBytes)
+	return applyGeneratedColumnsWithRuntimeAt(document, meta, maxDocumentBytes, rejectExplicit, extMgr, customFuncs, time.Time{})
+}
+
+func applyGeneratedColumnsWithRuntimeAt(
+	document []byte,
+	meta *tableMeta,
+	maxDocumentBytes int,
+	rejectExplicit bool,
+	extMgr *ext.Manager,
+	customFuncs *wasmFuncRegistry,
+	now time.Time,
+) ([]byte, error) {
+	document, err := coerceDeclaredColumnsAt(document, meta, maxDocumentBytes, now)
 	if err != nil {
 		return nil, err
 	}
@@ -547,7 +572,7 @@ func applyGeneratedColumnsWithRuntime(
 		}
 	}
 	if meta.hasTypedColumns() {
-		rewritten, err = coerceTypedColumns(rewritten, meta, maxDocumentBytes)
+		rewritten, err = coerceTypedColumnsAt(rewritten, meta, maxDocumentBytes, now)
 		if err != nil {
 			return nil, err
 		}
@@ -696,6 +721,11 @@ func applyUpdateAssignmentDefaults(
 				patches = append(patches, jsonObjectPatch{
 					column: assignments[i].Column,
 					value:  val,
+				})
+			} else {
+				patches = append(patches, jsonObjectPatch{
+					column: assignments[i].Column,
+					value:  jsonNullBytes,
 				})
 			}
 			break

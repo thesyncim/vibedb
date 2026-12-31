@@ -47,8 +47,16 @@ func (a *txAccess) Mark(context.Context) (tableaccess.Mark, error) {
 		return tableaccess.Mark{}, tableaccess.ErrTxnDone
 	}
 	for _, state := range t.tables.all {
-		if state != nil && state.bulkStream != nil {
+		if state == nil {
+			continue
+		}
+		if state.bulkStream != nil {
 			if err := state.materializeBulkStream(t); err != nil {
+				return tableaccess.Mark{}, err
+			}
+		}
+		if state.copySlab != nil {
+			if err := state.materializeCopyBulkSlab(); err != nil {
 				return tableaccess.Mark{}, err
 			}
 		}
@@ -349,6 +357,11 @@ func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *t
 	w.t.promoteSerializableRead(state)
 	if state.bulkStream != nil {
 		if err := state.materializeBulkStream(w.t); err != nil {
+			return err
+		}
+	}
+	if state.copySlab != nil {
+		if err := state.materializeCopyBulkSlab(); err != nil {
 			return err
 		}
 	}
