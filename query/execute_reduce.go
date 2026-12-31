@@ -334,6 +334,13 @@ func (p *plan) fillAggregateCells(dst *Result, row int, accs []aggAcc, groupScal
 			}
 		case aggMin, aggMax:
 			cell = accs[c].extremeCell()
+			// A whole float can have an integer JSON spelling. Preserve the
+			// declared SQL type when publishing the compact accumulator.
+			if col.argType.IsFloat() {
+				if n, ok := cell.Int64(); ok {
+					cell = FloatSpellingCell(float64(n), cell.Payload())
+				}
+			}
 		}
 		if err != nil {
 			return err

@@ -712,11 +712,11 @@ func TestTypedRuntimeBorrowedValueCopyWarmAllocatesZero(t *testing.T) {
 		{&document},
 		{&documentText},
 	} {
-		if _, err := session.conn.runtimeValues(kinds, values); err != nil {
+		if _, err := session.conn.runtimeValuesOrdered(kinds, nil, len(values), values); err != nil {
 			t.Fatal(err)
 		}
 		if allocs := testing.AllocsPerRun(1000, func() {
-			got, err := session.conn.runtimeValues(kinds, values)
+			got, err := session.conn.runtimeValuesOrdered(kinds, nil, len(values), values)
 			if err != nil || len(got) != 1 {
 				panic("runtimeValues failed")
 			}

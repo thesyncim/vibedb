@@ -20,9 +20,9 @@ checksums.
 | Chapter | Specification | Scope |
 | --- | --- | --- |
 | Overview | [Format and protocol architecture](ARCHITECTURE.md) | Live layering at `fbc9715d1`, resolved magic collisions, invariants, and consolidation plan |
-| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `ALP1`, `BWV1`, `VS`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VRS1`/`VRT1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VST1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, `PAX1`, and `internal/codec` |
+| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `VCLF`, `VCSD`, `ALP1`, `BWV1`, `VS`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VRS1`/`VRT1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VST1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, and `internal/codec` |
 | Chapter 2 | [WAL and durability](wal-and-durability.md) | `VJOURNAL`, `VRED`, `VJW1` front-coded LZ4 journal batches, and crash/torn-tail recovery framing |
-| Chapter 3 | [Indexes](indexes.md) | `VLI2`, `LCI1`, `EF01`, `BFF1`, `TRG1`, `VVR1`, `IVR1`/`IRX1`/`RBTQ`/`RBQX`, `PGB1`/`BP1S`, `HLL1`/`DDS1`, `VGRAPH01`, `BFS1`, `VRNG0001`, `VTRGM001`, `VSPV0001`/`VSPV002`, `VCOLB001`/`VCOLB002`, `VHNSW001`/`VHNSW002`, and in-memory `VART` |
+| Chapter 3 | [Indexes](indexes.md) | `LCI1`, `EF01`, `BFF1`, `TRG1`, `VVR1`, `IVR1`/`IRX1`/`RBTQ`/`RBQX`, `PGB1`/`BP1S`, `HLL1`/`DDS1`, `VGRAPH01`, `BFS1`, `VRNG0001`, `VTRGM001`, `VSPV0001`/`VSPV002`, `VCOLB001`/`VCOLB002`, `VHNSW001`/`VHNSW002`, and in-memory `VART` |
 | Chapter 4 | [Wire protocols](wire-protocols.md) | PostgreSQL v3 framing, `VDB1` binary wire, `CWPT`, `CSBA`, `CSB2`, and `CSW1` |
 | Chapter 5 | [Distributed exchange, replicated state, and Raft transport](distributed-and-replication.md) | `CSB2`/`CSD1`/`CSW1`/`CWPT`/`CSBA`/`UCT1`/`XCB2`/`VZT1`/`DBLM1`/`EJI1`/`PJA1`, `VDBCMD`/`VDBCMP`/`RMB1`/`VCR1`/`JID1`/`JCP1`/`VDBRSM`/`VDBSNAP`, `VTC1`..`VTRC`, row-lock wire, `VDRF`, peer TLS, `VDBGATE`, `VBENROL`, `VBSNAP`/`BKI1`, `VBSPREQ` |
 
@@ -74,7 +74,8 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `VRT1` | `0x31545256` | Fixed-schema single-row typed tuple | LE; enclosing page | Live | [`store/durable/store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) |
 | `VCS1` | `0x31534356` | Compact primary leaf stripe | LE; enclosing page | Live | [`internal/storeio/compact_primary_stripe.go`](../../pkg/storeio/compact_primary_stripe.go) |
 | `VST1` | `0x31545356` | Table/column optimizer stats block inside `VSB1` (Go symbols retain `VCS1*` names) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vcs1_stats.go`](../../pkg/storeio/vcs1_stats.go), [`vibecodec/vcs1`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go) |
-| `VCSB` | `0x42534356` | Columnar primary leaf / stripe codec | LE; enclosing page / stripe | Live | [`internal/storeio/columnar_primary_leaf.go`](../../pkg/storeio/columnar_primary_leaf.go), [`internal/columnbatch/stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec.go) |
+| `VCLF` | `0x464c4356` | [Columnar leaf](storage-leaves.md#14-typed-columnar-primary-leaves-vclf) | LE, BE ordinal base, page CRC32C | Live | [`pkg/storeio/columnar_primary_leaf.go`](../../pkg/storeio/columnar_primary_leaf.go) |
+| `VCSD` | `0x44534356` | [Columnar stripe](storage-leaves.md#14-typed-columnar-primary-leaves-vclf) | LE, directory and span CRC32C | Live | [`columnbatch/stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_directory.go) |
 | `VXP1` | `0x31505856` | Primary exact leaf pack | LE; CRC32C validated | Live | [`internal/storeio/primary_exact_pack.go`](../../pkg/storeio/primary_exact_pack.go) |
 | `VJTL` | `0x4c544a56` | Exact-term index leaf | LE; enclosing `SJPAGE00` | Live | [`internal/storeio/index_term_leaf.go`](../../pkg/storeio/index_term_leaf.go), [`vibetin/termleaf`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/leaf.go) |
 | `VJDS` | `0x53444a56` | Dense single-row exact-term leaf | LE; enclosing `SJPAGE00` | Live | [`vibetin/termleaf`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/dense.go) |
@@ -86,14 +87,12 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `VTT1` | `0x31545456` | Standalone token + trigram skip-filter trailer | LE; header CRC32C | Live | [`smartskip/vsk1_token_skip.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/smartskip/vsk1_token_skip.go) |
 | `WSK1` | `0x314b5357` | Wide columnar block skip trailer | LE; header CRC32C | Live | [`vibecodec/columnarleaf`](https://github.com/thesyncim/vibecodec/tree/main/columnarleaf) |
 | `VRA1` | `0x31415256` | 8-way interleaved rANS column codec | LE; trailing 4 B CRC32C | Live | [`internal/storeio/rans_column_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/rans/rans_column_codec.go) |
-| `PAX1` | `0x31584150` | Sealed PAX columnar block with zonemaps/filters | LE; trailing 4 B CRC32C | Live | [`vibecodec/paxblock/seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go) |
 | `CMDL` | `0x4c444d43` | MDL Bayes-net conditional code model (used by `CTR1`) | LE; trailing 4 B CRC32C | Live | [`internal/codec/cond_mdl.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond_mdl.go), [`tree.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/tree.go), [`tree_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/tree_encode.go) |
 | `CNCD` | `0x44434e43` | Parent-conditioned dictionary-code column (used by `CTR1`) | LE; trailing 4 B CRC32C | Live | [`internal/codec/cond.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond.go), [`tree.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/tree.go), [`tree_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/tree_encode.go) |
 | `GSH1` | `0x31485347` | Grammar-shredded string column frame | LE; header/body CRC32C | Live | [`internal/codec/shred.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/shred.go) |
 | `CTR1` | `0x31525443` | Unified MDL columnar tree codec frame | LE; header + trailer CRC32C | Live | [`internal/codec/tree.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/tree.go) |
 | `HXP1` | `0x31505848` | 4-bit hex/UUID nibble-packed column frame | LE; header/body CRC32C | Live | [`internal/codec/hex_pack.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/hex_pack.go) |
 | `AFM1` | `0x314d4641` | Lossless ALP float64 + order-1 Markov `VRA1` codec | LE; CRC32C validated | Live | [`internal/codec/alp_markov.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/alp_markov.go) |
-| `FRL1` | `0x314c5246` | Cross-column formula synthesis codec frame | LE; dual CRC32C | Live | [`internal/codec/formula_synth.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/formula_synth.go) |
 | `XCR1` | `0x31524358` | FD-quotient + conditional `VRA1` rANS codec | LE; dual CRC32C | Live | [`internal/codec/fd_quotient_xcr1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/fd_quotient_xcr1.go) |
 | `UCT1` | `0x31544355` | Unified MDL-racing columnar table (`CTR1`/`XCR1`/`Raw`) | LE; CRC32C validated | Live | [`internal/codec/unified_table_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/unified_table_codec.go) |
 | `VDELTA01` | `56 44 45 4c 54 41 30 31` | Corpus incremental delta segment | LE; XXH64 validated | Live | [`corpus/delta/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/delta/format.go) |
@@ -128,7 +127,6 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 
 | Magic (ASCII) | Hex (LE u32 / bytes) | Role | Endian / integrity | Status | Authoritative source |
 | --- | --- | --- | --- | --- | --- |
-| `VLI2` | `0x32494c56` | Multi-level PGM learned index | LE; trailing 4 B CRC32C | Test-only | [`internal/storeio/vli2_pgm_index_impl_test.go`](../../pkg/storeio/vli2_pgm_index_impl_test.go) |
 | `LCI1` | `0x3149434c` | Learned-CDF monotone leaf directory | LE; CRC32C validated | Live | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go) |
 | `EF01` | `0x31304645` | Succinct Elias-Fano monotone postings | LE; trailing 4 B CRC32C | Live | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) |
 | `BFF1` | `0x31464642` | 3-wise Binary Fuse filter (8-bit / 16-bit) | LE; trailing 4 B CRC32C | Live | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) |
@@ -217,7 +215,7 @@ All four historical 4-byte ASCII magic collisions have been eliminated at
 retiring the `internal/storeio` cascade frame codec.
 
 Intentional cross-package reuses of the **same** logical format are not
-collisions: `VCSB` (`storeio` + `columnbatch`), `CSW1` (`colwire` + `pgwire`),
+collisions: `CSW1` (`colwire` + `pgwire`),
 `VDBSNAP\x00` (`replicatedstate` + `clusterbackup` + `pitr`), `VDBSTAIL`
 (`rangesplit`), `VRPL` (`requestledger` + `gateway`), and `VBSREQ\x00\x00`/
 `VBSRES\x00\x00` (`snapshottransfer`).

@@ -118,7 +118,7 @@ func (p *plan) matchCompressedStripeAgg(sc *fileColumnarScratch, projCols []int)
 		hasSumOrAvg:  hasSumOrAvg,
 		hasCountStar: hasCountStar,
 	}
-	if p.where != nil && !collectVCSBWhereSlots(p.where, sc.valToBatch, spec.slots[:], &spec.nCols) {
+	if p.where != nil && !collectVCSDWhereSlots(p.where, sc.valToBatch, spec.slots[:], &spec.nCols) {
 		return compressedStripeAggSpec{}, false
 	}
 	if spec.hasVal {
@@ -137,7 +137,7 @@ func (p *plan) matchCompressedStripeAgg(sc *fileColumnarScratch, projCols []int)
 			spec.nCols++
 		}
 	}
-	if !resolveVCSBPhysCols(spec.slots[:spec.nCols], projCols, spec.physCols[:spec.nCols]) {
+	if !resolveVCSDPhysCols(spec.slots[:spec.nCols], projCols, spec.physCols[:spec.nCols]) {
 		return compressedStripeAggSpec{}, false
 	}
 	return spec, true
@@ -256,7 +256,7 @@ func tryEvalCompressedStripeAggJIT(
 	s.nI64P, s.nF64P = 0, 0
 	s.in.RowCount = blockRows
 	s.res = exprjit.EvalResult{}
-	b := newVCSBExprBuilder(spec.valToBatch, spec.slots[:spec.nCols], s.types[:spec.nCols], spec.nCols, s.nodesBuf[:], &s.in)
+	b := newVCSDExprBuilder(spec.valToBatch, spec.slots[:spec.nCols], s.types[:spec.nCols], spec.nCols, s.nodesBuf[:], &s.in)
 	b.comp = &s.compMeta
 	var valHasNulls bool
 	for i := range spec.nCols {
@@ -349,7 +349,7 @@ func tryEvalCompressedStripeAggJIT(
 		Sink:       sink,
 		FloatMode:  exprjit.FloatStrict,
 	}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return 0, false, nil
 	}
 	if promotedALP {
@@ -386,7 +386,7 @@ func tryEvalCompressedStripeAggJIT(
 			}
 		}
 	}
-	spec.p.mergeVCSBAggResult(ww.aggs, spec.hasVal, valType, &s.res)
+	spec.p.mergeVCSDAggResult(ww.aggs, spec.hasVal, valType, &s.res)
 	ww.batches++
 	ww.rowsScanned += uint64(blockRows)
 	if blockRows > ww.peakRows {
@@ -397,26 +397,6 @@ func tryEvalCompressedStripeAggJIT(
 		matched = s.res.Count
 	}
 	return matched, true, nil
-}
-
-func scanWideBlocksForAggJIT(
-	snaps []*durable.Snapshot,
-	workers int,
-	preds []CompressedPredicate,
-	workerScratches []*CompressedExecScratch,
-	onBlock func(wIdx, blockRows int, stripe []byte, s *compressedStripeJITScratch) error,
-) (CompressedExecStats, error) {
-	return scanWideBlocksWithPool(snaps, workers, preds, workerScratches, &compressedStripeJITPool, onBlock)
-}
-
-func scanWideBlocksForMultiAggJIT(
-	snaps []*durable.Snapshot,
-	workers int,
-	preds []CompressedPredicate,
-	workerScratches []*CompressedExecScratch,
-	onBlock func(wIdx, blockRows int, stripe []byte, s *compressedMultiAggScratch) error,
-) (CompressedExecStats, error) {
-	return scanWideBlocksWithPool(snaps, workers, preds, workerScratches, &compressedMultiAggPool, onBlock)
 }
 
 func scanWideBlocksForAggJITCtx[C any](
@@ -697,7 +677,7 @@ func compressedMultiAggNativeOK() bool {
 		if !exprjit.NativeJITSupported() {
 			return
 		}
-		cc := getVCSBInstantJIT().Cache()
+		cc := getVCSDInstantJIT().Cache()
 		if cc == nil {
 			return
 		}
@@ -758,7 +738,7 @@ func (p *plan) matchCompressedStripeMultiAgg(sc *fileColumnarScratch, projCols [
 		spec.nCols++
 		return idx, true
 	}
-	if p.where != nil && !collectVCSBWhereSlots(p.where, sc.valToBatch, spec.slots[:], &spec.nCols) {
+	if p.where != nil && !collectVCSDWhereSlots(p.where, sc.valToBatch, spec.slots[:], &spec.nCols) {
 		return compressedMultiAggSpec{}, false
 	}
 	for ci, pc := range p.columns {
@@ -810,7 +790,7 @@ func (p *plan) matchCompressedStripeMultiAgg(sc *fileColumnarScratch, projCols [
 			}
 		}
 	}
-	if spec.nCols == 0 || !resolveVCSBPhysCols(spec.slots[:spec.nCols], projCols, spec.physCols[:spec.nCols]) {
+	if spec.nCols == 0 || !resolveVCSDPhysCols(spec.slots[:spec.nCols], projCols, spec.physCols[:spec.nCols]) {
 		return compressedMultiAggSpec{}, false
 	}
 	return spec, true
@@ -911,8 +891,8 @@ type compressedMultiBuilder struct {
 
 func (b *compressedMultiBuilder) reset() {
 	b.nodes = b.s.nodesBuf[:0]
-	b.s.colNodeIdx = vcsbColNodeIdxInit
-	b.s.rawColNodeIdx = vcsbColNodeIdxInit
+	b.s.colNodeIdx = vcsdColNodeIdxInit
+	b.s.rawColNodeIdx = vcsdColNodeIdxInit
 	clear(b.s.in.ParamsI64[:b.s.nI64P])
 	clear(b.s.in.ParamsF64[:b.s.nF64P])
 	clear(b.s.in.CompressedBase[:b.spec.nCols])
@@ -1349,7 +1329,7 @@ func evalCompressedMultiAggDirect(
 		Aggs:       s.aggs[:spec.nAggs],
 		FloatMode:  exprjit.FloatStrict,
 	}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return 0, false, nil
 	}
 	copy(s.tmpAggs[:spec.nAggs], ww.aggs[:spec.nAggs])

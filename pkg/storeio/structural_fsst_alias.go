@@ -41,9 +41,6 @@ type fsstTable struct {
 type fsstScratch struct {
 	inner    structuralfsst.Scratch
 	table    fsstTable
-	sample   [][]byte
-	compBuf  []byte
-	compLens []int
 	hintBody []byte
 }
 
@@ -96,21 +93,6 @@ func (t *fsstTable) syncFromInner() {
 		t.vals[i] = t.inner.Val(i)
 		t.lens[i] = t.inner.Len(i)
 	}
-}
-
-func (d *fsstDecoder) decodedLen(src []byte) int {
-	n := 0
-	for p := 0; p < len(src); {
-		code := src[p]
-		if code == fsstEscapeCode {
-			n++
-			p += 2
-			continue
-		}
-		n += int(d.lens[code])
-		p++
-	}
-	return n
 }
 
 func (d *fsstDecoder) decode(dst, src []byte) []byte {

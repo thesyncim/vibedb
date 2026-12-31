@@ -8,7 +8,7 @@ import (
 )
 
 // TestFileColumnarTypedTextExtremes runs MIN and MAX over a typed text
-// (VCSB bytes) column of a columnar file, ungrouped and grouped, serially
+// (VCSD bytes) column of a columnar file, ungrouped and grouped, serially
 // and with workers. The columnar engine hands textual extremes to the row
 // engine, which must answer exactly.
 func TestFileColumnarTypedTextExtremes(t *testing.T) {

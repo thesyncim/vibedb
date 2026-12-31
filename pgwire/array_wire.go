@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibekit/pgv3enc"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // arrayTypes pairs each element type with its array type's oid.
@@ -27,24 +28,34 @@ func arrayOf(element columnType) (columnType, bool) {
 	return columnType{}, false
 }
 
-// An arrayEncoder writes a value the engine holds as a JSON array the way
-// PostgreSQL spells the column's array type.
-type arrayEncoder struct {
+// Only the element operation varies by column. One encoder owns the
+// bounded scratch for all arrays in a result, including row preflight.
+type arrayOp struct {
 	element int32
 	format  int16
-	op      wireOp // for each element
+	op      wireOp
+}
+
+type arrayEncoder struct {
+	arrayOp
 	scratch []byte
 	field   []byte
 	rawBuf  []byte
 }
 
-func newArrayEncoder(oid int32, format int16) *arrayEncoder {
+func arrayOpFor(oid int32, format int16) arrayOp {
 	for _, pair := range &arrayTypes {
 		if pair.array == oid {
-			return &arrayEncoder{element: pair.element, format: format, op: pgv3enc.WireOpFor(pair.element, format)}
+			return arrayOp{element: pair.element, format: format, op: pgv3enc.WireOpFor(pair.element, format)}
 		}
 	}
-	return nil
+	return arrayOp{}
+}
+
+func (a *arrayEncoder) release() {
+	a.scratch = memlife.ReuseBytes(a.scratch, retainedBuffer)
+	a.field = memlife.ReuseBytes(a.field, retainedBuffer)
+	a.rawBuf = memlife.ReuseBytes(a.rawBuf, retainedBuffer)
 }
 
 // nextArrayElement returns the element of a JSON array's text that starts at

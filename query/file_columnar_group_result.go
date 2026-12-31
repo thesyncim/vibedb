@@ -13,9 +13,9 @@ import (
 )
 
 type columnarDenseGroupScratch struct {
-	present [vcsbDenseGroupCap]uint32
-	cnt     [vcsbDenseGroupCap]int64
-	sum     [vcsbDenseGroupCap]int64
+	present [vcsdDenseGroupCap]uint32
+	cnt     [vcsdDenseGroupCap]int64
+	sum     [vcsdDenseGroupCap]int64
 	seen    []int32
 	gen     uint32
 }
@@ -25,7 +25,7 @@ var columnarDenseGroupPool = memlife.NewPool(
 		return &columnarDenseGroupScratch{seen: make([]int32, 0, 64)}
 	},
 	func(d *columnarDenseGroupScratch) bool {
-		d.seen = memlife.ReuseCap(d.seen, vcsbDenseGroupCap)
+		d.seen = memlife.ReuseCap(d.seen, vcsdDenseGroupCap)
 		return true
 	},
 )
@@ -39,7 +39,7 @@ func (d *columnarDenseGroupScratch) reset() {
 	d.seen = d.seen[:0]
 }
 
-var vcsbRadixGroupPool = exprjit.NewRadixGroupAggPool(exprjit.RadixGroupAggConfig{})
+var vcsdRadixGroupPool = exprjit.NewRadixGroupAggPool(exprjit.RadixGroupAggConfig{})
 
 type columnarDenseInt64GroupSpec struct {
 	groupValPath int
@@ -117,7 +117,7 @@ func (d *columnarDenseGroupScratch) accumulateSafe(keys, vals []int64, hasSum bo
 		}
 		_ = vals[len(keys)-1]
 		for i, k := range keys {
-			if uint64(k) >= vcsbDenseGroupCap {
+			if uint64(k) >= vcsdDenseGroupCap {
 				d.seen = seen
 				return false
 			}
@@ -134,7 +134,7 @@ func (d *columnarDenseGroupScratch) accumulateSafe(keys, vals []int64, hasSum bo
 		}
 	} else {
 		for _, k := range keys {
-			if uint64(k) >= vcsbDenseGroupCap {
+			if uint64(k) >= vcsdDenseGroupCap {
 				d.seen = seen
 				return false
 			}
@@ -165,7 +165,7 @@ func (d *columnarDenseGroupScratch) accumulateChecked(keys, vals []int64, hasSum
 		}
 		_ = vals[len(keys)-1]
 		for i, k := range keys {
-			if uint64(k) >= vcsbDenseGroupCap {
+			if uint64(k) >= vcsdDenseGroupCap {
 				d.seen = seen
 				return false
 			}
@@ -259,7 +259,7 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 		vPhys = projCols[vSlot]
 	}
 
-	gCol, vCol, batches, peakRows, hit := lookupVCSBCachedCols(snapshot, gPhys, vPhys)
+	gCol, vCol, batches, peakRows, hit := lookupVCSDCachedCols(snapshot, gPhys, vPhys)
 	if !hit {
 		return false, nil
 	}
@@ -276,7 +276,7 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 		vals = vCol.vals
 	}
 	if p.where != nil {
-		cnt, ok := evalVCSBCachedWhereIndices(p, snapshot, projCols, sc, len(gCol.vals))
+		cnt, ok := evalVCSDCachedWhereIndices(p, snapshot, projCols, sc, len(gCol.vals))
 		if !ok {
 			return false, nil
 		}
@@ -328,8 +328,8 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 	if needVal && !vCol.safeSum {
 		return false, nil
 	}
-	rx := vcsbRadixGroupPool.Get()
-	defer vcsbRadixGroupPool.Put(rx)
+	rx := vcsdRadixGroupPool.Get()
+	defer vcsdRadixGroupPool.Put(rx)
 	res, err := rx.Execute(keys, vals, nil, nil)
 	if err != nil {
 		return false, nil
@@ -343,15 +343,20 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 
 func (p *plan) emitColumnarRadixGroups(e *Exec, res exprjit.RadixGroupAggResult, spec columnarDenseInt64GroupSpec) error {
 	nGroups := len(res.Keys)
-	order := make([]int32, nGroups)
-	for i := range order {
-		order[i] = int32(i)
-	}
+	// Unordered results stream directly from the radix output. Ordered
+	// results reuse the executor's row indexes until the cells are copied.
+	var order []int
 	if spec.orderByGroup && nGroups > 1 {
+		sc := e.file.ensureColumnar()
+		sc.groupOrder = resetSliceCap(sc.groupOrder, nGroups)
+		order = sc.groupOrder
+		for i := range order {
+			order[i] = i
+		}
 		if spec.orderDesc {
-			slices.SortFunc(order, func(a, b int32) int { return cmp.Compare(res.Keys[b], res.Keys[a]) })
+			slices.SortFunc(order, func(a, b int) int { return cmp.Compare(res.Keys[b], res.Keys[a]) })
 		} else {
-			slices.SortFunc(order, func(a, b int32) int { return cmp.Compare(res.Keys[a], res.Keys[b]) })
+			slices.SortFunc(order, func(a, b int) int { return cmp.Compare(res.Keys[a], res.Keys[b]) })
 		}
 	}
 	outRows := nGroups
@@ -365,7 +370,10 @@ func (p *plan) emitColumnarRadixGroups(e *Exec, res exprjit.RadixGroupAggResult,
 	for ci, pc := range p.columns {
 		cells := r.Columns[ci].Cells
 		for row := range outRows {
-			idx := order[row]
+			idx := row
+			if order != nil {
+				idx = order[row]
+			}
 			switch pc.agg {
 			case aggNone:
 				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(res.Keys[idx])}

@@ -298,3 +298,138 @@ func TestMaskProjectSubfieldsAndCacheInvalidation(t *testing.T) {
 		}
 	}
 }
+
+func maskTemplateFixture(t testing.TB) CompactPrimaryStripeView {
+	t.Helper()
+	const n = 64
+	keys, docs := make([]string, n), make([]string, n)
+	for i := range n {
+		keys[i] = fmt.Sprintf("key-%02d", i)
+		if i%2 == 0 {
+			docs[i] = fmt.Sprintf(`{"id":%d}`, i)
+		} else {
+			docs[i] = fmt.Sprintf(`{"extra":%d,"id":%d}`, i+100, i)
+		}
+	}
+	v := buildTestCompactStripe(t, keys, docs)
+	if v.shapeCount != 2 || v.hasUnion {
+		t.Fatalf("unexpected test shapes %d, union %v", v.shapeCount, v.hasUnion)
+	}
+	return v
+}
+
+func TestMaskProjectPinsCurrentTemplates(t *testing.T) {
+	v := maskTemplateFixture(t)
+	var sc MaskProjectScratch
+	keys := []string{"id"}
+	if n, ok, err := v.ExtractMaskColumnsInto([4]uint64{1}, keys, nil, nil, false, &sc); n != 1 || !ok || err != nil {
+		t.Fatalf("warm first shape: %d %v %v", n, ok, err)
+	}
+	// Reproduce a full ring whose next victim is the first shape. Row 0
+	// hits that slot, then row 1 misses before the column decoder starts.
+	sc.cacheNext = int(sc.shapeTplIdx[v.rowShape(0)])
+	n, ok, err := v.ExtractMaskColumnsInto([4]uint64{^uint64(0)}, keys, nil, nil, false, &sc)
+	if n != v.Len() || !ok || err != nil {
+		t.Fatalf("project both shapes: %d %v %v", n, ok, err)
+	}
+	for i := range n {
+		if val := sc.Col(0, i); val.Kind != CompactPointInt64 || val.IntVal != int64(i) {
+			t.Fatalf("row %d: %+v", i, val)
+		}
+	}
+}
+
+func BenchmarkMaskProjectMetadata(b *testing.B) {
+	v := maskTemplateFixture(b)
+	keys := []string{"id"}
+	for _, cold := range []bool{true, false} {
+		name := "warm"
+		if cold {
+			name = "first"
+		}
+		b.Run(name, func(b *testing.B) {
+			var sc MaskProjectScratch
+			project := func() {
+				n, ok, err := v.ExtractMaskColumnsSkipKeys([4]uint64{^uint64(0)}, keys, nil, nil, false, true, &sc)
+				if n != v.Len() || !ok || err != nil || sc.Col(0, n-1).IntVal != int64(n-1) {
+					b.Fatalf("project both shapes: %d %v %v", n, ok, err)
+				}
+			}
+			project()
+			b.ReportAllocs()
+			for b.Loop() {
+				if cold {
+					sc = MaskProjectScratch{}
+				}
+				project()
+			}
+		})
+	}
+}
+
+func TestMaskProjectInlineZeroAlloc(t *testing.T) {
+	v := maskTemplateFixture(t)
+	keys := []string{"id"}
+	var sc MaskProjectScratch
+	if n := testing.AllocsPerRun(30, func() {
+		sc = MaskProjectScratch{}
+		got, ok, err := v.ExtractMaskColumnsInto([4]uint64{^uint64(0)}, keys, nil, nil, false, &sc)
+		if got != v.Len() || !ok || err != nil || len(sc.Key(0)) != cap(sc.Key(0)) || sc.Col(0, 63).IntVal != 63 {
+			t.Fatalf("cold projection rows=%d ok=%v err=%v", got, ok, err)
+		}
+	}); n != 0 {
+		t.Fatalf("cold projection: %.2f allocations", n)
+	}
+	for _, views := range sc.shapeStreams {
+		for _, st := range views[:cap(views)] {
+			if st.dict != nil || st.data != nil || st.dictData != nil || st.dictDir != nil {
+				t.Fatal("scratch retained a page view")
+			}
+		}
+	}
+	for _, ranks := range [][]int{{-1}, {v.Len()}, {5, 2}} {
+		if n, ok, err := v.ExtractRowColumns(ranks, keys, &sc); n != 0 || ok || err != nil {
+			t.Fatalf("bad ranks %v accepted", ranks)
+		}
+	}
+}
+
+type maskWaitingProjector struct{}
+
+func (maskWaitingProjector) ProjectRow(row []byte, keys []string, dst []CompactPointValue, stride int, text *[]byte) bool {
+	start := len(*text)
+	*text = append(*text, row[8:]...)
+	dst[0] = CompactPointValue{Kind: CompactPointRaw, Raw: (*text)[start:]}
+	return true
+}
+
+func TestMaskProjectMergeLifetime(t *testing.T) {
+	v := maskTemplateFixture(t)
+	var sc MaskProjectScratch
+	sc.KeepRaw = true
+	keys := []string{"id"}
+	n, ok, err := v.ExtractMaskColumnsInto([4]uint64{1}, keys, nil, nil, false, &sc)
+	if n != 1 || !ok || err != nil {
+		t.Fatalf("rows=%d ok=%v err=%v", n, ok, err)
+	}
+	// A typed leaf has already rendered one non-integer into the text arena.
+	sc.waitingText = append(make([]byte, 0, 32), "1.25"...)
+	sc.cols[0] = CompactPointValue{Kind: CompactPointRaw, Raw: sc.waitingText}
+	rows := []MaskWaitingRow{
+		{Slot: 1, Value: []byte("VRT1\x01\x00\x00\x002.25")},
+		{Slot: 2, Value: []byte(`{"id":"borrowed"}`)},
+	}
+	if n, ok := v.MergeMaskWaitingRows(rows, keys, true, maskWaitingProjector{}, &sc); n != 3 || !ok {
+		t.Fatalf("merge rows=%d ok=%v", n, ok)
+	}
+	if string(sc.Col(0, 0).Raw) != "1.25" || string(sc.Col(0, 1).Raw) != "2.25" || string(sc.Col(0, 2).Text) != "borrowed" {
+		t.Fatalf("unexpected merged cells %+v", sc.cols)
+	}
+	old := sc.cols
+	if _, ok, err := v.ExtractMaskColumnsInto([4]uint64{}, keys, nil, nil, false, &sc); !ok || err != nil {
+		t.Fatalf("empty projection ok=%v err=%v", ok, err)
+	}
+	if old[2].Raw != nil || old[2].Text != nil {
+		t.Fatal("scratch retained a waiting row")
+	}
+}

@@ -201,7 +201,7 @@ func (c *Table) highestRelocatableOverflowEndLocked(
 	payload := lease.Payload()
 	class := storeio.PrimaryLeafClassPayload(payload)
 	if class == storeio.CommonPrimaryLeafColumnar {
-		// Columnar "VCSB" leaves are self-contained and hold no overflow chains.
+		// Columnar "VCLF" leaves are self-contained and hold no overflow chains.
 		return 0
 	}
 	var maxEnd uint64

@@ -1,19 +1,47 @@
 package driver
 
 import (
-	"cmp"
 	"slices"
 
-	"github.com/thesyncim/vibedb/pkg/storeio"
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+// The pool holds up to eight idle groups. While a group is active the
+// partition exclusively owns its slice and each job owns its reserved arena.
+var wideCopyBlocks scratchlease.Pool[[]durable.PreparedWideBlock]
+
+// releaseBlocks runs after all workers and consumers have finished. At most
+// 256 descriptors and 8 MiB of arenas per group can survive a transaction.
+func (pb *widePartitionBuf) releaseBlocks() {
+	lease := pb.blockLease
+	if lease == nil {
+		return
+	}
+	blocks := pb.pendingBlocks
+	pb.pendingBlocks, pb.blockLease, pb.pendingBytes = nil, nil, 0
+	if cap(blocks) > 256 {
+		return
+	}
+	left := 8 << 20
+	for i := range blocks {
+		left -= blocks[i].ResetBounded(left)
+	}
+	clear(blocks[len(blocks):cap(blocks)])
+	*lease = blocks[:0]
+	wideCopyBlocks.Put(lease)
+}
+
 func (job *widePrepJob) reset() {
 	job.wb.Reset()
+	clear(job.keys)
 	job.keys = job.keys[:0]
 	job.keySpans = job.keySpans[:0]
 	job.keyArena = job.keyArena[:0]
 	job.pb = nil
+	job.clusterByCols = nil
+	job.skipTextCols = nil
+	job.prepared = durable.PreparedWideBlock{}
 }
 
 func (w *wideColumnarCopyWriter) ensurePoolStarted() {
@@ -24,28 +52,30 @@ func (w *wideColumnarCopyWriter) ensurePoolStarted() {
 	if n < 1 {
 		n = 1
 	}
-	w.jobCh = make(chan *widePrepJob, n*2)
+	w.jobCh = make(chan wideCopyTask, n*2)
 	w.poolStarted = true
 	for range n {
 		w.poolWG.Add(1)
 		go func() {
 			defer w.poolWG.Done()
-			var bldr storeio.ColumnarWideLeafBuilder
-			for job := range w.jobCh {
-				bldr.Reset()
-				prepared, err := durable.PrepareColumnarWideBlock(
-					job.keys, &job.wb, job.clusterByCols, job.skipTextCols, job.blockBase, &bldr,
+			// Scratch is private to this worker until shutdown. Prepared
+			// output is owned separately and survives scratch reuse.
+			var scratch durable.WideBlockScratch
+			for task := range w.jobCh {
+				if pb := task.commit; pb != nil {
+					pb.commitErr = pb.table.collection.PutColumnarWideBlocks(pb.pendingBlocks)
+					continue
+				}
+				job := task.prepare
+				err := job.prepared.Prepare(
+					job.keys, &job.wb, job.clusterByCols, job.skipTextCols, job.blockBase, &scratch,
 				)
-				pb := job.pb
-				blkIdx := job.blkIdx
+				pb, idx, block := job.pb, job.blkIdx, job.prepared
 				job.reset()
 
 				w.resMu.Lock()
-				pb.readyPrep = append(pb.readyPrep, widePrepResult{
-					blkIdx:   blkIdx,
-					prepared: prepared,
-					err:      err,
-				})
+				pb.pendingBlocks[idx] = block
+				pb.pendingBytes += block.ApproxBytes()
 				if err != nil {
 					if pb.prepErr == nil {
 						pb.prepErr = err
@@ -72,6 +102,7 @@ func (w *wideColumnarCopyWriter) stopPool() {
 	close(w.jobCh)
 	w.poolWG.Wait()
 	w.resMu.Lock()
+	w.jobCh = nil
 	w.freeJobs = nil
 	w.resMu.Unlock()
 }
@@ -91,14 +122,15 @@ func (w *wideColumnarCopyWriter) borrowJob(pb *widePartitionBuf) *widePrepJob {
 	}
 	// Swap pb's populated batch/keys into job and give pb fresh/recycled buffers.
 	job.pb = pb
-	job.blkIdx = pb.nextBlkIdx
-	pb.nextBlkIdx++
 	job.wb, pb.wb = pb.wb, job.wb
-	job.keys, pb.keys = pb.keys, job.keys
-	job.keySpans, pb.keySpans = pb.keySpans, job.keySpans
-	job.keyArena, pb.keyArena = pb.keyArena, job.keyArena
-	// Build key slices referencing job's finalized keyArena.
-	job.keys = buildKeySlices(job.keys, job.keyArena, job.keySpans)
+	// Clustered jobs only need the row base. Duplicate checks and conflict
+	// tracking have consumed the business keys before dispatch.
+	if len(w.clusterByCols) == 0 {
+		job.keys, pb.keys = pb.keys, job.keys
+		job.keySpans, pb.keySpans = pb.keySpans, job.keySpans
+		job.keyArena, pb.keyArena = pb.keyArena, job.keyArena
+		job.keys = buildKeySlices(job.keys, job.keyArena, job.keySpans)
+	}
 	job.blockBase = uint64(1) + pb.rowsFlushed
 	job.clusterByCols = w.clusterByCols
 	job.skipTextCols = w.skipTextCols
@@ -111,7 +143,23 @@ func (w *wideColumnarCopyWriter) enqueuePrep(job *widePrepJob) error {
 	w.resMu.Lock()
 	err := w.firstErr
 	if err == nil {
-		job.pb.inFlight++
+		// Transfer an idle output arena to the job by value. Holding a
+		// pointer into the pending slice would race a concurrent Grow.
+		pb := job.pb
+		if pb.blockLease == nil {
+			pb.blockLease = wideCopyBlocks.Get()
+			if pb.blockLease == nil {
+				pb.blockLease = new([]durable.PreparedWideBlock)
+			}
+			pb.pendingBlocks = *pb.blockLease
+			*pb.blockLease = nil
+		}
+		idx := len(pb.pendingBlocks)
+		pb.pendingBlocks = slices.Grow(pb.pendingBlocks, 1)[:idx+1]
+		job.blkIdx = idx
+		job.prepared = pb.pendingBlocks[idx]
+		pb.pendingBlocks[idx] = durable.PreparedWideBlock{}
+		pb.inFlight++
 		w.totFlight++
 	}
 	w.resMu.Unlock()
@@ -122,37 +170,7 @@ func (w *wideColumnarCopyWriter) enqueuePrep(job *widePrepJob) error {
 		w.resMu.Unlock()
 		return err
 	}
-	w.jobCh <- job
-	return nil
-}
-
-func (w *wideColumnarCopyWriter) drainPartitionReadyLocked(pb *widePartitionBuf) error {
-	w.resMu.Lock()
-	if pb.prepErr != nil {
-		err := pb.prepErr
-		w.resMu.Unlock()
-		return err
-	}
-	if len(pb.readyPrep) == 0 {
-		w.resMu.Unlock()
-		return nil
-	}
-	ready := pb.readyPrep
-	pb.readyPrep = nil
-	w.resMu.Unlock()
-
-	if len(ready) > 1 {
-		slices.SortFunc(ready, func(a, b widePrepResult) int {
-			return cmp.Compare(a.blkIdx, b.blkIdx)
-		})
-	}
-	for i := range ready {
-		if ready[i].err != nil {
-			return ready[i].err
-		}
-		pb.pendingBlocks = append(pb.pendingBlocks, ready[i].prepared)
-		pb.pendingBytes += ready[i].prepared.ApproxBytes()
-	}
+	w.jobCh <- wideCopyTask{prepare: job}
 	return nil
 }
 
@@ -163,10 +181,7 @@ func (w *wideColumnarCopyWriter) waitPartitionPrep(pb *widePartitionBuf) error {
 	}
 	err := pb.prepErr
 	w.resMu.Unlock()
-	if err != nil {
-		return err
-	}
-	return w.drainPartitionReadyLocked(pb)
+	return err
 }
 
 func (w *wideColumnarCopyWriter) waitAllPrep() error {
@@ -176,13 +191,5 @@ func (w *wideColumnarCopyWriter) waitAllPrep() error {
 	}
 	err := w.firstErr
 	w.resMu.Unlock()
-	if err != nil {
-		return err
-	}
-	for _, pb := range w.bufs {
-		if derr := w.drainPartitionReadyLocked(pb); derr != nil {
-			return derr
-		}
-	}
-	return nil
+	return err
 }

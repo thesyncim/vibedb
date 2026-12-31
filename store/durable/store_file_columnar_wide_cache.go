@@ -1,8 +1,6 @@
 package durable
 
 import (
-	"bytes"
-	"encoding/binary"
 	"math/bits"
 	"strings"
 	"sync"
@@ -10,7 +8,6 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	"github.com/thesyncim/vibekit/crc32c"
 )
 
 const (
@@ -21,7 +18,7 @@ const (
 	wideCacheSlotKeyBlock  = -1
 )
 
-// wideCachedKeyBlock holds an immutable, uncompressed VCSB restart-anchor
+// wideCachedKeyBlock holds an immutable, uncompressed VCLF restart-anchor
 // front-coded key block decoded from an overflow key chain.
 type wideCachedKeyBlock struct {
 	data []byte
@@ -106,6 +103,7 @@ func (wc *wideColumnarCache) record(dir *columnarOverflowDirEntry, slot int, siz
 		wc.count--
 		wc.usedBytes -= old.size
 		clearWideCacheSlot(old.dir, old.slot)
+		old.dir.release()
 	}
 	if wc.count == len(wc.ring) {
 		newCap := len(wc.ring) * 2
@@ -124,6 +122,7 @@ func (wc *wideColumnarCache) record(dir *columnarOverflowDirEntry, slot int, siz
 	if tail >= len(wc.ring) {
 		tail -= len(wc.ring)
 	}
+	dir.refs.Add(1) // transfer a separate pin to the FIFO while the reader holds its own
 	wc.ring[tail] = wideCacheFIFOEntry{dir: dir, slot: slot, size: size}
 	wc.count++
 	wc.usedBytes += size
@@ -142,6 +141,7 @@ func (wc *wideColumnarCache) clear() {
 		old := wc.ring[idx]
 		wc.ring[idx] = wideCacheFIFOEntry{}
 		clearWideCacheSlot(old.dir, old.slot)
+		old.dir.release()
 	}
 	wc.ring = nil
 	wc.head = 0
@@ -174,9 +174,17 @@ func estimateColumnBytes(col *columnbatch.Column) int64 {
 		256
 }
 
-func cloneColumnImmutable(src *columnbatch.Column) *columnbatch.Column {
+func (c *Table) cloneColumnImmutable(src *columnbatch.Column, ci int) *columnbatch.Column {
+	// Published names must outlive the decode scratch. Reuse an identical
+	// table-owned schema string, including when a column is projected twice.
+	name := src.Name
+	if ci < len(c.options.ColumnarCols) && c.options.ColumnarCols[ci].Name == name {
+		name = c.options.ColumnarCols[ci].Name
+	} else {
+		name = strings.Clone(name)
+	}
 	dst := &columnbatch.Column{
-		Name:  strings.Clone(src.Name),
+		Name:  name,
 		Type:  src.Type,
 		Scale: src.Scale,
 		Rows:  src.Rows,
@@ -250,6 +258,9 @@ func (c *Table) getOrCacheOverflowKeyBlock(
 	if err != nil {
 		return nil, err
 	}
+	if columnbatch.ValidateKeyBlock(data, rows) != nil {
+		return nil, storeio.ErrCommonPrimaryLeafCorrupt
+	}
 	kb := &wideCachedKeyBlock{data: data, rows: rows}
 	if entry.cachedKeyBlock.CompareAndSwap(nil, kb) {
 		if !c.wideCache.record(entry, wideCacheSlotKeyBlock, est, budget) {
@@ -261,208 +272,6 @@ func (c *Table) getOrCacheOverflowKeyBlock(
 		return cur, nil
 	}
 	return kb, nil
-}
-
-func readKeyBlockRestartOff(data []byte, idx int, tableBytes, total uint64) (uint64, error) {
-	p := idx * 4
-	rOff := uint64(binary.LittleEndian.Uint32(data[p : p+4]))
-	if rOff < tableBytes || rOff >= total {
-		return 0, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	if idx == 0 && rOff != tableBytes {
-		return 0, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	return rOff, nil
-}
-
-func readKeyBlockAnchor(data []byte, rOff, total uint64) ([]byte, error) {
-	klen, vn := uvarintFromBytes(data[rOff:total])
-	if vn <= 0 || klen == 0 || klen > columnarOverflowMaxKeyBytes || rOff+uint64(vn)+klen > total {
-		return nil, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	start := rOff + uint64(vn)
-	return data[start : start+klen], nil
-}
-
-func findKeyInCachedKeyBlock(data []byte, rows int, key []byte) (int, bool, error) {
-	if rows <= 0 || len(key) == 0 || len(key) > columnarOverflowMaxKeyBytes {
-		return 0, false, nil
-	}
-	numRestarts := (rows + columnarOverflowKeyRestartInt - 1) / columnarOverflowKeyRestartInt
-	tableBytes := uint64(numRestarts) * 4
-	total := uint64(len(data))
-	if tableBytes == 0 || tableBytes > total {
-		return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	if _, err := readKeyBlockRestartOff(data, 0, tableBytes, total); err != nil {
-		return 0, false, err
-	}
-	lo, hi := 0, numRestarts
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		rOff, err := readKeyBlockRestartOff(data, mid, tableBytes, total)
-		if err != nil {
-			return 0, false, err
-		}
-		anchor, err := readKeyBlockAnchor(data, rOff, total)
-		if err != nil {
-			return 0, false, err
-		}
-		cmp := bytes.Compare(key, anchor)
-		if cmp == 0 {
-			return mid * columnarOverflowKeyRestartInt, true, nil
-		}
-		if cmp < 0 {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	block := lo - 1
-	if block < 0 {
-		return 0, false, nil
-	}
-	startOff, err := readKeyBlockRestartOff(data, block, tableBytes, total)
-	if err != nil {
-		return 0, false, err
-	}
-	endOff := total
-	if block+1 < numRestarts {
-		endOff, err = readKeyBlockRestartOff(data, block+1, tableBytes, total)
-		if err != nil {
-			return 0, false, err
-		}
-	}
-	if endOff <= startOff || endOff-startOff > columnarOverflowMaxRunBytes {
-		return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	run := data[startOff:endOff]
-	runLen := len(run)
-	rowStart := block * columnarOverflowKeyRestartInt
-	rowEnd := min(rowStart+columnarOverflowKeyRestartInt, rows)
-	klen, vn := uvarintFromBytes(run)
-	if vn <= 0 || klen == 0 || klen > columnarOverflowMaxKeyBytes || uint64(runLen-vn) < klen {
-		return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	var (
-		prevBuf    [columnarOverflowMaxKeyBytes]byte
-		curBuf     [columnarOverflowMaxKeyBytes]byte
-		prevLen    = int(klen)
-		pos        = vn + prevLen
-		matched    bool
-		matchedRow int
-	)
-	copy(prevBuf[:prevLen], run[vn:pos])
-	if bytes.Equal(key, prevBuf[:prevLen]) {
-		matched = true
-		matchedRow = rowStart
-	}
-	for row := rowStart + 1; row < rowEnd; row++ {
-		shared, suffixLen, nextPos, ok := columnbatch.DecodeFrontKeyDelta(run, pos, prevLen)
-		if !ok || shared+suffixLen == 0 {
-			return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		pos = nextPos
-		keyLen := shared + suffixLen
-		copy(curBuf[:shared], prevBuf[:shared])
-		copy(curBuf[shared:keyLen], run[pos:pos+suffixLen])
-		pos += suffixLen
-		if bytes.Compare(prevBuf[:prevLen], curBuf[:keyLen]) >= 0 {
-			return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if !matched && bytes.Equal(key, curBuf[:keyLen]) {
-			matched = true
-			matchedRow = row
-		}
-		copy(prevBuf[:keyLen], curBuf[:keyLen])
-		prevLen = keyLen
-	}
-	if pos != runLen {
-		return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	if matched {
-		return matchedRow, true, nil
-	}
-	return 0, false, nil
-}
-
-func boundRowInCachedKeyBlock(data []byte, rows int, target []byte, exclusive bool) (int, error) {
-	numRestarts := (rows + columnarOverflowKeyRestartInt - 1) / columnarOverflowKeyRestartInt
-	tableBytes := uint64(numRestarts) * 4
-	total := uint64(len(data))
-	if tableBytes == 0 || tableBytes > total {
-		return 0, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	lo, hi := 0, numRestarts
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		rOff, err := readKeyBlockRestartOff(data, mid, tableBytes, total)
-		if err != nil {
-			return 0, err
-		}
-		anchor, err := readKeyBlockAnchor(data, rOff, total)
-		if err != nil {
-			return 0, err
-		}
-		cmp := bytes.Compare(anchor, target)
-		if cmp > 0 || (!exclusive && cmp == 0) {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	if lo == 0 {
-		return 0, nil
-	}
-	block := lo - 1
-	startOff, err := readKeyBlockRestartOff(data, block, tableBytes, total)
-	if err != nil {
-		return 0, err
-	}
-	endOff := total
-	if block+1 < numRestarts {
-		endOff, err = readKeyBlockRestartOff(data, block+1, tableBytes, total)
-		if err != nil {
-			return 0, err
-		}
-	}
-	if endOff <= startOff || endOff-startOff > columnarOverflowMaxRunBytes {
-		return 0, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	run := data[startOff:endOff]
-	rowStart := block * columnarOverflowKeyRestartInt
-	rowEnd := min(rowStart+columnarOverflowKeyRestartInt, rows)
-	klen, vn := uvarintFromBytes(run)
-	if vn <= 0 || klen == 0 || klen > columnarOverflowMaxKeyBytes || uint64(len(run)-vn) < klen {
-		return 0, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	var (
-		prevBuf [columnarOverflowMaxKeyBytes]byte
-		curBuf  [columnarOverflowMaxKeyBytes]byte
-		prevLen = int(klen)
-		pos     = vn + prevLen
-	)
-	copy(prevBuf[:prevLen], run[vn:pos])
-	if cmp := bytes.Compare(prevBuf[:prevLen], target); cmp > 0 || (!exclusive && cmp == 0) {
-		return rowStart, nil
-	}
-	for row := rowStart + 1; row < rowEnd; row++ {
-		shared, suffixLen, nextPos, ok := columnbatch.DecodeFrontKeyDelta(run, pos, prevLen)
-		if !ok || shared+suffixLen == 0 {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		pos = nextPos
-		keyLen := shared + suffixLen
-		copy(curBuf[:shared], prevBuf[:shared])
-		copy(curBuf[shared:keyLen], run[pos:pos+suffixLen])
-		pos += suffixLen
-		if cmp := bytes.Compare(curBuf[:keyLen], target); cmp > 0 || (!exclusive && cmp == 0) {
-			return row, nil
-		}
-		copy(prevBuf[:keyLen], curBuf[:keyLen])
-		prevLen = keyLen
-	}
-	return rowEnd, nil
 }
 
 func getOrInitWideDecodedCols(entry *columnarOverflowDirEntry, numCols, rows int) *wideDecodedCols {
@@ -687,88 +496,6 @@ func copyDynamicColumnRangeInto(dc, src *columnbatch.Column, startRow, rowCount 
 	}
 }
 
-func copyColumnarRowRangeInto(dst *columnbatch.Batch, srcCols []*columnbatch.Column, startRow, rowCount int) {
-	dst.Rows = rowCount
-	dst.ClearSel()
-	n := len(srcCols)
-	if cap(dst.Cols) < n {
-		dst.Cols = make([]columnbatch.Column, n)
-	} else {
-		dst.Cols = dst.Cols[:n]
-	}
-	for i, src := range srcCols {
-		copyColumnRangeInto(&dst.Cols[i], src, startRow, rowCount)
-	}
-}
-
-func (c *Table) decodeMiniStripeChunk(
-	state *fileStoreState,
-	entry *columnarOverflowDirEntry,
-	r *overflowChainReader,
-	colIdx *overflowStripeColIndex,
-	chunkStart, chunkRows int,
-	cols []int,
-	dst *columnbatch.Batch,
-) (handled bool, err error) {
-	miniLen := uint64(columnarStripeHeaderBytes)
-	for _, ci := range cols {
-		if ci < 0 || ci >= colIdx.numCols {
-			return true, columnbatch.ErrBoundsExceeded
-		}
-		sp := colIdx.cols[ci]
-		if sp.endOff <= sp.startOff {
-			return true, columnbatch.ErrCorruptStream
-		}
-		miniLen += uint64(sp.endOff - sp.startOff)
-		if miniLen > columnarOverflowMaxMiniStripe {
-			return false, nil
-		}
-	}
-	if cap(r.miniStripe) < int(miniLen) {
-		r.miniStripe = make([]byte, int(miniLen))
-	} else {
-		r.miniStripe = r.miniStripe[:int(miniLen)]
-	}
-	mini := r.miniStripe
-	copy(mini[0:4], "VCSB")
-	mini[4] = columnbatch.StripeVersion
-	mini[5] = 0
-	binary.LittleEndian.PutUint16(mini[6:8], uint16(len(cols)))
-	binary.LittleEndian.PutUint32(mini[8:12], uint32(colIdx.rows))
-	binary.LittleEndian.PutUint32(mini[12:16], 0)
-
-	pos := columnarStripeHeaderBytes
-	for _, ci := range cols {
-		sp := colIdx.cols[ci]
-		n := int(sp.endOff - sp.startOff)
-		if err := r.readAt(c, state, entry, uint64(sp.startOff), mini[pos:pos+n]); err != nil {
-			return true, err
-		}
-		pos += n
-	}
-
-	if colIdx.rows <= columnbatch.MaxBatchRows && chunkStart == 0 && chunkRows == colIdx.rows {
-		if err := columnbatch.DecodeBatchProjectedTrustedCRCInto(dst, mini, nil); err != nil {
-			return true, err
-		}
-		return true, nil
-	}
-	if colIdx.rows <= columnbatch.MaxBatchRows && chunkRows == 1 {
-		if err := columnbatch.DecodeRowProjectedTrustedCRCInto(dst, mini, chunkStart, nil); err != nil {
-			return true, err
-		}
-		return true, nil
-	}
-	crc := crc32c.Update(crc32c.Checksum(mini[:12]), mini[columnarStripeHeaderBytes:])
-	binary.LittleEndian.PutUint32(mini[12:16], crc)
-	sc := columnarWidePointScratch.Get()
-	defer columnarWidePointScratch.Put(sc)
-	if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, mini, chunkStart, chunkRows, nil, sc); err != nil {
-		return true, err
-	}
-	return true, nil
-}
-
 func (c *Table) tryLockFreeWideCacheCopy(
 	entry *columnarOverflowDirEntry,
 	startRow, rowCount int,
@@ -788,39 +515,36 @@ func (c *Table) tryLockFreeWideCacheCopy(
 		return false
 	}
 	base := chunkIdx * dc.numCols
-	var srcStack [64]*columnbatch.Column
-	var srcCols []*columnbatch.Column
+	// Copy from one immutable column at a time. Its Go reference remains
+	// valid across FIFO eviction. A miss restarts the entire copy after
+	// population, and a partial destination is never reported as a hit.
+	n := len(cols)
 	if cols == nil {
-		if dc.numCols <= len(srcStack) {
-			srcCols = srcStack[:dc.numCols]
-		} else {
-			srcCols = make([]*columnbatch.Column, dc.numCols)
-		}
-		for i := range dc.numCols {
-			col := dc.slots[base+i].Load()
-			if col == nil {
-				return false
-			}
-			srcCols[i] = col
-		}
+		n = dc.numCols
+	}
+	if cap(dst.Cols) < n {
+		next := make([]columnbatch.Column, n)
+		copy(next, dst.Cols[:cap(dst.Cols)])
+		dst.Cols = next
 	} else {
-		if len(cols) <= len(srcStack) {
-			srcCols = srcStack[:len(cols)]
-		} else {
-			srcCols = make([]*columnbatch.Column, len(cols))
-		}
-		for i, ci := range cols {
+		dst.Cols = dst.Cols[:n]
+	}
+	for i := range n {
+		ci := i
+		if cols != nil {
+			ci = cols[i]
 			if ci < 0 || ci >= dc.numCols {
 				return false
 			}
-			col := dc.slots[base+ci].Load()
-			if col == nil {
-				return false
-			}
-			srcCols[i] = col
 		}
+		src := dc.slots[base+ci].Load()
+		if src == nil {
+			return false
+		}
+		copyColumnRangeInto(&dst.Cols[i], src, startRow-chunkStart, rowCount)
 	}
-	copyColumnarRowRangeInto(dst, srcCols, startRow-chunkStart, rowCount)
+	dst.Rows = rowCount
+	dst.ClearSel()
 	return true
 }
 
@@ -850,7 +574,7 @@ func (c *Table) publishWideCacheColumn(
 	if est <= 0 || est > budget/2 {
 		return nil
 	}
-	cloned := cloneColumnImmutable(col)
+	cloned := c.cloneColumnImmutable(col, slotIdx%dc.numCols)
 	est = estimateColumnBytes(cloned)
 	if est <= 0 || est > budget/2 {
 		return nil
@@ -868,7 +592,7 @@ func (c *Table) populateWideCacheChunk(
 	state *fileStoreState,
 	entry *columnarOverflowDirEntry,
 	r *overflowChainReader,
-	colIdx *overflowStripeColIndex,
+	colIdx *columnbatch.StripeDirectory,
 	dc *wideDecodedCols,
 	chunkIdx, rows int,
 	missing []int,
@@ -876,43 +600,15 @@ func (c *Table) populateWideCacheChunk(
 ) (bool, error) {
 	chunkStart := chunkIdx * wideCacheChunkRows
 	chunkRows := min(wideCacheChunkRows, rows-chunkStart)
-	base := chunkIdx * colIdx.numCols
+	base := chunkIdx * colIdx.NumCols()
 	tmp := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(tmp)
 
-	decodeOne := func(group []int) (bool, error) {
-		handled, err := c.decodeMiniStripeChunk(state, entry, r, colIdx, chunkStart, chunkRows, group, tmp)
-		if err != nil || !handled {
-			return handled, err
-		}
-		for i, ci := range group {
-			if dc.slots[base+ci].Load() != nil {
-				continue
-			}
-			if c.publishWideCacheColumn(entry, dc, base+ci, &tmp.Cols[i], budget) == nil {
-				return false, nil
-			}
-		}
-		return true, nil
+	if err := c.decodeOverflowColumns(state, entry, r, colIdx, chunkStart, chunkRows, missing, tmp); err != nil {
+		return true, err
 	}
-
-	if len(missing) < colIdx.numCols {
-		ok, err := decodeOne(missing)
-		if err != nil {
-			return true, err
-		}
-		if ok {
-			return true, nil
-		}
-	}
-	var single [1]int
-	for _, ci := range missing {
-		single[0] = ci
-		ok, err := decodeOne(single[:])
-		if err != nil {
-			return true, err
-		}
-		if !ok {
+	for i, ci := range missing {
+		if dc.slots[base+ci].Load() == nil && c.publishWideCacheColumn(entry, dc, base+ci, &tmp.Cols[i], budget) == nil {
 			return false, nil
 		}
 	}
@@ -924,12 +620,12 @@ func (c *Table) populateWideCacheChunk(
 // slots on cache miss when within budget.
 func (c *Table) copyRowsFromWideCache(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	rows, startRow, rowCount int,
+	stripe overflowStripe,
+	startRow, rowCount int,
 	cols []int,
 	dst *columnbatch.Batch,
 ) (handled bool, err error) {
+	rows := stripe.rows
 	if rowCount == 0 || (cols != nil && len(cols) == 0) {
 		dst.Cols = dst.Cols[:0]
 		dst.Rows = rowCount
@@ -939,10 +635,11 @@ func (c *Table) copyRowsFromWideCache(
 	if startRow < 0 || rowCount < 0 || startRow > rows || rowCount > rows-startRow || rowCount > wideCacheChunkRows {
 		return true, columnbatch.ErrBoundsExceeded
 	}
-	entry, err := c.getOrBuildOverflowDir(sHead, sTotal, state)
+	entry, err := c.getOrBuildOverflowDir(stripe.head, stripe.total, state, stripe.cols)
 	if err != nil {
 		return true, err
 	}
+	defer entry.release()
 	if c.tryLockFreeWideCacheCopy(entry, startRow, rowCount, cols, dst) {
 		return true, nil
 	}
@@ -957,50 +654,40 @@ func (c *Table) copyRowsFromWideCache(
 	r.cachedSpanIdx = -1
 	defer overflowChainReaderPool.Put(r)
 
-	colIdx, err := c.getOrBuildOverflowStripeColIndex(state, entry, r)
+	colIdx, err := c.overflowDirectory(state, entry, r)
 	if err != nil {
 		return true, err
 	}
-	if colIdx.rows != rows {
+	if colIdx.Rows() != rows {
 		return true, columnbatch.ErrCorruptStream
 	}
-	reqCols := cols
-	var allStack [64]int
-	if reqCols == nil {
-		if colIdx.numCols <= len(allStack) {
-			reqCols = allStack[:colIdx.numCols]
-		} else {
-			reqCols = make([]int, colIdx.numCols)
-		}
-		for i := range colIdx.numCols {
-			reqCols[i] = i
-		}
-	} else {
-		for _, ci := range reqCols {
-			if ci < 0 || ci >= colIdx.numCols {
+	dc := getOrInitWideDecodedCols(entry, colIdx.NumCols(), rows)
+	base := chunkIdx * dc.numCols
+	// Duplicate projections need a single decode per missing column. The
+	// reader owns the list and may immediately reuse it on its next scan.
+	var seen [(columnbatch.MaxBatchCols + 63) / 64]uint64
+	n := len(cols)
+	if cols == nil {
+		n = dc.numCols
+	}
+	missing := r.missing[:0]
+	for i := range n {
+		ci := i
+		if cols != nil {
+			ci = cols[i]
+			if ci < 0 || ci >= dc.numCols {
 				return true, columnbatch.ErrBoundsExceeded
 			}
 		}
-	}
-
-	dc := getOrInitWideDecodedCols(entry, colIdx.numCols, rows)
-	base := chunkIdx * colIdx.numCols
-	var missStack [64]int
-	missing := missStack[:0]
-	for _, ci := range reqCols {
 		if dc.slots[base+ci].Load() == nil {
-			dup := false
-			for _, m := range missing {
-				if m == ci {
-					dup = true
-					break
-				}
-			}
-			if !dup {
+			word, bit := ci>>6, uint64(1)<<uint(ci&63)
+			if seen[word]&bit == 0 {
+				seen[word] |= bit
 				missing = append(missing, ci)
 			}
 		}
 	}
+	r.missing = missing[:0]
 	if len(missing) > 0 {
 		budget := c.wideCacheBudget()
 		ok, popErr := c.populateWideCacheChunk(state, entry, r, colIdx, dc, chunkIdx, rows, missing, budget)

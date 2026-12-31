@@ -358,6 +358,11 @@ The parent's `WITH` clause accepts four options, all of which require
 | `cluster_by` | Comma-separated columns that `SEAL` sorts by in a columnar table. |
 | `skip_columns` | Comma-separated text columns that `SEAL` indexes for block skipping. Without it, `SEAL` uses every text column. |
 
+With `cluster_by`, a [sealed leaf](../formats/storage-leaves.md#14-typed-columnar-primary-leaves-vclf)
+stores its first physical key and derives subsequent keys from row positions.
+The SQL primary key remains a column. Duplicate and conflict checks still use
+the SQL key. Physical positions can change when a partition is resealed.
+
 Durations take the forms `'500ms'`, `'60s'`, `'1h30m'`, `'1d'`, and `'2w'`.
 A bare positive integer such as `'100'` counts key units for an integer key
 and nanoseconds for a `DATE`, `TIMESTAMP`, or `TIMESTAMPTZ` key. Use the
@@ -392,7 +397,7 @@ PostgreSQL in ways that affect correctness:
   in-transaction multi-partition writes run under an internal savepoint, so
   a mid-statement failure rolls back every partition touched by the
   statement. Multi-partition commits—including columnar children—publish
-  atomically through the transaction log while preserving native `VCSB`
+  atomically through the transaction log while preserving native `VCLF`
   layout.
 - **Keys are unique only within a partition.** Primary-key, `UNIQUE`, and
   `ON CONFLICT` checks look at the target child alone. Include the partition

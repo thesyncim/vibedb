@@ -16,7 +16,7 @@ import (
 )
 
 // IsColumnar reports whether this table encodes its primary leaves using
-// the native "VCSB" typed columnar leaf format.
+// the native "VCLF" typed columnar leaf format.
 func (c *Table) IsColumnar() bool {
 	return c.isColumnar()
 }

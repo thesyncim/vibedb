@@ -759,8 +759,8 @@ func TestTinBitsetBridgeParityAndZeroAlloc(t *testing.T) {
 	}
 }
 
-func sortTop1Rows(rows []vcsbGroupTop1Row) {
-	slices.SortFunc(rows, func(a, b vcsbGroupTop1Row) int {
+func sortTop1Rows(rows []vcsdGroupTop1Row) {
+	slices.SortFunc(rows, func(a, b vcsdGroupTop1Row) int {
 		if c := cmp.Compare(a.key, b.key); c != 0 {
 			return c
 		}
@@ -771,7 +771,7 @@ func sortTop1Rows(rows []vcsbGroupTop1Row) {
 	})
 }
 
-func TestVCSBGroupTop1ArgMaxArgMinParityAndZeroAlloc(t *testing.T) {
+func TestVCSDGroupTop1ArgMaxArgMinParityAndZeroAlloc(t *testing.T) {
 	const nRows = 4096
 	denseKeys := make([]int64, nRows)
 	sparseKeys := make([]int64, nRows)
@@ -798,8 +798,8 @@ func TestVCSBGroupTop1ArgMaxArgMinParityAndZeroAlloc(t *testing.T) {
 		dense int
 		base  int
 	}{
-		{"dense_max", denseKeys, nil, true, vcsbDenseGroupCap, 0},
-		{"dense_min_base", denseKeys, nil, false, vcsbDenseGroupCap, 100},
+		{"dense_max", denseKeys, nil, true, vcsdDenseGroupCap, 0},
+		{"dense_min_base", denseKeys, nil, false, vcsdDenseGroupCap, 100},
 		{"hash_max", sparseKeys, nil, true, -1, 0},
 		{"hash_min_base", sparseKeys, nil, false, -1, 250},
 		{"comp_max", sparseKeys, compKeys2, true, -1, 17},
@@ -807,7 +807,7 @@ func TestVCSBGroupTop1ArgMaxArgMinParityAndZeroAlloc(t *testing.T) {
 	}
 
 	for _, m := range modes {
-		in := vcsbGroupTop1Input{
+		in := vcsdGroupTop1Input{
 			groupKeys:  m.keys,
 			groupKeys2: m.keys2,
 			scores:     scores,
@@ -817,11 +817,11 @@ func TestVCSBGroupTop1ArgMaxArgMinParityAndZeroAlloc(t *testing.T) {
 			rowBase:    m.base,
 			filterNode: -1,
 		}
-		got, _, err := evalVCSBGroupTop1(nil, &in)
+		got, _, err := evalVCSDGroupTop1(nil, &in)
 		if err != nil {
-			t.Fatalf("%s evalVCSBGroupTop1: %v", m.name, err)
+			t.Fatalf("%s evalVCSDGroupTop1: %v", m.name, err)
 		}
-		want := evalVCSBGroupTop1GoFallback(nil, &in)
+		want := evalVCSDGroupTop1GoFallback(nil, &in)
 		sortTop1Rows(got)
 		sortTop1Rows(want)
 		if !slices.Equal(got, want) {
@@ -840,16 +840,16 @@ func TestVCSBGroupTop1ArgMaxArgMinParityAndZeroAlloc(t *testing.T) {
 		return
 	}
 	// Warm 0 allocs/op check for both dense and hash AggArgMaxI64 / AggArgMinI64.
-	dst := make([]vcsbGroupTop1Row, 0, 2048)
+	dst := make([]vcsdGroupTop1Row, 0, 2048)
 	for _, m := range []struct {
 		name  string
 		keys  []int64
 		dense int
 	}{
-		{"dense", denseKeys, vcsbDenseGroupCap},
+		{"dense", denseKeys, vcsdDenseGroupCap},
 		{"hash", sparseKeys, -1},
 	} {
-		in := vcsbGroupTop1Input{
+		in := vcsdGroupTop1Input{
 			groupKeys:  m.keys,
 			scores:     scores,
 			scoreNulls: nulls,
@@ -857,11 +857,11 @@ func TestVCSBGroupTop1ArgMaxArgMinParityAndZeroAlloc(t *testing.T) {
 			denseCap:   m.dense,
 			filterNode: -1,
 		}
-		dst, _, _ = evalVCSBGroupTop1(dst[:0], &in)
+		dst, _, _ = evalVCSDGroupTop1(dst[:0], &in)
 		if allocs := testing.AllocsPerRun(50, func() {
-			dst, _, _ = evalVCSBGroupTop1(dst[:0], &in)
+			dst, _, _ = evalVCSDGroupTop1(dst[:0], &in)
 		}); allocs != 0 {
-			t.Fatalf("warm %s evalVCSBGroupTop1 allocs=%.2f, want 0", m.name, allocs)
+			t.Fatalf("warm %s evalVCSDGroupTop1 allocs=%.2f, want 0", m.name, allocs)
 		}
 	}
 }
@@ -1052,17 +1052,17 @@ func BenchmarkWave16GroupTop1(b *testing.B) {
 		hashKeys[i] = int64((i%4096)*1000 - 2_000_000)
 		scores[i] = int64((i * 37) % 10000)
 	}
-	dst := make([]vcsbGroupTop1Row, 0, 4096)
+	dst := make([]vcsdGroupTop1Row, 0, 4096)
 
 	for _, tc := range []struct {
 		name  string
 		keys  []int64
 		dense int
 	}{
-		{"Dense256", denseKeys, vcsbDenseGroupCap},
+		{"Dense256", denseKeys, vcsdDenseGroupCap},
 		{"Hash4096", hashKeys, -1},
 	} {
-		in := vcsbGroupTop1Input{
+		in := vcsdGroupTop1Input{
 			groupKeys:  tc.keys,
 			scores:     scores,
 			desc:       true,
@@ -1072,13 +1072,13 @@ func BenchmarkWave16GroupTop1(b *testing.B) {
 		b.Run(tc.name+"/GoFallback", func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				dst = evalVCSBGroupTop1GoFallback(dst[:0], &in)
+				dst = evalVCSDGroupTop1GoFallback(dst[:0], &in)
 			}
 		})
 		b.Run(tc.name+"/NativeArgMaxI64", func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				dst, _, _ = evalVCSBGroupTop1(dst[:0], &in)
+				dst, _, _ = evalVCSDGroupTop1(dst[:0], &in)
 			}
 		})
 	}

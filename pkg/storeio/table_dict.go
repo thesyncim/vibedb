@@ -216,17 +216,6 @@ func (c *TableDictFSSTColumn) ensureInner(dict *TableDict) error {
 	return nil
 }
 
-func (c *TableDictFSSTColumn) decodedLen(row int) (int, bool) {
-	if c == nil || c.dec == nil || row < 0 || row >= c.rows {
-		return 0, false
-	}
-	s, e, err := c.idx.rowSpan(row, len(c.data))
-	if err != nil {
-		return 0, false
-	}
-	return c.dec.decodedLen(c.data[s:e]), true
-}
-
 func (c *TableDictFSSTColumn) DecodeRowInto(dst []byte, row int) ([]byte, error) {
 	if c == nil || c.dec == nil || row < 0 || row >= c.rows {
 		return dst, ErrTableDictCorrupt

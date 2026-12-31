@@ -80,7 +80,7 @@ type topKFastItem[T cmp.Ordered] struct {
 
 // columnarTopKCache caches an immutable colview.ColView, ZoneMapIndex,
 // reusable DynamicTopKScanner, and projected typed payload slices for a single
-// VCSB snapshot generation so repeated ORDER BY col LIMIT K queries run in
+// VCSD snapshot generation so repeated ORDER BY col LIMIT K queries run in
 // tens of microseconds with zero warm allocations.
 type columnarTopKCache struct {
 	router         *storeio.ResidentPrimaryRouter

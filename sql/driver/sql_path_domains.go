@@ -503,6 +503,9 @@ func CoerceParameters(args []any, types []sqlast.SQLType, now time.Time) error {
 			if v == nil || t == sqlast.SQLTypeBytea {
 				continue
 			}
+			if (t == sqlast.SQLTypeTimestamp || t == sqlast.SQLTypeTimestampTZ) && sqlast.IsCanonicalTimestamptzASCII(v) {
+				continue
+			}
 			text = string(v)
 		case *[]byte:
 			if v == nil || *v == nil || t == sqlast.SQLTypeBytea {

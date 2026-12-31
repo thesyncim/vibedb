@@ -442,7 +442,7 @@ func TestFileColumnarGroupMultiAggJITParity(t *testing.T) {
 		}
 		return rw
 	})
-	// 2. High-cardinality 1-col hash keys (> vcsbDenseGroupCap and > vcsbGroupInitHashCap, plus negatives).
+	// 2. High-cardinality 1-col hash keys (> vcsdDenseGroupCap and > vcsdGroupInitHashCap, plus negatives).
 	hashSnap, hashSchema := buildMultiAggSnapshot(t, 8_000, func(i int) multiAggTestRow {
 		rw := genMultiAggMixed(i)
 		rw.k1 = int64((i%2000)*3 - 2500)

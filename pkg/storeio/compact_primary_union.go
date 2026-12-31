@@ -44,14 +44,6 @@ func fromCPUnionView(u compactprimary.UnionView) compactPrimaryUnionView {
 	}
 }
 
-type unionKVView struct {
-	inner  compactprimary.UnionKVView
-	total  int
-	counts compactStreamView
-	keys   compactStreamView
-	vals   compactStreamView
-}
-
 func (v *CompactPrimaryStripeView) isUnionShape(shape int) bool {
 	if !v.hasUnion {
 		return false

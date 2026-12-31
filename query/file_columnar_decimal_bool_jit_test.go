@@ -680,7 +680,7 @@ func BenchmarkFileColumnarDecimalBoolJIT(b *testing.B) {
 			projCols := p.buildColumnarProjection(schema.Columns, &sc)
 
 			b.Run("JIT", func(b *testing.B) {
-				// Warm VCSB cache + compiled kernel.
+				// Warm VCSD cache + compiled kernel.
 				ok, err := runJIT(p, ex, &sc, projCols)
 				if err != nil || !ok {
 					b.Fatalf("JIT warm failed: ok=%v err=%v", ok, err)

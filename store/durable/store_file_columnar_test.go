@@ -333,14 +333,14 @@ func TestColumnarBitFlipFailClosed(t *testing.T) {
 	}
 	f.Close()
 
-	// Locate a "VCSB" page in the file and flip a bit in its payload.
+	// Locate a "VCLF" page in the file and flip a bit in its payload.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	idx := bytes.Index(raw, []byte("VCSB"))
+	idx := bytes.Index(raw, []byte("VCLF"))
 	if idx < 0 {
-		t.Fatal("could not locate VCSB magic on disk")
+		t.Fatal("could not locate VCLF magic on disk")
 	}
 	raw[idx+24] ^= 0x80
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
@@ -352,7 +352,7 @@ func TestColumnarBitFlipFailClosed(t *testing.T) {
 	report, err := Verify(fV)
 	fV.Close()
 	if err == nil && len(report.Findings) == 0 {
-		t.Fatal("expected Verify to report corruption on bit-flipped VCSB page")
+		t.Fatal("expected Verify to report corruption on bit-flipped VCLF page")
 	}
 
 	// Reopen & scan must fail closed on page admission.
@@ -369,7 +369,7 @@ func TestColumnarBitFlipFailClosed(t *testing.T) {
 	dst := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(dst)
 	if err := col2.ScanColumnarInto([]int{0}, dst, func(*columnbatch.Batch) error { return nil }); err == nil {
-		t.Fatal("expected ScanColumnarInto to fail closed on bit-flipped VCSB page")
+		t.Fatal("expected ScanColumnarInto to fail closed on bit-flipped VCLF page")
 	}
 }
 
@@ -384,7 +384,7 @@ func TestColumnarTailReclaim(t *testing.T) {
 	}
 
 	// Insert 40,000 rows so the file comfortably exceeds tailReclaimMinFileBytes (512 KiB)
-	// across many 64 KiB VCSB leaves.
+	// across many 64 KiB VCLF leaves.
 	for bIdx := range 20 {
 		keys, b := buildColumnarTestBatch(bIdx*2000, 2000)
 		if err := col.PutColumnarBatch(keys, b); err != nil {
@@ -412,7 +412,7 @@ func TestColumnarTailReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat after: %v", err)
 	}
-	t.Logf("VCSB tailReclaim: before=%d bytes, after=%d bytes (reclaimed=%d bytes)",
+	t.Logf("VCLF tailReclaim: before=%d bytes, after=%d bytes (reclaimed=%d bytes)",
 		infoBefore.Size(), infoAfter.Size(), infoBefore.Size()-infoAfter.Size())
 	if infoAfter.Size() >= infoBefore.Size() {
 		t.Fatalf("expected file size to shrink via inline tailReclaim: before=%d after=%d", infoBefore.Size(), infoAfter.Size())
@@ -486,31 +486,31 @@ func TestColumnarCoexistsWithVCS1FailClosed(t *testing.T) {
 	}
 }
 
-func BenchmarkDirectVCSBVsVCS1ProjectedScanSum(b *testing.B) {
+func BenchmarkDirectVCLFVsVCS1ProjectedScanSum(b *testing.B) {
 	const totalRows = 20000
 
-	// 1. Build VCSB columnar table on disk
-	dirVCSB := b.TempDir()
-	pathVCSB := filepath.Join(dirVCSB, "bench_vcsb.vdb")
-	fVCSB, err := os.OpenFile(pathVCSB, os.O_CREATE|os.O_RDWR, 0o600)
+	// 1. Build VCLF columnar table on disk
+	dirVCLF := b.TempDir()
+	pathVCLF := filepath.Join(dirVCLF, "bench_vclf.vdb")
+	fVCLF, err := os.OpenFile(pathVCLF, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		b.Fatal(err)
 	}
-	colVCSB, err := Create(fVCSB, Options{Durability: DurabilitySync})
+	colVCLF, err := Create(fVCLF, Options{Durability: DurabilitySync})
 	if err != nil {
-		fVCSB.Close()
+		fVCLF.Close()
 		b.Fatal(err)
 	}
 	for start := 0; start < totalRows; start += 4000 {
 		keys, batch := buildColumnarTestBatch(start, 4000)
-		if err := colVCSB.PutColumnarBatch(keys, batch); err != nil {
+		if err := colVCLF.PutColumnarBatch(keys, batch); err != nil {
 			columnbatch.PutBatch(batch)
 			b.Fatal(err)
 		}
 		columnbatch.PutBatch(batch)
 	}
-	infoVCSB, _ := fVCSB.Stat()
-	vcsbBytesPerRow := float64(infoVCSB.Size()) / float64(totalRows)
+	infoVCLF, _ := fVCLF.Stat()
+	vclfBytesPerRow := float64(infoVCLF.Size()) / float64(totalRows)
 
 	// 2. Build VCS1 document table on disk with identical data
 	dirVCS1 := b.TempDir()
@@ -542,25 +542,25 @@ func BenchmarkDirectVCSBVsVCS1ProjectedScanSum(b *testing.B) {
 	vcs1BytesPerRow := float64(infoVCS1.Size()) / float64(totalRows)
 
 	b.Cleanup(func() {
-		_ = colVCSB.Close()
-		_ = fVCSB.Close()
+		_ = colVCLF.Close()
+		_ = fVCLF.Close()
 		_ = colVCS1.Close()
 		_ = fVCS1.Close()
 	})
 
-	b.Run("DirectVCSB_ProjectedScan_SIMDSum", func(b *testing.B) {
+	b.Run("DirectVCLF_ProjectedScan_SIMDSum", func(b *testing.B) {
 		dst := columnbatch.GetBatch()
 		defer columnbatch.PutBatch(dst)
 		proj := []int{1} // amount column only
 		// Warm up batch buffers & page cache
-		_ = colVCSB.ScanColumnarInto(proj, dst, func(batch *columnbatch.Batch) error { return nil })
+		_ = colVCLF.ScanColumnarInto(proj, dst, func(batch *columnbatch.Batch) error { return nil })
 
 		b.ReportAllocs()
 		b.ResetTimer()
 		var sink int64
 		for range b.N {
 			var sum int64
-			err := colVCSB.ScanColumnarInto(proj, dst, func(batch *columnbatch.Batch) error {
+			err := colVCLF.ScanColumnarInto(proj, dst, func(batch *columnbatch.Batch) error {
 				s, _, _ := columnbatch.SumInt64(&batch.Cols[0], nil)
 				sum += s
 				return nil
@@ -571,7 +571,7 @@ func BenchmarkDirectVCSBVsVCS1ProjectedScanSum(b *testing.B) {
 			sink = sum
 		}
 		_ = sink
-		b.ReportMetric(vcsbBytesPerRow, "disk_B/row")
+		b.ReportMetric(vclfBytesPerRow, "disk_B/row")
 	})
 
 	b.Run("VCS1_DocumentScan_JSONDecodeSum", func(b *testing.B) {

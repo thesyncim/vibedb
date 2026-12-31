@@ -36,7 +36,7 @@ func (s *columnarRowSource) appendRowTo(dst *columnbatch.Batch, flatRow int) err
 }
 
 // PutColumnarBatch upserts a batch of keyed typed rows directly into on-disk
-// "VCSB" columnar primary leaves — zero JSON serialization, zero vibejson
+// "VCLF" columnar primary leaves — zero JSON serialization, zero vibejson
 // parsing. keys must have len(keys) == batch.Rows. Duplicate keys within a
 // batch resolve last-write-wins. Existing keys are updated via COW; new keys
 // are merged in sorted order and split across 4/8/12/16/24/32/48/64 KiB leaves.
@@ -141,7 +141,7 @@ func (c *Table) forEachColumnarTabletChunkLocked(
 }
 
 // PutColumnarBatches upserts multiple typed column batches in bulk directly
-// into on-disk "VCSB" columnar primary leaves, packing multiple full 64 KiB
+// into on-disk "VCLF" columnar primary leaves, packing multiple full 64 KiB
 // leaves per atomic COW structural transaction and avoiding rewrites of
 // already-full tail leaves on sorted appends.
 func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) error {
@@ -544,7 +544,7 @@ func (c *Table) putColumnarTabletLocked(
 			retiredLeaves = append(retiredLeaves, leaf.ref)
 		}
 		// Stream-merge existing (or empty on tail-append) rows with incoming rows
-		// in sorted order and encode into 1 or more <= 64 KiB "VCSB" leaves.
+		// in sorted order and encode into 1 or more <= 64 KiB "VCLF" leaves.
 		encoded, inserted, encErr := mergeAndEncodeColumnarLeaf(
 			oldKeys, oldBatch,
 			inKeys[r.start:r.end], inOrder.from(r.start), inSrc,

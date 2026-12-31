@@ -686,8 +686,8 @@ func (w *wideColumnarCopyWriter) ensurePartitionTableLocked(pb *widePartitionBuf
 	return tbl, nil
 }
 
-func (w *wideColumnarCopyWriter) preflightWideDupLocked(tbl *table, pb *widePartitionBuf, waitDisk bool) error {
-	if tbl != nil && tbl.collection != nil && (pb.hadExisting || pb.flushedToDisk) && waitDisk {
+func (w *wideColumnarCopyWriter) preflightWideDupLocked(tbl *table, pb *widePartitionBuf) error {
+	if tbl != nil && tbl.collection != nil && pb.hadExisting {
 		if err := w.checkExistingPKDup(tbl, pb); err != nil {
 			return err
 		}
@@ -706,32 +706,30 @@ func (w *wideColumnarCopyWriter) preflightWideDupLocked(tbl *table, pb *widePart
 }
 
 func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitionBuf) error {
-	// Non-empty existing partitions, tables needing legacy re-seal, or
+	// Non-empty existing partitions, tables needing resealing, or
 	// out-of-order PK batches on unclustered tables (which must preserve
-	// canonical PK ordering for point lookups) use flushPartitionLocked.
+	// canonical PK ordering for point lookups) use stagePartitionLocked.
 	if pb.hadExisting || pb.needsSeal || (len(w.clusterByCols) == 0 && !pb.strictlyAsc) {
-		return w.flushPartitionLocked(pb, false)
+		return w.stagePartitionLocked(pb)
 	}
 	tbl, err := w.ensurePartitionTableLocked(pb)
 	if err != nil {
 		return err
 	}
-	if err := w.preflightWideDupLocked(tbl, pb, pb.flushedToDisk); err != nil {
+	if err := w.preflightWideDupLocked(tbl, pb); err != nil {
 		return err
 	}
-	// Drain any already-completed blocks to track pendingBytes accurately.
-	if err := w.drainPartitionReadyLocked(pb); err != nil {
-		return err
-	}
-	// Capture conflict keys in exact dispatch order before swapping pb's keyArena,
-	// then swap populated WideBatch + keyArena into a pooled job so CSV parsing continues concurrently.
+	// Capture conflict keys in dispatch order before handing the batch to a worker.
 	if err := w.enqueuePartitionBatchLocked(tbl, pb, pb.strictlyAsc); err != nil {
 		return err
 	}
 
-	// Stage encoded blocks in memory until flushAllLocked so validation errors
-	// or ROLLBACK never leave partial writes visible in tbl.collection.
-	if pb.pendingBytes >= widePendingFlushBytes {
+	// Workers update the byte count under resMu. Wait without publishing
+	// any blocks, so a later validation failure or rollback can drop them.
+	w.resMu.Lock()
+	drain := pb.pendingBytes >= widePrepThrottleBytes
+	w.resMu.Unlock()
+	if drain {
 		if err := w.waitPartitionPrep(pb); err != nil {
 			return err
 		}
@@ -750,24 +748,14 @@ func (w *wideColumnarCopyWriter) enqueuePartitionBatchLocked(tbl *table, pb *wid
 	if !tbl.conflicts.recordWriteIfNoActive() {
 		pb.appendPendingConflictSpans()
 	}
-	var savedPrev []byte
-	if keepPrev {
-		savedPrev = append(savedPrev, pb.prevKey...)
-	}
 	job := w.borrowJob(pb)
 	pb.flushCount++
-	pb.resetBatch()
 	if keepPrev {
-		pb.prevKey = append(pb.prevKey[:0], savedPrev...)
+		pb.resetBatchKeepPrev()
+	} else {
+		pb.resetBatch()
 	}
 	return w.enqueuePrep(job)
-}
-
-func putOrAppendWideBlocks(tbl *table, appendMode bool, blocks []durable.PreparedWideBlock) error {
-	if appendMode {
-		return tbl.collection.AppendColumnarWideBlocks(blocks)
-	}
-	return tbl.collection.PutColumnarWideBlocks(blocks)
 }
 
 func recordCommittedPartitionLocked(tbl *table, pb *widePartitionBuf) {
@@ -775,26 +763,5 @@ func recordCommittedPartitionLocked(tbl *table, pb *widePartitionBuf) {
 		tbl.conflicts.recordBinary(pb)
 	}
 	pb.resetPendingConflictKeys()
-	pb.pendingBlocks = nil
-	pb.pendingBytes = 0
-	pb.flushedToDisk = true
-}
-
-func (w *wideColumnarCopyWriter) commitPartitionPendingLocked(pb *widePartitionBuf) error {
-	if len(pb.pendingBlocks) == 0 {
-		return nil
-	}
-	tbl, err := w.ensurePartitionTableLocked(pb)
-	if err != nil {
-		return err
-	}
-	if !pb.hadExisting && !pb.flushedToDisk && tbl.collection != nil && !tbl.collection.IsEmpty() {
-		pb.hadExisting = true
-		return ErrTransactionConflict
-	}
-	if err := putOrAppendWideBlocks(tbl, pb.flushedToDisk, pb.pendingBlocks); err != nil {
-		return err
-	}
-	recordCommittedPartitionLocked(tbl, pb)
-	return nil
+	pb.releaseBlocks()
 }

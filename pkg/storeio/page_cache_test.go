@@ -91,8 +91,8 @@ func TestPageCacheAdapterRoundTripAndErrorMapping(t *testing.T) {
 	}
 }
 
-func assertPointerFree(t *testing.T, typ reflect.Type) {
-	t.Helper()
+func TestPageCacheReferencePointerFree(t *testing.T) {
+	typ := reflect.TypeFor[PageRef]()
 	var visit func(reflect.Type) bool
 	visit = func(typ reflect.Type) bool {
 		switch typ.Kind() {
@@ -169,4 +169,75 @@ func newPageCacheTestPage(
 		t.Fatal(err)
 	}
 	return page
+}
+
+func pageCacheBatchFixture(t testing.TB) (*PageCache, []PageRef) {
+	t.Helper()
+	file, storeID, refs := newPageCacheFixture(t, 64)
+	cache, err := NewPageCache(file, PageCacheOptions{
+		PageSize:      pageCacheTestPageSize,
+		ResidentBytes: int64(len(refs)) * pageCacheTestPageSize,
+		StoreID:       storeID, PrefetchQueue: len(refs), ReadConcurrency: 1,
+		Backend: BackendPortable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := cache.CloseDiscard(); err != nil {
+			t.Error(err)
+		}
+	})
+	return cache, refs
+}
+
+func BenchmarkPageCacheRefBatch(b *testing.B) {
+	b.Run("Prefetch", func(b *testing.B) {
+		c, refs := pageCacheBatchFixture(b)
+		for _, ref := range refs {
+			l, err := c.Acquire(ref)
+			if err != nil {
+				b.Fatal(err)
+			}
+			l.Release()
+		}
+		if _, err := c.Prefetch(refs); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := c.Prefetch(refs); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("MarkUnreachable", func(b *testing.B) {
+		c, refs := pageCacheBatchFixture(b)
+		b.ReportAllocs()
+		for b.Loop() {
+			c.MarkUnreachable(refs)
+		}
+	})
+}
+
+func TestPageCacheBatchZeroAlloc(t *testing.T) {
+	c, refs := pageCacheBatchFixture(t)
+	last := len(refs) - 1
+	refs[last] = refs[last-1]
+	if n := testing.AllocsPerRun(100, func() {
+		if queued, err := c.Prefetch(refs); queued != 0 || !errors.Is(err, ErrPageCacheReference) {
+			t.Fatalf("out-of-order batch queued=%d err=%v", queued, err)
+		}
+		c.MarkUnreachable(refs)
+	}); n != 0 {
+		t.Fatalf("invalid prefetch and unreachable batch: %.2f allocations", n)
+	}
+	if s := c.Stats(); s.PrefetchQueued != 0 || s.PrefetchDropped != 0 {
+		t.Fatalf("prefetch changed queue before rejecting batch: %+v", s)
+	}
+	if n, err := c.Prefetch(refs[:last]); n != last || err != nil {
+		t.Fatalf("ordered batch queued=%d err=%v", n, err)
+	}
+	// The asynchronous worker must have independent copies of every key.
+	clear(refs)
 }

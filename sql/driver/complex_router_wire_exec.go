@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // complexRouterRows implements sqldriver.Rows with zero per-query allocations
@@ -35,7 +36,10 @@ func (r *complexRouterRows) Close() error {
 	r.closed = true
 	r.idx = nil
 	r.sjRes = nil
-	r.ranks = r.ranks[:0]
+	// Headers borrow the plan. Keep only a bounded, scalar result buffer
+	// after returning the row slot to the database.
+	r.headers = nil
+	r.ranks = memlife.ReuseCap(r.ranks, 16<<10)
 	if r.cache != nil {
 		r.cache.rowSlot.Store(r)
 	}

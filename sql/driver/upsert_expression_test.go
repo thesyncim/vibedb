@@ -84,8 +84,8 @@ func TestUpsertExpressionsExactWideNumberArithmetic(t *testing.T) {
 	if _, err := db.Exec(`
 		CREATE TABLE upsert_expression_exact (
 			id STRING PRIMARY KEY,
-			n NUMBER NOT NULL,
-			delta NUMBER NOT NULL
+			n NUMERIC NOT NULL,
+			delta NUMERIC NOT NULL
 		)`); err != nil {
 		t.Fatal(err)
 	}

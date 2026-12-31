@@ -351,6 +351,11 @@ func (j *statementRelationJoin) joinArgument(arg any) (scalar, bool, error) {
 			return scalar{}, false, nil
 		}
 		return scalar{kind: kindString, sval: *value}, true, nil
+	case *[]byte:
+		if value == nil {
+			return scalar{}, false, nil
+		}
+		return scalar{kind: kindString, sval: byteview.String(*value)}, true, nil
 	case []byte:
 		return scalar{kind: kindString, sval: byteview.String(value)}, true, nil
 	case vibejson.RawValue:

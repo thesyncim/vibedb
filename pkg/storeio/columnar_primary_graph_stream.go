@@ -7,7 +7,7 @@ import (
 )
 
 // ColumnarPrimaryGraphStreamBuilder stages an ordered sequence of pre-encoded
-// "VCSB" columnar primary leaves into a PrimaryGraphBuildSink (used by online
+// "VCLF" columnar primary leaves into a PrimaryGraphBuildSink (used by online
 // compaction) without decoding or re-encoding column vectors.
 type ColumnarPrimaryGraphStreamBuilder struct {
 	sink              PrimaryGraphBuildSink
@@ -27,7 +27,7 @@ type ColumnarPrimaryGraphStreamBuilder struct {
 }
 
 // NewColumnarPrimaryGraphStreamBuilder creates a streaming primary-graph builder
-// for "VCSB" columnar leaves writing into sink.
+// for "VCLF" columnar leaves writing into sink.
 func NewColumnarPrimaryGraphStreamBuilder(sink PrimaryGraphBuildSink) (*ColumnarPrimaryGraphStreamBuilder, error) {
 	catalog, err := NewPrimaryGraphCatalogFolder(sink)
 	if err != nil {
@@ -43,7 +43,7 @@ func NewColumnarPrimaryGraphStreamBuilder(sink PrimaryGraphBuildSink) (*Columnar
 	}, nil
 }
 
-// StageRawLeaf copies a validated "VCSB" primary leaf page into the target
+// StageRawLeaf copies a validated "VCLF" primary leaf page into the target
 // build sink, re-stamping its LogicalID and Generation and resealing CRC32C.
 // Leaves must be staged in strictly ascending primary-key order with rows > 0.
 func (b *ColumnarPrimaryGraphStreamBuilder) StageRawLeaf(

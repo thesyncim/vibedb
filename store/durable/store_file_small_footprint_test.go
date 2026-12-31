@@ -256,9 +256,9 @@ func TestSmallStoreFootprintVCS1SmallAndGrowth(t *testing.T) {
 	}
 }
 
-func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
+func TestSmallStoreFootprintVCLFSmallAndGrowth(t *testing.T) {
 	const maxSmallBytes = 32 << 10
-	path := filepath.Join(t.TempDir(), "vcsb-small.vdb")
+	path := filepath.Join(t.TempDir(), "vclf-small.vdb")
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -280,15 +280,15 @@ func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
 	columnbatch.PutBatch(batch)
 
 	if got := col.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryLeaf {
-		t.Fatalf("60-row VCSB PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
+		t.Fatalf("60-row VCLF PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
 	}
 	info, err := f.Stat()
 	if err != nil {
 		t.Fatalf("Stat: %v", err)
 	}
-	t.Logf("60-row VCSB before CompactOnline: %d bytes (%.1f KiB)", info.Size(), float64(info.Size())/1024)
+	t.Logf("60-row VCLF before CompactOnline: %d bytes (%.1f KiB)", info.Size(), float64(info.Size())/1024)
 	if info.Size() > maxSmallBytes {
-		t.Fatalf("60-row VCSB = %d bytes, want <= %d bytes", info.Size(), maxSmallBytes)
+		t.Fatalf("60-row VCLF = %d bytes, want <= %d bytes", info.Size(), maxSmallBytes)
 	}
 
 	// Delete 10 rows and confirm direct leaf stays compact.
@@ -297,15 +297,15 @@ func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
 		t.Fatalf("DeleteColumnarKeys = (%d, %v), want (10, nil)", deleted, err)
 	}
 	if got := col.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryLeaf {
-		t.Fatalf("50-row VCSB after delete PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
+		t.Fatalf("50-row VCLF after delete PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
 	}
 
 	// CompactOnline preserves compact direct-leaf footprint.
 	if _, err := col.CompactOnline(); err != nil {
-		t.Fatalf("CompactOnline (small VCSB): %v", err)
+		t.Fatalf("CompactOnline (small VCLF): %v", err)
 	}
 	if got := col.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryLeaf {
-		t.Fatalf("50-row VCSB after CompactOnline PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
+		t.Fatalf("50-row VCLF after CompactOnline PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
 	}
 
 	if err := col.Close(); err != nil {
@@ -315,13 +315,13 @@ func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat after compact: %v", err)
 	}
-	t.Logf("50-row VCSB after CompactOnline: %d bytes (%.1f KiB)", infoCompact.Size(), float64(infoCompact.Size())/1024)
+	t.Logf("50-row VCLF after CompactOnline: %d bytes (%.1f KiB)", infoCompact.Size(), float64(infoCompact.Size())/1024)
 
-	// Verify + Salvage on direct-leaf VCSB store.
+	// Verify + Salvage on direct-leaf VCLF store.
 	if report, err := Verify(f); err != nil || !report.OK() {
-		t.Fatalf("Verify small VCSB: err=%v findings=%+v", err, report.Findings)
+		t.Fatalf("Verify small VCLF: err=%v findings=%+v", err, report.Findings)
 	}
-	salvagePath := filepath.Join(t.TempDir(), "vcsb-salvaged.vdb")
+	salvagePath := filepath.Join(t.TempDir(), "vclf-salvaged.vdb")
 	sf, err := os.OpenFile(salvagePath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -329,11 +329,11 @@ func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
 	srep, err := Salvage(f, sf, opts)
 	if err != nil {
 		sf.Close()
-		t.Fatalf("Salvage small VCSB: %v", err)
+		t.Fatalf("Salvage small VCLF: %v", err)
 	}
 	if srep.Documents != smallRows-10 {
 		sf.Close()
-		t.Fatalf("Salvage small VCSB recovered %d, want %d", srep.Documents, smallRows-10)
+		t.Fatalf("Salvage small VCLF recovered %d, want %d", srep.Documents, smallRows-10)
 	}
 	sf.Close()
 	f.Close()
@@ -346,13 +346,13 @@ func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
 	defer f2.Close()
 	col2, err := Open(f2, opts)
 	if err != nil {
-		t.Fatalf("Open small VCSB: %v", err)
+		t.Fatalf("Open small VCLF: %v", err)
 	}
 	dst := columnbatch.GetBatch()
 	found, err := col2.GetColumnarInto(keys[25], nil, dst)
 	columnbatch.PutBatch(dst)
 	if err != nil || !found {
-		t.Fatalf("GetColumnarInto small VCSB = (%v, %v), want (true, nil)", found, err)
+		t.Fatalf("GetColumnarInto small VCLF = (%v, %v), want (true, nil)", found, err)
 	}
 
 	// Grow past DirectPrimaryLeafMaxBytes into PagePrimaryCatalog.
@@ -363,21 +363,21 @@ func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
 	}
 	columnbatch.PutBatch(growBatch)
 	if got := col2.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryCatalog {
-		t.Fatalf("grown VCSB PrimaryRoot.Kind = %v, want PagePrimaryCatalog", got)
+		t.Fatalf("grown VCLF PrimaryRoot.Kind = %v, want PagePrimaryCatalog", got)
 	}
 	if _, err := col2.CompactOnline(); err != nil {
-		t.Fatalf("CompactOnline (grown VCSB): %v", err)
+		t.Fatalf("CompactOnline (grown VCLF): %v", err)
 	}
 	if err := col2.Close(); err != nil {
-		t.Fatalf("Close grown VCSB: %v", err)
+		t.Fatalf("Close grown VCLF: %v", err)
 	}
 
 	if report, err := Verify(f2); err != nil || !report.OK() {
-		t.Fatalf("Verify grown VCSB: err=%v findings=%+v", err, report.Findings)
+		t.Fatalf("Verify grown VCLF: err=%v findings=%+v", err, report.Findings)
 	}
 	col3, err := Open(f2, opts)
 	if err != nil {
-		t.Fatalf("Open grown VCSB: %v", err)
+		t.Fatalf("Open grown VCLF: %v", err)
 	}
 	defer col3.Close()
 	scanned := 0
@@ -387,11 +387,11 @@ func TestSmallStoreFootprintVCSBSmallAndGrowth(t *testing.T) {
 		scanned += b.Rows
 		return nil
 	}); err != nil {
-		t.Fatalf("ScanColumnarInto grown VCSB: %v", err)
+		t.Fatalf("ScanColumnarInto grown VCLF: %v", err)
 	}
 	wantRows := (smallRows - 10) + 2500
 	if scanned != wantRows {
-		t.Fatalf("ScanColumnar grown VCSB rows = %d, want %d", scanned, wantRows)
+		t.Fatalf("ScanColumnar grown VCLF rows = %d, want %d", scanned, wantRows)
 	}
 }
 
@@ -559,8 +559,8 @@ func TestSmallStoreFootprintEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("vcsb_delete_all_to_empty_and_regrow", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "vcsb-empty-cycle.vdb")
+	t.Run("vclf_delete_all_to_empty_and_regrow", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "vclf-empty-cycle.vdb")
 		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -582,17 +582,17 @@ func TestSmallStoreFootprintEdgeCases(t *testing.T) {
 			t.Fatalf("DeleteColumnarKeys all = (%d, %v), want (60, nil)", deleted, err)
 		}
 		if got := col.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryLeaf {
-			t.Fatalf("emptied VCSB PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
+			t.Fatalf("emptied VCLF PrimaryRoot.Kind = %v, want PagePrimaryLeaf", got)
 		}
 		if err := col.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
 		if report, err := Verify(f); err != nil || !report.OK() {
-			t.Fatalf("Verify emptied VCSB: err=%v findings=%+v", err, report.Findings)
+			t.Fatalf("Verify emptied VCLF: err=%v findings=%+v", err, report.Findings)
 		}
 		col2, err := Open(f, opts)
 		if err != nil {
-			t.Fatalf("Open emptied VCSB: %v", err)
+			t.Fatalf("Open emptied VCLF: %v", err)
 		}
 		defer col2.Close()
 		bigKeys, bigBatch := buildColumnarTestBatch(0, 1500)
@@ -602,7 +602,7 @@ func TestSmallStoreFootprintEdgeCases(t *testing.T) {
 		}
 		columnbatch.PutBatch(bigBatch)
 		if got := col2.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryCatalog {
-			t.Fatalf("regrown VCSB PrimaryRoot.Kind = %v, want PagePrimaryCatalog", got)
+			t.Fatalf("regrown VCLF PrimaryRoot.Kind = %v, want PagePrimaryCatalog", got)
 		}
 	})
 }

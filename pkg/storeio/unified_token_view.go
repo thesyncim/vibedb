@@ -54,7 +54,3 @@ func readUint32(b []byte) uint32 {
 // between them form the row's structural template; the spans themselves are
 // encoded as typed, dictionary, or literal tokens.
 type UnifiedTokenSpan = primaryleaf.UnifiedTokenSpan
-
-// unifiedDictionaryCandidate is the unified leaf planner's transient
-// dictionary census record.
-type unifiedDictionaryCandidate = primaryleaf.DictionaryCandidate

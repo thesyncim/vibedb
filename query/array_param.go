@@ -62,6 +62,11 @@ func (c *compiler) parseArrayParamValuesForType(arg any, targetType sqlast.SQLTy
 		return c.parseArrayTextValues(byteview.Bytes(*v), targetType)
 	case string:
 		return c.parseArrayTextValues(byteview.Bytes(v), targetType)
+	case *[]byte:
+		if v == nil || *v == nil {
+			return nil, false, true, nil
+		}
+		return c.parseArrayTextValues(*v, targetType)
 	case []byte:
 		if v == nil {
 			return nil, false, true, nil
@@ -517,6 +522,11 @@ func appendGoValueJSON(dst []byte, v any) ([]byte, error) {
 			return append(dst, "null"...), nil
 		}
 		return appendJSONString(dst, *x), nil
+	case *[]byte:
+		if x == nil {
+			return append(dst, "null"...), nil
+		}
+		return appendJSONString(dst, byteview.String(*x)), nil
 	case []byte:
 		return appendJSONString(dst, byteview.String(x)), nil
 	default:

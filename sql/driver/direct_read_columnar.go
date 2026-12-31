@@ -23,7 +23,7 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-// directColumnarMaxCachedRows caps per-statement cached VCSB columns so huge
+// directColumnarMaxCachedRows caps per-statement cached VCLF columns so huge
 // analytical tables stay on the streaming executor.
 const (
 	directColumnarMaxCachedRows = 262144
@@ -544,7 +544,7 @@ func (c *directColumnarCol) boolVal(row int) bool {
 }
 
 // directColumnarCache holds immutable per-generation typed column copies for a
-// single prepared PK point/range SELECT over a USING columnar (VCSB) table.
+// single prepared PK point/range SELECT over a USING columnar (VCLF) table.
 // Keyed on Table.Generation(), which advances atomically on every write.
 type directColumnarCache struct {
 	loaded        bool

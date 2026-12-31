@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func assertColumnarTableVCSB(t *testing.T, db *Database, tableName string, wantRows int) {
+func assertColumnarTableVCLF(t *testing.T, db *Database, tableName string, wantRows int) {
 	t.Helper()
 	db.connector.db.mu.RLock()
 	tbl := db.connector.db.tables.get(tableName)
@@ -44,10 +44,10 @@ func assertColumnarTableVCSB(t *testing.T, db *Database, tableName string, wantR
 		t.Fatalf("ScanColumnarRawStripesInto(%s): %v", tableName, err)
 	}
 	if wantRows > 0 && blocks == 0 {
-		t.Fatalf("table %q has 0 VCSB blocks, want > 0 for %d rows", tableName, wantRows)
+		t.Fatalf("table %q has 0 VCLF blocks, want > 0 for %d rows", tableName, wantRows)
 	}
 	if totalRow != wantRows {
-		t.Fatalf("table %q VCSB rows=%d, want %d (blocks=%d)", tableName, totalRow, wantRows, blocks)
+		t.Fatalf("table %q VCLF rows=%d, want %d (blocks=%d)", tableName, totalRow, wantRows, blocks)
 	}
 
 	var batch columnbatch.Batch
@@ -63,7 +63,7 @@ func assertColumnarTableVCSB(t *testing.T, db *Database, tableName string, wantR
 	}
 }
 
-func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
+func TestMultiColumnarExplicitTxCommitPreservesVCLF(t *testing.T) {
 	dsn := filepath.Join(t.TempDir(), "multi_col_tx.vdb")
 	db, err := Open(dsn)
 	if err != nil {
@@ -88,8 +88,8 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 	if err := sess.Commit(ctx); err != nil {
 		t.Fatalf("Commit 1: %v", err)
 	}
-	assertColumnarTableVCSB(t, db, "a", 2)
-	assertColumnarTableVCSB(t, db, "b", 2)
+	assertColumnarTableVCLF(t, db, "a", 2)
+	assertColumnarTableVCLF(t, db, "b", 2)
 
 	// Second explicit BEGIN mixing INSERT, UPDATE, and DELETE across both columnar tables.
 	if err := sess.Begin(ctx, TxOptions{}); err != nil {
@@ -103,8 +103,8 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 	if err := sess.Commit(ctx); err != nil {
 		t.Fatalf("Commit 2: %v", err)
 	}
-	assertColumnarTableVCSB(t, db, "a", 2)
-	assertColumnarTableVCSB(t, db, "b", 2)
+	assertColumnarTableVCLF(t, db, "a", 2)
+	assertColumnarTableVCLF(t, db, "b", 2)
 
 	// Third explicit BEGIN: mid-statement constraint error on second table rolls back cleanly.
 	if err := sess.Begin(ctx, TxOptions{}); err != nil {
@@ -117,8 +117,8 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 	if err := sess.Rollback(ctx); err != nil {
 		t.Fatalf("Rollback 3: %v", err)
 	}
-	assertColumnarTableVCSB(t, db, "a", 2)
-	assertColumnarTableVCSB(t, db, "b", 2)
+	assertColumnarTableVCLF(t, db, "a", 2)
+	assertColumnarTableVCLF(t, db, "b", 2)
 
 	// Multi-partition columnar table explicit BEGIN across 3 child partitions.
 	execSQLMust(t, ctx, sess, `CREATE TABLE events (id BIGINT PRIMARY KEY, ts BIGINT NOT NULL, val TEXT NOT NULL) USING columnar PARTITION BY RANGE (ts)`)
@@ -133,23 +133,23 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 		t.Fatalf("Commit 4: %v", err)
 	}
 	for _, p := range []string{"events_p0", "events_p1", "events_p2"} {
-		assertColumnarTableVCSB(t, db, p, 1)
+		assertColumnarTableVCLF(t, db, p, 1)
 	}
 
 	// Autocommit multi-partition columnar INSERT routes atomically through ApplyTableWrites
-	// while preserving native VCSB layout; a duplicate PK on p2 rolls back p0 and p1.
+	// while preserving native VCLF layout; a duplicate PK on p2 rolls back p0 and p1.
 	execSQLMust(t, ctx, sess, `INSERT INTO events (id, ts, val) VALUES (10, 15, 'ac_p0'), (11, 115, 'ac_p1'), (12, 215, 'ac_p2')`)
 	for _, p := range []string{"events_p0", "events_p1", "events_p2"} {
-		assertColumnarTableVCSB(t, db, p, 2)
+		assertColumnarTableVCLF(t, db, p, 2)
 	}
 	if _, err := sess.Exec(ctx, `INSERT INTO events (id, ts, val) VALUES (20, 20, 'fail_p0'), (21, 120, 'fail_p1'), (12, 220, 'dup_p2')`); err == nil {
 		t.Fatal("expected duplicate PK error on events_p2")
 	}
 	for _, p := range []string{"events_p0", "events_p1", "events_p2"} {
-		assertColumnarTableVCSB(t, db, p, 2)
+		assertColumnarTableVCLF(t, db, p, 2)
 	}
 
-	// Mixed columnar + row explicit BEGIN commit preserves native VCSB on the columnar table.
+	// Mixed columnar + row explicit BEGIN commit preserves native VCLF on the columnar table.
 	execSQLMust(t, ctx, sess, `CREATE TABLE row_audit (id BIGINT PRIMARY KEY, note TEXT NOT NULL)`)
 	if err := sess.Begin(ctx, TxOptions{}); err != nil {
 		t.Fatalf("Begin mixed: %v", err)
@@ -159,9 +159,9 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 	if err := sess.Commit(ctx); err != nil {
 		t.Fatalf("Commit mixed: %v", err)
 	}
-	assertColumnarTableVCSB(t, db, "a", 3)
+	assertColumnarTableVCLF(t, db, "a", 3)
 
-	// Reopen and verify native VCSB layout persists.
+	// Reopen and verify native VCLF layout persists.
 	_ = sess.Close()
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -171,13 +171,13 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
-	assertColumnarTableVCSB(t, reopened, "a", 3)
-	assertColumnarTableVCSB(t, reopened, "b", 2)
+	assertColumnarTableVCLF(t, reopened, "a", 3)
+	assertColumnarTableVCLF(t, reopened, "b", 2)
 	for _, p := range []string{"events_p0", "events_p1", "events_p2"} {
-		assertColumnarTableVCSB(t, reopened, p, 2)
+		assertColumnarTableVCLF(t, reopened, p, 2)
 	}
 
-	// Also verify multi-columnar SEALed (wide VCSB) child partitions inside explicit BEGIN.
+	// Also verify multi-columnar SEALed (wide VCLF) child partitions inside explicit BEGIN.
 	rsess, err := reopened.NewSession(ctx)
 	if err != nil {
 		t.Fatalf("reopen NewSession: %v", err)
@@ -191,8 +191,8 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 	if err := rsess.Commit(ctx); err != nil {
 		t.Fatalf("Commit 5 after SEAL: %v", err)
 	}
-	assertColumnarTableVCSB(t, reopened, "events_p0", 3)
-	assertColumnarTableVCSB(t, reopened, "events_p1", 3)
+	assertColumnarTableVCLF(t, reopened, "events_p0", 3)
+	assertColumnarTableVCLF(t, reopened, "events_p1", 3)
 
 	// Verify larger multi-columnar tx (>100 rows per table) inside explicit BEGIN.
 	if err := rsess.Begin(ctx, TxOptions{}); err != nil {
@@ -205,6 +205,6 @@ func TestMultiColumnarExplicitTxCommitPreservesVCSB(t *testing.T) {
 	if err := rsess.Commit(ctx); err != nil {
 		t.Fatalf("Commit 6 large: %v", err)
 	}
-	assertColumnarTableVCSB(t, reopened, "a", 123)
-	assertColumnarTableVCSB(t, reopened, "b", 122)
+	assertColumnarTableVCLF(t, reopened, "a", 123)
+	assertColumnarTableVCLF(t, reopened, "b", 122)
 }

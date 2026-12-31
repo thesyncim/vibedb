@@ -91,3 +91,54 @@ func TestTypedExtremesAcrossWorkers(t *testing.T) {
 		t.Fatalf("MIN(boolean) bind error = %v", err)
 	}
 }
+
+// An integral spelling is common for stored floats. Grouping and compact
+// extrema must preserve the bound SQL type through cursor publication.
+func TestTypedFloatingExtremes(t *testing.T) {
+	seg := &store.Segment{ShapeTapes: true, Options: document.IndexOptions{HashKeys: true}}
+	for _, doc := range []string{`{"g":1,"f":0,"i":9007199254740993}`, `{"g":1,"f":10,"i":2}`, `{"g":2,"f":null,"i":null}`} {
+		if _, err := seg.Append([]byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const q = `SELECT MIN(f), MAX(f), MAX(i) FROM docs GROUP BY g ORDER BY g`
+	tree, err := sqlast.Parse(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlast.BindColumnTypes(tree, func(_, pointer string) sqlast.SQLType {
+		if pointer == "/f" {
+			return sqlast.SQLTypeFloat8
+		}
+		return sqlast.SQLTypeInt8
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := PrepareParsedStatement(q, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+	var exec Exec
+	defer exec.Release()
+	cur, err := stmt.RunInto(&exec, FromSegment(seg), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() {
+		t.Fatal("missing numeric group")
+	}
+	for i, want := range []float64{0, 10} {
+		cell := cur.Cell(i)
+		_, integer := cell.Int64()
+		if got, ok := cell.Float64(); !ok || integer || got != want {
+			t.Fatalf("extreme %d: %v, integer=%v", i, cell, integer)
+		}
+	}
+	if n, ok := cur.Cell(2).Int64(); !ok || n != 9007199254740993 {
+		t.Fatalf("lost BIGINT precision: %v", cur.Cell(2))
+	}
+	if !cur.Next() || !cur.Cell(0).IsNull() || !cur.Cell(1).IsNull() || !cur.Cell(2).IsNull() || cur.Next() {
+		t.Fatal("wrong NULL group")
+	}
+}

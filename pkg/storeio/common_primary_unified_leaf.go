@@ -9,22 +9,9 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-const (
-	// commonPrimaryUnifiedHeaderBytes frames the unified sections used by the
-	// leaf-planning byte estimator.
-	commonPrimaryUnifiedHeaderBytes = 16
-
-	// unifiedTokenDictLimit caps dictionary ids in the leaf-planning estimator.
-	unifiedTokenDictLimit = 128
-	// unifiedTokenShortMax bounds inline short literal lengths for scalar patch
-	// token-width classification.
-	unifiedTokenShortMax = 120
-)
-
 type (
 	unifiedPrimaryLeafRow   = primaryleaf.UnifiedLeafRow
 	unifiedPrimaryLeafShape = primaryleaf.UnifiedLeafShape
-	unifiedPrefixPlan       = primaryleaf.UnifiedPrefixPlan
 )
 
 // UnifiedPrimaryLeafBuilder holds the reusable scratch one bulk build (or,
@@ -437,7 +424,3 @@ type CommonPrimaryUnifiedScalarPatch = primaryleaf.CommonPrimaryUnifiedScalarPat
 func unifiedScalarPatchValueClass(value []byte) (cost int, scalar bool) {
 	return primaryleaf.ScalarPatchValueClass(value)
 }
-
-// unifiedPrimaryPatchValueDelta is one dictionary-eligible spelling whose
-// frequency a replacement changes.
-type unifiedPrimaryPatchValueDelta = primaryleaf.PrimaryPatchValueDelta

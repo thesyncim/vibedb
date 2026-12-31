@@ -65,7 +65,7 @@ partitions, `UPDATE` moves rows across partitions when the partition key
 changes, `ATTACH PARTITION` validates existing rows, global `LIMIT` applies
 across partitions, and multi-partition DML executes atomically (autocommit
 statements run inside an implicit transaction and in-transaction writes
-run under an internal savepoint, preserving native `VCSB` layout on
+run under an internal savepoint, preserving native `VCLF` layout on
 columnar children via the transaction log). `EXPIRE PARTITIONS` without
 `BEFORE` (and `NOW()`-relative cutoffs) is rejected on non-temporal keys,
 so always [give an explicit cutoff](reference/sql.md#range-partitioned-tables)

@@ -14,7 +14,6 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
-	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibeexpr/pginput"
@@ -25,14 +24,21 @@ import (
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
-// widePendingFlushBytes caps buffered pre-encoded wide blocks per partition
-// before flushing directly to disk via AppendColumnarWideBlocks so huge
-// streaming COPY loads stay bounded in RAM.
-const widePendingFlushBytes = 64 << 20
+// widePrepThrottleBytes throttles outstanding preparations. All prepared
+// blocks remain private to the transaction until validation at commit.
+const widePrepThrottleBytes = 64 << 20
 
 const maxWideCopyWorkers = 8
 
+// A worker either prepares one block or publishes all blocks of one partition.
+// Publication starts only after every preparation has returned its output.
+type wideCopyTask struct {
+	prepare *widePrepJob
+	commit  *widePartitionBuf
+}
+
 type widePrepJob struct {
+	prepared      durable.PreparedWideBlock
 	pb            *widePartitionBuf
 	blkIdx        int
 	wb            columnbatch.WideBatch
@@ -42,12 +48,6 @@ type widePrepJob struct {
 	blockBase     uint64
 	clusterByCols []int
 	skipTextCols  []int
-}
-
-type widePrepResult struct {
-	blkIdx   int
-	prepared durable.PreparedWideBlock
-	err      error
 }
 
 type widePartitionBuf struct {
@@ -63,22 +63,27 @@ type widePartitionBuf struct {
 	hadExisting          bool
 	flushCount           int
 	needsSeal            bool
-	pendingBlocks        []durable.PreparedWideBlock
-	pendingBytes         int
 	pendingBatches       []*columnbatch.Batch
 	pendingBatchKeys     [][]byte
 	rowsFlushed          uint64
-	flushedToDisk        bool
 	wideNeedDupChk       bool
-	wideBuilder          storeio.ColumnarWideLeafBuilder
 	pendingConflictArena []byte
-	pendingConflictSpans []wideKeySpan
+	pendingConflictSpans []wideConflictSpan
 
-	// Pipelined async PrepareColumnarWideBlock tracking (guarded by w.resMu).
-	nextBlkIdx int
-	inFlight   int
-	readyPrep  []widePrepResult
-	prepErr    error
+	// The dispatcher reserves pendingBlocks in physical key order. Workers
+	// return encoded blocks to their slots under resMu. Consumers wait for
+	// inFlight == 0 before reading slots or recycling their backing storage.
+	blockLease    *[]durable.PreparedWideBlock
+	pendingBlocks []durable.PreparedWideBlock
+	pendingBytes  int
+	inFlight      int
+	prepErr       error
+	commitErr     error
+}
+
+// Conflict keys can span many input batches and exceed 32-bit offsets.
+type wideConflictSpan struct {
+	start, end int
 }
 
 type wideKeySpan struct {
@@ -138,10 +143,10 @@ type wideColumnarCopyWriter struct {
 	discarded  bool
 	flushed    bool
 
-	// Bounded per-COPY worker pool for pipelined PrepareColumnarWideBlock.
+	// Bounded per-COPY worker pool for block preparation and publication.
 	// Strictly stopped and wg.Wait()'d in flushAllLocked and discard().
 	poolWorkers int
-	jobCh       chan *widePrepJob
+	jobCh       chan wideCopyTask
 	poolWG      sync.WaitGroup
 	poolStarted bool
 	poolClosed  bool

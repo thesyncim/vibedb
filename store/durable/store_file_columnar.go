@@ -13,12 +13,12 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-// ErrColumnarLeafMismatch reports an attempt to run a direct "VCSB" columnar
+// ErrColumnarLeafMismatch reports an attempt to run a direct "VCLF" columnar
 // operation against a table containing non-empty "VCS1" document leaves.
 var ErrColumnarLeafMismatch = errors.New("vibedb: table contains non-columnar primary leaves")
 
 // ErrColumnarSchemaMismatch reports an attempt to upsert rows whose column
-// count or column types disagree with existing "VCSB" leaves in the table.
+// count or column types disagree with existing "VCLF" leaves in the table.
 var ErrColumnarSchemaMismatch = errors.New("vibedb: columnar batch schema mismatch")
 
 // errColumnarChunkTooLarge signals PutColumnarBatch to halve its current
@@ -86,7 +86,7 @@ func checkColumnarLeafClass(
 }
 
 // admitColumnarPrimaryLeaf validates and admits a cached primary leaf payload
-// for columnar operations. Empty compact ("VCS1") and empty columnar ("VCSB")
+// for columnar operations. Empty compact ("VCS1") and empty columnar ("VCLF")
 // leaves both return empty == true with a nil error; non-empty compact leaves
 // fail closed with ErrColumnarLeafMismatch.
 func admitColumnarPrimaryLeaf(
@@ -121,7 +121,7 @@ func admitColumnarWideLeaf(
 	return wv, wv.Rows() == 0, nil
 }
 
-// ScanColumnarInto streams every non-empty "VCSB" columnar primary leaf in
+// ScanColumnarInto streams every non-empty "VCLF" columnar primary leaf in
 // sorted primary-key order, decoding ONLY the requested column indices
 // (cols == nil for all columns; non-nil empty []int{} for row-count-only)
 // directly into the reusable dst batch (0 allocs/op warm!), and invokes fn(dst)
@@ -161,7 +161,7 @@ func (c *Table) ScanColumnarInto(
 	return snap.ScanColumnarInto(cols, dst, fn)
 }
 
-// ScanColumnarInto streams every non-empty "VCSB" columnar primary leaf in
+// ScanColumnarInto streams every non-empty "VCLF" columnar primary leaf in
 // this Snapshot's pinned generation in sorted primary-key order, decoding ONLY
 // the requested column indices directly into dst and invoking fn(dst).
 func (s *Snapshot) ScanColumnarInto(
@@ -216,7 +216,7 @@ func (s *Snapshot) ScanColumnarKeysInto(
 	return s.collection.scanColumnarAtState(s.state, cols, dst, keys, fn)
 }
 
-// ScanColumnarParallel streams every non-empty "VCSB" columnar primary leaf in
+// ScanColumnarParallel streams every non-empty "VCLF" columnar primary leaf in
 // this Snapshot's pinned generation across up to workers concurrent goroutines,
 // decoding ONLY the requested column indices into per-worker pooled batches and
 // invoking fn(workerID, batch). Leaves are dynamically load-balanced in small
@@ -495,7 +495,7 @@ func (c *Table) scanColumnarAtState(
 	return err
 }
 
-// GetColumnarInto performs a point lookup for key in a "VCSB" columnar
+// GetColumnarInto performs a point lookup for key in a "VCLF" columnar
 // table using O(log N) routing + O(log N) zero-alloc restart-anchor
 // FindKey, then decodes ONLY the requested column indices (cols == nil for all
 // columns) for the matched row into dst (dst.Rows == 1 on hit).
@@ -647,8 +647,7 @@ func (c *Table) getColumnarAtState(
 	}
 	if view.HasStripeOverflow() || view.HasKeysOverflow() || view.Len() > columnbatch.MaxBatchRows {
 		hasStripeOv := view.HasStripeOverflow()
-		sHead := view.StripeOverflowHead()
-		sTotal := view.StripeTotalBytes()
+		external := stripeRef(&view)
 		hasKeysOv := view.HasKeysOverflow()
 		kHead := view.KeyOverflowHead()
 		kTotal := view.KeyBlockTotalBytes()
@@ -696,30 +695,7 @@ func (c *Table) getColumnarAtState(
 			return false, nil
 		}
 		if hasStripeOv {
-			handled, err := c.decodeRowProjectedFromOverflowStripe(state, sHead, sTotal, rows, rowIdx, cols, dst)
-			if err != nil {
-				return false, err
-			}
-			if handled {
-				return true, nil
-			}
-			stripeOv, err := c.readColumnarOverflowBuf(sHead, sTotal, state)
-			if err != nil {
-				return false, err
-			}
-			defer stripeOv.release()
-			if rows <= columnbatch.MaxBatchRows {
-				if err := columnbatch.DecodeRowProjectedInto(dst, stripeOv.data, rowIdx, cols); err != nil {
-					return false, err
-				}
-			} else {
-				sc := columnarWidePointScratch.Get()
-				defer columnarWidePointScratch.Put(sc)
-				if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripeOv.data, rowIdx, 1, cols, sc); err != nil {
-					return false, err
-				}
-			}
-			return true, nil
+			return c.readOverflowRow(state, external, rowIdx, cols, dst)
 		}
 		stripe := inlineStripe
 		if rows <= columnbatch.MaxBatchRows {
@@ -746,7 +722,7 @@ func (c *Table) getColumnarAtState(
 }
 
 // ContainsAnyColumnarKey reports whether any key in keys already exists in this
-// "VCSB" columnar table, returning the first matching key found.
+// "VCLF" columnar table, returning the first matching key found.
 // For sorted append-only batches where all keys exceed the table's current
 // maximum key, this completes in O(log N) by inspecting only the rightmost leaf.
 func (c *Table) ContainsAnyColumnarKey(keys [][]byte) ([]byte, bool, error) {
@@ -992,6 +968,10 @@ func (c *Table) containsAnyColumnarKeyAtState(
 				if ovErr != nil {
 					return nil, false, ovErr
 				}
+				if columnbatch.ValidateKeyBlock(ov.data, rows) != nil {
+					ov.release()
+					return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
+				}
 				keyOv = ov
 				keyOvReady = true
 				keyOvRows = rows
@@ -1008,7 +988,7 @@ func (c *Table) containsAnyColumnarKeyAtState(
 			if len(keyOvLast) > 0 && bytes.Compare(key, keyOvLast) > 0 {
 				continue
 			}
-			_, found, ok := storeio.FindKeyInKeyBlock(keyOv.data, keyOvRows, key)
+			_, found, ok := columnbatch.SeekKeyBlock(keyOv.data, keyOvRows, key)
 			if !ok {
 				return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
 			}

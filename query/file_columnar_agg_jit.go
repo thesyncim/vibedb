@@ -15,15 +15,15 @@ import (
 )
 
 var (
-	vcsbInstantOnce sync.Once
-	vcsbInstantJIT  *TieredExprExecutor
+	vcsdInstantOnce sync.Once
+	vcsdInstantJIT  *TieredExprExecutor
 )
 
-func getVCSBInstantJIT() *TieredExprExecutor {
-	vcsbInstantOnce.Do(func() {
-		vcsbInstantJIT = NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
+func getVCSDInstantJIT() *TieredExprExecutor {
+	vcsdInstantOnce.Do(func() {
+		vcsdInstantJIT = NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
 	})
-	return vcsbInstantJIT
+	return vcsdInstantJIT
 }
 
 var (
@@ -129,31 +129,31 @@ func strView16OpOf(w *compiledPredicate) (exprjit.StrView16Op, []byte, bool) {
 }
 
 var (
-	vcsbStrView16Mu    sync.Mutex
-	vcsbStrView16Cache [exprjit.StrOpIContains + 1][2]atomic.Pointer[exprjit.CompiledStrView16]
+	vcsdStrView16Mu    sync.Mutex
+	vcsdStrView16Cache [exprjit.StrOpIContains + 1][2]atomic.Pointer[exprjit.CompiledStrView16]
 )
 
-func getVCSBStrView16(op exprjit.StrView16Op, filterIndices bool) *exprjit.CompiledStrView16 {
-	if op <= exprjit.StrOpNone || int(op) >= len(vcsbStrView16Cache) {
+func getVCSDStrView16(op exprjit.StrView16Op, filterIndices bool) *exprjit.CompiledStrView16 {
+	if op <= exprjit.StrOpNone || int(op) >= len(vcsdStrView16Cache) {
 		return nil
 	}
 	si, sink := 0, exprjit.SinkCount
 	if filterIndices {
 		si, sink = 1, exprjit.SinkFilterIndices
 	}
-	if cp := vcsbStrView16Cache[op][si].Load(); cp != nil {
+	if cp := vcsdStrView16Cache[op][si].Load(); cp != nil {
 		return cp
 	}
-	vcsbStrView16Mu.Lock()
-	defer vcsbStrView16Mu.Unlock()
-	if cp := vcsbStrView16Cache[op][si].Load(); cp != nil {
+	vcsdStrView16Mu.Lock()
+	defer vcsdStrView16Mu.Unlock()
+	if cp := vcsdStrView16Cache[op][si].Load(); cp != nil {
 		return cp
 	}
 	cp, err := exprjit.CompileStrView16(exprjit.StrView16Query{Op: op, Sink: sink})
 	if err != nil {
 		return nil
 	}
-	vcsbStrView16Cache[op][si].Store(cp)
+	vcsdStrView16Cache[op][si].Store(cp)
 	return cp
 }
 
@@ -191,7 +191,7 @@ func (p *plan) matchColumnarAggSinks() (hasVal, hasMinMax, hasSumOrAvg, hasCount
 	return hasVal, hasMinMax, hasSumOrAvg, hasCountStar, valNumPath, true
 }
 
-func (p *plan) matchVCSBAggSinks() (hasVal, hasMinMax, hasCountStar bool, valNumPath int, ok bool) {
+func (p *plan) matchVCSDAggSinks() (hasVal, hasMinMax, hasCountStar bool, valNumPath int, ok bool) {
 	if p == nil || p.where == nil {
 		return false, false, false, -1, false
 	}
@@ -212,7 +212,7 @@ func columnarAggJITSink(valType columnbatch.ColType, hasMinMax bool) exprjit.Sin
 	}
 }
 
-func collectVCSBWhereSlots(w *compiledPredicate, valToBatch []int, slots []int, n *int) bool {
+func collectVCSDWhereSlots(w *compiledPredicate, valToBatch []int, slots []int, n *int) bool {
 	if w == nil || w.sem != semanticDefault {
 		return false
 	}
@@ -244,13 +244,13 @@ func collectVCSBWhereSlots(w *compiledPredicate, valToBatch []int, slots []int, 
 	case predCmpPath:
 		return add(w.col) && add(w.slot)
 	case predNot:
-		return len(w.kids) == 1 && collectVCSBWhereSlots(w.kids[0], valToBatch, slots, n)
+		return len(w.kids) == 1 && collectVCSDWhereSlots(w.kids[0], valToBatch, slots, n)
 	case predAnd, predOr:
 		if len(w.kids) == 0 {
 			return false
 		}
 		for _, k := range w.kids {
-			if !collectVCSBWhereSlots(k, valToBatch, slots, n) {
+			if !collectVCSDWhereSlots(k, valToBatch, slots, n) {
 				return false
 			}
 		}
@@ -266,7 +266,7 @@ type compressedColMeta struct {
 	alpFac  [4]uint8
 }
 
-var vcsbColNodeIdxInit = [exprjit.MaxCols]int32{
+var vcsdColNodeIdxInit = [exprjit.MaxCols]int32{
 	-1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1,
@@ -274,20 +274,20 @@ var vcsbColNodeIdxInit = [exprjit.MaxCols]int32{
 }
 
 const (
-	vcsbBytesUnbound uint8 = iota
-	vcsbBytesTS
-	vcsbBytesUUID
-	vcsbBytesDict
+	vcsdBytesUnbound uint8 = iota
+	vcsdBytesTS
+	vcsdBytesUUID
+	vcsdBytesDict
 )
 
-var vcsbInt8Neg1Init = [exprjit.MaxCols]int8{
+var vcsdInt8Neg1Init = [exprjit.MaxCols]int8{
 	-1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1,
 }
 
-type vcsbExprBuilder struct {
+type vcsdExprBuilder struct {
 	valToBatch    []int
 	slots         []int
 	types         []columnbatch.ColType
@@ -296,11 +296,11 @@ type vcsbExprBuilder struct {
 	strAllASCII   uint8
 	bytesMode     []uint8
 	uuidLoIdx     []int8
-	cachedCols    []*vcsbCachedCol
+	cachedCols    []*vcsdCachedCol
 	probeKeys     *[exprjit.MaxProbeTables][]int64
 	probeOcc      *[exprjit.MaxProbeTables][]uint64
 	bitsets       *[exprjit.MaxBitsets][]uint64
-	strProbes     *[exprjit.MaxStrProbeTables]vcsbStrProbeCache
+	strProbes     *[exprjit.MaxStrProbeTables]vcsdStrProbeCache
 	nodes         []exprjit.Node
 	colNodeIdx    [exprjit.MaxCols]int32
 	uuidLoNodeIdx [exprjit.MaxCols]int32
@@ -318,15 +318,15 @@ type vcsbExprBuilder struct {
 	usesStrView   bool
 }
 
-func (b *vcsbExprBuilder) setStrViewSlots(slots []int8) {
+func (b *vcsdExprBuilder) setStrViewSlots(slots []int8) {
 	b.strColSlot = slots
 }
 
-func (b *vcsbExprBuilder) setScales(scales []int8) {
+func (b *vcsdExprBuilder) setScales(scales []int8) {
 	b.scales = scales
 }
 
-func (b *vcsbExprBuilder) attachVCSBScratch(s *vcsbJITScratch, cols []*vcsbCachedCol) {
+func (b *vcsdExprBuilder) attachVCSDScratch(s *vcsdJITScratch, cols []*vcsdCachedCol) {
 	n := len(cols)
 	b.strColSlot = s.strColSlot[:n]
 	b.scales = s.scales[:n]
@@ -343,21 +343,21 @@ func (b *vcsbExprBuilder) attachVCSBScratch(s *vcsbJITScratch, cols []*vcsbCache
 	}
 }
 
-func (b *vcsbExprBuilder) effectiveNumCols() int {
+func (b *vcsdExprBuilder) effectiveNumCols() int {
 	if b.nColsUsed > b.nCols {
 		return b.nColsUsed
 	}
 	return b.nCols
 }
 
-func (b *vcsbExprBuilder) colScale(idx int) (int8, bool) {
+func (b *vcsdExprBuilder) colScale(idx int) (int8, bool) {
 	if b.scales == nil || idx < 0 || idx >= len(b.scales) {
 		return 0, false
 	}
 	return b.scales[idx], true
 }
 
-func isVCSBInt64Like(t columnbatch.ColType) bool {
+func isVCSDInt64Like(t columnbatch.ColType) bool {
 	return t == columnbatch.TypeInt64 || t == columnbatch.TypeDecimal || t == columnbatch.TypeBool
 }
 
@@ -480,7 +480,7 @@ func decimalLitToScaledI64(lit scalar, scale int8, op Op) (int64, exprjit.Op, bo
 	}
 }
 
-func (b *vcsbExprBuilder) push(n exprjit.Node) (int32, bool) {
+func (b *vcsdExprBuilder) push(n exprjit.Node) (int32, bool) {
 	limit := exprjit.MaxOps
 	if b.usesStrView {
 		// Composable OpStrView16Cmp reserves spill slots MaxOps-3..MaxOps-1.
@@ -493,10 +493,10 @@ func (b *vcsbExprBuilder) push(n exprjit.Node) (int32, bool) {
 	return int32(len(b.nodes) - 1), true
 }
 
-func (b *vcsbExprBuilder) isNullOp(vp int, negated bool) (int32, bool) {
+func (b *vcsdExprBuilder) isNullOp(vp int, negated bool) (int32, bool) {
 	if b.strColSlot != nil && vp >= 0 && vp < len(b.valToBatch) {
 		if idx := slices.Index(b.slots[:b.nCols], b.valToBatch[vp]); idx >= 0 && idx < len(b.strColSlot) && b.types[idx] == columnbatch.TypeBytes {
-			if b.bytesMode != nil && (b.bytesMode[idx] == vcsbBytesTS || b.bytesMode[idx] == vcsbBytesUUID) {
+			if b.bytesMode != nil && (b.bytesMode[idx] == vcsdBytesTS || b.bytesMode[idx] == vcsdBytesUUID) {
 				cn := b.colNodeIdx[idx]
 				if cn < 0 {
 					var okC bool
@@ -547,7 +547,7 @@ func (b *vcsbExprBuilder) isNullOp(vp int, negated bool) (int32, bool) {
 	return b.push(exprjit.Unary(op, cn))
 }
 
-func (b *vcsbExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, bool) {
+func (b *vcsdExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, bool) {
 	if b.comp == nil {
 		node := exprjit.ColRef(uint8(idx))
 		if t == columnbatch.TypeFloat64 {
@@ -581,7 +581,7 @@ func (b *vcsbExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, boo
 	return ni, true
 }
 
-func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
+func (b *vcsdExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
 	if vp < 0 || vp >= len(b.valToBatch) {
 		return -1, 0, false
 	}
@@ -590,7 +590,7 @@ func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
 		return -1, 0, false
 	}
 	t := b.types[idx]
-	if !isVCSBInt64Like(t) && t != columnbatch.TypeFloat64 {
+	if !isVCSDInt64Like(t) && t != columnbatch.TypeFloat64 {
 		return -1, 0, false
 	}
 	if b.colNodeIdx[idx] >= 0 {
@@ -604,7 +604,7 @@ func (b *vcsbExprBuilder) colRef(vp int) (int32, columnbatch.ColType, bool) {
 	return ni, t, true
 }
 
-func (b *vcsbExprBuilder) paramVal(isF64 bool, i64 int64, f64 float64) (int32, bool) {
+func (b *vcsdExprBuilder) paramVal(isF64 bool, i64 int64, f64 float64) (int32, bool) {
 	slot := max(b.nI64P, b.nF64P)
 	if slot >= exprjit.MaxParams {
 		return -1, false
@@ -622,7 +622,7 @@ func (b *vcsbExprBuilder) paramVal(isF64 bool, i64 int64, f64 float64) (int32, b
 	return b.push(exprjit.ParamI64(slot))
 }
 
-func (b *vcsbExprBuilder) paramLit(isF64 bool, lit scalar) (int32, bool) {
+func (b *vcsdExprBuilder) paramLit(isF64 bool, lit scalar) (int32, bool) {
 	if lit.kind != kindNumber {
 		return -1, false
 	}
@@ -639,7 +639,7 @@ func (b *vcsbExprBuilder) paramLit(isF64 bool, lit scalar) (int32, bool) {
 	return b.paramVal(false, lit.ival, 0)
 }
 
-func (b *vcsbExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
+func (b *vcsdExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 	// Fold FOR base into the literal when comparing against a pure FOR int64 column,
 	// eliminating the per-row vector ADD inside the WHERE loop.
 	if b.comp != nil && vp >= 0 && vp < len(b.valToBatch) && lit.kind == kindNumber && lit.isInt {
@@ -716,7 +716,7 @@ func (b *vcsbExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 	return b.push(exprjit.Binary(jOp, cn, pn))
 }
 
-func (b *vcsbExprBuilder) lowerStrViewCmp(vp int, op exprjit.StrView16Op, target []byte) (int32, bool) {
+func (b *vcsdExprBuilder) lowerStrViewCmp(vp int, op exprjit.StrView16Op, target []byte) (int32, bool) {
 	if b.strColSlot == nil || vp < 0 || vp >= len(b.valToBatch) {
 		return -1, false
 	}
@@ -731,7 +731,7 @@ func (b *vcsbExprBuilder) lowerStrViewCmp(vp int, op exprjit.StrView16Op, target
 	// Case-insensitive StringView16 ops fold ASCII bytes only; require both
 	// column and target to be pure ASCII to preserve Unicode ILIKE parity.
 	if isStrViewCaseInsensitive(op) && len(target) > 0 &&
-		(b.strAllASCII&(uint8(1)<<uint(strSlot)) == 0 || !vcsbBytesAllASCII(target)) {
+		(b.strAllASCII&(uint8(1)<<uint(strSlot)) == 0 || !vcsdBytesAllASCII(target)) {
 		return -1, false
 	}
 	// Reserve tail spill slots MaxOps-3..MaxOps-1 before emitting OpStrView16Cmp.
@@ -745,11 +745,11 @@ func (b *vcsbExprBuilder) lowerStrViewCmp(vp int, op exprjit.StrView16Op, target
 	return b.push(exprjit.StrView16Cmp(uint8(strSlot), op, tgtSlot))
 }
 
-func (b *vcsbExprBuilder) bindTSCol(idx int, litIsDate bool) (int32, bool) {
+func (b *vcsdExprBuilder) bindTSCol(idx int, litIsDate bool) (int32, bool) {
 	if b.cachedCols == nil || b.bytesMode == nil || idx < 0 || idx >= len(b.cachedCols) || b.types[idx] != columnbatch.TypeBytes {
 		return -1, false
 	}
-	if b.bytesMode[idx] != vcsbBytesUnbound && b.bytesMode[idx] != vcsbBytesTS {
+	if b.bytesMode[idx] != vcsdBytesUnbound && b.bytesMode[idx] != vcsdBytesTS {
 		return -1, false
 	}
 	c := b.cachedCols[idx]
@@ -757,14 +757,14 @@ func (b *vcsbExprBuilder) bindTSCol(idx int, litIsDate bool) (int32, bool) {
 	if !ok || isDate != litIsDate {
 		return -1, false
 	}
-	if b.bytesMode[idx] == vcsbBytesUnbound {
+	if b.bytesMode[idx] == vcsdBytesUnbound {
 		b.in.Cols[idx] = vals
 		if c.hasNulls {
 			b.in.ColNulls[idx] = c.nulls
 		} else {
 			b.in.ColNoNullMask |= uint32(1) << uint(idx)
 		}
-		b.bytesMode[idx] = vcsbBytesTS
+		b.bytesMode[idx] = vcsdBytesTS
 	}
 	cn := b.colNodeIdx[idx]
 	if cn < 0 {
@@ -778,12 +778,12 @@ func (b *vcsbExprBuilder) bindTSCol(idx int, litIsDate bool) (int32, bool) {
 	return cn, true
 }
 
-func (b *vcsbExprBuilder) bindUUIDCol(idx int) (hiNode, loNode int32, ok bool) {
+func (b *vcsdExprBuilder) bindUUIDCol(idx int) (hiNode, loNode int32, ok bool) {
 	if b.cachedCols == nil || b.bytesMode == nil || b.uuidLoIdx == nil ||
 		idx < 0 || idx >= len(b.cachedCols) || b.types[idx] != columnbatch.TypeBytes {
 		return -1, -1, false
 	}
-	if b.bytesMode[idx] != vcsbBytesUnbound && b.bytesMode[idx] != vcsbBytesUUID {
+	if b.bytesMode[idx] != vcsdBytesUnbound && b.bytesMode[idx] != vcsdBytesUUID {
 		return -1, -1, false
 	}
 	c := b.cachedCols[idx]
@@ -791,7 +791,7 @@ func (b *vcsbExprBuilder) bindUUIDCol(idx int) (hiNode, loNode int32, ok bool) {
 	if !ok {
 		return -1, -1, false
 	}
-	if b.bytesMode[idx] == vcsbBytesUnbound {
+	if b.bytesMode[idx] == vcsdBytesUnbound {
 		loIdx := b.effectiveNumCols()
 		if loIdx >= exprjit.MaxCols {
 			return -1, -1, false
@@ -806,7 +806,7 @@ func (b *vcsbExprBuilder) bindUUIDCol(idx int) (hiNode, loNode int32, ok bool) {
 		}
 		b.uuidLoIdx[idx] = int8(loIdx)
 		b.nColsUsed = loIdx + 1
-		b.bytesMode[idx] = vcsbBytesUUID
+		b.bytesMode[idx] = vcsdBytesUUID
 	}
 	hiNode = b.colNodeIdx[idx]
 	if hiNode < 0 {
@@ -833,11 +833,11 @@ func (b *vcsbExprBuilder) bindUUIDCol(idx int) (hiNode, loNode int32, ok bool) {
 	return hiNode, loNode, true
 }
 
-func (b *vcsbExprBuilder) lowerTSCmp(vp int, op Op, lit scalar) (int32, bool) {
+func (b *vcsdExprBuilder) lowerTSCmp(vp int, op Op, lit scalar) (int32, bool) {
 	if b.cachedCols == nil || lit.kind != kindString || vp < 0 || vp >= len(b.valToBatch) {
 		return -1, false
 	}
-	tsVal, isDate, ok := parseVCSBTemporalBytes(byteview.Bytes(lit.sval))
+	tsVal, isDate, ok := parseVCSDTemporalBytes(byteview.Bytes(lit.sval))
 	if !ok {
 		return -1, false
 	}
@@ -860,7 +860,7 @@ func (b *vcsbExprBuilder) lowerTSCmp(vp int, op Op, lit scalar) (int32, bool) {
 	return b.push(exprjit.Binary(jOp, cn, pn))
 }
 
-func (b *vcsbExprBuilder) lowerUUIDCmp(hiNode, loNode int32, op Op, bHi, bLo int64) (int32, bool) {
+func (b *vcsdExprBuilder) lowerUUIDCmp(hiNode, loNode int32, op Op, bHi, bLo int64) (int32, bool) {
 	pHi, ok := b.paramVal(false, bHi, 0)
 	if !ok {
 		return -1, false
@@ -910,11 +910,11 @@ func (b *vcsbExprBuilder) lowerUUIDCmp(hiNode, loNode int32, op Op, bHi, bLo int
 	}
 }
 
-func (b *vcsbExprBuilder) lowerUUIDCmpLit(vp int, op Op, lit scalar) (int32, bool) {
+func (b *vcsdExprBuilder) lowerUUIDCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 	if b.cachedCols == nil || lit.kind != kindString || vp < 0 || vp >= len(b.valToBatch) {
 		return -1, false
 	}
-	bHi, bLo, ok := parseVCSBCanonicalUUID(byteview.Bytes(lit.sval))
+	bHi, bLo, ok := parseVCSDCanonicalUUID(byteview.Bytes(lit.sval))
 	if !ok {
 		return -1, false
 	}
@@ -929,12 +929,12 @@ func (b *vcsbExprBuilder) lowerUUIDCmpLit(vp int, op Op, lit scalar) (int32, boo
 	return b.lowerUUIDCmp(hiNode, loNode, op, bHi, bLo)
 }
 
-func (b *vcsbExprBuilder) tryLowerTSBetween(k0, k1 *compiledPredicate) (int32, bool) {
+func (b *vcsdExprBuilder) tryLowerTSBetween(k0, k1 *compiledPredicate) (int32, bool) {
 	if b.cachedCols == nil || k0.lit.kind != kindString || k1.lit.kind != kindString || k0.col < 0 || k0.col >= len(b.valToBatch) {
 		return -1, false
 	}
-	loVal, loDate, ok1 := parseVCSBTemporalBytes(byteview.Bytes(k0.lit.sval))
-	hiVal, hiDate, ok2 := parseVCSBTemporalBytes(byteview.Bytes(k1.lit.sval))
+	loVal, loDate, ok1 := parseVCSDTemporalBytes(byteview.Bytes(k0.lit.sval))
+	hiVal, hiDate, ok2 := parseVCSDTemporalBytes(byteview.Bytes(k1.lit.sval))
 	if !ok1 || !ok2 || loDate != hiDate {
 		return -1, false
 	}
@@ -954,7 +954,7 @@ func (b *vcsbExprBuilder) tryLowerTSBetween(k0, k1 *compiledPredicate) (int32, b
 	return b.push(exprjit.Ternary(exprjit.OpBetween, cn, ln, hn))
 }
 
-func (b *vcsbExprBuilder) lowerInTS(w *compiledPredicate, idx int) (int32, bool) {
+func (b *vcsdExprBuilder) lowerInTS(w *compiledPredicate, idx int) (int32, bool) {
 	if b.cachedCols == nil || b.bytesMode == nil || idx < 0 || idx >= len(b.cachedCols) {
 		return -1, false
 	}
@@ -970,7 +970,7 @@ func (b *vcsbExprBuilder) lowerInTS(w *compiledPredicate, idx int) (int32, bool)
 		if l.kind != kindString {
 			return -1, false
 		}
-		v, rowDate, ok := parseVCSBTemporalBytes(byteview.Bytes(l.sval))
+		v, rowDate, ok := parseVCSDTemporalBytes(byteview.Bytes(l.sval))
 		if !ok || (nonNullCount > 0 && rowDate != isDate) {
 			return -1, false
 		}
@@ -994,7 +994,7 @@ func (b *vcsbExprBuilder) lowerInTS(w *compiledPredicate, idx int) (int32, bool)
 			if l.kind == kindNull {
 				continue
 			}
-			v, _, _ := parseVCSBTemporalBytes(byteview.Bytes(l.sval))
+			v, _, _ := parseVCSDTemporalBytes(byteview.Bytes(l.sval))
 			mask |= 1 << (uint64(v) - uint64(minV))
 		}
 		node, ok := b.push(exprjit.InBitset64(cn, minV, mask))
@@ -1006,7 +1006,7 @@ func (b *vcsbExprBuilder) lowerInTS(w *compiledPredicate, idx int) (int32, bool)
 	if nonNullCount <= 8 && !hasNullLit {
 		acc := int32(-1)
 		for _, l := range w.lits {
-			v, _, _ := parseVCSBTemporalBytes(byteview.Bytes(l.sval))
+			v, _, _ := parseVCSDTemporalBytes(byteview.Bytes(l.sval))
 			pn, okP := b.paramVal(false, v, 0)
 			if !okP {
 				return -1, false
@@ -1032,8 +1032,8 @@ func (b *vcsbExprBuilder) lowerInTS(w *compiledPredicate, idx int) (int32, bool)
 		if l.kind == kindNull {
 			continue
 		}
-		v, _, _ := parseVCSBTemporalBytes(byteview.Bytes(l.sval))
-		insertVCSBProbeKey(probeKeys, probeOcc, mask, v)
+		v, _, _ := parseVCSDTemporalBytes(byteview.Bytes(l.sval))
+		insertVCSDProbeKey(probeKeys, probeOcc, mask, v)
 	}
 	b.nProbe++
 	b.in.ProbeSlotKeys[slot] = probeKeys
@@ -1046,11 +1046,11 @@ func (b *vcsbExprBuilder) lowerInTS(w *compiledPredicate, idx int) (int32, bool)
 }
 
 const (
-	vcsbMaxInHashLits = 16384
-	vcsbMaxInHashCap  = vcsbMaxInHashLits * 2 // 32768 slots
+	vcsdMaxInHashLits = 16384
+	vcsdMaxInHashCap  = vcsdMaxInHashLits * 2 // 32768 slots
 )
 
-func insertVCSBProbeKey(probeKeys []int64, probeOcc []uint64, mask uint64, k int64) {
+func insertVCSDProbeKey(probeKeys []int64, probeOcc []uint64, mask uint64, k int64) {
 	slot := exprjit.HashMix64(uint64(k)) & mask
 	for {
 		w := slot >> 6
@@ -1067,8 +1067,8 @@ func insertVCSBProbeKey(probeKeys []int64, probeOcc []uint64, mask uint64, k int
 	}
 }
 
-func (b *vcsbExprBuilder) allocProbeBufs(nKeys int) (probeKeys []int64, probeOcc []uint64, slot int, ok bool) {
-	if b.probeKeys == nil || b.probeOcc == nil || b.nProbe >= exprjit.MaxProbeTables || nKeys <= 0 || nKeys > vcsbMaxInHashLits {
+func (b *vcsdExprBuilder) allocProbeBufs(nKeys int) (probeKeys []int64, probeOcc []uint64, slot int, ok bool) {
+	if b.probeKeys == nil || b.probeOcc == nil || b.nProbe >= exprjit.MaxProbeTables || nKeys <= 0 || nKeys > vcsdMaxInHashLits {
 		return nil, nil, -1, false
 	}
 	want := nKeys * 2
@@ -1076,7 +1076,7 @@ func (b *vcsbExprBuilder) allocProbeBufs(nKeys int) (probeKeys []int64, probeOcc
 	for capPow2 < want {
 		capPow2 <<= 1
 	}
-	if capPow2 > vcsbMaxInHashCap {
+	if capPow2 > vcsdMaxInHashCap {
 		return nil, nil, -1, false
 	}
 	occWords := (capPow2 + 63) >> 6
@@ -1093,7 +1093,7 @@ func (b *vcsbExprBuilder) allocProbeBufs(nKeys int) (probeKeys []int64, probeOcc
 	return probeKeys, probeOcc, slot, true
 }
 
-func (b *vcsbExprBuilder) finishInWithNullLit(probeNode int32, hasNullLit bool) (int32, bool) {
+func (b *vcsdExprBuilder) finishInWithNullLit(probeNode int32, hasNullLit bool) (int32, bool) {
 	if !hasNullLit {
 		return probeNode, true
 	}
@@ -1115,7 +1115,7 @@ func (b *vcsbExprBuilder) finishInWithNullLit(probeNode int32, hasNullLit bool) 
 	return b.push(exprjit.Binary(exprjit.OpOr, probeNode, nullBool))
 }
 
-func (b *vcsbExprBuilder) lowerInI64OrDecimal(w *compiledPredicate, cn int32, t columnbatch.ColType) (int32, bool) {
+func (b *vcsdExprBuilder) lowerInI64OrDecimal(w *compiledPredicate, cn int32, t columnbatch.ColType) (int32, bool) {
 	isDec := t == columnbatch.TypeDecimal
 	var scale int8
 	if isDec {
@@ -1202,7 +1202,7 @@ func (b *vcsbExprBuilder) lowerInI64OrDecimal(w *compiledPredicate, cn int32, t 
 		if isDec {
 			v, _, _ = decimalLitToScaledI64(l, scale, Eq)
 		}
-		insertVCSBProbeKey(probeKeys, probeOcc, mask, v)
+		insertVCSDProbeKey(probeKeys, probeOcc, mask, v)
 	}
 	b.nProbe++
 	b.in.ProbeSlotKeys[slot] = probeKeys
@@ -1214,7 +1214,7 @@ func (b *vcsbExprBuilder) lowerInI64OrDecimal(w *compiledPredicate, cn int32, t 
 	return b.finishInWithNullLit(node, hasNullLit)
 }
 
-func (b *vcsbExprBuilder) lowerInStrHashProbe(w *compiledPredicate, idx int) (int32, bool) {
+func (b *vcsdExprBuilder) lowerInStrHashProbe(w *compiledPredicate, idx int) (int32, bool) {
 	if b.strProbes == nil || b.nStrProbe >= exprjit.MaxStrProbeTables || b.strColSlot == nil || idx >= len(b.strColSlot) {
 		return -1, false
 	}
@@ -1238,7 +1238,7 @@ func (b *vcsbExprBuilder) lowerInStrHashProbe(w *compiledPredicate, idx int) (in
 		}
 		nonNullCount++
 	}
-	if nonNullCount == 0 || nonNullCount > vcsbMaxStrProbeLits {
+	if nonNullCount == 0 || nonNullCount > vcsdMaxStrProbeLits {
 		return -1, false
 	}
 	slot := b.nStrProbe
@@ -1256,14 +1256,14 @@ func (b *vcsbExprBuilder) lowerInStrHashProbe(w *compiledPredicate, idx int) (in
 	return b.finishInWithNullLit(node, hasNullLit)
 }
 
-func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bool) {
+func (b *vcsdExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bool) {
 	if node, ok := b.lowerInTS(w, idx); ok {
 		return node, true
 	}
-	if b.bytesMode != nil && b.bytesMode[idx] != vcsbBytesUnbound && b.bytesMode[idx] != vcsbBytesDict {
+	if b.bytesMode != nil && b.bytesMode[idx] != vcsdBytesUnbound && b.bytesMode[idx] != vcsdBytesDict {
 		return -1, false
 	}
-	dictOnly := b.bytesMode != nil && b.bytesMode[idx] == vcsbBytesDict
+	dictOnly := b.bytesMode != nil && b.bytesMode[idx] == vcsdBytesDict
 	if !dictOnly && len(w.lits) > 8 && b.cachedCols != nil && idx < len(b.cachedCols) && b.cachedCols[idx].hasNulls {
 		return b.lowerInStrHashProbe(w, idx)
 	}
@@ -1314,7 +1314,7 @@ func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	strLits := w.lits[strStart:]
 	var inlineBuf [exprjit.StringView16MaxInline]byte
 	for code, sv := range views {
-		raw := vcsbStrViewBytes(sv, c.strArena, &inlineBuf)
+		raw := vcsdStrViewBytes(sv, c.strArena, &inlineBuf)
 		lo, hi := 0, len(strLits)
 		found := false
 		for lo < hi {
@@ -1336,7 +1336,7 @@ func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	b.in.Cols[idx] = codes
 	b.in.ColNoNullMask |= uint32(1) << uint(idx)
 	if b.bytesMode != nil {
-		b.bytesMode[idx] = vcsbBytesDict
+		b.bytesMode[idx] = vcsdBytesDict
 	}
 	codeNode := b.colNodeIdx[idx]
 	if codeNode < 0 {
@@ -1357,7 +1357,7 @@ func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	return b.finishInWithNullLit(node, hasNullLit)
 }
 
-func (b *vcsbExprBuilder) lowerInPredicate(w *compiledPredicate) (int32, bool) {
+func (b *vcsdExprBuilder) lowerInPredicate(w *compiledPredicate) (int32, bool) {
 	if len(w.lits) == 0 || w.col < 0 || w.col >= len(b.valToBatch) {
 		return -1, false
 	}
@@ -1426,7 +1426,7 @@ func flattenOrKids(w *compiledPredicate, out []*compiledPredicate) ([]*compiledP
 // tryLowerDistinctOr recognizes SQL-expanded IS [NOT] DISTINCT FROM trees
 // over two compatible integer/decimal/bool columns and lowers them to a single
 // OpIsDistinctFrom node (optionally negated by OpNot).
-func (b *vcsbExprBuilder) tryLowerDistinctOr(w *compiledPredicate) (int32, bool) {
+func (b *vcsdExprBuilder) tryLowerDistinctOr(w *compiledPredicate) (int32, bool) {
 	var buf [3]*compiledPredicate
 	leaves, ok := flattenOrKids(w, buf[:0])
 	if !ok || (len(leaves) != 2 && len(leaves) != 3) {
@@ -1493,7 +1493,7 @@ func (b *vcsbExprBuilder) tryLowerDistinctOr(w *compiledPredicate) (int32, bool)
 	}
 	ln, lt, ok1 := b.colRef(colA)
 	rn, rt, ok2 := b.colRef(colB)
-	if !ok1 || !ok2 || lt != rt || !isVCSBInt64Like(lt) {
+	if !ok1 || !ok2 || lt != rt || !isVCSDInt64Like(lt) {
 		return -1, false
 	}
 	if lt == columnbatch.TypeDecimal {
@@ -1513,7 +1513,7 @@ func (b *vcsbExprBuilder) tryLowerDistinctOr(w *compiledPredicate) (int32, bool)
 	return dist, true
 }
 
-func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
+func (b *vcsdExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 	if w == nil || w.sem != semanticDefault {
 		return -1, false
 	}
@@ -1646,8 +1646,8 @@ func (b *vcsbExprBuilder) lower(w *compiledPredicate) (int32, bool) {
 	return -1, false
 }
 
-func (b *vcsbExprBuilder) emitColRefCached(idx int, t columnbatch.ColType) (int32, bool) {
-	if idx < 0 || idx >= b.nCols || (!isVCSBInt64Like(t) && t != columnbatch.TypeFloat64) {
+func (b *vcsdExprBuilder) emitColRefCached(idx int, t columnbatch.ColType) (int32, bool) {
+	if idx < 0 || idx >= b.nCols || (!isVCSDInt64Like(t) && t != columnbatch.TypeFloat64) {
 		return -1, false
 	}
 	if b.colNodeIdx[idx] >= 0 {
@@ -1661,14 +1661,14 @@ func (b *vcsbExprBuilder) emitColRefCached(idx int, t columnbatch.ColType) (int3
 	return ni, true
 }
 
-func newVCSBExprBuilder(valToBatch []int, slots []int, types []columnbatch.ColType, nCols int, nodesBuf []exprjit.Node, in *exprjit.EvalInput) vcsbExprBuilder {
-	return vcsbExprBuilder{
+func newVCSDExprBuilder(valToBatch []int, slots []int, types []columnbatch.ColType, nCols int, nodesBuf []exprjit.Node, in *exprjit.EvalInput) vcsdExprBuilder {
+	return vcsdExprBuilder{
 		valToBatch: valToBatch, slots: slots, types: types, nCols: nCols, nColsUsed: nCols,
-		nodes: nodesBuf[:0], colNodeIdx: vcsbColNodeIdxInit, uuidLoNodeIdx: vcsbColNodeIdxInit, rawColNodeIdx: [4]int32{-1, -1, -1, -1}, in: in,
+		nodes: nodesBuf[:0], colNodeIdx: vcsdColNodeIdxInit, uuidLoNodeIdx: vcsdColNodeIdxInit, rawColNodeIdx: [4]int32{-1, -1, -1, -1}, in: in,
 	}
 }
 
-func (p *plan) mergeVCSBAggResult(aggs []columnarAggState, hasVal bool, valType columnbatch.ColType, res *exprjit.EvalResult) {
+func (p *plan) mergeVCSDAggResult(aggs []columnarAggState, hasVal bool, valType columnbatch.ColType, res *exprjit.EvalResult) {
 	cnt := int64(res.Count)
 	for ci, pc := range p.columns {
 		st := &aggs[ci]
@@ -1690,16 +1690,16 @@ func (p *plan) mergeVCSBAggResult(aggs []columnarAggState, hasVal bool, valType 
 	}
 }
 
-const vcsbMaxStrProbeLits = 16384
+const vcsdMaxStrProbeLits = 16384
 
-type vcsbStrProbeCache struct {
+type vcsdStrProbeCache struct {
 	tbl     exprjit.StrProbeTable
 	arena   []byte
 	offs    []uint32
 	litsBuf [][]byte
 }
 
-func (c *vcsbStrProbeCache) matches(lits []scalar, nonNullCount int) bool {
+func (c *vcsdStrProbeCache) matches(lits []scalar, nonNullCount int) bool {
 	if len(c.offs)-1 != nonNullCount {
 		return false
 	}
@@ -1717,7 +1717,7 @@ func (c *vcsbStrProbeCache) matches(lits []scalar, nonNullCount int) bool {
 	return true
 }
 
-func (c *vcsbStrProbeCache) rebuild(lits []scalar, nonNullCount int) {
+func (c *vcsdStrProbeCache) rebuild(lits []scalar, nonNullCount int) {
 	total := 0
 	for _, l := range lits {
 		if l.kind != kindNull {
@@ -1751,7 +1751,7 @@ func (c *vcsbStrProbeCache) rebuild(lits []scalar, nonNullCount int) {
 	c.tbl = exprjit.BuildStrProbeTable(buf)
 }
 
-type vcsbJITScratch struct {
+type vcsdJITScratch struct {
 	slots       [exprjit.MaxCols]int
 	types       [exprjit.MaxCols]columnbatch.ColType
 	scales      [exprjit.MaxCols]int8
@@ -1760,27 +1760,27 @@ type vcsbJITScratch struct {
 	bytesMode   [exprjit.MaxCols]uint8
 	uuidLoIdx   [exprjit.MaxCols]int8
 	nColsUsed   int
-	cols        [exprjit.MaxCols]*vcsbCachedCol
+	cols        [exprjit.MaxCols]*vcsdCachedCol
 	probeKeys   [exprjit.MaxProbeTables][]int64
 	probeOcc    [exprjit.MaxProbeTables][]uint64
 	bitsets     [exprjit.MaxBitsets][]uint64
-	strProbes   [exprjit.MaxStrProbeTables]vcsbStrProbeCache
+	strProbes   [exprjit.MaxStrProbeTables]vcsdStrProbeCache
 	nodesBuf    [exprjit.MaxOps]exprjit.Node
 	in          exprjit.EvalInput
 	res         exprjit.EvalResult
 }
 
-var vcsbJITPool = memlife.NewPool(
-	func() *vcsbJITScratch {
-		s := &vcsbJITScratch{}
-		s.uuidLoIdx = vcsbInt8Neg1Init
+var vcsdJITPool = memlife.NewPool(
+	func() *vcsdJITScratch {
+		s := &vcsdJITScratch{}
+		s.uuidLoIdx = vcsdInt8Neg1Init
 		return s
 	},
-	func(s *vcsbJITScratch) bool {
+	func(s *vcsdJITScratch) bool {
 		clear(s.scales[:])
 		clear(s.strColSlot[:])
 		clear(s.bytesMode[:])
-		s.uuidLoIdx = vcsbInt8Neg1Init
+		s.uuidLoIdx = vcsdInt8Neg1Init
 		s.nColsUsed = 0
 		clear(s.cols[:])
 		s.strAllASCII = 0
@@ -1790,13 +1790,13 @@ var vcsbJITPool = memlife.NewPool(
 	},
 )
 
-func (p *plan) evalVCSBFilterAgg(
-	valToBatch []int, s *vcsbJITScratch, cols []*vcsbCachedCol,
+func (p *plan) evalVCSDFilterAgg(
+	valToBatch []int, s *vcsdJITScratch, cols []*vcsdCachedCol,
 	nCols, valIdx int, hasVal, hasMinMax bool,
 ) (exprjit.EvalResult, bool) {
-	b := newVCSBExprBuilder(valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
+	b := newVCSDExprBuilder(valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
 	if cols != nil {
-		b.attachVCSBScratch(s, cols)
+		b.attachVCSDScratch(s, cols)
 	} else {
 		b.setStrViewSlots(s.strColSlot[:nCols])
 		b.setScales(s.scales[:nCols])
@@ -1823,7 +1823,7 @@ func (p *plan) evalVCSBFilterAgg(
 	}
 	prog := exprjit.Program{Nodes: b.nodes, NumCols: b.effectiveNumCols(), FilterNode: int(filtNode), ValueNode: valueNode, GroupCol: -1, Sink: sink, FloatMode: exprjit.FloatStrict}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return exprjit.EvalResult{}, false
 	}
 	if hasVal && valType == columnbatch.TypeFloat64 && math.IsInf(s.res.SumF64, 0) {
@@ -1832,7 +1832,7 @@ func (p *plan) evalVCSBFilterAgg(
 	return s.res, true
 }
 
-func bindVCSBCachedCols(s *vcsbJITScratch, cols []*vcsbCachedCol) bool {
+func bindVCSDCachedCols(s *vcsdJITScratch, cols []*vcsdCachedCol) bool {
 	nStr := 0
 	s.strAllASCII = 0
 	for i, c := range cols {
@@ -1881,7 +1881,7 @@ func bindVCSBCachedCols(s *vcsbJITScratch, cols []*vcsbCachedCol) bool {
 	return true
 }
 
-func vcsbColRowCount(c *vcsbCachedCol, t columnbatch.ColType) int {
+func vcsdColRowCount(c *vcsdCachedCol, t columnbatch.ColType) int {
 	switch t {
 	case columnbatch.TypeFloat64:
 		return len(c.f64)
@@ -1892,7 +1892,7 @@ func vcsbColRowCount(c *vcsbCachedCol, t columnbatch.ColType) int {
 	}
 }
 
-func resolveVCSBPhysCols(slots []int, projCols []int, phys []int) bool {
+func resolveVCSDPhysCols(slots []int, projCols []int, phys []int) bool {
 	for i, sl := range slots {
 		if sl >= len(projCols) {
 			return false
@@ -1902,25 +1902,25 @@ func resolveVCSBPhysCols(slots []int, projCols []int, phys []int) bool {
 	return true
 }
 
-func evalVCSBCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, rowCount int) (int, bool) {
-	s := vcsbJITPool.Get()
-	defer vcsbJITPool.Put(s)
+func evalVCSDCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, rowCount int) (int, bool) {
+	s := vcsdJITPool.Get()
+	defer vcsdJITPool.Put(s)
 	var fPhys [exprjit.MaxCols]int
 	nf := 0
-	if !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nf) || !resolveVCSBPhysCols(s.slots[:nf], projCols, fPhys[:nf]) {
+	if !collectVCSDWhereSlots(p.where, sc.valToBatch, s.slots[:], &nf) || !resolveVCSDPhysCols(s.slots[:nf], projCols, fPhys[:nf]) {
 		return 0, false
 	}
 	fCols := s.cols[:nf]
-	if _, _, hit := lookupVCSBCachedColsN(snapshot, fPhys[:nf], fCols); !hit {
+	if _, _, hit := lookupVCSDCachedColsN(snapshot, fPhys[:nf], fCols); !hit {
 		return 0, false
 	}
-	defer releaseVCSBCols(fCols)
+	defer releaseVCSDCols(fCols)
 	s.in.RowCount = rowCount
-	if !bindVCSBCachedCols(s, fCols) {
+	if !bindVCSDCachedCols(s, fCols) {
 		return 0, false
 	}
-	eb := newVCSBExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
-	eb.attachVCSBScratch(s, fCols)
+	eb := newVCSDExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
+	eb.attachVCSDScratch(s, fCols)
 	fn, ok := eb.lower(p.where)
 	if !ok {
 		return 0, false
@@ -1929,41 +1929,41 @@ func evalVCSBCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []
 	s.in.OutIndices = sc.strSelIdx[:rowCount]
 	prog := exprjit.Program{Nodes: eb.nodes, NumCols: eb.effectiveNumCols(), FilterNode: int(fn), ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return 0, false
 	}
 	return int(s.res.Count), true
 }
 
-func evalVCSBCachedWhereIndicesLimited(
+func evalVCSDCachedWhereIndicesLimited(
 	p *plan, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, rowCount, limit int,
 ) (int, bool) {
 	if limit < 0 || rowCount <= 2048 {
-		return evalVCSBCachedWhereIndices(p, snapshot, projCols, sc, rowCount)
+		return evalVCSDCachedWhereIndices(p, snapshot, projCols, sc, rowCount)
 	}
-	s := vcsbJITPool.Get()
-	defer vcsbJITPool.Put(s)
+	s := vcsdJITPool.Get()
+	defer vcsdJITPool.Put(s)
 	var fPhys [exprjit.MaxCols]int
 	nf := 0
-	if !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nf) || !resolveVCSBPhysCols(s.slots[:nf], projCols, fPhys[:nf]) {
+	if !collectVCSDWhereSlots(p.where, sc.valToBatch, s.slots[:], &nf) || !resolveVCSDPhysCols(s.slots[:nf], projCols, fPhys[:nf]) {
 		return 0, false
 	}
 	fCols := s.cols[:nf]
-	if _, _, hit := lookupVCSBCachedColsN(snapshot, fPhys[:nf], fCols); !hit {
+	if _, _, hit := lookupVCSDCachedColsN(snapshot, fPhys[:nf], fCols); !hit {
 		return 0, false
 	}
-	defer releaseVCSBCols(fCols)
-	if !bindVCSBCachedCols(s, fCols) {
+	defer releaseVCSDCols(fCols)
+	if !bindVCSDCachedCols(s, fCols) {
 		return 0, false
 	}
-	eb := newVCSBExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
-	eb.attachVCSBScratch(s, fCols)
+	eb := newVCSDExprBuilder(sc.valToBatch, s.slots[:nf], s.types[:nf], nf, s.nodesBuf[:], &s.in)
+	eb.attachVCSDScratch(s, fCols)
 	fn, ok := eb.lower(p.where)
 	if !ok {
 		return 0, false
 	}
 	prog := exprjit.Program{Nodes: eb.nodes, NumCols: eb.effectiveNumCols(), FilterNode: int(fn), ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict}
-	jit := getVCSBInstantJIT()
+	jit := getVCSDInstantJIT()
 	sc.strSelIdx = growKeepCap(sc.strSelIdx, rowCount)
 	out := sc.strSelIdx[:rowCount]
 	total := 0
@@ -1995,12 +1995,12 @@ func evalVCSBCachedWhereIndicesLimited(
 					s.in.StrViewNulls[ss] = c.nulls[wOff:wEnd]
 				}
 				switch s.bytesMode[i] {
-				case vcsbBytesTS:
+				case vcsdBytesTS:
 					s.in.Cols[i] = c.tsMicros[off : off+n]
 					if c.hasNulls {
 						s.in.ColNulls[i] = c.nulls[wOff:wEnd]
 					}
-				case vcsbBytesUUID:
+				case vcsdBytesUUID:
 					s.in.Cols[i] = c.uuidHi[off : off+n]
 					loIdx := s.uuidLoIdx[i]
 					s.in.Cols[loIdx] = c.uuidLo[off : off+n]
@@ -2008,7 +2008,7 @@ func evalVCSBCachedWhereIndicesLimited(
 						s.in.ColNulls[i] = c.nulls[wOff:wEnd]
 						s.in.ColNulls[loIdx] = c.nulls[wOff:wEnd]
 					}
-				case vcsbBytesDict:
+				case vcsdBytesDict:
 					s.in.Cols[i] = c.dictCodes[off : off+n]
 				}
 			}
@@ -2033,7 +2033,7 @@ func evalVCSBCachedWhereIndicesLimited(
 	return total, true
 }
 
-func gatherVCSBStrAgg(vCol *vcsbCachedCol, idxs []uint32) (exprjit.EvalResult, bool) {
+func gatherVCSDStrAgg(vCol *vcsdCachedCol, idxs []uint32) (exprjit.EvalResult, bool) {
 	var cnt uint64
 	if vCol.colType == columnbatch.TypeInt64 || vCol.colType == columnbatch.TypeDecimal {
 		var sum, mn, mx int64
@@ -2083,10 +2083,10 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 		return false, nil
 	}
 	if p.where.kind == predCmp && p.where.lit.kind == kindString && !p.where.insensitive {
-		if _, _, okTS := parseVCSBTemporalBytes(target); okTS {
+		if _, _, okTS := parseVCSDTemporalBytes(target); okTS {
 			return false, nil
 		}
-		if _, _, okUUID := parseVCSBCanonicalUUID(target); okUUID {
+		if _, _, okUUID := parseVCSDCanonicalUUID(target); okUUID {
 			return false, nil
 		}
 	}
@@ -2109,7 +2109,7 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 			vPhys = projCols[vSlot]
 		}
 	}
-	fCol, vCol, batches, peakRows, hit := lookupVCSBCachedCols(snapshot, fPhys, vPhys)
+	fCol, vCol, batches, peakRows, hit := lookupVCSDCachedCols(snapshot, fPhys, vPhys)
 	if !hit {
 		return false, nil
 	}
@@ -2118,14 +2118,14 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 		defer vCol.release()
 	}
 	if fCol.colType != columnbatch.TypeBytes ||
-		(isStrViewCaseInsensitive(op) && len(target) > 0 && (!fCol.allASCII || !vcsbBytesAllASCII(target))) ||
+		(isStrViewCaseInsensitive(op) && len(target) > 0 && (!fCol.allASCII || !vcsdBytesAllASCII(target))) ||
 		(hasVal && ((vCol.colType != columnbatch.TypeInt64 && vCol.colType != columnbatch.TypeDecimal && vCol.colType != columnbatch.TypeFloat64) ||
 			((vCol.colType == columnbatch.TypeInt64 || vCol.colType == columnbatch.TypeDecimal) && !vCol.safeSum) ||
 			(vCol.colType == columnbatch.TypeFloat64 && (vCol.hasInf || vCol.hasNaN)) ||
 			(hasCountStar && vCol.hasNulls))) {
 		return false, nil
 	}
-	cp := getVCSBStrView16(op, hasVal)
+	cp := getVCSDStrView16(op, hasVal)
 	if cp == nil {
 		return false, nil
 	}
@@ -2143,12 +2143,12 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 		return false, nil
 	}
 	if hasVal {
-		if res, ok = gatherVCSBStrAgg(vCol, sc.strSelIdx[:res.Count]); !ok {
+		if res, ok = gatherVCSDStrAgg(vCol, sc.strSelIdx[:res.Count]); !ok {
 			return false, nil
 		}
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
-	p.mergeVCSBAggResult(sc.aggs, hasVal, vCol.colType, &res)
+	p.mergeVCSDAggResult(sc.aggs, hasVal, vCol.colType, &res)
 	if hasVal && vCol.colType == columnbatch.TypeDecimal {
 		for ci, pc := range p.columns {
 			if pc.agg != aggCount {
@@ -2163,7 +2163,7 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 	return true, nil
 }
 
-func internVCSBValSlot(s *vcsbJITScratch, nCols *int, vSlot int) (int, bool) {
+func internVCSDValSlot(s *vcsdJITScratch, nCols *int, vSlot int) (int, bool) {
 	if idx := slices.Index(s.slots[:*nCols], vSlot); idx >= 0 {
 		return idx, true
 	}
@@ -2179,18 +2179,18 @@ func internVCSBValSlot(s *vcsbJITScratch, nCols *int, vSlot int) (int, bool) {
 func (p *plan) tryRunFileColumnarFilterAggJIT(
 	e *Exec, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, stats ExecStats,
 ) (bool, error) {
-	hasVal, hasMinMax, hasCountStar, valNumPath, ok := p.matchVCSBAggSinks()
+	hasVal, hasMinMax, hasCountStar, valNumPath, ok := p.matchVCSDAggSinks()
 	if !ok {
 		return false, nil
 	}
 	if handled, err := p.tryRunFileColumnarStrView16Agg(e, snapshot, projCols, sc, stats, hasVal, hasMinMax, hasCountStar, valNumPath); handled || err != nil {
 		return handled, err
 	}
-	s := vcsbJITPool.Get()
-	defer vcsbJITPool.Put(s)
+	s := vcsdJITPool.Get()
+	defer vcsdJITPool.Put(s)
 	var physBuf [exprjit.MaxCols]int
 	nCols, valIdx := 0, -1
-	if !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
+	if !collectVCSDWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
 		return false, nil
 	}
 	if hasVal {
@@ -2198,20 +2198,20 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 		if vSlot < 0 || vSlot >= len(projCols) {
 			return false, nil
 		}
-		if valIdx, ok = internVCSBValSlot(s, &nCols, vSlot); !ok {
+		if valIdx, ok = internVCSDValSlot(s, &nCols, vSlot); !ok {
 			return false, nil
 		}
 	}
-	if !resolveVCSBPhysCols(s.slots[:nCols], projCols, physBuf[:nCols]) {
+	if !resolveVCSDPhysCols(s.slots[:nCols], projCols, physBuf[:nCols]) {
 		return false, nil
 	}
 	cols := s.cols[:nCols]
-	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, physBuf[:nCols], cols)
+	batches, peakRows, hit := lookupVCSDCachedColsN(snapshot, physBuf[:nCols], cols)
 	if !hit {
 		return false, nil
 	}
-	defer releaseVCSBCols(cols)
-	if !bindVCSBCachedCols(s, cols) {
+	defer releaseVCSDCols(cols)
+	if !bindVCSDCachedCols(s, cols) {
 		return false, nil
 	}
 	var valType columnbatch.ColType
@@ -2224,13 +2224,13 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 			return false, nil
 		}
 	}
-	s.in.RowCount = vcsbColRowCount(cols[0], s.types[0])
-	res, ok := p.evalVCSBFilterAgg(sc.valToBatch, s, cols, nCols, valIdx, hasVal, hasMinMax)
+	s.in.RowCount = vcsdColRowCount(cols[0], s.types[0])
+	res, ok := p.evalVCSDFilterAgg(sc.valToBatch, s, cols, nCols, valIdx, hasVal, hasMinMax)
 	if !ok {
 		return false, nil
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
-	p.mergeVCSBAggResult(sc.aggs, hasVal, valType, &res)
+	p.mergeVCSDAggResult(sc.aggs, hasVal, valType, &res)
 	if hasVal && valType == columnbatch.TypeDecimal {
 		for ci, pc := range p.columns {
 			if pc.agg != aggCount {
@@ -2269,9 +2269,9 @@ func aggSpecOp(kind aggKind, t columnbatch.ColType) (exprjit.AggOp, bool) {
 	}
 }
 
-func collectVCSBMultiAggCols(
+func collectVCSDMultiAggCols(
 	p *plan, sc *fileColumnarScratch, projCols []int,
-	s *vcsbJITScratch, nCols *int, aggColIdx []int,
+	s *vcsdJITScratch, nCols *int, aggColIdx []int,
 ) bool {
 	for ci, pc := range p.columns {
 		aggColIdx[ci] = -1
@@ -2287,7 +2287,7 @@ func collectVCSBMultiAggCols(
 			if vSlot < 0 || vSlot >= len(projCols) {
 				return false
 			}
-			idx, ok := internVCSBValSlot(s, nCols, vSlot)
+			idx, ok := internVCSDValSlot(s, nCols, vSlot)
 			if !ok {
 				return false
 			}
@@ -2300,7 +2300,7 @@ func collectVCSBMultiAggCols(
 			if vSlot < 0 || vSlot >= len(projCols) {
 				return false
 			}
-			idx, ok := internVCSBValSlot(s, nCols, vSlot)
+			idx, ok := internVCSDValSlot(s, nCols, vSlot)
 			if !ok {
 				return false
 			}
@@ -2312,7 +2312,7 @@ func collectVCSBMultiAggCols(
 	return true
 }
 
-func validateVCSBMultiAggCols(p *plan, aggColIdx []int, types []columnbatch.ColType, cols []*vcsbCachedCol) bool {
+func validateVCSDMultiAggCols(p *plan, aggColIdx []int, types []columnbatch.ColType, cols []*vcsdCachedCol) bool {
 	for ci, pc := range p.columns {
 		idx := aggColIdx[ci]
 		if idx < 0 {
@@ -2343,8 +2343,8 @@ func validateVCSBMultiAggCols(p *plan, aggColIdx []int, types []columnbatch.ColT
 	return true
 }
 
-func buildVCSBMultiAggSpecs(
-	p *plan, b *vcsbExprBuilder, aggColIdx []int, types []columnbatch.ColType, dst []exprjit.AggSpec,
+func buildVCSDMultiAggSpecs(
+	p *plan, b *vcsdExprBuilder, aggColIdx []int, types []columnbatch.ColType, dst []exprjit.AggSpec,
 ) bool {
 	for ci, pc := range p.columns {
 		idx := aggColIdx[ci]
@@ -2375,39 +2375,39 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 	if p == nil || len(p.columns) == 0 || len(p.columns) > exprjit.MaxAggs {
 		return false, nil
 	}
-	s := vcsbJITPool.Get()
-	defer vcsbJITPool.Put(s)
+	s := vcsdJITPool.Get()
+	defer vcsdJITPool.Put(s)
 
 	var physBuf [exprjit.MaxCols]int
 	var aggColIdx [exprjit.MaxAggs]int
 	var aggSpecs [exprjit.MaxAggs]exprjit.AggSpec
 
 	nCols := 0
-	if p.where != nil && !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
+	if p.where != nil && !collectVCSDWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
 		return false, nil
 	}
-	if !collectVCSBMultiAggCols(p, sc, projCols, s, &nCols, aggColIdx[:len(p.columns)]) || nCols == 0 {
+	if !collectVCSDMultiAggCols(p, sc, projCols, s, &nCols, aggColIdx[:len(p.columns)]) || nCols == 0 {
 		return false, nil
 	}
-	if !resolveVCSBPhysCols(s.slots[:nCols], projCols, physBuf[:nCols]) {
+	if !resolveVCSDPhysCols(s.slots[:nCols], projCols, physBuf[:nCols]) {
 		return false, nil
 	}
 	cols := s.cols[:nCols]
-	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, physBuf[:nCols], cols)
+	batches, peakRows, hit := lookupVCSDCachedColsN(snapshot, physBuf[:nCols], cols)
 	if !hit {
 		return false, nil
 	}
-	defer releaseVCSBCols(cols)
-	if !bindVCSBCachedCols(s, cols) || !validateVCSBMultiAggCols(p, aggColIdx[:len(p.columns)], s.types[:nCols], cols) {
+	defer releaseVCSDCols(cols)
+	if !bindVCSDCachedCols(s, cols) || !validateVCSDMultiAggCols(p, aggColIdx[:len(p.columns)], s.types[:nCols], cols) {
 		return false, nil
 	}
-	s.in.RowCount = vcsbColRowCount(cols[0], s.types[0])
+	s.in.RowCount = vcsdColRowCount(cols[0], s.types[0])
 	if s.in.RowCount == 0 {
 		return false, nil
 	}
 
-	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
-	b.attachVCSBScratch(s, cols)
+	b := newVCSDExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
+	b.attachVCSDScratch(s, cols)
 	filtNode := -1
 	if p.where != nil {
 		fn, ok := b.lower(p.where)
@@ -2416,7 +2416,7 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 		}
 		filtNode = int(fn)
 	}
-	if !buildVCSBMultiAggSpecs(p, &b, aggColIdx[:len(p.columns)], s.types[:nCols], aggSpecs[:len(p.columns)]) {
+	if !buildVCSDMultiAggSpecs(p, &b, aggColIdx[:len(p.columns)], s.types[:nCols], aggSpecs[:len(p.columns)]) {
 		return false, nil
 	}
 
@@ -2431,7 +2431,7 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 		Aggs:       aggSpecs[:len(p.columns)],
 	}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return false, nil
 	}
 
@@ -2493,14 +2493,14 @@ func tryAccumulateColumnarBatchJIT(
 	if b.Rows == 0 {
 		return false
 	}
-	hasVal, hasMinMax, hasCountStar, valNumPath, ok := p.matchVCSBAggSinks()
+	hasVal, hasMinMax, hasCountStar, valNumPath, ok := p.matchVCSDAggSinks()
 	if !ok {
 		return false
 	}
-	s := vcsbJITPool.Get()
-	defer vcsbJITPool.Put(s)
+	s := vcsdJITPool.Get()
+	defer vcsdJITPool.Put(s)
 	nCols, valIdx := 0, -1
-	if !collectVCSBWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
+	if !collectVCSDWhereSlots(p.where, sc.valToBatch, s.slots[:], &nCols) {
 		return false
 	}
 	if hasVal {
@@ -2508,7 +2508,7 @@ func tryAccumulateColumnarBatchJIT(
 		if vSlot < 0 || vSlot >= len(b.Cols) {
 			return false
 		}
-		if valIdx, ok = internVCSBValSlot(s, &nCols, vSlot); !ok {
+		if valIdx, ok = internVCSDValSlot(s, &nCols, vSlot); !ok {
 			return false
 		}
 	}
@@ -2546,11 +2546,11 @@ func tryAccumulateColumnarBatchJIT(
 	if hasVal {
 		valType = s.types[valIdx]
 		vCol := &b.Cols[s.slots[valIdx]]
-		if (hasCountStar && vCol.HasNulls()) || (valType == columnbatch.TypeInt64 && !vcsbInt64SliceSafeSum(vCol.I64[:b.Rows])) {
+		if (hasCountStar && vCol.HasNulls()) || (valType == columnbatch.TypeInt64 && !vcsdInt64SliceSafeSum(vCol.I64[:b.Rows])) {
 			return false
 		}
 	}
-	res, ok := p.evalVCSBFilterAgg(sc.valToBatch, s, nil, nCols, valIdx, hasVal, hasMinMax)
+	res, ok := p.evalVCSDFilterAgg(sc.valToBatch, s, nil, nCols, valIdx, hasVal, hasMinMax)
 	if !ok {
 		return false
 	}
@@ -2570,6 +2570,6 @@ func tryAccumulateColumnarBatchJIT(
 			}
 		}
 	}
-	p.mergeVCSBAggResult(aggs, hasVal, valType, &res)
+	p.mergeVCSDAggResult(aggs, hasVal, valType, &res)
 	return true
 }

@@ -16,7 +16,7 @@ import (
 // directPointPlan is a cached, zero-JSON, zero-per-row-RAM PGWire point-lookup
 // plan for idle single-table SELECT statements with single or composite primary
 // keys (up to compositePKMaxCols columns, including int/text/uuid/bool).
-// It serves BOTH row-store (VCS1) and columnar (VCSB) tables directly into
+// It serves BOTH row-store (VCS1) and columnar (VCLF) tables directly into
 // PostgreSQL v3 DataRow frames with 0 warm heap allocations.
 type directPointPlan struct {
 	epoch    *catalogLayoutEpoch

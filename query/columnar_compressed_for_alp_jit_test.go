@@ -134,39 +134,14 @@ func runDecompressedRefAgg(t testing.TB, snap *durable.Snapshot, schema *Columna
 	if err != nil {
 		t.Fatalf("PrepareStatement(%s): %v", sql, err)
 	}
+	defer stmt.Release()
 	p, err := stmt.q.compiled()
 	if err != nil {
 		t.Fatalf("compiled(%s): %v", sql, err)
 	}
 	sc := &fileColumnarScratch{}
 	defer sc.release()
-	projCols := p.buildColumnarProjection(schema.Columns, sc)
-	sc.aggs = p.resetColumnarAggs(sc.aggs)
-	var opScratch columnbatch.CompressedOpScratch
-	var rawScan durable.ColumnarRawScanScratch
-	var stripeBuf []byte
-	var pred columnarPredScratch
-	dst := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(dst)
-	if err := snap.ScanColumnarRawStripesInto(&rawScan, func(v *durable.ColumnarRawBlockView) error {
-		stripe, err := v.MaterializeStripeInto(stripeBuf)
-		if err != nil {
-			return err
-		}
-		if v.HasStripeOverflow() {
-			stripeBuf = stripe
-		}
-		for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
-			chunkRows := min(columnbatch.MaxBatchRows, v.Rows()-start)
-			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, start, chunkRows, projCols, &opScratch); err != nil {
-				return err
-			}
-			if err := p.accumulateColumnarSingleRowBatch(sc, dst, sc.aggs, p.where, &pred, nil); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
+	if err := decodeReferenceAgg(p, snap, schema, sc); err != nil {
 		t.Fatalf("ScanColumnarRawStripesInto: %v", err)
 	}
 	var e Exec
@@ -177,6 +152,64 @@ func runDecompressedRefAgg(t testing.TB, snap *durable.Snapshot, schema *Columna
 		t.Fatalf("emitColumnarAggs: %v", err)
 	}
 	return formatExecFirstRow(&e), rowsMatched
+}
+
+// decodeReferenceAgg shares the same materialized scan between the parity
+// oracle and benchmarks. Only overflow bytes in stripeBuf outlive a callback.
+func decodeReferenceAgg(p *plan, snap *durable.Snapshot, schema *ColumnarSchema, sc *fileColumnarScratch) error {
+	proj := p.buildColumnarProjection(schema.Columns, sc)
+	sc.aggs = p.resetColumnarAggs(sc.aggs)
+	return snap.ScanColumnarRawStripesInto(&sc.cSc.rawScan, func(v *durable.ColumnarRawBlockView) error {
+		stripe, err := v.MaterializeStripeInto(sc.cSc.stripeBuf)
+		if err != nil {
+			return err
+		}
+		if v.HasStripeOverflow() {
+			sc.cSc.stripeBuf = stripe
+		}
+		for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
+			chunk := min(columnbatch.MaxBatchRows, v.Rows()-start)
+			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(&sc.batch, stripe, start, chunk, proj, &sc.cSc.opScratch); err != nil {
+				return err
+			}
+			if err := p.accumulateColumnarSingleRowBatch(sc, &sc.batch, sc.aggs, p.where, &sc.pred, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Time a fresh set of buffers separately. The repeated scan uses the same
+// executor-owned capacity as a warm compressed JIT execution.
+func benchmarkReferenceAgg(b *testing.B, name string, stmt *Statement, snap *durable.Snapshot, schema *ColumnarSchema) {
+	p, err := stmt.q.compiled()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run(name+"/DecodeFirstScan", func(b *testing.B) {
+		var sc fileColumnarScratch
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := decodeReferenceAgg(p, snap, schema, &sc); err != nil {
+				b.Fatal(err)
+			}
+			sc.release()
+		}
+	})
+	b.Run(name+"/DecodeFallback", func(b *testing.B) {
+		var sc fileColumnarScratch
+		defer sc.release()
+		if err := decodeReferenceAgg(p, snap, schema, &sc); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := decodeReferenceAgg(p, snap, schema, &sc); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func formatExecFirstRow(e *Exec) []string {
@@ -200,7 +233,7 @@ func TestColumnarCompressedFORALPJITParityAndZeroAlloc(t *testing.T) {
 	if !exprjit.NativeJITSupported() {
 		t.Skip("native JIT disabled or unsupported")
 	}
-	// 270,336 > vcsbCacheMaxRows (262,144) so vcsbColCache never shadows the compressed stripe JIT path.
+	// 270,336 > vcsdCacheMaxRows (262,144) so vcsdColCache never shadows the compressed stripe JIT path.
 	const totalRows = 66 * 4096
 	for _, nullable := range []bool{false, true} {
 		name := "nonnull"
@@ -406,7 +439,7 @@ func BenchmarkColumnarCompressedFORALPJIT(b *testing.B) {
 	if !exprjit.NativeJITSupported() {
 		b.Skip("native JIT disabled or unsupported")
 	}
-	const totalRows = 66 * 4096 // 270,336 rows > vcsbCacheMaxRows
+	const totalRows = 66 * 4096 // 270,336 rows > vcsdCacheMaxRows
 	_, snap, schema := buildWideFORALPTable(b, totalRows, 4096, false)
 	src := FromFileColumnar(snap, schema)
 	cases := []struct {
@@ -439,46 +472,7 @@ func BenchmarkColumnarCompressedFORALPJIT(b *testing.B) {
 				}
 			}
 		})
-		b.Run(tc.name+"/DecodeFallback", func(b *testing.B) {
-			p, err := stmt.q.compiled()
-			if err != nil {
-				b.Fatal(err)
-			}
-			sc := &fileColumnarScratch{}
-			defer sc.release()
-			projCols := p.buildColumnarProjection(schema.Columns, sc)
-			var opScratch columnbatch.CompressedOpScratch
-			var rawScan durable.ColumnarRawScanScratch
-			var stripeBuf []byte
-			var pred columnarPredScratch
-			dst := columnbatch.GetBatch()
-			defer columnbatch.PutBatch(dst)
-			b.ResetTimer()
-			b.ReportAllocs()
-			for range b.N {
-				sc.aggs = p.resetColumnarAggs(sc.aggs)
-				if err := snap.ScanColumnarRawStripesInto(&rawScan, func(v *durable.ColumnarRawBlockView) error {
-					stripe, err := v.MaterializeStripeInto(stripeBuf)
-					if err != nil {
-						return err
-					}
-					if v.HasStripeOverflow() {
-						stripeBuf = stripe
-					}
-					for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
-						chunkRows := min(columnbatch.MaxBatchRows, v.Rows()-start)
-						if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, start, chunkRows, projCols, &opScratch); err != nil {
-							return err
-						}
-						if err := p.accumulateColumnarSingleRowBatch(sc, dst, sc.aggs, p.where, &pred, nil); err != nil {
-							return err
-						}
-					}
-					return nil
-				}); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
+		benchmarkReferenceAgg(b, tc.name, stmt, snap, schema)
+		stmt.Release()
 	}
 }

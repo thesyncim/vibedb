@@ -549,7 +549,7 @@ func LexSimplexPG16ProbeCatalog() []ProbeCase {
 			)`,
 		},
 		{
-			ID: "ddl-columnar-vdb", Category: CatTableDDL, Name: "Table: decision_precedence_metrics USING columnar (VibeDB VCSB native)",
+			ID: "ddl-columnar-vdb", Category: CatTableDDL, Name: "Table: decision_precedence_metrics USING columnar (VibeDB VCLF native)",
 			SQL: `CREATE TABLE decision_precedence_metrics_col (
 				decision_id        BIGINT PRIMARY KEY,
 				process_number     TEXT NOT NULL,
@@ -1219,7 +1219,7 @@ func VibeDBAdaptedSchemaDDL(includeTin bool) []string {
 	return stmts
 }
 
-// VibeDBColumnarAnalyticsDDL returns USING columnar (VCSB) table definitions for
+// VibeDBColumnarAnalyticsDDL returns USING columnar (VCLF) table definitions for
 // LexSimplex's high-volume analytical scan tables.
 func VibeDBColumnarAnalyticsDDL() []string {
 	return []string{

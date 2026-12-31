@@ -412,8 +412,14 @@ func (d *DMLStatement) Document(o sqlast.Operand, args []any) ([]byte, error) {
 			return nil, fmt.Errorf("query: placeholder %d was not bound", o.Ordinal+1)
 		}
 		arg := args[o.Ordinal]
-		// The gateway binds text through reusable string slots.
-		if slot, ok := arg.(*string); ok {
+		// The gateway borrows its bind slots through this execution.
+		switch slot := arg.(type) {
+		case *[]byte:
+			if slot != nil {
+				return (*slot)[:len(*slot):len(*slot)], nil
+			}
+			arg = nil
+		case *string:
 			if slot != nil {
 				return []byte(*slot), nil
 			}

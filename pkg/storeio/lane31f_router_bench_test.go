@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/rand/v2"
-	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/bp128"
@@ -37,39 +36,6 @@ func BenchmarkLane31FKeyHash(b *testing.B) {
 				sum += KeyHashBytes(storeID, tc.key)
 			}
 			lane31fHashSink = sum
-		})
-	}
-}
-
-func BenchmarkLane31FVLI2Predict(b *testing.B) {
-	const n = 1_000_000
-	rng := rand.New(rand.NewPCG(19, 31))
-	keys := make([]uint64, n)
-	for i := range n {
-		keys[i] = rng.Uint64()
-	}
-	slices.Sort(keys)
-	probes := make([]uint64, 4096)
-	for i := range probes {
-		probes[i] = keys[rng.IntN(n)]
-	}
-	for _, eps := range []uint32{16, 64} {
-		_, view, err := BuildVLI2Uint64Into(nil, keys, eps)
-		if err != nil {
-			b.Fatal(err)
-		}
-		name := "random/eps16"
-		if eps == 64 {
-			name = "random/eps64"
-		}
-		b.Run(name, func(b *testing.B) {
-			b.ReportAllocs()
-			var sum int
-			for i := 0; b.Loop(); i++ {
-				lo, hi := view.PredictUint64(probes[i&4095])
-				sum += hi - lo
-			}
-			lane31fIntSink = sum
 		})
 	}
 }

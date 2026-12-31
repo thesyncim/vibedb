@@ -69,6 +69,7 @@ func cellNotBinary() error {
 // A rowEncoder encodes one result's rows. Its columns' operations and the
 // current run of rows are reused by the next result.
 type rowEncoder struct {
+	array   arrayEncoder
 	cols    []encodedColumn
 	ahead   []encodedColumn
 	largest int  // the largest DataRow of this execution so far
@@ -85,13 +86,13 @@ type encodedColumn struct {
 	op          wireOp
 	bpcharWidth int32
 	cells       []query.Cell
-	array       *arrayEncoder // for opArray
+	array       arrayOp // for opArray
 }
 
 func (e *rowEncoder) setColOp(i int, oid, bpcharWidth int32, format int16) {
 	op := pgv3enc.FastWireOp(oid, format)
 	if op == opUnknown {
-		if array := newArrayEncoder(oid, format); array != nil {
+		if array := arrayOpFor(oid, format); array.element != 0 {
 			op, e.cols[i].array = opArray, array
 		}
 	} else if op == opString && oid == oidBPChar && format == formatText && bpcharWidth > 0 {
@@ -138,6 +139,7 @@ func (e *rowEncoder) resetDirect(cols []DirectColumn, formats []int16) {
 
 // release drops the borrowed run, so an idle session retains no result.
 func (e *rowEncoder) release() {
+	e.array.release()
 	for i := range e.cols {
 		e.cols[i].cells = nil
 	}
@@ -217,9 +219,10 @@ func (e *rowEncoder) verify(from, to int, rest query.Cursor, scratch []byte) err
 		return e.direct.VerifyRange(e.directFrom+from, e.directFrom+to)
 	}
 	scratch = scratch[len(scratch):]
-	check := rowEncoder{cols: append(e.ahead[:0], e.cols...)}
+	check := rowEncoder{cols: append(e.ahead[:0], e.cols...), array: e.array}
 	e.ahead = check.cols
 	defer func() {
+		e.array = check.array
 		for i := range check.cols {
 			check.cols[i].cells = nil
 		}
@@ -402,7 +405,8 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 
 		case opArray:
 			var err error
-			if dst, err = col.array.appendArray(dst, cell, end); err != nil {
+			e.array.arrayOp = col.array
+			if dst, err = e.array.appendArray(dst, cell, end); err != nil {
 				return dst, err
 			}
 
@@ -608,7 +612,9 @@ const (
 
 // CellRowEncoder exposes pgwire's rowEncoder for rare fallback paths in direct
 // wire-frame encoders (for example escaped strings or exponent numerics) so
-// PostgreSQL v3 wire parity stays single-sourced.
+// PostgreSQL v3 wire parity stays single-sourced. The caller owns the
+// encoder and its reusable scratch. Formats and cells are borrowed through
+// Release. Call Release before resetting the encoder for the next result.
 type CellRowEncoder struct {
 	enc rowEncoder
 }

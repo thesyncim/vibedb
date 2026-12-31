@@ -346,6 +346,10 @@ func wrapPageCacheErr(err error) error {
 	switch {
 	case errors.Is(err, pagecache.ErrClosed):
 		return ErrPageCacheClosed
+	case err == pagecache.ErrPinned:
+		return ErrPageCachePinned
+	case err == pagecache.ErrInvalidRef:
+		return ErrPageCacheReference
 	case errors.Is(err, pagecache.ErrPinned):
 		return fmt.Errorf("%w: %v", ErrPageCachePinned, err)
 	case errors.Is(err, pagecache.ErrInvalidRef):
@@ -391,7 +395,6 @@ func (c *PageCache) validateRef(ref PageRef) (pagecache.Key, error) {
 }
 
 type pageCacheKey struct {
-	offset     uint64
 	logicalID  uint64
 	generation uint64
 	length     uint32
@@ -536,16 +539,16 @@ func (c *PageCache) Invalidate(ref PageRef) bool {
 	return c.inner.Invalidate(refToKey(ref))
 }
 
-// Prefetch queues refs for speculative loading.
+// Prefetch validates the entire batch before queueing speculative reads.
+// Keep refs immutable until return. Workers retain only the copied keys.
 func (c *PageCache) Prefetch(refs []PageRef) (int, error) {
 	if c == nil || c.inner == nil {
 		return 0, ErrPageCacheClosed
 	}
-	keys := make([]pagecache.Key, len(refs))
-	for i, ref := range refs {
-		keys[i] = refToKey(ref)
+	n, err := pagecache.Prefetch(c.inner, refs, refToKey)
+	if errors.Is(err, pagecache.ErrInvalidRef) {
+		return 0, ErrPageCacheReference
 	}
-	n, err := c.inner.Prefetch(keys)
 	return n, wrapPageCacheErr(err)
 }
 
@@ -776,15 +779,13 @@ func (c *PageCache) MarkDurable(generation uint64) {
 	c.inner.MarkDurable(generation)
 }
 
+// MarkUnreachable borrows refs until return. The cache reclaims pinned
+// frames only after their last lease or write pin is released.
 func (c *PageCache) MarkUnreachable(refs []PageRef) {
 	if c == nil || c.inner == nil || len(refs) == 0 {
 		return
 	}
-	keys := make([]pagecache.Key, len(refs))
-	for i, ref := range refs {
-		keys[i] = refToKey(ref)
-	}
-	c.inner.MarkUnreachable(keys)
+	pagecache.MarkUnreachable(c.inner, refs, refToKey)
 }
 
 func (c *PageCache) DiscardDirty(generation uint64) error {

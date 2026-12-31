@@ -299,7 +299,7 @@ func salvageOpenCompactLeaf(
 	return stripe, buf, nil
 }
 
-// salvageColumnarLeaves rebuilds a clean "VCSB" columnar store from surviving
+// salvageColumnarLeaves rebuilds a clean "VCLF" columnar store from surviving
 // validated columnar leaves in ascending (generation, offset) order so newer
 // generations supersede older duplicates across overlapping split history.
 func salvageColumnarLeaves(
@@ -313,7 +313,7 @@ func salvageColumnarLeaves(
 ) (SalvageReport, error) {
 	var buf []byte
 	// Reject mixed stores containing non-empty compact ("VCS1") leaves alongside
-	// columnar ("VCSB") leaves; empty compact leaves from initial Create are ignored.
+	// columnar ("VCLF") leaves; empty compact leaves from initial Create are ignored.
 	for _, hit := range compactHits {
 		var stripe storeio.CompactPrimaryStripeView
 		var err error
