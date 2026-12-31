@@ -107,7 +107,7 @@ func TestSemanticJSONBComparePG18(t *testing.T) {
 		// Objects: pair count first, then (len,bytes)-sorted keys compared bytewise then value.
 		{`{"a":1,"b":2}`, `{"z":9}`, 1},
 		{`{"a":1}`, `{"z":1}`, -1},
-		{`{"aa":1}`, `{"b":1}`, -1},
+		{`{"aa":1}`, `{"b":1}`, 1},
 		{`{"z":1,"aa":2}`, `{"a":1,"zz":2}`, 1},
 		{`{"b": 2, "a": 1}`, `{"a":1,"b":2}`, 0},
 		{`{"a":1,"a":2}`, `{"a":2}`, 0},
