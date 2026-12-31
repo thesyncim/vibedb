@@ -572,6 +572,14 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok || (ext.usesStrView && len(wb.nodes) > exprjit.MaxOps-3) {
 			return
 		}
+		if ext.nextBitset > 0 {
+			limit := uint8(len(wb.bitsets) + ext.nextBitset)
+			for i := range wb.bounds {
+				if m := wb.bounds[i].jsonb; m != nil && m.mode == jsonbModeBitmap && m.bitsetSlot < limit {
+					return
+				}
+			}
+		}
 		cp, err := durableWhereJITCache.Compile(&exprjit.Program{
 			Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 			FilterNode: int(root), ValueNode: -1, GroupCol: -1,

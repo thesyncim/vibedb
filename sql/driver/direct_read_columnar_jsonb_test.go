@@ -540,3 +540,61 @@ func BenchmarkDurableColumnarWave16(b *testing.B) {
 	run("TopK_CreatedAtDesc_IdDesc", sessE, `SELECT id, created_at FROM events ORDER BY created_at DESC, id DESC LIMIT 20`, []int32{i8, tstz}, txtFmt)
 	run("TopK_EntityIDAsc", sessE, `SELECT id, entity_id FROM events ORDER BY entity_id ASC LIMIT 20`, []int32{i8, uuidOID}, txtFmt)
 }
+
+func TestWave17PlainScanJSONBParityAndAllocs(t *testing.T) {
+	ctx := context.Background()
+	db, sess := setupWave16JSONBItemsDB(t, 500)
+	defer db.Close()
+	defer sess.Close()
+
+	i8 := pgDirectOIDInt8
+	binFmt := []int16{1}
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{"contains_flat", `SELECT id FROM items WHERE attrs @> '{"cat": "alpha", "flag": true}'`},
+		{"contains_nested", `SELECT id FROM items WHERE attrs @> '{"meta": {"tier": "gold"}}'`},
+		{"contains_array", `SELECT id FROM items WHERE attrs @> '{"tags": ["alpha"]}'`},
+		{"exists_key", `SELECT id FROM items WHERE attrs ? 'meta'`},
+		{"exists_rare", `SELECT id FROM items WHERE attrs ? 'f17_rare'`},
+		{"text_eq", `SELECT id FROM items WHERE attrs->>'cat' = 'alpha'`},
+		{"is_not_null", `SELECT id FROM items WHERE attrs IS NOT NULL AND attrs ? 'cat'`},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := sess.Prepare(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("prepare %s: %v", tc.sql, err)
+			}
+			defer p.Close()
+
+			refSQL := strings.Replace(tc.sql, "FROM items", "FROM items_ref", 1)
+			want, wantRows := encodeQueryWave14Ref(t, sess, refSQL, []int32{i8}, binFmt)
+			buf := make([]byte, 0, max(4096, len(want)+64))
+			got, gotRows, handled, err := p.WriteDirectPGv3(ctx, buf[:0], []int32{i8}, binFmt, nil, nil)
+			if err != nil || !handled {
+				t.Fatalf("WriteDirectPGv3(%s): handled=%v err=%v", tc.sql, handled, err)
+			}
+			if gotRows != wantRows || !bytes.Equal(got, want) {
+				t.Fatalf("parity mismatch(%s): rows=%d/%d bytesMatch=%v", tc.sql, gotRows, wantRows, bytes.Equal(got, want))
+			}
+
+			buf = got[:0]
+			runtime.GC()
+			runtime.Gosched()
+			allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], []int32{i8}, binFmt, nil, nil)
+				if werr != nil || !h {
+					t.Fatalf("warm exec: h=%v err=%v", h, werr)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("warm allocs(%s) = %.2f, want 0", tc.name, allocs)
+			}
+		})
+	}
+}

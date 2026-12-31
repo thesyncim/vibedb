@@ -1154,7 +1154,7 @@ func lowerDurableScanWhere(b *durableWhereBuilder, ext *durableScanWhereExt, ex 
 			return node, true
 		}
 	}
-	return b.lower(ex)
+	return b.lowerWithJSONB(ex)
 }
 
 func emitArrayPredNodes(b *durableWhereBuilder, ext *durableScanWhereExt, bind *durableArrayBind, sidecar *arrayColSidecar) (int32, bool) {
@@ -1525,7 +1525,7 @@ func (sc *directColumnarScan) evalWhereExt(args []any) ([]uint32, bool) {
 		!bindDurableTemporalParams(sc.whereTemporalBinds, args, in) ||
 		!bindDurableUUIDParams(sc.whereUUIDBinds, args, in) ||
 		!bindDurableNowParams(sc.whereNowBinds, sc.curNowMicros, in) ||
-		!bindDurableStrViews(cc, sc.whereStrCols, sc.whereStrTgts, args, in, &sc.strTargetBuf) {
+		!bindDurableStrViewsWithJSONB(cc, sc.whereStrCols, sc.whereStrTgts, sc.whereBounds, args, in, &sc.strTargetBuf) {
 		return nil, false
 	}
 	if len(sc.whereBounds) > 0 {
@@ -1537,7 +1537,7 @@ func (sc *directColumnarScan) evalWhereExt(args []any) ([]uint32, bool) {
 		}
 	}
 	in.RowCount = cc.rows
-	if !bindDurableColsSkippingArrays(cc, sc.whereCols, sc.whereColKinds, sc.whereMaxTruncUnit, in) ||
+	if !bindDurableColsSkippingArrays(cc, sc.whereCols, sc.whereColKinds, sc.whereMaxTruncUnit, sc.whereBounds, args, in) ||
 		!bindDurableInSets(sc.whereProbeSets, sc.whereBitsets, cc, args, in) ||
 		!bindDurableArrayWhere(sc, cc, args, in) ||
 		!bindDurableStrProbes(sc.whereStrProbes, args, in) {
@@ -1554,7 +1554,7 @@ func (sc *directColumnarScan) evalWhereExt(args []any) ([]uint32, bool) {
 	return sc.selBuf[:res.Count], true
 }
 
-func bindDurableColsSkippingArrays(cc *directColumnarCache, exprCols []int, colKinds []durableColKind, maxTruncUnit int64, in *exprjit.EvalInput) bool {
+func bindDurableColsSkippingArrays(cc *directColumnarCache, exprCols []int, colKinds []durableColKind, maxTruncUnit int64, bounds []durableBoundNode, args []any, in *exprjit.EvalInput) bool {
 	for i, pos := range exprCols {
 		if pos < 0 {
 			continue
@@ -1565,6 +1565,11 @@ func bindDurableColsSkippingArrays(cc *directColumnarCache, exprCols []int, colK
 			ck = colKinds[i]
 		}
 		switch ck {
+		case dColJSONB:
+			if _, okJ := bindJSONBExprInputCol(cc, pos, i, bounds, args, in); !okJ {
+				return false
+			}
+			continue
 		case dColTemporal:
 			if !col.ensureTemporal(cc.arena, cc.rows) {
 				return false
