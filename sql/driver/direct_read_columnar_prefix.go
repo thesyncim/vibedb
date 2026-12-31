@@ -47,6 +47,9 @@ type durableColumnarPrefixPlan struct {
 	offsetOp    *sqlast.Operand
 	batch       columnbatch.Batch
 	boolInts    [][]int64
+	strViews    [][]exprjit.StringView16
+	uuidHi      [][]int64
+	uuidLo      [][]int64
 	prefixBuf   []byte
 	loBuf       []byte
 	hiBuf       []byte
@@ -844,6 +847,210 @@ func prefixBatchHasNulls(batch *columnbatch.Batch, projPos []int) bool {
 	return false
 }
 
+func ensurePrefixStrViews(pr *durableColumnarPrefixPlan, width, colIdx, n int) []exprjit.StringView16 {
+	if len(pr.strViews) < width {
+		pr.strViews = make([][]exprjit.StringView16, width)
+	}
+	if cap(pr.strViews[colIdx]) < n {
+		pr.strViews[colIdx] = make([]exprjit.StringView16, n)
+	}
+	return pr.strViews[colIdx][:n]
+}
+
+func ensurePrefixUUIDBufs(pr *durableColumnarPrefixPlan, width, colIdx, n int) ([]int64, []int64) {
+	if len(pr.uuidHi) < width {
+		pr.uuidHi = make([][]int64, width)
+		pr.uuidLo = make([][]int64, width)
+	}
+	if cap(pr.uuidHi[colIdx]) < n {
+		pr.uuidHi[colIdx] = make([]int64, n)
+		pr.uuidLo[colIdx] = make([]int64, n)
+	}
+	return pr.uuidHi[colIdx][:n], pr.uuidLo[colIdx][:n]
+}
+
+func fillPrefixStrViews(dst []exprjit.StringView16, col *columnbatch.Column, row, chunkEnd int) bool {
+	arenaLen := len(col.Arena)
+	for k := range chunkEnd - row {
+		r := row + k
+		if col.IsNull(r) {
+			dst[k] = exprjit.StringView16{}
+			continue
+		}
+		off, ln := columnbatch.UnpackRef(col.Refs[r])
+		if off < 0 || ln < 0 || off > arenaLen || ln > arenaLen-off || uint64(ln) > math.MaxUint32-4 {
+			return false
+		}
+		if ln <= 12 {
+			dst[k] = exprjit.MakeInlineStringView16(col.Arena[off : off+ln])
+		} else {
+			dst[k] = exprjit.StringView16{
+				Len:    uint32(ln),
+				Prefix: binary.BigEndian.Uint32(col.Arena[off : off+4]),
+				Tail:   uint64(off),
+			}
+		}
+	}
+	return true
+}
+
+func preparePrefixWireChunk(
+	pr *durableColumnarPrefixPlan,
+	batch *columnbatch.Batch,
+	row, chunkEnd int,
+	colOIDs []int32,
+	formats []int16,
+) (specs [exprjit.MaxCols]exprjit.WireColSpec, ok bool) {
+	width := len(colOIDs)
+	n := chunkEnd - row
+	if width < 1 || width > exprjit.MaxCols || n < 8 {
+		return specs, false
+	}
+	for i := range width {
+		fmtCode := pgDirectFormatFor(formats, i)
+		col := &batch.Cols[pr.projPos[i]]
+		if col.HasNulls() && ((row&63) != 0 || (row>>6) >= len(col.Nulls)) {
+			return specs, false
+		}
+		switch col.Type {
+		case columnbatch.TypeInt64:
+			if fmtCode != 1 || len(col.I64) < chunkEnd {
+				return specs, false
+			}
+			switch colOIDs[i] {
+			case pgDirectOIDInt8:
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+			case pgDirectOIDInt4:
+				for r := row; r < chunkEnd; r++ {
+					if !col.IsNull(r) && (col.I64[r] < math.MinInt32 || col.I64[r] > math.MaxInt32) {
+						return specs, false
+					}
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+			case pgDirectOIDInt2:
+				for r := row; r < chunkEnd; r++ {
+					if !col.IsNull(r) && (col.I64[r] < math.MinInt16 || col.I64[r] > math.MaxInt16) {
+						return specs, false
+					}
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+			default:
+				return specs, false
+			}
+		case columnbatch.TypeFloat64:
+			if fmtCode != 1 || colOIDs[i] != pgDirectOIDFloat8 || len(col.F64) < chunkEnd {
+				return specs, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
+		case columnbatch.TypeBool:
+			if fmtCode != 1 || colOIDs[i] != pgDirectOIDBool {
+				return specs, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
+		case columnbatch.TypeBytes:
+			if len(col.Refs) < chunkEnd {
+				return specs, false
+			}
+			switch colOIDs[i] {
+			case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName:
+				if fmtCode != 0 && fmtCode != 1 {
+					return specs, false
+				}
+				if !fillPrefixStrViews(ensurePrefixStrViews(pr, width, i, n), col, row, chunkEnd) {
+					return specs, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColStrView16, ColIdx: i}
+			case pgDirectOIDDate:
+				if fmtCode != 0 || !fillPrefixStrViews(ensurePrefixStrViews(pr, width, i, n), col, row, chunkEnd) {
+					return specs, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColStrView16, ColIdx: i}
+			case pgDirectOIDUUID:
+				if fmtCode == 0 {
+					if !fillPrefixStrViews(ensurePrefixStrViews(pr, width, i, n), col, row, chunkEnd) {
+						return specs, false
+					}
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColStrView16, ColIdx: i}
+				} else if fmtCode == 1 {
+					his, los := ensurePrefixUUIDBufs(pr, width, i, n)
+					arenaLen := len(col.Arena)
+					for k := range n {
+						r := row + k
+						if col.IsNull(r) {
+							his[k], los[k] = 0, 0
+							continue
+						}
+						off, ln := columnbatch.UnpackRef(col.Refs[r])
+						if off < 0 || ln < 0 || off > arenaLen || ln > arenaLen-off {
+							return specs, false
+						}
+						hi, lo, uOK := parseCanonicalUUIDBiased(col.Arena[off : off+ln])
+						if !uOK {
+							return specs, false
+						}
+						his[k], los[k] = hi, lo
+					}
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColUUID16Biased, ColIdx: i}
+				} else {
+					return specs, false
+				}
+			default:
+				return specs, false
+			}
+		default:
+			return specs, false
+		}
+	}
+	return specs, true
+}
+
+func prefixWireNeedBytes(
+	batch *columnbatch.Batch,
+	projPos []int,
+	specs []exprjit.WireColSpec,
+	strViews [][]exprjit.StringView16,
+	baseRow, lo, hi int,
+) (needBytes, maxRowBytes int, ok bool) {
+	total := uint64(0)
+	maxRow := uint64(0)
+	for r := lo; r < hi; r++ {
+		rowBytes := uint64(7)
+		for i := range specs {
+			col := &batch.Cols[projPos[i]]
+			if col.IsNull(r) {
+				rowBytes += 4
+				continue
+			}
+			switch specs[i].Kind {
+			case exprjit.WireColInt64, exprjit.WireColFloat64:
+				rowBytes += 12
+			case exprjit.WireColInt4:
+				rowBytes += 8
+			case exprjit.WireColInt2:
+				rowBytes += 6
+			case exprjit.WireColBool:
+				rowBytes += 5
+			case exprjit.WireColUUID16, exprjit.WireColUUID16Biased:
+				rowBytes += 20
+			case exprjit.WireColStrView16:
+				sLen := uint64(strViews[i][r-baseRow].Len)
+				if sLen > math.MaxUint32-4 || rowBytes > uint64(math.MaxUint32)-(4+sLen) {
+					return 0, 0, false
+				}
+				rowBytes += 4 + sLen
+			}
+		}
+		if rowBytes > maxRow {
+			maxRow = rowBytes
+		}
+		if rowBytes > uint64(math.MaxInt)-total {
+			return 0, 0, false
+		}
+		total += rowBytes
+	}
+	return int(total), int(maxRow), true
+}
+
 func tryEncodePrefixBatchWireBinary(
 	ctx context.Context,
 	pr *durableColumnarPrefixPlan,
@@ -859,63 +1066,26 @@ func tryEncodePrefixBatchWireBinary(
 	flush func([]byte) error,
 ) (nextOut []byte, nextRow int, nextEmitted int64, used bool, ctxErr error, flushErr error) {
 	width := len(colOIDs)
-	if width < 1 || width > exprjit.MaxCols || chunkEnd-row < 8 {
+	specs, ok := preparePrefixWireChunk(pr, batch, row, chunkEnd, colOIDs, formats)
+	if !ok {
 		return out, row, emitted, false, nil, nil
-	}
-	var specs [exprjit.MaxCols]exprjit.WireColSpec
-	for i := range width {
-		if pgDirectFormatFor(formats, i) != 1 {
-			return out, row, emitted, false, nil, nil
-		}
-		col := &batch.Cols[pr.projPos[i]]
-		if col.HasNulls() && ((row&63) != 0 || (row>>6) >= len(col.Nulls)) {
-			return out, row, emitted, false, nil, nil
-		}
-		switch col.Type {
-		case columnbatch.TypeInt64:
-			if len(col.I64) < chunkEnd {
-				return out, row, emitted, false, nil, nil
-			}
-			switch colOIDs[i] {
-			case pgDirectOIDInt8:
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
-			case pgDirectOIDInt4:
-				for r := row; r < chunkEnd; r++ {
-					if !col.IsNull(r) && (col.I64[r] < math.MinInt32 || col.I64[r] > math.MaxInt32) {
-						return out, row, emitted, false, nil, nil
-					}
-				}
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
-			case pgDirectOIDInt2:
-				for r := row; r < chunkEnd; r++ {
-					if !col.IsNull(r) && (col.I64[r] < math.MinInt16 || col.I64[r] > math.MaxInt16) {
-						return out, row, emitted, false, nil, nil
-					}
-				}
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
-			default:
-				return out, row, emitted, false, nil, nil
-			}
-		case columnbatch.TypeFloat64:
-			if colOIDs[i] != pgDirectOIDFloat8 || len(col.F64) < chunkEnd {
-				return out, row, emitted, false, nil, nil
-			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
-		case columnbatch.TypeBool:
-			if colOIDs[i] != pgDirectOIDBool {
-				return out, row, emitted, false, nil, nil
-			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
-		default:
-			return out, row, emitted, false, nil, nil
-		}
 	}
 	wb, err := query.SharedExprJIT().CompileWire(specs[:width])
 	if err != nil || wb == nil {
 		return out, row, emitted, false, nil, nil
 	}
+	fixedOnly := wb.Plan().FixedWidthOnly()
 	rowBytes := int(wb.Plan().MaxRowBytes())
-	if anyFallible && flush != nil && (len(out)-baseLen)+(chunkEnd-row)*rowBytes >= pgDirectFlushThreshold {
+	totalNeedBytes := (chunkEnd - row) * rowBytes
+	maxSingle := rowBytes
+	if !fixedOnly {
+		var okSz bool
+		totalNeedBytes, maxSingle, okSz = prefixWireNeedBytes(batch, pr.projPos, specs[:width], pr.strViews, row, row, chunkEnd)
+		if !okSz || maxSingle > pgDirectMaxDataRowBytes {
+			return out, row, emitted, false, nil, nil
+		}
+	}
+	if anyFallible && flush != nil && (len(out)-baseLen)+totalNeedBytes >= pgDirectFlushThreshold {
 		return out, row, emitted, false, nil, nil
 	}
 	startRow := row
@@ -925,20 +1095,37 @@ func tryEncodePrefixBatchWireBinary(
 				return out, subRow, emitted, subRow > startRow, cErr, nil
 			}
 		}
-		maxSubRows := 1024
-		if flush != nil && !anyFallible {
-			if len(out) >= pgDirectFlushThreshold {
+		maxSubRows := 256
+		if fixedOnly {
+			maxSubRows = 1024
+			if flush != nil && !anyFallible {
+				if len(out) >= pgDirectFlushThreshold {
+					if fErr := flush(out); fErr != nil {
+						return out, subRow, emitted, subRow > startRow, nil, fErr
+					}
+					*flushedAny = true
+					out = dst[:0]
+				}
+				maxSubRows = min(maxSubRows, max(64, ((pgDirectFlushThreshold-len(out))/rowBytes)&^63))
+			}
+		}
+		subEnd := min(chunkEnd, subRow+maxSubRows)
+		subN := subEnd - subRow
+		needBytes := subN * rowBytes
+		if !fixedOnly {
+			var okSub bool
+			needBytes, _, okSub = prefixWireNeedBytes(batch, pr.projPos, specs[:width], pr.strViews, row, subRow, subEnd)
+			if !okSub {
+				return out, subRow, emitted, subRow > startRow, nil, nil
+			}
+			if flush != nil && !anyFallible && len(out) > 0 && len(out)+needBytes > pgDirectFlushThreshold {
 				if fErr := flush(out); fErr != nil {
 					return out, subRow, emitted, subRow > startRow, nil, fErr
 				}
 				*flushedAny = true
 				out = dst[:0]
 			}
-			maxSubRows = min(maxSubRows, max(64, ((pgDirectFlushThreshold-len(out))/rowBytes)&^63))
 		}
-		subEnd := min(chunkEnd, subRow+maxSubRows)
-		subN := subEnd - subRow
-		needBytes := subN * rowBytes
 		cur := len(out)
 		if cap(out)-cur < needBytes {
 			out = slices.Grow(out, needBytes)
@@ -948,10 +1135,10 @@ func tryEncodePrefixBatchWireBinary(
 		in.Out = out[cur : cur+needBytes]
 		for i := range width {
 			col := &batch.Cols[pr.projPos[i]]
-			switch col.Type {
-			case columnbatch.TypeFloat64:
+			switch specs[i].Kind {
+			case exprjit.WireColFloat64:
 				in.F64Cols[i] = col.F64[subRow:subEnd]
-			case columnbatch.TypeBool:
+			case exprjit.WireColBool:
 				if len(pr.boolInts) < width {
 					pr.boolInts = make([][]int64, width)
 				}
@@ -967,6 +1154,12 @@ func tryEncodePrefixBatchWireBinary(
 					}
 				}
 				in.Cols[i] = bBuf
+			case exprjit.WireColUUID16Biased:
+				in.Cols[i] = pr.uuidHi[i][subRow-row : subEnd-row]
+				in.UUIDLoCols[i] = pr.uuidLo[i][subRow-row : subEnd-row]
+			case exprjit.WireColStrView16:
+				in.StrCols[i] = pr.strViews[i][subRow-row : subEnd-row]
+				in.StrArenas[i] = col.Arena
 			default:
 				in.Cols[i] = col.I64[subRow:subEnd]
 			}

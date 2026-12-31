@@ -3660,7 +3660,7 @@ func encodeQueryWave14Ref(tb testing.TB, sess *Session, q string, oids []int32, 
 			}
 			fc := pgDirectFormatFor(fmts, i)
 			switch oid {
-			case pgDirectOIDInt8:
+			case pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2:
 				v, _ := cell.Int64()
 				out, _ = appendPGDirectInt64(out, v, oid, fc)
 			case pgDirectOIDFloat8:
@@ -4319,5 +4319,277 @@ func TestDirectReadBugHuntRegressions(t *testing.T) {
 	defer pCase.Close()
 	if _, _, handled, err := pCase.WriteDirectPGv3(ctx, nil, []int32{pgDirectOIDInt8}, []int16{0}, nil, nil); err != nil || handled {
 		t.Fatalf("CASE WHEN attrs ? 'a': handled=%v err=%v, want false/nil", handled, err)
+	}
+}
+
+func setupMixedStrUUIDDB(tb testing.TB, nRows int, withNulls bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "mixed_str_uuid.vdb"))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE users_mix (
+		id BIGINT PRIMARY KEY,
+		tag INT,
+		uid UUID,
+		name TEXT,
+		email TEXT,
+		active BOOLEAN
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO users_mix (id, tag, uid, name, email, active) VALUES `)
+	for i := 1; i <= nRows; i++ {
+		if i > 1 {
+			sb.WriteByte(',')
+		}
+		tag := fmt.Sprintf("%d", i-500)
+		uid := fmt.Sprintf("'00000000-0000-4000-8000-%012d'", i)
+		name := fmt.Sprintf("'u-%04d'", i) // inline <= 12B
+		if i%10 == 0 {
+			name = "''" // empty string edge case
+		}
+		email := fmt.Sprintf("'user-%04d@example.vibedb.io'", i) // out-of-line > 12B
+		active := "false"
+		if i%2 == 0 {
+			active = "true"
+		}
+		if withNulls {
+			if i%7 == 0 {
+				tag = "NULL"
+			}
+			if i%11 == 0 {
+				uid = "NULL"
+			}
+			if i%5 == 0 {
+				name = "NULL"
+			}
+			if i%13 == 0 {
+				email = "NULL"
+			}
+			if i%9 == 0 {
+				active = "NULL"
+			}
+		}
+		fmt.Fprintf(&sb, "(%d, %s, %s, %s, %s, %s)", i, tag, uid, name, email, active)
+	}
+	if _, err := sess.Exec(ctx, sb.String()); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	return db, sess
+}
+
+func TestDurableWireBinaryMixedStrUUIDParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDUUID, pgDirectOIDText, pgDirectOIDText, pgDirectOIDBool}
+	fmtCases := []struct {
+		name string
+		fmts []int16
+	}{
+		{"all_binary", []int16{1}},
+		{"mixed_uuid_bin_str_text", []int16{1, 1, 1, 0, 0, 1}},
+		{"mixed_uuid_text_str_text", []int16{1, 1, 0, 0, 0, 1}},
+	}
+	for _, withNulls := range []bool{false, true} {
+		nullTag := "nonnull"
+		if withNulls {
+			nullTag = "nullable"
+		}
+		t.Run(nullTag, func(t *testing.T) {
+			db, sess := setupMixedStrUUIDDB(t, 600, withNulls)
+			defer sess.Close()
+			defer db.Close()
+
+			queries := []struct {
+				label string
+				sql   string
+				qOIDs []int32
+				qFmts []struct {
+					name string
+					fmts []int16
+				}
+				isPrefix   bool
+				infallible bool
+			}{
+				{"filtered_scan", `SELECT id, tag, uid, name, email, active FROM users_mix WHERE active = true`, oids, fmtCases, false, false},
+				{"unfiltered_scan", `SELECT id, tag, uid, name, email, active FROM users_mix`, oids, fmtCases, false, false},
+				{"pk_range", `SELECT id, tag, uid, name, email, active FROM users_mix WHERE id >= 10 AND id <= 450`, oids, fmtCases, true, false},
+				{
+					"pk_range_infallible_stream",
+					`SELECT id, uid, name, email, active FROM users_mix WHERE id >= 10 AND id <= 450`,
+					[]int32{pgDirectOIDInt8, pgDirectOIDUUID, pgDirectOIDText, pgDirectOIDText, pgDirectOIDBool},
+					[]struct {
+						name string
+						fmts []int16
+					}{{"mixed_uuid_text_str_text", []int16{1, 0, 0, 0, 1}}},
+					true,
+					true,
+				},
+			}
+			for _, qc := range queries {
+				p, err := sess.Prepare(ctx, qc.sql)
+				if err != nil {
+					t.Fatalf("prepare %s: %v", qc.label, err)
+				}
+				for _, fc := range qc.qFmts {
+					t.Run(qc.label+"/"+fc.name, func(t *testing.T) {
+						buf := make([]byte, 0, 64<<10)
+						got, gotN, handled, err := p.WriteDirectPGv3(ctx, buf[:0], qc.qOIDs, fc.fmts, nil, nil)
+						if err != nil || !handled || gotN == 0 {
+							t.Fatalf("WriteDirectPGv3: gotN=%d handled=%v err=%v", gotN, handled, err)
+						}
+						if qc.isPrefix {
+							if sc := p.statement.directColScan; sc == nil || sc.prefixRange == nil {
+								t.Fatalf("expected execPrefixRange plan for %s/%s", qc.label, fc.name)
+							}
+						} else {
+							sc := p.statement.directColScan
+							if sc == nil || !sc.cache.loaded {
+								t.Fatalf("expected loaded directColScan cache for %s/%s", qc.label, fc.name)
+							}
+							wb, _, _, okMeta := sc.cache.wireBinaryMeta(qc.qOIDs, fc.fmts)
+							if !okMeta || wb == nil {
+								t.Fatalf("expected wireBinaryMeta ok for %s/%s", qc.label, fc.name)
+							}
+							if exprjit.NativeJITSupported() && !wb.IsNative() {
+								t.Fatalf("expected native JIT wire encoder for %s/%s on %s", qc.label, fc.name, runtime.GOARCH)
+							}
+						}
+						want, wantN := encodeQueryWave14Ref(t, sess, qc.sql, qc.qOIDs, fc.fmts)
+						if gotN != wantN || !bytes.Equal(got, want) {
+							t.Fatalf("byte mismatch: gotN=%d wantN=%d gotLen=%d wantLen=%d", gotN, wantN, len(got), len(want))
+						}
+						var flushed bytes.Buffer
+						tail, fN, fH, fErr := p.WriteDirectPGv3(ctx, buf[:0], qc.qOIDs, fc.fmts, nil, func(chunk []byte) error {
+							flushed.Write(chunk)
+							return nil
+						})
+						if qc.isPrefix && !qc.infallible && len(want) >= pgDirectFlushThreshold {
+							// Multi-leaf prefix scan with fallible column OIDs (INT4/binary UUID)
+							// must decline cleanly without flushing partial rows once past pgDirectFlushThreshold.
+							if fErr != nil || fH || flushed.Len() != 0 {
+								t.Fatalf("expected clean rollback decline: fN=%d fH=%v flushed=%d fErr=%v", fN, fH, flushed.Len(), fErr)
+							}
+						} else {
+							if fErr != nil || !fH || fN != wantN {
+								t.Fatalf("stream flush: fN=%d fH=%v fErr=%v", fN, fH, fErr)
+							}
+							flushed.Write(tail)
+							if !bytes.Equal(flushed.Bytes(), want) {
+								t.Fatalf("streamed byte mismatch: gotLen=%d wantLen=%d", flushed.Len(), len(want))
+							}
+						}
+						assertWarmZeroAllocs(t, qc.label+"/"+fc.name, func() {
+							var n int64
+							var h bool
+							var werr error
+							buf, n, h, werr = p.WriteDirectPGv3(ctx, buf[:0], qc.qOIDs, fc.fmts, nil, nil)
+							if werr != nil || !h || n != wantN {
+								t.Fatalf("warm alloc: n=%d h=%v err=%v", n, h, werr)
+							}
+						})
+					})
+				}
+				_ = p.Close()
+			}
+		})
+	}
+}
+
+func BenchmarkDurableWireBinaryMixedStrUUID(b *testing.B) {
+	ctx := context.Background()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDUUID, pgDirectOIDText, pgDirectOIDText, pgDirectOIDBool}
+	fmts := []int16{1}
+	for _, span := range []int64{500, 2000} {
+		db, sess := setupMixedStrUUIDDB(b, int(span), false)
+		qScan := `SELECT id, tag, uid, name, email, active FROM users_mix`
+		qPrefix := fmt.Sprintf(`SELECT id, tag, uid, name, email, active FROM users_mix WHERE id >= 1 AND id <= %d`, span)
+		pScan, err := sess.Prepare(ctx, qScan)
+		if err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			b.Fatal(err)
+		}
+		pPrefix, err := sess.Prepare(ctx, qPrefix)
+		if err != nil {
+			_ = pScan.Close()
+			_ = sess.Close()
+			_ = db.Close()
+			b.Fatal(err)
+		}
+		buf := make([]byte, 0, int(span)*128)
+		if _, _, h, err := pScan.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err != nil || !h {
+			b.Fatalf("warmup scan: h=%v err=%v", h, err)
+		}
+		if _, _, h, err := pPrefix.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err != nil || !h {
+			b.Fatalf("warmup prefix: h=%v err=%v", h, err)
+		}
+		b.Run(fmt.Sprintf("span=%d/UnfilteredScan_NativeJIT", span), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var n int64
+				var h bool
+				var werr error
+				buf, n, h, werr = pScan.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+				if werr != nil || !h || n != span {
+					b.Fatalf("exec scan: n=%d h=%v err=%v", n, h, werr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/PKRangePrefix_NativeJIT", span), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var n int64
+				var h bool
+				var werr error
+				buf, n, h, werr = pPrefix.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+				if werr != nil || !h || n != span {
+					b.Fatalf("exec prefix: n=%d h=%v err=%v", n, h, werr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/GoAppendRow", span), func(b *testing.B) {
+			cc := &pScan.statement.directColScan.cache
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				out := buf[:0]
+				for row := range int(span) {
+					var ok bool
+					out, ok = cc.appendRow(out, row, oids, fmts)
+					if !ok {
+						b.Fatal("appendRow failed")
+					}
+				}
+				buf = out
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/ReferenceQuery", span), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				out, n := encodeQueryWave14Ref(b, sess, qPrefix, oids, fmts)
+				if n != span || len(out) == 0 {
+					b.Fatalf("ref: n=%d len=%d", n, len(out))
+				}
+			}
+		})
+		_ = pPrefix.Close()
+		_ = pScan.Close()
+		_ = sess.Close()
+		_ = db.Close()
 	}
 }

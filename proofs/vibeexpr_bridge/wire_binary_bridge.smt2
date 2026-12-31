@@ -114,3 +114,30 @@
               (not (and (bvsle qMin lo) (bvsle hi qMax)))))))
 (check-sat)
 (pop)
+
+; Check 7: WireColUUID16Biased unbias + big-endian single-instruction identity:
+; bswap64(x ^ 0x8000000000000000) == bswap64(x) ^ 0x0000000000000080.
+(push)
+(declare-const x (_ BitVec 64))
+(assert (distinct
+          (bswap64 (bvxor x #x8000000000000000))
+          (bvxor (bswap64 x) #x0000000000000080)))
+(check-sat)
+(pop)
+
+; Check 8: WireColStrView16 PGv3 TEXT/VARCHAR/NAME framing & exact-size safety:
+; rowBytes + (4 + sLen) fits without wraparound and leaves exact OutCap budget.
+(push)
+(declare-const rowBytes (_ BitVec 64))
+(declare-const sLen (_ BitVec 64))
+(declare-const outPos (_ BitVec 64))
+(declare-const outCap (_ BitVec 64))
+(assert (bvule rowBytes #x00000000ffffffff))
+(assert (bvule sLen #x00000000fffffffb))
+(assert (let ((need (bvadd sLen #x0000000000000004)))
+          (and (bvule need (bvsub #x00000000ffffffff rowBytes))
+               (let ((newRB (bvadd rowBytes need)))
+                 (or (bvugt newRB #x00000000ffffffff)
+                     (bvult newRB rowBytes))))))
+(check-sat)
+(pop)

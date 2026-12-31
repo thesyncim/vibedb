@@ -1278,7 +1278,7 @@ func TestDurableAndMemoryWireBinaryInt4Int2ParityAndZeroAlloc(t *testing.T) {
 					t.Fatalf("mismatch: gotRows=%d wantRows=%d gotLen=%d wantLen=%d", gotRows, wantRows, len(got), len(want))
 				}
 				// Verify native wire JIT compiles & caches cleanly for these OIDs.
-				if wb, _, ok := p.statement.directColScan.cache.wireBinaryMeta(tc.oids, binFmt); !ok || wb == nil {
+				if wb, _, _, ok := p.statement.directColScan.cache.wireBinaryMeta(tc.oids, binFmt); !ok || wb == nil {
 					t.Fatalf("expected wireBinaryMeta ok for %s", tc.name)
 				} else if exprjit.NativeJITSupported() && !wb.IsNative() {
 					t.Fatalf("expected native WireBinary for %s", tc.name)
@@ -1309,10 +1309,10 @@ func TestDurableAndMemoryWireBinaryInt4Int2ParityAndZeroAlloc(t *testing.T) {
 		if _, _, _, err := pBig.WriteDirectPGv3(ctx, nil, []int32{pgDirectOIDInt8}, binFmt, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, ok := pBig.statement.directColScan.cache.wireBinaryMeta([]int32{pgDirectOIDInt4}, binFmt); ok {
+		if _, _, _, ok := pBig.statement.directColScan.cache.wireBinaryMeta([]int32{pgDirectOIDInt4}, binFmt); ok {
 			t.Fatalf("expected wireBinaryMeta to decline out-of-range BIGINT as INT4")
 		}
-		if _, _, ok := pBig.statement.directColScan.cache.wireBinaryMeta([]int32{pgDirectOIDInt2}, binFmt); ok {
+		if _, _, _, ok := pBig.statement.directColScan.cache.wireBinaryMeta([]int32{pgDirectOIDInt2}, binFmt); ok {
 			t.Fatalf("expected wireBinaryMeta to decline out-of-range BIGINT as INT2")
 		}
 	})

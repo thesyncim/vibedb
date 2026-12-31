@@ -995,23 +995,29 @@ func (c *directColumnarCache) streamWireBinary(
 	ctx context.Context, dst []byte, baseLen, totalRows int, sel []uint32,
 	colOIDs []int32, formats []int16, flush func([]byte) error,
 ) ([]byte, int64, bool, error) {
-	wb, anyNulls, ok := c.wireBinaryMeta(colOIDs, formats)
+	wb, specs, anyNulls, ok := c.wireBinaryMeta(colOIDs, formats)
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
+	fixedOnly := wb.Plan().FixedWidthOnly()
 	maxRow := int(wb.Plan().MaxRowBytes())
+	specSlice := specs[:len(colOIDs)]
 	if flush == nil {
-		if totalRows*maxRow > pgDirectMaxDataRowBytes {
+		need, maxSingle, okSz := c.wireBinaryNeedBytes(wb, specSlice, 0, totalRows, sel)
+		if !okSz || need > pgDirectMaxDataRowBytes || maxSingle > pgDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
-		if out, n, okW := c.tryEncodeWireBinary(dst, baseLen, 0, totalRows, sel, colOIDs, formats, 0); okW {
+		if out, n, okW := c.encodeWireBinaryWithMeta(dst, baseLen, 0, totalRows, sel, wb, specSlice, anyNulls, need, 0); okW {
 			return out, n, true, nil
 		}
 		return dst[:baseLen], 0, false, nil
 	}
-	chunkRows := max(1, (pgDirectFlushAt-1)/maxRow)
-	if sel == nil && anyNulls {
-		chunkRows &^= 63
+	chunkRows := 256 // multiple of 64 for zero-copy null-bitset slicing
+	if fixedOnly {
+		chunkRows = max(1, (pgDirectFlushAt-1)/maxRow)
+		if sel == nil && anyNulls {
+			chunkRows &^= 63
+		}
 	}
 	if chunkRows == 0 {
 		return dst[:baseLen], 0, false, nil
@@ -1023,18 +1029,30 @@ func (c *directColumnarCache) streamWireBinary(
 			return out[:0], int64(pos), true, err
 		}
 		end := min(pos+chunkRows, totalRows)
-		if len(out) > 0 && len(out)+(end-pos)*maxRow > pgDirectFlushThreshold {
+		var chunkSel []uint32
+		if sel != nil {
+			chunkSel = sel[pos:end]
+		}
+		chunkBytes := (end - pos) * maxRow
+		if !fixedOnly {
+			var maxSingle int
+			var okSz bool
+			chunkBytes, maxSingle, okSz = c.wireBinaryNeedBytes(wb, specSlice, pos, end, chunkSel)
+			if !okSz || maxSingle > pgDirectMaxDataRowBytes {
+				if flushedAny {
+					return out[:0], int64(pos), true, errColumnarWireFailed
+				}
+				return dst[:baseLen], 0, false, nil
+			}
+		}
+		if len(out) > 0 && len(out)+chunkBytes > pgDirectFlushThreshold {
 			if err := flush(out); err != nil {
 				return out[:0], int64(pos), true, err
 			}
 			flushedAny, out = true, out[:0]
 		}
-		var chunkSel []uint32
-		if sel != nil {
-			chunkSel = sel[pos:end]
-		}
 		var okW bool
-		if out, _, okW = c.tryEncodeWireBinary(out, len(out), pos, end, chunkSel, colOIDs, formats, 0); !okW {
+		if out, _, okW = c.encodeWireBinaryWithMeta(out, len(out), pos, end, chunkSel, wb, specSlice, anyNulls, chunkBytes, 0); !okW {
 			if flushedAny {
 				return out[:0], int64(pos), true, errColumnarWireFailed
 			}
