@@ -1527,15 +1527,9 @@ func TestDurableColumnarDirectTopKParityAndZeroAlloc(t *testing.T) {
 	pNullProj := runWave9BParityCase(t, sessN, `SELECT id, region, price, status FROM orders9b ORDER BY id DESC LIMIT 25`, mixed, txtFmt, nil, true)
 	pNullProj.Close()
 
-	pNullOrd, err := sessN.Prepare(ctx, `SELECT id, region, qty FROM orders9b ORDER BY qty DESC LIMIT 10`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, handled, err := pNullOrd.WriteDirectPGv3(ctx, buf[:0], i8x3, binFmt, nil, nil)
+	// Nullable primary ORDER BY is handled natively via DynamicTopKExecutor NullsFirst/NullsLast.
+	pNullOrd := runWave9BParityCase(t, sessN, `SELECT id, region, qty FROM orders9b ORDER BY qty DESC, id ASC LIMIT 10`, i8x3, binFmt, nil, true)
 	pNullOrd.Close()
-	if err != nil || handled {
-		t.Fatalf("NULL order col fallback: want handled=false err=nil, got handled=%v err=%v", handled, err)
-	}
 
 	// Multi-morsel (> 16384 rows) StrView16 + TopK parity to verify no morsel offset bug.
 	dbBig, sessBig := setupColumnarWave9BOrdersDB(t, 20_000, false, true)
