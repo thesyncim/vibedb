@@ -351,33 +351,20 @@ func parseFastCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
 	}
 	pos := 19
 	micro := 0
-	roundUp := false
 	if pos < n && raw[pos] == '.' {
 		pos++
 		fracStart := pos
 		mul := 100000
 		for pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
-			idx := pos - fracStart
-			if idx >= 9 {
+			if pos-fracStart >= 6 {
 				return dst, false
 			}
-			if mul > 0 {
-				micro += int(raw[pos]-'0') * mul
-				mul /= 10
-			} else if idx == 6 && raw[pos] >= '5' {
-				roundUp = true
-			}
+			micro += int(raw[pos]-'0') * mul
+			mul /= 10
 			pos++
 		}
 		if pos == fracStart {
 			return dst, false
-		}
-		if roundUp {
-			if micro < 999999 {
-				micro++
-			} else {
-				return dst, false
-			}
 		}
 	}
 	offSec := 0

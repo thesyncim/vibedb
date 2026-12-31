@@ -270,7 +270,7 @@ func (t *tx) stageRefreshMaterializedView(
 	if err != nil {
 		return nil, err
 	}
-	tbl, err := checkRefreshMatViewTarget(refresh, t.effectiveTablesLocked(), t.views, false, isTableMatView)
+	tbl, err := checkRefreshMatViewTarget(refresh, t.effectiveTablesLocked(), t.views, t.effectivePropertyGraphsLocked().get(name) != nil, isTableMatView)
 	if err != nil {
 		d.mu.RUnlock()
 		return nil, err

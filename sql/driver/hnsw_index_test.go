@@ -978,3 +978,92 @@ func TestHNSWRebuildParallelPipeline(t *testing.T) {
 		t.Fatalf("CREATE INDEX on raw = %v, want the first (dimension mismatch) error in scan order", err)
 	}
 }
+
+func TestGUCSetLocalOverridesAndResetAll(t *testing.T) {
+	db := OpenMemory()
+	defer db.Close()
+	ctx := context.Background()
+	cn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cn.Close()
+
+	exec := func(q string) {
+		t.Helper()
+		if _, err := cn.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	check := func(label string, wantEF int, wantTh float32, wantThSet bool) {
+		t.Helper()
+		if err := cn.Raw(func(dc any) error {
+			c := dc.(*conn)
+			if got := c.effectiveHNSWEfSearch(); got != wantEF {
+				return fmt.Errorf("%s: effective hnsw.ef_search = %d, want %d", label, got, wantEF)
+			}
+			gotTh, gotSet := c.effectiveTrgmSimilarityThreshold()
+			if gotSet != wantThSet || math.Abs(float64(gotTh-wantTh)) > 1e-6 {
+				return fmt.Errorf("%s: effective pg_trgm.similarity_threshold = (%v, %v), want (%v, %v)", label, gotTh, gotSet, wantTh, wantThSet)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// BEGIN; SET LOCAL ...; SET ...;
+	tx, err := cn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txExec := func(q string) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	txExec("SET LOCAL hnsw.ef_search = 16")
+	txExec("SET LOCAL pg_trgm.similarity_threshold = 0.2")
+	check("after SET LOCAL", 16, 0.2, true)
+	txExec("SET hnsw.ef_search = 96")
+	txExec("SET pg_trgm.similarity_threshold = 0.7")
+	check("after SET overriding SET LOCAL", 96, 0.7, true)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	check("after COMMIT", 96, 0.7, true)
+
+	// BEGIN; SET LOCAL ...; RESET ...;
+	tx, err = cn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txExec("SET LOCAL hnsw.ef_search = 32")
+	txExec("SET LOCAL pg_trgm.similarity_threshold = 0.4")
+	check("after second SET LOCAL", 32, 0.4, true)
+	txExec("RESET hnsw.ef_search")
+	txExec("RESET pg_trgm.similarity_threshold")
+	check("after RESET overriding SET LOCAL", 0, 0.3, false)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	check("after ROLLBACK", 0, 0.3, false)
+
+	// RESET ALL clears both session and tx-local GUC fields.
+	exec("SET hnsw.ef_search = 64")
+	exec("SET pg_trgm.similarity_threshold = 0.8")
+	tx, err = cn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txExec("SET LOCAL hnsw.ef_search = 24")
+	txExec("SET LOCAL pg_trgm.similarity_threshold = 0.1")
+	check("before RESET ALL", 24, 0.1, true)
+	txExec("RESET ALL")
+	check("after RESET ALL inside tx", 0, 0.3, false)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	check("after RESET ALL commit", 0, 0.3, false)
+}
