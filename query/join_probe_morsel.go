@@ -11,7 +11,10 @@ import (
 var (
 	nativeSemiJoinOnce sync.Once
 	nativeSemiJoinCC   *exprjit.CodeCache
-	nativeSemiJoinProg *exprjit.CompiledProgram
+	nativeProbeProgs   [exprjit.MaxProbeTables][1 << exprjit.MaxProbeTables]struct {
+		once sync.Once
+		prog *exprjit.CompiledProgram
+	}
 	nativeSemiJoinPool = memlife.NewPool(
 		func() *exprjit.EvalInput { return &exprjit.EvalInput{} },
 		func(in *exprjit.EvalInput) bool {
@@ -19,28 +22,142 @@ var (
 			return true
 		},
 	)
+	nativeProbeBufPool = memlife.NewPool(
+		func() *nativeProbeScratch { return &nativeProbeScratch{} },
+		func(s *nativeProbeScratch) bool { return cap(s.candidates) <= 1<<20 },
+	)
 )
 
-func getNativeSemiJoinProg() *exprjit.CompiledProgram {
+type nativeProbeScratch struct {
+	digests    [exprjit.MaxProbeTables][]int64
+	nullBits   [exprjit.MaxProbeTables][]uint64
+	candidates []uint32
+	verifyIdx  []uint32
+	matched    []uint64
+}
+
+func (s *nativeProbeScratch) ensureDigests(slot, n int) []int64 {
+	if cap(s.digests[slot]) < n {
+		s.digests[slot] = make([]int64, n)
+	} else {
+		s.digests[slot] = s.digests[slot][:n]
+	}
+	return s.digests[slot]
+}
+
+func (s *nativeProbeScratch) ensureCandidates(n int) []uint32 {
+	if cap(s.candidates) < n {
+		s.candidates = make([]uint32, n)
+	} else {
+		s.candidates = s.candidates[:n]
+	}
+	return s.candidates
+}
+
+func (s *nativeProbeScratch) ensureVerifyIdx(n int) []uint32 {
+	if cap(s.verifyIdx) < n {
+		s.verifyIdx = make([]uint32, 0, n)
+	} else {
+		s.verifyIdx = s.verifyIdx[:0]
+	}
+	return s.verifyIdx
+}
+
+func (s *nativeProbeScratch) ensureMatched(n int) []uint64 {
+	words := (n + 63) >> 6
+	if cap(s.matched) < words {
+		s.matched = make([]uint64, words)
+	} else {
+		s.matched = s.matched[:words]
+	}
+	clear(s.matched)
+	return s.matched
+}
+
+func (s *nativeProbeScratch) ensureNullBits(slot, n int) []uint64 {
+	words := (n + 63) >> 6
+	if cap(s.nullBits[slot]) < words {
+		s.nullBits[slot] = make([]uint64, words)
+	} else {
+		s.nullBits[slot] = s.nullBits[slot][:words]
+	}
+	clear(s.nullBits[slot])
+	return s.nullBits[slot]
+}
+
+func getNativeProbeCache() *exprjit.CodeCache {
 	nativeSemiJoinOnce.Do(func() {
 		if !exprjit.NativeJITSupported() {
 			return
 		}
 		nativeSemiJoinCC = exprjit.NewCodeCache(0)
-		cp, err := nativeSemiJoinCC.Compile(&exprjit.Program{
-			NumCols: 1, FilterNode: 3, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices,
-			Nodes: []exprjit.Node{
-				exprjit.ColRef(0),
-				exprjit.BloomProbe(0, 0),
-				exprjit.HashProbeSlotExists(0, 0),
-				exprjit.Binary(exprjit.OpAnd, 1, 2),
-			},
+	})
+	return nativeSemiJoinCC
+}
+
+// getNativeFusedProbeProg compiles and caches a fused multi-table probe program
+// covering 1..MaxProbeTables slots. Bit s of antiMask selects anti-join
+// (OpIsNull OR OpNot(OpAnd(OpBloomProbe, OpHashProbeSlotExists))) vs semi-join
+// (OpAnd(OpBloomProbe, OpHashProbeSlotExists)).
+func getNativeFusedProbeProg(nTables int, antiMask uint8) *exprjit.CompiledProgram {
+	if nTables < 1 || nTables > exprjit.MaxProbeTables || antiMask >= (1<<uint(nTables)) {
+		return nil
+	}
+	entry := &nativeProbeProgs[nTables-1][antiMask]
+	entry.once.Do(func() {
+		cc := getNativeProbeCache()
+		if cc == nil {
+			return
+		}
+		nodes := make([]exprjit.Node, 0, nTables*7)
+		root := int32(-1)
+		for s := range nTables {
+			col := int32(len(nodes))
+			nodes = append(nodes, exprjit.ColRef(uint8(s)))
+			bp := int32(len(nodes))
+			nodes = append(nodes, exprjit.BloomProbe(uint8(s), col))
+			hp := int32(len(nodes))
+			nodes = append(nodes, exprjit.HashProbeSlotExists(uint8(s), col))
+			hit := int32(len(nodes))
+			nodes = append(nodes, exprjit.Binary(exprjit.OpAnd, bp, hp))
+			term := hit
+			if (antiMask>>uint(s))&1 != 0 {
+				neg := int32(len(nodes))
+				nodes = append(nodes, exprjit.Unary(exprjit.OpNot, hit))
+				isNull := int32(len(nodes))
+				nodes = append(nodes, exprjit.Unary(exprjit.OpIsNull, col))
+				term = int32(len(nodes))
+				nodes = append(nodes, exprjit.Binary(exprjit.OpOr, isNull, neg))
+			}
+			if root < 0 {
+				root = term
+			} else {
+				andNode := int32(len(nodes))
+				nodes = append(nodes, exprjit.Binary(exprjit.OpAnd, root, term))
+				root = andNode
+			}
+		}
+		cp, err := cc.Compile(&exprjit.Program{
+			NumCols:    nTables,
+			FilterNode: int(root),
+			ValueNode:  -1,
+			GroupCol:   -1,
+			Sink:       exprjit.SinkFilterIndices,
+			Nodes:      nodes,
 		})
 		if err == nil && cp.IsNative() {
-			nativeSemiJoinProg = cp
+			entry.prog = cp
 		}
 	})
-	return nativeSemiJoinProg
+	return entry.prog
+}
+
+func getNativeSemiJoinProg() *exprjit.CompiledProgram {
+	return getNativeFusedProbeProg(1, 0)
+}
+
+func getNativeAntiJoinProg() *exprjit.CompiledProgram {
+	return getNativeFusedProbeProg(1, 1)
 }
 
 func (b *joinBuild) probeInt64SemiNative(
@@ -49,6 +166,33 @@ func (b *joinBuild) probeInt64SemiNative(
 	start, end int,
 	sc *joinProbeScratch,
 ) ([]uint32, bool) {
+	return b.probeInt64RowsNative(dst, keys, nil, start, end, joinProbeSemi, sc)
+}
+
+func appendComplementRows(dst []uint32, base, n int, hits []uint32) []uint32 {
+	cursor := 0
+	for j := range n {
+		if cursor < len(hits) && hits[cursor] == uint32(j) {
+			cursor++
+			continue
+		}
+		dst = append(dst, uint32(base+j))
+	}
+	return dst
+}
+
+func (b *joinBuild) probeInt64RowsNative(
+	dst []uint32,
+	keys []int64,
+	nulls []uint64,
+	start, end int,
+	kind joinProbeKind,
+	sc *joinProbeScratch,
+) ([]uint32, bool) {
+	// For anti-joins, running the short-circuiting semi-join kernel
+	// (OpAnd(OpBloomProbe, OpHashProbeSlotExists)) and emitting the ascending
+	// complement skips hash-table probes on every Bloom miss and keeps NULL
+	// keys unmatched (since NULL fails the semi-join predicate).
 	cp := getNativeSemiJoinProg()
 	aux := b.ensureNativeSemiTables()
 	if cp == nil || aux == nil {
@@ -60,19 +204,46 @@ func (b *joinBuild) probeInt64SemiNative(
 	in.ProbeSlotOccupied[0] = aux.nativeOcc
 	in.BloomBlocks[0] = aux.nativeBloom
 	in.BloomBlockMask[0] = aux.nativeBloomMask
-	if start == 0 && len(dst) == 0 && cap(dst) >= end {
+	isAnti := kind == joinProbeAnti
+	if start == 0 && len(nulls) == 0 && !isAnti {
+		in.ColNoNullMask = 1
+		if len(dst) == 0 && cap(dst) >= end {
+			in.RowCount = end
+			in.Cols[0] = keys[:end]
+			in.OutIndices = dst[:end]
+			var res exprjit.EvalResult
+			if err := cp.Eval(in, &res); err != nil {
+				return dst, false
+			}
+			sc.stats.Tested += uint64(end)
+			sc.stats.Admitted += uint64(res.Count)
+			sc.stats.Probed += uint64(res.Count)
+			sc.stats.Matched += uint64(res.Count)
+			return dst[:res.Count], true
+		}
+	}
+	if start == 0 && isAnti {
+		ps := nativeProbeBufPool.Get()
+		defer nativeProbeBufPool.Put(ps)
+		cands := ps.ensureCandidates(end)
 		in.RowCount = end
 		in.Cols[0] = keys[:end]
-		in.OutIndices = dst[:end]
+		if len(nulls) > 0 {
+			in.ColNulls[0] = nulls
+		} else {
+			in.ColNoNullMask = 1
+		}
+		in.OutIndices = cands
 		var res exprjit.EvalResult
 		if err := cp.Eval(in, &res); err != nil {
 			return dst, false
 		}
+		dst = appendComplementRows(dst, 0, end, cands[:res.Count])
 		sc.stats.Tested += uint64(end)
 		sc.stats.Admitted += uint64(res.Count)
 		sc.stats.Probed += uint64(res.Count)
-		sc.stats.Matched += uint64(res.Count)
-		return dst[:res.Count], true
+		sc.stats.Matched += uint64(end) - uint64(res.Count)
+		return dst, true
 	}
 	outBuf := sc.admittedIdx[:]
 	for base := start; base < end; base += joinProbeChunkSize {
@@ -80,20 +251,542 @@ func (b *joinBuild) probeInt64SemiNative(
 		n := hi - base
 		in.RowCount = n
 		in.Cols[0] = keys[base:hi]
+		if len(nulls) > 0 {
+			// Shift bitset into aligned scratch only when base is unaligned.
+			if base&63 == 0 {
+				in.ColNulls[0] = nulls[base>>6:]
+				in.ColNoNullMask = 0
+			} else {
+				var chunkNulls [joinProbeChunkSize / 64]uint64
+				for j := range n {
+					idx := base + j
+					if (nulls[idx>>6]>>(uint(idx)&63))&1 != 0 {
+						chunkNulls[j>>6] |= uint64(1) << (uint(j) & 63)
+					}
+				}
+				in.ColNulls[0] = chunkNulls[:]
+				in.ColNoNullMask = 0
+			}
+		} else {
+			in.ColNulls[0] = nil
+			in.ColNoNullMask = 1
+		}
 		in.OutIndices = outBuf[:n]
 		var res exprjit.EvalResult
 		if err := cp.Eval(in, &res); err != nil {
 			return dst, false
 		}
-		for i := range int(res.Count) {
-			dst = append(dst, uint32(base)+outBuf[i])
+		hits := outBuf[:res.Count]
+		if isAnti {
+			dst = appendComplementRows(dst, base, n, hits)
+			sc.stats.Matched += uint64(n) - uint64(res.Count)
+		} else {
+			for _, h := range hits {
+				dst = append(dst, uint32(base)+h)
+			}
+			sc.stats.Matched += uint64(res.Count)
 		}
 		sc.stats.Tested += uint64(n)
 		sc.stats.Admitted += uint64(res.Count)
 		sc.stats.Probed += uint64(res.Count)
-		sc.stats.Matched += uint64(res.Count)
 	}
 	return dst, true
+}
+
+func (b *joinBuild) probeStringRowsNative(
+	dst []uint32,
+	keys []scalar,
+	start, end int,
+	kind joinProbeKind,
+	sc *joinProbeScratch,
+) ([]uint32, bool) {
+	cp := getNativeSemiJoinProg()
+	aux := b.ensureNativeSemiTables()
+	if cp == nil || aux == nil || aux.nativeKind != joinNativeString {
+		return dst, false
+	}
+	n := end - start
+	if n <= 0 {
+		return dst, true
+	}
+	ps := nativeProbeBufPool.Get()
+	defer nativeProbeBufPool.Put(ps)
+	digests := ps.ensureDigests(0, n)
+	nullBits := ps.ensureNullBits(0, n)
+	hasNull := false
+	seed := b.seed
+	for j := range n {
+		cell := keys[start+j]
+		if cell.kind != kindString {
+			nullBits[j>>6] |= uint64(1) << (uint(j) & 63)
+			hasNull = true
+			digests[j] = 0
+			continue
+		}
+		digests[j] = hashStringJoinDigest(seed, cell.sval)
+	}
+	cands := ps.ensureCandidates(n)
+	in := nativeSemiJoinPool.Get()
+	defer nativeSemiJoinPool.Put(in)
+	in.RowCount = n
+	in.Cols[0] = digests
+	if hasNull {
+		in.ColNulls[0] = nullBits
+	} else {
+		in.ColNoNullMask = 1
+	}
+	in.ProbeSlotKeys[0] = aux.nativeKeys
+	in.ProbeSlotOccupied[0] = aux.nativeOcc
+	in.BloomBlocks[0] = aux.nativeBloom
+	in.BloomBlockMask[0] = aux.nativeBloomMask
+	in.OutIndices = cands
+	var res exprjit.EvalResult
+	if err := cp.Eval(in, &res); err != nil {
+		return dst, false
+	}
+	hits := cands[:res.Count]
+	sc.stats.Tested += uint64(n)
+	sc.stats.Admitted += uint64(len(hits))
+	if kind == joinProbeSemi {
+		for _, localIdx := range hits {
+			probeIdx := uint32(start) + localIdx
+			cell := keys[probeIdx]
+			sc.stats.Probed++
+			if b.hasHash(cell, uint64(digests[localIdx])) {
+				dst = append(dst, probeIdx)
+				sc.stats.Matched++
+			}
+		}
+		return dst, true
+	}
+	matched := ps.ensureMatched(n)
+	for _, localIdx := range hits {
+		probeIdx := uint32(start) + localIdx
+		cell := keys[probeIdx]
+		sc.stats.Probed++
+		if b.hasHash(cell, uint64(digests[localIdx])) {
+			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
+			sc.stats.Matched++
+		}
+	}
+	for j := range n {
+		if (matched[j>>6]>>(uint(j)&63))&1 == 0 {
+			dst = append(dst, uint32(start+j))
+		}
+	}
+	return dst, true
+}
+
+// probeCompositeRowsMorsel evaluates [start, end) of composite (int64, string/UUID)
+// keys for SEMI or ANTI join. When native JIT is available and eligible, it
+// pre-filters 64-bit composite digests via OpBloomProbe + OpHashProbeSlotExists
+// and performs exact full-key verification ONLY on the surviving candidates
+// (zero false positives, zero false negatives, exact NULL semantics).
+func (b *joinBuild) probeCompositeRowsMorsel(
+	dst []uint32,
+	keys []joinCompositeKey,
+	nulls []uint64,
+	start, end int,
+	kind joinProbeKind,
+	useBloom bool,
+	sc *joinProbeScratch,
+) []uint32 {
+	if !b.active || !b.isComposite || start >= end {
+		if kind == joinProbeAnti && !b.active {
+			for i := start; i < end; i++ {
+				dst = append(dst, uint32(i))
+			}
+		}
+		return dst
+	}
+	n := end - start
+	if useBloom && len(b.aux.compEntries) >= 64 && exprjit.NativeJITSupported() &&
+		(b.nativeSemiReady() || n >= max(256, len(b.aux.compEntries)*4)) {
+		if out, ok := b.probeCompositeRowsNative(dst, keys, nulls, start, end, kind, sc); ok {
+			return out
+		}
+	}
+	return b.probeCompositeRowsGo(dst, keys, nulls, start, end, kind, useBloom, sc)
+}
+
+func (b *joinBuild) probeCompositeRowsNative(
+	dst []uint32,
+	keys []joinCompositeKey,
+	nulls []uint64,
+	start, end int,
+	kind joinProbeKind,
+	sc *joinProbeScratch,
+) ([]uint32, bool) {
+	cp := getNativeSemiJoinProg()
+	aux := b.ensureNativeSemiTables()
+	if cp == nil || aux == nil || aux.nativeKind != joinNativeComposite {
+		return dst, false
+	}
+	n := end - start
+	ps := nativeProbeBufPool.Get()
+	defer nativeProbeBufPool.Put(ps)
+	digests := ps.ensureDigests(0, n)
+	hasNull := len(nulls) > 0
+	var nullSlice []uint64
+	if hasNull {
+		if start&63 == 0 {
+			nullSlice = nulls[start>>6:]
+		} else {
+			nb := ps.ensureNullBits(0, n)
+			for j := range n {
+				idx := start + j
+				if (nulls[idx>>6]>>(uint(idx)&63))&1 != 0 {
+					nb[j>>6] |= uint64(1) << (uint(j) & 63)
+				}
+			}
+			nullSlice = nb
+		}
+	}
+	seed := b.seed
+	for j := range n {
+		if hasNull && (nullSlice[j>>6]>>(uint(j)&63))&1 != 0 {
+			digests[j] = 0
+			continue
+		}
+		k := keys[start+j]
+		digests[j] = int64(hashCompositeJoinKey(seed, k.id, k.tag))
+	}
+	cands := ps.ensureCandidates(n)
+	in := nativeSemiJoinPool.Get()
+	defer nativeSemiJoinPool.Put(in)
+	in.RowCount = n
+	in.Cols[0] = digests
+	if hasNull {
+		in.ColNulls[0] = nullSlice
+	} else {
+		in.ColNoNullMask = 1
+	}
+	in.ProbeSlotKeys[0] = aux.nativeKeys
+	in.ProbeSlotOccupied[0] = aux.nativeOcc
+	in.BloomBlocks[0] = aux.nativeBloom
+	in.BloomBlockMask[0] = aux.nativeBloomMask
+	in.OutIndices = cands
+	var res exprjit.EvalResult
+	if err := cp.Eval(in, &res); err != nil {
+		return dst, false
+	}
+	hits := cands[:res.Count]
+	sc.stats.Tested += uint64(n)
+	sc.stats.Admitted += uint64(len(hits))
+	if kind == joinProbeSemi {
+		for _, localIdx := range hits {
+			probeIdx := uint32(start) + localIdx
+			k := keys[probeIdx]
+			sc.stats.Probed++
+			if b.hasCompositeHash(k.id, k.tag, uint64(digests[localIdx])) {
+				dst = append(dst, probeIdx)
+				sc.stats.Matched++
+			}
+		}
+		return dst, true
+	}
+	matched := ps.ensureMatched(n)
+	for _, localIdx := range hits {
+		probeIdx := uint32(start) + localIdx
+		k := keys[probeIdx]
+		sc.stats.Probed++
+		if b.hasCompositeHash(k.id, k.tag, uint64(digests[localIdx])) {
+			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
+			sc.stats.Matched++
+		}
+	}
+	for j := range n {
+		if (matched[j>>6]>>(uint(j)&63))&1 == 0 {
+			dst = append(dst, uint32(start+j))
+		}
+	}
+	return dst, true
+}
+
+func (b *joinBuild) probeCompositeRowsGo(
+	dst []uint32,
+	keys []joinCompositeKey,
+	nulls []uint64,
+	start, end int,
+	kind joinProbeKind,
+	useBloom bool,
+	sc *joinProbeScratch,
+) []uint32 {
+	bloomOn := useBloom && b.bloom.active()
+	bloomSkipLeft := 0
+	var pr joinProbe
+	seed := b.seed
+	for base := start; base < end; base += joinProbeChunkSize {
+		chunkLen := min(base+joinProbeChunkSize, end) - base
+		nn := 0
+		for j := range chunkLen {
+			idx := base + j
+			if len(nulls) > 0 && (nulls[idx>>6]>>(uint(idx)&63))&1 != 0 {
+				continue
+			}
+			k := keys[idx]
+			sc.hashes[nn] = hashCompositeJoinKey(seed, k.id, k.tag)
+			sc.nonNullIdx[nn] = uint32(j)
+			nn++
+		}
+		admitted := b.admitChunk(bloomOn, &bloomSkipLeft, nn, sc, &pr)
+		if kind == joinProbeSemi {
+			for _, ai := range admitted {
+				probeIdx := uint32(base) + sc.nonNullIdx[ai]
+				k := keys[probeIdx]
+				sc.stats.Probed++
+				if b.hasCompositeHash(k.id, k.tag, sc.hashes[ai]) {
+					dst = append(dst, probeIdx)
+					sc.stats.Matched++
+				}
+			}
+			continue
+		}
+		var matched [4]uint64
+		for _, ai := range admitted {
+			localIdx := sc.nonNullIdx[ai]
+			probeIdx := uint32(base) + localIdx
+			k := keys[probeIdx]
+			sc.stats.Probed++
+			if b.hasCompositeHash(k.id, k.tag, sc.hashes[ai]) {
+				matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
+				sc.stats.Matched++
+			}
+		}
+		dst = appendUnmatchedRows(dst, base, chunkLen, &matched)
+	}
+	sc.stats.Tested += pr.tested
+	sc.stats.Admitted += pr.admitted
+	return dst
+}
+
+// joinFusedProbeSpec describes one semi- or anti-join probe fused into a
+// single multi-table native JIT pass (up to exprjit.MaxProbeTables = 4).
+type joinFusedProbeSpec struct {
+	build    *joinBuild
+	intKeys  []int64
+	strKeys  []scalar
+	compKeys []joinCompositeKey
+	nulls    []uint64
+	anti     bool
+}
+
+func (s *joinFusedProbeSpec) isNull(row int) bool {
+	if len(s.strKeys) > 0 {
+		return s.strKeys[row].kind != kindString
+	}
+	return len(s.nulls) > 0 && (s.nulls[row>>6]>>(uint(row)&63))&1 != 0
+}
+
+func (s *joinFusedProbeSpec) matchExact(row int) bool {
+	if s.isNull(row) {
+		return false
+	}
+	switch {
+	case len(s.intKeys) > 0:
+		k := s.intKeys[row]
+		return s.build.hasInt64Hash(k, hashExactJoinInt64(s.build.seed, k))
+	case len(s.strKeys) > 0:
+		cell := s.strKeys[row]
+		return s.build.hasHash(cell, uint64(hashStringJoinDigest(s.build.seed, cell.sval)))
+	case len(s.compKeys) > 0:
+		k := s.compKeys[row]
+		return s.build.hasComposite(k.id, k.tag)
+	default:
+		return false
+	}
+}
+
+func (s *joinFusedProbeSpec) fillDigest(dst []int64, nullOut []uint64, rowCount int) (hasNull bool) {
+	seed := s.build.seed
+	switch {
+	case len(s.strKeys) > 0:
+		for r := range rowCount {
+			cell := s.strKeys[r]
+			if cell.kind != kindString {
+				nullOut[r>>6] |= uint64(1) << (uint(r) & 63)
+				hasNull = true
+				dst[r] = 0
+				continue
+			}
+			dst[r] = hashStringJoinDigest(seed, cell.sval)
+		}
+	case len(s.compKeys) > 0:
+		hasNull = len(s.nulls) > 0
+		for r := range rowCount {
+			if hasNull && (s.nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+				dst[r] = 0
+				continue
+			}
+			k := s.compKeys[r]
+			dst[r] = int64(hashCompositeJoinKey(seed, k.id, k.tag))
+		}
+	}
+	return hasNull
+}
+
+// probeFusedNative evaluates 1..exprjit.MaxProbeTables simultaneous semi- and
+// anti-joins in one fused native JIT pass using OpBloomProbe,
+// OpHashProbeSlotExists, OpNot, and OpIsNull, then runs exact full-key
+// verification ONLY on surviving candidates for digest-keyed (string or
+// composite) tables. Falls back to exact Go verification when native JIT is
+// unavailable or any table is ineligible.
+func probeFusedNative(
+	dst []uint32,
+	specs []joinFusedProbeSpec,
+	rowCount int,
+	sc *joinProbeScratch,
+) ([]uint32, bool) {
+	if len(specs) == 0 || len(specs) > exprjit.MaxProbeTables || rowCount <= 0 {
+		return dst, len(specs) > 0 && rowCount == 0
+	}
+	ps := nativeProbeBufPool.Get()
+	defer nativeProbeBufPool.Put(ps)
+	in := nativeSemiJoinPool.Get()
+	defer nativeSemiJoinPool.Put(in)
+
+	var digestSemi [exprjit.MaxProbeTables]int
+	var digestAnti [exprjit.MaxProbeTables]int
+	nNative, nDigestSemi, nDigestAnti := 0, 0, 0
+	var antiMask uint8
+
+	for i := range specs {
+		sp := &specs[i]
+		b := sp.build
+		if b == nil || !b.active || b.sem != semanticDefault || !exprjit.NativeJITSupported() {
+			return probeFusedGo(dst, specs, rowCount, sc), false
+		}
+		aux := b.ensureNativeSemiTables()
+		if aux == nil {
+			return probeFusedGo(dst, specs, rowCount, sc), false
+		}
+		isExact := aux.nativeKind == joinNativeInt64 && len(sp.intKeys) >= rowCount
+		if !isExact && sp.anti {
+			// Digest-keyed anti-joins cannot reject on a digest hit (hash collision
+			// would cause a false negative); verify them on the surviving candidates.
+			digestAnti[nDigestAnti] = i
+			nDigestAnti++
+			continue
+		}
+		slot := nNative
+		in.ProbeSlotKeys[slot] = aux.nativeKeys
+		in.ProbeSlotOccupied[slot] = aux.nativeOcc
+		in.BloomBlocks[slot] = aux.nativeBloom
+		in.BloomBlockMask[slot] = aux.nativeBloomMask
+		if isExact {
+			in.Cols[slot] = sp.intKeys[:rowCount]
+			if len(sp.nulls) > 0 {
+				in.ColNulls[slot] = sp.nulls
+			} else {
+				in.ColNoNullMask |= uint32(1) << uint(slot)
+			}
+			if sp.anti {
+				antiMask |= uint8(1) << uint(slot)
+			}
+		} else {
+			digests := ps.ensureDigests(slot, rowCount)
+			var nb []uint64
+			if len(sp.strKeys) > 0 {
+				nb = ps.ensureNullBits(slot, rowCount)
+			}
+			hasNull := sp.fillDigest(digests, nb, rowCount)
+			in.Cols[slot] = digests
+			if hasNull {
+				if len(sp.strKeys) > 0 {
+					in.ColNulls[slot] = nb
+				} else {
+					in.ColNulls[slot] = sp.nulls
+				}
+			} else {
+				in.ColNoNullMask |= uint32(1) << uint(slot)
+			}
+			digestSemi[nDigestSemi] = i
+			nDigestSemi++
+		}
+		nNative++
+	}
+
+	var cands []uint32
+	if nNative > 0 {
+		cp := getNativeFusedProbeProg(nNative, antiMask)
+		if cp == nil {
+			return probeFusedGo(dst, specs, rowCount, sc), false
+		}
+		cands = ps.ensureCandidates(rowCount)
+		in.RowCount = rowCount
+		in.OutIndices = cands
+		var res exprjit.EvalResult
+		if err := cp.Eval(in, &res); err != nil {
+			return probeFusedGo(dst, specs, rowCount, sc), false
+		}
+		cands = cands[:res.Count]
+	} else {
+		cands = ps.ensureCandidates(rowCount)
+		for r := range rowCount {
+			cands[r] = uint32(r)
+		}
+	}
+	sc.stats.Tested += uint64(rowCount)
+	sc.stats.Admitted += uint64(len(cands))
+	if nDigestSemi == 0 && nDigestAnti == 0 {
+		dst = append(dst, cands...)
+		sc.stats.Matched += uint64(len(cands))
+		return dst, true
+	}
+	for _, rowIdx := range cands {
+		r := int(rowIdx)
+		keep := true
+		for j := range nDigestSemi {
+			sp := &specs[digestSemi[j]]
+			sc.stats.Probed++
+			if !sp.matchExact(r) {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			for j := range nDigestAnti {
+				sp := &specs[digestAnti[j]]
+				sc.stats.Probed++
+				if sp.matchExact(r) {
+					keep = false
+					break
+				}
+			}
+		}
+		if keep {
+			dst = append(dst, rowIdx)
+			sc.stats.Matched++
+		}
+	}
+	return dst, true
+}
+
+func probeFusedGo(dst []uint32, specs []joinFusedProbeSpec, rowCount int, sc *joinProbeScratch) []uint32 {
+	for r := range rowCount {
+		keep := true
+		for i := range specs {
+			sp := &specs[i]
+			sc.stats.Probed++
+			hit := sp.matchExact(r)
+			if sp.anti {
+				if hit {
+					keep = false
+					break
+				}
+			} else if !hit {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			dst = append(dst, uint32(r))
+			sc.stats.Matched++
+		}
+	}
+	sc.stats.Tested += uint64(rowCount)
+	sc.stats.Admitted += uint64(len(dst))
+	return dst
 }
 
 func (b *joinBuild) admitChunk(
@@ -275,6 +968,13 @@ func (b *joinBuild) probeRowsMorselYield(
 	sc *joinProbeScratch,
 	yield *CooperativeYield,
 ) []uint32 {
+	if yield == nil && b.allString && b.sem == semanticDefault && useBloom &&
+		len(b.values) >= 64 && exprjit.NativeJITSupported() &&
+		(b.nativeSemiReady() || (end-start) >= max(256, len(b.values)*4)) {
+		if out, ok := b.probeStringRowsNative(dst, keys, start, end, kind, sc); ok {
+			return out
+		}
+	}
 	bloomOn := useBloom && b.bloom.active()
 	bloomSkipLeft := 0
 	var pr joinProbe
@@ -438,10 +1138,10 @@ func (b *joinBuild) probeInt64RowsMorsel(
 	useBloom bool,
 	sc *joinProbeScratch,
 ) []uint32 {
-	if kind == joinProbeSemi && b.allInt64 && b.sem == semanticDefault && useBloom &&
+	if (kind == joinProbeSemi || kind == joinProbeAnti) && b.allInt64 && b.sem == semanticDefault && useBloom &&
 		len(b.int64Keys) >= 64 && exprjit.NativeJITSupported() &&
 		(b.nativeSemiReady() || (end-start) >= max(256, len(b.int64Keys)*4)) {
-		if out, ok := b.probeInt64SemiNative(dst, keys, start, end, sc); ok {
+		if out, ok := b.probeInt64RowsNative(dst, keys, nil, start, end, kind, sc); ok {
 			return out
 		}
 	}
