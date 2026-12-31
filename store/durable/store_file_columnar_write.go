@@ -479,7 +479,9 @@ func (c *Table) putColumnarTabletLocked(
 						if len(c.options.ColumnarCols) == len(inSrc.schema.Cols) {
 							schemaOK = true
 							for ci, spec := range c.options.ColumnarCols {
-								if spec.Type != inSrc.schema.Cols[ci].Type || spec.Name != inSrc.schema.Cols[ci].Name {
+								if spec.Type != inSrc.schema.Cols[ci].Type ||
+									spec.Name != inSrc.schema.Cols[ci].Name ||
+									(spec.Type == columnbatch.TypeDecimal && spec.Scale != inSrc.schema.Cols[ci].Scale) {
 									schemaOK = false
 									break
 								}
