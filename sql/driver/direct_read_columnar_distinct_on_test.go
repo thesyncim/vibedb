@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibekit/pgv3enc"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 func setupWave18EventsDB(tb testing.TB, rows int, withNullGrp bool) (*Database, *Session) {
