@@ -507,7 +507,7 @@ func (b *vcsbExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, boo
 	}
 	if b.rawColNodeIdx[idx] < 0 {
 		b.in.CompressedBase[idx] = b.comp.forBase[idx]
-		return b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
+		return b.push(forOrBitPacked(uint8(idx), uint64(b.comp.forBW[idx]), b.comp.forBase[idx]))
 	}
 	// A folded literal comparison already emitted a zero-base raw ColRefFOR node
 	// for this column; keep CompressedBase[idx] == 0 so it is not double-added.
@@ -594,7 +594,7 @@ func (b *vcsbExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 					rn := b.rawColNodeIdx[idx]
 					if rn < 0 {
 						var okR bool
-						rn, okR = b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
+						rn, okR = b.push(exprjit.ColRefBitPacked(uint8(idx), uint64(b.comp.forBW[idx])))
 						if !okR {
 							return -1, false
 						}

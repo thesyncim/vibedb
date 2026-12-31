@@ -834,7 +834,7 @@ func (j *compressedJoin) tryProbeFORAgg(
 		colNode[i] = -1
 	}
 	nNodes := 0
-	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.ColRefFOR(0, uint64(keyFV.BitWidth), 0))
+	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, forOrBitPacked(0, uint64(keyFV.BitWidth), keyFV.Base))
 	if !kok {
 		return false, nil
 	}
@@ -955,7 +955,7 @@ func (j *compressedJoin) evalI64JoinSingleTarget(
 			}
 			valNode = vn
 		} else {
-			vn, vok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.ColRefFOR(uint8(tSlot), uint64(tBW), 0))
+			vn, vok := pushJITNode(s.nodesBuf[:], &nNodes, forOrBitPacked(uint8(tSlot), uint64(tBW), s.in.CompressedBase[tSlot]))
 			if !vok {
 				return false, nil
 			}
@@ -1056,7 +1056,7 @@ func (j *compressedJoin) evalI64JoinMultiAgg(
 			tNode[ti] = vn
 			colNode[targetSlot[ti]] = vn
 		} else {
-			vn, vok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.ColRefFOR(uint8(targetSlot[ti]), uint64(targetBW[ti]), 0))
+			vn, vok := pushJITNode(s.nodesBuf[:], &nNodes, forOrBitPacked(uint8(targetSlot[ti]), uint64(targetBW[ti]), s.in.CompressedBase[targetSlot[ti]]))
 			if !vok {
 				return false, nil
 			}
@@ -1354,7 +1354,7 @@ func (j *compressedJoin) evalI64JoinGroupedNative(
 	colPhys[0] = j.spec.FactCol
 	colPhys[1] = -1 // reserved for uncompressed GroupCol
 	nNodes := 0
-	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.ColRefFOR(0, uint64(keyFV.BitWidth), 0))
+	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, forOrBitPacked(0, uint64(keyFV.BitWidth), keyFV.Base))
 	if !kok {
 		return false, nil
 	}
@@ -1423,7 +1423,7 @@ func (j *compressedJoin) evalI64JoinGroupedNative(
 			targetNode[ti] = vn
 			colNode[slot] = vn
 		} else {
-			vn, vok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.ColRefFOR(uint8(slot), uint64(bw), 0))
+			vn, vok := pushJITNode(s.nodesBuf[:], &nNodes, forOrBitPacked(uint8(slot), uint64(bw), s.in.CompressedBase[slot]))
 			if !vok {
 				return false, nil
 			}
@@ -1706,7 +1706,7 @@ func (j *compressedJoin) evalI64JoinGroupedFilterIndices(
 		colNode[i] = -1
 	}
 	nNodes := 0
-	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.ColRefFOR(0, uint64(keyFV.BitWidth), 0))
+	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, forOrBitPacked(0, uint64(keyFV.BitWidth), keyFV.Base))
 	if !kok {
 		return false, nil
 	}
@@ -2462,7 +2462,7 @@ func (j *compressedJoin) tryProbeFORCountWithPreds(
 		colNode[i] = -1
 	}
 	nNodes := 0
-	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, exprjit.ColRefFOR(0, uint64(fv.BitWidth), 0))
+	keyNode, kok := pushJITNode(s.nodesBuf[:], &nNodes, forOrBitPacked(0, uint64(fv.BitWidth), fv.Base))
 	if !kok {
 		return 0, false
 	}
