@@ -166,7 +166,10 @@ func i64JoinGroupMultiAggNativeOK(dense bool) bool {
 
 func getColI64JoinProgs() (countProg, filterProg *exprjit.CompiledProgram) {
 	colI64JoinOnce.Do(func() {
-		colI64JoinCC = exprjit.NewCodeCache(0)
+		colI64JoinCC = SharedExprJIT().Cache()
+		if colI64JoinCC == nil {
+			colI64JoinCC = exprjit.NewCodeCache(0)
+		}
 		nodes := []exprjit.Node{
 			exprjit.ColRef(0),
 			exprjit.BloomProbe(0, 0),

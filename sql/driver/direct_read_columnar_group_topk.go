@@ -82,8 +82,8 @@ type durableGroupByPlan struct {
 	presenceAgg int
 	outCols     []durableGroupOutCol
 	orderBy     []durableGroupOrderTerm
-	hashProg    *exprjit.CompiledProgram
-	denseProg   *exprjit.CompiledProgram
+	hashProg    durableExprProg
+	denseProg   durableExprProg
 	denseMaxGrp int
 }
 
@@ -247,15 +247,15 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		// measuring 1.21x-1.66x slower under DynamicTopKExecutor on orders9b.
 		if len(whereStrPhys) > 0 || len(wb.nodes) > exprjit.MaxOps-3 || wb.nParam >= exprjit.MaxParams {
 			useDynamicFilter = false
-			cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+			var wp durableExprProg
+			if !wp.init(exprjit.Program{
 				Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 				FilterNode: filtNode, ValueNode: -1, GroupCol: -1,
 				Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict,
-			})
-			if err != nil {
+			}) {
 				return false
 			}
-			sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, whereUsesFloat
+			sc.whereProg, sc.whereParams, sc.usesFloatWhere = wp, wb.params, whereUsesFloat
 			sc.whereDecs = wb.decs
 			sc.whereStrTgts = wb.strTgts
 			sc.whereMaxPrec = wb.maxI64Prec
@@ -265,7 +265,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		}
 	}
 	var prog exprjit.Program
-	if sc.whereProg == nil {
+	if !sc.whereProg.active() {
 		ordNode, _, _, okO := wb.colNodeWithBound(ordPath)
 		if !okO {
 			return false
@@ -286,12 +286,12 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	scanCols = wb.scanCols
 	if hasComputed {
 		if scanCols, ok = sc.planProjections(s, cSchema, sel, scanCols); !ok {
-			sc.whereProg = nil
+			sc.whereProg.clear()
 			return false
 		}
 	}
 	slices.Sort(scanCols)
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		sc.whereCols = remapIndices(whereExprPhys, scanCols)
 		sc.whereFloatCols = remapIndices(whereFloatPhys[:nWhereFloats], scanCols)
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
@@ -391,7 +391,7 @@ func (tp *durableTopKPlan) ensureExec(k int) (*exprjit.DynamicTopKExecutor, erro
 	tk, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
 		K:       k,
 		MinMode: !tp.desc,
-		Cache:   durableWhereJITCache,
+		Cache:   query.SharedExprJIT().Cache(),
 	})
 	if err != nil {
 		return nil, err
@@ -653,7 +653,7 @@ func (sc *directColumnarScan) execTopK(
 		return dst, 0, false, nil
 	}
 	var outRows []uint32
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		sel, okW := sc.evalWhere(args)
 		if !okW {
 			return dst, 0, false, nil
@@ -817,14 +817,14 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 	if nGrp == 2 {
 		grpCol2 = grpExprCols[1]
 	}
-	hashCP, err := durableWhereJITCache.Compile(&exprjit.Program{
+	var hashProg durableExprProg
+	if !hashProg.init(exprjit.Program{
 		Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 		FilterNode: filtNode, ValueNode: -1,
 		GroupCol: grpExprCols[0], GroupCol2: grpCol2, HasGroupCol2: nGrp == 2,
 		Sink: exprjit.SinkHashGroupMultiAgg, FloatMode: exprjit.FloatStrict,
 		Aggs: jitAggs,
-	})
-	if err != nil {
+	}) {
 		return nil, false
 	}
 	scanCols := wb.scanCols
@@ -866,7 +866,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		presenceAgg: presenceAgg,
 		outCols:     outCols,
 		orderBy:     orderBy,
-		hashProg:    hashCP,
+		hashProg:    hashProg,
 	}
 	return scanCols, true
 }
@@ -1003,20 +1003,20 @@ func (gp *durableGroupByPlan) ensureDenseProg(hi int64) bool {
 	if int(hi) >= need || need > durableDenseMaxGroups {
 		return false
 	}
-	if gp.denseProg != nil && gp.denseMaxGrp >= need {
+	if gp.denseProg.active() && gp.denseMaxGrp >= need {
 		return true
 	}
-	cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+	var dp durableExprProg
+	if !dp.init(exprjit.Program{
 		Nodes: gp.nodes, NumCols: gp.numExprCols,
 		FilterNode: gp.filtNode, ValueNode: -1,
 		GroupCol: gp.grpExprCol0, GroupCol2: -1, MaxGroups: need,
 		Sink: exprjit.SinkGroupMultiAgg, FloatMode: exprjit.FloatStrict,
 		Aggs: gp.jitAggs,
-	})
-	if err != nil {
+	}) {
 		return false
 	}
-	gp.denseProg, gp.denseMaxGrp = cp, need
+	gp.denseProg, gp.denseMaxGrp = dp, need
 	return true
 }
 
@@ -1105,7 +1105,7 @@ func (sc *directColumnarScan) execGroupBy(
 				in.HashAggVals[ai] = gs.aggVals[ai][:capN]
 			}
 		}
-		if err := gp.denseProg.Eval(in, &res); err != nil {
+		if err := gp.denseProg.eval(in, &res); err != nil {
 			gs.clearFull(capN, len(gp.jitAggs), false, false)
 			return dst, 0, false, nil
 		}
@@ -1134,7 +1134,7 @@ func (sc *directColumnarScan) execGroupBy(
 				}
 			}
 			res = exprjit.EvalResult{}
-			if err := gp.hashProg.Eval(in, &res); err != nil {
+			if err := gp.hashProg.eval(in, &res); err != nil {
 				gs.clearFull(capN, len(gp.jitAggs), true, gp.is2Col)
 				return dst, 0, false, nil
 			}

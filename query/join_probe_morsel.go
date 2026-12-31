@@ -26,7 +26,10 @@ func getNativeSemiJoinProg() *exprjit.CompiledProgram {
 		if !exprjit.NativeJITSupported() {
 			return
 		}
-		nativeSemiJoinCC = exprjit.NewCodeCache(0)
+		nativeSemiJoinCC = SharedExprJIT().Cache()
+		if nativeSemiJoinCC == nil {
+			nativeSemiJoinCC = exprjit.NewCodeCache(0)
+		}
 		cp, err := nativeSemiJoinCC.Compile(&exprjit.Program{
 			NumCols: 1, FilterNode: 3, ValueNode: -1, GroupCol: -1, Sink: exprjit.SinkFilterIndices,
 			Nodes: []exprjit.Node{

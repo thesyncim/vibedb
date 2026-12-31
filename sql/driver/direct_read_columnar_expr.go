@@ -67,7 +67,7 @@ type durableProjPlan struct {
 	outColIdx    int
 	isFloat      bool
 	hasNullSynth bool
-	prog         *exprjit.CompiledProgram
+	prog         durableExprProg
 	cols         []int // exprCol -> index in cc.cols
 	floatCols    []int // indices in cc.cols needing NaN/Inf check
 	params       []durableParamBind
@@ -133,7 +133,7 @@ type durableBitsetBind struct {
 }
 
 type durableMultiAggPlan struct {
-	prog       *exprjit.CompiledProgram
+	prog       durableExprProg
 	cols       []int // exprCol -> index in cc.cols
 	floatCols  []int // indices in cc.cols needing NaN/Inf check
 	params     []durableParamBind
@@ -2285,12 +2285,12 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 		if ev.isFloat {
 			sink = exprjit.SinkProjectF64
 		}
-		cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+		var prog durableExprProg
+		if !prog.init(exprjit.Program{
 			Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 			FilterNode: -1, ValueNode: int(ev.node), GroupCol: -1,
 			Sink: sink, FloatMode: exprjit.FloatStrict,
-		})
-		if err != nil {
+		}) {
 			return nil, false
 		}
 		scanCols = wb.scanCols
@@ -2302,7 +2302,7 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 			outColIdx:    colIdx,
 			isFloat:      ev.isFloat,
 			hasNullSynth: wb.hasNullSynth,
-			prog:         cp,
+			prog:         prog,
 			cols:         wb.exprPhys,  // remapped after final sort
 			floatCols:    wb.floatPhys, // remapped after final sort
 			params:       wb.params,
@@ -2474,13 +2474,13 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 			wb.scanCols = append(wb.scanCols, dummy)
 		}
 	}
-	cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+	var prog durableExprProg
+	if !prog.init(exprjit.Program{
 		Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 		FilterNode: filtNode, ValueNode: -1, GroupCol: -1,
 		Sink: exprjit.SinkMultiAgg, FloatMode: exprjit.FloatStrict,
 		Aggs: jitAggs,
-	})
-	if err != nil {
+	}) {
 		return nil, false
 	}
 	scanCols := wb.scanCols
@@ -2491,7 +2491,7 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		}
 	}
 	sc.multiAgg = &durableMultiAggPlan{
-		prog:       cp,
+		prog:       prog,
 		cols:       remapIndices(wb.exprPhys, scanCols),
 		floatCols:  remapIndices(wb.floatPhys, scanCols),
 		params:     wb.params,
@@ -2565,7 +2565,7 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 			in.OutNulls = out.nulls
 		}
 		var res exprjit.EvalResult
-		err := pp.prog.Eval(in, &res)
+		err := pp.prog.eval(in, &res)
 		durableWhereInputPool.Put(in)
 		if err != nil {
 			return false
@@ -2608,7 +2608,7 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 			durableWhereInputPool.Put(in)
 			return dst, 0, false
 		}
-		err := mp.prog.Eval(in, &res)
+		err := mp.prog.eval(in, &res)
 		durableWhereInputPool.Put(in)
 		if err != nil {
 			return dst, 0, false

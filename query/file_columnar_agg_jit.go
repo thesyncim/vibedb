@@ -14,16 +14,8 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-var (
-	vcsbInstantOnce sync.Once
-	vcsbInstantJIT  *TieredExprExecutor
-)
-
 func getVCSBInstantJIT() *TieredExprExecutor {
-	vcsbInstantOnce.Do(func() {
-		vcsbInstantJIT = NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
-	})
-	return vcsbInstantJIT
+	return SharedExprJIT()
 }
 
 var (

@@ -17,7 +17,6 @@ import (
 
 var (
 	errColumnarWireFailed = errors.New("vibedb: native wire binary encoding failed mid-stream")
-	durableWhereJITCache  = exprjit.NewCodeCache(0)
 	durableWhereInputPool = memlife.NewPool(
 		func() *exprjit.EvalInput { return &exprjit.EvalInput{} },
 		func(in *exprjit.EvalInput) bool {
@@ -39,7 +38,7 @@ type directColumnarScan struct {
 	cache          directColumnarCache
 	limit          *sqlast.Operand
 	offset         *sqlast.Operand
-	whereProg      *exprjit.CompiledProgram
+	whereProg      durableExprProg
 	whereCols      []int // exprCol -> index in cache.cols
 	whereFloatCols []int // float cols in cache.cols needing NaN/Inf check
 	whereParams    []durableParamBind
@@ -526,17 +525,17 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok {
 			return
 		}
-		cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+		var wp durableExprProg
+		if !wp.init(exprjit.Program{
 			Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 			FilterNode: int(root), ValueNode: -1, GroupCol: -1,
 			Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict,
-		})
-		if err != nil {
+		}) {
 			return
 		}
 		scanCols = wb.scanCols
 		whereExprPhys, whereFloatPhys, whereStrPhys = wb.exprPhys, wb.floatPhys, wb.strPhys
-		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		sc.whereProg, sc.whereParams, sc.usesFloatWhere = wp, wb.params, wb.usesFloat
 		sc.whereDecs = wb.decs
 		sc.whereStrTgts = wb.strTgts
 		sc.whereProbeSets = wb.probeSets
@@ -549,12 +548,12 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if hasComputed {
 		var ok bool
 		if scanCols, ok = sc.planProjections(s, cSchema, sel, scanCols); !ok {
-			sc.whereProg = nil
+			sc.whereProg.clear()
 			return
 		}
 	}
 	slices.Sort(scanCols)
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		sc.whereCols = remapIndices(whereExprPhys, scanCols)
 		sc.whereFloatCols = remapIndices(whereFloatPhys, scanCols)
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
@@ -608,7 +607,7 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	}
 	in.OutIndices = sc.selBuf[:cc.rows]
 	var res exprjit.EvalResult
-	if err := sc.whereProg.Eval(in, &res); err != nil {
+	if err := sc.whereProg.eval(in, &res); err != nil {
 		return nil, false
 	}
 	return sc.selBuf[:res.Count], true
@@ -777,7 +776,7 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	}
 	var sel []uint32
 	totalRows := cc.rows
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		if sel, ok = sc.evalWhere(args); !ok {
 			return dst, 0, false, nil
 		}

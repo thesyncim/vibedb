@@ -12,9 +12,23 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
+
+func durableProgIsNative(d *durableExprProg) bool {
+	if !d.active() {
+		return false
+	}
+	cp, err := query.SharedExprJIT().Cache().Compile(&d.prog)
+	if err != nil {
+		return false
+	}
+	native := cp.IsNative()
+	cp.Release()
+	return native
+}
 
 func setupWireBinOrdersDB(tb testing.TB, rows int, nullable bool) (*Database, *Session) {
 	tb.Helper()
@@ -424,7 +438,7 @@ func TestDurableColumnarWriteDirectPGv3ParityAndZeroAlloc(t *testing.T) {
 					}
 					if tc.wantNative && exprjit.NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") {
 						sc := p.statement.directColumnarScan()
-						if sc == nil || sc.whereProg == nil || !sc.whereProg.IsNative() {
+						if sc == nil || !durableProgIsNative(&sc.whereProg) {
 							t.Fatalf("expected native whereProg for %s", tc.name)
 						}
 					}
@@ -794,7 +808,7 @@ func TestDurableColumnarArithmeticWhereParityAndSafety(t *testing.T) {
 					defer p.Close()
 					if wantNative {
 						sc := p.statement.directColumnarScan()
-						if sc == nil || sc.whereProg == nil || !sc.whereProg.IsNative() {
+						if sc == nil || !durableProgIsNative(&sc.whereProg) {
 							t.Fatalf("expected native whereProg for %s", tc.name)
 						}
 					}
@@ -915,7 +929,7 @@ func TestDurableColumnarProjectJITParityAndZeroAlloc(t *testing.T) {
 							t.Fatalf("expected SinkProject plan for %s", tc.name)
 						}
 						for j := range sc.projs {
-							if !sc.projs[j].prog.IsNative() {
+							if !durableProgIsNative(&sc.projs[j].prog) {
 								t.Fatalf("expected native proj[%d] for %s", j, tc.name)
 							}
 						}
@@ -1026,7 +1040,7 @@ func TestDurableColumnarDirectMultiAggParityAndZeroAlloc(t *testing.T) {
 					defer p.Close()
 					if wantNative {
 						sc := p.statement.directColumnarScan()
-						if sc == nil || sc.multiAgg == nil || !sc.multiAgg.prog.IsNative() {
+						if sc == nil || sc.multiAgg == nil || !durableProgIsNative(&sc.multiAgg.prog) {
 							t.Fatalf("expected native SinkMultiAgg for %s", tc.name)
 						}
 					}
@@ -1888,7 +1902,7 @@ func TestDurableColumnarDictGroupByParityAndZeroAlloc(t *testing.T) {
 		pDense.Close()
 		t.Fatalf("dense warmup: h=%v err=%v", h, err)
 	}
-	if sc := pDense.statement.directColumnarScan(); sc == nil || sc.groupBy == nil || sc.groupBy.denseProg == nil {
+	if sc := pDense.statement.directColumnarScan(); sc == nil || sc.groupBy == nil || !sc.groupBy.denseProg.active() {
 		pDense.Close()
 		t.Fatal("expected denseProg to be compiled for 1-col dict GROUP BY")
 	}
@@ -2787,7 +2801,7 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 			p := runWave9BParityCase(t, sessN, tc.sql, oids, binFmt, tc.args, true)
 			defer p.Close()
 			sc := p.statement.directColumnarScan()
-			if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg != nil {
+			if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg.active() {
 				t.Fatalf("%s: expected 1-pass DynamicTopKExecutor route (hasFilter=true, whereProg=nil), got %+v", tc.name, sc)
 			}
 			runZeroAllocs(t, p, oids, binFmt, tc.args, tc.name)
@@ -2816,7 +2830,7 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 			t.Fatalf("decimal Top-K wire mismatch: got %d bytes, want %d bytes", len(got), len(want))
 		}
 		sc := p.statement.directColumnarScan()
-		if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg != nil {
+		if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg.active() {
 			t.Fatalf("expected 1-pass DynamicTopKExecutor route for decimal Top-K")
 		}
 		runZeroAllocs(t, p, decOIDs, txtFmt, nil, "Decimal_BoolWhere_3VL")
@@ -2828,7 +2842,7 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 		p := runWave9BParityCase(t, sessN, q, oids, binFmt, nil, true)
 		defer p.Close()
 		sc := p.statement.directColumnarScan()
-		if sc == nil || sc.topK == nil || sc.topK.hasFilter || sc.whereProg == nil {
+		if sc == nil || sc.topK == nil || sc.topK.hasFilter || !sc.whereProg.active() {
 			t.Fatalf("expected SinkFilterIndices + topKSelect route for StrView16 filtered Top-K")
 		}
 		runZeroAllocs(t, p, oids, binFmt, nil, "StrView_KeepFilterSelect")
