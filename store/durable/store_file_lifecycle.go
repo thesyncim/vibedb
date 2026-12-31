@@ -335,6 +335,7 @@ func (c *Table) closeWithPolicy(discard bool) error {
 		return result
 	}
 	c.closed = true
+	c.stopFieldDeltas()
 	if capture := c.imageSplit.Swap(nil); capture != nil {
 		capture.Close()
 	}
@@ -550,7 +551,9 @@ func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 		}
 		c.rememberCloseError(c.overlaySpare.releaseBacking())
 		reusableBlock := c.reusableBlock
+		c.appendPendingPunch = nil
 		c.reclaimer = nil
+		c.primaryUnifiedBuilder, c.renderTypedDocument = nil, nil
 		c.reusableBlock = nil
 		c.primaryLeafScratch, c.primaryLeafMutationScratch = nil, nil
 		c.primaryNativeFoldContexts = nil

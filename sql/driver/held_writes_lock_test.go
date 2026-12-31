@@ -81,4 +81,53 @@ func TestCancelledWaiterLeavesTheDatabaseLock(t *testing.T) {
 	if !mu.TryLock() {
 		t.Fatal("a cancelled waiter took the lock")
 	}
+	mu.Unlock()
+	if mu.waiters != nil || mu.waiting.Load() != 0 {
+		t.Fatal("cancelled statements still registered")
+	}
+}
+
+// Release the reader when the writer starts selecting on cancellation. This
+// always exercises a failed TryLock, registration and wake, without scheduling
+// another goroutine or counting the scheduler's own parking costs.
+type releaseReaderContext struct {
+	context.Context
+	mu   databaseLock
+	held bool
+}
+
+func (c *releaseReaderContext) Done() <-chan struct{} {
+	if c.held {
+		c.held = false
+		c.mu.RUnlock()
+	}
+	return nil
+}
+
+func (c *releaseReaderContext) write(ctx context.Context) {
+	c.mu.RLock()
+	c.held = true
+	if err := lockWriterContext(ctx, &c.mu); err != nil {
+		panic(err)
+	}
+	c.mu.Unlock()
+}
+
+func TestContendedWriterReusesWaiter(t *testing.T) {
+	c := &releaseReaderContext{Context: backgroundContext}
+	ctx := &cooperativeContext{c, new(query.CancelFlag)}
+	assertZeroAllocs(t, "contended writer", 1000, func() { c.write(ctx) })
+	if c.held || c.mu.waiting.Load() != 0 {
+		t.Fatal("reader or waiter retained")
+	}
+}
+
+func BenchmarkContendedWriterWake(b *testing.B) {
+	c := &releaseReaderContext{Context: backgroundContext}
+	ctx := &cooperativeContext{c, new(query.CancelFlag)}
+	c.write(ctx)
+	b.ReportAllocs()
+	for b.Loop() {
+		c.write(ctx)
+	}
 }

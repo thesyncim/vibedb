@@ -6,6 +6,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
@@ -249,6 +250,11 @@ type primaryCheckpointCut struct {
 	reserved, published bool
 }
 
+// These private logical views are never published. Fold workers join
+// before stageLeaves returns, including on failure. Only the newly
+// committed root can outlive the cut.
+var primaryCutViews scratchlease.Pool[fileStoreState]
+
 // materializePrimaryCutLocked writes the leaves of every pending change in one
 // commit. With a partGeneration it is one part of a checkpoint that needs
 // several: it writes some of the leaves under a root of that generation, and
@@ -272,13 +278,15 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 	if !logicalOK || logical.state == nil {
 		return storeio.ErrGenerationOrder
 	}
-	// The packed lane deliberately leaves state at the physical fold base.
-	// Materialization is an exceptional path, so derive one private logical view
-	// for the existing planner rather than allocating a state per ordinary write.
-	visibleValue := *logical.state
-	visibleValue.root.Generation = logical.generation
-	visibleValue.root.DocumentCount = logical.documentCount
-	visible := &visibleValue
+	// A packed logical update leaves the physical base immutable.
+	visible := primaryCutViews.Get()
+	if visible == nil {
+		visible = new(fileStoreState)
+	}
+	defer primaryCutViews.Put(visible)
+	*visible = *logical.state
+	visible.root.Generation = logical.generation
+	visible.root.DocumentCount = logical.documentCount
 	if c.overlay().hasPending() {
 		limit := uint64(0)
 		if part {
@@ -313,7 +321,7 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 			c.primaryCheckpointBase = nil
 		}
 	}
-	if base == nil || visible == nil ||
+	if base == nil ||
 		visible.root.Generation <= base.root.Generation ||
 		visible.root.Generation >= uint64(1)<<48 {
 		return storeio.ErrGenerationOrder

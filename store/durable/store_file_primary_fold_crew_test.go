@@ -1,6 +1,8 @@
 package durable
 
 import (
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
@@ -100,9 +102,42 @@ func TestFoldCrewStartGrowsLanesInPlace(t *testing.T) {
 	if len(crew4.leaves) < 4*primaryFoldLeavesPerWorker || cap(crew4.work) < 4 {
 		t.Fatalf("crew leaves/work not grown: leaves=%d workCap=%d", len(crew4.leaves), cap(crew4.work))
 	}
+	// Hold one task on each lane until all four have started. The runner
+	// reused from the two-lane crew must see the current slice after growth.
+	var seen [4]*primaryFoldLane
+	var ready sync.WaitGroup
+	ready.Add(len(seen))
+	crew4.each(len(seen), func(lane *primaryFoldLane, i int) {
+		seen[i] = lane
+		ready.Done()
+		ready.Wait()
+	})
+	for i := range seen {
+		if !slices.Contains(seen[:], &crew4.lanes[i]) {
+			t.Fatalf("worker %d used a stale lane", i)
+		}
+	}
 	for i := 2; i < 4; i++ {
 		if len(crew4.lanes[i].page) != storeio.CommonPrimaryLeafMaxExtentBytes || crew4.lanes[i].rows == nil || crew4.lanes[i].builder == nil {
 			t.Fatalf("grown lane %d not initialized", i)
 		}
+	}
+}
+
+// Include the full start/join cycle, keeping only the crew's reusable
+// buffers between checkpoints. Helpers never stay alive for reuse.
+func BenchmarkFoldCrewRestart(b *testing.B) {
+	var tbl Table
+	restart := func() {
+		crew, err := tbl.startPrimaryCrew(2)
+		if err != nil {
+			b.Fatal(err)
+		}
+		crew.finish()
+	}
+	restart()
+	b.ReportAllocs()
+	for b.Loop() {
+		restart()
 	}
 }

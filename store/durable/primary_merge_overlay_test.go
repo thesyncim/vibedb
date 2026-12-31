@@ -2,6 +2,8 @@ package durable
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
@@ -127,4 +129,88 @@ func BenchmarkPrimaryOverlayLookup(b *testing.B) {
 			b.Fatal("miss")
 		}
 	}
+}
+
+func wideFoldBucket(t testing.TB) (*primaryUnifiedOverlay, storeio.BucketID, uint64) {
+	t.Helper()
+	const bucket = storeio.BucketID(7)
+	o := newTestPrimaryUnifiedOverlay(1<<20, 64)
+	t.Cleanup(func() {
+		if err := o.releaseBacking(); err != nil {
+			t.Error(err)
+		}
+	})
+	const generation = 600
+	for i := range generation {
+		h := uint64(i)*0x9e3779b97f4a7c15 + 1
+		slot, ok := o.chooseLargeUnindexedSlot(bucket, h)
+		if !ok {
+			t.Fatal("no slot")
+		}
+		p, err := o.prepare(bucket, h, uint64(i+1), fmt.Appendf(nil, "k%04d", i),
+			[]byte("value"), 0, 0, primaryUnifiedOverlayPut, slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.publish(p)
+	}
+	return o, bucket, generation
+}
+
+func BenchmarkPrimaryOverlayWideFold(b *testing.B) {
+	o, bucket, generation := wideFoldBucket(b)
+	dst, err := o.appendBucketChanges(nil, bucket, generation)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		dst, err = o.appendBucketChanges(dst[:0], bucket, generation)
+		if err != nil || len(dst) != int(generation) {
+			b.Fatalf("changes=%d err=%v", len(dst), err)
+		}
+	}
+}
+
+func TestPrimaryOverlayWideFoldZeroAlloc(t *testing.T) {
+	o, bucket, generation := wideFoldBucket(t)
+	dst := make([]storeio.CompactPrimaryChange, 0, generation)
+	fold := func(dst []storeio.CompactPrimaryChange) {
+		out, err := o.appendBucketChanges(dst[:0], bucket, generation)
+		if err != nil || len(out) != int(generation) || string(out[0].Key) != "k0000" || string(out[len(out)-1].Key) != "k0599" {
+			t.Errorf("wide fold changes=%d err=%v", len(out), err)
+		}
+	}
+	fold(dst)
+	runtime.GC()
+	runtime.GC()
+	rows := make([]storeio.CommonPrimaryLeafRecord, 0, generation)
+	reps := make([]storeio.CommonPrimaryUnifiedReplacement, 0, generation)
+	if got := alloctest.PerRun(5, func() {
+		fold(dst)
+		applied, err := o.applyBucket(rows[:0], bucket, generation)
+		if err != nil || len(applied) != int(generation) {
+			t.Fatalf("apply rows=%d err=%v", len(applied), err)
+		}
+		merged, err := o.mergeBucketRows(rows[:0], nil, bucket, generation)
+		if err != nil || len(merged) != int(generation) {
+			t.Fatalf("merge rows=%d err=%v", len(merged), err)
+		}
+		fixed, ok, err := o.primaryUnifiedFixedReplacements(reps[:0], bucket, generation)
+		if !ok || err != nil || len(fixed) != int(generation) {
+			t.Fatalf("fixed replacements=%d ok=%v err=%v", len(fixed), ok, err)
+		}
+	}); got != 0 {
+		t.Fatalf("wide fold after collection allocated %g objects", got)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			local := make([]storeio.CompactPrimaryChange, 0, generation)
+			for range 16 {
+				fold(local)
+			}
+		})
+	}
+	wg.Wait()
 }

@@ -12,7 +12,7 @@ import (
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/scanner"
-	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/scratchlease"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -255,12 +255,9 @@ const (
 	jsonIndexPoolMaxCap     = 4096
 )
 
-var jsonIndexPool = memlife.NewPool[[]vibejson.IndexEntry](func() *[]vibejson.IndexEntry {
-	buf := make([]vibejson.IndexEntry, jsonIndexPoolDefaultCap)
-	return &buf
-}, func(buf *[]vibejson.IndexEntry) bool {
-	return cap(*buf) <= jsonIndexPoolMaxCap
-})
+// Retain up to eight pointer-free tapes. Larger documents leave the
+// checked-out tape untouched and use unretained storage below.
+var jsonIndexPool scratchlease.Pool[[]vibejson.IndexEntry]
 
 // buildPooledJSONIndex validates and indexes document using a pooled entry
 // buffer so steady-state callers perform zero heap allocations for indexing.
@@ -268,6 +265,10 @@ var jsonIndexPool = memlife.NewPool[[]vibejson.IndexEntry](func() *[]vibejson.In
 // returning, and must not retain references to the returned Index after release.
 func buildPooledJSONIndex(document []byte) (vibejson.Index, *[]vibejson.IndexEntry, error) {
 	bufPtr := jsonIndexPool.Get()
+	if bufPtr == nil {
+		buf := make([]vibejson.IndexEntry, jsonIndexPoolDefaultCap)
+		bufPtr = &buf
+	}
 	idx, err := vibejson.BuildIndex(document, *bufPtr)
 	if err == nil {
 		return idx, bufPtr, nil

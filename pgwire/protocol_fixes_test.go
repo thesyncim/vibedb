@@ -59,6 +59,21 @@ func (s *stubDirectAbortStmt) WriteDirectPGv3Params(
 	return dst, 0, s.handled, s.retErr
 }
 
+func (s *stubDirectAbortStmt) Close() error { return nil }
+
+func TestPreparedDirectReadLifetime(t *testing.T) {
+	st := &stubDirectAbortStmt{}
+	p := prepared{runtime: st}
+	p.configureDirectReads()
+	if p.directWriter != st || p.paramsWriter != st || p.portalWriter != st {
+		t.Fatal("direct read capabilities missing")
+	}
+	p.release()
+	if p.runtime != nil || p.directWriter != nil || p.paramsWriter != nil || p.portalWriter != nil {
+		t.Fatal("released prepared statement retained a writer")
+	}
+}
+
 type stubIdleSession struct {
 	BackendSession
 	tables []sqldriver.TableInfo
@@ -109,6 +124,33 @@ func readPGMessages(t *testing.T, r *bufio.Reader) []backendMessage {
 	}
 }
 
+func TestFusedReadReleasesBorrowedParams(t *testing.T) {
+	s, _ := newPipeTestSession(t, &stubIdleSession{})
+	stmt := &prepared{
+		runtime: &stubDirectAbortStmt{handled: true},
+		cols:    []column{{name: "x", typ: typeText}}, directColOIDs: []int32{oidText},
+		wireParams: 2, paramOIDs: []int32{oidText, oidText},
+	}
+	stmt.configureDirectReads()
+	s.statements.set("text", stmt)
+	for _, valid := range []bool{false, true} {
+		last := []byte{0xff} // fail after binding the first text span
+		if valid {
+			last = []byte("valid")
+		}
+		body := bindMsg("", "text", nil, [][]byte{[]byte("borrowed"), last}, nil)
+		_, handled := s.tryFusedBindExecuteSyncInline(body, nil, false)
+		if handled != valid {
+			t.Fatalf("valid=%t handled=%t", valid, handled)
+		}
+		for i, arg := range s.fusedFlusher.wireParams {
+			if arg.Raw != nil {
+				t.Fatalf("valid=%t parameter %d retained input", valid, i)
+			}
+		}
+	}
+}
+
 func TestDirectPGv3PartialFlushNeverFallsBack(t *testing.T) {
 	t.Run("unhandled_after_flush", func(t *testing.T) {
 		s, cli := newPipeTestSession(t, &stubIdleSession{})
@@ -122,6 +164,7 @@ func TestDirectPGv3PartialFlushNeverFallsBack(t *testing.T) {
 			directColOIDs: []int32{oidInt8},
 			runtime:       &stubDirectAbortStmt{flushPayload: []byte("D\x00\x00\x00\x06\x00\x00"), handled: false},
 		}
+		stmt.configureDirectReads()
 		p := &portal{stmt: stmt}
 		handled, err := s.tryExecuteDirectPGv3(p, sqlast.KindSelect, 0)
 		_ = s.conn.Close()
@@ -148,6 +191,7 @@ func TestDirectPGv3PartialFlushNeverFallsBack(t *testing.T) {
 			directColOIDs: []int32{oidInt8},
 			runtime:       &stubDirectAbortStmt{flushPayload: []byte("D\x00\x00\x00\x06\x00\x00"), handled: true, retErr: context.Canceled},
 		}
+		stmt.configureDirectReads()
 		p := &portal{stmt: stmt}
 		handled, err := s.tryExecuteDirectPGv3(p, sqlast.KindSelect, 0)
 		_ = s.conn.Close()
@@ -189,6 +233,7 @@ func TestFusedBESPartialFlushKeepsConnectionAlive(t *testing.T) {
 					paramOIDs:     []int32{oidInt8},
 					runtime:       st,
 				}
+				stmt.configureDirectReads()
 				s.statements.set("s1", stmt)
 
 				bindBody := bindMsg("", "s1", nil, [][]byte{[]byte("7")}, nil)
@@ -225,11 +270,11 @@ func TestFusedBESPartialFlushKeepsConnectionAlive(t *testing.T) {
 					t.Fatal("parseBindZeroCopy failed")
 				}
 				if mode == "int64" {
-					handled, ferr = s.execFusedReadBurst(tail, tailLen, desc, []byte("s1"), stmt, st, [2]int64{7}, 1, nil)
+					handled, ferr = s.execFusedReadBurst(tail, tailLen, desc, []byte("s1"), stmt, [2]int64{7}, 1, nil)
 				} else {
 					var wp [sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam
 					s.fusedFlusher.wireParams = wp
-					handled, ferr = s.execFusedParamsReadBurst(tail, tailLen, desc, []byte("s1"), stmt, st, 1, nil)
+					handled, ferr = s.execFusedParamsReadBurst(tail, tailLen, desc, []byte("s1"), stmt, 1, nil)
 				}
 				msgs := <-done
 				if !handled || ferr != nil {

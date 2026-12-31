@@ -66,8 +66,6 @@ type fieldDeltaStaged struct {
 	baseRawLen int
 	docOff     uint32
 	docLen     uint32
-	batchIdx0  int
-	batchIdxs  []int
 	bucketIdx  int
 }
 
@@ -90,46 +88,64 @@ type fieldDeltaCombiner struct {
 	group         []*fieldDeltaReq
 	arena         []byte
 	deltaArena    []byte
-	spliceScratch []byte
-	staged        []fieldDeltaStaged
-	refused       [][]byte
-	buckets       []fieldDeltaBucketState
-	seenTable     [groupCommitSeenBuckets]int16
-	seenKeys      [groupCommitMaxBatch]uint16
-	seenUsed      int
-	seenReady     bool
-	bTable        [groupCommitSeenBuckets]int16
-	bKeys         [groupCommitMaxBatch]uint16
-	bUsed         int
-	running       bool
+	changed       []int
+	mutations     []primaryUnifiedOverlayBatchMutation
+	entries       []storeio.RecoveryBatchEntry
+	// The leader owns these buffers under Table.writer through journal
+	// append and overlay publication (or abort), including all retries.
+	changedBuf  [groupCommitMaxBatch]int
+	arenaBuf    [ordinaryValueBytes * 4]byte
+	deltaBuf    [80 * 4]byte
+	mutationBuf [4]primaryUnifiedOverlayBatchMutation
+	entryBuf    [4]storeio.RecoveryBatchEntry
+	bucketBuf   [4]fieldDeltaBucketState
+	staged      []fieldDeltaStaged
+	refused     [][]byte
+	buckets     []fieldDeltaBucketState
+	seenTable   [groupCommitSeenBuckets]int16
+	seenKeys    [groupCommitMaxBatch]uint16
+	seenUsed    int
+	seenReady   bool
+	bTable      [groupCommitSeenBuckets]int16
+	bKeys       [groupCommitMaxBatch]uint16
+	bUsed       int
+	running     bool
+	stopped     bool
 }
 
-var (
-	fieldDeltaCombiners     sync.Map // map[*Table]*fieldDeltaCombiner
-	fieldDeltaCombinerCount atomic.Int32
-)
+// This terminal marker prevents a late caller from installing a combiner
+// after Close has started draining writers.
+var stoppedFieldDeltas = &fieldDeltaCombiner{stopped: true}
 
-func (c *Table) lookupFieldDeltaCombiner() *fieldDeltaCombiner {
-	if v, ok := fieldDeltaCombiners.Load(c); ok {
-		return v.(*fieldDeltaCombiner)
-	}
-	return nil
-}
-
+// Only nil and an active combiner can escape this lookup. The terminal
+// marker never participates in admission or scratch ownership.
 func (c *Table) getOrCreateFieldDeltaCombiner() *fieldDeltaCombiner {
-	if v, ok := fieldDeltaCombiners.Load(c); ok {
-		return v.(*fieldDeltaCombiner)
+	fc := c.fieldDeltas.Load()
+	if fc == nil {
+		fc = &fieldDeltaCombiner{
+			queue:  make([]*fieldDeltaReq, 0, groupCommitMaxBatch),
+			group:  make([]*fieldDeltaReq, 0, groupCommitMaxBatch),
+			staged: make([]fieldDeltaStaged, 0, groupCommitMaxBatch),
+		}
+		if !c.fieldDeltas.CompareAndSwap(nil, fc) {
+			fc = c.fieldDeltas.Load()
+		}
 	}
-	fresh := &fieldDeltaCombiner{
-		queue:  make([]*fieldDeltaReq, 0, groupCommitMaxBatch),
-		group:  make([]*fieldDeltaReq, 0, groupCommitMaxBatch),
-		staged: make([]fieldDeltaStaged, 0, groupCommitMaxBatch),
+	if fc == stoppedFieldDeltas {
+		return nil
 	}
-	actual, loaded := fieldDeltaCombiners.LoadOrStore(c, fresh)
-	if !loaded {
-		fieldDeltaCombinerCount.Add(1)
+	return fc
+}
+
+// Stop admission before mutationWait.Wait. A submitter already holding mu
+// has registered its leader by the time we acquire it. Queued requests stay
+// owned by that leader until the final handoff.
+func (c *Table) stopFieldDeltas() {
+	if fc := c.fieldDeltas.Swap(stoppedFieldDeltas); fc != nil && fc != stoppedFieldDeltas {
+		fc.mu.Lock()
+		fc.stopped = true
+		fc.mu.Unlock()
 	}
-	return actual.(*fieldDeltaCombiner)
 }
 
 func (fc *fieldDeltaCombiner) shouldQueue(c *Table) bool {
@@ -159,14 +175,24 @@ func (fc *fieldDeltaCombiner) initScratch() {
 		}
 		fc.seenReady = true
 	}
-	fc.arena = fc.arena[:0]
-	fc.deltaArena = fc.deltaArena[:0]
-	fc.staged = fc.staged[:0]
-	clear(fc.refused)
-	fc.refused = fc.refused[:0]
-	fc.buckets = fc.buckets[:0]
-	fc.seenUsed = 0
-	fc.bUsed = 0
+	if fc.arena == nil {
+		fc.arena = fc.arenaBuf[:0]
+	}
+	if fc.deltaArena == nil {
+		fc.deltaArena = fc.deltaBuf[:0]
+	}
+	if fc.changed == nil {
+		fc.changed = fc.changedBuf[:0]
+	}
+	if fc.buckets == nil {
+		fc.buckets = fc.bucketBuf[:0]
+	}
+	if fc.mutations == nil {
+		fc.mutations = fc.mutationBuf[:0]
+	}
+	if fc.entries == nil {
+		fc.entries = fc.entryBuf[:0]
+	}
 }
 
 func (fc *fieldDeltaCombiner) resetScratch() {
@@ -178,20 +204,16 @@ func (fc *fieldDeltaCombiner) resetScratch() {
 		fc.bTable[fc.bKeys[i]] = -1
 	}
 	fc.bUsed = 0
-	for i := range fc.staged {
-		fc.staged[i].key = nil
-		fc.staged[i].fieldKey = nil
-		fc.staged[i].finalVal = 0
-		fc.staged[i].deltaOK = false
-		fc.staged[i].batchIdx0 = -1
-		fc.staged[i].batchIdxs = nil
-	}
-	fc.staged = fc.staged[:0]
-	clear(fc.refused)
-	fc.refused = fc.refused[:0]
-	fc.buckets = fc.buckets[:0]
-	fc.arena = fc.arena[:0]
-	fc.deltaArena = fc.deltaArena[:0]
+	// Do not retain caller-owned keys or views of pooled request slots.
+	// Keep only a normal combiner wave's worth of reusable storage.
+	fc.staged = memlife.ResetSlice(fc.staged, groupCommitMaxBatch)
+	fc.refused = memlife.ResetSlice(fc.refused, groupCommitMaxBatch)
+	fc.mutations = memlife.ResetSlice(fc.mutations, groupCommitMaxBatch)
+	fc.entries = memlife.ResetSlice(fc.entries, groupCommitMaxBatch)
+	fc.changed = memlife.ReuseCap(fc.changed, groupCommitMaxBatch)
+	fc.buckets = memlife.ReuseCap(fc.buckets, groupCommitMaxBatch)
+	fc.arena = memlife.ReuseBytes(fc.arena, groupCommitMaxBatch*ordinaryValueBytes)
+	fc.deltaArena = memlife.ReuseBytes(fc.deltaArena, groupCommitMaxBatch*512)
 }
 
 func (fc *fieldDeltaCombiner) findStaged(key []byte) (idx int, slot uint32, found bool) {
@@ -263,11 +285,19 @@ func (c *Table) submitFieldDeltaGroup(
 	op FieldDeltaOp,
 	operand int64,
 ) (handled, updated bool, err error) {
+	fc := c.getOrCreateFieldDeltaCombiner()
+	if fc == nil {
+		return false, false, nil
+	}
 	req := fieldDeltaReqPool.Get()
 	initFieldDeltaReq(req, key, fieldKey, op, operand, nil)
 
-	fc := c.getOrCreateFieldDeltaCombiner()
 	fc.mu.Lock()
+	if fc.stopped {
+		fc.mu.Unlock()
+		fieldDeltaReqPool.Put(req)
+		return false, false, nil
+	}
 	if !fc.running {
 		fc.running = true
 		fc.leaderState.Store(-1)
@@ -289,7 +319,7 @@ func (c *Table) submitFieldDeltaGroup(
 	return handled, updated, err
 }
 
-func (c *Table) submitFieldDeltaBatchGroup(ops []FieldDeltaBatchOp, eligible int) error {
+func (c *Table) submitFieldDeltaBatchGroup(fc *fieldDeltaCombiner, ops []FieldDeltaBatchOp, eligible int) error {
 	bw := fieldDeltaBatchWaiterPool.Get()
 	reqs := bw.reqs[:0]
 	if cap(reqs) < eligible {
@@ -307,8 +337,15 @@ func (c *Table) submitFieldDeltaBatchGroup(ops []FieldDeltaBatchOp, eligible int
 	bw.reqs = reqs
 	bw.rem.Store(int32(len(reqs)))
 
-	fc := c.getOrCreateFieldDeltaCombiner()
 	fc.mu.Lock()
+	if fc.stopped {
+		fc.mu.Unlock()
+		for _, req := range reqs {
+			fieldDeltaReqPool.Put(req)
+		}
+		fieldDeltaBatchWaiterPool.Put(bw)
+		return nil
+	}
 	if !fc.running {
 		fc.running = true
 		fc.leaderState.Store(-1)

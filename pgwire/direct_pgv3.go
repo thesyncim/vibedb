@@ -50,8 +50,8 @@ func (s *session) tryExecuteDirectPGv3(p *portal, kind sqlast.Kind, limit int32)
 	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
 		return false, nil
 	}
-	dw, ok := p.stmt.runtime.(BackendDirectPGv3Writer)
-	if !ok {
+	dw := p.stmt.portalWriter
+	if dw == nil {
 		return false, nil
 	}
 	s.invalidateRuntimePortals(p)

@@ -267,6 +267,25 @@ func TestExecDirectPGv3Int64Batch(t *testing.T) {
 		t.Fatalf("ExecDirectPGv3Int64Batch(K=8) warm allocs = %.2f, want 0", allocs)
 	}
 
+	// The driver also accepts batches larger than the wire's usual 16.
+	// Cross the retention cap and reuse a smaller batch after discarding it.
+	for _, n := range []int{17, 256, 257, 17} {
+		params := make([][2]int64, n)
+		for i := range params {
+			params[i][0] = 999
+		}
+		params[n-1][0] = 16
+		affected, errs := make([]int64, n), make([]error, n)
+		if !updAdd1.ExecDirectPGv3Int64Batch(ctx, params, 1, affected, errs) {
+			t.Fatalf("batch of %d declined", n)
+		}
+		for i := range n {
+			if errs[i] != nil || affected[i] != 0 && i < n-1 || affected[i] != 1 && i == n-1 {
+				t.Fatalf("batch of %d row %d affected %d, err %v", n, i, affected[i], errs[i])
+			}
+		}
+	}
+
 	// Verify exact values before and after reopen.
 	readVal := func(s *Session, id int64) int64 {
 		t.Helper()
@@ -355,6 +374,15 @@ func TestFastIntUpdateStmtPlanCacheAndFKInvalidation(t *testing.T) {
 		t.Fatalf("expected eligible cached plan on stmt, got %+v", pl1)
 	}
 	epoch1 := pl1.entry.epoch
+	if string(pl1.entry.fieldKey) != "\"val\":" || &pl1.entry.fieldKey[0] != &pl1.key[0] {
+		t.Fatal("direct field key is not stored in the statement plan")
+	}
+	assertZeroAllocs(t, "validate direct int update on a cold epoch", 100, func() {
+		entry, ok := validateFastIntUpdateCol("parent", "VAL", pl1.entry.tbl, epoch1)
+		if !ok || entry.colPath != "/val" {
+			t.Fatal("failed to reuse canonical column path")
+		}
+	})
 
 	// Repeated call reuses the same cached plan pointer with 0 allocs.
 	allocs := testing.AllocsPerRun(10, func() {

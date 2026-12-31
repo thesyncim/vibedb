@@ -318,6 +318,7 @@ type conn struct {
 	triggerFrame     *triggerVMFrame
 	triggerDepth     int
 	requestCancel    contextCancelScope
+	mutationCtx      cooperativeContext
 	memory           *memoryConnector
 	turn             writeTurn
 	warmKey          []byte

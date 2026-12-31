@@ -6,29 +6,23 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
-	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
-const (
-	fastIntUpdateCacheCap = 32
-
-	fastIntUpdateRequiredCaps = TableCapHasSchema |
-		TableCapNotColumnar |
-		TableCapNotMatView |
-		TableCapNoCompositePK |
-		TableCapNoTriggers |
-		TableCapNoChecks |
-		TableCapNoFK
-)
+const fastIntUpdateRequiredCaps = TableCapHasSchema |
+	TableCapNotColumnar |
+	TableCapNotMatView |
+	TableCapNoCompositePK |
+	TableCapNoTriggers |
+	TableCapNoChecks |
+	TableCapNoFK
 
 type fastIntUpdateColEntry struct {
 	table    string
-	col      string
 	pkPath   string
 	colPath  string
 	fieldKey []byte // canonical JSON key token: `"col":`
@@ -36,49 +30,6 @@ type fastIntUpdateColEntry struct {
 	meta     *tableMeta
 	epoch    *catalogLayoutEpoch
 	tbl      *table
-}
-
-type fastIntUpdateCacheState struct {
-	mu      sync.RWMutex
-	entries [fastIntUpdateCacheCap]fastIntUpdateColEntry
-	next    int
-}
-
-var fastIntUpdateCache fastIntUpdateCacheState
-
-func (c *fastIntUpdateCacheState) lookup(
-	tableName, col string,
-	meta *tableMeta,
-	epoch *catalogLayoutEpoch,
-	tbl *table,
-) (fastIntUpdateColEntry, bool) {
-	c.mu.RLock()
-	for i := range c.entries {
-		e := &c.entries[i]
-		if e.table == tableName && e.meta == meta && e.epoch == epoch && e.tbl == tbl &&
-			(e.col == col || strings.EqualFold(e.col, col)) {
-			out := *e
-			c.mu.RUnlock()
-			return out, true
-		}
-	}
-	c.mu.RUnlock()
-	return fastIntUpdateColEntry{}, false
-}
-
-func (c *fastIntUpdateCacheState) store(entry fastIntUpdateColEntry) {
-	c.mu.Lock()
-	for i := range c.entries {
-		e := &c.entries[i]
-		if e.table == entry.table && (e.col == entry.col || strings.EqualFold(e.col, entry.col)) {
-			*e = entry
-			c.mu.Unlock()
-			return
-		}
-	}
-	c.entries[c.next] = entry
-	c.next = (c.next + 1) % fastIntUpdateCacheCap
-	c.mu.Unlock()
 }
 
 func (p *Prepared) validateFastIntUpdate(
@@ -103,6 +54,9 @@ func (p *Prepared) validateFastIntUpdate(
 	return upd, &upd.Assignments[0], c, c.db, true
 }
 
+// The statement alone owns this plan, including the table and epoch pins.
+// Direct writers borrow the key until submitDirectWrite or batch apply returns,
+// so the next execution can safely refresh the plan after an epoch change.
 type fastIntUpdatePlan struct {
 	entry       fastIntUpdateColEntry
 	pkParamIdx  int
@@ -112,6 +66,7 @@ type fastIntUpdatePlan struct {
 	op          durable.FieldDeltaOp
 	rawOp       durable.FieldDeltaOp
 	eligible    bool
+	key         [63 + 3]byte // PostgreSQL's usual identifier width plus quotes and colon
 }
 
 func (pl *fastIntUpdatePlan) operand(params [2]int64) int64 {
@@ -159,20 +114,18 @@ func resolveFastIntUpdatePlan(
 	if db.hasReferencingForeignKeysLocked(tableName) {
 		return nil
 	}
-	entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
-	if !cached {
-		var ok bool
-		entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
-		if !ok {
-			return nil
-		}
-		fastIntUpdateCache.store(entry)
+	entry, ok := validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
+	if !ok {
+		return nil
 	}
 	rawOp, pkParamIdx, valParamIdx, literal, ok := compileFastIntUpdateOperands(upd, assign, entry, paramCount)
 	if !ok {
 		return nil
 	}
 	pl.entry = entry
+	key := append(pl.key[:0], '"')
+	key = append(key, entry.colPath[1:]...)
+	pl.entry.fieldKey = append(key, '"', ':')
 	pl.rawOp = rawOp
 	pl.op = rawOp.Within(entry.bits)
 	pl.pkParamIdx = pkParamIdx
@@ -245,7 +198,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			derr    error
 		)
 		if tbl.directCombiner.shouldQueue(tbl) {
-			req := directWriteReqPool.Get()
+			req := acquireDirectWriteReq()
 			req.kind = directWriteUpdate
 			req.tableName = pl.entry.table
 			req.epoch = epoch
@@ -289,7 +242,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 // DataSync, and one snapshotGate fence). The outcome of params[i] is stored in
 // outAffected[i] and outErrs[i].
 //
-// Runs with 0 allocs/op warm for batches up to 16 ops. If all ops are
+// Reuses the operation and key buffers for batches up to 256 rows. If all ops are
 // ineligible before execution, returns false with zero side effects. An op
 // that only the executor can answer, such as one that overflows, runs there
 // after the others, which leave its row alone.
@@ -318,24 +271,23 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 	tableName := upd.Table
 	targetCol := assign.Column
 
-	const inlineCap = 16
-	var (
-		scratch *fastIntUpdateBatchScratch
-		ops     []durable.FieldDeltaBatchOp
-	)
-	if k <= inlineCap {
-		scratch = fastIntUpdateBatchPool.Get()
-		defer fastIntUpdateBatchPool.Put(scratch)
-		ops = scratch.ops[:k]
-	} else {
-		ops = make([]durable.FieldDeltaBatchOp, k)
-	}
-
-	var extraKeySlab []byte
 	tbl, _, pl := db.lockFastIntUpdateTable(p.statement, upd, assign, tableName, targetCol, paramCount)
 	if pl == nil {
 		return false
 	}
+	scratch := fastIntUpdateBatches.Get()
+	if scratch == nil {
+		scratch = &fastIntUpdateBatchScratch{}
+	}
+	// Grow both arrays as a unit. The key of every operation, including
+	// those in a batch larger than the wire protocol's limit, belongs to
+	// this lease until the table has finished applying the batch.
+	if len(scratch.ops) < k {
+		scratch.ops = make([]durable.FieldDeltaBatchOp, k)
+		scratch.keys = make([][32]byte, k)
+	}
+	ops := scratch.ops[:k]
+	defer scratch.release(k)
 	spare := 64 - pl.entry.bits
 	for i := range k {
 		operand := pl.operand(params[i])
@@ -343,16 +295,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 			db.mu.RUnlock()
 			return false
 		}
-		var pkKey []byte
-		if i < inlineCap {
-			pkKey = orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pl.pkParamIdx])
-		} else {
-			if extraKeySlab == nil {
-				extraKeySlab = make([]byte, (k-inlineCap)*32)
-			}
-			off := (i - inlineCap) * 32
-			pkKey = orderedkey.AppendInt64Ascending(extraKeySlab[off:off:off+32], params[i][pl.pkParamIdx])
-		}
+		pkKey := orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pl.pkParamIdx])
 		if len(pkKey) == 0 {
 			db.mu.RUnlock()
 			return false
@@ -410,14 +353,20 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 }
 
 type fastIntUpdateBatchScratch struct {
-	ops  [16]durable.FieldDeltaBatchOp
-	keys [16][32]byte
+	ops  []durable.FieldDeltaBatchOp
+	keys [][32]byte
 }
 
-var fastIntUpdateBatchPool = memlife.NewPool[fastIntUpdateBatchScratch](nil, func(s *fastIntUpdateBatchScratch) bool {
-	clear(s.ops[:])
-	return true
-})
+var fastIntUpdateBatches scratchlease.Pool[fastIntUpdateBatchScratch]
+
+// Retain at most eight batches of up to one durable commit group each.
+// Operations borrow a plan key and can retain errors, including on early exits.
+func (s *fastIntUpdateBatchScratch) release(k int) {
+	clear(s.ops[:k])
+	if len(s.ops) <= 256 {
+		fastIntUpdateBatches.Put(s)
+	}
+}
 
 func validateFastIntUpdateCol(
 	tableName, col string,
@@ -444,7 +393,7 @@ func validateFastIntUpdateCol(
 
 	var pkOK bool
 	bits := 0
-	canonicalCol := col
+	var colPath string
 	var fold foldBuffer
 	for fi := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[fi]
@@ -460,10 +409,10 @@ func validateFastIntUpdateCol(
 				return fastIntUpdateColEntry{}, false
 			}
 			bits = fastIntBits(f.SQLType)
-			canonicalCol = f.Path[1:]
+			colPath = f.Path
 			continue
 		}
-		if f.GeneratedExpr != "" && exprMentionsIdentFold(f.GeneratedExpr, fold.lower(canonicalCol)) {
+		if f.GeneratedExpr != "" && exprMentionsIdentFold(f.GeneratedExpr, fold.lower(col)) {
 			return fastIntUpdateColEntry{}, false
 		}
 	}
@@ -471,7 +420,6 @@ func validateFastIntUpdateCol(
 		return fastIntUpdateColEntry{}, false
 	}
 
-	colPath := "/" + canonicalCol
 	for i := range meta.Indexes {
 		idx := &meta.Indexes[i]
 		for _, fp := range idx.Paths {
@@ -481,15 +429,13 @@ func validateFastIntUpdateCol(
 		}
 	}
 	return fastIntUpdateColEntry{
-		table:    tableName,
-		col:      canonicalCol,
-		pkPath:   pkPath,
-		colPath:  colPath,
-		fieldKey: []byte(`"` + canonicalCol + `":`),
-		bits:     bits,
-		meta:     meta,
-		epoch:    epoch,
-		tbl:      tbl,
+		table:   tableName,
+		pkPath:  pkPath,
+		colPath: colPath,
+		bits:    bits,
+		meta:    meta,
+		epoch:   epoch,
+		tbl:     tbl,
 	}, true
 }
 

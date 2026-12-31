@@ -99,6 +99,34 @@ func TestContextCancellationScopeCancelsAndDoesNotPoisonConnection(t *testing.T)
 	}
 }
 
+func TestAutocommitCancellationReleasesStatement(t *testing.T) {
+	c := directTestConn(t).(*conn)
+	directExec(t, c, "CREATE TABLE docs (id STRING PRIMARY KEY)", nil)
+	directExec(t, c, "INSERT INTO docs (id) VALUES ('k')", nil)
+	stmt := prepareZeroAllocStmt(t, c, "INSERT INTO docs (id) VALUES (?) ON CONFLICT (id) DO NOTHING")
+	args := []sqldriver.Value{"k"}
+	var flag query.CancelFlag
+	c.exec.Options.Cancel = &flag
+	exec := func() {
+		if _, err := stmt.Exec(args); err != nil {
+			t.Fatal(err)
+		}
+		if c.mutationCtx.Context != nil || c.mutationCtx.flag != nil || c.turn.ctx != nil {
+			t.Fatal("completed mutation retained the request")
+		}
+	}
+	exec()
+	flag.Cancel()
+	if _, err := stmt.Exec(args); !errors.Is(err, query.ErrCanceled) {
+		t.Fatalf("cancelled insert returned %v", err)
+	}
+	if c.mutationCtx.Context != nil || c.mutationCtx.flag != nil || c.turn.ctx != nil {
+		t.Fatal("cancelled mutation retained the request")
+	}
+	flag.Reset()
+	assertZeroAllocs(t, "autocommit with CancelFlag", 100, exec)
+}
+
 func TestCooperativeCancelFlagInterruptsContendedCatalogLock(t *testing.T) {
 	var mu databaseLock
 	mu.Lock()

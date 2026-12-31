@@ -117,7 +117,7 @@ func putSeedsAtomic(collection *durable.Table, seeds []seedDocument) error {
 		return nil
 	}
 	if typed := collection.TypedTupleSchema(); typed != nil {
-		e := typedRowEncoders.Get()
+		e := acquireTypedRowEncoder()
 		defer e.release()
 		if e.encodeSeeds(typed, seeds) {
 			if len(e.seeds) == 1 {

@@ -341,6 +341,10 @@ every accepted record and the exact truncation boundary:
   steady state) to tune hold/wait windows for both `F_FULLFSYNC` (`groupCommitBurstHold = 500 µs`,
   `groupCommitBurstWait = 450 µs`) and fast `fsync`/`fdatasync`
   (`25 µs` hold, `15 µs` wait, `3 µs` quiet gap).
+- The journal group owns one condition variable. Waiters recheck their
+  tickets under the group lock after a sync, recycle or failure. A ticket
+  captured by a sync waits for that sync's outcome even if a later deposit
+  fails. Close drains the registered writers before releasing the journal.
 - `Sync(powerSafe)` uses `dataSync` (`F_FULLFSYNC`-class) when `powerSafe` is
   true and ordinary `fdatasync` otherwise.
 - `GrowCapacity` reserves space (`pageio.PreallocateExact` on Linux), zeros
@@ -375,6 +379,12 @@ per-table `VRED` kind-4 entries. Like `VJOURNAL`, it uses two alternating
 region (`txnMarkerDefaultCapacityBytes = 1 MiB`,
 `TxnMarkerMaxCapacityBytes = 16 MiB`), 16 KiB optional write coalescing
 (`txnMarkerWriteBufSize`), and parent-directory fsync fencing on creation.
+
+The journal and transaction marker share capacity errors with
+`vibekit/txnmarker`. If the host cannot prove physical allocation for a
+strictly sealed file, callers can use `errors.Is` to detect both
+`ErrSealedCapacityMismatch` and `ErrStrictAllocationUnsupported` in the
+same error. No additional error wrapper is needed at the storage boundary.
 
 ### Header sector (`512` bytes, little-endian)
 

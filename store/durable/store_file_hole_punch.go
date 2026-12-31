@@ -113,6 +113,11 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 		}
 	}()
 
+	if c.appendPendingPunch == nil {
+		c.appendPendingPunch = func(dst []holepunch.Extent, current, fallback uint64, cursor holepunch.Cursor, limit int) ([]holepunch.Extent, holepunch.Cursor, bool) {
+			return c.reclaimer.AppendPunchableAfter(dst, current, fallback, cursor, limit)
+		}
+	}
 	var batch holepunch.Batch
 	c.holePunchScheduler.Discover(&batch, holepunch.BatchInput{
 		File:               c.file,
@@ -123,7 +128,7 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 		FallbackGeneration: fallback,
 		Reusable:           c.reusable,
 		Absorbed:           c.retirementAbsorbed,
-		AppendPending:      c.reclaimer.AppendPunchableAfter,
+		AppendPending:      c.appendPendingPunch,
 	})
 	defer func() {
 		clear(batch.Ranges)
