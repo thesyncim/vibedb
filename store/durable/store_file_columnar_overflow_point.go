@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -19,6 +20,18 @@ const (
 	columnarOverflowMaxPageBytes  = int(storeio.MaxPhysicalPageSize)
 )
 
+// overflowStripe copies the leaf's framing before its page lease is released.
+// The prefix length follows from the leaf, not from unverified overflow bytes.
+type overflowStripe struct {
+	head       storeio.PageRef
+	total      uint32
+	rows, cols int
+}
+
+func stripeRef(view *storeio.ColumnarPrimaryLeafView) overflowStripe {
+	return overflowStripe{head: view.StripeOverflowHead(), total: view.StripeTotalBytes(), rows: view.Len(), cols: view.NumCols()}
+}
+
 type overflowPageSpan struct {
 	ref        storeio.PageRef
 	offset     uint64
@@ -26,17 +39,64 @@ type overflowPageSpan struct {
 	compressed bool
 }
 
-// columnarOverflowDirEntry is an immutable, lock-free descriptor for one
-// overflow page chain. It never retains raw page pointers across calls.
+// columnarOverflowDirEntry holds the immutable page spans for one overflow
+// chain. Readers never retain page pointers. Only directory admission locks,
+// and only until the checked prefix has been published.
 type columnarOverflowDirEntry struct {
 	storeID        [16]byte
-	generation     uint64
 	head           storeio.PageRef
 	total          uint32
 	spans          []overflowPageSpan
 	stripeCols     atomic.Pointer[columnbatch.StripeDirectory]
+	stripe         *stripeDirectoryStorage
 	cachedKeyBlock atomic.Pointer[wideCachedKeyBlock]
 	decodedCols    atomic.Pointer[wideDecodedCols]
+}
+
+// Keep the checked directory and its backing bytes in the same allocation
+// as the stripe chain. Key chains only need the page spans.
+type stripeDirectoryStorage struct {
+	mu     sync.Mutex
+	dir    columnbatch.StripeDirectory
+	prefix []byte
+}
+
+// Group widths into bounded size classes. The largest class holds the
+// widest legal prefix. The slice exposed to the decoder has the exact length.
+const maxStripePrefix = columnbatch.StripeHeaderSize + columnbatch.MaxBatchCols*columnbatch.StripeEntrySize
+
+type stripeChain[P any] struct {
+	entry   columnarOverflowDirEntry
+	storage stripeDirectoryStorage
+	buf     P
+}
+
+func (s *stripeChain[P]) init(prefix []byte) *columnarOverflowDirEntry {
+	s.storage.prefix = prefix
+	s.entry.stripe = &s.storage
+	return &s.entry
+}
+
+func newOverflowDirEntry(prefixBytes int) *columnarOverflowDirEntry {
+	switch {
+	case prefixBytes == 0:
+		return new(columnarOverflowDirEntry)
+	case prefixBytes <= 256:
+		s := new(stripeChain[[256]byte])
+		return s.init(s.buf[:prefixBytes:prefixBytes])
+	case prefixBytes <= 1024:
+		s := new(stripeChain[[1024]byte])
+		return s.init(s.buf[:prefixBytes:prefixBytes])
+	case prefixBytes <= 4096:
+		s := new(stripeChain[[4096]byte])
+		return s.init(s.buf[:prefixBytes:prefixBytes])
+	case prefixBytes <= 16384:
+		s := new(stripeChain[[16384]byte])
+		return s.init(s.buf[:prefixBytes:prefixBytes])
+	default:
+		s := new(stripeChain[[maxStripePrefix]byte])
+		return s.init(s.buf[:prefixBytes:prefixBytes])
+	}
 }
 
 type overflowChainReader struct {
@@ -75,16 +135,29 @@ func (c *Table) getOrBuildOverflowDir(
 	head storeio.PageRef,
 	expectTotal uint32,
 	state *fileStoreState,
+	width int,
 ) (*columnarOverflowDirEntry, error) {
 	if head == (storeio.PageRef{}) || head.Kind != storeio.PageOverflow || expectTotal == 0 {
 		return nil, ErrOverflowChainCorrupt
 	}
+	var prefixBytes int
+	if width != 0 {
+		if width < 0 || width > columnbatch.MaxBatchCols {
+			return nil, columnbatch.ErrCorruptStream
+		}
+		prefixBytes = columnbatch.StripeHeaderSize + width*columnbatch.StripeEntrySize
+		if prefixBytes > int(expectTotal) || expectTotal > storeio.ColumnarWideMaxStripeBytes {
+			return nil, columnbatch.ErrCorruptStream
+		}
+	}
 	slot := overflowDirSlot(head)
 	if cur := c.overflowDir[slot].Load(); cur != nil &&
 		cur.storeID == c.storeID &&
-		cur.generation == head.Generation &&
 		cur.head == head &&
 		cur.total == expectTotal {
+		if (cur.stripe == nil) != (width == 0) || cur.stripe != nil && len(cur.stripe.prefix) != prefixBytes {
+			return nil, columnbatch.ErrCorruptStream
+		}
 		return cur, nil
 	}
 
@@ -97,6 +170,11 @@ func (c *Table) getOrBuildOverflowDir(
 		have  uint64
 		ref   = head
 	)
+	// A stripe can span many pages. Reserve the minimum page count once
+	// instead of growing the span slice on each power of two.
+	if width != 0 {
+		spans = make([]overflowPageSpan, 0, (int(expectTotal)-1)/columnarOverflowMaxPageBytes+1)
+	}
 	for pages := 0; ref != (storeio.PageRef{}); pages++ {
 		if pages > 0 && uint64(pages) > want {
 			return nil, ErrOverflowChainCorrupt
@@ -136,13 +214,9 @@ func (c *Table) getOrBuildOverflowDir(
 	if have != want || len(spans) == 0 {
 		return nil, ErrOverflowChainCorrupt
 	}
-	entry := &columnarOverflowDirEntry{
-		storeID:    c.storeID,
-		generation: head.Generation,
-		head:       head,
-		total:      expectTotal,
-		spans:      spans,
-	}
+	entry := newOverflowDirEntry(prefixBytes)
+	entry.storeID = c.storeID
+	entry.head, entry.total, entry.spans = head, expectTotal, spans
 	c.overflowDir[slot].Store(entry)
 	return entry, nil
 }
@@ -256,7 +330,7 @@ func (c *Table) findKeyInOverflowKeyChain(
 	if rows <= 0 || len(key) == 0 || len(key) > columnarOverflowMaxKeyBytes {
 		return 0, false, nil
 	}
-	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state)
+	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state, 0)
 	if err != nil {
 		return 0, false, err
 	}
@@ -422,31 +496,28 @@ func (c *Table) overflowDirectory(state *fileStoreState, entry *columnarOverflow
 	if dir := entry.stripeCols.Load(); dir != nil {
 		return dir, nil
 	}
-	if entry.total < columnbatch.StripeHeaderSize || entry.total > storeio.ColumnarWideMaxStripeBytes {
+	storage := entry.stripe
+	if storage == nil {
 		return nil, columnbatch.ErrCorruptStream
 	}
-	var header [columnbatch.StripeHeaderSize]byte
-	if err := r.readAt(c, state, entry, 0, header[:]); err != nil {
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	if dir := entry.stripeCols.Load(); dir != nil {
+		return dir, nil
+	}
+	if err := r.readAt(c, state, entry, 0, storage.prefix); err != nil {
 		return nil, err
 	}
-	size, err := columnbatch.StripeDirectorySize(header[:])
+	dir, err := columnbatch.OpenStripeDirectory(storage.prefix, int(entry.total))
 	if err != nil {
 		return nil, err
 	}
-	if size > int(entry.total) {
+	if columnbatch.StripeHeaderSize+dir.NumCols()*columnbatch.StripeEntrySize != len(storage.prefix) {
 		return nil, columnbatch.ErrCorruptStream
 	}
-	prefix := make([]byte, size)
-	copy(prefix, header[:])
-	if err := r.readAt(c, state, entry, columnbatch.StripeHeaderSize, prefix[columnbatch.StripeHeaderSize:]); err != nil {
-		return nil, err
-	}
-	dir, err := columnbatch.OpenStripeDirectory(prefix, int(entry.total))
-	if err != nil {
-		return nil, err
-	}
-	entry.stripeCols.CompareAndSwap(nil, &dir)
-	return entry.stripeCols.Load(), nil
+	storage.dir = dir
+	entry.stripeCols.Store(&storage.dir)
+	return &storage.dir, nil
 }
 
 // decodeOverflowColumns bounds scratch by the largest selected column.
@@ -464,22 +535,20 @@ func (c *Table) decodeOverflowColumns(state *fileStoreState, entry *columnarOver
 
 func (c *Table) readOverflowRow(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	rows int,
+	stripe overflowStripe,
 	rowIdx int,
 	cols []int,
 	dst *columnbatch.Batch,
 ) (bool, error) {
-	if handled, err := c.copyRowsFromWideCache(state, sHead, sTotal, rows, rowIdx, 1, cols, dst); err != nil || handled {
+	if handled, err := c.copyRowsFromWideCache(state, stripe, rowIdx, 1, cols, dst); err != nil || handled {
 		return err == nil, err
 	}
 	if cols != nil {
-		if handled, err := c.decodeOverflowProjection(state, sHead, sTotal, rows, rowIdx, 1, cols, dst); err != nil || handled {
+		if handled, err := c.decodeOverflowProjection(state, stripe, rowIdx, 1, cols, dst); err != nil || handled {
 			return err == nil, err
 		}
 	}
-	ov, err := c.readColumnarOverflowBuf(sHead, sTotal, state)
+	ov, err := c.readColumnarOverflowBuf(stripe.head, stripe.total, state)
 	if err != nil {
 		return false, err
 	}

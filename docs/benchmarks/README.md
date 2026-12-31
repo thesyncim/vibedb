@@ -548,9 +548,15 @@ determines the following size metrics.
 
 `OverflowProjection` reads one, four or all 64 columns over 4,096 rows.
 Its `file-B` reports the store's logical file end. The `Cold` cases discard
-the cached column directory on each iteration while keeping the page cache
-warm. They measure directory construction and projection together. Neither
-benchmark measures filesystem block allocation.
+the checked directory on every iteration and reread the entire prefix.
+The page cache, overflow page map, scratch and destination remain warm.
+The `All` case decodes every column from the encoded spans on every scan.
+Neither benchmark measures filesystem block allocation.
+
+[Directory admission tests](../../store/durable/store_file_columnar_directory_test.go)
+also open a different, previously unread directory on every allocation
+measurement. They check one, four and all columns. Mapping a new overflow
+chain and growing output buffers are separate setup costs.
 
 ## Native SQL storage and point operations
 

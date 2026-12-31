@@ -575,8 +575,7 @@ func (c *Table) streamWideColumnarRangeLease(
 ) (done bool, err error) {
 	total := view.Len()
 	hasStripeOv := view.HasStripeOverflow()
-	sHead := view.StripeOverflowHead()
-	sTotal := view.StripeTotalBytes()
+	stripe := stripeRef(view)
 	hasKeysOv := view.HasKeysOverflow()
 	kHead := view.KeyOverflowHead()
 	kTotal := view.KeyBlockTotalBytes()
@@ -630,7 +629,7 @@ func (c *Table) streamWideColumnarRangeLease(
 				keyOv  columnarOverflowBuf
 				hasOv  bool
 			)
-			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state); eErr == nil {
+			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state, 0); eErr == nil {
 				if kb, kbErr := c.getOrCacheOverflowKeyBlock(state, entry, total); kbErr != nil {
 					return false, kbErr
 				} else if kb != nil {
@@ -671,7 +670,7 @@ func (c *Table) streamWideColumnarRangeLease(
 		defer func() { keys.Keys = fullKeys }()
 	}
 	if hasStripeOv {
-		return done, c.streamWideOverflowRangeChunks(state, sHead, sTotal, total, startRow, endRow, cols, dst, keys, fullKeys, base, fn)
+		return done, c.streamWideOverflowRangeChunks(state, stripe, startRow, endRow, cols, dst, keys, fullKeys, base, fn)
 	}
 	sc := columnarWidePointScratch.Get()
 	defer columnarWidePointScratch.Put(sc)
@@ -690,9 +689,8 @@ func (c *Table) streamWideColumnarRangeLease(
 
 func (c *Table) streamWideOverflowRangeChunks(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	total, startRow, endRow int,
+	stripe overflowStripe,
+	startRow, endRow int,
 	cols []int,
 	dst *columnbatch.Batch,
 	keys *ColumnarKeys,
@@ -716,12 +714,12 @@ func (c *Table) streamWideOverflowRangeChunks(
 	for off := startRow; off < endRow; {
 		chunkEnd := min(endRow, (off/wideCacheChunkRows+1)*wideCacheChunkRows)
 		chunkRows := chunkEnd - off
-		handled, cErr := c.copyRowsFromWideCache(state, sHead, sTotal, total, off, chunkRows, cols, dst)
+		handled, cErr := c.copyRowsFromWideCache(state, stripe, off, chunkRows, cols, dst)
 		if cErr != nil {
 			return cErr
 		}
 		if !handled && cols != nil && len(cols) > 0 {
-			handled, cErr = c.decodeOverflowProjection(state, sHead, sTotal, total, off, chunkRows, cols, dst)
+			handled, cErr = c.decodeOverflowProjection(state, stripe, off, chunkRows, cols, dst)
 			if cErr != nil {
 				return cErr
 			}
@@ -729,7 +727,7 @@ func (c *Table) streamWideOverflowRangeChunks(
 		if !handled {
 			if !hasFull {
 				var sErr error
-				stripeOv, sErr = c.readColumnarOverflowBuf(sHead, sTotal, state)
+				stripeOv, sErr = c.readColumnarOverflowBuf(stripe.head, stripe.total, state)
 				if sErr != nil {
 					return sErr
 				}
@@ -751,13 +749,12 @@ func (c *Table) streamWideOverflowRangeChunks(
 
 func (c *Table) decodeOverflowProjection(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	rows, rowStart, rowCount int,
+	stripe overflowStripe,
+	rowStart, rowCount int,
 	cols []int,
 	dst *columnbatch.Batch,
 ) (bool, error) {
-	entry, err := c.getOrBuildOverflowDir(sHead, sTotal, state)
+	entry, err := c.getOrBuildOverflowDir(stripe.head, stripe.total, state, stripe.cols)
 	if err != nil {
 		return true, err
 	}
@@ -770,7 +767,7 @@ func (c *Table) decodeOverflowProjection(
 	if err != nil {
 		return true, err
 	}
-	if colIdx.Rows() != rows {
+	if colIdx.Rows() != stripe.rows {
 		return true, columnbatch.ErrCorruptStream
 	}
 	if len(cols) >= colIdx.NumCols() {
@@ -793,7 +790,7 @@ func (c *Table) findRangeInOverflowKeyChain(
 	if rows <= 0 {
 		return 0, 0, false, nil
 	}
-	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state)
+	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state, 0)
 	if err != nil {
 		return 0, 0, false, err
 	}

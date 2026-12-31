@@ -611,8 +611,7 @@ func (c *Table) getColumnarAtState(
 	}
 	if view.HasStripeOverflow() || view.HasKeysOverflow() || view.Len() > columnbatch.MaxBatchRows {
 		hasStripeOv := view.HasStripeOverflow()
-		sHead := view.StripeOverflowHead()
-		sTotal := view.StripeTotalBytes()
+		external := stripeRef(&view)
 		hasKeysOv := view.HasKeysOverflow()
 		kHead := view.KeyOverflowHead()
 		kTotal := view.KeyBlockTotalBytes()
@@ -660,7 +659,7 @@ func (c *Table) getColumnarAtState(
 			return false, nil
 		}
 		if hasStripeOv {
-			return c.readOverflowRow(state, sHead, sTotal, rows, rowIdx, cols, dst)
+			return c.readOverflowRow(state, external, rowIdx, cols, dst)
 		}
 		stripe := inlineStripe
 		if rows <= columnbatch.MaxBatchRows {

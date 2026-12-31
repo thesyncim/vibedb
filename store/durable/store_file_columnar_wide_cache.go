@@ -603,12 +603,12 @@ func (c *Table) populateWideCacheChunk(
 // slots on cache miss when within budget.
 func (c *Table) copyRowsFromWideCache(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	rows, startRow, rowCount int,
+	stripe overflowStripe,
+	startRow, rowCount int,
 	cols []int,
 	dst *columnbatch.Batch,
 ) (handled bool, err error) {
+	rows := stripe.rows
 	if rowCount == 0 || (cols != nil && len(cols) == 0) {
 		dst.Cols = dst.Cols[:0]
 		dst.Rows = rowCount
@@ -618,7 +618,7 @@ func (c *Table) copyRowsFromWideCache(
 	if startRow < 0 || rowCount < 0 || startRow > rows || rowCount > rows-startRow || rowCount > wideCacheChunkRows {
 		return true, columnbatch.ErrBoundsExceeded
 	}
-	entry, err := c.getOrBuildOverflowDir(sHead, sTotal, state)
+	entry, err := c.getOrBuildOverflowDir(stripe.head, stripe.total, state, stripe.cols)
 	if err != nil {
 		return true, err
 	}

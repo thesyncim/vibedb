@@ -293,13 +293,13 @@ func (c *Table) streamWideColumnarLeafChunks(
 ) error {
 	total := view.Len()
 	base, ordinal := view.OrdinalBase()
-	partial := view.HasStripeOverflow() && cols != nil && len(cols) < view.NumCols()
+	numCols := view.NumCols()
 	hasStripeOv := view.HasStripeOverflow()
 	sHead := view.StripeOverflowHead()
 	sTotal := view.StripeTotalBytes()
-	var inlineStripeCopy []byte
+	var stripe []byte
 	if !hasStripeOv {
-		inlineStripeCopy = view.InlineStripe()
+		stripe = view.InlineStripe()
 	}
 	hasKeysOv := view.HasKeysOverflow()
 	kHead := view.KeyOverflowHead()
@@ -316,25 +316,16 @@ func (c *Table) streamWideColumnarLeafChunks(
 	var inlineStripeBuf *[]byte
 	if hasStripeOv || hasKeysOv {
 		if !hasStripeOv {
-			inlineStripeBuf = columnarInlineStripePool.Get(len(inlineStripeCopy))
+			inlineStripeBuf = columnarInlineStripePool.Get(len(stripe))
 			defer columnarInlineStripePool.Put(inlineStripeBuf)
-			inlineStripeCopy = append((*inlineStripeBuf)[:0], inlineStripeCopy...)
-			*inlineStripeBuf = inlineStripeCopy
+			stripe = append((*inlineStripeBuf)[:0], stripe...)
+			*inlineStripeBuf = stripe
 		}
 		lease.Release()
 	} else {
 		defer lease.Release()
 	}
 
-	stripe := inlineStripeCopy
-	if hasStripeOv && !partial {
-		ov, err := c.readColumnarOverflowBuf(sHead, sTotal, state)
-		if err != nil {
-			return err
-		}
-		defer ov.release()
-		stripe = ov.data
-	}
 	if keys != nil && hasKeysOv {
 		ov, err := c.readColumnarOverflowBuf(kHead, kTotal, state)
 		if err != nil {
@@ -350,17 +341,49 @@ func (c *Table) streamWideColumnarLeafChunks(
 	if keys != nil && !ordinal {
 		defer func() { keys.Keys = fullKeys }()
 	}
+	// One chunk needs each column at most once in a full scan. Stream it
+	// through the same bounded span reader as a sparse projection. A full
+	// multi-chunk scan revisits every column, so gather the stripe just once.
+	var entry *columnarOverflowDirEntry
+	var dir *columnbatch.StripeDirectory
+	var r *overflowChainReader
+	if hasStripeOv && total > columnbatch.MaxBatchRows && (cols == nil || len(cols) >= numCols) {
+		buf := columnarOverflowPool.Get(int(sTotal))
+		defer columnarOverflowPool.Put(buf)
+		var err error
+		*buf, err = c.readColumnarOverflowChainInto((*buf)[:0], sHead, sTotal, state)
+		if err != nil {
+			return err
+		}
+		stripe = *buf
+	} else if hasStripeOv {
+		var err error
+		entry, err = c.getOrBuildOverflowDir(sHead, sTotal, state, numCols)
+		if err != nil {
+			return err
+		}
+		r = overflowChainReaderPool.Get()
+		defer overflowChainReaderPool.Put(r)
+		dir, err = c.overflowDirectory(state, entry, r)
+		if err != nil {
+			return err
+		}
+		if dir.Rows() != total || dir.NumCols() != numCols {
+			return columnbatch.ErrCorruptStream
+		}
+	}
+	var sc *columnbatch.CompressedOpScratch
+	if dir == nil {
+		sc = columnarWidePointScratch.Get()
+		defer columnarWidePointScratch.Put(sc)
+	}
 	for start := 0; start < total; start += columnbatch.MaxBatchRows {
 		chunkRows := min(columnbatch.MaxBatchRows, total-start)
 		var err error
-		if partial {
-			var handled bool
-			handled, err = c.decodeOverflowProjection(state, sHead, sTotal, total, start, chunkRows, cols, dst)
-			if !handled {
-				return storeio.ErrCommonPrimaryLeafCorrupt
-			}
+		if dir != nil {
+			err = c.decodeOverflowColumns(state, entry, r, dir, start, chunkRows, cols, dst)
 		} else {
-			err = columnbatch.DecodeWideStripeChunkInto(dst, stripe, start, chunkRows, cols)
+			err = columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, start, chunkRows, cols, sc)
 		}
 		if err != nil {
 			return err

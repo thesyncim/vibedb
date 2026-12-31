@@ -39,8 +39,7 @@ type BatchProbeScratch struct {
 	colLastKey      []byte
 	colKHead        storeio.PageRef
 	colKTotal       uint32
-	colSHead        storeio.PageRef
-	colSTotal       uint32
+	colStripe       overflowStripe
 	colInlineStripe []byte
 	colInlineBuf    *[]byte
 	colKeyOv        columnarOverflowBuf
@@ -78,8 +77,7 @@ func (sc *BatchProbeScratch) releaseLease() {
 		sc.colLastKey = sc.colLastKey[:0]
 		sc.colKHead = storeio.PageRef{}
 		sc.colKTotal = 0
-		sc.colSHead = storeio.PageRef{}
-		sc.colSTotal = 0
+		sc.colStripe = overflowStripe{}
 		sc.route = storeio.ResidentPrimaryRoute{}
 		sc.pinned = false
 		sc.isCol = false
@@ -218,8 +216,7 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 		sc.colLastKey = sc.colLastKey[:0]
 		sc.colKHead = storeio.PageRef{}
 		sc.colKTotal = 0
-		sc.colSHead = storeio.PageRef{}
-		sc.colSTotal = 0
+		sc.colStripe = overflowStripe{}
 		if sc.colHasKeysOv {
 			sc.colKHead = cv.KeyOverflowHead()
 			sc.colKTotal = cv.KeyBlockTotalBytes()
@@ -231,8 +228,7 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 			}
 		}
 		if sc.colHasStripeOv {
-			sc.colSHead = cv.StripeOverflowHead()
-			sc.colSTotal = cv.StripeTotalBytes()
+			sc.colStripe = stripeRef(&cv)
 		}
 		sc.stripe = storeio.CompactPrimaryStripeView{}
 		return true, nil
@@ -486,13 +482,13 @@ func (bs *BatchProbeSession) ProbeColumnarInto(
 		return true, nil
 	}
 	if hasStripeOv {
-		head, total := sc.colSHead, sc.colSTotal
+		external := sc.colStripe
 		// Inline keys borrow the page. Drop the route along with the lease so
 		// the next probe never reuses a detached key view.
 		if sc.hasLease {
 			sc.releaseLease()
 		}
-		return bs.snap.collection.readOverflowRow(bs.snap.state, head, total, rows, rowIdx, cols, dst)
+		return bs.snap.collection.readOverflowRow(bs.snap.state, external, rowIdx, cols, dst)
 	}
 	var stripe []byte
 	if sc.hasLease {
