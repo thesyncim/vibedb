@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -86,6 +87,27 @@ func (c *conn) prepareContextMode(
 func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *readScratch) (*stmt, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
+	}
+	origParamTypes := parameterTypes
+	var poolEpoch *catalogLayoutEpoch
+	poolEligible := reusable == nil && c.db != nil && !c.db.closedAtomic.Load() &&
+		c.memory == nil && c.tempEpoch() == 0 &&
+		(c.db.wasmFuncs == nil || c.db.wasmFuncs.Count() == 0) &&
+		len(origSrc) > 0 && len(origSrc) <= sharedPlanMaxSQLBytes
+	if poolEligible {
+		if curEpoch := c.db.layoutEpoch.Load(); curEpoch != nil && (c.tx == nil || c.pinnedLayoutToken() == curEpoch.identity) {
+			poolEpoch = curEpoch
+			if cached := c.db.ensurePlanCache().checkout(curEpoch, origSrc, partialAggregate, origParamTypes); cached != nil {
+				cached.conn = c
+				cached.closed = false
+				return cached, nil
+			}
+			// Own the source string once on miss so pooled statements never retain
+			// caller-owned wire buffers.
+			origSrc = strings.Clone(origSrc)
+		} else {
+			poolEligible = false
+		}
 	}
 	if s, handled, err := c.preparePortalStmt(origSrc); handled {
 		return s, err
@@ -284,6 +306,13 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		s.views == nil && s.tree != nil && s.tree.Kind == sqlast.KindSelect &&
 		s.tree.Select != nil && len(s.tree.Select.From) == 1 &&
 		s.tree.Select.From[0].Kind == sqlast.RelationTable
+	if poolEligible && poolEpoch != nil {
+		s.poolKeySQL = origSrc
+		s.poolPartialAgg = partialAggregate
+		if len(origParamTypes) > 0 {
+			s.poolParamTypes = slices.Clone(origParamTypes)
+		}
+	}
 	return s, nil
 }
 

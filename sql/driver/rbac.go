@@ -112,42 +112,46 @@ func (d *database) checkRolePrivilege(role, table string, need uint8) error {
 // role. When no role is active (default embedded superuser mode), this is a
 // single empty-string check (0 ns, 0 allocs).
 func (s *stmt) checkRBAC() error {
-	role := s.conn.activeRole
+	return checkRBACRequirements(s.conn, s.rbacChecks, s.rbacSuperuser, s.rbacAction)
+}
+
+func checkRBACRequirements(c *conn, checks []rbacRequirement, superuser bool, action string) error {
+	role := c.activeRole
 	if role == "" {
 		return nil
 	}
-	return s.checkRBACSlow(role)
+	return checkRBACRequirementsSlow(c.db, role, checks, superuser, action)
 }
 
-func (s *stmt) checkRBACSlow(role string) error {
-	snap := s.conn.db.rbac.Load()
+func checkRBACRequirementsSlow(db *database, role string, checks []rbacRequirement, superuser bool, action string) error {
+	snap := db.rbac.Load()
 	if snap == nil {
-		if s.rbacSuperuser {
-			return superuserDeniedError(role, s.rbacAction)
+		if superuser {
+			return superuserDeniedError(role, action)
 		}
-		if len(s.rbacChecks) > 0 {
-			return permissionDeniedError(role, s.rbacChecks[0].table, s.rbacChecks[0].priv)
+		if len(checks) > 0 {
+			return permissionDeniedError(role, checks[0].table, checks[0].priv)
 		}
 		return nil
 	}
 	entry, ok := snap.lookupRole(role)
 	if !ok {
-		if s.rbacSuperuser {
-			return superuserDeniedError(role, s.rbacAction)
+		if superuser {
+			return superuserDeniedError(role, action)
 		}
-		if len(s.rbacChecks) > 0 {
-			return permissionDeniedError(role, s.rbacChecks[0].table, s.rbacChecks[0].priv)
+		if len(checks) > 0 {
+			return permissionDeniedError(role, checks[0].table, checks[0].priv)
 		}
 		return &PermissionDeniedError{Detail: fmt.Sprintf("active role %q no longer exists", role)}
 	}
 	if entry.superuser {
 		return nil
 	}
-	if s.rbacSuperuser {
-		return superuserDeniedError(role, s.rbacAction)
+	if superuser {
+		return superuserDeniedError(role, action)
 	}
-	for i := range s.rbacChecks {
-		req := s.rbacChecks[i]
+	for i := range checks {
+		req := checks[i]
 		if !entry.hasPrivilege(req.table, req.priv) {
 			return permissionDeniedError(role, req.table, req.priv)
 		}

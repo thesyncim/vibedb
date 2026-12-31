@@ -646,6 +646,9 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	if cs := d.colSlabs.Swap(nil); cs != nil {
 		cs.clear()
 	}
+	if pc := d.planCache.Swap(nil); pc != nil {
+		pc.clear()
+	}
 	retryable := false
 	if d.closeCollectionInto(d.getReplicatedApplyTable(), &result, &retryable) {
 		d.setReplicatedApplyTable(nil)

@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/dbjob"
@@ -47,6 +48,7 @@ type stmt struct {
 	pointProjSc    *durable.PointFieldScratch
 	fastPoint      *fastPointPlan
 	directPoint    *directPointPlan
+	sharedPoint    atomic.Pointer[SharedPointPlan]
 	direct         *directRead
 	directColScan  *directColumnarScan
 	fastUpd        *fastIntUpdatePlan
@@ -111,6 +113,11 @@ type stmt struct {
 	analyze                 bool
 	closed                  bool
 	primaryRangePathOwned   bool
+	// pool* retain the database-wide sharedPlanCache key only on cache-eligible
+	// preparations (cleared/unused on transient or read-reuse statements).
+	poolKeySQL     string
+	poolParamTypes []ParamType
+	poolPartialAgg bool
 	directIdleEligible      bool
 }
 

@@ -665,6 +665,7 @@ type database struct {
 	// across concurrent transactions with clean release on COMMIT/ROLLBACK.
 	rowLocks          rowLockTable
 	colSlabs          atomic.Pointer[columnarSlabStore]
+	planCache         atomic.Pointer[sharedPlanCache]
 	extensions        *ext.Manager
 	wasmFuncs         *wasmFuncRegistry
 	hnsw              *hnswRegistry

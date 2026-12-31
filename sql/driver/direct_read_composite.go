@@ -223,6 +223,16 @@ func (dp *directPointPlan) appendCompactPointRowPGv3(
 	oids []int32,
 	formats []int16,
 ) ([]byte, int64, bool) {
+	return appendCompactPointRowPGv3WithBuf(dst, vals, oids, formats, &dp.text)
+}
+
+func appendCompactPointRowPGv3WithBuf(
+	dst []byte,
+	vals []durable.PointFieldValue,
+	oids []int32,
+	formats []int16,
+	textBuf *[]byte,
+) ([]byte, int64, bool) {
 	width := len(oids)
 	if width <= 8 && len(formats) <= 1 {
 		var fmtCode int16
@@ -255,7 +265,7 @@ func (dp *directPointPlan) appendCompactPointRowPGv3(
 				out := buf[:pos]
 				for j := i; j < width; j++ {
 					var ok bool
-					if out, ok = dp.appendCompactValue(out, &vals[j], oids[j], fmtCode); !ok {
+					if out, ok = appendCompactValueWithBuf(out, &vals[j], oids[j], fmtCode, textBuf); !ok {
 						return dst, 0, false
 					}
 				}
@@ -271,7 +281,7 @@ func (dp *directPointPlan) appendCompactPointRowPGv3(
 	out, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
 		var ok bool
-		if out, ok = dp.appendCompactValue(out, &vals[i], oids[i], pgDirectFormatFor(formats, i)); !ok {
+		if out, ok = appendCompactValueWithBuf(out, &vals[i], oids[i], pgDirectFormatFor(formats, i), textBuf); !ok {
 			return dst, 0, false
 		}
 	}
@@ -281,7 +291,7 @@ func (dp *directPointPlan) appendCompactPointRowPGv3(
 	return pgv3enc.FinishDataRow(out, start), 1, true
 }
 
-func (dp *directPointPlan) appendCompactValue(dst []byte, v *durable.PointFieldValue, oid int32, format int16) ([]byte, bool) {
+func appendCompactValueWithBuf(dst []byte, v *durable.PointFieldValue, oid int32, format int16, textBuf *[]byte) ([]byte, bool) {
 	switch v.Kind {
 	case durable.PointFieldMissing, durable.PointFieldNull:
 		return pgv3enc.AppendNull(dst), true
@@ -302,10 +312,10 @@ func (dp *directPointPlan) appendCompactValue(dst []byte, v *durable.PointFieldV
 	case durable.PointFieldRaw:
 		if len(v.Raw) != 0 && v.Raw[0] == '"' {
 			var ok bool
-			if dp.text, ok = unescapeJSONStringBytes(dp.text[:0], v.Raw); !ok || oid == pgDirectOIDJSON {
+			if *textBuf, ok = unescapeJSONStringBytes((*textBuf)[:0], v.Raw); !ok || oid == pgDirectOIDJSON {
 				return dst, false
 			}
-			return appendPGDirectText(dst, dp.text, oid, format)
+			return appendPGDirectText(dst, *textBuf, oid, format)
 		}
 		if oid != pgDirectOIDFloat8 || len(v.Raw) == 0 || v.Raw[0] != '-' && (v.Raw[0] < '0' || v.Raw[0] > '9') {
 			return dst, false
