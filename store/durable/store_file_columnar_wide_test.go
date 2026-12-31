@@ -958,7 +958,8 @@ func BenchmarkEncodeBytesColRanks(b *testing.B) {
 		col = &wb.Cols[3]
 	}
 	var scratch bytesRankScratch
-	ranks, card := scratch.encode(nil, col, wb.Rows)
+	ranks, _ := scratch.encode(nil, col, wb.Rows)
+	var card int
 	b.ReportAllocs()
 	for b.Loop() {
 		ranks, card = scratch.encode(ranks, col, wb.Rows)

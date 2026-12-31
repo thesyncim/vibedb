@@ -391,7 +391,7 @@ contains the name, an optional null bitmap and the encoded data. Validity
 flags 0, 1 and 2 mean bitmap present, all valid and all null. Value 3 is
 invalid. A bitmap occupies `NullWords(rows) * 8` bytes.
 
-The [directory reader](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_directory.go)
+The [directory reader](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_directory.go)
 checks prefix integrity and bounds before accessing column bytes. Projected
 overflow reads verify each requested span independently. Full validation
 checks every span. Compressed operators and scalar decoders use the same
@@ -772,10 +772,10 @@ From `store/durable/OWNERSHIP.md` and `pkg/storeio/page_cache.go`:
 - **`VCLF` leaves and `VCSD` stripes**
   [`columnar_primary_leaf.go`](../../pkg/storeio/columnar_primary_leaf.go) (`ColumnarPrimaryLeafBuilder`, `EncodeBestColumnarPrimaryLeaf`),
   [`store_file_columnar.go`](../../store/durable/store_file_columnar.go) (`ScanColumnarInto`, `ScanColumnarParallel`),
-  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
-  [`stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_directory.go) (`OpenStripeDirectory`, `StripeDirectory.DecodeChunkInto`),
-  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
-  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
+  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
+  [`stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_directory.go) (`OpenStripeDirectory`, `StripeDirectory.DecodeChunkInto`),
+  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
+  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
 - **`VRS1` / `VRT1` fixed-schema storage:**
   [`compact_primary_vrt1.go`](../../pkg/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
   [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`).

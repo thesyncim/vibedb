@@ -91,8 +91,8 @@ func TestPageCacheAdapterRoundTripAndErrorMapping(t *testing.T) {
 	}
 }
 
-func assertPointerFree(t *testing.T, typ reflect.Type) {
-	t.Helper()
+func TestPageCacheReferencePointerFree(t *testing.T) {
+	typ := reflect.TypeFor[PageRef]()
 	var visit func(reflect.Type) bool
 	visit = func(typ reflect.Type) bool {
 		switch typ.Kind() {

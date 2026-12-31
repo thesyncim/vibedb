@@ -767,10 +767,3 @@ func (c *conn) inImplicitTx(ctx context.Context, run func() (sqldriver.Result, e
 	}
 	return res, nil
 }
-
-func (s *stmt) driverHost() DriverHost {
-	if s == nil || s.conn == nil {
-		return nil
-	}
-	return s.conn.db.driverHost()
-}

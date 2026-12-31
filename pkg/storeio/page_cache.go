@@ -395,7 +395,6 @@ func (c *PageCache) validateRef(ref PageRef) (pagecache.Key, error) {
 }
 
 type pageCacheKey struct {
-	offset     uint64
 	logicalID  uint64
 	generation uint64
 	length     uint32

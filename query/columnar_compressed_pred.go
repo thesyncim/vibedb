@@ -556,25 +556,12 @@ func (a *compressedPredArenas) appendSingleI64(v int64) []int64 {
 	return slices.Clip(a.i64In[start:])
 }
 
-// extractCompressedPredicates extracts conjunctive (AND) filter predicates
+// extractCompressedPredicatesInto extracts conjunctive (AND) filter predicates
 // from a compiled query plan into CompressedPredicate descriptors for WSK1/VTT1
 // block skip pruning and Lane 1 zero-decompression stripe operators.
 // hasUnhandled is true whenever any part of where still requires exact row-level
 // evaluation via compiledPredicate.evalColumnar after compressed pre-filtering.
 // alwaysFalse is true when conjunctive bounds are provably contradictory.
-func extractCompressedPredicates(
-	dst []CompressedPredicate,
-	where *compiledPredicate,
-	valuePaths []compiledPath,
-	colNames []string,
-	schema *ColumnarSchema,
-) (preds []CompressedPredicate, hasUnhandled bool, alwaysFalse bool) {
-	preds, _, _, hasUnhandled, alwaysFalse = extractCompressedPredicatesInto(dst, nil, nil, where, valuePaths, colNames, schema)
-	return preds, hasUnhandled, alwaysFalse
-}
-
-// extractCompressedPredicatesInto behaves like extractCompressedPredicates
-// while reusing bytesIn and i64In backing arrays across calls for 0 allocs/op.
 func extractCompressedPredicatesInto(
 	dst []CompressedPredicate,
 	bytesIn [][]byte,
