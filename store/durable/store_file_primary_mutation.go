@@ -544,7 +544,8 @@ func (c *Table) retirePrimaryVolatileRefLocked(
 		return
 	}
 	if !c.anyActiveReaders() {
-		c.cache.MarkUnreachable([]storeio.PageRef{ref})
+		c.primaryUnreachable[0] = ref
+		c.cache.MarkUnreachable(c.primaryUnreachable[:])
 		return
 	}
 	c.primaryVolatileRetired = append(

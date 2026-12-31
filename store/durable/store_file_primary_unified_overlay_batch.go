@@ -9,6 +9,15 @@ import (
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
+const smallOverlayBatch = 4
+
+type primaryUnifiedOverlaySmallBatch struct {
+	buckets [smallOverlayBatch]primaryUnifiedOverlayBatchBucket
+	hashes  [smallOverlayBatch]primaryUnifiedOverlayBatchHash
+	hashMap [32]uint64
+	keyMap  [32]uint64
+}
+
 func (o *primaryUnifiedOverlay) nextPrepareBatchEpoch(batchLen int) uint32 {
 	o.prepareBatchEpoch++
 	needPow2 := func(minCap int) int {
@@ -22,7 +31,7 @@ func (o *primaryUnifiedOverlay) nextPrepareBatchEpoch(batchLen int) uint32 {
 	if wrap {
 		o.prepareBatchEpoch = 1
 	}
-	if len(o.prepareBatchBucketMap) != primaryUnifiedOverlayBucketTable {
+	if batchLen > smallOverlayBatch && o.prepareBatchBucketMap == nil {
 		o.prepareBatchBucketMap = make([]uint64, primaryUnifiedOverlayBucketTable)
 	} else if wrap {
 		clear(o.prepareBatchBucketMap)
@@ -54,8 +63,20 @@ func (o *primaryUnifiedOverlay) batchBucketSlotFast(
 	bmap := o.prepareBatchBucketMap
 	bucket32 := uint32(bucket)
 	for range primaryUnifiedOverlayBucketTable {
-		if packed := bmap[slot]; uint32(packed>>32) == epoch {
-			idx := int(uint32(packed)) - 1
+		// At most four unpublished buckets need no full directory mirror.
+		// Probe the private slot before the published one, even on collisions.
+		idx := -1
+		if bmap == nil {
+			for i := range private {
+				if private[i].slot == slot {
+					idx = i
+					break
+				}
+			}
+		} else if packed := bmap[slot]; uint32(packed>>32) == epoch {
+			idx = int(uint32(packed)) - 1
+		}
+		if idx >= 0 {
 			if private[idx].bucket == bucket32 {
 				return slot, idx, true, true
 			}
@@ -248,10 +269,8 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 	currentDirty := o.dirtyBytes.Load()
 	publishedBuckets := o.bucketCount.Load()
 
-	o.prepareBatchRecords = slices.Grow(o.prepareBatchRecords[:0], len(mutations))[:len(mutations)]
 	o.prepareBatchBuckets = slices.Grow(o.prepareBatchBuckets[:0], len(mutations))[:0]
 	o.prepareBatchHashes = slices.Grow(o.prepareBatchHashes[:0], len(mutations))[:0]
-	o.prepareBatchKeys = slices.Grow(o.prepareBatchKeys[:0], len(mutations))[:0]
 	epoch := o.nextPrepareBatchEpoch(len(mutations))
 	epochTag := uint64(epoch) << 32
 	bucketMap := o.prepareBatchBucketMap
@@ -261,14 +280,12 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 	keyMask := uint64(len(keyMap) - 1)
 
 	prepared := primaryUnifiedOverlayBatchPrepared{
-		records:    o.prepareBatchRecords[:len(mutations)],
 		buckets:    o.prepareBatchBuckets,
 		hashes:     o.prepareBatchHashes,
 		countAfter: count,
 		usedAfter:  used,
 		generation: generation,
 	}
-	keys := o.prepareBatchKeys
 	newBucketCount := uint64(0)
 	for index := range mutations {
 		mutation := &mutations[index]
@@ -297,7 +314,9 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			}
 			bucketIndex = len(prepared.buckets)
 			prepared.buckets = append(prepared.buckets, bucket)
-			bucketMap[bucketSlot] = epochTag | uint64(bucketIndex+1)
+			if bucketMap != nil {
+				bucketMap[bucketSlot] = epochTag | uint64(bucketIndex+1)
+			}
 		}
 		bucket := &prepared.buckets[bucketIndex]
 		bucket.leafPayload = max(bucket.leafPayload, mutation.leafPayload)
@@ -316,7 +335,7 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			if uint32(packed>>32) != epoch {
 				break
 			}
-			candidate := &keys[int(uint32(packed))-1]
+			candidate := &mutations[int(uint32(packed))-1]
 			if candidate.hash == mutation.hash && bytes.Equal(candidate.key, mutation.key) {
 				return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
 			}
@@ -394,9 +413,6 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		}
 		copy(o.arena[keyOffset:valueOffset], mutation.key)
 		copy(o.arena[valueOffset:valueEnd], mutation.value)
-		prepared.records[index] = primaryUnifiedOverlayBatchRecord{
-			headSlot: headSlot, bucketSlot: bucket.slot,
-		}
 		prepared.countAfter++
 		prepared.usedAfter = valueEnd
 		wDelta := int64(len(mutation.key)) + int64(len(mutation.value))
@@ -411,11 +427,8 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 				slot: headSlot, head: recordIndex + 1,
 			})
 		}
-		keyMap[kSlot] = epochTag | uint64(len(keys)+1)
-		keys = append(keys, primaryUnifiedOverlayBatchKey{
-			bucket: mutation.bucket, hash: mutation.hash,
-			key: mutation.key, wide: mutation.reservationWide,
-		})
+		// Keep only an index. No borrowed key survives preparation.
+		keyMap[kSlot] = epochTag | uint64(index+1)
 	}
 	dirtyAfter, err := o.finalizeBatchDirty(prepared.buckets, currentDirty)
 	if err != nil {
@@ -446,7 +459,7 @@ func (o *primaryUnifiedOverlay) publishBatch(
 	prepared *primaryUnifiedOverlayBatchPrepared,
 ) {
 	if o == nil || prepared == nil || !prepared.live ||
-		len(prepared.records) == 0 {
+		len(prepared.buckets) == 0 {
 		return
 	}
 	folded := o.folded.Load()

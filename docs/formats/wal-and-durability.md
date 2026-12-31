@@ -341,6 +341,10 @@ every accepted record and the exact truncation boundary:
   steady state) to tune hold/wait windows for both `F_FULLFSYNC` (`groupCommitBurstHold = 500 µs`,
   `groupCommitBurstWait = 450 µs`) and fast `fsync`/`fdatasync`
   (`25 µs` hold, `15 µs` wait, `3 µs` quiet gap).
+- The journal group owns one condition variable. Waiters recheck their
+  tickets under the group lock after a sync, recycle or failure. A ticket
+  captured by a sync waits for that sync's outcome even if a later deposit
+  fails. Close drains the registered writers before releasing the journal.
 - `Sync(powerSafe)` uses `dataSync` (`F_FULLFSYNC`-class) when `powerSafe` is
   true and ordinary `fdatasync` otherwise.
 - `GrowCapacity` reserves space (`pageio.PreallocateExact` on Linux), zeros

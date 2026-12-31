@@ -54,12 +54,21 @@ func (c *rawPGClient) Close() error {
 
 func (c *rawPGClient) readMsg(tb testing.TB) (byte, []byte) {
 	tb.Helper()
+	tag, body, err := c.readFrame()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return tag, body
+}
+
+// readFrame borrows the body until the next read on this connection.
+func (c *rawPGClient) readFrame() (byte, []byte, error) {
 	if _, err := io.ReadFull(c.br, c.hdr[:]); err != nil {
-		tb.Fatalf("read hdr: %v", err)
+		return 0, nil, err
 	}
 	n := int(binary.BigEndian.Uint32(c.hdr[1:5])) - 4
-	if n < 0 {
-		tb.Fatalf("bad msg len %d", n)
+	if n < 0 || n > 64<<20 {
+		return 0, nil, fmt.Errorf("bad msg len %d", n)
 	}
 	if cap(c.buf) < n {
 		c.buf = make([]byte, n)
@@ -68,10 +77,10 @@ func (c *rawPGClient) readMsg(tb testing.TB) (byte, []byte) {
 	}
 	if n > 0 {
 		if _, err := io.ReadFull(c.br, c.buf); err != nil {
-			tb.Fatalf("read body: %v", err)
+			return 0, nil, err
 		}
 	}
-	return c.hdr[0], c.buf
+	return c.hdr[0], c.buf[:n:n], nil
 }
 
 func (c *rawPGClient) readUntilReady(tb testing.TB) int {
@@ -207,9 +216,13 @@ func setupSub15usServer(tb testing.TB, opts Options) (string, func()) {
 		_ = srv.Serve(ln)
 	}()
 	stop := func() {
-		_ = srv.Close()
+		if err := srv.Close(); err != nil {
+			tb.Errorf("server close: %v", err)
+		}
 		<-done
-		_ = db.Close()
+		if err := db.Close(); err != nil {
+			tb.Errorf("database close: %v", err)
+		}
 	}
 	_ = sql.ErrNoRows
 	return ln.Addr().String(), stop

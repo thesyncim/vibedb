@@ -268,7 +268,11 @@ func (o *primaryUnifiedOverlay) appendBucketChanges(
 	dst []storeio.CompactPrimaryChange, bucket storeio.BucketID, generation uint64,
 ) ([]storeio.CompactPrimaryChange, error) {
 	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint32
-	indexes, err := o.appendLatestBucketRecords(indexStack[:0], bucket, generation)
+	indexes, wide := o.borrowFoldIndexes(indexStack[:0], bucket)
+	if wide != nil {
+		defer wideFoldIndexes.Put(wide)
+	}
+	indexes, err := o.appendLatestBucketRecords(indexes, bucket, generation)
 	if err != nil {
 		return dst, err
 	}

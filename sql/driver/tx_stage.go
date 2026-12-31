@@ -826,7 +826,7 @@ func (st *txStageTable) firstPass() uint64 {
 func (d *database) applyStageLocked(s *txStage) error {
 	var chunk stagedChunk
 	var sinceFence uint64
-	encoder := typedRowEncoders.Get()
+	encoder := acquireTypedRowEncoder()
 	defer encoder.release()
 	for ti := s.mark.table; ti < uint64(len(s.tables)); ti++ {
 		st := &s.tables[ti]

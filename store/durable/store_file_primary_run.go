@@ -192,7 +192,11 @@ func (o *primaryUnifiedOverlay) mergeBucketRows(
 	dst, base []storeio.CommonPrimaryLeafRecord, bucket storeio.BucketID, generation uint64,
 ) ([]storeio.CommonPrimaryLeafRecord, error) {
 	var stack [storeio.CommonPrimaryLeafWideSlots]uint32
-	waiting, err := o.appendLatestBucketRecords(stack[:0], bucket, generation)
+	indexes, wide := o.borrowFoldIndexes(stack[:0], bucket)
+	if wide != nil {
+		defer wideFoldIndexes.Put(wide)
+	}
+	waiting, err := o.appendLatestBucketRecords(indexes, bucket, generation)
 	if err != nil {
 		return dst, err
 	}

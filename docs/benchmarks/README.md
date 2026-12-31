@@ -7,12 +7,58 @@ dataset, CPU count, and durability settings constant when comparing two builds.
 
 | Measurement goal | Section |
 | --- | --- |
+| Sustained prepared reads and writes over TCP | [Mixed PostgreSQL workload](#mixed-postgresql-workload) |
 | Overhead of compiling a query on every call | [Embedded SQL](#embedded-sql-allocations) |
 | Time to first row, full scans, and procedure results | [Scans and results](#distributed-scans-and-procedure-results) |
 | Memory pressure across concurrent readers | [Group spills](#overlapping-readers-and-multi-pass-spills) or [TCP contention](#cursor-reuse-under-contention) |
 | File size, memory use, and commit cost relative to SQLite | [Storage](#native-sql-storage-and-point-operations) |
 | Traversals over shards larger than RAM | [Graph workloads](#sql-graph-distance-and-typed-inserts) |
 | Replication, scaling, and failure recovery | [Cluster comparisons](#comparison-methods) and [fault tests](#harnesses) |
+
+## Mixed PostgreSQL workload
+
+[BenchmarkMixedPGWireTCP](../../pgwire/mixed_tcp_test.go) opens a temporary
+file database with the default SQL durability settings. One or four loopback
+TCP clients each prepare an UPDATE and a point SELECT and warm up with
+500 statements. Each client owns a disjoint range of the 1,000 seeded rows.
+A cycle updates a changing key, reads it back and reads three other keys.
+Each timed operation includes one binary-parameter Bind/Execute/Sync round
+trip and checks the result, command tag and idle transaction status.
+
+```sh
+go test ./pgwire -run '^$' -bench '^BenchmarkMixedPGWireTCP$' -cpu=4 -benchmem -benchtime=30s -count=3
+```
+
+Compare equal statement counts with `-benchtime=1500000x`. The process totals
+`heap-allocs`, `heap-B` and `gc-cycles` cover the timed interval across clients,
+server, database, dependencies and Go runtime. Divide the totals by the
+iteration count before comparing runs of different lengths. Integer
+`allocs/op` and `B/op` can round down to zero. These counters exclude mapped
+storage and native allocations. The separate `tracked-allocs`, `tracked-frees`
+and `tracked-live-B-delta` metrics cover VibeMem's tagged resources. The
+fixture drains idle storage arenas and spill mappings and checks store, I/O arena, spill and
+scratch lease counters against the pre-open snapshot after shutdown.
+
+Capture every sampled Go heap allocation in a separate run. The profile test
+forces garbage collection at the boundaries of a 10,000-statement interval.
+The difference includes profile capture, worker startup and any lease
+reacquisition after the pause. Inspect both object counts and bytes.
+
+```sh
+dir=$(mktemp -d)
+go test -c -o "$dir/pgwire.test" ./pgwire
+VIBEDB_PGWIRE_PROFILE="$dir/mixed" "$dir/pgwire.test" -test.run '^TestMixedPGWireProfile$' -test.cpu=4 -test.memprofilerate=1
+for n in 1 4; do
+  base="$dir/mixed.Clients$n"
+  for metric in alloc_objects alloc_space; do
+    go tool pprof -top "-$metric" -base "$base.start" "$dir/pgwire.test" "$base.end"
+  done
+done
+```
+
+For checkpoint costs, profile a longer fixed-count benchmark with
+`-test.memprofilerate=1 -test.memprofile=FILE` and compare against a shorter
+run of the same client count. Independent runs include scheduling noise.
 
 ## Embedded SQL allocations
 

@@ -69,16 +69,13 @@ type journalCommitGroup struct {
 	// allocation, so the natural sync-in-flight window is the only window.
 	linger time.Duration
 
-	// deposited, mu, and active/next channels share the leader/deposit write line.
-	mu sync.Mutex
-	// activeDone is closed when the currently lingering or in-flight fence
-	// resolves (success, recycle, or failure). Waiters with target <=
-	// syncingThrough (or arriving while lingering) block on activeDone.
-	activeDone chan struct{}
-	// nextDone collects waiters whose target > syncingThrough so they are
-	// separated from the in-flight wave. Both channels are allocated lazily
-	// only when a waiter actually parks (zero allocations when uncontended).
-	nextDone chan struct{}
+	// Every fence completion, failure and recycle changes the predicate for
+	// both captured tickets and later deposits. The group owns one condition
+	// for its lifetime. Each waiter registers and rechecks under mu, so no
+	// signal or reference to a waiter survives the operation.
+	mu      sync.Mutex
+	changed sync.Cond
+	parked  int
 	// deposited counts redo records appended in append order; a caller's value
 	// after its own append (its target) is what it waits to see durable. It is an
 	// abstract monotonic ticket DECOUPLED from the journal's internal sequence,
@@ -117,12 +114,11 @@ type journalCommitGroup struct {
 	// overrides a stronger per-ticket result.
 	failed error
 
-	// Isolate the wait-free waiter fast-path atomics onto their own cache line
-	// so writer depositBump writes never invalidate 64 awaiting readers.
+	// Keep the fast path for already durable tickets on a separate cache
+	// line from writer deposits.
 	_            [64]byte
 	syncedAtomic atomic.Uint64
-	failedAtomic atomic.Bool
-	_            [64 - unsafe.Sizeof(atomic.Uint64{}) - unsafe.Sizeof(atomic.Bool{})]byte
+	_            [64 - unsafe.Sizeof(atomic.Uint64{})]byte
 }
 
 type journalSyncState uint8
@@ -141,15 +137,13 @@ func (c *Table) initJournalGroupLocked() {
 	g.journal = c.journal
 	g.powerSafe = c.journalPowerSafe
 	g.linger = c.options.CommitCoalesce
-	g.activeDone = nil
-	g.nextDone = nil
+	g.changed.L = &g.mu
 	g.deposited = 0
 	g.depositedBytes = 0
 	g.depositedMutations = 0
 	g.depositedCut = 0
 	g.synced = 0
 	g.syncedAtomic.Store(0)
-	g.failedAtomic.Store(false)
 	g.syncedBytes = 0
 	g.syncedMutations = 0
 	g.syncState = journalSyncIdle
@@ -172,23 +166,10 @@ func (g *journalCommitGroup) depositBump(bytes, mutations uint64) uint64 {
 	return t
 }
 
-func (g *journalCommitGroup) unlockAndCloseWaitersLocked() {
-	active, next := g.activeDone, g.nextDone
-	g.activeDone, g.nextDone = nil, nil
-	g.mu.Unlock()
-	if active != nil {
-		close(active)
+func (g *journalCommitGroup) notifyLocked() {
+	if g.parked != 0 {
+		g.changed.Broadcast()
 	}
-	if next != nil {
-		close(next)
-	}
-}
-
-func ensureDoneChan(slot *chan struct{}) chan struct{} {
-	if *slot == nil {
-		*slot = make(chan struct{})
-	}
-	return *slot
 }
 
 // recycleAdvance marks every record deposited so far durable, because a
@@ -205,7 +186,8 @@ func (g *journalCommitGroup) recycleAdvance(c *Table) {
 		g.syncedBytes = g.depositedBytes
 		g.syncedMutations = g.depositedMutations
 	}
-	g.unlockAndCloseWaitersLocked()
+	g.notifyLocked()
+	g.mu.Unlock()
 }
 
 // fail records the shared fence's terminal fallback. It is called under
@@ -216,19 +198,19 @@ func (g *journalCommitGroup) fail(err error) {
 	g.mu.Lock()
 	if g.failed == nil {
 		g.failed = err
-		g.failedAtomic.Store(true)
 	}
-	g.unlockAndCloseWaitersLocked()
+	g.notifyLocked()
+	g.mu.Unlock()
 }
 
-// journalGroupAwait blocks until a journal sync (or a checkpoint recycle) has
-// made the caller's deposited record durable, driving the sync itself as the
-// group leader if no other caller is. It is called with NO table lock held
-// (the writer was released after the deposit). A sync failure poisons the
-// table die-don't-retry and returns the sticky error to every waiter the
-// failed sync would have covered. Because each waiter already appended a
-// complete record, that error is classified as an unknown commit outcome while
-// preserving the device cause.
+// journalGroupAwait returns a ticket's durable outcome. A waiter can lead
+// one Sync when no leader is active. Publishers normally release the writer
+// before waiting. A writer settling held acknowledgements may still hold it,
+// so a leader must never need the writer to finish. A failed Sync reports
+// unknown commit outcome with the device cause for its captured tickets.
+//
+// Once deposited, the ticket has to resolve even if the request was canceled.
+// Close drains durability registrations before tearing down the journal.
 func (c *Table) journalGroupAwait(target uint64) error {
 	g := &c.journalGroup
 	if g.syncedAtomic.Load() >= target {
@@ -248,40 +230,19 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			g.mu.Unlock()
 			return err
 		}
-		if g.failed != nil {
-			// During coalescing the eventual capture still includes every current
-			// deposit. During Sync, only tickets at or below syncingThrough are
-			// covered. Do not let the fallback race ahead of that fence result.
-			if g.syncState == journalSyncLingering ||
-				(g.syncState == journalSyncInFlight && target <= g.syncingThrough) {
-				ch := ensureDoneChan(&g.activeDone)
-				g.mu.Unlock()
-				<-ch
-				if g.syncedAtomic.Load() >= target && !g.failedAtomic.Load() {
-					return nil
-				}
-				g.mu.Lock()
-				continue
-			}
+		// During coalescing every current deposit will be captured. Once
+		// Sync starts, only its captured tickets must await its exact result.
+		capturedByLeader := g.syncState == journalSyncLingering ||
+			(g.syncState == journalSyncInFlight && target <= g.syncingThrough)
+		if g.failed != nil && !capturedByLeader {
 			err := g.failed
 			g.mu.Unlock()
 			return err
 		}
 		if g.syncState != journalSyncIdle {
-			var ch chan struct{}
-			if g.syncState == journalSyncLingering || target <= g.syncingThrough {
-				ch = ensureDoneChan(&g.activeDone)
-			} else {
-				ch = ensureDoneChan(&g.nextDone)
-			}
-			g.mu.Unlock()
-			<-ch
-			// Wait-free return: when the closed fence covered target with no
-			// failure, all 64 woken waiters return without re-acquiring g.mu.
-			if g.syncedAtomic.Load() >= target && !g.failedAtomic.Load() {
-				return nil
-			}
-			g.mu.Lock()
+			g.parked++
+			g.changed.Wait()
+			g.parked--
 			continue
 		}
 
@@ -299,8 +260,7 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			if g.deposited <= g.synced || g.failed != nil {
 				g.syncState = journalSyncIdle
 				g.syncingThrough = 0
-				g.unlockAndCloseWaitersLocked()
-				g.mu.Lock()
+				g.notifyLocked()
 				continue
 			}
 		}
@@ -328,17 +288,14 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			if g.failed == nil {
 				g.failed = sticky
 			}
-			g.failedAtomic.Store(true)
 			if captured > g.failedSyncThrough {
 				g.failedSyncThrough = captured
 				g.failedSync = fence
 			}
 			g.syncState = journalSyncIdle
 			g.syncingThrough = 0
-			g.unlockAndCloseWaitersLocked()
-			// Loop under the mutex: a concurrent recycle may already have made
-			// target durable, in which case successful coverage correctly wins.
-			g.mu.Lock()
+			g.notifyLocked()
+			// A concurrent recycle may already have made the ticket durable.
 			continue
 		}
 		c.journalSyncs.Add(1)
@@ -363,11 +320,10 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			g.syncedBytes = capturedBytes
 			g.syncedMutations = capturedMutations
 		}
-		done := g.synced >= target
-		g.unlockAndCloseWaitersLocked()
-		if done {
+		g.notifyLocked()
+		if g.synced >= target {
+			g.mu.Unlock()
 			return nil
 		}
-		g.mu.Lock()
 	}
 }

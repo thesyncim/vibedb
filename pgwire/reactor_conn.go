@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibejson/x/byteview"
-	"github.com/thesyncim/vibemem/memlife"
 	"golang.org/x/sys/unix"
 )
 
@@ -150,13 +150,16 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 	// worker never touch the same fd concurrently.
 	sh.detachConn(rc)
 	rc.bufferUnread(data[pos:])
-	go sh.runWorker(rc, nil, false)
+	rc.startWorker()
 	return false
 }
 
 const (
 	reactorStickyProbeCap = 4 << 10
 	reactorStickyRecheck  = 32
+	// Allow a short read burst between writes. A sustained read-only
+	// connection returns to the shard even if it never goes idle.
+	reactorStickyReadLimit = 16
 
 	// A worker keeps an idle connection for at least reactorStickyWait. The
 	// deadline moves reactorStickySlack at a time, not for every request.
@@ -164,33 +167,86 @@ const (
 	reactorStickySlack = 15 * time.Millisecond
 )
 
-var reactorStickyBufPool = memlife.NewPool[[reactorStickyProbeCap]byte](nil, nil)
+// One worker owns both buffers until it returns to the reactor or exits.
+// Partial frames and pending writes are copied to the connection rings.
+// No session or connection pointer survives the return to the pool.
+type reactorStickyScratch struct {
+	rx, tx [reactorStickyProbeCap]byte
+}
 
-func (rc *reactorConn) tryStickyReadInline(sess *session, data []byte) (toReactor, alive, hit bool) {
-	txPtr := reactorStickyBufPool.Get()
-	defer reactorStickyBufPool.Put(txPtr)
-	out, pos := sess.drainInlineFrames(data, txPtr[:0])
+var reactorStickyPool scratchlease.Pool[reactorStickyScratch]
+
+type stickyAction uint8
+
+const (
+	stickyMiss stickyAction = iota // neither decoder consumed the first frame
+	stickyNext
+	stickyBuffered // the worker must consume the unread tail
+	stickyRearm    // return to the shard for output or continued reads
+	stickyClose
+)
+
+type stickyBurst struct {
+	readFirst bool
+	wrote     bool
+	reads     int
+}
+
+// Try the preceding operation first. Only a miss can pass the bytes to
+// the second decoder. A partial hit already committed its prefix.
+func (b *stickyBurst) step(rc *reactorConn, data, dst []byte) stickyAction {
+	if b.readFirst {
+		if action := b.read(rc, data, dst); action != stickyMiss {
+			return action
+		}
+	}
+	consumed, ok, alive := rc.sess.tryInlineDML(data, rc)
+	if !alive {
+		return stickyClose
+	}
+	if ok {
+		if consumed == len(data) {
+			b.wrote = true
+			b.reads = 0
+			b.readFirst = false
+			return stickyNext
+		}
+		rc.bufferUnread(data[consumed:])
+		return stickyBuffered
+	}
+	if !b.readFirst {
+		return b.read(rc, data, dst)
+	}
+	return stickyMiss
+}
+
+func (b *stickyBurst) read(rc *reactorConn, data, dst []byte) stickyAction {
+	if rc.txRing != nil && !rc.txRing.IsEmpty() {
+		return stickyMiss
+	}
+	out, pos := rc.sess.drainInlineFrames(data, dst[:0])
 	if len(out) == 0 {
-		return false, true, false
+		return stickyMiss
 	}
-	wn, werr := unix.Write(rc.fd, out)
-	if wn < 0 {
-		wn = 0
-	}
-	if werr != nil && werr != unix.EAGAIN && werr != unix.EWOULDBLOCK && werr != unix.EINTR {
-		return false, false, true
+	wn, err := unix.Write(rc.fd, out)
+	if err != nil && err != unix.EAGAIN && err != unix.EWOULDBLOCK && err != unix.EINTR {
+		return stickyClose
 	}
 	if wn < len(out) {
-		rc.bufferPendingWrite(out[wn:])
+		rc.bufferPendingWrite(out[max(0, wn):])
+		rc.bufferUnread(data[pos:])
+		return stickyRearm
 	}
 	if pos < len(data) {
 		rc.bufferUnread(data[pos:])
-		if rc.txRing == nil || rc.txRing.IsEmpty() {
-			return false, true, true
-		}
+		return stickyBuffered
 	}
-	// Inline read hit: return immediately to the persistent reactor.
-	return true, true, true
+	b.reads++
+	if b.reads >= reactorStickyReadLimit || !rc.isCleanIdle(rc.shard) {
+		return stickyRearm
+	}
+	b.readFirst = true
+	return stickyNext
 }
 
 func (s *session) tryInlineDML(data []byte, rc *reactorConn) (consumed int, handled bool, alive bool) {
@@ -201,7 +257,7 @@ func (s *session) tryInlineDML(data []byte, rc *reactorConn) (consumed int, hand
 }
 
 // trySimpleQueryDirect executes a single complete simple-protocol 'Q' frame
-// directly from stickyWaitOrInline's stack buffer, avoiding rxRing writes,
+// directly from the worker's receive buffer, avoiding rxRing writes,
 // rxRing->bufio.Reader copies, and runOneReactorTurn bounces.
 //
 // Returns (stayInline, handled, alive):
@@ -225,7 +281,7 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 	if bytes.IndexByte(body, 0) != end {
 		return false, false, true
 	}
-	// Probe the simple-query cache directly on stack rxBuf before allocating
+	// Probe the simple-query cache directly in the worker buffer before allocating
 	// string(body[:end]). On an exact hit, hit.sql is an owned immutable string
 	// equal to body[:end], preserving pg_stat_activity and stmtStats semantics.
 	var sql string
@@ -258,21 +314,22 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 	return false, true, true
 }
 
-// stickyWaitOrInline keeps write-heavy workers resident across back-to-back
-// requests to avoid addCh + poller.wake() + EV_ADD/EV_DELETE + goroutine spawn
-// ping-pong. Arriving raw fused DML frames execute directly from the stack
-// buffer with zero rxRing/bufio round-trips; read hits return straight to the
-// persistent reactor.
+// stickyWaitOrInline retains the worker and socket waiter across writes
+// and short runs of reads. Only a complete reply with no pending bytes
+// can continue inline. An idle deadline always returns control to the shard.
 //
 // Returns (toReactor, alive):
 //   - (false, false): connection EOF/error/closed; caller must finalize rc.
 //   - (true, true):   return rc to the reactor shard and exit the worker.
 //   - (false, true):  next request is ready on rc; continue on this worker.
 func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probeInline bool) (toReactor, alive, keepProbe bool) {
-	rxPtr := reactorStickyBufPool.Get()
-	defer reactorStickyBufPool.Put(rxPtr)
-	rxBuf := rxPtr[:]
-	didDML := false
+	work := reactorStickyPool.Get()
+	if work == nil {
+		work = new(reactorStickyScratch)
+	}
+	defer reactorStickyPool.Put(work)
+	rxBuf := work.rx[:]
+	burst := stickyBurst{readFirst: probeInline}
 	for {
 		if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
 			return true, true, false
@@ -337,38 +394,17 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 		if sess.idleSessionTimeout > 0 {
 			rc.idleDeadlineNS = time.Now().Add(sess.idleSessionTimeout).UnixNano()
 		}
-		data := rxBuf[:rn]
+		data := rxBuf[:rn:rn]
 		if rn < len(rxBuf) {
-			probedRead := false
-			if probeInline && !didDML && (rc.txRing == nil || rc.txRing.IsEmpty()) {
-				probedRead = true
-				toReactor, alive, hit := rc.tryStickyReadInline(sess, data)
-				if hit {
-					return toReactor, alive, false
-				}
-			}
-			consumed, ok, alive := sess.tryInlineDML(data, rc)
-			if !alive {
-				return false, false, false
-			}
-			if ok {
-				if consumed == len(data) {
-					didDML = true
-					continue
-				}
-				rc.bufferUnread(data[consumed:])
+			switch burst.step(rc, data, work.tx[:]) {
+			case stickyNext:
+				continue
+			case stickyBuffered:
 				return false, true, false
-			}
-			// If DML declined (e.g. a connection switched from writes back to
-			// reads) and we skipped the pre-DML read probe, try the inline
-			// read path now so the connection returns immediately to the
-			// persistent reactor instead of bouncing through rxRing/dispatch
-			// for up to reactorStickyRecheck turns.
-			if !probedRead && (rc.txRing == nil || rc.txRing.IsEmpty()) {
-				toReactor, alive, hit := rc.tryStickyReadInline(sess, data)
-				if hit {
-					return toReactor, alive, false
-				}
+			case stickyRearm:
+				return true, true, false
+			case stickyClose:
+				return false, false, false
 			}
 		}
 		if len(data) >= 6 && data[0] == msgQuery {
@@ -382,20 +418,29 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 				return false, true, false
 			}
 		}
-		keep := !didDML && (data[0] == msgParse || data[0] == msgDescribe || data[0] == msgClose)
+		keep := !burst.wrote && (data[0] == msgParse || data[0] == msgDescribe || data[0] == msgClose)
 		rc.bufferUnread(data)
 		return false, true, keep
 	}
 }
 
-func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool) {
+func (rc *reactorConn) expire() {
 	sess := rc.sess
-	if expired {
-		sess.endErr = sess.die(sess.timeoutError(waitIdleSession))
-		rc.finalize()
-		return
+	sess.endErr = sess.die(sess.timeoutError(waitIdleSession))
+	rc.finalize()
+}
+
+// Only the owning shard can dispatch a disarmed socket. Bind the entry
+// point on its first miss and reuse it across subsequent worker handoffs.
+func (rc *reactorConn) startWorker() {
+	if rc.worker == nil {
+		rc.worker = rc.runWorker
 	}
-	rc.bufferUnread(initial)
+	go rc.worker()
+}
+
+func (rc *reactorConn) runWorker() {
+	sh, sess := rc.shard, rc.sess
 	missStreak := 0
 	for {
 		if rc.closed.Load() || sh.pool.closed.Load() {
@@ -450,6 +495,7 @@ type reactorConn struct {
 	txRing *reactorRing
 	wait   *reactorWaiter
 
+	worker          func()
 	armed           reactorArmState
 	idleDeadlineNS  int64
 	readDeadlineNS  atomic.Int64
@@ -480,6 +526,7 @@ func (rc *reactorConn) finalize() {
 			rc.fdClosed = true
 		}
 		rc.closeMu.Unlock()
+		rc.worker = nil
 		rc.rxRing = nil
 		rc.txRing = nil
 		if rc.sess != nil {

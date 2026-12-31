@@ -160,61 +160,56 @@ func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
 	return appendFusedCommandCompletePair(dst, "SELECT ", fusedSelect1Bytes[:], fusedSelect0Bytes[:], rows)
 }
 
-// resolveFusedSelectStmt parses a raw Bind body, resolves its prepared SELECT
-// statement (reusing cachedStmt when the statement name matches cachedName),
-// and decodes up to 2 non-NULL int64 parameters and result formats with zero
-// heap allocations.
-func (s *session) resolveFusedSelectStmt(
-	body []byte,
-	view *pgBindView,
-	cachedName []byte,
-	cachedStmt *prepared,
-	cachedDW BackendDirectPGv3Int64Writer,
-) (name []byte, stmt *prepared, dw BackendDirectPGv3Int64Writer, params [2]int64, nParams int, resultFormats []int16, ok bool) {
+// fusedSelect resolves the unnamed portal against the prepared statement.
+// A burst may reuse its preceding statement only for an identical name.
+func (s *session) fusedSelect(body []byte, view *pgBindView, cachedName []byte, cached *prepared) ([]byte, *prepared) {
 	if !parseBindZeroCopy(body, view) || view.portalLen != 0 {
-		return nil, nil, nil, params, 0, nil, false
+		return nil, nil
 	}
-	name = view.stmtName(body)
-	if cachedStmt != nil && bytes.Equal(name, cachedName) {
-		stmt, dw = cachedStmt, cachedDW
-	} else {
-		var found bool
-		stmt, found = s.statements.getBytes(name)
-		if !found || stmt == nil || stmt.runtime == nil ||
-			len(stmt.directColOIDs) == 0 || !stmt.runtime.ReturnsRows() ||
-			stmt.runtime.Kind() != sqlast.KindSelect {
-			return nil, nil, nil, params, 0, nil, false
-		}
-		dw, found = stmt.runtime.(BackendDirectPGv3Int64Writer)
-		if !found {
-			return nil, nil, nil, params, 0, nil, false
-		}
+	name := view.stmtName(body)
+	if cached != nil && bytes.Equal(name, cachedName) {
+		return name, cached
+	}
+	stmt, ok := s.statements.getBytes(name)
+	if !ok || stmt == nil || stmt.runtime == nil || len(stmt.directColOIDs) == 0 ||
+		!stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
+		return nil, nil
+	}
+	return name, stmt
+}
+
+func (s *session) resolveFusedSelectStmt(
+	body []byte, view *pgBindView, cachedName []byte, cachedStmt *prepared,
+) (name []byte, stmt *prepared, params [2]int64, nParams int, resultFormats []int16, ok bool) {
+	name, stmt = s.fusedSelect(body, view, cachedName, cachedStmt)
+	if stmt == nil || stmt.directWriter == nil {
+		return nil, nil, params, 0, nil, false
 	}
 	nParams = int(view.paramCount)
 	if nParams != stmt.wireParams || nParams > 2 {
-		return nil, nil, nil, params, 0, nil, false
+		return nil, nil, params, 0, nil, false
 	}
 	if !view.resultFormatsValidFor(len(stmt.cols)) {
-		return nil, nil, nil, params, 0, nil, false
+		return nil, nil, params, 0, nil, false
 	}
 	args := stmt.directArgs()
 	if args > len(params) {
-		return nil, nil, nil, params, 0, nil, false
+		return nil, nil, params, 0, nil, false
 	}
 	var values [2]int64
 	for i := range nParams {
 		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
-			return nil, nil, nil, params, 0, nil, false
+			return nil, nil, params, 0, nil, false
 		}
 		if i < len(stmt.paramTypes) &&
 			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
 			!stmt.paramTypes[i].Unlike() {
-			return nil, nil, nil, params, 0, nil, false
+			return nil, nil, params, 0, nil, false
 		}
 		declaredOID := stmt.parameterOID(i)
 		v, isNull, parsed := view.decodeFusedInt64Strict(body, i, declaredOID)
 		if !parsed || isNull {
-			return nil, nil, nil, params, 0, nil, false
+			return nil, nil, params, 0, nil, false
 		}
 		values[i] = v
 	}
@@ -223,78 +218,51 @@ func (s *session) resolveFusedSelectStmt(
 	}
 	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
 	if !ok || !validResultFormats(resultFormats) {
-		return nil, nil, nil, params, 0, nil, false
+		return nil, nil, params, 0, nil, false
 	}
-	return name, stmt, dw, params, args, resultFormats, true
+	return name, stmt, params, args, resultFormats, true
 }
 
-// tryFusedBindExecuteSyncRaw fuses a raw Bind body + buffered
-// (Describe(P)+)Execute(0)+Sync — and any consecutive eligible frames already
-// sitting in the session read buffer up to pipeReadMaxBatch — straight into one
-// coalesced reply buffer with one cancel window, minimal atomic cancel checks,
-// statement-pointer reuse, and zero heap allocations.
-//
-// Returns handled=false with zero bytes emitted and reader state unchanged on
-// any malformed frame or ineligible first statement.
 func (s *session) resolveFusedParamsSelectStmt(
-	body []byte,
-	view *pgBindView,
-	cachedName []byte,
-	cachedStmt *prepared,
-	cachedDPW BackendDirectPGv3ParamsWriter,
+	body []byte, view *pgBindView, cachedName []byte, cachedStmt *prepared,
 	outParams *[sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam,
-) (name []byte, stmt *prepared, dpw BackendDirectPGv3ParamsWriter, nArgs int, resultFormats []int16, ok bool) {
-	if !parseBindZeroCopy(body, view) || view.portalLen != 0 {
-		return nil, nil, nil, 0, nil, false
-	}
-	name = view.stmtName(body)
-	if cachedStmt != nil && bytes.Equal(name, cachedName) {
-		stmt, dpw = cachedStmt, cachedDPW
-	} else {
-		var found bool
-		stmt, found = s.statements.getBytes(name)
-		if !found || stmt == nil || stmt.runtime == nil ||
-			len(stmt.directColOIDs) == 0 || !stmt.runtime.ReturnsRows() ||
-			stmt.runtime.Kind() != sqlast.KindSelect {
-			return nil, nil, nil, 0, nil, false
-		}
-		dpw, found = stmt.runtime.(BackendDirectPGv3ParamsWriter)
-		if !found {
-			return nil, nil, nil, 0, nil, false
-		}
+) (name []byte, stmt *prepared, nArgs int, resultFormats []int16, ok bool) {
+	name, stmt = s.fusedSelect(body, view, cachedName, cachedStmt)
+	if stmt == nil || stmt.paramsWriter == nil {
+		return nil, nil, 0, nil, false
 	}
 	nParams := int(view.paramCount)
 	if nParams == 0 || nParams != stmt.wireParams || nParams > sqldriver.DirectWireMaxParams {
-		return nil, nil, nil, 0, nil, false
+		return nil, nil, 0, nil, false
 	}
 	if !view.resultFormatsValidFor(len(stmt.cols)) {
-		return nil, nil, nil, 0, nil, false
+		return nil, nil, 0, nil, false
 	}
 	nArgs = stmt.directArgs()
 	if nArgs <= 0 || nArgs > sqldriver.DirectWireMaxParams {
-		return nil, nil, nil, 0, nil, false
+		return nil, nil, 0, nil, false
 	}
 	for i := range nParams {
 		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
-			return nil, nil, nil, 0, nil, false
+			return nil, nil, 0, nil, false
 		}
 	}
 	for i := range nArgs {
 		pIdx := stmt.directParam(i)
 		if pIdx < 0 || pIdx >= nParams {
-			return nil, nil, nil, 0, nil, false
+			return nil, nil, 0, nil, false
 		}
 		sp := view.params[pIdx]
 		declaredOID := stmt.parameterOID(pIdx)
 		fmtCode := view.paramFormat(body, pIdx)
 		if fmtCode != formatText && (fmtCode != formatBinary || declaredOID == 0) {
-			return nil, nil, nil, 0, nil, false
+			return nil, nil, 0, nil, false
 		}
 		var raw []byte
 		if !sp.IsNull {
 			raw = body[sp.Off : sp.Off+sp.Len : sp.Off+sp.Len]
 			if fmtCode == formatText && !isValidPGUTF8(raw) {
-				return nil, nil, nil, 0, nil, false
+				return nil, nil, 0, nil, false
 			}
 		}
 		outParams[i] = sqldriver.DirectWireParam{
@@ -306,9 +274,9 @@ func (s *session) resolveFusedParamsSelectStmt(
 	}
 	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
 	if !ok || !validResultFormats(resultFormats) {
-		return nil, nil, nil, 0, nil, false
+		return nil, nil, 0, nil, false
 	}
-	return name, stmt, dpw, nArgs, resultFormats, true
+	return name, stmt, nArgs, resultFormats, true
 }
 
 func (s *session) execFusedParamsReadBurst(
@@ -317,7 +285,6 @@ func (s *session) execFusedParamsReadBurst(
 	describe bool,
 	name []byte,
 	stmt *prepared,
-	dpw BackendDirectPGv3ParamsWriter,
 	nArgs int,
 	resultFormats []int16,
 ) (bool, error) {
@@ -358,13 +325,13 @@ func (s *session) execFusedParamsReadBurst(
 			if nextTail == 0 {
 				break
 			}
-			nextName, nextStmt, nextDPW, nextArgs, nextFormats, ok := s.resolveFusedParamsSelectStmt(
-				nextBody, &view, name, stmt, dpw, &f.wireParams,
+			nextName, nextStmt, nextArgs, nextFormats, ok := s.resolveFusedParamsSelectStmt(
+				nextBody, &view, name, stmt, &f.wireParams,
 			)
 			if !ok {
 				break
 			}
-			name, stmt, dpw = nextName, nextStmt, nextDPW
+			name, stmt = nextName, nextStmt
 			nArgs, resultFormats, describe = nextArgs, nextFormats, nextDescribe
 			frameUsed = 5 + len(nextBody) + nextTail
 		}
@@ -386,7 +353,7 @@ func (s *session) execFusedParamsReadBurst(
 		if len(desc) != 0 {
 			dst = append(dst, desc...)
 		}
-		written, rows, handled, werr := dpw.WriteDirectPGv3Params(
+		written, rows, handled, werr := stmt.paramsWriter.WriteDirectPGv3Params(
 			s.operationContext(),
 			dst,
 			stmt.directColOIDs,
@@ -492,7 +459,6 @@ func (view *pgBindView) decodeFusedInt64Strict(body []byte, i int, declaredOID i
 func (s *session) appendDirectParamsRows(
 	dst []byte,
 	stmt *prepared,
-	dpw BackendDirectPGv3ParamsWriter,
 	params *[sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam,
 	nArgs int,
 	formats []int16,
@@ -515,7 +481,7 @@ func (s *session) appendDirectParamsRows(
 		}
 		out = append(out, description...)
 	}
-	out, rows, handled, err := dpw.WriteDirectPGv3Params(
+	out, rows, handled, err := stmt.paramsWriter.WriteDirectPGv3Params(
 		s.operationContext(), out, stmt.directColOIDs, formats, params, nArgs, inlineRejectFlush,
 	)
 	_ = s.takeCancel()
@@ -529,6 +495,14 @@ func (s *session) appendDirectParamsRows(
 	return appendReadyForQuery(out, s.transactionStatus()), true
 }
 
+// tryFusedBindExecuteSyncRaw fuses a raw Bind body + buffered
+// (Describe(P)+)Execute(0)+Sync — and any consecutive eligible frames already
+// sitting in the session read buffer up to pipeReadMaxBatch — straight into one
+// coalesced reply buffer with one cancel window, minimal atomic cancel checks,
+// statement-pointer reuse, and zero heap allocations.
+//
+// Returns handled=false with zero bytes emitted and reader state unchanged on
+// any malformed frame or ineligible first statement.
 func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 	if !s.fusedIdle(false, false) {
 		return false, nil
@@ -542,15 +516,18 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 		return false, nil
 	}
 	var view pgBindView
-	name, stmt, dw, params, nParams, resultFormats, ok := s.resolveFusedSelectStmt(body, &view, nil, nil, nil)
+	name, stmt, params, nParams, resultFormats, ok := s.resolveFusedSelectStmt(body, &view, nil, nil)
 	if ok {
-		return s.execFusedReadBurst(tail, tailLen, describe, name, stmt, dw, params, nParams, resultFormats)
+		return s.execFusedReadBurst(tail, tailLen, describe, name, stmt, params, nParams, resultFormats)
 	}
-	name, stmt, dpw, nArgs, resultFormats, ok := s.resolveFusedParamsSelectStmt(body, &view, nil, nil, nil, &s.fusedFlusher.wireParams)
+	// Text and binary params may borrow the receive buffer, including
+	// on a partial decode. Release them before handing the buffer back.
+	defer clear(s.fusedFlusher.wireParams[:])
+	name, stmt, nArgs, resultFormats, ok := s.resolveFusedParamsSelectStmt(body, &view, nil, nil, &s.fusedFlusher.wireParams)
 	if !ok {
 		return false, nil
 	}
-	return s.execFusedParamsReadBurst(tail, tailLen, describe, name, stmt, dpw, nArgs, resultFormats)
+	return s.execFusedParamsReadBurst(tail, tailLen, describe, name, stmt, nArgs, resultFormats)
 }
 
 func inlineRejectFlush(_ []byte) error {
@@ -576,7 +553,7 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		return dst, false
 	}
 	var view pgBindView
-	_, stmt, _, params, nParams, resultFormats, ok := s.resolveFusedSelectStmt(bindBody, &view, nil, nil, nil)
+	_, stmt, params, nParams, resultFormats, ok := s.resolveFusedSelectStmt(bindBody, &view, nil, nil)
 	if ok {
 		out, ok := s.appendDirectRows(append(dst, pipelineBindComplete[:]...), stmt, params, nParams, resultFormats, describe)
 		if !ok {
@@ -586,11 +563,14 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		s.replaceUnnamedPortal()
 		return out, true
 	}
-	_, stmt, dpw, nArgs, resultFormats, ok := s.resolveFusedParamsSelectStmt(bindBody, &view, nil, nil, nil, &s.fusedFlusher.wireParams)
+	// Text and binary params may borrow the receive buffer, including
+	// on a partial decode. Release them before handing the buffer back.
+	defer clear(s.fusedFlusher.wireParams[:])
+	_, stmt, nArgs, resultFormats, ok := s.resolveFusedParamsSelectStmt(bindBody, &view, nil, nil, &s.fusedFlusher.wireParams)
 	if !ok {
 		return dst, false
 	}
-	out, ok := s.appendDirectParamsRows(append(dst, pipelineBindComplete[:]...), stmt, dpw, &s.fusedFlusher.wireParams, nArgs, resultFormats, describe)
+	out, ok := s.appendDirectParamsRows(append(dst, pipelineBindComplete[:]...), stmt, &s.fusedFlusher.wireParams, nArgs, resultFormats, describe)
 	if !ok {
 		return dst, false
 	}
@@ -602,8 +582,7 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 // its rows, with their description if describe is set, CommandComplete and
 // ReadyForQuery to dst.
 func (s *session) appendDirectRows(dst []byte, stmt *prepared, params [2]int64, nParams int, formats []int16, describe bool) ([]byte, bool) {
-	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
-	if !ok || len(stmt.directColOIDs) == 0 {
+	if stmt.directWriter == nil || len(stmt.directColOIDs) == 0 {
 		return dst, false
 	}
 	s.beginCancelable()
@@ -620,7 +599,7 @@ func (s *session) appendDirectRows(dst []byte, stmt *prepared, params [2]int64, 
 		}
 		out = append(out, description...)
 	}
-	out, rows, handled, err := dw.WriteDirectPGv3Int64(
+	out, rows, handled, err := stmt.directWriter.WriteDirectPGv3Int64(
 		s.operationContext(), out, stmt.directColOIDs, formats, params, nParams, inlineRejectFlush,
 	)
 	_ = s.takeCancel()
@@ -744,7 +723,6 @@ func (s *session) execFusedReadBurst(
 	describe bool,
 	name []byte,
 	stmt *prepared,
-	dw BackendDirectPGv3Int64Writer,
 	params [2]int64,
 	nParams int,
 	resultFormats []int16,
@@ -786,13 +764,13 @@ func (s *session) execFusedReadBurst(
 			if nextTail == 0 {
 				break
 			}
-			nextName, nextStmt, nextDW, nextParams, nextNParams, nextFormats, ok := s.resolveFusedSelectStmt(
-				nextBody, &view, name, stmt, dw,
+			nextName, nextStmt, nextParams, nextNParams, nextFormats, ok := s.resolveFusedSelectStmt(
+				nextBody, &view, name, stmt,
 			)
 			if !ok {
 				break
 			}
-			name, stmt, dw = nextName, nextStmt, nextDW
+			name, stmt = nextName, nextStmt
 			params, nParams, resultFormats, describe = nextParams, nextNParams, nextFormats, nextDescribe
 			frameUsed = 5 + len(nextBody) + nextTail
 		}
@@ -816,7 +794,7 @@ func (s *session) execFusedReadBurst(
 		if len(desc) != 0 {
 			dst = append(dst, desc...)
 		}
-		written, rows, handled, werr := dw.WriteDirectPGv3Int64(
+		written, rows, handled, werr := stmt.directWriter.WriteDirectPGv3Int64(
 			s.operationContext(),
 			dst,
 			stmt.directColOIDs,

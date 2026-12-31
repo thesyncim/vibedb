@@ -192,52 +192,36 @@ func mutexLockContext(ctx context.Context, mu *sync.Mutex) error {
 	}
 }
 
-// awaitedLock is a databaseLock, or a view of one.
-type awaitedLock interface {
-	sync.Locker
-	TryLock() bool
-	await(context.Context, func() bool) error
+// Keep the method values on the caller's stack. The three modes differ in
+// whether to take a shared lock and when to settle held writes.
+func lockContext(ctx context.Context, mu *databaseLock) error {
+	return mu.acquire(ctx, mu.Lock, mu.TryLock, mu.Unlock)
 }
 
-// lockContext acquires mu for writing while the acquisition remains
-// cancellable. A context without a Done channel takes the ordinary Lock path,
-// which is the zero-allocation database/sql hot path.
-func lockContext(ctx context.Context, mu awaitedLock) error {
-	if !contextCanCancel(ctx) {
-		mu.Lock()
-		return nil
-	}
-	if err := contextCancellationError(ctx); err != nil {
-		return err
-	}
-	if !mu.TryLock() {
-		if err := mu.await(ctx, mu.TryLock); err != nil {
-			return err
-		}
-	}
-	if err := contextCancellationError(ctx); err != nil {
-		mu.Unlock()
-		return err
-	}
-	return nil
-}
-
-// rlockContext is the read-lock counterpart to lockContext.
 func rlockContext(ctx context.Context, mu *databaseLock) error {
+	return mu.acquire(ctx, mu.RLock, mu.TryRLock, mu.RUnlock)
+}
+
+// lockWriterContext leaves settlement to the statement that knows its target.
+func lockWriterContext(ctx context.Context, mu *databaseLock) error {
+	return mu.acquire(ctx, mu.RWMutex.Lock, mu.RWMutex.TryLock, mu.Unlock)
+}
+
+func (l *databaseLock) acquire(ctx context.Context, lock func(), try func() bool, unlock func()) error {
 	if !contextCanCancel(ctx) {
-		mu.RLock()
+		lock()
 		return nil
 	}
 	if err := contextCancellationError(ctx); err != nil {
 		return err
 	}
-	if !mu.TryRLock() {
-		if err := mu.await(ctx, mu.TryRLock); err != nil {
+	if !try() {
+		if err := l.await(ctx, try); err != nil {
 			return err
 		}
 	}
 	if err := contextCancellationError(ctx); err != nil {
-		mu.RUnlock()
+		unlock()
 		return err
 	}
 	return nil

@@ -574,7 +574,7 @@ func execDirectInsertSingleRLock(
 	tsv *pgfts.TSVector,
 ) (retry bool, err error) {
 	if t.directCombiner.shouldQueue(t) {
-		req := directWriteReqPool.Get()
+		req := acquireDirectWriteReq()
 		req.kind = directWriteInsert
 		req.tableName = tableName
 		req.epoch = epoch
