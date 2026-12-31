@@ -68,14 +68,19 @@ func copyStageSpecsForCopy(format copyFormat, kinds []copyBinaryKind, infos []sq
 		if int(k) >= len(copyStageSpecByKind) {
 			return nil, false
 		}
-		if i < len(infos) && (infos[i].Types&^sqlast.TypeNull) == sqlast.TypeArray && !isCopyJSONSQLType(infos[i].SQLType) {
-			// COPY TEXT/CSV sends PostgreSQL array literals (e.g. {a,b}); route
-			// through raw text slabs so the driver can convert them to canonical JSON.
-			if format == copyFormatBinary {
+		if i < len(infos) {
+			if isCopyExactDecimalType(infos[i]) || (format == copyFormatBinary && isCopyTimeType(infos[i])) {
 				return nil, false
 			}
-			specs[i] = CopyStageColText()
-			continue
+			if (infos[i].Types&^sqlast.TypeNull) == sqlast.TypeArray && !isCopyJSONSQLType(infos[i].SQLType) {
+				// COPY TEXT/CSV sends PostgreSQL array literals (e.g. {a,b}); route
+				// through raw text slabs so the driver can convert them to canonical JSON.
+				if format == copyFormatBinary {
+					return nil, false
+				}
+				specs[i] = CopyStageColText()
+				continue
+			}
 		}
 		specs[i] = copyStageSpecByKind[k]
 	}

@@ -124,8 +124,12 @@ func (s *session) runWrites(stmt *prepared, k int) bool {
 //
 // parse is the Parse message before that Bind, if any, which has been
 // answered from the unnamed statement; the others then need the same one.
+func (s *session) fusedIdleWrite() bool {
+	return s.fusedIdle(true, true) && s.defaultTransactionMode().autocommits()
+}
+
 func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok bool) {
-	if !s.fusedIdle(true, true) {
+	if !s.fusedIdleWrite() {
 		return run, false
 	}
 	tail, describe := fusedSelectTail(rest)
@@ -200,7 +204,7 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 	}
 	for arg := range stmt.directArgs() {
 		p := stmt.directParam(arg)
-		v, null, ok := view.decodeInt64(body, p, stmt.parameterOID(p))
+		v, null, ok := view.decodeFusedInt64Strict(body, p, stmt.parameterOID(p))
 		if null || !ok {
 			return false
 		}
@@ -321,7 +325,7 @@ func (s *session) runShapedWriteInline(text string, end int) (int, bool, bool) {
 // avoiding the rxRing copy, bufio reader/writer round-trips, and
 // runOneReactorTurn bounce.
 func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive bool) {
-	if !s.fusedIdle(true, true) || len(data) < 12 {
+	if !s.fusedIdleWrite() || len(data) < 12 {
 		return 0, false, true
 	}
 	size := int(uint32(data[1])<<24 | uint32(data[2])<<16 | uint32(data[3])<<8 | uint32(data[4]))
@@ -422,7 +426,7 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 }
 
 func (s *session) tryShapedWrite(text string) (bool, error) {
-	if s.simpleCacheLen() == 0 || !s.fusedIdle(true, true) || len(text) == 0 {
+	if s.simpleCacheLen() == 0 || !s.fusedIdleWrite() || len(text) == 0 {
 		return false, nil
 	}
 	lead := text[0] | 0x20
