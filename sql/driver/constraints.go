@@ -414,7 +414,7 @@ func applyColumnDefaultsAndIdentity(
 		return nil, err
 	}
 	extMgr, customFuncs := env.runtime()
-	return applyGeneratedColumnsWithRuntime(doc, meta, maxDocumentBytes, true, extMgr, customFuncs)
+	return applyGeneratedColumnsWithRuntimeAt(doc, meta, maxDocumentBytes, true, extMgr, customFuncs, env.transactionNow())
 }
 
 func applyColumnDefaultsAndIdentityOnly(

@@ -299,7 +299,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			}
 			var newKeyOff, newKeyLen uint32
 			changed := false
-			if p.memory == nil || !p.memory.tables.get(childName).syntheticPK {
+			if !isSyntheticRowID(childTable.meta.PrimaryKey) && (p.memory == nil || !p.memory.tables.get(childName).syntheticPK) {
 				var keyBytes []byte
 				if len(childTable.primaries) <= 1 {
 					var keyBuf [128]byte

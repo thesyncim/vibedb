@@ -277,22 +277,54 @@ func (op *alterTableOp) setType() (bool, error) {
 	// A new typed input function (an integer width, a date/time type)
 	// assigns every visible row again, exactly as an INSERT would.
 	reassign := before.typedAssignmentChangesTo(op.nextMeta)
+	isPK := op.def.Field.Path == op.nextMeta.PrimaryKey || slices.Contains(op.nextMeta.PrimaryKeys, op.def.Field.Path)
 	op.nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
-	var tape []vibejson.IndexEntry
+	var (
+		tape      []vibejson.IndexEntry
+		seenKeys  map[string]struct{}
+		pkDeletes []stagedTxMutation
+		pkPuts    []stagedTxMutation
+	)
+	if isPK {
+		seenKeys = make(map[string]struct{})
+	}
 	if err := op.state.visitVisibleRows(func(key string, doc []byte) error {
+		assigned := doc
 		if reassign {
-			assigned, err := applyGeneratedColumns(append([]byte(nil), doc...), op.nextMeta, op.state.limits.MaxDocumentBytes, false)
+			var err error
+			assigned, err = applyGeneratedColumns(append([]byte(nil), doc...), op.nextMeta, op.state.limits.MaxDocumentBytes, false)
 			if err != nil {
 				return err
 			}
-			if !bytes.Equal(assigned, doc) {
-				op.rowRewrites = append(op.rowRewrites, stagedTxMutation{key: key, document: assigned})
-			}
-			doc = assigned
 		}
-		return validateDocument(schema, doc, op.state.limits.MaxDocumentBytes, &tape)
+		if err := validateDocument(schema, assigned, op.state.limits.MaxDocumentBytes, &tape); err != nil {
+			return err
+		}
+		if isPK {
+			newKey, err := op.nextTable.documentKey(assigned, op.state.limits.MaxKeyBytes)
+			if err != nil {
+				return err
+			}
+			if _, dup := seenKeys[newKey]; dup {
+				return op.tx.conn.duplicateKey(newKey)
+			}
+			seenKeys[newKey] = struct{}{}
+			if newKey != key {
+				pkDeletes = append(pkDeletes, stagedTxMutation{key: key, remove: true})
+				pkPuts = append(pkPuts, stagedTxMutation{key: newKey, document: append([]byte(nil), assigned...)})
+				return nil
+			}
+		}
+		if reassign && !bytes.Equal(assigned, doc) {
+			op.rowRewrites = append(op.rowRewrites, stagedTxMutation{key: key, document: assigned})
+		}
+		return nil
 	}); err != nil {
 		return false, err
+	}
+	if len(pkDeletes) > 0 {
+		op.rowRewrites = append(op.rowRewrites, pkDeletes...)
+		op.rowRewrites = append(op.rowRewrites, pkPuts...)
 	}
 	op.nextTable.schema = schema
 	return true, nil

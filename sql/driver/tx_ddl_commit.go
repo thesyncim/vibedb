@@ -81,8 +81,21 @@ func (t *tx) commitWithDDL() error {
 		return err
 	}
 	for _, state := range t.tables.all {
-		if state != nil && state.bulkStream != nil {
+		if state == nil {
+			continue
+		}
+		if state.copyWide != nil {
+			if err := state.copyWide.flushAllLocked(d); err != nil {
+				return err
+			}
+		}
+		if state.bulkStream != nil {
 			if err := state.materializeBulkStream(t); err != nil {
+				return err
+			}
+		}
+		if state.copySlab != nil {
+			if err := state.materializeCopyBulkSlab(); err != nil {
 				return err
 			}
 		}
@@ -111,6 +124,9 @@ func (t *tx) commitWithDDL() error {
 	if err := cs.checkRetirementCapacityLocked(); err != nil {
 		return err
 	}
+	if err := cs.validateCombinedConstraintsLocked(); err != nil {
+		return err
+	}
 	if err := cs.buildCandidateTablesLocked(); err != nil {
 		cs.discardBuiltLocked()
 		return err
@@ -119,11 +135,12 @@ func (t *tx) commitWithDDL() error {
 		cs.discardBuiltLocked()
 		return err
 	}
-	if err := cs.commitDMLOnlyDirtyLocked(); err != nil {
-		cs.discardBuiltLocked()
-		return err
-	}
 	if err := cs.syncTxnLogLocked(); err != nil {
+		rErr := cs.rollbackTxnLogLocked()
+		cs.discardBuiltLocked()
+		return errors.Join(err, rErr)
+	}
+	if err := cs.commitDMLOnlyDirtyLocked(); err != nil {
 		rErr := cs.rollbackTxnLogLocked()
 		cs.discardBuiltLocked()
 		return errors.Join(err, rErr)
@@ -139,6 +156,7 @@ func (t *tx) commitWithDDL() error {
 		return errors.Join(persistErr, rErr)
 	}
 
+	cs.publishDDLLifecycleHooksLocked()
 	cs.publishSequencesAndSignalsLocked()
 	if persistErr != nil {
 		return persistErr
@@ -322,13 +340,18 @@ func (cs *txDDLCommitState) planManagedDDLTableLocked(name string, state *txTabl
 		if oldTbl == nil {
 			return fmt.Errorf("%w: table %q was dropped concurrently", ErrTransactionConflict, info.originName)
 		}
-		if !info.truncated && state.hasDirtyOverlay() && state.conflicts != nil {
-			if err := cs.tx.checkWriteConflict(info.originName, state); err != nil {
-				return err
+		if !info.truncated && state.conflicts != nil {
+			if state.conflicts.changedSince(state.conflictRevision) {
+				return fmt.Errorf("%w: table %q was modified concurrently", ErrTransactionConflict, info.originName)
 			}
-			if oldTbl.collection != nil {
-				if err := cs.tx.validateWriteSet(oldTbl.collection, info.originName, state); err != nil {
+			if state.hasDirtyOverlay() {
+				if err := cs.tx.checkWriteConflict(info.originName, state); err != nil {
 					return err
+				}
+				if oldTbl.collection != nil {
+					if err := cs.tx.validateWriteSet(oldTbl.collection, info.originName, state); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -466,6 +489,75 @@ func (cs *txDDLCommitState) compilePropertyGraphsLocked() error {
 	})
 	cs.compiledPGs = compiledPGs
 	return pgCompileErr
+}
+
+// validateCombinedConstraintsLocked checks unique indexes, EXCLUDE
+// constraints, and foreign keys across the union of DML-only and DDL-managed
+// tables before any durable writes or catalog cutover occur.
+func (cs *txDDLCommitState) validateCombinedConstraintsLocked() error {
+	if len(cs.dmlOnlyDirty) == 0 && len(cs.ddlPlans) == 0 {
+		return nil
+	}
+	t, d := cs.tx, cs.db
+	combined := make([]commitDirtyTable, 0, len(cs.dmlOnlyDirty)+len(cs.ddlPlans))
+	for i := range cs.dmlOnlyDirty {
+		dt := cs.dmlOnlyDirty[i]
+		if dt.table.collection != nil {
+			if err := dt.table.validateTransactionUniqueCommit(dt.state); err != nil {
+				return err
+			}
+		}
+		if err := d.validateTxExcludeLocked(dt.name, dt.state, nil); err != nil {
+			return err
+		}
+		combined = append(combined, dt)
+	}
+	for i := range cs.ddlPlans {
+		plan := &cs.ddlPlans[i]
+		if plan.state == nil {
+			continue
+		}
+		tbl := plan.oldTable
+		if tbl == nil {
+			tbl = plan.state.incarnation
+		}
+		if tbl != nil && tbl.collection != nil {
+			if err := tbl.validateTransactionUniqueCommit(plan.state); err != nil {
+				return err
+			}
+		}
+		if plan.originName != "" {
+			if err := d.validateTxExcludeLocked(plan.originName, plan.state, nil); err != nil {
+				return err
+			}
+		}
+		if plan.finalName != plan.originName {
+			if err := d.validateTxExcludeLocked(plan.finalName, plan.state, nil); err != nil {
+				return err
+			}
+		}
+		combined = append(combined, commitDirtyTable{name: plan.finalName, state: plan.state, table: tbl})
+	}
+	return t.validateForeignKeysAtCommitLocked(combined)
+}
+
+func (cs *txDDLCommitState) publishDDLLifecycleHooksLocked() {
+	d := cs.db
+	for _, origName := range cs.dropOrigNames {
+		d.hnswOnDropTableLocked(origName)
+		d.sidecarsOnDropTableLocked(origName)
+	}
+	for i := range cs.ddlPlans {
+		plan := &cs.ddlPlans[i]
+		info, hasInfo := cs.ddl.tableInfo(plan.finalName)
+		if hasInfo && info.truncated && plan.originName != "" {
+			d.hnswOnTruncateTableLocked(plan.originName, plan.candidate)
+			d.sidecarsOnTruncateTableLocked(plan.originName, plan.candidate)
+		}
+		if plan.state != nil && plan.state.hasDirtyOverlay() && plan.candidate != nil && plan.candidate.collection != nil {
+			d.runTxTableCommitHooksLocked(plan.finalName, plan.candidate, plan.state)
+		}
+	}
 }
 
 // commitDMLOnlyDirtyLocked commits tables untouched by DDL in this transaction.

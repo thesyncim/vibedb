@@ -191,7 +191,7 @@ type pgCatalogColSnap struct {
 	name             string
 	pointer          string
 	pgType           pgTypeRow
-	typmod           int64 // as pg_attribute.atttypmod; 0 reads as -1
+	typmod           int64 // as pg_attribute.atttypmod (-1 when unset)
 	notNull          bool
 	defaultSQL       string
 	identity         string
@@ -471,6 +471,7 @@ func appendPGCatalogJSONBCol(
 		name:    name,
 		pointer: ptr,
 		pgType:  pgBuiltinTypes[18], // jsonb
+		typmod:  -1,
 		notNull: notNull,
 	})
 	colByPtr.PutString(ptr, attnum)

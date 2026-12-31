@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/thesyncim/vibedb/query"
 )
 
 // GraphRows borrows the two indexed tables for one WithGraphRows callback.
@@ -34,7 +36,11 @@ func (s *Session) WithGraphRows(ctx context.Context, name string, fn func(*Graph
 		return s.fail(errors.New("vibedb: missing graph row visitor"))
 	}
 	if g == nil {
-		g = s.conn.attachSessionGraphsIfNeeded()
+		g = &sessionGraphs{conn: s.conn}
+		if s.conn.exec.Options.Graph == nil {
+			s.conn.exec.Options.Graph = new(query.GraphBinding)
+		}
+		s.conn.exec.Options.Graph.Catalog = g
 	}
 	if s.conn.open || g.active != nil {
 		return ErrCursorOpen

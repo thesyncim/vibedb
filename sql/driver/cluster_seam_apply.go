@@ -663,8 +663,12 @@ func NewDistributedTargetCommit(
 		revision:     revision,
 		rowsAffected: rowsAffected,
 	}
-	n := copy(c.documentBuf[:], doc)
-	c.document = c.documentBuf[:n]
+	if len(doc) <= len(c.documentBuf) {
+		n := copy(c.documentBuf[:], doc)
+		c.document = c.documentBuf[:n]
+	} else {
+		c.document = bytes.Clone(doc)
+	}
 	return c
 }
 
@@ -827,18 +831,24 @@ func QueryPointExecution(
 	if found {
 		if len(candidates) <= 1 {
 			if candidates != nil {
-				limit, err := driverQueryMemory(s.conn.exec.Options)
-				if err != nil {
-					return nil, err
-				}
-				budget := pointMaterializationBudget{limit: limit}
-				if err := budget.addBytes(len(pKey), pRaw); err != nil {
-					return nil, err
+				if len(candidates) == 0 || !bytes.Equal(candidates[0], pKey) {
+					found = false
+				} else {
+					limit, err := driverQueryMemory(s.conn.exec.Options)
+					if err != nil {
+						return nil, err
+					}
+					budget := pointMaterializationBudget{limit: limit}
+					if err := budget.addBytes(len(pKey), pRaw); err != nil {
+						return nil, err
+					}
 				}
 			}
-			s.conn.pointSource.Bind(pRaw)
-			defer s.conn.pointSource.Bind(nil)
-			source = query.FromValidatedRaw(&s.conn.pointSource)
+			if found {
+				s.conn.pointSource.Bind(pRaw)
+				defer s.conn.pointSource.Bind(nil)
+				source = query.FromValidatedRaw(&s.conn.pointSource)
+			}
 		} else {
 			s.conn.pointDocs.Reset()
 			limit, err := driverQueryMemory(s.conn.exec.Options)
@@ -846,13 +856,15 @@ func QueryPointExecution(
 				return nil, err
 			}
 			budget := pointMaterializationBudget{limit: limit}
+			emitted := false
 			for _, key := range candidates {
 				if err := contextCheckpoint(ctx); err != nil {
 					return nil, err
 				}
-				if !bytes.Equal(key, pKey) {
+				if !bytes.Equal(key, pKey) || emitted {
 					continue
 				}
+				emitted = true
 				if err := budget.addBytes(len(key), pRaw); err != nil {
 					return nil, err
 				}

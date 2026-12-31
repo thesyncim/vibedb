@@ -319,7 +319,7 @@ func (e *rangeIndexEntry) extractTuple(doc []byte) (partKey []byte, dr rangeidx.
 	if err != nil {
 		return nil, rangeidx.EmptyRange, false, err
 	}
-	if dr.IsEmpty() {
+	if dr.IsEmpty() && e.meta.Kind == "exclude" {
 		return nil, rangeidx.EmptyRange, false, nil
 	}
 	return partKey, dr, true, nil
@@ -459,9 +459,7 @@ func (e *rangeIndexEntry) deleteKeyLocked(key string) {
 		e.docIDDead = bitsetSet(e.docIDDead, oldID)
 	}
 	if e.meta.Kind == "exclude" {
-		if oldPart := e.getDocPart(oldID); len(oldPart) > 0 {
-			e.partIdx.Delete(oldPart, oldID)
-		}
+		e.partIdx.Delete(e.getDocPart(oldID), oldID)
 		if int(oldID) < len(e.docPartSlot) {
 			e.setDocPart(oldID, nil)
 		}

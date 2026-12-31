@@ -415,6 +415,13 @@ func (c *conn) changeTableLocked(t *writeTurn, held **table) (sqldriver.Result, 
 			return nil, errors.New("vibedb: internal error: partitioned INSERT must execute through transactional routing")
 		}
 		if statement.Kind() == query.DMLInsert && target.meta.Partitioning.isChild() {
+			if statement.Tree().Insert.Source != nil {
+				var source *insertSelectPlan
+				if t.prepared != nil {
+					source = t.prepared.insertSource
+				}
+				return c.execAutocommitChildInsertSelectLocked(ctx, statement, t.args, target, source, t.returning, t.cursor)
+			}
 			if err := c.validateChildPartitionInsertLocked(statement.Tree().Insert, t.args, target); err != nil {
 				return nil, err
 			}

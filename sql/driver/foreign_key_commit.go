@@ -9,6 +9,40 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+func (p *fkMutationPlan) validateAllFinalExcludeConstraints() error {
+	if p.db.rangeIdx == nil {
+		return nil
+	}
+	var seeds []seedDocument
+	var removed []string
+	for i := range p.tables {
+		tp := &p.tables[i]
+		if len(tp.edits) == 0 || !p.db.rangeIdx.hasExcludes(tp.name) {
+			continue
+		}
+		seeds = seeds[:0]
+		removed = removed[:0]
+		for ei := range tp.edits {
+			ed := &tp.edits[ei]
+			key := tp.KeyString(ei)
+			if ed.remove {
+				if ed.existed {
+					removed = append(removed, key)
+				}
+				continue
+			}
+			if ed.existed {
+				removed = append(removed, key)
+			}
+			seeds = append(seeds, seedDocument{key: key, document: ed.newDoc})
+		}
+		if err := p.db.validateExcludeConstraintsLocked(tp.name, seeds, removed, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // commitAutocommitLocked atomically commits all dirty tables in the plan.
 // Must be called with p.db.mu held for writing and p.tx == nil.
 func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
@@ -19,6 +53,9 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		return err
 	}
 	if err := p.validateAllFinalUniqueConstraints(ctx); err != nil {
+		return err
+	}
+	if err := p.validateAllFinalExcludeConstraints(); err != nil {
 		return err
 	}
 	// Close read snapshots before committing writes.

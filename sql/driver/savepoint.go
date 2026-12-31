@@ -136,8 +136,16 @@ func (t *tx) savepoint(name string) error {
 		}
 	}
 	for _, state := range t.tables.all {
-		if state != nil && state.bulkStream != nil {
+		if state == nil {
+			continue
+		}
+		if state.bulkStream != nil {
 			if err := state.materializeBulkStream(t); err != nil {
+				return err
+			}
+		}
+		if state.copySlab != nil {
+			if err := state.materializeCopyBulkSlab(); err != nil {
 				return err
 			}
 		}

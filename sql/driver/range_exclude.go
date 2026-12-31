@@ -140,8 +140,7 @@ func buildExcludeMeta(tableName string, def sqlast.ExcludeConstraintDef, existin
 			}
 			rangeCol = ptr
 		default:
-			// Treat additional scalar operators as partition equality keys unless unsupported.
-			partCols = append(partCols, ptr)
+			return rangeIndexMeta{}, sqlast.NewFeatureNotSupportedError("EXCLUDE", 0, fmt.Sprintf("unsupported EXCLUDE operator %q", el.Operator))
 		}
 	}
 	if len(partCols) == 0 && rangeCol == "" {
