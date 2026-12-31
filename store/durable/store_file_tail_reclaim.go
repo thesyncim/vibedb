@@ -329,7 +329,7 @@ func (c *Table) reclaimTrailingSpaceLocked() {
 	defer func() { c.primaryStructuralActive = prev }()
 
 	maxRounds := 1
-	for round := range maxRounds {
+	for round := 0; round < maxRounds; round++ {
 		if !c.liftPendingTailRetirementsLocked() {
 			return
 		}

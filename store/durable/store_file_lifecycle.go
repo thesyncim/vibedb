@@ -501,6 +501,9 @@ func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 		if m := c.overflowMem.Swap(nil); m != nil {
 			m.drain()
 		}
+		if _, loaded := walRings.LoadAndDelete(c); loaded {
+			walRingCount.Add(-1)
+		}
 		c.closePhase = closePhaseCommitter
 	}
 	if c.closePhase < closePhasePageCache {
