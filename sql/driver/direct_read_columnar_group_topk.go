@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -24,41 +25,74 @@ const (
 type durableTopKKeySpec struct {
 	pos        int
 	typ        columnbatch.ColType
+	kind       typedColumnKind
+	isUUIDLo   bool
+	isJSONBStr bool
+	jsonbKey   string
 	desc       bool
 	nullsFirst bool
 }
 
+type durableTopKOrderSpec struct {
+	ordPhys         int
+	ordTyp          columnbatch.ColType
+	ordKind         typedColumnKind
+	isScalarOrder   bool
+	isTemporalOrder bool
+	isUUIDOrder     bool
+	isJSONBStrOrder bool
+	isJSONBNumOrder bool
+	jsonbKey        string
+}
+
 type durableTopKPlan struct {
-	s             *stmt
-	orderPos      int
-	desc          bool
-	nullsFirst    bool
-	isFloat       bool
-	isScalarOrder bool
-	ordHasNullOp  bool
-	hasFilter     bool
-	prog          exprjit.Program
-	cols          []int
-	floatCols     []int
-	params        []durableParamBind
-	decs          []durableDecimalBind
-	strCols       []int
-	strTgts       []durableStrTargetBind
-	bounds        []durableBoundNode
-	maxPrec       bool
-	usesFloat     bool
-	tieKeys       []durableTopKKeySpec
-	tieCC         *directColumnarCache
-	tieBreakFn    func(rowA, rowB int32) int
-	tkExec        *exprjit.DynamicTopKExecutor
-	tkCap         int
-	idxBuf        []int32
-	outI64        []int64
-	outF64        []float64
-	winNull       []bool
-	rowBuf        []uint32
-	evalVals      [exprjit.MaxOps]int64
-	evalNulls     [exprjit.MaxOps]bool
+	s               *stmt
+	orderPos        int
+	ordExprCol      int
+	ordKind         typedColumnKind
+	isTemporalOrder bool
+	isUUIDOrder     bool
+	isJSONBStrOrder bool
+	isJSONBNumOrder bool
+	jsonbKey        string
+	desc            bool
+	nullsFirst      bool
+	isFloat         bool
+	isScalarOrder   bool
+	ordHasNullOp    bool
+	hasFilter       bool
+	prog            exprjit.Program
+	cols            []int
+	colKinds        []durableColKind
+	floatCols       []int
+	params          []durableParamBind
+	decs            []durableDecimalBind
+	temporalBinds   []durableTemporalBind
+	uuidBinds       []durableUUIDBind
+	maxTruncUnit    int64
+	strCols         []int
+	strTgts         []durableStrTargetBind
+	bounds          []durableBoundNode
+	maxPrec         bool
+	usesFloat       bool
+	tieKeys         []durableTopKKeySpec
+	tieCC           *directColumnarCache
+	curOrdI64       []int64
+	curOrdF64       []float64
+	curOrdNulls     []uint64
+	curOrdHasNulls  bool
+	curOrdViews     []exprjit.StringView16
+	curOrdArena     []byte
+	tieBreakFn      func(rowA, rowB int32) int
+	tkExec          *exprjit.DynamicTopKExecutor
+	tkCap           int
+	idxBuf          []int32
+	outI64          []int64
+	outF64          []float64
+	winNull         []bool
+	rowBuf          []uint32
+	evalVals        [exprjit.MaxOps]int64
+	evalNulls       [exprjit.MaxOps]bool
 }
 
 type durableGroupOutCol struct {
@@ -274,65 +308,224 @@ func topKExprRowSupported(nodes []exprjit.Node, valIdx int) bool {
 	return true
 }
 
+func resolveDurableTopKJSONBOrder(cSchema *query.ColumnarSchema, ordPath *sqlast.PathExpr, ordScalar *sqlast.ScalarExpr) (phys int, key string, isNum, ok bool) {
+	extract := func(p *sqlast.PathExpr) (int, string, bool) {
+		if p == nil || p.JSONStep || len(p.Segments) != 2 || p.Segments[0].IsIndex || p.Segments[1].IsIndex {
+			return -1, "", false
+		}
+		idx := cSchema.IndexOf(p.Segments[0].Key)
+		if idx < 0 || idx >= len(cSchema.Types) || cSchema.Types[idx] != columnbatch.TypeDynamic {
+			return -1, "", false
+		}
+		return idx, p.Segments[1].Key, true
+	}
+	if ordScalar != nil {
+		matchExtract := func(se *sqlast.ScalarExpr) (int, string, bool) {
+			if se != nil && se.Kind == sqlast.ScalarCast && se.Cast == sqlast.ScalarCastText && se.CastHint == sqlast.ScalarCastHintNone {
+				se = se.Left
+			}
+			if se == nil {
+				return -1, "", false
+			}
+			if se.Kind == sqlast.ScalarPath {
+				return extract(se.Path)
+			}
+			if se.Kind == sqlast.ScalarFunc && se.Value.Kind == sqlast.OperandString &&
+				strings.EqualFold(se.Value.Text, "jsonb_extract_path_text") && len(se.Whens) == 2 {
+				colArg, keyArg := se.Whens[0].Result, se.Whens[1].Result
+				if colArg != nil && colArg.Kind == sqlast.ScalarPath && colArg.Path != nil && !colArg.Path.JSONStep &&
+					len(colArg.Path.Segments) == 1 && !colArg.Path.Segments[0].IsIndex &&
+					keyArg != nil && keyArg.Kind == sqlast.ScalarLiteral && keyArg.Value.Kind == sqlast.OperandString {
+					idx := cSchema.IndexOf(colArg.Path.Segments[0].Key)
+					if idx >= 0 && idx < len(cSchema.Types) && cSchema.Types[idx] == columnbatch.TypeDynamic {
+						return idx, keyArg.Value.Text, true
+					}
+				}
+			}
+			return -1, "", false
+		}
+		if isJSONBNumericCast(ordScalar) {
+			if phys, key, ok = matchExtract(ordScalar.Left); ok {
+				return phys, key, true, true
+			}
+		}
+		if phys, key, ok = matchExtract(ordScalar); ok {
+			return phys, key, false, true
+		}
+		return -1, "", false, false
+	}
+	phys, key, ok = extract(ordPath)
+	return phys, key, false, ok
+}
+
+func resolveDurableTopKOrder0(
+	cSchema *query.ColumnarSchema, colKinds []typedColumnKind, ordPath *sqlast.PathExpr, ordScalar *sqlast.ScalarExpr,
+) (durableTopKOrderSpec, bool) {
+	colKindAt := func(phys int) typedColumnKind {
+		if phys >= 0 && phys < len(colKinds) {
+			return colKinds[phys]
+		}
+		return typedNone
+	}
+	if jPhys, jKey, jNum, isJSONB := resolveDurableTopKJSONBOrder(cSchema, ordPath, ordScalar); isJSONB {
+		return durableTopKOrderSpec{
+			ordPhys:         jPhys,
+			ordTyp:          columnbatch.TypeDynamic,
+			isJSONBStrOrder: !jNum,
+			isJSONBNumOrder: jNum,
+			jsonbKey:        jKey,
+		}, true
+	}
+	if ordScalar != nil {
+		return durableTopKOrderSpec{ordPhys: -1, isScalarOrder: true}, true
+	}
+	ordName, ok := directColumn(ordPath)
+	if !ok {
+		return durableTopKOrderSpec{}, false
+	}
+	ordPhys := cSchema.IndexOf(ordName)
+	if ordPhys < 0 || ordPhys >= len(cSchema.Types) {
+		return durableTopKOrderSpec{}, false
+	}
+	ordTyp := cSchema.Types[ordPhys]
+	ordKind := colKindAt(ordPhys)
+	spec := durableTopKOrderSpec{ordPhys: ordPhys, ordTyp: ordTyp, ordKind: ordKind}
+	switch {
+	case ordTyp == columnbatch.TypeBytes && isTemporalTypedKind(ordKind):
+		spec.isTemporalOrder = true
+	case ordTyp == columnbatch.TypeBytes && ordKind == typedUUID:
+		spec.isUUIDOrder = true
+	case !isDurableTopKPrimaryType(ordTyp):
+		return durableTopKOrderSpec{}, false
+	}
+	return spec, true
+}
+
+func bindDurableTopKOrderCol(tp *durableTopKPlan, cc *directColumnarCache) bool {
+	tp.curOrdI64, tp.curOrdF64, tp.curOrdNulls, tp.curOrdHasNulls = nil, nil, nil, false
+	tp.curOrdViews, tp.curOrdArena = nil, nil
+	if tp.isScalarOrder {
+		return true
+	}
+	ordCol := &cc.cols[tp.orderPos]
+	switch {
+	case tp.isTemporalOrder:
+		if !ordCol.ensureTemporal(cc.arena, cc.rows) {
+			return false
+		}
+		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = ordCol.tsMicros, ordCol.nulls, ordCol.hasNulls
+	case tp.isUUIDOrder:
+		if !ordCol.ensureUUID(cc.arena, cc.rows) {
+			return false
+		}
+		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = ordCol.uuidHi, ordCol.nulls, ordCol.hasNulls
+	case tp.isJSONBStrOrder:
+		j, okJ := ordCol.ensureJSONB(cc.arena, cc.rows)
+		if !okJ {
+			return false
+		}
+		kd := j.getKeyData(tp.jsonbKey)
+		pfx, views, arena, nulls, okP := j.ensureStrPrefixBE(kd)
+		if !okP {
+			return false
+		}
+		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = pfx, nulls, true
+		tp.curOrdViews, tp.curOrdArena = views, arena
+	case tp.isJSONBNumOrder:
+		j, okJ := ordCol.ensureJSONB(cc.arena, cc.rows)
+		if !okJ {
+			return false
+		}
+		kd := j.getKeyData(tp.jsonbKey)
+		_, f64s, nulls, _, okN := j.ensureNumericCast(kd)
+		if !okN {
+			return false
+		}
+		tp.curOrdF64, tp.curOrdNulls, tp.curOrdHasNulls = f64s, nulls, true
+	case tp.isFloat:
+		if ordCol.hasNaN {
+			return false
+		}
+		tp.curOrdF64, tp.curOrdNulls, tp.curOrdHasNulls = ordCol.floats, ordCol.nulls, ordCol.hasNulls
+	case ordCol.typ == columnbatch.TypeBool:
+		if !ordCol.ensureBoolInts(cc.rows) {
+			return false
+		}
+		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = ordCol.boolInts, ordCol.nulls, ordCol.hasNulls
+	default:
+		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = ordCol.ints, ordCol.nulls, ordCol.hasNulls
+	}
+	return true
+}
+
 func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt, headers []string) bool {
 	if len(sel.OrderBy) == 0 || len(sel.OrderBy) > 1+durableTopKMaxTieKeys || sel.Limit == nil || sel.FetchWithTies() {
 		return false
+	}
+	var colKinds []typedColumnKind
+	if len(sel.From) > 0 && s != nil && s.conn != nil && s.conn.db != nil {
+		if t := s.conn.db.tables.get(sel.From[0].Name); t != nil {
+			colKinds = columnarTypedKinds(t.meta, cSchema)
+		}
+	}
+	colKindAt := func(phys int) typedColumnKind {
+		if phys >= 0 && phys < len(colKinds) {
+			return colKinds[phys]
+		}
+		return typedNone
 	}
 	ord0 := &sel.OrderBy[0]
 	ordPath, ordScalar, okTerm := resolveDurableTopKTerm(sel, ord0)
 	if !okTerm {
 		return false
 	}
-	isScalarOrder := ordScalar != nil
-	ordPhys := -1
-	var ordTyp columnbatch.ColType
-	if !isScalarOrder {
-		ordName, ok := directColumn(ordPath)
-		if !ok {
-			return false
-		}
-		ordPhys = cSchema.IndexOf(ordName)
-		if ordPhys < 0 || ordPhys >= len(cSchema.Types) {
-			return false
-		}
-		ordTyp = cSchema.Types[ordPhys]
-		if !isDurableTopKPrimaryType(ordTyp) {
-			return false
-		}
+	ordSpec, okSpec := resolveDurableTopKOrder0(cSchema, colKinds, ordPath, ordScalar)
+	if !okSpec {
+		return false
 	}
 	projPhys, scanCols, hasComputed, ok := collectScanProjCols(cSchema, sel, headers)
 	if !ok {
 		return false
 	}
-	var tieKeys []durableTopKKeySpec
-	if len(sel.OrderBy) > 1 {
-		tieKeys = make([]durableTopKKeySpec, 0, len(sel.OrderBy)-1)
-		for i := 1; i < len(sel.OrderBy); i++ {
-			ti := &sel.OrderBy[i]
-			tPath, tScalar, okT := resolveDurableTopKTerm(sel, ti)
-			if !okT || tScalar != nil || tPath == nil {
-				return false
-			}
-			tName, okN := directColumn(tPath)
-			if !okN {
-				return false
-			}
-			tPhys := cSchema.IndexOf(tName)
-			if tPhys < 0 || tPhys >= len(cSchema.Types) || !isDurableTopKTieType(cSchema.Types[tPhys]) {
-				return false
-			}
-			if !slices.Contains(scanCols, tPhys) {
-				scanCols = append(scanCols, tPhys)
-			}
-			tieKeys = append(tieKeys, durableTopKKeySpec{
-				pos:        tPhys,
-				typ:        cSchema.Types[tPhys],
-				desc:       ti.Desc,
-				nullsFirst: durableNullsFirst(ti.Desc, ti.Nulls),
-			})
-		}
+	if ordSpec.ordPhys >= 0 && !slices.Contains(scanCols, ordSpec.ordPhys) {
+		scanCols = append(scanCols, ordSpec.ordPhys)
 	}
-	wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
+	nullsFirst0 := durableNullsFirst(ord0.Desc, ord0.Nulls)
+	var tieKeys []durableTopKKeySpec
+	if ordSpec.isUUIDOrder {
+		tieKeys = append(tieKeys, durableTopKKeySpec{
+			pos: ordSpec.ordPhys, typ: columnbatch.TypeBytes, kind: typedUUID,
+			isUUIDLo: true, desc: ord0.Desc, nullsFirst: nullsFirst0,
+		})
+	} else if ordSpec.isJSONBStrOrder {
+		tieKeys = append(tieKeys, durableTopKKeySpec{
+			pos: ordSpec.ordPhys, typ: columnbatch.TypeDynamic,
+			isJSONBStr: true, jsonbKey: ordSpec.jsonbKey, desc: ord0.Desc, nullsFirst: nullsFirst0,
+		})
+	}
+	for i := 1; i < len(sel.OrderBy); i++ {
+		ti := &sel.OrderBy[i]
+		tPath, tScalar, okT := resolveDurableTopKTerm(sel, ti)
+		if !okT || tScalar != nil || tPath == nil {
+			return false
+		}
+		tName, okN := directColumn(tPath)
+		if !okN {
+			return false
+		}
+		tPhys := cSchema.IndexOf(tName)
+		if tPhys < 0 || tPhys >= len(cSchema.Types) || !isDurableTopKTieType(cSchema.Types[tPhys]) {
+			return false
+		}
+		if !slices.Contains(scanCols, tPhys) {
+			scanCols = append(scanCols, tPhys)
+		}
+		tieKeys = append(tieKeys, durableTopKKeySpec{
+			pos: tPhys, typ: cSchema.Types[tPhys], kind: colKindAt(tPhys),
+			desc: ti.Desc, nullsFirst: durableNullsFirst(ti.Desc, ti.Nulls),
+		})
+	}
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, scanCols: scanCols}
 	filtNode := -1
 	whereUsesFloat := false
 	nWhereFloats := 0
@@ -340,8 +533,8 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	var whereBounds []durableBoundNode
 	useDynamicFilter := true
 	if sel.Where != nil {
-		root, okW := wb.lower(sel.Where)
-		if !okW {
+		root, okW := wb.lowerWithJSONB(sel.Where)
+		if !okW || len(wb.nowBinds) > 0 {
 			return false
 		}
 		filtNode = int(root)
@@ -352,8 +545,12 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		}
 		// Keep native SinkFilterIndices + topKSelect*Sel for StrView16 filters
 		// (and programs near MaxOps/MaxParams) on bare-column primary keys.
+		// Measured on vibeexpr v0.8.0 (orders9b 40k, Apple M4 Max, -count=3):
+		// DynamicTopKExecutor is still 1.19x-2.23x slower across all 4 shapes
+		// (EqPaid 89.4 vs 74.9 us, IsNotNull 105.6 vs 64.0 us,
+		// NotEq3VL 544.4 vs 244.1 us, IsNull 114.0 vs 59.7 us).
 		if len(whereStrPhys) > 0 || len(wb.nodes) > exprjit.MaxOps-3 || wb.nParam >= exprjit.MaxParams {
-			if isScalarOrder {
+			if ordSpec.isScalarOrder {
 				return false
 			}
 			useDynamicFilter = false
@@ -366,31 +563,49 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 				return false
 			}
 			sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, whereUsesFloat
+			sc.whereColKinds = wb.exprKinds
 			sc.whereDecs = wb.decs
+			sc.whereTemporalBinds = wb.temporalBinds
+			sc.whereUUIDBinds = wb.uuidBinds
+			sc.whereMaxTruncUnit = wb.maxTruncUnit
 			sc.whereStrTgts = wb.strTgts
 			sc.whereMaxPrec = wb.maxI64Prec
-			if !slices.Contains(wb.scanCols, ordPhys) {
-				wb.scanCols = append(wb.scanCols, ordPhys)
+			if !slices.Contains(wb.scanCols, ordSpec.ordPhys) {
+				wb.scanCols = append(wb.scanCols, ordSpec.ordPhys)
 			}
 		}
 	}
 	var prog exprjit.Program
-	isFloat := ordTyp == columnbatch.TypeFloat64
+	ordExprCol := -1
+	isFloat := ordSpec.ordTyp == columnbatch.TypeFloat64 || ordSpec.isJSONBNumOrder
 	if sc.whereProg == nil {
 		var ordNode int32
-		if isScalarOrder {
+		var okO bool
+		switch {
+		case ordSpec.isScalarOrder:
 			ev, okS := wb.lowerScalar(ordScalar, false)
 			if !okS || len(wb.strPhys) > 0 || len(wb.decs) > 0 || !topKExprRowSupported(wb.nodes, int(ev.node)) {
 				return false
 			}
-			ordNode = ev.node
-			isFloat = ev.isFloat
-		} else {
-			var okO bool
-			ordNode, _, _, okO = wb.colNodeWithBound(ordPath)
-			if !okO {
-				return false
+			ordNode, isFloat, okO = ev.node, ev.isFloat, true
+		case ordSpec.isTemporalOrder:
+			ordNode, okO = wb.temporalColNode(ordSpec.ordPhys)
+		case ordSpec.isUUIDOrder:
+			if sHi, okS := wb.bindTypedCol(ordSpec.ordPhys, dColUUIDHi); okS {
+				ordNode, okO = wb.push(exprjit.ColRef(sHi))
 			}
+		case ordSpec.isJSONBStrOrder:
+			ordNode, okO = wb.jsonbNode(ordSpec.ordPhys, jsonbModeStrPrefixBE, ordSpec.jsonbKey)
+		case ordSpec.isJSONBNumOrder:
+			ordNode, okO = wb.jsonbNode(ordSpec.ordPhys, jsonbModeF64, ordSpec.jsonbKey)
+		default:
+			ordNode, _, _, okO = wb.colNodeWithBound(ordPath)
+		}
+		if !okO {
+			return false
+		}
+		if !ordSpec.isScalarOrder {
+			ordExprCol = int(wb.nodes[ordNode].Col)
 		}
 		sink := exprjit.SinkTopKI64
 		if isFloat {
@@ -434,6 +649,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		}
 	}
 	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
+	sc.cache.setColKinds(colKinds)
 	if len(sc.projs) > 0 {
 		sc.projOverride = make([]*directColumnarCol, len(projPhys))
 		for j := range sc.projs {
@@ -446,22 +662,30 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		sc.cache.projOverride = sc.projOverride
 	}
 	ordPos := -1
-	if ordPhys >= 0 {
-		ordPos = slices.Index(scanCols, ordPhys)
+	if ordSpec.ordPhys >= 0 {
+		ordPos = slices.Index(scanCols, ordSpec.ordPhys)
 	}
 	tp := &durableTopKPlan{
-		s:             s,
-		orderPos:      ordPos,
-		desc:          ord0.Desc,
-		nullsFirst:    durableNullsFirst(ord0.Desc, ord0.Nulls),
-		isFloat:       isFloat,
-		isScalarOrder: isScalarOrder,
-		ordHasNullOp:  isScalarOrder && topKExprNodeHasNullOp(wb.nodes),
-		hasFilter:     filtNode >= 0 && useDynamicFilter,
-		prog:          prog,
-		cols:          remapIndices(wb.exprPhys, scanCols),
-		usesFloat:     whereUsesFloat || (isScalarOrder && wb.usesFloat),
-		tieKeys:       tieKeys,
+		s:               s,
+		orderPos:        ordPos,
+		ordExprCol:      ordExprCol,
+		ordKind:         ordSpec.ordKind,
+		isTemporalOrder: ordSpec.isTemporalOrder,
+		isUUIDOrder:     ordSpec.isUUIDOrder,
+		isJSONBStrOrder: ordSpec.isJSONBStrOrder,
+		isJSONBNumOrder: ordSpec.isJSONBNumOrder,
+		jsonbKey:        ordSpec.jsonbKey,
+		desc:            ord0.Desc,
+		nullsFirst:      nullsFirst0,
+		isFloat:         isFloat,
+		isScalarOrder:   ordSpec.isScalarOrder,
+		ordHasNullOp:    ordSpec.isScalarOrder && topKExprNodeHasNullOp(wb.nodes),
+		hasFilter:       filtNode >= 0 && useDynamicFilter,
+		prog:            prog,
+		cols:            remapIndices(wb.exprPhys, scanCols),
+		colKinds:        wb.exprKinds,
+		usesFloat:       whereUsesFloat || (ordSpec.isScalarOrder && wb.usesFloat),
+		tieKeys:         tieKeys,
 	}
 	if len(tieKeys) > 0 {
 		tp.tieBreakFn = tp.compareTie
@@ -471,11 +695,16 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 			tp.floatCols = remapIndices(wb.floatPhys, scanCols)
 			tp.bounds = remapBounds(wb.bounds, scanCols)
 		} else {
-			tp.floatCols = remapIndices(wb.floatPhys[:nWhereFloats], scanCols)
-			tp.bounds = remapBounds(whereBounds, scanCols)
+			if nWhereFloats <= len(wb.floatPhys) {
+				tp.floatCols = remapIndices(wb.floatPhys[:nWhereFloats], scanCols)
+			}
+			tp.bounds = remapBounds(wb.bounds, scanCols)
 		}
 		tp.params = wb.params
 		tp.decs = remapDecBinds(wb.decs, scanCols)
+		tp.temporalBinds = wb.temporalBinds
+		tp.uuidBinds = wb.uuidBinds
+		tp.maxTruncUnit = wb.maxTruncUnit
 		tp.strCols = remapIndices(wb.strPhys, scanCols)
 		tp.strTgts = wb.strTgts
 		tp.maxPrec = wb.maxI64Prec
@@ -570,7 +799,12 @@ func (tp *durableTopKPlan) compareTie(rowA, rowB int32) int {
 		tk := &tp.tieKeys[i]
 		col := &cc.cols[tk.pos]
 		var aNull, bNull bool
-		if col.hasNulls {
+		if tk.isJSONBStr {
+			if tp.curOrdHasNulls {
+				aNull = (tp.curOrdNulls[ra>>6] & (uint64(1) << uint(ra&63))) != 0
+				bNull = (tp.curOrdNulls[rb>>6] & (uint64(1) << uint(rb&63))) != 0
+			}
+		} else if col.hasNulls {
 			aNull = (col.nulls[ra>>6] & (uint64(1) << uint(ra&63))) != 0
 			bNull = (col.nulls[rb>>6] & (uint64(1) << uint(rb&63))) != 0
 		}
@@ -603,7 +837,39 @@ func (tp *durableTopKPlan) compareTie(rowA, rowB int32) int {
 				c = 1
 			}
 		case columnbatch.TypeBytes:
-			c = compareStrView16(col.strViews[ra], col.strViews[rb], col.strArena.Bytes())
+			switch {
+			case tk.isUUIDLo:
+				va, vb := col.uuidLo[ra], col.uuidLo[rb]
+				if va < vb {
+					c = -1
+				} else if va > vb {
+					c = 1
+				}
+			case isTemporalTypedKind(tk.kind):
+				va, vb := col.tsMicros[ra], col.tsMicros[rb]
+				if va < vb {
+					c = -1
+				} else if va > vb {
+					c = 1
+				}
+			case tk.kind == typedUUID:
+				ha, hb := col.uuidHi[ra], col.uuidHi[rb]
+				if ha < hb {
+					c = -1
+				} else if ha > hb {
+					c = 1
+				} else if la, lb := col.uuidLo[ra], col.uuidLo[rb]; la < lb {
+					c = -1
+				} else if la > lb {
+					c = 1
+				}
+			default:
+				c = compareStrView16(col.strViews[ra], col.strViews[rb], col.strArena.Bytes())
+			}
+		case columnbatch.TypeDynamic:
+			if tk.isJSONBStr {
+				c = compareStrView16(tp.curOrdViews[ra], tp.curOrdViews[rb], tp.curOrdArena)
+			}
 		}
 		if c != 0 {
 			if tk.desc {
@@ -1231,8 +1497,7 @@ func (tp *durableTopKPlan) finishWinners(
 		return tp.rowBuf[:0]
 	}
 	if !tp.isScalarOrder {
-		ordCol := &cc.cols[tp.orderPos]
-		if !ordCol.hasNulls && len(tp.tieKeys) == 0 {
+		if !tp.curOrdHasNulls && len(tp.tieKeys) == 0 {
 			if tp.isFloat {
 				return finishTopKF64(idxs[:cnt], tp.outF64[:cnt], off, tp.desc, tp.rowBuf)
 			}
@@ -1240,28 +1505,26 @@ func (tp *durableTopKPlan) finishWinners(
 		}
 		tp.winNull = growSlice(tp.winNull, cnt)
 		winNull := tp.winNull[:cnt]
+		colNulls, hasNulls := tp.curOrdNulls, tp.curOrdHasNulls
 		if tp.isFloat {
 			scores := tp.outF64[:cnt]
+			vals := tp.curOrdF64
 			for i, idx := range idxs[:cnt] {
 				r := int(idx)
-				isN := ordCol.hasNulls && (ordCol.nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+				isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
 				winNull[i] = isN
 				if !isN {
-					scores[i] = ordCol.floats[r]
+					scores[i] = vals[r]
 				}
 			}
 			sortTopKF64Full(idxs[:cnt], scores, winNull, tp.desc, tp.nullsFirst, tp.tieBreakFn)
 			return copyTopKIndices(idxs[:cnt], off, tp.rowBuf)
 		}
 		scores := tp.outI64[:cnt]
-		vals := ordCol.ints
-		isBool := ordCol.typ == columnbatch.TypeBool
-		if isBool {
-			vals = ordCol.boolInts
-		}
+		vals := tp.curOrdI64
 		for i, idx := range idxs[:cnt] {
 			r := int(idx)
-			isN := ordCol.hasNulls && (ordCol.nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+			isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
 			winNull[i] = isN
 			if !isN {
 				scores[i] = vals[r]
@@ -1336,25 +1599,35 @@ func (sc *directColumnarScan) execTopK(
 	for i := range tp.tieKeys {
 		tk := &tp.tieKeys[i]
 		col := &cc.cols[tk.pos]
-		if tk.typ == columnbatch.TypeBytes && !col.ensureStrViews(cc.arena, cc.rows) {
-			return dst, 0, false, nil
+		if tk.typ == columnbatch.TypeBytes {
+			switch {
+			case isTemporalTypedKind(tk.kind):
+				if !col.ensureTemporal(cc.arena, cc.rows) {
+					return dst, 0, false, nil
+				}
+			case tk.kind == typedUUID || tk.isUUIDLo:
+				if !col.ensureUUID(cc.arena, cc.rows) {
+					return dst, 0, false, nil
+				}
+			default:
+				if !col.ensureStrViews(cc.arena, cc.rows) {
+					return dst, 0, false, nil
+				}
+			}
 		}
 		if tk.typ == columnbatch.TypeFloat64 && col.hasNaN {
 			return dst, 0, false, nil
 		}
 	}
-	var ordCol *directColumnarCol
-	if !tp.isScalarOrder {
-		ordCol = &cc.cols[tp.orderPos]
-		if tp.isFloat && ordCol.hasNaN {
-			return dst, 0, false, nil
-		}
-		if ordCol.typ == columnbatch.TypeBool && !ordCol.ensureBoolInts(cc.rows) {
-			return dst, 0, false, nil
-		}
+	if !bindDurableTopKOrderCol(tp, cc) {
+		return dst, 0, false, nil
 	}
 	tp.tieCC = cc
-	defer func() { tp.tieCC = nil }()
+	defer func() {
+		tp.tieCC = nil
+		tp.curOrdI64, tp.curOrdF64, tp.curOrdNulls, tp.curOrdHasNulls = nil, nil, nil, false
+		tp.curOrdViews, tp.curOrdArena = nil, nil
+	}()
 
 	var outRows []uint32
 	if sc.whereProg != nil {
@@ -1368,27 +1641,23 @@ func (sc *directColumnarScan) execTopK(
 		nKeep := int(min(lim+off, int64(len(sel))))
 		tp.idxBuf = growSlice(tp.idxBuf, nKeep)
 		tp.rowBuf = growSlice(tp.rowBuf, nKeep)
-		useFull := ordCol.hasNulls || len(tp.tieKeys) > 0
+		useFull := tp.curOrdHasNulls || len(tp.tieKeys) > 0
 		if useFull {
 			tp.winNull = growSlice(tp.winNull, nKeep)
 		}
 		if tp.isFloat {
 			tp.outF64 = growSlice(tp.outF64, nKeep)
 			if useFull {
-				outRows = topKSelectF64SelFull(sel, ordCol.floats, ordCol.nulls, ordCol.hasNulls, nKeep, tp.desc, tp.nullsFirst, tp.tieBreakFn, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.winNull[:nKeep], tp.rowBuf[:nKeep])
+				outRows = topKSelectF64SelFull(sel, tp.curOrdF64, tp.curOrdNulls, tp.curOrdHasNulls, nKeep, tp.desc, tp.nullsFirst, tp.tieBreakFn, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.winNull[:nKeep], tp.rowBuf[:nKeep])
 			} else {
-				outRows = topKSelectF64Sel(sel, ordCol.floats, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.rowBuf[:nKeep])
+				outRows = topKSelectF64Sel(sel, tp.curOrdF64, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.rowBuf[:nKeep])
 			}
 		} else {
 			tp.outI64 = growSlice(tp.outI64, nKeep)
-			vals := ordCol.ints
-			if ordCol.typ == columnbatch.TypeBool {
-				vals = ordCol.boolInts
-			}
 			if useFull {
-				outRows = topKSelectI64SelFull(sel, vals, ordCol.nulls, ordCol.hasNulls, nKeep, tp.desc, tp.nullsFirst, tp.tieBreakFn, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.winNull[:nKeep], tp.rowBuf[:nKeep])
+				outRows = topKSelectI64SelFull(sel, tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls, nKeep, tp.desc, tp.nullsFirst, tp.tieBreakFn, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.winNull[:nKeep], tp.rowBuf[:nKeep])
 			} else {
-				outRows = topKSelectI64Sel(sel, vals, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.rowBuf[:nKeep])
+				outRows = topKSelectI64Sel(sel, tp.curOrdI64, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.rowBuf[:nKeep])
 			}
 		}
 		if int(off) >= len(outRows) {
@@ -1405,9 +1674,10 @@ func (sc *directColumnarScan) execTopK(
 		defer durableWhereInputPool.Put(in)
 		anyInputNull := false
 		if tp.hasFilter || tp.isScalarOrder {
-			if !prepareDurableEvalInput(
-				cc, tp.cols, tp.floatCols, tp.usesFloat, tp.maxPrec,
-				tp.params, tp.decs, tp.strCols, tp.strTgts, tp.bounds,
+			if !prepareDurableEvalInputTyped(
+				cc, tp.cols, tp.colKinds, tp.floatCols, tp.usesFloat, tp.maxPrec,
+				tp.params, tp.decs, tp.temporalBinds, tp.uuidBinds, nil, tp.maxTruncUnit, 0,
+				tp.strCols, tp.strTgts, tp.bounds,
 				&sc.boundBuf, &sc.strTargetBuf, args, in,
 			) {
 				return dst, 0, false, nil
@@ -1418,17 +1688,24 @@ func (sc *directColumnarScan) execTopK(
 					break
 				}
 			}
+			if tp.isJSONBNumOrder && tp.ordExprCol >= 0 {
+				in.F64Cols[tp.ordExprCol] = tp.curOrdF64[:cc.rows]
+				in.ColNulls[tp.ordExprCol] = tp.curOrdNulls
+				anyInputNull = true
+			} else if tp.isJSONBStrOrder && tp.ordExprCol >= 0 {
+				in.Cols[tp.ordExprCol] = tp.curOrdI64[:cc.rows]
+				in.ColNulls[tp.ordExprCol] = tp.curOrdNulls
+				anyInputNull = true
+			}
 		} else {
 			in.RowCount = cc.rows
 			if tp.isFloat {
-				in.F64Cols[0] = ordCol.floats[:cc.rows]
-			} else if ordCol.typ == columnbatch.TypeBool {
-				in.Cols[0] = ordCol.boolInts[:cc.rows]
+				in.F64Cols[0] = tp.curOrdF64[:cc.rows]
 			} else {
-				in.Cols[0] = ordCol.ints[:cc.rows]
+				in.Cols[0] = tp.curOrdI64[:cc.rows]
 			}
-			if ordCol.hasNulls {
-				in.ColNulls[0] = ordCol.nulls
+			if tp.curOrdHasNulls {
+				in.ColNulls[0] = tp.curOrdNulls
 				anyInputNull = true
 			}
 		}
@@ -1511,7 +1788,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 	}
 	filtNode := -1
 	if sel.Where != nil {
-		fn, ok := wb.lower(sel.Where)
+		fn, ok := wb.lowerWithJSONB(sel.Where)
 		if !ok {
 			return nil, false
 		}
