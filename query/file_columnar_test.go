@@ -246,7 +246,7 @@ func TestFileColumnarGroupByProjectionFallbackAndExplain(t *testing.T) {
 		t.Fatalf("top ORDER BY id DESC with status=1 got %d, want 496", topID)
 	}
 
-	// 4. EXPLAIN reports columnar_vcsb_scan + columnar_projected_cols
+	// 4. EXPLAIN reports columnar_scan + columnar_projected_cols
 	aggStmt, err := query.PrepareStatement(`SELECT SUM(amount), COUNT(*) FROM orders WHERE status = 1`)
 	if err != nil {
 		t.Fatalf("PrepareSQL agg: %v", err)
@@ -267,8 +267,8 @@ func TestFileColumnarGroupByProjectionFallbackAndExplain(t *testing.T) {
 	if err := json.Unmarshal([]byte(planJSON), &doc); err != nil {
 		t.Fatalf("unmarshal explain: %v (%s)", err, planJSON)
 	}
-	if doc.Plan.AccessPath != "columnar_vcsb_scan" {
-		t.Fatalf("access_path = %q, want columnar_vcsb_scan", doc.Plan.AccessPath)
+	if doc.Plan.AccessPath != "columnar_scan" {
+		t.Fatalf("access_path = %q, want columnar_scan", doc.Plan.AccessPath)
 	}
 	if doc.Plan.ColumnarProjectedCols == nil || *doc.Plan.ColumnarProjectedCols != 2 {
 		t.Fatalf("columnar_projected_cols = %v, want 2", doc.Plan.ColumnarProjectedCols)
@@ -302,7 +302,7 @@ func TestFileColumnarWarmZeroAllocs(t *testing.T) {
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("expected 0 allocs/op on warm direct VCSB columnar scan, got %.2f", allocs)
+		t.Fatalf("expected 0 allocs/op on warm direct VCSD columnar scan, got %.2f", allocs)
 	}
 }
 
@@ -481,7 +481,7 @@ func TestFileColumnarEdgeCases(t *testing.T) {
 		t.Fatalf("SUM(TypeDynamic payload) = (%d, %v), want (52, true)", gotDynSum, ok)
 	}
 
-	// 6. NOT (status = 1): NULL row must NOT match, and EXPLAIN must not claim columnar_vcsb_scan.
+	// 6. NOT (status = 1): NULL row must NOT match, and EXPLAIN must not claim columnar_scan.
 	notStmt, err := query.PrepareStatement(`SELECT COUNT(*) FROM orders WHERE NOT (status = 1)`)
 	if err != nil {
 		t.Fatalf("Prepare NOT: %v", err)
@@ -500,8 +500,8 @@ func TestFileColumnarEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explain NOT: %v", err)
 	}
-	if strings.Contains(notExplain, `"columnar_vcsb_scan"`) {
-		t.Fatalf("EXPLAIN for NOT (status = 1) should not claim columnar_vcsb_scan: %s", notExplain)
+	if strings.Contains(notExplain, `"columnar_scan"`) {
+		t.Fatalf("EXPLAIN for NOT (status = 1) should not claim columnar_scan: %s", notExplain)
 	}
 
 	// 7. GROUP BY with -0.0 and +0.0 merges into one group.

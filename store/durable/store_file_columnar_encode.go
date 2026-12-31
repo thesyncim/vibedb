@@ -381,7 +381,7 @@ func mergeAndEncodeColumnarLeaf(
 }
 
 // encodeOneColumnarLeafFitting packs a prefix of (keys, batch) that fills it into
-// a single <= 64 KiB "VCSB" leaf page and returns the encoded leaf and the number
+// a single <= 64 KiB "VCLF" leaf page and returns the encoded leaf and the number
 // of rows consumed.
 func encodeOneColumnarLeafFitting(
 	keys [][]byte,
@@ -455,7 +455,7 @@ func encodeOneColumnarLeafFitting(
 }
 
 // encodeColumnarLeavesFitting encodes (keys, batch) into 1 or more <= 64 KiB
-// "VCSB" leaf page images. The first leaf inherits firstBucket/firstLocalID/firstFence;
+// "VCLF" leaf page images. The first leaf inherits firstBucket/firstLocalID/firstFence;
 // any split right-hand leaves allocate fresh localIDs and compute shortest fences.
 func encodeColumnarLeavesFitting(
 	keys [][]byte,

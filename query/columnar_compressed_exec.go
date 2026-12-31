@@ -120,7 +120,6 @@ func (dst *CompressedExecStats) add(src CompressedExecStats) {
 type CompressedExecScratch struct {
 	rawScan               durable.ColumnarRawScanScratch
 	stripeBuf             []byte
-	dimStripe             []byte
 	opScratch             columnbatch.CompressedOpScratch
 	verified              columnbatch.VerifiedStripe
 	jitNullBuf            [4][]uint64
@@ -263,7 +262,6 @@ func canSkipBlock(sm storeio.WideBlockSkipView, preds []CompressedPredicate) (sk
 	return false, false
 }
 
-const sparseDecodeThreshold = 256
 const maxUnboundedOrderRows = 65536
 
 func stackOrAlloc[T any](buf []T, n int) []T {
@@ -659,7 +657,7 @@ func scanOneWideSnapshotBlocks(
 const defaultParallelStageBytes = 8 << 20
 
 // parallelStageBudgetBytes bounds live copied staging memory per window in
-// scanWideBlocksParallel and scanWideBlocksForAggJIT.
+// scanWideBlocksParallel and scanWideBlocksForAggJITCtx.
 var parallelStageBudgetBytes = defaultParallelStageBytes
 
 // scanWideBlocksParallel executes fn over every non-skipped block across snaps.
@@ -873,7 +871,7 @@ func scanWideBlocksParallel(
 }
 
 // runMultiFileColumnarSourceInto executes a compiled plan across 0, 1, or N
-// "VCSB" columnar snapshots directly over wide blocks in parallel across cores:
+// "VCSD" columnar snapshots directly over wide blocks in parallel across cores:
 //  1. Skip pruning FIRST (WSK1 typed min/max + VTT1 Binary-Fuse3) — 0 overflow reads.
 //  2. Zero-decompression WHERE evaluation via #2047 compressed operators.
 //  3. Zero-decompression COUNT(*) / compressed aggregation & GROUP BY.

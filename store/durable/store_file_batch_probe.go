@@ -29,25 +29,23 @@ type BatchProbeScratch struct {
 	keyOf   []int
 
 	// Cached columnar leaf view and overflow blocks held while the leaf stays pinned.
-	hasLease          bool
-	colView           storeio.ColumnarPrimaryLeafView
-	colEmpty          bool
-	colRows           int
-	colHasKeysOv      bool
-	colHasStripeOv    bool
-	colFirstKey       []byte
-	colLastKey        []byte
-	colKHead          storeio.PageRef
-	colKTotal         uint32
-	colSHead          storeio.PageRef
-	colSTotal         uint32
-	colInlineStripe   []byte
-	colInlineBuf      *[]byte
-	colKeyOv          columnarOverflowBuf
-	colKeyOvLoaded    bool
-	colStripeOv       columnarOverflowBuf
-	colStripeOvLoaded bool
-	colWideScratch    columnbatch.CompressedOpScratch
+	hasLease        bool
+	colView         storeio.ColumnarPrimaryLeafView
+	colEmpty        bool
+	colRows         int
+	colHasKeysOv    bool
+	colHasStripeOv  bool
+	colFirstKey     []byte
+	colLastKey      []byte
+	colKHead        storeio.PageRef
+	colKTotal       uint32
+	colSHead        storeio.PageRef
+	colSTotal       uint32
+	colInlineStripe []byte
+	colInlineBuf    *[]byte
+	colKeyOv        columnarOverflowBuf
+	colKeyOvLoaded  bool
+	colWideScratch  columnbatch.CompressedOpScratch
 }
 
 func (sc *BatchProbeScratch) releaseLease() {
@@ -58,11 +56,6 @@ func (sc *BatchProbeScratch) releaseLease() {
 		sc.colKeyOv.release()
 		sc.colKeyOv = columnarOverflowBuf{}
 		sc.colKeyOvLoaded = false
-	}
-	if sc.colStripeOvLoaded {
-		sc.colStripeOv.release()
-		sc.colStripeOv = columnarOverflowBuf{}
-		sc.colStripeOvLoaded = false
 	}
 	if sc.colInlineBuf != nil {
 		columnarInlineStripePool.Put(sc.colInlineBuf)
@@ -391,9 +384,9 @@ func (bs *BatchProbeSession) ProbeProjected(
 	return true, true, nil
 }
 
-// ProbeColumnarInto looks up key in a pinned columnar ("VCSB") leaf, decoding
-// only cols into dst. Repeated keys landing in the same leaf reuse the pinned
-// lease, admitted leaf view, and any overflow key/stripe chains.
+// ProbeColumnarInto looks up key in a pinned columnar ("VCLF") leaf, decoding
+// only cols into dst. Repeated probes can reuse a pinned leaf or a loaded
+// key block. External stripes use the shared column directory and chunk cache.
 func (bs *BatchProbeSession) ProbeColumnarInto(
 	key []byte,
 	cols []int,
@@ -465,11 +458,15 @@ func (bs *BatchProbeSession) ProbeColumnarInto(
 			if ovErr != nil {
 				return false, ovErr
 			}
+			if columnbatch.ValidateKeyBlock(ov.data, rows) != nil {
+				ov.release()
+				return false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
 			sc.colKeyOv = ov
 			sc.colKeyOvLoaded = true
 		}
 		var ok bool
-		rowIdx, found, ok = storeio.FindKeyInKeyBlock(sc.colKeyOv.data, rows, key)
+		rowIdx, found, ok = columnbatch.SeekKeyBlock(sc.colKeyOv.data, rows, key)
 		if !ok {
 			return false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
@@ -488,24 +485,17 @@ func (bs *BatchProbeSession) ProbeColumnarInto(
 		}
 		return true, nil
 	}
-	var stripe []byte
 	if hasStripeOv {
+		head, total := sc.colSHead, sc.colSTotal
+		// Inline keys borrow the page. Drop the route along with the lease so
+		// the next probe never reuses a detached key view.
 		if sc.hasLease {
-			sc.lease.Release()
-			sc.lease = storeio.PageLease{}
-			sc.hasLease = false
-			sc.colView = storeio.ColumnarPrimaryLeafView{}
+			sc.releaseLease()
 		}
-		if !sc.colStripeOvLoaded {
-			ov, ovErr := bs.snap.collection.readColumnarOverflowBuf(sc.colSHead, sc.colSTotal, bs.snap.state)
-			if ovErr != nil {
-				return false, ovErr
-			}
-			sc.colStripeOv = ov
-			sc.colStripeOvLoaded = true
-		}
-		stripe = sc.colStripeOv.data
-	} else if sc.hasLease {
+		return bs.snap.collection.readOverflowRow(bs.snap.state, head, total, rows, rowIdx, cols, dst)
+	}
+	var stripe []byte
+	if sc.hasLease {
 		stripe = sc.colView.InlineStripe()
 	} else {
 		stripe = sc.colInlineStripe

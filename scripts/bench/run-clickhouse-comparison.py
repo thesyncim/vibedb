@@ -149,7 +149,7 @@ def render_markdown(comparison, manifest=None):
             f"**Container limits:** {lim.get('cpus', '?')} CPUs, {lim.get('memory', '?')} RAM (equal per container)"
         )
         lines.append(f"- **ClickHouse image:** `{manifest.get('clickhouse_image', CLICKHOUSE)}`")
-        lines.append(f"- **VibeDB mode:** single-node embedded `sql/driver` (`CREATE TABLE ... USING columnar` / `VCSB`)")
+        lines.append(f"- **VibeDB mode:** single-node embedded `sql/driver` (`CREATE TABLE ... USING columnar` / `VCLF`)")
         lines.append(f"- **Result equality across engines:** {'PASS (all queries match)' if comparison['all_results_matched'] else 'MISMATCH (see table)'}")
         lines.append("")
 

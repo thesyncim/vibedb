@@ -20,7 +20,7 @@ func (c *Table) structuralTxExceedsBudget(stagedLeaves, retiredLeaves, anchorPag
 		retiredLeaves > c.options.MaxRetiredExtents-metadataPages
 }
 
-// structuralSplitColumnarMacroTablet splits a saturated "VCSB" columnar tablet
+// structuralSplitColumnarMacroTablet splits a saturated "VCLF" columnar tablet
 // into two tablets, relocating up to half of its trailing leaves (bounded by
 // the table's WriteTransaction page and retired-extent budgets) via
 // zero-decode raw page re-stamping + CRC32C resealing and publishing both
@@ -163,7 +163,7 @@ func columnarSchemasMatch(a, b *columnbatch.Batch) bool {
 	return true
 }
 
-// DeleteColumnarKeys removes the specified keys from a "VCSB" columnar
+// DeleteColumnarKeys removes the specified keys from a "VCLF" columnar
 // table via COW leaf rewrites, retiring emptied leaves into the free log,
 // updating DocumentCount, and triggering inline 25% tailReclaim when eligible.
 // Returns the number of keys actually deleted.

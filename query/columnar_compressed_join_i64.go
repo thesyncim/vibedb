@@ -48,24 +48,21 @@ type i64JoinDimVals struct {
 }
 
 type i64JoinAggScratch struct {
-	nodesBuf     [exprjit.MaxOps]exprjit.Node
-	aggsBuf      [exprjit.MaxAggs]exprjit.AggSpec
-	nullBufs     [exprjit.MaxCols][]uint64
-	in           exprjit.EvalInput
-	res          exprjit.EvalResult
-	grpBuf       []int64
-	grpNullBuf   []uint64
-	keyBuf       []int64
-	hitBuf       []uint32
-	tmpSingle    [exprjit.MaxAggs]columnarAggState
-	hashKeys     []int64
-	hashCounts   []uint64
-	hashTouched  []uint32
-	hashAggVals  [exprjit.MaxAggs][]int64
-	hashAggCnts  [exprjit.MaxAggs][]uint64
-	valUnpackI64 [exprjit.MaxAggs][]int64
-	valUnpackF64 [exprjit.MaxAggs][]float64
-	valNulls     [exprjit.MaxAggs][]uint64
+	nodesBuf    [exprjit.MaxOps]exprjit.Node
+	aggsBuf     [exprjit.MaxAggs]exprjit.AggSpec
+	nullBufs    [exprjit.MaxCols][]uint64
+	in          exprjit.EvalInput
+	res         exprjit.EvalResult
+	grpBuf      []int64
+	grpNullBuf  []uint64
+	hitBuf      []uint32
+	tmpSingle   [exprjit.MaxAggs]columnarAggState
+	hashKeys    []int64
+	hashCounts  []uint64
+	hashTouched []uint32
+	hashAggVals [exprjit.MaxAggs][]int64
+	hashAggCnts [exprjit.MaxAggs][]uint64
+	valNulls    [exprjit.MaxAggs][]uint64
 }
 
 func (s *i64JoinAggScratch) resetEval() {
@@ -78,7 +75,7 @@ func i64JoinMultiAggNativeOK() bool {
 		if !exprjit.NativeJITSupported() {
 			return
 		}
-		cc := getVCSBInstantJIT().Cache()
+		cc := getVCSDInstantJIT().Cache()
 		if cc == nil {
 			return
 		}
@@ -117,7 +114,7 @@ func probeI64JoinGroupNative(dense bool) bool {
 	if !exprjit.NativeJITSupported() {
 		return false
 	}
-	cc := getVCSBInstantJIT().Cache()
+	cc := getVCSDInstantJIT().Cache()
 	if cc == nil {
 		return false
 	}
@@ -970,7 +967,7 @@ func (j *compressedJoin) evalI64JoinSingleTarget(
 		Nodes:      s.nodesBuf[:nNodes],
 	}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return false, nil
 	}
 	w := &sc.join
@@ -1082,7 +1079,7 @@ func (j *compressedJoin) evalI64JoinMultiAgg(
 		Nodes:      s.nodesBuf[:nNodes],
 	}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return false, nil
 	}
 	w := &sc.join
@@ -1215,7 +1212,7 @@ func (j *compressedJoin) evalI64JoinFilterIndices(
 		Nodes:      s.nodesBuf[:nNodes],
 	}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return false, nil
 	}
 	if s.res.Count == 0 {
@@ -1510,7 +1507,7 @@ func (j *compressedJoin) evalI64JoinGroupedNative(
 		Nodes:      s.nodesBuf[:nNodes],
 	}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return false, nil
 	}
 	if !dense && s.res.HashOverflow {
@@ -1772,7 +1769,7 @@ func (j *compressedJoin) evalI64JoinGroupedFilterIndices(
 		Nodes:      s.nodesBuf[:nNodes],
 	}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return false, nil
 	}
 	if s.res.Count == 0 {
@@ -2052,7 +2049,7 @@ func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 	hasCountPredPlan := !hasAggPlan && j.countOnly && !j.needsDimPayload() &&
 		j.spec.JoinMode != columnbatch.JoinAnti && len(j.spec.FactPreds) > 0 &&
 		exprjit.NativeJITSupported() && canPushFactPredsToJIT(j.spec.FactPreds)
-	if !j.buildInt64DimIndexOpt(&sc.cSc, !hasAggPlan && !hasCountPredPlan && !j.needsDimPayload()) {
+	if !j.buildInt64DimIndex(&sc.cSc, !hasAggPlan && !hasCountPredPlan && !j.needsDimPayload()) {
 		return Cursor{}, false, nil
 	}
 	if j.coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
@@ -2138,11 +2135,7 @@ func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 
 const maxI64BitsetSpan = 4_194_304 // 512 KiB max L2-resident exact bitset
 
-func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch) bool {
-	return j.buildInt64DimIndexOpt(sc, true)
-}
-
-func (j *compressedJoin) buildInt64DimIndexOpt(sc *CompressedExecScratch, allowBitset bool) bool {
+func (j *compressedJoin) buildInt64DimIndex(sc *CompressedExecScratch, allowBitset bool) bool {
 	coord := j.coord
 	coord.i64UseBitset = false
 	coord.i64DimUnique = true
@@ -2491,7 +2484,7 @@ func (j *compressedJoin) tryProbeFORCountWithPreds(
 		Nodes:      s.nodesBuf[:nNodes],
 	}
 	s.res = exprjit.EvalResult{}
-	if err := getVCSBInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
+	if err := getVCSDInstantJIT().Eval(&prog, &s.in, &s.res); err != nil {
 		return 0, false
 	}
 	return s.res.Count, true

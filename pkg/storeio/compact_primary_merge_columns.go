@@ -8,13 +8,6 @@ import (
 	"github.com/thesyncim/vibecodec/compactstream"
 )
 
-const (
-	keptCodecSlack       = compactprimary.KeptCodecSlack
-	keptCodecSearchShift = compactprimary.KeptCodecSearchShift
-	keptCodecMinRows     = compactprimary.KeptCodecMinRows
-	inplaceLongDictEntry = compactprimary.InplaceLongDictEntry
-)
-
 // SetKeepCodecs lets MergeCompactPrimaryStripe keep the codecs of the stored
 // columns. Its pages may then be slightly larger than those of a full encode.
 // Call it only while the builder is idle.

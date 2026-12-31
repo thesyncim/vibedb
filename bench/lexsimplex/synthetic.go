@@ -877,7 +877,7 @@ func PopulateLexSimplexRowDB(db *sql.DB, dataDir string, cfg ScaleConfig, includ
 	return stats, nil
 }
 
-// PopulateLexSimplexColumnarTables populates the USING columnar (VCSB) mirror
+// PopulateLexSimplexColumnarTables populates the USING columnar (VCLF) mirror
 // tables for analytical scan benchmarks and columnar space efficiency audits.
 func PopulateLexSimplexColumnarTables(db *sql.DB, cfg ScaleConfig) (map[string]int64, error) {
 	for _, ddl := range VibeDBColumnarAnalyticsDDL() {

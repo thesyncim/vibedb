@@ -590,7 +590,7 @@ func (w *wideColumnarCopyWriter) preflightWideDupLocked(tbl *table, pb *widePart
 }
 
 func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitionBuf) error {
-	// Non-empty existing partitions, tables needing legacy re-seal, or
+	// Non-empty existing partitions, tables needing resealing, or
 	// out-of-order PK batches on unclustered tables (which must preserve
 	// canonical PK ordering for point lookups) use flushPartitionLocked.
 	if pb.hadExisting || pb.needsSeal || (len(w.clusterByCols) == 0 && !pb.strictlyAsc) {
@@ -607,8 +607,7 @@ func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitio
 	if err := w.drainPartitionReadyLocked(pb); err != nil {
 		return err
 	}
-	// Capture conflict keys in exact dispatch order before swapping pb's keyArena,
-	// then swap populated WideBatch + keyArena into a pooled job so CSV parsing continues concurrently.
+	// Capture conflict keys in dispatch order before handing the batch to a worker.
 	if err := w.enqueuePartitionBatchLocked(tbl, pb, pb.strictlyAsc); err != nil {
 		return err
 	}
@@ -636,15 +635,12 @@ func (w *wideColumnarCopyWriter) enqueuePartitionBatchLocked(tbl *table, pb *wid
 	if !tbl.conflicts.recordWriteIfNoActive() {
 		pb.appendPendingConflictSpans()
 	}
-	var savedPrev []byte
-	if keepPrev {
-		savedPrev = append(savedPrev, pb.prevKey...)
-	}
 	job := w.borrowJob(pb)
 	pb.flushCount++
-	pb.resetBatch()
 	if keepPrev {
-		pb.prevKey = append(pb.prevKey[:0], savedPrev...)
+		pb.resetBatchKeepPrev()
+	} else {
+		pb.resetBatch()
 	}
 	return w.enqueuePrep(job)
 }

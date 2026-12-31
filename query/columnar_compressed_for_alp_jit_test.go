@@ -200,7 +200,7 @@ func TestColumnarCompressedFORALPJITParityAndZeroAlloc(t *testing.T) {
 	if !exprjit.NativeJITSupported() {
 		t.Skip("native JIT disabled or unsupported")
 	}
-	// 270,336 > vcsbCacheMaxRows (262,144) so vcsbColCache never shadows the compressed stripe JIT path.
+	// 270,336 > vcsdCacheMaxRows (262,144) so vcsdColCache never shadows the compressed stripe JIT path.
 	const totalRows = 66 * 4096
 	for _, nullable := range []bool{false, true} {
 		name := "nonnull"
@@ -406,7 +406,7 @@ func BenchmarkColumnarCompressedFORALPJIT(b *testing.B) {
 	if !exprjit.NativeJITSupported() {
 		b.Skip("native JIT disabled or unsupported")
 	}
-	const totalRows = 66 * 4096 // 270,336 rows > vcsbCacheMaxRows
+	const totalRows = 66 * 4096 // 270,336 rows > vcsdCacheMaxRows
 	_, snap, schema := buildWideFORALPTable(b, totalRows, 4096, false)
 	src := FromFileColumnar(snap, schema)
 	cases := []struct {

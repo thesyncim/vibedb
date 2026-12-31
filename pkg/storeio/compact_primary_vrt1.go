@@ -3,10 +3,6 @@ package storeio
 import "github.com/thesyncim/vibecodec/vrs1"
 
 const (
-	vrt1TupleMagic       = "VRT1"
-	vrt1TupleVersion     = 1
-	vrt1TupleHeaderBytes = 8
-
 	// MaxVRT1StripeColumns caps columns per VRS1 stripe.
 	MaxVRT1StripeColumns = vrs1.MaxStripeColumns
 	// MaxVRT1StripeRows caps rows per VRS1 stripe.

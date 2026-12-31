@@ -66,22 +66,17 @@ type CompactPointScratch struct {
 	KeepRaw bool
 
 	// Hot single-shape projection metadata kept contiguous for cache locality.
-	lastValid          bool
-	lastProjValid      bool
-	lastHasDupProj     bool
-	lastHasMissProj    bool
-	lastWhereHole      int8
-	lastMaxHole        int8
-	lastProjCount      uint8
-	lastTemplateInline uint8
-	// Cached strictly-ascending alphabet lookup table (0xff = byte absent)
-	// for compactStreamAlphabet keys; packed here with the 1-byte flags to
-	// avoid a second 7-byte alignment hole.
-	lastAlphaValid      bool
+	lastValid           bool
+	lastProjValid       bool
+	lastHasDupProj      bool
+	lastHasMissProj     bool
+	lastWhereHole       int8
+	lastMaxHole         int8
+	lastProjCount       uint8
+	lastTemplateInline  uint8
 	lastLeafValid       bool
 	lastLeafHintCount   uint8
 	holeCount           int
-	lastAlphaLen        int
 	lastLeafStreamBytes uint32
 	lastNeededMask      uint64
 	lastTemplate        []byte
@@ -101,9 +96,7 @@ type CompactPointScratch struct {
 	// holeIsDirect marks holes that are direct top-level object values.
 	// Any non-direct hole (nested object/array template containing holes)
 	// declines projection cleanly for that field.
-	holeIsDirect   [maxCompactPointCols]bool
-	lastAlphaBytes [256]byte
-	alphaCode      [256]uint8
+	holeIsDirect [maxCompactPointCols]bool
 
 	// Ephemeral pointer-free VKL1 restart-block locator lives inside lookup.
 	lookup compactprimary.PointLookupScratch

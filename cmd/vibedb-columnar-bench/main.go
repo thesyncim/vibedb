@@ -1,5 +1,5 @@
 // Command vibedb-columnar-bench loads an identical deterministic analytical
-// dataset into either VibeDB (single-node embedded USING columnar / "VCSB")
+// dataset into either VibeDB (single-node embedded USING columnar / "VCLF")
 // or ClickHouse (MergeTree ORDER BY id via HTTP) and measures bulk load speed,
 // on-disk bytes/row, cold & warm analytical query latency, OLTP single-row
 // update/delete contrast, result hashes/rows, and cgroup v2 io.stat.
@@ -403,7 +403,7 @@ func runQueries(
 func runVibeDB(ctx context.Context, dbPath, dataDir string, rows int64, batchSize, reps int, ioPath string) (benchReport, error) {
 	rep := benchReport{
 		Engine:      "vibedb",
-		Mode:        "single-node embedded sql/driver (CREATE TABLE ... USING columnar / VCSB)",
+		Mode:        "single-node embedded sql/driver (CREATE TABLE ... USING columnar / VCLF)",
 		StartedUTC:  time.Now().UTC().Format(time.RFC3339Nano),
 		Rows:        rows,
 		Repetitions: reps,

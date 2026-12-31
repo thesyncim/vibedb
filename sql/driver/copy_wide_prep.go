@@ -10,6 +10,7 @@ import (
 
 func (job *widePrepJob) reset() {
 	job.wb.Reset()
+	clear(job.keys)
 	job.keys = job.keys[:0]
 	job.keySpans = job.keySpans[:0]
 	job.keyArena = job.keyArena[:0]
@@ -94,11 +95,14 @@ func (w *wideColumnarCopyWriter) borrowJob(pb *widePartitionBuf) *widePrepJob {
 	job.blkIdx = pb.nextBlkIdx
 	pb.nextBlkIdx++
 	job.wb, pb.wb = pb.wb, job.wb
-	job.keys, pb.keys = pb.keys, job.keys
-	job.keySpans, pb.keySpans = pb.keySpans, job.keySpans
-	job.keyArena, pb.keyArena = pb.keyArena, job.keyArena
-	// Build key slices referencing job's finalized keyArena.
-	job.keys = buildKeySlices(job.keys, job.keyArena, job.keySpans)
+	// Clustered jobs only need the row base. Duplicate checks and conflict
+	// tracking have consumed the business keys before dispatch.
+	if len(w.clusterByCols) == 0 {
+		job.keys, pb.keys = pb.keys, job.keys
+		job.keySpans, pb.keySpans = pb.keySpans, job.keySpans
+		job.keyArena, pb.keyArena = pb.keyArena, job.keyArena
+		job.keys = buildKeySlices(job.keys, job.keyArena, job.keySpans)
+	}
 	job.blockBase = uint64(1) + pb.rowsFlushed
 	job.clusterByCols = w.clusterByCols
 	job.skipTextCols = w.skipTextCols

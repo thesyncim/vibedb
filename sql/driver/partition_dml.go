@@ -118,7 +118,7 @@ func (c *conn) execPartitionedAutocommit(
 	}
 	// txn.Commit routes multi-table commits (including >1 columnar partition)
 	// atomically through tx_commit.go's ApplyTableWrites protocol, which
-	// preserves native VCSB leaves via buildColumnarPrimaryBatchLeaf.
+	// preserves native VCLF leaves via buildColumnarPrimaryBatchLeaf.
 	if err := txn.Commit(); err != nil {
 		return true, nil, err
 	}

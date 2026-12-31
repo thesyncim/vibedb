@@ -108,7 +108,7 @@ func runDecompressedRefGroup(t testing.TB, snap *durable.Snapshot, schema *Colum
 
 func TestCompressedDenseFORGroupByParity(t *testing.T) {
 	t.Logf("compressedGroupMultiAggNativeOK=%v", compressedGroupMultiAggNativeOK())
-	const totalRows = 270_336 // > vcsbCacheMaxRows
+	const totalRows = 270_336 // > vcsdCacheMaxRows
 	for _, nullable := range []bool{false, true} {
 		name := "NonNull"
 		if nullable {
@@ -188,7 +188,7 @@ func containsNULL(row string) bool {
 }
 
 func BenchmarkCompressedGroupFORALPJIT(b *testing.B) {
-	const totalRows = 66 * 4096 // > vcsbCacheMaxRows
+	const totalRows = 66 * 4096 // > vcsdCacheMaxRows
 	_, snap, schema := buildMultiStripeFORALPTable(b, totalRows, 4096, false)
 	src := FromFileColumnar(snap, schema)
 	cases := []struct {

@@ -239,7 +239,7 @@ func TestWideColumnar65536ReopenVerifyAndSkip(t *testing.T) {
 }
 
 func TestColumnarWideClusterMatchesStableOrder(t *testing.T) {
-	keys, batch := makeLogWideBatch(1024, 0, -1, "")
+	_, batch := makeLogWideBatch(1024, 0, -1, "")
 	// Compare counting sort, ranked suffixes, and a prefix that exceeds
 	// the bucket budget against a stable comparison of the original rows.
 	for _, cols := range [][]int{{3, 4, 1}, {3, 1, 4}, {1, 4}, {4, 3, 4}} {
@@ -255,13 +255,13 @@ func TestColumnarWideClusterMatchesStableOrder(t *testing.T) {
 			}
 			return 0
 		})
-		sorted, physicalKeys, err := clusterSortWideBlock(batch, keys, cols, 17)
+		sorted, err := clusterSortWideBlock(batch, cols)
 		if err != nil {
 			t.Fatalf("cluster by %v: %v", cols, err)
 		}
 		for i, row := range order {
-			if sorted.Cols[0].I64[i] != batch.Cols[0].I64[row] || binary.BigEndian.Uint64(physicalKeys[i]) != uint64(17+i) {
-				t.Fatalf("cluster by %v at position %d: want source row %d and physical key %d", cols, i, row, 17+i)
+			if sorted.Cols[0].I64[i] != batch.Cols[0].I64[row] {
+				t.Fatalf("cluster by %v at position %d: want source row %d", cols, i, row)
 			}
 		}
 	}
@@ -281,7 +281,7 @@ func TestWideColumnarSealClusterAndReseal(t *testing.T) {
 	}
 	defer tbl.Close()
 
-	// Insert 40,000 rows in standard <= 4096-row VCSB leaves.
+	// Insert 40,000 rows in standard <= 4096-row VCLF leaves.
 	const totalRows = 40_000
 	services := []string{"zeta", "alpha", "mu", "beta"}
 	var keys [][]byte
@@ -992,7 +992,7 @@ func materializeKeysForTest(v *ColumnarRawBlockView, dst [][]byte, arena []byte)
 		return dst, arena, err
 	}
 	var ok bool
-	dst, arena, ok = storeio.DecodeKeyBlockInto(keyBuf, v.wide.Rows(), dst, arena)
+	dst, arena, ok = columnbatch.DecodeKeyBlockInto(keyBuf, v.wide.Rows(), dst, arena)
 	if !ok {
 		return dst, arena, storeio.ErrCommonPrimaryLeafCorrupt
 	}

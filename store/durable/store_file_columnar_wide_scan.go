@@ -7,13 +7,13 @@ import (
 )
 
 // ColumnarRawScanScratch owns reusable buffers for zero-alloc-warm scanning
-// over wide (and legacy v1) "VCSB" columnar blocks.
+// over wide (and standard) "VCLF" columnar blocks.
 type ColumnarRawScanScratch struct {
 	keyBuf    []byte
 	blockView ColumnarRawBlockView
 }
 
-// ColumnarRawBlockView is a zero-copy view over a validated "VCSB" primary
+// ColumnarRawBlockView is a zero-copy view over a validated "VCLF" primary
 // leaf in a pinned Snapshot. Callers inspect SkipMeta() FIRST and skip
 // disjoint blocks without touching a single PageOverflow extent.
 type ColumnarRawBlockView struct {
@@ -32,16 +32,16 @@ func (v *ColumnarRawBlockView) Cols() int { return v.wide.Cols() }
 // IsWide reports whether this block carries inline WSK1/VTT1 skip metadata.
 func (v *ColumnarRawBlockView) IsWide() bool { return v.wide.IsWide() }
 
-// HasStripeOverflow reports whether the raw VCSB stripe resides in PageOverflow extents.
+// HasStripeOverflow reports whether the raw VCSD stripe resides in PageOverflow extents.
 func (v *ColumnarRawBlockView) HasStripeOverflow() bool { return v.wide.HasStripeOverflow() }
 
 // HasKeysOverflow reports whether the front-coded keyBlock resides in PageOverflow extents.
 func (v *ColumnarRawBlockView) HasKeysOverflow() bool { return v.wide.HasKeysOverflow() }
 
-// SkipMeta returns the zero-copy WideBlockSkipView (Valid() == false for legacy v1 leaves).
+// SkipMeta returns the zero-copy WideBlockSkipView (Valid() == false for standard leaves).
 func (v *ColumnarRawBlockView) SkipMeta() storeio.WideBlockSkipView { return v.wide.SkipMeta() }
 
-// StripeTotalBytes returns the exact raw VCSB stripe byte length.
+// StripeTotalBytes returns the exact raw VCSD stripe byte length.
 func (v *ColumnarRawBlockView) StripeTotalBytes() uint32 { return v.wide.StripeTotalBytes() }
 
 // FirstKey returns the block's minimum primary key (zero-copy).
@@ -50,10 +50,10 @@ func (v *ColumnarRawBlockView) FirstKey() ([]byte, bool) { return v.wide.FirstKe
 // LastKey appends the block's maximum primary key to dst.
 func (v *ColumnarRawBlockView) LastKey(dst []byte) ([]byte, bool) { return v.wide.LastKey(dst) }
 
-// MaterializeStripeInto returns the raw VCSB stripe bytes ready for
+// MaterializeStripeInto returns the raw VCSD stripe bytes ready for
 // columnbatch zero-decompress operators. For inline blocks it returns the
 // zero-copy page slice directly (0 copies, 0 allocs); for overflow blocks it
-// gathers the <= 64 KiB PageOverflow chain into dst (0 allocs warm).
+// gathers up to 4 MiB from the overflow chain into reusable dst.
 func (v *ColumnarRawBlockView) MaterializeStripeInto(dst []byte) ([]byte, error) {
 	if !v.wide.HasStripeOverflow() {
 		return v.wide.InlineStripe(), nil
@@ -63,7 +63,7 @@ func (v *ColumnarRawBlockView) MaterializeStripeInto(dst []byte) ([]byte, error)
 	)
 }
 
-// AppendStripeInto appends the raw VCSB stripe bytes onto dst without an
+// AppendStripeInto appends the raw VCSD stripe bytes onto dst without an
 // intermediate staging buffer (0 allocs warm when dst has capacity).
 func (v *ColumnarRawBlockView) AppendStripeInto(dst []byte) ([]byte, error) {
 	if !v.wide.HasStripeOverflow() {
@@ -74,7 +74,7 @@ func (v *ColumnarRawBlockView) AppendStripeInto(dst []byte) ([]byte, error) {
 	)
 }
 
-// ScanColumnarRawStripesInto iterates over every non-empty "VCSB" columnar
+// ScanColumnarRawStripesInto iterates over every non-empty "VCLF" columnar
 // primary leaf in this Snapshot's pinned generation in sorted primary-key
 // order, yielding a zero-copy ColumnarRawBlockView. SkipMeta() can be checked
 // BEFORE MaterializeStripeInto so skipped blocks never read overflow extents.
@@ -292,6 +292,8 @@ func (c *Table) streamWideColumnarLeafChunks(
 	fn func(*columnbatch.Batch) error,
 ) error {
 	total := view.Len()
+	base, ordinal := view.OrdinalBase()
+	partial := view.HasStripeOverflow() && cols != nil && len(cols) < view.NumCols()
 	hasStripeOv := view.HasStripeOverflow()
 	sHead := view.StripeOverflowHead()
 	sTotal := view.StripeTotalBytes()
@@ -303,7 +305,7 @@ func (c *Table) streamWideColumnarLeafChunks(
 	kHead := view.KeyOverflowHead()
 	kTotal := view.KeyBlockTotalBytes()
 	var fullKeys [][]byte
-	if keys != nil && !hasKeysOv {
+	if keys != nil && !hasKeysOv && !ordinal {
 		var ok bool
 		fullKeys, keys.arena, ok = view.DecodeKeysInto(keys.Keys, keys.arena)
 		if !ok {
@@ -325,7 +327,7 @@ func (c *Table) streamWideColumnarLeafChunks(
 	}
 
 	stripe := inlineStripeCopy
-	if hasStripeOv {
+	if hasStripeOv && !partial {
 		ov, err := c.readColumnarOverflowBuf(sHead, sTotal, state)
 		if err != nil {
 			return err
@@ -340,19 +342,30 @@ func (c *Table) streamWideColumnarLeafChunks(
 		}
 		defer ov.release()
 		var ok bool
-		fullKeys, keys.arena, ok = storeio.DecodeKeyBlockInto(ov.data, total, keys.Keys, keys.arena)
+		fullKeys, keys.arena, ok = columnbatch.DecodeKeyBlockInto(ov.data, total, keys.Keys, keys.arena)
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
 	}
+	if keys != nil && !ordinal {
+		defer func() { keys.Keys = fullKeys }()
+	}
 	for start := 0; start < total; start += columnbatch.MaxBatchRows {
 		chunkRows := min(columnbatch.MaxBatchRows, total-start)
-		if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, start, chunkRows, cols); err != nil {
+		var err error
+		if partial {
+			var handled bool
+			handled, err = c.decodeOverflowProjection(state, sHead, sTotal, total, start, chunkRows, cols, dst)
+			if !handled {
+				return storeio.ErrCommonPrimaryLeafCorrupt
+			}
+		} else {
+			err = columnbatch.DecodeWideStripeChunkInto(dst, stripe, start, chunkRows, cols)
+		}
+		if err != nil {
 			return err
 		}
-		if keys != nil {
-			keys.Keys = fullKeys[start : start+chunkRows]
-		}
+		keys.selectChunk(fullKeys, base, start, chunkRows)
 		if err := fn(dst); err != nil {
 			return err
 		}

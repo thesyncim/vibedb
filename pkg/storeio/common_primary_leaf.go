@@ -95,7 +95,7 @@ const (
 	// replaces class 5 as the only durable primary-leaf grammar emitted by the
 	// current writer.
 	CommonPrimaryLeafCompact = primaryleaf.CommonPrimaryLeafCompact
-	// CommonPrimaryLeafColumnar is the native "VCSB" typed columnar leaf format.
+	// CommonPrimaryLeafColumnar is the native "VCLF" typed columnar leaf format.
 	CommonPrimaryLeafColumnar = primaryleaf.CommonPrimaryLeafColumnar
 )
 

@@ -86,7 +86,7 @@ func TestColumnarBatchWriteBatchSplitsReadsAndReopen(t *testing.T) {
 		t.Fatal("IsColumnar() = false, want true")
 	}
 
-	// Insert enough rows in batches to force multiple VCSB leaf splits.
+	// Insert enough rows in batches to force multiple VCLF leaf splits.
 	const totalRows = 180
 	expected := make(map[string]string, totalRows)
 	for base := 0; base < totalRows; base += 30 {
@@ -214,7 +214,7 @@ func TestColumnarBatchWriteBatchSplitsReadsAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopen from disk and verify every VCSB leaf decodes cleanly.
+	// Reopen from disk and verify every VCLF leaf decodes cleanly.
 	f2, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +230,7 @@ func TestColumnarBatchWriteBatchSplitsReadsAndReopen(t *testing.T) {
 
 func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
 	for _, walBacked := range []bool{false, true} {
-		name := "legacy"
+		name := "no_wal"
 		if walBacked {
 			name = "wal_backed"
 		}

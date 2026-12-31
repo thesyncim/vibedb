@@ -51,7 +51,7 @@ flowchart LR
 
 | Data | Representation and execution |
 | --- | --- |
-| [Rows and columns](formats/storage-leaves.md) | `VCS1` stores compact document stripes, `VCSB` stores typed columnar batches, and `VRS1` stores fixed-schema stripes; eligible scans evaluate packed values with [SIMD kernels](simd.md). |
+| [Rows and columns](formats/storage-leaves.md) | `VCS1` stores compact document stripes, `VCLF` leaves store typed batches in `VCSD` stripes, and `VRS1` stores fixed-schema stripes; eligible scans evaluate packed values with [SIMD kernels](simd.md). |
 | [Time ranges](../sql/driver/partition_test.go) | Range partitions route inserts by partition key, allowing predicates on that key to prune unrelated partitions during scans. |
 | [Full-text search](api/search.md) | `TIN` indexes map terms to postings; readers merge the sealed base with pending updates while suppressing replaced rows, computing BM25 over statistics for the visible corpus. |
 | [Vector similarity](api/vectors.md) | Memory sessions scan `VECTOR` values exactly, whereas file catalogs can use HNSW for approximate nearest neighbors. [Index formats](formats/indexes.md) also document Vamana + RaBitQ, sparse vectors, and ColBERT. |

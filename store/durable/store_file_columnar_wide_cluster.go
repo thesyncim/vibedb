@@ -3,7 +3,6 @@ package durable
 import (
 	"bytes"
 	"cmp"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -229,19 +228,16 @@ func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
 	return nil
 }
 
-func clusterSortWideBlock(
-	wb *columnbatch.WideBatch,
-	keys [][]byte,
-	clusterByCols []int,
-	blockBaseRow uint64,
-) (*columnbatch.WideBatch, [][]byte, error) {
-	if len(clusterByCols) == 0 {
-		return wb, keys, nil
-	}
+func clusterSortWideBlock(wb *columnbatch.WideBatch, clusterByCols []int) (*columnbatch.WideBatch, error) {
 	for _, ci := range clusterByCols {
 		if ci < 0 || ci >= len(wb.Cols) {
-			return nil, nil, fmt.Errorf("%w: clusterBy col %d out of range [0,%d)", columnbatch.ErrInvalidColumn, ci, len(wb.Cols))
+			return nil, fmt.Errorf("%w: clusterBy col %d out of range [0,%d)", columnbatch.ErrInvalidColumn, ci, len(wb.Cols))
 		}
+	}
+	// Sorted ingest and resealing need neither a permutation nor a copy of
+	// every column. Stop at the first inversion on unsorted input.
+	if wideClusterOrdered(wb, clusterByCols) {
+		return wb, nil
 	}
 	rows := wb.Rows
 	const maxRankCard = 4096
@@ -394,16 +390,23 @@ func clusterSortWideBlock(
 	sorted.Rows = rows
 	for ci := range wb.Cols {
 		if err := reorderWideColumn(&sorted.Cols[ci], &wb.Cols[ci], order); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	// Assign strictly ascending 8-byte BE physical keys for the clustered block.
-	newKeys := make([][]byte, rows)
-	keyArena := make([]byte, rows*8)
-	for i := 0; i < rows; i++ {
-		off := i * 8
-		binary.BigEndian.PutUint64(keyArena[off:off+8], blockBaseRow+uint64(i))
-		newKeys[i] = keyArena[off : off+8 : off+8]
+	return &sorted, nil
+}
+
+func wideClusterOrdered(wb *columnbatch.WideBatch, cols []int) bool {
+	for i := 1; i < wb.Rows; i++ {
+		for _, idx := range cols {
+			cmp := compareWideColRows(&wb.Cols[idx], i-1, i)
+			if cmp > 0 {
+				return false
+			}
+			if cmp < 0 {
+				break
+			}
+		}
 	}
-	return &sorted, newKeys, nil
+	return true
 }

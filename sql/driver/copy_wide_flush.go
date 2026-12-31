@@ -26,7 +26,6 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 		}
 		return nil
 	}
-	keys := pb.buildKeys()
 	tbl, err := w.ensurePartitionTableLocked(pb)
 	if err != nil {
 		return err
@@ -44,10 +43,14 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 
 	// Direct-to-wide fast path for empty partitions (both single-block AND
 	// multi-block >65,536 rows!): encode each <=65,536-row buffer ONCE into a
-	// sealed wide "VCSB" block with monotonically increasing physical keys —
+	// sealed wide "VCLF" block with monotonically increasing physical keys —
 	// zero tiny 4,096-row leaves, zero re-read, zero re-encode, and ONE COW
 	// root swap + fsync per partition on commit (or per 64 MiB RAM cap).
 	if !pb.hadExisting && !pb.needsSeal && (len(w.clusterByCols) > 0 || pb.strictlyAsc) {
+		var keys [][]byte
+		if len(w.clusterByCols) == 0 {
+			keys = pb.buildKeys()
+		}
 		blockBase := uint64(1) + pb.rowsFlushed
 		prepared, err := durable.PrepareColumnarWideBlock(
 			keys, &pb.wb, w.clusterByCols, w.skipTextCols, blockBase, &pb.wideBuilder,
@@ -64,13 +67,11 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 			if err := w.commitPartitionPendingLocked(pb); err != nil {
 				return err
 			}
-			if len(keys) > 0 && !tbl.conflicts.recordWriteIfNoActive() {
-				tbl.conflicts.recordBinary(rawBinaryKeys(keys))
+			if len(pb.keySpans) > 0 && !tbl.conflicts.recordWriteIfNoActive() {
+				tbl.conflicts.recordBinary(rawBinaryKeys(pb.buildKeys()))
 			}
 		} else if !tbl.conflicts.recordWriteIfNoActive() {
-			for _, k := range keys {
-				pb.appendPendingConflictKey(k)
-			}
+			pb.appendPendingConflictSpans()
 		}
 
 		// Preserve prevKey across mid-stream flushes while strictly ascending so
@@ -99,7 +100,7 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 	}
 
 	// Non-empty existing partition: append via PutColumnarBatches (preserves
-	// all existing rows) and seal into clustered wide "VCSB" blocks on final EOF.
+	// all existing rows) and seal into clustered wide "VCLF" blocks on final EOF.
 	numBatches := (pb.wb.Rows + columnbatch.MaxBatchRows - 1) / columnbatch.MaxBatchRows
 	batches := make([]*columnbatch.Batch, 0, numBatches)
 	defer func() {
@@ -149,6 +150,7 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 		b.Rows = end - start
 		batches = append(batches, b)
 	}
+	keys := pb.buildKeys()
 	if err := tbl.collection.PutColumnarBatches(keys, batches); err != nil {
 		return err
 	}
@@ -197,7 +199,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 	// 2. Materialize any unmaterialized partition durable.Tables under db.mu
 	// and dispatch all empty-partition tail buffers concurrently to the bounded
 	// worker pool for parallel clusterSort + EncodeWideStripe + VTT1 prep!
-	var legacyBufs []*widePartitionBuf
+	var syncBufs []*widePartitionBuf
 	for _, pb := range w.bufs {
 		hasWork := pb.wb.Rows > 0 || len(pb.pendingBlocks) > 0 || pb.inFlight > 0 || len(pb.readyPrep) > 0
 		var tbl *table
@@ -217,12 +219,12 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 				return err
 			}
 		} else {
-			legacyBufs = append(legacyBufs, pb)
+			syncBufs = append(syncBufs, pb)
 		}
 	}
 
-	// 3. Handle any legacy (non-empty existing) partitions synchronously.
-	for _, pb := range legacyBufs {
+	// 3. Flush existing, unordered or resealed partitions synchronously.
+	for _, pb := range syncBufs {
 		if err := w.flushPartitionLocked(pb, true); err != nil {
 			return err
 		}

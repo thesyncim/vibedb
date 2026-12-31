@@ -25,13 +25,13 @@ import (
 const (
 	// columnarMaxInsertRows is the maximum number of rows accepted in a single
 	// multi-row INSERT ... VALUES statement against a USING columnar table.
-	// Columnar writes commit directly to COW VCSB leaves rather than the
+	// Columnar writes commit directly to COW VCLF leaves rather than the
 	// 64-document VCS1 recovery journal.
 	columnarMaxInsertRows  = 65536
 	columnarMaxInsertBytes = 64 << 20
 )
 
-// buildColumnarLayout derives the deterministic physical "VCSB" column specs
+// buildColumnarLayout derives the deterministic physical "VCLF" column specs
 // and query.ColumnarSchema from a table's declared schema metadata.
 func (meta *tableMeta) buildColumnarLayout() ([]columnbatch.ColSpec, *query.ColumnarSchema, error) {
 	if meta == nil || !meta.Columnar {
@@ -235,7 +235,7 @@ func (t *table) putColumnarSeeds(collection *durable.Table, seeds []seedDocument
 	return t.putColumnarDocsToStore(collection, keys, docs)
 }
 
-// putColumnarDocs encodes validated JSON documents into typed "VCSB" columnar
+// putColumnarDocs encodes validated JSON documents into typed "VCLF" columnar
 // batches and writes them to t.table via PutColumnarBatch in bounded
 // chunks of at most columnbatch.MaxBatchRows.
 func (t *table) putColumnarDocs(keys [][]byte, docs [][]byte) error {
@@ -571,7 +571,7 @@ func appendOrderedPrimaryScalarKey(dst []byte, pkType columnbatch.ColType, arg a
 	}
 }
 
-// getColumnarRowJSONFromTable performs a point lookup on a "VCSB"
+// getColumnarRowJSONFromTable performs a point lookup on a "VCLF"
 // table and appends the matched row encoded as a compact JSON object to dst.
 func getColumnarRowJSONFromTable(dst []byte, col *durable.Table, key []byte) ([]byte, bool, error) {
 	if col == nil {
@@ -590,7 +590,7 @@ func getColumnarRowJSONFromTable(dst []byte, col *durable.Table, key []byte) ([]
 }
 
 // getColumnarRowJSONFromSnapshot performs a snapshot-isolated point lookup on
-// a "VCSB" snapshot and appends the matched row encoded as JSON to dst.
+// a "VCLF" snapshot and appends the matched row encoded as JSON to dst.
 func getColumnarRowJSONFromSnapshot(dst []byte, snap *durable.Snapshot, key []byte) ([]byte, bool, error) {
 	if snap == nil {
 		return dst, false, nil
@@ -607,7 +607,7 @@ func getColumnarRowJSONFromSnapshot(dst []byte, snap *durable.Snapshot, key []by
 	return appendColumnarBatchRowJSON(dst, batch, 0), true, nil
 }
 
-// hasColumnarKeyInTable checks whether key exists in a "VCSB" table
+// hasColumnarKeyInTable checks whether key exists in a "VCLF" table
 // without decoding any column payload (0 columns projected!).
 func hasColumnarKeyInTable(col *durable.Table, key []byte) (bool, error) {
 	if col == nil {
@@ -618,7 +618,7 @@ func hasColumnarKeyInTable(col *durable.Table, key []byte) (bool, error) {
 	return col.GetColumnarInto(key, []int{}, batch)
 }
 
-// hasColumnarKeyInSnapshot checks whether key exists in a "VCSB" snapshot
+// hasColumnarKeyInSnapshot checks whether key exists in a "VCLF" snapshot
 // without decoding any column payload.
 func hasColumnarKeyInSnapshot(snap *durable.Snapshot, key []byte) (bool, error) {
 	if snap == nil {
@@ -629,7 +629,7 @@ func hasColumnarKeyInSnapshot(snap *durable.Snapshot, key []byte) (bool, error) 
 	return snap.GetColumnarInto(key, []int{}, batch)
 }
 
-// scanColumnarSnapshotDocs streams every row of a "VCSB" snapshot as compact
+// scanColumnarSnapshotDocs streams every row of a "VCLF" snapshot as compact
 // JSON bytes (used for UPDATE/DELETE matching, UNIQUE checks, and dirty overlays).
 func scanColumnarSnapshotDocs(snap *durable.Snapshot, fn func(doc []byte) error) error {
 	if snap == nil || snap.Len() == 0 {
@@ -651,7 +651,7 @@ func scanColumnarSnapshotDocs(snap *durable.Snapshot, fn func(doc []byte) error)
 	})
 }
 
-// materializeColumnarOverlayInto populates seg with the merged view of a "VCSB"
+// materializeColumnarOverlayInto populates seg with the merged view of a "VCLF"
 // snapshot and uncommitted transaction writes in state.
 func materializeColumnarOverlayInto(seg *store.Segment, state *txTable) error {
 	seg.Reset()

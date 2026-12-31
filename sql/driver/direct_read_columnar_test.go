@@ -14,7 +14,7 @@ import (
 func setupColumnarBenchDB(tb testing.TB, rows int, sealWide bool) (*Database, *Session) {
 	tb.Helper()
 	ctx := context.Background()
-	db, err := Open(filepath.Join(tb.TempDir(), "vcsb_bench.vdb"))
+	db, err := Open(filepath.Join(tb.TempDir(), "vclf_bench.vdb"))
 	if err != nil {
 		tb.Fatalf("open: %v", err)
 	}
@@ -75,9 +75,9 @@ func setupColumnarBenchDB(tb testing.TB, rows int, sealWide bool) (*Database, *S
 func TestDirectReadColumnarPKPointAndRange(t *testing.T) {
 	ctx := context.Background()
 	for _, sealWide := range []bool{false, true} {
-		name := "legacy_vcsb"
+		name := "legacy_vclf"
 		if sealWide {
-			name = "wide_vcsb"
+			name = "wide_vclf"
 		}
 		t.Run(name, func(t *testing.T) {
 			db, sess := setupColumnarBenchDB(t, 600, sealWide)

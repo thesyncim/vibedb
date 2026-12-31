@@ -375,7 +375,7 @@ func (c *Table) stagePreparedWideBlock(
 		Bucket:     storeio.BucketID(0), // restamped by StageRawLeaf
 	}
 	page, inlined, err := storeio.BuildColumnarWideLeafInline(
-		leafBuf, hdr, blk.keyBlock, blk.stripe, blk.skipMeta,
+		leafBuf, hdr, storeio.WideKeys{Data: blk.keyBlock, Ordinal: blk.ordinal}, blk.stripe, blk.skipMeta,
 		blk.rowCount, blk.colCount, wideBuilder,
 	)
 	if err != nil {
@@ -404,7 +404,7 @@ func (c *Table) stagePreparedWideBlock(
 			meta          = blk.skipMeta
 		)
 		for attempt := 0; attempt < 2; attempt++ {
-			if !keysOverflow && uint64(headerAndStripeRef)+uint64(len(blk.keyBlock))+uint64(len(meta)) > uint64(maxLeafPayload) {
+			if !blk.ordinal && !keysOverflow && uint64(headerAndStripeRef)+uint64(len(blk.keyBlock))+uint64(len(meta)) > uint64(maxLeafPayload) {
 				keysOverflow = true
 				var kPages int
 				var kBytes uint64
@@ -418,7 +418,7 @@ func (c *Table) stagePreparedWideBlock(
 			}
 			page, err = storeio.BuildColumnarWideLeafExternal(
 				leafBuf, hdr, blk.rowCount, blk.colCount,
-				inlineKeyData, keysOverflow,
+				storeio.WideKeys{Data: inlineKeyData, Ordinal: blk.ordinal}, keysOverflow,
 				blk.firstKey, blk.lastKey,
 				keyRef, uint32(len(blk.keyBlock)),
 				nil, stripeOverflow,

@@ -173,16 +173,3 @@ func EncodeBWV1Uint64(dst []byte, vals []uint64) ([]byte, error) {
 func OpenBWV1View(data []byte) (BWV1Column, error) {
 	return bwv1.OpenBWV1View(data)
 }
-
-// BSL1 bit-sliced column aliases backed by github.com/thesyncim/vibecodec/bwv1.
-var ErrBSL1Corrupt = bwv1.ErrBSL1Corrupt
-
-type BitSliceColumn = bwv1.BitSliceColumn
-
-func EncodeBitSliceInt64(dst []byte, vals []int64) ([]byte, error) {
-	return bwv1.EncodeBitSliceInt64(dst, vals)
-}
-
-func OpenBitSliceView(data []byte) (BitSliceColumn, error) {
-	return bwv1.OpenBitSliceView(data)
-}

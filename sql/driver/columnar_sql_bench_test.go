@@ -68,7 +68,7 @@ func BenchmarkEndToEndSQLColumnarVsDocument(b *testing.B) {
 		name string
 		path string
 	}{
-		{"VCSB_Columnar_TypedRuntime", colPath},
+		{"VCLF_Columnar_TypedRuntime", colPath},
 		{"VCS1_Document_TypedRuntime", docPath},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -120,7 +120,7 @@ func BenchmarkEndToEndSQLColumnarVsDocument(b *testing.B) {
 		name string
 		path string
 	}{
-		{"VCSB_Columnar_DatabaseSQL", colPath},
+		{"VCLF_Columnar_DatabaseSQL", colPath},
 		{"VCS1_Document_DatabaseSQL", docPath},
 	} {
 		b.Run(tc.name, func(b *testing.B) {

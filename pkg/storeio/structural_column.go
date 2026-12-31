@@ -100,15 +100,6 @@ type StructuralScratch struct {
 	inner structural.StructuralScratch
 	fsst  fsstScratch
 	alp   ALPScratch
-	// Retained because compact_stream_codec.go and compact_primary_vrt1.go
-	// reset or reuse these fields directly across probes.
-	candBuf    []byte
-	rawBuf     []byte
-	tsValues   []int64
-	uuidRaws   []byte
-	uuidBits   []byte
-	ipRaws     []byte
-	decodeEnds []int
 }
 
 func EncodeStructuralStrings(dst []byte, rows [][]byte) ([]byte, StructuralKind) {

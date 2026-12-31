@@ -94,7 +94,7 @@ func TestColumnarWideBlockInlineFastPath(t *testing.T) {
 	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
 	hdr := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 3, Bucket: bucket}
 	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
-	page, inlined, err := BuildColumnarWideLeafInline(dst, hdr, keyBlock, stripe, skipMeta, wb.Rows, len(wb.Cols), &builder)
+	page, inlined, err := BuildColumnarWideLeafInline(dst, hdr, WideKeys{Data: keyBlock}, stripe, skipMeta, wb.Rows, len(wb.Cols), &builder)
 	if err != nil {
 		t.Fatalf("BuildColumnarWideLeafInline: %v", err)
 	}
@@ -212,7 +212,7 @@ func TestColumnarWideBlockExternalAndCorruption(t *testing.T) {
 	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
 
 	// Confirm 65,536-row block triggers external path cleanly.
-	_, inlined, err := BuildColumnarWideLeafInline(dst, hdr, keyBlock, stripe, skipMeta, wb.Rows, len(wb.Cols), &builder)
+	_, inlined, err := BuildColumnarWideLeafInline(dst, hdr, WideKeys{Data: keyBlock}, stripe, skipMeta, wb.Rows, len(wb.Cols), &builder)
 	if err != nil {
 		t.Fatalf("BuildColumnarWideLeafInline: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestColumnarWideBlockExternalAndCorruption(t *testing.T) {
 	sRef := PageRef{Offset: layout.DataStart + 131072, LogicalID: 101, Generation: 5, Length: 65536, Kind: PageOverflow}
 	page, err := BuildColumnarWideLeafExternal(
 		dst, hdr, wb.Rows, len(wb.Cols),
-		nil, true, keys[0], keys[len(keys)-1], kRef, uint32(len(keyBlock)),
+		WideKeys{}, true, keys[0], keys[len(keys)-1], kRef, uint32(len(keyBlock)),
 		nil, true, sRef, uint32(len(stripe)),
 		skipMeta, &builder,
 	)

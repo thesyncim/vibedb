@@ -150,7 +150,7 @@ func FromFile(s *durable.Snapshot) Source {
 	return Source{kind: sourceFileSnapshot, file: s}
 }
 
-// ColumnarSchema describes the ordered column names of a "VCSB" columnar
+// ColumnarSchema describes the ordered column names of a "VCSD" columnar
 // durable table so query execution can push down column projections
 // directly to ScanColumnarInto without probing the first leaf on every call.
 type ColumnarSchema struct {
@@ -180,7 +180,7 @@ func (s *ColumnarSchema) IndexOf(name string) int {
 	return -1
 }
 
-// FromFileColumnar names a page-backed [durable.Snapshot] backed by "VCSB"
+// FromFileColumnar names a page-backed [durable.Snapshot] backed by "VCSD"
 // on-disk columnar leaves along with its known column layout. schema may be nil,
 // in which case execution discovers the schema from the first leaf.
 func FromFileColumnar(s *durable.Snapshot, schema *ColumnarSchema) Source {
@@ -193,7 +193,7 @@ type multiFileColumnarPayload struct {
 }
 
 // FromMultiFileColumnar names zero, one, or more page-backed [durable.Snapshot]
-// partitions backed by "VCSB" columnar leaves along with their shared column
+// partitions backed by "VCLF" columnar leaves along with their shared column
 // layout. Execution prunes wide blocks via WSK1/VTT1 metadata, evaluates
 // conjunctive predicates directly on compressed stripes, and late-materializes
 // surviving rows in parallel across cores without JSON conversion.

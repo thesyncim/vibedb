@@ -155,7 +155,7 @@ func compressedGroupMultiAggNativeOK() bool {
 		if !exprjit.NativeJITSupported() {
 			return
 		}
-		cc := getVCSBInstantJIT().Cache()
+		cc := getVCSDInstantJIT().Cache()
 		if cc == nil {
 			return
 		}
@@ -224,8 +224,8 @@ type compressedGroupBuilder struct {
 
 func (b *compressedGroupBuilder) reset() {
 	b.nodes = b.s.nodesBuf[:0]
-	b.s.colNodeIdx = vcsbColNodeIdxInit
-	b.s.rawColNodeIdx = vcsbColNodeIdxInit
+	b.s.colNodeIdx = vcsdColNodeIdxInit
+	b.s.rawColNodeIdx = vcsdColNodeIdxInit
 	clear(b.s.in.ParamsI64[:b.s.nI64P])
 	clear(b.s.in.ParamsF64[:b.s.nF64P])
 	clear(b.s.in.CompressedBase[:b.spec.nCompCols])
@@ -600,7 +600,7 @@ func (p *plan) matchCompressedGroupAgg(
 		return idx, true
 	}
 	if needWhere {
-		if !collectVCSBWhereSlots(p.where, sc.valToBatch, spec.slots[:maxComp], &spec.nCompCols) {
+		if !collectVCSDWhereSlots(p.where, sc.valToBatch, spec.slots[:maxComp], &spec.nCompCols) {
 			return compressedGroupAggSpec{}, false
 		}
 	}
@@ -653,7 +653,7 @@ func (p *plan) matchCompressedGroupAgg(
 			return compressedGroupAggSpec{}, false
 		}
 	}
-	if spec.nPlanAggs == 0 || !resolveVCSBPhysCols(spec.slots[:spec.nCompCols], projCols, spec.physCols[:spec.nCompCols]) {
+	if spec.nPlanAggs == 0 || !resolveVCSDPhysCols(spec.slots[:spec.nCompCols], projCols, spec.physCols[:spec.nCompCols]) {
 		return compressedGroupAggSpec{}, false
 	}
 	return spec, true
@@ -1048,7 +1048,7 @@ func (p *plan) runCompressedDenseGroupJIT(
 		Aggs:       s.aggs[:nAggs],
 		FloatMode:  exprjit.FloatStrict,
 	}
-	jit := getVCSBInstantJIT()
+	jit := getVCSDInstantJIT()
 	for start := 0; start < blockRows; start += denseFORGroupChunk {
 		n := min(denseFORGroupChunk, blockRows-start)
 		if !unpackGroupFORChunk(s.grp[:], spec.grpViews[0], start, n, 0) {
@@ -1132,7 +1132,7 @@ func (p *plan) runCompressedHashGroupJIT(
 	if needKey2 {
 		prog.GroupCol2 = grpSlot2
 	}
-	jit := getVCSBInstantJIT()
+	jit := getVCSDInstantJIT()
 	for {
 		s.ensureHashBufs(hCap, nAggs, needKey2)
 		s.in.HashKeys = s.hashKeys[:hCap]

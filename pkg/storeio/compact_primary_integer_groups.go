@@ -168,10 +168,6 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 	return compactprimary.VisitMultiShapeIntegerGroups(&geom, needSum, shapeSeen, shapeWork, visit)
 }
 
-type integerStreamFastDecoder struct {
-	inner compactprimary.IntegerStreamFastDecoder
-}
-
 func unifiedCanonicalInt64Value(src []byte) (int64, bool) {
 	return compactprimary.CanonicalInt64Value(src)
 }

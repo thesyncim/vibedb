@@ -80,7 +80,7 @@ func getBenchEnv(b *testing.B) *sharedBenchEnv {
 		benchEnv.rowDB = rowDB
 		benchEnv.stats = stats
 
-		// 2. Columnar (USING columnar / VCSB) analytical database
+		// 2. Columnar (USING columnar / VCLF) analytical database
 		colPath := filepath.Join(dir, "lexsimplex_col.vdb")
 		colDB, err := sql.Open("vibedb", colPath)
 		if err != nil {
@@ -821,7 +821,7 @@ func BenchmarkLexSimplex_DoctrineFTS_TIN_Top10(b *testing.B) {
 	reportQPS(b)
 }
 
-// === 4. ANALYTICAL AGGREGATIONS: ROW (VCS1) vs COLUMNAR (VCSB) ===
+// === 4. ANALYTICAL AGGREGATIONS: ROW (VCS1) vs COLUMNAR (VCLF) ===
 
 func BenchmarkLexSimplex_Analytics_CourtOutcome_Row(b *testing.B) {
 	env := getBenchEnv(b)

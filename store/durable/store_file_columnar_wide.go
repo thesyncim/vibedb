@@ -41,11 +41,12 @@ type wideBlockPrepared struct {
 	rowCount int
 	colCount int
 	keyBlock []byte
+	ordinal  bool
 	stripe   []byte
 	skipMeta []byte
 }
 
-// PreparedWideBlock is an immutable, pre-encoded wide "VCSB" columnar block
+// PreparedWideBlock is an immutable, pre-encoded wide "VCLF" columnar block
 // ready to be committed via PutColumnarWideBlocks or AppendColumnarWideBlocks
 // without re-decoding or re-compressing.
 type PreparedWideBlock struct {
@@ -66,14 +67,15 @@ func (b PreparedWideBlock) FirstKey() []byte { return b.blk.firstKey }
 // LastKey returns a copy-free view of the block's maximum physical key.
 func (b PreparedWideBlock) LastKey() []byte { return b.blk.lastKey }
 
-// Stripe returns a copy-free view of the block's encoded VCSB wide stripe.
+// Stripe returns a copy-free view of the block's encoded VCSD wide stripe.
 func (b PreparedWideBlock) Stripe() []byte { return b.blk.stripe }
 
 // PrepareColumnarWideBlock encodes wb (up to 65,536 rows) into a self-contained
 // PreparedWideBlock with optional clustering sort and inline WSK1/VTT1 skip
 // metadata. When clusterByCols is non-empty, rows are sorted by clusterByCols
 // and assigned strictly ascending 8-byte big-endian physical keys starting at
-// blockBaseRow.
+// blockBaseRow. The leaf stores just this base. Clustered callers may pass
+// nil keys. Unclustered callers must supply one ordered key per row.
 func PrepareColumnarWideBlock(
 	keys [][]byte,
 	wb *columnbatch.WideBatch,
@@ -86,17 +88,39 @@ func PrepareColumnarWideBlock(
 	if builder == nil {
 		builder = &localBuilder
 	}
-	if wb == nil || wb.Rows == 0 || wb.Rows > storeio.ColumnarWideLeafMaxRows {
+	if wb == nil || wb.Rows <= 0 || wb.Rows > storeio.ColumnarWideLeafMaxRows {
 		return PreparedWideBlock{}, fmt.Errorf("%w: invalid wide block row count", columnbatch.ErrInvalidBatch)
 	}
+	var first, last, keyBlock []byte
 	var err error
-	wb, keys, err = clusterSortWideBlock(wb, keys, clusterByCols, blockBaseRow)
-	if err != nil {
-		return PreparedWideBlock{}, err
-	}
-	keyBlock, err := storeio.EncodeColumnarKeyBlockInto(nil, keys)
-	if err != nil {
-		return PreparedWideBlock{}, err
+	ordinal := len(clusterByCols) != 0
+	if ordinal {
+		if blockBaseRow > math.MaxUint64-uint64(wb.Rows-1) {
+			return PreparedWideBlock{}, fmt.Errorf("%w: clustered key overflow", storeio.ErrInvalidWrite)
+		}
+		wb, err = clusterSortWideBlock(wb, clusterByCols)
+		if err != nil {
+			return PreparedWideBlock{}, err
+		}
+		bounds := make([]byte, 16)
+		first, last = bounds[:8:8], bounds[8:]
+		binary.BigEndian.PutUint64(first, blockBaseRow)
+		binary.BigEndian.PutUint64(last, blockBaseRow+uint64(wb.Rows-1))
+		keyBlock = first
+	} else {
+		if len(keys) != wb.Rows {
+			return PreparedWideBlock{}, columnbatch.ErrInvalidBatch
+		}
+		keyBlock, err = storeio.EncodeColumnarKeyBlockInto(nil, keys)
+		if err != nil {
+			return PreparedWideBlock{}, err
+		}
+		// The caller can immediately reuse its key arena.
+		k0, k1 := keys[0], keys[len(keys)-1]
+		bounds := make([]byte, len(k0)+len(k1))
+		first, last = bounds[:len(k0):len(k0)], bounds[len(k0):]
+		copy(first, k0)
+		copy(last, k1)
 	}
 	stripe, err := columnbatch.EncodeWideStripe(nil, wb)
 	if err != nil {
@@ -110,15 +134,8 @@ func PrepareColumnarWideBlock(
 	if err != nil {
 		return PreparedWideBlock{}, err
 	}
-	// Clone both boundary keys into one backing slice so callers may safely
-	// reuse their key arena for subsequent blocks without aliasing.
-	k0, k1 := keys[0], keys[len(keys)-1]
-	bounds := make([]byte, len(k0)+len(k1))
-	copy(bounds, k0)
-	copy(bounds[len(k0):], k1)
 	return PreparedWideBlock{blk: wideBlockPrepared{
-		firstKey: bounds[:len(k0):len(k0)],
-		lastKey:  bounds[len(k0):],
+		firstKey: first, lastKey: last, ordinal: ordinal,
 		rowCount: wb.Rows,
 		colCount: len(wb.Cols),
 		keyBlock: keyBlock,
@@ -128,14 +145,14 @@ func PrepareColumnarWideBlock(
 }
 
 // PutColumnarWideBlocks atomically replaces the table contents with one or more
-// pre-encoded wide "VCSB" blocks in a single COW root swap and fsync. Blocks
+// pre-encoded wide "VCLF" blocks in a single COW root swap and fsync. Blocks
 // must have strictly ascending, non-overlapping physical key ranges.
 func (c *Table) PutColumnarWideBlocks(blocks []PreparedWideBlock) error {
 	return c.writeWideBlocks(blocks, false)
 }
 
 // AppendColumnarWideBlocks atomically appends one or more pre-encoded wide
-// "VCSB" blocks after the table's existing leaves in a single COW root swap
+// "VCLF" blocks after the table's existing leaves in a single COW root swap
 // without decoding, re-compressing, or rewriting existing PageOverflow chains.
 // Existing leaves' keys must be strictly less than blocks[0].FirstKey().
 func (c *Table) AppendColumnarWideBlocks(blocks []PreparedWideBlock) error {
@@ -178,7 +195,7 @@ func (c *Table) writeWideBlocks(blocks []PreparedWideBlock, appendExisting bool)
 	return err
 }
 
-// PutColumnarWideBatch writes up to 65,536 rows directly as a wide "VCSB" cold
+// PutColumnarWideBatch writes up to 65,536 rows directly as a wide "VCLF" cold
 // block with inline WSK1 min/max + optional VTT1 token/trigram skip filters.
 // Existing rows in the table are replaced atomically via COW root swap.
 // Intended for sealed cold partitions and bulk ingest tests.
@@ -191,7 +208,7 @@ func (c *Table) PutColumnarWideBatch(
 	return c.writeWideBatch(keys, wb, clusterByCols, skipTextCols, false)
 }
 
-// AppendColumnarWideBatch encodes up to 65,536 rows directly as a wide "VCSB"
+// AppendColumnarWideBatch encodes up to 65,536 rows directly as a wide "VCLF"
 // block and appends it after existing leaves in a single COW root swap without
 // rewriting prior overflow chains. When clusterByCols is non-empty and the
 // table already contains 8-byte BE clustered keys, the new block is assigned
@@ -212,7 +229,7 @@ func (c *Table) writeWideBatch(
 	if err := c.requireWideColumnarTable(); err != nil {
 		return err
 	}
-	if wb == nil || len(keys) != wb.Rows {
+	if wb == nil || (len(clusterByCols) == 0 && len(keys) != wb.Rows) {
 		return columnbatch.ErrInvalidBatch
 	}
 	if wb.Rows == 0 {
@@ -293,7 +310,7 @@ func (c *Table) prepareWideColumnarRewriteLocked() (*fileStoreState, error) {
 	return state, nil
 }
 
-// SealWideColumnar synchronously coalesces all existing "VCSB" columnar leaves
+// SealWideColumnar synchronously coalesces all existing "VCLF" columnar leaves
 // into wide cold blocks (up to 65,536 rows each), optionally clustering rows
 // within each block by clusterByCols, building inline WSK1 min/max bounds and
 // VTT1 Binary-Fuse3 token/trigram filters for skipTextCols, and atomically
@@ -327,9 +344,12 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 		inputLeaves int
 		wideBuilder storeio.ColumnarWideLeafBuilder
 		scanBatch   = columnbatch.GetBatch()
-		scanKeys    ColumnarKeys
+		scanKeys    *ColumnarKeys
 	)
 	defer columnbatch.PutBatch(scanBatch)
+	if len(clusterByCols) == 0 {
+		scanKeys = &ColumnarKeys{}
+	}
 
 	curWB.ResetSchema(c.options.ColumnarCols...)
 	flushBlock := func() error {
@@ -348,7 +368,7 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 		return nil
 	}
 
-	// Count input leaves and stream all existing rows (supports both legacy v1 and wide VCSB).
+	// Count input leaves and stream all existing rows (supports both standard and wide VCLF).
 	catBounds := c.primaryCatalogBounds(state)
 	err = c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
 		inputLeaves++
@@ -356,7 +376,7 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 		if err != nil {
 			return err
 		}
-		_, err = c.decodeColumnarLeafLease(&lease, route.Bucket, nil, scanBatch, &scanKeys, func(b *columnbatch.Batch) error {
+		_, err = c.decodeColumnarLeafLease(&lease, route.Bucket, nil, scanBatch, scanKeys, func(b *columnbatch.Batch) error {
 			for r := 0; r < b.Rows; r++ {
 				if curWB.Rows == storeio.ColumnarWideLeafMaxRows {
 					if ferr := flushBlock(); ferr != nil {
@@ -388,11 +408,11 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 	return stats, err
 }
 
-// ExpireWideColumnarBefore synchronously drops all wide "VCSB" blocks whose
+// ExpireWideColumnarBefore synchronously drops all wide "VCLF" blocks whose
 // inline WSK1 metadata proves max(partCol) < cutoff (O(1) drop without
 // decompressing a single byte or reading overflow extents), keeps blocks where
 // min(partCol) >= cutoff or allNull untouched (zero rewrite, preserving their
-// PageOverflow chains), and filters only straddling boundary blocks or legacy
+// PageOverflow chains), and filters only straddling boundary blocks or standard
 // small leaves. Rows with NULL partCol are preserved (matching SQL semantics).
 // Exact original primary keys are preserved for filtered blocks.
 // Zero background goroutines are spawned.

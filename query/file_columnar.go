@@ -124,7 +124,7 @@ func (w *fileColumnarWorker) release() {
 	w.topKStripeWinners = nil
 }
 
-// fileColumnarScratch owns reusable buffers for direct "VCSB" columnar scans,
+// fileColumnarScratch owns reusable buffers for direct "VCSD" columnar scans,
 // keeping warm executions at 0 allocs/op.
 type fileColumnarScratch struct {
 	batch           columnbatch.Batch
@@ -253,7 +253,7 @@ func (a *columnarAggState) reset(kind aggKind) {
 }
 
 // runFileColumnarSourceInto executes a plan against an explicit FromFileColumnar
-// source (where the caller already knows the snapshot is "VCSB" columnar).
+// source (where the caller already knows the snapshot is "VCSD" columnar).
 func (p *plan) runFileColumnarSourceInto(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -279,7 +279,7 @@ func (p *plan) runFileColumnarSourceInto(
 	return p.runFileInto(e, snapshot, durable.DatabaseSnapshot{}, nil)
 }
 
-// tryRunFileColumnar detects whether snapshot is backed by "VCSB" columnar
+// tryRunFileColumnar detects whether snapshot is backed by "VCSD" columnar
 // leaves and executes the plan directly over ScanColumnarRawStripesInto (wide
 // block skip pruning + compressed predicates + late materialization) or
 // ScanColumnarInto. If snapshot is backed by "VCS1" leaves, it returns
@@ -293,7 +293,7 @@ func (p *plan) tryRunFileColumnar(
 	sc := e.file.ensureColumnar()
 	sc.compressedStats = CompressedExecStats{}
 
-	// Probe whether the snapshot contains wide VCSB blocks or legacy VCSB leaves
+	// Probe whether the snapshot contains wide or standard VCLF leaves
 	// (and discover column names when schema is nil). On VCS1 this returns
 	// ErrColumnarLeafMismatch in 0 allocs.
 	isWide := false
@@ -329,10 +329,10 @@ func (p *plan) tryRunFileColumnar(
 		colNames = names
 	}
 
-	// Route wide VCSB blocks and all aggregate/group-by plans through the unified
+	// Route wide VCSD blocks and all aggregate/group-by plans through the unified
 	// compressed-domain executor (skip pruning + zero-decompress WHERE + direct
 	// encoded agg/group). Keep !isWide TopN/Projection on runFileColumnarFast so
-	// existing TopK tie-break parity and VCSB projection JIT stay untouched.
+	// existing TopK tie-break parity and VCSD projection JIT stay untouched.
 	if isWide || p.singleRow || p.grouped {
 		sc.singleSnap[0] = snapshot
 		sc.singleSnapWide = isWide
@@ -363,8 +363,8 @@ func (p *plan) tryRunFileColumnar(
 }
 
 // columnarProjectedCount reports whether the plan is eligible for the direct
-// "VCSB" columnar fast path and how many physical columns will be decoded.
-// Used by EXPLAIN to truthfully report "columnar_vcsb_scan" and projection count.
+// "VCSD" columnar fast path and how many physical columns will be decoded.
+// Used by EXPLAIN to truthfully report "columnar_scan" and projection count.
 func (p *plan) columnarProjectedCount(schema *ColumnarSchema) (int, bool) {
 	if !p.canRunColumnarFastPlan() {
 		return 0, false
@@ -667,9 +667,9 @@ func (s *fileColumnarScratch) ensureMergeParts(n int) []columnarGroupTable {
 	return s.mergeParts
 }
 
-// --- General Fallback for "VCSB" Snapshots ---
+// --- General Fallback for "VCSD" Snapshots ---
 
-// runFileColumnarFallback streams "VCSB" columnar leaves into a reusable
+// runFileColumnarFallback streams "VCLF" columnar leaves into a reusable
 // store.Segment and executes the full general plan (ORDER BY, WINDOW, complex
 // expressions, etc.) over it.
 func (p *plan) runFileColumnarFallback(

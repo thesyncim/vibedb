@@ -47,10 +47,10 @@ distinct packages:
 +----------------------------------------------------------------------+
 | Storage, Codecs, WAL & Derived Indexes                               |
 | Pages/WAL: SJPAGE00, SJINL000, VJOURNAL, VRED, VJW1, MVB1, VSP1      |
-| Leaves:    VCS1 (stripe), VCSB, VRS1/VRT1, VXP1                      |
+| Leaves:    VCS1 (stripe), VCLF/VCSD, VRS1/VRT1, VXP1                 |
 | Codecs:    ALP1, BWV1, VS, VRA1, VTD1/VFD1/VFC1/VCD1/VDF1,           |
-|            internal/codec (CTR1, XCR1, UCT1, FRL1, HXP1, AFM1, GSH1) |
-| Indexes:   VLI2, LCI1, EF01, BFF1, TRG1, VBM1/VRP1/BSI1/VBD1,        |
+|            internal/codec (CTR1, XCR1, UCT1, HXP1, AFM1, GSH1)       |
+| Indexes:   LCI1, EF01, BFF1, TRG1, VBM1/VRP1/BSI1/VBD1,              |
 |            VZM1, VSK1/VTT1/WSK1, VVR1, PGB1/BP1S, VSB1/VST1          |
 +----------------------------------------------------------------------+
 ```
@@ -63,8 +63,8 @@ not exist on `fbc9715d1`. Current live ownership is:
 
 | Package | Live contents at `fbc9715d1` |
 | --- | --- |
-| [`internal/storeio`](../../pkg/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VSB1`, `VST1` stats, `VZM1`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
-| [`internal/codec`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/codec) | `CTR1`, `XCR1`, `UCT1`, `FRL1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
+| [`internal/storeio`](../../pkg/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCLF`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VSB1`, `VST1` stats, `VZM1`, `VSK1`/`VTT1`/`WSK1`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
+| [`internal/codec`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/codec) | `CTR1`, `XCR1`, `UCT1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
 | [`vibekit/delta`](https://github.com/thesyncim/vibekit/tree/main/delta) | `MVB1` (`mvcc_bitset.go`) |
 | [`vibedb-corpus/index`](https://github.com/thesyncim/vibedb-corpus/tree/v0.3.1/index) | `LCI1`, `EF01`, `BFF1`, `TRG1`, in-memory `VART` (`art_swar.go`) |
 | [`internal/colwire`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire) | `CSB2`, `CSD1`, `CSW1`, `CWPT`, `UCT1` wire adapter |
@@ -77,7 +77,6 @@ not exist on `fbc9715d1`. Current live ownership is:
 | [`internal/buildgate`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/buildgate) | `VDBGATE` 104-byte compatibility preface |
 | [`internal/snapshottransfer`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer) | `VBSNAP`, `VBSREQ`/`VBSRES`, `BKI1` transfer wrapper |
 | [`internal/splitartifact`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/splitartifact) | `VBSPREQ`/`VBSPRES` range-split streaming |
-| [`vibecodec/paxblock`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/paxblock.go) | `PAX1` sealed columnar block |
 | [`internal/exprjit`](https://github.com/thesyncim/vibeexpr) | `EJI1` portable verified IR wire frame |
 | [`internal/backupimage`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/backupimage) | `BKI1` chunked LZ4+CRC32C stream |
 | [`vibekit/crc32c`](https://github.com/thesyncim/vibekit/tree/main/crc32c) | Shared Castagnoli CRC32C table and helpers |
@@ -101,7 +100,7 @@ Note: `VPC2` now identifies only the local publisher checkpoint `.publisher-v1` 
 | Domain | Overlapping live formats | Notes |
 | --- | --- | --- |
 | Columnar wire framing | `CWPT`, `CSBA`, `CSB2`/`CSD1`/`CSW1`, `XCB2`, `VZT1` | `CWPT` carries raw leaf streams; `CSBA`, `XCB2`, and `VZT1` wrap `CSB2`/`CWPT` with distinct outer headers and checksums. |
-| Columnar compression containers | `VRS1`, `CTR1`, `XCR1`, `UCT1`, `PAX1` | `UCT1` already unifies `CTR1`, `XCR1`, and `Raw` and is live in snapshot chunks (`snapshot_uct1.go`) and `PJA1` hash-group pushdown. |
+| Columnar compression containers | `VRS1`, `CTR1`, `XCR1`, `UCT1` | `UCT1` already unifies `CTR1`, `XCR1`, and `Raw` and is live in snapshot chunks (`snapshot_uct1.go`) and `PJA1` hash-group pushdown. |
 | Endianness & checksum conventions | LE + trailing CRC32C vs LE + header CRC32C vs BE + no frame CRC (mTLS) | `CWPT` and `CSBA` checksum only `body`; `VZT1` checksums header and full frame; `VDBCMD`/`VDBCMP` append `CRC32C \|\| ^CRC32C`; `internal/replicatedstate` appends domain-separated SHA-256; `VDRF` and `shardservice` RPCs are big-endian. |
 | Replication snapshot codecs | `VDBSNAP` (`internal/replicatedstate`), `BKI1` (`internal/backupimage`) | `VDBSNAP` + `BKI1` serve live RF3 snapshot transfer. |
 
@@ -145,9 +144,10 @@ consolidation should proceed incrementally in four low-risk steps:
 
 1. **Eliminate colliding 4-byte magics** — *done at `fbc9715d1`* (`VST1`, `VTX1`,
    `VDF1`, `VQS1`; zero live 4-byte collisions remain).
-2. **Converge columnar compression on `UCT1`:** `UCT1` already wraps `CTR1`,
-   `XCR1`, and `Raw` across snapshots and `PJA1`. Gradually move standalone
-   `PAX1` callers only when benchmarks verify zero regression.
+2. **Use one stripe directory.** Inline and external `VCSD` stripes share
+   column offsets and checksums with compressed query operators. Cluster
+   snapshots and grouped pushdown results use `UCT1`.
+
 3. **Converge Bloom transfer headers** — *done at `fbc9715d1`* (`DBL1` retired;
    both `VZT1` pushdown headers and standalone predicate transfers now carry
    the 5-byte-magic `DBLM1` frame).

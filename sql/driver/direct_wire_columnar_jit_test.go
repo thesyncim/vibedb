@@ -2029,8 +2029,8 @@ func setupBoolDecimalDB(tb testing.TB, rows int, nullable bool) (*Database, *Ses
 		tb.Fatalf("create ref: %v", err)
 	}
 
-	// Reconfigure bd's physical VCSB schema to TypeDecimal(scale=2) so we exercise
-	// real durable VCSB TypeDecimal + TypeBool blocks directly.
+	// Reconfigure bd's physical VCLF schema to TypeDecimal(scale=2) so we exercise
+	// real durable VCLF TypeDecimal + TypeBool blocks directly.
 	core := sess.conn.db
 	core.mu.Lock()
 	tbl := core.tables.get("bd")
@@ -3095,7 +3095,7 @@ func TestDurableColumnarWave13ConditionalFilterInStrKeyset(t *testing.T) {
 			runWave13Parity(t, sess, tc.sql, tc.oids, tc.fmts, nil, true)
 		}
 
-		// Real VCSB TypeDecimal filtered aggregates (SUM/MIN/MAX).
+		// Real VCLF TypeDecimal filtered aggregates (SUM/MIN/MAX).
 		dbD, sessD := setupBoolDecimalDB(t, 512, true)
 		defer dbD.Close()
 		defer sessD.Close()
@@ -3172,7 +3172,7 @@ func TestDurableColumnarWave13ConditionalFilterInStrKeyset(t *testing.T) {
 			runWave13Parity(t, tc.sess, tc.sql, tc.oids, tc.fmts, tc.args, true)
 		}
 
-		// Real VCSB TypeDecimal IN / NOT IN.
+		// Real VCLF TypeDecimal IN / NOT IN.
 		dbD, sessD := setupBoolDecimalDB(t, 512, true)
 		defer dbD.Close()
 		defer sessD.Close()

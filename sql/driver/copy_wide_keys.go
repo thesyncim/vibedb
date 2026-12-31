@@ -21,15 +21,6 @@ func (pb *widePartitionBuf) Key(index int) []byte {
 	return pb.pendingConflictArena[sp.start:sp.end]
 }
 
-func (pb *widePartitionBuf) appendPendingConflictKey(key []byte) {
-	start := uint32(len(pb.pendingConflictArena))
-	pb.pendingConflictArena = append(pb.pendingConflictArena, key...)
-	pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideKeySpan{
-		start: start,
-		end:   uint32(len(pb.pendingConflictArena)),
-	})
-}
-
 func (pb *widePartitionBuf) appendPendingConflictSpans() {
 	base := uint32(len(pb.pendingConflictArena))
 	pb.pendingConflictArena = append(pb.pendingConflictArena, pb.keyArena...)
@@ -392,8 +383,8 @@ func (w *wideColumnarCopyWriter) checkPendingCompositePKDup(pb *widePartitionBuf
 }
 
 // checkExistingPKDup verifies that no PK value in pb.wb.Cols[w.pkPhysIdx]
-// already exists in tbl.collection (works for both legacy VCSB leaves AND wide
-// VCSB blocks whose physical keyBlock was cluster-rekeyed).
+// already exists in a standard or wide leaf. Clustered leaves use ordinal
+// physical keys, so check the SQL primary key column.
 func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitionBuf) error {
 	if len(w.pkPhysIdxs) > 1 {
 		return w.checkExistingCompositePKDup(tbl, pb)

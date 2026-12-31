@@ -337,7 +337,7 @@ func (ms *tbMergeScratch) findOrInsert(k tbGroupKey, isBytes bool, nSpecs int) (
 //	GROUP BY 1[, 2]
 //	[HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]
 //
-// directly on compressed wide "VCSB" blocks in parallel:
+// directly on compressed wide "VCSD" blocks in parallel:
 //   - Prunes blocks via WSK1 min/max + VTT1 Binary-Fuse3.
 //   - Evaluates WHERE predicates directly on compressed stripes.
 //   - Aggregates (bucket, dictCode) directly on EncDoD 64-row mini-blocks

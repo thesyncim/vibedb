@@ -245,7 +245,7 @@ func TestWideCopyDynamicJSONBAndArrays(t *testing.T) {
 		t.Fatalf("UUID[] && count = %d, want 2000", got)
 	}
 
-	// Verify appending into a non-empty dynamic wide table (exercises legacy fallback in flushPartitionLocked).
+	// Verify appending into a non-empty dynamic wide table (exercises synchronous writes in flushPartitionLocked).
 	if err := sess.Begin(ctx, TxOptions{}); err != nil {
 		t.Fatal(err)
 	}

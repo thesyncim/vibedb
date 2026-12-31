@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func setupVCSBOrders20k(tb testing.TB, wide bool) (*durable.Snapshot, *query.ColumnarSchema) {
+func setupVCSDOrders20k(tb testing.TB, wide bool) (*durable.Snapshot, *query.ColumnarSchema) {
 	tb.Helper()
 	const rows = 20000
 	colFile, err := os.OpenFile(filepath.Join(tb.TempDir(), "orders.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -116,7 +116,7 @@ func setupVCSBOrders20k(tb testing.TB, wide bool) (*durable.Snapshot, *query.Col
 	return snap, schema
 }
 
-func BenchmarkVCSBAggAndGroup20k(b *testing.B) {
+func BenchmarkVCSDAggAndGroup20k(b *testing.B) {
 	cases := []struct {
 		name string
 		sql  string
@@ -129,10 +129,10 @@ func BenchmarkVCSBAggAndGroup20k(b *testing.B) {
 		name string
 		wide bool
 	}{
-		{"legacy4k", false},
+		{"standard4k", false},
 		{"wide20k", true},
 	} {
-		snap, schema := setupVCSBOrders20k(b, layout.wide)
+		snap, schema := setupVCSDOrders20k(b, layout.wide)
 		src := query.FromFileColumnar(snap, schema)
 		for _, tc := range cases {
 			stmt, err := query.PrepareStatement(tc.sql)

@@ -523,6 +523,35 @@ excludes splits, checkpointing, and replicated writes.
 GOEXPERIMENT=simd go test . -run '^$' -bench '^BenchmarkDurablePointCommitBlock$' -benchtime=1x -count=3 -cpu=1 -benchmem
 ```
 
+## Clustered keys and overflow projections
+
+Run the [storage benchmarks](../../store/durable/store_file_columnar_layout_bench_test.go)
+on an idle host. For comparisons, use the same benchmark source in both
+trees and alternate the two binaries across samples.
+
+```sh
+go test ./store/durable -run '^$' -bench '^(BenchmarkClusteredLayout|BenchmarkOverflowProjection|BenchmarkColumnarOverflowSelectivePoint|BenchmarkWideLeafPointLookupHit|BenchmarkWideLeafPrefixRange10Rows)$' -cpu=1 -count=8 -benchmem -benchtime=150ms
+```
+
+`ClusteredLayout` prepares 4,096 event rows. `Prepare` uses input ordered
+by ID. `ClusterByService` sorts the same rows by service and ID. Both time
+preparation alone. The point and ten-row range cases read the published
+block. The [leaf layout](../formats/storage-leaves.md#14-typed-columnar-primary-leaves-vclf)
+determines the following size metrics.
+
+| Metric | Measurement |
+| --- | --- |
+| `key-B`, `stripe-B` | Physical keys and encoded columns in the ordered block |
+| `payload-B` | Keys, stripe and skip metadata combined |
+| `leaf-B` | Published primary leaf extent bytes after page rounding |
+| `file-B` | Logical length of the fresh synchronous table file, including catalog and roots |
+
+`OverflowProjection` reads one, four or all 64 columns over 4,096 rows.
+Its `file-B` reports the store's logical file end. The `Cold` cases discard
+the cached column directory on each iteration while keeping the page cache
+warm. They measure directory construction and projection together. Neither
+benchmark measures filesystem block allocation.
+
 ## Native SQL storage and point operations
 
 ```sh

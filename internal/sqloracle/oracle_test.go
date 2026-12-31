@@ -301,7 +301,7 @@ func TestSQLOraclePGWireDifferential(t *testing.T) {
 	}
 }
 
-func TestSQLOracleColumnarVCSBVsDocumentVCS1AndWindowJSONB(t *testing.T) {
+func TestSQLOracleColumnarVCLFVsDocumentVCS1AndWindowJSONB(t *testing.T) {
 	t.Parallel()
 	numSeeds := envPositiveInt("VIBEDB_SQLORACLE_SEEDS", 4)
 	queriesPerSeed := envPositiveInt("VIBEDB_SQLORACLE_COLUMNAR_QUERIES", 60)
