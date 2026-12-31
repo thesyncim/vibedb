@@ -973,3 +973,264 @@ func TestVCSBStrViewLikeILikeLargeInAnd3VLParity(t *testing.T) {
 		})
 	}
 }
+
+func TestVCSBWave14MultiKeyNullableTopNParity(t *testing.T) {
+	colSrc, docSrc, cleanup := buildVCSBWave14TopNFixture(t, 2048)
+	defer cleanup()
+
+	queries := []string{
+		`SELECT id, priority, amount FROM t ORDER BY priority ASC, id ASC LIMIT 20`,
+		`SELECT id, priority, amount FROM t ORDER BY priority DESC, id ASC LIMIT 20`,
+		`SELECT id, priority, amount FROM t ORDER BY priority ASC NULLS FIRST, id ASC LIMIT 20`,
+		`SELECT id, priority, amount FROM t ORDER BY priority DESC NULLS LAST, id ASC LIMIT 20`,
+		`SELECT id, priority, status, amount FROM t ORDER BY priority DESC NULLS LAST, status ASC NULLS FIRST, amount DESC NULLS LAST, id ASC LIMIT 32`,
+		`SELECT id, score, status FROM t ORDER BY score DESC NULLS LAST, status ASC NULLS FIRST, id ASC LIMIT 24`,
+		`SELECT id, score FROM t ORDER BY score ASC, id DESC LIMIT 20`,
+		`SELECT id, flag, amount FROM t ORDER BY flag DESC NULLS LAST, amount ASC NULLS FIRST, id ASC LIMIT 24`,
+		`SELECT id, dec_val, id FROM t ORDER BY dec_val DESC NULLS FIRST, id ASC LIMIT 20`,
+		`SELECT id, all_null, status FROM t ORDER BY all_null ASC NULLS LAST, status ASC NULLS FIRST, id DESC LIMIT 12`,
+		`SELECT id, all_null, id FROM t ORDER BY all_null DESC NULLS FIRST, id ASC LIMIT 12`,
+		`SELECT id, few_nn FROM t ORDER BY few_nn DESC NULLS LAST, id ASC LIMIT 12`,
+		`SELECT id, few_nn FROM t ORDER BY few_nn DESC NULLS FIRST, id ASC LIMIT 12`,
+		`SELECT id, few_nn FROM t ORDER BY few_nn ASC NULLS LAST, id ASC LIMIT 12`,
+		`SELECT id, priority, amount FROM t WHERE status = 'active' AND amount > 10 ORDER BY priority DESC NULLS LAST, amount ASC NULLS FIRST, id ASC LIMIT 16`,
+		`SELECT id, priority FROM t ORDER BY priority DESC, id ASC LIMIT 0`,
+	}
+
+	formatRows := func(r *query.Result) string {
+		var out string
+		for row := range r.RowCount {
+			if row > 0 {
+				out += "|"
+			}
+			for ci := range r.Columns {
+				if ci > 0 {
+					out += ","
+				}
+				c := r.Columns[ci].Cells[row]
+				if c.Type() == query.TypeNumber {
+					if f, ok := c.Float64(); ok {
+						out += fmt.Sprintf("%.4f", f)
+						continue
+					}
+				}
+				out += c.String()
+			}
+		}
+		return out
+	}
+
+	for _, sql := range queries {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := query.PrepareStatement(sql)
+			if err != nil {
+				t.Fatalf("PrepareStatement: %v", err)
+			}
+			defer stmt.Release()
+			var got, want query.Exec
+			defer got.Release()
+			defer want.Release()
+			got.Options.Workers = 1
+			if _, err := stmt.RunInto(&got, colSrc, nil); err != nil {
+				t.Fatalf("col run: %v", err)
+			}
+			if _, err := stmt.RunInto(&want, docSrc, nil); err != nil {
+				t.Fatalf("doc run: %v", err)
+			}
+			g, w := formatRows(&got.Result), formatRows(&want.Result)
+			if g != w {
+				t.Fatalf("mismatch for %q:\n got=%s\nwant=%s", sql, g, w)
+			}
+		})
+	}
+}
+
+func buildVCSBWave14TopNFixture(tb testing.TB, rows int) (colSrc, docSrc query.Source, cleanup func()) {
+	tb.Helper()
+	dir := tb.TempDir()
+	colFile, err := os.OpenFile(filepath.Join(dir, "w14_col.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	colColl, err := durable.Create(colFile, durable.Options{})
+	if err != nil {
+		_ = colFile.Close()
+		tb.Fatal(err)
+	}
+	docFile, err := os.OpenFile(filepath.Join(dir, "w14_doc.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = colColl.Close()
+		_ = colFile.Close()
+		tb.Fatal(err)
+	}
+	docColl, err := durable.Create(docFile, durable.Options{})
+	if err != nil {
+		_ = docFile.Close()
+		_ = colColl.Close()
+		_ = colFile.Close()
+		tb.Fatal(err)
+	}
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "priority", Type: columnbatch.TypeInt64},
+		{Name: "score", Type: columnbatch.TypeFloat64},
+		{Name: "amount", Type: columnbatch.TypeInt64},
+		{Name: "flag", Type: columnbatch.TypeBool},
+		{Name: "status", Type: columnbatch.TypeBytes},
+		{Name: "dec_val", Type: columnbatch.TypeDecimal, Scale: 2},
+		{Name: "all_null", Type: columnbatch.TypeInt64},
+		{Name: "few_nn", Type: columnbatch.TypeInt64},
+	}
+	statuses := []string{"active", "pending", "paused", "closed"}
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	const chunk = 64
+	for start := 0; start < rows; start += chunk {
+		end := min(start+chunk, rows)
+		b.ResetSchema(specs...)
+		keys := make([][]byte, 0, end-start)
+		if err := docColl.Update(func(wb *durable.WriteBatch) error {
+			for i := start; i < end; i++ {
+				id := int64(i + 1)
+				var kb [8]byte
+				binary.BigEndian.PutUint64(kb[:], uint64(id))
+				keys = append(keys, append([]byte(nil), kb[:]...))
+				b.Cols[0].AppendInt64(id)
+
+				prioJSON := "null"
+				if i%4 != 0 {
+					v := int64(i % 5)
+					b.Cols[1].AppendInt64(v)
+					prioJSON = fmt.Sprintf("%d", v)
+				} else {
+					b.Cols[1].AppendNull()
+				}
+
+				scoreJSON := "null"
+				if i%5 != 0 {
+					v := float64((i%7)*10) + 0.5
+					b.Cols[2].AppendFloat64(v)
+					scoreJSON = fmt.Sprintf("%.2f", v)
+				} else {
+					b.Cols[2].AppendNull()
+				}
+
+				amtJSON := "null"
+				if i%6 != 0 {
+					v := int64((i * 19) % 100)
+					b.Cols[3].AppendInt64(v)
+					amtJSON = fmt.Sprintf("%d", v)
+				} else {
+					b.Cols[3].AppendNull()
+				}
+
+				flagJSON := "null"
+				if i%7 != 0 {
+					v := (i % 2) == 0
+					b.Cols[4].AppendBool(v)
+					flagJSON = fmt.Sprintf("%t", v)
+				} else {
+					b.Cols[4].AppendNull()
+				}
+
+				stJSON := "null"
+				if i%8 != 0 {
+					st := statuses[i%len(statuses)]
+					b.Cols[5].AppendBytes([]byte(st))
+					stJSON = fmt.Sprintf("%q", st)
+				} else {
+					b.Cols[5].AppendNull()
+				}
+
+				decJSON := "null"
+				if i%9 != 0 {
+					v := int64((i%11)*125 - 500)
+					b.Cols[6].AppendInt64(v)
+					decJSON = fmt.Sprintf("%.2f", float64(v)/100.0)
+				} else {
+					b.Cols[6].AppendNull()
+				}
+
+				b.Cols[7].AppendNull()
+
+				fewJSON := "null"
+				if i == 11 || i == 123 || i == 777 {
+					v := int64(i)
+					b.Cols[8].AppendInt64(v)
+					fewJSON = fmt.Sprintf("%d", v)
+				} else {
+					b.Cols[8].AppendNull()
+				}
+
+				doc := fmt.Sprintf(`{"id":%d,"priority":%s,"score":%s,"amount":%s,"flag":%s,"status":%s,"dec_val":%s,"all_null":null,"few_nn":%s}`,
+					id, prioJSON, scoreJSON, amtJSON, flagJSON, stJSON, decJSON, fewJSON)
+				if err := wb.Put(kb[:], []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			tb.Fatalf("doc update: %v", err)
+		}
+		b.Rows = end - start
+		if err := colColl.PutColumnarBatches(keys, []*columnbatch.Batch{b}); err != nil {
+			tb.Fatalf("PutColumnarBatches: %v", err)
+		}
+	}
+	colSnap, err := colColl.Snapshot()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	docSnap, err := docColl.Snapshot()
+	if err != nil {
+		_ = colSnap.Close()
+		tb.Fatal(err)
+	}
+	schema := &query.ColumnarSchema{Columns: []string{"id", "priority", "score", "amount", "flag", "status", "dec_val", "all_null", "few_nn"}}
+	return query.FromFileColumnar(colSnap, schema), query.FromFile(docSnap), func() {
+		_ = colSnap.Close()
+		_ = docSnap.Close()
+		_ = colColl.Close()
+		_ = colFile.Close()
+		_ = docColl.Close()
+		_ = docFile.Close()
+	}
+}
+
+func BenchmarkVCSBWave14MultiKeyTopN(b *testing.B) {
+	colSrc, _, cleanup := buildVCSBWave14TopNFixture(b, 20_000)
+	defer cleanup()
+
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{"MultiKey_Nullable_Ties", `SELECT id, priority, status, amount FROM t ORDER BY priority DESC NULLS LAST, status ASC NULLS FIRST, amount DESC NULLS LAST, id ASC LIMIT 32`},
+		{"Nullable_NullsFirst", `SELECT id, priority, amount FROM t ORDER BY priority DESC NULLS FIRST, id ASC LIMIT 32`},
+		{"Nullable_NullsLast", `SELECT id, priority, amount FROM t ORDER BY priority DESC NULLS LAST, id ASC LIMIT 32`},
+		{"Float64_Nullable_TieBreak", `SELECT id, score, status FROM t ORDER BY score DESC NULLS LAST, status ASC NULLS FIRST, id ASC LIMIT 32`},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			stmt, err := query.PrepareStatement(tc.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer stmt.Release()
+			var ex query.Exec
+			defer ex.Release()
+			ex.Options.Workers = 1
+			if _, err := stmt.RunInto(&ex, colSrc, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := stmt.RunInto(&ex, colSrc, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
