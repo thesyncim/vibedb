@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/query"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
@@ -851,6 +852,46 @@ func BenchmarkColumnarGroupByDeletedAtNull(b *testing.B) {
 		buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
 		if err != nil || !h {
 			b.Fatalf("eval: h=%v err=%v", h, err)
+		}
+	}
+}
+
+func TestDurableGroupScratchClearTouchedPoolReuseNoPanic(t *testing.T) {
+	var gs durableGroupScratch
+	smallAggs := []exprjit.AggSpec{
+		{Op: exprjit.AggSumI64},
+		{Op: exprjit.AggArgMaxI64},
+	}
+	gs.ensureHash(64, smallAggs, false)
+	gs.keys[5] = 11
+	gs.counts[5] = 2
+	gs.aggCounts[0][5] = 2
+	gs.aggVals[0][5] = 42
+	gs.aggCounts[1][5] = 2
+	gs.aggVals[1][5] = 99
+	gs.argRows[1][5] = 7
+	gs.clearTouched([]uint32{5}, 64, len(smallAggs), false)
+
+	// Reuse the pooled scratch with a larger capN where slot 0 uses AggCount
+	// and slot 1 uses AggSum, leaving aggVals[0] and argRows[1] at length 64.
+	largeAggs := []exprjit.AggSpec{
+		{Op: exprjit.AggCount},
+		{Op: exprjit.AggSumI64},
+	}
+	gs.ensureHash(2048, largeAggs, false)
+	touched := []uint32{0, 63, 64, 1509, 2047}
+	for _, slot := range touched {
+		gs.keys[slot] = int64(slot) + 1
+		gs.counts[slot] = 1
+		gs.aggCounts[0][slot] = 1
+		gs.aggCounts[1][slot] = 1
+		gs.aggVals[1][slot] = int64(slot) * 10
+	}
+	gs.clearTouched(touched, 2048, len(largeAggs), false)
+	for _, slot := range touched {
+		if gs.keys[slot] != 0 || gs.counts[slot] != 0 || gs.aggCounts[0][slot] != 0 ||
+			gs.aggCounts[1][slot] != 0 || gs.aggVals[1][slot] != 0 {
+			t.Fatalf("slot %d not zeroed after clearTouched", slot)
 		}
 	}
 }

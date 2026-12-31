@@ -198,7 +198,7 @@ run_bounded() {
 }
 
 use_docker=0
-psql_container_script='t="$1"; shift; if command -v timeout >/dev/null 2>&1; then exec timeout --signal=TERM --kill-after=5 "$t" psql "$@" 2>&1; fi; exec psql "$@" 2>&1'
+psql_container_script='t="$1"; shift; if command -v timeout >/dev/null 2>&1; then exec timeout -s TERM -k 5 "$t" psql "$@" 2>&1; fi; exec psql "$@" 2>&1'
 if [[ -n "${VIBEDB_PSQL_IMAGE:-}" ]]; then
   use_docker=1
   docker pull "${VIBEDB_PSQL_IMAGE}" >/dev/null

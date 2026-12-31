@@ -665,7 +665,7 @@ func writeMemoryDirectHashGroupMultiAgg(
 	}
 	defer func() {
 		if res.HashTouchedLen <= uint64(len(gs.touched)) {
-			gs.clearTouched(gs.touched[:res.HashTouchedLen], nAggs, is2Col)
+			gs.clearTouched(gs.touched[:res.HashTouchedLen], capN, nAggs, is2Col)
 		} else {
 			gs.clearFull(capN, nAggs, true, is2Col)
 		}

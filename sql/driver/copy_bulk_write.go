@@ -51,7 +51,11 @@ func appendCopyBytesJSON(dst, valBuf, raw []byte, typed *typedColumn, now time.T
 			}
 		}
 	}
-	valBuf, err = appendCanonicalTypedText(valBuf[:0], typed, byteview.String(raw), now)
+	if typed.kind == typedDate || typed.kind == typedTime || typed.kind == typedTimeTZ {
+		valBuf, err = appendCanonicalDateTime(valBuf[:0], typed, string(raw), now)
+	} else {
+		valBuf, err = appendCanonicalTypedText(valBuf[:0], typed, byteview.String(raw), now)
+	}
 	if err != nil {
 		return dst, valBuf, nil, err
 	}

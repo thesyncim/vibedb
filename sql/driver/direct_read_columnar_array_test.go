@@ -936,6 +936,16 @@ func TestDurableColumnarArrayOverlapAllPaths(t *testing.T) {
 		args        []any
 	}{
 		{"multiagg_mask_overlap_array_lit", `SELECT COUNT(*) FROM events WHERE tags && ARRAY['core','beta']`, 1, false, true, nil},
+		{"multiagg_leading_array_mask", `SELECT COUNT(*) FROM events WHERE ARRAY['core','beta'] && tags`, 1, false, true, nil},
+		{"multiagg_leading_array_paren", `SELECT COUNT(*) FROM events WHERE (ARRAY['core','beta'] && tags)`, 1, false, true, nil},
+		{"multiagg_leading_array_cast", `SELECT COUNT(*) FROM events WHERE ARRAY['core','beta']::text[] && tags`, 1, false, true, nil},
+		{"multiagg_leading_empty_array", `SELECT COUNT(*) FROM events WHERE ARRAY[]::text[] && tags`, 1, false, true, nil},
+		{"multiagg_leading_array_bitmap", `SELECT COUNT(*) FROM events WHERE ARRAY['bt003','bt050'] && btags`, 1, false, true, nil},
+		{"multiagg_leading_array_int", `SELECT COUNT(*) FROM events WHERE ARRAY[-2, 5] && nums`, 1, false, true, nil},
+		{"scan_leading_array_mask", `SELECT id FROM events WHERE ARRAY['core','beta'] && tags`, 1, true, true, nil},
+		{"groupby_leading_array_mask", `SELECT grp, COUNT(*) FROM events WHERE ARRAY['core','beta'] && tags GROUP BY grp`, 2, true, true, nil},
+		{"topk_leading_array_mask", `SELECT id, score FROM events WHERE ARRAY['core','beta'] && tags ORDER BY score DESC LIMIT 20`, 2, false, true, nil},
+		{"filter_where_leading_array_mask", `SELECT COUNT(*) FILTER (WHERE ARRAY['core','beta'] && tags) FROM events`, 1, false, true, nil},
 		{"multiagg_bitmap_overlap_array_lit", `SELECT COUNT(*) FROM events WHERE btags && ARRAY['bt003','bt050','bt099']`, 1, false, true, nil},
 		{"multiagg_reversed_pg_lit", `SELECT COUNT(*) FROM events WHERE '{core,beta}'::text[] && tags`, 1, false, true, nil},
 		{"multiagg_reversed_param", `SELECT COUNT(*) FROM events WHERE $1::text[] && tags`, 1, false, true, []any{`{core,beta}`}},
@@ -980,6 +990,12 @@ func TestDurableColumnarArrayOverlapAllPaths(t *testing.T) {
 		{"topk_bitmap", `SELECT id, score FROM events WHERE btags && ARRAY['bt003','bt050'] ORDER BY score DESC LIMIT 20`, 2},
 		{"filter_mask", `SELECT COUNT(*) FILTER (WHERE tags && ARRAY['core','beta']) FROM events`, 1},
 		{"filter_bitmap", `SELECT COUNT(*) FILTER (WHERE btags && ARRAY['bt003','bt050']) FROM events`, 1},
+		{"multiagg_leading_array_mask", `SELECT COUNT(*) FROM events WHERE ARRAY['core','beta'] && tags`, 1},
+		{"multiagg_leading_array_bitmap", `SELECT COUNT(*) FROM events WHERE ARRAY['bt003','bt050'] && btags`, 1},
+		{"scan_leading_array_mask", `SELECT id FROM events WHERE ARRAY['core','beta'] && tags`, 1},
+		{"groupby_leading_array_mask", `SELECT grp, COUNT(*) FROM events WHERE ARRAY['core','beta'] && tags GROUP BY grp`, 2},
+		{"topk_leading_array_mask", `SELECT id, score FROM events WHERE ARRAY['core','beta'] && tags ORDER BY score DESC LIMIT 20`, 2},
+		{"filter_leading_array_mask", `SELECT COUNT(*) FILTER (WHERE ARRAY['core','beta'] && tags) FROM events`, 1},
 	}
 	for _, tc := range allocCases {
 		t.Run("alloc/"+tc.name, func(t *testing.T) {

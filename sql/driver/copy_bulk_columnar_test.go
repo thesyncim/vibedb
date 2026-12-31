@@ -3,7 +3,11 @@ package driver
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/query"
 )
 
 func copyTestNulls(rows int, isNull func(int) bool) ([]uint64, int) {
@@ -586,5 +590,87 @@ func TestCopyInputColumnPositions(t *testing.T) {
 		if duplicate.init(append(cols[:n:n], cols[0])) {
 			t.Fatalf("accepted duplicate in %d columns", n+1)
 		}
+	}
+}
+
+func TestCopyBulkClockUsesMicroseconds(t *testing.T) {
+	ctx := context.Background()
+	pinnedStmt := time.Date(2025, 6, 15, 12, 34, 56, 0, time.UTC).UnixMicro()
+	pinnedTx := time.Date(2024, 3, 20, 8, 15, 30, 0, time.UTC).UnixMicro()
+
+	cases := []struct {
+		name     string
+		clock    query.Clock
+		wantDate string
+		wantTS   string
+	}{
+		{
+			name:     "statement_clock",
+			clock:    query.Clock{Statement: pinnedStmt, Transaction: pinnedTx},
+			wantDate: "2025-06-15",
+			wantTS:   "2025-06-15T12:34:56",
+		},
+		{
+			name:     "transaction_clock_fallback",
+			clock:    query.Clock{Statement: 0, Transaction: pinnedTx},
+			wantDate: "2024-03-20",
+			wantTS:   "2024-03-20T08:15:30",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := Open(filepath.Join(t.TempDir(), "clock.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sess, err := db.NewSession(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			if _, err := sess.Exec(ctx, `CREATE TABLE clk_items (id BIGINT PRIMARY KEY, d DATE NOT NULL, ts TIMESTAMPTZ NOT NULL)`); err != nil {
+				t.Fatal(err)
+			}
+			sess.SetClock(tc.clock)
+			if err := sess.Begin(ctx, TxOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			bw, ok, err := sess.BeginCopyBulk(ctx, "clk_items", []string{"id", "d", "ts"})
+			if err != nil || !ok || bw == nil {
+				t.Fatalf("BeginCopyBulk: ok=%v err=%v", ok, err)
+			}
+			noNulls, nc := copyTestNulls(1, func(int) bool { return false })
+			batch := []CopyColumnBatch{
+				{Kind: CopyColumnInt64, Ints: []int64{1}, Nulls: noNulls, NullCount: nc},
+				copyTestBytesCol([]string{"today"}, func(int) bool { return false }),
+				copyTestBytesCol([]string{tc.wantTS + "+00"}, func(int) bool { return false }),
+			}
+			if err := bw.WriteBatch(batch, 1); err != nil {
+				t.Fatalf("WriteBatch: %v", err)
+			}
+			bw.Close()
+			if err := sess.Commit(ctx); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+
+			cur, err := sess.Query(ctx, `SELECT d, ts FROM clk_items WHERE id = 1`)
+			if err != nil {
+				t.Fatalf("select: %v", err)
+			}
+			defer cur.Close()
+			if !cur.Next() {
+				t.Fatal("expected 1 row")
+			}
+			gotDate, okD := cur.Cell(0).Text()
+			gotTS, okT := cur.Cell(1).Text()
+			if !okD || gotDate != tc.wantDate {
+				t.Fatalf("DATE = %q (ok=%v), want %q", cur.Cell(0).String(), okD, tc.wantDate)
+			}
+			if !okT || !strings.HasPrefix(gotTS, tc.wantTS) {
+				t.Fatalf("TIMESTAMPTZ = %q (ok=%v), want prefix %q", cur.Cell(1).String(), okT, tc.wantTS)
+			}
+		})
 	}
 }
