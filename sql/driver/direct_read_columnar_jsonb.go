@@ -1113,22 +1113,7 @@ func (b *durableWhereBuilder) bindJSONBStrCol(phys int, key string, isRawStr boo
 }
 
 func (b *durableWhereBuilder) allocJSONBBitsetSlot() (uint8, bool) {
-	used := len(b.bitsets)
-	for i := range b.bounds {
-		if m := b.bounds[i].jsonb; m != nil && m.mode == jsonbModeBitmap {
-			used++
-		}
-	}
-	if used >= exprjit.MaxBitsets {
-		return 0, false
-	}
-	nJSONB := 0
-	for i := range b.bounds {
-		if m := b.bounds[i].jsonb; m != nil && m.mode == jsonbModeBitmap {
-			nJSONB++
-		}
-	}
-	return uint8(exprjit.MaxBitsets - 1 - nJSONB), true
+	return b.allocTopBitsetSlot()
 }
 
 func (b *durableWhereBuilder) emitJSONBBitmapPred(phys int, meta *jsonbBindMeta) (int32, bool) {
@@ -1822,8 +1807,37 @@ func (b *durableWhereBuilder) lowerWithJSONB(ex *sqlast.Expr) (int32, bool) {
 		}
 		sub, ok := b.lowerWithJSONB(ex.Kids[0])
 		return b.negateIf(sub, ok, true)
+	case sqlast.ExprScalarTruth:
+		if b.ext != nil {
+			if node, ok := lowerArrayOverlaps(b, b.ext, ex); ok {
+				return node, true
+			}
+		}
 	case sqlast.ExprContains:
+		if b.ext != nil {
+			if node, ok := lowerArrayContains(b, b.ext, ex); ok {
+				return node, true
+			}
+			if _, _, isArr := b.arrayColPhys(ex.Path, b.ext); isArr {
+				return -1, false
+			}
+		}
 		return b.lowerJSONBContains(ex)
+	case sqlast.ExprArrayQuant:
+		if b.ext != nil {
+			if node, ok := lowerArrayQuantAnyAll(b, b.ext, ex); ok {
+				return node, true
+			}
+			if node, ok := lowerStrArrayQuantParam(b, b.ext, ex); ok {
+				return node, true
+			}
+		}
+	case sqlast.ExprIn:
+		if b.ext != nil {
+			if node, ok := lowerStrInHashProbe(b, b.ext, ex); ok {
+				return node, true
+			}
+		}
 	case sqlast.ExprJSONExists:
 		return b.lowerJSONBExists(ex)
 	case sqlast.ExprCompare:

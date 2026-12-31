@@ -579,30 +579,18 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	}
 	var whereExprPhys, whereFloatPhys, whereStrPhys []int
 	var whereBounds []durableBoundNode
-	var ext durableScanWhereExt
 	if sel.Where != nil {
-		ext = durableScanWhereExt{
-			table:      t.collection,
-			arrayKinds: columnarArrayKinds(t.meta, cSchema),
-		}
 		wb := durableWhereBuilder{
 			s:           s,
 			cSchema:     cSchema,
 			colKinds:    colKinds,
 			scanCols:    scanCols,
 			allowInSets: true,
+			ext:         newDurableWhereExt(t.collection, t.meta, cSchema),
 		}
-		root, ok := lowerDurableScanWhere(&wb, &ext, sel.Where)
-		if !ok || (ext.usesStrView && len(wb.nodes) > exprjit.MaxOps-3) {
+		root, ok := wb.lowerWithJSONB(sel.Where)
+		if !ok || !wb.extValid() {
 			return
-		}
-		if ext.nextBitset > 0 {
-			limit := uint8(len(wb.bitsets) + ext.nextBitset)
-			for i := range wb.bounds {
-				if m := wb.bounds[i].jsonb; m != nil && m.mode == jsonbModeBitmap && m.bitsetSlot < limit {
-					return
-				}
-			}
 		}
 		cp, err := durableWhereJITCache.Compile(&exprjit.Program{
 			Nodes: wb.nodes, NumCols: len(wb.exprPhys),
@@ -624,8 +612,8 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.whereStrTgts = wb.strTgts
 		sc.whereProbeSets = wb.probeSets
 		sc.whereBitsets = wb.bitsets
-		sc.whereArrays = ext.arrays
-		sc.whereStrProbes = ext.strProbes
+		sc.whereArrays = wb.extArrays()
+		sc.whereStrProbes = wb.extStrProbes()
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
 			whereBounds = wb.bounds

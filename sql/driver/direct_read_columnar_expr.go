@@ -188,6 +188,8 @@ type durableMultiAggPlan struct {
 	strTgts       []durableStrTargetBind
 	probeSets     []durableProbeSet
 	bitsets       []durableBitsetBind
+	arrays        []durableArrayBind
+	strProbes     []durableStrProbeSet
 	bounds        []durableBoundNode
 	aggBounds     []int // bound index per agg (-1 for COUNT(*))
 	aggSpecs      []durableMultiAggCol
@@ -213,12 +215,15 @@ type durableWhereBuilder struct {
 	strTgts       []durableStrTargetBind
 	probeSets     []durableProbeSet
 	bitsets       []durableBitsetBind
+	arrays        []durableArrayBind
+	strProbes     []durableStrProbeSet
 	bounds        []durableBoundNode
 	nParam        uint8
 	usesFloat     bool
 	hasArith      bool
 	hasNullSynth  bool
 	allowInSets   bool
+	ext           *durableScanWhereExt
 	hasNullI64    bool
 	nullI64Val    durableExprVal
 	hasNullF64    bool
@@ -2288,7 +2293,7 @@ func (b *durableWhereBuilder) lowerStrIn(path *sqlast.PathExpr, phys int, list [
 		}
 		return b.negateIf(acc, true, negated)
 	}
-	if !b.allowInSets || len(b.bitsets) >= exprjit.MaxBitsets {
+	if !b.allowInSets || len(b.bitsets)+b.topBitsetSlotsUsed() >= exprjit.MaxBitsets {
 		return -1, false
 	}
 	lhs, _, typ, ok := b.groupColNode(path)
@@ -3458,6 +3463,9 @@ func prepareDurableEvalInputTyped(
 	}
 	if maxPrec {
 		for _, pos := range cols {
+			if pos < 0 {
+				continue
+			}
 			col := &cc.cols[pos]
 			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
 				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
@@ -3569,6 +3577,9 @@ func bindDurableInputColsTyped(cc *directColumnarCache, exprCols []int, colKinds
 
 func bindDurableInputColsFull(cc *directColumnarCache, exprCols []int, colKinds []durableColKind, maxTruncUnit int64, bounds []durableBoundNode, args []any, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
 	for i, pos := range exprCols {
+		if pos < 0 {
+			continue
+		}
 		col := &cc.cols[pos]
 		ck := dColDefault
 		if i < len(colKinds) {
@@ -3805,7 +3816,7 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 	if width == 0 || width > exprjit.MaxAggs || width != len(headers) {
 		return nil, false
 	}
-	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, allowInSets: true}
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, allowInSets: true, ext: durableWhereExtForSelect(s, cSchema, sel)}
 	filtNode := -1
 	if sel.Where != nil {
 		fn, ok := wb.lowerWithJSONB(sel.Where)
@@ -3824,8 +3835,12 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 			return nil, false
 		}
 	}
-	// SinkMultiAgg requires at least one column in NumCols for valid IR.
-	if len(wb.exprPhys) == 0 {
+	if !wb.extValid() {
+		return nil, false
+	}
+	// SinkMultiAgg requires at least one column in NumCols and at least one
+	// physical column in scanCols so ensureCols loads cc.rows.
+	if len(wb.exprPhys) == 0 || len(wb.scanCols) == 0 {
 		dummy := -1
 		for i, typ := range cSchema.Types {
 			if typ == columnbatch.TypeInt64 || typ == columnbatch.TypeFloat64 {
@@ -3836,8 +3851,10 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		if dummy < 0 {
 			return nil, false
 		}
-		wb.exprPhys = append(wb.exprPhys, dummy)
-		if !slices.Contains(wb.scanCols, dummy) {
+		if len(wb.exprPhys) == 0 {
+			wb.exprPhys = append(wb.exprPhys, dummy)
+		}
+		if len(wb.scanCols) == 0 {
 			wb.scanCols = append(wb.scanCols, dummy)
 		}
 	}
@@ -3857,9 +3874,13 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 			aggSpecs[i].colPos = slices.Index(scanCols, aggSpecs[i].colPos)
 		}
 	}
+	aggCols := remapIndices(wb.exprPhys, scanCols)
+	if len(wb.extArrays()) > 0 {
+		aggCols = remapWhereArrayCols(wb.exprPhys, scanCols)
+	}
 	sc.multiAgg = &durableMultiAggPlan{
 		prog:          cp,
-		cols:          remapIndices(wb.exprPhys, scanCols),
+		cols:          aggCols,
 		colKinds:      wb.exprKinds,
 		floatCols:     remapIndices(wb.floatPhys, scanCols),
 		params:        wb.params,
@@ -3872,6 +3893,8 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		strTgts:       wb.strTgts,
 		probeSets:     remapProbeSets(wb.probeSets, scanCols),
 		bitsets:       remapBitsets(wb.bitsets, scanCols),
+		arrays:        wb.extArrays(),
+		strProbes:     wb.extStrProbes(),
 		bounds:        remapBounds(wb.bounds, scanCols),
 		aggBounds:     aggBounds,
 		aggSpecs:      aggSpecs,
@@ -3965,7 +3988,9 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 			mp.params, mp.decs, mp.temporalBinds, mp.uuidBinds, mp.nowBinds, mp.maxTruncUnit, sc.curNowMicros,
 			mp.strCols, mp.strTgts, mp.bounds,
 			&sc.boundBuf, &sc.strTargetBuf, args, in,
-		) && bindDurableInSets(mp.probeSets, mp.bitsets, cc, args, in)
+		) && bindDurableInSets(mp.probeSets, mp.bitsets, cc, args, in) &&
+			bindDurableArrayWhere(sc.table, mp.arrays, cc, args, in, &sc.arrayNeedsReplan) &&
+			bindDurableStrProbes(mp.strProbes, args, in)
 		if ok {
 			for ai, sp := range mp.aggSpecs {
 				if ((sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat) || sp.isFilteredCount {
