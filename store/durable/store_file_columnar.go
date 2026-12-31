@@ -27,6 +27,25 @@ var errColumnarChunkTooLarge = errors.New("vibedb: columnar chunk too large for 
 
 var errColumnarDetected = errors.New("columnar detected")
 
+var errColumnarRouteSuperseded = errors.New("vibedb: columnar route superseded")
+
+// enterColumnarPhysicalReadEpoch pins a physical state only when no pending
+// parent overlay updates exist. Callers fall back to SnapshotInto otherwise.
+func (c *Table) enterColumnarPhysicalReadEpoch() (*fileStoreState, primaryRCUEpoch, bool) {
+	if c.primaryPendingParentsNonEmpty.Load() {
+		return nil, primaryRCUEpoch{}, false
+	}
+	state, epoch, ok := c.enterPhysicalReadEpoch()
+	if !ok {
+		return nil, primaryRCUEpoch{}, false
+	}
+	if c.primaryPendingParentsNonEmpty.Load() {
+		epoch.Exit()
+		return nil, primaryRCUEpoch{}, false
+	}
+	return state, epoch, true
+}
+
 func (c *Table) primaryCatalogBounds(state *fileStoreState) storeio.GlobalTabletCatalogBounds {
 	return storeio.GlobalTabletCatalogBounds{
 		StoreID:                c.storeID,
@@ -127,7 +146,7 @@ func (c *Table) ScanColumnarInto(
 	if c.overlay().hasPending() {
 		return ErrColumnarLeafMismatch
 	}
-	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {
+	if state, epoch, ok := c.enterColumnarPhysicalReadEpoch(); ok {
 		defer epoch.Exit()
 		if state.root.PrimaryRoot == (storeio.PageRef{}) {
 			return nil
@@ -274,10 +293,10 @@ func (s *Snapshot) ScanColumnarParallel(
 	}
 	decodeAt := func(idx int, dst *columnbatch.Batch, cb func(*columnbatch.Batch) error) error {
 		if useRouter {
-			_, err := c.decodeColumnarResidentRoute(router, residentRoutes[idx], cols, dst, nil, cb)
+			_, err := c.decodeColumnarResidentRoute(state, router, residentRoutes[idx], cols, dst, nil, cb)
 			return err
 		}
-		_, err := c.decodeColumnarLeafRoute(catalogRoutes[idx], cols, dst, nil, cb)
+		_, err := c.decodeColumnarLeafRoute(state, catalogRoutes[idx], cols, dst, nil, cb)
 		return err
 	}
 	if totalRoutes == 1 {
@@ -342,6 +361,7 @@ func (s *Snapshot) ScanColumnarParallel(
 }
 
 func (c *Table) decodeColumnarResidentRoute(
+	state *fileStoreState,
 	router *storeio.ResidentPrimaryRouter,
 	route storeio.ResidentPrimaryRoute,
 	cols []int,
@@ -353,10 +373,11 @@ func (c *Table) decodeColumnarResidentRoute(
 	if err != nil {
 		return false, err
 	}
-	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, keys, fn)
+	return c.decodeColumnarLeafLease(state, &lease, route.Bucket, cols, dst, keys, fn)
 }
 
 func (c *Table) decodeColumnarLeafRoute(
+	state *fileStoreState,
 	route storeio.SegmentedTabletRouterRoute,
 	cols []int,
 	dst *columnbatch.Batch,
@@ -367,10 +388,11 @@ func (c *Table) decodeColumnarLeafRoute(
 	if err != nil {
 		return false, err
 	}
-	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, keys, fn)
+	return c.decodeColumnarLeafLease(state, &lease, route.Bucket, cols, dst, keys, fn)
 }
 
 func (c *Table) decodeColumnarLeafLease(
+	state *fileStoreState,
 	lease *storeio.PageLease,
 	bucket storeio.BucketID,
 	cols []int,
@@ -388,7 +410,6 @@ func (c *Table) decodeColumnarLeafLease(
 		return false, nil
 	}
 	if view.HasStripeOverflow() || view.HasKeysOverflow() || view.Len() > columnbatch.MaxBatchRows {
-		state := c.state.Load()
 		if err := c.streamWideColumnarLeafChunks(lease, &view, cols, dst, keys, state, fn); err != nil {
 			return false, err
 		}
@@ -434,7 +455,7 @@ func (c *Table) scanColumnarAtState(
 				err     error
 			)
 			if route.Ref.Generation <= state.root.Generation {
-				emitted, err = c.decodeColumnarResidentRoute(router, route, cols, dst, keys, fn)
+				emitted, err = c.decodeColumnarResidentRoute(state, router, route, cols, dst, keys, fn)
 			} else {
 				// A concurrent writer updated this shared cell after our snapshot
 				// cut; resolve this rank's exact immutable leaf from state's root
@@ -447,7 +468,7 @@ func (c *Table) scanColumnarAtState(
 				if rErr != nil {
 					return rErr
 				}
-				emitted, err = c.decodeColumnarLeafRoute(rootedRoute, cols, dst, keys, fn)
+				emitted, err = c.decodeColumnarLeafRoute(state, rootedRoute, cols, dst, keys, fn)
 			}
 			if emitted {
 				sawColumnar = true
@@ -462,7 +483,7 @@ func (c *Table) scanColumnarAtState(
 		return nil
 	}
 	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-		emitted, err := c.decodeColumnarLeafRoute(route, cols, dst, keys, fn)
+		emitted, err := c.decodeColumnarLeafRoute(state, route, cols, dst, keys, fn)
 		if emitted {
 			sawColumnar = true
 		}
@@ -492,15 +513,24 @@ func (c *Table) GetColumnarInto(
 	if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
 		return false, nil
 	}
-	if c.overlay().hasPending() {
-		return false, ErrColumnarLeafMismatch
-	}
-	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {
-		defer epoch.Exit()
+	const maxSupersessionRetries = 4
+	for range maxSupersessionRetries {
+		if c.overlay().hasPending() {
+			return false, ErrColumnarLeafMismatch
+		}
+		state, epoch, ok := c.enterColumnarPhysicalReadEpoch()
+		if !ok {
+			break
+		}
 		if state.root.PrimaryRoot == (storeio.PageRef{}) {
+			epoch.Exit()
 			return false, nil
 		}
-		return c.getColumnarAtState(state, key, cols, dst)
+		found, err := c.getColumnarAtState(state, key, cols, dst, false)
+		epoch.Exit()
+		if !errors.Is(err, errColumnarRouteSuperseded) {
+			return found, err
+		}
 	}
 	var snap Snapshot
 	if err := c.SnapshotInto(&snap); err != nil {
@@ -550,7 +580,7 @@ func (s *Snapshot) GetColumnarInto(
 	if s.state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return false, nil
 	}
-	return s.collection.getColumnarAtState(s.state, key, cols, dst)
+	return s.collection.getColumnarAtState(s.state, key, cols, dst, true)
 }
 
 var (
@@ -567,6 +597,7 @@ func (c *Table) getColumnarAtState(
 	key []byte,
 	cols []int,
 	dst *columnbatch.Batch,
+	fromSnapshot bool,
 ) (bool, error) {
 	var (
 		lease  storeio.PageLease
@@ -586,9 +617,14 @@ func (c *Table) getColumnarAtState(
 			}
 			bucket = resRoute.Bucket
 			routed = true
+		} else if !fromSnapshot && c.primaryPendingParentsNonEmpty.Load() {
+			return false, errColumnarRouteSuperseded
 		}
 	}
 	if !routed {
+		if !fromSnapshot && c.primaryPendingParentsNonEmpty.Load() {
+			return false, errColumnarRouteSuperseded
+		}
 		catBounds := c.primaryCatalogBounds(state)
 		route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
 		if err != nil {
@@ -723,7 +759,7 @@ func (c *Table) ContainsAnyColumnarKey(keys [][]byte) ([]byte, bool, error) {
 	if c.overlay().hasPending() {
 		return nil, false, ErrColumnarLeafMismatch
 	}
-	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {
+	if state, epoch, ok := c.enterColumnarPhysicalReadEpoch(); ok {
 		defer epoch.Exit()
 		if state.root.PrimaryRoot == (storeio.PageRef{}) || state.root.DocumentCount == 0 {
 			return nil, false, nil

@@ -15,6 +15,7 @@ package vibedb
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -97,10 +98,22 @@ func OpenContext(ctx context.Context, path string) (*Session, error) {
 	return s, err
 }
 
+func isNilDB[S DB](s S) bool {
+	if any(s) == nil {
+		return true
+	}
+	v := reflect.ValueOf(s)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Chan, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
+}
+
 // WithTx commits on success and rolls back on error, cancellation or panic.
 // The callback owns neither the transaction boundary nor the session.
 func WithTx[S DB](ctx context.Context, s S, opts TxOptions, fn func(S) error) (err error) {
-	if ctx == nil || any(s) == nil || fn == nil {
+	if ctx == nil || isNilDB(s) || fn == nil {
 		return errors.New("vibedb: WithTx requires a context, session and callback")
 	}
 	if err = s.Begin(ctx, opts); err != nil {

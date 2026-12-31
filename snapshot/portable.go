@@ -161,6 +161,9 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 		return err
 	}
 	for _, idx := range t.Indexes {
+		if idx.Method != "" {
+			return fmt.Errorf("unsupported snapshot index %q", idx.Name)
+		}
 		var keys []string
 		for _, path := range idx.Paths {
 			colIdx, ok := lookup.GetString(path)
