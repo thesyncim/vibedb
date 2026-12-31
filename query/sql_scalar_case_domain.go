@@ -352,7 +352,7 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 				return caseDomainText
 			}
 			return caseDomainNumeric
-		case sqlast.ScalarTSMatch, sqlast.ScalarOverlaps:
+		case sqlast.ScalarTSMatch, sqlast.ScalarOverlaps, sqlast.ScalarContains:
 			return caseDomainBoolean
 		case sqlast.ScalarSubscript:
 			return caseDomainDynamic

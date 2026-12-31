@@ -114,7 +114,7 @@ func (s *session) recordNotifySavepoint(name string) {
 // access mode in force when name was created.
 func (s *session) releaseNotifySavepoint(name string) (readOnly, found bool) {
 	for i := len(s.txNotifySavepoints) - 1; i >= 0; i-- {
-		if strings.EqualFold(s.txNotifySavepoints[i].name, name) {
+		if s.txNotifySavepoints[i].name == name {
 			readOnly = s.txNotifySavepoints[i].readOnly
 			clear(s.txNotifySavepoints[i:])
 			s.txNotifySavepoints = s.txNotifySavepoints[:i]
@@ -128,7 +128,7 @@ func (s *session) releaseNotifySavepoint(name string) (readOnly, found bool) {
 // and reports the access mode in force when name was created.
 func (s *session) rollbackNotifySavepoint(name string) (readOnly, found bool) {
 	for i := len(s.txNotifySavepoints) - 1; i >= 0; i-- {
-		if strings.EqualFold(s.txNotifySavepoints[i].name, name) {
+		if s.txNotifySavepoints[i].name == name {
 			readOnly = s.txNotifySavepoints[i].readOnly
 			s.rollbackTxParams(s.txNotifySavepoints[i].paramCount)
 			keepNotifies := s.txNotifySavepoints[i].notifyCount
@@ -385,12 +385,13 @@ func parseNotifyCmd(src, kw string, allowStar, allowPayload bool, check func() e
 		if !s.atEnd() {
 			return nil, newError(sqlstateSyntaxError, "malformed "+kw+" command")
 		}
+		if err := validateNotifyChannel(ch); err != nil {
+			return nil, err
+		}
 		if allowPayload {
 			if err := validateNotifyPayload(payload); err != nil {
 				return nil, err
 			}
-		} else if err := validateNotifyChannel(ch); err != nil {
-			return nil, err
 		}
 		return &notifyCommand{channel: ch, payload: payload}, nil
 	})

@@ -708,12 +708,18 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 	if ep, ok := s.sql.(BackendCatalogEpoch); ok {
 		p.catalogEpoch = ep.CatalogEpoch()
 	}
-	if pubEpoch != 0 && p.runtime != nil && s.publishedCatalogEpoch() == pubEpoch {
+	if pubEpoch != 0 && p.runtime != nil && s.publishedCatalogEpoch() == pubEpoch &&
+		len(declaredOIDs) <= p.wireParams {
 		if reuser, ok := p.runtime.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
-			meta := newSharedWireMeta(p, pubEpoch, false, nil)
-			p.sharedMeta = meta
-			p.sharedPoint = meta.sharedPoint
-			s.server.wireMeta.put(s.database, pubEpoch, s.typedResults, false, text, declaredOIDs, meta)
+			prevOIDs := p.paramOIDs
+			p.paramOIDs = declaredOIDs
+			if p.validateDeclaredParamOIDs() == nil {
+				meta := newSharedWireMeta(p, pubEpoch, false, nil)
+				p.sharedMeta = meta
+				p.sharedPoint = meta.sharedPoint
+				s.server.wireMeta.put(s.database, pubEpoch, s.typedResults, false, text, declaredOIDs, meta)
+			}
+			p.paramOIDs = prevOIDs
 		}
 	}
 	return p, nil

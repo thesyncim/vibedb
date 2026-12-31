@@ -2,6 +2,7 @@ package driver
 
 import (
 	"encoding/binary"
+	"math"
 	"strconv"
 	"strings"
 
@@ -447,6 +448,10 @@ func appendCompositePKWireParam(dst []byte, kind pkColKind, p DirectWireParam, r
 			var err error
 			v, err = strconv.ParseInt(byteview.String(raw), 10, 64)
 			if err != nil {
+				return dst, false, false
+			}
+			if (p.OID == pgDirectOIDInt2 && (v < math.MinInt16 || v > math.MaxInt16)) ||
+				(p.OID == pgDirectOIDInt4 && (v < math.MinInt32 || v > math.MaxInt32)) {
 				return dst, false, false
 			}
 		}

@@ -3969,7 +3969,7 @@ func TestDurableColumnarWave14TemporalUUID(t *testing.T) {
 		defer p.Close()
 		sc := p.statement.directColumnarScan()
 		for i := range sc.cache.cols {
-			if sc.cache.cols[i].tsBuilt || sc.cache.cols[i].uuidBuilt {
+			if sc.cache.cols[i].tsBuilt.Load() || sc.cache.cols[i].uuidBuilt {
 				t.Fatalf("expected lazy sidecars unbuilt for non-temporal/UUID query, got col %d built", i)
 			}
 		}

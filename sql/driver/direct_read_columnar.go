@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -72,7 +73,7 @@ type directColumnarCol struct {
 	dictViews     []exprjit.StringView16
 	allASCII      bool
 	tsOnce        sync.Once
-	tsBuilt       bool
+	tsBuilt       atomic.Bool
 	tsOK          bool
 	tsKind        typedColumnKind
 	hasMinMaxTS   bool
@@ -212,7 +213,7 @@ func (c *directColumnarCol) ensureTemporal(kind typedColumnKind, rows int) bool 
 	c.tsOnce.Do(func() {
 		c.tsKind = kind
 		if len(c.byteOff) < rows || len(c.byteLen) < rows {
-			c.tsBuilt = true
+			c.tsBuilt.Store(true)
 			return
 		}
 		buf := make([]int64, rows)
@@ -226,12 +227,12 @@ func (c *directColumnarCol) ensureTemporal(kind typedColumnKind, rows int) bool 
 			off := uint64(c.byteOff[i])
 			ln := uint64(c.byteLen[i])
 			if off > arenaLen || ln > arenaLen-off {
-				c.tsBuilt = true
+				c.tsBuilt.Store(true)
 				return
 			}
 			v, ok := parseTemporalValue(kind, byteview.String(c.arena[off:off+ln]))
 			if !ok {
-				c.tsBuilt = true
+				c.tsBuilt.Store(true)
 				return
 			}
 			buf[i] = v
@@ -246,7 +247,7 @@ func (c *directColumnarCol) ensureTemporal(kind typedColumnKind, rows int) bool 
 		c.tsMicros = buf
 		c.loTS, c.hiTS, c.hasMinMaxTS = lo, hi, hasMM
 		c.tsOK = true
-		c.tsBuilt = true
+		c.tsBuilt.Store(true)
 	})
 	return c.tsOK && c.tsKind == kind && len(c.tsMicros) >= rows
 }
@@ -1343,7 +1344,7 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 		case columnbatch.TypeBool:
 			out, ok = appendPGDirectBool(out, col.boolVal(row), oids[i], fmtCode)
 		case columnbatch.TypeBytes:
-			if col.tsBuilt && col.tsOK && (oids[i] == pgDirectOIDTimestamptz || oids[i] == pgDirectOIDTimestamp) && col.tsKind != typedDate {
+			if col.tsBuilt.Load() && col.tsOK && (oids[i] == pgDirectOIDTimestamptz || oids[i] == pgDirectOIDTimestamp) && col.tsKind != typedDate {
 				out, ok = appendPGDirectTemporalMicros(out, col.tsMicros[row], oids[i], fmtCode)
 			} else {
 				off, ln := col.byteOff[row], col.byteLen[row]

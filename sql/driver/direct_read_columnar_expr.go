@@ -678,6 +678,8 @@ func extractTemporalLitText(se *sqlast.ScalarExpr) (string, typedColumnKind, boo
 			return se.Left.Value.Text, typedTimestamp, true
 		case sqlast.ScalarCastHintTimestamptz:
 			return se.Left.Value.Text, typedTimestampTZ, true
+		case sqlast.ScalarCastHintDate:
+			return se.Left.Value.Text, typedDate, true
 		case sqlast.ScalarCastHintOther:
 			if se.Left.Value.Type == sqlast.SQLTypeDate {
 				return se.Left.Value.Text, typedDate, true

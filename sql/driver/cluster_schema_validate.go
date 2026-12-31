@@ -195,16 +195,8 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			return clusterColumnRefusal(text, &alter.Column, true)
 		case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint, vibesql.AlterRenameConstraint:
 			return nil
-		case vibesql.AlterAttachPartition:
-			if alter.PartitionChild == "" || alter.PartitionBound == nil {
-				return refuse(alter.Pos, "ALTER TABLE ATTACH PARTITION requires a child table and FOR VALUES bound")
-			}
-			return nil
-		case vibesql.AlterDetachPartition:
-			if alter.PartitionChild == "" {
-				return refuse(alter.Pos, "ALTER TABLE DETACH PARTITION requires a child table name")
-			}
-			return nil
+		case vibesql.AlterAttachPartition, vibesql.AlterDetachPartition:
+			return refuse(alter.Pos, "ALTER TABLE ATTACH/DETACH PARTITION is not supported on the cluster endpoint")
 		case vibesql.AlterExpirePartitions, vibesql.AlterSeal:
 			return nil
 		case vibesql.AlterRenameTable:
