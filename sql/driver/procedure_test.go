@@ -271,3 +271,16 @@ func BenchmarkProcedureBlock(b *testing.B) {
 		}
 	}
 }
+
+func TestProcedureInputIntForFloat(t *testing.T) {
+	op := ast.Operand{Kind: ast.OperandParam, Ordinal: 0}
+	for _, typ := range []string{"DOUBLE", "REAL"} {
+		got, err := procedureInput(op, typ, []any{int(7)})
+		if err != nil {
+			t.Fatalf("procedureInput(%s, int(7)) err = %v", typ, err)
+		}
+		if f, ok := got.(float64); !ok || f != 7 {
+			t.Fatalf("procedureInput(%s, int(7)) = %T %v, want float64(7)", typ, got, got)
+		}
+	}
+}

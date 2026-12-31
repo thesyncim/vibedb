@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibevec/hnsw"
 )
 
@@ -584,6 +585,239 @@ func TestHNSWIndexVVR1LiveAndPersistence(t *testing.T) {
 	}
 	if _, err := os.Stat(vvrMapPath); !os.IsNotExist(err) {
 		t.Fatalf("expected .vvr1map removed on DROP INDEX")
+	}
+}
+
+func TestHNSWIndexVVR1TruncateAndOrphanCleanup(t *testing.T) {
+	const (
+		numVecs  = 64
+		dim      = 16
+		clusters = 4
+	)
+	vecs := makeClusteredUnitVectors(numVecs, dim, clusters, 911)
+	dbPath := filepath.Join(t.TempDir(), "vvr1_trunc.db")
+	db, err := stdsql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, embedding VECTOR(16))`); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range vecs {
+		if _, err := db.Exec(`INSERT INTO docs (id, embedding) VALUES (?, ?)`, i+1, formatVecText(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_docs_vvr1 ON docs (embedding) USING hnsw WITH (m = 16, ef_construction = 64, quantization = 'vamana4', metric = 'cosine', keep_float32 = true)`); err != nil {
+		t.Fatal(err)
+	}
+
+	rawConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry *hnswIndexEntry
+	var catalogPath, vvrPath, vvrMapPath string
+	if err := rawConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		entry = c.db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
+		catalogPath = c.db.hnswCatalogPath()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawConn.Close()
+	if entry == nil || entry.vvr1 == nil || entry.vvr1Dirty || len(entry.vvr1DocIDs) != numVecs {
+		t.Fatalf("expected clean live VVR1 entry before truncate")
+	}
+	vvrPath, vvrMapPath = entry.vvr1Path, entry.vvr1MapPath
+	savedCatalog, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatalf("read HNSW catalog: %v", err)
+	}
+
+	// TRUNCATE must clear vvr1 state in memory and remove persisted .vvr1/.vvr1map files.
+	if _, err := db.Exec(`TRUNCATE TABLE docs`); err != nil {
+		t.Fatalf("TRUNCATE TABLE docs: %v", err)
+	}
+	entry.mu.RLock()
+	gotVVR1, gotDocIDs, gotDirty := entry.vvr1, entry.vvr1DocIDs, entry.vvr1Dirty
+	entry.mu.RUnlock()
+	if gotVVR1 != nil || gotDocIDs != nil || gotDirty {
+		t.Fatalf("after TRUNCATE: vvr1=%v docIDs=%v dirty=%v, want nil/nil/false", gotVVR1, gotDocIDs, gotDirty)
+	}
+	if _, err := os.Stat(vvrPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .vvr1 removed on TRUNCATE, stat err=%v", err)
+	}
+	if _, err := os.Stat(vvrMapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .vvr1map removed on TRUNCATE, stat err=%v", err)
+	}
+
+	// Drop table, close, restore stale catalog + orphan .vvr1/.vvr1map, reopen -> orphan cleanup must delete them.
+	if _, err := db.Exec(`DROP TABLE docs`); err != nil {
+		t.Fatalf("DROP TABLE docs: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(catalogPath, savedCatalog, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vvrPath, []byte("orphan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vvrMapPath, []byte("orphan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := stdsql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	rawConn2, err := db2.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rawConn2.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		c.db.mu.Lock()
+		defer c.db.mu.Unlock()
+		_, regErr := c.db.hnswRegistryLocked()
+		return regErr
+	})
+	_ = rawConn2.Close()
+	if err != nil {
+		t.Fatalf("hnswRegistryLocked: %v", err)
+	}
+	if _, err := os.Stat(vvrPath); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan .vvr1 removed on reopen, stat err=%v", err)
+	}
+	if _, err := os.Stat(vvrMapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan .vvr1map removed on reopen, stat err=%v", err)
+	}
+}
+
+func TestHNSWExtractDistanceOrderNonNumericSubtract(t *testing.T) {
+	col := &sqlast.ScalarExpr{
+		Kind: sqlast.ScalarPath,
+		Path: &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: "embedding"}}},
+	}
+	vecLit := &sqlast.ScalarExpr{
+		Kind:  sqlast.ScalarLiteral,
+		Value: sqlast.Operand{Kind: sqlast.OperandString, Text: "[1,0,0]"},
+	}
+	dist := &sqlast.ScalarExpr{
+		Kind:  sqlast.ScalarBinary,
+		Op:    sqlast.ScalarVecCosineDist,
+		Left:  col,
+		Right: vecLit,
+	}
+	check := func(left sqlast.Operand, wantOK bool) {
+		t.Helper()
+		sel := &sqlast.SelectStmt{
+			OrderBy: []sqlast.OrderTerm{{
+				Desc: true,
+				Scalar: &sqlast.ScalarExpr{
+					Kind:  sqlast.ScalarBinary,
+					Op:    sqlast.ScalarSubtract,
+					Left:  &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: left},
+					Right: dist,
+				},
+			}},
+		}
+		_, _, _, ok := extractHNSWDistanceOrder(sel)
+		if ok != wantOK {
+			t.Fatalf("left=%+v: ok=%v, want %v", left, ok, wantOK)
+		}
+	}
+	check(sqlast.Operand{Kind: sqlast.OperandNumber, Text: "1.0"}, true)
+	check(sqlast.Operand{Kind: sqlast.OperandString, Text: "1.0"}, false)
+	check(sqlast.Operand{Kind: sqlast.OperandBool, Bool: true}, false)
+	check(sqlast.Operand{Kind: sqlast.OperandNull}, false)
+}
+
+func TestTxDDLTruncateAndRenameDropsStaleHNSW(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "tx_trunc_rename_hnsw.db")
+	db, err := stdsql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, embedding VECTOR(3))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (id, embedding) VALUES (1, '[1,0,0]')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_items_emb ON items (embedding) USING hnsw WITH (metric = 'cosine')`); err != nil {
+		t.Fatal(err)
+	}
+
+	rawConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vhnswPath string
+	if err := rawConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		e := c.db.hnsw.lookupForQuery("items", "/embedding", hnsw.MetricCosine)
+		if e == nil {
+			return fmt.Errorf("expected HNSW entry for items")
+		}
+		vhnswPath = e.vhnswPath
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawConn.Close()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`TRUNCATE TABLE items`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("TRUNCATE items: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE items RENAME TO items_old`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RENAME items: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, embedding VECTOR(3))`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("recreate items: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO items (id, embedding) VALUES (42, '[0,1,0]')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("insert new items: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	rawConn2, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stale *hnswIndexEntry
+	if err := rawConn2.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		stale = c.db.hnsw.lookupForQuery("items", "/embedding", hnsw.MetricCosine)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawConn2.Close()
+	if stale != nil {
+		t.Fatalf("expected stale HNSW entry for renamed origin table items to be dropped, got %+v", stale.meta)
+	}
+	if _, err := os.Stat(vhnswPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale .vhnsw file removed after truncate+rename, stat err=%v", err)
 	}
 }
 
