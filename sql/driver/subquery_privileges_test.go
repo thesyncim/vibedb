@@ -51,7 +51,7 @@ var subqueryPrivilegeCases = []string{
 }
 
 // runForRows runs q to its end and returns the number of rows.
-func runForRows(db *stdsql.DB, q string) (n int, err error) {
+func runForRows(db *stdsql.Conn, q string) (n int, err error) {
 	ctx := context.Background()
 	st, err := db.PrepareContext(ctx, q)
 	if err != nil {
@@ -74,7 +74,8 @@ func runForRows(db *stdsql.DB, q string) (n int, err error) {
 }
 
 func TestSubqueriesNeedSelectInEveryClause(t *testing.T) {
-	db, _ := openRBACTestDB(t)
+	pool, _ := openRBACTestDB(t)
+	db := openPinnedConn(t, pool)
 	for _, q := range []string{
 		`CREATE TABLE t (id INT PRIMARY KEY, a INT)`,
 		`CREATE TABLE secret (id INT PRIMARY KEY, v INT)`,
@@ -86,7 +87,7 @@ func TestSubqueriesNeedSelectInEveryClause(t *testing.T) {
 		`GRANT INSERT, UPDATE, DELETE ON t TO writer`,
 		`SET ROLE reader`,
 	} {
-		if _, err := db.Exec(q); err != nil {
+		if _, err := db.ExecContext(context.Background(), q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
@@ -98,11 +99,11 @@ func TestSubqueriesNeedSelectInEveryClause(t *testing.T) {
 	// A write privilege covers the rows a statement writes, not a query of
 	// the same table inside it.
 	mustExecRole := func(role string) {
-		if _, err := db.Exec(`RESET ROLE`); err != nil {
+		if _, err := db.ExecContext(context.Background(), `RESET ROLE`); err != nil {
 			t.Fatal(err)
 		}
 		if role != "" {
-			if _, err := db.Exec(`SET ROLE ` + role); err != nil {
+			if _, err := db.ExecContext(context.Background(), `SET ROLE `+role); err != nil {
 				t.Fatal(err)
 			}
 		}

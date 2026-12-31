@@ -110,6 +110,8 @@ func (r *rows) Next(dest []sqldriver.Value) error {
 		}
 		ok, err := r.more.next(&r.cursor)
 		if err != nil {
+			r.more.close()
+			r.more = nil
 			return err
 		}
 		if !ok {

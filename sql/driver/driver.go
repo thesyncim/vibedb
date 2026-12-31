@@ -371,25 +371,26 @@ type conn struct {
 	// pinnedNames is scratch space for one statement's executable closure
 	// during a scoped begin. It is consumed synchronously before the next
 	// begin and never retained, so scope resolution allocates nothing.
-	pinnedNames  []string
-	rowset       rows
-	tx           *tx
-	owner        *dbConnector
-	sequences    sequence.Session
-	temps        *tempCatalog
-	activeRole   string
-	jobOwner     string
-	columnarSnap durable.Snapshot
-	querySnap    durable.Snapshot
-	colKeys      [][]byte
-	colDocs      [][]byte
-	hnswEfSearch int
-	hnswQueryVec []float32
-	hnswResults  hnswSearchResults
-	hnswSnap     durable.Snapshot
-	hnswFilter   *hnswFilterEval
-	sidecars     *connSidecarState
-	virtualStats func(canonical string, col *store.Table) error
+	pinnedNames    []string
+	rowset         rows
+	complexRowSlot *complexRouterRows
+	tx             *tx
+	owner          *dbConnector
+	sequences      sequence.Session
+	temps          *tempCatalog
+	activeRole     string
+	jobOwner       string
+	columnarSnap   durable.Snapshot
+	querySnap      durable.Snapshot
+	colKeys        [][]byte
+	colDocs        [][]byte
+	hnswEfSearch   int
+	hnswQueryVec   []float32
+	hnswResults    hnswSearchResults
+	hnswSnap       durable.Snapshot
+	hnswFilter     *hnswFilterEval
+	sidecars       *connSidecarState
+	virtualStats   func(canonical string, col *store.Table) error
 
 	hasTrackedTriggerRefs bool
 	virtualStatsMode      bool
@@ -519,6 +520,7 @@ func (c *conn) Close() error {
 	c.portals.release()
 	c.resetSQLPrepares()
 	c.temps = nil
+	c.complexRowSlot = nil
 	c.releaseClusterState()
 	c.activeRole = ""
 	return err
@@ -530,6 +532,15 @@ func (c *conn) IsValid() bool                  { return !c.closed }
 func (c *conn) ResetSession(ctx context.Context) error {
 	c.releaseSessionGraphs()
 	c.exec.Options.Graph = nil
+	c.activeRole = ""
+	c.hnswEfSearch = 0
+	if c.sidecars != nil {
+		c.sidecars.trgmSimThreshold = 0
+		c.sidecars.hasTrgmSimThreshold = false
+	}
+	c.portals.release()
+	c.resetSQLPrepares()
+	c.applySettingDefaults()
 	return c.usable(ctx)
 }
 

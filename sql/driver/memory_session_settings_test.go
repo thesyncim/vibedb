@@ -73,12 +73,19 @@ func TestMemorySessionSettingsMatchFileCatalog(t *testing.T) {
 			if !matches(db) {
 				t.Fatal("default threshold 0.3 should match similarity 0.333")
 			}
-			parityExec(t, db, "SET pg_trgm.similarity_threshold = 0.5")
-			if matches(db) {
+			cn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cn.Close()
+			if _, err := cn.ExecContext(context.Background(), "SET pg_trgm.similarity_threshold = 0.5"); err != nil {
+				t.Fatal(err)
+			}
+			if matches(cn) {
 				t.Fatal("session threshold 0.5 was ignored")
 			}
 			for _, commit := range []bool{true, false} {
-				tx, err := db.Begin()
+				tx, err := cn.BeginTx(context.Background(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -94,12 +101,14 @@ func TestMemorySessionSettingsMatchFileCatalog(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if matches(db) {
+				if matches(cn) {
 					t.Fatalf("SET LOCAL outlived its transaction (commit=%v)", commit)
 				}
 			}
-			parityExec(t, db, "RESET pg_trgm.similarity_threshold")
-			if !matches(db) {
+			if _, err := cn.ExecContext(context.Background(), "RESET pg_trgm.similarity_threshold"); err != nil {
+				t.Fatal(err)
+			}
+			if !matches(cn) {
 				t.Fatal("RESET did not restore the default threshold")
 			}
 		})

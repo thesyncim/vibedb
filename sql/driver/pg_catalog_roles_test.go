@@ -40,20 +40,29 @@ func TestPGRolesAndAuthMembersEmbedded(t *testing.T) {
 
 	// Verify NOINHERIT prevents automatic privilege inheritance, while SET ROLE to
 	// parent role succeeds and grants access.
-	if _, err := db.ExecContext(ctx, `SET ROLE bob`); err != nil {
+	cn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	if _, err := cn.ExecContext(ctx, `SET ROLE bob`); err != nil {
+		_ = cn.Close()
 		t.Fatalf("SET ROLE bob: %v", err)
 	}
 	var body string
-	assertPermissionDenied(t, "NOINHERIT bob direct SELECT", db.QueryRowContext(ctx, `SELECT body FROM docs WHERE id = 1`).Scan(&body))
-	if _, err := db.ExecContext(ctx, `SET ROLE team_read`); err != nil {
+	assertPermissionDenied(t, "NOINHERIT bob direct SELECT", cn.QueryRowContext(ctx, `SELECT body FROM docs WHERE id = 1`).Scan(&body))
+	if _, err := cn.ExecContext(ctx, `SET ROLE team_read`); err != nil {
+		_ = cn.Close()
 		t.Fatalf("bob SET ROLE team_read: %v", err)
 	}
-	if err := db.QueryRowContext(ctx, `SELECT body FROM docs WHERE id = 1`).Scan(&body); err != nil || body != "secret" {
+	if err := cn.QueryRowContext(ctx, `SELECT body FROM docs WHERE id = 1`).Scan(&body); err != nil || body != "secret" {
+		_ = cn.Close()
 		t.Fatalf("SELECT as team_read = (%q, %v), want (secret, nil)", body, err)
 	}
-	if _, err := db.ExecContext(ctx, `RESET ROLE`); err != nil {
+	if _, err := cn.ExecContext(ctx, `RESET ROLE`); err != nil {
+		_ = cn.Close()
 		t.Fatalf("RESET ROLE: %v", err)
 	}
+	_ = cn.Close()
 
 	// Query SELECT * FROM pg_catalog.pg_roles and verify all 12 PostgreSQL columns + masked password.
 	rows, err := db.QueryContext(ctx, `SELECT * FROM pg_catalog.pg_roles ORDER BY rolname`)
