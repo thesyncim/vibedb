@@ -150,7 +150,7 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 		return newError(sqlstateFeatureNotSupported,
 			"distributed writes require auto-commit mode")
 	}
-	directIdleWrite := !sessionLocal && directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle && kind != sqlast.KindSelect
+	directIdleWrite := !sessionLocal && directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle && kind != sqlast.KindSelect && s.defaultTransactionMode().autocommits()
 	standalone := (!sessionLocal && runtimeKindIsDDL(kind)) || atomicWrite || directIdleWrite
 	if op, ok := stmt.runtime.(BackendStatementAutocommit); ok && op.RequiresAutocommit() {
 		if s.sql.State() != sqldriver.SessionIdle {
@@ -181,7 +181,7 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 			withHint("send Sync before executing another command")
 	}
 	if s.sql.State() == sqldriver.SessionIdle {
-		if directAutocommit(s.sql) {
+		if directAutocommit(s.sql) && (kind == sqlast.KindSelect || s.defaultTransactionMode().autocommits()) {
 			s.extendedSQL = true
 			return nil
 		}

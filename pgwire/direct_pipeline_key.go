@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"math"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
@@ -136,6 +137,16 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 			table, filter = parsed.Delete.Table, parsed.Delete.Filter
 		}
 		col, src, param, lit := extractPipelineWhereEq(filter)
+		if parsed.Kind == sqlast.KindUpdate && col != "" {
+			if len(parsed.Update.Assignments) == 0 {
+				return directPipelineSpec{table: asciiLowerIfUpper(table), kind: parsed.Kind}
+			}
+			for _, a := range parsed.Update.Assignments {
+				if asciiLowerIfUpper(a.Column) == col {
+					return directPipelineSpec{table: asciiLowerIfUpper(table), kind: parsed.Kind}
+				}
+			}
+		}
 		return directPipelineSpec{
 			table:      asciiLowerIfUpper(table),
 			kind:       parsed.Kind,
@@ -147,6 +158,63 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 	default:
 		return directPipelineSpec{table: asciiLowerIfUpper(parsed.Table()), kind: parsed.Kind}
 	}
+}
+
+func pointerMatchesKeyCol(ptr, keyCol string) bool {
+	if ptr == "" || keyCol == "" {
+		return false
+	}
+	return asciiLowerIfUpper(strings.TrimPrefix(ptr, "/")) == keyCol
+}
+
+func (s *session) refineDirectPipelineSpec(spec directPipelineSpec) directPipelineSpec {
+	if spec.table == "" || spec.keyCol == "" {
+		return spec
+	}
+	cat, ok := s.acquireRowDescCatalog()
+	if !ok {
+		spec.keyCol = ""
+		return spec
+	}
+	idx, found := cat.findTable(spec.table)
+	if !found {
+		spec.keyCol = ""
+		return spec
+	}
+	tbl := &cat.tables[idx]
+	if len(tbl.Triggers) > 0 || len(tbl.ForeignKeys) > 0 || len(tbl.PrimaryKeys) > 1 {
+		spec.keyCol = ""
+		return spec
+	}
+	for i := range cat.tables {
+		for j := range cat.tables[i].ForeignKeys {
+			if strings.EqualFold(cat.tables[i].ForeignKeys[j].RefTable, tbl.Name) {
+				spec.keyCol = ""
+				return spec
+			}
+		}
+	}
+	pk := tbl.PrimaryKey
+	if pk == "" && len(tbl.PrimaryKeys) == 1 {
+		pk = tbl.PrimaryKeys[0]
+	}
+	isSoleKey := pointerMatchesKeyCol(pk, spec.keyCol)
+	for i := range tbl.Indexes {
+		ix := &tbl.Indexes[i]
+		if !ix.Unique {
+			continue
+		}
+		if len(ix.Paths) == 1 && pointerMatchesKeyCol(ix.Paths[0], spec.keyCol) {
+			isSoleKey = true
+			continue
+		}
+		spec.keyCol = ""
+		return spec
+	}
+	if !isSoleKey {
+		spec.keyCol = ""
+	}
+	return spec
 }
 
 func parseNumericPipelineKey(s string) directPipelineKey {

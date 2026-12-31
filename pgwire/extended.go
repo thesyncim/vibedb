@@ -52,10 +52,7 @@ func (s *session) extended(tag byte) error {
 	}
 	if tag == msgFlush {
 		if len(s.directPending) > 0 {
-			if err := s.drainDirectPending(); err != nil {
-				return err
-			}
-			return nil
+			return s.drainDirectPending()
 		}
 		return s.flush()
 	}
@@ -70,6 +67,9 @@ func (s *session) extended(tag byte) error {
 	if tag == msgClose && len(s.directPending) > 0 {
 		if err := s.drainDirectPending(); err != nil {
 			return err
+		}
+		if s.failed {
+			return nil
 		}
 	}
 
@@ -109,6 +109,9 @@ func (s *session) rejectExtended(err error) error {
 	if len(s.directPending) > 0 {
 		if drainErr := s.drainDirectPending(); drainErr != nil {
 			return drainErr
+		}
+		if s.failed {
+			return nil
 		}
 	}
 	s.markTransactionFailed()
@@ -228,6 +231,7 @@ func (s *session) finishExtendedBatch() error {
 		if err := s.drainDirectPending(); err != nil {
 			return err
 		}
+		s.failed = false
 		s.writeReadyForQuery()
 		return s.flush()
 	}
@@ -289,7 +293,7 @@ func (s *session) handleParse() error {
 	s.statements.set(ownedName, stmt)
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
 	if stmt.pipelineDeferred {
-		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
+		stmt.pipelineSpec = s.refineDirectPipelineSpec(analyzeDirectPipelineSpec(stmt.lowered))
 	}
 	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectParseComplete, s.w.parseComplete)
 }
@@ -310,6 +314,9 @@ func (s *session) answerOrDefer(deferred bool, kind pendingDirectKind, write fun
 	if len(s.directPending) > 0 {
 		if err := s.drainDirectPending(); err != nil {
 			return err
+		}
+		if s.failed {
+			return nil
 		}
 	}
 	write()
@@ -508,6 +515,9 @@ func (s *session) describeRows(stmt *prepared, formats []int16) error {
 	if err := s.drainDirectPendingIfAny(); err != nil {
 		return err
 	}
+	if s.failed {
+		return nil
+	}
 	return s.w.preparedRowDescription(stmt, formats)
 }
 
@@ -565,6 +575,9 @@ func (s *session) handleClose() error {
 	// is an ordinary shape.
 	if err := s.drainDirectPendingIfAny(); err != nil {
 		return err
+	}
+	if s.failed {
+		return nil
 	}
 	s.w.closeComplete()
 	return nil
