@@ -549,8 +549,15 @@ func (cs *txDDLCommitState) publishDDLLifecycleHooksLocked() {
 	}
 	for i := range cs.ddlPlans {
 		plan := &cs.ddlPlans[i]
+		if plan.originName != "" && plan.originName != plan.finalName {
+			d.hnswOnDropTableLocked(plan.originName)
+			d.sidecarsOnDropTableLocked(plan.originName)
+		}
+	}
+	for i := range cs.ddlPlans {
+		plan := &cs.ddlPlans[i]
 		info, hasInfo := cs.ddl.tableInfo(plan.finalName)
-		if hasInfo && info.truncated && plan.originName != "" {
+		if hasInfo && info.truncated && plan.originName != "" && plan.originName == plan.finalName {
 			d.hnswOnTruncateTableLocked(plan.originName, plan.candidate)
 			d.sidecarsOnTruncateTableLocked(plan.originName, plan.candidate)
 		}

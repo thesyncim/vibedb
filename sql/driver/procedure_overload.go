@@ -237,6 +237,8 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 		switch x := v.(type) {
 		case float64:
 			return v, nil
+		case int:
+			return float64(x), nil
 		case int64:
 			return float64(x), nil
 		case string:

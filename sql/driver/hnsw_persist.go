@@ -85,6 +85,8 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vhnsw"))
 			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vhnsw.map"))
 			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".rbq2"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vvr1"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vvr1map"))
 		},
 		func(meta hnswIndexMeta, t *table, tableGen uint64) error {
 			entry, err := d.newHNSWEntryFromMeta(meta)

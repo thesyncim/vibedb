@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func TestDropViewTableIsWrongObjectTypeEvenWithIfExists(t *testing.T) {
@@ -207,5 +209,52 @@ func TestPreparedDropViewRevalidatesTableObjectTypeAtExecution(t *testing.T) {
 				t.Fatalf("execute = %T %v, want ErrWrongObjectType", err, err)
 			}
 		})
+	}
+}
+
+func TestViewAndMatViewGraphRefreshAndSequenceCollisions(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	for _, stmt := range []string{
+		`CREATE TABLE cities (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE services (id INTEGER PRIMARY KEY, origin INTEGER NOT NULL REFERENCES cities(id), destination INTEGER NOT NULL REFERENCES cities(id))`,
+		`CREATE INDEX outgoing ON services(origin)`,
+		`CREATE PROPERTY GRAPH rail VERTEX TABLES (cities) EDGE TABLES (services SOURCE KEY (origin) REFERENCES cities DESTINATION KEY (destination) REFERENCES cities)`,
+		`CREATE SEQUENCE shared_seq`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	_, err := db.ExecContext(ctx, `REFRESH MATERIALIZED VIEW rail`)
+	if !errors.Is(err, ErrWrongObjectType) || !strings.Contains(err.Error(), "property graph") {
+		t.Fatalf("REFRESH MATERIALIZED VIEW rail = %v, want ErrWrongObjectType for property graph", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE VIEW shared_seq AS SELECT id FROM cities`); !errors.Is(err, ErrViewExists) {
+		t.Fatalf("CREATE VIEW colliding with sequence = %v, want ErrViewExists", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE MATERIALIZED VIEW shared_seq AS SELECT id FROM cities`); !errors.Is(err, ErrMaterializedViewExists) {
+		t.Fatalf("CREATE MATERIALIZED VIEW colliding with sequence = %v, want ErrMaterializedViewExists", err)
+	}
+
+	// Verify refreshTargetLocked directly also reports 42809 for a property graph.
+	rawConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	if err := rawConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		c.db.mu.RLock()
+		_, err := c.db.refreshTargetLocked(&sqlast.RefreshMaterializedViewStmt{Name: "rail"})
+		c.db.mu.RUnlock()
+		if !errors.Is(err, ErrWrongObjectType) {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("refreshTargetLocked(rail) = %v, want ErrWrongObjectType", err)
 	}
 }

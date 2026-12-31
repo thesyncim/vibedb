@@ -318,6 +318,7 @@ func extractHNSWDistanceOrder(sel *sqlast.SelectStmt) (colPath string, metric hn
 			// Support ORDER BY (1.0 - (embedding <=> q)) DESC (cosine similarity).
 			right := unwrapScalarCast(expr.Right)
 			if term.Desc && expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral &&
+				expr.Left.Value.Kind == sqlast.OperandNumber &&
 				right != nil && right.Kind == sqlast.ScalarBinary && right.Op == sqlast.ScalarVecCosineDist {
 				metric = hnsw.MetricCosine
 				arg0, arg1 = unwrapScalarCast(right.Left), unwrapScalarCast(right.Right)
