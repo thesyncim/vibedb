@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
@@ -3355,6 +3356,513 @@ func BenchmarkDurableColumnarWave13(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				_, _ = encodeQueryAnyRef(b, sess, refSQL, bc.oids, bc.fmts, bc.args...)
+			}
+		})
+	}
+}
+
+func encodeQueryWave14Ref(tb testing.TB, sess *Session, q string, oids []int32, fmts []int16, args ...any) ([]byte, int64) {
+	tb.Helper()
+	rows, err := sess.Query(context.Background(), q, args...)
+	if err != nil {
+		tb.Fatalf("Query(%s): %v", q, err)
+	}
+	defer rows.Close()
+	var out []byte
+	var cnt int64
+	for rows.Next() {
+		var rs int
+		out, rs = pgv3enc.BeginDataRow(out, uint16(len(oids)))
+		for i, oid := range oids {
+			cell := rows.Cell(i)
+			if cell.IsNull() {
+				out = pgv3enc.AppendNull(out)
+				continue
+			}
+			fc := pgDirectFormatFor(fmts, i)
+			switch oid {
+			case pgDirectOIDInt8:
+				v, _ := cell.Int64()
+				out, _ = appendPGDirectInt64(out, v, oid, fc)
+			case pgDirectOIDFloat8:
+				v, _ := cell.Float64()
+				out, _ = appendPGDirectFloat64(out, v, oid, fc)
+			case pgDirectOIDText, pgDirectOIDDate, pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+				s, _ := cell.Text()
+				out = pgv3enc.AppendBytes(out, []byte(s))
+			case pgDirectOIDUUID:
+				s, _ := cell.Text()
+				out, _ = appendPGDirectUUID(out, []byte(s), fc)
+			case pgDirectOIDBool:
+				b, _ := cell.Bool()
+				out, _ = appendPGDirectBool(out, b, oid, fc)
+			}
+		}
+		out = pgv3enc.FinishDataRow(out, rs)
+		cnt++
+	}
+	return out, cnt
+}
+
+func setupWave14EventsDB(tb testing.TB, rows int, nullable bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "events_w14.vdb"))
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatalf("session: %v", err)
+	}
+	ddls := []string{
+		`CREATE TABLE events (
+			id BIGINT PRIMARY KEY,
+			tenant_id BIGINT,
+			entity_id UUID,
+			created_at TIMESTAMPTZ,
+			updated_at TIMESTAMP,
+			event_date DATE,
+			score DOUBLE PRECISION
+		) USING columnar`,
+		`CREATE TABLE events_ref (
+			id BIGINT PRIMARY KEY,
+			tenant_id BIGINT,
+			entity_id UUID,
+			created_at TIMESTAMPTZ,
+			updated_at TIMESTAMP,
+			event_date DATE,
+			score DOUBLE PRECISION
+		)`,
+	}
+	for _, ddl := range ddls {
+		if _, err := sess.Exec(ctx, ddl); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("ddl: %v", err)
+		}
+	}
+	if rows == 0 {
+		return db, sess
+	}
+	edgeTS := []string{
+		"1969-12-30T23:59:59.999999Z",
+		"1969-12-31T23:59:59.000000Z",
+		"1969-12-31T23:59:59.999999Z",
+		"1970-01-01T00:00:00.000000Z",
+		"1970-01-01T00:00:00.000001Z",
+		"2024-06-15T12:00:00.000000+02:00",
+		"2024-06-15T05:00:00.500000-05:00",
+		"2024-06-15T10:30:45.123456Z",
+	}
+	edgeDates := []string{
+		"1969-12-30",
+		"1969-12-31",
+		"1970-01-01",
+		"2024-06-14",
+		"2024-06-15",
+		"2024-06-16",
+	}
+	edgeUUIDs := []string{
+		"00000000-0000-0000-0000-000000000000",
+		"00000000-0000-0000-0000-000000000001",
+		"7fffffff-ffff-ffff-ffff-ffffffffffff",
+		"80000000-0000-0000-0000-000000000000",
+		"80000000-0000-0000-0000-000000000001",
+		"80000000-0000-0000-0000-00000000ffff",
+		"ffffffff-ffff-ffff-ffff-ffffffffffff",
+	}
+	var b1, b2 strings.Builder
+	const chunk = 200
+	baseSec := int64(1718409600) // 2024-06-15T00:00:00Z
+	for start := 0; start < rows; start += chunk {
+		end := min(start+chunk, rows)
+		b1.Reset()
+		b2.Reset()
+		b1.WriteString(`INSERT INTO events (id, tenant_id, entity_id, created_at, updated_at, event_date, score) VALUES `)
+		b2.WriteString(`INSERT INTO events_ref (id, tenant_id, entity_id, created_at, updated_at, event_date, score) VALUES `)
+		for i := start; i < end; i++ {
+			if i > start {
+				b1.WriteByte(',')
+				b2.WriteByte(',')
+			}
+			id := i + 1
+			tenantLit := fmt.Sprintf("%d", (id*7)%100)
+			var uLit, tsLit, localLit, dateLit string
+			if i < len(edgeUUIDs) {
+				uLit = "'" + edgeUUIDs[i] + "'"
+			} else {
+				uHi := uint64(id) * 0x9e3779b97f4a7c15
+				uLo := uint64(id)*0xbf58476d1ce4e5b9 ^ 0x123456789abcdef0
+				uLit = fmt.Sprintf("'%08x-%04x-%04x-%04x-%012x'",
+					uint32(uHi>>32), uint16(uHi>>16), uint16(uHi), uint16(uLo>>48), uLo&0xffffffffffff)
+			}
+			if i < len(edgeTS) {
+				tsLit = "'" + edgeTS[i] + "'"
+				localLit = "'" + edgeTS[i] + "'"
+			} else {
+				off := int64(i%172800) - 3600
+				usec := int64((i * 137) % 1_000_000)
+				sec := baseSec + off
+				d := sec / 86400
+				rem := sec % 86400
+				if rem < 0 {
+					rem += 86400
+					d--
+				}
+				hh := rem / 3600
+				mm := (rem % 3600) / 60
+				ss := rem % 60
+				dayOff := int(d - 19889) // 2024-06-15 is day 19889
+				mo, dd := 6, 15+dayOff
+				if dd < 1 {
+					mo, dd = 5, 31+dd
+				} else if dd > 30 {
+					mo, dd = 7, dd-30
+				}
+				tsLit = fmt.Sprintf("'2024-%02d-%02dT%02d:%02d:%02d.%06dZ'", mo, dd, hh, mm, ss, usec)
+				if i%5 == 0 {
+					localLit = fmt.Sprintf("'2024-%02d-%02d %02d:%02d:%02d.%06d+02:00'", mo, dd, hh, mm, ss, usec)
+				} else {
+					localLit = tsLit
+				}
+			}
+			if i < len(edgeDates) {
+				dateLit = "'" + edgeDates[i] + "'"
+			} else {
+				day := 1 + (i % 28)
+				dateLit = fmt.Sprintf("'2024-06-%02d'", day)
+			}
+			scoreLit := fmt.Sprintf("%.2f", float64((id%50)-10)*0.5)
+			if nullable && id%11 == 0 {
+				uLit = "NULL"
+			}
+			if nullable && id%13 == 0 {
+				tsLit = "NULL"
+			}
+			if nullable && id%17 == 0 {
+				localLit = "NULL"
+			}
+			if nullable && id%19 == 0 {
+				dateLit = "NULL"
+			}
+			row := fmt.Sprintf("(%d,%s,%s,%s,%s,%s,%s)", id, tenantLit, uLit, tsLit, localLit, dateLit, scoreLit)
+			b1.WriteString(row)
+			b2.WriteString(row)
+		}
+		if _, err := sess.Exec(ctx, b1.String()); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("insert events: %v", err)
+		}
+		if _, err := sess.Exec(ctx, b2.String()); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("insert events_ref: %v", err)
+		}
+	}
+	return db, sess
+}
+
+func runWave14Parity(t *testing.T, sess *Session, sql string, oids []int32, fmts []int16, args []any, checkZeroAlloc bool) *Prepared {
+	t.Helper()
+	ctx := context.Background()
+	p, err := sess.Prepare(ctx, sql)
+	if err != nil {
+		t.Fatalf("Prepare(%s): %v", sql, err)
+	}
+	refSQL := strings.ReplaceAll(sql, "FROM events", "FROM events_ref")
+	want, wantRows := encodeQueryWave14Ref(t, sess, refSQL, oids, fmts, args...)
+	var got []byte
+	got, gotRows, handled, err := p.WriteDirectPGv3(ctx, got[:0], oids, fmts, args, nil)
+	if err != nil || !handled || gotRows != wantRows {
+		p.Close()
+		t.Fatalf("WriteDirectPGv3(%s): handled=%v rows=%d want=%d err=%v", sql, handled, gotRows, wantRows, err)
+	}
+	if !bytes.Equal(got, want) {
+		p.Close()
+		t.Fatalf("byte mismatch for %s:\n got=%q\nwant=%q", sql, got[:min(len(got), 160)], want[:min(len(want), 160)])
+	}
+	if checkZeroAlloc {
+		assertWave13ZeroAllocs(t, p, oids, fmts, args, sql)
+	}
+	return p
+}
+
+func TestDurableColumnarWave14TemporalUUID(t *testing.T) {
+	ctx := context.Background()
+	i8 := pgDirectOIDInt8
+	f8 := pgDirectOIDFloat8
+	dt := pgDirectOIDDate
+	ts := pgDirectOIDTimestamp
+	tstz := pgDirectOIDTimestamptz
+	uuidOID := pgDirectOIDUUID
+	txtFmt := []int16{0}
+	binFmt := []int16{1}
+
+	db, sess := setupWave14EventsDB(t, 512, true)
+	defer db.Close()
+	defer sess.Close()
+	// Pin session clock deterministically for NOW() / CURRENT_TIMESTAMP parity.
+	pinnedMicros := int64(1718452800_500000) // 2024-06-15T12:00:00.500000Z
+	sess.SetClock(query.Clock{Transaction: pinnedMicros, Statement: pinnedMicros})
+
+	t.Run("TemporalParityAndZeroAlloc", func(t *testing.T) {
+		cases := []struct {
+			sql  string
+			oids []int32
+			args []any
+		}{
+			{`SELECT id, created_at FROM events WHERE created_at = '2024-06-15T10:00:00.000000Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at != '2024-06-15T10:00:00.000000Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at < '1970-01-01T00:00:00.000001Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at <= '1969-12-31T23:59:59.999999Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at > '2024-06-15T12:00:00+02:00'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at >= '2024-06-15T05:00:00.500000-05:00'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at BETWEEN '1969-12-31T00:00:00Z' AND '1970-01-01T00:00:00Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at BETWEEN $1 AND $2`, []int32{i8, tstz}, []any{"2024-06-15T00:00:00Z", "2024-06-15T00:05:00Z"}},
+			{`SELECT id, created_at FROM events WHERE created_at IN ('1969-12-31T23:59:59.999999Z', '1970-01-01T00:00:00Z', '2024-06-15T10:00:00Z')`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at NOT IN ('1969-12-31T23:59:59.999999Z', '1970-01-01T00:00:00Z')`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at IS NULL`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at IS NOT NULL`, []int32{i8, tstz}, nil},
+			{`SELECT id, updated_at FROM events WHERE updated_at >= '2024-06-15 10:00:00+02:00'`, []int32{i8, ts}, nil},
+			{`SELECT id, event_date FROM events WHERE event_date < '1970-01-01'`, []int32{i8, dt}, nil},
+			{`SELECT id, event_date FROM events WHERE event_date BETWEEN '2024-06-10' AND '2024-06-16'`, []int32{i8, dt}, nil},
+			{`SELECT id, event_date FROM events WHERE event_date IN ('1969-12-31', '1970-01-01', '2024-06-15')`, []int32{i8, dt}, nil},
+			{`SELECT id, event_date FROM events WHERE event_date IS NULL`, []int32{i8, dt}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at >= NOW() - INTERVAL '12 hours'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at <= CURRENT_TIMESTAMP + INTERVAL '1 day'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at >= '2024-06-15T12:00:00Z'::timestamptz - INTERVAL '2 hours'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at >= DATE_TRUNC('day', NOW())`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('second', created_at) = '1969-12-31T23:59:59Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('minute', created_at) = '1969-12-31T23:59:00Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('hour', created_at) = '1969-12-31T23:00:00Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('day', created_at) = '1969-12-31T00:00:00Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('day', created_at) = '1969-12-30T00:00:00Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('day', created_at) >= '2024-06-15T00:00:00Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('hour', created_at) = '2024-06-15T00:00:00Z'`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE DATE_TRUNC('hour', created_at) IS NULL`, []int32{i8, tstz}, nil},
+			{`SELECT id, created_at FROM events WHERE created_at >= $1`, []int32{i8, tstz}, []any{"2024-06-15T00:00:00Z"}},
+			{`SELECT id, created_at FROM events WHERE created_at = ANY($1)`, []int32{i8, tstz}, []any{`["1969-12-31T23:59:59.999999Z","1970-01-01T00:00:00.000000Z","2024-06-15T10:00:00.000000Z"]`}},
+			{`SELECT id, created_at FROM events WHERE created_at != ALL($1)`, []int32{i8, tstz}, []any{`["1969-12-31T23:59:59.999999Z","1970-01-01T00:00:00.000000Z"]`}},
+			{`SELECT COUNT(*) FROM events WHERE created_at >= NOW() - INTERVAL '12 hours'`, []int32{i8}, nil},
+			{`SELECT COUNT(*) FROM events WHERE DATE_TRUNC('day', created_at) >= DATE_TRUNC('day', NOW())`, []int32{i8}, nil},
+		}
+		for _, tc := range cases {
+			p := runWave14Parity(t, sess, tc.sql, tc.oids, txtFmt, tc.args, true)
+			p.Close()
+		}
+	})
+
+	t.Run("UUIDParityAndZeroAlloc", func(t *testing.T) {
+		cases := []struct {
+			sql  string
+			oids []int32
+			fmts []int16
+			args []any
+		}{
+			{`SELECT id, entity_id FROM events WHERE entity_id = '80000000-0000-0000-0000-000000000000'`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id = $1`, []int32{i8, uuidOID}, []int16{0, 1}, []any{"80000000-0000-0000-0000-000000000001"}},
+			{`SELECT id, entity_id FROM events WHERE entity_id != '80000000-0000-0000-0000-000000000000'`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id < '80000000-0000-0000-0000-000000000000'`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id <= '7fffffff-ffff-ffff-ffff-ffffffffffff'`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id > '80000000-0000-0000-0000-000000000000'`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id >= '80000000-0000-0000-0000-000000000001'`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id BETWEEN '7fffffff-ffff-ffff-ffff-ffffffffffff' AND '80000000-0000-0000-0000-000000000001'`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id IN ('00000000-0000-0000-0000-000000000000', '7fffffff-ffff-ffff-ffff-ffffffffffff', '80000000-0000-0000-0000-000000000000', 'ffffffff-ffff-ffff-ffff-ffffffffffff')`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id NOT IN ('00000000-0000-0000-0000-000000000000', 'ffffffff-ffff-ffff-ffff-ffffffffffff')`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id IS NULL`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT id, entity_id FROM events WHERE entity_id IS NOT NULL`, []int32{i8, uuidOID}, txtFmt, nil},
+			{`SELECT COUNT(*) FROM events WHERE entity_id >= '80000000-0000-0000-0000-000000000000'`, []int32{i8}, binFmt, nil},
+		}
+		for _, tc := range cases {
+			p := runWave14Parity(t, sess, tc.sql, tc.oids, tc.fmts, tc.args, true)
+			p.Close()
+		}
+	})
+
+	t.Run("LazySidecars", func(t *testing.T) {
+		p := runWave14Parity(t, sess, `SELECT id, score FROM events WHERE score > 0`, []int32{i8, f8}, binFmt, nil, true)
+		defer p.Close()
+		sc := p.statement.directColumnarScan()
+		for i := range sc.cache.cols {
+			if sc.cache.cols[i].tsBuilt || sc.cache.cols[i].uuidBuilt {
+				t.Fatalf("expected lazy sidecars unbuilt for non-temporal/UUID query, got col %d built", i)
+			}
+		}
+	})
+
+	t.Run("Fallbacks", func(t *testing.T) {
+		// >8 UUID IN falls back cleanly (no hash-collision false positive risk).
+		assertWave13Fallback(t, sess, `SELECT id, entity_id FROM events WHERE entity_id IN (
+			'00000000-0000-0000-0000-000000000000','00000000-0000-0000-0000-000000000001',
+			'00000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-000000000003',
+			'00000000-0000-0000-0000-000000000004','00000000-0000-0000-0000-000000000005',
+			'00000000-0000-0000-0000-000000000006','00000000-0000-0000-0000-000000000007',
+			'00000000-0000-0000-0000-000000000008')`, []int32{i8, uuidOID}, txtFmt, nil)
+		// Unsupported DATE_TRUNC unit and DATE column.
+		assertWave13Fallback(t, sess, `SELECT id, created_at FROM events WHERE DATE_TRUNC('month', created_at) = '2024-06-01T00:00:00Z'`, []int32{i8, tstz}, txtFmt, nil)
+		assertWave13Fallback(t, sess, `SELECT id, event_date FROM events WHERE DATE_TRUNC('day', event_date) = '2024-06-15T00:00:00Z'`, []int32{i8, dt}, txtFmt, nil)
+		// NULL in IN list.
+		assertWave13Fallback(t, sess, `SELECT id, created_at FROM events WHERE created_at IN ('2024-06-15T00:00:00Z', NULL)`, []int32{i8, tstz}, txtFmt, nil)
+		// Invalid/infinity params.
+		assertWave13Fallback(t, sess, `SELECT id, created_at FROM events WHERE created_at > $1`, []int32{i8, tstz}, txtFmt, []any{"infinity"})
+		assertWave13Fallback(t, sess, `SELECT id, entity_id FROM events WHERE entity_id = $1`, []int32{i8, uuidOID}, txtFmt, []any{"not-a-uuid"})
+
+		// Table containing 'infinity' row falls back cleanly on temporal query.
+		dbInf, sessInf := setupWave14EventsDB(t, 16, false)
+		defer dbInf.Close()
+		defer sessInf.Close()
+		if _, err := sessInf.Exec(ctx, `INSERT INTO events (id, tenant_id, entity_id, created_at, updated_at, event_date, score) VALUES (999, 1, '00000000-0000-0000-0000-000000000099', 'infinity', '2024-06-15T00:00:00Z', '2024-06-15', 1.0)`); err != nil {
+			t.Fatal(err)
+		}
+		assertWave13Fallback(t, sessInf, `SELECT id, created_at FROM events WHERE created_at > '2024-06-01T00:00:00Z'`, []int32{i8, tstz}, txtFmt, nil)
+	})
+
+	t.Run("TimeParamAndGenerationInvalidation", func(t *testing.T) {
+		dbG, sessG := setupWave14EventsDB(t, 64, true)
+		defer dbG.Close()
+		defer sessG.Close()
+
+		tsQ := `SELECT id, created_at FROM events WHERE created_at >= $1`
+		uQ := `SELECT id, entity_id FROM events WHERE entity_id = $1`
+		pTS, err := sessG.Prepare(ctx, tsQ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pTS.Close()
+		pU, err := sessG.Prepare(ctx, uQ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pU.Close()
+
+		// Verify time.Time parameter matches string oracle and runs 0 allocs/op.
+		argStr := "2024-06-15T00:00:00Z"
+		wantTS, wantTSRows := encodeQueryWave14Ref(t, sessG, strings.ReplaceAll(tsQ, "FROM events", "FROM events_ref"), []int32{i8, tstz}, txtFmt, argStr)
+		gotTS, gotTSRows, hTS, errTS := pTS.WriteDirectPGv3(ctx, nil, []int32{i8, tstz}, txtFmt, []any{argStr}, nil)
+		if errTS != nil || !hTS || gotTSRows != wantTSRows || !bytes.Equal(gotTS, wantTS) {
+			t.Fatalf("time string param: h=%v rows=%d/%d err=%v", hTS, gotTSRows, wantTSRows, errTS)
+		}
+		assertWave13ZeroAllocs(t, pTS, []int32{i8, tstz}, txtFmt, []any{argStr}, "time_str_param")
+
+		// Mutate table: INSERT + UPDATE + DELETE, confirm sidecars rebuild cleanly.
+		for _, mut := range []string{
+			`INSERT INTO events (id, tenant_id, entity_id, created_at, updated_at, event_date, score) VALUES (999, 1, '80000000-0000-0000-0000-000000000000', '2024-06-15T12:30:00Z', '2024-06-15T12:30:00Z', '2024-06-15', 1.0)`,
+			`INSERT INTO events_ref (id, tenant_id, entity_id, created_at, updated_at, event_date, score) VALUES (999, 1, '80000000-0000-0000-0000-000000000000', '2024-06-15T12:30:00Z', '2024-06-15T12:30:00Z', '2024-06-15', 1.0)`,
+			`UPDATE events SET created_at = '2024-06-15T13:00:00Z' WHERE id = 1`,
+			`UPDATE events_ref SET created_at = '2024-06-15T13:00:00Z' WHERE id = 1`,
+			`DELETE FROM events WHERE id = 4`,
+			`DELETE FROM events_ref WHERE id = 4`,
+		} {
+			if _, err := sessG.Exec(ctx, mut); err != nil {
+				t.Fatalf("mut %s: %v", mut, err)
+			}
+		}
+		wantTS2, wantTSRows2 := encodeQueryWave14Ref(t, sessG, strings.ReplaceAll(tsQ, "FROM events", "FROM events_ref"), []int32{i8, tstz}, txtFmt, argStr)
+		gotTS2, gotTSRows2, hTS2, errTS2 := pTS.WriteDirectPGv3(ctx, nil, []int32{i8, tstz}, txtFmt, []any{argStr}, nil)
+		if errTS2 != nil || !hTS2 || gotTSRows2 != wantTSRows2 || !bytes.Equal(gotTS2, wantTS2) {
+			t.Fatalf("post-mut temporal: h=%v rows=%d/%d err=%v", hTS2, gotTSRows2, wantTSRows2, errTS2)
+		}
+		uArg := "80000000-0000-0000-0000-000000000000"
+		wantU, wantURows := encodeQueryWave14Ref(t, sessG, strings.ReplaceAll(uQ, "FROM events", "FROM events_ref"), []int32{i8, uuidOID}, txtFmt, uArg)
+		gotU, gotURows, hU, errU := pU.WriteDirectPGv3(ctx, nil, []int32{i8, uuidOID}, txtFmt, []any{uArg}, nil)
+		if errU != nil || !hU || gotURows != wantURows || !bytes.Equal(gotU, wantU) {
+			t.Fatalf("post-mut uuid: h=%v rows=%d/%d err=%v", hU, gotURows, wantURows, errU)
+		}
+	})
+}
+
+func BenchmarkDurableColumnarWave14(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupWave14EventsDB(b, 20_000, true)
+	defer db.Close()
+	defer sess.Close()
+	pinnedMicros := int64(1718452800_500000)
+	sess.SetClock(query.Clock{Transaction: pinnedMicros, Statement: pinnedMicros})
+
+	i8 := pgDirectOIDInt8
+	tstz := pgDirectOIDTimestamptz
+	uuidOID := pgDirectOIDUUID
+	txtFmt := []int16{0}
+	binFmt := []int16{1}
+
+	benches := []struct {
+		name string
+		sql  string
+		oids []int32
+		fmts []int16
+		args []any
+	}{
+		{
+			name: "TemporalRangeScan",
+			sql:  `SELECT id, created_at FROM events WHERE created_at BETWEEN '2024-06-15T00:00:00Z' AND '2024-06-15T01:00:00Z'`,
+			oids: []int32{i8, tstz},
+			fmts: txtFmt,
+		},
+		{
+			name: "TemporalNowIntervalCount",
+			sql:  `SELECT COUNT(*) FROM events WHERE created_at >= NOW() - INTERVAL '12 hours'`,
+			oids: []int32{i8},
+			fmts: binFmt,
+		},
+		{
+			name: "DateTruncHourFilter",
+			sql:  `SELECT id, created_at FROM events WHERE DATE_TRUNC('hour', created_at) = '2024-06-15T02:00:00Z'`,
+			oids: []int32{i8, tstz},
+			fmts: txtFmt,
+		},
+		{
+			name: "DateTruncDayCount",
+			sql:  `SELECT COUNT(*) FROM events WHERE DATE_TRUNC('day', created_at) >= '2024-06-15T00:00:00Z'`,
+			oids: []int32{i8},
+			fmts: binFmt,
+		},
+		{
+			name: "UUIDEqScan",
+			sql:  `SELECT id, entity_id FROM events WHERE entity_id = $1`,
+			oids: []int32{i8, uuidOID},
+			fmts: txtFmt,
+			args: []any{"80000000-0000-0000-0000-000000000000"},
+		},
+		{
+			name: "UUIDRangeScan",
+			sql:  `SELECT COUNT(*) FROM events WHERE entity_id >= $1 AND entity_id <= $2`,
+			oids: []int32{i8},
+			fmts: binFmt,
+			args: []any{"70000000-0000-0000-0000-000000000000", "90000000-0000-0000-0000-000000000000"},
+		},
+	}
+
+	for _, bc := range benches {
+		b.Run(bc.name+"/WriteDirectPGv3JIT", func(b *testing.B) {
+			p, err := sess.Prepare(ctx, bc.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer p.Close()
+			buf := make([]byte, 0, 1<<20)
+			var h bool
+			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], bc.oids, bc.fmts, bc.args, nil)
+			if err != nil || !h {
+				b.Fatalf("warmup failed: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], bc.oids, bc.fmts, bc.args, nil)
+				if err != nil || !h {
+					b.Fatalf("eval failed: h=%v err=%v", h, err)
+				}
+			}
+		})
+		b.Run(bc.name+"/QueryScan", func(b *testing.B) {
+			refSQL := strings.ReplaceAll(bc.sql, "FROM events", "FROM events_ref")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, _ = encodeQueryWave14Ref(b, sess, refSQL, bc.oids, bc.fmts, bc.args...)
 			}
 		})
 	}
