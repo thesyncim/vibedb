@@ -19,9 +19,11 @@ func (o *primaryUnifiedOverlay) primaryUnifiedFixedReplacements(
 		return dst[:0], false, nil
 	}
 	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint32
-	indexes, err := o.appendLatestBucketRecordsUnordered(
-		indexStack[:0], bucket, generation,
-	)
+	indexes, wide := o.borrowFoldIndexes(indexStack[:0], bucket)
+	if wide != nil {
+		defer wideFoldIndexes.Put(wide)
+	}
+	indexes, err := o.appendLatestBucketRecordsUnordered(indexes, bucket, generation)
 	if err != nil {
 		return dst[:0], false, err
 	}

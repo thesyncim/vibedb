@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 // compileSQLTypedTupleSchema derives a VRT1 TypedTupleSchema for an eligible
@@ -113,20 +114,27 @@ type typedSeed struct {
 	start, end int
 }
 
-var typedRowEncoders = memlife.NewPool[typedRowEncoder](func() *typedRowEncoder {
-	return &typedRowEncoder{entries: make([]vibejson.IndexEntry, 64)}
-}, (*typedRowEncoder).resetForPool)
+// At most eight encoders survive between statements. Each owner releases
+// after the last synchronous put, on success or error.
+var typedRowEncoders scratchlease.Pool[typedRowEncoder]
 
-func (e *typedRowEncoder) resetForPool() bool {
+func acquireTypedRowEncoder() *typedRowEncoder {
+	if e := typedRowEncoders.Get(); e != nil {
+		return e
+	}
+	return &typedRowEncoder{entries: make([]vibejson.IndexEntry, jsonIndexPoolDefaultCap)}
+}
+
+func (e *typedRowEncoder) release() {
+	// Values borrow text and seeds borrow keys. Clear the full high-water
+	// ranges because a failed row may have shortened either slice.
 	e.vals = memlife.ResetSlice(e.vals[:cap(e.vals)], 1024)
 	e.seeds = memlife.ResetSlice(e.seeds[:cap(e.seeds)], maxRetainedInsertSeeds)
 	e.rows = memlife.ReuseBytes(e.rows, maxRetainedFlatInsertBuf)
 	e.text = memlife.ReuseBytes(e.text, maxRetainedFlatInsertBuf)
-	return cap(e.entries) <= jsonIndexPoolMaxCap
-}
-
-func (e *typedRowEncoder) release() {
-	typedRowEncoders.Put(e)
+	if cap(e.entries) <= jsonIndexPoolMaxCap {
+		typedRowEncoders.Put(e)
+	}
 }
 
 // append encodes the flat JSON row doc after dst. ok is false when a value does

@@ -7,12 +7,58 @@ dataset, CPU count, and durability settings constant when comparing two builds.
 
 | Measurement goal | Section |
 | --- | --- |
+| Sustained prepared reads and writes over TCP | [Mixed PostgreSQL workload](#mixed-postgresql-workload) |
 | Overhead of compiling a query on every call | [Embedded SQL](#embedded-sql-allocations) |
 | Time to first row, full scans, and procedure results | [Scans and results](#distributed-scans-and-procedure-results) |
 | Memory pressure across concurrent readers | [Group spills](#overlapping-readers-and-multi-pass-spills) or [TCP contention](#cursor-reuse-under-contention) |
 | File size, memory use, and commit cost relative to SQLite | [Storage](#native-sql-storage-and-point-operations) |
 | Traversals over shards larger than RAM | [Graph workloads](#sql-graph-distance-and-typed-inserts) |
 | Replication, scaling, and failure recovery | [Cluster comparisons](#comparison-methods) and [fault tests](#harnesses) |
+
+## Mixed PostgreSQL workload
+
+[BenchmarkMixedPGWireTCP](../../pgwire/mixed_tcp_test.go) opens a temporary
+file database with the default SQL durability settings. One or four loopback
+TCP clients each prepare an UPDATE and a point SELECT and warm up with
+500 statements. Each client owns a disjoint range of the 1,000 seeded rows.
+A cycle updates a changing key, reads it back and reads three other keys.
+Each timed operation includes one binary-parameter Bind/Execute/Sync round
+trip and checks the result, command tag and idle transaction status.
+
+```sh
+go test ./pgwire -run '^$' -bench '^BenchmarkMixedPGWireTCP$' -cpu=4 -benchmem -benchtime=30s -count=3
+```
+
+Compare equal statement counts with `-benchtime=1500000x`. The process totals
+`heap-allocs`, `heap-B` and `gc-cycles` cover the timed interval across clients,
+server, database, dependencies and Go runtime. Divide the totals by the
+iteration count before comparing runs of different lengths. Integer
+`allocs/op` and `B/op` can round down to zero. These counters exclude mapped
+storage and native allocations. The separate `tracked-allocs`, `tracked-frees`
+and `tracked-live-B-delta` metrics cover VibeMem's tagged resources. The
+fixture drains idle storage arenas and spill mappings and checks store, I/O arena, spill and
+scratch lease counters against the pre-open snapshot after shutdown.
+
+Capture every sampled Go heap allocation in a separate run. The profile test
+forces garbage collection at the boundaries of a 10,000-statement interval.
+The difference includes profile capture, worker startup and any lease
+reacquisition after the pause. Inspect both object counts and bytes.
+
+```sh
+dir=$(mktemp -d)
+go test -c -o "$dir/pgwire.test" ./pgwire
+VIBEDB_PGWIRE_PROFILE="$dir/mixed" "$dir/pgwire.test" -test.run '^TestMixedPGWireProfile$' -test.cpu=4 -test.memprofilerate=1
+for n in 1 4; do
+  base="$dir/mixed.Clients$n"
+  for metric in alloc_objects alloc_space; do
+    go tool pprof -top "-$metric" -base "$base.start" "$dir/pgwire.test" "$base.end"
+  done
+done
+```
+
+For checkpoint costs, profile a longer fixed-count benchmark with
+`-test.memprofilerate=1 -test.memprofile=FILE` and compare against a shorter
+run of the same client count. Independent runs include scheduling noise.
 
 ## Embedded SQL allocations
 
@@ -562,6 +608,35 @@ allocation overhead.
 count all allocations across twelve complete misses per projection.
 They also race eviction against active scans. A separate raw scan test
 checks that the scratch releases its page view on return, error and panic.
+
+### Garbage collection and overflow leases
+
+Run the [read benchmarks](../../store/durable/store_file_columnar_cycles_test.go)
+in an isolated process with the Go collector enabled. Give both builds the
+same fixed iteration count when comparing process totals.
+
+```sh
+go test ./store/durable -run '^$' -bench '^BenchmarkOverflowReadCycles$' -cpu=1 -count=1 -benchtime=10000x -benchmem
+go test ./store/durable -run '^$' -bench '^BenchmarkOverflowMultiChunk$' -cpu=1 -count=8 -benchtime=150ms -benchmem
+```
+
+`KeyMiss` removes the key directory before every lookup and checks that
+the new immutable key block was admitted. A 2 MiB FIFO forces eviction.
+`Mixed` also projects the last column of all 4,096 rows, reading all 64
+columns every 128th iteration. The timer starts after setup, first use
+and sixteen warm-up iterations. `OverflowMultiChunk` reads every column
+of 8,192 or 16,384 rows in batches of 4,096.
+
+| Metric | Scope |
+| --- | --- |
+| `gc-cycles`, `heap-allocs`, `heap-B` | Process-wide changes in Go runtime counters across the measured loop |
+| `lease-acquires`, `lease-frees` | Total operations on the fixture's overflow allocator during the loop |
+| `leased-B`, `mapped-B` | Live payload and mapped extent bytes for that allocator before closing the table |
+
+The [lifetime tests](../../store/durable/store_file_columnar_memory_test.go)
+also check the allocator after close. A zero cycle count applies to the
+measured interval. Startup, larger inputs, additional concurrent readers,
+owned results and unrelated goroutines can all change that count.
 
 ## Native SQL storage and point operations
 

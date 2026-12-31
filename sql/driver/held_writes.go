@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 // databaseLock is the database's lock. Statements that change one table may
@@ -20,11 +21,18 @@ type databaseLock struct {
 	// holders of the shared lock.
 	held    []*durable.Table
 	listing sync.Mutex
-	// freed is closed at the next release for the statements that wait with a
-	// way to cancel. There is one only while waiting is not zero.
+	// freeing guards the list and all sends. The fast path checks waiting
+	// before touching it. The database retains at most 64 idle waiters.
 	waiting atomic.Int32
 	freeing sync.Mutex
-	freed   chan struct{}
+	waiters *lockWaiter
+	idle    scratchlease.Elastic[lockWaiter]
+}
+
+type lockWaiter struct {
+	prev, next *lockWaiter
+	wake       chan struct{}
+	timer      *time.Timer
 }
 
 func (l *databaseLock) Lock() {
@@ -57,9 +65,12 @@ func (l *databaseLock) wake() {
 		return
 	}
 	l.freeing.Lock()
-	if l.freed != nil {
-		close(l.freed)
-		l.freed = nil
+	for w := l.waiters; w != nil; w = w.next {
+		// Releases coalesce until the waiter retries.
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
 	}
 	l.freeing.Unlock()
 }
@@ -68,17 +79,22 @@ func (l *databaseLock) wake() {
 // ctx is cancelled. It does not queue for the lock: a queued writer would keep
 // new readers out for as long as the slowest reader runs.
 func (l *databaseLock) await(ctx context.Context, try func() bool) error {
+	w := l.idle.Get()
+	if w == nil {
+		w = &lockWaiter{wake: make(chan struct{}, 1), timer: time.NewTimer(contextLockPoll)}
+	} else {
+		w.timer.Reset(contextLockPoll)
+	}
+	l.freeing.Lock()
+	w.next = l.waiters
+	if w.next != nil {
+		w.next.prev = w
+	}
+	l.waiters = w
 	l.waiting.Add(1)
-	defer l.waiting.Add(-1)
-	timer := time.NewTimer(contextLockPoll)
-	defer timer.Stop()
+	l.freeing.Unlock()
+	defer l.leave(w)
 	for {
-		l.freeing.Lock()
-		if l.freed == nil {
-			l.freed = make(chan struct{})
-		}
-		freed := l.freed
-		l.freeing.Unlock()
 		if err := contextCancellationError(ctx); err != nil {
 			return err
 		}
@@ -86,12 +102,35 @@ func (l *databaseLock) await(ctx context.Context, try func() bool) error {
 			return nil
 		}
 		select {
-		case <-freed:
+		case <-w.wake:
 		case <-ctx.Done():
-		case <-timer.C: // a CancelFlag has no channel
-			timer.Reset(contextLockPoll)
+		case <-w.timer.C: // a CancelFlag has no channel
+			w.timer.Reset(contextLockPoll)
 		}
 	}
+}
+
+// leave unlinks on acquisition, cancellation or panic. No sender can reach w
+// after unlinking, so its owner can drain any pending wake before reuse.
+func (l *databaseLock) leave(w *lockWaiter) {
+	l.freeing.Lock()
+	if w.prev == nil {
+		l.waiters = w.next
+	} else {
+		w.prev.next = w.next
+	}
+	if w.next != nil {
+		w.next.prev = w.prev
+	}
+	l.waiting.Add(-1)
+	l.freeing.Unlock()
+	w.prev, w.next = nil, nil
+	w.timer.Stop()
+	select {
+	case <-w.wake:
+	default:
+	}
+	l.idle.Put(w)
 }
 
 // settle makes held rows durable in every table but one. A sync that fails
@@ -116,16 +155,6 @@ func (l *databaseLock) list(table *durable.Table) {
 		l.held = append(l.held, table)
 	}
 	l.listing.Unlock()
-}
-
-// writerLock is databaseLock for a statement that knows about held rows.
-type writerLock databaseLock
-
-func (l *writerLock) Lock()         { l.RWMutex.Lock() }
-func (l *writerLock) TryLock() bool { return l.RWMutex.TryLock() }
-func (l *writerLock) Unlock()       { (*databaseLock)(l).Unlock() }
-func (l *writerLock) await(ctx context.Context, try func() bool) error {
-	return (*databaseLock)(l).await(ctx, try)
 }
 
 // holdWritesLocked lets the statement's changes to t become durable after the
@@ -178,8 +207,4 @@ func (t *table) releaseTable() durable.WriteAck {
 	ack := t.collection.TakeAck()
 	t.claim.Unlock()
 	return ack
-}
-
-func lockWriterContext(ctx context.Context, l *databaseLock) error {
-	return lockContext(ctx, (*writerLock)(l))
 }

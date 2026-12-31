@@ -132,7 +132,7 @@ func (r *statementScalar) evalPGFTSFunc(
 		}
 		tsvArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
 		wArg := scalarValueToExtArg(r.state.Values[argIdx[1]])
-		if len(wArg.Bytes) == 0 {
+		if len(wArg.Bytes) != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: setweight label must be 'A', 'B', 'C', or 'D'", ErrScalarType)
 		}
 		w, err := pgfts.ParseWeight(wArg.Bytes[0])
@@ -240,7 +240,14 @@ func (r *statementScalar) evalPGFTSFunc(
 		weights := pgfts.DefaultWeights
 		norm := uint32(pgfts.RankNormNone)
 		tsvPos := 0
-		if argc >= 3 {
+		if argc == 4 {
+			w, ok := tryParseTSRankWeights(r.state.Values[argIdx[0]])
+			if !ok {
+				return statementScalarValue{}, fmt.Errorf("%w: %s invalid weights array", ErrScalarType, name)
+			}
+			weights = w
+			tsvPos = 1
+		} else if argc == 3 {
 			// Check if arg 0 is a weights array (e.g. '{0.1,0.2,0.4,1.0}' or [0.1,0.2,0.4,1.0]).
 			if w, ok := tryParseTSRankWeights(r.state.Values[argIdx[0]]); ok {
 				weights = w
@@ -307,11 +314,26 @@ func (r *statementScalar) evalPGFTSFunc(
 		} else if argc == 3 {
 			// Disambiguate ts_headline(config, doc, tsq) vs ts_headline(doc, tsq, opts).
 			first := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes)
+			third := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[2]]).Bytes)
 			if parsedCfg, err := pgfts.ParseConfig(first); err == nil {
-				cfg = parsedCfg
-				docPos = 1
+				// Treat as (doc, tsq, opts) when arg2 is a non-empty option string
+				// and arg1 is a valid tsquery (e.g. document text equals "english").
+				isDocOpts := false
+				if len(sqlscalar.TrimSQLSpace(third)) > 0 {
+					if parsedOpts, oErr := pgfts.ParseHeadlineOptions(third); oErr == nil {
+						second := scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
+						if sc.parseCachedTSQuery(second) == nil {
+							opts = parsedOpts
+							isDocOpts = true
+						}
+					}
+				}
+				if !isDocOpts {
+					cfg = parsedCfg
+					docPos = 1
+				}
 			} else {
-				parsedOpts, oErr := pgfts.ParseHeadlineOptions(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[2]]).Bytes))
+				parsedOpts, oErr := pgfts.ParseHeadlineOptions(third)
 				if oErr != nil {
 					return statementScalarValue{}, oErr
 				}

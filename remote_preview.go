@@ -34,7 +34,7 @@ func (s *remoteServer) previews(out packet, count int) packet {
 	limit := min(len(out)+previewBudget, remoteHeader+remoteLimit)
 	for i := 0; i < min(count, maxRemotePreviews); i++ {
 		names, schema, cells, ok := s.rows.BorrowResultSet(i)
-		if !ok {
+		if !ok || len(names) == 0 {
 			break
 		}
 		// Check metadata before appending. Stop at the first set that cannot

@@ -150,12 +150,25 @@ func FromFile(s *durable.Snapshot) Source {
 	return Source{kind: sourceFileSnapshot, file: s}
 }
 
+// ColumnarSidecarKind identifies the declared SQL semantics of a TypeBytes
+// columnar column so speculative temporal/UUID sidecars never alter raw
+// TEXT/VARCHAR byte equality, ordering, or casing.
+type ColumnarSidecarKind uint8
+
+const (
+	ColumnarSidecarNone      ColumnarSidecarKind = iota // TEXT/VARCHAR/unknown: raw byte semantics only
+	ColumnarSidecarDate                                 // DATE
+	ColumnarSidecarTimestamp                            // TIMESTAMP / TIMESTAMPTZ
+	ColumnarSidecarUUID                                 // UUID
+)
+
 // ColumnarSchema describes the ordered column names of a "VCSD" columnar
 // durable table so query execution can push down column projections
 // directly to ScanColumnarInto without probing the first leaf on every call.
 type ColumnarSchema struct {
-	Columns []string
-	Types   []columnbatch.ColType
+	Columns  []string
+	Types    []columnbatch.ColType
+	Sidecars []ColumnarSidecarKind
 }
 
 // TypeAt returns the declared ColType for column ordinal idx, or TypeDynamic
@@ -165,6 +178,15 @@ func (s *ColumnarSchema) TypeAt(idx int) columnbatch.ColType {
 		return columnbatch.TypeDynamic
 	}
 	return s.Types[idx]
+}
+
+// SidecarAt returns the declared ColumnarSidecarKind for column ordinal idx,
+// or ColumnarSidecarNone when Sidecars is not populated or idx is out of bounds.
+func (s *ColumnarSchema) SidecarAt(idx int) ColumnarSidecarKind {
+	if s == nil || idx < 0 || idx >= len(s.Sidecars) {
+		return ColumnarSidecarNone
+	}
+	return s.Sidecars[idx]
 }
 
 // IndexOf returns the 0-based column ordinal for name, or -1 if absent.

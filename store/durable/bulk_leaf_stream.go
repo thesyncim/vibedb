@@ -94,7 +94,7 @@ func (c *Table) BeginBulkLeafStream(canonical bool) (*BulkLeafStream, error) {
 		return nil, storeio.ErrGenerationOrder
 	}
 	b := storeio.NewUnifiedPrimaryLeafBuilder()
-	b.SetTypedDocument(c.appendTypedDocument)
+	b.SetTypedDocument(c.renderTypedDocument)
 	b.SetBulkFSSTHints(true)
 	b.SetBulkCanonical(canonical)
 	if err := b.SetOpaqueValues(c.options.OpaqueValues); err != nil {

@@ -1,9 +1,11 @@
 package durable
 
 import (
+	"encoding/binary"
+	"math"
+
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ColumnarRawScanScratch owns reusable buffers for zero-alloc-warm scanning
@@ -176,52 +178,56 @@ func (c *Table) visitColumnarRawLease(
 }
 
 type columnarOverflowBuf struct {
-	data    []byte
-	slab    memlife.SlabLease
-	poolBuf *[]byte
+	data   []byte
+	reader *overflowChainReader
 }
 
 func (b *columnarOverflowBuf) release() {
-	if b.poolBuf != nil {
-		*b.poolBuf = b.data
-		columnarOverflowPool.Put(b.poolBuf)
-		b.poolBuf = nil
-	}
-	b.slab.Release()
 	b.data = nil
+	if b.reader != nil {
+		b.reader.release()
+		b.reader = nil
+	}
 }
 
-func (c *Table) readColumnarOverflowBuf(
-	head storeio.PageRef,
-	expectTotal uint32,
-	state *fileStoreState,
-) (columnarOverflowBuf, error) {
-	if int(expectTotal) >= columnarSlabMinBytes {
-		sl := acquireColumnarSlab(int(expectTotal))
-		buf, err := c.readColumnarOverflowChainInto(sl.Bytes()[:0], head, expectTotal, state)
-		if err != nil {
-			sl.Release()
-			return columnarOverflowBuf{}, err
-		}
-		return columnarOverflowBuf{data: buf, slab: sl}, nil
+// Bound a gather by its declared rows before reserving any external memory.
+// Each key contributes at most two varints and one full key, plus the
+// restart table. KeyBlock validation still checks the decoded bytes.
+func validOverflowKeySize(rows int, total uint32) bool {
+	if rows <= 0 || rows > columnbatch.MaxWideStripeRows || total == 0 {
+		return false
 	}
-	bp := columnarOverflowPool.Get(0)
-	buf, err := c.readColumnarOverflowChainInto((*bp)[:0], head, expectTotal, state)
-	*bp = buf
+	blocks := (rows + columnarOverflowKeyRestartInt - 1) / columnarOverflowKeyRestartInt
+	return uint64(total) <= uint64(rows)*(2*binary.MaxVarintLen64+columnarOverflowMaxKeyBytes)+uint64(blocks)*4
+}
+
+func (c *Table) readColumnarOverflowKeys(head storeio.PageRef, total uint32, rows int, state *fileStoreState) (columnarOverflowBuf, error) {
+	if !validOverflowKeySize(rows, total) {
+		return columnarOverflowBuf{}, ErrOverflowChainCorrupt
+	}
+	return c.gatherOverflow(head, total, state)
+}
+
+func (c *Table) readColumnarOverflowStripe(head storeio.PageRef, total uint32, state *fileStoreState) (columnarOverflowBuf, error) {
+	if total == 0 || total > storeio.ColumnarWideMaxStripeBytes {
+		return columnarOverflowBuf{}, ErrOverflowChainCorrupt
+	}
+	return c.gatherOverflow(head, total, state)
+}
+
+// Both callers bound the length against the leaf before reserving bytes.
+// Only the returned buffer owns the reader, through the final decode or End.
+func (c *Table) gatherOverflow(head storeio.PageRef, expectTotal uint32, state *fileStoreState) (columnarOverflowBuf, error) {
+	r := c.overflowStorage().reader()
+	buf, err := r.mem.reserve(&r.column, int(expectTotal))
+	if err == nil {
+		buf, err = c.appendColumnarOverflowChain(buf[:0], head, expectTotal, state)
+	}
 	if err != nil {
-		columnarOverflowPool.Put(bp)
+		r.release()
 		return columnarOverflowBuf{}, err
 	}
-	return columnarOverflowBuf{data: buf, poolBuf: bp}, nil
-}
-
-func (c *Table) readColumnarOverflowChainInto(
-	dst []byte,
-	head storeio.PageRef,
-	expectTotal uint32,
-	state *fileStoreState,
-) ([]byte, error) {
-	return c.appendColumnarOverflowChain(dst[:0], head, expectTotal, state)
+	return columnarOverflowBuf{data: buf, reader: r}, nil
 }
 
 func (c *Table) appendColumnarOverflowChain(
@@ -234,6 +240,9 @@ func (c *Table) appendColumnarOverflowChain(
 		return dst, ErrOverflowChainCorrupt
 	}
 	base := len(dst)
+	if uint64(expectTotal) > uint64(math.MaxInt-base) {
+		return dst, ErrOverflowChainCorrupt
+	}
 	if cap(dst)-base < int(expectTotal) {
 		newCap := max(cap(dst)*2, base+int(expectTotal))
 		grown := make([]byte, base, newCap)
@@ -254,15 +263,22 @@ func (c *Table) appendColumnarOverflowChain(
 		if err != nil {
 			return dst[:base], err
 		}
-		hdr, nextDst, rerr := storeio.ReadAdmittedCachedOverflowPage(
-			dst, lease.Header(), lease.Payload(), fileEnd, nextLogicalID, quantum,
-		)
-		lease.Release()
-		if rerr != nil {
-			return dst[:base], rerr
+		// Reject mismatched framing before decompression can grow beyond
+		// this chain's reserved destination.
+		piece, err := storeio.PeekAdmittedCachedOverflowPage(lease.Header(), lease.Payload(), fileEnd, nextLogicalID, quantum)
+		if err != nil {
+			lease.Release()
+			return dst[:base], err
 		}
+		hdr := piece.Header()
 		if hdr.Total != want || hdr.Offset != have {
+			lease.Release()
 			return dst[:base], ErrOverflowChainCorrupt
+		}
+		nextDst, err := piece.AppendData(dst)
+		lease.Release()
+		if err != nil {
+			return dst[:base], err
 		}
 		dst = nextDst
 		have = uint64(len(dst) - base)
@@ -322,13 +338,15 @@ func (c *Table) streamWideColumnarLeafChunks(
 	}
 
 	if keys != nil && hasKeysOv {
-		ov, err := c.readColumnarOverflowBuf(kHead, kTotal, state)
+		ov, err := c.readColumnarOverflowKeys(kHead, kTotal, total, state)
 		if err != nil {
 			return err
 		}
-		defer ov.release()
 		var ok bool
 		fullKeys, keys.arena, ok = columnbatch.DecodeKeyBlockInto(ov.data, total, keys.Keys, keys.arena)
+		// The key arena now owns every decoded key. Return the reader
+		// before gathering the stripe so both can reuse a single lease.
+		ov.release()
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
@@ -343,14 +361,12 @@ func (c *Table) streamWideColumnarLeafChunks(
 	var dir *columnbatch.StripeDirectory
 	var r *overflowChainReader
 	if hasStripeOv && total > columnbatch.MaxBatchRows && (cols == nil || len(cols) >= numCols) {
-		buf := columnarOverflowPool.Get(int(sTotal))
-		defer columnarOverflowPool.Put(buf)
-		var err error
-		*buf, err = c.readColumnarOverflowChainInto((*buf)[:0], sHead, sTotal, state)
+		ov, err := c.readColumnarOverflowStripe(sHead, sTotal, state)
 		if err != nil {
 			return err
 		}
-		stripe = *buf
+		defer ov.release()
+		stripe = ov.data
 	} else if hasStripeOv {
 		var err error
 		entry, err = c.getOrBuildOverflowDir(sHead, sTotal, state, numCols)
@@ -358,8 +374,8 @@ func (c *Table) streamWideColumnarLeafChunks(
 			return err
 		}
 		defer entry.release()
-		r = overflowChainReaderPool.Get()
-		defer overflowChainReaderPool.Put(r)
+		r = entry.mem.reader()
+		defer r.release()
 		dir, err = c.overflowDirectory(state, entry, r)
 		if err != nil {
 			return err

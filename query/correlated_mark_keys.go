@@ -44,16 +44,16 @@ func (b *markBinding) hashOuter(cols [][]scalar, row int, scratch *evalScratch) 
 			known = false
 			continue
 		}
-		if i < len(b.keyKinds) && i < len(b.plan.keyPositions) {
-			probeFirst := i < len(b.plan.keyOuterFirst) && b.plan.keyOuterFirst[i]
-			if err := validateMarkDomainMask(b.keyKinds[i], b.plan.keyPositions[i], value, Eq, probeFirst); err != nil {
-				scratch.parkError(err)
-				return 0, false
-			}
-		}
 		var sem semanticOrder
 		if i < len(b.plan.keySem) {
 			sem = b.plan.keySem[i]
+		}
+		if i < len(b.keyKinds) && i < len(b.plan.keyPositions) {
+			probeFirst := i < len(b.plan.keyOuterFirst) && b.plan.keyOuterFirst[i]
+			if err := validateMarkDomainMask(sem, b.keyKinds[i], b.plan.keyPositions[i], value, Eq, probeFirst); err != nil {
+				scratch.parkError(err)
+				return 0, false
+			}
 		}
 		part, ok := scratch.hashMarkScalar(b.seed, sem, value)
 		if !ok {
@@ -64,7 +64,7 @@ func (b *markBinding) hashOuter(cols [][]scalar, row int, scratch *evalScratch) 
 	return hash, known
 }
 
-func validateMarkDomainMask(mask uint8, pos int, probe scalar, op Op, probeFirst bool) error {
+func validateMarkDomainMask(sem semanticOrder, mask uint8, pos int, probe scalar, op Op, probeFirst bool) error {
 	for kind := kindBool; kind <= kindContainer; kind++ {
 		if mask&(uint8(1)<<uint8(kind)) == 0 {
 			continue
@@ -73,7 +73,7 @@ func validateMarkDomainMask(mask uint8, pos int, probe scalar, op Op, probeFirst
 		if probeFirst {
 			left, right = probe, scalar{kind: kind}
 		}
-		if _, err := compareSQLPathScalars(pos, left, op, right); err != nil {
+		if _, err := compareSQLPathScalarsSemantic(sem, pos, left, op, right); err != nil {
 			return err
 		}
 	}

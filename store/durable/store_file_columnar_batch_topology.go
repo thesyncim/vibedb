@@ -392,7 +392,7 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 			totalRows := view.Len()
 			stripe := view.InlineStripe()
 			if view.HasStripeOverflow() {
-				stripeOv, sErr := c.readColumnarOverflowBuf(view.StripeOverflowHead(), view.StripeTotalBytes(), state)
+				stripeOv, sErr := c.readColumnarOverflowStripe(view.StripeOverflowHead(), view.StripeTotalBytes(), state)
 				if sErr != nil {
 					return sErr
 				}
@@ -419,7 +419,7 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 				return nil
 			}
 			if view.HasKeysOverflow() {
-				keyOv, kErr := c.readColumnarOverflowBuf(view.KeyOverflowHead(), view.KeyBlockTotalBytes(), state)
+				keyOv, kErr := c.readColumnarOverflowKeys(view.KeyOverflowHead(), view.KeyBlockTotalBytes(), totalRows, state)
 				if kErr != nil {
 					return kErr
 				}

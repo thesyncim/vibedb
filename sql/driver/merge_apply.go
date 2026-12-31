@@ -447,6 +447,9 @@ func (c *conn) runMemoryMerge(
 		},
 	}
 	source.into(tbl.meta, staged.schema, env, limits.MaxDocumentBytes)
+	if triggers != nil && triggers.beforeDynamic {
+		source.triggerPlan, _ = triggers.Engine.(*localTriggerPlan)
+	}
 
 	var after [1]dml.After
 	mc := memoryMergeCommit{w: &w, triggers: triggers}
@@ -595,6 +598,9 @@ func (c *conn) runFileMerge(
 		},
 	}
 	source.into(meta, state.schema, env, state.limits.MaxDocumentBytes)
+	if triggers != nil && triggers.beforeDynamic {
+		source.triggerPlan, _ = triggers.Engine.(*localTriggerPlan)
+	}
 
 	var log dml.Log
 	defer func() { _ = log.Close() }()

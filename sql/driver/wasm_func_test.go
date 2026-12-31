@@ -1027,3 +1027,23 @@ func TestWASMExtensionABIv1MultiOp(t *testing.T) {
 		t.Fatalf("mock closes = %d, compiles = %d (want equal)", got, want)
 	}
 }
+
+func TestWASMFuncMemoryRejectsNonTrigger(t *testing.T) {
+	s := NewMemorySession()
+	defer s.Close()
+	ctx := t.Context()
+	src := `CREATE FUNCTION mem_scalar(x INTEGER) RETURNS INTEGER LANGUAGE sql AS $$ SELECT x + 1 $$`
+	tree, err := sqlast.ParseStatement(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.conn.prepareWASMFuncDDL(src, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.conn.execWASMFuncDDL(ctx, prepared)
+	var wfErr *wasmFuncError
+	if !errors.As(err, &wfErr) || wfErr.code != "0A000" {
+		t.Fatalf("execWASMFuncDDL non-trigger in memory mode = %T %v, want 0A000", err, err)
+	}
+}

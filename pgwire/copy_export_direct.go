@@ -30,7 +30,7 @@ func (s *session) checkCopyExportWritable() error {
 }
 
 func (s *session) executeCopyToStdoutDirect(cmd *copyCommand) (bool, error) {
-	if cmd.query != "" || cmd.table == "" {
+	if cmd.query != "" || cmd.table == "" || len(cmd.forceQuote) > 0 {
 		return false, nil
 	}
 	exporter, ok := s.sql.(BackendCopyDirectExporter)
@@ -80,6 +80,10 @@ func (s *session) executeCopyToStdoutDirect(cmd *copyCommand) (bool, error) {
 	if err != nil {
 		return true, asPGError(err)
 	}
+	if err := s.checkCopyExportWritable(); err != nil {
+		return true, err
+	}
+	s.w.copyDone()
 	s.w.commandCompleteCopy(rows)
 	return true, nil
 }

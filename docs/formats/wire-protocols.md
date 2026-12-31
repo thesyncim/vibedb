@@ -85,6 +85,22 @@ TCP / Unix Accept
                                 else: reactor handoff or loop()
 ```
 
+### Reactor and worker ownership
+
+On supported sockets the reactor answers eligible reads inline. Before
+dispatching a write or an incomplete frame it disarms the socket. A single
+worker then owns the session, socket waiter and a VibeMem lease containing
+4 KiB each for input and output. A completed inline write resets the read
+budget. After 16 consecutive inline read bursts or an idle wait, a clean
+connection returns to the reactor. A burst can contain several pipelined
+requests from one socket read.
+
+The worker copies unread input and unwritten output into connection-owned
+rings before returning scratch. A direct writer borrows argument spans only
+during execution. The session clears the spans even if argument decoding
+stops partway through a Bind. A prepared statement holds its direct writer
+interfaces until release.
+
 ### Pre-startup admission and defaults
 
 `pgwire.NewServerWithBackend` validates `Options.Auth` (explicit `Trust()` or
@@ -595,7 +611,7 @@ Error reply after handshake: `u8 status`, `u32 msgLen` (capped at 4,096 B),
 `msg` bytes.
 
 On the reactor pool, `tryBinaryExecInline` serves read-only `binOpExecInt64`
-SELECTs directly on the reactor goroutine via `BackendDirectPGv3Int64Writer`
+SELECTs on the owning reactor or worker via `BackendDirectPGv3Int64Writer`
 with zero allocations. `tryBinaryDMLInline` coalesces up to
 `pipeDMLMaxBatch = 16` back-to-back matching `UPDATE`/`DELETE` or typed `INSERT`
 frames into a single `runWrites` call and emits pre-baked 9-byte reply headers

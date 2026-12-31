@@ -550,6 +550,9 @@ func (d *database) hnswOnTruncateTableLocked(tableName string, t *table) {
 		e.keyToDocID = resetSidecarKeyMap(e.keyToDocID, 0)
 		e.rbqEx = nil
 		e.rbqDirty = false
+		e.vvr1 = nil
+		e.vvr1DocIDs = nil
+		e.vvr1Dirty = false
 		if e.meta.Dim > 0 {
 			if idx, err := hnsw.New(e.hnswConfig(e.meta.Dim, 0)); err == nil {
 				e.idx = idx

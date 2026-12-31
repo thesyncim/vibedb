@@ -84,7 +84,8 @@ func trimWideBatch(batch *columnbatch.WideBatch) {
 
 func (s *wideClusterScratch) resetBounded() {
 	trimWideBatch(&s.sorted)
-	budget := storeio.ColumnarWideMaxStripeBytes / 4
+	// Budget is measured in uint32 elements (4 bytes each).
+	budget := (storeio.ColumnarWideMaxStripeBytes / 4) / 4
 	ranks := s.ranks[:cap(s.ranks)]
 	for i := range ranks {
 		ranks[i] = memlife.ReuseCap(ranks[i], budget)

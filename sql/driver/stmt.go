@@ -403,9 +403,6 @@ func (s *stmt) QueryContext(
 	if err != nil {
 		return nil, err
 	}
-	if s.mutationCTE {
-		return s.queryMutationCTEArgs(ctx, args)
-	}
 	scope, err := s.conn.beginContextCancellation(ctx)
 	if err != nil {
 		clear(args)
@@ -413,6 +410,9 @@ func (s *stmt) QueryContext(
 	}
 	if scope != nil {
 		defer func() { err = scope.finish(err) }()
+	}
+	if s.mutationCTE {
+		return s.queryMutationCTEArgs(ctx, args)
 	}
 	if r, ok, err := s.tryExecPGFTSCount(ctx, args); ok {
 		return r, err

@@ -293,7 +293,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				}
 				j.buildIntOnly = true
 				builtFastInt = true
-			} else {
+			} else if !allInt {
 				// Backfill hashes for [0, bailAt) and continue general build from bailAt.
 				if err := j.buildGeneralHashes(stage, left, right, buildRight, bucketCount, buildRows, bailAt, mask, cancel); err != nil {
 					return 0, err

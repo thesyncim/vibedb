@@ -1,6 +1,9 @@
 package storeio
 
-import "github.com/thesyncim/vibecodec/tablet"
+import (
+	"github.com/thesyncim/vibecodec/tablet"
+	"github.com/thesyncim/vibemem/scratchlease"
+)
 
 const (
 	GlobalTabletCatalogRootBytes              = tablet.GlobalTabletCatalogRootBytes
@@ -155,14 +158,6 @@ func (b GlobalTabletCatalogBounds) valid() bool {
 	return toTabletBounds(b).Valid()
 }
 
-func (b GlobalTabletCatalogBounds) contains(ref PageRef) bool {
-	return toTabletBounds(b).Contains(toTabletRef(ref))
-}
-
-func (b GlobalTabletCatalogBounds) extends(previous GlobalTabletCatalogBounds) bool {
-	return toTabletBounds(b).Extends(toTabletBounds(previous))
-}
-
 func GlobalTabletCatalogAnchorLogicalID(tabletID uint32, pageID uint8) (uint64, bool) {
 	return tablet.GlobalTabletCatalogAnchorLogicalID(tabletID, pageID)
 }
@@ -210,15 +205,55 @@ func toTabletNodeEntries(entries []GlobalTabletCatalogNodeEntry) []tablet.Global
 	return out
 }
 
-func toTabletNodeRewrites(rewrites []GlobalTabletCatalogNodeHandleRewrite) []tablet.GlobalTabletCatalogNodeHandleRewrite {
-	if len(rewrites) == 0 {
-		return nil
+// A root is the largest possible node, and each child needs at least a
+// handle. Reserve one batch at setup. Concurrent large edits can grow the
+// pool on demand, with at most eight idle batches retained.
+const maxTabletNodeRewrites = GlobalTabletCatalogRootBytes / GlobalTabletCatalogHandleBytes
+
+type largeTabletNodeRewrites [maxTabletNodeRewrites]tablet.GlobalTabletCatalogNodeHandleRewrite
+
+var (
+	catalogRewriteScratch    scratchlease.Pool[largeTabletNodeRewrites]
+	firstCatalogRewriteBatch largeTabletNodeRewrites
+)
+
+func init() {
+	catalogRewriteScratch.Put(&firstCatalogRewriteBatch)
+}
+
+// The codec borrows the converted batch for a single call. Its result refers
+// only to caller-owned pages, so the lease ends on both success and failure.
+type tabletNodeRewrites struct {
+	small [16]tablet.GlobalTabletCatalogNodeHandleRewrite
+	large *largeTabletNodeRewrites
+}
+
+func (b *tabletNodeRewrites) convert(rewrites []GlobalTabletCatalogNodeHandleRewrite) ([]tablet.GlobalTabletCatalogNodeHandleRewrite, bool) {
+	if len(rewrites) > maxTabletNodeRewrites {
+		return nil, false
 	}
-	out := make([]tablet.GlobalTabletCatalogNodeHandleRewrite, len(rewrites))
+	out := b.small[:]
+	if len(rewrites) > len(out) {
+		b.large = catalogRewriteScratch.Get()
+		if b.large == nil {
+			b.large = new(largeTabletNodeRewrites)
+		}
+		out = b.large[:]
+	}
+	out = out[:len(rewrites):len(rewrites)]
 	for i, r := range rewrites {
 		out[i] = tablet.GlobalTabletCatalogNodeHandleRewrite{ID: r.ID, Ref: toTabletRef(r.Ref)}
 	}
-	return out
+	return out, true
+}
+
+func (b *tabletNodeRewrites) release() {
+	if b.large != nil {
+		// Every converted field is a scalar. The next borrower overwrites
+		// the entire visible prefix, and no caller references are retained.
+		catalogRewriteScratch.Put(b.large)
+		b.large = nil
+	}
 }
 
 func toTabletSegmentedRoute(r SegmentedTabletRouterRoute) tablet.SegmentedTabletRouterRoute {
@@ -316,7 +351,17 @@ func (v *GlobalTabletCatalogNodeView) RewriteHandleSameGeneration(dst []byte, ge
 }
 
 func (v *GlobalTabletCatalogNodeView) RewriteHandles(dst []byte, generation uint64, bounds GlobalTabletCatalogBounds, rewrites []GlobalTabletCatalogNodeHandleRewrite) ([]byte, error) {
-	out, err := v.inner.RewriteHandles(dst, generation, toTabletBounds(bounds), toTabletNodeRewrites(rewrites))
+	if len(rewrites) == 1 {
+		r := rewrites[0]
+		return v.RewriteHandle(dst, generation, bounds, r.ID, r.Ref)
+	}
+	var scratch tabletNodeRewrites
+	defer scratch.release()
+	batch, ok := scratch.convert(rewrites)
+	if !ok {
+		return nil, ErrInvalidWrite
+	}
+	out, err := v.inner.RewriteHandles(dst, generation, toTabletBounds(bounds), batch)
 	return out, mapTabletErr(err)
 }
 
@@ -326,17 +371,35 @@ func (v *GlobalTabletCatalogNodeView) InsertChild(dst []byte, generation uint64,
 }
 
 func (v *GlobalTabletCatalogNodeView) InsertChildReplacing(dst []byte, generation uint64, bounds GlobalTabletCatalogBounds, floor []byte, id uint32, ref PageRef, rewrites []GlobalTabletCatalogNodeHandleRewrite) ([]byte, error) {
-	out, err := v.inner.InsertChildReplacing(dst, generation, toTabletBounds(bounds), floor, id, toTabletRef(ref), toTabletNodeRewrites(rewrites))
+	var scratch tabletNodeRewrites
+	defer scratch.release()
+	batch, ok := scratch.convert(rewrites)
+	if !ok {
+		return nil, ErrInvalidWrite
+	}
+	out, err := v.inner.InsertChildReplacing(dst, generation, toTabletBounds(bounds), floor, id, toTabletRef(ref), batch)
 	return out, mapTabletErr(err)
 }
 
 func (v *GlobalTabletCatalogNodeView) SplitInsertChildReplacing(leftDst, rightDst []byte, generation uint64, bounds GlobalTabletCatalogBounds, floor []byte, id uint32, ref PageRef, rewrites []GlobalTabletCatalogNodeHandleRewrite, rightPageID uint32) (GlobalTabletCatalogNodeSplitResult, error) {
-	res, err := v.inner.SplitInsertChildReplacing(leftDst, rightDst, generation, toTabletBounds(bounds), floor, id, toTabletRef(ref), toTabletNodeRewrites(rewrites), rightPageID)
+	var scratch tabletNodeRewrites
+	defer scratch.release()
+	batch, ok := scratch.convert(rewrites)
+	if !ok {
+		return GlobalTabletCatalogNodeSplitResult{}, ErrInvalidWrite
+	}
+	res, err := v.inner.SplitInsertChildReplacing(leftDst, rightDst, generation, toTabletBounds(bounds), floor, id, toTabletRef(ref), batch, rightPageID)
 	return res, mapTabletErr(err)
 }
 
 func (v *GlobalTabletCatalogNodeView) PromoteRootInsertChildReplacing(rootDst, leftBranchDst, rightBranchDst []byte, generation uint64, bounds GlobalTabletCatalogBounds, floor []byte, id uint32, ref PageRef, rewrites []GlobalTabletCatalogNodeHandleRewrite, leftBranchID uint32, leftBranchRef PageRef, rightBranchID uint32, rightBranchRef PageRef) (GlobalTabletCatalogRootPromotion, error) {
-	res, err := v.inner.PromoteRootInsertChildReplacing(rootDst, leftBranchDst, rightBranchDst, generation, toTabletBounds(bounds), floor, id, toTabletRef(ref), toTabletNodeRewrites(rewrites), leftBranchID, toTabletRef(leftBranchRef), rightBranchID, toTabletRef(rightBranchRef))
+	var scratch tabletNodeRewrites
+	defer scratch.release()
+	batch, ok := scratch.convert(rewrites)
+	if !ok {
+		return GlobalTabletCatalogRootPromotion{}, ErrInvalidWrite
+	}
+	res, err := v.inner.PromoteRootInsertChildReplacing(rootDst, leftBranchDst, rightBranchDst, generation, toTabletBounds(bounds), floor, id, toTabletRef(ref), batch, leftBranchID, toTabletRef(leftBranchRef), rightBranchID, toTabletRef(rightBranchRef))
 	return res, mapTabletErr(err)
 }
 
@@ -430,7 +493,13 @@ func (v *GlobalTabletCatalogTabletRootView) RewriteHandleSameGeneration(rootDst,
 }
 
 func (v *GlobalTabletCatalogTabletRootView) RewriteAnchorHandles(pageDst []byte, generation uint64, rewrites []GlobalTabletCatalogAnchorHandleRewrite, anchorRef PageRef, anchor *GlobalTabletCatalogAnchorView) ([]byte, error) {
-	conv := make([]tablet.GlobalTabletCatalogAnchorHandleRewrite, len(rewrites))
+	// Each row can occur at most once. The codec returns a slice of pageDst
+	// and finishes reading this call's scratch before it returns.
+	if anchor == nil || len(rewrites) > SegmentedTabletRouterRowsPerPage {
+		return nil, ErrInvalidWrite
+	}
+	var scratch [SegmentedTabletRouterRowsPerPage]tablet.GlobalTabletCatalogAnchorHandleRewrite
+	conv := scratch[:len(rewrites)]
 	for i, r := range rewrites {
 		conv[i] = tablet.GlobalTabletCatalogAnchorHandleRewrite{Route: toTabletSegmentedRoute(r.Route), Ref: toTabletRef(r.Ref)}
 	}
@@ -439,7 +508,12 @@ func (v *GlobalTabletCatalogTabletRootView) RewriteAnchorHandles(pageDst []byte,
 }
 
 func (v *GlobalTabletCatalogTabletRootView) RewriteAnchorRefs(rootDst []byte, generation uint64, rewrites []GlobalTabletCatalogAnchorRefRewrite) ([]byte, error) {
-	conv := make([]tablet.GlobalTabletCatalogAnchorRefRewrite, len(rewrites))
+	// One replacement per anchor page, borrowed until the codec returns.
+	if len(rewrites) > SegmentedTabletRouterMaxPages {
+		return nil, ErrInvalidWrite
+	}
+	var scratch [SegmentedTabletRouterMaxPages]tablet.GlobalTabletCatalogAnchorRefRewrite
+	conv := scratch[:len(rewrites)]
 	for i, r := range rewrites {
 		conv[i] = tablet.GlobalTabletCatalogAnchorRefRewrite{PageID: r.PageID, Ref: toTabletRef(r.Ref)}
 	}

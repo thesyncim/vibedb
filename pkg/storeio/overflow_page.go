@@ -8,6 +8,7 @@ import (
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 const (
@@ -39,12 +40,37 @@ const (
 // value extent.
 var ErrOverflowPageCorrupt = errors.New("vibedb: corrupt Store overflow page")
 
-// Validation only needs bytes. Preparation with caller-owned output only
-// needs a compressor. Neither pool keeps a reference to the other.
+// Only compression needs a compressor. Validation and pooled encodes each
+// borrow bytes until the last read or copy. Keep at most eight idle owners
+// of each kind, independently of GC and the number of active goroutines.
 var (
-	overflowLZ4Pool  = memlife.NewPool[lz4.Compressor](nil, nil)
-	overflowLZ4Bytes = memlife.NewBytePool(0, overflowLZ4MaxPooledScratchBytes)
+	overflowLZ4Pool  scratchlease.Pool[lz4.Compressor]
+	overflowLZ4Bytes scratchlease.Pool[overflowLZ4Scratch]
 )
+
+type overflowLZ4Scratch struct {
+	buf []byte
+}
+
+func acquireOverflowLZ4(n int) *overflowLZ4Scratch {
+	w := overflowLZ4Bytes.Get()
+	if w == nil {
+		w = new(overflowLZ4Scratch)
+	}
+	if cap(w.buf) < n {
+		w.buf = make([]byte, n)
+	} else {
+		w.buf = w.buf[:n]
+	}
+	return w
+}
+
+func (w *overflowLZ4Scratch) release() {
+	if w != nil {
+		w.buf = memlife.ReuseBytes(w.buf, overflowLZ4MaxPooledScratchBytes)
+		overflowLZ4Bytes.Put(w)
+	}
+}
 
 // overflowLZ4SavesSpace reports whether storing compressedLen bytes saves at
 // least 12.5% compared to raw uncompressedLen bytes (compressedLen <= 7/8 *
@@ -157,12 +183,15 @@ func (p OverflowPreparedPiece) Flags() uint32 { return p.flags }
 
 func tryCompressOverflowLZ4(dst, data []byte) (int, bool) {
 	comp := overflowLZ4Pool.Get()
+	if comp == nil {
+		comp = new(lz4.Compressor)
+	}
 	n, err := comp.CompressBlock(data, dst)
 	overflowLZ4Pool.Put(comp)
 	return n, err == nil && overflowLZ4SavesSpace(n, len(data))
 }
 
-func compressOverflowLZ4Pooled(data []byte) (work *[]byte, stored []byte, flags uint32) {
+func compressOverflowLZ4Pooled(data []byte) (work *overflowLZ4Scratch, stored []byte, flags uint32) {
 	stored = data
 	if len(data) < overflowLZ4MinBytes {
 		return nil, stored, 0
@@ -171,9 +200,9 @@ func compressOverflowLZ4Pooled(data []byte) (work *[]byte, stored []byte, flags 
 	if bound <= 0 || bound > maxIntValue {
 		return nil, stored, 0
 	}
-	work = overflowLZ4Bytes.Get(bound)
-	if n, ok := tryCompressOverflowLZ4((*work)[:bound], data); ok {
-		return work, (*work)[:n:n], OverflowFlagLZ4
+	work = acquireOverflowLZ4(bound)
+	if n, ok := tryCompressOverflowLZ4(work.buf, data); ok {
+		return work, work.buf[:n:n], OverflowFlagLZ4
 	}
 	return work, stored, 0
 }
@@ -227,7 +256,7 @@ func OverflowPageCompressedExtentSize(data []byte, allocationQuantum uint32) (ex
 	work, stored, flags := compressOverflowLZ4Pooled(data)
 	storedLen = len(stored)
 	compressed = flags&OverflowFlagLZ4 != 0
-	overflowLZ4Bytes.Put(work)
+	work.release()
 	extent, ok := overflowExtentForStored(storedLen, allocationQuantum)
 	if !ok {
 		return 0, 0, false, fmt.Errorf("%w: overflow extent size", ErrInvalidWrite)
@@ -235,7 +264,9 @@ func OverflowPageCompressedExtentSize(data []byte, allocationQuantum uint32) (ex
 	return extent, storedLen, compressed, nil
 }
 
-// OverflowPageView is one checksum- and integrity-verified overflow value piece.
+// OverflowPageView borrows the encoded piece until the enclosing page is
+// released. OpenOverflowPage and AdmittedCachedOverflowPage verify the LZ4
+// stream eagerly. PeekAdmittedCachedOverflowPage defers that check to AppendData.
 type OverflowPageView struct {
 	header          OverflowPageHeader
 	raw             []byte
@@ -254,7 +285,7 @@ func EncodeOverflowPage(dst []byte, header OverflowPageHeader, data []byte, file
 	}
 	work, stored, flags := compressOverflowLZ4Pooled(data)
 	page, err := encodeOverflowPageStored(dst, header, stored, len(data), flags, fileEnd, nextLogicalID, allocationQuantum)
-	overflowLZ4Bytes.Put(work)
+	work.release()
 	return page, err
 }
 
@@ -320,7 +351,7 @@ func OpenOverflowPage(src []byte, fileEnd, nextLogicalID uint64, allocationQuant
 	if err != nil {
 		return OverflowPageView{}, fmt.Errorf("%w: %w", ErrOverflowPageCorrupt, err)
 	}
-	return openOverflowPagePayload(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+	return AdmittedCachedOverflowPage(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
 }
 
 // AdmittedCachedOverflowPage validates and opens an overflow page whose
@@ -328,10 +359,16 @@ func OpenOverflowPage(src []byte, fileEnd, nextLogicalID uint64, allocationQuant
 // admission. It performs all structural, snapshot-bound, and LZ4 integrity
 // checks without re-hashing the page CRC32C.
 func AdmittedCachedOverflowPage(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32) (OverflowPageView, error) {
-	if pageHeader.PayloadLength != uint32(len(payload)) {
-		return OverflowPageView{}, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
+	view, err := PeekAdmittedCachedOverflowPage(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+	if err != nil {
+		return OverflowPageView{}, err
 	}
-	return openOverflowPagePayload(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+	if view.Compressed() {
+		if err := validateOverflowLZ4Payload(view.raw, view.UncompressedLen()); err != nil {
+			return OverflowPageView{}, err
+		}
+	}
+	return view, nil
 }
 
 // ValidateOverflowPage verifies an overflow page's CRC32C, structure, bounds,
@@ -356,22 +393,6 @@ func ValidateAdmittedCachedOverflowPage(pageHeader PageHeader, payload []byte, f
 	return view.header, nil
 }
 
-// PeekAdmittedCachedOverflowHeader validates an already CRC-admitted overflow
-// page's header, bounds, and length plausibility without decompressing its
-// payload. Callers that must enforce admission or reserve destination capacity
-// before decoding call this first and then decode in one pass with
-// ReadAdmittedCachedOverflowPage.
-func PeekAdmittedCachedOverflowHeader(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32) (OverflowPageHeader, error) {
-	if pageHeader.PayloadLength != uint32(len(payload)) {
-		return OverflowPageHeader{}, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
-	}
-	header, _, _, _, err := parseOverflowPagePayload(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
-	if err != nil {
-		return OverflowPageHeader{}, err
-	}
-	return header, nil
-}
-
 // CarryAdmittedCachedOverflowPiece validates an already CRC-admitted overflow
 // page's structure and bounds, appends its stored bytes to arena, and returns
 // its header and a prepared piece that borrows the appended copy, with the
@@ -385,28 +406,22 @@ func CarryAdmittedCachedOverflowPiece(
 	arena []byte, pageHeader PageHeader, payload []byte,
 	fileEnd, nextLogicalID uint64, allocationQuantum uint32,
 ) (OverflowPageHeader, OverflowPreparedPiece, []byte, error) {
-	if pageHeader.PayloadLength != uint32(len(payload)) {
-		return OverflowPageHeader{}, OverflowPreparedPiece{}, arena,
-			fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
-	}
-	header, stored, uncompressedLen, flags, err := parseOverflowPagePayload(
-		pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum,
-	)
+	view, err := PeekAdmittedCachedOverflowPage(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
 	if err != nil {
 		return OverflowPageHeader{}, OverflowPreparedPiece{}, arena, err
 	}
+	stored := view.StoredData()
 	extent, ok := overflowExtentForStored(len(stored), allocationQuantum)
-	if !ok || flags&OverflowFlagLZ4 != 0 &&
-		!overflowLZ4SavesSpace(len(stored), int(uncompressedLen)) {
+	if !ok || view.Compressed() && !overflowLZ4SavesSpace(len(stored), view.UncompressedLen()) {
 		return OverflowPageHeader{}, OverflowPreparedPiece{}, arena,
 			fmt.Errorf("%w: carried piece layout", ErrOverflowPageCorrupt)
 	}
 	start := len(arena)
 	arena = append(arena, stored...)
-	return header, OverflowPreparedPiece{
+	return view.Header(), OverflowPreparedPiece{
 		stored:          arena[start:len(arena):len(arena)],
-		uncompressedLen: int(uncompressedLen),
-		flags:           flags,
+		uncompressedLen: view.UncompressedLen(),
+		flags:           view.Flags(),
 		extentSize:      extent,
 	}, arena, nil
 }
@@ -419,107 +434,70 @@ func ReadOverflowPage(dst, src []byte, fileEnd, nextLogicalID uint64, allocation
 	if err != nil {
 		return OverflowPageHeader{}, dst, fmt.Errorf("%w: %w", ErrOverflowPageCorrupt, err)
 	}
-	return readOverflowPagePayload(dst, pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+	return ReadAdmittedCachedOverflowPage(dst, pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
 }
 
 // ReadAdmittedCachedOverflowPage validates an already CRC-admitted overflow
 // page and appends its uncompressed piece bytes directly into dst in a single
 // pass with zero allocations when dst has sufficient capacity.
 func ReadAdmittedCachedOverflowPage(dst []byte, pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32) (OverflowPageHeader, []byte, error) {
-	if pageHeader.PayloadLength != uint32(len(payload)) {
-		return OverflowPageHeader{}, dst, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
+	view, err := PeekAdmittedCachedOverflowPage(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+	if err != nil {
+		return OverflowPageHeader{}, dst, err
 	}
-	return readOverflowPagePayload(dst, pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+	out, err := view.AppendData(dst)
+	if err != nil {
+		return OverflowPageHeader{}, dst, err
+	}
+	return view.Header(), out, nil
 }
 
-func parseOverflowPagePayload(
-	pageHeader PageHeader,
-	payload []byte,
-	fileEnd, nextLogicalID uint64,
-	allocationQuantum uint32,
-) (header OverflowPageHeader, stored []byte, uncompressedLen uint32, flags uint32, err error) {
-	if pageHeader.Kind != PageOverflow || len(payload) < OverflowPagePayloadHeaderSize ||
+// PeekAdmittedCachedOverflowPage checks framing and snapshot bounds on a
+// CRC-admitted page without decompressing it. Compare the header with the
+// chain and reserve space before calling AppendData, which verifies the
+// stream as it decodes. Keep the page lease through that call.
+func PeekAdmittedCachedOverflowPage(
+	pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32,
+) (OverflowPageView, error) {
+	if uint64(pageHeader.PayloadLength) != uint64(len(payload)) ||
+		pageHeader.Kind != PageOverflow || len(payload) < OverflowPagePayloadHeaderSize ||
 		binary.LittleEndian.Uint32(payload[0:4]) != overflowPageVersion ||
 		!pageRefReservedZero(payload[8:8+PageRefSize]) {
-		return OverflowPageHeader{}, nil, 0, 0, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
+		return OverflowPageView{}, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
 	}
-	flags = binary.LittleEndian.Uint32(payload[4:8])
+	flags := binary.LittleEndian.Uint32(payload[4:8])
 	if flags&^OverflowFlagLZ4 != 0 {
-		return OverflowPageHeader{}, nil, 0, 0, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
+		return OverflowPageView{}, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
 	}
-	header = OverflowPageHeader{
+	header := OverflowPageHeader{
 		StoreID: pageHeader.StoreID, Generation: pageHeader.Generation,
 		LogicalID: pageHeader.LogicalID, PageSize: pageHeader.PageSize,
 		Next:   decodePageRef(payload[8 : 8+PageRefSize]),
 		Total:  binary.LittleEndian.Uint64(payload[40:48]),
 		Offset: binary.LittleEndian.Uint64(payload[48:56]),
 	}
-	uncompressedLen = binary.LittleEndian.Uint32(payload[56:60])
-	stored = payload[OverflowPagePayloadHeaderSize:]
+	uncompressedLen := binary.LittleEndian.Uint32(payload[56:60])
+	stored := payload[OverflowPagePayloadHeaderSize:]
 	stored = stored[:len(stored):len(stored)]
 	compressed := flags&OverflowFlagLZ4 != 0
 	if validateOverflowPageStored(
 		header, uint64(uncompressedLen), len(stored), compressed,
 		fileEnd, nextLogicalID, allocationQuantum,
 	) != nil {
-		return OverflowPageHeader{}, nil, 0, 0, fmt.Errorf("%w: value bounds, link, or location", ErrOverflowPageCorrupt)
-	}
-	return header, stored, uncompressedLen, flags, nil
-}
-
-func openOverflowPagePayload(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32) (OverflowPageView, error) {
-	header, stored, uncompressedLen, flags, err := parseOverflowPagePayload(
-		pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum,
-	)
-	if err != nil {
-		return OverflowPageView{}, err
-	}
-	if flags&OverflowFlagLZ4 != 0 {
-		if err := validateOverflowLZ4Payload(stored, int(uncompressedLen)); err != nil {
-			return OverflowPageView{}, err
-		}
+		return OverflowPageView{}, fmt.Errorf("%w: value bounds, link, or location", ErrOverflowPageCorrupt)
 	}
 	return OverflowPageView{
-		header:          header,
-		raw:             stored,
-		uncompressedLen: uncompressedLen,
-		flags:           flags,
+		header: header, raw: stored, uncompressedLen: uncompressedLen, flags: flags,
 	}, nil
-}
-
-func readOverflowPagePayload(
-	dst []byte,
-	pageHeader PageHeader,
-	payload []byte,
-	fileEnd, nextLogicalID uint64,
-	allocationQuantum uint32,
-) (OverflowPageHeader, []byte, error) {
-	header, stored, uncompressedLen, flags, err := parseOverflowPagePayload(
-		pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum,
-	)
-	if err != nil {
-		return OverflowPageHeader{}, dst, err
-	}
-	view := OverflowPageView{
-		header:          header,
-		raw:             stored,
-		uncompressedLen: uncompressedLen,
-		flags:           flags,
-	}
-	out, err := view.AppendData(dst)
-	if err != nil {
-		return OverflowPageHeader{}, dst, err
-	}
-	return header, out, nil
 }
 
 func validateOverflowLZ4Payload(stored []byte, uncompressedLen int) error {
 	if !overflowLZ4LengthPlausible(len(stored), uint64(uncompressedLen)) {
 		return fmt.Errorf("%w: lz4 length bounds", ErrOverflowPageCorrupt)
 	}
-	work := overflowLZ4Bytes.Get(uncompressedLen)
-	n, err := lz4.UncompressBlock(stored, (*work)[:uncompressedLen])
-	overflowLZ4Bytes.Put(work)
+	work := acquireOverflowLZ4(uncompressedLen)
+	n, err := lz4.UncompressBlock(stored, work.buf)
+	work.release()
 	if err != nil || n != uncompressedLen {
 		return fmt.Errorf("%w: lz4 decode", ErrOverflowPageCorrupt)
 	}

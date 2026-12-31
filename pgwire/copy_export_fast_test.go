@@ -24,7 +24,9 @@ func TestCopyExportFastParity(t *testing.T) {
 		{"text_escape", copyBinText, query.QuotedStringCell([]byte(`"a\tb\nc\"d\\e,f"`))},
 		{"text_ctrl", copyBinText, query.QuotedStringCell([]byte(`"x\by\fz\u000b_end"`))},
 		{"timestamptz", copyBinTimestamptz, query.QuotedStringCell([]byte(`"2026-01-15T12:34:56Z"`))},
+		{"timestamptz_frac", copyBinTimestamptz, query.QuotedStringCell([]byte(`"2026-01-15T12:34:56.123456Z"`))},
 		{"timestamp", copyBinTimestamp, query.QuotedStringCell([]byte(`"2026-01-15 12:34:56"`))},
+		{"timestamp_frac", copyBinTimestamp, query.QuotedStringCell([]byte(`"2026-01-15 12:34:56.123456"`))},
 	}
 
 	cmds := []struct {
@@ -38,11 +40,17 @@ func TestCopyExportFastParity(t *testing.T) {
 		{"csv_adversarial_null_0", copyCommand{format: copyFormatCSV, delimiter: ',', quote: '"', escape: '"', nullStr: "0"}},
 		{"csv_adversarial_delim_5", copyCommand{format: copyFormatCSV, delimiter: '5', quote: '"', escape: '"', nullStr: ""}},
 		{"csv_adversarial_quote_t", copyCommand{format: copyFormatCSV, delimiter: ',', quote: 't', escape: 't', nullStr: ""}},
+		{"csv_adversarial_delim_dot", copyCommand{format: copyFormatCSV, delimiter: '.', quote: '"', escape: '"', nullStr: ""}},
+		{"csv_adversarial_quote_dot", copyCommand{format: copyFormatCSV, delimiter: ',', quote: '.', escape: '"', nullStr: ""}},
+		{"text_adversarial_delim_dot", copyCommand{format: copyFormatText, delimiter: '.', nullStr: `\N`}},
 	}
 
 	var fastDst, slowDst, scratch1, scratch2 []byte
 	for _, cc := range cmds {
 		safe := cc.cmd.exportSafeOptions()
+		if (cc.cmd.delimiter == '.' || cc.cmd.quote == '.' || cc.cmd.escape == '.') && safe.tsSafe {
+			t.Fatalf("%s: tsSafe must be false when delimiter/quote/escape is '.'", cc.name)
+		}
 		for _, tc := range cells {
 			fastDst, scratch1 = appendCopyCellExportFast(fastDst[:0], scratch1[:0], tc.cell, tc.kind, &cc.cmd, safe)
 			slowDst, scratch2 = appendCopyCellTyped(slowDst[:0], scratch2[:0], tc.cell, tc.kind, &cc.cmd)

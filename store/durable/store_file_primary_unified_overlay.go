@@ -266,10 +266,8 @@ type primaryUnifiedOverlay struct {
 	// Writer-owned prepareBatch scratch. One unpublished batch is live at a
 	// time; abortBatch/publishBatch drop the prepared view, and the backing
 	// stays so a warmed Update does not allocate per call.
-	prepareBatchRecords   []primaryUnifiedOverlayBatchRecord
 	prepareBatchBuckets   []primaryUnifiedOverlayBatchBucket
 	prepareBatchHashes    []primaryUnifiedOverlayBatchHash
-	prepareBatchKeys      []primaryUnifiedOverlayBatchKey
 	prepareBatchBucketMap []uint64 // direct-indexed by directory slot: (epoch<<32)|(idx+1)
 	prepareBatchHashMap   []uint64 // open-addressed by headSlot: (epoch<<32)|(idx+1)
 	prepareBatchKeyMap    []uint64 // open-addressed by mutation.hash: (epoch<<32)|(idx+1)
@@ -352,21 +350,9 @@ type primaryUnifiedOverlayBatchMutation struct {
 	sharedSlot bool
 }
 
-type primaryUnifiedOverlayBatchRecord struct {
-	headSlot   uint32
-	bucketSlot uint32
-}
-
 type primaryUnifiedOverlayBatchHash struct {
 	slot uint32
 	head uint32
-}
-
-type primaryUnifiedOverlayBatchKey struct {
-	bucket storeio.BucketID
-	hash   uint64
-	key    []byte
-	wide   bool
 }
 
 type primaryUnifiedOverlayBatchBucket struct {
@@ -398,7 +384,6 @@ type primaryUnifiedOverlayBatchBucket struct {
 // the final count, bucket heads, and hash heads. abortBatch simply abandons
 // those private cursors; a later prepare may overwrite the suffix safely.
 type primaryUnifiedOverlayBatchPrepared struct {
-	records      []primaryUnifiedOverlayBatchRecord
 	buckets      []primaryUnifiedOverlayBatchBucket
 	hashes       []primaryUnifiedOverlayBatchHash
 	countAfter   uint32
@@ -520,6 +505,13 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		if o.closed.Load() {
 			return
 		}
+		// The writer owns this small pointer-free workspace for the same
+		// lifetime as the overlay. Larger batches grow the slices on demand.
+		small := new(primaryUnifiedOverlaySmallBatch)
+		o.prepareBatchBuckets = small.buckets[:0]
+		o.prepareBatchHashes = small.hashes[:0]
+		o.prepareBatchHashMap = small.hashMap[:]
+		o.prepareBatchKeyMap = small.keyMap[:]
 		// Demand-paged anonymous mappings keep metadata (records, heads,
 		// buckets, bucketsUsed, directSlots, scalarSlots) in storemem.Block
 		// (TagStoreMem) and the byte arena in memlife.MmapBackend
@@ -604,10 +596,8 @@ func (o *primaryUnifiedOverlay) releaseBacking() error {
 		// Close/releaseBacking without leaking the mapping.
 		return errors.Join(arenaErr, blockErr)
 	}
-	o.prepareBatchRecords = nil
 	o.prepareBatchBuckets = nil
 	o.prepareBatchHashes = nil
-	o.prepareBatchKeys = nil
 	o.prepareBatchBucketMap = nil
 	o.prepareBatchHashMap = nil
 	o.prepareBatchKeyMap = nil

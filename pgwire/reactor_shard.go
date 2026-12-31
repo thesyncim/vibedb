@@ -246,7 +246,7 @@ func (sh *reactorShard) expireIdle() {
 		}
 		if dl := rc.idleDeadlineNS; dl != 0 && nowNS >= dl {
 			sh.detachConn(rc)
-			go sh.runWorker(rc, nil, true)
+			go rc.expire()
 		}
 	}
 	if sh.extra.len() > 0 {
@@ -259,7 +259,7 @@ func (sh *reactorShard) expireIdle() {
 		})
 		for _, rc := range expired {
 			sh.detachConn(rc)
-			go sh.runWorker(rc, nil, true)
+			go rc.expire()
 		}
 	}
 }
@@ -477,7 +477,7 @@ func (sh *reactorShard) handleWrite(rc *reactorConn) {
 func (sh *reactorShard) finishWrite(rc *reactorConn) {
 	if rc.rxRing != nil && !rc.rxRing.IsEmpty() {
 		sh.detachConn(rc)
-		go sh.runWorker(rc, nil, false)
+		rc.startWorker()
 		return
 	}
 	sh.setConnRead(rc)

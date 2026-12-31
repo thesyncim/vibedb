@@ -10,7 +10,9 @@ func applyFieldDeltaInt64(oldVal int64, op FieldDeltaOp, operand int64) (int64, 
 	return fielddelta.ApplyInt64(oldVal, uint8(op), operand)
 }
 
-// mutateIntFieldRow applies op to fieldKey on either a pure native VRT1 binary
+// mutateIntFieldRow appends the changed row after dst. An existing row may be
+// in the live prefix of dst. The caller commits the suffix only on success.
+// It applies op to fieldKey on either a pure native VRT1 binary
 // tuple (via 1-instruction fixed-offset PatchTypedTupleInt64InPlace, zero length
 // change) or a canonical JSON object (via fielddelta.SpliceCanonicalJSONIntField).
 func (c *Table) mutateIntFieldRow(
@@ -35,22 +37,15 @@ func (c *Table) mutateIntFieldRow(
 		if newVal == oldVal {
 			return dst, newVal, true, true
 		}
-		if cap(dst) < len(oldRaw) {
-			dst = make([]byte, len(oldRaw))
-		} else {
-			dst = dst[:len(oldRaw)]
-		}
-		copy(dst, oldRaw)
-		didPatch, patchErr := PatchTypedTupleInt64InPlace(dst, schema, colIdx, newVal)
+		off := len(dst)
+		dst = append(dst, oldRaw...)
+		didPatch, patchErr := PatchTypedTupleInt64InPlace(dst[off:], schema, colIdx, newVal)
 		if patchErr != nil || !didPatch {
 			return dst, 0, false, false
 		}
 		return dst, newVal, false, true
 	}
-	if cap(dst) < len(oldRaw)+24 {
-		dst = make([]byte, 0, len(oldRaw)+24)
-	}
-	return fielddelta.SpliceCanonicalJSONIntField(dst[:0], oldRaw, fieldKey, uint8(op), operand)
+	return fielddelta.SpliceCanonicalJSONIntField(dst, oldRaw, fieldKey, uint8(op), operand)
 }
 
 func parseCanonicalJSONIntFieldValue(doc, fieldKey []byte) (int64, bool) {

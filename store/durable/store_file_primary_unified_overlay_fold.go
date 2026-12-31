@@ -7,8 +7,8 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	"github.com/thesyncim/vibemem/memlife"
 )
 
 // primaryWaitingLeaf is a leaf with waiting records and the key of one of them.
@@ -67,6 +67,25 @@ func (o *primaryUnifiedOverlay) pendingTablets() int {
 	return len(seen)
 }
 
+// A wide leaf can have more waiting keys than stable row slots. Each fold
+// keeps its own index vector through the sort and final row construction.
+// Only integer positions live here, never pointers into an overlay arena.
+type primaryWideFoldIndexes [storeio.CompactPrimaryStripeMaxRows]uint32
+
+var wideFoldIndexes scratchlease.Pool[primaryWideFoldIndexes]
+
+// The caller returns the optional lease after consuming all record positions.
+func (o *primaryUnifiedOverlay) borrowFoldIndexes(small []uint32, bucket storeio.BucketID) ([]uint32, *primaryWideFoldIndexes) {
+	if !o.bucketMultiSlot(bucket) {
+		return small, nil
+	}
+	wide := wideFoldIndexes.Get()
+	if wide == nil {
+		wide = new(primaryWideFoldIndexes)
+	}
+	return wide[:0], wide
+}
+
 // applyBucket coalesces this bucket to its newest visible record per key, then
 // applies that final state to the lexical base rows. Deletes run first so an
 // otherwise-full base can make room for same-window inserts without retaining
@@ -77,7 +96,11 @@ func (o *primaryUnifiedOverlay) applyBucket(
 	generation uint64,
 ) ([]storeio.CommonPrimaryLeafRecord, error) {
 	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint32
-	indexes, err := o.appendLatestBucketRecords(indexStack[:0], bucket, generation)
+	indexes, wide := o.borrowFoldIndexes(indexStack[:0], bucket)
+	if wide != nil {
+		defer wideFoldIndexes.Put(wide)
+	}
+	indexes, err := o.appendLatestBucketRecords(indexes, bucket, generation)
 	if err != nil {
 		return records, err
 	}
@@ -360,30 +383,18 @@ type primaryUnifiedMultiSlotScratch struct {
 	epoch  uint32
 }
 
-var primaryUnifiedMultiSlotPool = memlife.NewPool[primaryUnifiedMultiSlotScratch](func() *primaryUnifiedMultiSlotScratch {
-	return &primaryUnifiedMultiSlotScratch{
-		slots:  make([]uint32, 1024),
-		epochs: make([]uint32, 1024),
-	}
-}, func(s *primaryUnifiedMultiSlotScratch) bool {
-	// Both arrays double together. Retain up to 128 KiB per checkout.
-	return cap(s.slots) <= 16<<10 && cap(s.epochs) <= 16<<10
-})
+// The history walk has exclusive access from checkout through its last
+// comparison. Epochs invalidate old positions on the next checkout, including
+// after a rejected chain. Retain at most eight pairs of 128 KiB combined each.
+var primaryUnifiedMultiSlotPool scratchlease.Pool[primaryUnifiedMultiSlotScratch]
 
-func (s *primaryUnifiedMultiSlotScratch) reset(minCap int) {
-	if len(s.slots) < minCap {
-		size := len(s.slots)
-		if size < 1024 {
-			size = 1024
-		}
-		for size < minCap {
-			size <<= 1
-		}
-		s.slots = make([]uint32, size)
-		s.epochs = make([]uint32, size)
-		s.epoch = 1
-		return
+func (s *primaryUnifiedMultiSlotScratch) release() {
+	if cap(s.slots) <= 16<<10 && cap(s.epochs) <= 16<<10 {
+		primaryUnifiedMultiSlotPool.Put(s)
 	}
+}
+
+func (s *primaryUnifiedMultiSlotScratch) reset() {
 	s.epoch++
 	if s.epoch == 0 {
 		clear(s.epochs)
@@ -393,11 +404,11 @@ func (s *primaryUnifiedMultiSlotScratch) reset(minCap int) {
 
 func (s *primaryUnifiedMultiSlotScratch) grow(out []uint32, records []primaryUnifiedOverlayRecord) {
 	newSize := len(s.slots) << 1
-	if newSize < 1024 {
-		newSize = 1024
+	if newSize == 0 {
+		newSize = 2048
 	}
-	s.slots = make([]uint32, newSize)
-	s.epochs = make([]uint32, newSize)
+	buf := make([]uint32, 2*newSize)
+	s.slots, s.epochs = buf[:newSize:newSize], buf[newSize:]
 	s.epoch = 1
 	mask := uint64(newSize - 1)
 	for pos, recIdx := range out {
@@ -469,8 +480,11 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsMultiSlotFromHead(
 		return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	scratch := primaryUnifiedMultiSlotPool.Get()
-	scratch.reset(1024)
-	defer primaryUnifiedMultiSlotPool.Put(scratch)
+	if scratch == nil {
+		scratch = new(primaryUnifiedMultiSlotScratch)
+	}
+	scratch.reset()
+	defer scratch.release()
 	out := dst[:0]
 	newerGeneration := uint64(0)
 	for head != 0 {

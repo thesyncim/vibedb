@@ -166,8 +166,24 @@ type fileColumnarScratch struct {
 	mergeWG         sync.WaitGroup
 	mergeOKs        [64]bool
 	cachedNames     []string
+	physSidecars    []ColumnarSidecarKind
 	fallbackSeg     store.Segment
 	rowJSON         []byte
+}
+
+func (s *fileColumnarScratch) setSchemaSidecars(schema *ColumnarSchema) {
+	if schema == nil || len(schema.Sidecars) == 0 {
+		s.physSidecars = s.physSidecars[:0]
+		return
+	}
+	s.physSidecars = append(s.physSidecars[:0], schema.Sidecars...)
+}
+
+func (s *fileColumnarScratch) sidecarAt(phys int) ColumnarSidecarKind {
+	if s == nil || phys < 0 || phys >= len(s.physSidecars) {
+		return ColumnarSidecarNone
+	}
+	return s.physSidecars[phys]
 }
 
 func (s *fileColumnarScratch) release() {
@@ -214,6 +230,7 @@ func (s *fileColumnarScratch) release() {
 	s.gatherKeys, s.gatherVals = nil, nil
 	s.compressedStats = CompressedExecStats{}
 	s.cachedNames = nil
+	s.physSidecars = nil
 	s.fallbackSeg.Reset()
 	s.rowJSON = nil
 }
@@ -300,6 +317,7 @@ func (p *plan) tryRunFileColumnar(
 ) (bool, error) {
 	sc := e.file.ensureColumnar()
 	sc.compressedStats = CompressedExecStats{}
+	sc.setSchemaSidecars(schema)
 
 	// Probe whether the snapshot contains wide or standard VCLF leaves
 	// (and discover column names when schema is nil). On VCS1 this returns

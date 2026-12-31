@@ -22,11 +22,16 @@ type conflictUpdate struct {
 }
 
 // Update implements dml.ConflictAction.
-func (u *conflictUpdate) Update(_ context.Context, dst, old, excluded []byte) ([]byte, int, bool, error) {
+func (u *conflictUpdate) Update(ctx context.Context, dst, old, excluded []byte) ([]byte, int, bool, error) {
 	f := &u.work.values
 	r := &f.rows
+	if r.triggerPlan != nil {
+		prev := r.triggerPlan.ctx
+		r.triggerPlan.ctx = ctx
+		defer func() { r.triggerPlan.ctx = prev }()
+	}
 	doc, ok, err := u.c.conflictUpdateRow(
-		&u.c.exec, f.statement, f.insert.Table, old, excluded, f.args, r.schema, r.meta, u.maxBytes, r.tape, r.env, u.rowActions,
+		&u.c.exec, f.statement, f.insert.Table, old, excluded, f.args, r.schema, r.meta, u.maxBytes, r.tape, r.env, u.rowActions, r.triggerPlan,
 	)
 	if err != nil || !ok {
 		return dst, 0, false, err

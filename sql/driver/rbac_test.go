@@ -39,8 +39,19 @@ func assertPermissionDenied(t *testing.T, op string, err error) {
 	}
 }
 
+func openPinnedConn(t *testing.T, db *stdsql.DB) *stdsql.Conn {
+	t.Helper()
+	cn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	t.Cleanup(func() { _ = cn.Close() })
+	return cn
+}
+
 func TestRoleLifecycleAndHierarchy(t *testing.T) {
-	db, _ := openRBACTestDB(t)
+	pool, _ := openRBACTestDB(t)
+	db := openPinnedConn(t, pool)
 	ctx := context.Background()
 
 	// CREATE ROLE + IF NOT EXISTS + duplicate rejection + CREATE USER
@@ -145,7 +156,8 @@ func TestRoleLifecycleAndHierarchy(t *testing.T) {
 }
 
 func TestGrantRevokeAndEnforcement(t *testing.T) {
-	db, _ := openRBACTestDB(t)
+	pool, _ := openRBACTestDB(t)
+	db := openPinnedConn(t, pool)
 	ctx := context.Background()
 
 	for _, ddl := range []string{
@@ -427,12 +439,13 @@ func TestRBACDurabilityAndDropTableCleanup(t *testing.T) {
 	}
 
 	// Session 2: reopen and verify durability of roles, inheritance, and grants.
-	db2, err := stdsql.Open("vibedb", path)
+	db2Pool, err := stdsql.Open("vibedb", path)
 	if err != nil {
 		t.Fatalf("open2: %v", err)
 	}
-	defer db2.Close()
-	db2.SetMaxOpenConns(1)
+	defer db2Pool.Close()
+	db2Pool.SetMaxOpenConns(1)
+	db2 := openPinnedConn(t, db2Pool)
 
 	if _, err := db2.ExecContext(ctx, `SET ROLE alice`); err != nil {
 		t.Fatalf("SET ROLE alice after reopen: %v", err)
@@ -487,11 +500,12 @@ func TestRBACDurabilityAndDropTableCleanup(t *testing.T) {
 
 func TestRBACSecurityEdgeCases(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rbac_edge.db")
-	db, err := stdsql.Open("vibedb", path)
+	dbPool, err := stdsql.Open("vibedb", path)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	db.SetMaxOpenConns(1)
+	dbPool.SetMaxOpenConns(1)
+	db := openPinnedConn(t, dbPool)
 	ctx := context.Background()
 
 	for _, ddl := range []string{
@@ -579,15 +593,19 @@ func TestRBACSecurityEdgeCases(t *testing.T) {
 		t.Fatalf("SELECT renamed table live = (%q, %v)", val, err)
 	}
 	if err := db.Close(); err != nil {
+		t.Fatalf("close conn before reopen: %v", err)
+	}
+	if err := dbPool.Close(); err != nil {
 		t.Fatalf("close before reopen: %v", err)
 	}
 
-	db2, err := stdsql.Open("vibedb", path)
+	db2Pool, err := stdsql.Open("vibedb", path)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	defer db2.Close()
-	db2.SetMaxOpenConns(1)
+	defer db2Pool.Close()
+	db2Pool.SetMaxOpenConns(1)
+	db2 := openPinnedConn(t, db2Pool)
 	if _, err := db2.ExecContext(ctx, `SET ROLE limited`); err != nil {
 		t.Fatal(err)
 	}

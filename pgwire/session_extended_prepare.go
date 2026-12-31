@@ -110,10 +110,14 @@ type prepared struct {
 	rowDescBin     []byte
 	rowDescCustom  []byte
 	rowDescFormats []int16
-	directColOIDs  []int32
-	directWriter   BackendDirectPGv3Int64Writer
-	sharedPoint    *sqldriver.SharedPointPlan
-	sharedMeta     *sharedWireMeta
+	directColOIDs []int32
+	// Resolve direct operations once. All capabilities borrow the same
+	// runtime statement and are invalidated together at release.
+	directWriter BackendDirectPGv3Int64Writer
+	paramsWriter BackendDirectPGv3ParamsWriter
+	portalWriter BackendDirectPGv3Writer
+	sharedPoint  *sqldriver.SharedPointPlan
+	sharedMeta   *sharedWireMeta
 	// Direct interfaces borrow runtime until release, like directWriter.
 	insertBatch BackendDirectPGv3InsertBatch
 	execBatch   BackendDirectPGv3ExecInt64Batch
@@ -145,6 +149,12 @@ type prepared struct {
 	directSeqParamCount int8 // -1: paramOrder==nil; 1: [1]; 2: [1,2]; 0: other
 }
 
+func (p *prepared) configureDirectReads() {
+	p.directWriter, _ = p.runtime.(BackendDirectPGv3Int64Writer)
+	p.paramsWriter, _ = p.runtime.(BackendDirectPGv3ParamsWriter)
+	p.portalWriter, _ = p.runtime.(BackendDirectPGv3Writer)
+}
+
 func (p *prepared) release() {
 	if p.runtime != nil {
 		_ = p.runtime.Close()
@@ -167,7 +177,7 @@ func (p *prepared) release() {
 	p.rowDescCustom = nil
 	p.rowDescFormats = nil
 	p.directColOIDs = nil
-	p.directWriter = nil
+	p.directWriter, p.paramsWriter, p.portalWriter = nil, nil, nil
 	p.sharedPoint = nil
 	p.sharedMeta = nil
 	p.insertBatch, p.execBatch = nil, nil
@@ -562,9 +572,7 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 					}
 				}
 				if len(p.directColOIDs) != 0 {
-					if dw, ok := runtime.(BackendDirectPGv3Int64Writer); ok {
-						p.directWriter = dw
-					}
+					p.configureDirectReads()
 				}
 				return p, nil
 			}
@@ -686,9 +694,7 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 			p.directColOIDs[i] = col.typ.oid
 		}
 		if len(p.directColOIDs) != 0 {
-			if dw, ok := runtime.(BackendDirectPGv3Int64Writer); ok {
-				p.directWriter = dw
-			}
+			p.configureDirectReads()
 			switch {
 			case order == nil:
 				p.directSeqParamCount = -1

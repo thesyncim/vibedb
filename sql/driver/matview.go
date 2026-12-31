@@ -384,6 +384,9 @@ func (d *database) checkNewMaterializedViewLocked(ctx context.Context, name stri
 	if _, exists := d.catalog.PropertyGraphs.find(name); exists {
 		return fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
 	}
+	if _, exists := d.catalog.Sequences.find(name); exists {
+		return fmt.Errorf("%w: relation %q is a sequence", ErrMaterializedViewExists, name)
+	}
 	if d.tables.len()+1 > maxCatalogTables {
 		return fmt.Errorf("%w: maximum is %d", ErrTooManyTables, maxCatalogTables)
 	}
@@ -458,7 +461,7 @@ func (d *database) refreshTargetLocked(refresh *sqlast.RefreshMaterializedViewSt
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	return checkRefreshMatViewTarget(refresh, d.tables, d.catalog.Views, false, isTableMatView)
+	return checkRefreshMatViewTarget(refresh, d.tables, d.catalog.Views, d.catalog.PropertyGraphs.get(refresh.Name) != nil, isTableMatView)
 }
 
 func (d *database) replaceMaterializedViewLocked(ctx context.Context, name string, old *table, built *matViewStore) error {

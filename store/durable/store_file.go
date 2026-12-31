@@ -370,6 +370,8 @@ type tableFoldState struct {
 
 type tablePunchState struct {
 	holePunchScheduler holepunch.Scheduler
+	// The writer binds discovery to the table and consults its live reclaimer.
+	appendPendingPunch holepunch.AppendPendingFunc
 	// Tests may replace the platform helper per table. Nil selects the
 	// production Linux/Darwin implementation (or the unsupported no-op).
 	holePunch func(*os.File, uint64, uint64) (bool, error)
@@ -400,7 +402,9 @@ type tableMutationScratch struct {
 	waitingLeaves              []primaryWaitingLeaf // reused by the writer
 	runCuts                    []runCut             // reusable
 	primaryVolatileRetired     []storeio.PageRef
-	primaryVolatileEpochs      primaryVolatileEpochs
+	// Single-page handoff to the cache while the writer holds the lock.
+	primaryUnreachable    [1]storeio.PageRef
+	primaryVolatileEpochs primaryVolatileEpochs
 }
 
 type tableOverflowScratch struct {
@@ -683,6 +687,7 @@ type Table struct {
 	// overflowDir is a fixed-size lock-free cache of immutable overflow chain
 	// span directories (2 KiB constant memory at any table scale).
 	overflowDir [columnarOverflowDirSlots]atomic.Pointer[columnarOverflowDirEntry]
+	overflowMem atomic.Pointer[overflowMemory]
 	// wideCache bounds memory retained by decoded wide-leaf columns and
 	// uncompressed restart-anchor key blocks attached to overflowDir entries.
 	wideCache wideColumnarCache
@@ -697,6 +702,7 @@ type Table struct {
 	// unindexed primary mutations. It shares one journal barrier across a
 	// contended group and hands the group to the existing atomic Update path.
 	mutationCombiner  *primaryMutationCombiner
+	fieldDeltas       atomic.Pointer[fieldDeltaCombiner]
 	pendingVisible    []*fileStoreState
 	journal           *storeio.RecoveryJournal
 	holePunchDisabled bool
@@ -793,10 +799,12 @@ type tableLeafBuffers struct {
 	// mutated image.
 	primaryLeafMutationScratch *storeio.PrimaryLeafMutationScratch
 	primaryUnifiedBuilder      *storeio.UnifiedPrimaryLeafBuilder
-	primaryStripeScratch       storeio.CompactPrimaryStripeView
-	primaryPendingParents      []filePrimaryPendingParent
-	batchPrimaryMutations      []primaryBatchMutation
-	batchOldRawArena           []byte
+	// Writer and temporary fold lanes share one table-bound renderer.
+	renderTypedDocument   func(dst, row []byte) ([]byte, error)
+	primaryStripeScratch  storeio.CompactPrimaryStripeView
+	primaryPendingParents []filePrimaryPendingParent
+	batchPrimaryMutations []primaryBatchMutation
+	batchOldRawArena      []byte
 }
 
 type tableFreeSegments struct {

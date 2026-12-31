@@ -25,7 +25,7 @@ func (b *markBinding) matches(cols [][]scalar, row int, scratch *evalScratch) bo
 		if probe.kind == kindNull {
 			return false
 		}
-		if err := validateMarkDomainMask(b.groups[group].valueKinds, b.plan.valuePos, probe, Eq, true); err != nil {
+		if err := validateMarkDomainMask(b.plan.valueSem, b.groups[group].valueKinds, b.plan.valuePos, probe, Eq, true); err != nil {
 			scratch.parkError(err)
 			return false
 		}
@@ -47,7 +47,7 @@ func (b *markBinding) matches(cols [][]scalar, row int, scratch *evalScratch) bo
 		// Resolve the comparison operator before checking cardinality so live
 		// domain errors beat 21000 while NULL remains neutral.
 		if probe.kind != kindNull {
-			if err := validateMarkDomainMask(g.valueKinds, b.plan.valuePos, probe, b.plan.authoredOp, true); err != nil {
+			if err := validateMarkDomainMask(b.plan.valueSem, g.valueKinds, b.plan.valuePos, probe, b.plan.authoredOp, true); err != nil {
 				scratch.parkError(err)
 				return false
 			}

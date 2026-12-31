@@ -1,9 +1,11 @@
 package driver
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func TestDriverScratchClearsBorrowedValues(t *testing.T) {
@@ -40,4 +42,45 @@ func TestCopyScratchRetention(t *testing.T) {
 	if slab.resetForPool() {
 		t.Fatal("accepted oversized spare chunk")
 	}
+}
+
+// Repeated profile snapshots force GC. The write scratch must keep its
+// high-water capacity through collection without retaining caller-owned data.
+func TestDriverWriteScratchSurvivesGC(t *testing.T) {
+	doc := []byte("{\"id\":1}")
+	encoder := acquireTypedRowEncoder()
+	encoder.vals = append(encoder.vals, durable.TypedValue{Text: doc})
+	encoder.seeds = append(encoder.seeds, typedSeed{key: doc})
+	// A later failed row can leave the live range shorter than the borrows.
+	encoder.vals, encoder.seeds = encoder.vals[:0], encoder.seeds[:0]
+	encoder.release()
+	req := acquireDirectWriteReq()
+	req.doc, req.retry = doc, true
+	req.signal()
+	<-req.done
+	req.release()
+	_, tape, err := buildPooledJSONIndex(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releasePooledJSONIndex(tape)
+	runtime.GC()
+	runtime.GC()
+
+	encoder = typedRowEncoders.Get()
+	if encoder == nil || cap(encoder.vals) == 0 || cap(encoder.seeds) == 0 ||
+		encoder.vals[:1][0].Text != nil || encoder.seeds[:1][0].key != nil {
+		t.Fatal("encoder lost its storage or retained a borrowed document")
+	}
+	encoder.release()
+	req = directWriteReqs.Get()
+	if req == nil || req.done == nil || len(req.done) != 0 || req.doc != nil || req.retry {
+		t.Fatal("request lost its signal or retained a previous write")
+	}
+	req.release()
+	tape = jsonIndexPool.Get()
+	if tape == nil || cap(*tape) > jsonIndexPoolMaxCap {
+		t.Fatal("index tape lost or oversized")
+	}
+	releasePooledJSONIndex(tape)
 }

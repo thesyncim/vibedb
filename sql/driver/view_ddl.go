@@ -110,8 +110,8 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		catalogTables, catalogViews, _ := c.effectiveCatalogLocked()
-		_, err := checkRefreshMatViewTarget(tree.RefreshMaterializedView, catalogTables, catalogViews, false, isTableMatView)
+		catalogTables, catalogViews, effGraphs := c.effectiveCatalogLocked()
+		_, err := checkRefreshMatViewTarget(tree.RefreshMaterializedView, catalogTables, catalogViews, effGraphs.get(tree.RefreshMaterializedView.Name) != nil, isTableMatView)
 		c.db.mu.RUnlock()
 		if err != nil {
 			return nil, err
@@ -212,6 +212,9 @@ func (d *database) createViewLocked(
 		}
 		if _, exists := d.catalog.PropertyGraphs.find(name); exists {
 			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
+		}
+		if _, exists := d.catalog.Sequences.find(name); exists {
+			return nil, fmt.Errorf("%w: relation %q is a sequence", ErrViewExists, name)
 		}
 		if _, exists := d.catalog.Views.find(name); exists {
 			if definition.IfNotExists {

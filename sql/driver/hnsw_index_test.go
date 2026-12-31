@@ -439,7 +439,12 @@ func TestHNSWSQL1024DimAndMetrics(t *testing.T) {
 	if _, err := db.Exec(`CREATE INDEX idx_docs_1024 ON docs (embedding) USING hnsw WITH (m = 16, ef_construction = 100, quantization = 'sq8', metric = 'cosine')`); err != nil {
 		t.Fatalf("CREATE INDEX 1024-dim: %v", err)
 	}
-	if _, err := db.Exec(`SET hnsw.ef_search = 128`); err != nil {
+	cn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer cn.Close()
+	if _, err := cn.ExecContext(context.Background(), `SET hnsw.ef_search = 128`); err != nil {
 		t.Fatalf("SET hnsw.ef_search: %v", err)
 	}
 
@@ -447,7 +452,7 @@ func TestHNSWSQL1024DimAndMetrics(t *testing.T) {
 	qText := formatVecText(qVec)
 	truth := bruteForceTopK(vecs, qVec, hnsw.MetricCosine, topK, nil)
 
-	stmt, err := db.Prepare(`SELECT id, embedding <=> ? AS dist FROM docs ORDER BY dist LIMIT 10`)
+	stmt, err := cn.PrepareContext(context.Background(), `SELECT id, embedding <=> ? AS dist FROM docs ORDER BY dist LIMIT 10`)
 	if err != nil {
 		t.Fatalf("Prepare 1024-dim query: %v", err)
 	}
@@ -480,6 +485,8 @@ func TestHNSWSQL1024DimAndMetrics(t *testing.T) {
 	if recall := computeRecall(gotIDs, truth); recall < 0.80 {
 		t.Fatalf("1024-dim recall@10 = %.2f (got=%v truth=%v), want >= 0.80", recall, gotIDs, truth)
 	}
+	_ = stmt.Close()
+	_ = cn.Close()
 
 	// Test L2 (f32 + vector_l2_ops) and Inner Product (<#> + inner_product DESC) on an initially empty table (lazy Dim!).
 	if _, err := db.Exec(`CREATE TABLE vec_metrics (id INTEGER PRIMARY KEY, vec VECTOR(16))`); err != nil {

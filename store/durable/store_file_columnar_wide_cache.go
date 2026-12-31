@@ -78,7 +78,11 @@ func clearWideCacheSlot(dir *columnarOverflowDirEntry, slot int) {
 		return
 	}
 	if slot == wideCacheSlotKeyBlock {
-		dir.cachedKeyBlock.Store(nil)
+		// The entry owns its immutable key bytes. Evict the slot, never
+		// the data under a reader. A collision may already have replaced it.
+		if dir.slot.CompareAndSwap(dir, nil) {
+			dir.release()
+		}
 		return
 	}
 	if dc := dir.decodedCols.Load(); dc != nil && slot >= 0 && slot < len(dc.slots) {
@@ -246,32 +250,55 @@ func (c *Table) getOrCacheOverflowKeyBlock(
 	entry *columnarOverflowDirEntry,
 	rows int,
 ) (*wideCachedKeyBlock, error) {
-	if kb := entry.cachedKeyBlock.Load(); kb != nil && kb.rows == rows {
-		return kb, nil
-	}
-	budget := c.wideCacheBudget()
-	est := int64(entry.total) + 64
-	if est <= 0 || est > budget/2 {
-		return nil, nil
-	}
-	data, err := c.readColumnarOverflowChainInto(make([]byte, 0, int(entry.total)), entry.head, entry.total, state)
-	if err != nil {
-		return nil, err
-	}
-	if columnbatch.ValidateKeyBlock(data, rows) != nil {
-		return nil, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	kb := &wideCachedKeyBlock{data: data, rows: rows}
-	if entry.cachedKeyBlock.CompareAndSwap(nil, kb) {
-		if !c.wideCache.record(entry, wideCacheSlotKeyBlock, est, budget) {
-			return nil, nil
+	if kb := entry.cachedKeyBlock.Load(); kb != nil {
+		if kb.rows != rows {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		return kb, nil
 	}
-	if cur := entry.cachedKeyBlock.Load(); cur != nil && cur.rows == rows {
-		return cur, nil
+	if !validOverflowKeySize(rows, entry.total) {
+		return nil, ErrOverflowChainCorrupt
 	}
-	return kb, nil
+	budget := c.wideCacheBudget()
+	if uint64(entry.total) > uint64(budget/2) {
+		return nil, nil
+	}
+	est := int64(overflowCapacity(int(entry.total))) + 64
+	if est > budget/2 {
+		return nil, nil
+	}
+
+	// Readers hold an entry pin through their last key access. Publish once
+	// per entry, even if another reader evicts it during validation.
+	entry.dirMu.Lock()
+	defer entry.dirMu.Unlock()
+	if kb := entry.cachedKeyBlock.Load(); kb != nil {
+		if kb.rows != rows {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		return kb, nil
+	}
+	buf, err := entry.mem.reserve(&entry.payload, int(entry.total))
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.appendColumnarOverflowChain(buf[:0], entry.head, entry.total, state)
+	if err != nil {
+		entry.payload.Release()
+		return nil, err
+	}
+	if columnbatch.ValidateKeyBlock(data, rows) != nil {
+		entry.payload.Release()
+		return nil, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	entry.key = wideCachedKeyBlock{data: data, rows: rows}
+	if !c.wideCache.record(entry, wideCacheSlotKeyBlock, est, budget) {
+		entry.key = wideCachedKeyBlock{}
+		entry.payload.Release()
+		return nil, nil
+	}
+	entry.cachedKeyBlock.Store(&entry.key)
+	return &entry.key, nil
 }
 
 func getOrInitWideDecodedCols(entry *columnarOverflowDirEntry, numCols, rows int) *wideDecodedCols {
@@ -649,10 +676,8 @@ func (c *Table) copyRowsFromWideCache(
 		return false, nil
 	}
 
-	r := overflowChainReaderPool.Get()
-	r.cachedEntry = nil
-	r.cachedSpanIdx = -1
-	defer overflowChainReaderPool.Put(r)
+	r := entry.mem.reader()
+	defer r.release()
 
 	colIdx, err := c.overflowDirectory(state, entry, r)
 	if err != nil {

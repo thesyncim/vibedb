@@ -38,6 +38,15 @@ func TestImageCopyIsIndependent(t *testing.T) {
 	if _, err := os.Stat(bad); !os.IsNotExist(err) {
 		t.Fatal("published incorrect copy")
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && len(entry.Name()) >= 7 && entry.Name()[:7] == ".image-" {
+			t.Fatalf("leftover staging dir %s", entry.Name())
+		}
+	}
 }
 
 func TestPromotionGate(t *testing.T) {

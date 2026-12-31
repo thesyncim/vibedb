@@ -9,7 +9,33 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/thesyncim/vibekit/txnmarker"
 )
+
+// Strict allocation failures also invalidate the sealed capacity promise.
+// Preserve both causes, including on hosts with strict allocation support.
+func TestTxnMarkerCapacityErrorZeroAlloc(t *testing.T) {
+	cause := errors.Join(txnmarker.ErrSealedCapacityMismatch, txnmarker.ErrStrictAllocationUnsupported)
+	var got error
+	allocs := testing.AllocsPerRun(100, func() {
+		got = mapTxnMarkerErr(cause)
+	})
+	if !errors.Is(got, ErrSealedCapacityMismatch) || !errors.Is(got, ErrStrictAllocationUnsupported) {
+		t.Fatalf("lost capacity failure cause: %v", got)
+	}
+	if allocs != 0 {
+		t.Fatalf("mapping capacity failure allocated %v times", allocs)
+	}
+}
+
+func BenchmarkTxnMarkerCapacityError(b *testing.B) {
+	cause := errors.Join(txnmarker.ErrSealedCapacityMismatch, txnmarker.ErrStrictAllocationUnsupported)
+	b.ReportAllocs()
+	for b.Loop() {
+		mapTxnMarkerErr(cause)
+	}
+}
 
 func testTxnTableRefs(n int) []TxnTableRef {
 	out := make([]TxnTableRef, n)

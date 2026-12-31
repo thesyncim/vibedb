@@ -79,7 +79,8 @@ func (t *tx) Commit() (err error) {
 		}
 	}
 
-	(*writerLock)(&t.conn.db.mu).Lock()
+	// The single-table case below can keep its own writes held.
+	t.conn.db.mu.RWMutex.Lock()
 	var held *table
 	defer func() {
 		err = t.conn.db.unlockWriter(held, err)

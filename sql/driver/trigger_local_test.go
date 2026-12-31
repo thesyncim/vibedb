@@ -124,3 +124,124 @@ func BenchmarkTriggerPreparedInsert(b *testing.B) {
 		})
 	}
 }
+
+func TestTriggerLocalConflictAndMerge(t *testing.T) {
+	for _, mode := range []string{"memory", "durable"} {
+		t.Run(mode, func(t *testing.T) {
+			var db *sql.DB
+			if mode == "memory" {
+				db = OpenMemory()
+			} else {
+				var err error
+				db, err = sql.Open("vibedb", filepath.Join(t.TempDir(), "conflict_merge.vdb"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer db.Close()
+
+			ddl := []string{
+				`CREATE TABLE rates(id INTEGER PRIMARY KEY, mult INTEGER)`,
+				`INSERT INTO rates(id, mult) VALUES (1, 3), (2, 2), (3, 4)`,
+				`CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER)`,
+				`CREATE TABLE gen_items(id INTEGER PRIMARY KEY, amount INTEGER, doubled INTEGER GENERATED ALWAYS AS (amount * 2) STORED)`,
+				`CREATE TABLE src(id INTEGER PRIMARY KEY, amount INTEGER, op TEXT)`,
+				`CREATE TABLE audit(tag TEXT, item_id INTEGER, amount INTEGER)`,
+				`CREATE FUNCTION dyn_bi() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE m INT := 1; BEGIN EXECUTE 'SELECT mult FROM rates WHERE id = $1' INTO m USING NEW.id; NEW.amount := NEW.amount * m; RETURN NEW; END; $$`,
+				`CREATE FUNCTION dyn_bu() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE m INT := 1; BEGIN EXECUTE 'SELECT mult FROM rates WHERE id = $1' INTO m USING NEW.id; NEW.amount := NEW.amount * m + 1; RETURN NEW; END; $$`,
+				`CREATE FUNCTION dyn_bd() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE m INT := 1; BEGIN EXECUTE 'SELECT mult FROM rates WHERE id = $1' INTO m USING OLD.id; IF m <= 0 THEN RAISE EXCEPTION 'locked'; END IF; RETURN OLD; END; $$`,
+				`CREATE FUNCTION log_ai() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(tag, item_id, amount) VALUES('ai', NEW.id, NEW.amount); RETURN NULL; END; $$`,
+				`CREATE FUNCTION log_au() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(tag, item_id, amount) VALUES('au', NEW.id, NEW.amount); RETURN NULL; END; $$`,
+				`CREATE FUNCTION log_ad() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(tag, item_id, amount) VALUES('ad', OLD.id, OLD.amount); RETURN NULL; END; $$`,
+				`CREATE TRIGGER tr_bi BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION dyn_bi()`,
+				`CREATE TRIGGER tr_bu BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION dyn_bu()`,
+				`CREATE TRIGGER tr_bd BEFORE DELETE ON items FOR EACH ROW EXECUTE FUNCTION dyn_bd()`,
+				`CREATE TRIGGER tr_ai AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION log_ai()`,
+				`CREATE TRIGGER tr_au AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION log_au()`,
+				`CREATE TRIGGER tr_ad AFTER DELETE ON items FOR EACH ROW EXECUTE FUNCTION log_ad()`,
+				`CREATE TRIGGER tr_g_bd BEFORE DELETE ON gen_items FOR EACH ROW EXECUTE FUNCTION dyn_bd()`,
+				`CREATE TRIGGER tr_g_au AFTER UPDATE ON gen_items FOR EACH ROW EXECUTE FUNCTION log_au()`,
+			}
+			for _, q := range ddl {
+				if _, err := db.Exec(q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+
+			checkInt := func(q string, want int) {
+				t.Helper()
+				var got int
+				if err := db.QueryRow(q).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s: got %d want %d err %v", q, got, want, err)
+				}
+			}
+			checkPair := func(q string, wantA, wantB int) {
+				t.Helper()
+				var a, b int
+				if err := db.QueryRow(q).Scan(&a, &b); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+				if a != wantA || b != wantB {
+					t.Fatalf("%s: got (%d, %d), want (%d, %d)", q, a, b, wantA, wantB)
+				}
+			}
+
+			// Dynamic BEFORE INSERT (*mult).
+			if _, err := db.Exec(`INSERT INTO items(id, amount) VALUES (1, 10), (2, 20)`); err != nil {
+				t.Fatal(err)
+			}
+			checkInt(`SELECT amount FROM items WHERE id = 1`, 30)
+			checkInt(`SELECT amount FROM items WHERE id = 2`, 40)
+			checkInt(`SELECT COUNT(*) FROM audit WHERE tag = 'ai' AND item_id = 1 AND amount = 30`, 1)
+
+			// ON CONFLICT DO UPDATE fires dynamic BEFORE UPDATE (*mult + 1).
+			// EXCLUDED.amount saw BEFORE INSERT (*3 => 150), then DO UPDATE BEFORE UPDATE (*3 + 1 => 451).
+			if _, err := db.Exec(`INSERT INTO items(id, amount) VALUES (1, 50) ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount`); err != nil {
+				t.Fatal(err)
+			}
+			checkInt(`SELECT amount FROM items WHERE id = 1`, 451)
+			checkInt(`SELECT COUNT(*) FROM audit WHERE tag = 'au' AND item_id = 1 AND amount = 451`, 1)
+
+			// MERGE exercises dynamic BEFORE INSERT (*mult), BEFORE UPDATE (*mult + 1), and BEFORE DELETE.
+			if _, err := db.Exec(`INSERT INTO src(id, amount, op) VALUES (1, 7, 'u'), (2, 0, 'd'), (3, 10, 'i')`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`
+				MERGE INTO items AS t USING src AS s ON t.id = s.id
+				WHEN MATCHED AND s.op = 'u' THEN UPDATE SET amount = s.amount
+				WHEN MATCHED AND s.op = 'd' THEN DELETE
+				WHEN NOT MATCHED AND s.op = 'i' THEN INSERT (id, amount) VALUES (s.id, s.amount)
+			`); err != nil {
+				t.Fatal(err)
+			}
+			checkInt(`SELECT amount FROM items WHERE id = 1`, 22)
+			checkInt(`SELECT COUNT(*) FROM items WHERE id = 2`, 0)
+			checkInt(`SELECT amount FROM items WHERE id = 3`, 40)
+			checkInt(`SELECT COUNT(*) FROM audit WHERE tag = 'au' AND item_id = 1 AND amount = 22`, 1)
+			checkInt(`SELECT COUNT(*) FROM audit WHERE tag = 'ad' AND item_id = 2 AND amount = 40`, 1)
+			checkInt(`SELECT COUNT(*) FROM audit WHERE tag = 'ai' AND item_id = 3 AND amount = 40`, 1)
+			checkInt(`SELECT COUNT(*) FROM audit`, 6)
+
+			// Generated columns + dynamic trigger runtime on ON CONFLICT DO UPDATE and MERGE.
+			if _, err := db.Exec(`INSERT INTO gen_items(id, amount) VALUES (1, 10), (2, 20)`); err != nil {
+				t.Fatal(err)
+			}
+			checkPair(`SELECT amount, doubled FROM gen_items WHERE id = 1`, 10, 20)
+			if _, err := db.Exec(`INSERT INTO gen_items(id, amount) VALUES (1, 15) ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount`); err != nil {
+				t.Fatal(err)
+			}
+			checkPair(`SELECT amount, doubled FROM gen_items WHERE id = 1`, 15, 30)
+			if _, err := db.Exec(`
+				MERGE INTO gen_items AS t USING src AS s ON t.id = s.id
+				WHEN MATCHED AND s.op = 'u' THEN UPDATE SET amount = s.amount
+				WHEN MATCHED AND s.op = 'd' THEN DELETE
+				WHEN NOT MATCHED AND s.op = 'i' THEN INSERT (id, amount) VALUES (s.id, s.amount)
+			`); err != nil {
+				t.Fatal(err)
+			}
+			checkPair(`SELECT amount, doubled FROM gen_items WHERE id = 1`, 7, 14)
+			checkInt(`SELECT COUNT(*) FROM gen_items WHERE id = 2`, 0)
+			checkPair(`SELECT amount, doubled FROM gen_items WHERE id = 3`, 10, 20)
+		})
+	}
+}

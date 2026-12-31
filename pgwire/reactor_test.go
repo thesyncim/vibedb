@@ -632,7 +632,7 @@ func TestReactorReadAfterWriteReturnsInline(t *testing.T) {
 	updReq := buildFusedBES("upd", nil, [][]byte{[]byte("7")}, nil)
 	selReq := buildFusedBES("sel", nil, [][]byte{[]byte("7")}, nil)
 
-	// Run multiple DML ops so stickyWaitOrInline sets didDML=true.
+	// Start a burst with consecutive writes.
 	for i := range 3 {
 		if _, err := conn.Write(updReq); err != nil {
 			t.Fatal(err)
@@ -656,9 +656,9 @@ func TestReactorReadAfterWriteReturnsInline(t *testing.T) {
 	}
 
 	// Switch immediately to SELECT; every read must return the updated value
-	// (70 + 3 = 73) and hand straight back to the reactor without falling back
+	// (70 + 3 = 73) across the handoff to the reactor without falling back
 	// to the slow reader path (s.r.next).
-	const numSelects = 20
+	const numSelects = reactorStickyReadLimit + 4
 	for i := range numSelects {
 		if _, err := conn.Write(selReq); err != nil {
 			t.Fatal(err)
@@ -716,6 +716,7 @@ func TestReactorZeroAllocStickyAndPartialRead(t *testing.T) {
 	}
 	defer poller.close()
 	sh := &reactorShard{
+		pool:      &reactorPool{},
 		poller:    poller,
 		connsByFD: make([]*reactorConn, 8),
 		maxFD:     -1,
@@ -773,21 +774,56 @@ func TestReactorZeroAllocStickyAndPartialRead(t *testing.T) {
 	}
 	drainReply()
 
-	// Warm tryStickyReadInline path must allocate zero bytes using pooled tx scratch.
-	toReactor, alive, hit := rc.tryStickyReadInline(s, req)
-	if !toReactor || !alive || !hit {
-		t.Fatalf("warmup tryStickyReadInline = (%v, %v, %v), want (true, true, true)", toReactor, alive, hit)
-	}
-	drainReply()
-
-	stickyAllocs := testing.AllocsPerRun(100, func() {
-		toReactor, alive, hit := rc.tryStickyReadInline(s, req)
-		if !toReactor || !alive || !hit {
-			t.Fatalf("tryStickyReadInline = (%v, %v, %v)", toReactor, alive, hit)
+	// Run through both decoders and the exact boundary at which a
+	// read-only client returns to the shard.
+	var work reactorStickyScratch
+	burst := stickyBurst{}
+	for i := 1; i <= reactorStickyReadLimit; i++ {
+		want := stickyNext
+		if i == reactorStickyReadLimit {
+			want = stickyRearm
+		}
+		if got := burst.step(rc, req, work.tx[:]); got != want {
+			t.Fatalf("read %d: action %d, want %d", i, got, want)
 		}
 		drainReply()
-	})
-	if stickyAllocs != 0 {
-		t.Fatalf("tryStickyReadInline warm allocs = %.2f, want 0", stickyAllocs)
+	}
+
+	// A complete read and trailing partial frame must not retain the
+	// worker's receive storage when the worker gives up its lease.
+	joined := append(append(work.rx[:0], req...), req[:mid]...)
+	if got := burst.step(rc, joined, work.tx[:]); got != stickyBuffered {
+		t.Fatalf("partial tail action %d", got)
+	}
+	clear(work.rx[:])
+	drainReply()
+	if !bytes.Equal(rc.rxRing.PeekContiguous(), req[:mid]) {
+		t.Fatal("buffered tail changed after scratch reuse")
+	}
+	rc.rxRing.Discard(mid)
+
+	// A write breaks the run of reads and refreshes the budget. The
+	// socket carries read replies and the session sink receives writes.
+	parse := appendPGMsg(nil, msgParse, parseMsg("upd", "UPDATE items SET val = $1 WHERE id = $2", oidInt8, oidInt8))
+	runSessionBytes(t, s, conn, appendPGMsg(parse, msgSync, nil))
+	write := buildFusedBES("upd", nil, [][]byte{[]byte("420"), []byte("42")}, nil)
+	mixed := func() {
+		if got := burst.step(rc, write, work.tx[:]); got != stickyNext || burst.reads != 0 || !burst.wrote {
+			t.Fatalf("write action %d burst %+v", got, burst)
+		}
+		for range 4 {
+			if got := burst.step(rc, req, work.tx[:]); got != stickyNext {
+				t.Fatalf("read action %d", got)
+			}
+			drainReply()
+		}
+	}
+	mixed()
+	if got := testing.AllocsPerRun(1, func() {
+		for range 8 {
+			mixed()
+		}
+	}); got != 0 {
+		t.Fatalf("warm update and four reads allocated %g objects", got)
 	}
 }

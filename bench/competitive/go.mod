@@ -10,7 +10,7 @@ require (
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibedb-ext v0.12.11
 	github.com/thesyncim/vibejson v0.12.1
-	github.com/thesyncim/vibekit v0.10.1
+	github.com/thesyncim/vibekit v0.10.2
 	go.etcd.io/bbolt v1.5.0
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.54.0
@@ -49,7 +49,7 @@ require (
 	github.com/prometheus/procfs v0.9.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
-	github.com/thesyncim/vibecodec v0.15.1 // indirect
+	github.com/thesyncim/vibecodec v0.15.2 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
 	github.com/thesyncim/vibeexpr v0.9.1 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect

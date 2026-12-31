@@ -376,15 +376,25 @@ func (s *Server) cancelBackendByPID(callerUser string, pid int32) bool {
 // active query and closing the target connection so open transactions roll back
 // immediately.
 func (s *Server) terminateBackendByPID(callerUser string, pid int32) bool {
-	target := s.lookupSignalTarget(callerUser, pid)
-	if target == nil {
+	if s == nil || pid <= 0 {
 		return false
 	}
+	s.mu.Lock()
+	target := s.sessions.get(pid)
+	if !s.canSignalSession(callerUser, target) {
+		s.mu.Unlock()
+		return false
+	}
+	var conn net.Conn
+	if target.connSlot > 0 && int(target.connSlot-1) < len(s.connSlots) {
+		conn = s.connSlots[target.connSlot-1]
+	}
+	s.mu.Unlock()
 	target.shutdownCancel()
 	if rc := target.reactor.Load(); rc != nil {
 		rc.Shutdown()
-	} else if target.conn != nil {
-		_ = target.conn.Close()
+	} else if conn != nil {
+		_ = conn.Close()
 	}
 	return true
 }

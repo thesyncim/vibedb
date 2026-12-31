@@ -419,8 +419,17 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 		return nil, ErrDDLInTransaction
 	}
 	if c.memory != nil {
-		_, err := c.changeTriggerFunctionLocked(prepared)
-		return result{}, err
+		handled, err := c.changeTriggerFunctionLocked(prepared)
+		if err != nil {
+			return nil, err
+		}
+		if !handled {
+			return nil, &wasmFuncError{
+				code: "0A000",
+				msg:  "vibedb: non-trigger functions are not supported in memory mode",
+			}
+		}
+		return result{}, nil
 	}
 	if err := lockContext(ctx, &c.db.mu); err != nil {
 		return nil, err

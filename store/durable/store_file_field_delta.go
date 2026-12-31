@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"time"
@@ -54,10 +55,16 @@ func firstFieldDeltaErr(ops []FieldDeltaBatchOp) error {
 }
 
 func (c *Table) applyFieldDeltaBatchDirect(ops []FieldDeltaBatchOp) error {
+	// Oversized input can bypass the eligibility loop. If the writer finds
+	// the lane closed, no result from an earlier use of ops may survive.
+	for i := range ops {
+		ops[i].Handled, ops[i].Updated, ops[i].Err = false, false, nil
+	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	fc := c.getOrCreateFieldDeltaCombiner()
-	c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
+	if fc := c.getOrCreateFieldDeltaCombiner(); fc != nil {
+		c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
+	}
 	return firstFieldDeltaErr(ops)
 }
 
@@ -79,8 +86,10 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		)
 		return op.Err
 	}
+	// Only inspect the live journal under the writer lock. Close and sync
+	// deferral can change its state while a caller is joining a wave.
 	if c == nil || c.options.OpaqueValues || c.isColumnar() || c.onlineIndexBuild.Load() ||
-		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass {
+		!c.synchronous() || c.fieldDeltas.Load() == stoppedFieldDeltas {
 		for i := range ops {
 			ops[i].Handled = false
 			ops[i].Updated = false
@@ -119,6 +128,9 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 	}
 	// Fast uncontended 1-client path: skip sync.Pool and channel round-trip.
 	fc := c.getOrCreateFieldDeltaCombiner()
+	if fc == nil {
+		return nil
+	}
 	if st := fc.leaderState.Load(); st == 0 && fc.queueLen.Load() == 0 {
 		if c.writer.TryLock() {
 			c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
@@ -129,12 +141,13 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		fc.leaderState.CompareAndSwap(st, 0)
 		fc.lastBatchSize.Store(0)
 	}
-	return c.submitFieldDeltaBatchGroup(ops, eligible)
+	return c.submitFieldDeltaBatchGroup(fc, ops, eligible)
 }
 
 const (
 	fieldDeltaInlineKeyCap      = 64
 	fieldDeltaInlineFieldKeyCap = 64
+	fieldDeltaMaxFieldKey       = 255 // journal key length is one byte
 )
 
 // UpdateJSONIntFieldDirect applies a single-key top-level canonical integer
@@ -162,18 +175,14 @@ func (c *Table) UpdateJSONIntFieldDirect(
 		c.options.OpaqueValues || c.isColumnar() || c.onlineIndexBuild.Load() {
 		return false, false, nil
 	}
-	if !c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass {
+	comb := c.fieldDeltas.Load()
+	if !c.synchronous() || comb == stoppedFieldDeltas {
 		return false, false, nil
 	}
 
-	// Fast uncontended 1-client path: skip sync.Map lookup when no combiner exists.
+	// Single-writer updates need no combiner until there is contention.
 	if len(key) <= fieldDeltaInlineKeyCap && len(fieldKey) <= fieldDeltaInlineFieldKeyCap {
-		if fieldDeltaCombinerCount.Load() == 0 {
-			if c.writer.TryLock() {
-				defer c.writer.Unlock()
-				return c.updateJSONIntFieldDirectLocked(key, fieldKey, op, operand)
-			}
-		} else if comb := c.lookupFieldDeltaCombiner(); comb == nil || !comb.shouldQueue(c) {
+		if comb == nil || !comb.shouldQueue(c) {
 			if c.writer.TryLock() {
 				defer c.writer.Unlock()
 				return c.updateJSONIntFieldDirectLocked(key, fieldKey, op, operand)
@@ -262,10 +271,12 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 		return false, false, nil
 	}
 
-	var fdBuf [80]byte
+	// Opcode, signed operand, key length and key. Direct updates can use the
+	// entire key range even when they bypass the short-key combiner.
+	var fdBuf [2 + binary.MaxVarintLen64 + fieldDeltaMaxFieldKey]byte
 	recKind := uint16(storeio.RecoveryRecordKindPut)
 	recVal := newDoc
-	if len(fieldKey) <= 255 {
+	if len(fieldKey) <= fieldDeltaMaxFieldKey {
 		if fdVal, fdErr := storeio.AppendRecoveryFieldDeltaValue(
 			fdBuf[:0], storeio.RecoveryFieldDeltaOpSetInt64, newVal, fieldKey,
 		); fdErr == nil {
@@ -397,31 +408,18 @@ func (c *Table) resolveFieldDeltaTarget(
 	return route, oldRaw, stableSlot, previousWide, stripe.EncodedPayloadBytes(), false, false, true, nil
 }
 
-func failStagedFieldDeltas(
-	staged []fieldDeltaStaged,
-	group []*fieldDeltaReq,
-	ops []FieldDeltaBatchOp,
-	err error,
-) {
-	clearIdx := func(bi int) {
+// Every changed request needs the same disposition if the batch fails.
+// Keep these indexes in arrival order, independent of the sorted unique keys.
+func (fc *fieldDeltaCombiner) failStaged(group []*fieldDeltaReq, ops []FieldDeltaBatchOp, err error) {
+	for _, i := range fc.changed {
 		if ops != nil {
-			ops[bi].Handled = false
-			ops[bi].Updated = false
-			ops[bi].Err = err
-			return
-		}
-		r := group[bi]
-		r.handled = false
-		r.updated = false
-		r.err = err
-	}
-	for i := range staged {
-		st := &staged[i]
-		if st.batchIdx0 >= 0 {
-			clearIdx(st.batchIdx0)
-		}
-		for _, bi := range st.batchIdxs {
-			clearIdx(bi)
+			ops[i].Handled = false
+			ops[i].Updated = false
+			ops[i].Err = err
+		} else {
+			group[i].handled = false
+			group[i].updated = false
+			group[i].err = err
 		}
 	}
 }
@@ -481,7 +479,7 @@ func (c *Table) stageFieldDeltaRequests(
 		}
 		if idx, slot, found := fc.findStaged(reqKey); found {
 			st := &fc.staged[idx]
-			oldRaw := fc.arena[st.docOff : st.docOff+st.docLen]
+			oldRaw := fc.arena[st.docOff : st.docOff+st.docLen : st.docOff+st.docLen]
 			if vrtSchema != nil && IsTypedTuple(oldRaw) {
 				if !bytes.Equal(reqFieldKey, cachedFieldKey) {
 					cachedColIdx = vrtSchema.ColumnIndexBytes(fieldNameFromKeyToken(reqFieldKey))
@@ -510,21 +508,21 @@ func (c *Table) stageFieldDeltaRequests(
 				} else {
 					st.deltaOK = false
 				}
-				st.batchIdxs = append(st.batchIdxs, ri)
+				fc.changed = append(fc.changed, ri)
 				mark(ri, true, true, nil)
 				continue
 			}
-			newDoc, newVal, unchanged, spliced := c.mutateIntFieldRow(
-				fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand, vrtSchema,
+			next, newVal, unchanged, spliced := c.mutateIntFieldRow(
+				fc.arena, oldRaw, reqFieldKey, reqOp, reqOperand, vrtSchema,
 			)
 			if !spliced {
 				continue
 			}
-			fc.spliceScratch = newDoc
 			if unchanged {
 				mark(ri, true, true, nil)
 				continue
 			}
+			newDoc := next[len(fc.arena):]
 			if len(newDoc) > c.options.InlineValueBytes {
 				continue
 			}
@@ -536,7 +534,7 @@ func (c *Table) stageFieldDeltaRequests(
 			}
 			bs.delta += stepDelta
 			off := uint32(len(fc.arena))
-			fc.arena = append(fc.arena, newDoc...)
+			fc.arena = next
 			st.docOff = off
 			st.docLen = uint32(len(newDoc))
 			if st.deltaOK && bytes.Equal(st.fieldKey, reqFieldKey) {
@@ -544,7 +542,7 @@ func (c *Table) stageFieldDeltaRequests(
 			} else {
 				st.deltaOK = false
 			}
-			st.batchIdxs = append(st.batchIdxs, ri)
+			fc.changed = append(fc.changed, ri)
 			mark(ri, true, true, nil)
 			continue
 		} else {
@@ -562,17 +560,17 @@ func (c *Table) stageFieldDeltaRequests(
 				mark(ri, true, false, nil)
 				continue
 			}
-			newDoc, newVal, unchanged, spliced := c.mutateIntFieldRow(
-				fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand, vrtSchema,
+			next, newVal, unchanged, spliced := c.mutateIntFieldRow(
+				fc.arena, oldRaw, reqFieldKey, reqOp, reqOperand, vrtSchema,
 			)
 			if !spliced {
 				continue
 			}
-			fc.spliceScratch = newDoc
 			if unchanged {
 				mark(ri, true, true, nil)
 				continue
 			}
+			newDoc := next[len(fc.arena):]
 			if len(newDoc) > c.options.InlineValueBytes {
 				continue
 			}
@@ -588,42 +586,47 @@ func (c *Table) stageFieldDeltaRequests(
 			}
 			bs.delta += rawDelta
 			off := uint32(len(fc.arena))
-			fc.arena = append(fc.arena, newDoc...)
+			fc.arena = next
 			fc.staged = append(fc.staged, fieldDeltaStaged{
 				key:        reqKey,
 				fieldKey:   reqFieldKey,
 				finalVal:   newVal,
-				deltaOK:    len(reqFieldKey) <= 255,
+				deltaOK:    len(reqFieldKey) <= fieldDeltaMaxFieldKey,
 				bucket:     route.Bucket,
 				hash:       route.Hash,
 				stableSlot: stableSlot,
 				baseRawLen: encodedBase,
 				docOff:     off,
 				docLen:     uint32(len(newDoc)),
-				batchIdx0:  ri,
 				bucketIdx:  bIdx,
 			})
+			fc.changed = append(fc.changed, ri)
 			fc.recordStaged(slot, len(fc.staged)-1)
 			mark(ri, true, true, nil)
 		}
 	}
 }
 
-func (c *Table) buildFieldDeltaBatch(fc *fieldDeltaCombiner, overlay *primaryUnifiedOverlay) {
+func (fc *fieldDeltaCombiner) buildBatch(overlay *primaryUnifiedOverlay) {
 	if len(fc.staged) > 1 {
 		slices.SortFunc(fc.staged, func(a, b fieldDeltaStaged) int {
 			return bytes.Compare(a.key, b.key)
 		})
 	}
-	c.batchOverlayMutations = c.batchOverlayMutations[:0]
-	c.batchJournalEntries = c.batchJournalEntries[:0]
-	c.batchJournalPlan = storeio.RecoveryBatchPlan{}
+	// Reserve before appending. A growth must not leave borrowed pointers in
+	// the inline arrays when the active slices move to larger backing stores.
+	if n := len(fc.staged); cap(fc.mutations) < n {
+		clear(fc.mutationBuf[:])
+		clear(fc.entryBuf[:])
+		fc.mutations = make([]primaryUnifiedOverlayBatchMutation, 0, n)
+		fc.entries = make([]storeio.RecoveryBatchEntry, 0, n)
+	}
 	for i := range fc.staged {
 		st := &fc.staged[i]
-		doc := fc.arena[st.docOff : st.docOff+st.docLen]
+		doc := fc.arena[st.docOff : st.docOff+st.docLen : st.docOff+st.docLen]
 		rawDelta := fc.buckets[st.bucketIdx].delta
 		fc.buckets[st.bucketIdx].delta = 0
-		c.batchOverlayMutations = append(c.batchOverlayMutations, primaryUnifiedOverlayBatchMutation{
+		fc.mutations = append(fc.mutations, primaryUnifiedOverlayBatchMutation{
 			bucket:          st.bucket,
 			hash:            st.hash,
 			key:             st.key,
@@ -642,16 +645,16 @@ func (c *Table) buildFieldDeltaBatch(fc *fieldDeltaCombiner, overlay *primaryUni
 				fc.deltaArena, storeio.RecoveryFieldDeltaOpSetInt64, st.finalVal, st.fieldKey,
 			)
 			if encErr == nil {
-				c.batchJournalEntries = append(c.batchJournalEntries, storeio.RecoveryBatchEntry{
+				fc.entries = append(fc.entries, storeio.RecoveryBatchEntry{
 					Kind:  storeio.RecoveryRecordKindFieldDelta,
 					Key:   st.key,
-					Value: fc.deltaArena[off:],
+					Value: fc.deltaArena[off:len(fc.deltaArena):len(fc.deltaArena)],
 				})
 				continue
 			}
 			fc.deltaArena = fc.deltaArena[:off]
 		}
-		c.batchJournalEntries = append(c.batchJournalEntries, storeio.RecoveryBatchEntry{
+		fc.entries = append(fc.entries, storeio.RecoveryBatchEntry{
 			Kind:  storeio.RecoveryRecordKindPut,
 			Key:   st.key,
 			Value: doc,
@@ -673,19 +676,20 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 
 	maxPayload := storeio.CommonPrimaryLeafMaxExtentBytes - storeio.PageHeaderSize - storeio.PageTrailerSize
+	// Journal append borrows the entries for this writer wave only.
+	previous := c.batchJournalEntries[:0]
 	clearBatch := func() {
-		fc.resetScratch()
-		c.batchOverlayMutations = c.batchOverlayMutations[:0]
-		c.batchJournalEntries = c.batchJournalEntries[:0]
+		c.batchJournalEntries = previous
 		c.batchJournalPlan = storeio.RecoveryBatchPlan{}
+		fc.resetScratch()
 	}
-	fc.initScratch()
 	defer clearBatch()
 
 	for attempt := range 2 {
 		if attempt > 0 {
 			clearBatch()
 		}
+		fc.initScratch()
 		if len(c.primaryPendingParents) != 0 {
 			if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil || len(c.primaryPendingParents) != 0 {
 				return
@@ -709,14 +713,15 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 			return
 		}
 		if !c.primaryOverlayFoldFitsLocked(len(fc.buckets)) {
-			failStagedFieldDeltas(fc.staged, group, ops, nil)
+			fc.failStaged(group, ops, nil)
 			return
 		}
-		c.buildFieldDeltaBatch(fc, overlay)
+		fc.buildBatch(overlay)
+		c.batchJournalEntries = fc.entries
 
 		plan, planErr := c.journal.PrepareBatch(c.batchJournalEntries)
 		if planErr != nil || plan.PaddedSize() <= 0 {
-			failStagedFieldDeltas(fc.staged, group, ops, nil)
+			fc.failStaged(group, ops, nil)
 			return
 		}
 		c.batchJournalPlan = plan
@@ -725,19 +730,19 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 			if c.ensurePrimaryBatchJournalRoom() == nil && attempt == 0 {
 				continue
 			}
-			failStagedFieldDeltas(fc.staged, group, ops, nil)
+			fc.failStaged(group, ops, nil)
 			return
 		}
 
 		generation := state.root.Generation + 1
-		prepared, prepErr := overlay.prepareBatch(generation, c.batchOverlayMutations)
+		prepared, prepErr := overlay.prepareBatch(generation, fc.mutations)
 		if prepErr != nil {
 			if errors.Is(prepErr, storeio.ErrPageCachePinned) && overlay.hasPending() {
 				if c.materializePrimaryOverlayPressureLocked() == nil && attempt == 0 {
 					continue
 				}
 			}
-			failStagedFieldDeltas(fc.staged, group, ops, nil)
+			fc.failStaged(group, ops, nil)
 			return
 		}
 		var held heldWrite
@@ -749,7 +754,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		}
 		if err != nil {
 			overlay.abortBatch(&prepared)
-			failStagedFieldDeltas(fc.staged, group, ops, err)
+			fc.failStaged(group, ops, err)
 			return
 		}
 		nextRoot := state.root
@@ -758,7 +763,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		c.snapshotGate.Lock()
 		c.beginReaderFence()
 		overlay.publishBatch(&prepared)
-		c.publishOverlayMutationLocked(held, uint64(len(c.batchOverlayMutations)), state, nextRoot)
+		c.publishOverlayMutationLocked(held, uint64(len(fc.mutations)), state, nextRoot)
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
 		return

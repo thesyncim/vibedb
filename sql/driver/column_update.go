@@ -189,7 +189,7 @@ func (c *conn) resolveConflictUpdateDocumentWith(
 	rowActions bool,
 ) ([]byte, bool, error) {
 	finalDoc, matched, err := c.conflictUpdateRow(
-		exec, statement, tableName, existingDoc, candidateDoc, args, schema, meta, limits.MaxDocumentBytes, tape, c.exprEnv(), rowActions,
+		exec, statement, tableName, existingDoc, candidateDoc, args, schema, meta, limits.MaxDocumentBytes, tape, c.exprEnv(), rowActions, nil,
 	)
 	if err != nil || !matched {
 		return nil, false, err
@@ -223,6 +223,7 @@ func (c *conn) conflictUpdateRow(
 	tape *[]vibejson.IndexEntry,
 	env ExprEnv,
 	rowActions bool,
+	triggerPlan *localTriggerPlan,
 ) ([]byte, bool, error) {
 	finalDoc, matched, err := materializeConflictUpdateWithMeta(
 		statement, exec, existingDoc, candidateDoc, args, maxBytes, meta, env,
@@ -233,7 +234,13 @@ func (c *conn) conflictUpdateRow(
 	if rowActions {
 		// BEFORE UPDATE sees the existing row as OLD and the conflict
 		// action's result as NEW; generated columns follow its rewrite.
-		finalDoc, err = rewriteTriggerImagesInto(nil, meta, finalDoc, existingDoc, sqlast.TriggerUpdate, maxBytes)
+		var txBuf [1]TriggerTransaction
+		var tx []TriggerTransaction
+		if triggerPlan != nil {
+			txBuf[0] = triggerPlan
+			tx = txBuf[:]
+		}
+		finalDoc, err = rewriteTriggerImagesInto(nil, meta, finalDoc, existingDoc, sqlast.TriggerUpdate, maxBytes, tx...)
 		if err != nil {
 			return nil, false, err
 		}

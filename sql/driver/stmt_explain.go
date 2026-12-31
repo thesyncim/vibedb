@@ -20,8 +20,25 @@ func (s *stmt) analyzeRows(ctx context.Context, args []any) (*rows, error) {
 		return nil, err
 	}
 	returned := 0
-	for resultRows.cursor.Next() {
-		returned++
+	for {
+		for resultRows.cursor.Next() {
+			returned++
+		}
+		if resultRows.more == nil {
+			break
+		}
+		ok, moreErr := resultRows.more.next(&resultRows.cursor)
+		if moreErr != nil {
+			resultRows.more.close()
+			resultRows.more = nil
+			_ = resultRows.Close()
+			return nil, moreErr
+		}
+		if !ok {
+			resultRows.more.close()
+			resultRows.more = nil
+			break
+		}
 	}
 
 	options := query.ExplainOptions{}

@@ -25,6 +25,9 @@ type ingestAppendDocSpan struct {
 // primaryFoldLane is what encoding one checkpoint leaf needs. The writer's lane
 // is the table's own scratch.
 type primaryFoldLane struct {
+	// Bound to the crew and lane index only. Growing the lane slice must
+	// never leave a worker using the previous backing array.
+	start        func()
 	page         []byte
 	rows         *storeio.PrimaryLeafMutationScratch
 	builder      *storeio.UnifiedPrimaryLeafBuilder
@@ -147,7 +150,9 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 	if old := len(crew.lanes); old < workers {
 		crew.lanes = slices.Grow(crew.lanes, workers-old)[:workers]
 		for i := old; i < workers; i++ {
+			owner := crew
 			crew.lanes[i] = primaryFoldLane{
+				start:   func() { owner.run(&owner.lanes[i]) },
 				page:    make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes),
 				rows:    storeio.NewPrimaryLeafMutationScratch(storeio.CommonPrimaryLeafMaxExtentBytes),
 				builder: storeio.NewUnifiedPrimaryLeafBuilder(),
@@ -162,7 +167,7 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 	}
 	for i := range crew.lanes[:workers] {
 		builder := crew.lanes[i].builder
-		builder.SetTypedDocument(c.appendTypedDocument)
+		builder.SetTypedDocument(c.renderTypedDocument)
 		builder.SetKeepCodecs(true)
 		if err := builder.SetCompactPrimarySummaries(nil); err != nil {
 			for j := range i + 1 {
@@ -188,7 +193,7 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 	}
 	crew.workers = workers
 	for i := 1; i < workers; i++ {
-		go crew.run(&crew.lanes[i])
+		go crew.lanes[i].start()
 	}
 	return crew, nil
 }
