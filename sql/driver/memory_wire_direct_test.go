@@ -966,16 +966,22 @@ func TestMemoryDirectExprAndMultiAggParity(t *testing.T) {
 		}
 	})
 
-	// Fail-closed: IN/NOT IN with NULL must bypass fast path cleanly.
-	for _, sql := range []string{
-		"SELECT COUNT(*) FROM ex WHERE grp IN (1, NULL)",
-		"SELECT COUNT(*) FROM ex WHERE grp NOT IN (1, NULL)",
-	} {
-		p := runtimePrepare(t, s, sql)
+	// IN with NULL now executes with exact SQL 3VL; NOT IN with NULL remains fail-closed.
+	{
+		p := runtimePrepare(t, s, "SELECT COUNT(*) FROM ex WHERE grp IN (1, NULL)")
+		want, wantRows := encodeStandardQueryPGv3(t, p, i8, nil, nil)
+		got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, i8, nil, nil, nil)
+		_ = p.Close()
+		if err != nil || !handled || gotRows != wantRows || !bytes.Equal(got, want) {
+			t.Fatalf("IN (1, NULL) parity: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+		}
+	}
+	{
+		p := runtimePrepare(t, s, "SELECT COUNT(*) FROM ex WHERE grp NOT IN (1, NULL)")
 		_, _, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, i8, nil, nil, nil)
 		_ = p.Close()
 		if err != nil || handled {
-			t.Fatalf("expected fail-closed for %q, got handled=%v err=%v", sql, handled, err)
+			t.Fatalf("expected fail-closed for NOT IN (1, NULL), got handled=%v err=%v", handled, err)
 		}
 	}
 
@@ -1717,4 +1723,587 @@ func TestMemoryDirectUnifiedTopKParityAndZeroAlloc(t *testing.T) {
 			}
 		})
 	}
+}
+
+func setupWave13Tables(t testing.TB, s *Session, n int) {
+	t.Helper()
+	ctx := t.Context()
+	columnExec(t, s, `CREATE TABLE items (
+		id BIGINT PRIMARY KEY,
+		tenant_id BIGINT NOT NULL,
+		status TEXT NOT NULL,
+		qty BIGINT NOT NULL,
+		score BIGINT NOT NULL
+	)`)
+	columnExec(t, s, `CREATE TABLE records (
+		label TEXT PRIMARY KEY,
+		tenant_id BIGINT NOT NULL,
+		status TEXT NOT NULL,
+		qty BIGINT NOT NULL
+	)`)
+	statuses := []string{"active", "pending", "paused", "closed", "archived"}
+	ids := make([]int64, n)
+	tenants := make([]int64, n)
+	stVals := make([]string, n)
+	qtys := make([]int64, n)
+	scores := make([]int64, n)
+	labels := make([]string, n)
+	for i := range n {
+		ids[i] = int64(i)
+		tenants[i] = int64(i % 16)
+		stVals[i] = statuses[i%len(statuses)]
+		qtys[i] = int64((i * 17) % 100)
+		scores[i] = int64((i * 31) % 5000)
+		if i%2 == 0 {
+			labels[i] = fmt.Sprintf("Item-%06d-Alpha", i)
+		} else {
+			labels[i] = fmt.Sprintf("item-%06d-beta", i)
+		}
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "items", []string{"id", "tenant_id", "status", "qty", "score"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk items: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids), makeCopyIntBatch(tenants), makeCopyBytesBatch(stVals), makeCopyIntBatch(qtys), makeCopyIntBatch(scores),
+	}, n); err != nil {
+		bw.Close()
+		t.Fatalf("WriteBatch items: %v", err)
+	}
+	bw.Close()
+
+	bw2, ok, err := s.BeginMemoryCopyBulk(ctx, "records", []string{"label", "tenant_id", "status", "qty"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk records: ok=%v err=%v", ok, err)
+	}
+	if err := bw2.WriteBatch([]CopyColumnBatch{
+		makeCopyBytesBatch(labels), makeCopyIntBatch(tenants), makeCopyBytesBatch(stVals), makeCopyIntBatch(qtys),
+	}, n); err != nil {
+		bw2.Close()
+		t.Fatalf("WriteBatch records: %v", err)
+	}
+	bw2.Close()
+}
+
+func assertWarmZeroAllocs(t *testing.T, name string, fn func()) {
+	t.Helper()
+	runtime.GC()
+	runtime.Gosched()
+	allocs := testing.AllocsPerRun(50, fn)
+	if allocs != 0 {
+		runtime.GC()
+		runtime.Gosched()
+		allocs = testing.AllocsPerRun(50, fn)
+	}
+	if allocs != 0 {
+		t.Fatalf("%s warm allocs = %.2f, want 0", name, allocs)
+	}
+}
+
+func TestMemoryDirectWave13ScalarParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	setupWave13Tables(t, s, 2048)
+
+	i8 := []int32{pgDirectOIDInt8}
+	i8x2 := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+	i8f8 := []int32{pgDirectOIDInt8, pgDirectOIDFloat8}
+	i8x3 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	binFmt := []int16{1}
+
+	cases := []struct {
+		name      string
+		sql       string
+		oids      []int32
+		fmts      []int16
+		wantBail  bool
+		zeroAlloc bool
+	}{
+		{"Sum_Case_Searched_Else0", "SELECT COUNT(*), SUM(CASE WHEN status = 'active' AND qty > 20 THEN qty ELSE 0 END) FROM items", i8x2, binFmt, false, true},
+		{"Sum_Case_Searched_ElseNull", "SELECT COUNT(*), SUM(CASE WHEN status = 'active' THEN qty ELSE NULL END), AVG(CASE WHEN status = 'active' THEN qty ELSE NULL END) FROM items", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}, binFmt, false, true},
+		{"Sum_Case_Simple", "SELECT SUM(CASE tenant_id WHEN 1 THEN qty WHEN 2 THEN qty * 2 ELSE 0 END) FROM items", i8, binFmt, false, true},
+		{"Sum_Case_Float", "SELECT COUNT(*), SUM(CASE WHEN qty > 50 THEN qty * 1.5 ELSE 0.0 END) FROM items", i8f8, binFmt, false, true},
+		{"Where_Case_Searched", "SELECT id, qty FROM items WHERE CASE WHEN tenant_id < 4 THEN 1 ELSE 0 END = 1 AND qty > 80", i8x2, binFmt, false, true},
+		{"Where_Case_NoElse_3VL", "SELECT id, qty FROM items WHERE CASE WHEN tenant_id < 2 THEN qty END > 50", i8x2, binFmt, false, true},
+		{"Proj_Coalesce_NullLeft_Bail", "SELECT id, COALESCE(NULL, qty) FROM items WHERE tenant_id = 1", i8x2, binFmt, true, false},
+		{"Proj_Coalesce_NullIf", "SELECT id, COALESCE(NULLIF(qty, 5), -1) FROM items WHERE tenant_id < 4", i8x2, binFmt, false, true},
+		{"Proj_Coalesce_3Arg", "SELECT id, COALESCE(NULLIF(tenant_id, 0), NULLIF(qty, 0), 99) FROM items WHERE id < 200", i8x2, binFmt, false, true},
+		{"Proj_NullIf_Float", "SELECT id, NULLIF(qty * 1.0, 5.0) FROM items WHERE tenant_id = 2", i8f8, binFmt, false, true},
+		{"Proj_Least_NullSemantics_Bail", "SELECT id, LEAST(NULL, 5), LEAST(qty, 25) FROM items WHERE tenant_id = 0", i8x3, binFmt, true, false},
+		{"Proj_Greatest_NullSemantics_Bail", "SELECT id, GREATEST(NULL, 5), GREATEST(5, NULL) FROM items WHERE tenant_id = 0", i8x3, binFmt, true, false},
+		{"Proj_Least_AllNull_Bail", "SELECT id, LEAST(NULLIF(tenant_id, tenant_id), NULL) FROM items WHERE id < 10", i8x2, binFmt, true, false},
+		{"Proj_Greatest_Float_Bail", "SELECT id, GREATEST(NULL, qty * 1.5) FROM items WHERE tenant_id = 3", i8f8, binFmt, true, false},
+		{"Where_Least_Null", "SELECT id, qty FROM items WHERE LEAST(NULL, qty) < 10 AND tenant_id < 4", i8x2, binFmt, false, true},
+		{"Where_Greatest_NullIf", "SELECT id, qty FROM items WHERE GREATEST(NULLIF(qty, 0), 10) >= 80", i8x2, binFmt, false, true},
+		{"Where_Greatest_Null_Exact", "SELECT id, qty FROM items WHERE GREATEST(NULL, 5) = 5 AND LEAST(NULL, 5) = 5 AND id < 10", i8x2, binFmt, false, true},
+		{"Where_IsDistinctFrom", "SELECT id, qty FROM items WHERE NULLIF(tenant_id, 0) IS DISTINCT FROM 1", i8x2, binFmt, false, true},
+		{"Where_IsNotDistinctFrom_Null", "SELECT id, qty FROM items WHERE NULLIF(tenant_id, 0) IS NOT DISTINCT FROM NULL", i8x2, binFmt, false, true},
+		{"Where_IsDistinctFrom_BothNull", "SELECT id, qty FROM items WHERE NULLIF(tenant_id, tenant_id) IS DISTINCT FROM NULL", i8x2, binFmt, false, true},
+		{"Where_IsDistinctFrom_Float", "SELECT id, qty FROM items WHERE NULLIF(qty * 1.0, 5.0) IS DISTINCT FROM 5.0", i8x2, binFmt, false, true},
+		{"Where_ScalarIsNull", "SELECT id, qty FROM items WHERE NULLIF(qty, 10) IS NULL", i8x2, binFmt, false, true},
+		{"Where_ScalarIsNotNull", "SELECT id, qty FROM items WHERE NULLIF(qty, 10) IS NOT NULL AND tenant_id = 1", i8x2, binFmt, false, true},
+		{"Where_ConstTrue", "SELECT id, qty FROM items WHERE TRUE AND tenant_id = 2", i8x2, binFmt, false, true},
+		{"Where_ConstFalse", "SELECT id, qty FROM items WHERE FALSE", i8x2, binFmt, false, true},
+		{"Where_NullIf_Float_NegZero", "SELECT id, qty FROM items WHERE NULLIF(-0.0, 0.0) IS NULL AND id < 5", i8x2, binFmt, false, true},
+	}
+
+	buf := make([]byte, 0, 2048*64)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, nil)
+			got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+			if err != nil {
+				t.Fatalf("WriteMemoryDirectPGv3 err: %v", err)
+			}
+			if tc.wantBail {
+				if handled {
+					t.Fatalf("expected handled=false bail for %s", tc.name)
+				}
+				return
+			}
+			if !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d", handled, gotRows, wantRows)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch:\ngot  (%d): %x\nwant (%d): %x", len(got), got[:min(len(got), 96)], len(want), want[:min(len(want), 96)])
+			}
+			buf = got
+			if tc.zeroAlloc {
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("%s warm: h=%v err=%v", tc.name, h, werr)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMemoryDirectWave13FilteredAggParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	setupWave13Tables(t, s, 1024)
+	columnExec(t, s, `CREATE TABLE empty_items (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, qty BIGINT NOT NULL)`)
+	columnExec(t, s, `INSERT INTO empty_items VALUES (1, 1, 10)`)
+	columnExec(t, s, `DELETE FROM empty_items WHERE id = 1`)
+
+	callDirectAgg := func(p *Prepared, dst []byte, oids []int32, fmts []int16) ([]byte, int64, bool, error) {
+		tbl, _, _ := p.session.conn.temps.lookup(p.statement.tree.Select.From[0].Name)
+		if tbl == nil {
+			return dst, 0, false, nil
+		}
+		exec := p.session.conn.memory.fastExec()
+		sel := p.statement.tree.Select
+		// Empty tables after DELETE may drop columnar storage; test the zero-row
+		// columnar path using a shallow header copy pointing at items' schema.
+		if tbl.rows.columns == nil && p.statement.tree.Select.From[0].Name == "empty_items" {
+			itemsTbl, _, _ := p.session.conn.temps.lookup("items")
+			emptyTbl := *itemsTbl
+			emptyTbl.rows.count = 0
+			return p.writeMemoryDirectAgg(ctx, dst, len(dst), &emptyTbl, emptyTbl.rows.columns, sel, oids, fmts, nil, exec)
+		}
+		if tbl.rows.columns == nil {
+			return dst, 0, false, nil
+		}
+		if len(sel.GroupBy) > 0 {
+			return p.writeMemoryDirectGroupBy(ctx, dst, len(dst), tbl, tbl.rows.columns, sel, oids, fmts, nil, false, exec, nil)
+		}
+		return p.writeMemoryDirectAgg(ctx, dst, len(dst), tbl, tbl.rows.columns, sel, oids, fmts, nil, exec)
+	}
+
+	binFmt := []int16{1}
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+	}{
+		{
+			"CountFilter_Only",
+			"SELECT COUNT(*) FILTER (WHERE status = 'active' AND qty >= 50) FROM items",
+			[]int32{pgDirectOIDInt8},
+		},
+		{
+			"CountFilter_ZeroMatch",
+			"SELECT COUNT(*) FILTER (WHERE qty > 999), SUM(qty) FILTER (WHERE qty > 999) FROM items",
+			[]int32{pgDirectOIDInt8, pgDirectOIDInt8},
+		},
+		{
+			"CountFilter_EmptyTable",
+			"SELECT COUNT(*) FILTER (WHERE qty > 0), SUM(qty) FILTER (WHERE qty > 0) FROM empty_items",
+			[]int32{pgDirectOIDInt8, pgDirectOIDInt8},
+		},
+		{
+			"MultiAgg_AllFilterKinds",
+			"SELECT COUNT(*) FILTER (WHERE status = 'active'), COUNT(qty) FILTER (WHERE status = 'pending'), SUM(qty) FILTER (WHERE status = 'active'), MIN(qty) FILTER (WHERE status = 'paused'), MAX(qty) FILTER (WHERE status = 'closed'), AVG(qty) FILTER (WHERE status = 'active') FROM items",
+			[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8},
+		},
+		{
+			"MultiAgg_FilterFloat",
+			"SELECT COUNT(*) FILTER (WHERE qty > 30), SUM(qty * 1.5) FILTER (WHERE qty > 30), AVG(qty * 0.5) FILTER (WHERE qty > 30) FROM items",
+			[]int32{pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8},
+		},
+		{
+			"GroupBy_FilterAggs",
+			"SELECT tenant_id, COUNT(*) FILTER (WHERE status = 'active'), SUM(qty) FILTER (WHERE qty >= 50) FROM items GROUP BY tenant_id",
+			[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8},
+		},
+	}
+
+	buf := make([]byte, 0, 16384)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, binFmt, nil)
+			got, gotRows, handled, err := callDirectAgg(p, buf[:0], tc.oids, binFmt)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("direct filtered agg: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+			}
+			if len(p.statement.tree.Select.GroupBy) == 0 {
+				if !bytes.Equal(got, want) {
+					t.Fatalf("wire mismatch:\ngot  (%d): %x\nwant (%d): %x", len(got), got, len(want), want)
+				}
+			} else {
+				gotRowsMap := decodePGDirectRowsSet(t, got, len(tc.oids))
+				wantRowsMap := decodePGDirectRowsSet(t, want, len(tc.oids))
+				if len(gotRowsMap) != len(wantRowsMap) {
+					t.Fatalf("group row count mismatch: got %d want %d", len(gotRowsMap), len(wantRowsMap))
+				}
+				for k, v := range wantRowsMap {
+					if gotRowsMap[k] != v {
+						t.Fatalf("group row mismatch for %x: got %d want %d", k, gotRowsMap[k], v)
+					}
+				}
+			}
+			buf = got
+			assertWarmZeroAllocs(t, tc.name, func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = callDirectAgg(p, buf[:0], tc.oids, binFmt)
+				if werr != nil || !h {
+					t.Fatalf("%s warm: h=%v err=%v", tc.name, h, werr)
+				}
+			})
+		})
+	}
+}
+
+func decodePGDirectRowsSet(t *testing.T, data []byte, _ int) map[string]int {
+	t.Helper()
+	m := make(map[string]int)
+	for off := 0; off < len(data); {
+		if data[off] != 'D' {
+			t.Fatalf("expected 'D' frame at %d", off)
+		}
+		sz := int(binary.BigEndian.Uint32(data[off+1 : off+5]))
+		frame := data[off : off+1+sz]
+		m[string(frame)]++
+		off += 1 + sz
+	}
+	return m
+}
+
+func makeSparseIntList(n int) string {
+	var b []byte
+	for i := range n {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, fmt.Sprintf("%d", i*137+11)...)
+	}
+	return string(b)
+}
+
+func TestMemoryDirectWave13InAndAnyAllParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	setupWave13Tables(t, s, 4096)
+
+	i8x2 := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+	txtI8 := []int32{pgDirectOIDText, pgDirectOIDInt8}
+	binFmt := []int16{1}
+	txtFmt := []int16{0}
+	sparse32 := makeSparseIntList(32)
+	sparse120 := makeSparseIntList(120)
+
+	cases := []struct {
+		name      string
+		sql       string
+		oids      []int32
+		fmts      []int16
+		wantBail  bool
+		zeroAlloc bool
+	}{
+		{"Int_In_Bitset64", "SELECT id, qty FROM items WHERE qty IN (1, 5, 17, 33, 60)", i8x2, binFmt, false, true},
+		{"Int_In_HashProbe32", "SELECT id, score FROM items WHERE score IN (" + sparse32 + ")", i8x2, binFmt, false, true},
+		{"Int_NotIn_HashProbe32", "SELECT COUNT(*), SUM(qty) FROM items WHERE score NOT IN (" + sparse32 + ")", i8x2, binFmt, false, true},
+		{"Int_In_HashProbe120", "SELECT COUNT(*), SUM(qty) FROM items WHERE score IN (" + sparse120 + ")", i8x2, binFmt, false, true},
+		{"Int_AnyArray_HashProbe32", "SELECT id, score FROM items WHERE score = ANY(ARRAY[" + sparse32 + "])", i8x2, binFmt, false, true},
+		{"Int_AllArray_HashProbe32", "SELECT COUNT(*), SUM(qty) FROM items WHERE score != ALL(ARRAY[" + sparse32 + "])", i8x2, binFmt, false, true},
+		{"Int_In_WithNull_3VL", "SELECT id, qty FROM items WHERE qty IN (5, NULL, 17) AND id < 200", i8x2, binFmt, false, true},
+		{"Int_Not_In_WithNull_3VL", "SELECT id, qty FROM items WHERE NOT (qty IN (5, NULL, 17)) AND id < 200", i8x2, binFmt, false, true},
+		{"Int_NotIn_WithNull_Bail", "SELECT id, qty FROM items WHERE score NOT IN (11, NULL, 148)", i8x2, binFmt, true, false},
+		{"Int_In_HashProbe_WithNull", "SELECT COUNT(*), SUM(qty) FROM items WHERE score IN (" + sparse32 + ", NULL)", i8x2, binFmt, false, true},
+		{"Int_In_HashProbe_TopK", "SELECT id, score FROM items WHERE score IN (" + sparse32 + ") ORDER BY score DESC LIMIT 10", i8x2, binFmt, false, true},
+		{"Dict_In_Large", "SELECT COUNT(*), SUM(qty) FROM items WHERE status IN ('active', 'pending', 'paused', 'missing1', 'missing2', 'missing3', 'missing4', 'missing5', 'missing6')", i8x2, binFmt, false, true},
+		{"Dict_NotIn_WithNull_Bail", "SELECT id, qty FROM items WHERE status NOT IN ('active', NULL)", i8x2, binFmt, true, false},
+		{"StrPK_In8_MaxSlots", "SELECT label, qty FROM records WHERE label IN ('Item-000000-Alpha','item-000001-beta','Item-000002-Alpha','item-000003-beta','Item-000004-Alpha','item-000005-beta','Item-000006-Alpha','item-000007-beta')", txtI8, txtFmt, false, true},
+		{"StrPK_In9_Bail", "SELECT label, qty FROM records WHERE label IN ('k0','k1','k2','k3','k4','k5','k6','k7','k8')", txtI8, txtFmt, true, false},
+		{"StrPK_In_WithNull", "SELECT label, qty FROM records WHERE label IN ('Item-000000-Alpha', NULL, 'item-000001-beta')", txtI8, txtFmt, false, true},
+		{"StrPK_NotIn_WithNull_Bail", "SELECT label, qty FROM records WHERE label NOT IN ('Item-000000-Alpha', NULL)", txtI8, txtFmt, true, false},
+	}
+
+	buf := make([]byte, 0, 4096*64)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, nil)
+			got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+			if err != nil {
+				t.Fatalf("err: %v", err)
+			}
+			if tc.wantBail {
+				if handled {
+					t.Fatalf("expected handled=false bail for %s", tc.name)
+				}
+				return
+			}
+			if !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d", handled, gotRows, wantRows)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch:\ngot  (%d): %x\nwant (%d): %x", len(got), got[:min(len(got), 96)], len(want), want[:min(len(want), 96)])
+			}
+			buf = got
+			if tc.zeroAlloc {
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("%s warm: h=%v err=%v", tc.name, h, werr)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMemoryDirectWave13StrViewLikeAndUnicodeFallback(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	setupWave13Tables(t, s, 2048)
+
+	// Unicode table for fallback parity checks.
+	columnExec(t, s, `CREATE TABLE urecords (label TEXT PRIMARY KEY, status TEXT NOT NULL, qty BIGINT NOT NULL)`)
+	bwu, ok, err := s.BeginMemoryCopyBulk(ctx, "urecords", []string{"label", "status", "qty"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk urecords: ok=%v err=%v", ok, err)
+	}
+	if err := bwu.WriteBatch([]CopyColumnBatch{
+		makeCopyBytesBatch([]string{"café-01", "CAFÉ-02", "alpha-03"}),
+		makeCopyBytesBatch([]string{"café", "CAFÉ", "ok"}),
+		makeCopyIntBatch([]int64{10, 20, 30}),
+	}, 3); err != nil {
+		bwu.Close()
+		t.Fatalf("WriteBatch urecords: %v", err)
+	}
+	bwu.Close()
+
+	txtI8 := []int32{pgDirectOIDText, pgDirectOIDInt8}
+	txtFmt := []int16{0}
+
+	cases := []struct {
+		name      string
+		sql       string
+		args      []any
+		wantBail  bool
+		zeroAlloc bool
+	}{
+		{"Like_Prefix", "SELECT label, qty FROM records WHERE label LIKE 'Item-0001%'", nil, false, true},
+		{"Like_Contains", "SELECT label, qty FROM records WHERE label LIKE '%0042%'", nil, false, true},
+		{"Like_Exact", "SELECT label, qty FROM records WHERE label LIKE 'Item-000004-Alpha'", nil, false, true},
+		{"Like_AnyPct", "SELECT label, qty FROM records WHERE label LIKE '%' AND qty = 0", nil, false, true},
+		{"ILike_Prefix", "SELECT label, qty FROM records WHERE label ILIKE 'item-0001%'", nil, false, true},
+		{"ILike_Contains", "SELECT label, qty FROM records WHERE label ILIKE '%0042-alpha%'", nil, false, true},
+		{"ILike_Exact", "SELECT label, qty FROM records WHERE label ILIKE 'ITEM-000004-ALPHA'", nil, false, true},
+		{"Lower_Like_Prefix", "SELECT label, qty FROM records WHERE LOWER(label) LIKE 'item-0001%'", nil, false, true},
+		{"Lower_Like_Contains", "SELECT label, qty FROM records WHERE LOWER(label) LIKE '%0042-alpha%'", nil, false, true},
+		{"Lower_Like_Exact", "SELECT label, qty FROM records WHERE LOWER(label) LIKE 'item-000004-alpha'", nil, false, true},
+		{"Lower_Like_UpperNeedle", "SELECT label, qty FROM records WHERE LOWER(label) LIKE 'ITEM-0001%'", nil, false, true},
+		{"Lower_Eq", "SELECT label, qty FROM records WHERE LOWER(label) = 'item-000004-alpha'", nil, false, true},
+		{"Param_ILike_Prefix", "SELECT label, qty FROM records WHERE label ILIKE $1", []any{"ITEM-0001%"}, false, true},
+		{"Param_Lower_Like_Prefix", "SELECT label, qty FROM records WHERE LOWER(label) LIKE $1", []any{"item-0001%"}, false, true},
+		{"Dict_ILike", "SELECT label, qty FROM records WHERE status ILIKE 'ACT%' AND qty < 10", nil, false, true},
+		{"Dict_Lower_Like", "SELECT label, qty FROM records WHERE LOWER(status) LIKE 'act%' AND qty < 10", nil, false, true},
+		{"Dict_Lower_Eq", "SELECT label, qty FROM records WHERE LOWER(status) = 'active' AND qty < 10", nil, false, true},
+		{"Reject_SuffixOnly", "SELECT label, qty FROM records WHERE label LIKE '%Alpha'", nil, true, false},
+		{"Reject_Underscore", "SELECT label, qty FROM records WHERE label LIKE 'Item_0001%'", nil, true, false},
+		{"Reject_MultiWildcard", "SELECT label, qty FROM records WHERE label LIKE 'Item%Alpha%'", nil, true, false},
+		{"Reject_Escape", `SELECT label, qty FROM records WHERE label LIKE 'Item\%0001%'`, nil, true, false},
+		{"Reject_NonASCIINeedle", "SELECT label, qty FROM records WHERE label ILIKE 'café%'", nil, true, false},
+		{"UnicodeKey_ILike_Bail", "SELECT label, qty FROM urecords WHERE label ILIKE 'café%'", nil, true, false},
+		{"UnicodeKey_LowerLike_Bail", "SELECT label, qty FROM urecords WHERE LOWER(label) LIKE 'cafe%'", nil, true, false},
+		{"UnicodeDict_LowerLike_Bail", "SELECT label, qty FROM urecords WHERE LOWER(status) LIKE 'cafe%'", nil, true, false},
+	}
+
+	buf := make([]byte, 0, 2048*48)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, txtI8, txtFmt, tc.args)
+			got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], txtI8, txtFmt, tc.args, nil)
+			if err != nil {
+				t.Fatalf("err: %v", err)
+			}
+			if tc.wantBail {
+				if handled {
+					t.Fatalf("expected handled=false bail for %s", tc.name)
+				}
+				return
+			}
+			if !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d", handled, gotRows, wantRows)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch:\ngot  (%d): %x\nwant (%d): %x", len(got), got[:min(len(got), 96)], len(want), want[:min(len(want), 96)])
+			}
+			buf = got
+			if tc.zeroAlloc {
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], txtI8, txtFmt, tc.args, nil)
+					if werr != nil || !h {
+						t.Fatalf("%s warm: h=%v err=%v", tc.name, h, werr)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMemoryDirectWave13KeysetTupleParityAndZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	setupWave13Tables(t, s, 2048)
+
+	i8x3 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	binFmt := []int16{1}
+	args := []any{int64(7), int64(50)}
+
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{"Tuple_Lt", "SELECT id, tenant_id, qty FROM items WHERE (tenant_id, qty) < ($1, $2)"},
+		{"Tuple_Le", "SELECT id, tenant_id, qty FROM items WHERE (tenant_id, qty) <= ($1, $2)"},
+		{"Tuple_Gt", "SELECT id, tenant_id, qty FROM items WHERE (tenant_id, qty) > ($1, $2)"},
+		{"Tuple_Ge", "SELECT id, tenant_id, qty FROM items WHERE (tenant_id, qty) >= ($1, $2)"},
+		{"Tuple_Eq", "SELECT id, tenant_id, qty FROM items WHERE (tenant_id, qty) = ($1, $2)"},
+		{"Tuple_Ne", "SELECT id, tenant_id, qty FROM items WHERE (tenant_id, qty) <> ($1, $2)"},
+		{"Tuple_Gt_TopK", "SELECT id, tenant_id, qty FROM items WHERE (tenant_id, qty) > ($1, $2) ORDER BY qty DESC LIMIT 16"},
+	}
+
+	buf := make([]byte, 0, 2048*48)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, i8x3, binFmt, args)
+			got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], i8x3, binFmt, args, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch: got %d bytes, want %d bytes", len(got), len(want))
+			}
+			buf = got
+			assertWarmZeroAllocs(t, tc.name, func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], i8x3, binFmt, args, nil)
+				if werr != nil || !h {
+					t.Fatalf("%s warm: h=%v err=%v", tc.name, h, werr)
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkMemoryDirectWave13(b *testing.B) {
+	ctx := b.Context()
+	s := NewMemorySession()
+	b.Cleanup(func() { _ = s.Close() })
+	setupWave13Tables(b, s, 50_000)
+
+	sparse32 := makeSparseIntList(32)
+	cases := []struct {
+		name string
+		sql  string
+		oids []int32
+		fmts []int16
+		args []any
+	}{
+		{"SumCase", "SELECT COUNT(*), SUM(CASE WHEN status = 'active' AND qty > 20 THEN qty ELSE 0 END) FROM items", []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, nil},
+		{"CoalesceNullIfDistinct", "SELECT COUNT(*), SUM(qty) FROM items WHERE COALESCE(NULLIF(qty, 5), 0) > 10 AND NULLIF(tenant_id, 0) IS DISTINCT FROM 3", []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, nil},
+		{"LargeIn_HashProbe32", "SELECT COUNT(*), SUM(qty) FROM items WHERE score IN (" + sparse32 + ")", []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, nil},
+		{"StrPK_ILikeContains", "SELECT label, qty FROM records WHERE label ILIKE '%0042%'", []int32{pgDirectOIDText, pgDirectOIDInt8}, []int16{0}, nil},
+		{"StrPK_In8", "SELECT label, qty FROM records WHERE label IN ('Item-000000-Alpha','item-000001-beta','Item-000002-Alpha','item-000003-beta','Item-000004-Alpha','item-000005-beta','Item-000006-Alpha','item-000007-beta')", []int32{pgDirectOIDText, pgDirectOIDInt8}, []int16{0}, nil},
+		{"KeysetTuple_Gt", "SELECT COUNT(*), SUM(qty) FROM items WHERE (tenant_id, qty) > ($1, $2)", []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, []any{int64(7), int64(50)}},
+	}
+	dst := make([]byte, 0, 50_000*48)
+	for _, tc := range cases {
+		p := runtimePrepare(b, s, tc.sql)
+		b.Run(tc.name+"/WriteMemoryDirectPGv3", func(b *testing.B) {
+			if _, _, h, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, tc.fmts, tc.args, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, tc.fmts, tc.args, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		p.Close()
+	}
+	b.Run("FilterWhereAgg/WriteMemoryDirectAgg", func(b *testing.B) {
+		oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+		fmts := []int16{1}
+		p := runtimePrepare(b, s, "SELECT COUNT(*) FILTER (WHERE status = 'active'), SUM(qty) FILTER (WHERE status = 'active' AND qty >= 50), MAX(qty) FILTER (WHERE status = 'pending') FROM items")
+		defer p.Close()
+		tbl, _, _ := p.session.conn.temps.lookup("items")
+		exec := p.session.conn.memory.fastExec()
+		sel := p.statement.tree.Select
+		if _, _, h, err := p.writeMemoryDirectAgg(ctx, dst[:0], 0, tbl, tbl.rows.columns, sel, oids, fmts, nil, exec); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var h bool
+			var werr error
+			dst, _, h, werr = p.writeMemoryDirectAgg(ctx, dst[:0], 0, tbl, tbl.rows.columns, sel, oids, fmts, nil, exec)
+			if werr != nil || !h {
+				b.Fatalf("exec: h=%v err=%v", h, werr)
+			}
+		}
+	})
 }

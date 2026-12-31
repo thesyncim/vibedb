@@ -132,7 +132,7 @@ func (p *Prepared) writeMemoryDirectAgg(ctx context.Context, dst []byte, baseLen
 	width := len(sel.Columns)
 
 	// Unfiltered SELECT COUNT(*) is O(1).
-	if width == 1 && sel.Where == nil && sel.Columns[0].Agg == sqlast.AggCount && sel.Columns[0].Path == nil {
+	if width == 1 && sel.Where == nil && sel.Columns[0].Agg == sqlast.AggCount && sel.Columns[0].Path == nil && sel.Columns[0].AggFilter == nil {
 		dst, start := pgv3enc.BeginDataRow(dst, 1)
 		var ok bool
 		dst, ok = appendPGDirectInt64(dst, int64(tbl.rows.count), colOIDs[0], pgDirectFormatFor(formats, 0))
@@ -146,16 +146,18 @@ func (p *Prepared) writeMemoryDirectAgg(ctx context.Context, dst []byte, baseLen
 		return dst[:baseLen], 0, false, nil
 	}
 	// Support single integer aggregate column (plus any number of COUNT(*)/COUNT(intCol)).
-	hasScalar := false
+	hasScalarOrFilter := false
 	for i := range width {
-		if sel.Columns[i].Scalar != nil {
-			hasScalar = true
+		if sel.Columns[i].Scalar != nil || sel.Columns[i].AggFilter != nil {
+			hasScalarOrFilter = true
 			break
 		}
 	}
-	if !hasScalar {
+	if !hasScalarOrFilter {
 		if valSlot, ok := d.singleIntAggSlot(sel.Columns, -1); ok {
-			return writeMemoryDirectSingleIntAgg(dst, baseLen, tbl, d, sel, colOIDs, formats, args, exec, valSlot)
+			if out, n, handled, err := writeMemoryDirectSingleIntAgg(dst, baseLen, tbl, d, sel, colOIDs, formats, args, exec, valSlot); handled || err != nil {
+				return out, n, handled, err
+			}
 		}
 	}
 
@@ -253,6 +255,84 @@ func writeMemoryDirectSingleIntAgg(dst []byte, baseLen int, tbl *tempTable, d *m
 	return evalAndWriteDirectAggRow(dst, baseLen, tbl, sel, colOIDs, formats, exec, numCols, nBitsets, false)
 }
 
+func memoryColAggSpec(c *sqlast.ResultColumn) (agg sqlast.AggKind, path *sqlast.PathExpr, scalar *sqlast.ScalarExpr, filter *sqlast.Expr, ok bool) {
+	if c.Scalar != nil {
+		if c.Scalar.Kind != sqlast.ScalarAggregate || c.Scalar.TypedConstant || len(c.Scalar.Whens) != 0 {
+			return sqlast.AggNone, nil, nil, nil, false
+		}
+		filter = c.AggFilter
+		if c.Scalar.Right != nil {
+			if filter != nil {
+				return sqlast.AggNone, nil, nil, nil, false
+			}
+			filter = c.Scalar.Right.Predicate()
+			if filter == nil {
+				return sqlast.AggNone, nil, nil, nil, false
+			}
+		}
+		return c.Scalar.Agg, c.Scalar.Path, c.Scalar.Left, filter, true
+	}
+	return c.Agg, c.Path, nil, c.AggFilter, c.Agg != sqlast.AggNone
+}
+
+func (b *memoryExprBuilder) lowerAggSpec(col *sqlast.ResultColumn, tbl *tempTable, allowFloat bool) (spec exprjit.AggSpec, agg sqlast.AggKind, isFloat, isCountFilter, ok bool) {
+	var path *sqlast.PathExpr
+	var scalar *sqlast.ScalarExpr
+	var filter *sqlast.Expr
+	agg, path, scalar, filter, ok = memoryColAggSpec(col)
+	if !ok {
+		return exprjit.AggSpec{}, sqlast.AggNone, false, false, false
+	}
+	if agg == sqlast.AggCount && path == nil && scalar == nil {
+		if filter == nil {
+			return exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}, agg, false, false, true
+		}
+		condNode, okC := b.lowerPred(filter)
+		one, ok1 := b.push(exprjit.ConstI64(1))
+		zero, ok2 := b.push(exprjit.ConstI64(0))
+		if !okC || !ok1 || !ok2 {
+			return exprjit.AggSpec{}, sqlast.AggNone, false, false, false
+		}
+		selNode, okS := b.push(exprjit.Ternary(exprjit.OpSelect, condNode, one, zero))
+		return exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: selNode}, agg, false, true, okS
+	}
+	var ev memoryExprVal
+	if scalar != nil {
+		ev, ok = b.lowerScalarVal(scalar, false)
+	} else if slot := b.d.colSlot(path); agg == sqlast.AggCount {
+		ev.node, ok = b.colNode(slot, true)
+	} else if ev.loI, ev.hiI, ok = b.d.intColBounds(slot, tbl.rows.first, tbl.rows.count); ok {
+		ev.node, ok = b.colNode(slot, false)
+	}
+	if !ok || (!allowFloat && ev.isFloat) {
+		return exprjit.AggSpec{}, sqlast.AggNone, false, false, false
+	}
+	if (agg == sqlast.AggSum || agg == sqlast.AggAvg) && !ev.isFloat && !sumFitsInt64(ev.loI, ev.hiI, tbl.rows.count) {
+		return exprjit.AggSpec{}, sqlast.AggNone, false, false, false
+	}
+	valNode := ev.node
+	if filter != nil {
+		condNode, okC := b.lowerPred(filter)
+		nl, okL := b.nullNode(ev.isFloat)
+		if !okC || !okL {
+			return exprjit.AggSpec{}, sqlast.AggNone, false, false, false
+		}
+		selOp := exprjit.OpSelect
+		if ev.isFloat {
+			selOp = exprjit.OpF64Select
+		}
+		valNode, ok = b.push(exprjit.Ternary(selOp, condNode, ev.node, nl))
+		if !ok {
+			return exprjit.AggSpec{}, sqlast.AggNone, false, false, false
+		}
+	}
+	op, okOp := aggOpForKind(agg, ev.isFloat)
+	if !okOp {
+		return exprjit.AggSpec{}, sqlast.AggNone, false, false, false
+	}
+	return exprjit.AggSpec{Op: op, ValueNode: valNode}, agg, ev.isFloat, false, true
+}
+
 func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, exec *MemoryFastExecutor) ([]byte, int64, bool, error) {
 	width := len(sel.Columns)
 	if width > exprjit.MaxAggs {
@@ -269,37 +349,16 @@ func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memor
 	}
 	var aggKinds [exprjit.MaxAggs]sqlast.AggKind
 	var aggFloats [exprjit.MaxAggs]bool
+	var countFilterMask uint16
 	for i := range width {
-		agg, path, scalar, isAgg := colAggSpec(&sel.Columns[i])
-		if !isAgg {
+		spec, agg, isF, isCF, ok := b.lowerAggSpec(&sel.Columns[i], tbl, true)
+		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
 		aggKinds[i] = agg
-		var spec exprjit.AggSpec
-		if agg == sqlast.AggCount && path == nil && scalar == nil {
-			spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
-		} else {
-			var ev memoryExprVal
-			var ok bool
-			if scalar != nil {
-				ev, ok = b.lowerScalarVal(scalar, false)
-			} else if slot := d.colSlot(path); agg == sqlast.AggCount {
-				ev.node, ok = b.colNode(slot, true)
-			} else if ev.loI, ev.hiI, ok = d.intColBounds(slot, tbl.rows.first, tbl.rows.count); ok {
-				ev.node, ok = b.colNode(slot, false)
-			}
-			if !ok {
-				return dst[:baseLen], 0, false, nil
-			}
-			if (agg == sqlast.AggSum || agg == sqlast.AggAvg) && !ev.isFloat && !sumFitsInt64(ev.loI, ev.hiI, tbl.rows.count) {
-				return dst[:baseLen], 0, false, nil
-			}
-			op, okOp := aggOpForKind(agg, ev.isFloat)
-			if !okOp {
-				return dst[:baseLen], 0, false, nil
-			}
-			aggFloats[i] = ev.isFloat
-			spec = exprjit.AggSpec{Op: op, ValueNode: ev.node}
+		aggFloats[i] = isF
+		if isCF {
+			countFilterMask |= uint16(1) << uint(i)
 		}
 		exec.wireAggs[i] = spec
 	}
@@ -313,7 +372,7 @@ func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memor
 	}
 	exec.optNodes = b.nodes
 	exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: b.numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkMultiAgg, FloatMode: exprjit.FloatStrict, Aggs: exec.wireAggs[:width]}
-	if !b.usesFloat && !b.usesStrKeys {
+	if !b.usesFloat && !b.usesStrKeys && countFilterMask == 0 {
 		return evalAndWriteDirectAggRow(dst, baseLen, tbl, sel, colOIDs, formats, exec, b.numCols, b.nBitsets, true)
 	}
 	in := durableWhereInputPool.Get()
@@ -348,7 +407,11 @@ func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memor
 	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
 		var okC bool
-		dst, okC = appendPGDirectMultiAggCell(dst, aggKinds[i], aggFloats[i], false, 0, &res.AggResults[i], colOIDs[i], pgDirectFormatFor(formats, i))
+		if countFilterMask&(uint16(1)<<uint(i)) != 0 {
+			dst, okC = appendPGDirectInt64(dst, res.AggResults[i].SumI64, colOIDs[i], pgDirectFormatFor(formats, i))
+		} else {
+			dst, okC = appendPGDirectMultiAggCell(dst, aggKinds[i], aggFloats[i], false, 0, &res.AggResults[i], colOIDs[i], pgDirectFormatFor(formats, i))
+		}
 		if !okC {
 			return dst[:baseLen], 0, false, nil
 		}
@@ -365,8 +428,17 @@ func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, bas
 		if keySlot < 0 || (keySlot == d.primary && d.keys != nil) {
 			return dst[:baseLen], 0, false, nil
 		}
-		if valSlot, ok := d.singleIntAggSlot(sel.Columns, keySlot); ok {
-			return writeMemoryDirectRadixGroupBy(dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, exec, flush, keySlot, valSlot)
+		hasFilter := false
+		for i := range sel.Columns {
+			if sel.Columns[i].AggFilter != nil {
+				hasFilter = true
+				break
+			}
+		}
+		if !hasFilter {
+			if valSlot, ok := d.singleIntAggSlot(sel.Columns, keySlot); ok {
+				return writeMemoryDirectRadixGroupBy(dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, exec, flush, keySlot, valSlot)
+			}
 		}
 	}
 	return writeMemoryDirectHashGroupMultiAgg(dst, baseLen, tbl, d, sel, colOIDs, formats, args, anyFallible, exec, flush)
@@ -431,11 +503,12 @@ func writeMemoryDirectRadixGroupBy(dst []byte, baseLen int, tbl *tempTable, d *m
 }
 
 type memoryGroupOutCol struct {
-	isKey   bool
-	keyIdx  int
-	keySlot int
-	aggIdx  int
-	agg     sqlast.AggKind
+	isKey         bool
+	isCountFilter bool
+	keyIdx        int
+	keySlot       int
+	aggIdx        int
+	agg           sqlast.AggKind
 }
 
 func buildMemoryGroupMultiAggProg(
@@ -464,7 +537,7 @@ func buildMemoryGroupMultiAggProg(
 	}
 	for i := range sel.Columns {
 		c := &sel.Columns[i]
-		agg, path, scalar, isAgg := colAggSpec(c)
+		_, _, _, _, isAgg := memoryColAggSpec(c)
 		if !isAgg {
 			slot := d.colSlot(c.Path)
 			if slot == grpSlots[0] {
@@ -479,34 +552,12 @@ func buildMemoryGroupMultiAggProg(
 		if nAggs >= exprjit.MaxAggs {
 			return 0, -1, -1, 0, false
 		}
-		var spec exprjit.AggSpec
-		if agg == sqlast.AggCount && path == nil && scalar == nil {
-			spec = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
-		} else {
-			var vIdx int32
-			var lo, hi int64
-			var okE bool
-			if scalar != nil {
-				vIdx, lo, hi, okE = b.lowerScalarInt(scalar)
-			} else if slot := d.colSlot(path); agg == sqlast.AggCount {
-				vIdx, okE = b.colNode(slot, true)
-			} else if lo, hi, okE = d.intColBounds(slot, tbl.rows.first, tbl.rows.count); okE {
-				vIdx, okE = b.colNode(slot, false)
-			}
-			if !okE {
-				return 0, -1, -1, 0, false
-			}
-			if (agg == sqlast.AggSum || agg == sqlast.AggAvg) && !sumFitsInt64(lo, hi, tbl.rows.count) {
-				return 0, -1, -1, 0, false
-			}
-			op, okOp := aggOpForKind(agg, false)
-			if !okOp {
-				return 0, -1, -1, 0, false
-			}
-			spec = exprjit.AggSpec{Op: op, ValueNode: vIdx}
+		spec, agg, _, isCF, okA := b.lowerAggSpec(c, tbl, false)
+		if !okA {
+			return 0, -1, -1, 0, false
 		}
 		aggBuf[nAggs] = spec
-		outCols[i] = memoryGroupOutCol{aggIdx: nAggs, agg: agg}
+		outCols[i] = memoryGroupOutCol{aggIdx: nAggs, agg: agg, isCountFilter: isCF}
 		nAggs++
 	}
 	if nAggs == 0 {
@@ -668,10 +719,14 @@ func emitMemoryGroupRowsPGv3(
 			} else {
 				cnt := gs.aggCounts[oc.aggIdx][slot]
 				var raw int64
-				if oc.agg != sqlast.AggCount {
+				if oc.agg != sqlast.AggCount || oc.isCountFilter {
 					raw = gs.aggVals[oc.aggIdx][slot]
 				}
-				dst, ok = appendDurableGroupAggCell(dst, oc.agg, false, cnt, raw, oid, fmtCode)
+				if oc.isCountFilter {
+					dst, ok = appendPGDirectInt64(dst, raw, oid, fmtCode)
+				} else {
+					dst, ok = appendDurableGroupAggCell(dst, oc.agg, false, cnt, raw, oid, fmtCode)
+				}
 			}
 			if !ok {
 				return rollbackPGDirect(dst, baseLen, start, outRow, flushedAny)
