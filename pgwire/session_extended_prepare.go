@@ -112,6 +112,9 @@ type prepared struct {
 	rowDescFormats []int16
 	directColOIDs  []int32
 	directWriter   BackendDirectPGv3Int64Writer
+	// Direct interfaces borrow runtime until release, like directWriter.
+	insertBatch BackendDirectPGv3InsertBatch
+	execBatch   BackendDirectPGv3ExecInt64Batch
 
 	// Per-prepared pg_stat_statements direct entry cache; invalidated
 	// whenever stmtStatsRegistry publishes a new table pointer (reset,
@@ -163,6 +166,7 @@ func (p *prepared) release() {
 	p.rowDescFormats = nil
 	p.directColOIDs = nil
 	p.directWriter = nil
+	p.insertBatch, p.execBatch = nil, nil
 	p.directSeqParamCount = 0
 	p.statTable = nil
 	p.statEntry = nil
@@ -605,6 +609,7 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 		}
 	}
 	p.runtime = runtime
+	p.configureDirectWrites()
 	p.paramOrder = order
 	p.wireParams = runtime.NumParams()
 	if order != nil {

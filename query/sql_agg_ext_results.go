@@ -530,10 +530,6 @@ func (ext *statementExtAgg) compareOrderKeys(sp *extAggColumnSpec, a, b uint32) 
 	return 0
 }
 
-func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {
-	return compareExtAggOrderCellsSemantic(semanticDefault, a, b, desc, nullsFirst)
-}
-
 func compareExtAggOrderCellsSemantic(sem semanticOrder, a, b Cell, desc, nullsFirst bool) int {
 	aNull, bNull := a.IsNull(), b.IsNull()
 	if aNull || bNull {

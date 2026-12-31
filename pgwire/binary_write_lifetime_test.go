@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 
@@ -25,6 +23,7 @@ type wireInsertProbe struct {
 	unclipped    bool
 }
 
+func (*wireInsertProbe) Close() error      { return nil }
 func (*wireInsertProbe) Kind() sqlast.Kind { return sqlast.KindInsert }
 func (*wireInsertProbe) ReturnsRows() bool { return false }
 func (p *wireInsertProbe) ExecDirectPGv3InsertBatch(_ context.Context, rows []sqldriver.DirectInsertRow, params int, affected []int64, errs []error) bool {
@@ -52,6 +51,7 @@ func binaryWriteFixture() (*session, *x5CountingConn, *wireInsertProbe, []byte) 
 	s := (*Server)(nil).newSession(conn)
 	probe := &wireInsertProbe{}
 	s.binaryStmts = []*prepared{{runtime: probe, wireParams: 2}}
+	s.binaryStmts[0].configureDirectWrites()
 	frame := []byte{binOpExecTypedInsert, 0, 0, 2, 0, 0, 0, 0, binTypedArgInt64}
 	frame = binary.BigEndian.AppendUint64(frame, 4096)
 	frame = append(frame, binTypedArgText, 0, 3, 'a', 'b', 'c')
@@ -98,21 +98,6 @@ func BenchmarkBinaryWriteTurn(b *testing.B) {
 }
 
 func TestBinaryWriteTurnZeroAlloc(t *testing.T) {
-	// AllocsPerRun counts the whole process. Run the exact check away from
-	// background work left by other server tests, without retries or rounding.
-	const isolated = "VIBEDB_ISOLATED_BINARY_WRITE"
-	if os.Getenv(isolated) != "1" {
-		exe, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command(exe, "-test.run=^TestBinaryWriteTurnZeroAlloc$", "-test.cpu=1")
-		cmd.Env = append(os.Environ(), isolated+"=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("binary write allocation check: %v\n%s", err, out)
-		}
-		return
-	}
 	for _, tc := range binaryWriteCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			if n := testing.AllocsPerRun(1, func() {
@@ -136,6 +121,18 @@ func checkInsertReleased(t *testing.T, s *session) {
 				t.Fatalf("row %d arg %d retains input", i, j)
 			}
 		}
+	}
+}
+
+func TestBinaryWriteCapabilitiesLifetime(t *testing.T) {
+	s, _, probe, _ := binaryWriteFixture()
+	stmt := s.binaryStmts[0]
+	if stmt.insertBatch != probe || stmt.execBatch != nil {
+		t.Fatal("wrong insert capability")
+	}
+	stmt.release()
+	if stmt.runtime != nil || stmt.insertBatch != nil {
+		t.Fatal("closed statement still retains the insert backend")
 	}
 }
 

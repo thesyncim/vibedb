@@ -23,6 +23,18 @@ type writeRun struct {
 	describe bool // the client asked for the description of each portal
 }
 
+// configureDirectWrites resolves optional capabilities before the statement
+// is published. Repeated type assertions can allocate runtime cache entries
+// on a later write even after thousands of allocation-free executions.
+func (p *prepared) configureDirectWrites() {
+	switch p.runtime.Kind() {
+	case sqlast.KindInsert:
+		p.insertBatch, _ = p.runtime.(BackendDirectPGv3InsertBatch)
+	case sqlast.KindUpdate, sqlast.KindDelete:
+		p.execBatch, _ = p.runtime.(BackendDirectPGv3ExecInt64Batch)
+	}
+}
+
 // writesDirectly reports whether p may run without a portal when it is given n
 // parameters.
 func (p *prepared) writesDirectly(n int) bool {
@@ -33,12 +45,12 @@ func (p *prepared) writesDirectly(n int) bool {
 	insert := false
 	switch p.runtime.Kind() {
 	case sqlast.KindInsert:
-		if _, ok := p.runtime.(BackendDirectPGv3InsertBatch); !ok || args > sqldriver.DirectInsertMaxParams {
+		if p.insertBatch == nil || args > sqldriver.DirectInsertMaxParams {
 			return false
 		}
 		insert = true
 	case sqlast.KindUpdate, sqlast.KindDelete:
-		if _, ok := p.runtime.(BackendDirectPGv3ExecInt64Batch); !ok || args > len(fusedBESFlusher{}.dmlParams[0]) {
+		if p.execBatch == nil || args > len(fusedBESFlusher{}.dmlParams[0]) {
 			return false
 		}
 	default:
@@ -97,10 +109,10 @@ func (s *session) runWrites(stmt *prepared, k int) bool {
 		// The backend may coerce argument slots in place. Drop every
 		// reference to borrowed Bind or binary input at the handoff's end.
 		defer clear(f.insRows[:k])
-		ok = stmt.runtime.(BackendDirectPGv3InsertBatch).ExecDirectPGv3InsertBatch(
+		ok = stmt.insertBatch.ExecDirectPGv3InsertBatch(
 			s.operationContext(), f.insRows[:k:k], stmt.directArgs(), affected, errs)
 	} else {
-		ok = stmt.runtime.(BackendDirectPGv3ExecInt64Batch).ExecDirectPGv3Int64Batch(
+		ok = stmt.execBatch.ExecDirectPGv3Int64Batch(
 			s.operationContext(), f.dmlParams[:k], stmt.directArgs(), affected, errs)
 	}
 	if !ok {
