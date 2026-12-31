@@ -77,3 +77,31 @@
 (assert (not (and (<= lo v) (<= v hi))))
 (check-sat)
 (pop)
+
+; Check 7: dBoundModI64 general signed truncated-remainder interval soundness
+(push)
+(declare-const alo Int) (declare-const ahi Int)
+(declare-const x Int) (declare-const d Int) (declare-const r Int)
+(assert (and (inI64 alo) (inI64 ahi) (inI64 d) (distinct d 0)))
+(assert (and (<= alo x) (<= x ahi)))
+(define-fun ad () Int (ite (< d 0) (- d) d))
+(define-fun lim () Int (- ad 1))
+(assert (=> (or (= d 1) (= d (- 1))) (= r 0)))
+(assert (=> (= d minI64) (ite (= x minI64) (= r 0) (= r x))))
+(assert (=> (and (distinct d 1) (distinct d (- 1)) (distinct d minI64))
+            (ite (>= x 0)
+                 (and (<= 0 r) (<= r x) (<= r lim))
+                 (and (<= x r) (<= r 0) (<= (- lim) r)))))
+(define-fun rlo () Int
+  (ite (or (= d 1) (= d (- 1))) 0
+       (ite (= d minI64) (+ minI64 1)
+            (ite (>= alo 0) 0
+                 (ite (<= ahi 0) (max2 alo (- lim)) (- lim))))))
+(define-fun rhi () Int
+  (ite (or (= d 1) (= d (- 1))) 0
+       (ite (= d minI64) maxI64
+            (ite (>= alo 0) (min2 ahi lim)
+                 (ite (<= ahi 0) 0 lim)))))
+(assert (not (and (inI64 rlo) (inI64 rhi) (<= rlo r) (<= r rhi))))
+(check-sat)
+(pop)

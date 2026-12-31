@@ -581,7 +581,7 @@ func TestCatalogShimPresenceDoesNotChangeSuccessfulQueryAllocations(t *testing.T
 
 	t.Logf("successful simple query: %.2f allocs/op with the shim present, %.2f with it removed",
 		withShim, withoutShim)
-	if withShim != withoutShim {
+	if !raceDetectorEnabled() && withShim != withoutShim {
 		t.Fatalf("the shim's presence changed a successful query's allocations: %.2f vs %.2f",
 			withShim, withoutShim)
 	}

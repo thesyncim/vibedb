@@ -203,3 +203,42 @@
                       (distinct (bvand (bvlshr mask shift) one64) zero64))))))
 (check-sat)
 (pop)
+
+; Check 15: dBoundAbsI64 interval soundness when alo != MinInt64
+(push)
+(declare-const alo (_ BitVec 64)) (declare-const ahi (_ BitVec 64)) (declare-const x (_ BitVec 64))
+(assert (and (bvsle alo x) (bvsle x ahi) (distinct alo minI64)))
+(assert (let ((rlo (ite (bvsge alo zero64) alo
+                        (ite (bvsle ahi zero64) (bvneg ahi) zero64)))
+              (rhi (ite (bvsge alo zero64) ahi
+                        (ite (bvsle ahi zero64) (bvneg alo) (maxI64_2 (bvneg alo) ahi)))))
+          (not (and (distinct x minI64)
+                    (bvsle rlo (absI64 x))
+                    (bvsle (absI64 x) rhi)))))
+(check-sat)
+(pop)
+
+; Check 16: dBoundBitwiseI64 ScalarBitAnd interval soundness when either/both operands are non-negative
+(push)
+(declare-const alo (_ BitVec 64)) (declare-const ahi (_ BitVec 64))
+(declare-const blo (_ BitVec 64)) (declare-const bhi (_ BitVec 64))
+(declare-const x (_ BitVec 64)) (declare-const y (_ BitVec 64))
+(assert (and (bvsle alo x) (bvsle x ahi) (bvsle blo y) (bvsle y bhi)))
+(assert (or (and (bvsge alo zero64) (bvsge blo zero64)
+                 (not (and (bvsge (bvand x y) zero64) (bvsle (bvand x y) (minI64_2 ahi bhi)))))
+            (and (bvsge alo zero64)
+                 (not (and (bvsge (bvand x y) zero64) (bvsle (bvand x y) ahi))))
+            (and (bvsge blo zero64)
+                 (not (and (bvsge (bvand x y) zero64) (bvsle (bvand x y) bhi))))))
+(check-sat)
+(pop)
+
+; Check 17: dBoundModI64 exact bvsrem boundary divisors d in {1, -1, MinInt64}
+(push)
+(declare-const x (_ BitVec 64))
+(assert (or (distinct (bvsrem x one64) zero64)
+            (distinct (bvsrem x negOne64) zero64)
+            (not (and (bvsge (bvsrem x minI64) (bvadd minI64 one64))
+                      (bvsle (bvsrem x minI64) maxI64)))))
+(check-sat)
+(pop)

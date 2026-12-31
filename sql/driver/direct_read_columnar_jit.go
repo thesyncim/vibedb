@@ -34,7 +34,8 @@ type durableExprProg struct {
 
 func progHasRangeNarrowingOp(p *exprjit.Program) bool {
 	for i := range p.Nodes {
-		if p.Nodes[i].Op == exprjit.OpMul || p.Nodes[i].Op == exprjit.OpDivConst {
+		switch p.Nodes[i].Op {
+		case exprjit.OpMul, exprjit.OpDivConst, exprjit.OpModConst:
 			return true
 		}
 	}
@@ -76,18 +77,18 @@ func (d *durableExprProg) init(p exprjit.Program) bool {
 	return true
 }
 
-// applyColRanges attaches quantized non-null int64 slab bounds to d.prog when
-// the program contains range-narrowing ops (OpMul / OpDivConst). It allocates
-// zero bytes and preserves d.prog.ColRanges == nil when no bucket applies so
-// Fingerprint() stays bit-exact invariant.
-func (d *durableExprProg) applyColRanges(cc *directColumnarCache, cols []int) {
-	if !d.valid || !d.needsRanges || cc == nil {
-		return
+// applyDurableColRangesToProg attaches quantized non-null int64 slab bounds to
+// prog when the program contains range-narrowing ops (OpMul / OpDivConst /
+// OpModConst). Allocates zero bytes and leaves prog.ColRanges == nil when no
+// bucket applies so Fingerprint() stays bit-exact invariant.
+func applyDurableColRangesToProg(prog *exprjit.Program, buf *[exprjit.MaxCols]exprjit.ColRange, cc *directColumnarCache, cols []int) (changed bool) {
+	if prog == nil || buf == nil || cc == nil || !progHasRangeNarrowingOp(prog) {
+		return false
 	}
 	var next [exprjit.MaxCols]exprjit.ColRange
 	var mask uint32
 	for i, pos := range cols {
-		if i >= d.prog.NumCols || i >= exprjit.MaxCols || pos < 0 || pos >= len(cc.cols) {
+		if i >= prog.NumCols || i >= exprjit.MaxCols || pos < 0 || pos >= len(cc.cols) {
 			continue
 		}
 		col := cc.cols[pos]
@@ -100,27 +101,40 @@ func (d *durableExprProg) applyColRanges(cc *directColumnarCache, cols []int) {
 			}
 		}
 	}
-	changed := mask != d.prog.ColRangeMask
+	changed = mask != prog.ColRangeMask
 	if !changed {
 		for m := mask; m != 0; m &= m - 1 {
 			i := bits.TrailingZeros32(m)
-			if next[i] != d.colRanges[i] {
+			if next[i] != buf[i] {
 				changed = true
 				break
 			}
 		}
 	}
 	if !changed {
+		return false
+	}
+	*buf = next
+	prog.ColRangeMask = mask
+	if mask == 0 {
+		prog.ColRanges = nil
+	} else {
+		prog.ColRanges = buf[:prog.NumCols]
+	}
+	return true
+}
+
+// applyColRanges attaches quantized non-null int64 slab bounds to d.prog when
+// the program contains range-narrowing ops (OpMul / OpDivConst / OpModConst).
+// It allocates zero bytes and preserves d.prog.ColRanges == nil when no bucket
+// applies so Fingerprint() stays bit-exact invariant.
+func (d *durableExprProg) applyColRanges(cc *directColumnarCache, cols []int) {
+	if !d.valid || !d.needsRanges || cc == nil {
 		return
 	}
-	d.colRanges = next
-	d.prog.ColRangeMask = mask
-	if mask == 0 {
-		d.prog.ColRanges = nil
-	} else {
-		d.prog.ColRanges = d.colRanges[:d.prog.NumCols]
+	if applyDurableColRangesToProg(&d.prog, &d.colRanges, cc, cols) {
+		d.isTier0 = query.SharedExprJIT().MatchesStencil(&d.prog)
 	}
-	d.isTier0 = query.SharedExprJIT().MatchesStencil(&d.prog)
 }
 
 func (d *durableExprProg) clear() {

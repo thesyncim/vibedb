@@ -30,6 +30,7 @@ type MemoryFastExecutor struct {
 	gCnts          []uint64
 	optNodes       []exprjit.Node
 	wireProg       exprjit.Program
+	wireColRanges  [exprjit.MaxCols]exprjit.ColRange
 	wireIn         exprjit.WireBinaryInput
 	wireCols       [exprjit.MaxCols]int
 	wireParams     [exprjit.MaxParams]int64
@@ -318,6 +319,38 @@ func (e *MemoryFastExecutor) EvalExpr(
 	return e.evalExprWithArgs(tbl, colIndices, nulls, prog, nil, nil, nil, 0, res)
 }
 
+// applyMemoryColRanges attaches quantized non-null int64 bounds from
+// memoryColumns to prog when prog contains range-narrowing ops (OpMul /
+// OpDivConst / OpModConst). Zero allocations when buf lives in
+// MemoryFastExecutor.
+func applyMemoryColRanges(prog *exprjit.Program, d *memoryColumns, first int64, count int, colMap []int, buf *[exprjit.MaxCols]exprjit.ColRange) {
+	if prog == nil || d == nil || buf == nil || count <= 0 || !progHasRangeNarrowingOp(prog) {
+		if prog != nil {
+			prog.ColRanges = nil
+			prog.ColRangeMask = 0
+		}
+		return
+	}
+	var mask uint32
+	for i := range prog.NumCols {
+		if i >= len(colMap) || i >= exprjit.MaxCols {
+			break
+		}
+		if lo, hi, ok := d.intColBounds(colMap[i], first, count); ok {
+			if r, okR := quantizeDurableColRange(lo, hi); okR {
+				buf[i] = r
+				mask |= uint32(1) << uint(i)
+			}
+		}
+	}
+	prog.ColRangeMask = mask
+	if mask == 0 {
+		prog.ColRanges = nil
+	} else {
+		prog.ColRanges = buf[:prog.NumCols]
+	}
+}
+
 func (e *MemoryFastExecutor) evalExprWithArgs(
 	tbl *tempTable,
 	colIndices []int,
@@ -336,6 +369,7 @@ func (e *MemoryFastExecutor) evalExprWithArgs(
 		return exprjit.ErrInvalidIR
 	}
 	m := &tbl.rows
+	applyMemoryColRanges(prog, m.columns, m.first, m.count, colIndices, &e.wireColRanges)
 	if ok, err := e.tryEvalExprCompressedPages(m, colIndices, nulls, prog, params, bitsets, bitsetBits, nBitsets, res); ok {
 		return err
 	}

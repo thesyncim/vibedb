@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -36,6 +37,11 @@ const (
 	dBoundNullIfI64
 	dBoundMinMaxI64
 	dBoundMinMaxF64
+	dBoundAbsI64
+	dBoundAbsF64
+	dBoundSqrtF64
+	dBoundModI64
+	dBoundBitwiseI64
 )
 
 type durableBoundNode struct {
@@ -67,6 +73,7 @@ type durableProjPlan struct {
 	outColIdx    int
 	isFloat      bool
 	hasNullSynth bool
+	maxPrec      bool
 	prog         durableExprProg
 	cols         []int // exprCol -> index in cc.cols
 	floatCols    []int // indices in cc.cols needing NaN/Inf check
@@ -146,6 +153,7 @@ type durableMultiAggPlan struct {
 	aggBounds  []int // bound index per agg (-1 for COUNT(*))
 	aggSpecs   []durableMultiAggCol
 	usesFilter bool
+	maxPrec    bool
 }
 
 type durableWhereBuilder struct {
@@ -1596,6 +1604,118 @@ func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool)
 		return b.lowerScalarBinary(se, hintFloat)
 	case sqlast.ScalarCase:
 		return b.lowerScalarCase(se, hintFloat)
+	case sqlast.ScalarFunc:
+		if se.Value.Kind != sqlast.OperandString {
+			return durableExprVal{}, false
+		}
+		name := se.Value.Text
+		switch {
+		case strings.EqualFold(name, "abs"):
+			if len(se.Whens) != 1 || se.Whens[0].Result == nil {
+				return durableExprVal{}, false
+			}
+			argFloat := scalarIsFloatHint(se.Whens[0].Result, b.cSchema)
+			sub, ok := b.lowerScalar(se.Whens[0].Result, argFloat)
+			if !ok {
+				return durableExprVal{}, false
+			}
+			b.hasArith = true
+			if sub.isFloat {
+				if sub.isConst {
+					f := math.Abs(sub.constF)
+					ni, ok := b.push(exprjit.F64Const(f))
+					if !ok {
+						return durableExprVal{}, false
+					}
+					bi, ok := b.pushBound(durableBoundNode{kind: dBoundConstF64, constF: f})
+					return durableExprVal{node: ni, bound: bi, isFloat: true, isConst: true, constF: f}, ok
+				}
+				ni, ok := b.push(exprjit.Unary(exprjit.OpF64Abs, sub.node))
+				if !ok {
+					return durableExprVal{}, false
+				}
+				bi, ok := b.pushBound(durableBoundNode{kind: dBoundAbsF64, a: sub.bound})
+				return durableExprVal{node: ni, bound: bi, isFloat: true}, ok
+			}
+			if sub.isConst {
+				if sub.constI == math.MinInt64 {
+					return durableExprVal{}, false
+				}
+				v := sub.constI
+				if v < 0 {
+					v = -v
+				}
+				ni, ok := b.push(exprjit.ConstI64(v))
+				if !ok {
+					return durableExprVal{}, false
+				}
+				bi, ok := b.pushBound(durableBoundNode{kind: dBoundConstI64, constI: v})
+				return durableExprVal{node: ni, bound: bi, isConst: true, constI: v}, ok
+			}
+			ni, ok := b.push(exprjit.Unary(exprjit.OpAbs, sub.node))
+			if !ok {
+				return durableExprVal{}, false
+			}
+			bi, ok := b.pushBound(durableBoundNode{kind: dBoundAbsI64, a: sub.bound})
+			return durableExprVal{node: ni, bound: bi}, ok
+		case strings.EqualFold(name, "sqrt"):
+			if len(se.Whens) != 1 || se.Whens[0].Result == nil {
+				return durableExprVal{}, false
+			}
+			argFloat := scalarIsFloatHint(se.Whens[0].Result, b.cSchema)
+			sub, ok := b.lowerScalar(se.Whens[0].Result, argFloat)
+			if !ok {
+				return durableExprVal{}, false
+			}
+			b.hasArith = true
+			if !sub.isFloat {
+				if !sub.isConst {
+					b.maxI64Prec = true
+				}
+				if sub, ok = b.promoteToFloat(sub); !ok {
+					return durableExprVal{}, false
+				}
+			}
+			if sub.isConst {
+				if sub.constF < 0 || math.IsNaN(sub.constF) || math.IsInf(sub.constF, 0) {
+					return durableExprVal{}, false
+				}
+				f := math.Sqrt(sub.constF)
+				ni, ok := b.push(exprjit.F64Const(f))
+				if !ok {
+					return durableExprVal{}, false
+				}
+				bi, ok := b.pushBound(durableBoundNode{kind: dBoundConstF64, constF: f})
+				return durableExprVal{node: ni, bound: bi, isFloat: true, isConst: true, constF: f}, ok
+			}
+			ni, ok := b.push(exprjit.Unary(exprjit.OpF64Sqrt, sub.node))
+			if !ok {
+				return durableExprVal{}, false
+			}
+			bi, ok := b.pushBound(durableBoundNode{kind: dBoundSqrtF64, a: sub.bound})
+			return durableExprVal{node: ni, bound: bi, isFloat: true}, ok
+		case strings.EqualFold(name, "mod"):
+			if len(se.Whens) != 2 || se.Whens[0].Result == nil || se.Whens[1].Result == nil {
+				return durableExprVal{}, false
+			}
+			if scalarIsFloatHint(se.Whens[0].Result, b.cSchema) || scalarIsFloatHint(se.Whens[1].Result, b.cSchema) {
+				return durableExprVal{}, false
+			}
+			lhs, ok1 := b.lowerScalar(se.Whens[0].Result, false)
+			rhs, ok2 := b.lowerScalar(se.Whens[1].Result, false)
+			if !ok1 || !ok2 || lhs.isFloat || rhs.isFloat || !rhs.isConst || rhs.constI == 0 {
+				return durableExprVal{}, false
+			}
+			b.hasArith = true
+			ni, ok := b.push(exprjit.Node{Op: exprjit.OpModConst, A: lhs.node, B: -1, C: -1, Imm: rhs.constI})
+			if !ok {
+				return durableExprVal{}, false
+			}
+			bi, ok := b.pushBound(durableBoundNode{kind: dBoundModI64, a: lhs.bound, constI: rhs.constI})
+			return durableExprVal{node: ni, bound: bi}, ok
+		default:
+			return durableExprVal{}, false
+		}
 	default:
 		return durableExprVal{}, false
 	}
@@ -1629,6 +1749,16 @@ func scalarIsFloatHint(se *sqlast.ScalarExpr, cSchema *query.ColumnarSchema) boo
 			if scalarIsFloatHint(se.Whens[i].Result, cSchema) {
 				return true
 			}
+		}
+	case sqlast.ScalarFunc:
+		if se.Value.Kind != sqlast.OperandString {
+			return false
+		}
+		if strings.EqualFold(se.Value.Text, "sqrt") {
+			return true
+		}
+		if strings.EqualFold(se.Value.Text, "abs") && len(se.Whens) == 1 {
+			return scalarIsFloatHint(se.Whens[0].Result, cSchema)
 		}
 	}
 	return false
@@ -1690,6 +1820,42 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 	switch se.Op {
 	case sqlast.ScalarCoalesce, sqlast.ScalarLeast, sqlast.ScalarGreatest, sqlast.ScalarNullIf:
 		return b.lowerScalarConditional(se, hintFloat)
+	case sqlast.ScalarModulo, sqlast.ScalarBitAnd, sqlast.ScalarBitOr, sqlast.ScalarBitXor:
+		if scalarIsFloatHint(se.Left, b.cSchema) || scalarIsFloatHint(se.Right, b.cSchema) {
+			return durableExprVal{}, false
+		}
+		lhs, ok1 := b.lowerScalar(se.Left, false)
+		rhs, ok2 := b.lowerScalar(se.Right, false)
+		if !ok1 || !ok2 || lhs.isFloat || rhs.isFloat {
+			return durableExprVal{}, false
+		}
+		b.hasArith = true
+		if se.Op == sqlast.ScalarModulo {
+			if !rhs.isConst || rhs.constI == 0 {
+				return durableExprVal{}, false
+			}
+			ni, ok := b.push(exprjit.Node{Op: exprjit.OpModConst, A: lhs.node, B: -1, C: -1, Imm: rhs.constI})
+			if !ok {
+				return durableExprVal{}, false
+			}
+			bi, ok := b.pushBound(durableBoundNode{kind: dBoundModI64, a: lhs.bound, constI: rhs.constI})
+			return durableExprVal{node: ni, bound: bi}, ok
+		}
+		var op exprjit.Op
+		switch se.Op {
+		case sqlast.ScalarBitAnd:
+			op = exprjit.OpBitAnd
+		case sqlast.ScalarBitOr:
+			op = exprjit.OpBitOr
+		case sqlast.ScalarBitXor:
+			op = exprjit.OpBitXor
+		}
+		ni, ok := b.push(exprjit.Binary(op, lhs.node, rhs.node))
+		if !ok {
+			return durableExprVal{}, false
+		}
+		bi, ok := b.pushBound(durableBoundNode{kind: dBoundBitwiseI64, op: se.Op, a: lhs.bound, b: rhs.bound})
+		return durableExprVal{node: ni, bound: bi}, ok
 	case sqlast.ScalarAdd, sqlast.ScalarSubtract, sqlast.ScalarMultiply, sqlast.ScalarDivide:
 	default:
 		return durableExprVal{}, false
@@ -1756,9 +1922,6 @@ func (b *durableWhereBuilder) lowerScalarCompare(ex *sqlast.Expr) (int32, bool) 
 	}
 	if idx, ok := b.lowerLowerStrCompare(ex); ok {
 		return idx, true
-	}
-	if ex.ScalarLeft.Kind == sqlast.ScalarFunc {
-		return -1, false
 	}
 	op, okOp := exprCompareOp(ex.Op)
 	if !okOp {
@@ -1962,6 +2125,31 @@ func evalBoundUnionF64(a, b, iv *durableBoundInterval) {
 	}
 }
 
+func modIntervalBounds(aLo, aHi, d int64) (int64, int64, bool) {
+	if d == 0 {
+		return 0, 0, false
+	}
+	if d == 1 || d == -1 {
+		return 0, 0, true
+	}
+	if d == math.MinInt64 {
+		return math.MinInt64 + 1, math.MaxInt64, true
+	}
+	ad := d
+	if ad < 0 {
+		ad = -ad
+	}
+	lim := ad - 1
+	switch {
+	case aLo >= 0:
+		return 0, min(aHi, lim), true
+	case aHi <= 0:
+		return max(aLo, -lim), 0, true
+	default:
+		return -lim, lim, true
+	}
+}
+
 func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *exprjit.EvalInput, ivs []durableBoundInterval) bool {
 	for i := range bounds {
 		bn := &bounds[i]
@@ -2029,6 +2217,82 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 				continue
 			}
 			iv.loF, iv.hiF = -a.hiF, -a.loF
+		case dBoundAbsI64:
+			a := &ivs[bn.a]
+			if a.isNull {
+				iv.loI, iv.hiI, iv.isNull = 0, 0, true
+				continue
+			}
+			if a.loI == math.MinInt64 {
+				return false
+			}
+			switch {
+			case a.loI >= 0:
+				iv.loI, iv.hiI = a.loI, a.hiI
+			case a.hiI <= 0:
+				iv.loI, iv.hiI = -a.hiI, -a.loI
+			default:
+				iv.loI, iv.hiI = 0, max(-a.loI, a.hiI)
+			}
+		case dBoundAbsF64:
+			a := &ivs[bn.a]
+			if a.isNull {
+				iv.loF, iv.hiF, iv.isNull = 0, 0, true
+				continue
+			}
+			switch {
+			case a.loF >= 0:
+				iv.loF, iv.hiF = a.loF, a.hiF
+			case a.hiF <= 0:
+				iv.loF, iv.hiF = -a.hiF, -a.loF
+			default:
+				iv.loF, iv.hiF = 0, max(-a.loF, a.hiF)
+			}
+		case dBoundSqrtF64:
+			a := &ivs[bn.a]
+			if a.isNull {
+				iv.loF, iv.hiF, iv.isNull = 0, 0, true
+				continue
+			}
+			if a.loF < 0 {
+				return false
+			}
+			lo, hi := math.Sqrt(a.loF), math.Sqrt(a.hiF)
+			if math.IsNaN(lo) || math.IsNaN(hi) || math.IsInf(lo, 0) || math.IsInf(hi, 0) {
+				return false
+			}
+			iv.loF, iv.hiF = lo, hi
+		case dBoundModI64:
+			a := &ivs[bn.a]
+			if a.isNull {
+				iv.loI, iv.hiI, iv.isNull = 0, 0, true
+				continue
+			}
+			lo, hi, ok := modIntervalBounds(a.loI, a.hiI, bn.constI)
+			if !ok {
+				return false
+			}
+			iv.loI, iv.hiI = lo, hi
+		case dBoundBitwiseI64:
+			a, b := &ivs[bn.a], &ivs[bn.b]
+			if a.isNull || b.isNull {
+				iv.loI, iv.hiI, iv.isNull = 0, 0, true
+				continue
+			}
+			if bn.op == sqlast.ScalarBitAnd {
+				switch {
+				case a.loI >= 0 && b.loI >= 0:
+					iv.loI, iv.hiI = 0, min(a.hiI, b.hiI)
+				case a.loI >= 0:
+					iv.loI, iv.hiI = 0, a.hiI
+				case b.loI >= 0:
+					iv.loI, iv.hiI = 0, b.hiI
+				default:
+					iv.loI, iv.hiI = math.MinInt64, math.MaxInt64
+				}
+			} else {
+				iv.loI, iv.hiI = math.MinInt64, math.MaxInt64
+			}
 		case dBoundBinI64:
 			a, b := &ivs[bn.a], &ivs[bn.b]
 			if a.isNull || b.isNull {
@@ -2307,6 +2571,7 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 			outColIdx:    colIdx,
 			isFloat:      ev.isFloat,
 			hasNullSynth: wb.hasNullSynth,
+			maxPrec:      wb.maxI64Prec,
 			prog:         prog,
 			cols:         wb.exprPhys,  // remapped after final sort
 			floatCols:    wb.floatPhys, // remapped after final sort
@@ -2509,6 +2774,7 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		aggBounds:  aggBounds,
 		aggSpecs:   aggSpecs,
 		usesFilter: sel.Where != nil,
+		maxPrec:    wb.maxI64Prec,
 	}
 	return scanCols, true
 }
@@ -2528,6 +2794,16 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 		}
 		if !floatColsClean(cc, pp.floatCols) {
 			return false
+		}
+		if pp.maxPrec {
+			for _, pos := range pp.cols {
+				col := cc.cols[pos]
+				if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
+					if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
+						return false
+					}
+				}
+			}
 		}
 		in := durableWhereInputPool.Get()
 		ok := bindDurableParams(pp.params, args, in)
@@ -2595,7 +2871,7 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 	if cc.rows > 0 {
 		in := durableWhereInputPool.Get()
 		ok := prepareDurableEvalInput(
-			cc, mp.cols, mp.floatCols, true, false,
+			cc, mp.cols, mp.floatCols, true, mp.maxPrec,
 			mp.params, mp.decs, mp.strCols, mp.strTgts, mp.bounds,
 			&sc.boundBuf, &sc.strTargetBuf, args, in,
 		) && bindDurableInSets(mp.probeSets, mp.bitsets, cc, args, in)

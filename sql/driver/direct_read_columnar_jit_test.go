@@ -3,8 +3,11 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
@@ -246,4 +249,381 @@ func TestDurableExprProgColRangesNarrowingAndMutation(t *testing.T) {
 	if mask := pWhere.statement.directColScan.whereProg.prog.ColRangeMask; (mask & 1) != 0 {
 		t.Fatalf("expected bit 0 cleared in whereProg after widening a to 1<<40, got mask=%#x", mask)
 	}
+}
+
+func TestDurableAndMemoryNewExprJITOopsParityAndErrors(t *testing.T) {
+	ctx := context.Background()
+	binFmt := []int16{1}
+	i8 := []int32{pgDirectOIDInt8}
+	f8 := []int32{pgDirectOIDFloat8}
+
+	assertPGv3BinRowsEqualOrULP := func(t *testing.T, name string, got, want []byte, oids []int32, maxULP uint64) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s len mismatch: got=%d want=%d", name, len(got), len(want))
+		}
+		if maxULP == 0 {
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s parity mismatch: got=%x want=%x", name, got, want)
+			}
+			return
+		}
+		off := 0
+		for off < len(got) {
+			if got[off] != 'D' || want[off] != 'D' {
+				t.Fatalf("%s bad DataRow tag at %d: got=%q want=%q", name, off, got[off], want[off])
+			}
+			gLen := int(binary.BigEndian.Uint32(got[off+1 : off+5]))
+			wLen := int(binary.BigEndian.Uint32(want[off+1 : off+5]))
+			if gLen != wLen {
+				t.Fatalf("%s row len mismatch at %d: got=%d want=%d", name, off, gLen, wLen)
+			}
+			gCols := int(binary.BigEndian.Uint16(got[off+5 : off+7]))
+			wCols := int(binary.BigEndian.Uint16(want[off+5 : off+7]))
+			if gCols != wCols || gCols != len(oids) {
+				t.Fatalf("%s col count mismatch: got=%d want=%d oids=%d", name, gCols, wCols, len(oids))
+			}
+			cOff := off + 7
+			for c := range gCols {
+				gl := int(int32(binary.BigEndian.Uint32(got[cOff : cOff+4])))
+				wl := int(int32(binary.BigEndian.Uint32(want[cOff : cOff+4])))
+				if gl != wl {
+					t.Fatalf("%s col %d len mismatch: got=%d want=%d", name, c, gl, wl)
+				}
+				cOff += 4
+				if gl <= 0 {
+					continue
+				}
+				gb, wb := got[cOff:cOff+gl], want[cOff:cOff+wl]
+				if oids[c] == pgDirectOIDFloat8 && gl == 8 {
+					gu := binary.BigEndian.Uint64(gb)
+					wu := binary.BigEndian.Uint64(wb)
+					var ulp uint64
+					if gu > wu {
+						ulp = gu - wu
+					} else {
+						ulp = wu - gu
+					}
+					if ulp > maxULP {
+						t.Fatalf("%s col %d float8 diff %d ULPs > %d (got=%g want=%g)",
+							name, c, ulp, maxULP, math.Float64frombits(gu), math.Float64frombits(wu))
+					}
+				} else if !bytes.Equal(gb, wb) {
+					t.Fatalf("%s col %d byte mismatch: got=%x want=%x", name, c, gb, wb)
+				}
+				cOff += gl
+			}
+			off += 1 + gLen
+		}
+	}
+
+	checkDurable := func(t *testing.T, sess *Session, name, sql string, oids []int32, fmts []int16, wantHandled bool, checkZeroAlloc bool, maxULP uint64) *Prepared {
+		t.Helper()
+		p, err := sess.Prepare(ctx, sql)
+		if err != nil {
+			t.Fatalf("%s prepare (%s): %v", name, sql, err)
+		}
+		buf := make([]byte, 0, 16384)
+		got, gotRows, handled, err := p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+		if err != nil {
+			_ = p.Close()
+			t.Fatalf("%s direct (%s): %v", name, sql, err)
+		}
+		if handled != wantHandled {
+			_ = p.Close()
+			t.Fatalf("%s handled=%v, want %v (sql=%s)", name, handled, wantHandled, sql)
+		}
+		if !wantHandled {
+			return p
+		}
+		want, wantRows := encodeQueryAnyRef(t, sess, sql, oids, fmts)
+		if gotRows != wantRows {
+			_ = p.Close()
+			t.Fatalf("%s row count mismatch (sql=%s): gotRows=%d wantRows=%d", name, sql, gotRows, wantRows)
+		}
+		assertPGv3BinRowsEqualOrULP(t, name, got, want, oids, maxULP)
+		// Promote on call #2 and verify warm 0 allocs/op.
+		buf = make([]byte, 0, max(16384, len(got)+64))
+		if _, _, h2, err2 := p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err2 != nil || !h2 {
+			_ = p.Close()
+			t.Fatalf("%s call 2: h=%v err=%v", name, h2, err2)
+		}
+		if checkZeroAlloc && !raceDetectorEnabled() {
+			allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+				if werr != nil || !h {
+					t.Fatalf("%s alloc run: h=%v err=%v", name, h, werr)
+				}
+			})
+			if allocs != 0 {
+				_ = p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", name, allocs)
+			}
+		}
+		return p
+	}
+
+	t.Run("durable_columnar", func(t *testing.T) {
+		db, err := Open(filepath.Join(t.TempDir(), "wave_d_durable.vdb"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		sess, err := db.NewSession(ctx)
+		if err != nil {
+			t.Fatalf("session: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if _, err := sess.Exec(ctx, `CREATE TABLE wd_dur (
+			id BIGINT PRIMARY KEY,
+			grp BIGINT,
+			x BIGINT,
+			f DOUBLE PRECISION,
+			pos_x BIGINT,
+			pos_f DOUBLE PRECISION,
+			a BIGINT,
+			b BIGINT
+		) USING columnar`); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO wd_dur (id, grp, x, f, pos_x, pos_f, a, b) VALUES `)
+		const nRows = 128
+		for i := range nRows {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			id := i + 1
+			grp := i % 5
+			x := i - 64
+			f := float64(i-64) * 0.5
+			posX := i
+			posF := float64(i) * 0.25
+			a := i % 40
+			b := (i * 3) % 30
+			if i%17 == 0 {
+				fmt.Fprintf(&sb, "(%d, %d, NULL, NULL, NULL, NULL, %d, %d)", id, grp, a, b)
+			} else {
+				fmt.Fprintf(&sb, "(%d, %d, %d, %.1f, %d, %.2f, %d, %d)", id, grp, x, f, posX, posF, a, b)
+			}
+		}
+		if _, err := sess.Exec(ctx, sb.String()); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		cases := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"where_abs_i64", `SELECT id FROM wd_dur WHERE ABS(x) > 10`, i8},
+			{"where_abs_f64", `SELECT id FROM wd_dur WHERE ABS(f) >= 2.5`, i8},
+			{"where_sqrt_f64", `SELECT id FROM wd_dur WHERE SQRT(pos_f) > 2.0`, i8},
+			{"where_sqrt_i64", `SELECT id FROM wd_dur WHERE SQRT(pos_x) >= 3.0`, i8},
+			{"where_mod_op_pos", `SELECT id FROM wd_dur WHERE (x % 7) = 0`, i8},
+			{"where_mod_op_neg", `SELECT id FROM wd_dur WHERE (x % -3) = -1`, i8},
+			{"where_mod_fn", `SELECT id FROM wd_dur WHERE MOD(x, 7) = 2`, i8},
+			{"where_bitand", `SELECT id FROM wd_dur WHERE (x & 15) = 5`, i8},
+			{"where_bitor", `SELECT id FROM wd_dur WHERE (x | 8) > 12`, i8},
+			{"where_bitxor", `SELECT id FROM wd_dur WHERE (x # 3) = 7`, i8},
+			{"where_mixed_bitand_f64", `SELECT id FROM wd_dur WHERE (x & 15) > 3.5`, i8},
+			{"where_mixed_abs_f64", `SELECT id FROM wd_dur WHERE ABS(x) > 3.5`, i8},
+			{"proj_all", `SELECT id, ABS(x), ABS(f), SQRT(pos_f), SQRT(pos_x), x % 7, MOD(x, 5), x & 15, x | 8, x # 3 FROM wd_dur`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+			{"multi_agg", `SELECT SUM(ABS(x)), SUM(x & 255), SUM(x % 7), SUM(SQRT(pos_f)), MAX(ABS(f)) FROM wd_dur`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8}},
+		}
+		for _, tc := range cases {
+			var maxULP uint64
+			if tc.name == "multi_agg" {
+				// IEEE-754 SUM(SQRT(pos_f)) reassociation between SIMD and scalar reference sums.
+				maxULP = 4
+			}
+			p := checkDurable(t, sess, tc.name, tc.sql, tc.oids, binFmt, true, true, maxULP)
+			_ = p.Close()
+		}
+
+		// GroupBy with OpMul + OpModConst verifies ColRanges propagation.
+		pGrp := checkDurable(t, sess, "groupby_colranges", `SELECT grp, SUM(a * b), SUM(a % 7) FROM wd_dur GROUP BY grp`,
+			[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, binFmt, true, true, 0)
+		gp := pGrp.statement.directColScan.groupBy
+		if gp == nil || (gp.denseProg.prog.ColRangeMask == 0 && gp.hashProg.prog.ColRangeMask == 0) {
+			_ = pGrp.Close()
+			t.Fatal("expected non-zero ColRangeMask on durable GroupBy SUM(a * b), SUM(a % 7)")
+		}
+		_ = pGrp.Close()
+
+		// TopK with OpMul filter verifies ColRanges propagation.
+		pTopK := checkDurable(t, sess, "topk_colranges", `SELECT id, a FROM wd_dur WHERE (a * b) > 50 ORDER BY id DESC LIMIT 10`,
+			[]int32{pgDirectOIDInt8, pgDirectOIDInt8}, binFmt, true, true, 0)
+		tp := pTopK.statement.directColScan.topK
+		if tp == nil || tp.prog.ColRangeMask == 0 {
+			_ = pTopK.Close()
+			t.Fatal("expected non-zero ColRangeMask on durable TopK WHERE (a * b) > 50")
+		}
+		_ = pTopK.Close()
+
+		// Div/mod by zero must fall back cleanly to reference SQL error 22012.
+		for _, errSQL := range []string{`SELECT x % 0 FROM wd_dur`, `SELECT MOD(x, 0) FROM wd_dur`} {
+			pErr := checkDurable(t, sess, "mod_zero", errSQL, i8, binFmt, false, false, 0)
+			_ = pErr.Close()
+			_, qErr := sess.Query(ctx, errSQL)
+			if qErr == nil || !strings.Contains(strings.ToLower(qErr.Error()), "division by zero") {
+				t.Fatalf("expected division by zero for %s, got %v", errSQL, qErr)
+			}
+		}
+
+		// Negative SQRT must fall back cleanly and return SQL error 2201E.
+		if _, err := sess.Exec(ctx, `INSERT INTO wd_dur (id, grp, x, f, pos_x, pos_f, a, b) VALUES (200, 0, 1, 1.0, 1, -1.0, 1, 1)`); err != nil {
+			t.Fatalf("insert neg sqrt: %v", err)
+		}
+		for _, errSQL := range []string{`SELECT SQRT(pos_f) FROM wd_dur`, `SELECT id FROM wd_dur WHERE SQRT(pos_f) > 0`} {
+			oids := f8
+			if strings.HasPrefix(errSQL, "SELECT id") {
+				oids = i8
+			}
+			pErr := checkDurable(t, sess, "neg_sqrt", errSQL, oids, binFmt, false, false, 0)
+			_ = pErr.Close()
+			_, qErr := sess.Query(ctx, errSQL)
+			if qErr == nil {
+				t.Fatalf("expected error for %s, got nil", errSQL)
+			}
+		}
+
+		// ABS(MinInt64) must fall back cleanly (never silently wrap to MinInt64).
+		if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO wd_dur (id, grp, x, f, pos_x, pos_f, a, b) VALUES (201, 0, %d, 1.0, 1, 1.0, 1, 1)`, math.MinInt64)); err != nil {
+			t.Fatalf("insert minint64: %v", err)
+		}
+		for _, errSQL := range []string{`SELECT ABS(x) FROM wd_dur`, `SELECT id FROM wd_dur WHERE ABS(x) > 0`} {
+			pErr := checkDurable(t, sess, "abs_minint64", errSQL, i8, binFmt, false, false, 0)
+			_ = pErr.Close()
+		}
+	})
+
+	t.Run("memory_direct", func(t *testing.T) {
+		s := NewMemorySession()
+		defer func() { _ = s.Close() }()
+		columnExec(t, s, `CREATE TABLE wd_mem (
+			id BIGINT PRIMARY KEY,
+			x BIGINT NOT NULL,
+			pos_x BIGINT NOT NULL,
+			a BIGINT NOT NULL,
+			b BIGINT NOT NULL
+		)`)
+		const nRows = 128
+		ids := make([]int64, nRows)
+		xs := make([]int64, nRows)
+		posXs := make([]int64, nRows)
+		as := make([]int64, nRows)
+		bs := make([]int64, nRows)
+		for i := range nRows {
+			ids[i] = int64(i + 1)
+			xs[i] = int64(i - 64)
+			posXs[i] = int64(i)
+			as[i] = int64(i % 40)
+			bs[i] = int64((i * 3) % 30)
+		}
+		bw, ok, err := s.BeginMemoryCopyBulk(ctx, "wd_mem", []string{"id", "x", "pos_x", "a", "b"})
+		if err != nil || !ok {
+			t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+		}
+		if err := bw.WriteBatch([]CopyColumnBatch{
+			makeCopyIntBatch(ids), makeCopyIntBatch(xs), makeCopyIntBatch(posXs), makeCopyIntBatch(as), makeCopyIntBatch(bs),
+		}, nRows); err != nil {
+			bw.Close()
+			t.Fatalf("WriteBatch: %v", err)
+		}
+		bw.Close()
+
+		memCases := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"mem_where_abs", `SELECT id FROM wd_mem WHERE ABS(x) > 10`, i8},
+			{"mem_where_sqrt_id", `SELECT id FROM wd_mem WHERE SQRT(id) >= 3.0`, i8},
+			{"mem_where_sqrt_abs", `SELECT id FROM wd_mem WHERE SQRT(ABS(x)) >= 3.0`, i8},
+			{"mem_where_mod_pos", `SELECT id FROM wd_mem WHERE (x % 7) = 0`, i8},
+			{"mem_where_mod_neg", `SELECT id FROM wd_mem WHERE (x % -3) = -1`, i8},
+			{"mem_where_mod_fn", `SELECT id FROM wd_mem WHERE MOD(x, 7) = 2`, i8},
+			{"mem_where_bitand", `SELECT id FROM wd_mem WHERE (x & 15) = 5`, i8},
+			{"mem_where_bitor", `SELECT id FROM wd_mem WHERE (x | 8) > 12`, i8},
+			{"mem_where_bitxor", `SELECT id FROM wd_mem WHERE (x # 3) = 7`, i8},
+			{"mem_where_colranges_mul", `SELECT id FROM wd_mem WHERE (a * b) > 100`, i8},
+			{"mem_where_colranges_mod", `SELECT id FROM wd_mem WHERE (a % 7) = 0`, i8},
+			{"mem_proj_all", `SELECT id, ABS(x), SQRT(id), SQRT(ABS(x)), x % 7, MOD(x, 5), x & 15, x | 8, x # 3 FROM wd_mem`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDFloat8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+			{"mem_multi_agg", `SELECT SUM(x & 255), SUM(ABS(x)), SUM(SQRT(id)), SUM(a * b) FROM wd_mem`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDInt8}},
+		}
+		for _, tc := range memCases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := s.Prepare(ctx, tc.sql)
+				if err != nil {
+					t.Fatalf("prepare (%s): %v", tc.sql, err)
+				}
+				defer func() { _ = p.Close() }()
+				buf := make([]byte, 0, 16384)
+				got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+				if err != nil || !handled {
+					t.Fatalf("WriteMemoryDirectPGv3 (%s): handled=%v err=%v", tc.sql, handled, err)
+				}
+				want, wantRows := encodeQueryAnyRef(t, s, tc.sql, tc.oids, binFmt)
+				if gotRows != wantRows {
+					t.Fatalf("row count mismatch (%s): gotRows=%d wantRows=%d", tc.sql, gotRows, wantRows)
+				}
+				var maxULP uint64
+				if tc.name == "mem_multi_agg" {
+					// IEEE-754 SUM(SQRT(id)) reassociation between SIMD and scalar reference sums.
+					maxULP = 4
+				}
+				assertPGv3BinRowsEqualOrULP(t, tc.name, got, want, tc.oids, maxULP)
+				if tc.name == "mem_where_colranges_mul" || tc.name == "mem_multi_agg" || tc.name == "mem_where_colranges_mod" {
+					exec := s.conn.memory.fastExec()
+					if exec == nil || exec.wireProg.ColRangeMask == 0 {
+						t.Fatalf("%s expected non-zero wireProg.ColRangeMask", tc.name)
+					}
+				}
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("warm alloc: h=%v err=%v", h, werr)
+					}
+				})
+			})
+		}
+
+		// Memory error-fallback cases (negative/unproven SQRT, div/mod by zero).
+		memErrCases := []struct {
+			sql     string
+			oids    []int32
+			wantErr bool
+		}{
+			{`SELECT SQRT(x) FROM wd_mem`, f8, true},
+			{`SELECT SQRT(pos_x) FROM wd_mem`, f8, false}, // memoryColumns lacks data min/max -> safe fallback
+			{`SELECT x % 0 FROM wd_mem`, i8, true},
+			{`SELECT MOD(x, 0) FROM wd_mem`, i8, true},
+		}
+		for _, tc := range memErrCases {
+			p, err := s.Prepare(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("prepare err case (%s): %v", tc.sql, err)
+			}
+			_, _, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, tc.oids, binFmt, nil, nil)
+			_ = p.Close()
+			if err != nil || handled {
+				t.Fatalf("expected clean fallback for %s, got handled=%v err=%v", tc.sql, handled, err)
+			}
+			if tc.wantErr {
+				if _, qErr := s.Query(ctx, tc.sql); qErr == nil {
+					t.Fatalf("expected reference SQL error for %s, got nil", tc.sql)
+				}
+			}
+		}
+	})
 }

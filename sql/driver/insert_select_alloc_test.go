@@ -73,17 +73,19 @@ func TestPreparedInsertSelectDoNothingWarmAllocations(t *testing.T) {
 	ctx := context.Background()
 	var result Result
 	var runErr error
-	allocs := testing.AllocsPerRun(200, func() {
-		result, runErr = prepared.Exec(ctx, nil)
-	})
-	if runErr != nil || result.RowsAffected != 0 {
-		t.Fatalf("result=%+v err=%v", result, runErr)
-	}
-	if allocs != 0 {
-		t.Fatalf(
-			"warmed direct-session INSERT SELECT DO NOTHING allocated %.2f times, want zero",
-			allocs,
-		)
+	if !raceDetectorEnabled() {
+		allocs := testing.AllocsPerRun(200, func() {
+			result, runErr = prepared.Exec(ctx, nil)
+		})
+		if runErr != nil || result.RowsAffected != 0 {
+			t.Fatalf("result=%+v err=%v", result, runErr)
+		}
+		if allocs != 0 {
+			t.Fatalf(
+				"warmed direct-session INSERT SELECT DO NOTHING allocated %.2f times, want zero",
+				allocs,
+			)
+		}
 	}
 }
 
@@ -163,17 +165,19 @@ func TestPreparedInsertSelectValuesDoNothingWarmAllocations(t *testing.T) {
 	ctx := context.Background()
 	var result Result
 	var runErr error
-	allocs := testing.AllocsPerRun(200, func() {
-		result, runErr = prepared.Exec(ctx, args)
-	})
-	if runErr != nil || result.RowsAffected != 0 {
-		t.Fatalf("result=%+v err=%v", result, runErr)
-	}
-	if allocs != 0 {
-		t.Fatalf(
-			"warmed direct-session INSERT VALUES source allocated %.2f times, want zero",
-			allocs,
-		)
+	if !raceDetectorEnabled() {
+		allocs := testing.AllocsPerRun(200, func() {
+			result, runErr = prepared.Exec(ctx, args)
+		})
+		if runErr != nil || result.RowsAffected != 0 {
+			t.Fatalf("result=%+v err=%v", result, runErr)
+		}
+		if allocs != 0 {
+			t.Fatalf(
+				"warmed direct-session INSERT VALUES source allocated %.2f times, want zero",
+				allocs,
+			)
+		}
 	}
 }
 
@@ -221,14 +225,16 @@ func TestPreparedInsertSelectNestedValuesDoNothingWarmAllocations(t *testing.T) 
 	}
 	var result Result
 	var runErr error
-	allocs := testing.AllocsPerRun(200, func() {
-		result, runErr = prepared.Exec(context.Background(), args)
-	})
-	if runErr != nil || result.RowsAffected != 0 {
-		t.Fatalf("result=%+v err=%v", result, runErr)
-	}
-	if allocs != 0 {
-		t.Fatalf("warmed nested VALUES INSERT allocated %.2f times, want zero", allocs)
+	if !raceDetectorEnabled() {
+		allocs := testing.AllocsPerRun(200, func() {
+			result, runErr = prepared.Exec(context.Background(), args)
+		})
+		if runErr != nil || result.RowsAffected != 0 {
+			t.Fatalf("result=%+v err=%v", result, runErr)
+		}
+		if allocs != 0 {
+			t.Fatalf("warmed nested VALUES INSERT allocated %.2f times, want zero", allocs)
+		}
 	}
 }
 
@@ -261,17 +267,19 @@ func TestInsertSelectDocumentLineageAbsentValuesExecutionAllocatesZero(t *testin
 		}
 	}
 	var runErr error
-	allocs := testing.AllocsPerRun(200, func() {
-		runErr = prepared.QueryInto(context.Background(), args, &cursor)
-		if runErr == nil {
-			runErr = cursor.Close()
+	if !raceDetectorEnabled() {
+		allocs := testing.AllocsPerRun(200, func() {
+			runErr = prepared.QueryInto(context.Background(), args, &cursor)
+			if runErr == nil {
+				runErr = cursor.Close()
+			}
+		})
+		if runErr != nil {
+			t.Fatal(runErr)
 		}
-	})
-	if runErr != nil {
-		t.Fatal(runErr)
-	}
-	if allocs != 0 {
-		t.Fatalf("standalone VALUES absent path allocated %.2f times, want zero", allocs)
+		if allocs != 0 {
+			t.Fatalf("standalone VALUES absent path allocated %.2f times, want zero", allocs)
+		}
 	}
 }
 

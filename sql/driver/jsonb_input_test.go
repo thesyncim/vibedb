@@ -130,12 +130,14 @@ func TestJSONBInputZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := []byte(`{"b":{"service":"checkout","status":200,"tags":["a","b"],"took":1.25},"id":1}`)
-	if n := testing.AllocsPerRun(200, func() {
-		if _, err := c.CoerceJSONColumns(doc, 1<<20); err != nil {
-			t.Fatal(err)
+	if !raceDetectorEnabled() {
+		if n := testing.AllocsPerRun(200, func() {
+			if _, err := c.CoerceJSONColumns(doc, 1<<20); err != nil {
+				t.Fatal(err)
+			}
+		}); n != 0 {
+			t.Fatalf("%v allocations for a normal value", n)
 		}
-	}); n != 0 {
-		t.Fatalf("%v allocations for a normal value", n)
 	}
 }
 

@@ -90,7 +90,9 @@ var smtCoverageManifest = map[string]string{
 	"exprjit.OpSub":        "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
 	"exprjit.OpMul":        "vibeexpr_bridge/interval_bounds_mul.smt2",
 	"exprjit.OpDivConst":   "vibeexpr:optimizer/magic_div.smt2",
+	"exprjit.OpModConst":   "vibeexpr:optimizer/magic_div.smt2",
 	"exprjit.OpNeg":        "vibeexpr_bridge/interval_bounds_i64.smt2",
+	"exprjit.OpAbs":        "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpBitAnd":     "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpBitOr":      "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpBitXor":     "vibeexpr_bridge/interval_bounds_i64.smt2",
@@ -105,6 +107,8 @@ var smtCoverageManifest = map[string]string{
 	"exprjit.OpF64Mul":     "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpF64Div":     "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpF64Neg":     "vibeexpr_bridge/interval_bounds_real.smt2",
+	"exprjit.OpF64Abs":     "vibeexpr_bridge/interval_bounds_real.smt2",
+	"exprjit.OpF64Sqrt":    "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpF64Min2":    "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpF64Max2":    "vibeexpr_bridge/interval_bounds_real.smt2",
 	"exprjit.OpI64ToF64":   "vibeexpr_bridge/interval_bounds_real.smt2",
@@ -181,7 +185,12 @@ var smtCoverageManifest = map[string]string{
 	"exprjit.SinkTopKI64":            "vibeexpr_bridge/agg_sink_group_topk.smt2",
 	"exprjit.SinkTopKF64":            "vibeexpr_bridge/agg_sink_group_topk.smt2",
 
-	// Interval bound DAG nodes (ALL 18)
+	// Interval bound DAG nodes
+	"dBoundAbsI64":      "vibeexpr_bridge/interval_bounds_i64.smt2",
+	"dBoundAbsF64":      "vibeexpr_bridge/interval_bounds_real.smt2",
+	"dBoundSqrtF64":     "vibeexpr_bridge/interval_bounds_real.smt2",
+	"dBoundModI64":      "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
+	"dBoundBitwiseI64":  "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"dBoundBinI64":      "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
 	"dBoundBinF64":      "vibeexpr_bridge/interval_bounds_real.smt2",
 	"dBoundCoalesceI64": "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
@@ -229,7 +238,10 @@ func TestVibeexprOperationSMTCoverageMatrix(t *testing.T) {
 					continue
 				}
 				// Ignore non-IR dBound* symbols unrelated to interval bound nodes.
-				if strings.HasPrefix(m, "dBound") && !strings.HasPrefix(m, "dBoundBin") &&
+				if strings.HasPrefix(m, "dBound") &&
+					!strings.HasPrefix(m, "dBoundAbs") && !strings.HasPrefix(m, "dBoundSqrt") &&
+					!strings.HasPrefix(m, "dBoundMod") && !strings.HasPrefix(m, "dBoundBitwise") &&
+					!strings.HasPrefix(m, "dBoundBin") &&
 					!strings.HasPrefix(m, "dBoundCoalesce") && !strings.HasPrefix(m, "dBoundCol") &&
 					!strings.HasPrefix(m, "dBoundConst") && !strings.HasPrefix(m, "dBoundI64ToF64") &&
 					!strings.HasPrefix(m, "dBoundMinMax") && !strings.HasPrefix(m, "dBoundNeg") &&

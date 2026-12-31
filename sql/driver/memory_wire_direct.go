@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	exprjit "github.com/thesyncim/vibeexpr"
@@ -138,6 +139,17 @@ func isPureMemoryScalarProj(se *sqlast.ScalarExpr) bool {
 		return isPureMemoryScalarProj(se.Left)
 	case sqlast.ScalarBinary:
 		return isPureMemoryScalarProj(se.Left) && isPureMemoryScalarProj(se.Right)
+	case sqlast.ScalarFunc:
+		if se.Value.Kind != sqlast.OperandString {
+			return false
+		}
+		if strings.EqualFold(se.Value.Text, "abs") || strings.EqualFold(se.Value.Text, "sqrt") {
+			return len(se.Whens) == 1 && isPureMemoryScalarProj(se.Whens[0].Result)
+		}
+		if strings.EqualFold(se.Value.Text, "mod") {
+			return len(se.Whens) == 2 && isPureMemoryScalarProj(se.Whens[0].Result) && isPureMemoryScalarProj(se.Whens[1].Result)
+		}
+		return false
 	default:
 		return false
 	}

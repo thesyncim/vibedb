@@ -132,14 +132,16 @@ func TestFlatInsertDirectPlanWithStoreSchema(t *testing.T) {
 	enc = NewFlatInsertEncoder(&layout, stmt.Insert, c)
 	plan.Reset()
 	buf = make([]byte, 0, 128)
-	if allocs := testing.AllocsPerRun(200, func() {
-		plan.Reset()
-		var err error
-		if buf, _, err = rows.PrepareFlatInto(buf[:0], &enc, &plan, &stmt.Insert.Rows[0], nil, true); err != nil {
-			t.Fatal(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(200, func() {
+			plan.Reset()
+			var err error
+			if buf, _, err = rows.PrepareFlatInto(buf[:0], &enc, &plan, &stmt.Insert.Rows[0], nil, true); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("allocs = %v, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("allocs = %v, want 0", allocs)
 	}
 }
 
@@ -208,13 +210,15 @@ func TestParseFastCanonicalTimestampParityAndZeroAllocs(t *testing.T) {
 	}
 
 	raw := []byte("2026-01-15 12:34:56.123456+02:00")
-	if allocs := testing.AllocsPerRun(200, func() {
-		out, ok := parseFastCanonicalTimestamp(dst[:0], raw, true)
-		if !ok || len(out) != 27 {
-			t.Fatalf("unexpected result: ok=%v out=%q", ok, out)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(200, func() {
+			out, ok := parseFastCanonicalTimestamp(dst[:0], raw, true)
+			if !ok || len(out) != 27 {
+				t.Fatalf("unexpected result: ok=%v out=%q", ok, out)
+			}
+		}); allocs != 0 {
+			t.Fatalf("parseFastCanonicalTimestamp allocs=%v, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("parseFastCanonicalTimestamp allocs=%v, want 0", allocs)
 	}
 }
 
@@ -227,14 +231,16 @@ func TestCoerceTypedColumnsAtIntoZeroAllocs(t *testing.T) {
 	if err != nil || string(out) != want {
 		t.Fatalf("coerceTypedColumnsAtInto = %q, %v; want %q", out, err, want)
 	}
-	if allocs := testing.AllocsPerRun(200, func() {
-		var err error
-		out, err = coerceTypedColumnsAtInto(dst[:0], doc, c.meta, 1<<16, time.Time{})
-		if err != nil || len(out) != len(want) {
-			t.Fatalf("err=%v out=%q", err, out)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(200, func() {
+			var err error
+			out, err = coerceTypedColumnsAtInto(dst[:0], doc, c.meta, 1<<16, time.Time{})
+			if err != nil || len(out) != len(want) {
+				t.Fatalf("err=%v out=%q", err, out)
+			}
+		}); allocs != 0 {
+			t.Fatalf("coerceTypedColumnsAtInto warm allocs=%v, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("coerceTypedColumnsAtInto warm allocs=%v, want 0", allocs)
 	}
 }
 
@@ -291,13 +297,15 @@ func TestFlatInsertDirectPlanTimestampAndPointers(t *testing.T) {
 	}
 
 	// Verify warm zero-alloc direct path.
-	if allocs := testing.AllocsPerRun(200, func() {
-		var err error
-		if buf1, _, err = rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], args, true); err != nil {
-			t.Fatal(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(200, func() {
+			var err error
+			if buf1, _, err = rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], args, true); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("PrepareFlatInto timestamp+ptr warm allocs=%v, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("PrepareFlatInto timestamp+ptr warm allocs=%v, want 0", allocs)
 	}
 }
 
@@ -396,13 +404,15 @@ func TestFlatInsertDirectPlanUUIDAndJSONB(t *testing.T) {
 
 	// Verify warm zero-alloc direct path for canonical UUID + JSONB string/[]byte.
 	canonArgs := []any{"286e7e01-f960-413c-a170-4bd635df00f2", []byte(`{"a":1,"b":"ok"}`), `["x","y"]`}
-	if allocs := testing.AllocsPerRun(200, func() {
-		var err error
-		if buf1, _, err = rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], canonArgs, true); err != nil {
-			t.Fatal(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(200, func() {
+			var err error
+			if buf1, _, err = rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], canonArgs, true); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("PrepareFlatInto UUID+JSONB warm allocs=%v, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("PrepareFlatInto UUID+JSONB warm allocs=%v, want 0", allocs)
 	}
 
 	// Verify "null" string literal on JSON column falls back and matches full path.

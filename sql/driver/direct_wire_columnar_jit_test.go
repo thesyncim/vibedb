@@ -172,15 +172,17 @@ func TestDurablePKRangeWireBinaryParityAndZeroAlloc(t *testing.T) {
 			if _, _, handled, err := p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil); err != nil || !handled {
 				t.Fatalf("warm call failed: handled=%v err=%v", handled, err)
 			}
-			if allocs := testing.AllocsPerRun(100, func() {
-				var h bool
-				var werr error
-				buf, _, h, werr = p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil)
-				if werr != nil || !h {
-					t.Fatalf("alloc test call failed: handled=%v err=%v", h, werr)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(100, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil)
+					if werr != nil || !h {
+						t.Fatalf("alloc test call failed: handled=%v err=%v", h, werr)
+					}
+				}); allocs != 0 {
+					t.Fatalf("warm binary WriteDirectPGv3Int64 allocs = %.2f, want 0", allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("warm binary WriteDirectPGv3Int64 allocs = %.2f, want 0", allocs)
 			}
 
 			// Generation invalidation after UPDATE / INSERT / DELETE.
@@ -1425,29 +1427,33 @@ func TestDurableColumnarStrViewArithWhereParityAndZeroAlloc(t *testing.T) {
 			buf := make([]byte, 0, 16384)
 			pLit := runWave9BParityCase(t, sess, `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'paid' AND price * qty > 300`, aggOIDs, binFmt, nil, true)
 			defer pLit.Close()
-			if allocs := testing.AllocsPerRun(50, func() {
-				var h bool
-				var err error
-				buf, _, h, err = pLit.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, nil, nil)
-				if err != nil || !h {
-					t.Fatalf("lit alloc: h=%v err=%v", h, err)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var err error
+					buf, _, h, err = pLit.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, nil, nil)
+					if err != nil || !h {
+						t.Fatalf("lit alloc: h=%v err=%v", h, err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("StrView16+Arith agg allocs = %.2f, want 0", allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("StrView16+Arith agg allocs = %.2f, want 0", allocs)
 			}
 
 			pParam := runWave9BParityCase(t, sess, `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = $1 AND note LIKE $2`, aggOIDs, binFmt, []any{"paid", "alpha%"}, true)
 			defer pParam.Close()
 			paramArgs := []any{"paid", "alpha%"}
-			if allocs := testing.AllocsPerRun(50, func() {
-				var h bool
-				var err error
-				buf, _, h, err = pParam.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, paramArgs, nil)
-				if err != nil || !h {
-					t.Fatalf("param alloc: h=%v err=%v", h, err)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var err error
+					buf, _, h, err = pParam.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, paramArgs, nil)
+					if err != nil || !h {
+						t.Fatalf("param alloc: h=%v err=%v", h, err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("StrView16 param allocs = %.2f, want 0", allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("StrView16 param allocs = %.2f, want 0", allocs)
 			}
 
 			fallbacks := []struct {
@@ -1523,15 +1529,17 @@ func TestDurableColumnarDirectTopKParityAndZeroAlloc(t *testing.T) {
 	pWarm := runWave9BParityCase(t, sess, `SELECT id, region, qty FROM orders9b WHERE status = 'paid' AND qty > 5 ORDER BY id DESC LIMIT 20 OFFSET 3`, i8x3, binFmt, nil, true)
 	defer pWarm.Close()
 	buf := make([]byte, 0, 8192)
-	if allocs := testing.AllocsPerRun(50, func() {
-		var h bool
-		var err error
-		buf, _, h, err = pWarm.WriteDirectPGv3(ctx, buf[:0], i8x3, binFmt, nil, nil)
-		if err != nil || !h {
-			t.Fatalf("topk alloc: h=%v err=%v", h, err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(50, func() {
+			var h bool
+			var err error
+			buf, _, h, err = pWarm.WriteDirectPGv3(ctx, buf[:0], i8x3, binFmt, nil, nil)
+			if err != nil || !h {
+				t.Fatalf("topk alloc: h=%v err=%v", h, err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("durable TopK warm allocs = %.2f, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("durable TopK warm allocs = %.2f, want 0", allocs)
 	}
 
 	dbN, sessN := setupColumnarWave9BOrdersDB(t, 300, true, true)
@@ -1651,16 +1659,18 @@ func TestDurableColumnarDirectGroupByParityAndZeroAlloc(t *testing.T) {
 	}
 	for _, tc := range allocCases {
 		p := runWave9BParityCase(t, sess, tc.sql, tc.oids, binFmt, tc.args, true)
-		if allocs := testing.AllocsPerRun(50, func() {
-			var h bool
-			var err error
-			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil)
-			if err != nil || !h {
-				t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+		if !raceDetectorEnabled() {
+			if allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var err error
+				buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil)
+				if err != nil || !h {
+					t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+				}
+			}); allocs != 0 {
+				p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 			}
-		}); allocs != 0 {
-			p.Close()
-			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 		p.Close()
 	}
@@ -1920,16 +1930,18 @@ func TestDurableColumnarDictGroupByParityAndZeroAlloc(t *testing.T) {
 	}
 	for _, tc := range allocCases {
 		p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, nil, true)
-		if allocs := testing.AllocsPerRun(50, func() {
-			var h bool
-			var err error
-			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
-			if err != nil || !h {
-				t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+		if !raceDetectorEnabled() {
+			if allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var err error
+				buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+				if err != nil || !h {
+					t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+				}
+			}); allocs != 0 {
+				p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 			}
-		}); allocs != 0 {
-			p.Close()
-			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 		p.Close()
 	}
@@ -2389,15 +2401,17 @@ func TestDurableColumnarBoolAndDecimalParityAndZeroAlloc(t *testing.T) {
 				if _, _, h, err := pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil); err != nil || !h {
 					t.Fatalf("bool+dec warm: h=%v err=%v", h, err)
 				}
-				if allocs := testing.AllocsPerRun(50, func() {
-					var h bool
-					var werr error
-					buf, _, h, werr = pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil)
-					if werr != nil || !h {
-						t.Fatalf("bool+dec alloc: h=%v err=%v", h, werr)
+				if !raceDetectorEnabled() {
+					if allocs := testing.AllocsPerRun(50, func() {
+						var h bool
+						var werr error
+						buf, _, h, werr = pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil)
+						if werr != nil || !h {
+							t.Fatalf("bool+dec alloc: h=%v err=%v", h, werr)
+						}
+					}); allocs != 0 {
+						t.Fatalf("bool+dec warm allocs = %.2f, want 0", allocs)
 					}
-				}); allocs != 0 {
-					t.Fatalf("bool+dec warm allocs = %.2f, want 0", allocs)
 				}
 			}
 		})
@@ -2563,16 +2577,18 @@ func TestDurableColumnarStrIsNullAnd3VLParityAndZeroAlloc(t *testing.T) {
 			}
 			for _, ac := range allocCases {
 				p := runWave9BParityCase(t, sess, ac.sql, ac.oids, ac.fmts, nil, true)
-				if allocs := testing.AllocsPerRun(50, func() {
-					var h bool
-					var err error
-					buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], ac.oids, ac.fmts, nil, nil)
-					if err != nil || !h {
-						t.Fatalf("%s alloc: h=%v err=%v", ac.name, h, err)
+				if !raceDetectorEnabled() {
+					if allocs := testing.AllocsPerRun(50, func() {
+						var h bool
+						var err error
+						buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], ac.oids, ac.fmts, nil, nil)
+						if err != nil || !h {
+							t.Fatalf("%s alloc: h=%v err=%v", ac.name, h, err)
+						}
+					}); allocs != 0 {
+						p.Close()
+						t.Fatalf("%s warm allocs = %.2f, want 0", ac.name, allocs)
 					}
-				}); allocs != 0 {
-					p.Close()
-					t.Fatalf("%s warm allocs = %.2f, want 0", ac.name, allocs)
 				}
 				p.Close()
 			}
@@ -2608,6 +2624,9 @@ func TestDurableColumnarStrIsNullAnd3VLParityAndZeroAlloc(t *testing.T) {
 			}
 			// Sweep prior garbage and drain async finalizers before measuring
 			// warm allocs so background cleanup does not cause spurious flakes.
+			if raceDetectorEnabled() {
+				return
+			}
 			var allocs float64
 			for range 3 {
 				runtime.GC()
@@ -2765,6 +2784,9 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 			if err != nil || !h {
 				t.Fatalf("%s alloc: h=%v err=%v", name, h, err)
 			}
+		}
+		if raceDetectorEnabled() {
+			return
 		}
 		var allocs float64
 		for range 3 {
@@ -2995,6 +3017,9 @@ func assertWave13ZeroAllocs(t *testing.T, p *Prepared, oids []int32, fmts []int1
 		if err != nil || !h {
 			t.Fatalf("%s alloc: h=%v err=%v", name, h, err)
 		}
+	}
+	if raceDetectorEnabled() {
+		return
 	}
 	var allocs float64
 	for range 3 {

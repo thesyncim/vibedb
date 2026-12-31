@@ -188,14 +188,16 @@ func TestMemoryDirectPGv3ParityAndZeroAllocs(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if allocs := testing.AllocsPerRun(50, func() {
-					var err error
-					warmBuf, _, _, err = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], tc.oids, tc.formats, tc.args, nil)
-					if err != nil {
-						t.Fatal(err)
+				if !raceDetectorEnabled() {
+					if allocs := testing.AllocsPerRun(50, func() {
+						var err error
+						warmBuf, _, _, err = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], tc.oids, tc.formats, tc.args, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}); allocs != 0 {
+						t.Fatalf("%s warm allocs=%v, want 0", tc.name, allocs)
 					}
-				}); allocs != 0 {
-					t.Fatalf("%s warm allocs=%v, want 0", tc.name, allocs)
 				}
 			}
 		})
@@ -254,14 +256,16 @@ func TestMemoryDirectPGv3ParityAndZeroAllocs(t *testing.T) {
 
 		warmBuf := make([]byte, 0, len(wantRaw)+64)
 		ctx := t.Context()
-		if allocs := testing.AllocsPerRun(50, func() {
-			var err error
-			warmBuf, _, _, err = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], oids, fmts, nil, nil)
-			if err != nil {
-				t.Fatal(err)
+		if !raceDetectorEnabled() {
+			if allocs := testing.AllocsPerRun(50, func() {
+				var err error
+				warmBuf, _, _, err = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], oids, fmts, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("GroupByRadix warm allocs=%v, want 0", allocs)
 			}
-		}); allocs != 0 {
-			t.Fatalf("GroupByRadix warm allocs=%v, want 0", allocs)
 		}
 	})
 
@@ -310,14 +314,16 @@ func TestMemoryDirectPGv3ParityAndZeroAllocs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if allocs := testing.AllocsPerRun(20, func() {
-				var e error
-				warmBuf, _, _, e = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], oids, fmts, nil, nil)
-				if e != nil {
-					t.Fatal(e)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(20, func() {
+					var e error
+					warmBuf, _, _, e = p.WriteMemoryDirectPGv3(ctx, warmBuf[:0], oids, fmts, nil, nil)
+					if e != nil {
+						t.Fatal(e)
+					}
+				}); allocs != 0 {
+					t.Fatalf("%s binary wire warm allocs=%v, want 0", tc.name, allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("%s binary wire warm allocs=%v, want 0", tc.name, allocs)
 			}
 		}
 	})
@@ -575,15 +581,17 @@ func TestMemoryDirectPGv3DelegationAndCopyBulkRollback(t *testing.T) {
 		t.Fatalf("WriteDirectPGv3 mismatch: got=%x want=%x", got, want)
 	}
 	var scratch []byte
-	allocs := testing.AllocsPerRun(20, func() {
-		var werr error
-		scratch, _, handled, werr = p.WriteDirectPGv3(ctx, scratch[:0], oids, nil, nil, nil)
-		if werr != nil || !handled {
-			t.Fatalf("warm WriteDirectPGv3: handled=%v err=%v", handled, werr)
+	if !raceDetectorEnabled() {
+		allocs := testing.AllocsPerRun(20, func() {
+			var werr error
+			scratch, _, handled, werr = p.WriteDirectPGv3(ctx, scratch[:0], oids, nil, nil, nil)
+			if werr != nil || !handled {
+				t.Fatalf("warm WriteDirectPGv3: handled=%v err=%v", handled, werr)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("WriteDirectPGv3 warm allocs/run = %.2f, want 0", allocs)
 		}
-	})
-	if allocs != 0 {
-		t.Fatalf("WriteDirectPGv3 warm allocs/run = %.2f, want 0", allocs)
 	}
 
 	// Seam #2: BeginCopyBulk handles memory sessions (c.tx == nil) with atomic tx rollback.
@@ -785,17 +793,20 @@ func TestMemoryDirectTopKAndFilteredGroupByParityAndZeroAlloc(t *testing.T) {
 			_ = p.Close()
 			t.Fatalf("warmup %s: handled=%v err=%v", tc.name, handled, err)
 		}
-		allocs := testing.AllocsPerRun(10, func() {
-			var ok bool
-			dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
-			if err != nil || !ok {
-				t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+		if !raceDetectorEnabled() {
+			allocs := testing.AllocsPerRun(10, func() {
+				var ok bool
+				dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+				if err != nil || !ok {
+					t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+				}
+			})
+			if allocs != 0 {
+				_ = p.Close()
+				t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
 			}
-		})
-		_ = p.Close()
-		if allocs != 0 {
-			t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
 		}
+		_ = p.Close()
 	}
 }
 
@@ -1020,16 +1031,18 @@ func TestMemoryDirectExprAndMultiAggParity(t *testing.T) {
 				t.Fatalf("warmup %s: ok=%v err=%v", tc.name, ok, err)
 			}
 		}
-		allocs := testing.AllocsPerRun(20, func() {
-			var ok bool
-			var err error
-			dst, _, ok, err = tc.p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, tc.args, nil)
-			if err != nil || !ok {
-				t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+		if !raceDetectorEnabled() {
+			allocs := testing.AllocsPerRun(20, func() {
+				var ok bool
+				var err error
+				dst, _, ok, err = tc.p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, tc.args, nil)
+				if err != nil || !ok {
+					t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
 			}
-		})
-		if allocs != 0 {
-			t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
 		}
 	}
 	// Verify changing parameter values yields exact oracle output.
@@ -1068,18 +1081,21 @@ func TestMemoryDirectExprAndMultiAggParity(t *testing.T) {
 				t.Fatalf("warmup %s: ok=%v err=%v", tc.name, ok, err)
 			}
 		}
-		allocs := testing.AllocsPerRun(20, func() {
-			var ok bool
-			var err error
-			dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
-			if err != nil || !ok {
-				t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+		if !raceDetectorEnabled() {
+			allocs := testing.AllocsPerRun(20, func() {
+				var ok bool
+				var err error
+				dst, _, ok, err = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+				if err != nil || !ok {
+					t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+				}
+			})
+			if allocs != 0 {
+				_ = p.Close()
+				t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
 			}
-		})
-		_ = p.Close()
-		if allocs != 0 {
-			t.Fatalf("%s warm allocs/op = %v, want 0", tc.name, allocs)
 		}
+		_ = p.Close()
 	}
 }
 
@@ -1234,16 +1250,18 @@ func TestMemoryDirectGroupMultiAggParityAndZeroAlloc(t *testing.T) {
 				t.Fatalf("warmup %s: h=%v err=%v", tc.name, h, err)
 			}
 		}
-		if allocs := testing.AllocsPerRun(20, func() {
-			var h bool
-			var werr error
-			dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
-			if werr != nil || !h {
-				t.Fatalf("%s: h=%v err=%v", tc.name, h, werr)
+		if !raceDetectorEnabled() {
+			if allocs := testing.AllocsPerRun(20, func() {
+				var h bool
+				var werr error
+				dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, nil, nil, nil)
+				if werr != nil || !h {
+					t.Fatalf("%s: h=%v err=%v", tc.name, h, werr)
+				}
+			}); allocs != 0 {
+				_ = p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 			}
-		}); allocs != 0 {
-			_ = p.Close()
-			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 		_ = p.Close()
 	}
@@ -1431,16 +1449,18 @@ func TestMemoryDirectProjectJITParityAndZeroAlloc(t *testing.T) {
 				t.Fatalf("warmup %s: h=%v err=%v", tc.name, h, err)
 			}
 		}
-		if allocs := testing.AllocsPerRun(20, func() {
-			var h bool
-			var werr error
-			dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], i8x3, tc.fmts, nil, nil)
-			if werr != nil || !h {
-				t.Fatalf("%s: h=%v err=%v", tc.name, h, werr)
+		if !raceDetectorEnabled() {
+			if allocs := testing.AllocsPerRun(20, func() {
+				var h bool
+				var werr error
+				dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], i8x3, tc.fmts, nil, nil)
+				if werr != nil || !h {
+					t.Fatalf("%s: h=%v err=%v", tc.name, h, werr)
+				}
+			}); allocs != 0 {
+				_ = p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 			}
-		}); allocs != 0 {
-			_ = p.Close()
-			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 		_ = p.Close()
 	}
@@ -1609,7 +1629,7 @@ func TestMemoryDirectWave11ParityAndZeroAlloc(t *testing.T) {
 				t.Fatalf("wire mismatch:\ngot  (%d bytes): %x\nwant (%d bytes): %x", len(got), got[:min(len(got), 128)], len(want), want[:min(len(want), 128)])
 			}
 			buf = got
-			if tc.zeroAlloc {
+			if tc.zeroAlloc && !raceDetectorEnabled() {
 				allocs := testing.AllocsPerRun(50, func() {
 					var h bool
 					var werr error
@@ -1712,14 +1732,16 @@ func TestMemoryDirectUnifiedTopKParityAndZeroAlloc(t *testing.T) {
 					t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, werr)
 				}
 			}
-			runtime.GC()
-			allocs := testing.AllocsPerRun(50, eval)
-			if allocs != 0 {
+			if !raceDetectorEnabled() {
 				runtime.GC()
-				allocs = testing.AllocsPerRun(50, eval)
-			}
-			if allocs != 0 {
-				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+				allocs := testing.AllocsPerRun(50, eval)
+				if allocs != 0 {
+					runtime.GC()
+					allocs = testing.AllocsPerRun(50, eval)
+				}
+				if allocs != 0 {
+					t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+				}
 			}
 		})
 	}
@@ -1787,6 +1809,9 @@ func setupWave13Tables(t testing.TB, s *Session, n int) {
 
 func assertWarmZeroAllocs(t *testing.T, name string, fn func()) {
 	t.Helper()
+	if raceDetectorEnabled() {
+		return
+	}
 	runtime.GC()
 	runtime.Gosched()
 	allocs := testing.AllocsPerRun(50, fn)

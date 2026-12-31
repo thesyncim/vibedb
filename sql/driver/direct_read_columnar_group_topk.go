@@ -27,6 +27,7 @@ type durableTopKPlan struct {
 	isFloat   bool
 	hasFilter bool
 	prog      exprjit.Program
+	colRanges [exprjit.MaxCols]exprjit.ColRange
 	cols      []int
 	floatCols []int
 	params    []durableParamBind
@@ -73,6 +74,7 @@ type durableGroupByPlan struct {
 	bounds      []durableBoundNode
 	aggBounds   []int
 	aggSpecs    []durableMultiAggCol
+	maxPrec     bool
 	jitAggs     []exprjit.AggSpec
 	nodes       []exprjit.Node
 	numExprCols int
@@ -691,6 +693,7 @@ func (sc *directColumnarScan) execTopK(
 				durableWhereInputPool.Put(in)
 				return dst, 0, false, nil
 			}
+			applyDurableColRangesToProg(&tp.prog, &tp.colRanges, cc, tp.cols)
 		} else {
 			in.RowCount = cc.rows
 			if tp.isFloat {
@@ -857,6 +860,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		bounds:      remapBounds(wb.bounds, scanCols),
 		aggBounds:   aggBounds,
 		aggSpecs:    aggSpecs,
+		maxPrec:     wb.maxI64Prec,
 		jitAggs:     jitAggs,
 		nodes:       wb.nodes,
 		numExprCols: len(wb.exprPhys),
@@ -1063,7 +1067,7 @@ func (sc *directColumnarScan) execGroupBy(
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
 	if !prepareDurableEvalInput(
-		cc, gp.cols, gp.floatCols, true, false,
+		cc, gp.cols, gp.floatCols, true, gp.maxPrec,
 		gp.params, gp.decs, gp.strCols, gp.strTgts, gp.bounds,
 		&sc.boundBuf, &sc.strTargetBuf, args, in,
 	) {
@@ -1105,6 +1109,7 @@ func (sc *directColumnarScan) execGroupBy(
 				in.HashAggVals[ai] = gs.aggVals[ai][:capN]
 			}
 		}
+		gp.denseProg.applyColRanges(cc, gp.cols)
 		if err := gp.denseProg.eval(in, &res); err != nil {
 			gs.clearFull(capN, len(gp.jitAggs), false, false)
 			return dst, 0, false, nil
@@ -1134,6 +1139,7 @@ func (sc *directColumnarScan) execGroupBy(
 				}
 			}
 			res = exprjit.EvalResult{}
+			gp.hashProg.applyColRanges(cc, gp.cols)
 			if err := gp.hashProg.eval(in, &res); err != nil {
 				gs.clearFull(capN, len(gp.jitAggs), true, gp.is2Col)
 				return dst, 0, false, nil
