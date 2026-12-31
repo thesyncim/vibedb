@@ -3209,11 +3209,22 @@ func TestDurableColumnarWave13ConditionalFilterInStrKeyset(t *testing.T) {
 		}
 		assertWave13ZeroAllocs(t, pAny, []int32{i8, i8}, binFmt, []any{paramSlice}, "raw_slice_ANY")
 
-		// Fallbacks for NULL in IN/NOT IN list, empty slice param, and >8-string IN on nullable col.
+		// Fallbacks for NULL in IN/NOT IN list and empty slice param.
 		assertWave13Fallback(t, sess, `SELECT id, qty FROM items WHERE qty IN (1, 2, NULL)`, []int32{i8, i8}, binFmt, nil)
 		assertWave13Fallback(t, sess, `SELECT id, qty FROM items WHERE qty NOT IN (1, 2, NULL)`, []int32{i8, i8}, binFmt, nil)
 		assertWave13Fallback(t, sess, `SELECT id, tenant_id FROM items WHERE tenant_id = ANY($1)`, []int32{i8, i8}, binFmt, []any{[]int64{}})
-		assertWave13Fallback(t, sess, `SELECT id, label FROM items WHERE label IN ('a','b','c','d','e','f','g','h','i','j')`, []int32{i8, txt}, txtFmt, nil)
+		// >8-string IN on nullable column is now handled natively via OpStrViewHashProbe.
+		wantStrIn, wantStrInRows := encodeQueryAnyRef(t, sess, `SELECT id, label FROM items_ref WHERE label IN ('a','b','c','d','e','f','g','h','i','j')`, []int32{i8, txt}, txtFmt)
+		pStrIn, err := sess.Prepare(ctx, `SELECT id, label FROM items WHERE label IN ('a','b','c','d','e','f','g','h','i','j')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pStrIn.Close()
+		gotStrIn, gotStrInRows, hStrIn, errStrIn := pStrIn.WriteDirectPGv3(ctx, nil, []int32{i8, txt}, txtFmt, nil, nil)
+		if errStrIn != nil || !hStrIn || gotStrInRows != wantStrInRows || !bytes.Equal(gotStrIn, wantStrIn) {
+			t.Fatalf("nullable >8-string IN via OpStrViewHashProbe: h=%v rows=%d/%d err=%v", hStrIn, gotStrInRows, wantStrInRows, errStrIn)
+		}
+		assertWave13ZeroAllocs(t, pStrIn, []int32{i8, txt}, txtFmt, nil, "nullable_str_in_10")
 	})
 
 	t.Run("StringMatchingAndASCIIGuard", func(t *testing.T) {
