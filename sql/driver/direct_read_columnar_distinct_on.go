@@ -558,7 +558,7 @@ func (sc *directColumnarScan) execDistinctOn(
 	}
 	defer func() {
 		if !useDense && res.HashTouchedLen <= uint64(len(gs.touched)) {
-			gs.clearTouched(gs.touched[:res.HashTouchedLen], len(dp.jitAggs), false)
+			gs.clearTouched(gs.touched[:res.HashTouchedLen], capN, len(dp.jitAggs), false)
 		} else {
 			gs.clearFull(capN, len(dp.jitAggs), !useDense, false)
 		}

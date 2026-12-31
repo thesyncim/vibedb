@@ -216,7 +216,7 @@ func (s *durableGroupScratch) ensureDense(capN int, aggs []exprjit.AggSpec) {
 	}
 }
 
-func (s *durableGroupScratch) clearTouched(touched []uint32, nAggs int, is2Col bool) {
+func (s *durableGroupScratch) clearTouched(touched []uint32, capN, nAggs int, is2Col bool) {
 	for _, slot := range touched {
 		s.keys[slot] = 0
 		if is2Col {
@@ -226,10 +226,13 @@ func (s *durableGroupScratch) clearTouched(touched []uint32, nAggs int, is2Col b
 	}
 	for ai := range nAggs {
 		cnt := s.aggCounts[ai]
+		if len(cnt) < capN {
+			continue
+		}
 		val := s.aggVals[ai]
 		arg := s.argRows[ai]
-		hasVal := len(val) > 0
-		hasArg := len(arg) > 0
+		hasVal := len(val) >= capN
+		hasArg := len(arg) >= capN
 		for _, slot := range touched {
 			cnt[slot] = 0
 			if hasVal {
@@ -2412,7 +2415,7 @@ func (sc *directColumnarScan) execGroupBy(
 	}
 	defer func() {
 		if !useDense && res.HashTouchedLen <= uint64(len(gs.touched)) {
-			gs.clearTouched(gs.touched[:res.HashTouchedLen], len(gp.jitAggs), gp.is2Col)
+			gs.clearTouched(gs.touched[:res.HashTouchedLen], capN, len(gp.jitAggs), gp.is2Col)
 		} else {
 			gs.clearFull(capN, len(gp.jitAggs), !useDense, gp.is2Col)
 		}
