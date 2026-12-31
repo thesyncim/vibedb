@@ -8,7 +8,6 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -44,12 +43,14 @@ type overflowStripeColIndex struct {
 // columnarOverflowDirEntry is an immutable, lock-free descriptor for one
 // overflow page chain. It never retains raw page pointers across calls.
 type columnarOverflowDirEntry struct {
-	storeID    [16]byte
-	generation uint64
-	head       storeio.PageRef
-	total      uint32
-	spans      []overflowPageSpan
-	stripeCols atomic.Pointer[overflowStripeColIndex]
+	storeID        [16]byte
+	generation     uint64
+	head           storeio.PageRef
+	total          uint32
+	spans          []overflowPageSpan
+	stripeCols     atomic.Pointer[overflowStripeColIndex]
+	cachedKeyBlock atomic.Pointer[wideCachedKeyBlock]
+	decodedCols    atomic.Pointer[wideDecodedCols]
 }
 
 type overflowChainReader struct {
@@ -272,6 +273,11 @@ func (c *Table) findKeyInOverflowKeyChain(
 	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state)
 	if err != nil {
 		return 0, false, err
+	}
+	if kb, kerr := c.getOrCacheOverflowKeyBlock(state, entry, rows); kerr != nil {
+		return 0, false, kerr
+	} else if kb != nil {
+		return findKeyInCachedKeyBlock(kb.data, rows, key)
 	}
 	numRestarts := (rows + columnarOverflowKeyRestartInt - 1) / columnarOverflowKeyRestartInt
 	tableBytes := uint64(numRestarts) * 4
@@ -505,17 +511,20 @@ func (c *Table) decodeRowProjectedFromOverflowStripe(
 	cols []int,
 	dst *columnbatch.Batch,
 ) (handled bool, err error) {
-	if cols == nil {
-		return false, nil
-	}
 	if rowIdx < 0 || rowIdx >= rows {
 		return true, columnbatch.ErrBoundsExceeded
 	}
-	if len(cols) == 0 {
+	if cols != nil && len(cols) == 0 {
 		dst.Cols = dst.Cols[:0]
 		dst.Rows = 1
 		dst.ClearSel()
 		return true, nil
+	}
+	if handled, err := c.copyRowsFromWideCache(state, sHead, sTotal, rows, rowIdx, 1, cols, dst); err != nil || handled {
+		return handled, err
+	}
+	if cols == nil {
+		return false, nil
 	}
 	entry, err := c.getOrBuildOverflowDir(sHead, sTotal, state)
 	if err != nil {
@@ -536,55 +545,5 @@ func (c *Table) decodeRowProjectedFromOverflowStripe(
 	if len(cols) >= colIdx.numCols {
 		return false, nil
 	}
-	miniLen := uint64(columnarStripeHeaderBytes)
-	for _, ci := range cols {
-		if ci < 0 || ci >= colIdx.numCols {
-			return true, columnbatch.ErrBoundsExceeded
-		}
-		sp := colIdx.cols[ci]
-		if sp.endOff <= sp.startOff {
-			return true, columnbatch.ErrCorruptStream
-		}
-		miniLen += uint64(sp.endOff - sp.startOff)
-		if miniLen > columnarOverflowMaxMiniStripe {
-			return false, nil
-		}
-	}
-	if cap(r.miniStripe) < int(miniLen) {
-		r.miniStripe = make([]byte, int(miniLen))
-	} else {
-		r.miniStripe = r.miniStripe[:int(miniLen)]
-	}
-	mini := r.miniStripe
-	copy(mini[0:4], "VCSB")
-	mini[4] = columnbatch.StripeVersion
-	mini[5] = 0
-	binary.LittleEndian.PutUint16(mini[6:8], uint16(len(cols)))
-	binary.LittleEndian.PutUint32(mini[8:12], uint32(rows))
-	binary.LittleEndian.PutUint32(mini[12:16], 0)
-
-	pos := columnarStripeHeaderBytes
-	for _, ci := range cols {
-		sp := colIdx.cols[ci]
-		n := int(sp.endOff - sp.startOff)
-		if err := r.readAt(c, state, entry, uint64(sp.startOff), mini[pos:pos+n]); err != nil {
-			return true, err
-		}
-		pos += n
-	}
-
-	if rows <= columnbatch.MaxBatchRows {
-		if err := columnbatch.DecodeRowProjectedTrustedCRCInto(dst, mini, rowIdx, nil); err != nil {
-			return true, err
-		}
-		return true, nil
-	}
-	crc := crc32c.Update(crc32c.Checksum(mini[:12]), mini[columnarStripeHeaderBytes:])
-	binary.LittleEndian.PutUint32(mini[12:16], crc)
-	sc := columnarWidePointScratch.Get()
-	defer columnarWidePointScratch.Put(sc)
-	if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, mini, rowIdx, 1, nil, sc); err != nil {
-		return true, err
-	}
-	return true, nil
+	return c.decodeMiniStripeChunk(state, entry, r, colIdx, rowIdx, 1, cols, dst)
 }

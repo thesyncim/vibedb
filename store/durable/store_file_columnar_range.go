@@ -568,13 +568,32 @@ func (c *Table) streamWideColumnarRangeLease(
 				return false, kErr
 			}
 		} else {
-			keyOv, kErr := c.readColumnarOverflowBuf(kHead, kTotal, state)
-			if kErr != nil {
-				return false, kErr
+			var (
+				kbData []byte
+				keyOv  columnarOverflowBuf
+				hasOv  bool
+			)
+			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state); eErr == nil {
+				if kb, kbErr := c.getOrCacheOverflowKeyBlock(state, entry, total); kbErr != nil {
+					return false, kbErr
+				} else if kb != nil {
+					kbData = kb.data
+				}
+			}
+			if kbData == nil {
+				var kErr error
+				keyOv, kErr = c.readColumnarOverflowBuf(kHead, kTotal, state)
+				if kErr != nil {
+					return false, kErr
+				}
+				kbData = keyOv.data
+				hasOv = true
 			}
 			var ok bool
-			kbuf.Keys, kbuf.arena, ok = storeio.DecodeKeyBlockInto(keyOv.data, total, kbuf.Keys[:0], kbuf.arena[:0])
-			keyOv.release()
+			kbuf.Keys, kbuf.arena, ok = storeio.DecodeKeyBlockInto(kbData, total, kbuf.Keys[:0], kbuf.arena[:0])
+			if hasOv {
+				keyOv.release()
+			}
 			if !ok {
 				return false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
@@ -587,22 +606,22 @@ func (c *Table) streamWideColumnarRangeLease(
 		return done, nil
 	}
 
-	stripe := inlineStripe
+	fullKeys := kbuf.Keys
 	if hasStripeOv {
-		stripeOv, sErr := c.readColumnarOverflowBuf(sHead, sTotal, state)
-		if sErr != nil {
-			return false, sErr
+		if err := c.streamWideOverflowRangeChunks(state, sHead, sTotal, total, startRow, endRow, cols, dst, keys, fullKeys, fn); err != nil {
+			return false, err
 		}
-		defer stripeOv.release()
-		stripe = stripeOv.data
+		if keys != nil {
+			keys.Keys = fullKeys
+		}
+		return done, nil
 	}
 
 	sc := columnarWidePointScratch.Get()
 	defer columnarWidePointScratch.Put(sc)
-	fullKeys := kbuf.Keys
 	for off := startRow; off < endRow; off += columnbatch.MaxBatchRows {
 		chunkRows := min(columnbatch.MaxBatchRows, endRow-off)
-		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, off, chunkRows, cols, sc); err != nil {
+		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, inlineStripe, off, chunkRows, cols, sc); err != nil {
 			return false, err
 		}
 		if keys != nil {
@@ -616,6 +635,98 @@ func (c *Table) streamWideColumnarRangeLease(
 		keys.Keys = fullKeys
 	}
 	return done, nil
+}
+
+func (c *Table) streamWideOverflowRangeChunks(
+	state *fileStoreState,
+	sHead storeio.PageRef,
+	sTotal uint32,
+	total, startRow, endRow int,
+	cols []int,
+	dst *columnbatch.Batch,
+	keys *ColumnarKeys,
+	fullKeys [][]byte,
+	fn func(batch *columnbatch.Batch, startRow, endRow int) error,
+) error {
+	var (
+		stripeOv columnarOverflowBuf
+		hasFull  bool
+		sc       *columnbatch.CompressedOpScratch
+	)
+	defer func() {
+		if hasFull {
+			stripeOv.release()
+		}
+		if sc != nil {
+			columnarWidePointScratch.Put(sc)
+		}
+	}()
+	for off := startRow; off < endRow; {
+		chunkEnd := min(endRow, (off/wideCacheChunkRows+1)*wideCacheChunkRows)
+		chunkRows := chunkEnd - off
+		handled, cErr := c.copyRowsFromWideCache(state, sHead, sTotal, total, off, chunkRows, cols, dst)
+		if cErr != nil {
+			return cErr
+		}
+		if !handled && cols != nil && len(cols) > 0 {
+			handled, cErr = c.decodeRangeChunkFromOverflowMiniStripe(state, sHead, sTotal, total, off, chunkRows, cols, dst)
+			if cErr != nil {
+				return cErr
+			}
+		}
+		if !handled {
+			if !hasFull {
+				var sErr error
+				stripeOv, sErr = c.readColumnarOverflowBuf(sHead, sTotal, state)
+				if sErr != nil {
+					return sErr
+				}
+				hasFull = true
+				sc = columnarWidePointScratch.Get()
+			}
+			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripeOv.data, off, chunkRows, cols, sc); err != nil {
+				return err
+			}
+		}
+		if keys != nil {
+			keys.Keys = fullKeys[off : off+chunkRows]
+		}
+		if err := fn(dst, 0, chunkRows); err != nil {
+			return err
+		}
+		off = chunkEnd
+	}
+	return nil
+}
+
+func (c *Table) decodeRangeChunkFromOverflowMiniStripe(
+	state *fileStoreState,
+	sHead storeio.PageRef,
+	sTotal uint32,
+	rows, rowStart, rowCount int,
+	cols []int,
+	dst *columnbatch.Batch,
+) (bool, error) {
+	entry, err := c.getOrBuildOverflowDir(sHead, sTotal, state)
+	if err != nil {
+		return true, err
+	}
+	r := overflowChainReaderPool.Get()
+	r.cachedEntry = nil
+	r.cachedSpanIdx = -1
+	defer overflowChainReaderPool.Put(r)
+
+	colIdx, err := c.getOrBuildOverflowStripeColIndex(state, entry, r)
+	if err != nil {
+		return true, err
+	}
+	if colIdx.rows != rows {
+		return true, columnbatch.ErrCorruptStream
+	}
+	if len(cols) >= colIdx.numCols {
+		return false, nil
+	}
+	return c.decodeMiniStripeChunk(state, entry, r, colIdx, rowStart, rowCount, cols, dst)
 }
 
 // findRangeInOverflowKeyChain finds [startRow, endRow) inside a restart-anchor
@@ -635,6 +746,28 @@ func (c *Table) findRangeInOverflowKeyChain(
 	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state)
 	if err != nil {
 		return 0, 0, false, err
+	}
+	if kb, kerr := c.getOrCacheOverflowKeyBlock(state, entry, rows); kerr != nil {
+		return 0, 0, false, kerr
+	} else if kb != nil {
+		startRow = 0
+		if len(lower) != 0 {
+			startRow, err = boundRowInCachedKeyBlock(kb.data, rows, lower, lowerExclusive)
+			if err != nil {
+				return 0, 0, false, err
+			}
+		}
+		endRow = rows
+		if len(upper) != 0 {
+			endRow, err = boundRowInCachedKeyBlock(kb.data, rows, upper, false)
+			if err != nil {
+				return 0, 0, false, err
+			}
+			if endRow < rows {
+				done = true
+			}
+		}
+		return startRow, endRow, done, nil
 	}
 	r := overflowChainReaderPool.Get()
 	r.cachedEntry = nil
