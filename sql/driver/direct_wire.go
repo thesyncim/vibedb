@@ -245,6 +245,11 @@ func appendPGDirectInt64(dst []byte, v int64, oid int32, format int16) ([]byte, 
 			return pgv3enc.AppendFloat64Bin(dst, float64(v)), true
 		}
 		return pgv3enc.AppendInt64Text(dst, v), true
+	case pgDirectOIDNumeric:
+		if format != 0 {
+			return dst, false
+		}
+		return pgv3enc.AppendInt64Text(dst, v), true
 	case pgDirectOIDJSON:
 		return pgv3enc.AppendInt64Text(dst, v), true
 	default:

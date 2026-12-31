@@ -356,16 +356,37 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 		}
 	case columnbatch.TypeBytes:
 		data, offs := cb.Data, cb.Offsets
-		for r := start; r < end; r++ {
-			if hasNulls && cb.IsNull(r) {
-				dstCol.AppendWideNull()
-				continue
+		var typed typedColumn
+		if physIdx < len(w.colTyped) {
+			typed = w.colTyped[physIdx]
+		}
+		if typed.kind == typedNone || typed.kind == typedVarchar || typed.kind == typedBPChar || typed.kind == typedName {
+			for r := start; r < end; r++ {
+				if hasNulls && cb.IsNull(r) {
+					dstCol.AppendWideNull()
+					continue
+				}
+				raw := data[offs[r]:offs[r+1]]
+				if err := validateWideBytesCell(specName, raw); err != nil {
+					return err
+				}
+				dstCol.AppendWideBytes(raw)
 			}
-			raw := data[offs[r]:offs[r+1]]
-			if err := validateWideBytesCell(specName, raw); err != nil {
-				return err
+		} else {
+			for r := start; r < end; r++ {
+				if hasNulls && cb.IsNull(r) {
+					dstCol.AppendWideNull()
+					continue
+				}
+				out, err := w.canonicalizeWideBytes(&typed, data[offs[r]:offs[r+1]])
+				if err != nil {
+					return err
+				}
+				if err := validateWideBytesCell(specName, out); err != nil {
+					return err
+				}
+				dstCol.AppendWideBytes(out)
 			}
-			dstCol.AppendWideBytes(raw)
 		}
 	case columnbatch.TypeDynamic:
 		var ds wideDynSpec
