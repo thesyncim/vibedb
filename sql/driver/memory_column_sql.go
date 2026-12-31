@@ -21,15 +21,19 @@ func classifyMemoryColumnField(field *schemaFieldMeta, name, primaryKey string) 
 		return 0, 0, false, false, 0, false
 	}
 	width, limit := classifyTypedSQLType(field.SQLType)
-	if field.SQLType != "" && width < typedInt2 && width != typedVarchar {
-		return 0, 0, false, false, 0, false
-	}
 	lo, hi = math.MinInt64, math.MaxInt64
-	if width >= typedInt2 {
+	switch width {
+	case typedNone:
+		if field.SQLType != "" {
+			return 0, 0, false, false, 0, false
+		}
+	case typedInt2, typedInt4, typedInt8:
 		bits := width.integerBits()
 		lo, hi = int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
-	} else if width == typedVarchar {
+	case typedVarchar:
 		hi = int64(limit)
+	default:
+		return 0, 0, false, false, 0, false
 	}
 	isPK = field.Path == primaryKey
 	switch store.SchemaType(field.Types) &^ store.SchemaNull {
@@ -253,12 +257,12 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 		at := m.count + i
 		if d.keys != nil {
 			text, ok := columnText(key, args)
-			if !ok || int64(len(text)) > d.fields[d.primary].hi || !d.keys.insert(text) {
+			if !ok || int64(len(text)) > d.fields[d.primary].hi || !utf8.ValidString(text) || !d.keys.insert(text) {
 				return false, nil
 			}
 		} else {
 			id, ok := columnInt(key, args)
-			if !ok || id <= -1e18 || id >= 1e18 {
+			if !ok || id < d.fields[d.primary].lo || id > d.fields[d.primary].hi || id <= -1e18 || id >= 1e18 {
 				return false, nil
 			}
 			if at == 0 {

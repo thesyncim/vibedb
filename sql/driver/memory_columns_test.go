@@ -11,7 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func columnSession(t testing.TB) *Session {
@@ -324,4 +327,140 @@ func TestMemoryColumnBatchRewind(t *testing.T) {
 		t.Fatal(err)
 	}
 	memoryViewInt(t, s, "SELECT n FROM facts WHERE id=7", 55)
+}
+
+func TestMemoryColumnWhitelistAndPKBounds(t *testing.T) {
+	// OID and NAME must be declined by classifyMemoryColumnField.
+	for _, sqlType := range []string{"OID", "NAME", "REAL", "DOUBLE PRECISION"} {
+		if _, _, _, _, _, ok := classifyMemoryColumnField(&schemaFieldMeta{
+			Path:    "/c",
+			SQLType: sqlType,
+			Types:   uint16(store.SchemaInteger),
+		}, "c", "/id"); ok {
+			t.Fatalf("expected classifyMemoryColumnField to decline SQLType %q", sqlType)
+		}
+	}
+
+	s := NewMemorySession()
+	defer s.Close()
+	memoryViewExec(t, s, `CREATE TABLE sm_pk (id SMALLINT PRIMARY KEY, v BIGINT NOT NULL)`)
+	p := runtimePrepare(t, s, `INSERT INTO sm_pk (id, v) VALUES (?, ?)`)
+	if ok, err := p.statement.insertColumns(t.Context(), s.conn.temps.tables.get("sm_pk"), []any{int64(40000), int64(1)}); err != nil || ok {
+		t.Fatalf("expected out-of-range SMALLINT PK decline, got ok=%v err=%v", ok, err)
+	}
+	memoryViewExec(t, s, `CREATE TABLE txt_pk (id TEXT PRIMARY KEY, v BIGINT NOT NULL)`)
+	pt := runtimePrepare(t, s, `INSERT INTO txt_pk (id, v) VALUES (?, ?)`)
+	if ok, err := pt.statement.insertColumns(t.Context(), s.conn.temps.tables.get("txt_pk"), []any{string([]byte{0xff, 0xfe}), int64(1)}); err != nil || ok {
+		t.Fatalf("expected invalid UTF-8 text PK decline, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestMemoryCopyBulkNullableLimitsRecycledAndReadOnly(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemorySession()
+	defer s.Close()
+
+	memoryViewExec(t, s, `CREATE TABLE mc_tbl (id BIGINT PRIMARY KEY, note TEXT, v BIGINT NOT NULL)`)
+
+	// Read-only transaction must decline BeginMemoryCopyBulk.
+	if err := s.Begin(ctx, TxOptions{ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if mw, ok, err := s.BeginMemoryCopyBulk(ctx, "mc_tbl", []string{"id", "note", "v"}); err != nil || ok || mw != nil {
+		t.Fatalf("expected read-only decline, got ok=%v mw=%v err=%v", ok, mw, err)
+	}
+	_ = s.Rollback(ctx)
+
+	// Nullable column accepts NULLs cleanly (unpacks and writes null); NOT NULL rejects NULLs.
+	mw, ok, err := s.BeginMemoryCopyBulk(ctx, "mc_tbl", []string{"id", "note", "v"})
+	if err != nil || !ok || mw == nil {
+		t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := mw.WriteBatch([]CopyColumnBatch{
+		makeWideIntBatch([]int64{1, 2}, nil),
+		makeWideBytesBatch([]string{"hi", ""}, []bool{false, true}),
+		makeWideIntBatch([]int64{10, 20}, nil),
+	}, 2); err != nil {
+		t.Fatalf("WriteBatch nullable: %v", err)
+	}
+	if err := mw.WriteBatch([]CopyColumnBatch{
+		makeWideIntBatch([]int64{3}, nil),
+		makeWideBytesBatch([]string{"ok"}, nil),
+		makeWideIntBatch([]int64{0}, []bool{true}),
+	}, 1); err == nil {
+		t.Fatal("expected NOT NULL error on column v")
+	}
+	mw.Close()
+	memoryViewInt(t, s, `SELECT COUNT(*) FROM mc_tbl WHERE note IS NULL`, 1)
+
+	// Recycled memoryColumns must be attached to m.columns.
+	memoryViewExec(t, s, `CREATE TABLE rec_tbl (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)`)
+	tbl := s.conn.temps.tables.get("rec_tbl")
+	rec := &memoryColumns{schema: tbl.meta.Schema, fields: []memoryField{{name: "id"}, {name: "v"}}, primary: 0}
+	s.conn.temps.recycled = rec
+	mw2, ok, err := s.BeginMemoryCopyBulk(ctx, "rec_tbl", []string{"id", "v"})
+	if err != nil || !ok || mw2 == nil {
+		t.Fatalf("BeginMemoryCopyBulk recycled: ok=%v err=%v", ok, err)
+	}
+	if tbl.rows.columns != rec {
+		t.Fatal("expected recycled memoryColumns to be attached to m.columns")
+	}
+	mw2.Close()
+
+	// Oversized text PK in writeBatchRows must fail with ErrKeyTooLarge.
+	memoryViewExec(t, s, `CREATE TABLE bigkey_tbl (id TEXT PRIMARY KEY, v BIGINT NOT NULL)`)
+	mw3, ok, err := s.BeginMemoryCopyBulk(ctx, "bigkey_tbl", []string{"id", "v"})
+	if err != nil || !ok || mw3 == nil {
+		t.Fatalf("BeginMemoryCopyBulk bigkey_tbl: ok=%v err=%v", ok, err)
+	}
+	mw3.unpacked = true
+	err = mw3.WriteBatch([]CopyColumnBatch{
+		makeWideBytesBatch([]string{strings.Repeat("k", tempMutationLimits().MaxKeyBytes+10)}, nil),
+		makeWideIntBatch([]int64{1}, nil),
+	}, 1)
+	mw3.Close()
+	if !errors.Is(err, durable.ErrKeyTooLarge) {
+		t.Fatalf("expected ErrKeyTooLarge, got %v", err)
+	}
+}
+
+func TestMemoryAccessColumnarOpenScanInsertIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := columnSession(t)
+	columnExec(t, s, insertFact, 1, 11, "a")
+	columnExec(t, s, insertFact, 2, 22, "b")
+	tbl := s.conn.temps.tables.get("facts")
+	if tbl.rows.columns == nil {
+		t.Fatal("expected columnar table")
+	}
+	acc := &memoryAccess{c: s.conn, table: tbl}
+	cur, err := acc.OpenScan(tableaccess.Span{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Close()
+
+	// Inserting via apply() while scan cursor is open must snapshot before unpacking
+	// so the open columnar cursor neither panics nor observes the new row.
+	var changes tableaccess.Changes
+	changes.Insert([]byte{0x12, 0x01, 0x03}, []byte(`{"id":3,"label":"c","n":33}`))
+	if _, err := acc.Apply(ctx, &changes); err != nil {
+		t.Fatalf("Apply insert while scanning: %v", err)
+	}
+	seen := 0
+	for {
+		more, err := cur.Next(ctx, 10, func(b *tableaccess.RowBatch) error {
+			seen += b.Len()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scan Next: %v", err)
+		}
+		if !more {
+			break
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("open scan saw %d rows after concurrent insert, want 2", seen)
+	}
 }

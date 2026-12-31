@@ -366,16 +366,28 @@ func (col *typedColumn) assignFloat(src []byte, val *vibejson.RawValue, textBuf,
 	}
 	if !ok {
 		var err error
-		if v, err = strconv.ParseFloat(byteview.String(text), bits); errors.Is(err, strconv.ErrRange) || v == 0 && err == nil && bytes.ContainsAny(text, "123456789") {
+		if v, err = strconv.ParseFloat(byteview.String(text), bits); errors.Is(err, strconv.ErrRange) || v == 0 && err == nil && hasNonZeroMantissaDigit(text) {
 			if isFloat4 && !isText {
 				return nil, false, float4CastRangeError(math.IsInf(v, 0))
 			}
 			return nil, false, col.floatRangeError()
+		} else if err != nil && !isText {
+			return nil, false, col.syntaxError()
 		}
 	}
 	if isText && !ok {
 		if valid, err := pginput.Float(byteview.String(text), bits, nil); err != nil || !valid {
 			return nil, false, col.syntaxError()
+		}
+		if isHexFloatPrefix(text) {
+			hv, err := strconv.ParseFloat(byteview.String(text), bits)
+			if errors.Is(err, strconv.ErrRange) {
+				return nil, false, col.floatRangeError()
+			}
+			if err != nil {
+				return nil, false, col.syntaxError()
+			}
+			v = hv
 		}
 	}
 	if math.IsNaN(v) || math.IsInf(v, 0) {
@@ -394,6 +406,36 @@ func (col *typedColumn) assignFloat(src []byte, val *vibejson.RawValue, textBuf,
 
 // isPlainFloatInt reports whether float8out spells v with its plain digits.
 func isPlainFloatInt(v int64) bool { return v > -1e15 && v < 1e15 }
+
+func hasNonZeroMantissaDigit(text []byte) bool {
+	if isHexFloatPrefix(text) {
+		for _, c := range text {
+			if c == 'p' || c == 'P' {
+				return false
+			}
+			if (c >= '1' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+				return true
+			}
+		}
+		return false
+	}
+	for _, c := range text {
+		if c == 'e' || c == 'E' || c == 'p' || c == 'P' {
+			return false
+		}
+		if c >= '1' && c <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexFloatPrefix(text []byte) bool {
+	if len(text) > 0 && (text[0] == '+' || text[0] == '-') {
+		text = text[1:]
+	}
+	return len(text) >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')
+}
 
 func (col *typedColumn) floatRangeError() error {
 	return &columnInputError{code: "22003", msg: typedColumnLabels[col.kind] + " out of range"}

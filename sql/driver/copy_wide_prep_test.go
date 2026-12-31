@@ -1,7 +1,9 @@
 package driver
 
 import (
+	"bytes"
 	"encoding/binary"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -116,7 +118,7 @@ func TestWideCopyPrepareAbort(t *testing.T) {
 		// from transaction cleanup must be harmless.
 		w.discard()
 		w.discard()
-		if pb.inFlight != 0 || w.totFlight != 0 || pb.pendingBlocks != nil || w.jobCh != nil || w.freeJobs != nil {
+		if pb.inFlight != 0 || w.totFlight != 0 || pb.pendingBlocks != nil || pb.blockLease != nil || w.jobCh != nil || w.freeJobs != nil {
 			t.Fatal("discard retained work")
 		}
 	}
@@ -147,5 +149,43 @@ func TestWideCopyPrepareZeroAlloc(t *testing.T) {
 		}
 	}); got != 0 {
 		t.Fatalf("wide COPY preparation allocated %.0f times", got)
+	}
+}
+
+// Conversion happens when concurrent inserts turn an initially empty
+// destination into a merge. Returned output arenas may immediately be reused.
+func TestWideCopyPrepareConvertAndRecycle(t *testing.T) {
+	w, pb := newWidePrepFixture(2)
+	defer w.discard()
+	w.pkType = columnbatch.TypeInt64
+	w.limits.MaxKeyBytes = 256
+	var tbl table
+	const rows = columnbatch.MaxBatchRows + 17
+	queueWidePrep(t, w, pb, &tbl, rows)
+	if err := w.waitAllPrep(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.convertPendingBlocksToBatchesLocked(pb); err != nil {
+		t.Fatal(err)
+	}
+	if pb.blockLease != nil || len(pb.pendingBatchKeys) != rows || len(pb.pendingBatches) != 2 {
+		t.Fatal("incomplete staging or retained output arena")
+	}
+
+	other, next := newWidePrepFixture(1)
+	defer other.discard()
+	next.rowsFlushed = rows
+	queueWidePrep(t, other, next, &tbl, rows)
+	if err := other.waitAllPrep(); err != nil {
+		t.Fatal(err)
+	}
+
+	var key, num [64]byte
+	for i, got := range pb.pendingBatchKeys {
+		want, err := appendOrderedCopyPKNumber(key[:0], strconv.AppendInt(num[:0], int64(i), 10), w.limits.MaxKeyBytes)
+		if err != nil || len(got) != cap(got) || !bytes.Equal(got, want) ||
+			pb.pendingBatches[i/columnbatch.MaxBatchRows].Cols[0].I64[i%columnbatch.MaxBatchRows] != int64(i) {
+			t.Fatalf("logical key or value changed after reuse at row %d", i)
+		}
 	}
 }

@@ -280,6 +280,29 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	if a.keys != nil && (a.keys.foreign || a.moved) {
 		return a.keys.commit(ctx)
 	}
+	if len(a.removed) != 0 && len(a.rows) != 0 {
+		before := t.collection.LatestGeneration()
+		err := t.collection.Update(func(batch *durable.WriteBatch) error {
+			for _, key := range a.removed {
+				if err := batch.Delete(byteview.Bytes(key)); err != nil {
+					return err
+				}
+			}
+			for i := range a.rows {
+				if err := batch.Put(byteview.Bytes(a.rows[i].key), a.rows[i].document); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if collectionMutationPublished(t.collection, before, err) {
+			d.onDeleteKeysLocked(a.name, t, a.removed)
+			t.conflicts.recordSeeds(a.rows)
+			d.hnswOnPutSeedsLocked(a.name, t, a.rows)
+			d.sidecarsOnPutSeedsMaybeSkipPGFTSLocked(a.name, t, a.rows, a.pgftsUnchanged)
+		}
+		return err
+	}
 	var err error
 	if len(a.removed) != 0 {
 		before := t.collection.LatestGeneration()

@@ -22,13 +22,13 @@ func (pb *widePartitionBuf) Key(index int) []byte {
 }
 
 func (pb *widePartitionBuf) appendPendingConflictSpans() {
-	base := uint32(len(pb.pendingConflictArena))
+	base := len(pb.pendingConflictArena)
 	pb.pendingConflictArena = append(pb.pendingConflictArena, pb.keyArena...)
 	pb.pendingConflictSpans = slices.Grow(pb.pendingConflictSpans, len(pb.keySpans))
 	for _, sp := range pb.keySpans {
-		pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideKeySpan{
-			start: base + sp.start,
-			end:   base + sp.end,
+		pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideConflictSpan{
+			start: base + int(sp.start),
+			end:   base + int(sp.end),
 		})
 	}
 }
@@ -313,8 +313,8 @@ func (w *wideColumnarCopyWriter) checkExistingCompositePKDup(tbl *table, pb *wid
 	if tbl == nil || tbl.collection == nil || pb.wb.Rows == 0 {
 		return nil
 	}
-	snap, err := tbl.collection.Snapshot()
-	if err != nil {
+	var snap durable.Snapshot
+	if err := tbl.collection.SnapshotInto(&snap); err != nil {
 		return err
 	}
 	defer snap.Close()
@@ -393,8 +393,8 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 	if tbl == nil || tbl.collection == nil || pb.wb.Rows == 0 {
 		return nil
 	}
-	snap, err := tbl.collection.Snapshot()
-	if err != nil {
+	var snap durable.Snapshot
+	if err := tbl.collection.SnapshotInto(&snap); err != nil {
 		return err
 	}
 	defer snap.Close()

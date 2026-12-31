@@ -3,8 +3,34 @@ package driver
 import (
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+// The pool holds up to eight idle groups. While a group is active the
+// partition exclusively owns its slice and each job owns its reserved arena.
+var wideCopyBlocks scratchlease.Pool[[]durable.PreparedWideBlock]
+
+// releaseBlocks runs after all workers and consumers have finished. At most
+// 256 descriptors and 8 MiB of arenas per group can survive a transaction.
+func (pb *widePartitionBuf) releaseBlocks() {
+	lease := pb.blockLease
+	if lease == nil {
+		return
+	}
+	blocks := pb.pendingBlocks
+	pb.pendingBlocks, pb.blockLease, pb.pendingBytes = nil, nil, 0
+	if cap(blocks) > 256 {
+		return
+	}
+	left := 8 << 20
+	for i := range blocks {
+		left -= blocks[i].ResetBounded(left)
+	}
+	clear(blocks[len(blocks):cap(blocks)])
+	*lease = blocks[:0]
+	wideCopyBlocks.Put(lease)
+}
 
 func (job *widePrepJob) reset() {
 	job.wb.Reset()
@@ -37,7 +63,7 @@ func (w *wideColumnarCopyWriter) ensurePoolStarted() {
 			var scratch durable.WideBlockScratch
 			for task := range w.jobCh {
 				if pb := task.commit; pb != nil {
-					pb.commitErr = putOrAppendWideBlocks(pb.table, pb.flushedToDisk, pb.pendingBlocks)
+					pb.commitErr = pb.table.collection.PutColumnarWideBlocks(pb.pendingBlocks)
 					continue
 				}
 				job := task.prepare
@@ -120,6 +146,14 @@ func (w *wideColumnarCopyWriter) enqueuePrep(job *widePrepJob) error {
 		// Transfer an idle output arena to the job by value. Holding a
 		// pointer into the pending slice would race a concurrent Grow.
 		pb := job.pb
+		if pb.blockLease == nil {
+			pb.blockLease = wideCopyBlocks.Get()
+			if pb.blockLease == nil {
+				pb.blockLease = new([]durable.PreparedWideBlock)
+			}
+			pb.pendingBlocks = *pb.blockLease
+			*pb.blockLease = nil
+		}
 		idx := len(pb.pendingBlocks)
 		pb.pendingBlocks = slices.Grow(pb.pendingBlocks, 1)[:idx+1]
 		job.blkIdx = idx

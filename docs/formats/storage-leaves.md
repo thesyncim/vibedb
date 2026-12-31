@@ -400,10 +400,14 @@ entry offsets. Page checksums remain mandatory.
 A `PreparedWideBlock` owns the encoded bytes until its next preparation or
 reset. Its worker can reuse `WideBlockScratch` as soon as `Prepare` returns.
 Each COPY partition reserves slots in dispatch order. Workers publish into
-those slots, and conflict checks wait for the workers. Publication finishes
-before a partition reuses its output, with up to 64 MiB retained per
-partition. Abort joins the workers before discarding their blocks. During
-a raw scan, inline stripes, keys and skip views borrow the pinned leaf for
+those slots, and conflict checks wait for the workers. At 64 MiB of staged
+blocks a partition waits for outstanding preparation. All blocks stay staged
+until commit, so active memory can grow with the size of the transaction.
+Publication and abort both join the workers before releasing the blocks.
+The shared pool keeps up to eight idle groups, each limited to 256 block
+descriptors and 8 MiB of arenas.
+
+During a raw scan, inline stripes, keys and skip views borrow the pinned leaf for
 the callback. `AppendStripeInto` copies data into caller-owned storage.
 
 The overflow page map sizes its prefix from the leaf's column count.

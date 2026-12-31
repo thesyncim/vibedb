@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
@@ -38,6 +39,7 @@ type memoryBulkCol struct {
 	isText    bool
 	isPK      bool
 	isTextPK  bool
+	nullable  bool
 	lo, hi    int64
 	schemaTyp store.SchemaType
 }
@@ -55,7 +57,7 @@ func dupPKError(tableName string) error {
 //
 // Note: Durable non-temp tables continue to use Session.BeginCopyBulk.
 func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, cols []string) (*MemoryCopyBulkWriter, bool, error) {
-	if s == nil || s.conn == nil || s.conn.temps == nil || len(cols) == 0 {
+	if s == nil || s.conn == nil || s.conn.temps == nil || len(cols) == 0 || s.conn.isReadOnlyTx() {
 		return nil, false, nil
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -97,9 +99,11 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		if isPK {
 			pkIdx = len(meta)
 		}
+		st := store.SchemaType(f.Types)
+		nullable := !isPK && !f.Required && (st&store.SchemaNull) != 0
 		meta = append(meta, memoryBulkCol{
 			inputIdx: inIdx, name: fName, isText: isText, isPK: isPK, isTextPK: isText && isPK,
-			lo: lo, hi: hi, schemaTyp: store.SchemaType(f.Types) &^ store.SchemaNull,
+			nullable: nullable, lo: lo, hi: hi, schemaTyp: st &^ store.SchemaNull,
 		})
 	}
 	if pkIdx < 0 {
@@ -116,8 +120,10 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 	}
 
 	d := m.columns
+	acquired := false
 	if d == nil {
 		d = s.conn.temps.acquireColumns(schema)
+		acquired = d != nil
 	}
 	if d == nil {
 		d = &memoryColumns{schema: schema, fields: make([]memoryField, len(meta)), primary: -1}
@@ -131,14 +137,22 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		m.columns = d
 	} else {
 		if d.schema != schema || len(d.fields) != len(meta) {
+			if acquired {
+				s.conn.temps.recycled = d
+			}
 			return nil, false, nil
 		}
 		for i := range meta {
 			if d.fields[i].name != meta[i].name {
+				if acquired {
+					s.conn.temps.recycled = d
+				}
 				return nil, false, nil
 			}
 		}
+		m.columns = d
 	}
+	s.conn.temps.beforeWrite()
 	return &MemoryCopyBulkWriter{session: s, tbl: tbl, cols: meta, firstBatch: true}, true, nil
 }
 
@@ -182,17 +196,34 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 		w.firstBatch = false
 	}
 
-	// Fast NOT NULL check over each column's null bitmap.
+	// Fast NOT NULL check over each non-nullable column's null bitmap; detect
+	// NULL values in nullable columns so we unpack out of memoryColumns.
+	hasNullableNulls := false
 	for i := range w.cols {
 		mc := &w.cols[i]
-		if err := checkCopyColumnNotNull(&cols[mc.inputIdx], rows, mc.name, w.tbl.name); err != nil {
-			return err
+		cb := &cols[mc.inputIdx]
+		if !mc.nullable {
+			if err := checkCopyColumnNotNull(cb, rows, mc.name, w.tbl.name); err != nil {
+				return err
+			}
+			continue
+		}
+		if !hasNullableNulls && cb.NullCount > 0 {
+			for r := range rows {
+				if cb.IsNull(r) {
+					hasNullableNulls = true
+					break
+				}
+			}
 		}
 	}
 
 	m := &w.tbl.rows
 	if w.unpacked || m.columns == nil {
 		return w.writeBatchRows(cols, rows)
+	}
+	if hasNullableNulls {
+		return w.unpackAndWriteBatch(cols, rows)
 	}
 
 	d := m.columns
@@ -324,6 +355,7 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 		}
 		m.rebuild(size)
 	}
+	limits := tempMutationLimits()
 	for r := range rows {
 		key := w.keyBuf[:0]
 		doc := w.docBuf[:0]
@@ -334,18 +366,28 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 			if err != nil {
 				return err
 			}
+			if len(raw)+2 > limits.MaxKeyBytes {
+				return durable.ErrKeyTooLarge
+			}
 			var ok bool
 			key, ok = orderedkey.AppendString(key, raw, orderedkey.Ascending)
 			if !ok {
-				return fmt.Errorf("key too large in column %q of relation %q", pkMC.name, w.tbl.name)
+				return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
+			}
+			if len(key) > limits.MaxKeyBytes {
+				return durable.ErrKeyTooLarge
 			}
 		} else {
 			v := pkCB.Ints[r]
 			if err := pkMC.checkIntRange(v, w.tbl.name); err != nil {
 				return err
 			}
-			var num [20]byte
-			key, _ = orderedkey.AppendNumber(key, strconv.AppendInt(num[:0], v, 10), orderedkey.Ascending)
+			var num [24]byte
+			nb := strconv.AppendInt(num[:0], v, 10)
+			if sz, ok := orderedkey.NumberEncodedSize(nb); !ok || sz > limits.MaxKeyBytes {
+				return durable.ErrKeyTooLarge
+			}
+			key, _ = orderedkey.AppendNumber(key, nb, orderedkey.Ascending)
 		}
 		if _, existing := m.probe(byteview.String(key)); existing >= 0 {
 			return dupPKError(w.tbl.name)
@@ -354,6 +396,13 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 			mc := &w.cols[i]
 			cb := &cols[mc.inputIdx]
 			doc = append(doc, mc.prefix...)
+			if cb.NullCount > 0 && cb.IsNull(r) {
+				if !mc.nullable {
+					return fmt.Errorf("null value in column %q of relation %q violates not-null constraint", mc.name, w.tbl.name)
+				}
+				doc = append(doc, "null"...)
+				continue
+			}
 			if mc.isText {
 				raw, err := mc.readValidText(cb, r)
 				if err != nil {
@@ -369,6 +418,9 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 			}
 		}
 		doc = append(doc, '}')
+		if limits.MaxDocumentBytes > 0 && len(doc) > limits.MaxDocumentBytes {
+			return durable.ErrDocumentTooLarge
+		}
 		w.keyBuf = key
 		w.docBuf = doc
 		m.insert(string(key), doc)

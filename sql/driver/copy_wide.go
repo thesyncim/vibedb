@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibeexpr/pginput"
@@ -22,10 +24,9 @@ import (
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
-// widePendingFlushBytes caps buffered pre-encoded wide blocks per partition
-// before flushing directly to disk via AppendColumnarWideBlocks so huge
-// streaming COPY loads stay bounded in RAM.
-const widePendingFlushBytes = 64 << 20
+// widePrepThrottleBytes throttles outstanding preparations. All prepared
+// blocks remain private to the transaction until validation at commit.
+const widePrepThrottleBytes = 64 << 20
 
 const maxWideCopyWorkers = 8
 
@@ -62,20 +63,27 @@ type widePartitionBuf struct {
 	hadExisting          bool
 	flushCount           int
 	needsSeal            bool
+	pendingBatches       []*columnbatch.Batch
+	pendingBatchKeys     [][]byte
 	rowsFlushed          uint64
-	flushedToDisk        bool
 	wideNeedDupChk       bool
 	pendingConflictArena []byte
-	pendingConflictSpans []wideKeySpan
+	pendingConflictSpans []wideConflictSpan
 
 	// The dispatcher reserves pendingBlocks in physical key order. Workers
 	// return encoded blocks to their slots under resMu. Consumers wait for
 	// inFlight == 0 before reading slots or recycling their backing storage.
+	blockLease    *[]durable.PreparedWideBlock
 	pendingBlocks []durable.PreparedWideBlock
 	pendingBytes  int
 	inFlight      int
 	prepErr       error
 	commitErr     error
+}
+
+// Conflict keys can span many input batches and exceed 32-bit offsets.
+type wideConflictSpan struct {
+	start, end int
 }
 
 type wideKeySpan struct {
@@ -176,10 +184,18 @@ func classifyWideDynCol(f *schemaFieldMeta) (wideDynSpec, bool) {
 	st := store.SchemaType(f.Types) &^ store.SchemaNull
 	switch st {
 	case store.SchemaArray:
+		if strings.TrimSpace(f.SQLType) == "" {
+			return wideDynSpec{kind: wideDynArray, elemKind: arrElemAuto}, true
+		}
+		ek := classifyArraySQLType(f.SQLType)
+		ba := isBoolArraySQLType(f.SQLType)
+		if ek == arrElemNone && !ba {
+			return wideDynSpec{}, false
+		}
 		return wideDynSpec{
 			kind:     wideDynArray,
-			elemKind: classifyArraySQLType(f.SQLType),
-			boolArr:  isBoolArraySQLType(f.SQLType),
+			elemKind: ek,
+			boolArr:  ba,
 		}, true
 	case store.SchemaObject, store.SchemaObject | store.SchemaArray:
 		return wideDynSpec{kind: wideDynJSONB}, true
@@ -243,6 +259,34 @@ func resolveWideCopyPKs(
 	return []int{pi}, []pkColKind{resolvePKColKind(tbl, layout.primaryKey, pkName)}, []columnbatch.ColType{cols[pi].Type}, true
 }
 
+func columnarSpecsMatch(a, b []columnbatch.ColSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || a[i].Type != b[i].Type {
+			return false
+		}
+	}
+	return true
+}
+
+func (db *database) isWideCopyChildEligibleLocked(childName string, parentCols []columnbatch.ColSpec) bool {
+	ctbl := db.tables.get(childName)
+	if ctbl == nil || ctbl.meta == nil || !ctbl.isColumnar() {
+		return false
+	}
+	if len(ctbl.columnarCols) == 0 {
+		if err := ctbl.initColumnarLayout(); err != nil {
+			return false
+		}
+	}
+	if !columnarSpecsMatch(parentCols, ctbl.columnarCols) {
+		return false
+	}
+	return ctbl.meta.tableCaps().Has(wideColumnarCopyRequiredCaps)
+}
+
 func (s *Session) beginWideColumnarCopyLocked(
 	ctx context.Context,
 	t *tx,
@@ -265,7 +309,9 @@ func (s *Session) beginWideColumnarCopyLocked(
 	if len(fields) != len(tbl.columnarCols) {
 		return nil, false, nil
 	}
-	if existing := t.tables.get(layout.name); existing != nil && (existing.writes.Spill() != nil || existing.writes.count() > 0 || existing.copyWide != nil) {
+	if existing := t.tables.get(layout.name); existing != nil &&
+		(existing.writes.Spill() != nil || existing.writes.count() > 0 ||
+			existing.copyWide != nil || existing.copySlab != nil || existing.bulkStream != nil) {
 		return nil, false, nil
 	}
 
@@ -296,6 +342,9 @@ func (s *Session) beginWideColumnarCopyLocked(
 		tk, dim := classifyTypedSQLType(fields[pi].SQLType)
 		if tk == typedNumeric && dim == 0 {
 			tk = typedNone
+		}
+		if tk == typedOID {
+			return nil, false, nil
 		}
 		colTyped[pi] = typedColumn{key: spec.Name, kind: tk, dim: dim}
 		if spec.Type == columnbatch.TypeDynamic {
@@ -344,6 +393,14 @@ func (s *Session) beginWideColumnarCopyLocked(
 		}
 		partKeyType = tbl.columnarCols[partKeyPhysIdx].Type
 		if partKeyType != columnbatch.TypeInt64 && partKeyType != columnbatch.TypeBytes {
+			return nil, false, nil
+		}
+		for i := range pm.Children {
+			if !db.isWideCopyChildEligibleLocked(pm.Children[i].Name, tbl.columnarCols) {
+				return nil, false, nil
+			}
+		}
+		if pm.DefaultChild != "" && !db.isWideCopyChildEligibleLocked(pm.DefaultChild, tbl.columnarCols) {
 			return nil, false, nil
 		}
 	}
@@ -424,6 +481,9 @@ func (w *wideColumnarCopyWriter) getOrCreateBufLocked(partName string) (*widePar
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: partition %q", ErrTableNotFound, partName)
 	}
+	if w.isPartitioned && !w.db.isWideCopyChildEligibleLocked(partName, w.specs) {
+		return nil, fmt.Errorf("vibedb: partition %q is incompatible with wide columnar COPY", partName)
+	}
 	hadExisting := tbl.collection != nil && !tbl.collection.IsEmpty()
 	pb := &widePartitionBuf{
 		tableName:   partName,
@@ -446,8 +506,20 @@ func (w *wideColumnarCopyWriter) resolvePartitionKey(cols []CopyColumnBatch, row
 	case columnbatch.TypeInt64:
 		return cb.Ints[row], "", true, nil
 	case columnbatch.TypeBytes:
-		raw := string(cb.BytesAt(row))
+		rawBytes := cb.BytesAt(row)
 		if isTemporalPartitionType(w.pm.KeyType) {
+			noTZ := w.partKeyPhysIdx >= 0 && w.partKeyPhysIdx < len(w.colTyped) && w.colTyped[w.partKeyPhysIdx].kind == typedTimestamp
+			if noTZ {
+				out, err := w.canonicalizeWideBytes(&w.colTyped[w.partKeyPhysIdx], rawBytes)
+				if err != nil {
+					return 0, "", false, err
+				}
+				if n, canon, ok := parseTimestampToNano(string(out)); ok {
+					return n, canon, true, nil
+				}
+				return 0, "", false, fmt.Errorf("vibedb: invalid timestamp partition key %q", string(rawBytes))
+			}
+			raw := string(rawBytes)
 			if n, canon, ok := parseTimestampToNano(raw); ok {
 				return n, canon, true, nil
 			}
@@ -463,7 +535,17 @@ func (w *wideColumnarCopyWriter) resolvePartitionKey(cols []CopyColumnBatch, row
 			}
 			return 0, "", false, fmt.Errorf("vibedb: invalid timestamp partition key %q", raw)
 		}
-		return 0, raw, false, nil
+		if w.partKeyPhysIdx >= 0 && w.partKeyPhysIdx < len(w.colTyped) {
+			typed := &w.colTyped[w.partKeyPhysIdx]
+			if typed.kind == typedUUID || typed.kind == typedBPChar || typed.kind == typedVarchar || typed.kind == typedName {
+				var err error
+				rawBytes, err = w.canonicalizeWideBytes(typed, rawBytes)
+				if err != nil {
+					return 0, "", false, err
+				}
+			}
+		}
+		return 0, string(rawBytes), false, nil
 	default:
 		return 0, "", false, errors.New("vibedb: unsupported partition key column type in COPY")
 	}
@@ -505,8 +587,18 @@ func (w *wideColumnarCopyWriter) validateBatchKinds(cols []CopyColumnBatch) erro
 
 func (w *wideColumnarCopyWriter) canonicalizeWideBytes(typed *typedColumn, raw []byte) ([]byte, error) {
 	switch typed.kind {
-	case typedNone, typedVarchar, typedBPChar, typedName:
+	case typedNone:
 		return raw, nil
+	case typedVarchar, typedBPChar:
+		if !utf8.Valid(raw) {
+			return nil, fmt.Errorf("vibedb: invalid UTF-8 in column %q", typed.key)
+		}
+		return typed.cutText(raw)
+	case typedName:
+		if !utf8.Valid(raw) {
+			return nil, fmt.Errorf("vibedb: invalid UTF-8 in column %q", typed.key)
+		}
+		return sqlast.TruncatePGNameBytes(raw), nil
 	case typedTimestamp, typedTimestampTZ:
 		needUTC := typed.kind == typedTimestampTZ
 		if sqldatetime.IsCanonicalTimestamptzASCII(raw) {
@@ -630,7 +722,20 @@ func (w *wideColumnarCopyWriter) encodePK(pb *widePartitionBuf, cols []CopyColum
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, 0, errors.New("vibedb: invalid float primary key")
 		}
-		pb.keyArena, err = appendOrderedCopyPKNumber(pb.keyArena, pginput.AppendFloat8(w.numBuf[:0], f), w.limits.MaxKeyBytes)
+		var pkNumBytes []byte
+		if w.pkPhysIdx < len(w.colTyped) && w.colTyped[w.pkPhysIdx].kind == typedFloat4 {
+			f32, ferr := normalizeFloat4Value(f, &w.colTyped[w.pkPhysIdx])
+			if ferr != nil {
+				return 0, 0, ferr
+			}
+			pkNumBytes = pginput.AppendFloat4(w.numBuf[:0], f32)
+		} else {
+			if f == 0 {
+				f = 0
+			}
+			pkNumBytes = pginput.AppendFloat8(w.numBuf[:0], f)
+		}
+		pb.keyArena, err = appendOrderedCopyPKNumber(pb.keyArena, pkNumBytes, w.limits.MaxKeyBytes)
 		if err != nil {
 			return 0, 0, err
 		}
