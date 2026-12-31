@@ -18,6 +18,7 @@ type fastPointPlan struct {
 	epoch       *catalogLayoutEpoch
 	collection  *durable.Table
 	columnar    bool
+	isComposite bool
 	eligible    bool
 	simpleParam bool
 	maxKeyBytes int
@@ -25,6 +26,7 @@ type fastPointPlan struct {
 	whereParam  int
 	projKeys    []string
 	colPlan     columnarPointPlan
+	compPlan    compositePKPlan
 }
 
 func (s *stmt) bindFastPointPlan(db *database) *fastPointPlan {
@@ -42,30 +44,53 @@ func (s *stmt) bindFastPointPlan(db *database) *fastPointPlan {
 		fp = &fastPointPlan{epoch: db.layoutEpoch.Load()}
 		if t, ok := db.tables.find(s.query.Table()); ok && t != nil &&
 			t.meta != nil && t.meta.Partitioning == nil &&
-			!t.meta.isUnpopulatedMatView() && t.collection != nil &&
-			s.pointPath == t.rowKeyPath() {
-			if limits, limitErr := t.mutationLimits(); limitErr == nil {
-				if whereKey, whereParam, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= 8 {
-					fp.collection = t.collection
-					fp.columnar = t.isColumnar()
-					fp.maxKeyBytes = limits.MaxKeyBytes
-					fp.whereKey = whereKey
-					fp.whereParam = whereParam
-					fp.projKeys = projKeys
-					fp.simpleParam = s.pointPredicate != nil &&
-						s.pointPredicate.Kind == sqlast.ExprCompare &&
-						s.pointPredicate.Value.Kind == sqlast.OperandParam &&
-						s.computed == nil &&
-						len(s.paramColumnTypes) == 0
-					if fp.columnar {
-						if prev != nil && prev.columnar {
-							fp.colPlan = prev.colPlan
+			!t.meta.isUnpopulatedMatView() && t.collection != nil {
+			if s.compositePointCandidate && len(t.meta.PrimaryKeys) > 1 {
+				projKeys := s.query.DirectPointProjKeys()
+				if len(projKeys) > 0 && len(projKeys) <= 8 && s.computed == nil {
+					if comp, compOK := bindCompositePKPlan(s, t, s.query.DrivingPredicate()); compOK &&
+						comp.exactCanonical && s.query.DirectPointWhereCount() == comp.arity {
+						fp.collection = t.collection
+						fp.columnar = t.isColumnar()
+						fp.isComposite = true
+						fp.maxKeyBytes = comp.maxKeyBytes
+						fp.projKeys = projKeys
+						fp.compPlan = comp
+						if fp.columnar {
+							if prev != nil && prev.columnar {
+								fp.colPlan = prev.colPlan
+							}
+							if !fp.colPlan.bind(t.columnarSchema, "", projKeys) {
+								fp.colPlan = columnarPointPlan{}
+							}
 						}
-						if !fp.colPlan.bind(t.columnarSchema, whereKey, projKeys) {
-							fp.colPlan = columnarPointPlan{}
-						}
+						fp.eligible = true
 					}
-					fp.eligible = true
+				}
+			} else if s.pointPath == t.rowKeyPath() {
+				if limits, limitErr := t.mutationLimits(); limitErr == nil {
+					if whereKey, whereParam, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= 8 {
+						fp.collection = t.collection
+						fp.columnar = t.isColumnar()
+						fp.maxKeyBytes = limits.MaxKeyBytes
+						fp.whereKey = whereKey
+						fp.whereParam = whereParam
+						fp.projKeys = projKeys
+						fp.simpleParam = s.pointPredicate != nil &&
+							s.pointPredicate.Kind == sqlast.ExprCompare &&
+							s.pointPredicate.Value.Kind == sqlast.OperandParam &&
+							s.computed == nil &&
+							len(s.paramColumnTypes) == 0
+						if fp.columnar {
+							if prev != nil && prev.columnar {
+								fp.colPlan = prev.colPlan
+							}
+							if !fp.colPlan.bind(t.columnarSchema, whereKey, projKeys) {
+								fp.colPlan = columnarPointPlan{}
+							}
+						}
+						fp.eligible = true
+					}
 				}
 			}
 		}
@@ -150,27 +175,141 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, true, err
 	}
-	if s.computed != nil || len(s.paramColumnTypes) != 0 {
-		var err error
-		args, err = s.completeArgs(args)
-		if err != nil {
+	c := s.conn
+	var (
+		fp       *fastPointPlan
+		memLimit int64
+	)
+	if s.compositePointCandidate && s.computed == nil {
+		if err := s.checkQueryReady(ctx); err != nil {
 			return nil, true, err
 		}
+		var memErr error
+		memLimit, memErr = driverQueryMemory(c.exec.Options)
+		if memErr != nil {
+			return nil, false, nil
+		}
+		fp = s.bindFastPointPlan(c.db)
+		if fp == nil || !fp.isComposite {
+			if len(s.paramColumnTypes) != 0 {
+				var err error
+				args, err = s.completeArgs(args)
+				if err != nil {
+					return nil, true, err
+				}
+			}
+			if fp == nil {
+				return nil, false, nil
+			}
+		}
+	} else {
+		if s.computed != nil || len(s.paramColumnTypes) != 0 {
+			var err error
+			args, err = s.completeArgs(args)
+			if err != nil {
+				return nil, true, err
+			}
+		}
+		if err := s.checkQueryReady(ctx); err != nil {
+			return nil, true, err
+		}
+		var memErr error
+		memLimit, memErr = driverQueryMemory(c.exec.Options)
+		if memErr != nil {
+			return nil, false, nil
+		}
+		fp = s.bindFastPointPlan(c.db)
+		if fp == nil {
+			return nil, false, nil
+		}
 	}
-	if err := s.checkQueryReady(ctx); err != nil {
-		return nil, true, err
-	}
-	c := s.conn
-	memLimit, memErr := driverQueryMemory(c.exec.Options)
-	if memErr != nil {
-		return nil, false, nil
-	}
-	fp := s.bindFastPointPlan(c.db)
-	if fp == nil {
-		return nil, false, nil
-	}
-	var keyStack [128]byte
+	var keyStack [512]byte
 	var keyBytes []byte
+	if fp.isComposite {
+		var isNull, ok bool
+		keyBytes, isNull, ok = fp.compPlan.encodeFromArgs(keyStack[:0], args, false)
+		if !ok {
+			return nil, false, nil
+		}
+		if isNull {
+			if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+				if fillErr != nil {
+					return nil, true, fillErr
+				}
+				c.open = true
+				return c.resetRows(s, cur, nil), true, nil
+			}
+			return nil, false, nil
+		}
+		if fp.columnar {
+			if fp.colPlan.schema != nil {
+				status, pErr := fp.colPlan.lookup(fp.collection, keyBytes)
+				switch status {
+				case durable.PointHit:
+					cur, filled, fillErr := s.query.FillDirectPointColumnarDirect(
+						&c.exec, &fp.colPlan.batch, fp.colPlan.projPos, args,
+					)
+					if filled {
+						if fillErr != nil {
+							return nil, true, fillErr
+						}
+						c.open = true
+						return c.resetRows(s, cur, nil), true, nil
+					}
+				case durable.PointAbsent:
+					if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+						if fillErr != nil {
+							return nil, true, fillErr
+						}
+						c.open = true
+						return c.resetRows(s, cur, nil), true, nil
+					}
+					return nil, false, nil
+				case durable.PointError:
+					if errors.Is(pErr, durable.ErrClosed) || c.db.layoutEpoch.Load() != fp.epoch {
+						s.fastPoint = nil
+						return nil, false, nil
+					}
+					return nil, true, pErr
+				}
+			}
+			return nil, false, nil
+		}
+		var values [8]durable.PointFieldValue
+		if s.pointProjSc == nil {
+			s.pointProjSc = new(durable.PointFieldScratch)
+		}
+		_, status, pErr := fp.collection.ProjectPointFieldsStatus(
+			keyBytes, "", fp.projKeys, values[:len(fp.projKeys)], s.pointProjSc,
+		)
+		switch status {
+		case durable.PointHit:
+			cur, filled, fillErr := s.query.FillDirectPointValuesDirect(&c.exec, values[:len(fp.projKeys)], args)
+			if filled {
+				if fillErr != nil {
+					return nil, true, fillErr
+				}
+				c.open = true
+				return c.resetRows(s, cur, nil), true, nil
+			}
+		case durable.PointAbsent:
+			if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+				if fillErr != nil {
+					return nil, true, fillErr
+				}
+				c.open = true
+				return c.resetRows(s, cur, nil), true, nil
+			}
+			return nil, false, nil
+		case durable.PointError:
+			if errors.Is(pErr, durable.ErrClosed) || c.db.layoutEpoch.Load() != fp.epoch {
+				s.fastPoint = nil
+				return nil, false, nil
+			}
+			return nil, true, pErr
+		}
+		return nil, false, nil
+	}
 	if fp.simpleParam && fp.whereParam >= 0 && fp.whereParam < len(args) {
 		var matchable, ok bool
 		keyBytes, matchable, ok = encodeDirectPointScalarKey(keyStack[:0], args[fp.whereParam], fp.maxKeyBytes)

@@ -680,6 +680,9 @@ type Table struct {
 	overlayWindow atomic.Pointer[primaryUnifiedOverlay]
 	// overlaySpare is an empty window that waits for the next replacement.
 	overlaySpare *primaryUnifiedOverlay
+	// overflowDir is a fixed-size lock-free cache of immutable overflow chain
+	// span directories (2 KiB constant memory at any table scale).
+	overflowDir [256]atomic.Pointer[columnarOverflowDirEntry]
 	tableResources
 
 	// Cache-line pad isolating read-mostly fields from write-lane mutations.

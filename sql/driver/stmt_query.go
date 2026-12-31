@@ -38,7 +38,7 @@ func (s *stmt) queryRowsCandidates(
 		s.conn.clock.depth == 0 && !s.mutationCTE && s.mutation == nil && !s.explain &&
 		!s.referencesGraph && !s.tempOp && !s.hasTempDep && s.portal == nil &&
 		s.outputProcedure() == nil && s.views == nil && s.conn.exec.Options.Graph == nil &&
-		s.pointCandidate && len(s.dependencies) <= 1 && s.conn.db != nil &&
+		(s.pointCandidate || s.compositePointCandidate) && len(s.dependencies) <= 1 && s.conn.db != nil &&
 		(s.conn.db.wasmFuncs == nil || s.conn.db.wasmFuncs.Count() == 0) {
 		if r, ok, err := s.tryFastDirectPointQuery(ctx, args); ok {
 			return r, err

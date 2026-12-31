@@ -46,6 +46,7 @@ type stmt struct {
 	rowKeys        rowKeys
 	pointProjSc    *durable.PointFieldScratch
 	fastPoint      *fastPointPlan
+	directPoint    *directPointPlan
 	direct         *directRead
 	directColScan  *directColumnarScan
 	fastUpd        *fastIntUpdatePlan
@@ -92,24 +93,25 @@ type stmt struct {
 	// rebuilding or mutating it a second time while measuring the slot.
 	reuseRetainedBytes int64
 
-	pointCandidate        bool
-	primaryPoint          bool
-	serialPointSafe       bool
-	indexLookup           bool // reads the rows of one index key
-	rowQuery              bool // reads one table and aggregates nothing
-	serialMutationSafe    bool
-	catalogJoin           bool
-	virtualCatalog        bool
-	mutationCTE           bool
-	tempOp                bool
-	hasTempDep            bool
-	referencesGraph       bool
-	rbacSuperuser         bool
-	explain               bool
-	analyze               bool
-	closed                bool
-	primaryRangePathOwned bool
-	directIdleEligible    bool
+	pointCandidate          bool
+	compositePointCandidate bool
+	primaryPoint            bool
+	serialPointSafe         bool
+	indexLookup             bool // reads the rows of one index key
+	rowQuery                bool // reads one table and aggregates nothing
+	serialMutationSafe      bool
+	catalogJoin             bool
+	virtualCatalog          bool
+	mutationCTE             bool
+	tempOp                  bool
+	hasTempDep              bool
+	referencesGraph         bool
+	rbacSuperuser           bool
+	explain                 bool
+	analyze                 bool
+	closed                  bool
+	primaryRangePathOwned   bool
+	directIdleEligible      bool
 }
 
 var (

@@ -600,7 +600,8 @@ func validateDurableColumnarWireShape(colOIDs []int32, formats []int16) (anyFall
 		}
 		switch colOIDs[i] {
 		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar,
+			pgDirectOIDUUID:
 		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
 			anyFallible = true
 		case pgDirectOIDNumeric:

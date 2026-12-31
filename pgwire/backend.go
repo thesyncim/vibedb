@@ -681,6 +681,21 @@ type BackendDirectPGv3Int64Writer interface {
 	) (written []byte, rows int64, handled bool, err error)
 }
 
+// BackendDirectPGv3ParamsWriter is implemented by BackendStatement values that
+// support zero-alloc fused Bind+Execute(0)+Sync execution from raw borrowed
+// PGWire parameter spans (single or composite PKs including int/text/uuid/bool).
+type BackendDirectPGv3ParamsWriter interface {
+	WriteDirectPGv3Params(
+		ctx context.Context,
+		dst []byte,
+		colOIDs []int32,
+		formats []int16,
+		params *[sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam,
+		paramCount int,
+		flush func([]byte) error,
+	) (written []byte, rows int64, handled bool, err error)
+}
+
 // BackendDirectPGv3ExecInt64Batch is implemented by BackendStatement values
 // that execute K eligible non-returning DML statements of the same prepared
 // statement in one durable write wave and one DataSync. The outcome of
