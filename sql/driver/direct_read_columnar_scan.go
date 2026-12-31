@@ -67,6 +67,7 @@ type directColumnarScan struct {
 	topK               *durableTopKPlan
 	groupBy            *durableGroupByPlan
 	point              *durableColumnarPointPlan
+	prefixRange        *durableColumnarPrefixPlan
 	boundBuf           []durableBoundInterval
 	selBuf             []uint32
 	strTargetBuf       [exprjit.MaxStrViewCols][]byte
@@ -441,6 +442,14 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.limit, sc.table = sel.Limit, t.collection
 		return
 	}
+	if s.computed == nil && len(sel.DistinctOnExprs()) == 0 && len(sel.GroupByScalarExprs()) == 0 &&
+		sel.Where != nil && t.collection != nil {
+		if pr := planDurableColumnarPrefix(s, t, sel, cSchema, headers); pr != nil {
+			sc.prefixRange = pr
+			sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
+			return
+		}
+	}
 	if len(sel.OrderBy) > 0 {
 		if s.computed != nil || sel.Limit == nil || t.collection == nil {
 			return
@@ -779,6 +788,9 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 		}
 		out, n, handled := sc.execMultiAgg(dst, colOIDs, formats, args)
 		return out, n, handled, nil
+	}
+	if sc.prefixRange != nil {
+		return sc.execPrefixRange(ctx, dst, colOIDs, formats, s, args, anyFallible, flush)
 	}
 	if sc.topK != nil {
 		return sc.execTopK(ctx, dst, colOIDs, formats, args, anyFallible, flush)
