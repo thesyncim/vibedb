@@ -4,8 +4,6 @@ import (
 	"context"
 	"math"
 	"slices"
-	"sync"
-	"sync/atomic"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	exprjit "github.com/thesyncim/vibeexpr"
@@ -557,33 +555,11 @@ func appendMemoryColumnPGv3(dst []byte, d *memoryColumns, first int64, slot, row
 
 const memoryWireBinaryMaxCols = 16
 
-var (
-	memoryWireBinaryMu    sync.Mutex
-	memoryWireBinaryPlans [memoryWireBinaryMaxCols + 1]atomic.Pointer[exprjit.CompiledWireBinary]
-)
-
 func getMemoryWireBinaryInt64(width int) *exprjit.CompiledWireBinary {
 	if width < 1 || width > memoryWireBinaryMaxCols {
 		return nil
 	}
-	if cw := memoryWireBinaryPlans[width].Load(); cw != nil {
-		return cw
-	}
-	memoryWireBinaryMu.Lock()
-	defer memoryWireBinaryMu.Unlock()
-	if cw := memoryWireBinaryPlans[width].Load(); cw != nil {
-		return cw
-	}
-	specs := make([]exprjit.WireColSpec, width)
-	for i := range width {
-		specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
-	}
-	cw, err := exprjit.CompileWireBinary(specs)
-	if err != nil {
-		return nil
-	}
-	memoryWireBinaryPlans[width].Store(cw)
-	return cw
+	return getCompiledWireBinary(width, 0)
 }
 
 func tryWriteMemoryDirectScanBinaryWire(

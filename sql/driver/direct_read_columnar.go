@@ -767,37 +767,19 @@ func (d *directRead) appendColumnarRange(dst []byte, oids []int32, formats []int
 	return cc.encodeRows(dst, len(dst), lo, hi, cc.desc, oids, formats, directRangeBytes, false)
 }
 
-type wireBinCacheKey struct {
-	width   uint8
-	f64Mask uint32
-}
-
-var (
-	durableWireBinMu    sync.RWMutex
-	durableWireBinCache map[wireBinCacheKey]*exprjit.CompiledWireBinary
-	wireBinaryInputPool = memlife.NewPool(
-		func() *exprjit.WireBinaryInput { return &exprjit.WireBinaryInput{} },
-		func(in *exprjit.WireBinaryInput) bool {
-			*in = exprjit.WireBinaryInput{}
-			return true
-		},
-	)
+var wireBinaryInputPool = memlife.NewPool(
+	func() *exprjit.WireBinaryInput { return &exprjit.WireBinaryInput{} },
+	func(in *exprjit.WireBinaryInput) bool {
+		*in = exprjit.WireBinaryInput{}
+		return true
+	},
 )
 
 func getCompiledWireBinary(width int, f64Mask uint32) *exprjit.CompiledWireBinary {
-	key := wireBinCacheKey{width: uint8(width), f64Mask: f64Mask}
-	durableWireBinMu.RLock()
-	wb := durableWireBinCache[key]
-	durableWireBinMu.RUnlock()
-	if wb != nil {
-		return wb
+	if width <= 0 || width > exprjit.MaxCols {
+		return nil
 	}
-	durableWireBinMu.Lock()
-	defer durableWireBinMu.Unlock()
-	if wb = durableWireBinCache[key]; wb != nil {
-		return wb
-	}
-	specs := make([]exprjit.WireColSpec, width)
+	var specs [exprjit.MaxCols]exprjit.WireColSpec
 	for i := range width {
 		kind := exprjit.WireColInt64
 		if f64Mask&(uint32(1)<<uint(i)) != 0 {
@@ -805,15 +787,9 @@ func getCompiledWireBinary(width int, f64Mask uint32) *exprjit.CompiledWireBinar
 		}
 		specs[i] = exprjit.WireColSpec{Kind: kind, ColIdx: i}
 	}
-	wb, err := exprjit.CompileWireBinary(specs)
+	wb, err := query.SharedExprJIT().CompileWire(specs[:width])
 	if err != nil {
 		return nil
-	}
-	if durableWireBinCache == nil {
-		durableWireBinCache = make(map[wireBinCacheKey]*exprjit.CompiledWireBinary, 8)
-	}
-	if len(durableWireBinCache) < 64 {
-		durableWireBinCache[key] = wb
 	}
 	return wb
 }
@@ -823,7 +799,7 @@ func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb 
 	if width == 0 || width > exprjit.MaxCols {
 		return nil, false, false
 	}
-	var f64Mask uint32
+	var specs [exprjit.MaxCols]exprjit.WireColSpec
 	for i := range width {
 		if pgDirectFormatFor(formats, i) != 1 {
 			return nil, false, false
@@ -835,17 +811,24 @@ func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb 
 			if oids[i] != pgDirectOIDInt8 {
 				return nil, false, false
 			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
 		case columnbatch.TypeFloat64:
 			if oids[i] != pgDirectOIDFloat8 {
 				return nil, false, false
 			}
-			f64Mask |= uint32(1) << uint(i)
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
+		case columnbatch.TypeBool:
+			if oids[i] != pgDirectOIDBool {
+				return nil, false, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
 		default:
 			return nil, false, false
 		}
 	}
-	wb = getCompiledWireBinary(width, f64Mask)
-	return wb, anyNulls, wb != nil
+	var err error
+	wb, err = query.SharedExprJIT().CompileWire(specs[:width])
+	return wb, anyNulls, err == nil && wb != nil
 }
 
 func (c *directColumnarCache) tryEncodeWireBinary(
@@ -887,9 +870,15 @@ func (c *directColumnarCache) tryEncodeWireBinary(
 	}
 	for i := range oids {
 		col := c.outCol(i)
-		if col.typ == columnbatch.TypeFloat64 {
+		switch col.typ {
+		case columnbatch.TypeFloat64:
 			in.F64Cols[i] = col.floats[rowLo:rowHi]
-		} else {
+		case columnbatch.TypeBool:
+			if !col.ensureBoolInts(c.rows) {
+				return dst[:start], 0, false
+			}
+			in.Cols[i] = col.boolInts[rowLo:rowHi]
+		default:
 			in.Cols[i] = col.ints[rowLo:rowHi]
 		}
 		if col.hasNulls {

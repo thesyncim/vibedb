@@ -494,7 +494,7 @@ func getVCSBTopKExecutor(k int, minMode bool) *exprjit.DynamicTopKExecutor {
 	}
 	var err error
 	if ex, err = exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
-		K: k, MinMode: minMode, Cache: getVCSBInstantJIT().cache,
+		K: k, MinMode: minMode, Cache: getVCSBInstantJIT().Cache(),
 	}); err != nil {
 		return nil
 	}

@@ -3373,3 +3373,195 @@ func BenchmarkDurableColumnarWave13(b *testing.B) {
 		})
 	}
 }
+
+func setupWireBinBoolOrdersDB(tb testing.TB, rows int, nullable bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "wirebinbool.vdb"))
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatalf("session: %v", err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE orders_bool (
+		id BIGINT PRIMARY KEY,
+		amount BIGINT,
+		price DOUBLE PRECISION,
+		paid BOOLEAN
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("create: %v", err)
+	}
+	const chunk = 64
+	var buf bytes.Buffer
+	for start := 1; start <= rows; start += chunk {
+		end := min(start+chunk-1, rows)
+		buf.Reset()
+		buf.WriteString(`INSERT INTO orders_bool (id, amount, price, paid) VALUES `)
+		for id := start; id <= end; id++ {
+			if id > start {
+				buf.WriteByte(',')
+			}
+			amt := fmt.Sprintf("%d", (id*37)%100000)
+			pr := fmt.Sprintf("%.2f", float64(id)*1.25)
+			pd := "false"
+			if id%2 == 0 {
+				pd = "true"
+			}
+			if nullable && id%11 == 0 {
+				amt = "NULL"
+			}
+			if nullable && id%5 == 0 {
+				pr = "NULL"
+			}
+			if nullable && id%7 == 0 {
+				pd = "NULL"
+			}
+			fmt.Fprintf(&buf, "(%d, %s, %s, %s)", id, amt, pr, pd)
+		}
+		if _, err := sess.Exec(ctx, buf.String()); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("insert %d..%d: %v", start, end, err)
+		}
+	}
+	return db, sess
+}
+
+func TestDurableWireBinaryBoolParityAndZeroAlloc(t *testing.T) {
+	specs := []exprjit.WireColSpec{
+		{Kind: exprjit.WireColInt64, ColIdx: 0},
+		{Kind: exprjit.WireColInt64, ColIdx: 1},
+		{Kind: exprjit.WireColFloat64, ColIdx: 2},
+		{Kind: exprjit.WireColBool, ColIdx: 3},
+	}
+	wb, err := query.SharedExprJIT().CompileWire(specs)
+	if err != nil || wb == nil {
+		t.Fatalf("CompileWire(bool): %v", err)
+	}
+	if exprjit.NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") && !wb.IsNative() {
+		t.Fatalf("expected native CompileWire encoder for WireColBool on %s", runtime.GOARCH)
+	}
+	ctx := context.Background()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDBool}
+	fmts := []int16{1}
+	qRange := `SELECT id, amount, price, paid FROM orders_bool WHERE id >= $1 AND id <= $2`
+	qSel := `SELECT id, amount, price, paid FROM orders_bool WHERE amount > $1`
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupWireBinBoolOrdersDB(t, 300, nullable)
+			defer db.Close()
+			defer sess.Close()
+
+			pRange, err := sess.Prepare(ctx, qRange)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pRange.Close()
+			var buf []byte
+			for _, rng := range [][2]int64{{1, 128}, {65, 192}, {4, 70}, {66, 140}} {
+				want, wantRows := encodeQueryAnyRef(t, sess, qRange, oids, fmts, rng[0], rng[1])
+				var gotRows int64
+				var handled bool
+				buf, gotRows, handled, err = pRange.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, rng, 2, nil)
+				if err != nil || !handled || gotRows != wantRows || !bytes.Equal(buf, want) {
+					t.Fatalf("range %v: handled=%v rows=%d want=%d err=%v eq=%v", rng, handled, gotRows, wantRows, err, bytes.Equal(buf, want))
+				}
+			}
+
+			// Warm 0 allocs/op on 64-aligned native WireColBool range.
+			buf = make([]byte, 0, 8192)
+			if _, _, h, err := pRange.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil); err != nil || !h {
+				t.Fatalf("warmup range: h=%v err=%v", h, err)
+			}
+			assertZeroAllocs(t, "WireColBool range", 100, func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = pRange.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil)
+				if werr != nil || !h {
+					t.Fatalf("alloc range: h=%v err=%v", h, werr)
+				}
+			})
+
+			// Selective scan with WireColBool.
+			pSel, err := sess.Prepare(ctx, qSel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pSel.Close()
+			want, wantRows := encodeQueryAnyRef(t, sess, qSel, oids, fmts, int64(50000))
+			var got []byte
+			buf, gotRows, handled, err := pSel.WriteDirectPGv3(ctx, buf[:0], oids, fmts, []any{int64(50000)}, func(b []byte) error {
+				got = append(got, b...)
+				return nil
+			})
+			got = append(got, buf...)
+			if err != nil || !handled || gotRows != wantRows || !bytes.Equal(got, want) {
+				t.Fatalf("selective mismatch: handled=%v rows=%d want=%d err=%v eq=%v", handled, gotRows, wantRows, err, bytes.Equal(got, want))
+			}
+		})
+	}
+}
+
+func BenchmarkDurablePKRangeWireBinaryInt8Float8Bool(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupWireBinBoolOrdersDB(b, 50_000, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDBool}
+	fmts := []int16{1}
+	q := `SELECT id, amount, price, paid FROM orders_bool WHERE id >= $1 AND id <= $2`
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+
+	for _, span := range []int64{100, 500} {
+		rng := [2]int64{1, span}
+		buf := make([]byte, 0, int(span)*64)
+		b.Run(fmt.Sprintf("span=%d/CompileWireBinary", span), func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, rng, 2, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				buf, _, h, werr = p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, rng, 2, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/GoAppendRow", span), func(b *testing.B) {
+			cc := p.statement.directRead().col
+			if !cc.ensure(p.statement.directRead().table) {
+				b.Fatal("cache ensure failed")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				out := buf[:0]
+				for row := range int(span) {
+					var ok bool
+					out, ok = cc.appendRow(out, row, oids, fmts)
+					if !ok {
+						b.Fatal("appendRow failed")
+					}
+				}
+				buf = out
+			}
+		})
+	}
+}
