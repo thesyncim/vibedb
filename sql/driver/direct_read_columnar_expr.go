@@ -511,8 +511,8 @@ func bindDurableStrViews(
 		return true
 	}
 	for i, pos := range strCols {
-		col := &cc.cols[pos]
-		if !col.ensureStrViews(cc.arena, cc.rows) {
+		col := cc.cols[pos]
+		if !col.ensureStrViews(cc.rows) {
 			return false
 		}
 		in.StrViewCols[i] = col.strViews[:cc.rows]
@@ -1475,8 +1475,8 @@ func bindDurableInSets(probeSets []durableProbeSet, bitsets []durableBitsetBind,
 	}
 	for i := range bitsets {
 		bs := &bitsets[i]
-		col := &cc.cols[bs.colPos]
-		_, dictViews, ok := col.ensureGroupDict(cc.arena, cc.rows)
+		col := cc.cols[bs.colPos]
+		_, dictViews, ok := col.ensureGroupDict(cc.rows)
 		if !ok {
 			return false
 		}
@@ -1980,14 +1980,14 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 			a := &ivs[bn.a]
 			iv.loI, iv.hiI, iv.isNull = a.loI, a.hiI, a.isNull
 		case dBoundColI64:
-			col := &cc.cols[bn.colPos]
+			col := cc.cols[bn.colPos]
 			if col.hasMinMax {
 				iv.loI, iv.hiI = col.loI64, col.hiI64
 			} else {
 				iv.loI, iv.hiI = 0, 0
 			}
 		case dBoundColF64:
-			col := &cc.cols[bn.colPos]
+			col := cc.cols[bn.colPos]
 			if col.hasNaN || col.hasInf {
 				return false
 			}
@@ -2143,7 +2143,7 @@ func prepareDurableEvalInput(
 	}
 	if maxPrec {
 		for _, pos := range cols {
-			col := &cc.cols[pos]
+			col := cc.cols[pos]
 			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
 				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
 					return false
@@ -2241,7 +2241,7 @@ func appendPGDirectMultiAggCell(
 
 func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
 	for i, pos := range exprCols {
-		col := &cc.cols[pos]
+		col := cc.cols[pos]
 		switch col.typ {
 		case columnbatch.TypeFloat64:
 			in.F64Cols[i] = col.floats[:cc.rows]
@@ -2251,7 +2251,7 @@ func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.E
 			}
 			in.Cols[i] = col.boolInts[:cc.rows]
 		case columnbatch.TypeBytes:
-			codes, _, dok := col.ensureGroupDict(cc.arena, cc.rows)
+			codes, _, dok := col.ensureGroupDict(cc.rows)
 			if !dok {
 				return false, false
 			}

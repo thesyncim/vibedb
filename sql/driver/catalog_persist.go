@@ -643,6 +643,9 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	}
 	result = errors.Join(result, d.flushHNSWIndexesLocked(), d.flushSidecarIndexesLocked())
 	d.closeWASMFuncsLocked()
+	if cs := d.colSlabs.Swap(nil); cs != nil {
+		cs.clear()
+	}
 	retryable := false
 	if d.closeCollectionInto(d.getReplicatedApplyTable(), &result, &retryable) {
 		d.setReplicatedApplyTable(nil)

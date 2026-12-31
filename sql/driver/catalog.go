@@ -371,6 +371,10 @@ type indexMeta struct {
 // matching the SQL parser's lowered method name.
 const indexMethodTin = "tin"
 
+var (
+	nextColumnSlabTableID atomic.Uint64
+)
+
 type table struct {
 	meta           *tableMeta
 	schema         *store.Schema
@@ -384,6 +388,7 @@ type table struct {
 	columnarCols   []columnbatch.ColSpec
 	columnarSchema *query.ColumnarSchema
 	schemaRev      uint64
+	slabTableID    atomic.Uint64
 
 	columnarCursors atomic.Int64
 	// bulkStreamActive prevents concurrent writers while a BulkLeafStream
@@ -392,6 +397,20 @@ type table struct {
 	// Protected by db.mu. A cursor behind this generation must copy
 	// every chunk of the staged statement in one cut.
 	columnarStagedThrough uint64
+}
+
+func (t *table) ensureSlabTableID() uint64 {
+	if t == nil {
+		return 0
+	}
+	if id := t.slabTableID.Load(); id != 0 {
+		return id
+	}
+	id := nextColumnSlabTableID.Add(1)
+	if t.slabTableID.CompareAndSwap(0, id) {
+		return id
+	}
+	return t.slabTableID.Load()
 }
 
 // transactionTableLayout is the immutable part of one table incarnation that
@@ -645,6 +664,7 @@ type database struct {
 	// rowLocks coordinates explicit SELECT ... FOR UPDATE / FOR SHARE row locks
 	// across concurrent transactions with clean release on COMMIT/ROLLBACK.
 	rowLocks          rowLockTable
+	colSlabs          atomic.Pointer[columnarSlabStore]
 	extensions        *ext.Manager
 	wasmFuncs         *wasmFuncRegistry
 	hnsw              *hnswRegistry

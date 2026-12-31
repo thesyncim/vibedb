@@ -42,13 +42,21 @@ type directColumnarCol struct {
 	ints          []int64
 	floats        []float64
 	bools         []uint64
+	boolIntsOnce  sync.Once
 	boolIntsBuilt bool
 	boolInts      []int64
 	byteOff       []uint32
 	byteLen       []uint32
+	arena         []byte
+	rows          int
+	sortedAscPK   bool
+	retainedBytes int64
+	strViewsOnce  sync.Once
 	strViewsBuilt bool
+	strViewsOK    bool
 	strViews      []exprjit.StringView16
 	strArena      exprjit.StringArena
+	dictOnce      sync.Once
 	dictBuilt     bool
 	dictTooHigh   bool
 	dictCodes     []int64
@@ -56,57 +64,24 @@ type directColumnarCol struct {
 	allASCII      bool
 }
 
-func (c *directColumnarCol) reset(typ columnbatch.ColType) {
-	c.typ = typ
-	c.scale = 0
-	c.hasNulls = false
-	c.hasNaN = false
-	c.hasInf = false
-	c.hasMinMax = false
-	c.loI64 = 0
-	c.hiI64 = 0
-	c.loF64 = 0
-	c.hiF64 = 0
-	c.nulls = c.nulls[:0]
-	c.ints = c.ints[:0]
-	c.floats = c.floats[:0]
-	c.bools = c.bools[:0]
-	c.boolIntsBuilt = false
-	c.boolInts = c.boolInts[:0]
-	c.byteOff = c.byteOff[:0]
-	c.byteLen = c.byteLen[:0]
-	c.strViewsBuilt = false
-	c.strViews = c.strViews[:0]
-	c.strArena.Reset()
-	c.dictBuilt = false
-	c.dictTooHigh = false
-	c.dictCodes = c.dictCodes[:0]
-	c.dictViews = c.dictViews[:0]
-	c.allASCII = true
-}
-
 func (c *directColumnarCol) ensureBoolInts(rows int) bool {
 	if c.typ != columnbatch.TypeBool {
 		return false
 	}
-	if c.boolIntsBuilt {
-		return true
-	}
-	if cap(c.boolInts) < rows {
-		c.boolInts = make([]int64, rows)
-	} else {
-		c.boolInts = c.boolInts[:rows]
-	}
-	for r := range rows {
-		w := r >> 6
-		var b int64
-		if w < len(c.bools) {
-			b = int64((c.bools[w] >> uint(r&63)) & 1)
+	c.boolIntsOnce.Do(func() {
+		buf := make([]int64, rows)
+		for r := range rows {
+			w := r >> 6
+			var b int64
+			if w < len(c.bools) {
+				b = int64((c.bools[w] >> uint(r&63)) & 1)
+			}
+			buf[r] = b
 		}
-		c.boolInts[r] = b
-	}
-	c.boolIntsBuilt = true
-	return true
+		c.boolInts = buf
+		c.boolIntsBuilt = true
+	})
+	return c.boolIntsBuilt && len(c.boolInts) >= rows
 }
 
 func strView16Bytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.StringView16MaxInline]byte) []byte {
@@ -147,114 +122,107 @@ func compareStrView16(a, b exprjit.StringView16, arena []byte) int {
 	return bytes.Compare(strView16Bytes(a, arena, &bufA), strView16Bytes(b, arena, &bufB))
 }
 
-func (c *directColumnarCol) ensureGroupDict(arena []byte, rows int) ([]int64, []exprjit.StringView16, bool) {
+func (c *directColumnarCol) ensureGroupDict(rows int) ([]int64, []exprjit.StringView16, bool) {
 	if c.typ != columnbatch.TypeBytes || c.hasNulls || rows <= 0 {
 		return nil, nil, false
 	}
-	if c.dictBuilt {
-		if c.dictTooHigh {
-			return nil, nil, false
+	c.dictOnce.Do(func() {
+		if !c.ensureStrViews(rows) {
+			c.dictBuilt = true
+			c.dictTooHigh = true
+			return
 		}
-		return c.dictCodes[:rows], c.dictViews, true
-	}
-	if !c.ensureStrViews(arena, rows) {
-		c.dictBuilt = true
-		c.dictTooHigh = true
-		return nil, nil, false
-	}
-	c.dictBuilt = true
-	if cap(c.dictCodes) < rows {
-		c.dictCodes = make([]int64, rows)
-	} else {
-		c.dictCodes = c.dictCodes[:rows]
-	}
-	c.dictViews = c.dictViews[:0]
-	var inlineMap map[exprjit.StringView16]int64
-	var oolMap map[string]int64
-	viewArena := c.strArena.Bytes()
-	arenaLen := uint64(len(viewArena))
-	for r, sv := range c.strViews[:rows] {
-		if sv.Len <= exprjit.StringView16MaxInline {
-			if inlineMap == nil {
-				inlineMap = make(map[exprjit.StringView16]int64, min(rows, 64))
-			}
-			if code, ok := inlineMap[sv]; ok {
-				c.dictCodes[r] = code
+		codes := make([]int64, rows)
+		var views []exprjit.StringView16
+		var inlineMap map[exprjit.StringView16]int64
+		var oolMap map[string]int64
+		viewArena := c.strArena.Bytes()
+		arenaLen := uint64(len(viewArena))
+		for r, sv := range c.strViews[:rows] {
+			if sv.Len <= exprjit.StringView16MaxInline {
+				if inlineMap == nil {
+					inlineMap = make(map[exprjit.StringView16]int64, min(rows, 64))
+				}
+				if code, ok := inlineMap[sv]; ok {
+					codes[r] = code
+					continue
+				}
+				if len(views) >= directGroupDictMaxDistinct {
+					c.dictBuilt = true
+					c.dictTooHigh = true
+					return
+				}
+				code := int64(len(views))
+				inlineMap[sv] = code
+				views = append(views, sv)
+				codes[r] = code
 				continue
 			}
-			if len(c.dictViews) >= directGroupDictMaxDistinct {
-				c.dictTooHigh = true
-				c.dictCodes = c.dictCodes[:0]
-				c.dictViews = c.dictViews[:0]
-				return nil, nil, false
+			if oolMap == nil {
+				oolMap = make(map[string]int64, min(rows, 64))
 			}
-			code := int64(len(c.dictViews))
-			inlineMap[sv] = code
-			c.dictViews = append(c.dictViews, sv)
-			c.dictCodes[r] = code
-			continue
+			off := uint64(sv.Tail)
+			end := off + uint64(sv.Len)
+			if end > arenaLen {
+				c.dictBuilt = true
+				c.dictTooHigh = true
+				return
+			}
+			raw := viewArena[off:end]
+			if code, ok := oolMap[string(raw)]; ok {
+				codes[r] = code
+				continue
+			}
+			if len(views) >= directGroupDictMaxDistinct {
+				c.dictBuilt = true
+				c.dictTooHigh = true
+				return
+			}
+			code := int64(len(views))
+			oolMap[string(raw)] = code
+			views = append(views, sv)
+			codes[r] = code
 		}
-		if oolMap == nil {
-			oolMap = make(map[string]int64, min(rows, 64))
-		}
-		off := uint64(sv.Tail)
-		end := off + uint64(sv.Len)
-		if end > arenaLen {
-			c.dictTooHigh = true
-			c.dictCodes = c.dictCodes[:0]
-			c.dictViews = c.dictViews[:0]
-			return nil, nil, false
-		}
-		raw := viewArena[off:end]
-		if code, ok := oolMap[string(raw)]; ok {
-			c.dictCodes[r] = code
-			continue
-		}
-		if len(c.dictViews) >= directGroupDictMaxDistinct {
-			c.dictTooHigh = true
-			c.dictCodes = c.dictCodes[:0]
-			c.dictViews = c.dictViews[:0]
-			return nil, nil, false
-		}
-		code := int64(len(c.dictViews))
-		oolMap[string(raw)] = code
-		c.dictViews = append(c.dictViews, sv)
-		c.dictCodes[r] = code
+		c.dictCodes = codes
+		c.dictViews = views
+		c.dictBuilt = true
+	})
+	if c.dictTooHigh || len(c.dictCodes) < rows {
+		return nil, nil, false
 	}
 	return c.dictCodes[:rows], c.dictViews, true
 }
 
-func (c *directColumnarCol) ensureStrViews(arena []byte, rows int) bool {
+func (c *directColumnarCol) ensureStrViews(rows int) bool {
 	if c.typ != columnbatch.TypeBytes {
 		return false
 	}
-	if c.strViewsBuilt {
-		return true
-	}
-	if len(c.byteOff) < rows || len(c.byteLen) < rows {
-		return false
-	}
-	if cap(c.strViews) < rows {
-		c.strViews = make([]exprjit.StringView16, rows)
-	} else {
-		c.strViews = c.strViews[:rows]
-	}
-	c.strArena.Reset()
-	arenaLen := uint64(len(arena))
-	for i := range rows {
-		if c.hasNulls && c.isNull(i) {
-			c.strViews[i] = exprjit.StringView16{}
-			continue
+	c.strViewsOnce.Do(func() {
+		if len(c.byteOff) < rows || len(c.byteLen) < rows {
+			c.strViewsBuilt = true
+			return
 		}
-		off := uint64(c.byteOff[i])
-		ln := uint64(c.byteLen[i])
-		if off > arenaLen || ln > arenaLen-off {
-			return false
+		views := make([]exprjit.StringView16, rows)
+		c.strArena.Reset()
+		arenaLen := uint64(len(c.arena))
+		for i := range rows {
+			if c.hasNulls && c.isNull(i) {
+				views[i] = exprjit.StringView16{}
+				continue
+			}
+			off := uint64(c.byteOff[i])
+			ln := uint64(c.byteLen[i])
+			if off > arenaLen || ln > arenaLen-off {
+				c.strViewsBuilt = true
+				return
+			}
+			views[i] = c.strArena.Append(c.arena[off : off+ln])
 		}
-		c.strViews[i] = c.strArena.Append(arena[off : off+ln])
-	}
-	c.strViewsBuilt = true
-	return true
+		c.strViews = views
+		c.strViewsOK = true
+		c.strViewsBuilt = true
+	})
+	return c.strViewsOK && len(c.strViews) >= rows
 }
 
 func (c *directColumnarCol) isNull(row int) bool {
@@ -285,11 +253,13 @@ type directColumnarCache struct {
 	rows          int
 	pkIdx         int
 	pkPos         int
+	db            *database
+	tableID       uint64
+	cSchema       *query.ColumnarSchema
 	scanCols      []int
 	projPos       []int
 	projOverride  []*directColumnarCol
-	cols          []directColumnarCol
-	arena         []byte
+	cols          []*directColumnarCol
 	batch         columnbatch.Batch
 	point         *columnarPointPlan // non-nil for direct single-row PK lookups (no full cache rebuild)
 }
@@ -298,7 +268,7 @@ func (c *directColumnarCache) outCol(i int) *directColumnarCol {
 	if i < len(c.projOverride) && c.projOverride[i] != nil {
 		return c.projOverride[i]
 	}
-	return &c.cols[c.projPos[i]]
+	return c.cols[c.projPos[i]]
 }
 
 func isDirectColumnarTypeSupported(t columnbatch.ColType) bool {
@@ -356,39 +326,63 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 		if !cc.point.bind(cSchema, "", cols) {
 			return
 		}
-		cc.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, desc)
+		cc.initPlan(s.conn.db, t.ensureSlabTableID(), cSchema, scanCols, projPos, pkIdx, pkPos, desc)
 		d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
 		d.initPointValue(true)
 		d.table = t.collection
 		return
 	}
 	cc.point = nil
-	cc.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, desc)
+	cc.initPlan(s.conn.db, t.ensureSlabTableID(), cSchema, scanCols, projPos, pkIdx, pkPos, desc)
 
 	d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
 	d.table = t.collection
 }
 
-func (c *directColumnarCache) initPlan(cSchema *query.ColumnarSchema, scanCols, projPos []int, pkIdx, pkPos int, desc bool) {
+func (c *directColumnarCache) initPlan(db *database, tableID uint64, cSchema *query.ColumnarSchema, scanCols, projPos []int, pkIdx, pkPos int, desc bool) {
 	c.loaded, c.eligible, c.desc, c.allInt8NoNull = false, false, desc, false
 	c.pointTracked, c.pointReuse, c.pointPromote, c.pointGen = false, 0, 0, 0
 	c.gen, c.rows, c.pkIdx, c.pkPos = 0, 0, pkIdx, pkPos
+	c.db, c.tableID, c.cSchema = db, tableID, cSchema
 	c.scanCols, c.projPos, c.projOverride = scanCols, projPos, nil
 	if cap(c.cols) < len(scanCols) {
-		c.cols = make([]directColumnarCol, len(scanCols))
+		c.cols = make([]*directColumnarCol, len(scanCols))
 	} else {
 		c.cols = c.cols[:len(scanCols)]
-	}
-	for i, idx := range scanCols {
-		c.cols[i].reset(cSchema.Types[idx])
+		clear(c.cols)
 	}
 }
 
-func (c *directColumnarCache) resetCols() {
-	for i := range c.cols {
-		c.cols[i].reset(c.cols[i].typ)
+func (c *directColumnarCache) refreshAllInt8NoNull() {
+	allInt8 := true
+	for _, pos := range c.projPos {
+		col := c.cols[pos]
+		if col == nil || col.typ != columnbatch.TypeInt64 || col.hasNulls {
+			allInt8 = false
+			break
+		}
 	}
-	c.arena = c.arena[:0]
+	c.allInt8NoNull = allInt8
+}
+
+func (c *directColumnarCache) tryAttachCachedSlabs(curGen uint64) bool {
+	if c.db == nil || c.tableID == 0 {
+		return false
+	}
+	cs := c.db.colSlabs.Load()
+	if cs == nil {
+		return false
+	}
+	rows, ok := cs.peekAll(c.tableID, curGen, c.scanCols, c.cols, true, c.pkPos)
+	if !ok {
+		return false
+	}
+	c.loaded = true
+	c.gen = curGen
+	c.rows = rows
+	c.eligible = true
+	c.refreshAllInt8NoNull()
+	return true
 }
 
 func (c *directColumnarCache) ensure(table *durable.Table) bool {
@@ -396,93 +390,25 @@ func (c *directColumnarCache) ensure(table *durable.Table) bool {
 }
 
 func (c *directColumnarCache) ensureCols(table *durable.Table, requireSortedPK bool) bool {
-	if table == nil {
+	if table == nil || c.db == nil || c.tableID == 0 {
 		return false
 	}
 	curGen := table.Generation()
 	if c.loaded && c.gen == curGen {
 		return c.eligible
 	}
-	var snap durable.Snapshot
-	if err := table.SnapshotInto(&snap); err != nil {
-		return false
-	}
-	defer snap.Close()
-
-	snapGen := snap.Generation()
-	if c.loaded && c.gen == snapGen {
-		return c.eligible
-	}
+	cs := c.db.ensureColSlabs()
+	snapGen, rowCount, ok := cs.loadMissing(c.tableID, table, c.cSchema, c.scanCols, c.cols, requireSortedPK, c.pkPos)
 	c.loaded = true
 	c.gen = snapGen
-	c.eligible = false
-	c.rows = 0
-	c.allInt8NoNull = false
-
-	total := snap.Len()
-	if total > directColumnarMaxCachedRows {
-		return false
-	}
-	c.resetCols()
-	if total == 0 {
-		c.eligible = true
-		return true
-	}
-
-	rowCount := 0
-	var prevPK int64
-	ok := true
-	err := snap.ScanColumnarInto(c.scanCols, &c.batch, func(b *columnbatch.Batch) error {
-		if b.Rows == 0 {
-			return nil
-		}
-		if len(b.Cols) != len(c.cols) || rowCount+b.Rows > directColumnarMaxCachedRows {
-			ok = false
-			return durable.ErrClosed
-		}
-		if requireSortedPK {
-			pkCol := &b.Cols[c.pkPos]
-			if pkCol.Type != columnbatch.TypeInt64 || pkCol.HasNulls() {
-				ok = false
-				return durable.ErrClosed
-			}
-			for i := range b.Rows {
-				v := pkCol.I64[i]
-				if (rowCount > 0 || i > 0) && v <= prevPK {
-					ok = false
-					return durable.ErrClosed
-				}
-				prevPK = v
-			}
-		}
-		for s := range c.cols {
-			src := &b.Cols[s]
-			dst := &c.cols[s]
-			if src.Type != dst.typ {
-				ok = false
-				return durable.ErrClosed
-			}
-			if !appendDirectColumnarBatchCol(dst, src, b.Rows, rowCount, &c.arena) {
-				ok = false
-				return durable.ErrClosed
-			}
-		}
-		rowCount += b.Rows
-		return nil
-	})
-	if err != nil || !ok {
+	if !ok {
+		c.eligible = false
+		c.rows = 0
+		c.allInt8NoNull = false
 		return false
 	}
 	c.rows = rowCount
-	allInt8 := true
-	for _, pos := range c.projPos {
-		col := &c.cols[pos]
-		if col.typ != columnbatch.TypeInt64 || col.hasNulls {
-			allInt8 = false
-			break
-		}
-	}
-	c.allInt8NoNull = allInt8
+	c.refreshAllInt8NoNull()
 	c.eligible = true
 	return true
 }
@@ -646,6 +572,10 @@ func (d *directRead) appendColumnarPoint(dst []byte, oids []int32, formats []int
 	cc := d.col
 	curGen := d.table.Generation()
 	if cc.loaded && cc.gen == curGen && cc.eligible {
+		return cc.appendPointCached(dst, target, oids, formats)
+	}
+	if cc.tryAttachCachedSlabs(curGen) {
+		cc.pointGen = curGen
 		return cc.appendPointCached(dst, target, oids, formats)
 	}
 	if !cc.pointTracked || cc.pointGen != curGen {
@@ -1028,7 +958,7 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 			out, ok = appendPGDirectBool(out, col.boolVal(row), oids[i], fmtCode)
 		case columnbatch.TypeBytes:
 			off, ln := col.byteOff[row], col.byteLen[row]
-			out, ok = appendPGDirectText(out, c.arena[off:off+ln], oids[i], fmtCode)
+			out, ok = appendPGDirectText(out, col.arena[off:off+ln], oids[i], fmtCode)
 		}
 		if !ok {
 			return dst, false

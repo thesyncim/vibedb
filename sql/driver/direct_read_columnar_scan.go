@@ -35,6 +35,7 @@ type durableParamBind struct {
 type directColumnarScan struct {
 	epoch          *catalogLayoutEpoch
 	table          *durable.Table
+	tableID        uint64
 	cache          directColumnarCache
 	limit          *sqlast.Operand
 	offset         *sqlast.Operand
@@ -364,6 +365,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 
 func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	sc.table = nil
+	sc.tableID = t.ensureSlabTableID()
 	if t.meta == nil || !t.meta.Columnar || t.meta.isMaterializedView() ||
 		t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 || s.query == nil {
 		return
@@ -384,7 +386,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok {
 			return
 		}
-		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, nil, 0, 0, false)
 		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
 		return
 	}
@@ -396,7 +398,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok {
 			return
 		}
-		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, nil, 0, 0, false)
 		sc.limit, sc.table = sel.Limit, t.collection
 		return
 	}
@@ -576,7 +578,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 			projPos[i] = slices.Index(scanCols, phys)
 		}
 	}
-	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
+	sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, projPos, 0, 0, false)
 	if len(sc.projs) > 0 {
 		sc.projOverride = make([]*directColumnarCol, len(projPhys))
 		for j := range sc.projs {

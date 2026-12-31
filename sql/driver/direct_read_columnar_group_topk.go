@@ -308,7 +308,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 			projPos[i] = slices.Index(scanCols, phys)
 		}
 	}
-	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
+	sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, projPos, 0, 0, false)
 	if len(sc.projs) > 0 {
 		sc.projOverride = make([]*directColumnarCol, len(projPhys))
 		for j := range sc.projs {
@@ -648,7 +648,7 @@ func (sc *directColumnarScan) execTopK(
 	if cc.rows == 0 || off >= int64(cc.rows) {
 		return dst, 0, true, nil
 	}
-	ordCol := &cc.cols[tp.orderPos]
+	ordCol := cc.cols[tp.orderPos]
 	if ordCol.hasNulls || (tp.isFloat && ordCol.hasNaN) {
 		return dst, 0, false, nil
 	}
@@ -1056,7 +1056,7 @@ func (sc *directColumnarScan) execGroupBy(
 	if cc.rows == 0 {
 		return dst, 0, true, nil
 	}
-	g0 := &cc.cols[gp.grpCols[0]]
+	g0 := cc.cols[gp.grpCols[0]]
 	if g0.hasNulls || (gp.is2Col && cc.cols[gp.grpCols[1]].hasNulls) {
 		return dst, 0, false, nil
 	}
@@ -1224,7 +1224,7 @@ func cmpGroupSlot(a, b uint32, cc *directColumnarCache, gp *durableGroupByPlan, 
 				va, vb = gs.keys2[a], gs.keys2[b]
 			}
 			if gp.grpTyps[oc.keyIdx] == columnbatch.TypeBytes {
-				gc := &cc.cols[gp.grpCols[oc.keyIdx]]
+				gc := cc.cols[gp.grpCols[oc.keyIdx]]
 				cmp = compareStrView16(gc.dictViews[va], gc.dictViews[vb], gc.strArena.Bytes())
 			} else if va < vb {
 				cmp = -1
@@ -1357,7 +1357,7 @@ func emitGroupRowsPGv3(
 				}
 				switch gp.grpTyps[oc.keyIdx] {
 				case columnbatch.TypeBytes:
-					gc := &cc.cols[gp.grpCols[oc.keyIdx]]
+					gc := cc.cols[gp.grpCols[oc.keyIdx]]
 					raw := strView16Bytes(gc.dictViews[key], gc.strArena.Bytes(), &inlineBuf)
 					out, ok = appendPGDirectText(out, raw, oid, fmtCode)
 				case columnbatch.TypeBool:
