@@ -89,16 +89,24 @@ TCP / Unix Accept
 
 On supported sockets the reactor answers eligible reads inline. Before
 dispatching a write or an incomplete frame it disarms the socket. A single
-worker then owns the session, socket waiter and a VibeMem lease containing
-4 KiB each for input and output. A completed inline write resets the read
-budget. After 16 consecutive inline read bursts or an idle wait, a clean
-connection returns to the reactor. A burst can contain several pipelined
-requests from one socket read.
+worker then owns the session until it returns the socket to the shard.
+The first worker read leases two 4 KiB buffers from VibeMem. The first
+blocking wait transfers close responsibility for the same nonblocking
+descriptor to a vibekit waiter. Both resources stay with the connection
+across handoffs. Only the current owner can use them. A completed inline
+write resets the read budget. After 16 consecutive inline read bursts or
+an idle wait, a clean connection returns to the reactor.
 
 The worker copies unread input and unwritten output into connection-owned
-rings before returning scratch. A direct writer borrows argument spans only
-during execution. The session clears the spans even if argument decoding
-stops partway through a Bind. A prepared statement holds its direct writer
+rings before reusing its buffers. Shutdown wakes a blocked worker. The
+final owner closes the socket once and returns the lease after the last
+I/O. The shared pool retains at most eight idle buffer pairs.
+
+The Bind decoder borrows parameter bytes through dispatch. The unnamed
+portal has session-owned argument storage for two 64-bit parameters.
+Bound values survive input reuse until close or replacement. A named
+portal owns separate storage. Direct writers release their argument spans
+even on partial decode. A prepared statement holds its direct writer
 interfaces until release.
 
 ### Pre-startup admission and defaults

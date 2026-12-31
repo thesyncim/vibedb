@@ -381,6 +381,11 @@ func (s *session) handleBind() error {
 		old.resetForBind(m.portal, stmt)
 		p = old
 		reused = true
+	} else if m.portal == "" {
+		p = &s.unnamedBind.portal
+		p.resetForBind("", stmt)
+		p.session = s
+		reused = true
 	} else if s.sparePortal != nil {
 		p = s.sparePortal
 		s.sparePortal = nil

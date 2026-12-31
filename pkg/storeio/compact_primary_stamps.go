@@ -95,7 +95,9 @@ func appendCompactPrimaryStamps(
 	builder *UnifiedPrimaryLeafBuilder,
 	rowCount int,
 ) ([]byte, bool, error) {
-	if builder.ensurePlanner().GraphRecords != nil || rowCount == 0 {
+	// Only a directly supplied record slice can carry stamps. Graph
+	// descriptors and unversioned column merges both bypass this section.
+	if builder.records == nil || rowCount == 0 {
 		return payload, false, nil
 	}
 	records := builder.records[:rowCount]

@@ -134,11 +134,17 @@ func (c *Table) encodePrimaryBatchLeafImage(
 	final []storeio.CommonPrimaryLeafRecord,
 	overlayApplied, tailAppendOnly bool,
 ) ([]byte, error) {
+	// Every result is copied into the batch arena or split-key scratch.
+	// End the planner's borrows while the source page is still pinned.
+	defer func() {
+		c.primaryUnifiedBuilder.ClearBorrowed()
+		clear(c.batchPrimaryReplacements)
+	}()
 	leaf.frameGen = baseGen + 1
 	var image []byte
 	// A leaf that absorbed overlay rows must take the complete planner over final.
 	if leaf.stableSlots && !overlayApplied {
-		c.batchPrimaryReplacements = c.batchPrimaryReplacements[:0]
+		c.batchPrimaryReplacements = slices.Grow(c.batchPrimaryReplacements[:0], leaf.mutationEnd-leaf.mutationAt)
 		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
 			mutation := &c.batchPrimaryMutations[mutationAt]
 			c.batchPrimaryReplacements = append(c.batchPrimaryReplacements, storeio.CommonPrimaryUnifiedReplacement{

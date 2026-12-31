@@ -173,7 +173,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		return false
 	}
 	if k == 1 && !ins.OnConflictDoNothing {
-		return execDirectInsertSingleLocked(db, t, ins, epoch, sc, plan, outAffected, outErrs)
+		return c.execDirectInsertSingleLocked(t, ins, epoch, sc, plan, outAffected, outErrs)
 	}
 	return execDirectInsertMultiLocked(db, t, ins, sc, plan, k, outAffected, outErrs)
 }
@@ -360,14 +360,14 @@ func encodeDirectInsertBatch(sc *fastInsertBatchScratch, t *table, meta *tableMe
 	return true
 }
 
-func execDirectInsertSingleLocked(db *database, t *table, ins *sqlast.InsertStmt, epoch *catalogLayoutEpoch, sc *fastInsertBatchScratch, plan *simpleInsertDirectPlan, outAffected []int64, outErrs []error) bool {
+func (c *conn) execDirectInsertSingleLocked(t *table, ins *sqlast.InsertStmt, epoch *catalogLayoutEpoch, sc *fastInsertBatchScratch, plan *simpleInsertDirectPlan, outAffected []int64, outErrs []error) bool {
 	entry := &sc.entries[0]
 	var tsv *pgfts.TSVector
 	if plan.hasGen {
 		tsv = &sc.tsv[0]
 	}
-	retry, err := execDirectInsertSingleRLock(
-		db, t, ins.Table, epoch, entry.Key, entry.Doc, entry.TypedCols,
+	retry, err := c.execDirectInsertSingleRLock(
+		t, ins.Table, epoch, entry.Key, entry.Doc, entry.TypedCols,
 		plan.hasGen, plan.genColPath, tsv,
 	)
 	if retry {

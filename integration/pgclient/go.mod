@@ -24,7 +24,7 @@ require (
 	github.com/thesyncim/vibeexpr v0.9.2 // indirect
 	github.com/thesyncim/vibegraph v0.4.1 // indirect
 	github.com/thesyncim/vibejson v0.12.1 // indirect
-	github.com/thesyncim/vibekit v0.10.2 // indirect
+	github.com/thesyncim/vibekit v0.11.0 // indirect
 	github.com/thesyncim/vibemem v0.6.1 // indirect
 	github.com/thesyncim/vibetin v0.4.1 // indirect
 	github.com/thesyncim/vibevec v0.3.1 // indirect

@@ -198,7 +198,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			derr    error
 		)
 		if tbl.directCombiner.shouldQueue(tbl) {
-			req := acquireDirectWriteReq()
+			req := &c.direct
 			req.kind = directWriteUpdate
 			req.tableName = pl.entry.table
 			req.epoch = epoch

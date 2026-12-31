@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/reactor"
 	"golang.org/x/sys/unix"
 )
 
@@ -176,14 +177,25 @@ const (
 	reactorStickySlack = 15 * time.Millisecond
 )
 
-// One worker owns both buffers until it returns to the reactor or exits.
-// Partial frames and pending writes are copied to the connection rings.
-// No session or connection pointer survives the return to the pool.
+// A connection leases both buffers on its first worker read. Only the
+// disarmed socket's current worker can borrow them. A handoff copies
+// unfinished bytes to the rings and leaves the lease on the connection.
+// Finalization returns it after the last socket operation has completed.
 type reactorStickyScratch struct {
 	rx, tx [reactorStickyProbeCap]byte
 }
 
 var reactorStickyPool scratchlease.Pool[reactorStickyScratch]
+
+func (rc *reactorConn) workerBuffers() *reactorStickyScratch {
+	if rc.buffers == nil {
+		rc.buffers = reactorStickyPool.Get()
+		if rc.buffers == nil {
+			rc.buffers = new(reactorStickyScratch)
+		}
+	}
+	return rc.buffers
+}
 
 type stickyAction uint8
 
@@ -332,11 +344,7 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 //   - (true, true):   return rc to the reactor shard and exit the worker.
 //   - (false, true):  next request is ready on rc; continue on this worker.
 func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probeInline bool) (toReactor, alive, keepProbe bool) {
-	work := reactorStickyPool.Get()
-	if work == nil {
-		work = new(reactorStickyScratch)
-	}
-	defer reactorStickyPool.Put(work)
+	work := rc.workerBuffers()
 	rxBuf := work.rx[:]
 	burst := stickyBurst{readFirst: probeInline}
 	for {
@@ -367,10 +375,10 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 		if !gotRead {
 			w, err := rc.waiter()
 			if err != nil {
-				return true, true, false
+				return false, false, false
 			}
 			now := time.Now()
-			until := w.readUntil
+			until := w.ReadDeadline()
 			if until.Sub(now) < reactorStickyWait {
 				until = now.Add(reactorStickyWait + reactorStickySlack)
 			}
@@ -477,7 +485,6 @@ func (rc *reactorConn) runWorker() {
 				}
 				continue
 			}
-			rc.endWait()
 			sh.requeue(rc)
 			return
 		}
@@ -500,9 +507,10 @@ type reactorConn struct {
 	localAddr  net.Addr
 	remoteAddr net.Addr
 
-	rxRing *reactorRing
-	txRing *reactorRing
-	wait   *reactorWaiter
+	rxRing  *reactorRing
+	txRing  *reactorRing
+	wait    *reactor.Waiter
+	buffers *reactorStickyScratch
 
 	worker          func()
 	armed           reactorArmState
@@ -528,13 +536,21 @@ func (rc *reactorConn) Shutdown() {
 func (rc *reactorConn) finalize() {
 	rc.closedOnce.Do(func() {
 		rc.closed.Store(true)
-		rc.endWait()
 		rc.closeMu.Lock()
 		if !rc.fdClosed {
-			_ = unix.Close(rc.fd)
+			if rc.wait != nil {
+				_ = rc.wait.Close()
+				rc.wait = nil
+			} else {
+				_ = unix.Close(rc.fd)
+			}
 			rc.fdClosed = true
 		}
 		rc.closeMu.Unlock()
+		if rc.buffers != nil {
+			reactorStickyPool.Put(rc.buffers)
+			rc.buffers = nil
+		}
 		rc.worker = nil
 		rc.rxRing = nil
 		rc.txRing = nil

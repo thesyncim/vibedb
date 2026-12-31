@@ -295,6 +295,10 @@ func (c *Table) encodeParallelAppendSegments(
 			lane.appendSpans = lane.appendSpans[:nSeg]
 		}
 		records, spans := lane.appendRecords, lane.appendSpans
+		// Payloads are copied to the wave below. Leave no reference to
+		// its input after this worker hands the segment back to the writer.
+		defer clear(records)
+		defer lane.builder.ClearBorrowed()
 		lane.documents = lane.documents[:0]
 		if needCheck {
 			lane.documents = slices.Grow(lane.documents, wave.rows[seg.end-1].valueEnd-wave.rows[seg.start].key)

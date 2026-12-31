@@ -84,6 +84,31 @@ type boundValueSlot struct {
 	boolean  bool
 }
 
+// bindSlot owns the small argument vectors for the unnamed portal and the
+// transient descriptor slices used to decode a Bind. The wire views end at
+// releaseBodyViews. Decoded values live until portal close or replacement.
+// A named or suspended sibling must never borrow these argument vectors.
+type bindSlot struct {
+	portal        portal
+	params        [2][]byte
+	input, output [2]int16
+	args, wire    [2]any
+	values        [2]boundValueSlot
+	store         [16]byte
+	formats       [2]int16
+	charges       [2]int
+}
+
+func (b *bindSlot) init(m *frontendMessage) {
+	m.params = b.params[:0]
+	m.paramFormats = b.input[:0]
+	m.resultFormats = b.output[:0]
+	p := &b.portal
+	p.args, p.wireArgs = b.args[:0], b.wire[:0]
+	p.valueSlots, p.argStore = b.values[:0], b.store[:0]
+	p.formats, p.literalCharges = b.formats[:0], b.charges[:0]
+}
+
 func (p *portal) release() {
 	p.discoveryRows = nil
 	if p.state == portalActiveRuntime {
@@ -98,7 +123,8 @@ func (p *portal) release() {
 // its buffers is what makes that steady-state path allocation-free.
 func (s *session) recyclePortal(p *portal) {
 	p.release()
-	if s.sparePortal != nil {
+	own := p == &s.unnamedBind.portal
+	if !own && s.sparePortal != nil {
 		return
 	}
 	clear(p.args[:cap(p.args)])
@@ -129,7 +155,9 @@ func (s *session) recyclePortal(p *portal) {
 	p.row = 0
 	p.runtime = BackendRows{}
 	p.discoveryRows = nil
-	s.sparePortal = p
+	if !own {
+		s.sparePortal = p
+	}
 }
 
 func (p *portal) resetForBind(name string, stmt *prepared) {

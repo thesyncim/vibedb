@@ -3,6 +3,7 @@ package pgwire
 import (
 	"bytes"
 	"encoding/hex"
+	"io"
 	"testing"
 
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -206,4 +207,99 @@ func BenchmarkExtendedBindMultiParam(b *testing.B) {
 			charges = fillStatementLiteralCharges(charges, wireArgs, stmt)
 		}
 	})
+}
+
+// Exercise the first non-fused Bind on each session. Prepare the sessions
+// outside the measurement and use each one exactly once, including warmup.
+func TestFirstBinaryBindZeroAlloc(t *testing.T) {
+	const count = 16
+	var sessions [count + 1]*session
+	srv := &Server{}
+	for i := range sessions {
+		s := srv.newSession(&countingPipeConn{r: bytes.NewReader(nil)})
+		s.w = newWriter(io.Discard, 4096)
+		s.statements.set("w", &prepared{name: "w", wireParams: 2, paramOIDs: []int32{oidInt8, oidInt8}})
+		sessions[i] = s
+	}
+	body := buildBindBody("", "w", []int16{formatBinary}, [][]byte{{0, 0, 0, 1, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 9}}, nil)
+	i := 0
+	allocs := testing.AllocsPerRun(count, func() {
+		s := sessions[i]
+		i++
+		if err := s.msg.decode(msgBind, body); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.handleBind(); err != nil {
+			t.Fatal(err)
+		}
+		s.msg.releaseBodyViews()
+	})
+	clear(body)
+	for _, s := range sessions {
+		p := s.portals.unnamed
+		if p == nil || len(p.args) != 2 || *p.args[0].(*int64) != 1<<32+1 || *p.args[1].(*int64) != 9 {
+			t.Fatal("bound arguments changed after input reuse")
+		}
+		s.replaceUnnamedPortal()
+		if s.portalBytes != 0 || p.stmt != nil || len(p.args) != 0 {
+			t.Fatal("retained arguments on portal release")
+		}
+	}
+	if allocs != 0 {
+		t.Fatalf("first binary Bind allocated %g objects", allocs)
+	}
+}
+
+func TestUnnamedBindLifetime(t *testing.T) {
+	s := (&Server{}).newSession(&countingPipeConn{r: bytes.NewReader(nil)})
+	s.w = newWriter(io.Discard, 4096)
+	defer s.release()
+	s.statements.set("w", &prepared{name: "w", wireParams: 2, paramOIDs: []int32{oidInt8, oidInt8}})
+	bind := func(name string, a, b []byte) error {
+		body := buildBindBody(name, "w", []int16{formatBinary}, [][]byte{a, b}, nil)
+		defer clear(body)
+		defer s.msg.releaseBodyViews()
+		if err := s.msg.decode(msgBind, body); err != nil {
+			return err
+		}
+		return s.handleBind()
+	}
+	first, second := []byte{0, 0, 0, 0, 0, 0, 0, 1}, []byte{0, 0, 0, 0, 0, 0, 0, 2}
+	if err := bind("", first, second); err != nil {
+		t.Fatal(err)
+	}
+	s.replaceUnnamedPortal()
+	if err := bind("p", first, second); err != nil {
+		t.Fatal(err)
+	}
+	p, ok := s.portals.get("p")
+	if !ok || p == &s.unnamedBind.portal {
+		t.Fatal("named portal reused unnamed slot")
+	}
+	if err := bind("", second, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind("", second, first[:2]); err == nil {
+		t.Fatal("accepted invalid bigint")
+	}
+	slot := &s.unnamedBind
+	if s.portals.unnamed != nil || slot.portal.stmt != nil || slot.args != [2]any{} || slot.wire != [2]any{} || s.portalBytes != p.retainedBytes {
+		t.Fatal("failed Bind retained a partial portal")
+	}
+	if *p.args[0].(*int64) != 1 || *p.args[1].(*int64) != 2 {
+		t.Fatal("overwrote a named portal")
+	}
+	// Cross the inline capacity, then fail after taking all three views.
+	body := buildBindBody("", "w", nil, [][]byte{first, second, first}, nil)
+	if err := s.msg.decode(msgBind, body[:len(body)-1]); err == nil {
+		t.Fatal("accepted truncated formats")
+	}
+	s.msg.releaseBodyViews()
+	for _, slots := range [][][]byte{slot.params[:], s.msg.params[:cap(s.msg.params)]} {
+		for _, v := range slots {
+			if v != nil {
+				t.Fatal("retained reader view after truncated Bind")
+			}
+		}
+	}
 }

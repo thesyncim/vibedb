@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"runtime"
 	"runtime/pprof"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -60,8 +61,10 @@ func newMixedTCPWorkers(tb testing.TB, count int) []mixedTCPWorker {
 		if err := w.c.conn.SetDeadline(time.Now().Add(10 * time.Minute)); err != nil {
 			tb.Fatal(err)
 		}
-		w.values = make([]uint64, 1000/count)
-		w.first = i*len(w.values) + 1
+		// Even when count doesn't divide 1,000, exercise every seeded key.
+		start, end := i*1000/count, (i+1)*1000/count
+		w.values = make([]uint64, end-start)
+		w.first = start + 1
 		for j := range w.values {
 			w.values[j] = uint64(((w.first+j-1)*73 + 19) % 10000)
 		}
@@ -184,12 +187,19 @@ func TestMixedPGWireTCP(t *testing.T) {
 		}
 		return
 	}
-	workers := newMixedTCPWorkers(t, 4)
-	runMixedTCP(t, workers, 400, func() {}, func() {})
+	for _, clients := range []int{4, 32, 128} {
+		t.Run(fmt.Sprintf("Clients%d", clients), func(t *testing.T) {
+			workers := newMixedTCPWorkers(t, clients)
+			runMixedTCP(t, workers, 23*clients, func() {}, func() {})
+			// Start at another point in the cycle and split a partial
+			// round across clients, as the benchmark does during ramp-up.
+			runMixedTCP(t, workers, 77*clients+1, func() {}, func() {})
+		})
+	}
 }
 
 func BenchmarkMixedPGWireTCP(b *testing.B) {
-	for _, clients := range []int{1, 4} {
+	for _, clients := range []int{1, 4, 32, 128} {
 		b.Run(fmt.Sprintf("Clients%d", clients), func(b *testing.B) {
 			workers := newMixedTCPWorkers(b, clients)
 			runMixedTCP(b, workers, 500*clients, func() {}, func() {})
@@ -234,13 +244,20 @@ func TestMixedPGWireProfile(t *testing.T) {
 			t.Fatalf("profile: %v close: %v", err, closeErr)
 		}
 	}
-	for _, clients := range []int{1, 4} {
+	n := 10000
+	if raw := os.Getenv("VIBEDB_PGWIRE_PROFILE_STATEMENTS"); raw != "" {
+		var err error
+		if n, err = strconv.Atoi(raw); err != nil || n <= 0 {
+			t.Fatalf("invalid statement count %q", raw)
+		}
+	}
+	for _, clients := range []int{1, 4, 32, 128} {
 		name := fmt.Sprintf("Clients%d", clients)
 		t.Run(name, func(t *testing.T) {
 			workers := newMixedTCPWorkers(t, clients)
 			runMixedTCP(t, workers, 500*clients, func() {}, func() {})
 			capture(t, "."+name+".start")
-			runMixedTCP(t, workers, 10000, func() {}, func() {})
+			runMixedTCP(t, workers, n, func() {}, func() {})
 			capture(t, "."+name+".end")
 		})
 	}

@@ -335,6 +335,25 @@ func TestFinishedTransactionReleasesRetainedState(t *testing.T) {
 	}
 }
 
+func TestValidationTapeReusesEntriesForLongerScalars(t *testing.T) {
+	short := []byte("{\"field\":\"a\"}")
+	long := []byte("{\"field\":\"" + strings.Repeat("x", 4096) + "\"}")
+	var state txTable
+	tape := &state.validationTape
+	if err := validateDocument(nil, short, len(short), tape); err != nil {
+		t.Fatal(err)
+	}
+	first := &(*tape)[0]
+	assertZeroAllocs(t, "validation of a wider scalar", 100, func() {
+		if err := validateDocument(nil, long, len(long), tape); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if first != &(*tape)[0] {
+		t.Fatal("scalar length alone caused index growth")
+	}
+}
+
 func TestTransactionValidationTapeGrowsOnceAndReuses(t *testing.T) {
 	var dense strings.Builder
 	dense.WriteString(`{"id":"dense","values":[`)

@@ -29,6 +29,7 @@ func (b *UnifiedPrimaryLeafBuilder) beginColumns(base *CompactPrimaryStripeView,
 		return false
 	}
 	raw := entry.streamRaw
+	m.columns = slices.Grow(m.columns, entry.template.holes)
 	for range entry.template.holes {
 		stream, ok := admittedCompactStreamWithDict(raw, base.dict)
 		if !ok || !stream.matchesShapeRows(entry.rows, base.rows) ||
@@ -45,14 +46,24 @@ func (b *UnifiedPrimaryLeafBuilder) beginColumns(base *CompactPrimaryStripeView,
 // loadColumns is loadMerge for a leaf whose columns are taken over one by one.
 // It parses the changed rows and leaves the stored values encoded. It reports
 // false when a change has another shape than the leaf.
-func (b *UnifiedPrimaryLeafBuilder) loadColumns(base *CompactPrimaryStripeView) (bool, error) {
+func (b *UnifiedPrimaryLeafBuilder) loadColumns(base *CompactPrimaryStripeView, changed, typedBytes int) (bool, error) {
 	p := b.planner
 	m := &b.merge
 	holes := len(m.columns)
 	m.first = append(m.first[:0], 0)
 	m.mapped = append(m.mapped[:0], -1)
-	p.Spans = slices.Grow(p.Spans[:0], base.rows*holes)[:base.rows*holes]
+	// Stored rows keep their own span slots for column decoding. ExtractRow
+	// appends a second, disjoint range for just the changed rows.
+	stored := base.rows * holes
+	extra := min(changed*holes, max(0, unifiedBuilderPoolMaxSpans-stored))
+	p.Spans = slices.Grow(p.Spans[:0], stored+extra)[:stored]
 	entry, _ := base.shapeEntry(0)
+	if typedBytes != 0 {
+		// Reserve the input tuple widths plus the JSON template once. This
+		// is only a bounded estimate: the renderer can grow the heap further.
+		static := min(len(entry.template.static), (unifiedBuilderPoolMaxBytes-typedBytes)/changed)
+		p.Heap = slices.Grow(p.Heap[:0], typedBytes+static*changed)
+	}
 	shape := unifiedPrimaryLeafShape{
 		Holes: holes, StaticBytes: len(entry.template.static),
 		EntryBytes: len(entry.template.raw), Template: entry.template.raw,

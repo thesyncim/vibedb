@@ -60,6 +60,7 @@ func (cut *primaryCheckpointCut) foldPendingLeaves(dataStart uint64) (err error)
 		changes: c.batchPrimaryChanges, replacements: c.batchPrimaryReplacements,
 	}
 	defer func() {
+		lane.releaseChanges()
 		c.batchPrimaryChanges, c.batchPrimaryReplacements = lane.changes, lane.replacements
 	}()
 	var crew *primaryFoldCrew
@@ -168,6 +169,8 @@ func (cut *primaryCheckpointCut) foldSerial(lane *primaryFoldLane, pending *file
 				c.primaryEmptyCount++
 			}
 		}
+		// Staging has consumed the key and image even on a failed write.
+		lane.builder.ClearBorrowed()
 		lease.Release()
 		return encodeErr
 	}

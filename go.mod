@@ -10,7 +10,7 @@ require (
 	github.com/thesyncim/vibeexpr v0.9.2
 	github.com/thesyncim/vibegraph v0.4.1
 	github.com/thesyncim/vibejson v0.12.1
-	github.com/thesyncim/vibekit v0.10.2
+	github.com/thesyncim/vibekit v0.11.0
 	github.com/thesyncim/vibemem v0.6.1
 	github.com/thesyncim/vibetin v0.4.1
 	github.com/thesyncim/vibevec v0.3.1

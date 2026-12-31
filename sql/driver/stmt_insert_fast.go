@@ -560,10 +560,10 @@ func finishDirectTableWriteRLock(d *database, t *table, drainNow bool) error {
 	return ack.Wait()
 }
 
-// execDirectInsertSingleRLock runs a single-row direct INSERT while holding
-// d.mu.RLock. It drops d.mu.RLock before returning whenever retry is false.
-func execDirectInsertSingleRLock(
-	d *database,
+// execDirectInsertSingleRLock consumes the caller's catalog read lock,
+// including when a changed epoch requires retry. The connection's input
+// buffers stay frozen through the last writer's use of the request.
+func (c *conn) execDirectInsertSingleRLock(
 	t *table,
 	tableName string,
 	epoch *catalogLayoutEpoch,
@@ -573,8 +573,9 @@ func execDirectInsertSingleRLock(
 	genColPath string,
 	tsv *pgfts.TSVector,
 ) (retry bool, err error) {
+	d := c.db
 	if t.directCombiner.shouldQueue(t) {
-		req := acquireDirectWriteReq()
+		req := &c.direct
 		req.kind = directWriteInsert
 		req.tableName = tableName
 		req.epoch = epoch
@@ -660,12 +661,8 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	return affectedResult(1), true, nil
 }
 
-// tryExecSimpleInsertWithGenRLock is the concurrent RLock counterpart of
-// tryExecSimpleInsertWithGenLocked. It expects the caller to hold d.mu.RLock
-// and always releases d.mu.RLock before returning when handled=true (or sets
-// *rlockHeld=false). Same-key duplicate-PK checks are serialized by
-// inflightKeyShards, and d.mu.RLock is dropped across PutWithTypedColumns so
-// concurrent writers never convoy on sync.RWMutex during DataSync.
+// tryExecSimpleInsertWithGenRLock returns with the read lock released
+// on handled or retry. A declined plan leaves the lock with the caller.
 func (c *conn) tryExecSimpleInsertWithGenRLock(
 	ctx context.Context,
 	d *database,
@@ -688,8 +685,8 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	if !encHandled {
 		return nil, false, false, nil
 	}
-	retry, derr := execDirectInsertSingleRLock(
-		d, t, plan.table, epoch, key, buf, c.simpleInserts.typedCols[:nTyped],
+	retry, derr := c.execDirectInsertSingleRLock(
+		t, plan.table, epoch, key, buf, c.simpleInserts.typedCols[:nTyped],
 		plan.hasGen, plan.genColPath, tsv,
 	)
 	if retry {

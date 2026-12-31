@@ -314,8 +314,9 @@ func (c *Table) encodeRunCuts(cuts []runCut, generation uint64) error {
 func (cut *runCut) encode(lane *primaryFoldLane, part *runPart, generation uint64) {
 	header := cut.header
 	header.Generation = generation
+	defer lane.builder.ClearBorrowed()
 	image, rows, err := storeio.MergeCompactPrimaryStripePart(
-		lane.page, header, &cut.stripe, cut.changes, part.from, part.to, lane.builder,
+		lane.workPage(), header, &cut.stripe, cut.changes, part.from, part.to, lane.builder,
 	)
 	switch {
 	case errors.Is(err, storeio.ErrCommonPrimaryLeafFull):

@@ -3,6 +3,7 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/pgproto"
@@ -106,7 +107,9 @@ func (m *frontendMessage) decode(tag byte, body []byte) error {
 		if n < 0 || n > maxParameters || n*4 > len(b) {
 			return errImpossibleCount
 		}
-		m.params = m.params[:0]
+		// Reserve before borrowing the first span so growth cannot leave
+		// stale reader references in the connection's inline slots.
+		m.params = slices.Grow(m.params[:0], n)
 		for range n {
 			if len(b) < 4 {
 				return errTruncated
@@ -120,7 +123,7 @@ func (m *frontendMessage) decode(tag byte, body []byte) error {
 			if size < 0 || size > len(b) {
 				return errTruncated
 			}
-			m.params = append(m.params, b[:size])
+			m.params = append(m.params, b[:size:size])
 			b = b[size:]
 		}
 		if b, m.resultFormats, err = decodeFormatsZC(b, m.resultFormats); err != nil {
@@ -207,7 +210,7 @@ func decodeFormatsZC(b []byte, dst []int16) ([]byte, []int16, error) {
 	if n < 0 || n > maxParameters || n*2 > len(b) {
 		return nil, dst, errImpossibleCount
 	}
-	dst = dst[:0]
+	dst = slices.Grow(dst[:0], n)
 	for range n {
 		code := int16(binary.BigEndian.Uint16(b))
 		b = b[2:]

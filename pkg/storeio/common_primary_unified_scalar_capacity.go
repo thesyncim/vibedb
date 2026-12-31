@@ -78,8 +78,7 @@ func (s *compactStreamScratch) capacityBytes() uint64 {
 
 func (m *compactPrimaryMergeScratch) capacityBytes() uint64 {
 	return compactprimary.MergeScratchCapacityBytes(
-		cap(m.records),
-		unsafe.Sizeof(CommonPrimaryLeafRecord{}),
+		0, 0, // plannerRecords already accounts for merge records
 		cap(m.source), cap(m.first), cap(m.mapped), cap(m.keyEnds),
 		cap(m.shapeOf), cap(m.ordinal), cap(m.keys),
 	)

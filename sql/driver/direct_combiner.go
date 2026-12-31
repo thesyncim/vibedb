@@ -135,16 +135,20 @@ const (
 	directWriteInsert
 )
 
-// directWriteReq carries one pre-validated, pre-encoded direct single-row
-// UPDATE or literal INSERT into a table's leader-follower flat-combiner.
-// Borrowed slices remain frozen because the submitting goroutine blocks on
-// done until the wave leader has finished apply + fsync.
+// A connection runs one statement at a time. Its direct write borrows
+// operands until submitDirectWrite returns, including across promotion.
+// Only followers wait. The leader signals once, after its last access, on
+// promotion, retry or durable completion. Wait must return before reuse.
 type directWriteReq struct {
+	pending sync.WaitGroup
+	directWriteData
+}
+
+type directWriteData struct {
 	tableName  string
 	genColPath string
 	epoch      *catalogLayoutEpoch
 	tsv        *pgfts.TSVector
-	done       chan struct{}
 	next       *directWriteReq
 	err        error
 	key        []byte
@@ -161,24 +165,9 @@ type directWriteReq struct {
 	promoted   bool
 }
 
-func (r *directWriteReq) signal() {
-	r.done <- struct{}{}
-}
-
-// Keep at most one full wave of idle requests. A signal hands the request
-// back to its sole submitter, which consumes it before releasing the slot.
-var directWriteReqs scratchlease.Elastic[directWriteReq]
-
-func acquireDirectWriteReq() *directWriteReq {
-	if r := directWriteReqs.Get(); r != nil {
-		return r
-	}
-	return &directWriteReq{done: make(chan struct{}, 1)}
-}
-
-func (r *directWriteReq) release() {
-	*r = directWriteReq{done: r.done}
-	directWriteReqs.Put(r)
+// Drop all borrows, results and queue links without copying the wait group.
+func (r *directWriteReq) reset() {
+	r.directWriteData = directWriteData{}
 }
 
 type directWriteWaveScratch struct {
@@ -217,6 +206,7 @@ type directWriteCombiner struct {
 }
 
 func (dc *directWriteCombiner) enqueueLocked(req *directWriteReq) {
+	req.pending.Add(1)
 	req.next = nil
 	if dc.tail == nil {
 		dc.head = req
@@ -345,7 +335,7 @@ func (d *database) submitDirectWrite(t *table, req *directWriteReq) (handled, up
 		dc.enqueueLocked(req)
 		dc.mu.Unlock()
 		d.mu.RUnlock()
-		<-req.done
+		req.pending.Wait()
 		if req.promoted {
 			req.promoted = false
 			d.mu.RLock()
@@ -353,7 +343,7 @@ func (d *database) submitDirectWrite(t *table, req *directWriteReq) (handled, up
 		}
 	}
 	handled, updated, retry, err = req.handled, req.updated, req.retry, req.err
-	req.release()
+	req.reset()
 	return handled, updated, retry, err
 }
 
@@ -385,7 +375,7 @@ func (d *database) failDirectWriteQueueLocked(dc *directWriteCombiner, self *dir
 		next := r.next
 		r.next = nil
 		r.retry = true
-		r.signal()
+		r.pending.Done()
 		r = next
 	}
 }
@@ -506,7 +496,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 			dc.inFlight.Add(1)
 		}
 		if nextLeader != nil {
-			nextLeader.signal()
+			nextLeader.pending.Done()
 		}
 		// ZERO durability compromise: wait for fsync covering the entire wave
 		// BEFORE signaling any follower or returning self.
@@ -538,7 +528,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 	}
 	signalDirectWriteWave(&local, n, ackErr)
 	if nextLeader := dc.finishWave(n, true); nextLeader != nil {
-		nextLeader.signal()
+		nextLeader.pending.Done()
 	}
 }
 
@@ -548,7 +538,7 @@ func signalDirectWriteWave(local *[directWriteMaxBatch]*directWriteReq, n int, a
 		if ackErr != nil && r.err == nil && !r.retry {
 			r.err = ackErr
 		}
-		r.signal()
+		r.pending.Done()
 	}
 	if ackErr != nil && local[0].err == nil && !local[0].retry {
 		local[0].err = ackErr

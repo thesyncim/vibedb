@@ -33,16 +33,51 @@ const (
 type Changes struct {
 	kind  ChangeKind   // of every row, while kinds is empty
 	kinds []ChangeKind // one per row once two rows differ
-	old   RowBatch     // empty while every row is an insert
-	new   RowBatch
+	old   changeRows   // empty while every row is an insert
+	new   changeRows
 	rows  int
+}
+
+// Changes only borrows rows. Keep the first key and document inline so
+// a point mutation needs no backing arrays. The tail never points into
+// first, even when a caller returns a populated Changes by value.
+type changeRows struct {
+	first changeRow
+	tail  []changeRow
+	n     int
+}
+
+type changeRow struct{ key, doc []byte }
+
+func (r *changeRows) appendBorrowed(key, doc []byte) {
+	row := changeRow{key[:len(key):len(key)], doc[:len(doc):len(doc)]}
+	if r.n == 0 {
+		r.first = row
+	} else {
+		r.tail = append(r.tail, row)
+	}
+	r.n++
+}
+
+func (r *changeRows) at(i int) *changeRow {
+	if i == 0 && r.n != 0 {
+		return &r.first
+	}
+	return &r.tail[i-1]
+}
+
+func (r *changeRows) reset() {
+	r.first = changeRow{}
+	clear(r.tail)
+	r.tail = r.tail[:0]
+	r.n = 0
 }
 
 // Reset empties the batch and keeps its capacity.
 func (c *Changes) Reset() {
 	c.kinds = c.kinds[:0]
-	c.old.Reset()
-	c.new.Reset()
+	c.old.reset()
+	c.new.reset()
 	c.rows = 0
 }
 
@@ -59,18 +94,22 @@ func (c *Changes) Kind(i int) ChangeKind {
 
 // Old returns the row change i replaces or removes. An insert has none.
 func (c *Changes) Old(i int) (key, doc []byte) {
-	if c.old.Len() == 0 {
+	if c.old.n == 0 {
 		return nil, nil
 	}
-	return c.old.Key(i), c.old.Doc(i)
+	row := c.old.at(i)
+	return row.key, row.doc
 }
 
 // New returns the row change i stores. A delete has none.
-func (c *Changes) New(i int) (key, doc []byte) { return c.new.Key(i), c.new.Doc(i) }
+func (c *Changes) New(i int) (key, doc []byte) {
+	row := c.new.at(i)
+	return row.key, row.doc
+}
 
 // Moves reports whether change i stores a row under another key than before.
 func (c *Changes) Moves(i int) bool {
-	return c.Kind(i) == Update && !bytes.Equal(c.old.Key(i), c.new.Key(i))
+	return c.Kind(i) == Update && !bytes.Equal(c.old.at(i).key, c.new.at(i).key)
 }
 
 // Insert adds a new row.
@@ -108,10 +147,10 @@ func (c *Changes) add(kind ChangeKind) {
 		c.kinds = append(c.kinds, kind)
 	}
 	if kind != Insert {
-		for c.old.Len() < c.rows {
+		for c.old.n < c.rows {
 			c.old.appendBorrowed(nil, nil)
 		}
-	} else if c.old.Len() != 0 {
+	} else if c.old.n != 0 {
 		c.old.appendBorrowed(nil, nil)
 	}
 	c.rows++
@@ -174,12 +213,12 @@ func (k *Claims) collect(c *Changes) {
 	if len(c.kinds) == 0 && c.kind == Insert {
 		k.keys = slices.Grow(k.keys, n)
 		for i := range n {
-			k.keys = append(k.keys, c.new.Key(i))
+			k.keys = append(k.keys, c.new.at(i).key)
 		}
 	} else {
 		for i := range n {
 			if c.claims(i) {
-				k.keys = append(k.keys, c.new.Key(i))
+				k.keys = append(k.keys, c.new.at(i).key)
 			}
 		}
 	}
@@ -187,7 +226,7 @@ func (k *Claims) collect(c *Changes) {
 	clear(k.found)
 	if n > 1 && len(k.keys) != 0 {
 		sides := n
-		if c.old.Len() != 0 {
+		if c.old.n != 0 {
 			sides = 2 * n
 		}
 		k.reset(sides)
@@ -240,9 +279,9 @@ const (
 
 func (c *Changes) sideKey(side int) []byte {
 	if side&1 == 0 {
-		return c.old.Key(side >> 1)
+		return c.old.at(side >> 1).key
 	}
-	return c.new.Key(side >> 1)
+	return c.new.at(side >> 1).key
 }
 
 // reset empties the table and sizes it for n keys.
