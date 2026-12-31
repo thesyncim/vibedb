@@ -131,13 +131,49 @@ func TestFieldDeltaWideBatch(t *testing.T) {
 
 func TestFieldDeltaOversizedWave(t *testing.T) {
 	tbl, pair := repeatedFieldDeltaBatch(t)
-	ops := make([]FieldDeltaBatchOp, groupCommitMaxBatch+1)
+	const count = groupCommitMaxBatch + 1
+	var ops [count]FieldDeltaBatchOp
 	for i := range ops {
 		ops[i] = pair[i%2]
-		ops[i].Handled, ops[i].Updated = true, true
+	}
+	// The last two operations on the first key must be applied in order
+	// even though the last one would land in a second queue group.
+	ops[count-3].Op, ops[count-3].Operand = FieldDeltaSetInt64, 200000
+	ops[count-1].Operand = 23
+	apply := func() {
+		if err := tbl.UpdateJSONIntFieldDirectBatch(ops[:]); err != nil {
+			t.Fatal(err)
+		}
+		for i, op := range ops {
+			if !op.Handled || !op.Updated || op.Err != nil {
+				t.Fatalf("declined repeated key at %d: %+v", i, op)
+			}
+		}
 	}
 	generation := tbl.Generation()
-	if err := tbl.UpdateJSONIntFieldDirectBatch(ops); err != nil {
+	apply()
+	if tbl.Generation() != generation+1 {
+		t.Fatal("repeated keys did not publish in one wave")
+	}
+	if got := alloctest.PerRun(4, apply); got != 0 {
+		t.Fatalf("repeated oversized wave allocated %g objects", got)
+	}
+	if got, ok, err := tbl.AppendRaw(nil, pair[0].Key); !ok || err != nil || string(got) != `{"val":200023}` {
+		t.Fatalf("out-of-order result %q, found=%v err=%v", got, ok, err)
+	}
+
+	// Keep the first key live so a partial publish would be observable.
+	// All requests still carry success flags from the preceding wave.
+	var keys [count - 1][8]byte
+	for i := range keys {
+		binary.BigEndian.PutUint64(keys[i][:], uint64(i+1))
+		ops[i+1].Key = keys[i][:]
+	}
+	if width, ok := fieldDeltaBatchWidth(ops[:count-1]); !ok || width != groupCommitMaxBatch {
+		t.Fatalf("full key directory width=%d ok=%v", width, ok)
+	}
+	generation = tbl.Generation()
+	if err := tbl.UpdateJSONIntFieldDirectBatch(ops[:]); err != nil {
 		t.Fatal(err)
 	}
 	for i, op := range ops {
@@ -146,6 +182,6 @@ func TestFieldDeltaOversizedWave(t *testing.T) {
 		}
 	}
 	if tbl.Generation() != generation {
-		t.Fatal("oversized wave published changes")
+		t.Fatal("oversized key directory published changes")
 	}
 }

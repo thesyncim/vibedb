@@ -55,7 +55,7 @@ func firstFieldDeltaErr(ops []FieldDeltaBatchOp) error {
 }
 
 func (c *Table) applyFieldDeltaBatchDirect(ops []FieldDeltaBatchOp) error {
-	// A long key can bypass the eligibility loop. If the writer finds
+	// A long key or batch can bypass the eligibility loop. If the writer finds
 	// the lane closed, no result from an earlier use of ops may survive.
 	for i := range ops {
 		ops[i].Handled, ops[i].Updated, ops[i].Err = false, false, nil
@@ -75,8 +75,9 @@ func (c *Table) applyFieldDeltaBatchDirect(ops []FieldDeltaBatchOp) error {
 //
 // Each op's Handled, Updated, and Err fields are populated independently so
 // ineligible ops fall back cleanly without aborting eligible siblings.
-// A wave larger than groupCommitMaxBatch is declined in full. Its distinct
-// keys would exceed the combiner's fixed ordering and bucket directories.
+// A caller can submit more than groupCommitMaxBatch operations on repeated
+// keys. More than groupCommitMaxBatch distinct keys decline the whole wave
+// before any results or mutations are published.
 func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 	if len(ops) == 0 {
 		return nil
@@ -90,7 +91,7 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 	}
 	// Only inspect the live journal under the writer lock. Close and sync
 	// deferral can change its state while a caller is joining a wave.
-	if len(ops) > groupCommitMaxBatch || c == nil || c.options.OpaqueValues || c.isColumnar() || c.onlineIndexBuild.Load() ||
+	if c == nil || c.options.OpaqueValues || c.isColumnar() || c.onlineIndexBuild.Load() ||
 		!c.synchronous() || c.fieldDeltas.Load() == stoppedFieldDeltas {
 		for i := range ops {
 			ops[i].Handled = false
@@ -98,6 +99,11 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 			ops[i].Err = nil
 		}
 		return nil
+	}
+	if len(ops) > groupCommitMaxBatch {
+		// Keep the whole batch under one writer. Splitting it across
+		// leaders could let a later ADD overtake a refused request.
+		return c.applyFieldDeltaBatchDirect(ops)
 	}
 	eligible := 0
 	lastEligible := -1
@@ -420,18 +426,38 @@ func (c *Table) resolveFieldDeltaTarget(
 	return target, true, nil
 }
 
-// Every changed request needs the same disposition if the batch fails.
-// Keep these indexes in arrival order, independent of the sorted unique keys.
-func (fc *fieldDeltaCombiner) failStaged(group []*fieldDeltaReq, ops []FieldDeltaBatchOp, err error) {
-	for _, i := range fc.changed {
-		if ops != nil {
-			ops[i].Handled = false
-			ops[i].Updated = false
-			ops[i].Err = err
-		} else {
-			group[i].handled = false
-			group[i].updated = false
-			group[i].err = err
+// Only oversized direct submissions need a distinct-key count. The sorted
+// directory borrows at most one key per slot for this preflight only. Its
+// size also bounds the number of buckets the writer can encounter.
+func fieldDeltaBatchWidth(ops []FieldDeltaBatchOp) (int, bool) {
+	var keys [groupCommitMaxBatch][]byte
+	used := keys[:0]
+	for i := range ops {
+		key := ops[i].Key
+		at, found := slices.BinarySearchFunc(used, key, bytes.Compare)
+		if found {
+			continue
+		}
+		if len(used) == len(keys) {
+			return 0, false
+		}
+		used = slices.Insert(used, at, key)
+	}
+	return len(used), true
+}
+
+// Even a no-op can depend on an earlier change to the same key. On abort
+// invalidate every optimistic hit, preserving misses and independent errors.
+// The caller already owns these result slots through publication or abort.
+func failFieldDeltaUpdates(group []*fieldDeltaReq, ops []FieldDeltaBatchOp, err error) {
+	for i := range ops {
+		if ops[i].Updated {
+			ops[i].Handled, ops[i].Updated, ops[i].Err = false, false, err
+		}
+	}
+	for _, req := range group {
+		if req.updated {
+			req.handled, req.updated, req.err = false, false, err
 		}
 	}
 }
@@ -453,9 +479,9 @@ func (c *Table) stageFieldDeltaRequests(
 		total = len(ops)
 	}
 	var reqKey []byte
-	handled := true
+	rememberRefusal := false
 	mark := func(ri int, ok, updated bool, err error) {
-		handled = ok
+		rememberRefusal = !ok
 		if ops != nil {
 			ops[ri].Handled = ok
 			ops[ri].Updated = updated
@@ -467,10 +493,10 @@ func (c *Table) stageFieldDeltaRequests(
 		group[ri].err = err
 	}
 	for ri := range total {
-		if !handled {
+		if rememberRefusal {
 			fc.refused = append(fc.refused, reqKey)
 		}
-		handled = false
+		rememberRefusal = true
 		var reqFieldKey []byte
 		var reqOp FieldDeltaOp
 		var reqOperand int64
@@ -478,15 +504,17 @@ func (c *Table) stageFieldDeltaRequests(
 			op := &ops[ri]
 			op.Handled, op.Updated, op.Err = false, false, nil
 			reqKey, reqFieldKey, reqOp, reqOperand = op.Key, op.FieldKey, op.Op, op.Operand
-			if !c.validFieldDeltaOp(reqKey, reqFieldKey) {
-				continue
-			}
 		} else {
 			req := group[ri]
 			req.handled, req.updated, req.err = false, false, nil
 			reqKey, reqFieldKey, reqOp, reqOperand = req.key(), req.fieldKey(), req.op, req.operand
 		}
 		if len(fc.refused) != 0 && slices.ContainsFunc(fc.refused, func(key []byte) bool { return bytes.Equal(key, reqKey) }) {
+			// This key is already in the refusal list.
+			rememberRefusal = false
+			continue
+		}
+		if ops != nil && !c.validFieldDeltaOp(reqKey, reqFieldKey) {
 			continue
 		}
 		if idx, slot, found := fc.findStaged(reqKey); found {
@@ -520,7 +548,6 @@ func (c *Table) stageFieldDeltaRequests(
 				} else {
 					st.deltaOK = false
 				}
-				fc.changed = append(fc.changed, ri)
 				mark(ri, true, true, nil)
 				continue
 			}
@@ -545,16 +572,15 @@ func (c *Table) stageFieldDeltaRequests(
 				continue
 			}
 			bs.delta += stepDelta
-			off := uint32(len(fc.arena))
+			off := len(fc.arena)
 			fc.arena = next
 			st.docOff = off
-			st.docLen = uint32(len(newDoc))
+			st.docLen = len(newDoc)
 			if st.deltaOK && bytes.Equal(st.fieldKey, reqFieldKey) {
 				st.finalVal = newVal
 			} else {
 				st.deltaOK = false
 			}
-			fc.changed = append(fc.changed, ri)
 			mark(ri, true, true, nil)
 			continue
 		} else {
@@ -601,7 +627,7 @@ func (c *Table) stageFieldDeltaRequests(
 				target.stableSlot = uint8(target.route.Hash)
 			}
 			bs.delta += rawDelta
-			off := uint32(len(fc.arena))
+			off := len(fc.arena)
 			fc.arena = next
 			fc.staged = append(fc.staged, fieldDeltaStaged{
 				key:        reqKey,
@@ -614,10 +640,9 @@ func (c *Table) stageFieldDeltaRequests(
 				sharedSlot: target.needsSlot,
 				baseRawLen: target.encodedBase,
 				docOff:     off,
-				docLen:     uint32(len(newDoc)),
+				docLen:     len(newDoc),
 				bucketIdx:  bIdx,
 			})
-			fc.changed = append(fc.changed, ri)
 			fc.recordStaged(slot, len(fc.staged)-1)
 			mark(ri, true, true, nil)
 		}
@@ -691,6 +716,13 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		c.overlay() == nil || c.settleUnheldLocked() != nil {
 		return
 	}
+	width := max(len(group), len(ops))
+	if len(ops) > groupCommitMaxBatch {
+		var fits bool
+		if width, fits = fieldDeltaBatchWidth(ops); !fits {
+			return
+		}
+	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 
@@ -708,10 +740,10 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		if attempt > 0 {
 			// The first pass published nothing. Drop its optimistic results
 			// even if the new router or logical view cannot be acquired.
-			fc.failStaged(group, ops, nil)
+			failFieldDeltaUpdates(group, ops, nil)
 			clearBatch()
 		}
-		fc.initScratch(max(len(ops), len(group)))
+		fc.initScratch(width)
 		if len(c.primaryPendingParents) != 0 {
 			if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil || len(c.primaryPendingParents) != 0 {
 				return
@@ -735,7 +767,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 			return
 		}
 		if !c.primaryOverlayFoldFitsLocked(len(fc.buckets)) {
-			fc.failStaged(group, ops, nil)
+			failFieldDeltaUpdates(group, ops, nil)
 			return
 		}
 		fc.buildBatch(overlay)
@@ -743,7 +775,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 
 		plan, planErr := c.journal.PrepareBatch(c.batchJournalEntries)
 		if planErr != nil || plan.PaddedSize() <= 0 {
-			fc.failStaged(group, ops, nil)
+			failFieldDeltaUpdates(group, ops, nil)
 			return
 		}
 		c.batchJournalPlan = plan
@@ -751,7 +783,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 			if attempt == 0 && c.ensurePrimaryBatchJournalRoom() == nil {
 				continue
 			}
-			fc.failStaged(group, ops, nil)
+			failFieldDeltaUpdates(group, ops, nil)
 			return
 		}
 
@@ -763,7 +795,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 					continue
 				}
 			}
-			fc.failStaged(group, ops, nil)
+			failFieldDeltaUpdates(group, ops, nil)
 			return
 		}
 		var held heldWrite
@@ -775,7 +807,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		}
 		if err != nil {
 			overlay.abortBatch(&prepared)
-			fc.failStaged(group, ops, err)
+			failFieldDeltaUpdates(group, ops, err)
 			return
 		}
 		nextRoot := state.root

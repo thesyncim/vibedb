@@ -348,8 +348,9 @@ every accepted record and the exact truncation boundary:
   wave run in submission order. Indexed leaves keep stable posting slots.
   The journal records one final value per changed key. When a record no
   longer fits, the writer can grow or recycle the journal and resolve the
-  request again before publishing. The direct batch API declines waves
-  over 256 requests before changing any rows.
+  request again before publishing. The direct batch API accepts more than
+  256 requests on repeated keys. It checks larger batches before staging
+  and declines the entire wave if it exceeds 256 distinct keys.
 - Each checkpoint worker drops borrowed page, dictionary and row references
   after the last merged key lookup. Replacement-only merges can keep the
   key stream and decode one stored column at a time. The first two output

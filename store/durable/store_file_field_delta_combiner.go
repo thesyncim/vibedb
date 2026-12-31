@@ -59,15 +59,15 @@ type fieldDeltaStaged struct {
 	key        []byte
 	fieldKey   []byte
 	finalVal   int64
+	hash       uint64
+	baseRawLen int
+	docOff     int
+	docLen     int
+	bucketIdx  int
+	bucket     storeio.BucketID
+	stableSlot uint8
 	deltaOK    bool
 	sharedSlot bool
-	bucket     storeio.BucketID
-	hash       uint64
-	stableSlot uint8
-	baseRawLen int
-	docOff     uint32
-	docLen     uint32
-	bucketIdx  int
 }
 
 type fieldDeltaBucketState struct {
@@ -89,12 +89,10 @@ type fieldDeltaCombiner struct {
 	group         [groupCommitMaxBatch]*fieldDeltaReq
 	arena         []byte
 	deltaArena    []byte
-	changed       []int
 	mutations     []primaryUnifiedOverlayBatchMutation
 	entries       []storeio.RecoveryBatchEntry
 	// The leader owns these buffers under Table.writer through journal
 	// append and overlay publication (or abort), including all retries.
-	changedBuf  [groupCommitMaxBatch]int
 	arenaBuf    [ordinaryValueBytes * 4]byte
 	deltaBuf    [80 * 4]byte
 	mutationBuf [4]primaryUnifiedOverlayBatchMutation
@@ -189,9 +187,6 @@ func (fc *fieldDeltaCombiner) initScratch(requests int) {
 	if fc.deltaArena == nil {
 		fc.deltaArena = fc.deltaBuf[:0]
 	}
-	if fc.changed == nil {
-		fc.changed = fc.changedBuf[:0]
-	}
 	if fc.buckets == nil {
 		fc.buckets = fc.bucketBuf[:0]
 	}
@@ -218,7 +213,6 @@ func (fc *fieldDeltaCombiner) resetScratch() {
 	fc.refused = memlife.ResetSlice(fc.refused, groupCommitMaxBatch)
 	fc.mutations = memlife.ResetSlice(fc.mutations, groupCommitMaxBatch)
 	fc.entries = memlife.ResetSlice(fc.entries, groupCommitMaxBatch)
-	fc.changed = memlife.ReuseCap(fc.changed, groupCommitMaxBatch)
 	fc.buckets = memlife.ReuseCap(fc.buckets, groupCommitMaxBatch)
 	fc.arena = memlife.ReuseBytes(fc.arena, groupCommitMaxBatch*ordinaryValueBytes)
 	fc.deltaArena = memlife.ReuseBytes(fc.deltaArena, groupCommitMaxBatch*512)

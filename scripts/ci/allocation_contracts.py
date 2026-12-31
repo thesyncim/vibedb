@@ -38,6 +38,7 @@ CONTRACTS = (
     ("vibedb/pkg/storeio", "TestCompactMergeClearBorrowed"),
     ("vibedb/store/durable", "TestFoldCrewChangeVectorGrowth"),
     ("vibekit/reactor", "TestWaiterHandoffZeroAlloc"),
+    ("vibedb/sql/driver", "TestExecDirectPGv3Int64Batch"),
     ("vibedb/sql/driver", "TestContendedWriterReusesWaiter"),
     ("vibedb/sql/driver", "TestWriteTurnWaiterReuse"),
     ("vibedb/sql/driver", "TestFilePointUpdateLeaseIsolation"),

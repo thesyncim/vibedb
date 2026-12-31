@@ -84,7 +84,7 @@ func TestFieldDeltaRepeatedKeysZeroAlloc(t *testing.T) {
 		}
 	}
 	fc := tbl.fieldDeltas.Load()
-	if fc == nil || len(fc.changed) != 0 || len(fc.staged) != 0 || len(fc.entries) != 0 {
+	if fc == nil || len(fc.staged) != 0 || len(fc.entries) != 0 {
 		t.Fatal("combiner did not release its wave")
 	}
 	for i := range fc.mutationBuf {
