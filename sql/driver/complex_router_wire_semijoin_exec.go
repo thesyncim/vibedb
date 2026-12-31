@@ -24,6 +24,7 @@ import (
 // ============================================================================
 
 func (cache *complexDBCache) returnEmptySemiJoinFTS(
+	c *conn,
 	pTok, mTok complexTableToken,
 	sj *semiJoinFTSPlan,
 	driver string,
@@ -33,10 +34,13 @@ func (cache *complexDBCache) returnEmptySemiJoinFTS(
 		numCols: len(sj.outCols),
 		driver:  driver,
 	}
-	return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj)
+	return c.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj)
 }
 
 func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) (sqldriver.Rows, bool, error) {
+	if err := s.checkComplexRouterReady(ctx, nil); err != nil {
+		return nil, true, err
+	}
 	c := s.conn
 	db := c.db
 	cache := db.complexCache()
@@ -56,7 +60,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	if sc := cache.sjFTS.Load(); sc != nil && sc.parentTok == pTok && sc.memberTok == mTok {
 		if res, ok := sc.lookup(sj.queryKey); ok {
 			db.mu.RUnlock()
-			return cache.returnSemiJoinFTSResult(res, sj), true, nil
+			return c.returnSemiJoinFTSResult(res, sj), true, nil
 		}
 	}
 
@@ -78,7 +82,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 		db.mu.RUnlock()
 		_ = pSnap.Close()
 		_ = mSnap.Close()
-		return cache.returnEmptySemiJoinFTS(pTok, mTok, sj, sj.memberTable), true, nil
+		return cache.returnEmptySemiJoinFTS(c, pTok, mTok, sj, sj.memberTable), true, nil
 	}
 
 	keySet, strKeys, intKeys, ok := collectSemiJoinKeys(mSnap, mMeta, sj)
@@ -93,7 +97,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	if keySet.len() == 0 {
 		db.mu.RUnlock()
 		_ = pSnap.Close()
-		return cache.returnEmptySemiJoinFTS(pTok, mTok, sj, sj.memberTable), true, nil
+		return cache.returnEmptySemiJoinFTS(c, pTok, mTok, sj, sj.memberTable), true, nil
 	}
 
 	parentIdxName, parentIdxHasOrd0 := pMeta.findSemiJoinParentIndex(sj)
@@ -108,7 +112,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 		if bpOK && bpCount == 0 {
 			db.mu.RUnlock()
 			_ = pSnap.Close()
-			return cache.returnEmptySemiJoinFTS(pTok, mTok, sj, sj.tsvCol), true, nil
+			return cache.returnEmptySemiJoinFTS(c, pTok, mTok, sj, sj.tsvCol), true, nil
 		}
 	}
 
@@ -146,11 +150,11 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
+	return c.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
 }
 
-func (cache *complexDBCache) returnSemiJoinFTSResult(res *semiJoinFTSResult, sj *semiJoinFTSPlan) *complexRouterRows {
-	rows := cache.acquireRowSlot()
+func (c *conn) returnSemiJoinFTSResult(res *semiJoinFTSResult, sj *semiJoinFTSPlan) *complexRouterRows {
+	rows := c.acquireComplexRowSlot()
 	rows.closed = false
 	rows.idx = nil
 	rows.sjRes = res

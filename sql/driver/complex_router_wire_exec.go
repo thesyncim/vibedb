@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
+	"errors"
 	"io"
 	"slices"
 
@@ -14,9 +15,10 @@ import (
 )
 
 // complexRouterRows implements sqldriver.Rows with zero per-query allocations
-// when recycled through complexDBCache.rowSlot.
+// when recycled through conn.complexRowSlot.
 type complexRouterRows struct {
 	cache   *complexDBCache
+	conn    *conn
 	idx     *complexSnapIndex
 	sjRes   *semiJoinFTSResult
 	headers []string
@@ -37,11 +39,12 @@ func (r *complexRouterRows) Close() error {
 	r.idx = nil
 	r.sjRes = nil
 	// Headers borrow the plan. Keep only a bounded, scalar result buffer
-	// after returning the row slot to the database.
+	// after returning the row slot to the owning connection.
 	r.headers = nil
 	r.ranks = memlife.ReuseCap(r.ranks, 16<<10)
-	if r.cache != nil {
-		r.cache.rowSlot.Store(r)
+	if c := r.conn; c != nil {
+		r.conn = nil
+		c.complexRowSlot = r
 	}
 	return nil
 }
@@ -97,6 +100,9 @@ func (r *complexRouterRows) materializeIntoResult(fr *fastQueryResult) (query.Cu
 }
 
 func (r *complexRouterRows) Next(dest []sqldriver.Value) error {
+	if r.closed {
+		return io.EOF
+	}
 	if res := r.sjRes; res != nil {
 		if r.pos >= res.numRows {
 			return io.EOF
@@ -118,10 +124,49 @@ func (r *complexRouterRows) Next(dest []sqldriver.Value) error {
 	return nil
 }
 
-func (cache *complexDBCache) releaseRowSlot(rows *complexRouterRows) {
-	if rows != nil {
-		cache.rowSlot.Store(rows)
+func (c *conn) acquireComplexRowSlot() *complexRouterRows {
+	if c == nil {
+		return &complexRouterRows{}
 	}
+	if rows := c.complexRowSlot; rows != nil {
+		c.complexRowSlot = nil
+		rows.conn = c
+		return rows
+	}
+	return &complexRouterRows{conn: c}
+}
+
+func (c *conn) releaseComplexRowSlot(rows *complexRouterRows) {
+	if c == nil || rows == nil {
+		return
+	}
+	rows.closed = true
+	rows.idx = nil
+	rows.sjRes = nil
+	rows.headers = nil
+	rows.ranks = memlife.ReuseCap(rows.ranks, 16<<10)
+	rows.conn = nil
+	c.complexRowSlot = rows
+}
+
+func (s *stmt) checkComplexRouterReady(ctx context.Context, args []any) error {
+	if err := s.conn.usable(ctx); err != nil {
+		clear(args)
+		return err
+	}
+	if s.conn.open {
+		clear(args)
+		return errors.New("vibedb: close the current rows before querying again on this connection")
+	}
+	if err := s.checkRBAC(); err != nil {
+		clear(args)
+		return err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		clear(args)
+		return err
+	}
+	return nil
 }
 
 func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
@@ -151,6 +196,9 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	if !plan.eligible {
 		return nil, false, nil
 	}
+	if err := s.checkComplexRouterReady(ctx, args); err != nil {
+		return nil, true, err
+	}
 	if plan.kind == complexKindSemiJoinFTSTopK && plan.sj != nil {
 		if len(args) != 0 {
 			return nil, false, nil
@@ -163,9 +211,9 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	var raPtr *resolvedComplexArgs
 	var rows *complexRouterRows
 	if plan.hasParams {
-		rows = cache.acquireRowSlot()
+		rows = c.acquireComplexRowSlot()
 		if !plan.resolveArgs(args, &rows.ra) {
-			cache.rowSlot.Store(rows)
+			c.releaseComplexRowSlot(rows)
 			return nil, false, nil
 		}
 		raPtr = &rows.ra
@@ -183,7 +231,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	if !pt.isComplexRouterSource() || !mt.isComplexRouterSource() ||
 		(plan.acctTable != "" && !at.isComplexRouterSource()) {
 		db.mu.RUnlock()
-		cache.releaseRowSlot(rows)
+		c.releaseComplexRowSlot(rows)
 		return nil, false, nil
 	}
 	pTok := pt.complexToken(plan.parentTable)
@@ -195,20 +243,23 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	idx := cache.snap.Load()
 	if idx.matchesSchemaAndTokens(plan, pTok, mTok, aTok) {
 		db.mu.RUnlock()
+		if rows == nil {
+			rows = c.acquireComplexRowSlot()
+		}
 		return cache.execOnIndexWithRows(idx, plan, raPtr, rows), true, nil
 	}
 	// Take durable snapshots under RLock so build runs completely lock-free.
 	pSnap, err := pt.collection.Snapshot()
 	if err != nil {
 		db.mu.RUnlock()
-		cache.releaseRowSlot(rows)
+		c.releaseComplexRowSlot(rows)
 		return nil, false, nil
 	}
 	mSnap, err := mt.collection.Snapshot()
 	if err != nil {
 		_ = pSnap.Close()
 		db.mu.RUnlock()
-		cache.releaseRowSlot(rows)
+		c.releaseComplexRowSlot(rows)
 		return nil, false, nil
 	}
 	var aSnap *durable.Snapshot
@@ -218,7 +269,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 			_ = pSnap.Close()
 			_ = mSnap.Close()
 			db.mu.RUnlock()
-			cache.releaseRowSlot(rows)
+			c.releaseComplexRowSlot(rows)
 			return nil, false, nil
 		}
 	}
@@ -247,19 +298,22 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		_ = aSnap.Close()
 	}
 	if idx == nil {
-		cache.releaseRowSlot(rows)
+		c.releaseComplexRowSlot(rows)
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
-		cache.releaseRowSlot(rows)
+		c.releaseComplexRowSlot(rows)
 		return nil, true, err
+	}
+	if rows == nil {
+		rows = c.acquireComplexRowSlot()
 	}
 	return cache.execOnIndexWithRows(idx, plan, raPtr, rows), true, nil
 }
 
 func (cache *complexDBCache) execOnIndexWithRows(idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs, rows *complexRouterRows) *complexRouterRows {
 	if rows == nil {
-		rows = cache.acquireRowSlot()
+		rows = &complexRouterRows{}
 	}
 	rows.closed = false
 	rows.idx = idx

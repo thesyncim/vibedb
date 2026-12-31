@@ -107,12 +107,10 @@ func (c *conn) runMergeInternal(
 	if m == nil {
 		return 0, nil, nil, errors.New("vibedb: MERGE statement is nil")
 	}
-	// Outer MERGE execution has already enforced RBAC (target INSERT/UPDATE/DELETE
-	// per WHEN clause + SELECT on source). Suspend activeRole for the internal
-	// source scan.
-	savedRole := c.activeRole
-	c.activeRole = ""
-	defer func() { c.activeRole = savedRole }()
+	// Outer MERGE execution has already enforced RBAC (target privileges per
+	// WHEN clause + SELECT on source). Preserve activeRole so BEFORE/AFTER
+	// triggers, user-supplied source queries, and expressions run with the
+	// caller's privileges rather than elevated superuser privileges.
 	// Copy args because nested QueryContext calls on c reuse and clear c.args.
 	if len(args) > 0 {
 		args = append([]any(nil), args...)

@@ -301,7 +301,12 @@ func TestSessionSQLCursorDatabaseSQLAndLimits(t *testing.T) {
 			if _, err := db.Exec(`INSERT INTO citems (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
 				t.Fatal(err)
 			}
-			tx, err := db.Begin()
+			cn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cn.Close()
+			tx, err := cn.BeginTx(context.Background(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -321,7 +326,7 @@ func TestSessionSQLCursorDatabaseSQLAndLimits(t *testing.T) {
 			if err := tx.Commit(); err != nil {
 				t.Fatal(err)
 			}
-			rows, err := db.Query(`FETCH ALL FROM mc`)
+			rows, err := cn.QueryContext(context.Background(), `FETCH ALL FROM mc`)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -339,7 +344,7 @@ func TestSessionSQLCursorDatabaseSQLAndLimits(t *testing.T) {
 			if !slices.Equal(got, []int64{2, 3}) {
 				t.Fatalf("after commit FETCH ALL = %v, want [2 3]", got)
 			}
-			if _, err := db.Exec(`CLOSE mc`); err != nil {
+			if _, err := cn.ExecContext(context.Background(), `CLOSE mc`); err != nil {
 				t.Fatal(err)
 			}
 		})

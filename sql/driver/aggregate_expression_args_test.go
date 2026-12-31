@@ -173,7 +173,8 @@ func queryAggregateRows(t *testing.T, db *sql.DB, q string, args ...any) ([]stri
 // TestAggregateExpressionArgumentsRequirePrivileges checks that a table read
 // only inside an aggregate's argument or FILTER still needs SELECT on it.
 func TestAggregateExpressionArgumentsRequirePrivileges(t *testing.T) {
-	db, _ := openRBACTestDB(t)
+	pool, _ := openRBACTestDB(t)
+	db := openPinnedConn(t, pool)
 	ctx := context.Background()
 	for _, stmt := range []string{
 		`CREATE TABLE t (id INT PRIMARY KEY, a INT)`,
@@ -200,7 +201,9 @@ func TestAggregateExpressionArgumentsRequirePrivileges(t *testing.T) {
 		}
 		assertPermissionDenied(t, q, err)
 	}
-	if _, err := db.QueryContext(ctx, `SELECT SUM(a*2) FROM t`); err != nil {
+	rows, err := db.QueryContext(ctx, `SELECT SUM(a*2) FROM t`)
+	if err != nil {
 		t.Fatalf("granted aggregate: %v", err)
 	}
+	_ = rows.Close()
 }

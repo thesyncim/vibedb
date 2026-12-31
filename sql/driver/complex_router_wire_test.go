@@ -547,8 +547,11 @@ func TestComplexRouterParameterizedParityAndZeroAllocs(t *testing.T) {
 				t.Fatalf("retained argument %d after query", i)
 			}
 		}
-		if idle := dc.db.complexCache().rowSlot.Load(); idle == nil || idle.idx != nil || idle.headers != nil {
+		if idle := dc.complexRowSlot; idle == nil || idle.idx != nil || idle.headers != nil || !idle.closed {
 			t.Fatal("idle router slot retained plan or snapshot")
+		}
+		if dc.db.complexCache().rowSlot.Load() != nil {
+			t.Fatal("complex router rows must not be pooled database-wide")
 		}
 		check("p3_param", p3SQL, []any{1, "acct-1", 10}, []string{"ent-1", "ent-4"}, true, true)
 		p3LatParamSQL := `WITH filtered AS MATERIALIZED (

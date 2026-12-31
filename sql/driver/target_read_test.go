@@ -1,14 +1,18 @@
 package driver
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 // Writing to a table takes SELECT on it as soon as the statement reads one of
 // its columns, or names a conflict target. PostgreSQL 16 gave each answer.
 func TestWritesThatReadTheTargetNeedSelect(t *testing.T) {
-	db, _ := openRBACTestDB(t)
+	pool, _ := openRBACTestDB(t)
+	db := openPinnedConn(t, pool)
 	run := func(q string) {
 		t.Helper()
-		if _, err := db.Exec(q); err != nil {
+		if _, err := db.ExecContext(context.Background(), q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}

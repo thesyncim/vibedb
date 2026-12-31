@@ -67,18 +67,27 @@ func TestTrgmSQLAndGINIndexEndToEnd(t *testing.T) {
 	}
 
 	// 4. SET pg_trgm.similarity_threshold controls `%` operator dynamically
-	if _, err := db.Exec(`SET pg_trgm.similarity_threshold = 0.95`); err != nil {
+	cn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cn.ExecContext(context.Background(), `SET pg_trgm.similarity_threshold = 0.95`); err != nil {
+		_ = cn.Close()
 		t.Fatalf("SET pg_trgm.similarity_threshold: %v", err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM legal_vocab WHERE word % 'procurcao'`).Scan(&count); err != nil {
+	if err := cn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM legal_vocab WHERE word % 'procurcao'`).Scan(&count); err != nil {
+		_ = cn.Close()
 		t.Fatalf("high threshold query: %v", err)
 	}
 	if count != 0 {
+		_ = cn.Close()
 		t.Fatalf("threshold 0.95 count = %d, want 0", count)
 	}
-	if _, err := db.Exec(`RESET pg_trgm.similarity_threshold`); err != nil {
+	if _, err := cn.ExecContext(context.Background(), `RESET pg_trgm.similarity_threshold`); err != nil {
+		_ = cn.Close()
 		t.Fatalf("RESET pg_trgm.similarity_threshold: %v", err)
 	}
+	_ = cn.Close()
 
 	// 5. Reopen persistence + verify zero-alloc warm trgmQuerySource!
 	if err := db.Close(); err != nil {

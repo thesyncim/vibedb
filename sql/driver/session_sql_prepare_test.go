@@ -260,31 +260,36 @@ func TestSessionSQLPrepareDatabaseSQLAndLimits(t *testing.T) {
 			if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Exec(`PREPARE put_item (int2, text) AS INSERT INTO items (id, label) VALUES ($1, $2)`); err != nil {
+			cn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cn.Close()
+			if _, err := cn.ExecContext(context.Background(), `PREPARE put_item (int2, text) AS INSERT INTO items (id, label) VALUES ($1, $2)`); err != nil {
 				t.Fatal(err)
 			}
 			// int2 overflow -> 22003.
-			_, err := db.Exec(`EXECUTE put_item(40000, 'big')`)
+			_, err = cn.ExecContext(context.Background(), `EXECUTE put_item(40000, 'big')`)
 			assertSQLState(t, err, "22003")
 
-			if _, err := db.Exec(`EXECUTE put_item(10, 'ten')`); err != nil {
+			if _, err := cn.ExecContext(context.Background(), `EXECUTE put_item(10, 'ten')`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Exec(`PREPARE get_item (int) AS SELECT id, label FROM items WHERE id = $1`); err != nil {
+			if _, err := cn.ExecContext(context.Background(), `PREPARE get_item (int) AS SELECT id, label FROM items WHERE id = $1`); err != nil {
 				t.Fatal(err)
 			}
 			var id int64
 			var label string
-			if err := db.QueryRow(`EXECUTE get_item(10)`).Scan(&id, &label); err != nil {
+			if err := cn.QueryRowContext(context.Background(), `EXECUTE get_item(10)`).Scan(&id, &label); err != nil {
 				t.Fatal(err)
 			}
 			if id != 10 || label != "ten" {
 				t.Fatalf("got (%d,%q), want (10,ten)", id, label)
 			}
-			if _, err := db.Exec(`DEALLOCATE put_item`); err != nil {
+			if _, err := cn.ExecContext(context.Background(), `DEALLOCATE put_item`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Exec(`DEALLOCATE ALL`); err != nil {
+			if _, err := cn.ExecContext(context.Background(), `DEALLOCATE ALL`); err != nil {
 				t.Fatal(err)
 			}
 		})
