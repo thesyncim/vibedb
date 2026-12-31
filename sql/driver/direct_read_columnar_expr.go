@@ -120,6 +120,7 @@ type durableColKind uint8
 const (
 	dColDefault durableColKind = iota
 	dColTemporal
+	dColTemporalTrunc
 	dColUUIDHi
 	dColUUIDLo
 	dColJSONB
@@ -304,6 +305,48 @@ func floorMulSigned(x, unit int64) (int64, bool) {
 		return x - rem - unit, true
 	}
 	return x - rem, true
+}
+
+func groupDateTruncUnit(field string) (unit int64, isWeek bool, ok bool) {
+	switch {
+	case sqldatetime.EqualFoldASCII(field, "microseconds"), sqldatetime.EqualFoldASCII(field, "microsecond"):
+		return 1, false, true
+	case sqldatetime.EqualFoldASCII(field, "milliseconds"), sqldatetime.EqualFoldASCII(field, "millisecond"):
+		return 1_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "second"), sqldatetime.EqualFoldASCII(field, "seconds"):
+		return 1_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "minute"), sqldatetime.EqualFoldASCII(field, "minutes"):
+		return 60_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "hour"), sqldatetime.EqualFoldASCII(field, "hours"):
+		return 3_600_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "day"), sqldatetime.EqualFoldASCII(field, "days"):
+		return 86_400_000_000, false, true
+	case sqldatetime.EqualFoldASCII(field, "week"), sqldatetime.EqualFoldASCII(field, "weeks"):
+		return 7 * 86_400_000_000, true, true
+	default:
+		return 0, false, false
+	}
+}
+
+func floorTruncMicros(ts, unit int64, isWeek bool) (int64, bool) {
+	if unit <= 0 {
+		return 0, false
+	}
+	if unit == 1 {
+		return ts, true
+	}
+	const weekOffset = 3 * 86_400_000_000 // shifts Monday 1969-12-29 00:00:00Z to 0
+	if isWeek {
+		if ts > math.MaxInt64-weekOffset {
+			return 0, false
+		}
+		floored, ok := floorMulSigned(ts+weekOffset, unit)
+		if !ok || floored < math.MinInt64+weekOffset {
+			return 0, false
+		}
+		return floored - weekOffset, true
+	}
+	return floorMulSigned(ts, unit)
 }
 
 func (b *durableWhereBuilder) temporalColNode(phys int) (int32, bool) {
@@ -3549,6 +3592,11 @@ func bindDurableInputColsFull(cc *directColumnarCache, exprCols []int, colKinds 
 				return false, false
 			}
 			in.Cols[i] = col.tsMicros[:cc.rows]
+		case dColTemporalTrunc:
+			if !col.ensureTemporal(cc.arena, cc.rows) {
+				return false, false
+			}
+			// Actual truncated slice is bound after prepareDurableEvalInputTyped.
 		case dColUUIDHi:
 			if !col.ensureUUID(cc.arena, cc.rows) {
 				return false, false

@@ -1113,6 +1113,24 @@ func appendColumnarBatchCellPGv3(dst []byte, col *columnbatch.Column, oid int32,
 	}
 }
 
+func appendPGDirectTemporalMicros(dst []byte, us int64, oid int32, fmtCode int16) ([]byte, bool) {
+	if oid != pgDirectOIDTimestamp && oid != pgDirectOIDTimestamptz {
+		return dst, false
+	}
+	if fmtCode == 1 {
+		const epochMicros = pgv3enc.PGEpochUnix * 1_000_000
+		if us < math.MinInt64+epochMicros {
+			return dst, false
+		}
+		return pgv3enc.AppendInt64Bin(dst, us-epochMicros), true
+	}
+	if fmtCode != 0 {
+		return dst, false
+	}
+	var buf [64]byte
+	return pgv3enc.AppendBytes(dst, sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], time.UnixMicro(us).UTC())), true
+}
+
 func appendPGDirectColumnarBytes(dst, raw []byte, oid int32, fmtCode int16) ([]byte, bool) {
 	switch oid {
 	case pgDirectOIDDate:
@@ -1371,10 +1389,8 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 		case columnbatch.TypeBool:
 			out, ok = appendPGDirectBool(out, col.boolVal(row), oids[i], fmtCode)
 		case columnbatch.TypeBytes:
-			if fmtCode == 0 && col.tsBuilt && col.tsOK && (oids[i] == pgDirectOIDTimestamptz || oids[i] == pgDirectOIDTimestamp) && col.tsKind != typedDate {
-				var buf [64]byte
-				out = pgv3enc.AppendBytes(out, sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], time.UnixMicro(col.tsMicros[row]).UTC()))
-				ok = true
+			if col.tsBuilt && col.tsOK && (oids[i] == pgDirectOIDTimestamptz || oids[i] == pgDirectOIDTimestamp) && col.tsKind != typedDate {
+				out, ok = appendPGDirectTemporalMicros(out, col.tsMicros[row], oids[i], fmtCode)
 			} else {
 				off, ln := col.byteOff[row], col.byteLen[row]
 				out, ok = appendPGDirectColumnarBytes(out, c.arena[off:off+ln], oids[i], fmtCode)
