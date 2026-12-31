@@ -10,6 +10,7 @@ CONTRACTS = (
     ("vibedb/pkg/storeio", "TestMaskProjectInlineZeroAlloc"),
     ("vibedb/pkg/storeio", "TestPageCacheBatchZeroAlloc"),
     ("vibedb/pkg/storeio", "TestGlobalTabletCatalogRewriteZeroAlloc"),
+    ("vibedb/pkg/storeio", "TestTxnMarkerCapacityErrorZeroAlloc"),
     ("vibedb/store/durable", "TestPrimaryOverlayWideFoldZeroAlloc"),
     ("vibedb/pkg/storeio", "TestOverflowPageLZ4ZeroAllocWarmEncodeDecode"),
     ("vibedb/store/durable", "TestWideCacheProjectionLifetime"),

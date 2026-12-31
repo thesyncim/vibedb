@@ -380,6 +380,12 @@ region (`txnMarkerDefaultCapacityBytes = 1 MiB`,
 `TxnMarkerMaxCapacityBytes = 16 MiB`), 16 KiB optional write coalescing
 (`txnMarkerWriteBufSize`), and parent-directory fsync fencing on creation.
 
+The journal and transaction marker share capacity errors with
+`vibekit/txnmarker`. If the host cannot prove physical allocation for a
+strictly sealed file, callers can use `errors.Is` to detect both
+`ErrSealedCapacityMismatch` and `ErrStrictAllocationUnsupported` in the
+same error. No additional error wrapper is needed at the storage boundary.
+
 ### Header sector (`512` bytes, little-endian)
 
 | Offset | Length | Type | Field / constraint |

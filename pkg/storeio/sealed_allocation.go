@@ -1,23 +1,20 @@
 package storeio
 
 import (
-	"errors"
 	"fmt"
 	"os"
+
+	"github.com/thesyncim/vibekit/txnmarker"
 )
 
 var (
 	// ErrStrictAllocationUnsupported reports that the host cannot prove a
 	// complete, private physical allocation for a file prefix. Callers that use
 	// the proof as a durability admission boundary must fail closed.
-	ErrStrictAllocationUnsupported = errors.New(
-		"vibedb: strict physical allocation proof is unsupported",
-	)
+	ErrStrictAllocationUnsupported = txnmarker.ErrStrictAllocationUnsupported
 	// ErrSealedCapacityMismatch reports that a caller's exact sealed-capacity
 	// contract differs from the persisted file geometry.
-	ErrSealedCapacityMismatch = errors.New(
-		"vibedb: sealed capacity mismatch",
-	)
+	ErrSealedCapacityMismatch = txnmarker.ErrSealedCapacityMismatch
 	// strictAllocationDataSync is the durability fence between a successful
 	// strict allocation proof and its authoritative post-sync EOF check. Tests
 	// replace it to model filesystem geometry changing at that exact boundary.

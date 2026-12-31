@@ -72,10 +72,6 @@ func mapTxnMarkerErr(err error) error {
 		return nil
 	}
 	switch {
-	case errors.Is(err, txnmarker.ErrSealedCapacityMismatch):
-		return fmt.Errorf("%w: %w", ErrSealedCapacityMismatch, err)
-	case errors.Is(err, txnmarker.ErrStrictAllocationUnsupported):
-		return fmt.Errorf("%w: %w", ErrStrictAllocationUnsupported, err)
 	case errors.Is(err, txnmarker.ErrFaultInjected):
 		return fmt.Errorf("%w: %w", ErrFaultInjected, err)
 	case errors.Is(err, txnmarker.ErrInvalidWrite):
