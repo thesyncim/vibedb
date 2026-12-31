@@ -75,7 +75,7 @@ func (c *Table) ScanColumnarRangeInto(
 	if c.overlay().hasPending() {
 		return ErrColumnarLeafMismatch
 	}
-	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {
+	if state, epoch, ok := c.enterColumnarPhysicalReadEpoch(); ok {
 		defer epoch.Exit()
 		if state.root.PrimaryRoot == (storeio.PageRef{}) {
 			return nil
@@ -137,26 +137,6 @@ func (c *Table) scanColumnarRangeAtState(
 	catBounds := c.primaryCatalogBounds(state)
 	sawColumnar := false
 
-	// Fast single-leaf path avoids router/catalog checks entirely.
-	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
-		route, err := singlePrimaryLeafRoute(state.root.PrimaryRoot)
-		if err != nil {
-			return err
-		}
-		lease, err := c.cache.Acquire(route.Ref)
-		if err != nil {
-			return err
-		}
-		emitted, _, callErr := c.decodeColumnarRangeLease(state, &lease, route.Bucket, lower, upper, lowerExclusive, cols, dst, keys, fn)
-		if emitted {
-			sawColumnar = true
-		}
-		if callErr != nil && !sawColumnar && errors.Is(callErr, ErrColumnarLeafMismatch) && state.root.Generation != 0 {
-			c.nonColumnarGen.Store(state.root.Generation)
-		}
-		return callErr
-	}
-
 	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
 		n := router.Len()
 		startRank := 0
@@ -215,6 +195,26 @@ func (c *Table) scanColumnarRangeAtState(
 			}
 		}
 		return nil
+	}
+
+	// Fast single-leaf path avoids catalog walk when no current router is installed.
+	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
+		route, err := singlePrimaryLeafRoute(state.root.PrimaryRoot)
+		if err != nil {
+			return err
+		}
+		lease, err := c.cache.Acquire(route.Ref)
+		if err != nil {
+			return err
+		}
+		emitted, _, callErr := c.decodeColumnarRangeLease(state, &lease, route.Bucket, lower, upper, lowerExclusive, cols, dst, keys, fn)
+		if emitted {
+			sawColumnar = true
+		}
+		if callErr != nil && !sawColumnar && errors.Is(callErr, ErrColumnarLeafMismatch) && state.root.Generation != 0 {
+			c.nonColumnarGen.Store(state.root.Generation)
+		}
+		return callErr
 	}
 
 	err := c.walkPrimaryCatalogLeavesFrom(state.root.PrimaryRoot, catBounds, lower, 0, false, 0, 0, func(route storeio.SegmentedTabletRouterRoute) error {

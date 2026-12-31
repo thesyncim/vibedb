@@ -239,10 +239,21 @@ func (r *Remote) control(ctx context.Context, p packet) error {
 	return err
 }
 func (r *Remote) Begin(ctx context.Context, opts TxOptions) error {
+	if r == nil {
+		return driver.ErrSessionClosed
+	}
 	return r.control(ctx, append(r.send.start(beginOp), boolByte(opts.ReadOnly), byte(opts.Isolation)))
 }
-func (r *Remote) Commit(ctx context.Context) error { return r.control(ctx, r.send.start(commitOp)) }
+func (r *Remote) Commit(ctx context.Context) error {
+	if r == nil {
+		return driver.ErrSessionClosed
+	}
+	return r.control(ctx, r.send.start(commitOp))
+}
 func (r *Remote) Rollback(ctx context.Context) error {
+	if r == nil {
+		return driver.ErrSessionClosed
+	}
 	if ctx != nil && ctx.Err() != nil {
 		ctx = context.WithoutCancel(ctx)
 	}
@@ -254,15 +265,27 @@ func (r *Remote) Rollback(ctx context.Context) error {
 	return r.control(ctx, r.send.start(rollbackOp))
 }
 func (r *Remote) Savepoint(ctx context.Context, name string) error {
+	if r == nil {
+		return driver.ErrSessionClosed
+	}
 	return r.control(ctx, append(r.send.start(saveOp), name...))
 }
 func (r *Remote) RollbackTo(ctx context.Context, name string) error {
+	if r == nil {
+		return driver.ErrSessionClosed
+	}
 	return r.control(ctx, append(r.send.start(rollbackToOp), name...))
 }
 func (r *Remote) ReleaseSavepoint(ctx context.Context, name string) error {
+	if r == nil {
+		return driver.ErrSessionClosed
+	}
 	return r.control(ctx, append(r.send.start(releaseSaveOp), name...))
 }
 func (r *Remote) Tables(ctx context.Context) ([]TableInfo, error) {
+	if r == nil {
+		return nil, driver.ErrSessionClosed
+	}
 	b, err := r.call(ctx, r.send.start(tablesOp))
 	if err != nil {
 		return nil, err
@@ -274,6 +297,9 @@ func (r *Remote) Tables(ctx context.Context) ([]TableInfo, error) {
 	return tables, nil
 }
 func (r *Remote) PrepareInsert(ctx context.Context, table string, cols ...string) (*Prepared, error) {
+	if r == nil {
+		return nil, driver.ErrSessionClosed
+	}
 	text, err := driver.InsertSQL(table, cols...)
 	if err != nil {
 		return nil, err
@@ -281,6 +307,9 @@ func (r *Remote) PrepareInsert(ctx context.Context, table string, cols ...string
 	return r.Prepare(ctx, text)
 }
 func (r *Remote) Prepare(ctx context.Context, text string) (*Prepared, error) {
+	if r == nil {
+		return nil, driver.ErrSessionClosed
+	}
 	if len(text) > remoteLimit {
 		return nil, ErrRemoteLimit
 	}
@@ -313,6 +342,9 @@ func (r *Remote) QueryInto(ctx context.Context, text string, args []any, dst *Cu
 	return err
 }
 func (r *Remote) Exec(ctx context.Context, text string, args ...any) (Result, error) {
+	if r == nil {
+		return Result{}, driver.ErrSessionClosed
+	}
 	r.direct.text = text
 	res, err := r.direct.Exec(ctx, args)
 	r.direct.text = ""
@@ -491,7 +523,7 @@ func (p *remotePlan) decodeRows(b packet, initial bool) (query.Cursor, error) {
 	}
 	if len(b) > 0 {
 		count := b.u32()
-		if !initial || count == 0 || count > 8 || rows != 1 || r.state != driver.SessionInTransaction {
+		if !initial || count == 0 || count > sqlast.MaxProcedureParams || rows != 1 || r.state != driver.SessionInTransaction {
 			return query.Cursor{}, r.abort(ErrRemoteProtocol)
 		}
 		// Names outlive the frame on fallback FETCH. Copy just their bytes.
@@ -510,7 +542,7 @@ func (p *remotePlan) decodeRows(b packet, initial bool) (query.Cursor, error) {
 			}
 			r.previewData = b
 			for i := uint32(0); len(b) > 0; i++ {
-				if i >= count || len(b.bytes()) == 0 {
+				if i >= count || i >= maxRemotePreviews || len(b.bytes()) == 0 {
 					return query.Cursor{}, r.abort(ErrRemoteProtocol)
 				}
 			}
@@ -581,6 +613,9 @@ func (p *remotePlan) ReleaseRows() error {
 	r := p.owner
 	clear(r.portals)
 	r.portals = r.portals[:0]
+	if r.portalScratch != nil && cap(r.portals) > len(r.portalScratch.portals) {
+		r.portals = r.portalScratch.portals[:0]
+	}
 	r.portalData = r.portalData[:0]
 	if cap(r.portalData) > 65536 {
 		r.portalData = r.portalScratch.data[:0]
@@ -619,6 +654,9 @@ func (p *remotePlan) ReleaseRows() error {
 }
 
 func (r *Remote) Jobs(ctx context.Context) ([]JobInfo, error) {
+	if r == nil {
+		return nil, driver.ErrSessionClosed
+	}
 	b, err := r.call(ctx, r.send.start(jobsOp))
 	if err != nil {
 		return nil, err
@@ -630,6 +668,9 @@ func (r *Remote) Jobs(ctx context.Context) ([]JobInfo, error) {
 	return jobs, nil
 }
 func (r *Remote) CancelJob(ctx context.Context, id uint64) (bool, error) {
+	if r == nil {
+		return false, driver.ErrSessionClosed
+	}
 	b, err := r.call(ctx, binary.BigEndian.AppendUint64(r.send.start(cancelJobOp), id))
 	if err != nil {
 		return false, err
