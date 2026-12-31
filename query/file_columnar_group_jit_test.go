@@ -610,3 +610,323 @@ func BenchmarkFileColumnarTopNStrViewJIT(b *testing.B) {
 		})
 	}
 }
+
+func buildWave13VCSBSnapshot(t testing.TB, rows int, nonASCII bool) (*durable.Snapshot, *ColumnarSchema) {
+	t.Helper()
+	dir := t.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "w13.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tbl.Close() })
+
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "tenant_id", Type: columnbatch.TypeInt64},
+		{Name: "qty", Type: columnbatch.TypeInt64},
+		{Name: "amount", Type: columnbatch.TypeInt64},
+		{Name: "c0", Type: columnbatch.TypeBytes},
+		{Name: "c1", Type: columnbatch.TypeBytes},
+		{Name: "c2", Type: columnbatch.TypeBytes},
+		{Name: "c3", Type: columnbatch.TypeBytes},
+		{Name: "c4", Type: columnbatch.TypeBytes},
+		{Name: "c5", Type: columnbatch.TypeBytes},
+		{Name: "c6", Type: columnbatch.TypeBytes},
+		{Name: "c7", Type: columnbatch.TypeBytes},
+		{Name: "status", Type: columnbatch.TypeBytes},
+	}
+	statuses := make([]string, 64)
+	for i := range statuses {
+		statuses[i] = fmt.Sprintf("status_%02d", i)
+	}
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	const chunk = 2048
+	keysBuf := make([]byte, chunk*8)
+	keys := make([][]byte, chunk)
+	for start := 0; start < rows; start += chunk {
+		end := min(start+chunk, rows)
+		n := end - start
+		b.ResetSchema(specs...)
+		keys = keys[:n]
+		for i := range n {
+			idx := start + i
+			kb := keysBuf[i*8 : i*8+8]
+			binary.BigEndian.PutUint64(kb, uint64(idx))
+			keys[i] = kb
+			b.Cols[0].AppendInt64(int64(idx + 1))
+			if idx%19 == 0 {
+				b.Cols[1].AppendNull()
+			} else {
+				b.Cols[1].AppendInt64(int64((idx % 512) * 100))
+			}
+			if idx%11 == 0 {
+				b.Cols[2].AppendNull()
+			} else {
+				b.Cols[2].AppendInt64(int64((idx % 128) * 100))
+			}
+			b.Cols[3].AppendInt64(int64((idx % 97) + 1))
+			for c := range 8 {
+				val := fmt.Sprintf("k%d-Val-%d-long-item", c, idx%4)
+				if nonASCII && c == 0 && idx == rows-1 {
+					val = "café-long-utf8-marker"
+				}
+				b.Cols[4+c].AppendBytes([]byte(val))
+			}
+			b.Cols[12].AppendBytes([]byte(statuses[idx%len(statuses)]))
+		}
+		b.Rows = n
+		if err := tbl.PutColumnarBatches(keys, []*columnbatch.Batch{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+	schema := &ColumnarSchema{Columns: []string{"id", "tenant_id", "qty", "amount", "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "status"}}
+	return snap, schema
+}
+
+func TestVCSBWave13ASCII8ColsLargeInDistinctAndZeroAllocs(t *testing.T) {
+	asciiSnap, schema := buildWave13VCSBSnapshot(t, 4096, false)
+	utf8Snap, _ := buildWave13VCSBSnapshot(t, 4096, true)
+
+	// 1. Verify allASCII tracking on vcsbCachedCol (including out-of-line UTF-8).
+	colA, _, _, _, ok := lookupVCSBCachedCols(asciiSnap, 4, -1)
+	if !ok {
+		t.Fatal("lookup ascii c0 failed")
+	}
+	defer colA.release()
+	if !colA.allASCII {
+		t.Fatal("expected ascii c0 allASCII=true")
+	}
+	colU, _, _, _, ok := lookupVCSBCachedCols(utf8Snap, 4, -1)
+	if !ok {
+		t.Fatal("lookup utf8 c0 failed")
+	}
+	defer colU.release()
+	if colU.allASCII {
+		t.Fatal("expected utf8 c0 allASCII=false")
+	}
+
+	// 2. Verify parseSimpleStrViewLike classification.
+	likeCases := []struct {
+		pat string
+		ci  bool
+		op  string
+		tgt string
+		ok  bool
+	}{
+		{"exact", false, "Eq", "exact", true},
+		{"exact", true, "IEq", "exact", true},
+		{"pre%", false, "Prefix", "pre", true},
+		{"pre%", true, "IPrefix", "pre", true},
+		{"%sub%", false, "Contains", "sub", true},
+		{"%sub%", true, "IContains", "sub", true},
+		{"%", true, "Prefix", "", true},
+		{"%%", true, "Prefix", "", true},
+		{"%suf", false, "", "", false},
+		{"a_b", false, "", "", false},
+		{`a\%b`, false, "", "", false},
+		{"a%b", false, "", "", false},
+	}
+	for _, tc := range likeCases {
+		op, tgt, gotOK := parseSimpleStrViewLike(tc.pat, tc.ci)
+		if gotOK != tc.ok || (gotOK && (op.String() != tc.op || tgt != tc.tgt)) {
+			t.Fatalf("parseSimpleStrViewLike(%q, %v) = (%s, %q, %v), want (%s, %q, %v)",
+				tc.pat, tc.ci, op, tgt, gotOK, tc.op, tc.tgt, tc.ok)
+		}
+	}
+
+	// 3. Verify 8 distinct StrView columns (> old limit of 4) run via JIT.
+	runFilterAgg := func(snap *durable.Snapshot, sql string, wantHandled bool, wantZeroAllocs bool) {
+		t.Helper()
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%q): %v", sql, err)
+		}
+		defer stmt.Release()
+		p, err := stmt.q.compiled()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Result.beginResultBudget(-1, -1)
+		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+		sc := ex.file.ensureColumnar()
+		projCols := p.buildColumnarProjection(schema.Columns, sc)
+		handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{})
+		if err != nil {
+			t.Fatalf("%s: err=%v", sql, err)
+		}
+		if handled != wantHandled {
+			t.Fatalf("%s: handled=%v want=%v", sql, handled, wantHandled)
+		}
+		if handled && wantZeroAllocs {
+			prev := runtime.GOMAXPROCS(1)
+			allocs := testing.AllocsPerRun(50, func() {
+				ex.Result.fileData.reset()
+				if h, e := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !h || e != nil {
+					t.Fatalf("%s warm: handled=%v err=%v", sql, h, e)
+				}
+			})
+			runtime.GOMAXPROCS(prev)
+			if allocs != 0 {
+				t.Fatalf("%s: expected 0 allocs/op warm, got %.2f", sql, allocs)
+			}
+		}
+	}
+
+	runFilterAgg(asciiSnap,
+		`SELECT COUNT(*), SUM(amount) FROM t WHERE c0 = 'k0-Val-0-long-item' AND c1 ILIKE 'k1-val-1%' AND c2 LIKE '%Val-2%' AND c3 ILIKE '%VAL-3%' AND c4 = 'k4-Val-0-long-item' AND c5 ILIKE 'k5-val-1%' AND c6 LIKE 'k6-Val-%' AND c7 ILIKE '%long-item%'`,
+		true, true)
+	// Case-insensitive standalone StrView16 kernels: ASCII runs, UTF-8 / non-ASCII target falls back.
+	runFilterAgg(asciiSnap, `SELECT COUNT(*) FROM t WHERE c0 ILIKE 'k0-val-0-long-item'`, true, true)
+	runFilterAgg(asciiSnap, `SELECT COUNT(*) FROM t WHERE c0 ILIKE 'k0-val%'`, true, true)
+	runFilterAgg(asciiSnap, `SELECT COUNT(*) FROM t WHERE c0 LIKE '%long%'`, true, true)
+	runFilterAgg(asciiSnap, `SELECT COUNT(*) FROM t WHERE c0 ILIKE '%LONG%'`, true, true)
+	runFilterAgg(utf8Snap, `SELECT COUNT(*) FROM t WHERE c0 ILIKE '%LONG%'`, false, false)
+	runFilterAgg(asciiSnap, `SELECT COUNT(*) FROM t WHERE c0 ILIKE '%café%'`, false, false)
+
+	// 4. Verify large int64 IN (OpHashProbeSlotExists) & dict string IN (OpBitsetSlot) are 0 allocs warm.
+	largeIntList := "0"
+	for i := 1; i < 64; i++ {
+		largeIntList += fmt.Sprintf(", %d", i*300)
+	}
+	largeStrList := "'status_00'"
+	for i := 1; i < 32; i++ {
+		largeStrList += fmt.Sprintf(", 'status_%02d'", i)
+	}
+	runFilterAgg(asciiSnap, fmt.Sprintf(`SELECT COUNT(*), SUM(amount) FROM t WHERE tenant_id IN (%s)`, largeIntList), true, true)
+	runFilterAgg(asciiSnap, fmt.Sprintf(`SELECT COUNT(*), SUM(amount) FROM t WHERE status IN (%s)`, largeStrList), true, true)
+	// 5. Verify SQL-expanded IS [NOT] DISTINCT FROM uses OpIsDistinctFrom and runs 0 allocs warm.
+	runFilterAgg(asciiSnap, `SELECT COUNT(*), SUM(amount) FROM t WHERE (tenant_id != qty) OR (tenant_id IS NULL AND qty IS NOT NULL) OR (tenant_id IS NOT NULL AND qty IS NULL)`, true, true)
+	runFilterAgg(asciiSnap, `SELECT COUNT(*), SUM(amount) FROM t WHERE (tenant_id = qty) OR (tenant_id IS NULL AND qty IS NULL)`, true, true)
+	// 6. Verify 3VL NULL literal directly inside compiledPredicate predIn (SQL lowers
+	// NOT (x IN (..., NULL)) to empty predOr before reaching VCSB JIT).
+	t.Run("predIn_with_null_lit_3vl", func(t *testing.T) {
+		intLits := make([]scalar, 0, 17)
+		intLits = append(intLits, scalar{kind: kindNull})
+		for i := range 16 {
+			intLits = append(intLits, scalar{kind: kindNumber, isInt: true, ival: int64(i * 300)})
+		}
+		stmt, err := PrepareStatement(`SELECT COUNT(*) FROM t WHERE tenant_id = 0`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Release()
+		basePlan, err := stmt.q.compiled()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkNullIn := func(w *compiledPredicate, wantCount int64, label string) {
+			t.Helper()
+			pl := *basePlan
+			pl.where = w
+			var ex Exec
+			defer ex.Release()
+			ex.Result.beginResultBudget(-1, -1)
+			ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+			sc := ex.file.ensureColumnar()
+			projCols := pl.buildColumnarProjection(schema.Columns, sc)
+			handled, err := pl.tryRunFileColumnarFilterAggJIT(&ex, asciiSnap, projCols, sc, ExecStats{})
+			if err != nil || !handled {
+				t.Fatalf("%s: handled=%v err=%v", label, handled, err)
+			}
+			gotCnt, ok := ex.Result.Columns[0].Cells[0].Int64()
+			if !ok || gotCnt != wantCount {
+				t.Fatalf("%s: got count=%d ok=%v want=%d", label, gotCnt, ok, wantCount)
+			}
+		}
+		inNode := &compiledPredicate{kind: predIn, col: basePlan.where.col, op: Eq, lits: intLits}
+		notInNode := &compiledPredicate{kind: predNot, kids: []*compiledPredicate{inNode}}
+		checkNullIn(notInNode, 0, "not_in_i64_with_null")
+
+		// Positive match count must equal the same set without NULL.
+		noNullIn := &compiledPredicate{kind: predIn, col: basePlan.where.col, op: Eq, lits: intLits[1:]}
+		pl := *basePlan
+		pl.where = noNullIn
+		var ex Exec
+		defer ex.Release()
+		ex.Result.beginResultBudget(-1, -1)
+		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+		sc := ex.file.ensureColumnar()
+		projCols := pl.buildColumnarProjection(schema.Columns, sc)
+		if h, e := pl.tryRunFileColumnarFilterAggJIT(&ex, asciiSnap, projCols, sc, ExecStats{}); !h || e != nil {
+			t.Fatalf("noNullIn: handled=%v err=%v", h, e)
+		}
+		wantPos, _ := ex.Result.Columns[0].Cells[0].Int64()
+		checkNullIn(inNode, wantPos, "in_i64_with_null")
+	})
+}
+
+func BenchmarkVCSBWave13Ops(b *testing.B) {
+	snap, schema := buildWave13VCSBSnapshot(b, 65536, false)
+	largeIntList := "0"
+	for i := 1; i < 256; i++ {
+		largeIntList += fmt.Sprintf(", %d", i*200)
+	}
+	largeStrList := "'status_00'"
+	for i := 1; i < 32; i++ {
+		largeStrList += fmt.Sprintf(", 'status_%02d'", i)
+	}
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "filter_ilike_contains",
+			sql:  `SELECT COUNT(*), SUM(amount) FROM t WHERE c0 ILIKE '%LONG-ITEM%'`,
+		},
+		{
+			name: "filter_in_large_i64",
+			sql:  fmt.Sprintf(`SELECT COUNT(*), SUM(amount) FROM t WHERE tenant_id IN (%s)`, largeIntList),
+		},
+		{
+			name: "filter_in_large_str",
+			sql:  fmt.Sprintf(`SELECT COUNT(*), SUM(amount) FROM t WHERE status IN (%s)`, largeStrList),
+		},
+		{
+			name: "filter_distinct_or",
+			sql:  `SELECT COUNT(*), SUM(amount) FROM t WHERE (tenant_id != qty) OR (tenant_id IS NULL AND qty IS NOT NULL) OR (tenant_id IS NOT NULL AND qty IS NULL)`,
+		},
+	}
+	for _, tc := range cases {
+		stmt, err := PrepareStatement(tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer stmt.Release()
+		p, err := stmt.q.compiled()
+		if err != nil {
+			b.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Result.beginResultBudget(-1, -1)
+		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+		sc := ex.file.ensureColumnar()
+		projCols := p.buildColumnarProjection(schema.Columns, sc)
+		if handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {
+			b.Fatalf("%s warmup: handled=%v err=%v", tc.name, handled, err)
+		}
+		b.Run(tc.name+"/JIT", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				ex.Result.fileData.reset()
+				if handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {
+					b.Fatalf("run: handled=%v err=%v", handled, err)
+				}
+			}
+		})
+	}
+}
