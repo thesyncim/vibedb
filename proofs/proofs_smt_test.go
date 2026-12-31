@@ -81,9 +81,10 @@ func TestVibeexprCrossArchMachineCodeTV(t *testing.T) {
 }
 
 // smtCoverageManifest maps EVERY exprjit.Op*, exprjit.Sink*, exprjit.StrOp*,
-// and dBound* symbol used in VibeDB's sql/ and query/ packages to its concrete
-// machine-checked Z3 SMT-LIB2 proof file (either under proofs/ or upstream
-// vibeexpr/proofs/, prefixed with "vibeexpr:").
+// exprjit.Agg*, exprjit.WireCol*, exprjit.EvalJSONB*, and dBound* symbol used
+// in VibeDB's sql/ and query/ packages to its concrete machine-checked Z3
+// SMT-LIB2 proof file (either under proofs/ or upstream vibeexpr/proofs/,
+// prefixed with "vibeexpr:").
 var smtCoverageManifest = map[string]string{
 	// Integer arithmetic, bitwise, shift, unary, minmax, bitset
 	"exprjit.OpAdd":        "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
@@ -193,6 +194,33 @@ var smtCoverageManifest = map[string]string{
 	"exprjit.SinkTopKI64":           "vibeexpr_bridge/agg_sink_group_topk.smt2",
 	"exprjit.SinkTopKF64":           "vibeexpr_bridge/agg_sink_group_topk.smt2",
 
+	// Aggregate operations (ALL 9)
+	"exprjit.AggCount":     "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggSumI64":    "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggSumF64":    "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggMinI64":    "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggMinF64":    "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggMaxI64":    "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggMaxF64":    "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggArgMaxI64": "vibeexpr_bridge/agg_sink_group_topk.smt2",
+	"exprjit.AggArgMinI64": "vibeexpr_bridge/agg_sink_group_topk.smt2",
+
+	// PGv3 binary wire column encodings (ALL 5)
+	"exprjit.WireColInt64":   "vibeexpr_bridge/wire_binary_bridge.smt2",
+	"exprjit.WireColInt4":    "vibeexpr_bridge/wire_binary_bridge.smt2",
+	"exprjit.WireColInt2":    "vibeexpr_bridge/wire_binary_bridge.smt2",
+	"exprjit.WireColFloat64": "vibeexpr_bridge/wire_binary_bridge.smt2",
+	"exprjit.WireColBool":    "vibeexpr_bridge/wire_binary_bridge.smt2",
+
+	// JSONB batch evaluation kernels (ALL 7)
+	"exprjit.EvalJSONBGetBoolBatch":   "vibeexpr_bridge/jsonb_bridge.smt2",
+	"exprjit.EvalJSONBGetF64Batch":    "vibeexpr_bridge/jsonb_bridge.smt2",
+	"exprjit.EvalJSONBGetI64Batch":    "vibeexpr_bridge/jsonb_bridge.smt2",
+	"exprjit.EvalJSONBHasKeyBatch":    "vibeexpr_bridge/jsonb_bridge.smt2",
+	"exprjit.EvalJSONBStrEqBatch":     "vibeexpr_bridge/jsonb_bridge.smt2",
+	"exprjit.EvalJSONBStrPrefixBatch": "vibeexpr_bridge/jsonb_bridge.smt2",
+	"exprjit.EvalJSONBTypeOfBatch":    "vibeexpr_bridge/jsonb_bridge.smt2",
+
 	// Interval bound DAG nodes
 	"dBoundAbsI64":      "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"dBoundAbsF64":      "vibeexpr_bridge/interval_bounds_real.smt2",
@@ -219,15 +247,21 @@ var smtCoverageManifest = map[string]string{
 	"dBoundParamI64":    "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
 	"dBoundParamF64":    "vibeexpr_bridge/interval_bounds_real.smt2",
 	"dBoundSelectI64":   "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
+	"dBoundJSONBMeta":   "vibeexpr_bridge/jsonb_bridge.smt2",
 	"dBoundSelectF64":   "vibeexpr_bridge/interval_bounds_real.smt2",
 }
 
 func TestVibeexprOperationSMTCoverageMatrix(t *testing.T) {
-	re := regexp.MustCompile(`\b(exprjit\.(?:Op|Sink|StrOp)[A-Za-z0-9_]+|dBound[A-Za-z0-9_]+)\b`)
+	re := regexp.MustCompile(`\b(exprjit\.(?:Op|Sink|StrOp|Agg|WireCol|EvalJSONB)[A-Za-z0-9_]+|dBound[A-Za-z0-9_]+)\b`)
 	ignore := map[string]bool{
-		"exprjit.OpInvalid": true,
-		"exprjit.SinkKind":  true,
-		"exprjit.StrOpNone": true,
+		"exprjit.OpInvalid":   true,
+		"exprjit.SinkKind":    true,
+		"exprjit.StrOpNone":   true,
+		"exprjit.AggNone":     true,
+		"exprjit.AggOp":       true,
+		"exprjit.AggResult":   true,
+		"exprjit.AggSpec":     true,
+		"exprjit.WireColSpec": true,
 	}
 	found := make(map[string]bool)
 	for _, root := range []string{"../sql", "../query"} {
@@ -246,19 +280,6 @@ func TestVibeexprOperationSMTCoverageMatrix(t *testing.T) {
 				if ignore[m] {
 					continue
 				}
-				// Ignore non-IR dBound* symbols unrelated to interval bound nodes.
-				if strings.HasPrefix(m, "dBound") &&
-					!strings.HasPrefix(m, "dBoundAbs") && !strings.HasPrefix(m, "dBoundSqrt") &&
-					!strings.HasPrefix(m, "dBoundMod") && !strings.HasPrefix(m, "dBoundBitwise") &&
-					!strings.HasPrefix(m, "dBoundShift") &&
-					!strings.HasPrefix(m, "dBoundBin") &&
-					!strings.HasPrefix(m, "dBoundCoalesce") && !strings.HasPrefix(m, "dBoundCol") &&
-					!strings.HasPrefix(m, "dBoundConst") && !strings.HasPrefix(m, "dBoundI64ToF64") &&
-					!strings.HasPrefix(m, "dBoundMinMax") && !strings.HasPrefix(m, "dBoundNeg") &&
-					!strings.HasPrefix(m, "dBoundNull") && !strings.HasPrefix(m, "dBoundParam") &&
-					!strings.HasPrefix(m, "dBoundSelect") {
-					continue
-				}
 				found[m] = true
 			}
 			return nil
@@ -269,7 +290,7 @@ func TestVibeexprOperationSMTCoverageMatrix(t *testing.T) {
 	}
 
 	var missing []string
-	var ops, sinks, strops, bounds int
+	var ops, sinks, strops, aggs, wires, jsonbs, bounds int
 	for sym := range found {
 		if _, ok := smtCoverageManifest[sym]; !ok {
 			missing = append(missing, sym)
@@ -281,6 +302,12 @@ func TestVibeexprOperationSMTCoverageMatrix(t *testing.T) {
 			sinks++
 		case strings.HasPrefix(sym, "exprjit.StrOp"):
 			strops++
+		case strings.HasPrefix(sym, "exprjit.Agg"):
+			aggs++
+		case strings.HasPrefix(sym, "exprjit.WireCol"):
+			wires++
+		case strings.HasPrefix(sym, "exprjit.EvalJSONB"):
+			jsonbs++
 		case strings.HasPrefix(sym, "dBound"):
 			bounds++
 		}
@@ -307,6 +334,6 @@ func TestVibeexprOperationSMTCoverageMatrix(t *testing.T) {
 		}
 	}
 
-	t.Logf("100%% SMT coverage verified: %d exprjit.Op*, %d exprjit.Sink*, %d exprjit.StrOp*, %d dBound* (%d total symbols)",
-		ops, sinks, strops, bounds, len(found))
+	t.Logf("100%% SMT coverage verified: %d exprjit.Op*, %d exprjit.Sink*, %d exprjit.StrOp*, %d exprjit.Agg*, %d exprjit.WireCol*, %d exprjit.EvalJSONB*, %d dBound* (%d total symbols)",
+		ops, sinks, strops, aggs, wires, jsonbs, bounds, len(found))
 }

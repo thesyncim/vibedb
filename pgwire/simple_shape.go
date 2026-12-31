@@ -665,8 +665,21 @@ func (s *session) appendShaped(text string, dst []byte) ([]byte, bool) {
 		s.sql == nil || s.sql.State() != sqldriver.SessionIdle || len(text) < 6 || text[0]|0x20 != 's' {
 		return dst, false
 	}
+	hasL1 := s.simpleCacheLen() != 0
+	pubEpoch := s.publishedCatalogEpoch()
+	var (
+		exec  BackendSharedPointExecutor
+		hasL2 bool
+	)
+	if pubEpoch != 0 {
+		exec, hasL2 = s.sql.(BackendSharedPointExecutor)
+	}
+	if !hasL1 && !hasL2 {
+		return dst, false
+	}
+	scanned := s.shape.scan(text)
 	// Fast L1 path for exact int64 shapes already in this session.
-	if s.simpleCacheLen() != 0 && s.shape.scan(text) && len(s.shape.values) <= 2 {
+	if hasL1 && scanned && len(s.shape.values) <= 2 {
 		if stmt := s.cachedSimpleBytes(s.shape.text, true); stmt != nil {
 			allInt := true
 			var params [2]int64
@@ -687,15 +700,10 @@ func (s *session) appendShaped(text string, dst []byte) ([]byte, bool) {
 	}
 	// L2 server-wide wireMetaCache path (handles thousands of distinct shapes
 	// and exact queries, including composite (int, uuid, uuid) PKs).
-	pubEpoch := s.publishedCatalogEpoch()
-	if pubEpoch == 0 {
+	if !hasL2 {
 		return dst, false
 	}
-	exec, ok := s.sql.(BackendSharedPointExecutor)
-	if !ok {
-		return dst, false
-	}
-	if s.shape.scan(text) && len(s.shape.values) <= sqldriver.DirectWireMaxParams {
+	if scanned && len(s.shape.values) <= sqldriver.DirectWireMaxParams {
 		meta := s.server.wireMeta.get(s.database, pubEpoch, s.typedResults, true, byteview.String(s.shape.text), nil)
 		if meta != nil && meta.sharedPoint != nil && len(meta.cols) > 0 {
 			if out, ok := s.execSharedShapeMeta(dst, exec, meta, text); ok {
@@ -771,7 +779,7 @@ func (s *session) execSharedShapeMeta(dst []byte, exec BackendSharedPointExecuto
 		)
 	} else {
 		raws := s.shape.bind(text)
-		var wireParams [sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam
+		wireParams := &s.fusedFlusher.wireParams
 		nArgs := nWire
 		if meta.paramOrder != nil {
 			nArgs = len(meta.paramOrder)
@@ -785,6 +793,7 @@ func (s *session) execSharedShapeMeta(dst []byte, exec BackendSharedPointExecuto
 			if meta.paramOrder != nil {
 				wi = meta.paramOrder[a] - 1
 				if wi < 0 || wi >= nWire {
+					clear(wireParams[:a])
 					_ = s.takeCancel()
 					return dst, false
 				}
@@ -792,6 +801,7 @@ func (s *session) execSharedShapeMeta(dst []byte, exec BackendSharedPointExecuto
 			v := vals[wi]
 			if v.kind == shapeString {
 				if !utf8.Valid(raws[wi]) {
+					clear(wireParams[:a])
 					_ = s.takeCancel()
 					return dst, false
 				}
@@ -805,8 +815,9 @@ func (s *session) execSharedShapeMeta(dst []byte, exec BackendSharedPointExecuto
 			}
 		}
 		out, rows, handled, err = exec.ExecSharedPointPGv3Params(
-			s.operationContext(), meta.sharedPoint, out, meta.directColOIDs, nil, &wireParams, nArgs,
+			s.operationContext(), meta.sharedPoint, out, meta.directColOIDs, nil, wireParams, nArgs,
 		)
+		clear(wireParams[:nArgs])
 	}
 	_ = s.takeCancel()
 	if !handled || err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibekit/pgv3enc"
@@ -44,6 +46,7 @@ type durableColumnarPrefixPlan struct {
 	limitOp     *sqlast.Operand
 	offsetOp    *sqlast.Operand
 	batch       columnbatch.Batch
+	boolInts    [][]int64
 	prefixBuf   []byte
 	loBuf       []byte
 	hiBuf       []byte
@@ -711,7 +714,68 @@ func (sc *directColumnarScan) execPrefixRangeCommon(
 				return nil
 			}
 		}
-		for ; row < endRow; row++ {
+		chunkEnd := endRow
+		if lim >= 0 && int64(chunkEnd-row) > lim-emitted {
+			chunkEnd = row + int(lim-emitted)
+		}
+		if chunkEnd-row >= 8 {
+			if (row&63) != 0 && prefixBatchHasNulls(batch, pr.projPos) {
+				alignEnd := min(chunkEnd, (row+63)&^63)
+				for ; row < alignEnd; row++ {
+					if emitted&1023 == 0 && emitted > 0 {
+						if cErr := contextCheckpoint(ctx); cErr != nil {
+							ctxErr = cErr
+							return cErr
+						}
+					}
+					rowStart := len(out)
+					nextOut, okRow := appendColumnarBatchRowAtPGv3(out, batch, row, pr.projPos, colOIDs, formats)
+					if !okRow {
+						if !flushedAny {
+							out = dst[:baseLen]
+						} else {
+							out = nextOut[:rowStart]
+						}
+						encFailed = true
+						return errColumnarWireFailed
+					}
+					out = nextOut
+					emitted++
+					var stop bool
+					var fErr error
+					if out, _, _, stop, fErr = maybeFlushPGDirect(out, baseLen, int(emitted), anyFallible, &flushedAny, flush); stop {
+						if fErr != nil {
+							flushErr = fErr
+							return fErr
+						}
+						encFailed = true
+						return errColumnarWireFailed
+					}
+				}
+				if lim >= 0 && emitted >= lim {
+					return errPrefixLimitStop
+				}
+			}
+			if chunkEnd-row >= 8 {
+				var cErr, fErr error
+				var used bool
+				out, row, emitted, used, cErr, fErr = tryEncodePrefixBatchWireBinary(
+					ctx, pr, batch, row, chunkEnd, colOIDs, formats, dst, out, baseLen, emitted, anyFallible, &flushedAny, flush,
+				)
+				if cErr != nil {
+					ctxErr = cErr
+					return cErr
+				}
+				if fErr != nil {
+					flushErr = fErr
+					return fErr
+				}
+				if used && lim >= 0 && emitted >= lim {
+					return errPrefixLimitStop
+				}
+			}
+		}
+		for ; row < chunkEnd; row++ {
 			if emitted&1023 == 0 && emitted > 0 {
 				if cErr := contextCheckpoint(ctx); cErr != nil {
 					ctxErr = cErr
@@ -769,6 +833,164 @@ func (sc *directColumnarScan) execPrefixRangeCommon(
 		return dst[:baseLen], 0, false, nil
 	}
 	return out, emitted, true, nil
+}
+
+func prefixBatchHasNulls(batch *columnbatch.Batch, projPos []int) bool {
+	for _, pos := range projPos {
+		if batch.Cols[pos].HasNulls() {
+			return true
+		}
+	}
+	return false
+}
+
+func tryEncodePrefixBatchWireBinary(
+	ctx context.Context,
+	pr *durableColumnarPrefixPlan,
+	batch *columnbatch.Batch,
+	row, chunkEnd int,
+	colOIDs []int32,
+	formats []int16,
+	dst, out []byte,
+	baseLen int,
+	emitted int64,
+	anyFallible bool,
+	flushedAny *bool,
+	flush func([]byte) error,
+) (nextOut []byte, nextRow int, nextEmitted int64, used bool, ctxErr error, flushErr error) {
+	width := len(colOIDs)
+	if width < 1 || width > exprjit.MaxCols || chunkEnd-row < 8 {
+		return out, row, emitted, false, nil, nil
+	}
+	var specs [exprjit.MaxCols]exprjit.WireColSpec
+	for i := range width {
+		if pgDirectFormatFor(formats, i) != 1 {
+			return out, row, emitted, false, nil, nil
+		}
+		col := &batch.Cols[pr.projPos[i]]
+		if col.HasNulls() && ((row&63) != 0 || (row>>6) >= len(col.Nulls)) {
+			return out, row, emitted, false, nil, nil
+		}
+		switch col.Type {
+		case columnbatch.TypeInt64:
+			if len(col.I64) < chunkEnd {
+				return out, row, emitted, false, nil, nil
+			}
+			switch colOIDs[i] {
+			case pgDirectOIDInt8:
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+			case pgDirectOIDInt4:
+				for r := row; r < chunkEnd; r++ {
+					if !col.IsNull(r) && (col.I64[r] < math.MinInt32 || col.I64[r] > math.MaxInt32) {
+						return out, row, emitted, false, nil, nil
+					}
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+			case pgDirectOIDInt2:
+				for r := row; r < chunkEnd; r++ {
+					if !col.IsNull(r) && (col.I64[r] < math.MinInt16 || col.I64[r] > math.MaxInt16) {
+						return out, row, emitted, false, nil, nil
+					}
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+			default:
+				return out, row, emitted, false, nil, nil
+			}
+		case columnbatch.TypeFloat64:
+			if colOIDs[i] != pgDirectOIDFloat8 || len(col.F64) < chunkEnd {
+				return out, row, emitted, false, nil, nil
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
+		case columnbatch.TypeBool:
+			if colOIDs[i] != pgDirectOIDBool {
+				return out, row, emitted, false, nil, nil
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
+		default:
+			return out, row, emitted, false, nil, nil
+		}
+	}
+	wb, err := query.SharedExprJIT().CompileWire(specs[:width])
+	if err != nil || wb == nil {
+		return out, row, emitted, false, nil, nil
+	}
+	rowBytes := int(wb.Plan().MaxRowBytes())
+	if anyFallible && flush != nil && (len(out)-baseLen)+(chunkEnd-row)*rowBytes >= pgDirectFlushThreshold {
+		return out, row, emitted, false, nil, nil
+	}
+	startRow := row
+	for subRow := row; subRow < chunkEnd; {
+		if emitted > 0 {
+			if cErr := contextCheckpoint(ctx); cErr != nil {
+				return out, subRow, emitted, subRow > startRow, cErr, nil
+			}
+		}
+		maxSubRows := 1024
+		if flush != nil && !anyFallible {
+			if len(out) >= pgDirectFlushThreshold {
+				if fErr := flush(out); fErr != nil {
+					return out, subRow, emitted, subRow > startRow, nil, fErr
+				}
+				*flushedAny = true
+				out = dst[:0]
+			}
+			maxSubRows = min(maxSubRows, max(64, ((pgDirectFlushThreshold-len(out))/rowBytes)&^63))
+		}
+		subEnd := min(chunkEnd, subRow+maxSubRows)
+		subN := subEnd - subRow
+		needBytes := subN * rowBytes
+		cur := len(out)
+		if cap(out)-cur < needBytes {
+			out = slices.Grow(out, needBytes)
+		}
+		in := wireBinaryInputPool.Get()
+		in.RowCount = subN
+		in.Out = out[cur : cur+needBytes]
+		for i := range width {
+			col := &batch.Cols[pr.projPos[i]]
+			switch col.Type {
+			case columnbatch.TypeFloat64:
+				in.F64Cols[i] = col.F64[subRow:subEnd]
+			case columnbatch.TypeBool:
+				if len(pr.boolInts) < width {
+					pr.boolInts = make([][]int64, width)
+				}
+				if cap(pr.boolInts[i]) < subN {
+					pr.boolInts[i] = make([]int64, subN)
+				}
+				bBuf := pr.boolInts[i][:subN]
+				for k := range subN {
+					if col.Bool(subRow + k) {
+						bBuf[k] = 1
+					} else {
+						bBuf[k] = 0
+					}
+				}
+				in.Cols[i] = bBuf
+			default:
+				in.Cols[i] = col.I64[subRow:subEnd]
+			}
+			if col.HasNulls() {
+				in.ColNulls[i] = col.Nulls[subRow>>6:]
+			}
+		}
+		written, emitErr := wb.Emit(in)
+		wireBinaryInputPool.Put(in)
+		if emitErr != nil {
+			return out, subRow, emitted, subRow > startRow, nil, nil
+		}
+		out = out[:cur+written]
+		emitted += int64(subN)
+		subRow = subEnd
+		if flush != nil && !anyFallible && len(out) >= pgDirectFlushThreshold {
+			if fErr := flush(out); fErr != nil {
+				return out, subRow, emitted, subRow > startRow, nil, fErr
+			}
+			*flushedAny = true
+			out = dst[:0]
+		}
+	}
+	return out, chunkEnd, emitted, true, nil, nil
 }
 
 func appendColumnarBatchRowAtPGv3(

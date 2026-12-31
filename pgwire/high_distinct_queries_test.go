@@ -210,6 +210,54 @@ func TestHighDistinctUnnamedBESAndSimpleShapesInlineZeroAlloc(t *testing.T) {
 		}
 	}
 
+	// 2b. Composite-PK SimpleShape promotion & inline 0 allocs/op after L1 eviction (>256 distinct shapes).
+	const nCompShapes = 272
+	compShapeFrames := make([][]byte, nCompShapes)
+	for pass := range 2 {
+		for i := range nCompShapes {
+			pk := (i % 64) + 1
+			u1 := fmt.Sprintf("00000000-0000-4000-8000-%012d", pk)
+			u2 := fmt.Sprintf("11111111-1111-4000-8000-%012d", pk)
+			if pass == 1 {
+				alt := (pk % 64) + 1
+				u1 = fmt.Sprintf("00000000-0000-4000-8000-%012d", alt)
+				u2 = fmt.Sprintf("11111111-1111-4000-8000-%012d", alt)
+				pk = alt
+			}
+			q := fmt.Sprintf("SELECT val AS cs%d FROM comp_items WHERE tenant = %d AND u1 = '%s' AND u2 = '%s'", i, pk%4, u1, u2)
+			raw := appendSimpleQueryFrame(nil, q)
+			if pass == 0 {
+				compShapeFrames[i] = raw
+			}
+			runSessionBytes(t, sShape, connShape, raw)
+		}
+	}
+	sCompShape, _ := newFusedTestSession(t, srv, true)
+	for i, raw := range compShapeFrames {
+		pk := (i % 64) + 1
+		out, pos := sCompShape.drainInlineFrames(raw, outBuf[:0])
+		if pos != len(raw) || !bytes.Contains(out, []byte(fmt.Sprintf("val-%d", pk))) {
+			t.Fatalf("inline L2 composite Simple shape %d failed: pos=%d/%d out=%q", i, pos, len(raw), out)
+		}
+	}
+	{
+		var scratch [512]byte
+		buf := scratch[:0]
+		idx := 0
+		allocsCompShape := testing.AllocsPerRun(300, func() {
+			raw := compShapeFrames[idx%nCompShapes]
+			var pos int
+			buf, pos = sCompShape.drainInlineFrames(raw, buf[:0])
+			if pos != len(raw) {
+				t.Fatalf("alloc test inline composite shape failed at %d", idx)
+			}
+			idx++
+		})
+		if allocsCompShape != 0 {
+			t.Fatalf("inline L2 composite Simple %d-distinct shapes allocs = %.2f, want 0", nCompShapes, allocsCompShape)
+		}
+	}
+
 	// 3. Multi-session concurrent -race stress with interleaved DDL & typed_results toggles.
 	var wg sync.WaitGroup
 	errs := make(chan error, 16)

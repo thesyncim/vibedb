@@ -218,6 +218,9 @@ func (s *stmt) resetForSharedPool(epoch *catalogLayoutEpoch) {
 			if sc.point != nil {
 				sc.point.plan.batch.Reset()
 			}
+			if sc.prefixRange != nil {
+				sc.prefixRange.batch.Reset()
+			}
 		}
 	}
 	if sp := s.sharedPoint.Load(); sp != nil && sp.epoch != epoch {

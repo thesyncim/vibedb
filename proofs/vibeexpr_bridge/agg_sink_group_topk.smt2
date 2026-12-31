@@ -104,3 +104,34 @@
 (assert (ite desc (>= v cutoff) (<= v cutoff)))
 (check-sat)
 (pop)
+
+; Check 9: AggArgMaxI64 / AggArgMinI64 deterministic tie-breaking & NULL skipping
+; - NULL ordering key leaves (hasBest, bestOrd, bestVal) unchanged.
+; - First non-null ordering key unconditionally initializes state.
+; - Strict (> for ArgMax, < for ArgMin) preserves the earliest winner on ties.
+(push)
+(declare-const hasBest Bool)
+(declare-const bestOrd Int) (declare-const bestVal Int)
+(declare-const ord Int) (declare-const val Int) (declare-const ordNull Bool)
+(declare-const isMax Bool)
+(assert (let ((take (and (not ordNull)
+                         (or (not hasBest)
+                             (ite isMax (> ord bestOrd) (< ord bestOrd))))))
+          (let ((nextHas (or hasBest (not ordNull)))
+                (nextOrd (ite take ord bestOrd))
+                (nextVal (ite take val bestVal)))
+            (or
+              ; NULL ordering key never changes state
+              (and ordNull (or (distinct nextHas hasBest)
+                               (distinct nextOrd bestOrd)
+                               (distinct nextVal bestVal)))
+              ; Non-null ordering key always yields hasBest=true
+              (and (not ordNull) (not nextHas))
+              ; Tie keeps earliest winner (strict comparison)
+              (and hasBest (not ordNull) (= ord bestOrd)
+                   (or (distinct nextOrd bestOrd) (distinct nextVal bestVal)))
+              ; Strictly better ordering key always replaces winner
+              (and hasBest (not ordNull) (ite isMax (> ord bestOrd) (< ord bestOrd))
+                   (or (distinct nextOrd ord) (distinct nextVal val)))))))
+(check-sat)
+(pop)

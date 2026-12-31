@@ -110,7 +110,7 @@ type prepared struct {
 	rowDescBin     []byte
 	rowDescCustom  []byte
 	rowDescFormats []int16
-	directColOIDs []int32
+	directColOIDs  []int32
 	// Resolve direct operations once. All capabilities borrow the same
 	// runtime statement and are invalidated together at release.
 	directWriter BackendDirectPGv3Int64Writer
