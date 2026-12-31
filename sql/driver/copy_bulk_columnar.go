@@ -300,9 +300,9 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	pkKind := copyColumnKindForSchema(pk.schemaTyp)
 	nowTime := time.Now().UTC()
 	if clk := c.exprEnv().Clock; clk.Statement != 0 {
-		nowTime = time.Unix(0, clk.Statement).UTC()
+		nowTime = time.UnixMicro(clk.Statement).UTC()
 	} else if clk.Transaction != 0 {
-		nowTime = time.Unix(0, clk.Transaction).UTC()
+		nowTime = time.UnixMicro(clk.Transaction).UTC()
 	}
 	var slab *txCopyBulkSlab
 	if canDirectSlab {

@@ -1,11 +1,13 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/store/durable"
@@ -359,7 +361,52 @@ func parseSimpleMultiStringOrJSON(
 		sc.docArena = append(sc.docArena, trimmed...)
 		return castNext, genSrcBytes, true
 	}
-	if cKind != smColText && cKind != smColTSVector && cKind != smColUntyped {
+	switch cKind {
+	case smColText, smColTSVector, smColUntyped:
+	case smColTimestampTZ:
+		if len(raw) <= 19 || (raw[len(raw)-1] != 'Z' && bytes.IndexAny(raw[19:], "+-") < 0) {
+			return 0, nil, false
+		}
+		out, cok := parseFastCanonicalTimestamp(sc.canonBuf[:0], raw, true)
+		if !cok {
+			return 0, nil, false
+		}
+		sc.canonBuf = out
+		raw = out
+		plainASCII = true
+	case smColTimestamp:
+		if len(raw) < 19 {
+			return 0, nil, false
+		}
+		out, cok := parseFastCanonicalTimestamp(sc.canonBuf[:0], raw, false)
+		if !cok {
+			return 0, nil, false
+		}
+		sc.canonBuf = out
+		raw = out
+		plainASCII = true
+	case smColUUID:
+		if !isCanonicalLowerUUID(raw) {
+			out, cerr := appendCanonicalTypedText(sc.canonBuf[:0], &typedColumn{kind: typedUUID}, byteview.String(raw), time.Time{})
+			if cerr != nil {
+				return 0, nil, false
+			}
+			sc.canonBuf = out
+			raw = out
+		}
+		plainASCII = true
+	case smColDate:
+		if len(raw) < 8 || raw[0] < '0' || raw[0] > '9' {
+			return 0, nil, false
+		}
+		out, cerr := appendCanonicalDateTime(sc.canonBuf[:0], &typedColumn{kind: typedDate}, byteview.String(raw), time.Time{})
+		if cerr != nil {
+			return 0, nil, false
+		}
+		sc.canonBuf = out
+		raw = out
+		plainASCII = true
+	default:
 		return 0, nil, false
 	}
 	if sc.colTextLimit[si] < math.MaxInt {

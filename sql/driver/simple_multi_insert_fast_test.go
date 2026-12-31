@@ -508,3 +508,131 @@ func TestSinglePassJSONPatchParityAndZeroAlloc(t *testing.T) {
 		})
 	}
 }
+
+func TestSimpleMultiInsertCanonicalTypedColumns(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "canon.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if _, err := s.Exec(ctx, `CREATE TABLE events (
+		id UUID PRIMARY KEY,
+		created_at TIMESTAMPTZ NOT NULL,
+		local_ts TIMESTAMP NOT NULL,
+		ev_date DATE NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fast-path canonicalization of space-separated TIMESTAMPTZ/TIMESTAMP,
+	// non-UTC offset, DATE, and uppercase/braced UUID PK.
+	q := `INSERT INTO events (id, created_at, local_ts, ev_date) VALUES
+		('00000000-0000-4000-8000-00000000000A', '2025-06-05 00:00:03.000000+00', '2025-06-05 00:00:03', '2025-06-05'),
+		('{00000000-0000-4000-8000-00000000000B}', '2025-06-05 02:00:04+02:00', '2025-06-05 02:00:04.5', '2025-06-06'),
+		('00000000-0000-4000-8000-00000000000c', '2025-06-04 23:59:59+00', '2025-06-04 23:59:59', '2025-06-04')`
+	rows, handled, err := s.TryExecSimpleMultiInsert(ctx, q)
+	if err != nil || !handled || rows != 3 {
+		t.Fatalf("canonical fast batch: rows=%d handled=%v err=%v", rows, handled, err)
+	}
+
+	// Range query across the day boundary must return both 2025-06-05 rows (space < 'T' bug).
+	if got := testQueryInt64(t, s, `SELECT count(*) FROM events WHERE created_at >= '2025-06-05 00:00:00+00'`); got != 2 {
+		t.Fatalf("created_at >= 2025-06-05 count = %d, want 2", got)
+	}
+	// Uppercase and braced UUID PKs must match lowercase lookups.
+	if got := testQueryString(t, s, `SELECT ev_date FROM events WHERE id = '00000000-0000-4000-8000-00000000000a'`); got != "2025-06-05" {
+		t.Fatalf("lookup uppercase UUID pk: ev_date = %q, want 2025-06-05", got)
+	}
+	if got := testQueryString(t, s, `SELECT ev_date FROM events WHERE id = '00000000-0000-4000-8000-00000000000b'`); got != "2025-06-06" {
+		t.Fatalf("lookup braced UUID pk: ev_date = %q, want 2025-06-06", got)
+	}
+	// Prepared INSERT parity check on stored spelling.
+	if _, err := s.Exec(ctx, `INSERT INTO events (id, created_at, local_ts, ev_date) VALUES ($1, $2, $3, $4)`,
+		"00000000-0000-4000-8000-00000000000D", "2025-06-05 00:00:03.000000+00", "2025-06-05 00:00:03", "2025-06-05"); err != nil {
+		t.Fatalf("prepared insert: %v", err)
+	}
+	fastTS := testQueryString(t, s, `SELECT created_at FROM events WHERE id = '00000000-0000-4000-8000-00000000000a'`)
+	prepTS := testQueryString(t, s, `SELECT created_at FROM events WHERE id = '00000000-0000-4000-8000-00000000000d'`)
+	if fastTS != prepTS {
+		t.Fatalf("TIMESTAMPTZ mismatch: fast=%q prepared=%q", fastTS, prepTS)
+	}
+	fastLocal := testQueryString(t, s, `SELECT local_ts FROM events WHERE id = '00000000-0000-4000-8000-00000000000a'`)
+	prepLocal := testQueryString(t, s, `SELECT local_ts FROM events WHERE id = '00000000-0000-4000-8000-00000000000d'`)
+	if fastLocal != prepLocal {
+		t.Fatalf("TIMESTAMP mismatch: fast=%q prepared=%q", fastLocal, prepLocal)
+	}
+
+	// Non-offset TIMESTAMPTZ, 'today', and invalid literals must fall back cleanly.
+	fallbacks := []string{
+		`INSERT INTO events (id, created_at, local_ts, ev_date) VALUES ('00000000-0000-4000-8000-000000000010', '2025-06-05 00:00:03', '2025-06-05 00:00:03', '2025-06-05')`,
+		`INSERT INTO events (id, created_at, local_ts, ev_date) VALUES ('00000000-0000-4000-8000-000000000011', '2025-06-05 00:00:03+00', '2025-06-05 00:00:03', 'today')`,
+		`INSERT INTO events (id, created_at, local_ts, ev_date) VALUES ('not-a-uuid', '2025-06-05 00:00:03+00', '2025-06-05 00:00:03', '2025-06-05')`,
+		`INSERT INTO events (id, created_at, local_ts, ev_date) VALUES ('00000000-0000-4000-8000-000000000012', 'not-a-timestamp', '2025-06-05 00:00:03', '2025-06-05')`,
+		`INSERT INTO events (id, created_at, local_ts, ev_date) VALUES ('00000000-0000-4000-8000-000000000013', '2025-06-05 00:00:03+00', '2025-06-05 00:00:03', '2025-99-99')`,
+	}
+	for i, fq := range fallbacks {
+		if r, h, e := s.TryExecSimpleMultiInsert(ctx, fq); h || e != nil || r != 0 {
+			t.Errorf("fallback[%d] %q: got (%d, %v, %v), want (0, false, nil)", i, fq, r, h, e)
+		}
+	}
+	// Invalid literals must surface errors via standard Exec.
+	for i, bad := range fallbacks[2:] {
+		if _, err := s.Exec(ctx, bad); err == nil {
+			t.Errorf("invalid[%d] %q unexpectedly succeeded via Exec", i, bad)
+		}
+	}
+	// Non-offset TIMESTAMPTZ and 'today'/'now' must succeed via standard Exec.
+	for i, good := range fallbacks[:2] {
+		if _, err := s.Exec(ctx, good); err != nil {
+			t.Errorf("fallback Exec[%d] %q failed: %v", i, good, err)
+		}
+	}
+
+	// Non-fast typed columns (NUMERIC, CHAR(n), BYTEA, TEXT[]) must be declined
+	// by TryExecSimpleMultiInsert and coerced correctly by standard Exec.
+	if _, err := s.Exec(ctx, `CREATE TABLE exotic (
+		id BIGINT PRIMARY KEY,
+		amt NUMERIC(10,2) NOT NULL,
+		code CHAR(5) NOT NULL,
+		raw BYTEA NOT NULL,
+		tags TEXT[] NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	exoticQ := `INSERT INTO exotic (id, amt, code, raw, tags) VALUES (1, '12.3', 'ab', '\xdeadbeef', '{x,y}')`
+	if r, h, e := s.TryExecSimpleMultiInsert(ctx, exoticQ); h || e != nil || r != 0 {
+		t.Fatalf("exotic typed insert: got (%d, %v, %v), want (0, false, nil)", r, h, e)
+	}
+	if _, err := s.Exec(ctx, exoticQ); err != nil {
+		t.Fatalf("exotic Exec: %v", err)
+	}
+	cur, err := s.Query(ctx, `SELECT amt FROM exotic WHERE id = 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasAmt := cur.Next()
+	gotAmt := ""
+	if hasAmt {
+		gotAmt = cur.Cell(0).String()
+	}
+	cur.Close()
+	if !hasAmt || gotAmt != "12.30" {
+		t.Fatalf("exotic amt = %q (has=%v), want 12.30", gotAmt, hasAmt)
+	}
+	if got := testQueryString(t, s, `SELECT code FROM exotic WHERE id = 1`); got != "ab" {
+		t.Fatalf("exotic code = %q, want %q", got, "ab")
+	}
+	if got := testQueryString(t, s, `SELECT raw FROM exotic WHERE id = 1`); got != `\xdeadbeef` {
+		t.Fatalf("exotic raw = %q, want %q", got, `\xdeadbeef`)
+	}
+	if _, err := s.Exec(ctx, `INSERT INTO exotic (id, amt, code, raw, tags) VALUES (2, '1.0', 'abcdef', '\x00', '{}')`); err == nil {
+		t.Fatal("expected CHAR(5) length violation error for 'abcdef'")
+	}
+}

@@ -620,7 +620,10 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 		if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '"') >= 0 {
 			return nil, false, nil
 		}
-		colKind, colBits, colLimit := classifySimpleMultiCol(f.SQLType)
+		colKind, colBits, colLimit, cok := classifySimpleMultiCol(f.SQLType)
+		if !cok {
+			return nil, false, nil
+		}
 		valStart[ai] = len(vals)
 		var iv int64
 		var isInt, eok bool
