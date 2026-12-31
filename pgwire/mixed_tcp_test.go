@@ -58,7 +58,9 @@ func newMixedTCPWorkers(tb testing.TB, count int) []mixedTCPWorker {
 				tb.Error(err)
 			}
 		})
-		if err := w.c.conn.SetDeadline(time.Now().Add(10 * time.Minute)); err != nil {
+		// The long fixed-count benchmark can exceed ten minutes. Keep a
+		// finite deadline for stuck connections without timing each request.
+		if err := w.c.conn.SetDeadline(time.Now().Add(time.Hour)); err != nil {
 			tb.Fatal(err)
 		}
 		// Even when count doesn't divide 1,000, exercise every seeded key.

@@ -493,7 +493,6 @@ func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 		c.pendingHead, c.pendingCount = 0, 0
 		c.visibilityMu.Unlock()
 		c.unpublishedStates = nil
-		c.columnarCuts.Store(nil)
 		c.primaryCheckpointBase = nil
 		c.wideCache.clear()
 		for i := range c.overflowDir {

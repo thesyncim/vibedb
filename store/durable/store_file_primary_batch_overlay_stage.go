@@ -230,7 +230,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 	if err := c.ensurePrimaryBatchConditionalJournalRoom(c.batchJournalEntries); err != nil {
 		return stagedPrimaryBatch{}, true, err
 	}
-	if c.state.Load() != state {
+	if c.state.Load() != state || state.root.Generation+1 != generation {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	c.clearPrimaryVolatileRetiredLocked()

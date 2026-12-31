@@ -277,8 +277,23 @@ promptly to free slots and allow page reclamation.
 After a later generation is published, a snapshot can keep an earlier
 physical root alive through its
 [publication record](../store/durable/store_file_durability.go), which
-stores the root, file bounds, and free-log head. These pointer-free
-records are immutable once published and allocated in groups of 58.
+stores the root, file bounds, and free-log head. The record stays immutable
+for the lifetime of every reader.
+
+Synchronous tables reserve three records at open. Full single-table
+checkpoints on the packed row path and synchronous columnar publications
+can reuse a displaced record. The writer holds the snapshot gate, direct
+reader fence and visibility mutex. It excludes the current, visible,
+durable and checkpoint roots, queued durability callbacks and generations
+pinned by VibeMem leases or direct readers. A direct reader first claims
+a conservative epoch, then samples the root and records the physical
+generation whose pages it uses. Until that sample finishes the writer
+cannot reuse any record.
+
+When no record is safe, the writer uses a fresh immutable record from a
+58-entry slab. Partial folds, grouped commits, online compaction and
+asynchronous publication also retain immutable records. Page reclamation
+continues to honor the oldest physical generation across all readers.
 
 ### Logical publication
 
@@ -319,6 +334,29 @@ collisions. The table's `ResidentBytes` setting bounds window growth,
 and recycled windows keep a bounded pool of buffers.
 
 ### Writer buffers
+
+The packed journal starts with a private 4 KiB buffer for headers and
+direct record writes. Sector-aligned journals start with a header-sized
+buffer. An encode borrows only its output span until the file write
+returns. Coalesced writes and compression input have separate storage.
+Larger records can grow these buffers. Shrinking an adaptive journal
+discards direct and compression scratch larger than the greater of the
+new capacity and 64 KiB. Closing drops both buffers.
+
+A serial compact checkpoint uses the writer's existing stripe view. It
+copies the staged image and any needed key before clearing the builder's
+borrowed references and releasing the page, including on failure.
+Parallel folds assign the first leaves by position so each worker can
+reuse the same builder. Helpers share the remaining work. A new builder
+plans its first leaf in full. Later folds can preserve the stored codecs
+between periodic searches. During a search, a replacement-only merge
+can borrow the unchanged key stream until encoding finishes. Replacing
+every row also avoids decoding the old columns for their spellings.
+
+The page cache reserves 16 parsed stripe headers per 256-frame metadata
+block. A collision replaces only cached geometry. The frame number, epoch
+and page identity must still match. Returned views borrow bytes from the
+caller's live page lease. The header cache retains no page pointers.
 
 Each durable table reserves memory for extent tracking, free-space
 metadata, and temporary writer buffers, which Linux and macOS back

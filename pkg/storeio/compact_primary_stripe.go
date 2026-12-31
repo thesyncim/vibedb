@@ -190,10 +190,11 @@ func AdmittedCachedCompactPrimaryStripe(
 	return cachedCompactStripe(pageHeader, payload, storeID, bucket, false)
 }
 
-// compactStripeHeaderCacheEntry guards one frame's pre-parsed geometry and
+// compactStripeHeaderCacheEntry guards the resident frame identity, geometry and
 // key-stream metadata so concurrent readers and invalidations never race.
 type compactStripeHeaderCacheEntry struct {
-	mu sync.RWMutex
+	mu    sync.RWMutex
+	frame int32
 	primaryleaf.StripeHeaderData
 }
 
@@ -234,18 +235,17 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 	epoch := frame.epoch.Load()
 	checked := frame.flags.Load()&pageCacheFrameCompactKeyChecked != 0
 	if checked {
-		if e := l.cache.stripeAt(l.frame); e != nil {
-			e.mu.RLock()
-			if e.Matches(epoch, sfHeader, len(payload), storeID, bucket) {
-				var pv primaryleaf.CompactPrimaryStripeView
-				e.MaterializeInto(&pv, payload, sfHeader, storeID, bucket)
-				e.mu.RUnlock()
-				var view CompactPrimaryStripeView
-				copyPrimaryLeafStripeView(&view, &pv, nil)
-				return view, true
-			}
+		e := l.cache.stripeAt(l.frame)
+		e.mu.RLock()
+		if e.frame == int32(l.frame) && e.Matches(epoch, sfHeader, len(payload), storeID, bucket) {
+			var pv primaryleaf.CompactPrimaryStripeView
+			e.MaterializeInto(&pv, payload, sfHeader, storeID, bucket)
 			e.mu.RUnlock()
+			var view CompactPrimaryStripeView
+			copyPrimaryLeafStripeView(&view, &pv, nil)
+			return view, true
 		}
+		e.mu.RUnlock()
 	}
 	pv, ok := primaryleaf.AdmittedCachedCompactPrimaryStripeChecked(sfHeader, payload, storeID, bucket, checked)
 	if !ok {

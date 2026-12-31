@@ -522,6 +522,10 @@ func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 			}
 		}
 		state := c.state.Load()
+		if state == nil {
+			return stagedPrimaryBatch{}, false, nil
+		}
+		before := state.root.Generation
 		staged, handled, pressure, err :=
 			c.tryStagePrimaryBatchOrdinaryOverlayLocked(batch, false)
 		if err != nil {
@@ -530,7 +534,7 @@ func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 		if handled {
 			return staged, true, nil
 		}
-		if c.state.Load() != state {
+		if c.state.Load() != state || state.root.Generation != before {
 			// A checkpoint made room in the journal. Plan for its leaves.
 			continue
 		}

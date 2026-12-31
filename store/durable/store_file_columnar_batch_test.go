@@ -644,7 +644,7 @@ func TestColumnarPublicationLifetime(t *testing.T) {
 	for i := range 5 {
 		put(i)
 	}
-	if c.columnarCuts.Load() == nil {
+	if !c.reusableFileState(c.state.Load()) {
 		t.Fatal("did not use journal cut")
 	}
 	first := c.state.Load()

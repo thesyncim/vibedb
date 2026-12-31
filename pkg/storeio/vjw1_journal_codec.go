@@ -85,7 +85,9 @@ func encodeVJWBatchRecordInto(
 		return rawScratch, compressor, 0, false
 	}
 	if cap(rawScratch) < uncompressedPadded {
-		rawScratch = make([]byte, 0, uncompressedPadded)
+		// Crossing the threshold should not reallocate for each additional
+		// entry of a growing batch. Keep input separate from the output page.
+		rawScratch = make([]byte, 0, max(2*vjwBatchMinCompressBytes, uncompressedPadded))
 	}
 	raw := rawScratch[:0]
 	var prevKey []byte

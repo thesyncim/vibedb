@@ -1,7 +1,6 @@
 package durable
 
 import (
-	"slices"
 	"sync"
 	"testing"
 
@@ -21,12 +20,12 @@ func TestFoldCrewCacheReuseGrowAndBound(t *testing.T) {
 	c2 := &primaryFoldCrew{
 		lanes:  make([]primaryFoldLane, 2),
 		leaves: make([]primaryFoldSlot, 2*primaryFoldLeavesPerWorker),
-		work:   make(chan bool, 2),
+		work:   make(chan int, 2),
 	}
 	c4 := &primaryFoldCrew{
 		lanes:  make([]primaryFoldLane, 4),
 		leaves: make([]primaryFoldSlot, 4*primaryFoldLeavesPerWorker),
-		work:   make(chan bool, 4),
+		work:   make(chan int, 4),
 	}
 	cache.put(c2)
 	cache.put(c4)
@@ -129,7 +128,7 @@ func TestFoldCrewStartGrowsLanesInPlace(t *testing.T) {
 		ready.Wait()
 	})
 	for i := range seen {
-		if !slices.Contains(seen[:], &crew4.lanes[i]) {
+		if seen[i] != &crew4.lanes[i] {
 			t.Fatalf("worker %d used a stale lane", i)
 		}
 	}
@@ -253,6 +252,34 @@ func BenchmarkFoldCrewColdSetup(b *testing.B) {
 		crew.finish()
 		if primaryFoldCrews.get(2) != crew {
 			b.Fatal("failed to evict the cold crew")
+		}
+	}
+}
+
+// An idle helper may receive more than one assignment. Its goroutine
+// identity must never choose the builder, especially for a short tail.
+func TestFoldCrewStableAssignments(t *testing.T) {
+	isolatePrimaryFoldCrews(t)
+	var table Table
+	crew, err := table.startPrimaryCrew(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crew.finish()
+	for range 32 {
+		for _, n := range [...]int{0, 1, 2, 4, 3, 11, 2} {
+			var seen [11]int
+			crew.each(n, func(lane *primaryFoldLane, i int) {
+				seen[i]++
+				if i < crew.workers && lane != &crew.lanes[i] {
+					t.Errorf("leaf %d ran on a different lane", i)
+				}
+			})
+			for i := range n {
+				if seen[i] != 1 {
+					t.Fatalf("leaf %d of %d ran %d times", i, n, seen[i])
+				}
+			}
 		}
 	}
 }

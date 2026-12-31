@@ -149,8 +149,14 @@ type pageCacheFrame struct {
 	flags atomic.Uint32
 }
 
-type pageCacheFrameBlock [frameBlockSize]pageCacheFrame
-type pageCacheStripeBlock [frameBlockSize]atomic.Pointer[compactStripeHeaderCacheEntry]
+// Keep the full admission bits for every frame. Parsed headers are an
+// optional accelerator. Sixteen entries fit in one 4 KiB page per 256
+// frames. A collision costs another parse and cannot skip validation.
+type pageCacheStripeBlock [16]compactStripeHeaderCacheEntry
+type pageCacheFrameBlock struct {
+	frames  [frameBlockSize]pageCacheFrame
+	stripes pageCacheStripeBlock
+}
 
 // PageCache adapts github.com/thesyncim/vibemem/pagecache to Store's PageRef,
 // PageHeader, compact-stripe sidecar, and io_uring prefetch contracts.
@@ -164,7 +170,7 @@ type PageCache struct {
 	frameCount    int32
 	firstFrames   []pageCacheFrame
 	frameBlocks   []atomic.Pointer[pageCacheFrameBlock]
-	stripeBlocks  []atomic.Pointer[pageCacheStripeBlock]
+	firstStripes  pageCacheStripeBlock
 }
 
 // NewPageCache constructs a PageCache backed by vibemem/pagecache.
@@ -194,7 +200,6 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 	if blockCount > 1 {
 		c.frameBlocks = make([]atomic.Pointer[pageCacheFrameBlock], blockCount-1)
 	}
-	c.stripeBlocks = make([]atomic.Pointer[pageCacheStripeBlock], blockCount)
 
 	pcOpts := pagecache.Options{
 		PageSize:           normalized.PageSize,
@@ -246,6 +251,10 @@ func (c *PageCache) frameAt(i int) *pageCacheFrame {
 	if u < frameBlockSize {
 		return &c.firstFrames[u]
 	}
+	return &c.extraFrameBlock(u).frames[u&255]
+}
+
+func (c *PageCache) extraFrameBlock(u uint) *pageCacheFrameBlock {
 	slot := &c.frameBlocks[(u>>8)-1]
 	b := slot.Load()
 	if b == nil {
@@ -254,49 +263,36 @@ func (c *PageCache) frameAt(i int) *pageCacheFrame {
 			b = slot.Load()
 		}
 	}
-	return &b[u&255]
+	return b
 }
 
 func (c *PageCache) stripeAt(i int) *compactStripeHeaderCacheEntry {
+	block := &c.firstStripes
 	u := uint(i)
-	if b := c.stripeBlocks[u>>8].Load(); b != nil {
-		return b[u&255].Load()
+	if u >= frameBlockSize {
+		block = &c.extraFrameBlock(u).stripes
 	}
-	return nil
+	// Mix both nibbles so adjacent frames and 16-frame strides spread out.
+	return &block[(u^(u>>4))&15]
 }
 
 func (c *PageCache) keepStripe(i int, d *compactStripeHeaderData) {
-	u := uint(i)
-	slot := &c.stripeBlocks[u>>8]
-	b := slot.Load()
-	if b == nil {
-		b = new(pageCacheStripeBlock)
-		if !slot.CompareAndSwap(nil, b) {
-			b = slot.Load()
-		}
+	e := c.stripeAt(i)
+	e.mu.Lock()
+	if !e.Valid || e.frame != int32(i) || e.Epoch != d.Epoch {
+		e.frame = int32(i)
+		e.StripeHeaderData = *d
 	}
-	entry := &b[u&255]
-	cur := entry.Load()
-	if cur == nil {
-		fresh := &compactStripeHeaderCacheEntry{StripeHeaderData: *d}
-		if entry.CompareAndSwap(nil, fresh) {
-			return
-		}
-		cur = entry.Load()
-	}
-	cur.mu.Lock()
-	if !cur.Valid || cur.Epoch != d.Epoch {
-		cur.StripeHeaderData = *d
-	}
-	cur.mu.Unlock()
+	e.mu.Unlock()
 }
 
 func (c *PageCache) dropStripe(i int) {
-	if e := c.stripeAt(i); e != nil {
-		e.mu.Lock()
+	e := c.stripeAt(i)
+	e.mu.Lock()
+	if e.frame == int32(i) {
 		e.Valid = false
-		e.mu.Unlock()
 	}
+	e.mu.Unlock()
 }
 
 func (c *PageCache) syncFrameMeta(index int, epoch uint64) {
@@ -306,8 +302,9 @@ func (c *PageCache) syncFrameMeta(index int, epoch uint64) {
 		return
 	}
 	if frame.epoch.CompareAndSwap(old, epoch) {
-		frame.flags.Store(0)
-		c.dropStripe(index)
+		if frame.flags.Swap(0)&pageCacheFrameCompactKeyChecked != 0 {
+			c.dropStripe(index)
+		}
 	}
 }
 
@@ -315,8 +312,9 @@ func (c *PageCache) clearFrameCompactMeta(index int) {
 	if index < 0 || index >= int(c.frameCount) {
 		return
 	}
-	c.frameAt(index).flags.And(^uint32(pageCacheFrameCompactKeyChecked))
-	c.dropStripe(index)
+	if c.frameAt(index).flags.And(^uint32(pageCacheFrameCompactKeyChecked))&pageCacheFrameCompactKeyChecked != 0 {
+		c.dropStripe(index)
+	}
 }
 
 func refToKey(ref PageRef) pagecache.Key {

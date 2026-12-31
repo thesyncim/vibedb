@@ -7,7 +7,7 @@ import (
 	"math/bits"
 	"strings"
 	"sync"
-	"sync/atomic"
+
 	"testing"
 	"unsafe"
 
@@ -2233,7 +2233,7 @@ func TestCompactPrimaryStripeLeaseAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1), stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1)}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
 	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
 	for range 2 {
 		got, ok := l.CompactPrimaryStripe(header.StoreID, 0)
@@ -2261,7 +2261,7 @@ func TestCompactPrimaryStripeHeaderCacheZeroAllocsAndParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1), stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1)}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
 	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
 	got1, ok := l.CompactPrimaryStripe(header.StoreID, 0)
 	if !ok || got1.rows != want.rows || got1.shapeCount != want.shapeCount || got1.key.kind != want.key.kind || got1.key.count != want.key.count {
@@ -2297,7 +2297,7 @@ func TestCompactPrimaryStripeHeaderCacheZeroAllocsAndParity(t *testing.T) {
 				t.Fatalf("rewritten leaf rejected: ok=%v", ok)
 			}
 		}
-		if cache.stripeAt(0) == nil {
+		if !cache.stripeAt(0).Valid {
 			t.Fatal("rewritten leaf has no parsed header")
 		}
 	}); allocs != 0 {
@@ -2328,7 +2328,7 @@ func BenchmarkCompactPrimaryStripeLeaseCached(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1), stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1)}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
 	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
 	if _, ok := l.CompactPrimaryStripe(header.StoreID, 0); !ok {
 		b.Fatal("warmup failed")
@@ -2387,10 +2387,9 @@ func TestCompactPrimaryStripeConcurrentDropNoRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := &PageCache{
-		options:      PageCacheOptions{StoreID: header.StoreID},
-		frameCount:   1,
-		firstFrames:  make([]pageCacheFrame, 1),
-		stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1),
+		options:     PageCacheOptions{StoreID: header.StoreID},
+		frameCount:  1,
+		firstFrames: make([]pageCacheFrame, 1),
 	}
 	lease := PageLease{
 		cache:         cache,
@@ -2423,4 +2422,29 @@ func TestCompactPrimaryStripeConcurrentDropNoRace(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+func TestCompactStripeHeaderCollision(t *testing.T) {
+	var cache PageCache
+	// Frame 17 shares a slot with 0. Both identities may have the same
+	// epoch. A delayed invalidation must never invalidate the new occupant.
+	a, b := compactStripeHeaderData{Valid: true, Epoch: 1, Rows: 17}, compactStripeHeaderData{Valid: true, Epoch: 1, Rows: 97}
+	if cache.stripeAt(0) != cache.stripeAt(17) {
+		t.Fatal("expected colliding frames")
+	}
+	if n := testing.AllocsPerRun(25, func() {
+		cache.keepStripe(0, &a)
+		cache.keepStripe(17, &b)
+		cache.dropStripe(0)
+		e := cache.stripeAt(17)
+		if !e.Valid || e.frame != 17 || e.Rows != 97 {
+			t.Fatal("wrong occupant")
+		}
+		cache.dropStripe(17)
+		if e.Valid {
+			t.Fatal("failed to invalidate occupant")
+		}
+	}); n != 0 {
+		t.Fatal(n)
+	}
 }

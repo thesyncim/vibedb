@@ -426,7 +426,7 @@ func TestColumnarPhysicalPublicationLifetime(t *testing.T) {
 	checkReuse := func() {
 		write()
 		first := table.state.Load()
-		if !table.reusableColumnarState(first) {
+		if !table.reusableFileState(first) {
 			t.Fatal("expected reusable state")
 		}
 		before := *first
@@ -464,7 +464,7 @@ func TestColumnarPhysicalPublicationLifetime(t *testing.T) {
 		before := *snap.state
 		for range 5 {
 			write()
-			if !table.reusableColumnarState(table.state.Load()) {
+			if !table.reusableFileState(table.state.Load()) {
 				t.Fatal("one pinned snapshot forced immutable roots")
 			}
 		}
@@ -523,7 +523,7 @@ func TestColumnarPhysicalPublicationObservers(t *testing.T) {
 // durable watermark or a checkpoint still owns one of the publications.
 func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	var table Table
-	pub := new(columnarPublications)
+	pub := new(filePublications)
 	slots := &pub.roots
 	slots[2].root.Generation = 7
 	leases, err := storeio.NewGenerationLeases(storeio.GenerationLeaseOptions{MaxLeases: 1})
@@ -538,15 +538,15 @@ func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	defer pin.Release()
 	slots[0].root.Generation = 1
 	slots[1].root.Generation = 2
-	table.columnarCuts.Store(pub)
+	table.publications = pub
 	table.state.Store(&slots[1])
 	before := *slots
 	next := fileStoreState{}
 	next.root.Generation = 3
 	check := func(owner string) {
 		t.Helper()
-		got := table.columnarStateLocked(next, false)
-		if *slots != before || table.reusableColumnarState(got) || *got != next {
+		got := table.publicationLocked(next, false)
+		if *slots != before || table.reusableFileState(got) || *got != next {
 			t.Fatalf("overwrote %s", owner)
 		}
 	}
@@ -564,7 +564,7 @@ func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	table.pendingCount = 2
 	check("pending callback")
 	table.pendingCount = 1
-	if got := table.columnarStateLocked(next, false); got != &slots[0] || *got != next {
+	if got := table.publicationLocked(next, false); got != &slots[0] || *got != next {
 		t.Fatal("unowned root was not reused")
 	}
 }

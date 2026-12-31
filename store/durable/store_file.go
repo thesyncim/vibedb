@@ -98,7 +98,7 @@ type tableHotRead struct {
 	lciBuilding   atomic.Bool
 	attachedBSI   atomic.Pointer[attachedIndexSlot]
 	attachedBP128 atomic.Pointer[attachedIndexSlot]
-	columnarCuts  atomic.Pointer[columnarPublications]
+	publications  *filePublications
 	// journal is the bounded redo log paired eagerly with DurabilitySync and
 	// explicit RecoveryJournal stores, and lazily on the first valid ordinary
 	// buffered-visible mutation. It is owned by the serialized writer exactly like

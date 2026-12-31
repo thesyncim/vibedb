@@ -64,6 +64,13 @@ type BulkLeafStream struct {
 	tablets                             []bulkTabletSpan
 }
 
+// The stream spans writer unlocks. A displaced slot may again be current
+// at a later generation. Never truncate a file belonging to that later cut.
+func (s *BulkLeafStream) baseCurrentLocked() bool {
+	state := s.table.state.Load()
+	return state != nil && state == s.baseState && state.root.Generation+1 == s.leafGen
+}
+
 func alignBulkOffset(off uint64) uint64 {
 	return (off + bulkStreamPageAlign - 1) &^ (bulkStreamPageAlign - 1)
 }
@@ -420,7 +427,7 @@ func (s *BulkLeafStream) Abort() error {
 	c := s.table
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if !c.closed && c.state.Load() == s.baseState {
+	if !c.closed && s.baseCurrentLocked() {
 		return c.file.Truncate(int64(s.baseEnd))
 	}
 	return nil
@@ -496,9 +503,9 @@ func (s *BulkLeafStream) Commit() (stats IngestStats, err error) {
 	if c.closed {
 		return IngestStats{}, ErrClosed
 	}
-	if !c.syncDeferral.Deferred() || c.state.Load() != s.baseState || !c.IsEmpty() {
+	if !c.syncDeferral.Deferred() || !s.baseCurrentLocked() || !c.IsEmpty() {
 		s.finished = true
-		if s.nextOff > s.baseEnd && c.state.Load() == s.baseState {
+		if s.nextOff > s.baseEnd && s.baseCurrentLocked() {
 			_ = c.file.Truncate(int64(s.baseEnd))
 		}
 		return IngestStats{}, ErrIngestUnsupported
@@ -506,7 +513,7 @@ func (s *BulkLeafStream) Commit() (stats IngestStats, err error) {
 	c.ingestDeferFlush = true
 	defer func() {
 		c.ingestDeferFlush, c.prewrittenFileEnd, s.finished = false, 0, true
-		if !s.pubStarted && s.nextOff > s.baseEnd && c.state.Load() == s.baseState {
+		if !s.pubStarted && s.nextOff > s.baseEnd && s.baseCurrentLocked() {
 			_ = c.file.Truncate(int64(s.baseEnd))
 		}
 	}()

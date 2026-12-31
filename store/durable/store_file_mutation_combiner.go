@@ -204,6 +204,11 @@ func (c *Table) primaryMutationCombinerEligible() bool {
 	// primaryMutationCombinerEligibleLocked still checks c.journal and
 	// c.primaryEpoch == nil authoritatively under c.writer.
 	state := c.visibleState.Load()
+	if c.reusableFileState(state) {
+		c.visibilityMu.Lock()
+		defer c.visibilityMu.Unlock()
+		state = c.visibleState.Load()
+	}
 	return state != nil &&
 		state.root.JournalID != ([16]byte{}) &&
 		state.root.ExactIndexRoot == (storeio.PageRef{}) &&

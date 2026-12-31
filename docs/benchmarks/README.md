@@ -35,6 +35,20 @@ level with `-bench '^BenchmarkMixedPGWireTCP$/^Clients128$'`. Run each level
 in a fresh process to include first checkpoint growth in its own sample.
 Alternate the order of baseline and candidate binaries on the same host.
 
+For 100 million statements **at each concurrency**, compile once per
+revision and run each point in its own process. The fixture has a one-hour
+socket deadline. Leave Go collection enabled.
+
+```sh
+dir=$(mktemp -d)
+go test -c -o "$dir/mixed.test" ./pgwire
+for n in 32 128; do
+  GOMAXPROCS=4 "$dir/mixed.test" -test.run '^$' \
+    -test.bench "^BenchmarkMixedPGWireTCP$/^Clients${n}$" \
+    -test.benchtime=100000000x -test.benchmem -test.timeout=65m
+done
+```
+
 The process totals
 `heap-allocs`, `heap-B` and `gc-cycles` cover the timed interval across clients,
 server, database, dependencies and Go runtime. Divide the totals by the
@@ -78,6 +92,12 @@ reuse, run the focused benchmarks alongside the TCP workload.
 go test ./sql/driver ./pkg/stmt ./pkg/storeio ./store/durable -cpu=1 -benchmem -count=5 -run '^$' \
   -bench '^(BenchmarkFirstWriteTurn|BenchmarkFilePointUpdate|BenchmarkTargetRows|BenchmarkTargetWrite|BenchmarkCompactMergeCheckpoint|BenchmarkFoldCrewImages)$'
 ```
+
+`BenchmarkPackedJournalWindow` includes the journal manager, direct scratch
+and an increasing burst of eight writes to a counting sink.
+`BenchmarkSyncCheckpointPublications` measures a changing row and flush
+per iteration after eight warm-up folds. Use `-benchtime=240x` to cross
+several 58-record boundaries. The `slabs` counter is a total for that run.
 
 A fresh connection can reuse an idle database waiter. The file update test
 measures statement scratch with an open database. A fresh checkpoint crew
@@ -1358,13 +1378,13 @@ heap usage.
 
 ### Rewrites with a pinned snapshot
 
-The writer maintains three publication records per active columnar table so
-one can stay pinned while the other two alternate, adding 280 bytes of state
-on 64-bit Go. A lease protects the record's exact physical generation, and
-the writer verifies the live durability queue alongside the current, visible,
-durable, and checkpoint roots. An active direct read or three occupied records
-still triggers an immutable fallback, while asynchronous writes and checkpoint
-groups keep their existing publication paths.
+Each synchronous table reserves three publication records so one can stay
+pinned while the other two alternate. The same records serve full packed row
+checkpoints and columnar writes. Leases and direct readers protect the
+record's physical generation. The writer checks the live durability queue
+alongside the current, visible, durable and checkpoint roots. If every
+record is protected, publication falls back to immutable storage. See
+[snapshot leases](../durability.md#snapshot-leases) for the lifetime rules.
 
 On synchronous journal-backed tables, the first edit after a snapshot
 detaches the affected tablet's routing entries so subsequent edits can mutate

@@ -97,6 +97,27 @@ func (e *primaryRCUEpochs) AnyActive() bool {
 	return false
 }
 
+// A reusable reader claims this conservative floor before it can read
+// the checkpoint generation. A real generation of one is equally safe.
+const initialPublicationFloor = 1
+
+// pinsPublication protects the record itself. Page reclamation still uses
+// the minimum of all generations because a root also reaches older pages.
+// The writer holds a fence. Late arrivals cannot dereference a displaced
+// record and an early reader is either claiming or pinned to its physical cut.
+func (e *primaryRCUEpochs) pinsPublication(generation uint64) bool {
+	if e == nil {
+		return false
+	}
+	for i := range e.slots {
+		word := e.slots[i].word.Load()
+		if word == primaryRCUEpochActive|initialPublicationFloor || word == primaryRCUEpochActive|generation {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *primaryRCUEpochs) Minimum(current uint64) uint64 {
 	minimum := current + 1
 	if current == ^uint64(0) {
@@ -179,10 +200,7 @@ func (c *Table) trySnapshotIntoRCU(dst *Snapshot) (bool, error) {
 		return false, nil
 	}
 	state, stateErr := c.readerFileState()
-	if stateErr != nil || state == nil || state.root.IndexCount != 0 {
-		return false, nil
-	}
-	if c.reusableColumnarState(state) {
+	if stateErr != nil || state == nil || c.reusableFileState(state) || state.root.IndexCount != 0 {
 		return false, nil
 	}
 	router := c.primaryRouter.Load()

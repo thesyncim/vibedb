@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const recoveryJournalWriteBufSize = 64 * 1024
@@ -65,11 +67,12 @@ func (rj *RecoveryJournal) writeEncoded(
 		if cap(rj.scratch) < maxSize {
 			rj.scratch = make([]byte, maxSize)
 		}
-		n, err := encode(rj.scratch[:maxSize])
+		// Both callbacks borrow only their span and return synchronously.
+		n, err := encode(rj.scratch[:maxSize:maxSize])
 		if err != nil {
 			return 0, err
 		}
-		if err := writeFullAtPos(rj.writeAt, rj.scratch[:n], offset); err != nil {
+		if err := writeFullAtPos(rj.writeAt, rj.scratch[:n:n], offset); err != nil {
 			return 0, err
 		}
 		return n, nil
@@ -88,7 +91,7 @@ func (rj *RecoveryJournal) writeEncoded(
 		rj.writeBuf = make([]byte, 0, recoveryJournalWriteBufSize)
 	}
 	start := len(rj.writeBuf)
-	n, err := encode(rj.writeBuf[start : start+maxSize])
+	n, err := encode(rj.writeBuf[start : start+maxSize : start+maxSize])
 	if err != nil {
 		return 0, err
 	}
@@ -188,9 +191,11 @@ func (rj *RecoveryJournal) prepareResize(sealedErr bool) error {
 }
 
 func (rj *RecoveryJournal) truncateAndShrinkScratch(target uint64) {
-	if cap(rj.scratch) > max(int(target), 64<<10) {
-		rj.scratch = make([]byte, RecoveryJournalHeaderSize)
+	limit := max(int(target), recoveryJournalWriteBufSize)
+	if cap(rj.scratch) > limit {
+		rj.scratch = newRecoveryScratch(rj.header.SectorSize)
 	}
+	rj.vjwRaw = memlife.ReuseBytes(rj.vjwRaw, limit)
 	if err := rj.file.Truncate(int64(recoveryJournalRegionStart) + int64(target)); err == nil {
 		_ = dataSync(rj.file)
 	}

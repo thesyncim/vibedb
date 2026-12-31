@@ -183,7 +183,7 @@ func (c *Table) observeLogicalView(guard bool) fileLogicalView {
 	packed := c.packedLogicalCutEnabled()
 	for {
 		state := c.readerFileStateNoError()
-		if guard && c.reusableColumnarState(state) {
+		if guard && c.reusableFileState(state) {
 			c.visibilityMu.Lock()
 			view := c.visibleLogicalViewNoError()
 			c.visibilityMu.Unlock()

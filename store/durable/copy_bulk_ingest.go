@@ -8,13 +8,17 @@ import (
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
-// IsEmpty reports whether c currently contains zero committed documents (O(1)
-// atomic root read).
+// IsEmpty reports whether c currently contains zero committed documents in O(1).
 func (c *Table) IsEmpty() bool {
 	if c == nil {
 		return true
 	}
 	state := c.state.Load()
+	if c.reusableFileState(state) {
+		c.visibilityMu.Lock()
+		defer c.visibilityMu.Unlock()
+		state = c.state.Load()
+	}
 	return state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) || state.root.DocumentCount == 0
 }
 

@@ -13,8 +13,8 @@ func (c *Table) enterPhysicalReadEpoch() (
 	if err != nil || state == nil {
 		return nil, primaryRCUEpoch{}, false
 	}
-	if c.reusableColumnarState(state) {
-		return c.pinColumnarState()
+	if c.reusableFileState(state) {
+		return c.pinReusableState()
 	}
 	epoch, ok := c.rcuEpochs.Enter(state.retentionGeneration())
 	if !ok {
@@ -27,21 +27,22 @@ func (c *Table) enterPhysicalReadEpoch() (
 	return state, epoch, true
 }
 
-// Claim a generation before dereferencing a reusable record. A displaced
-// slot can cycle back to the same address, so resample after registration.
-func (c *Table) pinColumnarState() (*fileStoreState, primaryRCUEpoch, bool) {
-	if c.pageValidator == nil {
-		return nil, primaryRCUEpoch{}, false
-	}
-	gen := c.pageValidator.generation.Load()
-	epoch, ok := c.rcuEpochs.Enter(gen)
+// Claim the lowest physical generation before sampling a reusable slot.
+// A fence that already scanned this slot diverts us or has finished publication.
+// Otherwise the active epoch prevents reuse until Exit. Raise its floor only
+// to the checkpoint that owns the pages, even if the logical cut is newer.
+func (c *Table) pinReusableState() (*fileStoreState, primaryRCUEpoch, bool) {
+	epoch, ok := c.rcuEpochs.Enter(initialPublicationFloor)
 	if !ok {
 		return nil, primaryRCUEpoch{}, false
 	}
 	if !c.rcuEpochs.Diverted() {
 		state, err := c.readerFileState()
-		if err == nil && state != nil && state.root.Generation == gen {
-			return state, epoch, true
+		if err == nil && state != nil {
+			if gen := state.retentionGeneration(); gen != 0 && gen < primaryRCUEpochActive {
+				epoch.owner.slots[epoch.index].word.Store(primaryRCUEpochActive | gen)
+				return state, epoch, true
+			}
 		}
 	}
 	epoch.Exit()
@@ -82,9 +83,9 @@ func (c *Table) enterPackedReadEpoch() (
 	// Immutable states can use the sampled generation to claim their slot.
 	var epoch primaryRCUEpoch
 	var ok bool
-	reusable := c.reusableColumnarState(state)
+	reusable := c.reusableFileState(state)
 	if reusable {
-		state, epoch, ok = c.pinColumnarState()
+		state, epoch, ok = c.pinReusableState()
 		if !ok {
 			return fileLogicalView{}, primaryRCUEpoch{}, false
 		}
