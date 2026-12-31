@@ -56,9 +56,12 @@ type directExecWork struct {
 type directCachedStmt struct {
 	key  string
 	stmt BackendStatement
+	prev int32
+	next int32
+	used bool
 }
 
-// directPooledSession pairs one borrowed BackendSession with a small FIFO
+// directPooledSession pairs one borrowed BackendSession with a small O(1) LRU
 // cache of prepared statements validated by BackendStatementParseReuser
 // (layoutEpoch). Each pooled session is owned by at most one goroutine at a
 // time, so its cache needs no lock.
@@ -66,6 +69,10 @@ type directPooledSession struct {
 	sess    BackendSession
 	cache   bytemap.Table[uint32]
 	entries []directCachedStmt
+	lruHead int32
+	lruTail int32
+	freeTop int32
+	inited  bool
 
 	// Long-lived worker state for pipelined autocommit writes. At most one
 	// job is in flight per pooled session at any time (guarded by directPool).
@@ -194,10 +201,53 @@ func (p *directPooledSession) workerLoop() {
 	}
 }
 
+func (p *directPooledSession) ensureLRU() {
+	if p.inited {
+		return
+	}
+	p.inited = true
+	p.lruHead = -1
+	p.lruTail = -1
+	p.freeTop = -1
+}
+
+func (p *directPooledSession) unlinkLRU(idx int32) {
+	e := &p.entries[idx]
+	if e.prev >= 0 {
+		p.entries[e.prev].next = e.next
+	} else if p.lruHead == idx {
+		p.lruHead = e.next
+	}
+	if e.next >= 0 {
+		p.entries[e.next].prev = e.prev
+	} else if p.lruTail == idx {
+		p.lruTail = e.prev
+	}
+	e.prev = -1
+	e.next = -1
+}
+
+func (p *directPooledSession) pushHeadLRU(idx int32) {
+	e := &p.entries[idx]
+	e.prev = -1
+	e.next = p.lruHead
+	if p.lruHead >= 0 {
+		p.entries[p.lruHead].prev = idx
+	} else {
+		p.lruTail = idx
+	}
+	p.lruHead = idx
+}
+
 func (p *directPooledSession) getOrPrepare(ctx context.Context, text string) (st BackendStatement, cached bool, err error) {
+	p.ensureLRU()
 	if idx, ok := p.cache.GetString(text); ok {
 		existing := p.entries[idx].stmt
 		if reuser, ok := existing.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
+			if int32(idx) != p.lruHead {
+				p.unlinkLRU(int32(idx))
+				p.pushHeadLRU(int32(idx))
+			}
 			return existing, true, nil
 		}
 		p.evict(text)
@@ -213,33 +263,52 @@ func (p *directPooledSession) getOrPrepare(ctx context.Context, text string) (st
 	return st, false, nil
 }
 
-func (p *directPooledSession) reindexEntriesFrom(start int) {
-	for i := start; i < len(p.entries); i++ {
-		p.cache.PutString(p.entries[i].key, uint32(i))
-	}
-}
-
 func (p *directPooledSession) removeEntryAt(idx int) {
-	old := p.entries[idx]
+	p.ensureLRU()
+	slot := int32(idx)
+	old := &p.entries[slot]
+	if !old.used {
+		return
+	}
 	if old.stmt != nil {
 		_ = old.stmt.Close()
 	}
 	p.cache.DeleteString(old.key)
-	copy(p.entries[idx:], p.entries[idx+1:])
-	p.entries[len(p.entries)-1] = directCachedStmt{}
-	p.entries = p.entries[:len(p.entries)-1]
-	p.reindexEntriesFrom(idx)
+	p.unlinkLRU(slot)
+	old.key = ""
+	old.stmt = nil
+	old.used = false
+	old.next = p.freeTop
+	p.freeTop = slot
 }
 
 func (p *directPooledSession) store(text string, st BackendStatement) {
+	p.ensureLRU()
 	if idx, exists := p.cache.GetString(text); exists {
 		p.removeEntryAt(int(idx))
 	}
-	for len(p.entries) >= directPreparedCacheMaxEntries {
-		p.removeEntryAt(0)
+	var slot int32
+	switch {
+	case p.freeTop >= 0:
+		slot = p.freeTop
+		p.freeTop = p.entries[slot].next
+	case len(p.entries) < directPreparedCacheMaxEntries:
+		slot = int32(len(p.entries))
+		p.entries = append(p.entries, directCachedStmt{prev: -1, next: -1})
+	default:
+		slot = p.lruTail
+		p.removeEntryAt(int(slot))
+		slot = p.freeTop
+		p.freeTop = p.entries[slot].next
 	}
-	p.cache.PutString(text, uint32(len(p.entries)))
-	p.entries = append(p.entries, directCachedStmt{key: text, stmt: st})
+	e := &p.entries[slot]
+	e.key = text
+	e.stmt = st
+	e.used = true
+	e.prev = -1
+	e.next = -1
+	p.cache.PutString(text, uint32(slot))
+	p.pushHeadLRU(slot)
 }
 
 func (p *directPooledSession) evict(text string) {
@@ -253,13 +322,17 @@ func (p *directPooledSession) clearCache() {
 		return
 	}
 	for i := range p.entries {
-		if p.entries[i].stmt != nil {
+		if p.entries[i].used && p.entries[i].stmt != nil {
 			_ = p.entries[i].stmt.Close()
 		}
 	}
 	p.cache.Reset()
 	clear(p.entries)
 	p.entries = p.entries[:0]
+	p.lruHead = -1
+	p.lruTail = -1
+	p.freeTop = -1
+	p.inited = true
 }
 
 func (p *directPooledSession) close() error {

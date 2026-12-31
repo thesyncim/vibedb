@@ -47,6 +47,17 @@ func (s *session) cachedSimpleBytes(text []byte, shape bool) *prepared {
 	if !ok || !reuser.ReusableForParse() || !s.catalogEpochCurrent(stmt) {
 		return nil
 	}
+	// Promote hit to MRU tail so hot queries survive cyclic bursts.
+	n := len(s.simpleOrder)
+	if n > 1 && s.simpleOrder[n-1] != stmt {
+		for i := n - 2; i >= 0; i-- {
+			if s.simpleOrder[i] == stmt {
+				copy(s.simpleOrder[i:], s.simpleOrder[i+1:])
+				s.simpleOrder[n-1] = stmt
+				break
+			}
+		}
+	}
 	return stmt
 }
 

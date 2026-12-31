@@ -290,6 +290,26 @@ func (c *Cache[K, V]) Get(hash uint64, eq func(K) bool) (V, bool) {
 	return val, true
 }
 
+// GetMatch looks up an entry using an explicit query value and non-capturing
+// matcher so callers avoid closure allocation even when not inlined.
+func GetMatch[K any, V any, Q any](c *Cache[K, V], hash uint64, q Q, match func(K, Q) bool) (V, bool) {
+	sh := c.shardFor(hash)
+	sh.mu.RLock()
+	for e := sh.buckets[hash]; e != nil; e = e.hashNext {
+		if match(e.key, q) {
+			if e.freq.Load() < maxFreq {
+				e.freq.Add(1)
+			}
+			val := e.val
+			sh.mu.RUnlock()
+			return val, true
+		}
+	}
+	sh.mu.RUnlock()
+	var zero V
+	return zero, false
+}
+
 // Put inserts or replaces an entry. Entries with size <= 0 or larger than a
 // shard's budget are rejected without disturbing existing entries.
 func (c *Cache[K, V]) Put(hash uint64, key K, val V, size int64, eq func(K) bool) bool {

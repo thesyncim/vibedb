@@ -112,6 +112,8 @@ type prepared struct {
 	rowDescFormats []int16
 	directColOIDs  []int32
 	directWriter   BackendDirectPGv3Int64Writer
+	sharedPoint    *sqldriver.SharedPointPlan
+	sharedMeta     *sharedWireMeta
 
 	// Per-prepared pg_stat_statements direct entry cache; invalidated
 	// whenever stmtStatsRegistry publishes a new table pointer (reset,
@@ -163,6 +165,8 @@ func (p *prepared) release() {
 	p.rowDescFormats = nil
 	p.directColOIDs = nil
 	p.directWriter = nil
+	p.sharedPoint = nil
+	p.sharedMeta = nil
 	p.directSeqParamCount = 0
 	p.statTable = nil
 	p.statEntry = nil
@@ -521,7 +525,46 @@ func (s *session) prepareSelectShim(p *prepared, text string) (bool, error) {
 	return false, nil
 }
 
+func (s *session) publishedCatalogEpoch() uint64 {
+	if s == nil || s.server == nil || s.server.wireMeta == nil || s.sql == nil {
+		return 0
+	}
+	ep, ok := s.sql.(BackendPublishedCatalogEpoch)
+	if !ok {
+		return 0
+	}
+	return ep.PublishedCatalogEpoch()
+}
+
 func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []int32) (*prepared, error) {
+	pubEpoch := s.publishedCatalogEpoch()
+	if pubEpoch != 0 && s.sql.State() == sqldriver.SessionIdle {
+		if meta := s.server.wireMeta.get(s.database, pubEpoch, s.typedResults, false, text, declaredOIDs); meta != nil {
+			parameterTypes := declaredOccurrenceTypes(declaredOIDs, meta.paramOrder)
+			var runtime BackendStatement
+			var err error
+			if typed, ok := s.sql.(BackendSessionParameterPreparer); ok && len(parameterTypes) != 0 {
+				runtime, err = typed.PrepareWithParameterTypes(s.operationContext(), meta.lowered, parameterTypes)
+			} else {
+				runtime, err = s.sql.Prepare(s.operationContext(), meta.lowered)
+			}
+			if err == nil {
+				p.runtime = runtime
+				meta.applyTo(p)
+				if meta.sharedPoint == nil {
+					if prov, ok := runtime.(BackendSharedPointProvider); ok {
+						p.sharedPoint = prov.SharedPointPlan()
+					}
+				}
+				if len(p.directColOIDs) != 0 {
+					if dw, ok := runtime.(BackendDirectPGv3Int64Writer); ok {
+						p.directWriter = dw
+					}
+				}
+				return p, nil
+			}
+		}
+	}
 	// Numbered parameters are rewritten to this dialect's '?' before the parser
 	// ever sees them; see command_scanner.go for why that happens here rather
 	// than in the parser. The rewrite preserves byte offsets, so the error
@@ -652,6 +695,14 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 	}
 	if ep, ok := s.sql.(BackendCatalogEpoch); ok {
 		p.catalogEpoch = ep.CatalogEpoch()
+	}
+	if pubEpoch != 0 && p.runtime != nil && s.publishedCatalogEpoch() == pubEpoch {
+		if reuser, ok := p.runtime.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
+			meta := newSharedWireMeta(p, pubEpoch, false, nil)
+			p.sharedMeta = meta
+			p.sharedPoint = meta.sharedPoint
+			s.server.wireMeta.put(s.database, pubEpoch, s.typedResults, false, text, declaredOIDs, meta)
+		}
 	}
 	return p, nil
 }

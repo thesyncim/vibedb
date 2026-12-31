@@ -227,6 +227,22 @@ func (s *stmt) resetForSharedPool(epoch *catalogLayoutEpoch) {
 	s.closed = false
 }
 
+type sharedPlanProbe struct {
+	epochVersion   uint64
+	partialAgg     bool
+	paramTypesHash uint64
+	sql            string
+	paramTypes     []ParamType
+}
+
+func matchSharedPlanKey(cand sharedPlanKey, q sharedPlanProbe) bool {
+	return cand.epochVersion == q.epochVersion &&
+		cand.partialAgg == q.partialAgg &&
+		cand.paramTypesHash == q.paramTypesHash &&
+		cand.sql == q.sql &&
+		slices.Equal(cand.paramTypes, q.paramTypes)
+}
+
 func (c *sharedPlanCache) checkout(
 	epoch *catalogLayoutEpoch,
 	origSrc string,
@@ -237,13 +253,14 @@ func (c *sharedPlanCache) checkout(
 		return nil
 	}
 	hash, ptHash := hashSharedPlanKey(epoch.version, partialAgg, origSrc, paramTypes)
-	entry, ok := c.cache.Get(hash, func(cand sharedPlanKey) bool {
-		return cand.epochVersion == epoch.version &&
-			cand.partialAgg == partialAgg &&
-			cand.paramTypesHash == ptHash &&
-			cand.sql == origSrc &&
-			slices.Equal(cand.paramTypes, paramTypes)
-	})
+	q := sharedPlanProbe{
+		epochVersion:   epoch.version,
+		partialAgg:     partialAgg,
+		paramTypesHash: ptHash,
+		sql:            origSrc,
+		paramTypes:     paramTypes,
+	}
+	entry, ok := s3fifo.GetMatch(c.cache, hash, q, matchSharedPlanKey)
 	if !ok || entry == nil || entry.epoch != epoch {
 		c.misses.Add(1)
 		return nil

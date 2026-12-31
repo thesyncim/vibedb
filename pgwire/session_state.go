@@ -241,6 +241,10 @@ type sessionObjects struct {
 	// parked are the unnamed statements that the session may take back, the
 	// one parked longest ago first; see unnamed_cache.go.
 	parked []*prepared
+	// sharedUnnamed is one recycled shell for inline L2 sharedMeta executions
+	// so unnamed Parse+Bind+Execute+Sync across thousands of distinct queries
+	// preserves exact PostgreSQL unnamed-statement semantics with 0 allocs.
+	sharedUnnamed *prepared
 	// statementBytes and portalBytes account input retained by the two object
 	// tables. statementBytes includes statement/query names, parameter OIDs,
 	// numbered-parameter metadata, and a conservative parser/AST/lowered-plan

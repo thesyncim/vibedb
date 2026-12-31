@@ -31,6 +31,15 @@ func (p *prepared) reusableFor(s *session, query string) bool {
 // parkStatement takes an unnamed statement that the client can no longer
 // reach, and whose memory is no longer counted.
 func (s *session) parkStatement(stmt *prepared) {
+	if stmt != nil && stmt.sharedMeta != nil && stmt.runtime == nil {
+		// Shared inline shell is already resident in Server.wireMeta; recycle it
+		// in-place instead of parking it in the L1 session slice.
+		stmt.release()
+		if s.sharedUnnamed == nil {
+			s.sharedUnnamed = stmt
+		}
+		return
+	}
 	reuser, ok := stmt.runtime.(BackendStatementParseReuser)
 	if !ok || stmt.sql == "" || !reuser.ReusableForParse() ||
 		stmt.retainedBytes > maxPreparedInputBytes-s.statementBytes {
@@ -151,6 +160,96 @@ func (s *session) parseAgain(data []byte) int {
 		return 0
 	}
 	return 1 + size
+}
+
+// setSharedUnnamed installs the recycled sharedUnnamed shell as the session's
+// unnamed statement with exact statementBytes and ShareConnections accounting.
+// Returns false if the session memory budget refuses the charge.
+func (s *session) setSharedUnnamed(meta *sharedWireMeta) bool {
+	if meta == nil {
+		return false
+	}
+	charge := preparedInputCharge("", meta.sql, len(meta.paramOIDs))
+	if old := s.statements.unnamed; old != nil && old.sharedMeta == meta && old.runtime == nil {
+		s.closePortalsOf(old)
+		return true
+	}
+	if old := s.statements.unnamed; old != nil && old.sharedMeta != nil && old.runtime == nil && old.retainedBytes == charge {
+		s.closePortalsOf(old)
+		*old = prepared{
+			sql:           meta.sql,
+			retainedBytes: charge,
+		}
+		meta.applyTo(old)
+		return true
+	}
+	// Release any previous unnamed statement first (if it's a shared shell, it
+	// recycles back into s.sharedUnnamed right away).
+	if s.statements.unnamed != nil {
+		s.replaceUnnamed(nil)
+	}
+	if s.statementBytes+charge > maxPreparedInputBytes {
+		s.dropParked()
+	}
+	if s.statementBytes+charge > maxPreparedInputBytes {
+		return false
+	}
+	prevBytes := s.statementBytes
+	s.statementBytes += charge
+	if err := s.syncConnMem(); err != nil {
+		s.statementBytes = prevBytes
+		return false
+	}
+	shell := s.sharedUnnamed
+	s.sharedUnnamed = nil
+	if shell == nil {
+		shell = new(prepared)
+	}
+	*shell = prepared{
+		sql:           meta.sql,
+		retainedBytes: charge,
+	}
+	meta.applyTo(shell)
+	s.statements.unnamed = shell
+	return true
+}
+
+// materializeSharedRuntime upgrades an inline sharedUnnamed shell into a live
+// runtime-backed *prepared when a non-inline message (e.g. standalone Bind or
+// Describe) touches it.
+func (s *session) materializeSharedRuntime(stmt *prepared) error {
+	if stmt == nil || stmt.runtime != nil || stmt.sharedMeta == nil {
+		return nil
+	}
+	meta := stmt.sharedMeta
+	if s.publishedCatalogEpoch() != meta.pubEpoch {
+		fresh, err := s.prepare("", meta.sql, meta.paramOIDs)
+		if err != nil {
+			return err
+		}
+		stmt.release()
+		*stmt = *fresh
+		stmt.retainedBytes = preparedInputCharge("", meta.sql, len(meta.paramOIDs))
+		return nil
+	}
+	parameterTypes := declaredOccurrenceTypes(meta.paramOIDs, meta.paramOrder)
+	var runtime BackendStatement
+	var err error
+	if typed, ok := s.sql.(BackendSessionParameterPreparer); ok && len(parameterTypes) != 0 {
+		runtime, err = typed.PrepareWithParameterTypes(s.operationContext(), meta.lowered, parameterTypes)
+	} else {
+		runtime, err = s.sql.Prepare(s.operationContext(), meta.lowered)
+	}
+	if err != nil {
+		return s.backendError(err, meta.sql)
+	}
+	stmt.runtime = runtime
+	if len(stmt.directColOIDs) != 0 {
+		if dw, ok := runtime.(BackendDirectPGv3Int64Writer); ok {
+			stmt.directWriter = dw
+		}
+	}
+	return nil
 }
 
 // unparkFor promotes a parked statement matching a decoded Parse message.

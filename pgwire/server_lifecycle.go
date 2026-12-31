@@ -142,6 +142,9 @@ func (s *Server) Close() error {
 	if s.reactors != nil {
 		s.reactors.close()
 	}
+	if s.wireMeta != nil {
+		s.wireMeta.clear()
+	}
 	s.unsubscribeNotifications()
 	s.wg.Wait()
 	return err
@@ -494,6 +497,13 @@ func (s *Server) recordStatementStatForPrepared(stmt *prepared, database, user s
 		return
 	}
 	s.stmtStats.recordForPrepared(stmt, database, user, dur, rows)
+}
+
+func (s *Server) recordStatementStatForSharedMeta(meta *sharedWireMeta, database, user string, dur time.Duration, rows int64) {
+	if s == nil || s.stmtStats == nil {
+		return
+	}
+	s.stmtStats.recordForSharedMeta(meta, database, user, dur, rows)
 }
 
 func (s *Server) resetStatementStats() {

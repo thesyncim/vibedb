@@ -629,6 +629,34 @@ func (session *embeddedSession) DeallocateSQL(name string, all bool) (bool, erro
 	return session.Session.DeallocateSQL(name, all)
 }
 
+func (session *embeddedSession) PublishedCatalogEpoch() uint64 {
+	return session.Session.PublishedCatalogEpoch()
+}
+
+func (session *embeddedSession) ExecSharedPointPGv3Int64(
+	ctx context.Context,
+	sp *sqldriver.SharedPointPlan,
+	dst []byte,
+	colOIDs []int32,
+	formats []int16,
+	params [2]int64,
+	paramCount int,
+) ([]byte, int64, bool, error) {
+	return session.Session.ExecSharedPointPGv3Int64(ctx, sp, dst, colOIDs, formats, params, paramCount)
+}
+
+func (session *embeddedSession) ExecSharedPointPGv3Params(
+	ctx context.Context,
+	sp *sqldriver.SharedPointPlan,
+	dst []byte,
+	colOIDs []int32,
+	formats []int16,
+	params *[sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam,
+	paramCount int,
+) ([]byte, int64, bool, error) {
+	return session.Session.ExecSharedPointPGv3Params(ctx, sp, dst, colOIDs, formats, params, paramCount)
+}
+
 func (session *embeddedSession) Prepare(ctx context.Context, sql string) (BackendStatement, error) {
 	statement, err := session.Session.Prepare(ctx, sql)
 	if err != nil {
@@ -724,7 +752,47 @@ type BackendDirectPGv3InsertBatch interface {
 	) (handled bool)
 }
 
+// BackendPublishedCatalogEpoch reports the database's published layout epoch
+// only when the session has no temp tables, active transaction DDL, or custom
+// functions, allowing server-wide metadata caching.
+type BackendPublishedCatalogEpoch interface {
+	PublishedCatalogEpoch() uint64
+}
+
+// BackendSharedPointProvider exposes an immutable, concurrency-safe point-lookup
+// template for eligible idle single- or composite-PK SELECT statements.
+type BackendSharedPointProvider interface {
+	SharedPointPlan() *sqldriver.SharedPointPlan
+}
+
+// BackendSharedPointExecutor executes immutable SharedPointPlan templates
+// directly against the session's per-connection scratch storage.
+type BackendSharedPointExecutor interface {
+	ExecSharedPointPGv3Int64(
+		ctx context.Context,
+		sp *sqldriver.SharedPointPlan,
+		dst []byte,
+		colOIDs []int32,
+		formats []int16,
+		params [2]int64,
+		paramCount int,
+	) (written []byte, rows int64, handled bool, err error)
+	ExecSharedPointPGv3Params(
+		ctx context.Context,
+		sp *sqldriver.SharedPointPlan,
+		dst []byte,
+		colOIDs []int32,
+		formats []int16,
+		params *[sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam,
+		paramCount int,
+	) (written []byte, rows int64, handled bool, err error)
+}
+
 type embeddedStatement struct{ *sqldriver.Prepared }
+
+func (statement *embeddedStatement) SharedPointPlan() *sqldriver.SharedPointPlan {
+	return statement.Prepared.SharedPointPlan()
+}
 
 func (statement *embeddedStatement) SessionLocal() bool {
 	return statement.Prepared.SessionLocal()

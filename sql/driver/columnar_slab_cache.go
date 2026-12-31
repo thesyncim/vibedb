@@ -74,11 +74,13 @@ func (s *columnarSlabStore) clear() {
 	s.cache.Clear()
 }
 
+func matchColumnSlabKey(cand, want columnSlabKey) bool {
+	return cand == want
+}
+
 func (s *columnarSlabStore) get(tableID, gen uint64, colIdx int) (*directColumnarCol, bool) {
 	key := columnSlabKey{tableID: tableID, gen: gen, colIdx: colIdx}
-	return s.cache.Get(key.hash(), func(cand columnSlabKey) bool {
-		return cand == key
-	})
+	return s3fifo.GetMatch(s.cache, key.hash(), key, matchColumnSlabKey)
 }
 
 func (s *columnarSlabStore) put(tableID, gen uint64, colIdx int, col *directColumnarCol) {

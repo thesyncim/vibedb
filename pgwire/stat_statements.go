@@ -85,6 +85,22 @@ func (r *stmtStatsRegistry) recordForPreparedShard(stmt *prepared, database, use
 	stmt.statUser = user
 }
 
+func (r *stmtStatsRegistry) recordForSharedMeta(meta *sharedWireMeta, database, user string, dur time.Duration, rows int64) {
+	if r == nil || r.reg == nil || meta == nil || meta.sql == "" {
+		return
+	}
+	if tbl := r.reg.CurrentTable(); tbl != nil {
+		if b := meta.statBind.Load(); b != nil && b.tbl == tbl && b.db == database && b.user == user {
+			b.entry.RecordShard(0, dur, rows)
+			return
+		}
+	}
+	tbl, entry := r.reg.RecordShard(database, user, meta.sql, 0, dur, rows)
+	if tbl != nil && entry != nil {
+		meta.statBind.Store(&sharedStatBind{tbl: tbl, entry: entry, db: database, user: user})
+	}
+}
+
 func (r *stmtStatsRegistry) reset() {
 	if r == nil || r.reg == nil {
 		return
