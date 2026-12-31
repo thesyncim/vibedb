@@ -97,7 +97,7 @@ func setupCoverage10ClassDB(tb testing.TB, rows int) (*Database, *Session, int64
 				ib.WriteByte(',')
 			}
 			tenantID := int64((id-1)%8 + 1)
-			entityID := fmt.Sprintf("'%08x-%04x-4000-8000-%012x'", uint32(id*2654435761), uint16((id*31)&0xffff), uint64(id))
+			entityID := fmt.Sprintf("'%08x-%04x-4000-8000-%012x'", uint32(id)*2654435761, uint16((id*31)&0xffff), uint64(id))
 			if id%19 == 0 {
 				entityID = "NULL"
 			}
@@ -178,7 +178,7 @@ func setupCoverage10ClassDB(tb testing.TB, rows int) (*Database, *Session, int64
 				eb.WriteByte(',')
 			}
 			tenantID := int64((id-1)%8 + 1)
-			entityID := fmt.Sprintf("'%08x-%04x-4000-8000-%012x'", uint32(id*2246822519), uint16((id*17)&0xffff), uint64(id))
+			entityID := fmt.Sprintf("'%08x-%04x-4000-8000-%012x'", uint32(id)*2246822519, uint16((id*17)&0xffff), uint64(id))
 			created := fmt.Sprintf("'%s'", baseTime.Add(-time.Duration(id*5)*time.Minute).Format(time.RFC3339))
 			if id%19 == 0 {
 				created = "NULL"
