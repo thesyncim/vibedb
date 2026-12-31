@@ -35,6 +35,7 @@ type vcsbCachedCol struct {
 	strArena     []byte
 	nulls        []uint64
 	hasNulls     bool
+	allASCII     bool
 	safeSum      bool
 	hasNaN       bool
 	hasInf       bool
@@ -317,6 +318,7 @@ func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 			}
 		case columnbatch.TypeBytes:
 			c.strViews = make([]exprjit.StringView16, totalRows)
+			c.allASCII = true
 		default:
 			return false
 		}
@@ -370,7 +372,26 @@ func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 			if len(raw) > exprjit.StringView16MaxInline && len(arena.Bytes())+len(raw) > vcsbMaxStrArenaSize {
 				return false
 			}
+			if c.allASCII && !vcsbBytesAllASCII(raw) {
+				c.allASCII = false
+			}
 			c.strViews[off+r] = arena.Append(raw)
+		}
+	}
+	return true
+}
+
+func vcsbBytesAllASCII(b []byte) bool {
+	for len(b) >= 8 {
+		if (uint64(b[0]) | uint64(b[1]) | uint64(b[2]) | uint64(b[3]) |
+			uint64(b[4]) | uint64(b[5]) | uint64(b[6]) | uint64(b[7])) >= 0x80 {
+			return false
+		}
+		b = b[8:]
+	}
+	for _, ch := range b {
+		if ch >= 0x80 {
+			return false
 		}
 	}
 	return true

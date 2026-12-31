@@ -719,3 +719,257 @@ func TestFileColumnarStrViewIsNullIsNotNullAnd3VL(t *testing.T) {
 		})
 	}
 }
+
+func TestVCSBStrViewLikeILikeLargeInAnd3VLParity(t *testing.T) {
+	dir := t.TempDir()
+	colFile, err := os.OpenFile(filepath.Join(dir, "w13_col.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = colFile.Close() })
+	colColl, err := durable.Create(colFile, durable.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = colColl.Close() })
+
+	docFile, err := os.OpenFile(filepath.Join(dir, "w13_doc.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = docFile.Close() })
+	docColl, err := durable.Create(docFile, durable.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = docColl.Close() })
+
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "tenant_id", Type: columnbatch.TypeInt64},
+		{Name: "qty", Type: columnbatch.TypeInt64},
+		{Name: "amount", Type: columnbatch.TypeInt64},
+		{Name: "label", Type: columnbatch.TypeBytes},
+		{Name: "note", Type: columnbatch.TypeBytes},
+		{Name: "status", Type: columnbatch.TypeBytes},
+		{Name: "score", Type: columnbatch.TypeFloat64},
+	}
+	labels := []string{
+		"Alpha-Node",
+		"beta_mid_LONG_SUFFIX_VALUE",
+		"Gamma-Core-Segment",
+		"alpha-node",
+		"DELTA_LONG_ITEM_LABEL_01",
+		"x_mid_y",
+	}
+	notes := []string{
+		"café-north",
+		"CAFÉ-NORTH",
+		"\u017fample-long", // Latin small letter long s folds to 's'
+		"\u212aelvin-unit", // Kelvin sign folds to 'k'
+		"plain-ascii-note",
+		"naïve-long-entry-value",
+	}
+	statuses := make([]string, 24)
+	for i := range statuses {
+		statuses[i] = fmt.Sprintf("st_%02d", i)
+	}
+
+	const rows = 2048
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	const chunk = 64
+	for start := 0; start < rows; start += chunk {
+		end := min(start+chunk, rows)
+		b.ResetSchema(specs...)
+		keys := make([][]byte, 0, end-start)
+		if err := docColl.Update(func(wb *durable.WriteBatch) error {
+			for i := start; i < end; i++ {
+				id := int64(i + 1)
+				var kb [8]byte
+				binary.BigEndian.PutUint64(kb[:], uint64(id))
+				keys = append(keys, append([]byte(nil), kb[:]...))
+				b.Cols[0].AppendInt64(id)
+
+				tenNull := i%19 == 0
+				ten := int64((i % 120) * 100) // wide span >> 64
+				tenJSON := "null"
+				if tenNull {
+					b.Cols[1].AppendNull()
+				} else {
+					b.Cols[1].AppendInt64(ten)
+					tenJSON = fmt.Sprintf("%d", ten)
+				}
+
+				qtyNull := i%11 == 0
+				qty := int64((i % 50) * 100)
+				qtyJSON := "null"
+				if qtyNull {
+					b.Cols[2].AppendNull()
+				} else {
+					b.Cols[2].AppendInt64(qty)
+					qtyJSON = fmt.Sprintf("%d", qty)
+				}
+
+				amtNull := i%13 == 0
+				amt := int64((i*17)%1000 - 300)
+				amtJSON := "null"
+				if amtNull {
+					b.Cols[3].AppendNull()
+				} else {
+					b.Cols[3].AppendInt64(amt)
+					amtJSON = fmt.Sprintf("%d", amt)
+				}
+
+				lblNull := i%7 == 0
+				lbl := labels[i%len(labels)]
+				lblJSON := "null"
+				if lblNull {
+					b.Cols[4].AppendNull()
+				} else {
+					b.Cols[4].AppendBytes([]byte(lbl))
+					lblJSON = fmt.Sprintf("%q", lbl)
+				}
+
+				noteNull := i%17 == 0
+				note := notes[i%len(notes)]
+				noteJSON := "null"
+				if noteNull {
+					b.Cols[5].AppendNull()
+				} else {
+					b.Cols[5].AppendBytes([]byte(note))
+					noteJSON = fmt.Sprintf("%q", note)
+				}
+
+				st := statuses[i%len(statuses)]
+				b.Cols[6].AppendBytes([]byte(st))
+
+				sc := float64(i%200) * 0.25
+				b.Cols[7].AppendFloat64(sc)
+
+				doc := fmt.Sprintf(`{"id":%d,"tenant_id":%s,"qty":%s,"amount":%s,"label":%s,"note":%s,"status":%q,"score":%.2f}`,
+					id, tenJSON, qtyJSON, amtJSON, lblJSON, noteJSON, st, sc)
+				if err := wb.Put(kb[:], []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("doc update: %v", err)
+		}
+		b.Rows = end - start
+		if err := colColl.PutColumnarBatches(keys, []*columnbatch.Batch{b}); err != nil {
+			t.Fatalf("PutColumnarBatches: %v", err)
+		}
+	}
+
+	colSnap, err := colColl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = colSnap.Close() })
+	docSnap, err := docColl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = docSnap.Close() })
+
+	schema := &query.ColumnarSchema{Columns: []string{"id", "tenant_id", "qty", "amount", "label", "note", "status", "score"}}
+	colSrc := query.FromFileColumnar(colSnap, schema)
+	docSrc := query.FromFile(docSnap)
+
+	largeIntList := "0"
+	for i := 1; i < 25; i++ {
+		largeIntList += fmt.Sprintf(", %d", i*300)
+	}
+	largeStrList := "'st_00'"
+	for i := 1; i < 16; i++ {
+		largeStrList += fmt.Sprintf(", 'st_%02d'", i)
+	}
+
+	queries := []string{
+		// Exact, prefix, contains LIKE & ILIKE on ASCII column
+		`SELECT COUNT(*) FROM t WHERE label LIKE 'Alpha-Node'`,
+		`SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM t WHERE label ILIKE 'alpha-node'`,
+		`SELECT COUNT(*) FROM t WHERE label LIKE 'Gamma%'`,
+		`SELECT COUNT(*), SUM(amount) FROM t WHERE label ILIKE 'gamma%'`,
+		`SELECT COUNT(*) FROM t WHERE label LIKE '%mid%'`,
+		`SELECT COUNT(*), SUM(amount), SUM(score) FROM t WHERE label ILIKE '%long%'`,
+		`SELECT COUNT(*) FROM t WHERE label LIKE '%'`,
+		`SELECT COUNT(*) FROM t WHERE label LIKE '%%'`,
+		`SELECT COUNT(*) FROM t WHERE NOT (label ILIKE 'alpha%')`,
+		// Wildcard forms that must bail out cleanly
+		`SELECT COUNT(*) FROM t WHERE label LIKE '%Node'`,
+		`SELECT COUNT(*) FROM t WHERE label LIKE 'Alpha_Node'`,
+		`SELECT COUNT(*) FROM t WHERE label LIKE 'Alpha%Node'`,
+		// Non-ASCII ILIKE must fall back and preserve Unicode simple case folding
+		`SELECT COUNT(*) FROM t WHERE note ILIKE 'café-north'`,
+		`SELECT COUNT(*) FROM t WHERE note ILIKE 's%'`,
+		`SELECT COUNT(*) FROM t WHERE note ILIKE 'k%'`,
+		`SELECT COUNT(*) FROM t WHERE note ILIKE '%é%'`,
+		`SELECT COUNT(*), SUM(amount) FROM t WHERE note ILIKE 'CAFÉ%'`,
+		// Large wide-span int64 IN and NOT IN + 3VL NULL literal
+		fmt.Sprintf(`SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM t WHERE tenant_id IN (%s)`, largeIntList),
+		fmt.Sprintf(`SELECT COUNT(*), SUM(amount) FROM t WHERE NOT (tenant_id IN (%s))`, largeIntList),
+		fmt.Sprintf(`SELECT COUNT(*) FROM t WHERE tenant_id IN (%s, NULL)`, largeIntList),
+		fmt.Sprintf(`SELECT COUNT(*) FROM t WHERE NOT (tenant_id IN (%s, NULL))`, largeIntList),
+		// Dict-backed string IN (non-null) and nullable string IN fallback
+		fmt.Sprintf(`SELECT COUNT(*), SUM(amount) FROM t WHERE status IN (%s)`, largeStrList),
+		fmt.Sprintf(`SELECT COUNT(*) FROM t WHERE NOT (status IN (%s))`, largeStrList),
+		`SELECT COUNT(*) FROM t WHERE label IN ('Alpha-Node', 'alpha-node', 'Gamma-Core-Segment')`,
+		// SQL-expanded IS [NOT] DISTINCT FROM over nullable int64 columns
+		`SELECT COUNT(*), SUM(amount) FROM t WHERE (tenant_id != qty) OR (tenant_id IS NULL AND qty IS NOT NULL) OR (tenant_id IS NOT NULL AND qty IS NULL)`,
+		`SELECT COUNT(*), SUM(amount) FROM t WHERE (tenant_id = qty) OR (tenant_id IS NULL AND qty IS NULL)`,
+		// Grouped queries combining ILIKE, large IN, and string IN
+		fmt.Sprintf(`SELECT status, COUNT(*), SUM(amount) FROM t WHERE tenant_id IN (%s) AND label ILIKE '%%long%%' GROUP BY status ORDER BY status ASC`, largeIntList),
+		fmt.Sprintf(`SELECT status, COUNT(*), SUM(score) FROM t WHERE status IN (%s) AND note ILIKE 's%%' GROUP BY status ORDER BY status ASC`, largeStrList),
+	}
+
+	formatNumericNormalized := func(r *query.Result) string {
+		var out string
+		for row := range r.RowCount {
+			if row > 0 {
+				out += "|"
+			}
+			for ci := range r.Columns {
+				if ci > 0 {
+					out += ","
+				}
+				c := r.Columns[ci].Cells[row]
+				if c.Type() == query.TypeNumber {
+					if f, ok := c.Float64(); ok {
+						out += fmt.Sprintf("%.4f", f)
+						continue
+					}
+				}
+				out += c.String()
+			}
+		}
+		return out
+	}
+
+	for _, sql := range queries {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := query.PrepareStatement(sql)
+			if err != nil {
+				t.Fatalf("PrepareStatement: %v", err)
+			}
+			defer stmt.Release()
+			var got, want query.Exec
+			defer got.Release()
+			defer want.Release()
+			got.Options.Workers = 1
+			if _, err := stmt.RunInto(&got, colSrc, nil); err != nil {
+				t.Fatalf("col run: %v", err)
+			}
+			if _, err := stmt.RunInto(&want, docSrc, nil); err != nil {
+				t.Fatalf("doc run: %v", err)
+			}
+			g := formatNumericNormalized(&got.Result)
+			w := formatNumericNormalized(&want.Result)
+			if g != w {
+				t.Fatalf("mismatch for %q:\n got=%s\nwant=%s", sql, g, w)
+			}
+		})
+	}
+}

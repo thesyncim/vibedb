@@ -248,6 +248,7 @@ func bindVCSBCachedGroupCols(
 		groupMask |= uint32(1) << uint(spec.groupColIdx[gi])
 	}
 	nStr := 0
+	s.strAllASCII = 0
 	for i, c := range cols {
 		bit := uint32(1) << uint(i)
 		s.strColSlot[i] = -1
@@ -314,6 +315,9 @@ func bindVCSBCachedGroupCols(
 				s.in.StrViewArenas[nStr] = c.strArena
 				if c.hasNulls {
 					s.in.StrViewNulls[nStr] = c.nulls
+				}
+				if c.allASCII {
+					s.strAllASCII |= uint8(1) << uint(nStr)
 				}
 				nStr++
 			}
@@ -828,7 +832,6 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 
 	var spec vcsbGroupMultiAggSpec
 	var physBuf [exprjit.MaxCols]int
-	var cols [exprjit.MaxCols]*vcsbCachedCol
 	var aggSpecs [exprjit.MaxAggs]exprjit.AggSpec
 
 	nCols := 0
@@ -842,15 +845,16 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	if !resolveVCSBPhysCols(s.slots[:nCols], projCols, physBuf[:nCols]) {
 		return false, nil
 	}
-	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, physBuf[:nCols], cols[:nCols])
+	cols := s.cols[:nCols]
+	batches, peakRows, hit := lookupVCSBCachedColsN(snapshot, physBuf[:nCols], cols)
 	if !hit {
 		return false, nil
 	}
-	defer releaseVCSBCols(cols[:nCols])
-	if !bindVCSBCachedGroupCols(p, s, cols[:nCols], &spec) {
+	defer releaseVCSBCols(cols)
+	if !bindVCSBCachedGroupCols(p, s, cols, &spec) {
 		return false, nil
 	}
-	anyAggNulls, ok := validateVCSBGroupMultiAggCols(p, &spec, s.types[:nCols], cols[:nCols])
+	anyAggNulls, ok := validateVCSBGroupMultiAggCols(p, &spec, s.types[:nCols], cols)
 	if !ok {
 		return false, nil
 	}
@@ -867,8 +871,7 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 	}
 
 	b := newVCSBExprBuilder(sc.valToBatch, s.slots[:nCols], s.types[:nCols], nCols, s.nodesBuf[:], &s.in)
-	b.setStrViewSlots(s.strColSlot[:nCols])
-	b.setScales(s.scales[:nCols])
+	b.attachVCSBScratch(s, cols)
 	filtNode := -1
 	if p.where != nil {
 		fn, ok := b.lower(p.where)
