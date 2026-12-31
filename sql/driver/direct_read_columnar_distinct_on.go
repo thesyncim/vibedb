@@ -75,13 +75,10 @@ func isDistinctOnKeyType(typ columnbatch.ColType, kind typedColumnKind) (isTempo
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
 		return false, true
 	case columnbatch.TypeBytes:
-		if kind == typedUUID {
-			return false, false
-		}
 		if isTemporalTypedKind(kind) {
 			return true, true
 		}
-		return false, true
+		return false, isPlainBytewiseTextKind(kind)
 	default:
 		return false, false
 	}

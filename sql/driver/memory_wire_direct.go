@@ -33,6 +33,38 @@ func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOID
 		p.closed || p.statement == nil || p.statement.tree == nil || p.statement.tree.Select == nil {
 		return dst, 0, false, nil
 	}
+	if p.statement.explain || p.statement.computed != nil || p.statement.views != nil ||
+		p.statement.portal != nil || p.statement.outputProcedure() != nil ||
+		len(args) != p.statement.NumInput() {
+		return dst, 0, false, nil
+	}
+	if po := p.statement.paramOrder; len(po) > 0 {
+		identity := len(po) == len(args)
+		if identity {
+			for i, num := range po {
+				if num != i+1 {
+					identity = false
+					break
+				}
+			}
+		}
+		if !identity {
+			var reorderedBuf [8]any
+			var reordered []any
+			if len(po) <= len(reorderedBuf) {
+				reordered = reorderedBuf[:len(po)]
+			} else {
+				reordered = make([]any, len(po))
+			}
+			for i, num := range po {
+				if num < 1 || num > len(args) {
+					return dst, 0, false, nil
+				}
+				reordered[i] = args[num-1]
+			}
+			args = reordered
+		}
+	}
 	if p.session.state != SessionIdle || p.session.current != nil {
 		return dst, 0, false, nil
 	}
@@ -248,7 +280,9 @@ func isPureMemoryScalarProj(se *sqlast.ScalarExpr) bool {
 }
 
 func isMemoryDirectEligibleSelect(sel *sqlast.SelectStmt) bool {
-	if sel == nil || sel.With != nil || sel.Distinct || sel.LockMode != 0 ||
+	if sel == nil || sel.With != nil || sel.Set != nil || sel.Distinct || sel.DistinctGrouped ||
+		len(sel.DistinctOnExprs()) != 0 || len(sel.GroupByScalarExprs()) != 0 ||
+		sel.LockMode != 0 ||
 		len(sel.From) != 1 || sel.Having != nil || len(sel.Windows) != 0 ||
 		sel.Correlation != nil ||
 		len(sel.GroupBy) > 2 {
@@ -350,7 +384,7 @@ func rollbackPGDirect(dst []byte, baseLen, start, outRow int, flushedAny bool) (
 	if !flushedAny {
 		return dst[:baseLen], 0, false, nil
 	}
-	return dst[:start], int64(outRow), false, nil
+	return dst[:0], int64(outRow), true, errColumnarWireFailed
 }
 
 func (p *Prepared) writeMemoryDirectPoint(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any) ([]byte, int64, bool, error) {

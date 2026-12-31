@@ -569,7 +569,12 @@ func (c *arrayRowCollector) finish(gen uint64) *arrayColSidecar {
 				okAll = false
 				break
 			}
-			dictUUID[arrayUUIDKey{hi: hi, lo: lo}] = code
+			uk := arrayUUIDKey{hi: hi, lo: lo}
+			if _, dup := dictUUID[uk]; dup {
+				okAll = false
+				break
+			}
+			dictUUID[uk] = code
 		}
 		if okAll {
 			ek = arrElemUUID
@@ -793,6 +798,12 @@ func parsePGOrJSONArrayItems(raw string, dst *[]string, hasNull *bool) bool {
 		}
 		var buf []byte
 		for i := 0; i < len(body); {
+			for i < len(body) && (body[i] == ' ' || body[i] == '\t') {
+				i++
+			}
+			if i == len(body) {
+				return false
+			}
 			if body[i] == '"' {
 				i++
 				buf = buf[:0]
@@ -837,6 +848,9 @@ func parsePGOrJSONArrayItems(raw string, dst *[]string, hasNull *bool) bool {
 				return false
 			}
 			i++
+			if i == len(body) {
+				return false
+			}
 		}
 		*dst = out
 		return true
@@ -1028,6 +1042,7 @@ type durableStrProbeSet struct {
 type durableScanWhereExt struct {
 	table       *durable.Table
 	arrayKinds  []arrayElemKind
+	jsonbCols   []bool
 	arrays      []durableArrayBind
 	arraySlots  []int // exprCol slots owned by arrays (skipped by bindDurableInputColsTyped)
 	strProbes   []durableStrProbeSet
@@ -1091,6 +1106,7 @@ func newDurableWhereExt(table *durable.Table, meta *tableMeta, cSchema *query.Co
 	return &durableScanWhereExt{
 		table:      table,
 		arrayKinds: columnarArrayKinds(meta, cSchema),
+		jsonbCols:  columnarJSONBCols(meta, cSchema),
 	}
 }
 
@@ -1806,6 +1822,9 @@ func resolveArrayQueryCodes(ab *durableArrayBind, sidecar *arrayColSidecar, args
 					s = string(b)
 				}
 			} else {
+				if ab.litIsInt {
+					return nil, false, false, false
+				}
 				s = ab.litRaw
 			}
 			if c, hit := sidecar.lookupCodeStr(s); hit {
@@ -1841,6 +1860,9 @@ func resolveArrayQueryCodes(ab *durableArrayBind, sidecar *arrayColSidecar, args
 			if ab.argIdx >= 0 {
 				hi, lo, okU = coerceDurableUUIDArg(raw)
 			} else {
+				if ab.litIsInt {
+					return nil, false, false, false
+				}
 				hi, lo, okU = parseUUIDAnyBiased(ab.litRaw)
 			}
 			if !okU {
@@ -1923,7 +1945,8 @@ func bindDurableArrayWhere(table *durable.Table, arrays []durableArrayBind, cc *
 			}
 			ab.sidecar = sidecar
 		}
-		if sidecar.maskMode != ab.maskMode {
+		if sidecar.maskMode != ab.maskMode ||
+			((ab.op == arrPredAnyEq || ab.op == arrPredAllNe) && sidecar.hasNullElem != nil && !ab.hasNullSlot) {
 			if needsReplan != nil {
 				*needsReplan = true
 			}

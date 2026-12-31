@@ -560,6 +560,12 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		if tPhys < 0 || tPhys >= len(cSchema.Types) || !isDurableTopKTieType(cSchema.Types[tPhys]) {
 			return false
 		}
+		if cSchema.Types[tPhys] == columnbatch.TypeBytes {
+			tk := colKindAt(tPhys)
+			if !isPlainBytewiseTextKind(tk) && !isTemporalTypedKind(tk) && tk != typedUUID {
+				return false
+			}
+		}
 		if !slices.Contains(scanCols, tPhys) {
 			scanCols = append(scanCols, tPhys)
 		}
@@ -1896,7 +1902,11 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		}
 		typ := cSchema.Types[phys]
 		switch typ {
-		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool, columnbatch.TypeBytes:
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
+		case columnbatch.TypeBytes:
+			if phys < len(colKinds) && !isPlainBytewiseTextKind(colKinds[phys]) {
+				return nil, false
+			}
 		default:
 			return nil, false
 		}

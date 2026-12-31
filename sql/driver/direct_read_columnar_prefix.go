@@ -676,9 +676,6 @@ func (sc *directColumnarScan) execPrefixRangeCommon(
 		if lim, ok = pr.resolveLimitOffset(s, pr.limitOp, args, wireParams, wireCount); !ok || lim < 0 {
 			return dst, 0, false, nil
 		}
-		if lim == 0 {
-			return dst, 0, true, nil
-		}
 	}
 	off := int64(0)
 	if pr.offsetOp != nil {
@@ -691,7 +688,7 @@ func (sc *directColumnarScan) execPrefixRangeCommon(
 	if !ok {
 		return dst, 0, false, nil
 	}
-	if empty {
+	if empty || lim == 0 {
 		return dst, 0, true, nil
 	}
 	baseLen := len(dst)
@@ -864,7 +861,7 @@ func appendColumnarBatchCellAtPGv3(dst []byte, col *columnbatch.Column, row int,
 		if col.DynamicKindAt(row) != columnbatch.DynJSON {
 			return dst, false
 		}
-		return appendPGDirectColumnarBytes(dst, col.DynamicBytes(row), oid, fmtCode)
+		return appendPGDirectJSONRaw(dst, col.DynamicBytes(row), oid, fmtCode)
 	default:
 		return dst, false
 	}

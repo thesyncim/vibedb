@@ -455,9 +455,9 @@ func TestColumnarDateTruncGroupBy(t *testing.T) {
 			w   string
 			cnt string
 		}{
-			{"1969-12-22T00:00:00.000000Z", "1"}, // Sun 1969-12-28
-			{"1969-12-29T00:00:00.000000Z", "4"}, // Mon 1969-12-29 .. Sun 1970-01-04
-			{"1970-01-05T00:00:00.000000Z", "1"}, // Mon 1970-01-05
+			{"1969-12-22 00:00:00+00", "1"}, // Sun 1969-12-28
+			{"1969-12-29 00:00:00+00", "4"}, // Mon 1969-12-29 .. Sun 1970-01-04
+			{"1970-01-05 00:00:00+00", "1"}, // Mon 1970-01-05
 		}
 		if len(rows) != len(want) {
 			t.Fatalf("week rows=%v want=%v", rows, want)
@@ -483,9 +483,9 @@ func TestColumnarDateTruncGroupBy(t *testing.T) {
 		rows := decodePGDirectRows(t, got, n, []int32{tstz, i8}, txtFmt)
 		// 1969-12-28T23:59:59.500000Z stays .500000; 1969-12-29T00:00:00.000001Z floors to .000000;
 		// 1969-12-31T23:59:59.999999Z floors to .999000.
-		if rows[0][0].(string) != "1969-12-28T23:59:59.500000Z" ||
-			rows[1][0].(string) != "1969-12-29T00:00:00.000000Z" ||
-			rows[2][0].(string) != "1969-12-31T23:59:59.999000Z" {
+		if rows[0][0].(string) != "1969-12-28 23:59:59.5+00" ||
+			rows[1][0].(string) != "1969-12-29 00:00:00+00" ||
+			rows[2][0].(string) != "1969-12-31 23:59:59.999+00" {
 			t.Fatalf("milliseconds unexpected: %v", rows)
 		}
 		usSQL := `SELECT DATE_TRUNC('microseconds', created_at) AS u, COUNT(*) FROM pre_ev GROUP BY 1 ORDER BY 1`
@@ -499,7 +499,7 @@ func TestColumnarDateTruncGroupBy(t *testing.T) {
 			t.Fatalf("microseconds: h=%v err=%v n=%d", hU, err, nU)
 		}
 		rowsU := decodePGDirectRows(t, gotU, nU, []int32{tstz, i8}, txtFmt)
-		if rowsU[1][0].(string) != "1969-12-29T00:00:00.000001Z" || rowsU[2][0].(string) != "1969-12-31T23:59:59.999999Z" {
+		if rowsU[1][0].(string) != "1969-12-29 00:00:00.000001+00" || rowsU[2][0].(string) != "1969-12-31 23:59:59.999999+00" {
 			t.Fatalf("microseconds unexpected: %v", rowsU)
 		}
 	})
@@ -631,7 +631,7 @@ func TestColumnarDistinctOnParityAndZeroAlloc(t *testing.T) {
 			t.Fatalf("row count got=%d want=%d", len(gotRows), len(wantRows))
 		}
 		for i := range wantRows {
-			tm, err := time.Parse(time.RFC3339Nano, wantRows[i][2].(string))
+			tm, err := time.Parse("2006-01-02 15:04:05.999999-07", wantRows[i][2].(string))
 			if err != nil {
 				t.Fatalf("parse want ts %q: %v", wantRows[i][2], err)
 			}

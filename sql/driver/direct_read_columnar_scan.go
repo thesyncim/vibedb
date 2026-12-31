@@ -29,9 +29,10 @@ var (
 )
 
 type durableParamBind struct {
-	argIdx  int
-	slot    uint8
-	isFloat bool
+	argIdx       int
+	slot         uint8
+	isFloat      bool
+	exactNumeric bool
 }
 
 type directColumnarScan struct {
@@ -256,16 +257,7 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 			}
 		} else if !isF64 && ex.Value.Kind == sqlast.OperandNumber {
 			if _, err := strconv.ParseInt(ex.Value.Text, 10, 64); err != nil {
-				// Mixed int64 column vs float64 literal (e.g. WHERE qty > 10.5).
-				b.maxI64Prec = true
-				lhs, ok = b.push(exprjit.Unary(exprjit.OpI64ToF64, lhs))
-				if !ok {
-					return -1, false
-				}
-				op = exprjit.OpF64Eq + (op - exprjit.OpEq)
-				if rhs, ok = b.operandNode(&ex.Value, true); !ok {
-					return -1, false
-				}
+				return b.lowerInt64VsDecimalLit(lhs, op, ex.Value.Text, ex.Negated)
 			} else if rhs, ok = b.operandNode(&ex.Value, false); !ok {
 				return -1, false
 			}
@@ -401,7 +393,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 
 func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	sc.table = nil
-	if t.meta == nil || !t.meta.Columnar || t.meta.isMaterializedView() ||
+	if t.meta == nil || !t.meta.Columnar || t.meta.isMaterializedView() || t.meta.Partitioning != nil ||
 		t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 || s.query == nil {
 		return
 	}
@@ -490,7 +482,11 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 			pkIdx := cSchema.IndexOf(pkName)
 			if pkIdx >= 0 && pkIdx < len(cSchema.Types) {
 				pkType := cSchema.Types[pkIdx]
-				if pkType == columnbatch.TypeInt64 || pkType == columnbatch.TypeBytes || pkType == columnbatch.TypeBool {
+				pkKind := typedNone
+				if pkIdx < len(colKinds) {
+					pkKind = colKinds[pkIdx]
+				}
+				if pkType == columnbatch.TypeInt64 || (pkType == columnbatch.TypeBytes && isPlainBytewiseTextKind(pkKind)) || pkType == columnbatch.TypeBool {
 					if limits, lErr := t.mutationLimits(); lErr == nil {
 						projCols, pOK := resolveDirectSelectCols(sel, cSchema, headers)
 						if pOK {
@@ -709,16 +705,28 @@ func validateDurableColumnarWireShape(colOIDs []int32, formats []int16) (anyFall
 		}
 		switch colOIDs[i] {
 		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar,
-			pgDirectOIDUUID:
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName:
+		case pgDirectOIDUUID:
+			if f == 1 {
+				anyFallible = true
+			}
 		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
 			anyFallible = true
-		case pgDirectOIDNumeric, pgDirectOIDDate:
+		case pgDirectOIDNumeric:
+			if f != 0 {
+				return false, true, false
+			}
+			anyFallible = true
+			hasNumeric = true
+		case pgDirectOIDDate:
 			if f != 0 {
 				return false, true, false
 			}
 			hasNumeric = true
 		case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+			if f == 1 {
+				anyFallible = true
+			}
 			hasNumeric = true
 		default:
 			return false, false, false
