@@ -18,11 +18,12 @@ explicitly stated otherwise, byte ranges are half-open `[start, end)`, and
 shared table in `internal/crc32c.Table`, computed via `storeio.PageChecksum`).
 
 **All formats described here are unstable development formats.**
-`storeio.DevelopmentFormatVersion` is `0` for `SJPAGE00`/`SJINL000` envelopes,
-and leaf/codec headers use version byte `1` (or `2` for `VSB1`). Decoders fail
-closed on unknown magic tags, unsupported versions, non-zero reserved or flag
-bits, truncated inputs, trailing bytes, integer overflows, and checksum
-mismatches.
+`SJPAGE00` and `SJINL000` envelopes use `storeio.DevelopmentFormatVersion`
+(`0`). The `VCLF` leaf and `VCSD` stripe are identified by their magic bytes
+alone and have no version field. Other headers specify their versions below.
+Decoders reject unknown magic tags, unsupported versions, non-zero reserved
+bits, unknown flags, truncated inputs, trailing bytes, integer overflows,
+and checksum mismatches.
 
 ---
 
