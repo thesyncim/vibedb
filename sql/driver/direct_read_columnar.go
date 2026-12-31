@@ -74,6 +74,7 @@ type directColumnarCol struct {
 	uuidOK        bool
 	uuidHi        []int64
 	uuidLo        []int64
+	jsonb         *directJSONBCol
 }
 
 func (c *directColumnarCol) reset(typ columnbatch.ColType) {
@@ -114,6 +115,9 @@ func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.uuidOK = false
 	c.uuidHi = c.uuidHi[:0]
 	c.uuidLo = c.uuidLo[:0]
+	if c.jsonb != nil {
+		c.jsonb.reset()
+	}
 }
 
 func isTemporalTypedKind(k typedColumnKind) bool {
@@ -569,7 +573,7 @@ func (c *directColumnarCache) outCol(i int) *directColumnarCol {
 
 func isDirectColumnarTypeSupported(t columnbatch.ColType) bool {
 	switch t {
-	case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBool, columnbatch.TypeBytes, columnbatch.TypeDecimal:
+	case columnbatch.TypeInt64, columnbatch.TypeFloat64, columnbatch.TypeBool, columnbatch.TypeBytes, columnbatch.TypeDecimal, columnbatch.TypeDynamic:
 		return true
 	default:
 		return false
@@ -866,6 +870,33 @@ func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Colum
 			dst.byteOff = append(dst.byteOff, uint32(off))
 			dst.byteLen = append(dst.byteLen, uint32(len(raw)))
 		}
+	case columnbatch.TypeDynamic:
+		for i := range n {
+			if src.IsNull(i) {
+				dst.byteOff = append(dst.byteOff, 0)
+				dst.byteLen = append(dst.byteLen, 0)
+				continue
+			}
+			if src.DynamicKindAt(i) != columnbatch.DynJSON {
+				return false
+			}
+			raw := src.DynamicBytes(i)
+			off := len(*arena)
+			if uint64(off) > math.MaxUint32 || uint64(len(raw)) > math.MaxUint32-uint64(off) {
+				return false
+			}
+			*arena = append(*arena, raw...)
+			if dst.allASCII {
+				for _, b := range raw {
+					if b >= 0x80 {
+						dst.allASCII = false
+						break
+					}
+				}
+			}
+			dst.byteOff = append(dst.byteOff, uint32(off))
+			dst.byteLen = append(dst.byteLen, uint32(len(raw)))
+		}
 	default:
 		return false
 	}
@@ -1072,6 +1103,11 @@ func appendColumnarBatchCellPGv3(dst []byte, col *columnbatch.Column, oid int32,
 		return appendPGDirectBool(dst, col.Bool(0), oid, fmtCode)
 	case columnbatch.TypeBytes:
 		return appendPGDirectColumnarBytes(dst, col.Bytes(0), oid, fmtCode)
+	case columnbatch.TypeDynamic:
+		if col.DynamicKindAt(0) != columnbatch.DynJSON {
+			return dst, false
+		}
+		return appendPGDirectColumnarBytes(dst, col.DynamicBytes(0), oid, fmtCode)
 	default:
 		return dst, false
 	}
@@ -1343,6 +1379,9 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 				off, ln := col.byteOff[row], col.byteLen[row]
 				out, ok = appendPGDirectColumnarBytes(out, c.arena[off:off+ln], oids[i], fmtCode)
 			}
+		case columnbatch.TypeDynamic:
+			off, ln := col.byteOff[row], col.byteLen[row]
+			out, ok = appendPGDirectColumnarBytes(out, c.arena[off:off+ln], oids[i], fmtCode)
 		}
 		if !ok {
 			return dst, false

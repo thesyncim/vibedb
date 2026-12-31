@@ -40,6 +40,7 @@ const (
 	dBoundNullIfI64
 	dBoundMinMaxI64
 	dBoundMinMaxF64
+	dBoundJSONBMeta
 )
 
 type durableBoundNode struct {
@@ -50,6 +51,7 @@ type durableBoundNode struct {
 	a, b   int
 	constI int64
 	constF float64
+	jsonb  *jsonbBindMeta
 }
 
 type durableBoundInterval struct {
@@ -120,6 +122,7 @@ const (
 	dColTemporal
 	dColUUIDHi
 	dColUUIDLo
+	dColJSONB
 )
 
 type durableTemporalBind struct {
@@ -1356,6 +1359,13 @@ func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
 	if ex.RightPath != nil || ex.ScalarRight != nil {
 		return -1, false
 	}
+	if ex.ScalarLeft == nil {
+		if phys, key, ok := b.jsonbExtractKey(ex.Path, false); ok {
+			return b.lowerJSONBTextLike(ex, phys, key)
+		}
+	} else if phys, key, ok := b.matchJSONBTextExtractScalar(ex.ScalarLeft); ok {
+		return b.lowerJSONBTextLike(ex, phys, key)
+	}
 	path := ex.Path
 	insensitive := ex.Insensitive
 	lowerOnly := false
@@ -1432,11 +1442,34 @@ func bindDurableStrViews(
 	in *exprjit.EvalInput,
 	buf *[exprjit.MaxStrViewCols][]byte,
 ) bool {
+	return bindDurableStrViewsWithJSONB(cc, strCols, strTgts, nil, args, in, buf)
+}
+
+func bindDurableStrViewsWithJSONB(
+	cc *directColumnarCache,
+	strCols []int,
+	strTgts []durableStrTargetBind,
+	bounds []durableBoundNode,
+	args []any,
+	in *exprjit.EvalInput,
+	buf *[exprjit.MaxStrViewCols][]byte,
+) bool {
 	if len(strCols) == 0 {
 		return true
 	}
+	var asciiFlags [exprjit.MaxStrViewCols]bool
 	for i, pos := range strCols {
 		col := &cc.cols[pos]
+		if views, arena, nulls, allASCII, isJSONB, okJ := bindJSONBStrViewCol(cc, pos, bounds, i); isJSONB {
+			if !okJ {
+				return false
+			}
+			in.StrViewCols[i] = views
+			in.StrViewArenas[i] = arena
+			in.StrViewNulls[i] = nulls
+			asciiFlags[i] = allASCII
+			continue
+		}
 		if !col.ensureStrViews(cc.arena, cc.rows) {
 			return false
 		}
@@ -1445,11 +1478,12 @@ func bindDurableStrViews(
 		if col.hasNulls {
 			in.StrViewNulls[i] = col.nulls
 		}
+		asciiFlags[i] = col.allASCII
 	}
 	for _, tb := range strTgts {
 		if tb.ciColMask != 0 {
 			for c := range len(strCols) {
-				if tb.ciColMask&(uint8(1)<<uint(c)) != 0 && !cc.cols[strCols[c]].allASCII {
+				if tb.ciColMask&(uint8(1)<<uint(c)) != 0 && !asciiFlags[c] {
 					return false
 				}
 			}
@@ -1851,7 +1885,7 @@ func (b *durableWhereBuilder) lowerScalarCase(se *sqlast.ScalarExpr, hintFloat b
 		arm := &se.Whens[i]
 		var cond int32
 		if se.Left == nil {
-			cond, ok = b.lower(arm.Predicate)
+			cond, ok = b.lowerWithJSONB(arm.Predicate)
 		} else {
 			cond, ok = b.lowerCaseMatchCond(se.Left, selVal, selStrPhys, hasSelVal, arm.Match)
 		}
@@ -2041,6 +2075,9 @@ func (b *durableWhereBuilder) lowerScalarTruth(ex *sqlast.Expr) (int32, bool) {
 }
 
 func (b *durableWhereBuilder) lowerScalarIsNull(ex *sqlast.Expr) (int32, bool) {
+	if idx, ok := b.lowerJSONBScalarIsNull(ex); ok {
+		return idx, true
+	}
 	if tKind := inferTemporalKindFromScalar(b, ex.ScalarLeft); tKind != typedNone {
 		lhs, ok := b.lowerTemporalScalar(ex.ScalarLeft, tKind)
 		if !ok {
@@ -2266,6 +2303,9 @@ func (b *durableWhereBuilder) lowerIn(ex *sqlast.Expr) (int32, bool) {
 		if k == typedUUID {
 			return b.lowerUUIDIn(phys, ex.List, ex.Negated)
 		}
+	}
+	if phys, key, isJSONB := b.jsonbExtractKey(ex.Path, false); isJSONB {
+		return b.lowerJSONBTextIn(phys, key, ex.List, ex.Negated)
 	}
 	if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
 		return b.lowerStrIn(ex.Path, phys, ex.List, ex.Negated)
@@ -2817,6 +2857,9 @@ func (b *durableWhereBuilder) lowerScalarCompare(ex *sqlast.Expr) (int32, bool) 
 	if ex.ScalarLeft == nil && ex.ScalarRight == nil {
 		return -1, false
 	}
+	if idx, ok := b.lowerJSONBScalarCompare(ex); ok {
+		return idx, true
+	}
 	if idx, ok := b.lowerTemporalOrUUIDScalarCompare(ex); ok {
 		return idx, true
 	}
@@ -3037,6 +3080,8 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 		iv := &ivs[i]
 		iv.isNull = false
 		switch bn.kind {
+		case dBoundJSONBMeta:
+			continue
 		case dBoundNullI64:
 			iv.loI, iv.hiI, iv.isNull = 0, 0, true
 		case dBoundNullF64:
@@ -3386,7 +3431,7 @@ func prepareDurableEvalInputTyped(
 		!bindDurableNowParams(nowBinds, nowMicros, in) {
 		return false
 	}
-	if !bindDurableStrViews(cc, strCols, strTgts, args, in, strTargetBuf) {
+	if !bindDurableStrViewsWithJSONB(cc, strCols, strTgts, bounds, args, in, strTargetBuf) {
 		return false
 	}
 	if len(bounds) > 0 {
@@ -3398,7 +3443,7 @@ func prepareDurableEvalInputTyped(
 		}
 	}
 	in.RowCount = cc.rows
-	_, ok := bindDurableInputColsTyped(cc, cols, colKinds, maxTruncUnit, in)
+	_, ok := bindDurableInputColsFull(cc, cols, colKinds, maxTruncUnit, bounds, args, in)
 	return ok
 }
 
@@ -3476,6 +3521,10 @@ func bindDurableInputCols(cc *directColumnarCache, exprCols []int, in *exprjit.E
 }
 
 func bindDurableInputColsTyped(cc *directColumnarCache, exprCols []int, colKinds []durableColKind, maxTruncUnit int64, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
+	return bindDurableInputColsFull(cc, exprCols, colKinds, maxTruncUnit, nil, nil, in)
+}
+
+func bindDurableInputColsFull(cc *directColumnarCache, exprCols []int, colKinds []durableColKind, maxTruncUnit int64, bounds []durableBoundNode, args []any, in *exprjit.EvalInput) (anyNulls bool, ok bool) {
 	for i, pos := range exprCols {
 		col := &cc.cols[pos]
 		ck := dColDefault
@@ -3483,6 +3532,15 @@ func bindDurableInputColsTyped(cc *directColumnarCache, exprCols []int, colKinds
 			ck = colKinds[i]
 		}
 		switch ck {
+		case dColJSONB:
+			jNull, okJ := bindJSONBExprInputCol(cc, pos, i, bounds, args, in)
+			if !okJ {
+				return false, false
+			}
+			if jNull {
+				anyNulls = true
+			}
+			continue
 		case dColTemporal:
 			if !col.ensureTemporal(cc.arena, cc.rows) {
 				return false, false
@@ -3615,7 +3673,7 @@ func lowerMultiAggItem(wb *durableWhereBuilder, c *sqlast.ResultColumn) (exprjit
 	var filtCond int32 = -1
 	if filter != nil {
 		var okF bool
-		filtCond, okF = wb.lower(filter)
+		filtCond, okF = wb.lowerWithJSONB(filter)
 		if !okF {
 			return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
 		}
@@ -3702,7 +3760,7 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, allowInSets: true}
 	filtNode := -1
 	if sel.Where != nil {
-		fn, ok := wb.lower(sel.Where)
+		fn, ok := wb.lowerWithJSONB(sel.Where)
 		if !ok {
 			return nil, false
 		}
