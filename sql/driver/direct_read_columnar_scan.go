@@ -46,6 +46,8 @@ type directColumnarScan struct {
 	whereDecs      []durableDecimalBind
 	whereStrCols   []int // strViewCol -> index in cache.cols
 	whereStrTgts   []durableStrTargetBind
+	whereProbeSets []durableProbeSet
+	whereBitsets   []durableBitsetBind
 	whereBounds    []durableBoundNode
 	whereMaxPrec   bool
 	usesFloatWhere bool
@@ -177,13 +179,28 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 	if ex == nil || ex.Subquery != nil || ex.Agg != sqlast.AggNone {
 		return -1, false
 	}
-	if ex.Kind == sqlast.ExprScalarCompare || ex.ScalarLeft != nil || ex.ScalarRight != nil {
-		if ex.Kind == sqlast.ExprScalarCompare || ex.Kind == sqlast.ExprCompare {
-			return b.lowerScalarCompare(ex)
-		}
-		return -1, false
+	if ex.Kind == sqlast.ExprScalarCompare || (ex.Kind == sqlast.ExprCompare && (ex.ScalarLeft != nil || ex.ScalarRight != nil)) {
+		return b.lowerScalarCompare(ex)
 	}
 	switch ex.Kind {
+	case sqlast.ExprConstant:
+		if ex.Value.Kind != sqlast.OperandBool {
+			return -1, false
+		}
+		var v int64
+		if ex.Value.Bool {
+			v = 1
+		}
+		idx, ok := b.push(exprjit.ConstI64(v))
+		return b.negateIf(idx, ok, ex.Negated)
+	case sqlast.ExprScalarTruth:
+		return b.lowerScalarTruth(ex)
+	case sqlast.ExprScalarIsNull:
+		return b.lowerScalarIsNull(ex)
+	case sqlast.ExprIn:
+		return b.lowerIn(ex)
+	case sqlast.ExprArrayQuant:
+		return b.lowerArrayQuantParam(ex)
 	case sqlast.ExprCompare:
 		if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
 			return b.lowerStrCompare(ex, phys)
@@ -353,7 +370,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		return
 	}
 	sel := s.tree.Select
-	if len(sel.GroupBy) == 0 && t.collection == nil && !isAggSelect(sel) {
+	if len(sel.GroupBy) == 0 && t.collection == nil && !isDirectAggSelect(sel) {
 		return
 	}
 	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || from.Lateral != nil ||
@@ -372,7 +389,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
 		return
 	}
-	if isAggSelect(sel) {
+	if isDirectAggSelect(sel) {
 		if len(sel.OrderBy) != 0 || sel.Offset != nil {
 			return
 		}
@@ -500,9 +517,10 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	var whereBounds []durableBoundNode
 	if sel.Where != nil {
 		wb := durableWhereBuilder{
-			s:        s,
-			cSchema:  cSchema,
-			scanCols: scanCols,
+			s:           s,
+			cSchema:     cSchema,
+			scanCols:    scanCols,
+			allowInSets: true,
 		}
 		root, ok := wb.lower(sel.Where)
 		if !ok {
@@ -521,6 +539,8 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
 		sc.whereDecs = wb.decs
 		sc.whereStrTgts = wb.strTgts
+		sc.whereProbeSets = wb.probeSets
+		sc.whereBitsets = wb.bitsets
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
 			whereBounds = wb.bounds
@@ -540,6 +560,12 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
 		if len(sc.whereDecs) > 0 {
 			sc.whereDecs = remapDecBinds(sc.whereDecs, scanCols)
+		}
+		if len(sc.whereProbeSets) > 0 {
+			sc.whereProbeSets = remapProbeSets(sc.whereProbeSets, scanCols)
+		}
+		if len(sc.whereBitsets) > 0 {
+			sc.whereBitsets = remapBitsets(sc.whereBitsets, scanCols)
 		}
 		if len(whereBounds) > 0 {
 			sc.whereBounds = remapBounds(whereBounds, scanCols)
@@ -574,7 +600,7 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 		cc, sc.whereCols, sc.whereFloatCols, sc.usesFloatWhere, sc.whereMaxPrec,
 		sc.whereParams, sc.whereDecs, sc.whereStrCols, sc.whereStrTgts, sc.whereBounds,
 		&sc.boundBuf, &sc.strTargetBuf, args, in,
-	) {
+	) || !bindDurableInSets(sc.whereProbeSets, sc.whereBitsets, cc, args, in) {
 		return nil, false
 	}
 	if cap(sc.selBuf) < cc.rows {

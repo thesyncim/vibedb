@@ -53,6 +53,7 @@ type directColumnarCol struct {
 	dictTooHigh   bool
 	dictCodes     []int64
 	dictViews     []exprjit.StringView16
+	allASCII      bool
 }
 
 func (c *directColumnarCol) reset(typ columnbatch.ColType) {
@@ -81,6 +82,7 @@ func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.dictTooHigh = false
 	c.dictCodes = c.dictCodes[:0]
 	c.dictViews = c.dictViews[:0]
+	c.allASCII = true
 }
 
 func (c *directColumnarCol) ensureBoolInts(rows int) bool {
@@ -576,6 +578,14 @@ func appendDirectColumnarBatchCol(dst *directColumnarCol, src *columnbatch.Colum
 				return false
 			}
 			*arena = append(*arena, raw...)
+			if dst.allASCII {
+				for _, b := range raw {
+					if b >= 0x80 {
+						dst.allASCII = false
+						break
+					}
+				}
+			}
 			dst.byteOff = append(dst.byteOff, uint32(off))
 			dst.byteLen = append(dst.byteLen, uint32(len(raw)))
 		}

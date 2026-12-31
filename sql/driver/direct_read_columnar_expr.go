@@ -27,6 +27,15 @@ const (
 	dBoundNegF64
 	dBoundBinI64
 	dBoundBinF64
+	dBoundNullI64
+	dBoundNullF64
+	dBoundSelectI64
+	dBoundSelectF64
+	dBoundCoalesceI64
+	dBoundCoalesceF64
+	dBoundNullIfI64
+	dBoundMinMaxI64
+	dBoundMinMaxF64
 )
 
 type durableBoundNode struct {
@@ -42,6 +51,7 @@ type durableBoundNode struct {
 type durableBoundInterval struct {
 	loI, hiI int64
 	loF, hiF float64
+	isNull   bool
 }
 
 type durableExprVal struct {
@@ -54,23 +64,25 @@ type durableExprVal struct {
 }
 
 type durableProjPlan struct {
-	outColIdx int
-	isFloat   bool
-	prog      *exprjit.CompiledProgram
-	cols      []int // exprCol -> index in cc.cols
-	floatCols []int // indices in cc.cols needing NaN/Inf check
-	params    []durableParamBind
-	bounds    []durableBoundNode
-	checkRoot int
-	out       directColumnarCol
+	outColIdx    int
+	isFloat      bool
+	hasNullSynth bool
+	prog         *exprjit.CompiledProgram
+	cols         []int // exprCol -> index in cc.cols
+	floatCols    []int // indices in cc.cols needing NaN/Inf check
+	params       []durableParamBind
+	bounds       []durableBoundNode
+	checkRoot    int
+	out          directColumnarCol
 }
 
 type durableMultiAggCol struct {
-	agg       sqlast.AggKind
-	isStar    bool
-	isFloat   bool
-	isDecimal bool
-	colPos    int // physical col index during build, remapped to cc.cols index after sort
+	agg             sqlast.AggKind
+	isStar          bool
+	isFilteredCount bool
+	isFloat         bool
+	isDecimal       bool
+	colPos          int // physical col index during build, remapped to cc.cols index after sort
 }
 
 type durableDecimalBind struct {
@@ -80,11 +92,44 @@ type durableDecimalBind struct {
 	litText string
 }
 
+const (
+	dStrExact uint8 = iota
+	dStrPrefix
+	dStrContains
+)
+
 type durableStrTargetBind struct {
-	argIdx       int // -1 for literal
-	slot         uint8
-	isLikePrefix bool
-	lit          []byte
+	argIdx      int // -1 for literal
+	slot        uint8
+	likeKind    uint8
+	isLikeParam bool
+	insensitive bool
+	lowerOnly   bool
+	ciColMask   uint8
+	lit         []byte
+}
+
+type durableProbeSet struct {
+	slot        uint8
+	argIdx      int // >= 0 for = ANY($1) / != ALL($1) slice param, -1 for literal set
+	colPos      int // physical col index for decimal, remapped to cc.cols index after sort
+	isDecimal   bool
+	decBuilt    bool
+	scaleCached int
+	decTexts    []string
+	keys        []int64
+	occ         []uint64
+	tmpKeys     []int64
+}
+
+type durableBitsetBind struct {
+	slot    uint8
+	colPos  int // physical col index during build, remapped to cc.cols index after sort
+	litSet  map[string]struct{}
+	built   bool
+	gen     uint64
+	numDict int
+	bits    []uint64
 }
 
 type durableMultiAggPlan struct {
@@ -95,6 +140,8 @@ type durableMultiAggPlan struct {
 	decs       []durableDecimalBind
 	strCols    []int // strViewCol -> index in cc.cols
 	strTgts    []durableStrTargetBind
+	probeSets  []durableProbeSet
+	bitsets    []durableBitsetBind
 	bounds     []durableBoundNode
 	aggBounds  []int // bound index per agg (-1 for COUNT(*))
 	aggSpecs   []durableMultiAggCol
@@ -102,21 +149,29 @@ type durableMultiAggPlan struct {
 }
 
 type durableWhereBuilder struct {
-	s          *stmt
-	cSchema    *query.ColumnarSchema
-	scanCols   []int
-	nodes      []exprjit.Node
-	exprPhys   []int
-	floatPhys  []int
-	params     []durableParamBind
-	decs       []durableDecimalBind
-	strPhys    []int
-	strTgts    []durableStrTargetBind
-	bounds     []durableBoundNode
-	nParam     uint8
-	usesFloat  bool
-	hasArith   bool
-	maxI64Prec bool // require |col| <= 2^53 if promoting i64 col for mixed compare
+	s            *stmt
+	cSchema      *query.ColumnarSchema
+	scanCols     []int
+	nodes        []exprjit.Node
+	exprPhys     []int
+	floatPhys    []int
+	params       []durableParamBind
+	decs         []durableDecimalBind
+	strPhys      []int
+	strTgts      []durableStrTargetBind
+	probeSets    []durableProbeSet
+	bitsets      []durableBitsetBind
+	bounds       []durableBoundNode
+	nParam       uint8
+	usesFloat    bool
+	hasArith     bool
+	hasNullSynth bool
+	allowInSets  bool
+	hasNullI64   bool
+	nullI64Val   durableExprVal
+	hasNullF64   bool
+	nullF64Val   durableExprVal
+	maxI64Prec   bool // require |col| <= 2^53 if promoting i64 col for mixed compare
 }
 
 func (b *durableWhereBuilder) bytesColPhys(path *sqlast.PathExpr) (int, bool) {
@@ -161,9 +216,9 @@ func (b *durableWhereBuilder) bindStrLit(lit []byte) (uint8, bool) {
 	return sl, true
 }
 
-func (b *durableWhereBuilder) bindStrParam(argIdx int, isLikePrefix bool) (uint8, bool) {
+func (b *durableWhereBuilder) bindStrParam(argIdx int, isLikeParam, insensitive, lowerOnly bool) (uint8, bool) {
 	for _, tb := range b.strTgts {
-		if tb.argIdx == argIdx && tb.isLikePrefix == isLikePrefix {
+		if tb.argIdx == argIdx && tb.isLikeParam == isLikeParam && tb.insensitive == insensitive && tb.lowerOnly == lowerOnly {
 			return tb.slot, true
 		}
 	}
@@ -171,8 +226,29 @@ func (b *durableWhereBuilder) bindStrParam(argIdx int, isLikePrefix bool) (uint8
 		return 0, false
 	}
 	sl := uint8(len(b.strTgts))
-	b.strTgts = append(b.strTgts, durableStrTargetBind{argIdx: argIdx, slot: sl, isLikePrefix: isLikePrefix})
+	b.strTgts = append(b.strTgts, durableStrTargetBind{
+		argIdx: argIdx, slot: sl,
+		isLikeParam: isLikeParam, insensitive: insensitive, lowerOnly: lowerOnly,
+	})
 	return sl, true
+}
+
+func bytesAllASCII(b []byte) bool {
+	for _, ch := range b {
+		if ch >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func hasASCIIUpper(b []byte) bool {
+	for _, ch := range b {
+		if ch >= 'A' && ch <= 'Z' {
+			return true
+		}
+	}
+	return false
 }
 
 func exprStrCompareOp(op sqlast.CmpOp) (exprjit.StrView16Op, bool) {
@@ -195,50 +271,118 @@ func exprStrCompareOp(op sqlast.CmpOp) (exprjit.StrView16Op, bool) {
 }
 
 func parsePurePrefixLikeBytes(pat []byte) (prefix []byte, isExact bool, ok bool) {
-	firstPct := -1
-	for i, ch := range pat {
-		if ch == '\\' || ch == '_' {
-			return nil, false, false
-		}
-		if ch == '%' {
-			if firstPct < 0 {
-				firstPct = i
-			}
-			continue
-		}
-		if firstPct >= 0 {
-			return nil, false, false
-		}
+	needle, kind, ok := parseLikePatternBytes(pat)
+	if !ok || kind == dStrContains {
+		return nil, false, false
 	}
-	if firstPct < 0 {
-		return pat, true, true
-	}
-	return pat[:firstPct], false, true
+	return needle, kind == dStrExact, true
 }
 
-func (b *durableWhereBuilder) bindStrOperand(op *sqlast.Operand, isLike bool) (tgtSlot uint8, isExact bool, ok bool) {
-	if op.Kind == sqlast.OperandString {
-		if isLike {
-			var pfx []byte
-			pfx, isExact, ok = parsePurePrefixLikeBytes([]byte(op.Text))
-			if !ok {
-				return 0, false, false
-			}
-			tgtSlot, ok = b.bindStrLit(pfx)
-			return tgtSlot, isExact, ok
+func parseLikePatternBytes(pat []byte) (needle []byte, kind uint8, ok bool) {
+	for _, ch := range pat {
+		if ch == '\\' || ch == '_' {
+			return nil, 0, false
 		}
-		tgtSlot, ok = b.bindStrLit([]byte(op.Text))
-		return tgtSlot, true, ok
+	}
+	lead := 0
+	for lead < len(pat) && pat[lead] == '%' {
+		lead++
+	}
+	if lead == len(pat) {
+		if lead == 0 {
+			return pat, dStrExact, true
+		}
+		return nil, dStrPrefix, true
+	}
+	trail := len(pat)
+	for trail > lead && pat[trail-1] == '%' {
+		trail--
+	}
+	mid := pat[lead:trail]
+	for _, ch := range mid {
+		if ch == '%' {
+			return nil, 0, false
+		}
+	}
+	if lead == 0 && trail == len(pat) {
+		return mid, dStrExact, true
+	}
+	if lead == 0 {
+		return mid, dStrPrefix, true
+	}
+	if trail < len(pat) {
+		return mid, dStrContains, true
+	}
+	return nil, 0, false
+}
+
+func strOpForLike(kind uint8, insensitive bool) exprjit.StrView16Op {
+	switch kind {
+	case dStrExact:
+		if insensitive {
+			return exprjit.StrOpIEq
+		}
+		return exprjit.StrOpEq
+	case dStrPrefix:
+		if insensitive {
+			return exprjit.StrOpIPrefix
+		}
+		return exprjit.StrOpPrefix
+	default:
+		if insensitive {
+			return exprjit.StrOpIContains
+		}
+		return exprjit.StrOpContains
+	}
+}
+
+func (b *durableWhereBuilder) bindStrOperand(op *sqlast.Operand, isLike, insensitive, lowerOnly bool) (tgtSlot uint8, likeKind uint8, ok bool) {
+	if op.Kind == sqlast.OperandString {
+		needle := []byte(op.Text)
+		likeKind = dStrExact
+		if isLike {
+			needle, likeKind, ok = parseLikePatternBytes(needle)
+			if !ok {
+				return 0, 0, false
+			}
+		}
+		if insensitive && !bytesAllASCII(needle) {
+			return 0, 0, false
+		}
+		if lowerOnly && hasASCIIUpper(needle) {
+			return 0, 0, false
+		}
+		tgtSlot, ok = b.bindStrLit(needle)
+		return tgtSlot, likeKind, ok
 	}
 	if op.Kind != sqlast.OperandParam {
-		return 0, false, false
+		return 0, 0, false
 	}
 	argIdx, ok := resolveDirectParamIdx(b.s, op.Ordinal)
 	if !ok {
-		return 0, false, false
+		return 0, 0, false
 	}
-	tgtSlot, ok = b.bindStrParam(argIdx, isLike)
-	return tgtSlot, false, ok
+	tgtSlot, ok = b.bindStrParam(argIdx, isLike, insensitive, lowerOnly)
+	return tgtSlot, dStrPrefix, ok
+}
+
+func (b *durableWhereBuilder) lowerStrEq(phys int, op *sqlast.Operand, insensitive, lowerOnly bool) (int32, bool) {
+	colSlot, ok := b.bindStrCol(phys)
+	if !ok {
+		return -1, false
+	}
+	tgtSlot, _, ok := b.bindStrOperand(op, false, insensitive, lowerOnly)
+	if !ok {
+		return -1, false
+	}
+	if insensitive {
+		b.strTgts[tgtSlot].ciColMask |= uint8(1) << colSlot
+	}
+	sop := exprjit.StrOpEq
+	if insensitive {
+		sop = exprjit.StrOpIEq
+	}
+	return b.push(exprjit.StrView16Cmp(colSlot, sop, int(tgtSlot)))
 }
 
 func (b *durableWhereBuilder) lowerStrCompare(ex *sqlast.Expr, phys int) (int32, bool) {
@@ -253,7 +397,7 @@ func (b *durableWhereBuilder) lowerStrCompare(ex *sqlast.Expr, phys int) (int32,
 	if !ok {
 		return -1, false
 	}
-	tgtSlot, _, ok := b.bindStrOperand(&ex.Value, false)
+	tgtSlot, _, ok := b.bindStrOperand(&ex.Value, false, false, false)
 	if !ok {
 		return -1, false
 	}
@@ -273,11 +417,33 @@ func (b *durableWhereBuilder) lowerStrIsNull(phys int, negated bool) (int32, boo
 	return b.push(exprjit.StrView16Cmp(colSlot, sop, 0))
 }
 
+func scalarLowerBytesCol(se *sqlast.ScalarExpr) (*sqlast.PathExpr, bool) {
+	if se == nil || se.Kind != sqlast.ScalarFunc || se.Value.Kind != sqlast.OperandString || se.Value.Text != "lower" {
+		return nil, false
+	}
+	if len(se.Whens) != 1 || se.Whens[0].Result == nil || se.Whens[0].Result.Kind != sqlast.ScalarPath {
+		return nil, false
+	}
+	return se.Whens[0].Result.Path, true
+}
+
 func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
-	if ex.Insensitive || ex.RightPath != nil {
+	if ex.RightPath != nil || ex.ScalarRight != nil {
 		return -1, false
 	}
-	phys, ok := b.bytesColPhys(ex.Path)
+	path := ex.Path
+	insensitive := ex.Insensitive
+	lowerOnly := false
+	if path == nil && ex.ScalarLeft != nil {
+		lp, okL := scalarLowerBytesCol(ex.ScalarLeft)
+		if !okL {
+			return -1, false
+		}
+		path = lp
+		lowerOnly = !insensitive
+		insensitive = true
+	}
+	phys, ok := b.bytesColPhys(path)
 	if !ok {
 		return -1, false
 	}
@@ -285,16 +451,32 @@ func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
 	if !ok {
 		return -1, false
 	}
-	tgtSlot, isExact, ok := b.bindStrOperand(&ex.Value, true)
+	tgtSlot, likeKind, ok := b.bindStrOperand(&ex.Value, true, insensitive, lowerOnly)
 	if !ok {
 		return -1, false
 	}
-	sop := exprjit.StrOpPrefix
-	if ex.Value.Kind == sqlast.OperandString && isExact {
-		sop = exprjit.StrOpEq
+	if insensitive {
+		b.strTgts[tgtSlot].ciColMask |= uint8(1) << colSlot
 	}
+	sop := strOpForLike(likeKind, insensitive)
 	idx, ok := b.push(exprjit.StrView16Cmp(colSlot, sop, int(tgtSlot)))
 	return b.negateIf(idx, ok, ex.Negated)
+}
+
+func (b *durableWhereBuilder) lowerLowerStrCompare(ex *sqlast.Expr) (int32, bool) {
+	if ex.Op != sqlast.OpEq && ex.Op != sqlast.OpNe {
+		return -1, false
+	}
+	lp, okL := scalarLowerBytesCol(ex.ScalarLeft)
+	if !okL || ex.ScalarRight == nil || ex.ScalarRight.Kind != sqlast.ScalarLiteral {
+		return -1, false
+	}
+	phys, ok := b.bytesColPhys(lp)
+	if !ok {
+		return -1, false
+	}
+	idx, ok := b.lowerStrEq(phys, &ex.ScalarRight.Value, true, true)
+	return b.negateIf(idx, ok, (ex.Op == sqlast.OpNe) != ex.Negated)
 }
 
 func coerceDurableStringArg(raw any, dst []byte) ([]byte, bool) {
@@ -340,6 +522,13 @@ func bindDurableStrViews(
 		}
 	}
 	for _, tb := range strTgts {
+		if tb.ciColMask != 0 {
+			for c := range len(strCols) {
+				if tb.ciColMask&(uint8(1)<<uint(c)) != 0 && !cc.cols[strCols[c]].allASCII {
+					return false
+				}
+			}
+		}
 		if tb.argIdx < 0 {
 			in.StrViewTargets[tb.slot] = tb.lit
 			continue
@@ -352,12 +541,18 @@ func bindDurableStrViews(
 		if !ok {
 			return false
 		}
-		if tb.isLikePrefix {
-			pfx, isExact, okP := parsePurePrefixLikeBytes(val)
-			if !okP || isExact {
+		if tb.isLikeParam {
+			pfx, kind, okP := parseLikePatternBytes(val)
+			if !okP || kind != dStrPrefix {
 				return false
 			}
 			val = pfx
+		}
+		if tb.insensitive && !bytesAllASCII(val) {
+			return false
+		}
+		if tb.lowerOnly && hasASCIIUpper(val) {
+			return false
 		}
 		in.StrViewTargets[tb.slot] = val
 	}
@@ -612,11 +807,727 @@ func (b *durableWhereBuilder) promoteToFloat(ev durableExprVal) (durableExprVal,
 	return durableExprVal{node: ni, bound: bi, isFloat: true}, ok
 }
 
+func (b *durableWhereBuilder) nullVal(isFloat bool) (durableExprVal, bool) {
+	if !b.hasNullI64 {
+		c0, ok := b.push(exprjit.ConstI64(0))
+		if !ok {
+			return durableExprVal{}, false
+		}
+		ni, ok := b.push(exprjit.Binary(exprjit.OpNullIf, c0, c0))
+		if !ok {
+			return durableExprVal{}, false
+		}
+		bi, ok := b.pushBound(durableBoundNode{kind: dBoundNullI64})
+		if !ok {
+			return durableExprVal{}, false
+		}
+		b.hasNullSynth = true
+		b.hasNullI64 = true
+		b.nullI64Val = durableExprVal{node: ni, bound: bi}
+	}
+	if !isFloat {
+		return b.nullI64Val, true
+	}
+	if !b.hasNullF64 {
+		ni, ok := b.push(exprjit.Unary(exprjit.OpI64ToF64, b.nullI64Val.node))
+		if !ok {
+			return durableExprVal{}, false
+		}
+		bi, ok := b.pushBound(durableBoundNode{kind: dBoundNullF64})
+		if !ok {
+			return durableExprVal{}, false
+		}
+		b.hasNullF64 = true
+		b.nullF64Val = durableExprVal{node: ni, bound: bi, isFloat: true}
+	}
+	return b.nullF64Val, true
+}
+
+func (b *durableWhereBuilder) lowerCaseMatchCond(selExpr *sqlast.ScalarExpr, selVal durableExprVal, selStrPhys int, hasSelVal bool, match *sqlast.ScalarExpr) (int32, bool) {
+	if match == nil {
+		return -1, false
+	}
+	if selStrPhys >= 0 {
+		if match.Kind == sqlast.ScalarNull {
+			return b.push(exprjit.ConstI64(0))
+		}
+		if match.Kind != sqlast.ScalarLiteral || match.Value.Kind != sqlast.OperandString && match.Value.Kind != sqlast.OperandParam {
+			return -1, false
+		}
+		return b.lowerStrEq(selStrPhys, &match.Value, false, false)
+	}
+	if !hasSelVal {
+		return -1, false
+	}
+	mv, ok := b.lowerScalar(match, selVal.isFloat)
+	if !ok {
+		return -1, false
+	}
+	lhs := selVal
+	if lhs.isFloat || mv.isFloat {
+		if !lhs.isFloat && !lhs.isConst {
+			b.maxI64Prec = true
+		}
+		if !mv.isFloat && !mv.isConst {
+			b.maxI64Prec = true
+		}
+		if lhs, ok = b.promoteToFloat(lhs); !ok {
+			return -1, false
+		}
+		if mv, ok = b.promoteToFloat(mv); !ok {
+			return -1, false
+		}
+		return b.push(exprjit.Binary(exprjit.OpF64Eq, lhs.node, mv.node))
+	}
+	_ = selExpr
+	return b.push(exprjit.Binary(exprjit.OpEq, lhs.node, mv.node))
+}
+
+func (b *durableWhereBuilder) lowerScalarCase(se *sqlast.ScalarExpr, hintFloat bool) (durableExprVal, bool) {
+	if len(se.Whens) == 0 {
+		return durableExprVal{}, false
+	}
+	wantFloat := hintFloat || scalarIsFloatHint(se.Else, b.cSchema)
+	for i := range se.Whens {
+		if scalarIsFloatHint(se.Whens[i].Result, b.cSchema) {
+			wantFloat = true
+			break
+		}
+	}
+	var selVal durableExprVal
+	selStrPhys := -1
+	hasSelVal := false
+	if se.Left != nil {
+		if se.Left.Kind == sqlast.ScalarPath {
+			if phys, isBytes := b.bytesColPhys(se.Left.Path); isBytes {
+				selStrPhys = phys
+			}
+		}
+		if selStrPhys < 0 {
+			selHint := scalarIsFloatHint(se.Left, b.cSchema)
+			for i := range se.Whens {
+				if scalarIsFloatHint(se.Whens[i].Match, b.cSchema) {
+					selHint = true
+					break
+				}
+			}
+			var ok bool
+			if selVal, ok = b.lowerScalar(se.Left, selHint); !ok {
+				return durableExprVal{}, false
+			}
+			hasSelVal = true
+		}
+	}
+	var acc durableExprVal
+	var ok bool
+	if se.Else != nil {
+		acc, ok = b.lowerScalar(se.Else, wantFloat)
+	} else {
+		acc, ok = b.nullVal(wantFloat)
+	}
+	if !ok {
+		return durableExprVal{}, false
+	}
+	b.hasArith = true
+	for i := len(se.Whens) - 1; i >= 0; i-- {
+		arm := &se.Whens[i]
+		var cond int32
+		if se.Left == nil {
+			cond, ok = b.lower(arm.Predicate)
+		} else {
+			cond, ok = b.lowerCaseMatchCond(se.Left, selVal, selStrPhys, hasSelVal, arm.Match)
+		}
+		if !ok {
+			return durableExprVal{}, false
+		}
+		res, okR := b.lowerScalar(arm.Result, wantFloat || acc.isFloat)
+		if !okR {
+			return durableExprVal{}, false
+		}
+		isF := res.isFloat || acc.isFloat
+		if isF {
+			if res, ok = b.promoteToFloat(res); !ok {
+				return durableExprVal{}, false
+			}
+			if acc, ok = b.promoteToFloat(acc); !ok {
+				return durableExprVal{}, false
+			}
+		}
+		op, bk := exprjit.OpSelect, dBoundSelectI64
+		if isF {
+			op, bk = exprjit.OpF64Select, dBoundSelectF64
+		}
+		ni, okN := b.push(exprjit.Ternary(op, cond, res.node, acc.node))
+		if !okN {
+			return durableExprVal{}, false
+		}
+		bi, okB := b.pushBound(durableBoundNode{kind: bk, a: res.bound, b: acc.bound})
+		if !okB {
+			return durableExprVal{}, false
+		}
+		acc = durableExprVal{node: ni, bound: bi, isFloat: isF}
+	}
+	return acc, true
+}
+
+func (b *durableWhereBuilder) lowerScalarConditional(se *sqlast.ScalarExpr, hintFloat bool) (durableExprVal, bool) {
+	wantFloat := hintFloat || scalarIsFloatHint(se.Left, b.cSchema) || scalarIsFloatHint(se.Right, b.cSchema)
+	lhs, ok1 := b.lowerScalar(se.Left, wantFloat)
+	rhs, ok2 := b.lowerScalar(se.Right, wantFloat)
+	if !ok1 || !ok2 {
+		return durableExprVal{}, false
+	}
+	b.hasArith = true
+	if se.Op == sqlast.ScalarNullIf {
+		if lhs.isFloat || rhs.isFloat {
+			return durableExprVal{}, false
+		}
+		b.hasNullSynth = true
+		ni, ok := b.push(exprjit.Binary(exprjit.OpNullIf, lhs.node, rhs.node))
+		if !ok {
+			return durableExprVal{}, false
+		}
+		bi, ok := b.pushBound(durableBoundNode{kind: dBoundNullIfI64, a: lhs.bound})
+		return durableExprVal{node: ni, bound: bi}, ok
+	}
+	isF := lhs.isFloat || rhs.isFloat
+	if isF {
+		var ok bool
+		if lhs, ok = b.promoteToFloat(lhs); !ok {
+			return durableExprVal{}, false
+		}
+		if rhs, ok = b.promoteToFloat(rhs); !ok {
+			return durableExprVal{}, false
+		}
+	}
+	if se.Op == sqlast.ScalarCoalesce {
+		op, bk := exprjit.OpCoalesce, dBoundCoalesceI64
+		if isF {
+			op, bk = exprjit.OpF64Coalesce, dBoundCoalesceF64
+		}
+		ni, ok := b.push(exprjit.Binary(op, lhs.node, rhs.node))
+		if !ok {
+			return durableExprVal{}, false
+		}
+		bi, ok := b.pushBound(durableBoundNode{kind: bk, a: lhs.bound, b: rhs.bound})
+		return durableExprVal{node: ni, bound: bi, isFloat: isF}, ok
+	}
+	// PostgreSQL LEAST/GREATEST ignore NULLs unless all inputs are NULL.
+	// Combine NullStrict Min2/Max2 with Coalesce(a, b) for exact parity.
+	mmOp, cOp, bk := exprjit.OpMin2, exprjit.OpCoalesce, dBoundMinMaxI64
+	if se.Op == sqlast.ScalarGreatest {
+		mmOp = exprjit.OpMax2
+	}
+	if isF {
+		mmOp, cOp, bk = exprjit.OpF64Min2, exprjit.OpF64Coalesce, dBoundMinMaxF64
+		if se.Op == sqlast.ScalarGreatest {
+			mmOp = exprjit.OpF64Max2
+		}
+	}
+	mm, ok := b.push(exprjit.Binary(mmOp, lhs.node, rhs.node))
+	if !ok {
+		return durableExprVal{}, false
+	}
+	fb, ok := b.push(exprjit.Binary(cOp, lhs.node, rhs.node))
+	if !ok {
+		return durableExprVal{}, false
+	}
+	ni, ok := b.push(exprjit.Binary(cOp, mm, fb))
+	if !ok {
+		return durableExprVal{}, false
+	}
+	bi, ok := b.pushBound(durableBoundNode{kind: bk, a: lhs.bound, b: rhs.bound})
+	return durableExprVal{node: ni, bound: bi, isFloat: isF}, ok
+}
+
+func (b *durableWhereBuilder) lowerDistinctPredicate(se *sqlast.ScalarExpr, negated bool) (int32, bool) {
+	wantFloat := scalarIsFloatHint(se.Left, b.cSchema) || scalarIsFloatHint(se.Right, b.cSchema)
+	lhs, ok1 := b.lowerScalar(se.Left, wantFloat)
+	rhs, ok2 := b.lowerScalar(se.Right, wantFloat)
+	if !ok1 || !ok2 {
+		return -1, false
+	}
+	invert := (se.Op == sqlast.ScalarNotDistinct) != negated
+	if !lhs.isFloat && !rhs.isFloat {
+		idx, ok := b.push(exprjit.Binary(exprjit.OpIsDistinctFrom, lhs.node, rhs.node))
+		return b.negateIf(idx, ok, invert)
+	}
+	var ok bool
+	if !lhs.isFloat && !lhs.isConst {
+		b.maxI64Prec = true
+	}
+	if !rhs.isFloat && !rhs.isConst {
+		b.maxI64Prec = true
+	}
+	if lhs, ok = b.promoteToFloat(lhs); !ok {
+		return -1, false
+	}
+	if rhs, ok = b.promoteToFloat(rhs); !ok {
+		return -1, false
+	}
+	aN, ok := b.push(exprjit.Unary(exprjit.OpF64IsNull, lhs.node))
+	if !ok {
+		return -1, false
+	}
+	bN, ok := b.push(exprjit.Unary(exprjit.OpF64IsNull, rhs.node))
+	if !ok {
+		return -1, false
+	}
+	anyN, ok := b.push(exprjit.Binary(exprjit.OpOr, aN, bN))
+	if !ok {
+		return -1, false
+	}
+	bothN, ok := b.push(exprjit.Binary(exprjit.OpAnd, aN, bN))
+	if !ok {
+		return -1, false
+	}
+	notBothN, ok := b.push(exprjit.Unary(exprjit.OpNot, bothN))
+	if !ok {
+		return -1, false
+	}
+	oneN, ok := b.push(exprjit.Binary(exprjit.OpAnd, anyN, notBothN))
+	if !ok {
+		return -1, false
+	}
+	notAnyN, ok := b.push(exprjit.Unary(exprjit.OpNot, anyN))
+	if !ok {
+		return -1, false
+	}
+	ne, ok := b.push(exprjit.Binary(exprjit.OpF64Ne, lhs.node, rhs.node))
+	if !ok {
+		return -1, false
+	}
+	neitherNe, ok := b.push(exprjit.Binary(exprjit.OpAnd, notAnyN, ne))
+	if !ok {
+		return -1, false
+	}
+	idx, ok := b.push(exprjit.Binary(exprjit.OpOr, oneN, neitherNe))
+	return b.negateIf(idx, ok, invert)
+}
+
+func (b *durableWhereBuilder) lowerScalarTruth(ex *sqlast.Expr) (int32, bool) {
+	se := ex.ScalarLeft
+	if se == nil {
+		return -1, false
+	}
+	if se.Kind == sqlast.ScalarBinary && (se.Op == sqlast.ScalarDistinct || se.Op == sqlast.ScalarNotDistinct) {
+		return b.lowerDistinctPredicate(se, ex.Negated)
+	}
+	if se.Kind == sqlast.ScalarPath {
+		node, typ, ok := b.colNode(se.Path)
+		if ok && typ == columnbatch.TypeBool {
+			return b.negateIf(node, true, ex.Negated)
+		}
+	}
+	return -1, false
+}
+
+func (b *durableWhereBuilder) lowerScalarIsNull(ex *sqlast.Expr) (int32, bool) {
+	ev, ok := b.lowerScalar(ex.ScalarLeft, false)
+	if !ok {
+		return -1, false
+	}
+	op := exprjit.OpIsNull
+	if ex.Negated {
+		op = exprjit.OpIsNotNull
+	}
+	if ev.isFloat {
+		op = exprjit.OpF64IsNull
+		if ex.Negated {
+			op = exprjit.OpF64IsNotNull
+		}
+	}
+	return b.push(exprjit.Unary(op, ev.node))
+}
+
+func fillHashProbeTable(keysDst *[]int64, occDst *[]uint64, vals []int64) {
+	capN := 16
+	for capN < len(vals)*2 {
+		capN <<= 1
+	}
+	if cap(*keysDst) < capN {
+		*keysDst = make([]int64, capN)
+	}
+	keys := (*keysDst)[:capN]
+	clear(keys)
+	occWords := columnbatch.NullWords(capN)
+	if cap(*occDst) < occWords {
+		*occDst = make([]uint64, occWords)
+	}
+	occ := (*occDst)[:occWords]
+	clear(occ)
+	mask := uint64(capN - 1)
+	for _, k := range vals {
+		slot := exprjit.HashMix64(uint64(k)) & mask
+		for {
+			w, bit := slot>>6, uint64(1)<<(slot&63)
+			if occ[w]&bit == 0 {
+				occ[w] |= bit
+				keys[slot] = k
+				break
+			}
+			if keys[slot] == k {
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+}
+
+func (b *durableWhereBuilder) lowerIntIn(lhs int32, list []sqlast.Operand, negated bool) (int32, bool) {
+	vals := make([]int64, 0, len(list))
+	var minV, maxV int64
+	for i := range list {
+		if list[i].Kind != sqlast.OperandNumber {
+			return -1, false
+		}
+		v, err := strconv.ParseInt(list[i].Text, 10, 64)
+		if err != nil {
+			return -1, false
+		}
+		if i == 0 || v < minV {
+			minV = v
+		}
+		if i == 0 || v > maxV {
+			maxV = v
+		}
+		vals = append(vals, v)
+	}
+	if uint64(maxV)-uint64(minV) < 64 {
+		var mask uint64
+		for _, v := range vals {
+			mask |= uint64(1) << (uint64(v) - uint64(minV))
+		}
+		idx, ok := b.push(exprjit.InBitset64(lhs, minV, mask))
+		return b.negateIf(idx, ok, negated)
+	}
+	if !b.allowInSets || len(b.probeSets) >= exprjit.MaxProbeTables {
+		return -1, false
+	}
+	var keys []int64
+	var occ []uint64
+	fillHashProbeTable(&keys, &occ, vals)
+	slot := uint8(len(b.probeSets))
+	b.probeSets = append(b.probeSets, durableProbeSet{
+		slot:   slot,
+		argIdx: -1,
+		colPos: -1,
+		keys:   keys,
+		occ:    occ,
+	})
+	idx, ok := b.push(exprjit.Node{Op: exprjit.OpHashProbeSlotExists, A: lhs, B: -1, C: -1, Imm: int64(slot)})
+	return b.negateIf(idx, ok, negated)
+}
+
+func (b *durableWhereBuilder) lowerDecIn(lhs int32, colPhys int, list []sqlast.Operand, negated bool) (int32, bool) {
+	if !b.allowInSets || len(b.probeSets) >= exprjit.MaxProbeTables {
+		return -1, false
+	}
+	texts := make([]string, len(list))
+	for i := range list {
+		if list[i].Kind != sqlast.OperandNumber {
+			return -1, false
+		}
+		texts[i] = list[i].Text
+	}
+	slot := uint8(len(b.probeSets))
+	b.probeSets = append(b.probeSets, durableProbeSet{
+		slot:      slot,
+		argIdx:    -1,
+		colPos:    colPhys,
+		isDecimal: true,
+		decTexts:  texts,
+	})
+	idx, ok := b.push(exprjit.Node{Op: exprjit.OpHashProbeSlotExists, A: lhs, B: -1, C: -1, Imm: int64(slot)})
+	return b.negateIf(idx, ok, negated)
+}
+
+func (b *durableWhereBuilder) lowerStrIn(path *sqlast.PathExpr, phys int, list []sqlast.Operand, negated bool) (int32, bool) {
+	for i := range list {
+		if list[i].Kind != sqlast.OperandString {
+			return -1, false
+		}
+	}
+	if len(list) <= exprjit.MaxStrViewCols && len(b.strTgts)+len(list) <= exprjit.MaxStrViewCols {
+		colSlot, ok := b.bindStrCol(phys)
+		if !ok {
+			return -1, false
+		}
+		acc := int32(-1)
+		for i := range list {
+			tgtSlot, okT := b.bindStrLit([]byte(list[i].Text))
+			if !okT {
+				return -1, false
+			}
+			cmp, okC := b.push(exprjit.StrView16Cmp(colSlot, exprjit.StrOpEq, int(tgtSlot)))
+			if !okC {
+				return -1, false
+			}
+			if acc < 0 {
+				acc = cmp
+			} else if acc, ok = b.push(exprjit.Binary(exprjit.OpOr, acc, cmp)); !ok {
+				return -1, false
+			}
+		}
+		return b.negateIf(acc, true, negated)
+	}
+	if !b.allowInSets || len(b.bitsets) >= exprjit.MaxBitsets {
+		return -1, false
+	}
+	lhs, _, typ, ok := b.groupColNode(path)
+	if !ok || typ != columnbatch.TypeBytes {
+		return -1, false
+	}
+	litSet := make(map[string]struct{}, len(list))
+	for i := range list {
+		litSet[list[i].Text] = struct{}{}
+	}
+	slot := uint8(len(b.bitsets))
+	b.bitsets = append(b.bitsets, durableBitsetBind{
+		slot:   slot,
+		colPos: phys,
+		litSet: litSet,
+	})
+	idx, ok := b.push(exprjit.BitsetSlot(slot, lhs))
+	return b.negateIf(idx, ok, negated)
+}
+
+func (b *durableWhereBuilder) lowerIn(ex *sqlast.Expr) (int32, bool) {
+	if ex.Subquery != nil || ex.RightPath != nil || len(ex.List) == 0 {
+		return -1, false
+	}
+	for i := range ex.List {
+		if ex.List[i].Kind == sqlast.OperandNull {
+			return -1, false
+		}
+	}
+	if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
+		return b.lowerStrIn(ex.Path, phys, ex.List, ex.Negated)
+	}
+	lhs, _, colPhys, typ, ok := b.colNodeWithPhys(ex.Path)
+	if !ok {
+		return -1, false
+	}
+	switch typ {
+	case columnbatch.TypeInt64:
+		return b.lowerIntIn(lhs, ex.List, ex.Negated)
+	case columnbatch.TypeDecimal:
+		return b.lowerDecIn(lhs, colPhys, ex.List, ex.Negated)
+	default:
+		return -1, false
+	}
+}
+
+func (b *durableWhereBuilder) lowerArrayQuantParam(ex *sqlast.Expr) (int32, bool) {
+	if !b.allowInSets || len(b.probeSets) >= exprjit.MaxProbeTables {
+		return -1, false
+	}
+	if ex.ScalarLeft != nil || ex.Path == nil || ex.ScalarRight == nil ||
+		ex.ScalarRight.Kind != sqlast.ScalarLiteral || ex.ScalarRight.Value.Kind != sqlast.OperandParam {
+		return -1, false
+	}
+	negated := false
+	switch {
+	case ex.Op == sqlast.OpEq && !ex.Insensitive:
+	case ex.Op == sqlast.OpNe && ex.Insensitive:
+		negated = true
+	default:
+		return -1, false
+	}
+	argIdx, ok := resolveDirectParamIdx(b.s, ex.ScalarRight.Value.Ordinal)
+	if !ok {
+		return -1, false
+	}
+	lhs, typ, ok := b.colNode(ex.Path)
+	if !ok || typ != columnbatch.TypeInt64 {
+		return -1, false
+	}
+	slot := uint8(len(b.probeSets))
+	b.probeSets = append(b.probeSets, durableProbeSet{
+		slot:   slot,
+		argIdx: argIdx,
+		colPos: -1,
+	})
+	idx, ok := b.push(exprjit.Node{Op: exprjit.OpHashProbeSlotExists, A: lhs, B: -1, C: -1, Imm: int64(slot)})
+	return b.negateIf(idx, ok, negated)
+}
+
+func parseIntArrayString(s string, dst *[]int64) bool {
+	if len(s) < 2 {
+		return false
+	}
+	openB, closeB := s[0], s[len(s)-1]
+	if !((openB == '[' && closeB == ']') || (openB == '{' && closeB == '}')) {
+		return false
+	}
+	body := s[1 : len(s)-1]
+	out := (*dst)[:0]
+	for len(body) > 0 {
+		for len(body) > 0 && (body[0] == ' ' || body[0] == '\t') {
+			body = body[1:]
+		}
+		if len(body) == 0 {
+			return false
+		}
+		comma := len(body)
+		for i := range len(body) {
+			if body[i] == ',' {
+				comma = i
+				break
+			}
+		}
+		tok := body[:comma]
+		for len(tok) > 0 && (tok[len(tok)-1] == ' ' || tok[len(tok)-1] == '\t') {
+			tok = tok[:len(tok)-1]
+		}
+		v, err := strconv.ParseInt(tok, 10, 64)
+		if err != nil {
+			return false
+		}
+		out = append(out, v)
+		if comma == len(body) {
+			break
+		}
+		body = body[comma+1:]
+	}
+	if len(out) == 0 {
+		return false
+	}
+	*dst = out
+	return true
+}
+
+func coerceDurableIntSliceArg(raw any, dst *[]int64) bool {
+	switch xs := raw.(type) {
+	case string:
+		return parseIntArrayString(xs, dst)
+	case []int64:
+		if len(xs) == 0 {
+			return false
+		}
+		if cap(*dst) < len(xs) {
+			*dst = make([]int64, len(xs))
+		}
+		*dst = (*dst)[:len(xs)]
+		copy(*dst, xs)
+		return true
+	case []int:
+		if len(xs) == 0 {
+			return false
+		}
+		if cap(*dst) < len(xs) {
+			*dst = make([]int64, len(xs))
+		}
+		out := (*dst)[:len(xs)]
+		for i, v := range xs {
+			out[i] = int64(v)
+		}
+		*dst = out
+		return true
+	case []int32:
+		if len(xs) == 0 {
+			return false
+		}
+		if cap(*dst) < len(xs) {
+			*dst = make([]int64, len(xs))
+		}
+		out := (*dst)[:len(xs)]
+		for i, v := range xs {
+			out[i] = int64(v)
+		}
+		*dst = out
+		return true
+	default:
+		return false
+	}
+}
+
+func bindDurableInSets(probeSets []durableProbeSet, bitsets []durableBitsetBind, cc *directColumnarCache, args []any, in *exprjit.EvalInput) bool {
+	for i := range probeSets {
+		ps := &probeSets[i]
+		if ps.argIdx >= 0 {
+			if ps.argIdx >= len(args) || !coerceDurableIntSliceArg(args[ps.argIdx], &ps.tmpKeys) {
+				return false
+			}
+			fillHashProbeTable(&ps.keys, &ps.occ, ps.tmpKeys)
+		} else if ps.isDecimal {
+			scale := int(cc.cols[ps.colPos].scale)
+			if !ps.decBuilt || ps.scaleCached != scale {
+				if cap(ps.tmpKeys) < len(ps.decTexts) {
+					ps.tmpKeys = make([]int64, len(ps.decTexts))
+				}
+				tmp := ps.tmpKeys[:len(ps.decTexts)]
+				for j, txt := range ps.decTexts {
+					v, ok := scaleDecimalLiteralToInt64Exact(txt, scale)
+					if !ok {
+						return false
+					}
+					tmp[j] = v
+				}
+				ps.tmpKeys = tmp
+				fillHashProbeTable(&ps.keys, &ps.occ, tmp)
+				ps.decBuilt = true
+				ps.scaleCached = scale
+			}
+		}
+		in.ProbeSlotKeys[ps.slot] = ps.keys
+		in.ProbeSlotOccupied[ps.slot] = ps.occ
+	}
+	for i := range bitsets {
+		bs := &bitsets[i]
+		col := &cc.cols[bs.colPos]
+		_, dictViews, ok := col.ensureGroupDict(cc.arena, cc.rows)
+		if !ok {
+			return false
+		}
+		if !bs.built || bs.gen != cc.gen {
+			words := max(1, columnbatch.NullWords(len(dictViews)))
+			if cap(bs.bits) < words {
+				bs.bits = make([]uint64, words)
+			}
+			bs.bits = bs.bits[:words]
+			clear(bs.bits)
+			viewArena := col.strArena.Bytes()
+			var buf [exprjit.StringView16MaxInline]byte
+			for code, sv := range dictViews {
+				raw := strView16Bytes(sv, viewArena, &buf)
+				if _, hit := bs.litSet[string(raw)]; hit {
+					bs.bits[code>>6] |= uint64(1) << uint(code&63)
+				}
+			}
+			bs.built = true
+			bs.gen = cc.gen
+			bs.numDict = len(dictViews)
+		}
+		in.Bitsets[bs.slot] = bs.bits
+		in.BitsetSlotsBits[bs.slot] = uint64(bs.numDict)
+	}
+	return true
+}
+
+func remapProbeSets(ps []durableProbeSet, scanCols []int) []durableProbeSet {
+	for i := range ps {
+		if ps[i].isDecimal {
+			ps[i].colPos = slices.Index(scanCols, ps[i].colPos)
+		}
+	}
+	return ps
+}
+
+func remapBitsets(bs []durableBitsetBind, scanCols []int) []durableBitsetBind {
+	for i := range bs {
+		bs[i].colPos = slices.Index(scanCols, bs[i].colPos)
+	}
+	return bs
+}
+
 func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool) (durableExprVal, bool) {
 	if se == nil || se.TypedConstant {
 		return durableExprVal{}, false
 	}
 	switch se.Kind {
+	case sqlast.ScalarNull:
+		return b.nullVal(hintFloat)
 	case sqlast.ScalarPath:
 		ni, bi, typ, ok := b.colNodeWithBound(se.Path)
 		if !ok || (typ != columnbatch.TypeInt64 && typ != columnbatch.TypeFloat64) {
@@ -683,6 +1594,8 @@ func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool)
 		return durableExprVal{node: ni, bound: bi}, ok
 	case sqlast.ScalarBinary:
 		return b.lowerScalarBinary(se, hintFloat)
+	case sqlast.ScalarCase:
+		return b.lowerScalarCase(se, hintFloat)
 	default:
 		return durableExprVal{}, false
 	}
@@ -708,6 +1621,15 @@ func scalarIsFloatHint(se *sqlast.ScalarExpr, cSchema *query.ColumnarSchema) boo
 		return scalarIsFloatHint(se.Left, cSchema)
 	case sqlast.ScalarBinary:
 		return scalarIsFloatHint(se.Left, cSchema) || scalarIsFloatHint(se.Right, cSchema)
+	case sqlast.ScalarCase:
+		if scalarIsFloatHint(se.Else, cSchema) {
+			return true
+		}
+		for i := range se.Whens {
+			if scalarIsFloatHint(se.Whens[i].Result, cSchema) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -766,6 +1688,8 @@ func aggOpForKind(agg sqlast.AggKind, isFloat bool) (exprjit.AggOp, bool) {
 
 func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat bool) (durableExprVal, bool) {
 	switch se.Op {
+	case sqlast.ScalarCoalesce, sqlast.ScalarLeast, sqlast.ScalarGreatest, sqlast.ScalarNullIf:
+		return b.lowerScalarConditional(se, hintFloat)
 	case sqlast.ScalarAdd, sqlast.ScalarSubtract, sqlast.ScalarMultiply, sqlast.ScalarDivide:
 	default:
 		return durableExprVal{}, false
@@ -828,6 +1752,12 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 
 func (b *durableWhereBuilder) lowerScalarCompare(ex *sqlast.Expr) (int32, bool) {
 	if ex.ScalarLeft == nil || ex.ScalarRight == nil {
+		return -1, false
+	}
+	if idx, ok := b.lowerLowerStrCompare(ex); ok {
+		return idx, true
+	}
+	if ex.ScalarLeft.Kind == sqlast.ScalarFunc {
 		return -1, false
 	}
 	op, okOp := exprCompareOp(ex.Op)
@@ -1006,11 +1936,49 @@ func bindDurableDecimals(decs []durableDecimalBind, cc *directColumnarCache, arg
 	return true
 }
 
+func evalBoundUnionI64(a, b, iv *durableBoundInterval) {
+	switch {
+	case a.isNull && b.isNull:
+		iv.loI, iv.hiI, iv.isNull = 0, 0, true
+	case a.isNull:
+		iv.loI, iv.hiI, iv.isNull = b.loI, b.hiI, false
+	case b.isNull:
+		iv.loI, iv.hiI, iv.isNull = a.loI, a.hiI, false
+	default:
+		iv.loI, iv.hiI, iv.isNull = min(a.loI, b.loI), max(a.hiI, b.hiI), false
+	}
+}
+
+func evalBoundUnionF64(a, b, iv *durableBoundInterval) {
+	switch {
+	case a.isNull && b.isNull:
+		iv.loF, iv.hiF, iv.isNull = 0, 0, true
+	case a.isNull:
+		iv.loF, iv.hiF, iv.isNull = b.loF, b.hiF, false
+	case b.isNull:
+		iv.loF, iv.hiF, iv.isNull = a.loF, a.hiF, false
+	default:
+		iv.loF, iv.hiF, iv.isNull = min(a.loF, b.loF), max(a.hiF, b.hiF), false
+	}
+}
+
 func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *exprjit.EvalInput, ivs []durableBoundInterval) bool {
 	for i := range bounds {
 		bn := &bounds[i]
 		iv := &ivs[i]
+		iv.isNull = false
 		switch bn.kind {
+		case dBoundNullI64:
+			iv.loI, iv.hiI, iv.isNull = 0, 0, true
+		case dBoundNullF64:
+			iv.loF, iv.hiF, iv.isNull = 0, 0, true
+		case dBoundSelectI64, dBoundCoalesceI64, dBoundMinMaxI64:
+			evalBoundUnionI64(&ivs[bn.a], &ivs[bn.b], iv)
+		case dBoundSelectF64, dBoundCoalesceF64, dBoundMinMaxF64:
+			evalBoundUnionF64(&ivs[bn.a], &ivs[bn.b], iv)
+		case dBoundNullIfI64:
+			a := &ivs[bn.a]
+			iv.loI, iv.hiI, iv.isNull = a.loI, a.hiI, a.isNull
 		case dBoundColI64:
 			col := &cc.cols[bn.colPos]
 			if col.hasMinMax {
@@ -1043,18 +2011,30 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 			iv.loF, iv.hiF = f, f
 		case dBoundI64ToF64:
 			a := &ivs[bn.a]
-			iv.loF, iv.hiF = float64(a.loI), float64(a.hiI)
+			iv.loF, iv.hiF, iv.isNull = float64(a.loI), float64(a.hiI), a.isNull
 		case dBoundNegI64:
 			a := &ivs[bn.a]
+			if a.isNull {
+				iv.loI, iv.hiI, iv.isNull = 0, 0, true
+				continue
+			}
 			if a.loI == math.MinInt64 {
 				return false
 			}
 			iv.loI, iv.hiI = -a.hiI, -a.loI
 		case dBoundNegF64:
 			a := &ivs[bn.a]
+			if a.isNull {
+				iv.loF, iv.hiF, iv.isNull = 0, 0, true
+				continue
+			}
 			iv.loF, iv.hiF = -a.hiF, -a.loF
 		case dBoundBinI64:
 			a, b := &ivs[bn.a], &ivs[bn.b]
+			if a.isNull || b.isNull {
+				iv.loI, iv.hiI, iv.isNull = 0, 0, true
+				continue
+			}
 			switch bn.op {
 			case sqlast.ScalarAdd:
 				lo, ok1 := addI64Exact(a.loI, b.loI)
@@ -1088,6 +2068,10 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 			}
 		case dBoundBinF64:
 			a, b := &ivs[bn.a], &ivs[bn.b]
+			if a.isNull || b.isNull {
+				iv.loF, iv.hiF, iv.isNull = 0, 0, true
+				continue
+			}
 			var c0, c1, c2, c3 float64
 			switch bn.op {
 			case sqlast.ScalarAdd:
@@ -1294,7 +2278,7 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 		}
 		wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
 		ev, ok := wb.lowerScalar(c.Scalar, false)
-		if !ok {
+		if !ok || len(wb.strPhys) > 0 || len(wb.decs) > 0 || len(wb.probeSets) > 0 || len(wb.bitsets) > 0 {
 			return nil, false
 		}
 		sink := exprjit.SinkProjectI64
@@ -1315,19 +2299,138 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 			outTyp = columnbatch.TypeFloat64
 		}
 		projs = append(projs, durableProjPlan{
-			outColIdx: colIdx,
-			isFloat:   ev.isFloat,
-			prog:      cp,
-			cols:      wb.exprPhys,  // remapped after final sort
-			floatCols: wb.floatPhys, // remapped after final sort
-			params:    wb.params,
-			bounds:    wb.bounds, // remapped after final sort
-			checkRoot: ev.bound,
-			out:       directColumnarCol{typ: outTyp},
+			outColIdx:    colIdx,
+			isFloat:      ev.isFloat,
+			hasNullSynth: wb.hasNullSynth,
+			prog:         cp,
+			cols:         wb.exprPhys,  // remapped after final sort
+			floatCols:    wb.floatPhys, // remapped after final sort
+			params:       wb.params,
+			bounds:       wb.bounds, // remapped after final sort
+			checkRoot:    ev.bound,
+			out:          directColumnarCol{typ: outTyp},
 		})
 	}
 	sc.projs = projs
 	return scanCols, true
+}
+
+func multiAggColSpec(c *sqlast.ResultColumn) (agg sqlast.AggKind, path *sqlast.PathExpr, scalar *sqlast.ScalarExpr, filter *sqlast.Expr, ok bool) {
+	if c.Scalar != nil {
+		if c.Scalar.Kind != sqlast.ScalarAggregate || c.Scalar.TypedConstant || len(c.Scalar.Whens) != 0 {
+			return sqlast.AggNone, nil, nil, nil, false
+		}
+		if c.Scalar.Right != nil {
+			if c.Scalar.Right.Kind != sqlast.ScalarPredicate {
+				return sqlast.AggNone, nil, nil, nil, false
+			}
+			filter = c.Scalar.Right.Predicate()
+			if filter == nil {
+				return sqlast.AggNone, nil, nil, nil, false
+			}
+		}
+		return c.Scalar.Agg, c.Scalar.Path, c.Scalar.Left, filter, true
+	}
+	return c.Agg, c.Path, nil, c.AggFilter, c.Agg != sqlast.AggNone
+}
+
+func isDirectAggSelect(sel *sqlast.SelectStmt) bool {
+	for i := range sel.Columns {
+		if _, _, _, _, ok := multiAggColSpec(&sel.Columns[i]); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func lowerMultiAggItem(wb *durableWhereBuilder, c *sqlast.ResultColumn) (exprjit.AggSpec, durableMultiAggCol, int, bool) {
+	if c.AggDistinct || c.Window != nil {
+		return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+	}
+	agg, path, scalar, filter, isAgg := multiAggColSpec(c)
+	if !isAgg {
+		return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+	}
+	var filtCond int32 = -1
+	if filter != nil {
+		var okF bool
+		filtCond, okF = wb.lower(filter)
+		if !okF {
+			return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+		}
+	}
+	if agg == sqlast.AggCount && path == nil && scalar == nil {
+		if filter == nil {
+			return exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}, durableMultiAggCol{agg: agg, isStar: true}, -1, true
+		}
+		one, ok1 := wb.push(exprjit.ConstI64(1))
+		zero, ok2 := wb.push(exprjit.ConstI64(0))
+		if !ok1 || !ok2 {
+			return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+		}
+		b1, okB1 := wb.pushBound(durableBoundNode{kind: dBoundConstI64, constI: 1})
+		b0, okB0 := wb.pushBound(durableBoundNode{kind: dBoundConstI64, constI: 0})
+		selNode, okS := wb.push(exprjit.Ternary(exprjit.OpSelect, filtCond, one, zero))
+		selBound, okSB := wb.pushBound(durableBoundNode{kind: dBoundSelectI64, a: b1, b: b0})
+		if !okB1 || !okB0 || !okS || !okSB {
+			return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+		}
+		return exprjit.AggSpec{Op: exprjit.AggSumI64, ValueNode: selNode},
+			durableMultiAggCol{agg: agg, isStar: true, isFilteredCount: true}, selBound, true
+	}
+	var ev durableExprVal
+	var ok bool
+	var isDecimal bool
+	var colPhys int
+	if scalar != nil {
+		ev, ok = wb.lowerScalar(scalar, false)
+	} else {
+		var typ columnbatch.ColType
+		ev.node, ev.bound, colPhys, typ, ok = wb.colNodeWithPhys(path)
+		if ok {
+			switch typ {
+			case columnbatch.TypeFloat64:
+				ev.isFloat = true
+			case columnbatch.TypeDecimal:
+				if agg == sqlast.AggAvg {
+					return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+				}
+				isDecimal = true
+			case columnbatch.TypeInt64:
+			case columnbatch.TypeBool:
+				if agg != sqlast.AggCount {
+					return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+				}
+			default:
+				return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+			}
+		}
+	}
+	if !ok {
+		return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+	}
+	if filter != nil {
+		nv, okN := wb.nullVal(ev.isFloat)
+		if !okN {
+			return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+		}
+		op, bk := exprjit.OpSelect, dBoundSelectI64
+		if ev.isFloat {
+			op, bk = exprjit.OpF64Select, dBoundSelectF64
+		}
+		sn, okS := wb.push(exprjit.Ternary(op, filtCond, ev.node, nv.node))
+		sb, okSB := wb.pushBound(durableBoundNode{kind: bk, a: ev.bound, b: nv.bound})
+		if !okS || !okSB {
+			return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+		}
+		ev.node, ev.bound = sn, sb
+	}
+	op, okOp := aggOpForKind(agg, ev.isFloat)
+	if !okOp {
+		return exprjit.AggSpec{}, durableMultiAggCol{}, -1, false
+	}
+	return exprjit.AggSpec{Op: op, ValueNode: ev.node},
+		durableMultiAggCol{agg: agg, isFloat: ev.isFloat, isDecimal: isDecimal, colPos: colPhys}, ev.bound, true
 }
 
 func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt, headers []string) ([]int, bool) {
@@ -1335,7 +2438,7 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 	if width == 0 || width > exprjit.MaxAggs || width != len(headers) {
 		return nil, false
 	}
-	wb := durableWhereBuilder{s: s, cSchema: cSchema}
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, allowInSets: true}
 	filtNode := -1
 	if sel.Where != nil {
 		fn, ok := wb.lower(sel.Where)
@@ -1348,58 +2451,11 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 	aggSpecs := make([]durableMultiAggCol, width)
 	aggBounds := make([]int, width)
 	for i := range width {
-		c := &sel.Columns[i]
-		if c.AggDistinct || c.AggFilter != nil || c.Window != nil {
-			return nil, false
-		}
-		agg, path, scalar, isAgg := colAggSpec(c)
-		if !isAgg {
-			return nil, false
-		}
-		if agg == sqlast.AggCount && path == nil && scalar == nil {
-			jitAggs[i] = exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1}
-			aggSpecs[i] = durableMultiAggCol{agg: agg, isStar: true}
-			aggBounds[i] = -1
-			continue
-		}
-		var ev durableExprVal
 		var ok bool
-		var isDecimal bool
-		var colPhys int
-		if scalar != nil {
-			ev, ok = wb.lowerScalar(scalar, false)
-		} else {
-			var typ columnbatch.ColType
-			ev.node, ev.bound, colPhys, typ, ok = wb.colNodeWithPhys(path)
-			if ok {
-				switch typ {
-				case columnbatch.TypeFloat64:
-					ev.isFloat = true
-				case columnbatch.TypeDecimal:
-					if agg == sqlast.AggAvg {
-						return nil, false
-					}
-					isDecimal = true
-				case columnbatch.TypeInt64:
-				case columnbatch.TypeBool:
-					if agg != sqlast.AggCount {
-						return nil, false
-					}
-				default:
-					return nil, false
-				}
-			}
-		}
+		jitAggs[i], aggSpecs[i], aggBounds[i], ok = lowerMultiAggItem(&wb, &sel.Columns[i])
 		if !ok {
 			return nil, false
 		}
-		aggSpecs[i] = durableMultiAggCol{agg: agg, isFloat: ev.isFloat, isDecimal: isDecimal, colPos: colPhys}
-		aggBounds[i] = ev.bound
-		op, okOp := aggOpForKind(agg, ev.isFloat)
-		if !okOp {
-			return nil, false
-		}
-		jitAggs[i] = exprjit.AggSpec{Op: op, ValueNode: ev.node}
 	}
 	// SinkMultiAgg requires at least one column in NumCols for valid IR.
 	if len(wb.exprPhys) == 0 {
@@ -1442,6 +2498,8 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		decs:       remapDecBinds(wb.decs, scanCols),
 		strCols:    remapIndices(wb.strPhys, scanCols),
 		strTgts:    wb.strTgts,
+		probeSets:  remapProbeSets(wb.probeSets, scanCols),
+		bitsets:    remapBitsets(wb.bitsets, scanCols),
 		bounds:     remapBounds(wb.bounds, scanCols),
 		aggBounds:  aggBounds,
 		aggSpecs:   aggSpecs,
@@ -1498,7 +2556,8 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 			out.ints = out.ints[:nRows]
 			in.OutI64 = out.ints
 		}
-		if anyNulls {
+		needNulls := anyNulls || pp.hasNullSynth
+		if needNulls {
 			if cap(out.nulls) < nWords {
 				out.nulls = make([]uint64, nWords)
 			}
@@ -1511,7 +2570,7 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 		if err != nil {
 			return false
 		}
-		out.hasNulls = anyNulls && res.Count < uint64(nRows)
+		out.hasNulls = needNulls && res.Count < uint64(nRows)
 	}
 	return true
 }
@@ -1533,12 +2592,12 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 			cc, mp.cols, mp.floatCols, true, false,
 			mp.params, mp.decs, mp.strCols, mp.strTgts, mp.bounds,
 			&sc.boundBuf, &sc.strTargetBuf, args, in,
-		)
+		) && bindDurableInSets(mp.probeSets, mp.bitsets, cc, args, in)
 		if ok {
 			for ai, sp := range mp.aggSpecs {
-				if (sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat {
+				if ((sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat) || sp.isFilteredCount {
 					iv := &sc.boundBuf[mp.aggBounds[ai]]
-					if !sumFitsInt64(iv.loI, iv.hiI, cc.rows) {
+					if !iv.isNull && !sumFitsInt64(iv.loI, iv.hiI, cc.rows) {
 						ok = false
 						break
 					}
@@ -1571,7 +2630,11 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 			scale = cc.cols[sp.colPos].scale
 		}
 		var ok bool
-		out, ok = appendPGDirectMultiAggCell(out, sp.agg, sp.isFloat, sp.isDecimal, scale, &res.AggResults[i], colOIDs[i], pgDirectFormatFor(formats, i))
+		if sp.isFilteredCount {
+			out, ok = appendPGDirectInt64(out, res.AggResults[i].SumI64, colOIDs[i], pgDirectFormatFor(formats, i))
+		} else {
+			out, ok = appendPGDirectMultiAggCell(out, sp.agg, sp.isFloat, sp.isDecimal, scale, &res.AggResults[i], colOIDs[i], pgDirectFormatFor(formats, i))
+		}
 		if !ok {
 			return dst[:baseLen], 0, false
 		}
