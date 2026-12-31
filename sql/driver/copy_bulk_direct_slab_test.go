@@ -436,3 +436,47 @@ func TestCopySmashFastInt64OrderedKeyAndFloatParity(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyBulkDirectSlabBatchLargerThanChunkRows(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "slab_large_batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	mustExecSQL(t, sess, `CREATE TABLE large_slab (id BIGINT PRIMARY KEY, v BIGINT)`)
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw, ok, err := sess.BeginCopyBulk(ctx, "large_slab", []string{"id", "v"})
+	if err != nil || !ok || bw.slab == nil {
+		t.Fatalf("BeginCopyBulk: ok=%v err=%v", ok, err)
+	}
+	const n1 = copySlabChunkRows + 500
+	ids := make([]int64, n1)
+	vals := make([]int64, n1)
+	for i := range n1 {
+		ids[i] = int64(i + 1)
+		vals[i] = int64((i + 1) * 2)
+	}
+	noNulls := make([]uint64, (n1+63)/64)
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		{Kind: CopyColumnInt64, Ints: ids, Nulls: noNulls},
+		{Kind: CopyColumnInt64, Ints: vals, Nulls: noNulls},
+	}, n1); err != nil {
+		t.Fatalf("WriteBatch n1: %v", err)
+	}
+	bw.Close()
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := queryCountSQL(t, ctx, sess, `SELECT COUNT(*) FROM large_slab`); got != n1 {
+		t.Fatalf("COUNT(*) = %d, want %d", got, n1)
+	}
+}
