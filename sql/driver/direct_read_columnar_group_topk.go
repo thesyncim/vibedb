@@ -72,6 +72,10 @@ type durableTopKPlan struct {
 	maxTruncUnit    int64
 	strCols         []int
 	strTgts         []durableStrTargetBind
+	probeSets       []durableProbeSet
+	bitsets         []durableBitsetBind
+	arrays          []durableArrayBind
+	strProbes       []durableStrProbeSet
 	bounds          []durableBoundNode
 	maxPrec         bool
 	usesFloat       bool
@@ -134,6 +138,8 @@ type durableGroupByPlan struct {
 	strTgts       []durableStrTargetBind
 	probeSets     []durableProbeSet
 	bitsets       []durableBitsetBind
+	arrays        []durableArrayBind
+	strProbes     []durableStrProbeSet
 	bounds        []durableBoundNode
 	maxPrec       bool
 	usesFloat     bool
@@ -559,7 +565,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 			desc: ti.Desc, nullsFirst: durableNullsFirst(ti.Desc, ti.Nulls),
 		})
 	}
-	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, scanCols: scanCols}
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, scanCols: scanCols, ext: durableWhereExtForSelect(s, cSchema, sel)}
 	filtNode := -1
 	whereUsesFloat := false
 	nWhereFloats := 0
@@ -568,7 +574,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	useDynamicFilter := true
 	if sel.Where != nil {
 		root, okW := wb.lowerWithJSONB(sel.Where)
-		if !okW || len(wb.nowBinds) > 0 {
+		if !okW || !wb.extValid() || len(wb.nowBinds) > 0 {
 			return false
 		}
 		filtNode = int(root)
@@ -603,6 +609,10 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 			sc.whereUUIDBinds = wb.uuidBinds
 			sc.whereMaxTruncUnit = wb.maxTruncUnit
 			sc.whereStrTgts = wb.strTgts
+			sc.whereProbeSets = wb.probeSets
+			sc.whereBitsets = wb.bitsets
+			sc.whereArrays = wb.extArrays()
+			sc.whereStrProbes = wb.extStrProbes()
 			sc.whereMaxPrec = wb.maxI64Prec
 			if !slices.Contains(wb.scanCols, ordSpec.ordPhys) {
 				wb.scanCols = append(wb.scanCols, ordSpec.ordPhys)
@@ -663,11 +673,21 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	}
 	slices.Sort(scanCols)
 	if sc.whereProg != nil {
-		sc.whereCols = remapIndices(whereExprPhys, scanCols)
+		if len(sc.whereArrays) > 0 {
+			sc.whereCols = remapWhereArrayCols(whereExprPhys, scanCols)
+		} else {
+			sc.whereCols = remapIndices(whereExprPhys, scanCols)
+		}
 		sc.whereFloatCols = remapIndices(whereFloatPhys[:nWhereFloats], scanCols)
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
 		if len(sc.whereDecs) > 0 {
 			sc.whereDecs = remapDecBinds(sc.whereDecs, scanCols)
+		}
+		if len(sc.whereProbeSets) > 0 {
+			sc.whereProbeSets = remapProbeSets(sc.whereProbeSets, scanCols)
+		}
+		if len(sc.whereBitsets) > 0 {
+			sc.whereBitsets = remapBitsets(sc.whereBitsets, scanCols)
 		}
 		if len(whereBounds) > 0 {
 			sc.whereBounds = remapBounds(whereBounds, scanCols)
@@ -716,7 +736,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		ordHasNullOp:    ordSpec.isScalarOrder && topKExprNodeHasNullOp(wb.nodes),
 		hasFilter:       filtNode >= 0 && useDynamicFilter,
 		prog:            prog,
-		cols:            remapIndices(wb.exprPhys, scanCols),
+		cols:            remapWhereArrayCols(wb.exprPhys, scanCols),
 		colKinds:        wb.exprKinds,
 		usesFloat:       whereUsesFloat || (ordSpec.isScalarOrder && wb.usesFloat),
 		tieKeys:         tieKeys,
@@ -741,6 +761,10 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		tp.maxTruncUnit = wb.maxTruncUnit
 		tp.strCols = remapIndices(wb.strPhys, scanCols)
 		tp.strTgts = wb.strTgts
+		tp.probeSets = remapProbeSets(wb.probeSets, scanCols)
+		tp.bitsets = remapBitsets(wb.bitsets, scanCols)
+		tp.arrays = wb.extArrays()
+		tp.strProbes = wb.extStrProbes()
 		tp.maxPrec = wb.maxI64Prec
 	}
 	sc.topK = tp
@@ -1713,13 +1737,23 @@ func (sc *directColumnarScan) execTopK(
 				tp.params, tp.decs, tp.temporalBinds, tp.uuidBinds, nil, tp.maxTruncUnit, 0,
 				tp.strCols, tp.strTgts, tp.bounds,
 				&sc.boundBuf, &sc.strTargetBuf, args, in,
-			) {
+			) || !bindDurableInSets(tp.probeSets, tp.bitsets, cc, args, in) ||
+				!bindDurableArrayWhere(sc.table, tp.arrays, cc, args, in, &sc.arrayNeedsReplan) ||
+				!bindDurableStrProbes(tp.strProbes, args, in) {
 				return dst, 0, false, nil
 			}
 			for _, pos := range tp.cols {
-				if cc.cols[pos].hasNulls {
+				if pos >= 0 && cc.cols[pos].hasNulls {
 					anyInputNull = true
 					break
+				}
+			}
+			if !anyInputNull {
+				for i := range tp.arrays {
+					if ab := &tp.arrays[i]; (ab.sidecar != nil && ab.sidecar.rowNulls != nil) || ab.hasNullSlot {
+						anyInputNull = true
+						break
+					}
 				}
 			}
 			if tp.isJSONBNumOrder && tp.ordExprCol >= 0 {
@@ -1845,7 +1879,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 	var grpTruncUnit [2]int64
 	var grpTruncWeek [2]bool
 	var grpTruncExpr [2]*sqlast.ScalarExpr
-	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, allowInSets: true}
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, allowInSets: true, ext: durableWhereExtForSelect(s, cSchema, sel)}
 	var grpExprCols [2]int
 	g := 0
 	for _, path := range sel.GroupBy {
@@ -1892,7 +1926,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 	filtNode := -1
 	if sel.Where != nil {
 		fn, ok := wb.lowerWithJSONB(sel.Where)
-		if !ok {
+		if !ok || !wb.extValid() {
 			return nil, false
 		}
 		filtNode = int(fn)
@@ -1962,7 +1996,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		grpTruncUnit:  grpTruncUnit,
 		grpTruncWeek:  grpTruncWeek,
 		grpTruncExpr:  grpTruncExpr,
-		cols:          remapIndices(wb.exprPhys, scanCols),
+		cols:          remapWhereArrayCols(wb.exprPhys, scanCols),
 		colKinds:      wb.exprKinds,
 		floatCols:     remapIndices(wb.floatPhys, scanCols),
 		params:        wb.params,
@@ -1975,6 +2009,8 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		strTgts:       wb.strTgts,
 		probeSets:     remapProbeSets(wb.probeSets, scanCols),
 		bitsets:       remapBitsets(wb.bitsets, scanCols),
+		arrays:        wb.extArrays(),
+		strProbes:     wb.extStrProbes(),
 		bounds:        remapBounds(wb.bounds, scanCols),
 		maxPrec:       wb.maxI64Prec,
 		usesFloat:     wb.usesFloat,
@@ -2277,7 +2313,9 @@ func (sc *directColumnarScan) execGroupBy(
 		gp.params, gp.decs, gp.temporalBinds, gp.uuidBinds, gp.nowBinds, gp.maxTruncUnit, sc.curNowMicros,
 		gp.strCols, gp.strTgts, gp.bounds,
 		&sc.boundBuf, &sc.strTargetBuf, args, in,
-	) || !bindDurableInSets(gp.probeSets, gp.bitsets, cc, args, in) {
+	) || !bindDurableInSets(gp.probeSets, gp.bitsets, cc, args, in) ||
+		!bindDurableArrayWhere(sc.table, gp.arrays, cc, args, in, &sc.arrayNeedsReplan) ||
+		!bindDurableStrProbes(gp.strProbes, args, in) {
 		return dst, 0, false, nil
 	}
 	if !gp.fillTruncKey(0, cc, in) || (gp.is2Col && !gp.fillTruncKey(1, cc, in)) {

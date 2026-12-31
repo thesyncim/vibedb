@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
 
 func openArrayTestDB(tb testing.TB) (*Database, *Session) {
@@ -651,4 +653,403 @@ func BenchmarkColumnarStrIn200HashProbeQueryScan(b *testing.B) {
 		}
 		_ = r.Close()
 	}
+}
+
+func decodePGv3Int64Rows(tb testing.TB, raw []byte, wantRows int64, ncols int) [][]int64 {
+	tb.Helper()
+	out := make([][]int64, 0, wantRows)
+	pos := 0
+	for pos < len(raw) {
+		if pos+5 > len(raw) || raw[pos] != 'D' {
+			tb.Fatalf("bad DataRow at %d", pos)
+		}
+		msgLen := int(binary.BigEndian.Uint32(raw[pos+1 : pos+5]))
+		if pos+1+msgLen > len(raw) {
+			tb.Fatalf("truncated DataRow at %d", pos)
+		}
+		nc := int(binary.BigEndian.Uint16(raw[pos+5 : pos+7]))
+		if nc != ncols {
+			tb.Fatalf("got %d cols, want %d", nc, ncols)
+		}
+		off := pos + 7
+		row := make([]int64, nc)
+		for c := range nc {
+			colLen := int(int32(binary.BigEndian.Uint32(raw[off : off+4])))
+			off += 4
+			if colLen < 0 {
+				tb.Fatalf("unexpected NULL at col %d", c)
+			}
+			v, err := strconv.ParseInt(string(raw[off:off+colLen]), 10, 64)
+			if err != nil {
+				tb.Fatalf("parse col %d %q: %v", c, raw[off:off+colLen], err)
+			}
+			row[c] = v
+			off += colLen
+		}
+		out = append(out, row)
+		pos += 1 + msgLen
+	}
+	if int64(len(out)) != wantRows {
+		tb.Fatalf("decoded %d rows, want %d", len(out), wantRows)
+	}
+	return out
+}
+
+func queryRowsOracleI64(tb testing.TB, sess *Session, sqlText string, ncols int, args ...any) [][]int64 {
+	tb.Helper()
+	ctx := context.Background()
+	rows, err := sess.Query(ctx, sqlText, args...)
+	if err != nil {
+		tb.Fatalf("oracle Query(%q): %v", sqlText, err)
+	}
+	defer rows.Close()
+	var out [][]int64
+	for rows.Next() {
+		r := make([]int64, ncols)
+		for c := range ncols {
+			v, ok := rows.Cell(c).Int64()
+			if !ok {
+				tb.Fatalf("oracle Cell(%d) not int64 for %q: %+v", c, sqlText, rows.Cell(c))
+			}
+			r[c] = v
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func assertParityRowsI64(tb testing.TB, sess *Session, sqlText string, ncols int, sortRows bool, wantHandled bool, args ...any) {
+	tb.Helper()
+	ctx := context.Background()
+	want := queryRowsOracleI64(tb, sess, sqlText, ncols, args...)
+	p, err := sess.Prepare(ctx, sqlText)
+	if err != nil {
+		tb.Fatalf("Prepare(%q): %v", sqlText, err)
+	}
+	defer p.Close()
+	oids := make([]int32, ncols)
+	for i := range oids {
+		oids[i] = pgDirectOIDInt8
+	}
+	var dst []byte
+	dst, n, handled, err := p.WriteDirectPGv3(ctx, dst[:0], oids, nil, args, nil)
+	if err != nil {
+		tb.Fatalf("WriteDirectPGv3(%q) err: %v", sqlText, err)
+	}
+	if handled != wantHandled {
+		tb.Fatalf("query %q: handled=%v, want %v (want=%v)", sqlText, handled, wantHandled, want)
+	}
+	if !handled {
+		return
+	}
+	got := decodePGv3Int64Rows(tb, dst, n, ncols)
+	cmpRow := func(a, b []int64) int {
+		for i := range a {
+			if a[i] != b[i] {
+				if a[i] < b[i] {
+					return -1
+				}
+				return 1
+			}
+		}
+		return 0
+	}
+	if sortRows {
+		slices.SortFunc(got, cmpRow)
+		slices.SortFunc(want, cmpRow)
+	}
+	if len(got) != len(want) {
+		tb.Fatalf("query %q: len(got)=%d len(want)=%d\n got=%v\nwant=%v", sqlText, len(got), len(want), got, want)
+	}
+	for i := range got {
+		if !slices.Equal(got[i], want[i]) {
+			tb.Fatalf("query %q row %d:\n got=%v\nwant=%v", sqlText, i, got[i], want[i])
+		}
+	}
+}
+
+func assertArrayWarmZeroAllocs(tb testing.TB, sess *Session, sqlText string, ncols int, args ...any) {
+	tb.Helper()
+	ctx := context.Background()
+	p, err := sess.Prepare(ctx, sqlText)
+	if err != nil {
+		tb.Fatalf("Prepare(%q): %v", sqlText, err)
+	}
+	defer p.Close()
+	oids := make([]int32, ncols)
+	for i := range oids {
+		oids[i] = pgDirectOIDInt8
+	}
+	dst := make([]byte, 0, 16384)
+	for range 4 {
+		var h bool
+		dst, _, h, err = p.WriteDirectPGv3(ctx, dst[:0], oids, nil, args, nil)
+		if err != nil || !h {
+			tb.Fatalf("warmup %q failed: handled=%v err=%v", sqlText, h, err)
+		}
+	}
+	runtime.GC()
+	runtime.Gosched()
+	allocs := testing.AllocsPerRun(50, func() {
+		var h bool
+		var werr error
+		dst, _, h, werr = p.WriteDirectPGv3(ctx, dst[:0], oids, nil, args, nil)
+		if werr != nil || !h {
+			tb.Fatalf("run %q failed: handled=%v err=%v", sqlText, h, werr)
+		}
+	})
+	if allocs != 0 {
+		tb.Fatalf("%s: warm allocs = %.2f, want 0", sqlText, allocs)
+	}
+}
+
+func describeScalarAST(sc *sqlast.ScalarExpr) string {
+	if sc == nil {
+		return "<nil>"
+	}
+	switch sc.Kind {
+	case sqlast.ScalarPath:
+		return fmt.Sprintf("ScalarPath(%v)", sc.Path.Segments)
+	case sqlast.ScalarLiteral:
+		return fmt.Sprintf("ScalarLiteral(kind=%d type=%d text=%q bool=%v ord=%d)", sc.Value.Kind, sc.Value.Type, sc.Value.Text, sc.Value.Bool, sc.Value.Ordinal)
+	case sqlast.ScalarNull:
+		return "ScalarNull"
+	case sqlast.ScalarCast:
+		return fmt.Sprintf("ScalarCast(cast=%d hint=%d left=%s)", sc.Cast, sc.CastHint, describeScalarAST(sc.Left))
+	case sqlast.ScalarUnary:
+		return fmt.Sprintf("ScalarUnary(op=%d left=%s)", sc.Op, describeScalarAST(sc.Left))
+	case sqlast.ScalarBinary:
+		return fmt.Sprintf("ScalarBinary(op=%d left=%s right=%s)", sc.Op, describeScalarAST(sc.Left), describeScalarAST(sc.Right))
+	case sqlast.ScalarFunc:
+		parts := make([]string, len(sc.Whens))
+		for i := range sc.Whens {
+			parts[i] = describeScalarAST(sc.Whens[i].Result)
+		}
+		return fmt.Sprintf("ScalarFunc(text=%q type=%d whens=[%s])", sc.Value.Text, sc.Value.Type, strings.Join(parts, ", "))
+	default:
+		return fmt.Sprintf("Scalar(kind=%d)", sc.Kind)
+	}
+}
+
+func TestArrayLiteralASTShapes(t *testing.T) {
+	queries := []string{
+		`SELECT COUNT(*) FROM events WHERE tags && ARRAY['core','beta']`,
+		`SELECT COUNT(*) FROM events WHERE tags @> ARRAY['core','beta']`,
+		`SELECT COUNT(*) FROM events WHERE tags && ARRAY[]::text[]`,
+		`SELECT COUNT(*) FROM events WHERE tags && '{core,beta}'::text[]`,
+		`SELECT COUNT(*) FROM events WHERE '{core,beta}'::text[] && tags`,
+		`SELECT COUNT(*) FROM events WHERE ?::text[] && tags`,
+		`SELECT COUNT(*) FROM events WHERE tags && ARRAY['core', NULL]`,
+	}
+	for _, q := range queries {
+		st, err := sqlast.Parse(q)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", q, err)
+		}
+		w := st.Where
+		t.Logf("SQL: %s\n  Where: kind=%d op=%d neg=%v path=%v val={kind:%d type:%d text:%q} scalarLeft=%s list=%d",
+			q, w.Kind, w.Op, w.Negated, w.Path, w.Value.Kind, w.Value.Type, w.Value.Text, describeScalarAST(w.ScalarLeft), len(w.List))
+	}
+	// vibedb-ext v0.12.7 parses leading ARRAY[...] in WHERE as a path subscript (parser_path.go:141).
+	if _, err := sqlast.Parse(`SELECT COUNT(*) FROM events WHERE ARRAY['core','beta'] && tags`); err == nil {
+		t.Log("NOTE: vibedb-ext now parses ARRAY[...] && col directly")
+	} else {
+		t.Logf("vibedb-ext parse gap: ARRAY['core','beta'] && tags -> %v", err)
+	}
+}
+
+func TestDurableColumnarArrayOverlapAllPaths(t *testing.T) {
+	ctx := context.Background()
+	db, sess := openArrayTestDB(t)
+	defer db.Close()
+	defer sess.Close()
+
+	if _, err := sess.Exec(ctx, `CREATE TABLE events (
+		id BIGINT PRIMARY KEY,
+		grp BIGINT,
+		score BIGINT,
+		tags TEXT[],
+		btags TEXT[],
+		nums INT[],
+		entity_id TEXT
+	) USING columnar`); err != nil {
+		t.Fatalf("create events: %v", err)
+	}
+
+	const nRows = 240
+	var vals strings.Builder
+	for i := range nRows {
+		if i > 0 {
+			vals.WriteByte(',')
+		}
+		grp := i % 6
+		score := (i * 37) % 1000
+		var tagsLit, btagsLit, numsLit string
+		switch i {
+		case 0:
+			tagsLit = "NULL"
+			btagsLit = "NULL"
+			numsLit = "NULL"
+		case 1:
+			tagsLit = "ARRAY[]::TEXT[]"
+			btagsLit = "ARRAY[]::TEXT[]"
+			numsLit = "ARRAY[]::INT[]"
+		case 2:
+			tagsLit = "ARRAY['core', NULL]"
+			btagsLit = "ARRAY['bt001', NULL]"
+			numsLit = "ARRAY[1, NULL]"
+		case 3:
+			tagsLit = "ARRAY['quote\"tag', 'back\\slash']"
+			btagsLit = "ARRAY['bt002']"
+			numsLit = "ARRAY[-2, 5]"
+		default:
+			t0 := "core"
+			if i%3 == 0 {
+				t0 = "alpha"
+			} else if i%5 == 0 {
+				t0 = "beta"
+			}
+			t1 := fmt.Sprintf("m%02d", i%12)
+			tagsLit = fmt.Sprintf("ARRAY['%s','%s']", t0, t1)
+			btagsLit = fmt.Sprintf("ARRAY['core','bt%03d']", i%100)
+			numsLit = fmt.Sprintf("ARRAY[%d,%d]", i%10, (i+3)%10)
+		}
+		eid := fmt.Sprintf("00000000-0000-4000-8000-%012x", i)
+		fmt.Fprintf(&vals, "(%d,%d,%d,%s,%s,%s,'%s')", i, grp, score, tagsLit, btagsLit, numsLit, eid)
+	}
+	if _, err := sess.Exec(ctx, `INSERT INTO events (id, grp, score, tags, btags, nums, entity_id) VALUES `+vals.String()); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	uuidParts := make([]string, 100)
+	for i := range 100 {
+		uuidParts[i] = fmt.Sprintf("'00000000-0000-4000-8000-%012x'", i*2)
+	}
+	uuidInList := strings.Join(uuidParts, ",")
+
+	rowCases := []struct {
+		name        string
+		sql         string
+		ncols       int
+		sortRows    bool
+		wantHandled bool
+		args        []any
+	}{
+		{"multiagg_mask_overlap_array_lit", `SELECT COUNT(*) FROM events WHERE tags && ARRAY['core','beta']`, 1, false, true, nil},
+		{"multiagg_bitmap_overlap_array_lit", `SELECT COUNT(*) FROM events WHERE btags && ARRAY['bt003','bt050','bt099']`, 1, false, true, nil},
+		{"multiagg_reversed_pg_lit", `SELECT COUNT(*) FROM events WHERE '{core,beta}'::text[] && tags`, 1, false, true, nil},
+		{"multiagg_reversed_param", `SELECT COUNT(*) FROM events WHERE $1::text[] && tags`, 1, false, true, []any{`{core,beta}`}},
+		{"multiagg_empty_array", `SELECT COUNT(*) FROM events WHERE tags && ARRAY[]::text[]`, 1, false, true, nil},
+		{"multiagg_pg_literal_cast", `SELECT COUNT(*) FROM events WHERE tags && '{core,beta}'::text[]`, 1, false, true, nil},
+		{"multiagg_contains_array_lit", `SELECT COUNT(*) FROM events WHERE tags @> ARRAY['core']`, 1, false, true, nil},
+		{"multiagg_contains_empty_array", `SELECT COUNT(*) FROM events WHERE tags @> ARRAY[]::text[]`, 1, false, true, nil},
+		{"multiagg_contains_bitmap", `SELECT COUNT(*) FROM events WHERE btags @> ARRAY['core','bt003']`, 1, false, true, nil},
+		{"multiagg_escaped_chars", `SELECT COUNT(*) FROM events WHERE tags && ARRAY['quote"tag','back\slash']`, 1, false, true, nil},
+		{"multiagg_int_negative_lit", `SELECT COUNT(*) FROM events WHERE nums && ARRAY[-2, 5]`, 1, false, true, nil},
+		{"multiagg_null_elem_overlap_bail", `SELECT COUNT(*) FROM events WHERE tags && ARRAY['core', NULL]`, 1, false, false, nil},
+		{"groupby_mask_overlap", `SELECT grp, COUNT(*) FROM events WHERE tags && ARRAY['core','beta'] GROUP BY grp`, 2, true, true, nil},
+		{"groupby_bitmap_overlap", `SELECT grp, COUNT(*) FROM events WHERE btags && ARRAY['bt003','bt050'] GROUP BY grp`, 2, true, true, nil},
+		{"groupby_str_in_100", `SELECT grp, COUNT(*) FROM events WHERE entity_id IN (` + uuidInList + `) GROUP BY grp`, 2, true, true, nil},
+		{"topk_mask_overlap", `SELECT id, score FROM events WHERE tags && ARRAY['core','beta'] ORDER BY score DESC LIMIT 20`, 2, false, true, nil},
+		{"topk_bitmap_overlap", `SELECT id, score FROM events WHERE btags && ARRAY['bt003','bt050'] ORDER BY score DESC LIMIT 20`, 2, false, true, nil},
+		{"topk_reversed_overlap", `SELECT id, score FROM events WHERE '{core,beta}'::text[] && tags ORDER BY score DESC LIMIT 20`, 2, false, true, nil},
+		{"topk_str_in_100", `SELECT id, score FROM events WHERE entity_id IN (` + uuidInList + `) ORDER BY score DESC LIMIT 20`, 2, false, true, nil},
+		{"filter_where_mask_overlap", `SELECT COUNT(*) FILTER (WHERE tags && ARRAY['core','beta']) FROM events`, 1, false, true, nil},
+		{"filter_where_bitmap_overlap", `SELECT COUNT(*) FILTER (WHERE btags && ARRAY['bt003','bt050']) FROM events`, 1, false, true, nil},
+		{"filter_where_str_in_100", `SELECT COUNT(*) FILTER (WHERE entity_id IN (` + uuidInList + `)) FROM events`, 1, false, true, nil},
+		{"multiagg_str_in_100", `SELECT COUNT(*) FROM events WHERE entity_id IN (` + uuidInList + `)`, 1, false, true, nil},
+	}
+	for _, tc := range rowCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertParityRowsI64(t, sess, tc.sql, tc.ncols, tc.sortRows, tc.wantHandled, tc.args...)
+		})
+	}
+
+	// Verify MultiAgg / TopK / GroupBy / FILTER warm zero allocs.
+	allocCases := []struct {
+		name  string
+		sql   string
+		ncols int
+	}{
+		{"multiagg_mask", `SELECT COUNT(*) FROM events WHERE tags && ARRAY['core','beta']`, 1},
+		{"multiagg_bitmap", `SELECT COUNT(*) FROM events WHERE btags && ARRAY['bt003','bt050','bt099']`, 1},
+		{"multiagg_str_in_100", `SELECT COUNT(*) FROM events WHERE entity_id IN (` + uuidInList + `)`, 1},
+		{"groupby_mask", `SELECT grp, COUNT(*) FROM events WHERE tags && ARRAY['core','beta'] GROUP BY grp`, 2},
+		{"groupby_bitmap", `SELECT grp, COUNT(*) FROM events WHERE btags && ARRAY['bt003','bt050'] GROUP BY grp`, 2},
+		{"topk_mask", `SELECT id, score FROM events WHERE tags && ARRAY['core','beta'] ORDER BY score DESC LIMIT 20`, 2},
+		{"topk_bitmap", `SELECT id, score FROM events WHERE btags && ARRAY['bt003','bt050'] ORDER BY score DESC LIMIT 20`, 2},
+		{"filter_mask", `SELECT COUNT(*) FILTER (WHERE tags && ARRAY['core','beta']) FROM events`, 1},
+		{"filter_bitmap", `SELECT COUNT(*) FILTER (WHERE btags && ARRAY['bt003','bt050']) FROM events`, 1},
+	}
+	for _, tc := range allocCases {
+		t.Run("alloc/"+tc.name, func(t *testing.T) {
+			assertArrayWarmZeroAllocs(t, sess, tc.sql, tc.ncols)
+		})
+	}
+}
+
+func benchArrayAggDirectVsOracle(b *testing.B, rows, distinctTags int, sqlText string, jit bool) {
+	ctx := context.Background()
+	db, sess, _ := setupArrayBenchDB(b, rows, distinctTags)
+	defer db.Close()
+	defer sess.Close()
+	p, err := sess.Prepare(ctx, sqlText)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	oids := []int32{pgDirectOIDInt8}
+	dst := make([]byte, 0, 128)
+	if jit {
+		var h bool
+		dst, _, h, err = p.WriteDirectPGv3(ctx, dst[:0], oids, nil, nil, nil)
+		if err != nil || !h {
+			b.Fatalf("warmup jit: handled=%v err=%v", h, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			dst, _, h, err = p.WriteDirectPGv3(ctx, dst[:0], oids, nil, nil, nil)
+			if err != nil || !h {
+				b.Fatalf("jit: handled=%v err=%v", h, err)
+			}
+		}
+		return
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		r, qerr := sess.Query(ctx, sqlText)
+		if qerr != nil {
+			b.Fatal(qerr)
+		}
+		for r.Next() {
+			_, _ = r.Cell(0).Int64()
+		}
+		_ = r.Close()
+	}
+}
+
+func BenchmarkColumnarArrayOverlapCountMaskJIT(b *testing.B) {
+	benchArrayAggDirectVsOracle(b, 8192, 32, `SELECT COUNT(*) FROM events WHERE tags && ARRAY['t003','t011']`, true)
+}
+
+func BenchmarkColumnarArrayOverlapCountMaskQueryScan(b *testing.B) {
+	benchArrayAggDirectVsOracle(b, 8192, 32, `SELECT COUNT(*) FROM events WHERE tags && ARRAY['t003','t011']`, false)
+}
+
+func BenchmarkColumnarArrayOverlapCountBitmapJIT(b *testing.B) {
+	benchArrayAggDirectVsOracle(b, 8192, 128, `SELECT COUNT(*) FROM events WHERE tags && ARRAY['t003','t047','t099']`, true)
+}
+
+func BenchmarkColumnarArrayOverlapCountBitmapQueryScan(b *testing.B) {
+	benchArrayAggDirectVsOracle(b, 8192, 128, `SELECT COUNT(*) FROM events WHERE tags && ARRAY['t003','t047','t099']`, false)
+}
+
+func BenchmarkColumnarArrayOverlapFilterCountMaskJIT(b *testing.B) {
+	benchArrayAggDirectVsOracle(b, 8192, 32, `SELECT COUNT(*) FILTER (WHERE tags && ARRAY['t003','t011']) FROM events`, true)
+}
+
+func BenchmarkColumnarArrayOverlapFilterCountMaskQueryScan(b *testing.B) {
+	benchArrayAggDirectVsOracle(b, 8192, 32, `SELECT COUNT(*) FILTER (WHERE tags && ARRAY['t003','t011']) FROM events`, false)
 }

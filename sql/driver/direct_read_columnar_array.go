@@ -405,11 +405,12 @@ func scanJSONStringRaw(b []byte, i int) (raw []byte, next int, ok bool) {
 	return nil, 0, false
 }
 
-func decodeJSONStrRaw(raw []byte, dst []byte) ([]byte, bool) {
+func decodeJSONStrRaw(quoted []byte, dst []byte) ([]byte, bool) {
+	raw := quoted[1 : len(quoted)-1]
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return raw, true
 	}
-	out, ok := unescapeJSONStringBytes(dst[:0], raw)
+	out, ok := unescapeJSONStringBytes(dst[:0], quoted)
 	return out, ok
 }
 
@@ -487,7 +488,7 @@ func (c *arrayRowCollector) parseRow(row int, raw []byte) bool {
 				if !okS {
 					return false
 				}
-				decoded, okD := decodeJSONStrRaw(sRaw, c.strBuf)
+				decoded, okD := decodeJSONStrRaw(raw[i:nx], c.strBuf)
 				if !okD {
 					return false
 				}
@@ -513,7 +514,7 @@ func (c *arrayRowCollector) parseRow(row int, raw []byte) bool {
 				if !okS {
 					return false
 				}
-				decoded, okD := decodeJSONStrRaw(sRaw, c.strBuf)
+				decoded, okD := decodeJSONStrRaw(raw[i:nx], c.strBuf)
 				if !okD {
 					return false
 				}
@@ -756,7 +757,7 @@ func parsePGOrJSONArrayItems(raw string, dst *[]string, hasNull *bool) bool {
 				if !hasEsc {
 					out = append(out, s[start:i])
 				} else {
-					dec, okD := unescapeJSONStringBytes(tmp[:0], []byte(s[start:i]))
+					dec, okD := unescapeJSONStringBytes(tmp[:0], []byte(s[start-1:i+1]))
 					if !okD {
 						return false
 					}
@@ -1083,6 +1084,184 @@ func (ext *durableScanWhereExt) getOrBuildSidecar(colPhys int, ek arrayElemKind)
 	return buildArraySidecar(ext.table, colPhys, ek, gen, rows)
 }
 
+func newDurableWhereExt(table *durable.Table, meta *tableMeta, cSchema *query.ColumnarSchema) *durableScanWhereExt {
+	if table == nil {
+		return nil
+	}
+	return &durableScanWhereExt{
+		table:      table,
+		arrayKinds: columnarArrayKinds(meta, cSchema),
+	}
+}
+
+func durableWhereExtForSelect(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt) *durableScanWhereExt {
+	if s == nil || s.conn == nil || s.conn.db == nil || sel == nil || len(sel.From) == 0 {
+		return nil
+	}
+	t := s.conn.db.tables.get(sel.From[0].Name)
+	if t == nil {
+		return nil
+	}
+	return newDurableWhereExt(t.collection, t.meta, cSchema)
+}
+
+func (b *durableWhereBuilder) extValid() bool {
+	return b.ext == nil || !(b.ext.usesStrView && len(b.nodes) > exprjit.MaxOps-3)
+}
+
+func (b *durableWhereBuilder) topBitsetSlotsUsed() int {
+	n := 0
+	for i := range b.bounds {
+		if m := b.bounds[i].jsonb; m != nil && m.mode == jsonbModeBitmap {
+			n++
+		}
+	}
+	if b.ext != nil {
+		n += b.ext.nextBitset
+	}
+	return n
+}
+
+func (b *durableWhereBuilder) allocTopBitsetSlot() (uint8, bool) {
+	top := b.topBitsetSlotsUsed()
+	if len(b.bitsets)+top >= exprjit.MaxBitsets {
+		return 0, false
+	}
+	return uint8(exprjit.MaxBitsets - 1 - top), true
+}
+
+func (b *durableWhereBuilder) extArrays() []durableArrayBind {
+	if b.ext == nil {
+		return nil
+	}
+	return b.ext.arrays
+}
+
+func (b *durableWhereBuilder) extStrProbes() []durableStrProbeSet {
+	if b.ext == nil {
+		return nil
+	}
+	return b.ext.strProbes
+}
+
+func encodeArrayFuncLitToJSON(sc *sqlast.ScalarExpr) (jsonLit string, ok bool) {
+	if sc == nil || sc.Kind != sqlast.ScalarFunc || sc.Value.Kind != sqlast.OperandString ||
+		sc.Value.Type != sqlast.SQLTypeArray || sc.Value.Text != "jsonb_build_array" {
+		return "", false
+	}
+	if len(sc.Whens) == 0 {
+		return "[]", true
+	}
+	buf := make([]byte, 0, len(sc.Whens)*16+2)
+	buf = append(buf, '[')
+	for i := range sc.Whens {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		var okEl bool
+		buf, okEl = appendArrayLitElemJSON(buf, sc.Whens[i].Result)
+		if !okEl {
+			return "", false
+		}
+	}
+	buf = append(buf, ']')
+	return string(buf), true
+}
+
+func appendArrayLitElemJSON(dst []byte, el *sqlast.ScalarExpr) ([]byte, bool) {
+	if el == nil || el.Kind == sqlast.ScalarNull {
+		return nil, false
+	}
+	// Unwrap type-preserving literal casts such as 'core'::text, 'uuid'::uuid, or 1::int.
+	if el.Kind == sqlast.ScalarCast && el.Left != nil && el.Left.Kind == sqlast.ScalarLiteral {
+		lit := el.Left
+		switch el.Cast {
+		case sqlast.ScalarCastText, sqlast.ScalarCastJSON:
+			if lit.Value.Kind == sqlast.OperandString {
+				el = lit
+			} else {
+				return nil, false
+			}
+		case sqlast.ScalarCastNumeric:
+			if lit.Value.Kind == sqlast.OperandNumber {
+				el = lit
+			} else {
+				return nil, false
+			}
+		case sqlast.ScalarCastBoolean:
+			if lit.Value.Kind == sqlast.OperandBool {
+				el = lit
+			} else {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+	switch el.Kind {
+	case sqlast.ScalarLiteral:
+		switch el.Value.Kind {
+		case sqlast.OperandNull:
+			return nil, false
+		case sqlast.OperandString:
+			return appendDriverJSONString(dst, el.Value.Text), true
+		case sqlast.OperandNumber:
+			if !isValidArrayJSONNumber(el.Value.Text) {
+				return nil, false
+			}
+			return append(dst, el.Value.Text...), true
+		case sqlast.OperandBool:
+			if el.Value.Bool {
+				return append(dst, "true"...), true
+			}
+			return append(dst, "false"...), true
+		default:
+			return nil, false
+		}
+	case sqlast.ScalarUnary:
+		if el.Left == nil || el.Left.Kind != sqlast.ScalarLiteral || el.Left.Value.Kind != sqlast.OperandNumber {
+			return nil, false
+		}
+		num := el.Left.Value.Text
+		if !isValidArrayJSONNumber(num) {
+			return nil, false
+		}
+		if el.Op == sqlast.ScalarNegative {
+			if len(num) > 0 && num[0] == '-' {
+				return append(dst, num[1:]...), true
+			}
+			dst = append(dst, '-')
+			return append(dst, num...), true
+		}
+		if el.Op == sqlast.ScalarPositive {
+			return append(dst, num...), true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+func isValidArrayJSONNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func matchArrayOperand(sc *sqlast.ScalarExpr) (argIdx int, lit string, isParam, ok bool) {
 	for sc != nil && sc.Kind == sqlast.ScalarCast &&
 		(sc.Cast == sqlast.ScalarCastJSON || sc.Cast == sqlast.ScalarCastArray) {
@@ -1098,63 +1277,12 @@ func matchArrayOperand(sc *sqlast.ScalarExpr) (argIdx int, lit string, isParam, 
 		case sqlast.OperandString, sqlast.OperandJSON:
 			return -1, sc.Value.Text, false, true
 		}
+		return -1, "", false, false
+	}
+	if jLit, okArr := encodeArrayFuncLitToJSON(sc); okArr {
+		return -1, jLit, false, true
 	}
 	return -1, "", false, false
-}
-
-func lowerDurableScanWhere(b *durableWhereBuilder, ext *durableScanWhereExt, ex *sqlast.Expr) (int32, bool) {
-	if ex == nil || ex.Subquery != nil || ex.Agg != sqlast.AggNone {
-		return -1, false
-	}
-	switch ex.Kind {
-	case sqlast.ExprAnd, sqlast.ExprOr:
-		if len(ex.Kids) == 0 {
-			return -1, false
-		}
-		comb := exprjit.OpAnd
-		if ex.Kind == sqlast.ExprOr {
-			comb = exprjit.OpOr
-		}
-		acc := int32(-1)
-		for _, kid := range ex.Kids {
-			sub, ok := lowerDurableScanWhere(b, ext, kid)
-			if !ok {
-				return -1, false
-			}
-			if acc < 0 {
-				acc = sub
-			} else if acc, ok = b.push(exprjit.Binary(comb, acc, sub)); !ok {
-				return -1, false
-			}
-		}
-		return acc, true
-	case sqlast.ExprNot:
-		if len(ex.Kids) != 1 {
-			return -1, false
-		}
-		sub, ok := lowerDurableScanWhere(b, ext, ex.Kids[0])
-		return b.negateIf(sub, ok, true)
-	case sqlast.ExprScalarTruth:
-		if node, ok := lowerArrayOverlaps(b, ext, ex); ok {
-			return node, true
-		}
-	case sqlast.ExprContains:
-		if node, ok := lowerArrayContains(b, ext, ex); ok {
-			return node, true
-		}
-	case sqlast.ExprArrayQuant:
-		if node, ok := lowerArrayQuantAnyAll(b, ext, ex); ok {
-			return node, true
-		}
-		if node, ok := lowerStrArrayQuantParam(b, ext, ex); ok {
-			return node, true
-		}
-	case sqlast.ExprIn:
-		if node, ok := lowerStrInHashProbe(b, ext, ex); ok {
-			return node, true
-		}
-	}
-	return b.lowerWithJSONB(ex)
 }
 
 func emitArrayPredNodes(b *durableWhereBuilder, ext *durableScanWhereExt, bind *durableArrayBind, sidecar *arrayColSidecar) (int32, bool) {
@@ -1205,17 +1333,17 @@ func emitArrayPredNodes(b *durableWhereBuilder, ext *durableScanWhereExt, bind *
 			return -1, false
 		}
 	} else {
-		bsSlot := len(b.bitsets) + ext.nextBitset
-		if bsSlot >= exprjit.MaxBitsets {
+		bsSlot, okS := b.allocTopBitsetSlot()
+		if !okS {
 			return -1, false
 		}
 		ext.nextBitset++
-		bind.bitsetSlot = uint8(bsSlot)
+		bind.bitsetSlot = bsSlot
 		rowN, okR := b.push(exprjit.ColRef(exprSlot))
 		if !okR {
 			return -1, false
 		}
-		node, ok = b.push(exprjit.BitsetSlot(uint8(bsSlot), rowN))
+		node, ok = b.push(exprjit.BitsetSlot(bsSlot, rowN))
 		if !ok {
 			return -1, false
 		}
@@ -1254,14 +1382,27 @@ func emitArrayPredNodes(b *durableWhereBuilder, ext *durableScanWhereExt, bind *
 func lowerArrayOverlaps(b *durableWhereBuilder, ext *durableScanWhereExt, ex *sqlast.Expr) (int32, bool) {
 	se := ex.ScalarLeft
 	if se == nil || se.Kind != sqlast.ScalarBinary || se.Op != sqlast.ScalarOverlaps ||
-		se.Left == nil || se.Left.Kind != sqlast.ScalarPath {
+		se.Left == nil || se.Right == nil {
 		return -1, false
 	}
-	phys, ek, ok := b.arrayColPhys(se.Left.Path, ext)
-	if !ok {
+	var colSc, otherSc *sqlast.ScalarExpr
+	var phys int
+	var ek arrayElemKind
+	var ok bool
+	if se.Left.Kind == sqlast.ScalarPath {
+		if phys, ek, ok = b.arrayColPhys(se.Left.Path, ext); ok {
+			colSc, otherSc = se.Left, se.Right
+		}
+	}
+	if colSc == nil && se.Right.Kind == sqlast.ScalarPath {
+		if phys, ek, ok = b.arrayColPhys(se.Right.Path, ext); ok {
+			colSc, otherSc = se.Right, se.Left
+		}
+	}
+	if colSc == nil {
 		return -1, false
 	}
-	argOrd, lit, isParam, okR := matchArrayOperand(se.Right)
+	argOrd, lit, isParam, okR := matchArrayOperand(otherSc)
 	if !okR {
 		return -1, false
 	}
@@ -1539,7 +1680,7 @@ func (sc *directColumnarScan) evalWhereExt(args []any) ([]uint32, bool) {
 	in.RowCount = cc.rows
 	if !bindDurableColsSkippingArrays(cc, sc.whereCols, sc.whereColKinds, sc.whereMaxTruncUnit, sc.whereBounds, args, in) ||
 		!bindDurableInSets(sc.whereProbeSets, sc.whereBitsets, cc, args, in) ||
-		!bindDurableArrayWhere(sc, cc, args, in) ||
+		!bindDurableArrayWhere(sc.table, sc.whereArrays, cc, args, in, &sc.arrayNeedsReplan) ||
 		!bindDurableStrProbes(sc.whereStrProbes, args, in) {
 		return nil, false
 	}
@@ -1768,22 +1909,24 @@ func resolveArrayQueryCodes(ab *durableArrayBind, sidecar *arrayColSidecar, args
 	return ab.tmpCodes, hasAbsent, hasNullElem, true
 }
 
-func bindDurableArrayWhere(sc *directColumnarScan, cc *directColumnarCache, args []any, in *exprjit.EvalInput) bool {
-	if len(sc.whereArrays) == 0 {
+func bindDurableArrayWhere(table *durable.Table, arrays []durableArrayBind, cc *directColumnarCache, args []any, in *exprjit.EvalInput, needsReplan *bool) bool {
+	if len(arrays) == 0 {
 		return true
 	}
-	for i := range sc.whereArrays {
-		ab := &sc.whereArrays[i]
+	for i := range arrays {
+		ab := &arrays[i]
 		sidecar := ab.sidecar
 		if sidecar == nil || sidecar.gen != cc.gen || sidecar.rows != cc.rows {
-			sidecar = buildArraySidecar(sc.table, ab.colPhys, ab.elemKind, cc.gen, cc.rows)
+			sidecar = buildArraySidecar(table, ab.colPhys, ab.elemKind, cc.gen, cc.rows)
 			if sidecar == nil {
 				return false
 			}
 			ab.sidecar = sidecar
 		}
 		if sidecar.maskMode != ab.maskMode {
-			sc.arrayNeedsReplan = true
+			if needsReplan != nil {
+				*needsReplan = true
+			}
 			return false
 		}
 		codes, hasAbsent, hasNullElem, ok := resolveArrayQueryCodes(ab, sidecar, args)
