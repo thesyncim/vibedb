@@ -94,14 +94,17 @@ func (s *session) runWrites(stmt *prepared, k int) bool {
 	affected, errs := f.dmlAffected[:k], f.dmlErrs[:k]
 	ok := false
 	if stmt.runtime.Kind() == sqlast.KindInsert {
+		// The backend may coerce argument slots in place. Drop every
+		// reference to borrowed Bind or binary input at the handoff's end.
+		defer clear(f.insRows[:k])
 		ok = stmt.runtime.(BackendDirectPGv3InsertBatch).ExecDirectPGv3InsertBatch(
-			s.operationContext(), f.insRows[:k], stmt.directArgs(), affected, errs)
-		clear(f.insRows[:k])
+			s.operationContext(), f.insRows[:k:k], stmt.directArgs(), affected, errs)
 	} else {
 		ok = stmt.runtime.(BackendDirectPGv3ExecInt64Batch).ExecDirectPGv3Int64Batch(
 			s.operationContext(), f.dmlParams[:k], stmt.directArgs(), affected, errs)
 	}
 	if !ok {
+		clear(errs)
 		return false
 	}
 	if stats != nil {
@@ -159,12 +162,20 @@ func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok boo
 	defer s.endCancelable()
 	for {
 		if s.takeCancel() {
+			if run.kind == sqlast.KindInsert {
+				clear(s.fusedFlusher.insRows[:run.n])
+			}
 			return run, false
 		}
 		if s.runWrites(stmt, run.n) {
 			break
 		}
 		if run.n == 1 {
+			return run, false
+		}
+		// A declined insert has already released or coerced its input.
+		// Rebind row zero from the original frame for the single retry.
+		if run.kind == sqlast.KindInsert && (!parseBindZeroCopy(body, &view) || !s.bindWrite(stmt, &view, body, 0)) {
 			return run, false
 		}
 		run.n, run.used = 1, tail
@@ -181,6 +192,7 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 		for arg := range stmt.directArgs() {
 			p := stmt.directParam(arg)
 			if !view.decodeFusedInsertArg(body, p, stmt.parameterOID(p), &f.insRows[i].Args[arg]) {
+				f.insRows[i] = sqldriver.DirectInsertRow{}
 				return false
 			}
 		}
@@ -474,6 +486,9 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 		}
 		if directOK {
 			if s.takeCancel() {
+				if insert {
+					f.insRows[0] = sqldriver.DirectInsertRow{}
+				}
 				return false, nil
 			}
 			if s.runWrites(stmt, 1) {

@@ -22,9 +22,10 @@ import (
 // Each direction has one frame in flight. Length excludes the eight byte
 // header. Requests carry an operation, responses a status and session state.
 const (
-	remoteLimit    = 16 << 20
-	maxRemoteCells = 1 << 20
-	remoteHeader   = 8
+	remoteLimit     = 16 << 20
+	maxRemoteCells  = 1 << 20
+	maxRemoteParams = 65535
+	remoteHeader    = 8
 )
 const (
 	helloOp byte = iota + 1
@@ -189,17 +190,39 @@ const (
 func (p packet) word(tag byte, v uint64) packet {
 	return binary.LittleEndian.AppendUint64(append(p, tag), v)
 }
+
+// Encode values directly into the caller's frame. Pointer arguments borrow
+// the pointee only for this call and never need a second interface value.
+func (p packet) argumentText(tag byte, text string) (packet, error) {
+	if len(text) > remoteLimit {
+		return nil, ErrRemoteLimit
+	}
+	return append(p, tag).text(text), nil
+}
+
+func (p packet) argumentBytes(tag byte, data []byte) (packet, error) {
+	if len(data) > remoteLimit {
+		return nil, ErrRemoteLimit
+	}
+	return append(append(p, tag).uint(uint32(len(data))), data...), nil
+}
+
+func (p packet) argumentTime(v time.Time) packet {
+	p = append(p, argTime)
+	start := len(p)
+	p = v.UTC().AppendFormat(p.uint(0), time.RFC3339Nano)
+	binary.LittleEndian.PutUint32(p[start:], uint32(len(p)-start-4))
+	return p
+}
+
 func (p packet) argument(a any) (packet, error) {
 	switch v := a.(type) {
 	case nil:
 	case bool:
-		if v {
-			return append(p, argTrue), nil
-		}
-		return append(p, argFalse), nil
+		return append(p, argFalse+boolByte(v)), nil
 	case *bool:
 		if v != nil {
-			return p.argument(*v)
+			return append(p, argFalse+boolByte(*v)), nil
 		}
 	case int:
 		return p.word(argInt, uint64(v)), nil
@@ -234,55 +257,38 @@ func (p packet) argument(a any) (packet, error) {
 			return p.word(argFloat, math.Float64bits(*v)), nil
 		}
 	case string:
-		if len(v) > remoteLimit {
-			return nil, ErrRemoteLimit
-		}
-		return append(p, argString).text(v), nil
+		return p.argumentText(argString, v)
 	case *string:
 		if v != nil {
-			return p.argument(*v)
+			return p.argumentText(argString, *v)
 		}
 	case []byte:
-		if len(v) > remoteLimit {
-			return nil, ErrRemoteLimit
-		}
-		return append(append(p, argBytes).uint(uint32(len(v))), v...), nil
+		return p.argumentBytes(argBytes, v)
 	case *[]byte:
 		if v != nil {
-			return p.argument(*v)
+			return p.argumentBytes(argBytes, *v)
 		}
 	case query.Number:
-		if len(v) > remoteLimit {
-			return nil, ErrRemoteLimit
-		}
-		return append(p, argNumber).text(string(v)), nil
+		return p.argumentText(argNumber, string(v))
 	case *query.Number:
 		if v != nil {
-			return p.argument(*v)
+			return p.argumentText(argNumber, string(*v))
 		}
 	case vibejson.RawValue:
-		b := v.Bytes()
-		if len(b) > remoteLimit {
-			return nil, ErrRemoteLimit
-		}
-		return append(append(p, argRaw).uint(uint32(len(b))), b...), nil
+		return p.argumentBytes(argRaw, v.Bytes())
 	case time.Time:
-		p = append(p, argTime)
-		start := len(p)
-		p = v.UTC().AppendFormat(p.uint(0), time.RFC3339Nano)
-		binary.LittleEndian.PutUint32(p[start:], uint32(len(p)-start-4))
-		return p, nil
+		return p.argumentTime(v), nil
 	case *time.Time:
 		if v != nil {
-			return p.argument(*v)
+			return p.argumentTime(*v), nil
 		}
 	case sql.NullTime:
 		if v.Valid {
-			return p.argument(v.Time)
+			return p.argumentTime(v.Time), nil
 		}
 	case *sql.NullTime:
 		if v != nil && v.Valid {
-			return p.argument(v.Time)
+			return p.argumentTime(v.Time), nil
 		}
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported native parameter %T", a)
@@ -290,14 +296,16 @@ func (p packet) argument(a any) (packet, error) {
 	return append(p, argNull), nil
 }
 
-// Keep typed bind slots stable through execution. Interface values hold
-// pointers to the slots so changing an integer need not box it on the heap.
+// The session lends these slots and the request bytes to one synchronous
+// execution. execute clears both the values and the slots on every return,
+// before the next request can overwrite its frame.
 type bindSlot struct {
 	i int64
 	f float64
 	s string
 	b []byte
 	n query.Number
+	t time.Time
 }
 
 func (p *packet) bind(s *bindSlot) (any, error) {
@@ -340,7 +348,12 @@ func (p *packet) bind(s *bindSlot) (any, error) {
 			s.n = query.Number(byteview.String(b))
 			return &s.n, nil
 		case argTime:
-			return time.Parse(time.RFC3339Nano, string(b))
+			ts, err := time.Parse(time.RFC3339Nano, string(b))
+			if err != nil {
+				return nil, err
+			}
+			s.t = ts
+			return &s.t, nil
 		}
 		s.s = byteview.String(b)
 		return &s.s, nil

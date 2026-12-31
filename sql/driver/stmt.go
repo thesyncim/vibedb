@@ -411,6 +411,7 @@ func (s *stmt) QueryContext(
 		return r, err
 	}
 	if r, ok, err := s.tryExecComplexRouterQuery(ctx, args); ok {
+		clear(args)
 		return r, err
 	}
 	return s.queryRows(ctx, args)

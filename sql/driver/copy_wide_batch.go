@@ -603,17 +603,16 @@ func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitio
 	if err := w.preflightWideDupLocked(tbl, pb, pb.flushedToDisk); err != nil {
 		return err
 	}
-	// Drain any already-completed blocks to track pendingBytes accurately.
-	if err := w.drainPartitionReadyLocked(pb); err != nil {
-		return err
-	}
 	// Capture conflict keys in dispatch order before handing the batch to a worker.
 	if err := w.enqueuePartitionBatchLocked(tbl, pb, pb.strictlyAsc); err != nil {
 		return err
 	}
 
-	// Keep per-partition buffered encoded blocks bounded under 64 MiB.
-	if pb.pendingBytes >= widePendingFlushBytes {
+	// Workers update the byte count as they return completed blocks.
+	w.resMu.Lock()
+	flush := pb.pendingBytes >= widePendingFlushBytes
+	w.resMu.Unlock()
+	if flush {
 		if err := w.waitPartitionPrep(pb); err != nil {
 			return err
 		}
@@ -657,7 +656,14 @@ func recordCommittedPartitionLocked(tbl *table, pb *widePartitionBuf) {
 		tbl.conflicts.recordBinary(pb)
 	}
 	pb.resetPendingConflictKeys()
-	pb.pendingBlocks = nil
+	// Publication and conflict recording have both finished borrowing
+	// this group. Keep at most one flush budget of output across groups.
+	left := widePendingFlushBytes
+	for i := range pb.pendingBlocks {
+		left -= pb.pendingBlocks[i].ResetBounded(left)
+	}
+	clear(pb.pendingBlocks[len(pb.pendingBlocks):cap(pb.pendingBlocks)])
+	pb.pendingBlocks = pb.pendingBlocks[:0]
 	pb.pendingBytes = 0
 	pb.flushedToDisk = true
 }

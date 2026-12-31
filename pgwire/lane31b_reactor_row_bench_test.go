@@ -78,8 +78,8 @@ func TestLane31BRowEncoderFixedBinParity(t *testing.T) {
 
 func BenchmarkLane31BArrayWireUUIDAndNull(b *testing.B) {
 	cellUUID := query.JSONValueCell([]byte(`["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","b1ffbc99-9c0b-4ef8-bb6d-6bb9bd380a22","c2eebc99-9c0b-4ef8-bb6d-6bb9bd380a33",null]`))
-	encBin := newArrayEncoder(2951, formatBinary)
-	encTxt := newArrayEncoder(2951, formatText)
+	encBin := arrayEncoder{arrayOp: arrayOpFor(2951, formatBinary)}
+	encTxt := arrayEncoder{arrayOp: arrayOpFor(2951, formatText)}
 	dst := make([]byte, 0, 512)
 
 	b.Run("UUID/Binary", func(b *testing.B) {

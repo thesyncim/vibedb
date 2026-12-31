@@ -163,3 +163,22 @@ func TestDirectWritesDoNotAllocate(t *testing.T) {
 		}
 	}
 }
+
+func TestFusedInsertDeclineRebindsOriginalRow(t *testing.T) {
+	s, _, probe, _ := binaryWriteFixture()
+	s.sql = spyIdleSession{}
+	stmt := s.binaryStmts[0]
+	stmt.paramOIDs = []int32{oidInt8, oidText}
+	s.statements.set("st", stmt)
+	probe.declineBatch = true
+	frame := bindFrames("", nil, "4096", "abc")
+	body, tail, ok := sliceBindFrame(frame)
+	if !ok {
+		t.Fatal("bad fixture")
+	}
+	run, ok := s.runFusedWrites(nil, body, append(bytes.Clone(tail), frame...))
+	if !ok || run.n != 1 || run.used != len(tail) || probe.calls != 2 || probe.invalid {
+		t.Fatalf("single retry lost original arguments: ok=%v n=%d used=%d calls=%d invalid=%v", ok, run.n, run.used, probe.calls, probe.invalid)
+	}
+	checkInsertReleased(t, s)
+}

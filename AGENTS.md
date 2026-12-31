@@ -39,6 +39,29 @@ command.
 
 ## Zero-allocation design and memory lifecycle
 
+These rules cover the entire library and its dependencies, including
+storage, execution, codecs, drivers and wire protocols. Follow ownership
+across package boundaries. Fix allocation and lifetime defects in owned
+dependencies upstream. Account for costs inside external APIs explicitly.
+
+- **Every operation has a lifetime contract.** Identify the owner of inputs,
+  outputs, scratch and retained state, the last permitted use of every borrow,
+  and the exact release point on success, error, cancellation and shutdown.
+  Document these boundaries at APIs and handoffs, including callbacks,
+  goroutines, publication, eviction and concurrent readers. An eviction drops
+  only the cache's ownership. Reuse starts after the last reader releases.
+- **No internal per-operation allocation.** This applies to every operation,
+  including cold misses, fallback paths, retries and failure handling. Pass
+  explicitly owned storage through the call chain. Reserve bounded capacity
+  at the owner's setup boundary and reuse it through the memory library.
+  Make growth, exhaustion and returned-result ownership explicit in the API.
+  Account for setup and growth separately in measurements. Do not hide costs
+  in an unmeasured helper, a global pool or a move from heap to mmap.
+- **Memory safety is mandatory.** Never trade validation or ownership for a
+  zero count. Do not recycle live views, retain borrowed buffers, race a
+  release, access unmapped bytes or use unchecked casts. Prove the lifetime
+  with tests for reuse, failures, concurrent access and teardown. Check
+  allocations on cold and warm paths and run the race detector separately.
 - **Zero-alloc by design:** Hot paths accept caller-owned buffers and scratch
   (`dst []byte`, `*Into`, `Cursor`, `Scratch`, arenas) so warm operations run
   at `0 B/op, 0 allocs/op`. Never return freshly allocated slices when a

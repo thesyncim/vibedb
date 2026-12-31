@@ -2,7 +2,7 @@
 set -euo pipefail
 
 lane=${1:?usage: storage-race.sh all|storeio|durable-heavy|durable-rest}
-selected='Primary|CompactRankAffine|BufferedInplace|Committer|PageCache|WriteTransaction'
+selected='Primary|CompactRankAffine|BufferedInplace|Committer|PageCache|WriteTransaction|ColumnarOverflowDirectory|ColumnarRawLease|WideCache|PreparedWideBlockOwnership|MaskProjectPins|MaskProjectMergeLifetime'
 heavy='^TestFilePrimaryAdvancedRepackAmplification$'
 case "$lane" in
   all)

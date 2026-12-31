@@ -486,7 +486,7 @@ func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 		c.primaryCheckpointBase = nil
 		c.wideCache.clear()
 		for i := range c.overflowDir {
-			c.overflowDir[i].Store(nil)
+			c.replaceOverflowDir(i, nil)
 		}
 		c.closePhase = closePhaseCommitter
 	}

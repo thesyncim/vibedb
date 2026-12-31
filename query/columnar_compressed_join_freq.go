@@ -284,6 +284,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 			if verr := openStripeOnce(sc, stripe); verr != nil {
 				return verr
 			}
+			defer sc.releaseStripe()
 			vs := &sc.verified
 			sel, hasSel, residual, _, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 			if merr != nil {

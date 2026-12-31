@@ -9,7 +9,6 @@ import (
 // ColumnarRawScanScratch owns reusable buffers for zero-alloc-warm scanning
 // over wide (and standard) "VCLF" columnar blocks.
 type ColumnarRawScanScratch struct {
-	keyBuf    []byte
 	blockView ColumnarRawBlockView
 }
 
@@ -20,7 +19,6 @@ type ColumnarRawBlockView struct {
 	table *Table
 	state *fileStoreState
 	wide  storeio.ColumnarWideLeafView
-	sc    *ColumnarRawScanScratch
 }
 
 // Rows returns the number of rows in the block.
@@ -78,6 +76,8 @@ func (v *ColumnarRawBlockView) AppendStripeInto(dst []byte) ([]byte, error) {
 // primary leaf in this Snapshot's pinned generation in sorted primary-key
 // order, yielding a zero-copy ColumnarRawBlockView. SkipMeta() can be checked
 // BEFORE MaterializeStripeInto so skipped blocks never read overflow extents.
+// The caller lends sc exclusively for the scan. The view and any inline
+// bytes or skip metadata borrowed from it expire when fn returns.
 func (s *Snapshot) ScanColumnarRawStripesInto(
 	sc *ColumnarRawScanScratch,
 	fn func(*ColumnarRawBlockView) error,
@@ -101,7 +101,7 @@ func (s *Snapshot) ScanColumnarRawStripesInto(
 	blockView := &sc.blockView
 	blockView.table = c
 	blockView.state = state
-	blockView.sc = sc
+	defer func() { *blockView = ColumnarRawBlockView{} }()
 
 	// Direct single-leaf fast path (0 closures, 0 allocs warm).
 	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
@@ -165,19 +165,14 @@ func (c *Table) visitColumnarRawLease(
 	lease *storeio.PageLease, bucket storeio.BucketID,
 	blockView *ColumnarRawBlockView, fn func(*ColumnarRawBlockView) error,
 ) error {
+	defer lease.Release()
 	wv, empty, err := admitColumnarWideLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
-	if err != nil {
-		lease.Release()
+	if err != nil || empty {
 		return err
 	}
-	if empty {
-		lease.Release()
-		return nil
-	}
 	blockView.wide = wv
-	callErr := fn(blockView)
-	lease.Release()
-	return callErr
+	defer func() { blockView.wide = storeio.ColumnarWideLeafView{} }()
+	return fn(blockView)
 }
 
 type columnarOverflowBuf struct {
@@ -362,6 +357,7 @@ func (c *Table) streamWideColumnarLeafChunks(
 		if err != nil {
 			return err
 		}
+		defer entry.release()
 		r = overflowChainReaderPool.Get()
 		defer overflowChainReaderPool.Put(r)
 		dir, err = c.overflowDirectory(state, entry, r)

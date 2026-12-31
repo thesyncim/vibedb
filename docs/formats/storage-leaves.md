@@ -391,16 +391,29 @@ contains the name, an optional null bitmap and the encoded data. Validity
 flags 0, 1 and 2 mean bitmap present, all valid and all null. Value 3 is
 invalid. A bitmap occupies `NullWords(rows) * 8` bytes.
 
-The [directory reader](https://github.com/thesyncim/vibecodec/blob/v0.14.2/columnbatch/stripe_directory.go)
+The [directory reader](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_directory.go)
 checks prefix integrity and bounds before accessing column bytes. Projected
 overflow reads verify each requested span independently. Full validation
 checks every span. Compressed operators and scalar decoders use the same
 entry offsets. Page checksums remain mandatory.
 
-The overflow page map reserves prefix storage from the leaf's column count.
-The first reader checks that the directory matches the leaf width and
-publishes it only after successful validation. Concurrent readers share the
-immutable result. Single-batch scans read spans directly, including full
+A `PreparedWideBlock` owns the encoded bytes until its next preparation or
+reset. Its worker can reuse `WideBlockScratch` as soon as `Prepare` returns.
+Each COPY partition reserves slots in dispatch order. Workers publish into
+those slots, and conflict checks wait for the workers. Publication finishes
+before a partition reuses its output, with up to 64 MiB retained per
+partition. Abort joins the workers before discarding their blocks. During
+a raw scan, inline stripes, keys and skip views borrow the pinned leaf for
+the callback. `AppendStripeInto` copies data into caller-owned storage.
+
+The overflow page map sizes its prefix from the leaf's column count.
+The first reader verifies that width before publishing the directory.
+The cache slot, active readers and decoded-cache records hold independent
+references. Eviction removes only that owner's reference. The last release
+detaches the descriptor and cached values, then returns bounded prefix
+and span storage to the memory library for reuse.
+
+Single-batch scans read spans directly, including full
 projections. A full scan spanning multiple batches gathers the encoded
 stripe once into reusable scratch to avoid decompressing pages repeatedly.
 
@@ -759,10 +772,10 @@ From `store/durable/OWNERSHIP.md` and `pkg/storeio/page_cache.go`:
 - **`VCLF` leaves and `VCSD` stripes**
   [`columnar_primary_leaf.go`](../../pkg/storeio/columnar_primary_leaf.go) (`ColumnarPrimaryLeafBuilder`, `EncodeBestColumnarPrimaryLeaf`),
   [`store_file_columnar.go`](../../store/durable/store_file_columnar.go) (`ScanColumnarInto`, `ScanColumnarParallel`),
-  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.14.2/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
-  [`stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.14.2/columnbatch/stripe_directory.go) (`OpenStripeDirectory`, `StripeDirectory.DecodeChunkInto`),
-  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.14.2/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
-  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/v0.14.2/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
+  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
+  [`stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_directory.go) (`OpenStripeDirectory`, `StripeDirectory.DecodeChunkInto`),
+  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
+  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.0/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
 - **`VRS1` / `VRT1` fixed-schema storage:**
   [`compact_primary_vrt1.go`](../../pkg/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
   [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`).

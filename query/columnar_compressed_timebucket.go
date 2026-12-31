@@ -31,6 +31,7 @@ type tbMergeScratch struct {
 	tab        []uint32
 	arena      []byte
 	preds      []CompressedPredicate
+	predArenas compressedPredArenas
 	aggSpecs   []columnbatch.TimeBucketAggSpec
 	outSlot    []int
 	singleSnap [1]*durable.Snapshot
@@ -69,6 +70,7 @@ func CompressedTimeBucketAgg(
 		if merr := openStripeOnce(sc, stripe); merr != nil {
 			return merr
 		}
+		defer sc.releaseStripe()
 		vs := &sc.verified
 		sel, hasSel, residual, _, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 		if merr != nil {
@@ -411,7 +413,7 @@ func (s *Statement) planTimeBucketAgg(src Source, args []any, ms *tbMergeScratch
 		p.isGroupBytes = gt == columnbatch.TypeBytes
 	}
 	var hasUnhandled bool
-	ms.preds, hasUnhandled, p.alwaysFalse = extractASTCompressedPreds(ms.preds, tree.Where, schema, args)
+	ms.preds, hasUnhandled, p.alwaysFalse = ms.extractASTCompressedPreds(tree.Where, schema, args)
 	if hasUnhandled {
 		return tbAggPlan{}, false
 	}
@@ -595,6 +597,17 @@ func (s *Statement) finalizeTimeBucketGroups(
 	return ext.finalizeSurvivingGroups(e, &frame.intermediate, args, e.Options.Cancel, rootIntermediate, resRows, resBytes, numSpecs)
 }
 
+// releaseInputs detaches arguments and snapshots after all workers return,
+// including when planning or evaluation declines the compressed path.
+func (ms *tbMergeScratch) releaseInputs() {
+	ms.singleSnap[0] = nil
+	clear(ms.preds)
+	ms.preds = ms.preds[:0]
+	clear(ms.predArenas.bytesIn)
+	ms.predArenas.bytesIn = ms.predArenas.bytesIn[:0]
+	ms.predArenas.i64In = ms.predArenas.i64In[:0]
+}
+
 func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	e *Exec,
 	src Source,
@@ -609,6 +622,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	}
 	sc := e.file.ensureColumnar()
 	ms := &sc.cSc.tbScratch
+	defer ms.releaseInputs()
 	p, ok := s.planTimeBucketAgg(src, args, ms)
 	if !ok {
 		return Cursor{}, false, 0, nil
@@ -632,7 +646,6 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	if !p.alwaysFalse && nonEmpty > 0 {
 		nOpt, nerr := normalizeFileOptions(e.Options)
 		if nerr != nil {
-			ms.singleSnap[0] = nil
 			return Cursor{}, true, 0, nerr
 		}
 		workers := columnarWorkerCount(nOpt.workers, len(snaps))
@@ -694,7 +707,6 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 				}
 				return nil
 			})
-		ms.singleSnap[0] = nil
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return Cursor{}, false, 0, nil
 		}
@@ -723,7 +735,6 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 			}
 		}
 	} else {
-		ms.singleSnap[0] = nil
 		cs.RowsTotal = totalRows
 	}
 

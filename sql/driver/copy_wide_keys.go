@@ -18,7 +18,7 @@ func (pb *widePartitionBuf) Len() int { return len(pb.pendingConflictSpans) }
 
 func (pb *widePartitionBuf) Key(index int) []byte {
 	sp := pb.pendingConflictSpans[index]
-	return pb.pendingConflictArena[sp.start:sp.end]
+	return pb.pendingConflictArena[sp.start:sp.end:sp.end]
 }
 
 func (pb *widePartitionBuf) appendPendingConflictSpans() {
@@ -64,6 +64,7 @@ func (pb *widePartitionBuf) resetBatch() {
 func (pb *widePartitionBuf) resetBatchKeepPrev() {
 	pb.wb.Reset()
 	pb.keySpans = pb.keySpans[:0]
+	clear(pb.keys)
 	pb.keys = pb.keys[:0]
 	pb.keyArena = pb.keyArena[:0]
 }

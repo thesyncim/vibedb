@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type rows struct {
@@ -91,12 +92,14 @@ func (r *rows) Close() error {
 	// ColumnTypes may have populated this connection-owned cache, so merely
 	// dropping stmt would still retain the plan through these strings. Clear
 	// the elements before keeping the capacity for the next query.
-	clear(r.schema)
-	r.schema = r.schema[:0]
+	r.schema = memlife.ResetSlice(r.schema, maxCatalogViewColumns)
+	r.scratch = memlife.ReuseBytes(r.scratch, maxSQLParameterBytes)
 	r.schemaOK = false
 	return err
 }
 
+// Next lends read-only byte values until the following Next or Close.
+// Clip each view so append cannot overwrite adjacent cells or row scratch.
 func (r *rows) Next(dest []sqldriver.Value) error {
 	if r.closed {
 		return io.EOF
@@ -173,11 +176,11 @@ func (r *rows) value(cell query.Cell) sqldriver.Value {
 			raw = r.scratch[start:]
 		}
 		if !hasASCIIExponent(raw) {
-			return raw
+			return raw[:len(raw):len(raw)]
 		}
 		start := len(r.scratch)
 		r.scratch = query.AppendPositionalNumber(r.scratch, raw)
-		return r.scratch[start:]
+		return r.scratch[start:len(r.scratch):len(r.scratch)]
 	case query.TypeString:
 		value, _ := cell.TextBytes()
 		if len(value) == 0 {
@@ -186,7 +189,7 @@ func (r *rows) value(cell query.Cell) sqldriver.Value {
 		return value
 	default:
 		if raw := cell.Payload(); len(raw) != 0 {
-			return raw
+			return raw[:len(raw):len(raw)]
 		}
 		return emptyDriverBytes
 	}

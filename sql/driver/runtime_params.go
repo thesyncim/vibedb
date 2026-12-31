@@ -230,41 +230,30 @@ func markDocumentParam(kinds []ParamKind, operand sqlast.Operand) {
 	}
 }
 
-// runtimeValues validates and copies caller-owned interface headers into the
-// connection arena. queryRows and stmt.exec may clear the returned slice; they
-// can therefore never mutate the caller's args slice.
+// runtimeValuesOrdered gathers numbered arguments directly into the
+// connection's binding storage. The consumer clears the interface headers on
+// return or, for a paged producer, on Close. Caller slots are never modified.
 func (c *conn) runtimeValuesOrdered(kinds []ParamKind, order []int, expectedInputs int, values []any) ([]any, error) {
 	if len(values) != expectedInputs {
 		return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", expectedInputs, len(values))
 	}
-	if len(order) == 0 {
-		return c.runtimeValues(kinds, values)
+	n := len(values)
+	if len(order) != 0 {
+		n = len(order)
 	}
-	if cap(c.runtimeArgs) < len(order) {
-		c.runtimeArgs = make([]any, len(order))
-	} else if len(c.runtimeArgs) > len(order) {
-		clear(c.runtimeArgs[len(order):])
-	}
-	expanded := c.runtimeArgs[:len(order)]
-	for i, paramNum := range order {
-		if paramNum < 1 || paramNum > len(values) {
-			clear(expanded)
-			return nil, fmt.Errorf("vibedb: parameter $%d out of range for %d arguments", paramNum, len(values))
-		}
-		expanded[i] = values[paramNum-1]
-	}
-	res, err := c.runtimeValues(kinds, expanded)
-	clear(expanded)
-	return res, err
-}
-
-func (c *conn) runtimeValues(kinds []ParamKind, values []any) ([]any, error) {
-	c.resetArgs(len(values))
-	clear(c.args)
-
+	c.resetArgs(n)
+	c.timeArgs = c.timeArgs[:0]
 	total := 0
-	for i, value := range values {
-		normalized, err := normalizeRuntimeValue(value)
+	for i := range n {
+		source := i
+		if len(order) != 0 {
+			if order[i] < 1 || order[i] > len(values) {
+				clear(c.args)
+				return nil, fmt.Errorf("vibedb: parameter $%d out of range for %d arguments", order[i], len(values))
+			}
+			source = order[i] - 1
+		}
+		normalized, err := c.normalizeRuntimeValue(values[source])
 		if err != nil {
 			clear(c.args)
 			return nil, err
@@ -328,7 +317,33 @@ func (c *conn) runtimeValues(kinds []ParamKind, values []any) ([]any, error) {
 	return c.args, nil
 }
 
-func normalizeRuntimeValue(argument any) (any, error) {
+// timestampArg writes a canonical text parameter into a connection-owned byte
+// slot. Its boxed slice header can be passed through []any without allocation.
+// A bind holds exclusive access through execution and result consumption. The
+// next bind can overwrite the bytes. Close drops every slot.
+func (c *conn) timestampArg(ts time.Time) any {
+	// Keep at most 1,024 small byte buffers per connection. A larger bind
+	// owns its excess values through the normal argument lifetime.
+	const maxRetained = 1024
+	n := len(c.timeArgs)
+	if n == maxRetained {
+		return sqlast.AppendCanonicalTimestamptzUTC(nil, ts)
+	}
+	if n == cap(c.timeArgs) {
+		c.timeArgs = append(c.timeArgs, nil)
+	} else {
+		c.timeArgs = c.timeArgs[:n+1]
+	}
+	prev, _ := c.timeArgs[n].([]byte)
+	raw := sqlast.AppendCanonicalTimestamptzUTC(prev[:0], ts)
+	// Years outside 0000..9999 have a variable-width spelling.
+	if len(raw) != len(prev) {
+		c.timeArgs[n] = raw[:len(raw):len(raw)]
+	}
+	return c.timeArgs[n]
+}
+
+func (c *conn) normalizeRuntimeValue(argument any) (any, error) {
 	switch value := argument.(type) {
 	case nil, bool,
 		int, int8, int16, int32, int64,
@@ -378,22 +393,22 @@ func normalizeRuntimeValue(argument any) (any, error) {
 	case *query.Number:
 		return argument, nil
 	case time.Time:
-		return formatCanonicalTimestampUTC(value), nil
+		return c.timestampArg(value), nil
 	case *time.Time:
 		if value == nil {
 			return nil, nil
 		}
-		return formatCanonicalTimestampUTC(*value), nil
+		return c.timestampArg(*value), nil
 	case stdsql.NullTime:
 		if !value.Valid {
 			return nil, nil
 		}
-		return formatCanonicalTimestampUTC(value.Time), nil
+		return c.timestampArg(value.Time), nil
 	case *stdsql.NullTime:
 		if value == nil || !value.Valid {
 			return nil, nil
 		}
-		return formatCanonicalTimestampUTC(value.Time), nil
+		return c.timestampArg(value.Time), nil
 	default:
 		return nil, fmt.Errorf(
 			"vibedb: cannot bind %T as a SQL parameter", argument)

@@ -134,6 +134,7 @@ type CompressedExecScratch struct {
 	i64FactKeys           *columnbatch.Batch
 	projCols              []int
 	residual              []CompressedPredicate
+	predOrder             []int
 	join                  joinExecScratch
 	tbResult              columnbatch.TimeBucketDictResult
 	tbDeclined            bool
@@ -155,6 +156,24 @@ func openStripeOnce(sc *CompressedExecScratch, stripe []byte) error {
 	return nil
 }
 
+// releaseStripe runs before returning an inline page lease or reusing the
+// staging arena. The worker owns counts and offsets, but its dictionary
+// views borrow the encoded stripe and residuals borrow predicate inputs.
+func (sc *CompressedExecScratch) releaseStripe() {
+	sc.verified.Clear()
+	clear(sc.residual)
+	sc.residual = sc.residual[:0]
+	if sc.join.freqView.Rows != 0 {
+		sc.join.freqView.DictLikeView = columnbatch.DictLikeView{}
+	}
+	if sc.join.probeDict.Rows != 0 {
+		sc.join.probeDict = columnbatch.DictLikeView{}
+	}
+	if sc.join.probeFreqView.Rows != 0 {
+		sc.join.probeFreqView.DictLikeView = columnbatch.DictLikeView{}
+	}
+}
+
 func (sc *CompressedExecScratch) ensureDecodeBatch() *columnbatch.Batch {
 	if sc.decodeBatch == nil {
 		sc.decodeBatch = columnbatch.GetBatch()
@@ -162,20 +181,19 @@ func (sc *CompressedExecScratch) ensureDecodeBatch() *columnbatch.Batch {
 	return sc.decodeBatch
 }
 
-// Release returns the pooled decode batch held by sc.
+// Release returns pooled batches and drops retained work buffers. Call only
+// after all scans using sc have returned. The scratch can then be reused.
 func (sc *CompressedExecScratch) Release() {
 	if sc == nil {
 		return
 	}
 	if sc.decodeBatch != nil {
 		columnbatch.PutBatch(sc.decodeBatch)
-		sc.decodeBatch = nil
 	}
 	if sc.i64FactKeys != nil {
 		columnbatch.PutBatch(sc.i64FactKeys)
-		sc.i64FactKeys = nil
 	}
-	sc.topKCache = nil
+	*sc = CompressedExecScratch{}
 }
 
 func canSkipBlock(sm storeio.WideBlockSkipView, preds []CompressedPredicate) (skip bool, viaVTT1 bool) {
@@ -278,6 +296,10 @@ func stackOrAlloc[T any](buf []T, n int) []T {
 //  3. Late-materialize ONLY projCols (plus any residual predicate columns) in
 //     <= 4096-row chunks via VerifiedStripe.DecodeWideChunkWithScratchInto.
 //  4. Invoke fn(batch, chunkSel) containing only surviving row indices.
+//
+// The caller owns preds and projCols through the scan. The batch and selection
+// belong to sc and are valid only inside fn. Use distinct scratch for nested
+// scans. A nil sc creates temporary scratch for this call.
 func ScanCompressedFiltered(
 	snap *durable.Snapshot,
 	preds []CompressedPredicate,
@@ -304,6 +326,7 @@ func ScanCompressedFiltered(
 		if err := openStripeOnce(sc, stripe); err != nil {
 			return err
 		}
+		defer sc.releaseStripe()
 		sel, hasSel, residual, matched, err := evalStripePreds(&sc.verified, v.Rows(), preds, sc)
 		if err != nil || (hasSel && len(sel) == 0) {
 			return err
@@ -356,7 +379,7 @@ func ScanCompressedFiltered(
 			}
 			stats.RowsMatched += uint64(len(sc.chunkSel))
 			if fn != nil {
-				return fn(dst, sc.chunkSel)
+				return fn(dst, sc.chunkSel[:len(sc.chunkSel):len(sc.chunkSel)])
 			}
 			return nil
 		}
@@ -512,6 +535,7 @@ func scanOneWideSnapshot(
 		if merr := openStripeOnce(sc, stripe); merr != nil {
 			return merr
 		}
+		defer sc.releaseStripe()
 		vs := &sc.verified
 		sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 		if merr != nil || (hasSel && len(sel) == 0) {
@@ -553,6 +577,7 @@ func scanWideSnapshotsParallelCtx[C any](
 				if merr := openStripeOnce(sc, stripe); merr != nil {
 					return merr
 				}
+				defer sc.releaseStripe()
 				vs := &sc.verified
 				sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 				if merr != nil || (hasSel && len(sel) == 0) {
@@ -643,6 +668,7 @@ func scanOneWideSnapshotBlocks(
 		if merr := openStripeOnce(sc, stripe); merr != nil {
 			return merr
 		}
+		defer sc.releaseStripe()
 		vs := &sc.verified
 		sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 		if merr != nil || (hasSel && len(sel) == 0) {
@@ -695,6 +721,7 @@ func scanWideBlocksParallelCtx[C any](
 				if merr := openStripeOnce(sc, stripe); merr != nil {
 					return merr
 				}
+				defer sc.releaseStripe()
 				vs := &sc.verified
 				sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc)
 				if merr != nil || (hasSel && len(sel) == 0) {
@@ -801,6 +828,7 @@ func scanWideBlocksParallel(
 			if merr := openStripeOnce(wSc, stripe); merr != nil {
 				return merr
 			}
+			defer wSc.releaseStripe()
 			vs := &wSc.verified
 			sel, hasSel, residual, matched, merr := evalStripePreds(vs, rows, preds, wSc)
 			if merr != nil || (hasSel && len(sel) == 0) {
@@ -837,6 +865,7 @@ func scanWideBlocksParallel(
 			if perr := openStripeOnce(coord, stripe); perr != nil {
 				return perr
 			}
+			defer coord.releaseStripe()
 			vs := &coord.verified
 			sel, hasSel, residual, matched, perr := evalStripePreds(vs, rows, preds, coord)
 			if perr != nil || (hasSel && len(sel) == 0) {
@@ -968,6 +997,10 @@ func (p *plan) runMultiFileColumnarSnapshots(
 	sc.cPreds = preds
 	sc.cPredBytesIn = bytesIn
 	sc.cPredI64In = i64In
+	// Workers consume literals synchronously. Do not retain the plan or
+	// argument bytes across executions, including a declined fast path.
+	defer clear(preds)
+	defer clear(bytesIn)
 
 	if alwaysFalse {
 		return p.runEmptyColumnarResult(e, stats.RowsTotal)

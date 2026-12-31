@@ -42,11 +42,12 @@ func TestColumnarOrdinalOverflowAndAppend(t *testing.T) {
 	const rows = 65536
 	_, wb := makeLogWideBatch(rows, 0, -1, "")
 	const base = uint64(math.MaxUint64 - rows)
-	if _, err := PrepareColumnarWideBlock(nil, wb, []int{0}, nil, base+2, nil); !errors.Is(err, storeio.ErrInvalidWrite) {
+	var scratch WideBlockScratch
+	var blk PreparedWideBlock
+	if err := blk.Prepare(nil, wb, []int{0}, nil, base+2, &scratch); !errors.Is(err, storeio.ErrInvalidWrite) {
 		t.Fatalf("wrap accepted: %v", err)
 	}
-	blk, err := PrepareColumnarWideBlock(nil, wb, []int{0}, nil, base, nil)
-	if err != nil {
+	if err := blk.Prepare(nil, wb, []int{0}, nil, base, &scratch); err != nil {
 		t.Fatal(err)
 	}
 	if len(blk.blk.keyBlock) != 8 || binary.BigEndian.Uint64(blk.FirstKey()) != base || binary.BigEndian.Uint64(blk.LastKey()) != math.MaxUint64-1 {

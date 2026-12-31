@@ -722,9 +722,7 @@ func BenchmarkFileColumnarTopNJIT(b *testing.B) {
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
 		projCols := p.buildColumnarProjection(schema.Columns, sc)
-		var orderSlotsBuf [16]int
-		var projSlotsBuf [32]int
-		orderSlots, projSlots := p.fillTopNSlots(sc, orderSlotsBuf[:], projSlotsBuf[:])
+		orderSlots, projSlots := p.fillTopNSlots(sc)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {

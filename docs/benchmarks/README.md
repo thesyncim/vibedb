@@ -530,12 +530,13 @@ on an idle host. For comparisons, use the same benchmark source in both
 trees and alternate the two binaries across samples.
 
 ```sh
-go test ./store/durable -run '^$' -bench '^(BenchmarkClusteredLayout|BenchmarkOverflowProjection|BenchmarkColumnarOverflowSelectivePoint|BenchmarkWideLeafPointLookupHit|BenchmarkWideLeafPrefixRange10Rows)$' -cpu=1 -count=8 -benchmem -benchtime=150ms
+go test ./store/durable -run '^$' -bench '^(BenchmarkClusteredLayout|BenchmarkOverflowProjection|BenchmarkOverflowChainRebuild|BenchmarkColumnarOverflowSelectivePoint|BenchmarkWideLeafPointLookupHit|BenchmarkWideLeafPrefixRange10Rows)$' -cpu=1 -count=8 -benchmem -benchtime=150ms
 ```
 
 `ClusteredLayout` prepares 4,096 event rows. `Prepare` uses input ordered
 by ID. `ClusterByService` sorts the same rows by service and ID. Both time
-preparation alone. The point and ten-row range cases read the published
+preparation with an existing worker and output arena. `PrepareFirstUse`
+includes creating their storage. The point and ten-row range cases read the published
 block. The [leaf layout](../formats/storage-leaves.md#14-typed-columnar-primary-leaves-vclf)
 determines the following size metrics.
 
@@ -551,12 +552,16 @@ Its `file-B` reports the store's logical file end. The `Cold` cases discard
 the checked directory on every iteration and reread the entire prefix.
 The page cache, overflow page map, scratch and destination remain warm.
 The `All` case decodes every column from the encoded spans on every scan.
-Neither benchmark measures filesystem block allocation.
+`OverflowChainRebuild` evicts both the overflow page map and the checked
+directory before every scan. The timer includes releasing the old entry,
+walking the chain and validating the new prefix. These tests use admitted
+pages and an already sized destination. File lengths exclude filesystem
+allocation overhead.
 
 [Directory admission tests](../../store/durable/store_file_columnar_directory_test.go)
-also open a different, previously unread directory on every allocation
-measurement. They check one, four and all columns. Mapping a new overflow
-chain and growing output buffers are separate setup costs.
+count all allocations across twelve complete misses per projection.
+They also race eviction against active scans. A separate raw scan test
+checks that the scratch releases its page view on return, error and panic.
 
 ## Native SQL storage and point operations
 

@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
@@ -39,7 +40,8 @@ func TestArrayWireMatchesPostgres(t *testing.T) {
 			if want == "" {
 				continue
 			}
-			got, err := newArrayEncoder(array.oid, int16(format)).appendArray(nil, &cell, maxDataRowBytes)
+			enc := arrayEncoder{arrayOp: arrayOpFor(array.oid, int16(format))}
+			got, err := enc.appendArray(nil, &cell, maxDataRowBytes)
 			if err != nil {
 				t.Fatalf("%s: %v", tc.raw, err)
 			}
@@ -50,6 +52,54 @@ func TestArrayWireMatchesPostgres(t *testing.T) {
 			if value != want {
 				t.Errorf("%s format %d = %s, want %s", tc.raw, format, value, want)
 			}
+		}
+	}
+}
+
+// Exercise schema reset as well as payload encoding. Alternating types
+// catches a stale element operation or a scratch buffer held by a column.
+func arrayResultFixture() func() bool {
+	var enc CellRowEncoder
+	columns := []DirectColumn{{OID: 1007}, {OID: 1009}}
+	formats := []int16{formatBinary}
+	values := []query.Cell{query.JSONValueCell([]byte("[1,null]")), query.JSONValueCell([]byte("[\"abc\"]"))}
+	dst := make([]byte, 0, 512)
+	return func() bool {
+		enc.Reset(columns, formats)
+		enc.SetColumn(0, values[:1])
+		enc.SetColumn(1, values[1:])
+		out, err := enc.AppendRow(dst[:0], 0)
+		enc.Release()
+		if err != nil || len(out) != 74 {
+			return false
+		}
+		return binary.BigEndian.Uint32(out[19:23]) == uint32(oidInt4) &&
+			binary.BigEndian.Uint32(out[55:59]) == uint32(oidText) && string(out[71:]) == "abc"
+	}
+}
+
+func TestArrayResultZeroAlloc(t *testing.T) {
+	run := arrayResultFixture()
+	if n := testing.AllocsPerRun(1, func() {
+		for range 64 {
+			if !run() {
+				t.Fatal("invalid array row")
+			}
+		}
+	}); n != 0 {
+		t.Fatalf("%g allocations", n)
+	}
+}
+
+func BenchmarkArrayResult(b *testing.B) {
+	run := arrayResultFixture()
+	if !run() {
+		b.Fatal("invalid array row")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if !run() {
+			b.Fatal("invalid array row")
 		}
 	}
 }

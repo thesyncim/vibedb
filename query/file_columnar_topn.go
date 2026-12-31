@@ -1080,9 +1080,7 @@ func (p *plan) runFileColumnarTopN(
 		return handled, err
 	}
 
-	var orderSlotsBuf [16]int
-	var projSlotsBuf [32]int
-	orderSlots, projSlots := p.fillTopNSlots(sc, orderSlotsBuf[:], projSlotsBuf[:])
+	orderSlots, projSlots := p.fillTopNSlots(sc)
 
 	dir0 := p.order[0].dir
 	os0 := orderSlots[0]

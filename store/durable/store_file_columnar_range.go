@@ -630,6 +630,7 @@ func (c *Table) streamWideColumnarRangeLease(
 				hasOv  bool
 			)
 			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state, 0); eErr == nil {
+				defer entry.release()
 				if kb, kbErr := c.getOrCacheOverflowKeyBlock(state, entry, total); kbErr != nil {
 					return false, kbErr
 				} else if kb != nil {
@@ -758,6 +759,7 @@ func (c *Table) decodeOverflowProjection(
 	if err != nil {
 		return true, err
 	}
+	defer entry.release()
 	r := overflowChainReaderPool.Get()
 	r.cachedEntry = nil
 	r.cachedSpanIdx = -1
@@ -794,6 +796,7 @@ func (c *Table) findRangeInOverflowKeyChain(
 	if err != nil {
 		return 0, 0, false, err
 	}
+	defer entry.release()
 	if kb, kerr := c.getOrCacheOverflowKeyBlock(state, entry, rows); kerr != nil {
 		return 0, 0, false, kerr
 	} else if kb != nil {

@@ -343,15 +343,20 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 
 func (p *plan) emitColumnarRadixGroups(e *Exec, res exprjit.RadixGroupAggResult, spec columnarDenseInt64GroupSpec) error {
 	nGroups := len(res.Keys)
-	order := make([]int32, nGroups)
-	for i := range order {
-		order[i] = int32(i)
-	}
+	// Unordered results stream directly from the radix output. Ordered
+	// results reuse the executor's row indexes until the cells are copied.
+	var order []int
 	if spec.orderByGroup && nGroups > 1 {
+		sc := e.file.ensureColumnar()
+		sc.groupOrder = resetSliceCap(sc.groupOrder, nGroups)
+		order = sc.groupOrder
+		for i := range order {
+			order[i] = i
+		}
 		if spec.orderDesc {
-			slices.SortFunc(order, func(a, b int32) int { return cmp.Compare(res.Keys[b], res.Keys[a]) })
+			slices.SortFunc(order, func(a, b int) int { return cmp.Compare(res.Keys[b], res.Keys[a]) })
 		} else {
-			slices.SortFunc(order, func(a, b int32) int { return cmp.Compare(res.Keys[a], res.Keys[b]) })
+			slices.SortFunc(order, func(a, b int) int { return cmp.Compare(res.Keys[a], res.Keys[b]) })
 		}
 	}
 	outRows := nGroups
@@ -365,7 +370,10 @@ func (p *plan) emitColumnarRadixGroups(e *Exec, res exprjit.RadixGroupAggResult,
 	for ci, pc := range p.columns {
 		cells := r.Columns[ci].Cells
 		for row := range outRows {
-			idx := order[row]
+			idx := row
+			if order != nil {
+				idx = order[row]
+			}
 			switch pc.agg {
 			case aggNone:
 				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(res.Keys[idx])}

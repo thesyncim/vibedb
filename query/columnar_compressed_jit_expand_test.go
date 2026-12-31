@@ -854,47 +854,8 @@ func BenchmarkCompressedStripeMultiAggJIT(b *testing.B) {
 				}
 			}
 		})
-		b.Run(tc.name+"/DecodeFallback", func(b *testing.B) {
-			p, err := stmt.q.compiled()
-			if err != nil {
-				b.Fatal(err)
-			}
-			sc := &fileColumnarScratch{}
-			defer sc.release()
-			projCols := p.buildColumnarProjection(schema.Columns, sc)
-			var opScratch columnbatch.CompressedOpScratch
-			var rawScan durable.ColumnarRawScanScratch
-			var stripeBuf []byte
-			var pred columnarPredScratch
-			dst := columnbatch.GetBatch()
-			defer columnbatch.PutBatch(dst)
-			b.ResetTimer()
-			b.ReportAllocs()
-			for range b.N {
-				sc.aggs = p.resetColumnarAggs(sc.aggs)
-				if err := snap.ScanColumnarRawStripesInto(&rawScan, func(v *durable.ColumnarRawBlockView) error {
-					stripe, err := v.MaterializeStripeInto(stripeBuf)
-					if err != nil {
-						return err
-					}
-					if v.HasStripeOverflow() {
-						stripeBuf = stripe
-					}
-					for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
-						chunkRows := min(columnbatch.MaxBatchRows, v.Rows()-start)
-						if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, start, chunkRows, projCols, &opScratch); err != nil {
-							return err
-						}
-						if err := p.accumulateColumnarSingleRowBatch(sc, dst, sc.aggs, p.where, &pred, nil); err != nil {
-							return err
-						}
-					}
-					return nil
-				}); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
+		benchmarkReferenceAgg(b, tc.name, stmt, snap, schema)
+		stmt.Release()
 	}
 }
 

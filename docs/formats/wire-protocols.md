@@ -599,7 +599,10 @@ SELECTs directly on the reactor goroutine via `BackendDirectPGv3Int64Writer`
 with zero allocations. `tryBinaryDMLInline` coalesces up to
 `pipeDMLMaxBatch = 16` back-to-back matching `UPDATE`/`DELETE` or typed `INSERT`
 frames into a single `runWrites` call and emits pre-baked 9-byte reply headers
-when every row reports the same count (`0` or `1`).
+when every row reports the same count (`0` or `1`). Buffered typed writes
+reuse the session's input and reply storage. A backend borrows argument
+spans only during synchronous dispatch. If the backend declines a PostgreSQL
+batch, the single-row retry decodes its arguments again.
 
 ---
 

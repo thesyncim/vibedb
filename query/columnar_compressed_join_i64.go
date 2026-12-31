@@ -1946,6 +1946,7 @@ func scanJoinI64SnapBlocksParallel(
 			if perr := openStripeOnce(coord, stripe); perr != nil {
 				return perr
 			}
+			defer coord.releaseStripe()
 			m, perr := runOne(0, v.Rows(), &coord.verified, coord)
 			totalStats.RowsMatched += m
 			return perr
@@ -1972,6 +1973,7 @@ func scanJoinI64SnapBlocksParallel(
 			if merr := openStripeOnce(wSc, stripe); merr != nil {
 				return merr
 			}
+			defer wSc.releaseStripe()
 			m, err := runOne(wIdx, bRows[bi], &wSc.verified, wSc)
 			perWorkerMatched[wIdx] += m
 			return err
@@ -2003,6 +2005,7 @@ func scanJoinI64SnapBlocksParallel(
 			if perr := openStripeOnce(coord, stripe); perr != nil {
 				return perr
 			}
+			defer coord.releaseStripe()
 			m, perr := runOne(0, v.Rows(), &coord.verified, coord)
 			totalStats.RowsMatched += m
 			return perr

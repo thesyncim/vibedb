@@ -59,6 +59,9 @@ type compressedGroupJITScratch struct {
 var compressedGroupJITPool = memlife.NewPool(
 	func() *compressedGroupJITScratch { return &compressedGroupJITScratch{} },
 	func(s *compressedGroupJITScratch) bool {
+		// The spec borrows the plan, batch mapping and two FOR views.
+		s.spec.p, s.spec.valToBatch = nil, nil
+		clear(s.spec.grpViews[:])
 		s.in = exprjit.EvalInput{}
 		s.res = exprjit.EvalResult{}
 		s.nI64P = 0

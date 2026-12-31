@@ -41,6 +41,21 @@ func TestDriverConnectionUsesOneQueryWorker(t *testing.T) {
 	}
 }
 
+func TestRowsClipsBorrowedCells(t *testing.T) {
+	r := rows{scratch: make([]byte, 0, 64)}
+	raw := []byte("1.52.5[]")
+	for _, c := range []query.Cell{
+		query.FloatSpellingCell(1.5, raw[:3]),
+		query.JSONValueCell(raw[6:]),
+		query.FloatSpellingCell(25, []byte("2.5e1")),
+	} {
+		got := r.value(c).([]byte)
+		if len(got) != cap(got) {
+			t.Fatalf("borrowed cell len=%d cap=%d", len(got), cap(got))
+		}
+	}
+}
+
 func TestRowsCloseBreaksConnectionStatementRetention(t *testing.T) {
 	connection := &conn{open: true}
 	statement := &stmt{conn: connection, query: &query.Statement{}}
@@ -109,6 +124,7 @@ func TestConnCloseReleasesOwnershipAndHighWaterStorage(t *testing.T) {
 	database := connection.db
 
 	connection.args = make([]any, 8)
+	connection.timeArgs = []any{[]byte("2026-01-01T00:00:00.000000Z")}
 	connection.pointRaw = make([]byte, 0, 1024)
 	connection.pointKeyRaw = make([]byte, 0, 1024)
 	connection.pointKeyEnds = make([]int, 0, 32)
@@ -127,7 +143,7 @@ func TestConnCloseReleasesOwnershipAndHighWaterStorage(t *testing.T) {
 	if connection.db != nil || connection.owner != nil || connection.tx != nil {
 		t.Fatal("closed connection retained its database ownership graph")
 	}
-	if connection.args != nil || connection.pointRaw != nil ||
+	if connection.args != nil || connection.timeArgs != nil || connection.pointRaw != nil ||
 		connection.pointKeyRaw != nil || connection.pointKeyEnds != nil ||
 		connection.pointKeys != nil || connection.matchKeys != nil {
 		t.Fatal("closed connection retained argument or point-query high-water buffers")

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibemem/memlife"
 )
@@ -39,67 +40,68 @@ type overflowPageSpan struct {
 	compressed bool
 }
 
-// columnarOverflowDirEntry holds the immutable page spans for one overflow
-// chain. Readers never retain page pointers. Only directory admission locks,
-// and only until the checked prefix has been published.
+// A slot owns one reference, each reader owns one through its last use of
+// the spans or directory, and each decoded-cache record owns one until
+// eviction. Replacing a slot cannot invalidate a concurrent or nested scan.
 type columnarOverflowDirEntry struct {
+	refs           atomic.Int64
 	storeID        [16]byte
 	head           storeio.PageRef
 	total          uint32
 	spans          []overflowPageSpan
+	prefix         []byte
+	dirMu          sync.Mutex
+	dir            columnbatch.StripeDirectory
 	stripeCols     atomic.Pointer[columnbatch.StripeDirectory]
-	stripe         *stripeDirectoryStorage
 	cachedKeyBlock atomic.Pointer[wideCachedKeyBlock]
 	decodedCols    atomic.Pointer[wideDecodedCols]
 }
 
-// Keep the checked directory and its backing bytes in the same allocation
-// as the stripe chain. Key chains only need the page spans.
-type stripeDirectoryStorage struct {
-	mu     sync.Mutex
-	dir    columnbatch.StripeDirectory
-	prefix []byte
-}
-
-// Group widths into bounded size classes. The largest class holds the
-// widest legal prefix. The slice exposed to the decoder has the exact length.
 const maxStripePrefix = columnbatch.StripeHeaderSize + columnbatch.MaxBatchCols*columnbatch.StripeEntrySize
 
-type stripeChain[P any] struct {
-	entry   columnarOverflowDirEntry
-	storage stripeDirectoryStorage
-	buf     P
+// Prefixes are smaller than the 64 KiB slab tier. Keep their byte arenas
+// and pointer-free page spans with the bounded lease, including across GC.
+var overflowDirPool scratchlease.Pool[columnarOverflowDirEntry]
+
+// A racing reader can still have the address of an evicted entry. Never
+// resurrect zero or overwrite refs during recycling. A successful retain
+// may refer to a later use of the address, so recheck the slot and identity.
+func (e *columnarOverflowDirEntry) retain() bool {
+	for n := e.refs.Load(); n > 0; n = e.refs.Load() {
+		if e.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
 }
 
-func (s *stripeChain[P]) init(prefix []byte) *columnarOverflowDirEntry {
-	s.storage.prefix = prefix
-	s.entry.stripe = &s.storage
-	return &s.entry
+func (e *columnarOverflowDirEntry) release() {
+	if e.refs.Add(-1) == 0 {
+		e.recycle()
+	}
 }
 
-func newOverflowDirEntry(prefixBytes int) *columnarOverflowDirEntry {
-	switch {
-	case prefixBytes == 0:
-		return new(columnarOverflowDirEntry)
-	case prefixBytes <= 256:
-		s := new(stripeChain[[256]byte])
-		return s.init(s.buf[:prefixBytes:prefixBytes])
-	case prefixBytes <= 1024:
-		s := new(stripeChain[[1024]byte])
-		return s.init(s.buf[:prefixBytes:prefixBytes])
-	case prefixBytes <= 4096:
-		s := new(stripeChain[[4096]byte])
-		return s.init(s.buf[:prefixBytes:prefixBytes])
-	case prefixBytes <= 16384:
-		s := new(stripeChain[[16384]byte])
-		return s.init(s.buf[:prefixBytes:prefixBytes])
-	default:
-		s := new(stripeChain[[maxStripePrefix]byte])
-		return s.init(s.buf[:prefixBytes:prefixBytes])
+func (e *columnarOverflowDirEntry) recycle() {
+	e.stripeCols.Store(nil)
+	e.dir = columnbatch.StripeDirectory{}
+	e.cachedKeyBlock.Store(nil)
+	e.decodedCols.Store(nil)
+	e.prefix = memlife.ReuseBytes(e.prefix, maxStripePrefix)
+	// Allow two spans per 4 KiB of a maximum-size stripe. Very long
+	// fragmented chains are valid but do not set the idle memory budget.
+	e.spans = memlife.ReuseCap(e.spans, 2*storeio.ColumnarWideMaxStripeBytes/4096)
+	overflowDirPool.Put(e)
+}
+
+func (c *Table) replaceOverflowDir(slot int, next *columnarOverflowDirEntry) {
+	if old := c.overflowDir[slot].Swap(next); old != nil {
+		old.release()
 	}
 }
 
 type overflowChainReader struct {
+	missing       []int
+	inlineMissing [64]int
 	pageBuf       []byte
 	columnBuf     []byte
 	cachedEntry   *columnarOverflowDirEntry
@@ -108,7 +110,9 @@ type overflowChainReader struct {
 
 var overflowChainReaderPool = memlife.NewPool(
 	func() *overflowChainReader {
-		return &overflowChainReader{cachedSpanIdx: -1}
+		r := &overflowChainReader{cachedSpanIdx: -1}
+		r.missing = r.inlineMissing[:0]
+		return r
 	},
 	func(r *overflowChainReader) bool {
 		r.cachedEntry = nil
@@ -151,37 +155,50 @@ func (c *Table) getOrBuildOverflowDir(
 		}
 	}
 	slot := overflowDirSlot(head)
-	if cur := c.overflowDir[slot].Load(); cur != nil &&
-		cur.storeID == c.storeID &&
-		cur.head == head &&
-		cur.total == expectTotal {
-		if (cur.stripe == nil) != (width == 0) || cur.stripe != nil && len(cur.stripe.prefix) != prefixBytes {
-			return nil, columnbatch.ErrCorruptStream
+	if cur := c.overflowDir[slot].Load(); cur != nil && cur.retain() {
+		if c.overflowDir[slot].Load() == cur && cur.storeID == c.storeID && cur.head == head && cur.total == expectTotal {
+			if len(cur.prefix) != prefixBytes {
+				cur.release()
+				return nil, columnbatch.ErrCorruptStream
+			}
+			return cur, nil
 		}
-		return cur, nil
+		cur.release()
 	}
 
+	entry := overflowDirPool.Get()
+	if entry == nil {
+		entry = new(columnarOverflowDirEntry)
+	}
+	if err := c.readOverflowSpans(entry, head, uint64(expectTotal), state); err != nil {
+		entry.recycle()
+		return nil, err
+	}
+	if cap(entry.prefix) < prefixBytes {
+		entry.prefix = make([]byte, prefixBytes)
+	} else {
+		entry.prefix = entry.prefix[:prefixBytes]
+	}
+	entry.storeID = c.storeID
+	entry.head, entry.total = head, expectTotal
+	entry.refs.Store(2) // slot and caller, only after complete initialization
+	c.replaceOverflowDir(slot, entry)
+	return entry, nil
+}
+
+func (c *Table) readOverflowSpans(entry *columnarOverflowDirEntry, head storeio.PageRef, want uint64, state *fileStoreState) error {
 	quantum := uint32(c.options.PageSize)
 	fileEnd := state.fileEnd
 	nextLogicalID := state.root.NextLogicalID
-	want := uint64(expectTotal)
-	var (
-		spans []overflowPageSpan
-		have  uint64
-		ref   = head
-	)
-	// A stripe can span many pages. Reserve the minimum page count once
-	// instead of growing the span slice on each power of two.
-	if width != 0 {
-		spans = make([]overflowPageSpan, 0, (int(expectTotal)-1)/columnarOverflowMaxPageBytes+1)
-	}
+	var have uint64
+	ref := head
 	for pages := 0; ref != (storeio.PageRef{}); pages++ {
 		if pages > 0 && uint64(pages) > want {
-			return nil, ErrOverflowChainCorrupt
+			return ErrOverflowChainCorrupt
 		}
 		lease, err := c.cache.Acquire(ref)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		hdr, herr := storeio.PeekAdmittedCachedOverflowHeader(
 			lease.Header(), lease.Payload(), fileEnd, nextLogicalID, quantum,
@@ -197,12 +214,12 @@ func (c *Table) getOrBuildOverflowDir(
 		}
 		lease.Release()
 		if herr != nil {
-			return nil, herr
+			return herr
 		}
 		if hdr.Total != want || hdr.Offset != have || uncompLen == 0 || uint64(uncompLen) > want-have {
-			return nil, ErrOverflowChainCorrupt
+			return ErrOverflowChainCorrupt
 		}
-		spans = append(spans, overflowPageSpan{
+		entry.spans = append(entry.spans, overflowPageSpan{
 			ref:        ref,
 			offset:     have,
 			uncompLen:  uncompLen,
@@ -211,14 +228,10 @@ func (c *Table) getOrBuildOverflowDir(
 		have += uint64(uncompLen)
 		ref = hdr.Next
 	}
-	if have != want || len(spans) == 0 {
-		return nil, ErrOverflowChainCorrupt
+	if have != want || len(entry.spans) == 0 {
+		return ErrOverflowChainCorrupt
 	}
-	entry := newOverflowDirEntry(prefixBytes)
-	entry.storeID = c.storeID
-	entry.head, entry.total, entry.spans = head, expectTotal, spans
-	c.overflowDir[slot].Store(entry)
-	return entry, nil
+	return nil
 }
 
 func (r *overflowChainReader) findSpan(entry *columnarOverflowDirEntry, off uint64) int {
@@ -334,6 +347,7 @@ func (c *Table) findKeyInOverflowKeyChain(
 	if err != nil {
 		return 0, false, err
 	}
+	defer entry.release()
 	if kb, kerr := c.getOrCacheOverflowKeyBlock(state, entry, rows); kerr != nil {
 		return 0, false, kerr
 	} else if kb != nil {
@@ -496,28 +510,28 @@ func (c *Table) overflowDirectory(state *fileStoreState, entry *columnarOverflow
 	if dir := entry.stripeCols.Load(); dir != nil {
 		return dir, nil
 	}
-	storage := entry.stripe
-	if storage == nil {
+	prefix := entry.prefix[:len(entry.prefix):len(entry.prefix)]
+	if len(prefix) == 0 {
 		return nil, columnbatch.ErrCorruptStream
 	}
-	storage.mu.Lock()
-	defer storage.mu.Unlock()
+	entry.dirMu.Lock()
+	defer entry.dirMu.Unlock()
 	if dir := entry.stripeCols.Load(); dir != nil {
 		return dir, nil
 	}
-	if err := r.readAt(c, state, entry, 0, storage.prefix); err != nil {
+	if err := r.readAt(c, state, entry, 0, prefix); err != nil {
 		return nil, err
 	}
-	dir, err := columnbatch.OpenStripeDirectory(storage.prefix, int(entry.total))
+	dir, err := columnbatch.OpenStripeDirectory(prefix, int(entry.total))
 	if err != nil {
 		return nil, err
 	}
-	if columnbatch.StripeHeaderSize+dir.NumCols()*columnbatch.StripeEntrySize != len(storage.prefix) {
+	if columnbatch.StripeHeaderSize+dir.NumCols()*columnbatch.StripeEntrySize != len(prefix) {
 		return nil, columnbatch.ErrCorruptStream
 	}
-	storage.dir = dir
-	entry.stripeCols.Store(&storage.dir)
-	return &storage.dir, nil
+	entry.dir = dir
+	entry.stripeCols.Store(&entry.dir)
+	return &entry.dir, nil
 }
 
 // decodeOverflowColumns bounds scratch by the largest selected column.

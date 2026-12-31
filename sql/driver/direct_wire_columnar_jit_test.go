@@ -80,7 +80,23 @@ func encodeQueryBinaryRef(tb testing.TB, sess *Session, q string, oids []int32, 
 		tb.Fatalf("Query: %v", err)
 	}
 	defer rows.Close()
-	var out []byte
+	return appendQueryBinaryRef(nil, rows, oids)
+}
+
+// The cursor and arguments belong to the caller. Encoding copies the row
+// into out while the cursor is live, so the bytes survive Close and reuse.
+func encodeQueryBinaryInto(tb testing.TB, sess *Session, q string, oids []int32, args []any, cur *Cursor, out []byte) ([]byte, int64) {
+	if err := sess.QueryInto(context.Background(), q, args, cur); err != nil {
+		tb.Fatalf("QueryInto: %v", err)
+	}
+	out, n := appendQueryBinaryRef(out, cur, oids)
+	if err := cur.Close(); err != nil {
+		tb.Fatalf("Close: %v", err)
+	}
+	return out, n
+}
+
+func appendQueryBinaryRef(out []byte, rows *Cursor, oids []int32) ([]byte, int64) {
 	var cnt int64
 	for rows.Next() {
 		var rowStart int
@@ -104,6 +120,33 @@ func encodeQueryBinaryRef(tb testing.TB, sess *Session, q string, oids []int32, 
 		cnt++
 	}
 	return out, cnt
+}
+
+func TestDurablePKRangeQueryScanIntoZeroAlloc(t *testing.T) {
+	db, sess := setupWireBinOrdersDB(t, 512, true)
+	defer db.Close()
+	defer sess.Close()
+	const q = "SELECT id, status, amount, price FROM orders WHERE id >= $1 AND id <= $2"
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8}
+	var cur Cursor
+	var lo, hi int64
+	args := []any{&lo, &hi}
+	buf := make([]byte, 0, 512*64)
+	for _, span := range []int64{500, 100} {
+		lo, hi = 1, span
+		want, wantRows := encodeQueryBinaryRef(t, sess, q, oids, lo, hi)
+		run := func() {
+			got, rows := encodeQueryBinaryInto(t, sess, q, oids, args, &cur, buf[:0])
+			if rows != wantRows || !bytes.Equal(got, want) {
+				t.Fatalf("range %d..%d: got %d rows, want %d", lo, hi, rows, wantRows)
+			}
+			if cur.rows != nil || cur.prepared != nil || cur.session != nil || sess.current != nil {
+				t.Fatal("cursor retained a borrow after Close")
+			}
+		}
+		run()
+		assertZeroAllocs(t, "Session.QueryInto and PG binary output", 50, run)
+	}
 }
 
 func TestDurablePKRangeWireBinaryParityAndZeroAlloc(t *testing.T) {
@@ -245,6 +288,16 @@ func BenchmarkDurablePKRangeWireBinaryInt8Float8(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				_, _ = encodeQueryBinaryRef(b, sess, q, oids, rng[0], rng[1])
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/QueryScanInto", span), func(b *testing.B) {
+			var cur Cursor
+			args := []any{&rng[0], &rng[1]}
+			buf, _ = encodeQueryBinaryInto(b, sess, q, oids, args, &cur, buf[:0])
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				buf, _ = encodeQueryBinaryInto(b, sess, q, oids, args, &cur, buf[:0])
 			}
 		})
 	}

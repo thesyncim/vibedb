@@ -150,6 +150,8 @@ type fileColumnarScratch struct {
 	singleRowCtx    singleRowAggScanCtx
 	groupedCtx      groupedAggScanCtx
 	topNCtx         topNScanCtx
+	slotBuf         [48]int
+	extraSlots      []int
 	projCtx         projectionScanCtx
 	singleSnap      [1]*durable.Snapshot
 	singleSnapWide  bool
@@ -189,8 +191,11 @@ func (s *fileColumnarScratch) release() {
 	s.groupOrder = nil
 	s.partOrder = nil
 	s.topN.release()
-	for i := range s.workers {
-		s.workers[i].release()
+	// A smaller final query may have shortened workers without returning
+	// the batches owned by temporarily idle workers.
+	workers := s.workers[:cap(s.workers)]
+	for i := range workers {
+		workers[i].release()
 	}
 	s.workers = nil
 	s.cSc.Release()
@@ -201,6 +206,7 @@ func (s *fileColumnarScratch) release() {
 	s.singleRowCtx = singleRowAggScanCtx{}
 	s.groupedCtx = groupedAggScanCtx{}
 	s.topNCtx = topNScanCtx{}
+	s.extraSlots = nil
 	s.projCtx = projectionScanCtx{}
 	s.singleSnap[0] = nil
 	s.sel16Buf = nil
@@ -223,7 +229,9 @@ func growKeepCap[T any](s []T, n int) []T {
 }
 
 func (s *fileColumnarScratch) ensureWorkers(n int) []fileColumnarWorker {
-	s.workers = growKeepCap(s.workers, n)
+	// Preserve parked workers across a shrink followed by growth. Copying
+	// only the visible prefix would orphan the other workers' decode batches.
+	s.workers = growKeepCap(s.workers[:cap(s.workers)], n)
 	return s.workers
 }
 

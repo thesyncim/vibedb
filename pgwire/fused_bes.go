@@ -42,8 +42,11 @@ type fusedBESFlusher struct {
 	dmlErrs     [pipeDMLMaxBatch]error
 	insRows     [pipeDMLMaxBatch]sqldriver.DirectInsertRow
 	wireParams  [sqldriver.DirectWireMaxParams]sqldriver.DirectWireParam
-	binHdr      [23]byte
-	sent        bool
+	// The session processes one binary turn at a time. Header reads,
+	// arguments and replies use this scratch in sequence. Write consumes
+	// the bytes synchronously before another frame can overwrite them.
+	binHdr [max(binExecReq2Len, pipeDMLMaxBatch*binReplyHdrLen)]byte
+	sent   bool
 }
 
 func (f *fusedBESFlusher) reset() {
@@ -291,7 +294,7 @@ func (s *session) resolveFusedParamsSelectStmt(
 		}
 		var raw []byte
 		if !sp.IsNull {
-			raw = body[sp.Off : sp.Off+sp.Len]
+			raw = body[sp.Off : sp.Off+sp.Len : sp.Off+sp.Len]
 		}
 		outParams[i] = sqldriver.DirectWireParam{
 			OID:    declaredOID,
@@ -626,7 +629,7 @@ func (view *pgBindView) decodeFusedInsertArg(body []byte, i int, declaredOID int
 	}
 	if declaredOID == oidText || declaredOID == oidVarchar || declaredOID == 0 {
 		out.IntVal = 0
-		out.TextVal = body[sp.Off : sp.Off+sp.Len]
+		out.TextVal = body[sp.Off : sp.Off+sp.Len : sp.Off+sp.Len]
 		out.IsText = true
 		return true
 	}

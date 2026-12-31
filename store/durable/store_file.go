@@ -682,7 +682,7 @@ type Table struct {
 	overlaySpare *primaryUnifiedOverlay
 	// overflowDir is a fixed-size lock-free cache of immutable overflow chain
 	// span directories (2 KiB constant memory at any table scale).
-	overflowDir [256]atomic.Pointer[columnarOverflowDirEntry]
+	overflowDir [columnarOverflowDirSlots]atomic.Pointer[columnarOverflowDirEntry]
 	// wideCache bounds memory retained by decoded wide-leaf columns and
 	// uncompressed restart-anchor key blocks attached to overflowDir entries.
 	wideCache wideColumnarCache

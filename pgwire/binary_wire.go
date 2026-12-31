@@ -96,33 +96,39 @@ func (s *session) writeBinaryStatusErr(status byte, msg string, lenBytes int) er
 	if len(msg) > maxMsg {
 		msg = msg[:maxMsg]
 	}
-	var hdr [5]byte
+	hdr := &s.fusedFlusher.binHdr
 	hdr[0] = status
 	if lenBytes == 2 {
 		binary.BigEndian.PutUint16(hdr[1:3], uint16(len(msg)))
 	} else {
 		binary.BigEndian.PutUint32(hdr[1:5], uint32(len(msg)))
 	}
-	if _, err := s.conn.Write(hdr[:1+lenBytes]); err != nil {
-		return err
+	// The message may refer to a field in the session's input arena.
+	// Keep reply scratch separate and bound even the longest errors.
+	frame := hdr[:1+lenBytes]
+	for {
+		n := copy(hdr[len(frame):], msg)
+		if _, err := s.conn.Write(hdr[:len(frame)+n]); err != nil {
+			return err
+		}
+		msg = msg[n:]
+		if len(msg) == 0 {
+			return nil
+		}
+		frame = hdr[:0]
 	}
-	if len(msg) > 0 {
-		_, err := io.WriteString(s.conn, msg)
-		return err
-	}
-	return nil
 }
 
 func (s *session) writeBinaryHandshakeErr(status byte, msg string) {
 	_ = s.writeBinaryStatusErr(status, msg, 2)
 }
 
-func (s *session) readBinaryName(dst *[binMaxNameBytes]byte, allowEmpty bool, errMsg string) (int, error) {
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(s.r.br, lenBuf[:]); err != nil {
+func (s *session) readBinaryName(dst []byte, allowEmpty bool, errMsg string) (int, error) {
+	lenBuf := s.fusedFlusher.binHdr[:2]
+	if _, err := io.ReadFull(s.r.br, lenBuf); err != nil {
 		return 0, err
 	}
-	n := int(binary.BigEndian.Uint16(lenBuf[:]))
+	n := int(binary.BigEndian.Uint16(lenBuf))
 	if (!allowEmpty && n == 0) || n > binMaxNameBytes {
 		s.writeBinaryHandshakeErr(binStatusBadProtocol, errMsg)
 		return 0, ErrBinaryWireProtocol
@@ -136,12 +142,15 @@ func (s *session) readBinaryName(dst *[binMaxNameBytes]byte, allowEmpty bool, er
 }
 
 func (s *session) binaryStartup() error {
-	var userBuf, dbBuf [binMaxNameBytes]byte
-	userLen, err := s.readBinaryName(&userBuf, false, "invalid user length")
+	// The writer is idle during startup. The two strings below take
+	// independent copies before the writer starts serving commands.
+	s.w.out = slices.Grow(s.w.out[:0], 2*binMaxNameBytes)
+	userBuf, dbBuf := s.w.out[:binMaxNameBytes], s.w.out[binMaxNameBytes:2*binMaxNameBytes]
+	userLen, err := s.readBinaryName(userBuf, false, "invalid user length")
 	if err != nil {
 		return err
 	}
-	dbLen, err := s.readBinaryName(&dbBuf, true, "invalid database length")
+	dbLen, err := s.readBinaryName(dbBuf, true, "invalid database length")
 	if err != nil {
 		return err
 	}
@@ -184,9 +193,13 @@ func (s *session) binaryStartup() error {
 	s.sql = sqlSess
 	s.bindCancellationCheck()
 	s.binaryMode = true
+	// One cursor per binary connection suffices. VDB1 executes statements
+	// synchronously and never suspends a portal between frames.
+	s.sparePortal = newBinaryPortal()
 	s.refreshIdleActivityState()
 
-	if _, err := s.conn.Write([]byte{binStatusOK}); err != nil {
+	s.fusedFlusher.binHdr[0] = binStatusOK
+	if _, err := s.conn.Write(s.fusedFlusher.binHdr[:1]); err != nil {
 		return err
 	}
 	return nil
@@ -218,16 +231,21 @@ func (s *session) runOneBinaryTurn() bool {
 		return false
 
 	case binOpPrepare:
-		var lenBuf [4]byte
-		if _, err := io.ReadFull(s.r.br, lenBuf[:]); err != nil {
+		lenBuf := s.fusedFlusher.binHdr[:4]
+		if _, err := io.ReadFull(s.r.br, lenBuf); err != nil {
 			return false
 		}
-		sqlLen := int(binary.BigEndian.Uint32(lenBuf[:]))
+		sqlLen := int(binary.BigEndian.Uint32(lenBuf))
 		if sqlLen <= 0 || sqlLen > maxMessageBody {
 			_ = s.writeBinaryError(binStatusBadProtocol, "invalid prepare SQL length")
 			return false
 		}
-		sqlBuf := make([]byte, sqlLen)
+		// The statement owns the immutable SQL string. Reuse the
+		// input bytes for its response once preparation has copied them.
+		sqlBuf := slices.Grow(s.w.out[:0], sqlLen)[:sqlLen]
+		if cap(sqlBuf) <= retainedBuffer {
+			s.w.out = sqlBuf[:0]
+		}
 		if _, err := io.ReadFull(s.r.br, sqlBuf); err != nil {
 			return false
 		}
@@ -244,7 +262,10 @@ func (s *session) runOneBinaryTurn() bool {
 		if nCols == 0 {
 			nCols = len(stmt.cols)
 		}
-		resp := make([]byte, 7+4*nCols)
+		resp := slices.Grow(s.w.out[:0], 7+4*nCols)[:7+4*nCols]
+		if cap(resp) <= retainedBuffer {
+			s.w.out = resp[:0]
+		}
 		resp[0] = binStatusOK
 		binary.BigEndian.PutUint32(resp[1:5], stmtID)
 		binary.BigEndian.PutUint16(resp[5:7], uint16(nCols))
@@ -282,7 +303,7 @@ func (s *session) runOneBinaryTurn() bool {
 			}
 			params[1] = int64(binary.BigEndian.Uint64(hdr[15:23]))
 		}
-		if int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+		if uint64(stmtID) >= uint64(len(s.binaryStmts)) || s.binaryStmts[stmtID] == nil {
 			_ = s.writeBinaryError(binStatusError, "unknown statement id")
 			return true
 		}
@@ -343,13 +364,12 @@ func (s *session) writeBinaryWrites(n int) bool {
 			return err == nil
 		}
 		if n > 0 && n <= pipeDMLMaxBatch {
-			var batch [pipeDMLMaxBatch * binReplyHdrLen]byte
+			batch := f.binHdr[:n*binReplyHdrLen]
 			for i := range n {
 				off := i * binReplyHdrLen
-				batch[off] = binStatusOK
-				binary.BigEndian.PutUint32(batch[off+1:off+5], uint32(f.dmlAffected[i]))
+				putBinaryReplyHdr(batch[off:off+binReplyHdrLen], 0, uint32(f.dmlAffected[i]))
 			}
-			_, err := s.conn.Write(batch[:n*binReplyHdrLen])
+			_, err := s.conn.Write(batch)
 			return err == nil
 		}
 	}
@@ -359,11 +379,12 @@ func (s *session) writeBinaryWrites(n int) bool {
 			f.dmlErrs[i] = nil
 			err = s.writeBinaryError(binStatusError, failure.Error())
 		} else {
-			reply := [binReplyHdrLen]byte{binStatusOK}
-			binary.BigEndian.PutUint32(reply[1:5], uint32(f.dmlAffected[i]))
-			_, err = s.conn.Write(reply[:])
+			reply := f.binHdr[:binReplyHdrLen]
+			putBinaryReplyHdr(reply, 0, uint32(f.dmlAffected[i]))
+			_, err = s.conn.Write(reply)
 		}
 		if err != nil {
+			clear(f.dmlErrs[i+1 : n])
 			return false
 		}
 	}
@@ -428,6 +449,9 @@ func scanBinaryTypedInsertBatch(
 	for k < pipeDMLMaxBatch && off < len(data) {
 		sid, np, consumed, valid := decodeBinaryTypedInsertFrame(data[off:], &insRows[k])
 		if !valid || sid != stmtID || np != nParams {
+			// A lookahead row may already borrow bytes from the next
+			// frame, even when the frame is truncated.
+			insRows[k] = sqldriver.DirectInsertRow{}
 			break
 		}
 		k++
@@ -484,35 +508,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 				return s.writeBinaryWrites(1)
 			}
 		}
-		var argsBuf [16]any
-		args := argsBuf[:nParams]
-		if stmt.paramOrder != nil {
-			if len(stmt.paramOrder) > len(argsBuf) {
-				_ = s.writeBinaryError(binStatusBadProtocol, "too many bound parameter references")
-				return true
-			}
-			args = argsBuf[:len(stmt.paramOrder)]
-			for i, ord := range stmt.paramOrder {
-				if ord < 1 || ord > nParams {
-					_ = s.writeBinaryError(binStatusBadProtocol, "parameter ordinal out of range")
-					return true
-				}
-				args[i] = params[ord-1]
-			}
-		} else {
-			for i := range nParams {
-				args[i] = params[i]
-			}
-		}
-		res, err := stmt.runtime.Exec(s.operationContext(), args)
-		if err != nil {
-			_ = s.writeBinaryError(binStatusError, err.Error())
-			return true
-		}
-		var out [binReplyHdrLen]byte
-		putBinaryReplyHdr(out[:], 0, uint32(res.RowsAffected))
-		_, werr := s.conn.Write(out[:])
-		return werr == nil
+		return s.execBinaryFallback(stmt, nil, params, nParams)
 	}
 
 	// Select: try direct path first.
@@ -537,51 +533,114 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 			nParams,
 			inlineRejectFlush,
 		)
-		s.w.out = written
+		if written != nil && cap(written) <= retainedBuffer {
+			s.w.out = written[:0]
+		}
 		if handled && err == nil {
 			putBinaryReplyHdr(written, 0, uint32(rows))
 			_, werr := s.conn.Write(written)
-			s.w.out = written[:0]
 			return werr == nil
 		}
 	}
 
-	// General cursor fallback.
-	var args [2]any
+	return s.execBinaryFallback(stmt, fmts, params, nParams)
+}
+
+func newBinaryPortal() *portal {
+	return &portal{
+		args:       make([]any, 0, 16),
+		valueSlots: make([]boundValueSlot, 0, 2),
+	}
+}
+
+// execBinaryFallback uses the same pointer-shaped integer arguments as
+// PGv3 Bind. Both the argument slots and the cursor belong to the portal.
+// The encoder detaches before Close and recyclePortal clears the slots last.
+func (s *session) execBinaryFallback(stmt *prepared, fmts []int16, params [2]int64, nParams int) bool {
+	p := s.sparePortal
+	s.sparePortal = nil
+	if p == nil {
+		p = newBinaryPortal()
+	}
+	defer s.recyclePortal(p)
+	refs := nParams
+	if stmt.paramOrder != nil {
+		refs = len(stmt.paramOrder)
+	}
+	if nParams < 0 || nParams > len(params) || refs > 16 {
+		return s.writeBinaryError(binStatusBadProtocol, "too many bound parameter references") == nil
+	}
+	p.valueSlots = slices.Grow(p.valueSlots[:0], nParams)[:nParams]
 	for i := range nParams {
-		args[i] = params[i]
+		p.valueSlots[i].integer = params[i]
 	}
-	var br BackendRows
-	if err := stmt.runtime.QueryInto(s.operationContext(), args[:nParams], &br); err != nil {
-		_ = s.writeBinaryError(binStatusError, err.Error())
-		return true
+	p.args = slices.Grow(p.args[:0], refs)[:refs]
+	for i := range refs {
+		index := stmt.directParam(i)
+		if index < 0 || index >= nParams {
+			return s.writeBinaryError(binStatusBadProtocol, "parameter ordinal out of range") == nil
+		}
+		p.args[i] = &p.valueSlots[index].integer
 	}
-	defer br.Close()
-	s.rows.reset(stmt.cols, fmts)
-	out := append(s.w.out[:0], 0, 0, 0, 0, 0, 0, 0, 0, 0)
-	var rowCount uint32
-	for {
-		n, err := br.nextRun(64, &s.rows)
+	if fmts == nil {
+		res, err := stmt.runtime.Exec(s.operationContext(), p.args)
 		if err != nil {
-			s.w.out = out[:0]
-			_ = s.writeBinaryError(binStatusError, err.Error())
-			return true
+			return s.writeBinaryError(binStatusError, err.Error()) == nil
+		}
+		out := s.fusedFlusher.binHdr[:binReplyHdrLen]
+		putBinaryReplyHdr(out, 0, uint32(res.RowsAffected))
+		_, werr := s.conn.Write(out)
+		return werr == nil
+	}
+	p.state = portalActiveRuntime
+	if err := stmt.runtime.QueryInto(s.operationContext(), p.args, &p.runtime); err != nil {
+		return s.writeBinaryError(binStatusError, err.Error()) == nil
+	}
+	out, err := s.encodeBinaryRows(&p.runtime, stmt.cols, fmts)
+	if closeErr := p.runtime.Close(); err == nil {
+		err = closeErr
+	}
+	p.state = portalBound
+	if err != nil {
+		return s.writeBinaryError(binStatusError, err.Error()) == nil
+	}
+	_, werr := s.conn.Write(out)
+	return werr == nil
+}
+
+func (s *session) encodeBinaryRows(rows *BackendRows, cols []column, fmts []int16) ([]byte, error) {
+	s.rows.reset(cols, fmts)
+	defer s.rows.release()
+	out := slices.Grow(s.w.out[:0], binReplyHdrLen)[:binReplyHdrLen]
+	var rowCount uint32
+	for !s.rows.last {
+		n, err := rows.nextRun(64, &s.rows)
+		if err != nil {
+			return nil, err
 		}
 		if n == 0 {
 			break
 		}
-		rowCount += uint32(n)
-		out, _, err = s.rows.appendRows(out, 0, n, retainedBuffer)
-		if err != nil {
-			s.w.out = out[:0]
-			_ = s.writeBinaryError(binStatusError, err.Error())
-			return true
+		// A VDB1 reply carries one payload length. Consume every row in
+		// each run, including partial results from the fast encoders.
+		for at := 0; at < n; {
+			var next int
+			out, next, err = s.rows.appendRows(out, at, n, maxMessageBody)
+			if err != nil {
+				return nil, err
+			}
+			if next <= at || len(out)-binReplyHdrLen > maxMessageBody {
+				return nil, rowTooLarge()
+			}
+			at = next
 		}
+		rowCount += uint32(n)
 	}
 	putBinaryReplyHdr(out, 0, rowCount)
-	_, werr := s.conn.Write(out)
-	s.w.out = out[:0]
-	return werr == nil
+	if cap(out) <= retainedBuffer {
+		s.w.out = out[:0]
+	}
+	return out, nil
 }
 
 // drainBinaryInlineFrames executes consecutive complete VDB1 binOpExecInt64
@@ -666,7 +725,7 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 	switch data[0] {
 	case binOpExecInt64:
 		flags, nParams, stmtID, firstParams, reqLen, ok := decodeBinaryInt64Header(data)
-		if !ok || int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+		if !ok || uint64(stmtID) >= uint64(len(s.binaryStmts)) || s.binaryStmts[stmtID] == nil {
 			return 0, false, true
 		}
 		stmt := s.binaryStmts[stmtID]
@@ -685,14 +744,13 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 	case binOpExecTypedInsert:
 		insRows := &s.fusedFlusher.insRows
 		stmtID, nParams, off, valid := decodeBinaryTypedInsertFrame(data, &insRows[0])
-		if !valid || int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+		if !valid || uint64(stmtID) >= uint64(len(s.binaryStmts)) {
+			insRows[0] = sqldriver.DirectInsertRow{}
 			return 0, false, true
 		}
 		stmt := s.binaryStmts[stmtID]
-		if stmt.runtime == nil || stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindInsert {
-			return 0, false, true
-		}
-		if !stmt.writesInOrder(nParams) {
+		if stmt == nil || !stmt.writesInOrder(nParams) || stmt.runtime.Kind() != sqlast.KindInsert {
+			insRows[0] = sqldriver.DirectInsertRow{}
 			return 0, false, true
 		}
 		k, off := scanBinaryTypedInsertBatch(data, stmtID, nParams, insRows, off)
@@ -747,7 +805,7 @@ func decodeBinaryTypedInsertFrame(buf []byte, out *sqldriver.DirectInsertRow) (s
 				return 0, 0, 0, false
 			}
 			out.Args[i] = sqldriver.DirectInsertArg{
-				TextVal: buf[off : off+tlen],
+				TextVal: buf[off : off+tlen : off+tlen],
 				IsText:  true,
 			}
 			off += tlen
@@ -770,7 +828,7 @@ func (s *session) handleBinaryTypedInsert() bool {
 		_ = s.writeBinaryError(binStatusBadProtocol, "invalid typed insert param count")
 		return false
 	}
-	if int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+	if uint64(stmtID) >= uint64(len(s.binaryStmts)) || s.binaryStmts[stmtID] == nil {
 		_ = s.writeBinaryError(binStatusError, "unknown statement id")
 		return false
 	}
@@ -786,26 +844,34 @@ func (s *session) handleBinaryTypedInsert() bool {
 	// Decode first row's typed arguments into reusable scratch arena.
 	insRows := &s.fusedFlusher.insRows
 	argBuf := s.w.out[:0]
+	// runWrites releases submitted rows. A truncated argument can
+	// leave a partial first row behind before the backend is called.
+	defer func() {
+		insRows[0] = sqldriver.DirectInsertRow{}
+		if cap(argBuf) <= retainedBuffer {
+			s.w.out = argBuf[:0]
+		}
+	}()
 	for i := range nParams {
-		var kb [1]byte
-		if _, err := io.ReadFull(s.r.br, kb[:]); err != nil {
+		kind, err := s.r.br.ReadByte()
+		if err != nil {
 			return false
 		}
-		switch kb[0] {
+		switch kind {
 		case binTypedArgInt64:
-			var vb [8]byte
-			if _, err := io.ReadFull(s.r.br, vb[:]); err != nil {
+			vb := hdr[:8]
+			if _, err := io.ReadFull(s.r.br, vb); err != nil {
 				return false
 			}
 			insRows[0].Args[i] = sqldriver.DirectInsertArg{
-				IntVal: int64(binary.BigEndian.Uint64(vb[:])),
+				IntVal: int64(binary.BigEndian.Uint64(vb)),
 			}
 		case binTypedArgText:
-			var lb [2]byte
-			if _, err := io.ReadFull(s.r.br, lb[:]); err != nil {
+			lb := hdr[:2]
+			if _, err := io.ReadFull(s.r.br, lb); err != nil {
 				return false
 			}
-			tlen := int(binary.BigEndian.Uint16(lb[:]))
+			tlen := int(binary.BigEndian.Uint16(lb))
 			var start int
 			argBuf, start = growDst(argBuf, tlen)
 			if tlen > 0 {
@@ -814,7 +880,7 @@ func (s *session) handleBinaryTypedInsert() bool {
 				}
 			}
 			insRows[0].Args[i] = sqldriver.DirectInsertArg{
-				TextVal: argBuf[start : start+tlen],
+				TextVal: argBuf[start : start+tlen : start+tlen],
 				IsText:  true,
 			}
 		default:
@@ -822,7 +888,6 @@ func (s *session) handleBinaryTypedInsert() bool {
 			return false
 		}
 	}
-	s.w.out = argBuf
 
 	// Coalesce up to pipeDMLMaxBatch-1 additional pipelined typed INSERT frames
 	// already buffered in s.r.br for the exact same statement ID.
@@ -834,7 +899,6 @@ func (s *session) handleBinaryTypedInsert() bool {
 		}
 	}
 	handled := s.runWrites(stmt, k)
-	s.w.out = s.w.out[:0]
 	if discardBytes > 0 {
 		_, _ = s.r.br.Discard(discardBytes)
 	}

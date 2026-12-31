@@ -493,6 +493,8 @@ func (p *Prepared) queryInto(
 			return p.finishFastRows(&op, dst, r)
 		}
 		if r, ok, qErr := p.statement.tryExecComplexRouterQuery(ctx, args); ok {
+			// Result ranks borrow only the immutable index, never the bind slots.
+			clear(args)
 			if qErr != nil {
 				return p.fail(op.finish(qErr))
 			}

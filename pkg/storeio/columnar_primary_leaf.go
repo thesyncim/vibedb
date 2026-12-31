@@ -27,7 +27,7 @@ type (
 	WideKeys                   = columnarleaf.WideKeys
 	ColumnarPrimaryLeafBuilder = columnarleaf.ColumnarPrimaryLeafBuilder
 	ColumnarWideLeafBuilder    = columnarleaf.ColumnarWideLeafBuilder
-	WideBlockSkipView          = columnarleaf.WideBlockSkipView
+	WideBlockSkipView          = columnbatch.WideSkipView
 )
 
 // ColumnarPrimaryLeafView wraps columnarleaf.ColumnarPrimaryLeafView, converting

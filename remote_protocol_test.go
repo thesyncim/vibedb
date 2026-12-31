@@ -3,6 +3,7 @@ package vibedb
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -263,8 +265,105 @@ func TestRemoteTimeArgumentRoundTripZeroAlloc(t *testing.T) {
 	if err != nil || !p.done() {
 		t.Fatalf("bind: got=%v err=%v done=%v", got, err, p.done())
 	}
-	gotTime, ok := got.(time.Time)
-	if !ok || !gotTime.Equal(ts) || gotTime.Location() != time.UTC {
+	gotTime, ok := got.(*time.Time)
+	if !ok || gotTime != &slot.t || !gotTime.Equal(ts) || gotTime.Location() != time.UTC {
 		t.Fatalf("got %v (%v), want %v UTC", got, ok, ts.UTC())
+	}
+}
+
+func remoteBindParams() []any {
+	text := "steady-state"
+	data := []byte("{\"id\":321}")
+	n := query.Number("123.456")
+	ts := time.Date(2026, 12, 26, 19, 42, 40, 123456789, time.UTC)
+	opt := sql.NullTime{Time: ts, Valid: true}
+	return []any{&text, &data, &n, &ts, opt, &opt}
+}
+
+func remoteBindRoundTrip(t testing.TB) func() {
+	args := remoteBindParams()
+	slots := make([]bindSlot, len(args))
+	values := make([]any, len(args))
+	buf := make(packet, 0, 512)
+	return func() {
+		var err error
+		buf = buf[:0]
+		for _, arg := range args {
+			buf, err = buf.argument(arg)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		in := buf
+		for i := range args {
+			values[i], err = in.bind(&slots[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !in.done() {
+			t.Fatal("short bind")
+		}
+		clear(values)
+		clear(slots)
+	}
+}
+
+func TestRemoteBindParametersZeroAlloc(t *testing.T) {
+	run := remoteBindRoundTrip(t)
+	if got := testing.AllocsPerRun(1, func() {
+		for range 32 {
+			run()
+		}
+	}); got != 0 {
+		t.Fatalf("32 mixed native parameter round trips allocated %g objects", got)
+	}
+}
+
+func BenchmarkRemoteBindParameters(b *testing.B) {
+	run := remoteBindRoundTrip(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}
+
+func TestRemoteBindReleasesBorrowedFrame(t *testing.T) {
+	var s remoteServer
+	ctx := t.Context()
+	req := packet(nil).uint(0).text("").uint(4)
+	for _, arg := range remoteBindParams()[:3] {
+		var err error
+		req, err = req.argument(arg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	req = append(req, 255)
+	if got := testing.AllocsPerRun(1, func() {
+		// Start each attempt with no retained scratch. A malformed final
+		// argument must release every earlier borrow without executing SQL.
+		s.slots, s.args = nil, nil
+		if _, err := s.execute(ctx, execOp, req, nil); err != ErrRemoteProtocol {
+			t.Fatal(err)
+		}
+	}); got != 0 {
+		t.Fatalf("cold partial bind allocated %g objects", got)
+	}
+	if len(s.slots) != 4 || &s.slots[0] != &s.slotBuf[0] {
+		t.Fatal("small request bypassed session storage")
+	}
+	for i, slot := range s.slots {
+		if s.args[i] != nil || slot.b != nil || slot.s != "" || slot.n != "" {
+			t.Fatalf("slot %d retained a borrowed value", i)
+		}
+	}
+	large := packet(nil).uint(0).text("").uint(maxRemoteParams + 1)
+	large = append(large, make([]byte, maxRemoteParams+1)...)
+	if _, err := s.execute(ctx, execOp, large, nil); err != ErrRemoteProtocol {
+		t.Fatal(err)
+	}
+	if &s.slots[0] != &s.slotBuf[0] || &s.args[0] != &s.argBuf[0] {
+		t.Fatal("invalid parameter count grew the session scratch")
 	}
 }

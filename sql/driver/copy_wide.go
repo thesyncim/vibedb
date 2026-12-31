@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibeexpr/pginput"
@@ -30,7 +29,15 @@ const widePendingFlushBytes = 64 << 20
 
 const maxWideCopyWorkers = 8
 
+// A worker either prepares one block or publishes all blocks of one partition.
+// Publication starts only after every preparation has returned its output.
+type wideCopyTask struct {
+	prepare *widePrepJob
+	commit  *widePartitionBuf
+}
+
 type widePrepJob struct {
+	prepared      durable.PreparedWideBlock
 	pb            *widePartitionBuf
 	blkIdx        int
 	wb            columnbatch.WideBatch
@@ -40,12 +47,6 @@ type widePrepJob struct {
 	blockBase     uint64
 	clusterByCols []int
 	skipTextCols  []int
-}
-
-type widePrepResult struct {
-	blkIdx   int
-	prepared durable.PreparedWideBlock
-	err      error
 }
 
 type widePartitionBuf struct {
@@ -61,20 +62,20 @@ type widePartitionBuf struct {
 	hadExisting          bool
 	flushCount           int
 	needsSeal            bool
-	pendingBlocks        []durable.PreparedWideBlock
-	pendingBytes         int
 	rowsFlushed          uint64
 	flushedToDisk        bool
 	wideNeedDupChk       bool
-	wideBuilder          storeio.ColumnarWideLeafBuilder
 	pendingConflictArena []byte
 	pendingConflictSpans []wideKeySpan
 
-	// Pipelined async PrepareColumnarWideBlock tracking (guarded by w.resMu).
-	nextBlkIdx int
-	inFlight   int
-	readyPrep  []widePrepResult
-	prepErr    error
+	// The dispatcher reserves pendingBlocks in physical key order. Workers
+	// return encoded blocks to their slots under resMu. Consumers wait for
+	// inFlight == 0 before reading slots or recycling their backing storage.
+	pendingBlocks []durable.PreparedWideBlock
+	pendingBytes  int
+	inFlight      int
+	prepErr       error
+	commitErr     error
 }
 
 type wideKeySpan struct {
@@ -134,10 +135,10 @@ type wideColumnarCopyWriter struct {
 	discarded  bool
 	flushed    bool
 
-	// Bounded per-COPY worker pool for pipelined PrepareColumnarWideBlock.
+	// Bounded per-COPY worker pool for block preparation and publication.
 	// Strictly stopped and wg.Wait()'d in flushAllLocked and discard().
 	poolWorkers int
-	jobCh       chan *widePrepJob
+	jobCh       chan wideCopyTask
 	poolWG      sync.WaitGroup
 	poolStarted bool
 	poolClosed  bool

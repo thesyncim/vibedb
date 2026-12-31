@@ -103,6 +103,7 @@ func (wc *wideColumnarCache) record(dir *columnarOverflowDirEntry, slot int, siz
 		wc.count--
 		wc.usedBytes -= old.size
 		clearWideCacheSlot(old.dir, old.slot)
+		old.dir.release()
 	}
 	if wc.count == len(wc.ring) {
 		newCap := len(wc.ring) * 2
@@ -121,6 +122,7 @@ func (wc *wideColumnarCache) record(dir *columnarOverflowDirEntry, slot int, siz
 	if tail >= len(wc.ring) {
 		tail -= len(wc.ring)
 	}
+	dir.refs.Add(1) // transfer a separate pin to the FIFO while the reader holds its own
 	wc.ring[tail] = wideCacheFIFOEntry{dir: dir, slot: slot, size: size}
 	wc.count++
 	wc.usedBytes += size
@@ -139,6 +141,7 @@ func (wc *wideColumnarCache) clear() {
 		old := wc.ring[idx]
 		wc.ring[idx] = wideCacheFIFOEntry{}
 		clearWideCacheSlot(old.dir, old.slot)
+		old.dir.release()
 	}
 	wc.ring = nil
 	wc.head = 0
@@ -171,9 +174,17 @@ func estimateColumnBytes(col *columnbatch.Column) int64 {
 		256
 }
 
-func cloneColumnImmutable(src *columnbatch.Column) *columnbatch.Column {
+func (c *Table) cloneColumnImmutable(src *columnbatch.Column, ci int) *columnbatch.Column {
+	// Published names must outlive the decode scratch. Reuse an identical
+	// table-owned schema string, including when a column is projected twice.
+	name := src.Name
+	if ci < len(c.options.ColumnarCols) && c.options.ColumnarCols[ci].Name == name {
+		name = c.options.ColumnarCols[ci].Name
+	} else {
+		name = strings.Clone(name)
+	}
 	dst := &columnbatch.Column{
-		Name:  strings.Clone(src.Name),
+		Name:  name,
 		Type:  src.Type,
 		Scale: src.Scale,
 		Rows:  src.Rows,
@@ -462,20 +473,6 @@ func copyDynamicColumnRangeInto(dc, src *columnbatch.Column, startRow, rowCount 
 	}
 }
 
-func copyColumnarRowRangeInto(dst *columnbatch.Batch, srcCols []*columnbatch.Column, startRow, rowCount int) {
-	dst.Rows = rowCount
-	dst.ClearSel()
-	n := len(srcCols)
-	if cap(dst.Cols) < n {
-		dst.Cols = make([]columnbatch.Column, n)
-	} else {
-		dst.Cols = dst.Cols[:n]
-	}
-	for i, src := range srcCols {
-		copyColumnRangeInto(&dst.Cols[i], src, startRow, rowCount)
-	}
-}
-
 func (c *Table) tryLockFreeWideCacheCopy(
 	entry *columnarOverflowDirEntry,
 	startRow, rowCount int,
@@ -495,39 +492,36 @@ func (c *Table) tryLockFreeWideCacheCopy(
 		return false
 	}
 	base := chunkIdx * dc.numCols
-	var srcStack [64]*columnbatch.Column
-	var srcCols []*columnbatch.Column
+	// Copy from one immutable column at a time. Its Go reference remains
+	// valid across FIFO eviction. A miss restarts the entire copy after
+	// population, and a partial destination is never reported as a hit.
+	n := len(cols)
 	if cols == nil {
-		if dc.numCols <= len(srcStack) {
-			srcCols = srcStack[:dc.numCols]
-		} else {
-			srcCols = make([]*columnbatch.Column, dc.numCols)
-		}
-		for i := range dc.numCols {
-			col := dc.slots[base+i].Load()
-			if col == nil {
-				return false
-			}
-			srcCols[i] = col
-		}
+		n = dc.numCols
+	}
+	if cap(dst.Cols) < n {
+		next := make([]columnbatch.Column, n)
+		copy(next, dst.Cols[:cap(dst.Cols)])
+		dst.Cols = next
 	} else {
-		if len(cols) <= len(srcStack) {
-			srcCols = srcStack[:len(cols)]
-		} else {
-			srcCols = make([]*columnbatch.Column, len(cols))
-		}
-		for i, ci := range cols {
+		dst.Cols = dst.Cols[:n]
+	}
+	for i := range n {
+		ci := i
+		if cols != nil {
+			ci = cols[i]
 			if ci < 0 || ci >= dc.numCols {
 				return false
 			}
-			col := dc.slots[base+ci].Load()
-			if col == nil {
-				return false
-			}
-			srcCols[i] = col
 		}
+		src := dc.slots[base+ci].Load()
+		if src == nil {
+			return false
+		}
+		copyColumnRangeInto(&dst.Cols[i], src, startRow-chunkStart, rowCount)
 	}
-	copyColumnarRowRangeInto(dst, srcCols, startRow-chunkStart, rowCount)
+	dst.Rows = rowCount
+	dst.ClearSel()
 	return true
 }
 
@@ -557,7 +551,7 @@ func (c *Table) publishWideCacheColumn(
 	if est <= 0 || est > budget/2 {
 		return nil
 	}
-	cloned := cloneColumnImmutable(col)
+	cloned := c.cloneColumnImmutable(col, slotIdx%dc.numCols)
 	est = estimateColumnBytes(cloned)
 	if est <= 0 || est > budget/2 {
 		return nil
@@ -622,6 +616,7 @@ func (c *Table) copyRowsFromWideCache(
 	if err != nil {
 		return true, err
 	}
+	defer entry.release()
 	if c.tryLockFreeWideCacheCopy(entry, startRow, rowCount, cols, dst) {
 		return true, nil
 	}
@@ -643,43 +638,33 @@ func (c *Table) copyRowsFromWideCache(
 	if colIdx.Rows() != rows {
 		return true, columnbatch.ErrCorruptStream
 	}
-	reqCols := cols
-	var allStack [64]int
-	if reqCols == nil {
-		if colIdx.NumCols() <= len(allStack) {
-			reqCols = allStack[:colIdx.NumCols()]
-		} else {
-			reqCols = make([]int, colIdx.NumCols())
-		}
-		for i := range colIdx.NumCols() {
-			reqCols[i] = i
-		}
-	} else {
-		for _, ci := range reqCols {
-			if ci < 0 || ci >= colIdx.NumCols() {
+	dc := getOrInitWideDecodedCols(entry, colIdx.NumCols(), rows)
+	base := chunkIdx * dc.numCols
+	// Duplicate projections need a single decode per missing column. The
+	// reader owns the list and may immediately reuse it on its next scan.
+	var seen [(columnbatch.MaxBatchCols + 63) / 64]uint64
+	n := len(cols)
+	if cols == nil {
+		n = dc.numCols
+	}
+	missing := r.missing[:0]
+	for i := range n {
+		ci := i
+		if cols != nil {
+			ci = cols[i]
+			if ci < 0 || ci >= dc.numCols {
 				return true, columnbatch.ErrBoundsExceeded
 			}
 		}
-	}
-
-	dc := getOrInitWideDecodedCols(entry, colIdx.NumCols(), rows)
-	base := chunkIdx * colIdx.NumCols()
-	var missStack [64]int
-	missing := missStack[:0]
-	for _, ci := range reqCols {
 		if dc.slots[base+ci].Load() == nil {
-			dup := false
-			for _, m := range missing {
-				if m == ci {
-					dup = true
-					break
-				}
-			}
-			if !dup {
+			word, bit := ci>>6, uint64(1)<<uint(ci&63)
+			if seen[word]&bit == 0 {
+				seen[word] |= bit
 				missing = append(missing, ci)
 			}
 		}
 	}
+	r.missing = missing[:0]
 	if len(missing) > 0 {
 		budget := c.wideCacheBudget()
 		ok, popErr := c.populateWideCacheChunk(state, entry, r, colIdx, dc, chunkIdx, rows, missing, budget)

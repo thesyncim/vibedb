@@ -28,14 +28,14 @@ func BenchmarkClusteredLayout(b *testing.B) {
 		wb.Cols[2].AppendInt64([...]int64{200, 200, 201, 200, 404, 500, 200}[r%7])
 		wb.Cols[3].AppendString([...]string{"auth", "orders", "catalog", "billing", "web", "notify"}[r%6])
 	}
-	prepare := func(b *testing.B) PreparedWideBlock {
-		blk, err := PrepareColumnarWideBlock(nil, &wb, []int{0}, nil, 1, nil)
-		if err != nil {
+	var block PreparedWideBlock
+	var scratch WideBlockScratch
+	prepare := func(b *testing.B, out *PreparedWideBlock, sc *WideBlockScratch, order []int) {
+		if err := out.Prepare(nil, &wb, order, nil, 1, sc); err != nil {
 			b.Fatal(err)
 		}
-		return blk
 	}
-	block := prepare(b)
+	prepare(b, &block, &scratch, []int{0})
 	f, err := os.CreateTemp(b.TempDir(), "events-*.vjc")
 	if err != nil {
 		b.Fatal(err)
@@ -64,7 +64,7 @@ func BenchmarkClusteredLayout(b *testing.B) {
 	b.Run("Prepare", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			prepare(b)
+			prepare(b, &block, &scratch, []int{0})
 		}
 		b.ReportMetric(float64(len(block.blk.keyBlock)), "key-B")
 		b.ReportMetric(float64(len(block.Stripe())), "stripe-B")
@@ -73,11 +73,18 @@ func BenchmarkClusteredLayout(b *testing.B) {
 		b.ReportMetric(float64(leafBytes), "leaf-B")
 	})
 	b.Run("ClusterByService", func(b *testing.B) {
+		prepare(b, &block, &scratch, []int{3, 0})
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := PrepareColumnarWideBlock(nil, &wb, []int{3, 0}, nil, 1, nil); err != nil {
-				b.Fatal(err)
-			}
+			prepare(b, &block, &scratch, []int{3, 0})
+		}
+	})
+	b.Run("PrepareFirstUse", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var out PreparedWideBlock
+			var sc WideBlockScratch
+			prepare(b, &out, &sc, []int{0})
 		}
 	})
 	dst := columnbatch.GetBatch()
@@ -113,6 +120,16 @@ func BenchmarkClusteredLayout(b *testing.B) {
 // the selected values from the stripe. The cold case drops only the cached
 // stripe directory so its construction is included in the timed operation.
 func BenchmarkOverflowProjection(b *testing.B) {
+	benchmarkOverflowScan(b, false)
+}
+
+// BenchmarkOverflowChainRebuild drops both levels of metadata on every scan.
+// Admitted pages and the destination batch survive between iterations.
+func BenchmarkOverflowChainRebuild(b *testing.B) {
+	benchmarkOverflowScan(b, true)
+}
+
+func benchmarkOverflowScan(b *testing.B, rebuild bool) {
 	const rows = 4096
 	tbl, _, cleanup := buildDualOverflow64ColTable(b, rows)
 	defer cleanup()
@@ -129,8 +146,11 @@ func BenchmarkOverflowProjection(b *testing.B) {
 		{"Four", []int{63, 5, 0, 31}, false},
 		{"All", nil, false},
 	} {
+		if rebuild && tc.cold {
+			continue
+		}
 		b.Run(tc.name, func(b *testing.B) {
-			var entry *columnarOverflowDirEntry
+			slot := -1
 			scan := func() {
 				n := 0
 				err := tbl.ScanColumnarInto(tc.proj, dst, func(batch *columnbatch.Batch) error {
@@ -151,14 +171,19 @@ func BenchmarkOverflowProjection(b *testing.B) {
 			scan()
 			for i := range tbl.overflowDir {
 				if e := tbl.overflowDir[i].Load(); e != nil && e.stripeCols.Load() != nil {
-					entry = e
+					slot = i
 					break
 				}
 			}
+			if slot == -1 {
+				b.Fatal("missing stripe chain")
+			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if tc.cold && entry != nil {
-					entry.stripeCols.Store(nil)
+				if rebuild {
+					tbl.replaceOverflowDir(slot, nil)
+				} else if tc.cold {
+					tbl.overflowDir[slot].Load().stripeCols.Store(nil)
 				}
 				scan()
 			}

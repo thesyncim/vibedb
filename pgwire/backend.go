@@ -713,7 +713,9 @@ type BackendDirectPGv3ExecInt64Batch interface {
 
 // BackendDirectPGv3InsertBatch is implemented by BackendStatement values that
 // execute K eligible single-row prepared INSERTs in one durable write wave and
-// one DataSync, with the same results.
+// one DataSync, with the same results. Rows, their argument bytes and
+// output slices are borrowed only for this call. Implementations may coerce
+// argument slots in place. They must leave the underlying text bytes intact.
 type BackendDirectPGv3InsertBatch interface {
 	ExecDirectPGv3InsertBatch(
 		ctx context.Context,

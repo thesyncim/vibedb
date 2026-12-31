@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -133,13 +134,13 @@ func TestColumnarDynamicTopKParityAndZeroAllocs(t *testing.T) {
 			coldRows := e.Result.RowCount
 			coldFirstID, _ := e.Result.Columns[0].Cells[0].Int64()
 
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				if _, err := stmt.RunInto(&e, src, nil); err != nil {
 					t.Fatalf("warm RunInto: %v", err)
 				}
 			})
-			if allocs > 1 {
-				t.Fatalf("warm allocs/run = %.2f, want <= 1 (1 is pre-existing single-snapshot slice in file_columnar.go)", allocs)
+			if allocs != 0 {
+				t.Fatalf("warm allocs/run = %.2f, want 0", allocs)
 			}
 			if e.Result.RowCount != coldRows {
 				t.Fatalf("warm RowCount=%d, want %d", e.Result.RowCount, coldRows)

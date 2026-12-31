@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
 const (
 	maxMaskCachedShapes = 16
+	inlineMaskShapes    = 4
 	maxMaskSelectedRows = CommonPrimaryLeafWideSlots
 	maxMaskSubfields    = 4
 
@@ -27,114 +29,6 @@ const (
 // duplicate key, or nested dynamic value, extraction falls back cleanly to the
 // full column as CompactPointRaw.
 type MaskSubfieldSpec = compactprimary.MaskSubfieldSpec
-
-// MaskProjectScratch owns all reusable buffers and per-shape template caches
-// for ExtractMaskColumnsInto. Safe for repeated zero-alloc calls across leaves
-// and queries on a single goroutine; never retains page-cache slices after
-// ExtractMaskColumnsInto returns except copied template bytes.
-type MaskProjectScratch struct {
-	// KeepRaw delivers scalars that have no kind of their own, which are
-	// numbers with a fraction or an exponent and strings with escapes, as
-	// CompactPointRaw instead of declining the leaf.
-	KeepRaw bool
-
-	cache     [maxMaskCachedShapes]maskShapeTemplate
-	cacheNext int
-	// Per-leaf decoded shape mappings and stream headers.
-	shapeTplIdx  []int
-	shapeStreams [][]compactStreamView
-	shapeVCCRefs [][vccMaxRefHoles]compactStreamView
-	shapeMaxHole []int
-	// Reusable sequential-decode state across columns (zeroed lazily by bitmask).
-	seqState [maxMaskCachedShapes]compactStreamSequentialState
-	// Selected row metadata (strictly lexical order within leaf).
-	rowCount   int
-	colCount   int
-	slots      []uint8
-	ranks      []int
-	shapes     []int
-	ordinals   []int
-	keyOffsets []uint32
-	keyEnds    []uint32
-	keyBuf     []byte
-	valueBuf   []byte
-	// Column-major decoded values: cols[col*rowCount + row].
-	cols []CompactPointValue
-	// Scratch used while resolving projKeys against a cached shape template.
-	tmpKey [CommonPrimaryLeafMaxKeyBytes]byte
-	// The number of the leaf's rows before each waiting row.
-	waitingAt []int
-	// What the waiting rows hold as JSON only.
-	waitingText []byte
-	// Reusable dictionary-entry decode cache for compactStreamDictionary columns.
-	// Only tracks entries where dictSeen&(1<<id) != 0 for the current column/shape.
-	dictVals [64]CompactPointValue
-	// Optional single-level JSON object subfield extraction specs.
-	subfields []MaskSubfieldSpec
-	// Optional VRT1 binary row decoder for typed SQL tables stored as opaque rows.
-	Typed TypedRowProjector
-}
-
-// SetSubfields configures optional top-level JSON object member extraction for
-// subsequent calls reusing sc. Pass nil to clear.
-func (sc *MaskProjectScratch) SetSubfields(specs []MaskSubfieldSpec) {
-	if len(specs) == 0 || len(specs) > maxMaskSubfields {
-		sc.subfields = nil
-		return
-	}
-	sc.subfields = specs
-}
-
-// RowCount reports the number of selected rows extracted by the last call to
-// ExtractMaskColumnsInto.
-func (sc *MaskProjectScratch) RowCount() int { return sc.rowCount }
-
-// ColCount reports the number of projected columns extracted by the last call.
-func (sc *MaskProjectScratch) ColCount() int { return sc.colCount }
-
-// Slot returns the posting slot ID of extracted row ri.
-func (sc *MaskProjectScratch) Slot(ri int) uint8 { return sc.slots[ri] }
-
-// Key returns the primary key bytes of extracted row ri, borrowed until the
-// next call reusing sc.
-func (sc *MaskProjectScratch) Key(ri int) []byte {
-	return sc.keyBuf[sc.keyOffsets[ri]:sc.keyEnds[ri]]
-}
-
-// Col returns the decoded value for column ci, row ri. String/Raw slices borrow
-// from sc until the next call reusing sc.
-func (sc *MaskProjectScratch) Col(ci, ri int) CompactPointValue {
-	return sc.cols[ci*sc.rowCount+ri]
-}
-
-// Value is Col without a copy.
-func (sc *MaskProjectScratch) Value(ci, ri int) *CompactPointValue {
-	return &sc.cols[ci*sc.rowCount+ri]
-}
-
-// Scrub zeroes retained value and key buffers while preserving capacity.
-func (sc *MaskProjectScratch) Scrub() {
-	clear(sc.keyBuf[:cap(sc.keyBuf)])
-	clear(sc.valueBuf[:cap(sc.valueBuf)])
-	clear(sc.cols[:cap(sc.cols)])
-	clear(sc.dictVals[:])
-	sc.rowCount = 0
-	sc.colCount = 0
-}
-
-func (sc *MaskProjectScratch) resetLeaf(colCount int) {
-	sc.rowCount = 0
-	sc.colCount = colCount
-	sc.slots = sc.slots[:0]
-	sc.ranks = sc.ranks[:0]
-	sc.shapes = sc.shapes[:0]
-	sc.ordinals = sc.ordinals[:0]
-	sc.keyOffsets = sc.keyOffsets[:0]
-	sc.keyEnds = sc.keyEnds[:0]
-	sc.keyBuf = sc.keyBuf[:0]
-	sc.valueBuf = sc.valueBuf[:0]
-	sc.cols = sc.cols[:0]
-}
 
 // ExtractMaskColumnsInto decodes ONLY projKeys for the selected rows of a
 // compact primary leaf (single-shape or multi-shape, non-union, non-overflow)
@@ -333,8 +227,11 @@ func (v *CompactPrimaryStripeView) ExtractRowColumns(
 		return 0, false, nil
 	}
 	sc.resetLeaf(len(projKeys))
-	for _, rank := range ranks {
-		if v.IsOverflow(rank) {
+	if len(ranks) > int(^uint(0)>>1)/len(projKeys) {
+		return 0, false, nil
+	}
+	for i, rank := range ranks {
+		if rank < 0 || rank >= v.Len() || (i != 0 && rank < ranks[i-1]) || v.IsOverflow(rank) {
 			return 0, false, nil
 		}
 	}
@@ -408,17 +305,21 @@ func loadVCC1RefForCross(
 
 func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVCC1 bool, sc *MaskProjectScratch) bool {
 	numShapes := v.shapeCount
-	if cap(sc.shapeTplIdx) < numShapes {
-		sc.shapeTplIdx = make([]int, numShapes)
-		sc.shapeMaxHole = make([]int, numShapes)
-		sc.shapeStreams = make([][]compactStreamView, numShapes)
-		sc.shapeVCCRefs = make([][vccMaxRefHoles]compactStreamView, numShapes)
-	} else {
-		sc.shapeTplIdx = sc.shapeTplIdx[:numShapes]
-		sc.shapeMaxHole = sc.shapeMaxHole[:numShapes]
-		sc.shapeStreams = sc.shapeStreams[:numShapes]
-		sc.shapeVCCRefs = sc.shapeVCCRefs[:numShapes]
+	if numShapes > len(sc.shapeTplIdx) {
+		return false
 	}
+	if numShapes > len(sc.cache) && len(sc.cache) < maxMaskCachedShapes {
+		// Transfer ownership of the cached views once for diverse leaves.
+		cache := make([]maskShapeTemplate, maxMaskCachedShapes)
+		copy(cache, sc.cache)
+		clear(sc.cache)
+		sc.cache = cache
+	}
+	sc.shapeStreams = slices.Grow(sc.shapeStreams, max(0, numShapes-len(sc.shapeStreams)))[:numShapes]
+	if hasVCC1 {
+		sc.shapeVCCRefs = slices.Grow(sc.shapeVCCRefs[:0], numShapes)[:numShapes]
+	}
+	var pinned uint16
 	for s := range numShapes {
 		sc.shapeTplIdx[s] = -1
 	}
@@ -430,12 +331,24 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 		if !ok {
 			return false
 		}
-		tplIdx := sc.resolveShapeTemplate(&entry, projKeys)
-		if tplIdx < 0 {
+		// A hit can also be the next ring victim. Keep each selected
+		// template stable until all columns in this leaf are decoded.
+		if pinned == (uint16(1)<<len(sc.cache))-1 {
 			return false
 		}
+		for pinned&(1<<sc.cacheNext) != 0 {
+			sc.cacheNext = (sc.cacheNext + 1) % len(sc.cache)
+		}
+		tplIdx := sc.resolveShapeTemplate(&entry, projKeys)
+		if tplIdx < 0 || pinned&(1<<tplIdx) != 0 {
+			return false
+		}
+		pinned |= 1 << tplIdx
 		tpl := &sc.cache[tplIdx]
 		maxHole := tpl.MaxHole
+		if maxHole >= len(tpl.Needed) {
+			return false
+		}
 		if maxHole >= 0 {
 			needCount := maxHole + 1
 			if cap(sc.shapeStreams[s]) < needCount {
@@ -448,7 +361,7 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 			var rawRefs [vccMaxRefHoles][]byte
 			var vccParsed uint32
 			for h := 0; h <= maxHole; h++ {
-				if h >= len(tpl.Needed) || tpl.Needed[h] == 0 {
+				if tpl.Needed[h] == 0 {
 					encLen, okLen := compactStreamEncodedLen(streamRaw)
 					if !okLen {
 						return false
@@ -476,8 +389,7 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 				streamRaw = streamRaw[stream.encoded:]
 			}
 		}
-		sc.shapeMaxHole[s] = maxHole
-		sc.shapeTplIdx[s] = tplIdx
+		sc.shapeTplIdx[s] = int8(tplIdx)
 	}
 	return true
 }
@@ -522,6 +434,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 		return v.decodeMaskTypedColumns(projKeys, sc)
 	}
 	hasVCC1 := v.hasVCC1()
+	defer sc.releaseMaskStreams()
 	if !v.resolveMaskRowShapes(sc) || !v.openMaskShapeStreams(projKeys, hasVCC1, sc) {
 		sc.rowCount = 0
 		return 0, false, nil
@@ -624,7 +537,7 @@ func (sc *MaskProjectScratch) decodeMaskMultiShapeColumn(ci, colBase, nRows int,
 		if s != prevShape {
 			prevShape = s
 			dictSeen = 0
-			ti = sc.shapeTplIdx[s]
+			ti = int(sc.shapeTplIdx[s])
 			tpl = &sc.cache[ti]
 			mi = tpl.ProjMembers[ci]
 			if mi >= 0 {
