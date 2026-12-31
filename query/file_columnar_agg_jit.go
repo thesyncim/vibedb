@@ -300,6 +300,7 @@ type vcsbExprBuilder struct {
 	probeKeys     *[exprjit.MaxProbeTables][]int64
 	probeOcc      *[exprjit.MaxProbeTables][]uint64
 	bitsets       *[exprjit.MaxBitsets][]uint64
+	strProbes     *[exprjit.MaxStrProbeTables]vcsbStrProbeCache
 	nodes         []exprjit.Node
 	colNodeIdx    [exprjit.MaxCols]int32
 	uuidLoNodeIdx [exprjit.MaxCols]int32
@@ -311,6 +312,7 @@ type vcsbExprBuilder struct {
 	nStrTgt       int
 	nProbe        int
 	nBitset       int
+	nStrProbe     int
 	nCols         int
 	nColsUsed     int
 	usesStrView   bool
@@ -335,6 +337,7 @@ func (b *vcsbExprBuilder) attachVCSBScratch(s *vcsbJITScratch, cols []*vcsbCache
 	b.probeKeys = &s.probeKeys
 	b.probeOcc = &s.probeOcc
 	b.bitsets = &s.bitsets
+	b.strProbes = &s.strProbes
 	if s.nColsUsed > b.nColsUsed {
 		b.nColsUsed = s.nColsUsed
 	}
@@ -1211,6 +1214,48 @@ func (b *vcsbExprBuilder) lowerInI64OrDecimal(w *compiledPredicate, cn int32, t 
 	return b.finishInWithNullLit(node, hasNullLit)
 }
 
+func (b *vcsbExprBuilder) lowerInStrHashProbe(w *compiledPredicate, idx int) (int32, bool) {
+	if b.strProbes == nil || b.nStrProbe >= exprjit.MaxStrProbeTables || b.strColSlot == nil || idx >= len(b.strColSlot) {
+		return -1, false
+	}
+	strSlot := b.strColSlot[idx]
+	if strSlot < 0 || int(strSlot) >= exprjit.MaxStrViewCols {
+		return -1, false
+	}
+	// Reserve tail spill slots MaxOps-3..MaxOps-1 when using StrView nodes.
+	if len(b.nodes) >= exprjit.MaxOps-4 {
+		return -1, false
+	}
+	hasNullLit := false
+	nonNullCount := 0
+	for _, l := range w.lits {
+		if l.kind == kindNull {
+			hasNullLit = true
+			continue
+		}
+		if l.kind != kindString {
+			return -1, false
+		}
+		nonNullCount++
+	}
+	if nonNullCount == 0 || nonNullCount > vcsbMaxStrProbeLits {
+		return -1, false
+	}
+	slot := b.nStrProbe
+	pc := &b.strProbes[slot]
+	if !pc.matches(w.lits, nonNullCount) {
+		pc.rebuild(w.lits, nonNullCount)
+	}
+	b.nStrProbe++
+	b.in.StrProbeTables[slot] = pc.tbl
+	b.usesStrView = true
+	node, ok := b.push(exprjit.StrViewHashProbe(uint8(strSlot), slot))
+	if !ok {
+		return -1, false
+	}
+	return b.finishInWithNullLit(node, hasNullLit)
+}
+
 func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bool) {
 	if node, ok := b.lowerInTS(w, idx); ok {
 		return node, true
@@ -1218,15 +1263,25 @@ func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	if b.bytesMode != nil && b.bytesMode[idx] != vcsbBytesUnbound && b.bytesMode[idx] != vcsbBytesDict {
 		return -1, false
 	}
+	dictOnly := b.bytesMode != nil && b.bytesMode[idx] == vcsbBytesDict
+	if !dictOnly && len(w.lits) > 8 && b.cachedCols != nil && idx < len(b.cachedCols) && b.cachedCols[idx].hasNulls {
+		return b.lowerInStrHashProbe(w, idx)
+	}
 	if b.cachedCols == nil || b.bitsets == nil || b.nBitset >= exprjit.MaxBitsets || idx >= len(b.cachedCols) {
-		return -1, false
+		if dictOnly {
+			return -1, false
+		}
+		return b.lowerInStrHashProbe(w, idx)
 	}
 	hasNullLit := false
 	strStart := -1
 	for i, l := range w.lits {
 		if l.kind == kindNull {
 			if strStart >= 0 {
-				return -1, false
+				if dictOnly {
+					return -1, false
+				}
+				return b.lowerInStrHashProbe(w, idx)
 			}
 			hasNullLit = true
 			continue
@@ -1244,7 +1299,10 @@ func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	c := b.cachedCols[idx]
 	codes, views, ok := c.ensureGroupDict()
 	if !ok {
-		return -1, false
+		if dictOnly {
+			return -1, false
+		}
+		return b.lowerInStrHashProbe(w, idx)
 	}
 	words := (len(views) + 63) >> 6
 	slot := b.nBitset
@@ -1632,6 +1690,67 @@ func (p *plan) mergeVCSBAggResult(aggs []columnarAggState, hasVal bool, valType 
 	}
 }
 
+const vcsbMaxStrProbeLits = 16384
+
+type vcsbStrProbeCache struct {
+	tbl     exprjit.StrProbeTable
+	arena   []byte
+	offs    []uint32
+	litsBuf [][]byte
+}
+
+func (c *vcsbStrProbeCache) matches(lits []scalar, nonNullCount int) bool {
+	if len(c.offs)-1 != nonNullCount {
+		return false
+	}
+	j := 0
+	for _, l := range lits {
+		if l.kind == kindNull {
+			continue
+		}
+		lo, hi := c.offs[j], c.offs[j+1]
+		if !bytes.Equal(byteview.Bytes(l.sval), c.arena[lo:hi]) {
+			return false
+		}
+		j++
+	}
+	return true
+}
+
+func (c *vcsbStrProbeCache) rebuild(lits []scalar, nonNullCount int) {
+	total := 0
+	for _, l := range lits {
+		if l.kind != kindNull {
+			total += len(l.sval)
+		}
+	}
+	if cap(c.arena) < total {
+		c.arena = make([]byte, 0, total)
+	}
+	arena := c.arena[:0]
+	if cap(c.offs) < nonNullCount+1 {
+		c.offs = make([]uint32, 0, nonNullCount+1)
+	}
+	offs := c.offs[:0]
+	offs = append(offs, 0)
+	for _, l := range lits {
+		if l.kind != kindNull {
+			arena = append(arena, byteview.Bytes(l.sval)...)
+			offs = append(offs, uint32(len(arena)))
+		}
+	}
+	c.arena = arena
+	c.offs = offs
+	if cap(c.litsBuf) < nonNullCount {
+		c.litsBuf = make([][]byte, nonNullCount)
+	}
+	buf := c.litsBuf[:nonNullCount]
+	for i := range nonNullCount {
+		buf[i] = arena[offs[i]:offs[i+1]]
+	}
+	c.tbl = exprjit.BuildStrProbeTable(buf)
+}
+
 type vcsbJITScratch struct {
 	slots       [exprjit.MaxCols]int
 	types       [exprjit.MaxCols]columnbatch.ColType
@@ -1645,6 +1764,7 @@ type vcsbJITScratch struct {
 	probeKeys   [exprjit.MaxProbeTables][]int64
 	probeOcc    [exprjit.MaxProbeTables][]uint64
 	bitsets     [exprjit.MaxBitsets][]uint64
+	strProbes   [exprjit.MaxStrProbeTables]vcsbStrProbeCache
 	nodesBuf    [exprjit.MaxOps]exprjit.Node
 	in          exprjit.EvalInput
 	res         exprjit.EvalResult

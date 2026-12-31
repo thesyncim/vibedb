@@ -55,9 +55,12 @@ type directColumnarScan struct {
 	whereStrTgts       []durableStrTargetBind
 	whereProbeSets     []durableProbeSet
 	whereBitsets       []durableBitsetBind
+	whereArrays        []durableArrayBind
+	whereStrProbes     []durableStrProbeSet
 	whereBounds        []durableBoundNode
 	whereMaxPrec       bool
 	usesFloatWhere     bool
+	arrayNeedsReplan   bool
 	projs              []durableProjPlan
 	projOverride       []*directColumnarCol
 	multiAgg           *durableMultiAggPlan
@@ -375,7 +378,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 		return nil
 	}
 	sc := s.directColScan
-	if sc == nil || sc.epoch != epoch || (sc.table == nil && sc.multiAgg != nil) {
+	if sc == nil || sc.epoch != epoch || sc.arrayNeedsReplan || (sc.table == nil && sc.multiAgg != nil) {
 		db.mu.RLock()
 		prev := sc
 		sc = &directColumnarScan{epoch: db.layoutEpoch.Load()}
@@ -552,7 +555,12 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	}
 	var whereExprPhys, whereFloatPhys, whereStrPhys []int
 	var whereBounds []durableBoundNode
+	var ext durableScanWhereExt
 	if sel.Where != nil {
+		ext = durableScanWhereExt{
+			table:      t.collection,
+			arrayKinds: columnarArrayKinds(t.meta, cSchema),
+		}
 		wb := durableWhereBuilder{
 			s:           s,
 			cSchema:     cSchema,
@@ -560,8 +568,8 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 			scanCols:    scanCols,
 			allowInSets: true,
 		}
-		root, ok := wb.lower(sel.Where)
-		if !ok {
+		root, ok := lowerDurableScanWhere(&wb, &ext, sel.Where)
+		if !ok || (ext.usesStrView && len(wb.nodes) > exprjit.MaxOps-3) {
 			return
 		}
 		cp, err := durableWhereJITCache.Compile(&exprjit.Program{
@@ -584,6 +592,8 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		sc.whereStrTgts = wb.strTgts
 		sc.whereProbeSets = wb.probeSets
 		sc.whereBitsets = wb.bitsets
+		sc.whereArrays = ext.arrays
+		sc.whereStrProbes = ext.strProbes
 		sc.whereMaxPrec = wb.maxI64Prec
 		if wb.hasArith || wb.maxI64Prec {
 			whereBounds = wb.bounds
@@ -598,7 +608,11 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	}
 	slices.Sort(scanCols)
 	if sc.whereProg != nil {
-		sc.whereCols = remapIndices(whereExprPhys, scanCols)
+		if len(sc.whereArrays) > 0 {
+			sc.whereCols = remapWhereArrayCols(whereExprPhys, scanCols)
+		} else {
+			sc.whereCols = remapIndices(whereExprPhys, scanCols)
+		}
 		sc.whereFloatCols = remapIndices(whereFloatPhys, scanCols)
 		sc.whereStrCols = remapIndices(whereStrPhys, scanCols)
 		if len(sc.whereDecs) > 0 {
@@ -637,6 +651,9 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 }
 
 func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
+	if len(sc.whereArrays) > 0 || len(sc.whereStrProbes) > 0 {
+		return sc.evalWhereExt(args)
+	}
 	cc := &sc.cache
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
