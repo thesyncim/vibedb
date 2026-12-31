@@ -993,6 +993,7 @@ func (p *plan) runMultiFileColumnarSnapshots(
 	sc *fileColumnarScratch,
 	stats ExecStats,
 ) error {
+	sc.setSchemaSidecars(schema)
 	preds, bytesIn, i64In, hasUnhandled, alwaysFalse := extractCompressedPredicatesInto(sc.cPreds, sc.cPredBytesIn, sc.cPredI64In, p.where, p.valuePaths, colNames, schema)
 	sc.cPreds = preds
 	sc.cPredBytesIn = bytesIn

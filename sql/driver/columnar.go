@@ -43,7 +43,8 @@ func (meta *tableMeta) buildColumnarLayout() ([]columnbatch.ColSpec, *query.Colu
 	specs := make([]columnbatch.ColSpec, 0, len(meta.Schema.Fields))
 	names := make([]string, 0, len(meta.Schema.Fields))
 	types := make([]columnbatch.ColType, 0, len(meta.Schema.Fields))
-	for _, field := range meta.Schema.Fields {
+	var sidecars []query.ColumnarSidecarKind
+	for i, field := range meta.Schema.Fields {
 		name, ok := columnarFieldName(field.Path)
 		if !ok {
 			return nil, nil, fmt.Errorf(
@@ -57,6 +58,23 @@ func (meta *tableMeta) buildColumnarLayout() ([]columnbatch.ColSpec, *query.Colu
 			// 53 bits of significand and strip trailing decimal scale.
 			colType = columnbatch.TypeDynamic
 		}
+		if colType == columnbatch.TypeBytes {
+			var sk query.ColumnarSidecarKind
+			switch kind, _ := classifyTypedSQLType(field.SQLType); kind {
+			case typedDate:
+				sk = query.ColumnarSidecarDate
+			case typedTimestamp, typedTimestampTZ:
+				sk = query.ColumnarSidecarTimestamp
+			case typedUUID:
+				sk = query.ColumnarSidecarUUID
+			}
+			if sk != query.ColumnarSidecarNone {
+				if sidecars == nil {
+					sidecars = make([]query.ColumnarSidecarKind, len(meta.Schema.Fields))
+				}
+				sidecars[i] = sk
+			}
+		}
 		specs = append(specs, columnbatch.ColSpec{
 			Name: name,
 			Type: colType,
@@ -64,7 +82,7 @@ func (meta *tableMeta) buildColumnarLayout() ([]columnbatch.ColSpec, *query.Colu
 		names = append(names, name)
 		types = append(types, colType)
 	}
-	return specs, &query.ColumnarSchema{Columns: names, Types: types}, nil
+	return specs, &query.ColumnarSchema{Columns: names, Types: types, Sidecars: sidecars}, nil
 }
 
 func columnarFieldName(path string) (string, bool) {

@@ -55,7 +55,10 @@ func (f File) Install(dst string, buf []byte) error {
 	if err != nil || got != f.Digest {
 		return errors.Join(err, errors.New("image checksum mismatch"))
 	}
-	return os.Rename(out.Name(), dst)
+	if err = os.Rename(out.Name(), dst); err != nil {
+		return err
+	}
+	return SyncDir(dir)
 }
 
 // StageCopy opens a private mutable copy for patching. The caller must

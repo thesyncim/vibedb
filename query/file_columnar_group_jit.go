@@ -321,7 +321,7 @@ func bindVCSDCachedGroupCols(
 					return false
 				}
 				usedUUID := false
-				if spec.nGroupCols == 1 && len(cols) < exprjit.MaxCols && len(c.strViews) > 0 && c.strViews[0].Len == 36 {
+				if s.sidecar[i] == ColumnarSidecarUUID && spec.nGroupCols == 1 && len(cols) < exprjit.MaxCols && len(c.strViews) > 0 && c.strViews[0].Len == 36 {
 					var buf [exprjit.StringView16MaxInline]byte
 					if _, _, ok := parseVCSDCanonicalUUID(vcsdStrViewBytes(c.strViews[0], c.strArena, &buf)); ok {
 						if hi, lo, uok := c.ensureUUID(); uok {
@@ -936,6 +936,7 @@ func (p *plan) tryRunFileColumnarGroupMultiAggJIT(
 		return false, nil
 	}
 	defer releaseVCSDCols(cols)
+	populateVCSDSidecars(s, sc, physBuf[:nCols])
 	if !bindVCSDCachedGroupCols(p, s, cols, &spec) {
 		return false, nil
 	}
