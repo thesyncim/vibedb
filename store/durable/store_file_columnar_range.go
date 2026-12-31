@@ -627,7 +627,6 @@ func (c *Table) streamWideColumnarRangeLease(
 			var (
 				kbData []byte
 				keyOv  columnarOverflowBuf
-				hasOv  bool
 			)
 			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state, 0); eErr == nil {
 				defer entry.release()
@@ -639,18 +638,15 @@ func (c *Table) streamWideColumnarRangeLease(
 			}
 			if kbData == nil {
 				var kErr error
-				keyOv, kErr = c.readColumnarOverflowBuf(kHead, kTotal, state)
+				keyOv, kErr = c.readColumnarOverflowKeys(kHead, kTotal, total, state)
 				if kErr != nil {
 					return false, kErr
 				}
 				kbData = keyOv.data
-				hasOv = true
 			}
 			var ok bool
 			kbuf.Keys, kbuf.arena, ok = columnbatch.DecodeKeyBlockInto(kbData, total, kbuf.Keys[:0], kbuf.arena[:0])
-			if hasOv {
-				keyOv.release()
-			}
+			keyOv.release()
 			if !ok {
 				return false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
@@ -701,14 +697,12 @@ func (c *Table) streamWideOverflowRangeChunks(
 ) error {
 	var (
 		stripeOv columnarOverflowBuf
-		hasFull  bool
-		sc       *columnbatch.CompressedOpScratch
+
+		sc *columnbatch.CompressedOpScratch
 	)
 	defer func() {
-		if hasFull {
-			stripeOv.release()
-		}
 		if sc != nil {
+			stripeOv.release()
 			columnarWidePointScratch.Put(sc)
 		}
 	}()
@@ -726,13 +720,12 @@ func (c *Table) streamWideOverflowRangeChunks(
 			}
 		}
 		if !handled {
-			if !hasFull {
+			if sc == nil {
 				var sErr error
-				stripeOv, sErr = c.readColumnarOverflowBuf(stripe.head, stripe.total, state)
+				stripeOv, sErr = c.readColumnarOverflowStripe(stripe.head, stripe.total, state)
 				if sErr != nil {
 					return sErr
 				}
-				hasFull = true
 				sc = columnarWidePointScratch.Get()
 			}
 			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripeOv.data, off, chunkRows, cols, sc); err != nil {
@@ -760,10 +753,8 @@ func (c *Table) decodeOverflowProjection(
 		return true, err
 	}
 	defer entry.release()
-	r := overflowChainReaderPool.Get()
-	r.cachedEntry = nil
-	r.cachedSpanIdx = -1
-	defer overflowChainReaderPool.Put(r)
+	r := entry.mem.reader()
+	defer r.release()
 
 	colIdx, err := c.overflowDirectory(state, entry, r)
 	if err != nil {
@@ -824,10 +815,8 @@ func (c *Table) findRangeInOverflowKeyChain(
 		}
 		return startRow, endRow, done, nil
 	}
-	r := overflowChainReaderPool.Get()
-	r.cachedEntry = nil
-	r.cachedSpanIdx = -1
-	defer overflowChainReaderPool.Put(r)
+	r := entry.mem.reader()
+	defer r.release()
 
 	startRow = 0
 	if len(lower) != 0 {

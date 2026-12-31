@@ -683,6 +683,7 @@ type Table struct {
 	// overflowDir is a fixed-size lock-free cache of immutable overflow chain
 	// span directories (2 KiB constant memory at any table scale).
 	overflowDir [columnarOverflowDirSlots]atomic.Pointer[columnarOverflowDirEntry]
+	overflowMem atomic.Pointer[overflowMemory]
 	// wideCache bounds memory retained by decoded wide-leaf columns and
 	// uncompressed restart-anchor key blocks attached to overflowDir entries.
 	wideCache wideColumnarCache

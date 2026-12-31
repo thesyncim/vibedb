@@ -585,7 +585,6 @@ func (s *Snapshot) GetColumnarInto(
 
 var (
 	columnarInlineStripePool = memlife.NewBytePool(0, storeio.CommonPrimaryLeafMaxExtentBytes)
-	columnarOverflowPool     = memlife.NewBytePool(0, 4<<20)
 	columnarWidePointScratch = memlife.NewPool(
 		func() *columnbatch.CompressedOpScratch { return &columnbatch.CompressedOpScratch{} },
 		nil,
@@ -964,7 +963,7 @@ func (c *Table) containsAnyColumnarKeyAtState(
 					releaseCur()
 					continue
 				}
-				ov, ovErr := c.readColumnarOverflowBuf(kHead, kTotal, state)
+				ov, ovErr := c.readColumnarOverflowKeys(kHead, kTotal, rows, state)
 				if ovErr != nil {
 					return nil, false, ovErr
 				}
