@@ -498,6 +498,9 @@ func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 		for i := range c.overflowDir {
 			c.replaceOverflowDir(i, nil)
 		}
+		if m := c.overflowMem.Swap(nil); m != nil {
+			m.drain()
+		}
 		c.closePhase = closePhaseCommitter
 	}
 	if c.closePhase < closePhasePageCache {

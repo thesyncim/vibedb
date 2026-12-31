@@ -65,6 +65,12 @@ measured sequence in one `testing.AllocsPerRun(1, fn)` call. This catches
 an occasional allocation that an integer average can hide. Run concurrency
 and teardown tests under the race detector separately.
 
+Keep the Go collector enabled when measuring GC behavior. Record total
+heap allocations and collections over a fixed workload, including rare
+misses. For leased storage, also report acquisitions, releases and retained
+bytes, then verify release after shutdown. The [overflow read benchmarks](../benchmarks/README.md#garbage-collection-and-overflow-leases)
+show how to separate these measurements.
+
 `make allocation-contracts` checks representative operations in the library
 and all ten pinned companion modules. A skipped or missing test fails the
 [contract check](../../scripts/ci/allocation_contracts.py).

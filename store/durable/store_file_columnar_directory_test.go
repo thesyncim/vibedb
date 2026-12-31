@@ -58,8 +58,8 @@ func TestColumnarOverflowDirectoryAdmission(t *testing.T) {
 		}
 		return entry
 	}
-	r := overflowChainReaderPool.Get()
-	defer overflowChainReaderPool.Put(r)
+	r := tbl.overflowStorage().reader()
+	defer r.release()
 	// A valid directory must agree with the outer leaf width, including
 	// when the announced prefix would be large enough for extra entries.
 	for _, width := range []int{63, 65} {
@@ -74,8 +74,8 @@ func TestColumnarOverflowDirectoryAdmission(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			reader := overflowChainReaderPool.Get()
-			defer overflowChainReaderPool.Put(reader)
+			reader := tbl.overflowStorage().reader()
+			defer reader.release()
 			d, err := tbl.overflowDirectory(state, first, reader)
 			if err != nil || d != first.stripeCols.Load() || d.Rows() != rows || d.NumCols() != 64 {
 				t.Errorf("concurrent directory open: %v", err)

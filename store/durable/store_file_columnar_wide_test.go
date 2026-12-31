@@ -979,7 +979,7 @@ func materializeKeysForTest(v *ColumnarRawBlockView, dst [][]byte, arena []byte)
 		}
 		return dst, arena, nil
 	}
-	keyBuf, err := v.table.readColumnarOverflowChainInto(
+	keyBuf, err := v.table.appendColumnarOverflowChain(
 		nil, v.wide.KeyOverflowHead(), v.wide.KeyBlockTotalBytes(), v.state,
 	)
 	if err != nil {

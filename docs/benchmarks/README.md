@@ -563,6 +563,35 @@ count all allocations across twelve complete misses per projection.
 They also race eviction against active scans. A separate raw scan test
 checks that the scratch releases its page view on return, error and panic.
 
+### Garbage collection and overflow leases
+
+Run the [read benchmarks](../../store/durable/store_file_columnar_cycles_test.go)
+in an isolated process with the Go collector enabled. Give both builds the
+same fixed iteration count when comparing process totals.
+
+```sh
+go test ./store/durable -run '^$' -bench '^BenchmarkOverflowReadCycles$' -cpu=1 -count=1 -benchtime=10000x -benchmem
+go test ./store/durable -run '^$' -bench '^BenchmarkOverflowMultiChunk$' -cpu=1 -count=8 -benchtime=150ms -benchmem
+```
+
+`KeyMiss` removes the key directory before every lookup and checks that
+the new immutable key block was admitted. A 2 MiB FIFO forces eviction.
+`Mixed` also projects the last column of all 4,096 rows, reading all 64
+columns every 128th iteration. The timer starts after setup, first use
+and sixteen warm-up iterations. `OverflowMultiChunk` reads every column
+of 8,192 or 16,384 rows in batches of 4,096.
+
+| Metric | Scope |
+| --- | --- |
+| `gc-cycles`, `heap-allocs`, `heap-B` | Process-wide changes in Go runtime counters across the measured loop |
+| `lease-acquires`, `lease-frees` | Total operations on the fixture's overflow allocator during the loop |
+| `leased-B`, `mapped-B` | Live payload and mapped extent bytes for that allocator before closing the table |
+
+The [lifetime tests](../../store/durable/store_file_columnar_memory_test.go)
+also check the allocator after close. A zero cycle count applies to the
+measured interval. Startup, larger inputs, additional concurrent readers,
+owned results and unrelated goroutines can all change that count.
+
 ## Native SQL storage and point operations
 
 ```sh

@@ -383,6 +383,22 @@ func TestOverflowPageLZ4CorruptFailsClosed(t *testing.T) {
 		t.Fatalf("OpenOverflowPage base: comp=%t err=%v", baseView.Compressed(), err)
 	}
 	storedLen := baseView.StoredLen()
+	ph, payload, err := OpenPage(basePage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peek, err := PeekAdmittedCachedOverflowPage(ph, payload, fileEnd, nextLogicalID, quantum)
+	if err != nil || peek.Header() != hdr || peek.UncompressedLen() != len(doc) || !peek.Compressed() {
+		t.Fatalf("peek: header=%+v err=%v", peek.Header(), err)
+	}
+	if _, err := PeekAdmittedCachedOverflowPage(ph, payload[:len(payload)-1], fileEnd, nextLogicalID, quantum); !errors.Is(err, ErrOverflowPageCorrupt) {
+		t.Fatalf("peek accepted a short payload: %v", err)
+	}
+	dst := make([]byte, 1, len(doc)+1)
+	dst[0] = 42
+	if out, err := peek.AppendData(dst); err != nil || len(out) != cap(dst) || &out[0] != &dst[0] || out[0] != 42 || !bytes.Equal(out[1:], doc) {
+		t.Fatalf("peek decode: len=%d err=%v", len(out), err)
+	}
 
 	assertAllDecodersReject := func(t *testing.T, corrupt []byte) {
 		t.Helper()
@@ -398,6 +414,14 @@ func TestOverflowPageLZ4CorruptFailsClosed(t *testing.T) {
 		}
 		ph, payload, err := OpenPage(corrupt)
 		if err == nil {
+			// A resealed bad stream may have a structurally valid header.
+			// Deferred decoding must still reject it and preserve the prefix.
+			if v, err := PeekAdmittedCachedOverflowPage(ph, payload, fileEnd, nextLogicalID, quantum); err == nil {
+				prefix := append(dst, 42)
+				if out, err := v.AppendData(prefix); !errors.Is(err, ErrOverflowPageCorrupt) || len(out) != 1 || out[0] != 42 {
+					t.Fatalf("deferred decode = (%d, %v)", len(out), err)
+				}
+			}
 			if _, err := AdmittedCachedOverflowPage(ph, payload, fileEnd, nextLogicalID, quantum); !errors.Is(err, ErrOverflowPageCorrupt) {
 				t.Fatalf("AdmittedCachedOverflowPage = %v, want ErrOverflowPageCorrupt", err)
 			}
@@ -581,7 +605,16 @@ func TestOverflowPageLZ4ZeroAllocWarmEncodeDecode(t *testing.T) {
 			if len(tc.data) >= 256<<10 {
 				runs = 20
 			}
-			if allocs := testing.AllocsPerRun(runs, func() {
+			// Use one measurement for the entire sequence so even a
+			// single lost workspace fails the allocation contract.
+			allocations := func(op func()) float64 {
+				return testing.AllocsPerRun(1, func() {
+					for range runs {
+						op()
+					}
+				})
+			}
+			if allocs := allocations(func() {
 				if _, runErr := EncodeOverflowPage(page, hdr, tc.data, fileEnd, nextLogicalID, quantum); runErr != nil {
 					panic(runErr)
 				}
@@ -589,7 +622,7 @@ func TestOverflowPageLZ4ZeroAllocWarmEncodeDecode(t *testing.T) {
 				t.Fatalf("EncodeOverflowPage allocations = %g, want 0", allocs)
 			}
 
-			if allocs := testing.AllocsPerRun(runs, func() {
+			if allocs := allocations(func() {
 				piece, runErr := PrepareOverflowPiece(compScratch, tc.data, quantum)
 				if runErr != nil {
 					panic(runErr)
@@ -601,7 +634,7 @@ func TestOverflowPageLZ4ZeroAllocWarmEncodeDecode(t *testing.T) {
 				t.Fatalf("PrepareOverflowPiece+EncodePreparedOverflowPage allocations = %g, want 0", allocs)
 			}
 
-			if allocs := testing.AllocsPerRun(runs, func() {
+			if allocs := allocations(func() {
 				var runErr error
 				_, dst, runErr = ReadOverflowPage(dst[:0], page, fileEnd, nextLogicalID, quantum)
 				if runErr != nil {
@@ -611,7 +644,7 @@ func TestOverflowPageLZ4ZeroAllocWarmEncodeDecode(t *testing.T) {
 				t.Fatalf("ReadOverflowPage allocations = %g, want 0", allocs)
 			}
 
-			if allocs := testing.AllocsPerRun(runs, func() {
+			if allocs := allocations(func() {
 				var runErr error
 				_, dst, runErr = ReadAdmittedCachedOverflowPage(dst[:0], ph, payload, fileEnd, nextLogicalID, quantum)
 				if runErr != nil {
@@ -621,7 +654,7 @@ func TestOverflowPageLZ4ZeroAllocWarmEncodeDecode(t *testing.T) {
 				t.Fatalf("ReadAdmittedCachedOverflowPage allocations = %g, want 0", allocs)
 			}
 
-			if allocs := testing.AllocsPerRun(runs, func() {
+			if allocs := allocations(func() {
 				view, runErr := OpenOverflowPage(page, fileEnd, nextLogicalID, quantum)
 				if runErr != nil {
 					panic(runErr)

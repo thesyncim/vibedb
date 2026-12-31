@@ -57,6 +57,9 @@ dependencies upstream. Account for costs inside external APIs explicitly.
   Make growth, exhaustion and returned-result ownership explicit in the API.
   Account for setup and growth separately in measurements. Do not hide costs
   in an unmeasured helper, a global pool or a move from heap to mmap.
+- **Measure collection with GC enabled.** Report process-wide heap and GC
+  deltas over a fixed workload alongside lease turnover and retained bytes.
+  Verify release at shutdown. Scope zero-cycle claims to the measured run.
 - **Memory safety is mandatory.** Never trade validation or ownership for a
   zero count. Do not recycle live views, retain borrowed buffers, race a
   release, access unmapped bytes or use unchecked casts. Prove the lifetime

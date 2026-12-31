@@ -730,7 +730,7 @@ func (c *Table) appendPrimaryOverflowValueWithReserve(
 		if err != nil {
 			return dst, false, err
 		}
-		header, err := storeio.PeekAdmittedCachedOverflowHeader(
+		piece, err := storeio.PeekAdmittedCachedOverflowPage(
 			lease.Header(), lease.Payload(), bounds.FileEnd, bounds.NextLogicalID,
 			bounds.AllocationQuantum,
 		)
@@ -738,6 +738,7 @@ func (c *Table) appendPrimaryOverflowValueWithReserve(
 			lease.Release()
 			return dst, false, err
 		}
+		header := piece.Header()
 		if pages == 0 {
 			if header.Offset != 0 || header.Total > uint64(c.options.MaxDocumentBytes) ||
 				header.Total > uint64(math.MaxInt-len(dst)) {
@@ -778,10 +779,7 @@ func (c *Table) appendPrimaryOverflowValueWithReserve(
 			return dst, false, ErrOverflowChainCorrupt
 		}
 		before := len(dst)
-		_, dst, err = storeio.ReadAdmittedCachedOverflowPage(
-			dst, lease.Header(), lease.Payload(), bounds.FileEnd, bounds.NextLogicalID,
-			bounds.AllocationQuantum,
-		)
+		dst, err = piece.AppendData(dst)
 		if err != nil {
 			lease.Release()
 			return dst[:before], false, err

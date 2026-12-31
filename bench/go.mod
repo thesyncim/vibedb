@@ -6,7 +6,7 @@ replace github.com/thesyncim/vibedb => ..
 
 require (
 	github.com/pierrec/lz4/v4 v4.1.28
-	github.com/thesyncim/vibecodec v0.15.1
+	github.com/thesyncim/vibecodec v0.15.2
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibedb-ext v0.12.11
 	github.com/thesyncim/vibeexpr v0.8.1

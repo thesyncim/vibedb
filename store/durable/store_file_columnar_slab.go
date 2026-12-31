@@ -14,7 +14,7 @@ const (
 	// columnarLeafSlabSlots bounds the 64 KiB leaf-buffer tier at 4 MiB.
 	columnarLeafSlabSlots = 64
 	// columnarOverflowSlabBytes and columnarOverflowSlabSlots bound the
-	// 256 KiB overflow/readback tier at 4 MiB. Larger strictly-scoped
+	// 256 KiB overflow publication tier at 4 MiB. Larger strictly-scoped
 	// buffers spill through MmapBackend and fall back to tracked Go heap.
 	columnarOverflowSlabBytes = 256 << 10
 	columnarOverflowSlabSlots = 16

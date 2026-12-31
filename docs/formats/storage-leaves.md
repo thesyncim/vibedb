@@ -391,7 +391,7 @@ contains the name, an optional null bitmap and the encoded data. Validity
 flags 0, 1 and 2 mean bitmap present, all valid and all null. Value 3 is
 invalid. A bitmap occupies `NullWords(rows) * 8` bytes.
 
-The [directory reader](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_directory.go)
+The [directory reader](https://github.com/thesyncim/vibecodec/blob/v0.15.2/columnbatch/stripe_directory.go)
 checks prefix integrity and bounds before accessing column bytes. Projected
 overflow reads verify each requested span independently. Full validation
 checks every span. Compressed operators and scalar decoders use the same
@@ -410,16 +410,37 @@ descriptors and 8 MiB of arenas.
 During a raw scan, inline stripes, keys and skip views borrow the pinned leaf for
 the callback. `AppendStripeInto` copies data into caller-owned storage.
 
+After page-cache admission, `PeekAdmittedCachedOverflowPage` checks
+framing and snapshot bounds. Readers check the declared chain length
+and offset against that same view before calling `AppendData`. The view
+borrows the pinned page through decompression and LZ4 validation.
+Compression and eager validation share up to eight idle byte buffers
+of at most 1,088 KiB each. Compression uses a separate pool of up to
+eight idle LZ4 compressors.
+
 The overflow page map sizes its prefix from the leaf's column count.
 The first reader verifies that width before publishing the directory.
-The cache slot, active readers and decoded-cache records hold independent
-references. Eviction removes only that owner's reference. The last release
-detaches the descriptor and cached values, then returns bounded prefix
-and span storage to the memory library for reuse.
+A slot, each active reader and each FIFO record hold independent references.
+A key entry owns its immutable restart block. FIFO eviction detaches the
+slot only if it still points at that entry. A reader can finish a seek
+even after another read has replaced the slot. The last release detaches
+the views before returning the entry and its storage.
 
-Single-batch scans read spans directly, including full
-projections. A full scan spanning multiple batches gathers the encoded
-stripe once into reusable scratch to avoid decompressing pages repeatedly.
+Single-batch scans read spans directly, including full projections. A full
+scan spanning multiple batches gathers the encoded stripe once. A reader
+owns its page and column buffers through the last decode. A batch probe
+keeps gathered keys until it changes leaves or the session ends.
+
+The [table's overflow storage](../../store/durable/store_file_columnar_memory.go)
+leases bytes from VibeMem. On systems with anonymous mappings these bytes
+live outside the Go heap. The portable fallback uses the Go heap. Go retains
+all pointers, descriptors and references. A table keeps up to eight idle
+key entries, eight stripe entries and eight readers. Each idle entry keeps
+at most 512 KiB of payload. A reader can keep a 256 KiB page and a 512 KiB
+column. One additional reader may keep a full stripe up to 4 MiB and its
+page. These idle limits are separate from the active cache budget.
+Table close drains idle leases after outstanding reads and cache pins end.
+A probe ending late releases its own buffer even if the table has closed.
 
 `columnbatch.Encoding` tags (`1..11`): `EncRaw` (`1`), `EncDeltaFOR` (`2`),
 `EncDict` (`3`), `EncRLE` (`4`), `EncConst` (`5`), `EncAllNull` (`6`),
@@ -776,10 +797,10 @@ From `store/durable/OWNERSHIP.md` and `pkg/storeio/page_cache.go`:
 - **`VCLF` leaves and `VCSD` stripes**
   [`columnar_primary_leaf.go`](../../pkg/storeio/columnar_primary_leaf.go) (`ColumnarPrimaryLeafBuilder`, `EncodeBestColumnarPrimaryLeaf`),
   [`store_file_columnar.go`](../../store/durable/store_file_columnar.go) (`ScanColumnarInto`, `ScanColumnarParallel`),
-  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
-  [`stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_directory.go) (`OpenStripeDirectory`, `StripeDirectory.DecodeChunkInto`),
-  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
-  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
+  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.2/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
+  [`stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.2/columnbatch/stripe_directory.go) (`OpenStripeDirectory`, `StripeDirectory.DecodeChunkInto`),
+  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.2/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
+  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.2/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
 - **`VRS1` / `VRT1` fixed-schema storage:**
   [`compact_primary_vrt1.go`](../../pkg/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
   [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`).

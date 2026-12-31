@@ -129,7 +129,8 @@ func (s *Snapshot) BeginBatchProbe(sc *BatchProbeScratch) BatchProbeSession {
 	}
 }
 
-// End releases any pinned leaf lease while retaining scratch capacities for reuse.
+// End releases the pinned leaf and any gathered keys. Call it before
+// closing the snapshot. A late End remains safe after table shutdown.
 func (bs *BatchProbeSession) End() {
 	if bs != nil && bs.sc != nil {
 		bs.sc.releaseLease()
@@ -433,7 +434,7 @@ func (bs *BatchProbeSession) ProbeColumnarInto(
 		if len(sc.colLastKey) > 0 && bytes.Compare(key, sc.colLastKey) > 0 {
 			return false, nil
 		}
-		// Release the leaf PageLease BEFORE calling readColumnarOverflowBuf so
+		// Release the leaf PageLease BEFORE gathering the key block so
 		// we never hold a pinned page frame across overflow page acquisitions.
 		if sc.hasLease {
 			if !hasStripeOv {
@@ -450,7 +451,7 @@ func (bs *BatchProbeSession) ProbeColumnarInto(
 			sc.colView = storeio.ColumnarPrimaryLeafView{}
 		}
 		if !sc.colKeyOvLoaded {
-			ov, ovErr := bs.snap.collection.readColumnarOverflowBuf(sc.colKHead, sc.colKTotal, bs.snap.state)
+			ov, ovErr := bs.snap.collection.readColumnarOverflowKeys(sc.colKHead, sc.colKTotal, rows, bs.snap.state)
 			if ovErr != nil {
 				return false, ovErr
 			}
