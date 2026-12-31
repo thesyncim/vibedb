@@ -149,9 +149,9 @@ type pageCacheFrame struct {
 	flags atomic.Uint32
 }
 
-// Keep the full admission bits for every frame. Parsed headers are an
-// optional accelerator. Sixteen entries fit in one 4 KiB page per 256
-// frames. A collision costs another parse and cannot skip validation.
+// Every frame keeps its admission bits. Each 256-frame block shares
+// sixteen parsed headers. A collision costs another parse and cannot
+// skip validation.
 type pageCacheStripeBlock [16]compactStripeHeaderCacheEntry
 type pageCacheFrameBlock struct {
 	frames  [frameBlockSize]pageCacheFrame

@@ -59,24 +59,32 @@ and `tracked-live-B-delta` metrics cover VibeMem's tagged resources. The
 fixture drains idle storage arenas and spill mappings and checks store,
 I/O arena, spill and scratch lease counters against the pre-open snapshot after shutdown.
 
-Capture full-rate Go heap profiles separately. Each profile brackets the
-requested number of statements with forced collections. The default is
-10,000 statements. Profile capture and client startup can contribute to
-the difference. The example excludes profile serialization from the report.
-Inspect both object counts and bytes, and compare short and long samples to
-separate growth of reusable buffers from allocation on every operation.
+Capture full-rate Go heap profiles in a separate process. The fixture
+keeps the connections open across two equal windows and forces a
+collection at each boundary. By default each window covers 10,000
+statements after the usual 500 per client. The example adds 6 million
+warm-up statements in total, then profiles statements 6–9 million and
+9–12 million. Omit `VIBEDB_PGWIRE_PROFILE_WARMUP` to include first
+checkpoint growth. Inspect both object counts and bytes. The example
+filters out profile serialization. Runtime, harness and library costs
+still appear in the report.
 
 ```sh
 dir=$(mktemp -d)
 go test -c -o "$dir/pgwire.test" ./pgwire
-for n in 4 32 128; do
+for n in 32 128; do
   base="$dir/mixed.Clients$n"
-  VIBEDB_PGWIRE_PROFILE="$dir/mixed" VIBEDB_PGWIRE_PROFILE_STATEMENTS=500000 \
+  VIBEDB_PGWIRE_PROFILE="$dir/mixed" VIBEDB_PGWIRE_PROFILE_WARMUP=6000000 \
+    VIBEDB_PGWIRE_PROFILE_STATEMENTS=3000000 \
     "$dir/pgwire.test" -test.run "^TestMixedPGWireProfile$/^Clients${n}$" \
     -test.cpu=4 -test.memprofilerate=1 -test.timeout=15m
-  for metric in alloc_objects alloc_space; do
-    go tool pprof -top "-$metric" -ignore='runtime/pprof' \
-      -base "$base.start" "$dir/pgwire.test" "$base.end"
+  start=start
+  for end in middle end; do
+    for metric in alloc_objects alloc_space; do
+      go tool pprof -top "-$metric" -ignore='runtime/pprof' \
+        -base "$base.$start" "$dir/pgwire.test" "$base.$end"
+    done
+    start=$end
   done
 done
 ```

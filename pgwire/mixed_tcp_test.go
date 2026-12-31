@@ -246,19 +246,32 @@ func TestMixedPGWireProfile(t *testing.T) {
 			t.Fatalf("profile: %v close: %v", err, closeErr)
 		}
 	}
-	n := 10000
-	if raw := os.Getenv("VIBEDB_PGWIRE_PROFILE_STATEMENTS"); raw != "" {
-		var err error
-		if n, err = strconv.Atoi(raw); err != nil || n <= 0 {
-			t.Fatalf("invalid statement count %q", raw)
+	count := func(key string, fallback, minimum int) int {
+		raw := os.Getenv(key)
+		if raw == "" {
+			return fallback
 		}
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < minimum {
+			t.Fatalf("invalid %s %q", key, raw)
+		}
+		return n
 	}
+	n := count("VIBEDB_PGWIRE_PROFILE_STATEMENTS", 10000, 1)
+	warmup := count("VIBEDB_PGWIRE_PROFILE_WARMUP", 0, 0)
 	for _, clients := range []int{1, 4, 32, 128} {
 		name := fmt.Sprintf("Clients%d", clients)
 		t.Run(name, func(t *testing.T) {
 			workers := newMixedTCPWorkers(t, clients)
 			runMixedTCP(t, workers, 500*clients, func() {}, func() {})
+			// Keep the same sessions and database across both windows.
+			// The second delta distinguishes first use from recurring growth.
+			if warmup > 0 {
+				runMixedTCP(t, workers, warmup, func() {}, func() {})
+			}
 			capture(t, "."+name+".start")
+			runMixedTCP(t, workers, n, func() {}, func() {})
+			capture(t, "."+name+".middle")
 			runMixedTCP(t, workers, n, func() {}, func() {})
 			capture(t, "."+name+".end")
 		})
