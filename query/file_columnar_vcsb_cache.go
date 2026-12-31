@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -14,11 +15,15 @@ import (
 )
 
 const (
-	vcsbCacheSlots           = 8
-	vcsbCacheMaxRows         = 262144
-	vcsbDenseGroupCap        = 1024
-	vcsbMaxStrArenaSize      = 16 << 20
-	vcsbGroupDictMaxDistinct = 65536
+	vcsbCacheSlots                 = 8
+	vcsbCacheMaxRows               = 262144
+	vcsbDenseGroupCap              = 1024
+	vcsbMaxStrArenaSize            = 16 << 20
+	vcsbGroupDictMaxDistinct       = 65536
+	vcsbMinDateUnixSec       int64 = -62135596800 // 0001-01-01T00:00:00Z
+	vcsbMaxDateUnixSec       int64 = 253402300799 // 9999-12-31T23:59:59Z
+	vcsbMaxTZOffsetSec             = 15*3600 + 59*60 + 59
+	vcsbUUIDBias                   = uint64(1) << 63
 )
 
 type vcsbCachedCol struct {
@@ -45,6 +50,17 @@ type vcsbCachedCol struct {
 	dictViews    []exprjit.StringView16
 	dictOK       bool
 	dictTooHigh  bool
+	tsOnce       sync.Once
+	tsOK         bool
+	tsIsDate     bool
+	tsMicrosOff  *exprjit.OffHeapInt64Slice
+	tsMicros     []int64
+	uuidOnce     sync.Once
+	uuidOK       bool
+	uuidHiOff    *exprjit.OffHeapInt64Slice
+	uuidLoOff    *exprjit.OffHeapInt64Slice
+	uuidHi       []int64
+	uuidLo       []int64
 }
 
 func (c *vcsbCachedCol) retain() {
@@ -71,9 +87,27 @@ func (c *vcsbCachedCol) release() {
 			c.dictCodesOff.Release()
 			c.dictCodesOff = nil
 		}
+		if c.tsMicrosOff != nil {
+			c.tsMicrosOff.Release()
+			c.tsMicrosOff = nil
+		}
+		if c.uuidHiOff != nil {
+			c.uuidHiOff.Release()
+			c.uuidHiOff = nil
+		}
+		if c.uuidLoOff != nil {
+			c.uuidLoOff.Release()
+			c.uuidLoOff = nil
+		}
 		c.dictCodes = nil
 		c.dictViews = nil
 		c.dictOK = false
+		c.tsMicros = nil
+		c.tsOK = false
+		c.tsIsDate = false
+		c.uuidHi = nil
+		c.uuidLo = nil
+		c.uuidOK = false
 	}
 }
 
@@ -199,6 +233,377 @@ func (c *vcsbCachedCol) buildGroupDict() {
 	c.dictCodes = codes
 	c.dictViews = views
 	c.dictOK = true
+}
+
+func vcsbIsNullAt(c *vcsbCachedCol, r int) bool {
+	return c.hasNulls && (c.nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+}
+
+func parseVCSBDigits2(b []byte) (int, bool) {
+	d0, d1 := b[0]-'0', b[1]-'0'
+	if d0 > 9 || d1 > 9 {
+		return 0, false
+	}
+	return int(d0)*10 + int(d1), true
+}
+
+func parseVCSBDigits4(b []byte) (int, bool) {
+	d0, d1, d2, d3 := b[0]-'0', b[1]-'0', b[2]-'0', b[3]-'0'
+	if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+		return 0, false
+	}
+	return int(d0)*1000 + int(d1)*100 + int(d2)*10 + int(d3), true
+}
+
+func vcsbDaysInMonth(y, m int) int {
+	switch m {
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (y%4 == 0 && y%100 != 0) || y%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 31
+	}
+}
+
+// vcsbDaysFromCivil returns signed days since 1970-01-01 using Howard
+// Hinnant's civil-from-days inverse algorithm (exact for years 0001..9999).
+func vcsbDaysFromCivil(y, m, d int) int64 {
+	if m <= 2 {
+		y--
+	}
+	era := y / 400
+	if y < 0 && y%400 != 0 {
+		era--
+	}
+	yoe := y - era*400
+	mp := m
+	if m > 2 {
+		mp -= 3
+	} else {
+		mp += 9
+	}
+	doy := (153*mp+2)/5 + d - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return int64(era)*146097 + int64(doe) - 719468
+}
+
+func parseVCSBTZOffset(s []byte) (int, bool) {
+	if len(s) == 0 {
+		return 0, true
+	}
+	if len(s) == 1 && (s[0] == 'Z' || s[0] == 'z') {
+		return 0, true
+	}
+	var neg bool
+	switch s[0] {
+	case '+':
+	case '-':
+		neg = true
+	default:
+		return 0, false
+	}
+	rest := s[1:]
+	var hh, mm, ss int
+	var ok bool
+	switch len(rest) {
+	case 2:
+		hh, ok = parseVCSBDigits2(rest[0:2])
+	case 4:
+		hh, ok = parseVCSBDigits2(rest[0:2])
+		if ok {
+			mm, ok = parseVCSBDigits2(rest[2:4])
+		}
+	case 5:
+		if rest[2] != ':' {
+			return 0, false
+		}
+		hh, ok = parseVCSBDigits2(rest[0:2])
+		if ok {
+			mm, ok = parseVCSBDigits2(rest[3:5])
+		}
+	case 6:
+		hh, ok = parseVCSBDigits2(rest[0:2])
+		if ok {
+			mm, ok = parseVCSBDigits2(rest[2:4])
+		}
+		if ok {
+			ss, ok = parseVCSBDigits2(rest[4:6])
+		}
+	case 8:
+		if rest[2] != ':' || rest[5] != ':' {
+			return 0, false
+		}
+		hh, ok = parseVCSBDigits2(rest[0:2])
+		if ok {
+			mm, ok = parseVCSBDigits2(rest[3:5])
+		}
+		if ok {
+			ss, ok = parseVCSBDigits2(rest[6:8])
+		}
+	default:
+		return 0, false
+	}
+	if !ok || hh > 15 || mm > 59 || ss > 59 {
+		return 0, false
+	}
+	off := hh*3600 + mm*60 + ss
+	if off > vcsbMaxTZOffsetSec {
+		return 0, false
+	}
+	if neg {
+		return -off, true
+	}
+	return off, true
+}
+
+// parseVCSBTemporalBytes strictly parses canonical ISO/PG DATE (YYYY-MM-DD)
+// into integer days since 1970-01-01 (isDate=true) or canonical ISO/PG
+// TIMESTAMP[TZ] (YYYY-MM-DD[Tt ]HH:MM:SS(.f{1,6})?(Z|[+-]HH[:MM[:SS]])?) into
+// UTC microseconds since epoch (isDate=false). Rejects infinity, relative
+// keywords, whitespace padding, >6 fractional digits, and out-of-range values.
+func parseVCSBTemporalBytes(raw []byte) (val int64, isDate bool, ok bool) {
+	if len(raw) != 10 && len(raw) < 19 {
+		return 0, false, false
+	}
+	if raw[4] != '-' || raw[7] != '-' {
+		return 0, false, false
+	}
+	y, okY := parseVCSBDigits4(raw[0:4])
+	m, okM := parseVCSBDigits2(raw[5:7])
+	d, okD := parseVCSBDigits2(raw[8:10])
+	if !okY || !okM || !okD || y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > vcsbDaysInMonth(y, m) {
+		return 0, false, false
+	}
+	days := vcsbDaysFromCivil(y, m, d)
+	if len(raw) == 10 {
+		return days, true, true
+	}
+	sep := raw[10]
+	if (sep != 'T' && sep != 't' && sep != ' ') || raw[13] != ':' || raw[16] != ':' {
+		return 0, false, false
+	}
+	hh, okH := parseVCSBDigits2(raw[11:13])
+	mm, okMin := parseVCSBDigits2(raw[14:16])
+	ss, okS := parseVCSBDigits2(raw[17:19])
+	if !okH || !okMin || !okS || hh > 23 || mm > 59 || ss > 59 {
+		return 0, false, false
+	}
+	rest := raw[19:]
+	var fracMicros int64
+	if len(rest) > 0 && rest[0] == '.' {
+		i := 1
+		scale := int64(100_000)
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			if i > 6 {
+				return 0, false, false
+			}
+			fracMicros += int64(rest[i]-'0') * scale
+			scale /= 10
+			i++
+		}
+		if i == 1 {
+			return 0, false, false
+		}
+		rest = rest[i:]
+	}
+	tzSec, okTZ := parseVCSBTZOffset(rest)
+	if !okTZ {
+		return 0, false, false
+	}
+	sec := days*86400 + int64(hh)*3600 + int64(mm)*60 + int64(ss) - int64(tzSec)
+	if sec < vcsbMinDateUnixSec || sec > vcsbMaxDateUnixSec {
+		return 0, false, false
+	}
+	return sec*1_000_000 + fracMicros, false, true
+}
+
+func vcsbHexNibble(b byte) byte {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0'
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10
+	default:
+		return 0xff
+	}
+}
+
+func vcsbHexU64(raw []byte, pairs [8]int) (uint64, bool) {
+	var out uint64
+	for _, off := range pairs {
+		hi := vcsbHexNibble(raw[off])
+		lo := vcsbHexNibble(raw[off+1])
+		if hi|lo > 15 {
+			return 0, false
+		}
+		out = (out << 8) | uint64(hi<<4|lo)
+	}
+	return out, true
+}
+
+var (
+	vcsbUUIDHiPairs = [8]int{0, 2, 4, 6, 9, 11, 14, 16}
+	vcsbUUIDLoPairs = [8]int{19, 21, 24, 26, 28, 30, 32, 34}
+)
+
+// parseVCSBCanonicalUUID strictly parses a canonical 36-byte hyphenated UUID
+// (8-4-4-4-12 hex, case-insensitive) into big-endian uint64 halves bias-XORed
+// with 1<<63 so signed int64 order matches exact RFC 4122 unsigned order.
+func parseVCSBCanonicalUUID(raw []byte) (hi, lo int64, ok bool) {
+	if len(raw) != 36 || raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
+		return 0, 0, false
+	}
+	uHi, okHi := vcsbHexU64(raw, vcsbUUIDHiPairs)
+	uLo, okLo := vcsbHexU64(raw, vcsbUUIDLoPairs)
+	if !okHi || !okLo {
+		return 0, 0, false
+	}
+	return int64(uHi ^ vcsbUUIDBias), int64(uLo ^ vcsbUUIDBias), true
+}
+
+func formatVCSBUUID(dst *[36]byte, hi, lo int64) {
+	var raw [16]byte
+	binary.BigEndian.PutUint64(raw[0:8], uint64(hi)^vcsbUUIDBias)
+	binary.BigEndian.PutUint64(raw[8:16], uint64(lo)^vcsbUUIDBias)
+	const hexDigits = "0123456789abcdef"
+	di := 0
+	for i, b := range raw {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			dst[di] = '-'
+			di++
+		}
+		dst[di] = hexDigits[b>>4]
+		dst[di+1] = hexDigits[b&0x0f]
+		di += 2
+	}
+}
+
+func (c *vcsbCachedCol) firstNonNullRow() (int, bool) {
+	n := len(c.strViews)
+	for r := range n {
+		if !vcsbIsNullAt(c, r) {
+			return r, true
+		}
+	}
+	return -1, false
+}
+
+func (c *vcsbCachedCol) ensureTSMicros() (vals []int64, isDate bool, ok bool) {
+	if c == nil || c.colType != columnbatch.TypeBytes || len(c.strViews) == 0 {
+		return nil, false, false
+	}
+	c.tsOnce.Do(func() {
+		c.buildTSMicros()
+	})
+	if !c.tsOK {
+		return nil, false, false
+	}
+	return c.tsMicros, c.tsIsDate, true
+}
+
+func (c *vcsbCachedCol) buildTSMicros() {
+	first, hasRow := c.firstNonNullRow()
+	if !hasRow {
+		return
+	}
+	var buf [exprjit.StringView16MaxInline]byte
+	_, isDate, ok := parseVCSBTemporalBytes(vcsbStrViewBytes(c.strViews[first], c.strArena, &buf))
+	if !ok {
+		return
+	}
+	n := len(c.strViews)
+	var off *exprjit.OffHeapInt64Slice
+	var vals []int64
+	if oh, err := exprjit.NewOffHeapInt64Slice(nil, n); err == nil {
+		_ = oh.SetLen(n)
+		off, vals = oh, oh.Data()
+	} else {
+		vals = make([]int64, n)
+	}
+	for r := first; r < n; r++ {
+		if vcsbIsNullAt(c, r) {
+			continue
+		}
+		v, rowIsDate, rowOK := parseVCSBTemporalBytes(vcsbStrViewBytes(c.strViews[r], c.strArena, &buf))
+		if !rowOK || rowIsDate != isDate {
+			if off != nil {
+				off.Release()
+			}
+			return
+		}
+		vals[r] = v
+	}
+	c.tsMicrosOff = off
+	c.tsMicros = vals
+	c.tsIsDate = isDate
+	c.tsOK = true
+}
+
+func (c *vcsbCachedCol) ensureUUID() (hi, lo []int64, ok bool) {
+	if c == nil || c.colType != columnbatch.TypeBytes || len(c.strViews) == 0 {
+		return nil, nil, false
+	}
+	c.uuidOnce.Do(func() {
+		c.buildUUID()
+	})
+	if !c.uuidOK {
+		return nil, nil, false
+	}
+	return c.uuidHi, c.uuidLo, true
+}
+
+func (c *vcsbCachedCol) buildUUID() {
+	first, hasRow := c.firstNonNullRow()
+	if !hasRow {
+		return
+	}
+	var buf [exprjit.StringView16MaxInline]byte
+	if _, _, ok := parseVCSBCanonicalUUID(vcsbStrViewBytes(c.strViews[first], c.strArena, &buf)); !ok {
+		return
+	}
+	n := len(c.strViews)
+	var hiOff, loOff *exprjit.OffHeapInt64Slice
+	var hiVals, loVals []int64
+	if oh, err := exprjit.NewOffHeapInt64Slice(nil, n); err == nil {
+		_ = oh.SetLen(n)
+		hiOff, hiVals = oh, oh.Data()
+	} else {
+		hiVals = make([]int64, n)
+	}
+	if oh, err := exprjit.NewOffHeapInt64Slice(nil, n); err == nil {
+		_ = oh.SetLen(n)
+		loOff, loVals = oh, oh.Data()
+	} else {
+		loVals = make([]int64, n)
+	}
+	for r := first; r < n; r++ {
+		if vcsbIsNullAt(c, r) {
+			continue
+		}
+		hi, lo, rowOK := parseVCSBCanonicalUUID(vcsbStrViewBytes(c.strViews[r], c.strArena, &buf))
+		if !rowOK {
+			if hiOff != nil {
+				hiOff.Release()
+			}
+			if loOff != nil {
+				loOff.Release()
+			}
+			return
+		}
+		hiVals[r] = hi
+		loVals[r] = lo
+	}
+	c.uuidHiOff = hiOff
+	c.uuidLoOff = loOff
+	c.uuidHi = hiVals
+	c.uuidLo = loVals
+	c.uuidOK = true
 }
 
 func releaseVCSBCols(cols []*vcsbCachedCol) {

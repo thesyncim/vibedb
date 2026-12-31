@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -925,6 +926,624 @@ func BenchmarkVCSBWave13Ops(b *testing.B) {
 				ex.Result.fileData.reset()
 				if handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {
 					b.Fatalf("run: handled=%v err=%v", handled, err)
+				}
+			}
+		})
+	}
+}
+
+func makeTestUUID(hi, lo uint64) string {
+	var dst [36]byte
+	formatVCSBUUID(&dst, int64(hi^vcsbUUIDBias), int64(lo^vcsbUUIDBias))
+	return string(dst[:])
+}
+
+func buildWave14TemporalUUIDSnapshot(t testing.TB, rows int) (*durable.Snapshot, *ColumnarSchema) {
+	t.Helper()
+	dir := t.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "w14.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tbl.Close() })
+
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "created_at", Type: columnbatch.TypeBytes},
+		{Name: "event_date", Type: columnbatch.TypeBytes},
+		{Name: "deleted_at", Type: columnbatch.TypeBytes},
+		{Name: "entity_id", Type: columnbatch.TypeBytes},
+		{Name: "nullable_id", Type: columnbatch.TypeBytes},
+		{Name: "raw_note", Type: columnbatch.TypeBytes},
+		{Name: "score", Type: columnbatch.TypeInt64},
+	}
+
+	// Covers pre-1970 negative timestamps, TZ offsets, microsecond boundaries,
+	// and extreme canonical years (0001..9999).
+	tsVals := []string{
+		"0001-01-01T00:00:00.000000Z",
+		"1960-02-29T12:00:00.000000Z",
+		"1969-12-31T23:59:59.500000Z",
+		"1969-12-31T23:59:59.999999Z",
+		"1970-01-01T00:00:00.000000Z",
+		"1970-01-01T01:00:00.000000+01:00", // == 1970-01-01T00:00:00Z
+		"1969-12-31T23:00:00.000000-01:00", // == 1970-01-01T00:00:00Z
+		"1970-01-01T00:00:00.000001Z",
+		"2025-01-01T00:00:00.000000Z",
+		"2025-01-01T00:00:00.000001Z",
+		"2025-01-01T02:00:00.000001+02:00", // == 2025-01-01T00:00:00.000001Z
+		"2025-06-15T12:30:45.123456Z",
+		"2025-06-15T12:30:45.123457Z",
+		"2025-12-31T23:59:59.999999Z",
+		"9999-12-31T23:59:59.999999Z",
+		"2024-02-29T08:15:30.000000Z",
+	}
+	dateVals := []string{
+		"0001-01-01",
+		"1960-02-29",
+		"1969-12-30",
+		"1969-12-31",
+		"1970-01-01",
+		"1970-01-02",
+		"2024-02-29",
+		"2025-01-01",
+		"2025-01-02",
+		"2025-06-15",
+		"9999-12-31",
+	}
+	// Spans signed int64 high-bit boundaries for both hi and lo halves.
+	uuidVals := []string{
+		makeTestUUID(0x0000000000000000, 0x0000000000000000),
+		makeTestUUID(0x0000000000000000, 0x7fffffffffffffff),
+		makeTestUUID(0x0000000000000000, 0x8000000000000000),
+		makeTestUUID(0x0000000000000000, 0xffffffffffffffff),
+		makeTestUUID(0x7fffffffffffffff, 0x0000000000000000),
+		makeTestUUID(0x7fffffffffffffff, 0xffffffffffffffff),
+		makeTestUUID(0x8000000000000000, 0x0000000000000000),
+		makeTestUUID(0x8000000000000000, 0x7fffffffffffffff),
+		makeTestUUID(0x8000000000000000, 0x8000000000000000),
+		makeTestUUID(0xffffffffffffffff, 0x0000000000000000),
+		makeTestUUID(0xffffffffffffffff, 0x7fffffffffffffff),
+		makeTestUUID(0xffffffffffffffff, 0xffffffffffffffff),
+	}
+
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	const chunk = 2048
+	keysBuf := make([]byte, chunk*8)
+	keys := make([][]byte, chunk)
+	for start := 0; start < rows; start += chunk {
+		end := min(start+chunk, rows)
+		n := end - start
+		b.ResetSchema(specs...)
+		keys = keys[:n]
+		for i := range n {
+			idx := start + i
+			kb := keysBuf[i*8 : i*8+8]
+			binary.BigEndian.PutUint64(kb, uint64(idx))
+			keys[i] = kb
+			b.Cols[0].AppendInt64(int64(idx + 1))
+			b.Cols[1].AppendBytes([]byte(tsVals[idx%len(tsVals)]))
+			b.Cols[2].AppendBytes([]byte(dateVals[idx%len(dateVals)]))
+			if idx%3 == 0 {
+				b.Cols[3].AppendNull()
+			} else {
+				b.Cols[3].AppendBytes([]byte(tsVals[idx%len(tsVals)]))
+			}
+			b.Cols[4].AppendBytes([]byte(uuidVals[idx%len(uuidVals)]))
+			if idx%5 == 0 {
+				b.Cols[5].AppendNull()
+			} else {
+				b.Cols[5].AppendBytes([]byte(uuidVals[idx%len(uuidVals)]))
+			}
+			if idx == rows-1 {
+				b.Cols[6].AppendBytes([]byte("2025-not-a-timestamp"))
+			} else {
+				b.Cols[6].AppendBytes([]byte("2025-01-01T00:00:00.000000Z"))
+			}
+			b.Cols[7].AppendInt64(int64((idx % 100) + 1))
+		}
+		b.Rows = n
+		if err := tbl.PutColumnarBatches(keys, []*columnbatch.Batch{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+	schema := &ColumnarSchema{Columns: []string{"id", "created_at", "event_date", "deleted_at", "entity_id", "nullable_id", "raw_note", "score"}}
+	return snap, schema
+}
+
+func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
+	// 1. Strict parser unit checks (pre-1970, TZ offsets, microsecond boundaries, invalid inputs).
+	t.Run("parsers", func(t *testing.T) {
+		us, isDate, ok := parseVCSBTemporalBytes([]byte("1970-01-01T00:00:00.000000Z"))
+		if !ok || isDate || us != 0 {
+			t.Fatalf("epoch = (%d, %v, %v)", us, isDate, ok)
+		}
+		usNeg, isDate, ok := parseVCSBTemporalBytes([]byte("1969-12-31T23:59:59.999999Z"))
+		if !ok || isDate || usNeg != -1 {
+			t.Fatalf("epoch-1us = (%d, %v, %v)", usNeg, isDate, ok)
+		}
+		usTZPos, _, ok1 := parseVCSBTemporalBytes([]byte("1970-01-01T01:00:00+01:00"))
+		usTZNeg, _, ok2 := parseVCSBTemporalBytes([]byte("1969-12-31T23:00:00-01:00"))
+		if !ok1 || !ok2 || usTZPos != 0 || usTZNeg != 0 {
+			t.Fatalf("TZ epoch mismatch: +01=%d(%v) -01=%d(%v)", usTZPos, ok1, usTZNeg, ok2)
+		}
+		dNeg, isDate, ok := parseVCSBTemporalBytes([]byte("1969-12-31"))
+		if !ok || !isDate || dNeg != -1 {
+			t.Fatalf("date 1969-12-31 = (%d, %v, %v)", dNeg, isDate, ok)
+		}
+		dMin, _, okMin := parseVCSBTemporalBytes([]byte("0001-01-01"))
+		dMax, _, okMax := parseVCSBTemporalBytes([]byte("9999-12-31"))
+		if !okMin || !okMax || dMin >= dNeg || dMax <= 0 {
+			t.Fatalf("date bounds: min=%d(%v) max=%d(%v)", dMin, okMin, dMax, okMax)
+		}
+		invalidTS := []string{
+			"infinity", "-infinity", "now", "today", "epoch",
+			"2025-02-29", "2025-13-01", "2025-01-01T24:00:00Z",
+			"2025-01-01T12:00:00.1234567Z", "2025-01-01T12:00:00.",
+			"2025-01-01T12:00:00+16:00", "2025-01-01T12:00:00 UTC",
+			" 2025-01-01", "2025-01-01 ", "2025-1-1", "2025/01/01",
+			"0000-01-01", "2025-not-a-timestamp", "9999-12-31T23:59:59-01:00",
+			"0001-01-01T00:00:00+01:00",
+		}
+		for _, s := range invalidTS {
+			if _, _, ok := parseVCSBTemporalBytes([]byte(s)); ok {
+				t.Fatalf("expected parseVCSBTemporalBytes(%q) to fail", s)
+			}
+		}
+
+		// High-bit UUID ordering: 0000... < 7fff... < 8000... < ffff...
+		ordered := []string{
+			makeTestUUID(0x0000000000000000, 0x0000000000000000),
+			makeTestUUID(0x0000000000000000, 0x7fffffffffffffff),
+			makeTestUUID(0x0000000000000000, 0x8000000000000000),
+			makeTestUUID(0x0000000000000000, 0xffffffffffffffff),
+			makeTestUUID(0x7fffffffffffffff, 0xffffffffffffffff),
+			makeTestUUID(0x8000000000000000, 0x0000000000000000),
+			makeTestUUID(0xffffffffffffffff, 0xffffffffffffffff),
+		}
+		var prevHi, prevLo int64
+		for i, s := range ordered {
+			hi, lo, ok := parseVCSBCanonicalUUID([]byte(s))
+			if !ok {
+				t.Fatalf("parseVCSBCanonicalUUID(%q) failed", s)
+			}
+			if i > 0 && !(hi > prevHi || (hi == prevHi && lo > prevLo)) {
+				t.Fatalf("UUID order broken at %d (%s): (%d,%d) <= (%d,%d)", i, s, hi, lo, prevHi, prevLo)
+			}
+			var buf [36]byte
+			formatVCSBUUID(&buf, hi, lo)
+			if string(buf[:]) != s {
+				t.Fatalf("formatVCSBUUID roundtrip: got %q want %q", string(buf[:]), s)
+			}
+			prevHi, prevLo = hi, lo
+		}
+		for _, bad := range []string{
+			"00000000000000000000000000000000",       // unhyphenated 32
+			"{00000000-0000-0000-0000-000000000000}", // braced
+			"00000000-0000-0000-0000-00000000000g",   // non-hex
+			"00000000-0000-0000-00000-00000000000",   // misplaced hyphen
+		} {
+			if _, _, ok := parseVCSBCanonicalUUID([]byte(bad)); ok {
+				t.Fatalf("expected parseVCSBCanonicalUUID(%q) to fail", bad)
+			}
+		}
+	})
+
+	snap, schema := buildWave14TemporalUUIDSnapshot(t, 4096)
+
+	// 2. Sidecar build + release() cleanup verification (no leak, no panic).
+	t.Run("sidecar_release_cleanup", func(t *testing.T) {
+		tsCol, uuidCol, _, _, ok := lookupVCSBCachedCols(snap, 1, 4)
+		if !ok {
+			t.Fatal("lookup failed")
+		}
+		// Copy into standalone uncached vcsbCachedCol to test release() reaches ref==0.
+		localTS := &vcsbCachedCol{colType: tsCol.colType, strViews: tsCol.strViews, strArena: tsCol.strArena, nulls: tsCol.nulls, hasNulls: tsCol.hasNulls}
+		localTS.ref.Store(1)
+		localUUID := &vcsbCachedCol{colType: uuidCol.colType, strViews: uuidCol.strViews, strArena: uuidCol.strArena, nulls: uuidCol.nulls, hasNulls: uuidCol.hasNulls}
+		localUUID.ref.Store(1)
+		tsCol.release()
+		uuidCol.release()
+
+		if vals, isDate, ok := localTS.ensureTSMicros(); !ok || isDate || len(vals) != 4096 {
+			t.Fatalf("ensureTSMicros: ok=%v isDate=%v len=%d", ok, isDate, len(vals))
+		}
+		if hi, lo, ok := localUUID.ensureUUID(); !ok || len(hi) != 4096 || len(lo) != 4096 {
+			t.Fatalf("ensureUUID: ok=%v lenHi=%d lenLo=%d", ok, len(hi), len(lo))
+		}
+		localTS.release()
+		if localTS.tsMicrosOff != nil || localTS.tsMicros != nil || localTS.tsOK || localTS.tsIsDate {
+			t.Fatal("ts sidecar not cleared on release()")
+		}
+		localUUID.release()
+		if localUUID.uuidHiOff != nil || localUUID.uuidLoOff != nil || localUUID.uuidHi != nil || localUUID.uuidLo != nil || localUUID.uuidOK {
+			t.Fatal("uuid sidecar not cleared on release()")
+		}
+	})
+
+	// 3. Non-canonical column rejects tsMicros / uuid sidecars cleanly.
+	t.Run("non_canonical_rejects_sidecars", func(t *testing.T) {
+		noteCol, _, _, _, ok := lookupVCSBCachedCols(snap, 6, -1)
+		if !ok {
+			t.Fatal("lookup raw_note failed")
+		}
+		defer noteCol.release()
+		if _, _, ok := noteCol.ensureTSMicros(); ok {
+			t.Fatal("expected raw_note ensureTSMicros=false")
+		}
+		if _, _, ok := noteCol.ensureUUID(); ok {
+			t.Fatal("expected raw_note ensureUUID=false")
+		}
+		// Date column must reject ensureUUID, UUID column must reject ensureTSMicros.
+		dateCol, uuidCol, _, _, ok := lookupVCSBCachedCols(snap, 2, 4)
+		if !ok {
+			t.Fatal("lookup date/uuid failed")
+		}
+		defer dateCol.release()
+		defer uuidCol.release()
+		if vals, isDate, ok := dateCol.ensureTSMicros(); !ok || !isDate || len(vals) != 4096 {
+			t.Fatalf("dateCol ensureTSMicros: ok=%v isDate=%v len=%d", ok, isDate, len(vals))
+		}
+		if _, _, ok := dateCol.ensureUUID(); ok {
+			t.Fatal("expected dateCol ensureUUID=false")
+		}
+		if _, _, ok := uuidCol.ensureTSMicros(); ok {
+			t.Fatal("expected uuidCol ensureTSMicros=false")
+		}
+	})
+
+	// Helper to run filter-agg JIT directly and check exact counts + 0 allocs/op warm.
+	runFilterAggCount := func(sql string, wantCount int64, wantZeroAllocs bool) {
+		t.Helper()
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%q): %v", sql, err)
+		}
+		defer stmt.Release()
+		p, err := stmt.q.compiled()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Result.beginResultBudget(-1, -1)
+		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+		sc := ex.file.ensureColumnar()
+		projCols := p.buildColumnarProjection(schema.Columns, sc)
+		handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{})
+		if err != nil || !handled {
+			t.Fatalf("%s: handled=%v err=%v", sql, handled, err)
+		}
+		got, ok := ex.Result.Columns[0].Cells[0].Int64()
+		if !ok || got != wantCount {
+			t.Fatalf("%s: got count=%d ok=%v want=%d", sql, got, ok, wantCount)
+		}
+		if wantZeroAllocs {
+			prev := runtime.GOMAXPROCS(1)
+			allocs := testing.AllocsPerRun(50, func() {
+				ex.Result.fileData.reset()
+				if h, e := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !h || e != nil {
+					t.Fatalf("%s warm: handled=%v err=%v", sql, h, e)
+				}
+			})
+			runtime.GOMAXPROCS(prev)
+			if allocs != 0 {
+				t.Fatalf("%s: expected 0 allocs/op warm, got %.2f", sql, allocs)
+			}
+		}
+	}
+
+	// 4. Temporal parity (4096 rows, 16 distinct tsVals => 256 rows per slot).
+	// Slots equal to 1970-01-01T00:00:00Z: indices 4, 5 (+01:00), 6 (-01:00) => 3 * 256 = 768.
+	// Slots < 1970-01-01T00:00:00Z: indices 0, 1, 2, 3 => 4 * 256 = 1024.
+	// Slots == 2025-01-01T00:00:00.000001Z: indices 9, 10 (+02:00) => 2 * 256 = 512.
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE created_at = '1970-01-01T00:00:00Z'`, 768, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE created_at != '1970-01-01T00:00:00Z'`, 4096-768, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE created_at < '1970-01-01T00:00:00Z'`, 1024, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE created_at <= '1970-01-01T00:00:00Z'`, 1024+768, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE created_at > '2025-01-01T00:00:00.000000Z' AND created_at <= '2025-01-01T00:00:00.000001Z'`, 512, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE created_at >= '1969-12-31T23:59:59.500000Z' AND created_at <= '1970-01-01T00:00:00.000001Z'`, 6*256, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE created_at IN ('1969-12-31T23:59:59.999999Z', '1970-01-01T00:00:00Z', '2025-01-01T00:00:00.000001Z')`, 6*256, true)
+	runFilterAggCount(`SELECT COUNT(*) FROM t WHERE deleted_at IS NULL`, 1366, true)
+	runFilterAggCount(`SELECT COUNT(*) FROM t WHERE deleted_at IS NOT NULL`, 4096-1366, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE deleted_at < '1970-01-01T00:00:00Z'`, 1024-342, true)
+	// Date range + IN (4096 rows, 11 distinct dateVals).
+	// Count exact expected for event_date IN ('1969-12-31', '1970-01-01', '1970-01-02').
+	var wantDateIn, wantDateRange int64
+	for i := range 4096 {
+		m := i % 11
+		if m >= 3 && m <= 5 {
+			wantDateIn++
+		}
+		if m >= 2 && m <= 6 {
+			wantDateRange++
+		}
+	}
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE event_date >= '1969-12-30' AND event_date <= '2024-02-29'`, wantDateRange, true)
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE event_date IN ('1969-12-31', '1970-01-01', '1970-01-02')`, wantDateIn, true)
+
+	// Large temporal IN (hits HashProbeSlotExists path).
+	var largeDates []string
+	for d := 1; d <= 20; d++ {
+		largeDates = append(largeDates, fmt.Sprintf("'2025-01-%02d'", d))
+	}
+	for d := 1; d <= 20; d++ {
+		largeDates = append(largeDates, fmt.Sprintf("'2025-06-%02d'", d))
+	}
+	var wantLargeDate int64
+	for i := range 4096 {
+		m := i % 11
+		if m == 7 || m == 8 || m == 9 {
+			wantLargeDate++
+		}
+	}
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE event_date IN (`+strings.Join(largeDates, ",")+`)`, wantLargeDate, true)
+
+	// 5. UUID parity across high-bit boundaries (4096 rows, 12 distinct uuidVals).
+	// Indexes: 0..5 have hi < 0x8000..., 6..11 have hi >= 0x8000...
+	var wantLoHalf, wantHiHalf, wantMidEq, wantNullUUIDNotNull int64
+	for i := range 4096 {
+		m := i % 12
+		if m < 6 {
+			wantLoHalf++
+		} else {
+			wantHiHalf++
+		}
+		if m == 6 {
+			wantMidEq++
+		}
+		if i%5 != 0 && m >= 6 {
+			wantNullUUIDNotNull++
+		}
+	}
+	u80 := makeTestUUID(0x8000000000000000, 0x0000000000000000)
+	u7f := makeTestUUID(0x7fffffffffffffff, 0xffffffffffffffff)
+	u00hi := makeTestUUID(0x0000000000000000, 0x8000000000000000)
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id = '%s'`, u80), wantMidEq, true)
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id != '%s'`, u80), 4096-wantMidEq, true)
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id < '%s'`, u80), wantLoHalf, true)
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id <= '%s'`, u7f), wantLoHalf, true)
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id >= '%s'`, u80), wantHiHalf, true)
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id > '%s'`, u7f), wantHiHalf, true)
+	// Same-hi tie-break on lo high bit (0x7fff... vs 0x8000...).
+	var wantSameHiLT int64
+	for i := range 4096 {
+		if i%12 < 2 {
+			wantSameHiLT++
+		}
+	}
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id < '%s'`, u00hi), wantSameHiLT, true)
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE nullable_id >= '%s'`, u80), wantNullUUIDNotNull, true)
+	runFilterAggCount(`SELECT COUNT(*) FROM t WHERE nullable_id IS NULL`, 820, true)
+	runFilterAggCount(`SELECT COUNT(*) FROM t WHERE nullable_id IS NOT NULL`, 4096-820, true)
+
+	// 6. UUID GROUP BY via 2-col hash group (hi, lo) + ORDER BY RFC 4122 order + 0 allocs warm.
+	t.Run("uuid_group_by_hash_2col", func(t *testing.T) {
+		sql := `SELECT entity_id, COUNT(*), SUM(score) FROM t GROUP BY entity_id ORDER BY entity_id ASC`
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Release()
+		p, err := stmt.q.compiled()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Options.Workers = 1
+		ex.Result.beginResultBudget(-1, -1)
+		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+		sc := ex.file.ensureColumnar()
+		projCols := p.buildColumnarProjection(schema.Columns, sc)
+		handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{})
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+		if ex.Result.RowCount != 12 {
+			t.Fatalf("got %d groups, want 12", ex.Result.RowCount)
+		}
+		wantOrder := []string{
+			makeTestUUID(0x0000000000000000, 0x0000000000000000),
+			makeTestUUID(0x0000000000000000, 0x7fffffffffffffff),
+			makeTestUUID(0x0000000000000000, 0x8000000000000000),
+			makeTestUUID(0x0000000000000000, 0xffffffffffffffff),
+			makeTestUUID(0x7fffffffffffffff, 0x0000000000000000),
+			makeTestUUID(0x7fffffffffffffff, 0xffffffffffffffff),
+			makeTestUUID(0x8000000000000000, 0x0000000000000000),
+			makeTestUUID(0x8000000000000000, 0x7fffffffffffffff),
+			makeTestUUID(0x8000000000000000, 0x8000000000000000),
+			makeTestUUID(0xffffffffffffffff, 0x0000000000000000),
+			makeTestUUID(0xffffffffffffffff, 0x7fffffffffffffff),
+			makeTestUUID(0xffffffffffffffff, 0xffffffffffffffff),
+		}
+		for row := range 12 {
+			got, ok := ex.Result.Columns[0].Cells[row].Text()
+			if !ok || got != wantOrder[row] {
+				t.Fatalf("row %d: got %q (ok=%v) want %q", row, got, ok, wantOrder[row])
+			}
+		}
+		// Warm 0 allocs/op.
+		prev := runtime.GOMAXPROCS(1)
+		allocs := testing.AllocsPerRun(50, func() {
+			ex.Result.fileData.reset()
+			if h, e := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{}); !h || e != nil {
+				t.Fatalf("warm: handled=%v err=%v", h, e)
+			}
+		})
+		runtime.GOMAXPROCS(prev)
+		if allocs != 0 {
+			t.Fatalf("uuid GROUP BY expected 0 allocs/op warm, got %.2f", allocs)
+		}
+	})
+
+	// 6b. UUID GROUP BY with WHERE predicate on the same UUID column + DESC order.
+	t.Run("uuid_group_by_with_where_desc", func(t *testing.T) {
+		sql := fmt.Sprintf(`SELECT entity_id, COUNT(*), SUM(score) FROM t WHERE entity_id >= '%s' GROUP BY entity_id ORDER BY entity_id DESC`, strings.ToUpper(u80))
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Release()
+		p, err := stmt.q.compiled()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Options.Workers = 1
+		ex.Result.beginResultBudget(-1, -1)
+		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+		sc := ex.file.ensureColumnar()
+		projCols := p.buildColumnarProjection(schema.Columns, sc)
+		handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{})
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+		if ex.Result.RowCount != 6 {
+			t.Fatalf("got %d groups, want 6", ex.Result.RowCount)
+		}
+		first, _ := ex.Result.Columns[0].Cells[0].Text()
+		last, _ := ex.Result.Columns[0].Cells[5].Text()
+		wantFirst := makeTestUUID(0xffffffffffffffff, 0xffffffffffffffff)
+		if first != wantFirst || last != u80 {
+			t.Fatalf("got first=%q last=%q want first=%q last=%q", first, last, wantFirst, u80)
+		}
+	})
+
+	// 6c. Chunked LIMIT path (evalVCSBCachedWhereIndicesLimited) for tsMicros and UUID sidecars.
+	t.Run("chunked_limit_indices_ts_and_uuid", func(t *testing.T) {
+		for _, tc := range []struct {
+			sql       string
+			wantCount int
+		}{
+			{`SELECT COUNT(*) FROM t WHERE created_at >= '1969-12-31T23:59:59.500000Z' AND created_at <= '1970-01-01T00:00:00.000001Z'`, 1536},
+			{fmt.Sprintf(`SELECT COUNT(*) FROM t WHERE entity_id >= '%s'`, u80), int(wantHiHalf)},
+			{fmt.Sprintf(`SELECT COUNT(*) FROM t WHERE nullable_id >= '%s'`, u80), int(wantNullUUIDNotNull)},
+		} {
+			stmt, err := PrepareStatement(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := stmt.q.compiled()
+			if err != nil {
+				stmt.Release()
+				t.Fatal(err)
+			}
+			var ex Exec
+			sc := ex.file.ensureColumnar()
+			projCols := p.buildColumnarProjection(schema.Columns, sc)
+			got, ok := evalVCSBCachedWhereIndicesLimited(p, snap, projCols, sc, 4096, 100)
+			if !ok || got != 100 {
+				ex.Release()
+				stmt.Release()
+				t.Fatalf("%s limit=100: ok=%v got=%d want=100", tc.sql, ok, got)
+			}
+			gotAll, ok := evalVCSBCachedWhereIndicesLimited(p, snap, projCols, sc, 4096, 10000)
+			ex.Release()
+			stmt.Release()
+			if !ok || gotAll != tc.wantCount {
+				t.Fatalf("%s limit=10000: ok=%v got=%d want=%d", tc.sql, ok, gotAll, tc.wantCount)
+			}
+		}
+	})
+
+	// 7. Non-canonical column with timestamp-shaped literal stays exact string comparison.
+	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE raw_note = '2025-01-01T00:00:00.000000Z'`, 4095, true)
+	// 8. Uppercase UUID literal matches canonical lowercase rows per RFC 4122.
+	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id = '%s'`, strings.ToUpper(u80)), wantMidEq, true)
+}
+
+func BenchmarkVCSBWave14TemporalUUID(b *testing.B) {
+	snap, schema := buildWave14TemporalUUIDSnapshot(b, 65536)
+	u7f := makeTestUUID(0x7fffffffffffffff, 0xffffffffffffffff)
+	cases := []struct {
+		name  string
+		sql   string
+		group bool
+	}{
+		{
+			name: "ts_between",
+			sql:  `SELECT COUNT(*), SUM(score) FROM t WHERE created_at >= '1969-12-31T23:59:59.500000Z' AND created_at <= '2025-01-01T00:00:00.000001Z'`,
+		},
+		{
+			name: "date_range",
+			sql:  `SELECT COUNT(*), SUM(score) FROM t WHERE event_date >= '1969-12-30' AND event_date <= '2024-02-29'`,
+		},
+		{
+			name: "uuid_range_gt",
+			sql:  fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id > '%s'`, u7f),
+		},
+		{
+			name:  "uuid_group_by",
+			sql:   `SELECT entity_id, COUNT(*), SUM(score) FROM t GROUP BY entity_id ORDER BY entity_id ASC`,
+			group: true,
+		},
+	}
+	for _, tc := range cases {
+		stmt, err := PrepareStatement(tc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer stmt.Release()
+		p, err := stmt.q.compiled()
+		if err != nil {
+			b.Fatal(err)
+		}
+		var ex Exec
+		defer ex.Release()
+		ex.Options.Workers = 1
+		ex.Result.beginResultBudget(-1, -1)
+		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+		sc := ex.file.ensureColumnar()
+		projCols := p.buildColumnarProjection(schema.Columns, sc)
+		if tc.group {
+			if handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {
+				b.Fatalf("%s warmup: handled=%v err=%v", tc.name, handled, err)
+			}
+			b.Run(tc.name+"/JIT", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					ex.Result.fileData.reset()
+					if handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {
+						b.Fatalf("run: handled=%v err=%v", handled, err)
+					}
+				}
+			})
+		} else {
+			if handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {
+				b.Fatalf("%s warmup: handled=%v err=%v", tc.name, handled, err)
+			}
+			b.Run(tc.name+"/JIT", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					ex.Result.fileData.reset()
+					if handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {
+						b.Fatalf("run: handled=%v err=%v", handled, err)
+					}
+				}
+			})
+		}
+		b.Run(tc.name+"/Fallback", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				ex.Result.fileData.reset()
+				if err := p.runFileColumnarFallback(&ex, snap, sc, ExecStats{Workers: 1}); err != nil {
+					b.Fatalf("fallback: %v", err)
 				}
 			}
 		})
