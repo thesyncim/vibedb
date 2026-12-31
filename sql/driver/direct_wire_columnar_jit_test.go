@@ -3969,7 +3969,7 @@ func TestDurableColumnarWave14TemporalUUID(t *testing.T) {
 		defer p.Close()
 		sc := p.statement.directColumnarScan()
 		for i := range sc.cache.cols {
-			if sc.cache.cols[i].tsBuilt || sc.cache.cols[i].uuidBuilt {
+			if sc.cache.cols[i].tsBuilt.Load() || sc.cache.cols[i].uuidBuilt {
 				t.Fatalf("expected lazy sidecars unbuilt for non-temporal/UUID query, got col %d built", i)
 			}
 		}
@@ -4592,4 +4592,534 @@ func BenchmarkDurableWireBinaryMixedStrUUID(b *testing.B) {
 		_ = sess.Close()
 		_ = db.Close()
 	}
+}
+
+func setupWaveKTextTSDB(tb testing.TB, nRows int, withNulls bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "wavek_text_ts.vdb"))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE events_wk (
+		id BIGINT PRIMARY KEY,
+		tag INT,
+		sm SMALLINT,
+		active BOOLEAN,
+		ts TIMESTAMPTZ,
+		ts_notz TIMESTAMP,
+		name TEXT,
+		email TEXT,
+		uid UUID
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	edgeTS := []string{
+		"1969-12-31T23:59:59.999999Z",
+		"1970-01-01T00:00:00.000000Z",
+		"1999-12-31T23:59:59.999999Z",
+		"2000-01-01T00:00:00.000000Z",
+		"2026-06-15T14:30:00.123456Z",
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO events_wk (id, tag, sm, active, ts, ts_notz, name, email, uid) VALUES `)
+	for i := 1; i <= nRows; i++ {
+		if i > 1 {
+			sb.WriteByte(',')
+		}
+		tag := fmt.Sprintf("%d", i-300)
+		if i == 1 {
+			tag = fmt.Sprintf("%d", math.MinInt32)
+		} else if i == 2 {
+			tag = fmt.Sprintf("%d", math.MaxInt32)
+		} else if i == 3 {
+			tag = "0"
+		}
+		sm := fmt.Sprintf("%d", (i%200)-100)
+		if i == 1 {
+			sm = fmt.Sprintf("%d", math.MinInt16)
+		} else if i == 2 {
+			sm = fmt.Sprintf("%d", math.MaxInt16)
+		}
+		active := "false"
+		if i%2 == 0 {
+			active = "true"
+		}
+		ts := fmt.Sprintf("'%s'", edgeTS[i%len(edgeTS)])
+		tsNoTZ := fmt.Sprintf("'%s'", strings.TrimSuffix(edgeTS[(i+2)%len(edgeTS)], "Z"))
+		name := fmt.Sprintf("'n-%04d'", i)
+		if i%10 == 0 {
+			name = "''"
+		}
+		email := fmt.Sprintf("'ev-%04d@example.vibedb.io'", i)
+		uid := fmt.Sprintf("'00000000-0000-4000-8000-%012d'", i)
+		if withNulls {
+			if i%7 == 0 {
+				tag = "NULL"
+			}
+			if i%11 == 0 {
+				sm = "NULL"
+			}
+			if i%9 == 0 {
+				active = "NULL"
+			}
+			if i%13 == 0 {
+				ts = "NULL"
+			}
+			if i%17 == 0 {
+				tsNoTZ = "NULL"
+			}
+			if i%5 == 0 {
+				name = "NULL"
+			}
+			if i%19 == 0 {
+				email = "NULL"
+			}
+			if i%23 == 0 {
+				uid = "NULL"
+			}
+		}
+		fmt.Fprintf(&sb, "(%d, %s, %s, %s, %s, %s, %s, %s, %s)", i, tag, sm, active, ts, tsNoTZ, name, email, uid)
+	}
+	if _, err := sess.Exec(ctx, sb.String()); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	return db, sess
+}
+
+func encodeQueryWaveKRef(tb testing.TB, sess *Session, q string, oids []int32, fmts []int16) ([]byte, int64) {
+	tb.Helper()
+	rows, err := sess.Query(context.Background(), q)
+	if err != nil {
+		tb.Fatalf("Query(%s): %v", q, err)
+	}
+	defer rows.Close()
+	var out []byte
+	var cnt int64
+	for rows.Next() {
+		var rs int
+		out, rs = pgv3enc.BeginDataRow(out, uint16(len(oids)))
+		for i, oid := range oids {
+			cell := rows.Cell(i)
+			if cell.IsNull() {
+				out = pgv3enc.AppendNull(out)
+				continue
+			}
+			fc := pgDirectFormatFor(fmts, i)
+			switch oid {
+			case pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2:
+				v, _ := cell.Int64()
+				out, _ = appendPGDirectInt64(out, v, oid, fc)
+			case pgDirectOIDFloat8:
+				v, _ := cell.Float64()
+				out, _ = appendPGDirectFloat64(out, v, oid, fc)
+			case pgDirectOIDBool:
+				b, _ := cell.Bool()
+				out, _ = appendPGDirectBool(out, b, oid, fc)
+			case pgDirectOIDText, pgDirectOIDDate:
+				s, _ := cell.Text()
+				out = pgv3enc.AppendBytes(out, []byte(s))
+			case pgDirectOIDUUID:
+				s, _ := cell.Text()
+				out, _ = appendPGDirectUUID(out, []byte(s), fc)
+			case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+				s, _ := cell.Text()
+				if fc == 1 {
+					tKind := typedTimestamp
+					if oid == pgDirectOIDTimestamptz {
+						tKind = typedTimestampTZ
+					}
+					us, ok := parseTemporalValue(tKind, s)
+					if !ok {
+						tb.Fatalf("parseTemporalValue(%s) failed", s)
+					}
+					out, ok = appendPGDirectTemporalMicros(out, us, oid, fc)
+					if !ok {
+						tb.Fatalf("appendPGDirectTemporalMicros failed")
+					}
+				} else {
+					out = appendPGDirectTimestampText(out, []byte(s), oid == pgDirectOIDTimestamptz)
+				}
+			}
+		}
+		out = pgv3enc.FinishDataRow(out, rs)
+		cnt++
+	}
+	return out, cnt
+}
+
+func TestDurableWireTextAndTimestampParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	fullOIDs := []int32{
+		pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool,
+		pgDirectOIDTimestamptz, pgDirectOIDTimestamp, pgDirectOIDText, pgDirectOIDText, pgDirectOIDUUID,
+	}
+	textOnlyOIDs := []int32{
+		pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool,
+		pgDirectOIDText, pgDirectOIDText, pgDirectOIDUUID,
+	}
+	fixedOIDs := []int32{
+		pgDirectOIDInt8, pgDirectOIDBool, pgDirectOIDTimestamptz, pgDirectOIDTimestamp, pgDirectOIDUUID,
+	}
+	infallibleTextOIDs := []int32{
+		pgDirectOIDInt8, pgDirectOIDBool, pgDirectOIDText, pgDirectOIDText, pgDirectOIDUUID,
+	}
+	for _, withNulls := range []bool{false, true} {
+		nullTag := "nonnull"
+		if withNulls {
+			nullTag = "nullable"
+		}
+		t.Run(nullTag, func(t *testing.T) {
+			db, sess := setupWaveKTextTSDB(t, 600, withNulls)
+			defer sess.Close()
+			defer db.Close()
+
+			cases := []struct {
+				label      string
+				sql        string
+				oids       []int32
+				fmts       []int16
+				isPrefix   bool
+				infallible bool
+			}{
+				{
+					"filtered_all_text",
+					`SELECT id, tag, sm, active, name, email, uid FROM events_wk WHERE active = true`,
+					textOnlyOIDs, []int16{0}, false, false,
+				},
+				{
+					"unfiltered_all_text",
+					`SELECT id, tag, sm, active, name, email, uid FROM events_wk`,
+					textOnlyOIDs, []int16{0}, false, false,
+				},
+				{
+					"unfiltered_binary_ts_bool_text",
+					`SELECT id, tag, sm, active, ts, ts_notz, name, email, uid FROM events_wk`,
+					fullOIDs, []int16{1, 1, 1, 0, 1, 1, 0, 0, 1}, false, false,
+				},
+				{
+					"filtered_fixed_ts_bool_text",
+					`SELECT id, active, ts, ts_notz, uid FROM events_wk WHERE id >= 10`,
+					fixedOIDs, []int16{1, 0, 1, 1, 1}, true, false,
+				},
+				{
+					"unfiltered_fixed_ts_bool_text",
+					`SELECT id, active, ts, ts_notz, uid FROM events_wk`,
+					fixedOIDs, []int16{1, 0, 1, 1, 1}, false, false,
+				},
+				{
+					"pk_range_all_text_fallible",
+					`SELECT id, tag, sm, active, name, email, uid FROM events_wk WHERE id >= 10 AND id <= 500`,
+					textOnlyOIDs, []int16{0}, true, false,
+				},
+				{
+					"pk_range_infallible_all_text_stream",
+					`SELECT id, active, name, email, uid FROM events_wk WHERE id >= 10 AND id <= 500`,
+					infallibleTextOIDs, []int16{0}, true, true,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.label, func(t *testing.T) {
+					p, err := sess.Prepare(ctx, tc.sql)
+					if err != nil {
+						t.Fatalf("prepare: %v", err)
+					}
+					defer p.Close()
+
+					buf := make([]byte, 0, 128<<10)
+					got, gotN, handled, err := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+					if err != nil || !handled || gotN == 0 {
+						t.Fatalf("WriteDirectPGv3: gotN=%d handled=%v err=%v", gotN, handled, err)
+					}
+					if tc.isPrefix {
+						if sc := p.statement.directColScan; sc == nil || sc.prefixRange == nil {
+							t.Fatalf("expected execPrefixRange plan for %s", tc.label)
+						}
+					} else {
+						sc := p.statement.directColScan
+						if sc == nil || !sc.cache.loaded {
+							t.Fatalf("expected loaded directColScan cache for %s", tc.label)
+						}
+						wb, _, _, okMeta := sc.cache.wireBinaryMeta(tc.oids, tc.fmts)
+						if !okMeta || wb == nil {
+							t.Fatalf("expected wireBinaryMeta ok for %s", tc.label)
+						}
+						if exprjit.NativeJITSupported() && !wb.IsNative() {
+							t.Fatalf("expected native JIT wire encoder for %s on %s", tc.label, runtime.GOARCH)
+						}
+					}
+					want, wantN := encodeQueryWaveKRef(t, sess, tc.sql, tc.oids, tc.fmts)
+					if gotN != wantN || !bytes.Equal(got, want) {
+						t.Fatalf("byte mismatch: gotN=%d wantN=%d gotLen=%d wantLen=%d", gotN, wantN, len(got), len(want))
+					}
+					var flushed bytes.Buffer
+					tail, fN, fH, fErr := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, func(chunk []byte) error {
+						flushed.Write(chunk)
+						return nil
+					})
+					if tc.isPrefix && !tc.infallible && !fH {
+						if fErr != nil || flushed.Len() != 0 {
+							t.Fatalf("expected clean rollback decline: fN=%d fH=%v flushed=%d fErr=%v", fN, fH, flushed.Len(), fErr)
+						}
+					} else {
+						if fErr != nil || !fH || fN != wantN {
+							t.Fatalf("stream flush: fN=%d fH=%v fErr=%v", fN, fH, fErr)
+						}
+						flushed.Write(tail)
+						if !bytes.Equal(flushed.Bytes(), want) {
+							t.Fatalf("streamed byte mismatch: gotLen=%d wantLen=%d", flushed.Len(), len(want))
+						}
+					}
+					assertWarmZeroAllocs(t, tc.label, func() {
+						var n int64
+						var h bool
+						var werr error
+						buf, n, h, werr = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+						if werr != nil || !h || n != wantN {
+							t.Fatalf("warm alloc: n=%d h=%v err=%v", n, h, werr)
+						}
+					})
+				})
+			}
+		})
+	}
+}
+
+func TestMemoryWireInt64TextParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	columnExec(t, s, `CREATE TABLE wk_mem (
+		id BIGINT PRIMARY KEY,
+		i4 INTEGER NOT NULL,
+		i2 SMALLINT NOT NULL
+	)`)
+	const nRows = 128
+	ids := make([]int64, nRows)
+	i4s := make([]int64, nRows)
+	i2s := make([]int64, nRows)
+	for i := range nRows {
+		ids[i] = int64(i - 64)
+		v4 := int64((i - 64) * 100000)
+		if i == 1 {
+			v4 = math.MinInt32
+		} else if i == 2 {
+			v4 = math.MaxInt32
+		}
+		i4s[i] = v4
+		v2 := int64((i - 64) * 300)
+		if i == 1 {
+			v2 = math.MinInt16
+		} else if i == 2 {
+			v2 = math.MaxInt16
+		}
+		i2s[i] = v2
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "wk_mem", []string{"id", "i4", "i2"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(ids), makeCopyIntBatch(i4s), makeCopyIntBatch(i2s),
+	}, nRows); err != nil {
+		bw.Close()
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	bw.Close()
+
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2}
+	textFmt := []int16{0}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"mem_text_unfiltered", `SELECT id, i4, i2 FROM wk_mem`},
+		{"mem_text_filtered", `SELECT id, i4, i2 FROM wk_mem WHERE id >= -40 AND id <= 40`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := s.Prepare(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+			buf := make([]byte, 0, 16<<10)
+			got, gotN, handled, err := p.WriteDirectPGv3(ctx, buf[:0], oids, textFmt, nil, nil)
+			if err != nil || !handled || gotN == 0 {
+				t.Fatalf("WriteDirectPGv3: gotN=%d handled=%v err=%v", gotN, handled, err)
+			}
+			want, wantN := encodeQueryWaveKRef(t, s, tc.sql, oids, textFmt)
+			if gotN != wantN || !bytes.Equal(got, want) {
+				t.Fatalf("byte mismatch: gotN=%d wantN=%d gotLen=%d wantLen=%d", gotN, wantN, len(got), len(want))
+			}
+			assertWarmZeroAllocs(t, tc.name, func() {
+				var n int64
+				var h bool
+				var werr error
+				buf, n, h, werr = p.WriteDirectPGv3(ctx, buf[:0], oids, textFmt, nil, nil)
+				if werr != nil || !h || n != wantN {
+					t.Fatalf("warm alloc: n=%d h=%v err=%v", n, h, werr)
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkDurableWireAllTextMixed(b *testing.B) {
+	ctx := context.Background()
+	oids := []int32{
+		pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDBool,
+		pgDirectOIDText, pgDirectOIDText, pgDirectOIDUUID,
+	}
+	fmts := []int16{0}
+	for _, span := range []int64{500, 2000} {
+		db, sess := setupWaveKTextTSDB(b, int(span), false)
+		qScan := `SELECT id, tag, sm, active, name, email, uid FROM events_wk`
+		qPrefix := fmt.Sprintf(`SELECT id, tag, sm, active, name, email, uid FROM events_wk WHERE id >= 1 AND id <= %d`, span)
+		pScan, err := sess.Prepare(ctx, qScan)
+		if err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			b.Fatal(err)
+		}
+		pPrefix, err := sess.Prepare(ctx, qPrefix)
+		if err != nil {
+			_ = pScan.Close()
+			_ = sess.Close()
+			_ = db.Close()
+			b.Fatal(err)
+		}
+		buf := make([]byte, 0, int(span)*192)
+		if _, _, h, err := pScan.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err != nil || !h {
+			b.Fatalf("warmup scan: h=%v err=%v", h, err)
+		}
+		if _, _, h, err := pPrefix.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err != nil || !h {
+			b.Fatalf("warmup prefix: h=%v err=%v", h, err)
+		}
+		b.Run(fmt.Sprintf("span=%d/UnfilteredScan_NativeJIT_Text", span), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var n int64
+				var h bool
+				var werr error
+				buf, n, h, werr = pScan.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+				if werr != nil || !h || n != span {
+					b.Fatalf("exec scan: n=%d h=%v err=%v", n, h, werr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/PKRangePrefix_NativeJIT_Text", span), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var n int64
+				var h bool
+				var werr error
+				buf, n, h, werr = pPrefix.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+				if werr != nil || !h || n != span {
+					b.Fatalf("exec prefix: n=%d h=%v err=%v", n, h, werr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/GoAppendRow_Text", span), func(b *testing.B) {
+			cc := &pScan.statement.directColScan.cache
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				out := buf[:0]
+				for row := range int(span) {
+					var ok bool
+					out, ok = cc.appendRow(out, row, oids, fmts)
+					if !ok {
+						b.Fatal("appendRow failed")
+					}
+				}
+				buf = out
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/ReferenceQuery_Text", span), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				out, n := encodeQueryWaveKRef(b, sess, qScan, oids, fmts)
+				if n != span || len(out) == 0 {
+					b.Fatalf("ref: n=%d len=%d", n, len(out))
+				}
+			}
+		})
+		_ = pPrefix.Close()
+		_ = pScan.Close()
+		_ = sess.Close()
+		_ = db.Close()
+	}
+}
+
+func BenchmarkDurableWireTimestampBinary(b *testing.B) {
+	ctx := context.Background()
+	const span = int64(2000)
+	oids := []int32{
+		pgDirectOIDInt8, pgDirectOIDBool, pgDirectOIDTimestamptz, pgDirectOIDTimestamp, pgDirectOIDUUID,
+	}
+	fmts := []int16{1, 0, 1, 1, 1}
+	db, sess := setupWaveKTextTSDB(b, int(span), false)
+	defer sess.Close()
+	defer db.Close()
+	q := `SELECT id, active, ts, ts_notz, uid FROM events_wk`
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	buf := make([]byte, 0, int(span)*96)
+	if _, _, h, err := p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err != nil || !h {
+		b.Fatalf("warmup: h=%v err=%v", h, err)
+	}
+	b.Run("span=2000/NativeJIT_NoNull", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			var n int64
+			var h bool
+			var werr error
+			buf, n, h, werr = p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+			if werr != nil || !h || n != span {
+				b.Fatalf("exec: n=%d h=%v err=%v", n, h, werr)
+			}
+		}
+	})
+	b.Run("span=2000/GoAppendRow", func(b *testing.B) {
+		cc := &p.statement.directColScan.cache
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			out := buf[:0]
+			for row := range int(span) {
+				var ok bool
+				out, ok = cc.appendRow(out, row, oids, fmts)
+				if !ok {
+					b.Fatal("appendRow failed")
+				}
+			}
+			buf = out
+		}
+	})
+	b.Run("span=2000/ReferenceQuery", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			out, n := encodeQueryWaveKRef(b, sess, q, oids, fmts)
+			if n != span || len(out) == 0 {
+				b.Fatalf("ref: n=%d len=%d", n, len(out))
+			}
+		}
+	})
 }

@@ -51,11 +51,10 @@ type Upsert struct {
 	since tableaccess.Mark
 
 	// The running statement.
-	ctx     context.Context
-	to      *tableaccess.Changes
-	emit    func() error
-	propose func() error // u.take, bound once
-	wrote   bool         // u.emit has run in this statement
+	ctx   context.Context
+	to    *tableaccess.Changes
+	dst   Emitter
+	wrote bool // u.dst.Emit has run in this statement
 
 	in, ready tableaccess.Changes
 	keys      [][]byte // the batch's rows
@@ -80,39 +79,42 @@ type lookup struct {
 
 func (l *lookup) reset() {
 	l.holders.Reset()
-	clear(l.keys)
+	clear(l.keys[:cap(l.keys)])
 }
 
 func (l *lookup) bytes() int { return l.holders.Cap() + 24*cap(l.keys) + cap(l.found) + cap(l.touched) }
 
-// Since takes the statement's mark.
-func (u *Upsert) Since(mark tableaccess.Mark) { u.since = mark }
+// Mark returns the enclosing statement mark during Each.
+func (u *Upsert) Mark() (tableaccess.Mark, error) { return u.since, nil }
 
 // Each decides every proposed row.
-func (u *Upsert) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
-	if u.propose == nil {
-		u.propose = u.take
+func (u *Upsert) Each(ctx context.Context, c *tableaccess.Changes, dst Emitter) error {
+	mark, err := dst.Mark()
+	if err != nil {
+		return err
 	}
-	u.ctx, u.to, u.emit, u.wrote = ctx, c, emit, false
-	err := u.Rows.Each(ctx, &u.in, u.propose)
+	u.since = mark
+	u.ctx, u.to, u.dst, u.wrote = ctx, c, dst, false
+	err = u.Rows.Each(ctx, &u.in, u)
 	if err == nil && u.in.Len() != 0 {
-		err = u.take()
+		err = u.Emit()
 	}
-	u.ctx, u.to, u.emit, u.wrote = nil, nil, nil, false
+	u.ctx, u.to, u.dst, u.wrote = nil, nil, nil, false
+	u.since = tableaccess.Mark{}
 	u.in.Reset()
 	if u.Rules != nil {
 		u.ready.Reset()
 	}
 	u.batch.reset()
 	u.again.reset()
-	clear(u.keys)
-	clear(u.docs)
+	clear(u.keys[:cap(u.keys)])
+	clear(u.docs[:cap(u.docs)])
 	u.oneKey[0], u.oneDoc[0] = nil, nil
 	return err
 }
 
-// take decides the rows waiting in u.in and empties it.
-func (u *Upsert) take() error {
+// Emit decides the current batch of proposals during Each.
+func (u *Upsert) Emit() error {
 	return applyRules(u.ctx, u.Rules, &u.in, &u.ready, func(batch *tableaccess.Changes, _ bool) error {
 		return u.decide(batch)
 	})
@@ -165,7 +167,7 @@ func (u *Upsert) write() error {
 		return nil
 	}
 	u.wrote = true
-	return u.emit()
+	return u.dst.Emit()
 }
 
 // look finds the rows that keys and docs conflict with.

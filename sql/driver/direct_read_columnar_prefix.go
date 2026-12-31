@@ -50,6 +50,7 @@ type durableColumnarPrefixPlan struct {
 	strViews    [][]exprjit.StringView16
 	uuidHi      [][]int64
 	uuidLo      [][]int64
+	tsMicros    [][]int64
 	prefixBuf   []byte
 	loBuf       []byte
 	hiBuf       []byte
@@ -894,6 +895,16 @@ func fillPrefixStrViews(dst []exprjit.StringView16, col *columnbatch.Column, row
 	return true
 }
 
+func ensurePrefixTSBufs(pr *durableColumnarPrefixPlan, width, colIdx, n int) []int64 {
+	if len(pr.tsMicros) < width {
+		pr.tsMicros = make([][]int64, width)
+	}
+	if cap(pr.tsMicros[colIdx]) < n {
+		pr.tsMicros[colIdx] = make([]int64, n)
+	}
+	return pr.tsMicros[colIdx][:n]
+}
+
 func preparePrefixWireChunk(
 	pr *durableColumnarPrefixPlan,
 	batch *columnbatch.Batch,
@@ -914,26 +925,38 @@ func preparePrefixWireChunk(
 		}
 		switch col.Type {
 		case columnbatch.TypeInt64:
-			if fmtCode != 1 || len(col.I64) < chunkEnd {
+			if (fmtCode != 0 && fmtCode != 1) || len(col.I64) < chunkEnd {
 				return specs, false
 			}
 			switch colOIDs[i] {
 			case pgDirectOIDInt8:
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+				if fmtCode == 1 {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+				} else {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				}
 			case pgDirectOIDInt4:
 				for r := row; r < chunkEnd; r++ {
 					if !col.IsNull(r) && (col.I64[r] < math.MinInt32 || col.I64[r] > math.MaxInt32) {
 						return specs, false
 					}
 				}
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+				if fmtCode == 1 {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+				} else {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				}
 			case pgDirectOIDInt2:
 				for r := row; r < chunkEnd; r++ {
 					if !col.IsNull(r) && (col.I64[r] < math.MinInt16 || col.I64[r] > math.MaxInt16) {
 						return specs, false
 					}
 				}
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+				if fmtCode == 1 {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+				} else {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				}
 			default:
 				return specs, false
 			}
@@ -943,10 +966,14 @@ func preparePrefixWireChunk(
 			}
 			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
 		case columnbatch.TypeBool:
-			if fmtCode != 1 || colOIDs[i] != pgDirectOIDBool {
+			if (fmtCode != 0 && fmtCode != 1) || colOIDs[i] != pgDirectOIDBool {
 				return specs, false
 			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
+			if fmtCode == 1 {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
+			} else {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBoolText, ColIdx: i}
+			}
 		case columnbatch.TypeBytes:
 			if len(col.Refs) < chunkEnd {
 				return specs, false
@@ -965,6 +992,33 @@ func preparePrefixWireChunk(
 					return specs, false
 				}
 				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColStrView16, ColIdx: i}
+			case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+				if fmtCode != 1 {
+					return specs, false
+				}
+				tKind := typedTimestamp
+				if colOIDs[i] == pgDirectOIDTimestamptz {
+					tKind = typedTimestampTZ
+				}
+				tsBuf := ensurePrefixTSBufs(pr, width, i, n)
+				arenaLen := len(col.Arena)
+				for k := range n {
+					r := row + k
+					if col.IsNull(r) {
+						tsBuf[k] = 0
+						continue
+					}
+					off, ln := columnbatch.UnpackRef(col.Refs[r])
+					if off < 0 || ln < 0 || off > arenaLen || ln > arenaLen-off {
+						return specs, false
+					}
+					v, tsOK := parseTemporalValue(tKind, byteview.String(col.Arena[off:off+ln]))
+					if !tsOK || v < math.MinInt64+exprjit.PGEpochUnixMicros {
+						return specs, false
+					}
+					tsBuf[k] = v
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColTimestamp64, ColIdx: i}
 			case pgDirectOIDUUID:
 				if fmtCode == 0 {
 					if !fillPrefixStrViews(ensurePrefixStrViews(pr, width, i, n), col, row, chunkEnd) {
@@ -1011,6 +1065,36 @@ func prefixWireNeedBytes(
 	strViews [][]exprjit.StringView16,
 	baseRow, lo, hi int,
 ) (needBytes, maxRowBytes int, ok bool) {
+	nRows := hi - lo
+	if nRows <= 0 {
+		return 0, 0, true
+	}
+	hasStrView := false
+	staticMax := uint64(7)
+	for _, sp := range specs {
+		switch sp.Kind {
+		case exprjit.WireColInt64, exprjit.WireColFloat64, exprjit.WireColTimestamp64:
+			staticMax += 12
+		case exprjit.WireColInt4:
+			staticMax += 8
+		case exprjit.WireColInt2:
+			staticMax += 6
+		case exprjit.WireColBool, exprjit.WireColBoolText:
+			staticMax += 5
+		case exprjit.WireColUUID16, exprjit.WireColUUID16Biased:
+			staticMax += 20
+		case exprjit.WireColInt64Text:
+			staticMax += 24
+		case exprjit.WireColStrView16:
+			hasStrView = true
+		}
+	}
+	if !hasStrView {
+		if staticMax > uint64(pgDirectMaxDataRowBytes) || nRows > math.MaxInt/int(staticMax) {
+			return 0, 0, false
+		}
+		return nRows * int(staticMax), int(staticMax), true
+	}
 	total := uint64(0)
 	maxRow := uint64(0)
 	for r := lo; r < hi; r++ {
@@ -1022,14 +1106,16 @@ func prefixWireNeedBytes(
 				continue
 			}
 			switch specs[i].Kind {
-			case exprjit.WireColInt64, exprjit.WireColFloat64:
+			case exprjit.WireColInt64, exprjit.WireColFloat64, exprjit.WireColTimestamp64:
 				rowBytes += 12
 			case exprjit.WireColInt4:
 				rowBytes += 8
 			case exprjit.WireColInt2:
 				rowBytes += 6
-			case exprjit.WireColBool:
+			case exprjit.WireColBool, exprjit.WireColBoolText:
 				rowBytes += 5
+			case exprjit.WireColInt64Text:
+				rowBytes += 24
 			case exprjit.WireColUUID16, exprjit.WireColUUID16Biased:
 				rowBytes += 20
 			case exprjit.WireColStrView16:
@@ -1138,7 +1224,7 @@ func tryEncodePrefixBatchWireBinary(
 			switch specs[i].Kind {
 			case exprjit.WireColFloat64:
 				in.F64Cols[i] = col.F64[subRow:subEnd]
-			case exprjit.WireColBool:
+			case exprjit.WireColBool, exprjit.WireColBoolText:
 				if len(pr.boolInts) < width {
 					pr.boolInts = make([][]int64, width)
 				}
@@ -1154,6 +1240,8 @@ func tryEncodePrefixBatchWireBinary(
 					}
 				}
 				in.Cols[i] = bBuf
+			case exprjit.WireColTimestamp64:
+				in.Cols[i] = pr.tsMicros[i][subRow-row : subEnd-row]
 			case exprjit.WireColUUID16Biased:
 				in.Cols[i] = pr.uuidHi[i][subRow-row : subEnd-row]
 				in.UUIDLoCols[i] = pr.uuidLo[i][subRow-row : subEnd-row]

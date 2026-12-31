@@ -24,7 +24,7 @@ var fieldDeltaBatchWaiterPool = memlife.NewPool[fieldDeltaBatchWaiter](func() *f
 		reqs:    make([]*fieldDeltaReq, 0, 16),
 	}
 }, func(w *fieldDeltaBatchWaiter) bool {
-	w.reqs = memlife.ResetSlice(w.reqs, 64)
+	w.reqs = memlife.ResetSlice(w.reqs, groupCommitMaxBatch)
 	return true
 })
 
@@ -59,14 +59,15 @@ type fieldDeltaStaged struct {
 	key        []byte
 	fieldKey   []byte
 	finalVal   int64
-	deltaOK    bool
-	bucket     storeio.BucketID
 	hash       uint64
-	stableSlot uint8
 	baseRawLen int
-	docOff     uint32
-	docLen     uint32
+	docOff     int
+	docLen     int
 	bucketIdx  int
+	bucket     storeio.BucketID
+	stableSlot uint8
+	deltaOK    bool
+	sharedSlot bool
 }
 
 type fieldDeltaBucketState struct {
@@ -85,20 +86,19 @@ type fieldDeltaCombiner struct {
 	lastWaveBatch atomic.Bool
 	mu            sync.Mutex
 	queue         []*fieldDeltaReq
-	group         []*fieldDeltaReq
+	group         [groupCommitMaxBatch]*fieldDeltaReq
 	arena         []byte
 	deltaArena    []byte
-	changed       []int
 	mutations     []primaryUnifiedOverlayBatchMutation
 	entries       []storeio.RecoveryBatchEntry
 	// The leader owns these buffers under Table.writer through journal
 	// append and overlay publication (or abort), including all retries.
-	changedBuf  [groupCommitMaxBatch]int
 	arenaBuf    [ordinaryValueBytes * 4]byte
 	deltaBuf    [80 * 4]byte
 	mutationBuf [4]primaryUnifiedOverlayBatchMutation
 	entryBuf    [4]storeio.RecoveryBatchEntry
 	bucketBuf   [4]fieldDeltaBucketState
+	stagedBuf   [4]fieldDeltaStaged
 	staged      []fieldDeltaStaged
 	refused     [][]byte
 	buckets     []fieldDeltaBucketState
@@ -122,11 +122,9 @@ var stoppedFieldDeltas = &fieldDeltaCombiner{stopped: true}
 func (c *Table) getOrCreateFieldDeltaCombiner() *fieldDeltaCombiner {
 	fc := c.fieldDeltas.Load()
 	if fc == nil {
-		fc = &fieldDeltaCombiner{
-			queue:  make([]*fieldDeltaReq, 0, groupCommitMaxBatch),
-			group:  make([]*fieldDeltaReq, 0, groupCommitMaxBatch),
-			staged: make([]fieldDeltaStaged, 0, groupCommitMaxBatch),
-		}
+		// Direct batches need no queue. The bounded group and the first
+		// four staged keys live with the combiner for the table lifetime.
+		fc = new(fieldDeltaCombiner)
 		if !c.fieldDeltas.CompareAndSwap(nil, fc) {
 			fc = c.fieldDeltas.Load()
 		}
@@ -167,7 +165,15 @@ func (fc *fieldDeltaCombiner) shouldQueue(c *Table) bool {
 	return true
 }
 
-func (fc *fieldDeltaCombiner) initScratch() {
+func (fc *fieldDeltaCombiner) initScratch(requests int) {
+	// Reserve before borrowing any key. Growing a partially filled inline
+	// slice would leave request pointers behind in its inactive tail.
+	if fc.staged == nil {
+		fc.staged = fc.stagedBuf[:0]
+	}
+	if cap(fc.staged) < requests {
+		fc.staged = make([]fieldDeltaStaged, 0, max(requests, min(groupCommitMaxBatch, 2*cap(fc.staged))))
+	}
 	if !fc.seenReady {
 		for i := range fc.seenTable {
 			fc.seenTable[i] = -1
@@ -180,9 +186,6 @@ func (fc *fieldDeltaCombiner) initScratch() {
 	}
 	if fc.deltaArena == nil {
 		fc.deltaArena = fc.deltaBuf[:0]
-	}
-	if fc.changed == nil {
-		fc.changed = fc.changedBuf[:0]
 	}
 	if fc.buckets == nil {
 		fc.buckets = fc.bucketBuf[:0]
@@ -210,7 +213,6 @@ func (fc *fieldDeltaCombiner) resetScratch() {
 	fc.refused = memlife.ResetSlice(fc.refused, groupCommitMaxBatch)
 	fc.mutations = memlife.ResetSlice(fc.mutations, groupCommitMaxBatch)
 	fc.entries = memlife.ResetSlice(fc.entries, groupCommitMaxBatch)
-	fc.changed = memlife.ReuseCap(fc.changed, groupCommitMaxBatch)
 	fc.buckets = memlife.ReuseCap(fc.buckets, groupCommitMaxBatch)
 	fc.arena = memlife.ReuseBytes(fc.arena, groupCommitMaxBatch*ordinaryValueBytes)
 	fc.deltaArena = memlife.ReuseBytes(fc.deltaArena, groupCommitMaxBatch*512)
@@ -415,7 +417,6 @@ func (c *Table) runFieldDeltaLeader(fc *fieldDeltaCombiner, self *fieldDeltaReq)
 	clear(fc.queue[rem:])
 	fc.queue = fc.queue[:rem]
 	fc.queueLen.Store(int32(rem))
-	fc.group = group
 	fc.mu.Unlock()
 
 	batchSize := len(group)
@@ -451,9 +452,6 @@ func (c *Table) finishFieldDeltaLeader(
 			req.signal()
 		}
 	}
-	if len(group) > 0 {
-		fc.group = group[:0]
-	}
 	if len(fc.queue) > 0 {
 		if batchSize >= 2 {
 			fc.lastBatchSize.Store(int32(batchSize))
@@ -482,6 +480,7 @@ func (c *Table) finishFieldDeltaLeader(
 		nextLeader.signal()
 		return
 	}
+	fc.queue = memlife.ResetSlice(fc.queue, 2*groupCommitMaxBatch)
 	fc.running = false
 	if batchSize >= 2 {
 		fc.lastBatchSize.Store(int32(batchSize))

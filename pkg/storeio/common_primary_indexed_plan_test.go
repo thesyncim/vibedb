@@ -57,12 +57,16 @@ func TestPrimaryLeafMutationScratchIn(t *testing.T) {
 	const n = CommonPrimaryLeafMaxExtentBytes
 	storage := make([]byte, 2*n)
 	s := NewPrimaryLeafMutationScratchIn(storage)
-	if cap(s.heap) != n || len(s.page) != n || cap(s.page) != n || &s.page[0] != &storage[n] || &s.heap[:1][0] != &storage[0] {
+	page := s.PageScratch()
+	if (*PrimaryLeafMutationScratch)(nil).PageScratch() != nil {
+		t.Fatal("nil scratch returned a page")
+	}
+	if cap(s.heap) != n || len(page) != n || cap(page) != n || &page[0] != &storage[n] || &s.heap[:1][0] != &storage[0] {
 		t.Fatal("invalid staging partitions")
 	}
-	s.page[0] = 42
+	page[0] = 42
 	s.heap = append(s.heap[:n], 99)
-	if s.page[0] != 42 {
+	if s.PageScratch()[0] != 42 {
 		t.Fatal("render growth corrupted the raw page")
 	}
 }

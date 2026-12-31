@@ -41,6 +41,11 @@ type compactPrimaryMergeScratch struct {
 	integers  []int64
 	cpSpans   []compactprimary.TokenSpan
 	rowShapes []int32
+
+	// Bounded first use of a small schema and a scalar comparison. Each
+	// buffer belongs to this builder until the corresponding slice grows.
+	inlineColumns [4]compactStreamView
+	inlineStored  [64]byte
 }
 
 // MergesColumns reports whether b can merge changes into stored columns.
@@ -115,11 +120,19 @@ func mergeCompactPrimaryStripe(
 		m := &builder.merge
 		m.from = nil
 		m.columns = memlife.ResetSlice(m.columns[:cap(m.columns)], -1)
+		// KeepDictionary lends whole entries from the base until the
+		// encoding has been appended, including failed candidates.
+		dict := &builder.compact.stream.dict[3]
+		*dict = memlife.ResetSlice((*dict)[:cap(*dict)], -1)
 	}()
 	if err := builder.loadMerge(base, header, changes, from, to, maxRows); err != nil {
 		return nil, len(builder.merge.source), err
 	}
 	rows = len(builder.plannerRecords)
+	// Reserve the old payload in one step. A split or smaller retry should
+	// reuse the same storage, without retaining any bytes from the base.
+	scratch := &builder.compact
+	scratch.payload = slices.Grow(scratch.payload[:0], min(len(base.payload), CommonPrimaryLeafMaxExtentBytes))
 	payload, err := buildPreparedCompactPrimaryStripePayloadRows(rows, builder)
 	if err != nil {
 		return nil, rows, err
@@ -189,12 +202,28 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 	if base.hasUnion {
 		return b.loadMergeUnion(base, m)
 	}
-	if err := b.decodeMergeColumns(base); err != nil {
-		return err
-	}
 	prevBulkCanonical := p.BulkCanonical
 	p.BulkCanonical = false
 	defer func() { p.BulkCanonical = prevBulkCanonical }()
+	if base.shapeCount == 1 && changed != 0 {
+		entry, ok := base.shapeEntry(0)
+		if !ok {
+			return ErrCommonPrimaryLeafCorrupt
+		}
+		stored := 0
+		if changed != len(m.source) {
+			stored = entry.rows * entry.template.holes
+		}
+		b.reserveChangedRows(entry, changed, typedBytes, stored)
+	}
+	if changed == len(m.source) {
+		// order has checked the base keys and selected only incoming rows.
+		// Validate and plan those rows exactly as a fresh encode does.
+		return mapPrimaryLeafErr(p.ExtractRows(changed))
+	}
+	if err := b.decodeMergeColumns(base); err != nil {
+		return err
+	}
 	for at, source := range m.source {
 		if source < 0 {
 			if err := mapPrimaryLeafErr(p.ExtractRow(at, len(m.source))); err != nil {
@@ -402,18 +431,23 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 				return ErrCommonPrimaryLeafCorrupt
 			}
 			streamRaw = streamRaw[stream.encoded:]
-			spans := b.planner.Spans[int(m.first[shape])+hole:]
-			if err := b.decodeMergeColumn(base, entry.streamRaw, &stream, shape, hole, entry.rows, holes, spans); err != nil {
+			if err := b.decodeMergeColumn(base, entry.streamRaw, &stream, shape, hole, entry.rows); err != nil {
 				return err
+			}
+			// A full decode needs all holes together in row order.
+			spans := b.planner.Spans[int(m.first[shape])+hole:]
+			for row, span := range m.cpSpans {
+				spans[row*holes] = UnifiedTokenSpan(span)
 			}
 		}
 	}
 	return nil
 }
 
-// decodeMergeColumn decodes one stream into every holes-th element of spans.
+// decodeMergeColumn decodes a stream into the planner heap and its offsets
+// into cpSpans. The offsets are valid only until the next column decode.
 func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
-	base *CompactPrimaryStripeView, shapeStreamRaw []byte, stream *compactStreamView, shape, hole, rows, holes int, spans []UnifiedTokenSpan,
+	base *CompactPrimaryStripeView, shapeStreamRaw []byte, stream *compactStreamView, shape, hole, rows int,
 ) error {
 	m := &b.merge
 	m.cpSpans = slices.Grow(m.cpSpans[:0], rows)[:rows]
@@ -425,9 +459,6 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
 	)
 	if err != nil {
 		return ErrCommonPrimaryLeafCorrupt
-	}
-	for row := range rows {
-		spans[row*holes] = UnifiedTokenSpan(m.cpSpans[row])
 	}
 	return nil
 }

@@ -8,7 +8,7 @@ require (
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.9.5
 	github.com/thesyncim/vibedb v0.0.0
-	github.com/thesyncim/vibedb-ext v0.12.14
+	github.com/thesyncim/vibedb-ext v0.12.15
 	github.com/thesyncim/vibejson v0.12.1
 	github.com/thesyncim/vibekit v0.11.0
 	go.etcd.io/bbolt v1.5.0
@@ -41,7 +41,7 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/matttproud/golang_protobuf_extensions v1.0.4 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
-	github.com/pierrec/lz4/v4 v4.1.28 // indirect
+	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/client_golang v1.15.0 // indirect
 	github.com/prometheus/client_model v0.3.0 // indirect
@@ -49,13 +49,13 @@ require (
 	github.com/prometheus/procfs v0.9.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
-	github.com/thesyncim/vibecodec v0.15.3 // indirect
-	github.com/thesyncim/vibedb-corpus v0.3.2 // indirect
-	github.com/thesyncim/vibeexpr v0.10.0 // indirect
-	github.com/thesyncim/vibegraph v0.4.1 // indirect
+	github.com/thesyncim/vibecodec v0.15.5 // indirect
+	github.com/thesyncim/vibedb-corpus v0.3.3 // indirect
+	github.com/thesyncim/vibeexpr v0.11.0 // indirect
+	github.com/thesyncim/vibegraph v0.4.2 // indirect
 	github.com/thesyncim/vibemem v0.6.1 // indirect
 	github.com/thesyncim/vibetin v0.4.1 // indirect
-	github.com/thesyncim/vibevec v0.3.1 // indirect
+	github.com/thesyncim/vibevec v0.3.2 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/otel v1.41.0 // indirect
 	go.opentelemetry.io/otel/metric v1.41.0 // indirect

@@ -390,12 +390,7 @@ func (c *conn) bindNamedValues(args []sqldriver.NamedValue, order []int, expecte
 	if err := validateOrderedNamedArgs(args); err != nil {
 		return nil, err
 	}
-	if cap(c.args) < len(order) {
-		c.args = make([]any, len(order))
-	} else if len(c.args) > len(order) {
-		clear(c.args[len(order):])
-	}
-	c.args = c.args[:len(order)]
+	c.resetArgs(len(order))
 	for i, paramNum := range order {
 		if paramNum < 1 || paramNum > len(args) {
 			clear(c.args)
@@ -413,12 +408,7 @@ func (c *conn) bindPositionalValues(args []sqldriver.Value, order []int, expecte
 	if len(order) == 0 {
 		return c.positionalValues(args), nil
 	}
-	if cap(c.args) < len(order) {
-		c.args = make([]any, len(order))
-	} else if len(c.args) > len(order) {
-		clear(c.args[len(order):])
-	}
-	c.args = c.args[:len(order)]
+	c.resetArgs(len(order))
 	for i, paramNum := range order {
 		if paramNum < 1 || paramNum > len(args) {
 			clear(c.args)

@@ -24,7 +24,8 @@ type fileAccess struct {
 	name   string
 	limits durable.Options
 	claims tableaccess.Claims
-	rows   []seedDocument // the connection's, until commit
+	rows   []seedDocument // borrowed by Commit until it returns
+	oneRow bool           // one whole batch, so Get cannot overwrite raw
 	// removed holds the keys of deleted rows and the old keys of moved ones.
 	removed []string
 	moved   bool
@@ -98,7 +99,11 @@ func (a *fileAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.Ro
 			return err
 		}
 		if found[i] {
-			dst.Append(key, a.raw)
+			if a.oneRow {
+				tableaccess.AppendBorrowed(dst, key, a.raw)
+			} else {
+				dst.Append(key, a.raw)
+			}
 		}
 	}
 	return nil
@@ -188,10 +193,10 @@ func (a *fileAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, er
 	if len(a.rows)+len(a.removed) != 0 {
 		return 0, tableaccess.ErrUnsupported
 	}
+	defer a.claims.Release(maxRetainedAccessBytes)
 	if err := a.claims.ReadKeys(ctx, a, c); err != nil {
 		return 0, err
 	}
-	defer a.claims.Release(maxRetainedAccessBytes)
 	n, bytes, taken := 0, 0, error(nil)
 	pgftsEntries := a.c.db.pgftsIdx.tableEntries(a.name)
 	pgftsUnchanged := pgftsEntries.len() != 0 && c.Len() != 0

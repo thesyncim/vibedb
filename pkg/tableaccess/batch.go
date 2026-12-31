@@ -48,7 +48,8 @@ func (b *RowBatch) Key(i int) []byte {
 	if len(b.views) != 0 {
 		return b.views[2*i]
 	}
-	return b.data[b.off[3*i]:b.off[3*i+1]]
+	end := b.off[3*i+1]
+	return b.data[b.off[3*i]:end:end]
 }
 
 // Doc returns row i's document, borrowed from the batch.
@@ -56,7 +57,8 @@ func (b *RowBatch) Doc(i int) []byte {
 	if len(b.views) != 0 {
 		return b.views[2*i+1]
 	}
-	return b.data[b.off[3*i+1]:b.off[3*i+2]]
+	end := b.off[3*i+2]
+	return b.data[b.off[3*i+1]:end:end]
 }
 
 // Append copies one row into the batch.

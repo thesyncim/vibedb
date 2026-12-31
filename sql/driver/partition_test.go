@@ -439,21 +439,33 @@ func TestRetentionRetentionNoBeforeOption(t *testing.T) {
 }
 
 func TestClusterDDLAcceptsPartitionStatements(t *testing.T) {
-	stmts := []string{
+	accepted := []string{
 		`CREATE TABLE events (id BIGINT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL, body TEXT) USING columnar PARTITION BY RANGE (ts) WITH (retention = '7d', partition_interval = '1d', cluster_by = 'ts', skip_columns = 'ts,body')`,
 		`CREATE TABLE events_p0 PARTITION OF events FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2026-01-02T00:00:00Z')`,
-		`ALTER TABLE events ATTACH PARTITION events_p1 FOR VALUES FROM ('2026-01-02T00:00:00Z') TO ('2026-01-03T00:00:00Z')`,
-		`ALTER TABLE events DETACH PARTITION events_p1`,
 		`ALTER TABLE events EXPIRE PARTITIONS BEFORE '2026-01-02T00:00:00Z'`,
 		`ALTER TABLE events SEAL`,
 	}
-	for _, s := range stmts {
+	for _, s := range accepted {
 		parsed, err := sql.ParseStatement(s)
 		if err != nil {
 			t.Fatalf("parse %q: %v", s, err)
 		}
 		if err := driver.ValidateClusterSchemaStatement(s, parsed, driver.ClusterSchemaOnline); err != nil {
 			t.Fatalf("ValidateClusterSchemaStatement(%q) failed: %v", s, err)
+		}
+	}
+	refused := []string{
+		`ALTER TABLE events ATTACH PARTITION events_p1 FOR VALUES FROM ('2026-01-02T00:00:00Z') TO ('2026-01-03T00:00:00Z')`,
+		`ALTER TABLE events DETACH PARTITION events_p1`,
+	}
+	for _, s := range refused {
+		parsed, err := sql.ParseStatement(s)
+		if err != nil {
+			t.Fatalf("parse %q: %v", s, err)
+		}
+		err = driver.ValidateClusterSchemaStatement(s, parsed, driver.ClusterSchemaOnline)
+		if err == nil || !strings.Contains(err.Error(), "ATTACH/DETACH PARTITION is not supported") {
+			t.Fatalf("ValidateClusterSchemaStatement(%q) = %v, want unsupported error", s, err)
 		}
 	}
 }

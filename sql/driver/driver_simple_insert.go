@@ -144,7 +144,12 @@ func checkSQLNamedValues(values []sqldriver.NamedValue) error {
 
 func (c *conn) resetArgs(n int) []any {
 	if cap(c.args) < n {
-		c.args = make([]any, n)
+		if n <= len(c.smallArgs) {
+			c.args = c.smallArgs[:n]
+		} else {
+			clear(c.smallArgs[:])
+			c.args = make([]any, n)
+		}
 	} else if len(c.args) > n {
 		clear(c.args[n:])
 	}

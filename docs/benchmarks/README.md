@@ -71,6 +71,19 @@ For a long GC trace, run the benchmark with `GODEBUG=gctrace=1` and
 `-benchtime=135s`. Separate runtime-forced collections from heap pressure
 and exclude benchmark calibration when interpreting the trace.
 
+To separate the first use of statement and checkpoint storage from warm
+reuse, run the focused benchmarks alongside the TCP workload.
+
+```sh
+go test ./sql/driver ./pkg/stmt ./pkg/storeio ./store/durable -cpu=1 -benchmem -count=5 -run '^$' \
+  -bench '^(BenchmarkFirstWriteTurn|BenchmarkFilePointUpdate|BenchmarkTargetRows|BenchmarkTargetWrite|BenchmarkCompactMergeCheckpoint|BenchmarkFoldCrewImages)$'
+```
+
+A fresh connection can reuse an idle database waiter. The file update test
+measures statement scratch with an open database. A fresh checkpoint crew
+still needs worker and planner storage, and a wider wave can grow its
+buffers. The warm cases check reuse after those costs have been paid.
+
 ## Embedded SQL allocations
 
 ### Reproduce the README numbers

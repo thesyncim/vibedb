@@ -58,11 +58,15 @@ func withCooperativeCancellation(
 // An interface assertion here can allocate a runtime assertion cache during
 // an otherwise allocation-free sequence of background queries.
 func contextCanCancel(ctx context.Context) bool {
+	return contextNeedsPoll(ctx) || ctx.Done() != nil
+}
+
+func contextNeedsPoll(ctx context.Context) bool {
 	switch ctx.(type) {
 	case cooperativeContext, *cooperativeContext:
 		return true
 	default:
-		return ctx.Done() != nil
+		return false
 	}
 }
 

@@ -106,7 +106,7 @@ func (t *uniqueTable) Touched(_ context.Context, since tableaccess.Mark, keys []
 
 type proposed []string
 
-func (p proposed) Each(_ context.Context, c *tableaccess.Changes, _ func() error) error {
+func (p proposed) Each(_ context.Context, c *tableaccess.Changes, _ Emitter) error {
 	for _, row := range p {
 		id, _ := fields([]byte(row))
 		c.Insert(id, []byte(row))
@@ -178,6 +178,9 @@ func TestUpsert(t *testing.T) {
 			}
 			var w Write
 			n, err := w.Run(t.Context(), u, Target{Txn: txn, Writer: table})
+			if u.dst != nil || u.to != nil || u.ctx != nil {
+				t.Fatal("upsert held on to a statement borrow")
+			}
 			if !errors.Is(err, tc.err) || n != tc.changed || table.probes != tc.probes {
 				t.Fatalf("%d rows, %d probes, %v; want %d, %d, %v", n, table.probes, err, tc.changed, tc.probes, tc.err)
 			}
@@ -191,6 +194,21 @@ func TestUpsert(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type failedMark struct{ discard }
+
+func (failedMark) Mark(context.Context) (tableaccess.Mark, error) {
+	return tableaccess.Mark{At: 1}, errRule
+}
+
+func TestUpsertMarkFailurePrecedesFirstRow(t *testing.T) {
+	var w Write
+	var u Upsert // A failed mark must return before accessing Rows.
+	n, err := w.Run(t.Context(), &u, Target{Txn: failedMark{}})
+	if n != 0 || err != errRule || w.held || w.mark.At != 0 || u.dst != nil || u.since.At != 0 {
+		t.Fatalf("unexpected state after failed mark, rows=%d err=%v", n, err)
 	}
 }
 
@@ -217,7 +235,7 @@ func (stillTxn) Release(context.Context, tableaccess.Mark) error { return nil }
 
 type split struct{ ids, docs [][]byte }
 
-func (s *split) Each(_ context.Context, c *tableaccess.Changes, _ func() error) error {
+func (s *split) Each(_ context.Context, c *tableaccess.Changes, _ Emitter) error {
 	for i := range s.ids {
 		c.Insert(s.ids[i], s.docs[i])
 	}

@@ -691,37 +691,43 @@ func (c *Table) ensureSyncJournalMutationRoomLocked(
 		}
 		return c.ensureBypassedFoldHeadroomLocked(need, true)
 	}
-	valueBytes := max(c.options.InlineValueBytes, valueLen)
-	if c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+	return c.ensureSyncJournalRecordRoomLocked(c.options.MaxKeyBytes, max(c.options.InlineValueBytes, valueLen))
+}
+
+// The synchronous writer sizes ordinary mutations conservatively. A field
+// delta has already encoded its exact record. Either caller must resolve its
+// target again after a checkpoint, before preparing any pending changes.
+func (c *Table) ensureSyncJournalRecordRoomLocked(keyBytes, valueBytes int) (bool, error) {
+	if c.journal.Fits(keyBytes, valueBytes) {
 		return false, nil
 	}
 	recordBytes := storeio.RecoveryRecordPaddedSize(
 		c.journal.Header().SectorSize,
-		c.options.MaxKeyBytes,
+		keyBytes,
 		valueBytes,
 	)
 	if err := c.growJournalForRecordLocked(recordBytes); err != nil {
 		return false, err
 	}
-	if c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+	if c.journal.Fits(keyBytes, valueBytes) {
 		return false, nil
 	}
 	if grown, err := c.growJournalWindowLocked(recordBytes); err != nil {
 		return false, err
-	} else if grown && c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+	} else if grown && c.journal.Fits(keyBytes, valueBytes) {
 		return false, nil
 	}
 	if err := c.checkpointBufferedLocked(); err != nil {
 		return false, err
 	}
 	c.automaticCheckpoints.Add(1)
-	if c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+	if c.journal.Fits(keyBytes, valueBytes) {
 		return true, nil
 	}
 	if err := c.growJournalForRecordLocked(recordBytes); err != nil {
 		return true, err
 	}
-	if !c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+	if !c.journal.Fits(keyBytes, valueBytes) {
 		return true, storeio.ErrRecoveryJournalFull
 	}
 	return true, nil

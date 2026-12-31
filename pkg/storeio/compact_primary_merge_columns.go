@@ -29,6 +29,12 @@ func (b *UnifiedPrimaryLeafBuilder) beginColumns(base *CompactPrimaryStripeView,
 		return false
 	}
 	raw := entry.streamRaw
+	if m.columns == nil && entry.template.holes <= len(m.inlineColumns) {
+		m.columns = m.inlineColumns[:0]
+	}
+	if m.stored == nil {
+		m.stored = m.inlineStored[:0]
+	}
 	m.columns = slices.Grow(m.columns, entry.template.holes)
 	for range entry.template.holes {
 		stream, ok := admittedCompactStreamWithDict(raw, base.dict)
@@ -43,6 +49,26 @@ func (b *UnifiedPrimaryLeafBuilder) beginColumns(base *CompactPrimaryStripeView,
 	return true
 }
 
+// Reserve for changed rows using the previous template as a bounded hint.
+// A codec search with surviving base rows also needs their decoded spans.
+// A different shape or a longer rendered tuple can grow either buffer.
+func (b *UnifiedPrimaryLeafBuilder) reserveChangedRows(entry compactPrimaryShapeView, changed, typedBytes, stored int) {
+	p := b.planner
+	p.Spans = p.Spans[:0]
+	if changed == 0 {
+		return
+	}
+	// The planner sizes the initial tape for a full window unless it
+	// already has at least one slot per row.
+	stored = min(stored, unifiedBuilderPoolMaxSpans)
+	extra := min(changed*entry.template.holes, unifiedBuilderPoolMaxSpans-stored)
+	p.Spans = slices.Grow(p.Spans, max(stored+extra, len(b.merge.source)))
+	if typedBytes != 0 {
+		static := min(len(entry.template.static), (unifiedBuilderPoolMaxBytes-typedBytes)/changed)
+		p.Heap = slices.Grow(p.Heap[:0], typedBytes+static*changed)
+	}
+}
+
 // loadColumns is loadMerge for a leaf whose columns are taken over one by one.
 // It parses the changed rows and leaves the stored values encoded. It reports
 // false when a change has another shape than the leaf.
@@ -50,30 +76,15 @@ func (b *UnifiedPrimaryLeafBuilder) loadColumns(base *CompactPrimaryStripeView, 
 	p := b.planner
 	m := &b.merge
 	holes := len(m.columns)
-	m.first = append(m.first[:0], 0)
-	m.mapped = append(m.mapped[:0], -1)
-	// Stored rows keep their own span slots for column decoding. ExtractRow
-	// appends a second, disjoint range for just the changed rows.
-	stored := base.rows * holes
-	extra := min(changed*holes, max(0, unifiedBuilderPoolMaxSpans-stored))
-	p.Spans = slices.Grow(p.Spans[:0], stored+extra)[:stored]
 	entry, _ := base.shapeEntry(0)
-	if typedBytes != 0 {
-		// Reserve the input tuple widths plus the JSON template once. This
-		// is only a bounded estimate: the renderer can grow the heap further.
-		static := min(len(entry.template.static), (unifiedBuilderPoolMaxBytes-typedBytes)/changed)
-		p.Heap = slices.Grow(p.Heap[:0], typedBytes+static*changed)
-	}
+	b.reserveChangedRows(entry, changed, typedBytes, 0)
 	shape := unifiedPrimaryLeafShape{
 		Holes: holes, StaticBytes: len(entry.template.static),
 		EntryBytes: len(entry.template.raw), Template: entry.template.raw,
 	}
 	for at, source := range m.source {
 		if source >= 0 {
-			start := source * int32(holes)
-			p.Rows = append(p.Rows, unifiedPrimaryLeafRow{
-				HeapOff: unifiedRowInWholeHeap, SpanStart: start, SpanEnd: start + int32(holes),
-			})
+			p.Rows = append(p.Rows, unifiedPrimaryLeafRow{HeapOff: unifiedRowInWholeHeap})
 			continue
 		}
 		p.Shapes = p.Shapes[:0]
@@ -96,24 +107,28 @@ func (b *UnifiedPrimaryLeafBuilder) loadColumns(base *CompactPrimaryStripeView, 
 // codecs that work on spellings.
 func (b *UnifiedPrimaryLeafBuilder) spellColumn(base *CompactPrimaryStripeView, hole int) error {
 	m := &b.merge
-	if m.columns[hole].kind == compactStreamRankAffine {
-		m.shapeOf = slices.Grow(m.shapeOf[:0], base.rows)[:base.rows]
-		clear(m.shapeOf)
-	}
-	return b.decodeMergeColumn(base, nil, &m.columns[hole], 0, hole, base.rows, len(m.columns), b.planner.Spans[hole:])
+	return b.decodeMergeColumn(base, nil, &m.columns[hole], 0, hole, base.rows)
 }
 
-// keepKeys encodes the keys of a merge with the codec they have.
-func (b *UnifiedPrimaryLeafBuilder) keepKeys(keys [][]byte) (compactStreamEncoding, bool) {
-	if b.merge.from == nil {
-		return compactStreamEncoding{}, false
+// encodeKeys borrows the stored encoding for replacement-only merges. The
+// other paths materialize the key descriptors only when a codec needs them.
+func (b *UnifiedPrimaryLeafBuilder) encodeKeys(rowCount int) compactStreamEncoding {
+	from := b.merge.from
+	if from != nil && b.merge.replaces {
+		return from.key.encoding()
 	}
-	stored := &b.merge.from.key
-	if b.merge.replaces {
-		return stored.encoding(), true
+	c := &b.compact
+	c.streamValues = slices.Grow(c.streamValues[:0], rowCount)[:rowCount]
+	for row := range rowCount {
+		c.streamValues[row] = b.keyAt(row)
 	}
-	stream, ok := b.compact.stream.encodeAs(stored.kind, keys, nil, 0)
-	return stream, ok && stored.keptCodecSuits(stream)
+	if from != nil {
+		stream, ok := c.stream.encodeAs(from.key.kind, c.streamValues, nil, 0)
+		if ok && from.key.keptCodecSuits(stream) {
+			return stream
+		}
+	}
+	return c.stream.encodeKeys(c.streamValues)
 }
 
 // keptCodecSuits reports whether a column takes about as much space per row in
@@ -168,7 +183,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepColumn(
 		if stream, ok = b.keepDictionary(stored, hole); ok {
 			break
 		}
-		if ok = b.spellDictionary(stored, hole); !ok {
+		if ok = b.spellDictionary(stored); !ok {
 			return stream, false, nil
 		}
 		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.planner.Rows))
@@ -192,11 +207,17 @@ func (b *UnifiedPrimaryLeafBuilder) columnValues(hole int, ranks []uint16) [][]b
 	scratch := &b.compact
 	scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(ranks))[:len(ranks)]
 	for ordinal, row := range ranks {
-		scratch.streamValues[ordinal] = b.columnValue(int(row), hole)
+		if source := b.merge.source[row]; source >= 0 {
+			span := b.merge.cpSpans[source]
+			scratch.streamValues[ordinal] = b.planner.Heap[span.Start:span.End:span.End]
+		} else {
+			scratch.streamValues[ordinal] = b.columnValue(int(row), hole)
+		}
 	}
 	return scratch.streamValues
 }
 
+// columnValue is called only for changed rows. Stored rows have no planner spans.
 func (b *UnifiedPrimaryLeafBuilder) columnValue(row, hole int) []byte {
 	span := b.planner.Spans[int(b.planner.Rows[row].SpanStart)+hole]
 	return b.canonicalOf(row)[span.Start:span.End]
@@ -274,7 +295,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepDictionary(stored *compactStreamView, ho
 
 // spellDictionary puts the distinct spellings of a dictionary column on the
 // heap once, and points the stored rows at them.
-func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView, hole int) bool {
+func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView) bool {
 	m := &b.merge
 	cs := stored.toCodec()
 	count := stored.count
@@ -283,14 +304,7 @@ func (b *UnifiedPrimaryLeafBuilder) spellDictionary(stored *compactStreamView, h
 	b.planner.Heap, b.compact.stream.dictRowIDs, ok = compactprimary.SpellDictionary(
 		b.planner.Heap, &cs, 0, 1, m.cpSpans, b.compact.stream.dictRowIDs,
 	)
-	if !ok {
-		return false
-	}
-	holes := len(m.columns)
-	for row := range count {
-		b.planner.Spans[int(row)*holes+hole] = UnifiedTokenSpan(m.cpSpans[row])
-	}
-	return true
+	return ok
 }
 
 // keepFSST copies the compressed strings of the unchanged rows, and compresses

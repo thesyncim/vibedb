@@ -60,7 +60,7 @@ func TestVibeexprUpstreamSMTProofs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upstream vibeexpr verify.sh failed: %v", err)
 	}
-	if !strings.Contains(string(out), "TOTAL: 22 files, 378 unsat checks verified") {
+	if !strings.Contains(string(out), "TOTAL: 23 files, 386 unsat checks verified") {
 		t.Fatalf("unexpected upstream vibeexpr proof summary:\n%s", string(out))
 	}
 }
@@ -69,7 +69,7 @@ func TestVibeexprCrossArchMachineCodeTV(t *testing.T) {
 	requireZ3(t)
 	modDir := vibeexprModuleDir(t)
 	cmd := exec.Command("go", "test", "-vet=off", "-v", "-count=1", "-run",
-		"^(TestTranslationValidationARM64|TestTranslationValidationAMD64|TestVerifierConvergenceAndBounds|TestTVSIMDARM64NEON|TestTVSIMDAMD64AVX2|TestTVSIMDInt128|TestTVSIMDStrView16Inline|TestTVWaveCHashMix64AndRadixPartition|TestTVWaveCByteSliceMSB|TestTVWaveCRLEAggOverflow|TestTVSOTA_WireStrView16AndUUID16)$",
+		"^(TestTranslationValidationARM64|TestTranslationValidationAMD64|TestVerifierConvergenceAndBounds|TestTVSIMDARM64NEON|TestTVSIMDAMD64AVX2|TestTVSIMDInt128|TestTVSIMDStrView16Inline|TestTVWaveCHashMix64AndRadixPartition|TestTVWaveCByteSliceMSB|TestTVWaveCRLEAggOverflow|TestTVSOTA_WireStrView16AndUUID16|TestTVSOTA_WireTextAndTimestamp)$",
 		".")
 	cmd.Dir = modDir
 	cmd.Env = append(os.Environ(), "REQUIRE_Z3=1")
@@ -205,12 +205,15 @@ var smtCoverageManifest = map[string]string{
 	"exprjit.AggArgMaxI64": "vibeexpr_bridge/agg_sink_group_topk.smt2",
 	"exprjit.AggArgMinI64": "vibeexpr_bridge/agg_sink_group_topk.smt2",
 
-	// PGv3 binary wire column encodings (ALL 8)
+	// PGv3 wire column encodings (ALL 11)
 	"exprjit.WireColInt64":        "vibeexpr_bridge/wire_binary_bridge.smt2",
 	"exprjit.WireColInt4":         "vibeexpr_bridge/wire_binary_bridge.smt2",
 	"exprjit.WireColInt2":         "vibeexpr_bridge/wire_binary_bridge.smt2",
 	"exprjit.WireColFloat64":      "vibeexpr_bridge/wire_binary_bridge.smt2",
 	"exprjit.WireColBool":         "vibeexpr_bridge/wire_binary_bridge.smt2",
+	"exprjit.WireColBoolText":     "vibeexpr_bridge/wire_binary_bridge.smt2",
+	"exprjit.WireColInt64Text":    "vibeexpr_bridge/wire_binary_bridge.smt2",
+	"exprjit.WireColTimestamp64":  "vibeexpr_bridge/wire_binary_bridge.smt2",
 	"exprjit.WireColUUID16":       "vibeexpr_bridge/wire_binary_bridge.smt2",
 	"exprjit.WireColUUID16Biased": "vibeexpr_bridge/wire_binary_bridge.smt2",
 	"exprjit.WireColStrView16":    "vibeexpr_bridge/wire_binary_bridge.smt2",

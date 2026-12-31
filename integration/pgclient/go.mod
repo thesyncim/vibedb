@@ -16,18 +16,18 @@ require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jinzhu/inflection v1.0.0 // indirect
-	github.com/pierrec/lz4/v4 v4.1.28 // indirect
+	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/puzpuzpuz/xsync/v3 v3.5.1 // indirect
-	github.com/thesyncim/vibecodec v0.15.3 // indirect
-	github.com/thesyncim/vibedb-corpus v0.3.2 // indirect
-	github.com/thesyncim/vibedb-ext v0.12.14 // indirect
-	github.com/thesyncim/vibeexpr v0.10.0 // indirect
-	github.com/thesyncim/vibegraph v0.4.1 // indirect
+	github.com/thesyncim/vibecodec v0.15.5 // indirect
+	github.com/thesyncim/vibedb-corpus v0.3.3 // indirect
+	github.com/thesyncim/vibedb-ext v0.12.15 // indirect
+	github.com/thesyncim/vibeexpr v0.11.0 // indirect
+	github.com/thesyncim/vibegraph v0.4.2 // indirect
 	github.com/thesyncim/vibejson v0.12.1 // indirect
 	github.com/thesyncim/vibekit v0.11.0 // indirect
 	github.com/thesyncim/vibemem v0.6.1 // indirect
 	github.com/thesyncim/vibetin v0.4.1 // indirect
-	github.com/thesyncim/vibevec v0.3.1 // indirect
+	github.com/thesyncim/vibevec v0.3.2 // indirect
 	github.com/tmthrgd/go-hex v0.0.0-20190904060850-447a3041c3bc // indirect
 	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect

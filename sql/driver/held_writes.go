@@ -75,16 +75,48 @@ func (l *databaseLock) wake() {
 	l.freeing.Unlock()
 }
 
+// Only blocked statements borrow a waiter. A queued write turn and a
+// lock acquisition can never own the same waiter at the same time.
+func (l *databaseLock) takeWaiter() *lockWaiter {
+	if w := l.idle.Get(); w != nil {
+		return w
+	}
+	return &lockWaiter{wake: make(chan struct{}, 1)}
+}
+
+// Ordinary contexts wake through Done. Only the extra cooperative flag
+// needs a timer, even if the underlying context also has a Done channel.
+func (w *lockWaiter) poll(ctx context.Context) <-chan time.Time {
+	if !contextNeedsPoll(ctx) {
+		return nil
+	}
+	if w.timer == nil {
+		w.timer = time.NewTimer(contextLockPoll)
+	} else {
+		w.timer.Reset(contextLockPoll)
+	}
+	return w.timer.C
+
+}
+
+// The last sender must have relinquished w before its owner releases it.
+func (l *databaseLock) releaseWaiter(w *lockWaiter) {
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	select {
+	case <-w.wake:
+	default:
+	}
+	l.idle.Put(w)
+}
+
 // await calls try until it succeeds, after every release of the lock, or until
 // ctx is cancelled. It does not queue for the lock: a queued writer would keep
 // new readers out for as long as the slowest reader runs.
 func (l *databaseLock) await(ctx context.Context, try func() bool) error {
-	w := l.idle.Get()
-	if w == nil {
-		w = &lockWaiter{wake: make(chan struct{}, 1), timer: time.NewTimer(contextLockPoll)}
-	} else {
-		w.timer.Reset(contextLockPoll)
-	}
+	w := l.takeWaiter()
+	poll := w.poll(ctx)
 	l.freeing.Lock()
 	w.next = l.waiters
 	if w.next != nil {
@@ -104,7 +136,7 @@ func (l *databaseLock) await(ctx context.Context, try func() bool) error {
 		select {
 		case <-w.wake:
 		case <-ctx.Done():
-		case <-w.timer.C: // a CancelFlag has no channel
+		case <-poll:
 			w.timer.Reset(contextLockPoll)
 		}
 	}
@@ -125,12 +157,7 @@ func (l *databaseLock) leave(w *lockWaiter) {
 	l.waiting.Add(-1)
 	l.freeing.Unlock()
 	w.prev, w.next = nil, nil
-	w.timer.Stop()
-	select {
-	case <-w.wake:
-	default:
-	}
-	l.idle.Put(w)
+	l.releaseWaiter(w)
 }
 
 // settle makes held rows durable in every table but one. A sync that fails

@@ -111,7 +111,7 @@ func (r *statementScalar) compileBinaryExpr(s *Statement, expr *sqlast.ScalarExp
 	}
 	if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() && !expr.Op.Bitwise() &&
 		expr.Op != sqlast.ScalarSubscript && expr.Op != sqlast.ScalarTSMatch &&
-		expr.Op != sqlast.ScalarOverlaps {
+		expr.Op != sqlast.ScalarOverlaps && expr.Op != sqlast.ScalarContains {
 		return 0, fmt.Errorf("query: invalid scalar binary operation %d", expr.Op)
 	}
 	left, err := r.compileExpr(s, expr.Left)
@@ -122,7 +122,7 @@ func (r *statementScalar) compileBinaryExpr(s *Statement, expr *sqlast.ScalarExp
 	if err != nil {
 		return 0, err
 	}
-	if expr.Op.VectorDistance() || expr.Op == sqlast.ScalarTSMatch || expr.Op == sqlast.ScalarOverlaps {
+	if expr.Op.VectorDistance() || expr.Op == sqlast.ScalarTSMatch || expr.Op == sqlast.ScalarOverlaps || expr.Op == sqlast.ScalarContains {
 		r.hasExtOrCustom = true
 	} else if expr.Op == sqlast.ScalarModulo {
 		if r.nodeDomain(left) != caseDomainNumeric && r.nodeDomain(right) != caseDomainNumeric {

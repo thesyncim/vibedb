@@ -1,8 +1,10 @@
 package driver
 
 import (
+	"bytes"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -73,4 +75,45 @@ func TestDriverWriteScratchSurvivesGC(t *testing.T) {
 		t.Fatal("index tape lost or oversized")
 	}
 	releasePooledJSONIndex(tape)
+}
+
+// The plan and encoder's index tape are owner setup. Exercise the first
+// single-row write with no retained tuple, value or seed buffers.
+func TestFilePointUpdateColdTypedWrite(t *testing.T) {
+	c := insertRowsConstraints(t, "CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT, val BIGINT, body TEXT)")
+	schema, err := durable.CompileTypedTupleSchema([]durable.TypedColumnSpec{
+		{Name: "id", Kind: durable.TypedColInt64, NotNull: true},
+		{Name: "grp", Kind: durable.TypedColInt64},
+		{Name: "val", Kind: durable.TypedColInt64},
+		{Name: "body", Kind: durable.TypedColText},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.meta.typedColumns()) != 4 {
+		t.Fatal("missing typed columns")
+	}
+	seeds := []seedDocument{
+		{key: "1", document: []byte(`{"id":1,"grp":17,"val":8765,"body":"cold row"}`)},
+		{key: "2", document: []byte(`{"id":2,"grp":18,"val":8766,"body":"other row"}`)},
+	}
+	e := acquireTypedRowEncoder()
+	defer e.release()
+	assertZeroAllocs(t, "cold typed point write", 100, func() {
+		e.vals, e.rows, e.seeds = nil, nil, nil
+		doc := seeds[0].document
+		out, err := coerceTypedColumnsAtInto(nil, doc, c.meta, 1<<16, time.Time{})
+		if err != nil || !bytes.Equal(out, doc) || !e.encodeSeeds(schema, seeds[:1]) ||
+			len(e.seeds) != 0 || !durable.IsTypedTuple(e.rows) {
+			t.Fatalf("single typed row failed: %v", err)
+		}
+	})
+	first := bytes.Clone(e.rows)
+	if !e.encodeSeeds(schema, seeds) || len(e.seeds) != 2 || string(e.seeds[1].key) != "2" ||
+		!bytes.Equal(first, e.rows[e.seeds[0].start:e.seeds[0].end]) {
+		t.Fatal("batch lost its row directory")
+	}
+	if !e.encodeSeeds(schema, seeds[:1]) || len(e.seeds) != 0 || !bytes.Equal(first, e.rows) {
+		t.Fatal("single typed row after batch retained earlier rows")
+	}
 }
