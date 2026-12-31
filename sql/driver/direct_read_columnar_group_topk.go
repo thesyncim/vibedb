@@ -15,33 +15,50 @@ import (
 
 const (
 	durableTopKMaxKeep    = 1024
+	durableTopKMaxTieKeys = 15
 	durableDenseMaxGroups = 4096
 	durableHashInitCap    = 1024
 	durableHashMaxCap     = 1 << 18
 )
 
+type durableTopKKeySpec struct {
+	pos        int
+	typ        columnbatch.ColType
+	desc       bool
+	nullsFirst bool
+}
+
 type durableTopKPlan struct {
-	s         *stmt
-	orderPos  int
-	desc      bool
-	isFloat   bool
-	hasFilter bool
-	prog      exprjit.Program
-	cols      []int
-	floatCols []int
-	params    []durableParamBind
-	decs      []durableDecimalBind
-	strCols   []int
-	strTgts   []durableStrTargetBind
-	bounds    []durableBoundNode
-	maxPrec   bool
-	usesFloat bool
-	tkExec    *exprjit.DynamicTopKExecutor
-	tkCap     int
-	idxBuf    []int32
-	outI64    []int64
-	outF64    []float64
-	rowBuf    []uint32
+	s             *stmt
+	orderPos      int
+	desc          bool
+	nullsFirst    bool
+	isFloat       bool
+	isScalarOrder bool
+	ordHasNullOp  bool
+	hasFilter     bool
+	prog          exprjit.Program
+	cols          []int
+	floatCols     []int
+	params        []durableParamBind
+	decs          []durableDecimalBind
+	strCols       []int
+	strTgts       []durableStrTargetBind
+	bounds        []durableBoundNode
+	maxPrec       bool
+	usesFloat     bool
+	tieKeys       []durableTopKKeySpec
+	tieCC         *directColumnarCache
+	tieBreakFn    func(rowA, rowB int32) int
+	tkExec        *exprjit.DynamicTopKExecutor
+	tkCap         int
+	idxBuf        []int32
+	outI64        []int64
+	outF64        []float64
+	winNull       []bool
+	rowBuf        []uint32
+	evalVals      [exprjit.MaxOps]int64
+	evalNulls     [exprjit.MaxOps]bool
 }
 
 type durableGroupOutCol struct {
@@ -187,41 +204,133 @@ var durableGroupScratchPool = memlife.NewPool(
 	},
 )
 
-func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt, headers []string) bool {
-	if len(sel.OrderBy) != 1 || sel.Limit == nil || sel.FetchWithTies() {
+func durableNullsFirst(desc bool, nulls sqlast.WindowNullOrder) bool {
+	switch nulls {
+	case sqlast.WindowNullsFirst:
+		return true
+	case sqlast.WindowNullsLast:
 		return false
+	default:
+		// PostgreSQL default: ASC -> NULLS LAST, DESC -> NULLS FIRST.
+		return desc
 	}
-	ord := &sel.OrderBy[0]
-	if ord.Nulls != 0 || ord.Scalar != nil {
-		return false
-	}
-	ordPath := ord.Path
+}
+
+func resolveDurableTopKTerm(sel *sqlast.SelectStmt, ord *sqlast.OrderTerm) (path *sqlast.PathExpr, scalar *sqlast.ScalarExpr, ok bool) {
 	if ord.Output > 0 {
 		if ord.Output > len(sel.Columns) {
-			return false
+			return nil, nil, false
 		}
 		rc := &sel.Columns[ord.Output-1]
-		if rc.Agg != sqlast.AggNone || rc.Scalar != nil || rc.Window != nil || rc.Path == nil {
+		if rc.Agg != sqlast.AggNone || rc.Window != nil {
+			return nil, nil, false
+		}
+		return rc.Path, rc.Scalar, rc.Path != nil || rc.Scalar != nil
+	}
+	return ord.Path, ord.Scalar, ord.Path != nil || ord.Scalar != nil
+}
+
+func isDurableTopKPrimaryType(typ columnbatch.ColType) bool {
+	return typ == columnbatch.TypeInt64 || typ == columnbatch.TypeFloat64 ||
+		typ == columnbatch.TypeDecimal || typ == columnbatch.TypeBool
+}
+
+func isDurableTopKTieType(typ columnbatch.ColType) bool {
+	return isDurableTopKPrimaryType(typ) || typ == columnbatch.TypeBytes
+}
+
+func topKExprNodeHasNullOp(nodes []exprjit.Node) bool {
+	for i := range nodes {
+		switch nodes[i].Op {
+		case exprjit.OpNullIf, exprjit.OpSelect, exprjit.OpF64Select, exprjit.OpCoalesce, exprjit.OpF64Coalesce:
+			return true
+		}
+	}
+	return false
+}
+
+func topKExprRowSupported(nodes []exprjit.Node, valIdx int) bool {
+	if valIdx < 0 || valIdx >= len(nodes) || len(nodes) > exprjit.MaxOps {
+		return false
+	}
+	for i := range nodes {
+		switch nodes[i].Op {
+		case exprjit.OpColRef, exprjit.OpF64ColRef, exprjit.OpConstI64, exprjit.OpF64Const,
+			exprjit.OpParamI64, exprjit.OpParamF64, exprjit.OpI64ToF64,
+			exprjit.OpAdd, exprjit.OpSub, exprjit.OpMul, exprjit.OpDivConst, exprjit.OpNeg,
+			exprjit.OpF64Add, exprjit.OpF64Sub, exprjit.OpF64Mul, exprjit.OpF64Div, exprjit.OpF64Neg,
+			exprjit.OpMin2, exprjit.OpMax2, exprjit.OpF64Min2, exprjit.OpF64Max2,
+			exprjit.OpCoalesce, exprjit.OpF64Coalesce, exprjit.OpNullIf,
+			exprjit.OpSelect, exprjit.OpF64Select,
+			exprjit.OpEq, exprjit.OpNe, exprjit.OpLt, exprjit.OpLe, exprjit.OpGt, exprjit.OpGe,
+			exprjit.OpF64Eq, exprjit.OpF64Ne, exprjit.OpF64Lt, exprjit.OpF64Le, exprjit.OpF64Gt, exprjit.OpF64Ge,
+			exprjit.OpAnd, exprjit.OpOr, exprjit.OpNot,
+			exprjit.OpIsNull, exprjit.OpIsNotNull, exprjit.OpF64IsNull, exprjit.OpF64IsNotNull,
+			exprjit.OpIsDistinctFrom, exprjit.OpInBitset64, exprjit.OpBetween:
+		default:
 			return false
 		}
-		ordPath = rc.Path
 	}
-	ordName, ok := directColumn(ordPath)
-	if !ok {
-		return false
-	}
-	ordPhys := cSchema.IndexOf(ordName)
-	if ordPhys < 0 || ordPhys >= len(cSchema.Types) {
-		return false
-	}
-	ordTyp := cSchema.Types[ordPhys]
-	if ordTyp != columnbatch.TypeInt64 && ordTyp != columnbatch.TypeFloat64 && ordTyp != columnbatch.TypeDecimal {
-		return false
-	}
+	return true
+}
 
+func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt, headers []string) bool {
+	if len(sel.OrderBy) == 0 || len(sel.OrderBy) > 1+durableTopKMaxTieKeys || sel.Limit == nil || sel.FetchWithTies() {
+		return false
+	}
+	ord0 := &sel.OrderBy[0]
+	ordPath, ordScalar, okTerm := resolveDurableTopKTerm(sel, ord0)
+	if !okTerm {
+		return false
+	}
+	isScalarOrder := ordScalar != nil
+	ordPhys := -1
+	var ordTyp columnbatch.ColType
+	if !isScalarOrder {
+		ordName, ok := directColumn(ordPath)
+		if !ok {
+			return false
+		}
+		ordPhys = cSchema.IndexOf(ordName)
+		if ordPhys < 0 || ordPhys >= len(cSchema.Types) {
+			return false
+		}
+		ordTyp = cSchema.Types[ordPhys]
+		if !isDurableTopKPrimaryType(ordTyp) {
+			return false
+		}
+	}
 	projPhys, scanCols, hasComputed, ok := collectScanProjCols(cSchema, sel, headers)
 	if !ok {
 		return false
+	}
+	var tieKeys []durableTopKKeySpec
+	if len(sel.OrderBy) > 1 {
+		tieKeys = make([]durableTopKKeySpec, 0, len(sel.OrderBy)-1)
+		for i := 1; i < len(sel.OrderBy); i++ {
+			ti := &sel.OrderBy[i]
+			tPath, tScalar, okT := resolveDurableTopKTerm(sel, ti)
+			if !okT || tScalar != nil || tPath == nil {
+				return false
+			}
+			tName, okN := directColumn(tPath)
+			if !okN {
+				return false
+			}
+			tPhys := cSchema.IndexOf(tName)
+			if tPhys < 0 || tPhys >= len(cSchema.Types) || !isDurableTopKTieType(cSchema.Types[tPhys]) {
+				return false
+			}
+			if !slices.Contains(scanCols, tPhys) {
+				scanCols = append(scanCols, tPhys)
+			}
+			tieKeys = append(tieKeys, durableTopKKeySpec{
+				pos:        tPhys,
+				typ:        cSchema.Types[tPhys],
+				desc:       ti.Desc,
+				nullsFirst: durableNullsFirst(ti.Desc, ti.Nulls),
+			})
+		}
 	}
 	wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
 	filtNode := -1
@@ -242,10 +351,11 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 			whereBounds = wb.bounds
 		}
 		// Keep native SinkFilterIndices + topKSelect*Sel for StrView16 filters
-		// (and programs near MaxOps/MaxParams): vibeexpr v0.6.2 evaluates
-		// OpStrView16Cmp on the scalar spill path before score >= $cutoff,
-		// measuring 1.21x-1.66x slower under DynamicTopKExecutor on orders9b.
+		// (and programs near MaxOps/MaxParams) on bare-column primary keys.
 		if len(whereStrPhys) > 0 || len(wb.nodes) > exprjit.MaxOps-3 || wb.nParam >= exprjit.MaxParams {
+			if isScalarOrder {
+				return false
+			}
 			useDynamicFilter = false
 			cp, err := durableWhereJITCache.Compile(&exprjit.Program{
 				Nodes: wb.nodes, NumCols: len(wb.exprPhys),
@@ -265,13 +375,25 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		}
 	}
 	var prog exprjit.Program
+	isFloat := ordTyp == columnbatch.TypeFloat64
 	if sc.whereProg == nil {
-		ordNode, _, _, okO := wb.colNodeWithBound(ordPath)
-		if !okO {
-			return false
+		var ordNode int32
+		if isScalarOrder {
+			ev, okS := wb.lowerScalar(ordScalar, false)
+			if !okS || len(wb.strPhys) > 0 || len(wb.decs) > 0 || !topKExprRowSupported(wb.nodes, int(ev.node)) {
+				return false
+			}
+			ordNode = ev.node
+			isFloat = ev.isFloat
+		} else {
+			var okO bool
+			ordNode, _, _, okO = wb.colNodeWithBound(ordPath)
+			if !okO {
+				return false
+			}
 		}
 		sink := exprjit.SinkTopKI64
-		if ordTyp == columnbatch.TypeFloat64 {
+		if isFloat {
 			sink = exprjit.SinkTopKF64
 		}
 		prog = exprjit.Program{
@@ -302,6 +424,9 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 			sc.whereBounds = remapBounds(whereBounds, scanCols)
 		}
 	}
+	for i := range tieKeys {
+		tieKeys[i].pos = slices.Index(scanCols, tieKeys[i].pos)
+	}
 	projPos := make([]int, len(projPhys))
 	for i, phys := range projPhys {
 		if phys >= 0 {
@@ -320,23 +445,39 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 		}
 		sc.cache.projOverride = sc.projOverride
 	}
-	tp := &durableTopKPlan{
-		s:         s,
-		orderPos:  slices.Index(scanCols, ordPhys),
-		desc:      ord.Desc,
-		isFloat:   ordTyp == columnbatch.TypeFloat64,
-		hasFilter: filtNode >= 0 && useDynamicFilter,
-		prog:      prog,
-		cols:      remapIndices(wb.exprPhys, scanCols),
-		usesFloat: whereUsesFloat,
+	ordPos := -1
+	if ordPhys >= 0 {
+		ordPos = slices.Index(scanCols, ordPhys)
 	}
-	if tp.hasFilter {
-		tp.floatCols = remapIndices(wb.floatPhys[:nWhereFloats], scanCols)
+	tp := &durableTopKPlan{
+		s:             s,
+		orderPos:      ordPos,
+		desc:          ord0.Desc,
+		nullsFirst:    durableNullsFirst(ord0.Desc, ord0.Nulls),
+		isFloat:       isFloat,
+		isScalarOrder: isScalarOrder,
+		ordHasNullOp:  isScalarOrder && topKExprNodeHasNullOp(wb.nodes),
+		hasFilter:     filtNode >= 0 && useDynamicFilter,
+		prog:          prog,
+		cols:          remapIndices(wb.exprPhys, scanCols),
+		usesFloat:     whereUsesFloat || (isScalarOrder && wb.usesFloat),
+		tieKeys:       tieKeys,
+	}
+	if len(tieKeys) > 0 {
+		tp.tieBreakFn = tp.compareTie
+	}
+	if tp.hasFilter || tp.isScalarOrder {
+		if tp.isScalarOrder {
+			tp.floatCols = remapIndices(wb.floatPhys, scanCols)
+			tp.bounds = remapBounds(wb.bounds, scanCols)
+		} else {
+			tp.floatCols = remapIndices(wb.floatPhys[:nWhereFloats], scanCols)
+			tp.bounds = remapBounds(whereBounds, scanCols)
+		}
 		tp.params = wb.params
 		tp.decs = remapDecBinds(wb.decs, scanCols)
 		tp.strCols = remapIndices(wb.strPhys, scanCols)
 		tp.strTgts = wb.strTgts
-		tp.bounds = remapBounds(whereBounds, scanCols)
 		tp.maxPrec = wb.maxI64Prec
 	}
 	sc.topK = tp
@@ -389,15 +530,364 @@ func (tp *durableTopKPlan) ensureExec(k int) (*exprjit.DynamicTopKExecutor, erro
 		return tp.tkExec, nil
 	}
 	tk, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
-		K:       k,
-		MinMode: !tp.desc,
-		Cache:   durableWhereJITCache,
+		K:          k,
+		MinMode:    !tp.desc,
+		NullsFirst: tp.nullsFirst,
+		TieBreak:   tp.tieBreakFn,
+		Cache:      durableWhereJITCache,
 	})
 	if err != nil {
 		return nil, err
 	}
 	tp.tkExec, tp.tkCap = tk, k
 	return tk, nil
+}
+
+func cmpTopKF64PG(a, b float64) int {
+	aNaN, bNaN := math.IsNaN(a), math.IsNaN(b)
+	if aNaN || bNaN {
+		if aNaN && bNaN {
+			return 0
+		}
+		if aNaN {
+			return 1
+		}
+		return -1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func (tp *durableTopKPlan) compareTie(rowA, rowB int32) int {
+	cc := tp.tieCC
+	ra, rb := int(rowA), int(rowB)
+	for i := range tp.tieKeys {
+		tk := &tp.tieKeys[i]
+		col := &cc.cols[tk.pos]
+		var aNull, bNull bool
+		if col.hasNulls {
+			aNull = (col.nulls[ra>>6] & (uint64(1) << uint(ra&63))) != 0
+			bNull = (col.nulls[rb>>6] & (uint64(1) << uint(rb&63))) != 0
+		}
+		if aNull || bNull {
+			if aNull && bNull {
+				continue
+			}
+			if aNull == tk.nullsFirst {
+				return -1
+			}
+			return 1
+		}
+		var c int
+		switch tk.typ {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			va, vb := col.ints[ra], col.ints[rb]
+			if va < vb {
+				c = -1
+			} else if va > vb {
+				c = 1
+			}
+		case columnbatch.TypeFloat64:
+			c = cmpTopKF64PG(col.floats[ra], col.floats[rb])
+		case columnbatch.TypeBool:
+			ba := (col.bools[ra>>6] >> uint(ra&63)) & 1
+			bb := (col.bools[rb>>6] >> uint(rb&63)) & 1
+			if ba < bb {
+				c = -1
+			} else if ba > bb {
+				c = 1
+			}
+		case columnbatch.TypeBytes:
+			c = compareStrView16(col.strViews[ra], col.strViews[rb], col.strArena.Bytes())
+		}
+		if c != 0 {
+			if tk.desc {
+				return -c
+			}
+			return c
+		}
+	}
+	return 0
+}
+
+func topKWinnerBetterI64(ai int32, as int64, aNull bool, bi int32, bs int64, bNull bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) bool {
+	if aNull || bNull {
+		if aNull != bNull {
+			return aNull == nullsFirst
+		}
+	} else if as != bs {
+		if desc {
+			return as > bs
+		}
+		return as < bs
+	}
+	if tieBreak != nil {
+		if c := tieBreak(ai, bi); c != 0 {
+			return c < 0
+		}
+	}
+	return ai < bi
+}
+
+func topKWinnerBetterF64(ai int32, as float64, aNull bool, bi int32, bs float64, bNull bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) bool {
+	if aNull || bNull {
+		if aNull != bNull {
+			return aNull == nullsFirst
+		}
+	} else if as != bs {
+		if desc {
+			return as > bs
+		}
+		return as < bs
+	}
+	if tieBreak != nil {
+		if c := tieBreak(ai, bi); c != 0 {
+			return c < 0
+		}
+	}
+	return ai < bi
+}
+
+func sortTopKI64Full(idxs []int32, scores []int64, nulls []bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) {
+	for i := 1; i < len(idxs); i++ {
+		iv, sv, nv, j := idxs[i], scores[i], nulls[i], i-1
+		for j >= 0 && topKWinnerBetterI64(iv, sv, nv, idxs[j], scores[j], nulls[j], desc, nullsFirst, tieBreak) {
+			idxs[j+1], scores[j+1], nulls[j+1] = idxs[j], scores[j], nulls[j]
+			j--
+		}
+		idxs[j+1], scores[j+1], nulls[j+1] = iv, sv, nv
+	}
+}
+
+func sortTopKF64Full(idxs []int32, scores []float64, nulls []bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) {
+	for i := 1; i < len(idxs); i++ {
+		iv, sv, nv, j := idxs[i], scores[i], nulls[i], i-1
+		for j >= 0 && topKWinnerBetterF64(iv, sv, nv, idxs[j], scores[j], nulls[j], desc, nullsFirst, tieBreak) {
+			idxs[j+1], scores[j+1], nulls[j+1] = idxs[j], scores[j], nulls[j]
+			j--
+		}
+		idxs[j+1], scores[j+1], nulls[j+1] = iv, sv, nv
+	}
+}
+
+func evalTopKExprRow(nodes []exprjit.Node, valIdx, r int, in *exprjit.EvalInput, vals *[exprjit.MaxOps]int64, nulls *[exprjit.MaxOps]bool) (int64, bool) {
+	w, bit := r>>6, uint64(1)<<uint(r&63)
+	for i := range nodes {
+		n := &nodes[i]
+		switch n.Op {
+		case exprjit.OpColRef:
+			cNull := in.ColNulls[n.Col]
+			if len(cNull) > w && (cNull[w]&bit) != 0 {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = in.Cols[n.Col][r], false
+			}
+		case exprjit.OpF64ColRef:
+			cNull := in.ColNulls[n.Col]
+			if len(cNull) > w && (cNull[w]&bit) != 0 {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = int64(math.Float64bits(in.F64Cols[n.Col][r])), false
+			}
+		case exprjit.OpConstI64, exprjit.OpF64Const:
+			vals[i], nulls[i] = n.Imm, false
+		case exprjit.OpParamI64:
+			vals[i], nulls[i] = in.ParamsI64[n.Imm], false
+		case exprjit.OpParamF64:
+			vals[i], nulls[i] = int64(math.Float64bits(in.ParamsF64[n.Imm])), false
+		case exprjit.OpI64ToF64:
+			if nulls[n.A] {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = int64(math.Float64bits(float64(vals[n.A]))), false
+			}
+		case exprjit.OpNeg:
+			vals[i], nulls[i] = -vals[n.A], nulls[n.A]
+		case exprjit.OpF64Neg:
+			if nulls[n.A] {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = int64(math.Float64bits(-math.Float64frombits(uint64(vals[n.A])))), false
+			}
+		case exprjit.OpNot:
+			if nulls[n.A] {
+				vals[i], nulls[i] = 0, true
+			} else if vals[n.A] == 0 {
+				vals[i], nulls[i] = 1, false
+			} else {
+				vals[i], nulls[i] = 0, false
+			}
+		case exprjit.OpIsNull:
+			nulls[i] = false
+			if nulls[n.A] {
+				vals[i] = 1
+			} else {
+				vals[i] = 0
+			}
+		case exprjit.OpIsNotNull:
+			nulls[i] = false
+			if !nulls[n.A] {
+				vals[i] = 1
+			} else {
+				vals[i] = 0
+			}
+		case exprjit.OpF64IsNull:
+			nulls[i] = false
+			if nulls[n.A] {
+				vals[i] = 1
+			} else {
+				vals[i] = 0
+			}
+		case exprjit.OpF64IsNotNull:
+			nulls[i] = false
+			if !nulls[n.A] {
+				vals[i] = 1
+			} else {
+				vals[i] = 0
+			}
+		case exprjit.OpCoalesce, exprjit.OpF64Coalesce:
+			if !nulls[n.A] {
+				vals[i], nulls[i] = vals[n.A], false
+			} else {
+				vals[i], nulls[i] = vals[n.B], nulls[n.B]
+			}
+		case exprjit.OpNullIf:
+			if nulls[n.A] || (!nulls[n.B] && vals[n.A] == vals[n.B]) {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = vals[n.A], false
+			}
+		case exprjit.OpSelect, exprjit.OpF64Select:
+			if !nulls[n.A] && vals[n.A] != 0 {
+				vals[i], nulls[i] = vals[n.B], nulls[n.B]
+			} else {
+				vals[i], nulls[i] = vals[n.C], nulls[n.C]
+			}
+		case exprjit.OpIsDistinctFrom:
+			nulls[i] = false
+			if nulls[n.A] != nulls[n.B] || (!nulls[n.A] && vals[n.A] != vals[n.B]) {
+				vals[i] = 1
+			} else {
+				vals[i] = 0
+			}
+		case exprjit.OpDivConst:
+			if nulls[n.A] || n.Imm == 0 {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = vals[n.A]/n.Imm, false
+			}
+		case exprjit.OpInBitset64:
+			if nulls[n.A] {
+				vals[i], nulls[i] = 0, true
+			} else {
+				off := uint64(vals[n.A]) - uint64(n.Imm)
+				if off < 64 && (n.Mask&(uint64(1)<<off)) != 0 {
+					vals[i], nulls[i] = 1, false
+				} else {
+					vals[i], nulls[i] = 0, false
+				}
+			}
+		case exprjit.OpBetween:
+			if nulls[n.A] || nulls[n.B] || nulls[n.C] {
+				vals[i], nulls[i] = 0, true
+			} else if vals[n.A] >= vals[n.B] && vals[n.A] <= vals[n.C] {
+				vals[i], nulls[i] = 1, false
+			} else {
+				vals[i], nulls[i] = 0, false
+			}
+		case exprjit.OpAnd:
+			if (!nulls[n.A] && vals[n.A] == 0) || (!nulls[n.B] && vals[n.B] == 0) {
+				vals[i], nulls[i] = 0, false
+			} else if nulls[n.A] || nulls[n.B] {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = 1, false
+			}
+		case exprjit.OpOr:
+			if (!nulls[n.A] && vals[n.A] != 0) || (!nulls[n.B] && vals[n.B] != 0) {
+				vals[i], nulls[i] = 1, false
+			} else if nulls[n.A] || nulls[n.B] {
+				vals[i], nulls[i] = 0, true
+			} else {
+				vals[i], nulls[i] = 0, false
+			}
+		default:
+			evalTopKBinOp(n.Op, vals[n.A], nulls[n.A], vals[n.B], nulls[n.B], &vals[i], &nulls[i])
+		}
+	}
+	return vals[valIdx], nulls[valIdx]
+}
+
+func evalTopKBinOp(op exprjit.Op, a int64, aNull bool, b int64, bNull bool, outV *int64, outN *bool) {
+	if aNull || bNull {
+		*outV, *outN = 0, true
+		return
+	}
+	*outN = false
+	switch op {
+	case exprjit.OpAdd:
+		*outV = a + b
+	case exprjit.OpSub:
+		*outV = a - b
+	case exprjit.OpMul:
+		*outV = a * b
+	case exprjit.OpMin2:
+		*outV = min(a, b)
+	case exprjit.OpMax2:
+		*outV = max(a, b)
+	case exprjit.OpEq:
+		*outV = b2i(a == b)
+	case exprjit.OpNe:
+		*outV = b2i(a != b)
+	case exprjit.OpLt:
+		*outV = b2i(a < b)
+	case exprjit.OpLe:
+		*outV = b2i(a <= b)
+	case exprjit.OpGt:
+		*outV = b2i(a > b)
+	case exprjit.OpGe:
+		*outV = b2i(a >= b)
+	default:
+		fa, fb := math.Float64frombits(uint64(a)), math.Float64frombits(uint64(b))
+		switch op {
+		case exprjit.OpF64Add:
+			*outV = int64(math.Float64bits(fa + fb))
+		case exprjit.OpF64Sub:
+			*outV = int64(math.Float64bits(fa - fb))
+		case exprjit.OpF64Mul:
+			*outV = int64(math.Float64bits(fa * fb))
+		case exprjit.OpF64Div:
+			*outV = int64(math.Float64bits(fa / fb))
+		case exprjit.OpF64Min2:
+			*outV = int64(math.Float64bits(min(fa, fb)))
+		case exprjit.OpF64Max2:
+			*outV = int64(math.Float64bits(max(fa, fb)))
+		case exprjit.OpF64Eq:
+			*outV = b2i(fa == fb)
+		case exprjit.OpF64Ne:
+			*outV = b2i(fa != fb)
+		case exprjit.OpF64Lt:
+			*outV = b2i(fa < fb)
+		case exprjit.OpF64Le:
+			*outV = b2i(fa <= fb)
+		case exprjit.OpF64Gt:
+			*outV = b2i(fa > fb)
+		case exprjit.OpF64Ge:
+			*outV = b2i(fa >= fb)
+		}
+	}
+}
+
+func b2i(v bool) int64 {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func sortTopKI64InPlace(idxs []int32, scores []int64, desc bool) {
@@ -617,6 +1107,201 @@ func topKSelectF64Sel(sel []uint32, scores []float64, k int, desc bool, heapIdx 
 	return finishTopKF64(heapIdx[:n], heapScore[:n], 0, desc, outRows)
 }
 
+func topKSelectI64SelFull(
+	sel []uint32, scores []int64, colNulls []uint64, hasNulls bool, k int,
+	desc, nullsFirst bool, tieBreak func(int32, int32) int,
+	heapIdx []int32, heapScore []int64, heapNull []bool, outRows []uint32,
+) []uint32 {
+	if k <= 0 || len(sel) == 0 {
+		return outRows[:0]
+	}
+	n := 0
+	for _, r := range sel {
+		idx := int32(r)
+		isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+		var s int64
+		if !isN {
+			s = scores[r]
+		}
+		if n < k {
+			heapIdx[n], heapScore[n], heapNull[n] = idx, s, isN
+			i := n
+			n++
+			for i > 0 {
+				p := (i - 1) >> 1
+				if topKWinnerBetterI64(idx, s, isN, heapIdx[p], heapScore[p], heapNull[p], desc, nullsFirst, tieBreak) {
+					break
+				}
+				heapIdx[i], heapScore[i], heapNull[i] = heapIdx[p], heapScore[p], heapNull[p]
+				heapIdx[p], heapScore[p], heapNull[p] = idx, s, isN
+				i = p
+			}
+			continue
+		}
+		if !topKWinnerBetterI64(idx, s, isN, heapIdx[0], heapScore[0], heapNull[0], desc, nullsFirst, tieBreak) {
+			continue
+		}
+		heapIdx[0], heapScore[0], heapNull[0] = idx, s, isN
+		i := 0
+		for {
+			l := (i << 1) + 1
+			if l >= k {
+				break
+			}
+			w := l
+			if rc := l + 1; rc < k && !topKWinnerBetterI64(heapIdx[rc], heapScore[rc], heapNull[rc], heapIdx[l], heapScore[l], heapNull[l], desc, nullsFirst, tieBreak) {
+				w = rc
+			}
+			if topKWinnerBetterI64(heapIdx[w], heapScore[w], heapNull[w], idx, s, isN, desc, nullsFirst, tieBreak) {
+				break
+			}
+			heapIdx[i], heapScore[i], heapNull[i] = heapIdx[w], heapScore[w], heapNull[w]
+			heapIdx[w], heapScore[w], heapNull[w] = idx, s, isN
+			i = w
+		}
+	}
+	sortTopKI64Full(heapIdx[:n], heapScore[:n], heapNull[:n], desc, nullsFirst, tieBreak)
+	return copyTopKIndices(heapIdx[:n], 0, outRows)
+}
+
+func topKSelectF64SelFull(
+	sel []uint32, scores []float64, colNulls []uint64, hasNulls bool, k int,
+	desc, nullsFirst bool, tieBreak func(int32, int32) int,
+	heapIdx []int32, heapScore []float64, heapNull []bool, outRows []uint32,
+) []uint32 {
+	if k <= 0 || len(sel) == 0 {
+		return outRows[:0]
+	}
+	n := 0
+	for _, r := range sel {
+		idx := int32(r)
+		isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+		var s float64
+		if !isN {
+			s = scores[r]
+			if math.IsNaN(s) {
+				continue
+			}
+		}
+		if n < k {
+			heapIdx[n], heapScore[n], heapNull[n] = idx, s, isN
+			i := n
+			n++
+			for i > 0 {
+				p := (i - 1) >> 1
+				if topKWinnerBetterF64(idx, s, isN, heapIdx[p], heapScore[p], heapNull[p], desc, nullsFirst, tieBreak) {
+					break
+				}
+				heapIdx[i], heapScore[i], heapNull[i] = heapIdx[p], heapScore[p], heapNull[p]
+				heapIdx[p], heapScore[p], heapNull[p] = idx, s, isN
+				i = p
+			}
+			continue
+		}
+		if !topKWinnerBetterF64(idx, s, isN, heapIdx[0], heapScore[0], heapNull[0], desc, nullsFirst, tieBreak) {
+			continue
+		}
+		heapIdx[0], heapScore[0], heapNull[0] = idx, s, isN
+		i := 0
+		for {
+			l := (i << 1) + 1
+			if l >= k {
+				break
+			}
+			w := l
+			if rc := l + 1; rc < k && !topKWinnerBetterF64(heapIdx[rc], heapScore[rc], heapNull[rc], heapIdx[l], heapScore[l], heapNull[l], desc, nullsFirst, tieBreak) {
+				w = rc
+			}
+			if topKWinnerBetterF64(heapIdx[w], heapScore[w], heapNull[w], idx, s, isN, desc, nullsFirst, tieBreak) {
+				break
+			}
+			heapIdx[i], heapScore[i], heapNull[i] = heapIdx[w], heapScore[w], heapNull[w]
+			heapIdx[w], heapScore[w], heapNull[w] = idx, s, isN
+			i = w
+		}
+	}
+	sortTopKF64Full(heapIdx[:n], heapScore[:n], heapNull[:n], desc, nullsFirst, tieBreak)
+	return copyTopKIndices(heapIdx[:n], 0, outRows)
+}
+
+func (tp *durableTopKPlan) finishWinners(
+	idxs []int32, cnt int, off int, cc *directColumnarCache, in *exprjit.EvalInput, anyInputNull bool,
+) []uint32 {
+	if cnt == 0 {
+		return tp.rowBuf[:0]
+	}
+	if !tp.isScalarOrder {
+		ordCol := &cc.cols[tp.orderPos]
+		if !ordCol.hasNulls && len(tp.tieKeys) == 0 {
+			if tp.isFloat {
+				return finishTopKF64(idxs[:cnt], tp.outF64[:cnt], off, tp.desc, tp.rowBuf)
+			}
+			return finishTopKI64(idxs[:cnt], tp.outI64[:cnt], off, tp.desc, tp.rowBuf)
+		}
+		tp.winNull = growSlice(tp.winNull, cnt)
+		winNull := tp.winNull[:cnt]
+		if tp.isFloat {
+			scores := tp.outF64[:cnt]
+			for i, idx := range idxs[:cnt] {
+				r := int(idx)
+				isN := ordCol.hasNulls && (ordCol.nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+				winNull[i] = isN
+				if !isN {
+					scores[i] = ordCol.floats[r]
+				}
+			}
+			sortTopKF64Full(idxs[:cnt], scores, winNull, tp.desc, tp.nullsFirst, tp.tieBreakFn)
+			return copyTopKIndices(idxs[:cnt], off, tp.rowBuf)
+		}
+		scores := tp.outI64[:cnt]
+		vals := ordCol.ints
+		isBool := ordCol.typ == columnbatch.TypeBool
+		if isBool {
+			vals = ordCol.boolInts
+		}
+		for i, idx := range idxs[:cnt] {
+			r := int(idx)
+			isN := ordCol.hasNulls && (ordCol.nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+			winNull[i] = isN
+			if !isN {
+				scores[i] = vals[r]
+			}
+		}
+		sortTopKI64Full(idxs[:cnt], scores, winNull, tp.desc, tp.nullsFirst, tp.tieBreakFn)
+		return copyTopKIndices(idxs[:cnt], off, tp.rowBuf)
+	}
+	if !anyInputNull && !tp.ordHasNullOp && len(tp.tieKeys) == 0 {
+		if tp.isFloat {
+			return finishTopKF64(idxs[:cnt], tp.outF64[:cnt], off, tp.desc, tp.rowBuf)
+		}
+		return finishTopKI64(idxs[:cnt], tp.outI64[:cnt], off, tp.desc, tp.rowBuf)
+	}
+	tp.winNull = growSlice(tp.winNull, cnt)
+	winNull := tp.winNull[:cnt]
+	if tp.isFloat {
+		scores := tp.outF64[:cnt]
+		for i, idx := range idxs[:cnt] {
+			raw, isN := evalTopKExprRow(tp.prog.Nodes, tp.prog.ValueNode, int(idx), in, &tp.evalVals, &tp.evalNulls)
+			winNull[i] = isN
+			if !isN {
+				scores[i] = math.Float64frombits(uint64(raw))
+			}
+		}
+		sortTopKF64Full(idxs[:cnt], scores, winNull, tp.desc, tp.nullsFirst, tp.tieBreakFn)
+		return copyTopKIndices(idxs[:cnt], off, tp.rowBuf)
+	}
+	scores := tp.outI64[:cnt]
+	for i, idx := range idxs[:cnt] {
+		raw, isN := evalTopKExprRow(tp.prog.Nodes, tp.prog.ValueNode, int(idx), in, &tp.evalVals, &tp.evalNulls)
+		winNull[i] = isN
+		if !isN {
+			scores[i] = raw
+		}
+	}
+	sortTopKI64Full(idxs[:cnt], scores, winNull, tp.desc, tp.nullsFirst, tp.tieBreakFn)
+	return copyTopKIndices(idxs[:cnt], off, tp.rowBuf)
+}
+
 func (sc *directColumnarScan) execTopK(
 	ctx context.Context, dst []byte, colOIDs []int32, formats []int16, args []any,
 	anyFallible bool, flush func([]byte) error,
@@ -648,10 +1333,29 @@ func (sc *directColumnarScan) execTopK(
 	if cc.rows == 0 || off >= int64(cc.rows) {
 		return dst, 0, true, nil
 	}
-	ordCol := &cc.cols[tp.orderPos]
-	if ordCol.hasNulls || (tp.isFloat && ordCol.hasNaN) {
-		return dst, 0, false, nil
+	for i := range tp.tieKeys {
+		tk := &tp.tieKeys[i]
+		col := &cc.cols[tk.pos]
+		if tk.typ == columnbatch.TypeBytes && !col.ensureStrViews(cc.arena, cc.rows) {
+			return dst, 0, false, nil
+		}
+		if tk.typ == columnbatch.TypeFloat64 && col.hasNaN {
+			return dst, 0, false, nil
+		}
 	}
+	var ordCol *directColumnarCol
+	if !tp.isScalarOrder {
+		ordCol = &cc.cols[tp.orderPos]
+		if tp.isFloat && ordCol.hasNaN {
+			return dst, 0, false, nil
+		}
+		if ordCol.typ == columnbatch.TypeBool && !ordCol.ensureBoolInts(cc.rows) {
+			return dst, 0, false, nil
+		}
+	}
+	tp.tieCC = cc
+	defer func() { tp.tieCC = nil }()
+
 	var outRows []uint32
 	if sc.whereProg != nil {
 		sel, okW := sc.evalWhere(args)
@@ -664,12 +1368,28 @@ func (sc *directColumnarScan) execTopK(
 		nKeep := int(min(lim+off, int64(len(sel))))
 		tp.idxBuf = growSlice(tp.idxBuf, nKeep)
 		tp.rowBuf = growSlice(tp.rowBuf, nKeep)
+		useFull := ordCol.hasNulls || len(tp.tieKeys) > 0
+		if useFull {
+			tp.winNull = growSlice(tp.winNull, nKeep)
+		}
 		if tp.isFloat {
 			tp.outF64 = growSlice(tp.outF64, nKeep)
-			outRows = topKSelectF64Sel(sel, ordCol.floats, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.rowBuf[:nKeep])
+			if useFull {
+				outRows = topKSelectF64SelFull(sel, ordCol.floats, ordCol.nulls, ordCol.hasNulls, nKeep, tp.desc, tp.nullsFirst, tp.tieBreakFn, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.winNull[:nKeep], tp.rowBuf[:nKeep])
+			} else {
+				outRows = topKSelectF64Sel(sel, ordCol.floats, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outF64[:nKeep], tp.rowBuf[:nKeep])
+			}
 		} else {
 			tp.outI64 = growSlice(tp.outI64, nKeep)
-			outRows = topKSelectI64Sel(sel, ordCol.ints, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.rowBuf[:nKeep])
+			vals := ordCol.ints
+			if ordCol.typ == columnbatch.TypeBool {
+				vals = ordCol.boolInts
+			}
+			if useFull {
+				outRows = topKSelectI64SelFull(sel, vals, ordCol.nulls, ordCol.hasNulls, nKeep, tp.desc, tp.nullsFirst, tp.tieBreakFn, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.winNull[:nKeep], tp.rowBuf[:nKeep])
+			} else {
+				outRows = topKSelectI64Sel(sel, vals, nKeep, tp.desc, tp.idxBuf[:nKeep], tp.outI64[:nKeep], tp.rowBuf[:nKeep])
+			}
 		}
 		if int(off) >= len(outRows) {
 			return dst, 0, true, nil
@@ -682,43 +1402,49 @@ func (sc *directColumnarScan) execTopK(
 			return dst, 0, false, nil
 		}
 		in := durableWhereInputPool.Get()
-		if tp.hasFilter {
+		defer durableWhereInputPool.Put(in)
+		anyInputNull := false
+		if tp.hasFilter || tp.isScalarOrder {
 			if !prepareDurableEvalInput(
 				cc, tp.cols, tp.floatCols, tp.usesFloat, tp.maxPrec,
 				tp.params, tp.decs, tp.strCols, tp.strTgts, tp.bounds,
 				&sc.boundBuf, &sc.strTargetBuf, args, in,
 			) {
-				durableWhereInputPool.Put(in)
 				return dst, 0, false, nil
+			}
+			for _, pos := range tp.cols {
+				if cc.cols[pos].hasNulls {
+					anyInputNull = true
+					break
+				}
 			}
 		} else {
 			in.RowCount = cc.rows
 			if tp.isFloat {
 				in.F64Cols[0] = ordCol.floats[:cc.rows]
+			} else if ordCol.typ == columnbatch.TypeBool {
+				in.Cols[0] = ordCol.boolInts[:cc.rows]
 			} else {
 				in.Cols[0] = ordCol.ints[:cc.rows]
 			}
+			if ordCol.hasNulls {
+				in.ColNulls[0] = ordCol.nulls
+				anyInputNull = true
+			}
 		}
 		tp.idxBuf = growSlice(tp.idxBuf, nKeep)
+		var cnt int
 		if tp.isFloat {
 			tp.outF64 = growSlice(tp.outF64, nKeep)
-			var cnt int
 			cnt, _, err = tk.EvalTopKF64(&tp.prog, in, tp.idxBuf[:nKeep], tp.outF64[:nKeep])
-			durableWhereInputPool.Put(in)
-			if err != nil {
-				return dst, 0, false, nil
-			}
-			tp.rowBuf = finishTopKF64(tp.idxBuf[:cnt], tp.outF64[:cnt], int(off), tp.desc, tp.rowBuf)
 		} else {
 			tp.outI64 = growSlice(tp.outI64, nKeep)
-			var cnt int
 			cnt, _, err = tk.EvalTopKI64(&tp.prog, in, tp.idxBuf[:nKeep], tp.outI64[:nKeep])
-			durableWhereInputPool.Put(in)
-			if err != nil {
-				return dst, 0, false, nil
-			}
-			tp.rowBuf = finishTopKI64(tp.idxBuf[:cnt], tp.outI64[:cnt], int(off), tp.desc, tp.rowBuf)
 		}
+		if err != nil {
+			return dst, 0, false, nil
+		}
+		tp.rowBuf = tp.finishWinners(tp.idxBuf, cnt, int(off), cc, in, anyInputNull)
 		outRows = tp.rowBuf
 		if len(outRows) == 0 {
 			return dst, 0, true, nil

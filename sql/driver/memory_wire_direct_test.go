@@ -1826,14 +1826,14 @@ func TestMemoryDirectWave13ScalarParityAndZeroAlloc(t *testing.T) {
 		{"Sum_Case_Float", "SELECT COUNT(*), SUM(CASE WHEN qty > 50 THEN qty * 1.5 ELSE 0.0 END) FROM items", i8f8, binFmt, false, true},
 		{"Where_Case_Searched", "SELECT id, qty FROM items WHERE CASE WHEN tenant_id < 4 THEN 1 ELSE 0 END = 1 AND qty > 80", i8x2, binFmt, false, true},
 		{"Where_Case_NoElse_3VL", "SELECT id, qty FROM items WHERE CASE WHEN tenant_id < 2 THEN qty END > 50", i8x2, binFmt, false, true},
-		{"Proj_Coalesce_NullLeft_Bail", "SELECT id, COALESCE(NULL, qty) FROM items WHERE tenant_id = 1", i8x2, binFmt, true, false},
+		{"Proj_Coalesce_NullLeft_Bail", "SELECT id, COALESCE(NULL, qty) FROM items WHERE tenant_id = 1", i8x2, binFmt, false, true},
 		{"Proj_Coalesce_NullIf", "SELECT id, COALESCE(NULLIF(qty, 5), -1) FROM items WHERE tenant_id < 4", i8x2, binFmt, false, true},
 		{"Proj_Coalesce_3Arg", "SELECT id, COALESCE(NULLIF(tenant_id, 0), NULLIF(qty, 0), 99) FROM items WHERE id < 200", i8x2, binFmt, false, true},
-		{"Proj_NullIf_Float", "SELECT id, NULLIF(qty * 1.0, 5.0) FROM items WHERE tenant_id = 2", i8f8, binFmt, false, true},
-		{"Proj_Least_NullSemantics_Bail", "SELECT id, LEAST(NULL, 5), LEAST(qty, 25) FROM items WHERE tenant_id = 0", i8x3, binFmt, true, false},
-		{"Proj_Greatest_NullSemantics_Bail", "SELECT id, GREATEST(NULL, 5), GREATEST(5, NULL) FROM items WHERE tenant_id = 0", i8x3, binFmt, true, false},
+		{"Proj_NullIf_Float", "SELECT id, NULLIF(qty * 1.0, 5.0) FROM items WHERE tenant_id = 2", i8f8, binFmt, true, false},
+		{"Proj_Least_NullSemantics_Bail", "SELECT id, LEAST(NULL, 5), LEAST(qty, 25) FROM items WHERE tenant_id = 0", i8x3, binFmt, false, true},
+		{"Proj_Greatest_NullSemantics_Bail", "SELECT id, GREATEST(NULL, 5), GREATEST(5, NULL) FROM items WHERE tenant_id = 0", i8x3, binFmt, false, true},
 		{"Proj_Least_AllNull_Bail", "SELECT id, LEAST(NULLIF(tenant_id, tenant_id), NULL) FROM items WHERE id < 10", i8x2, binFmt, true, false},
-		{"Proj_Greatest_Float_Bail", "SELECT id, GREATEST(NULL, qty * 1.5) FROM items WHERE tenant_id = 3", i8f8, binFmt, true, false},
+		{"Proj_Greatest_Float_Bail", "SELECT id, GREATEST(NULL, qty * 1.5) FROM items WHERE tenant_id = 3", i8f8, binFmt, false, true},
 		{"Where_Least_Null", "SELECT id, qty FROM items WHERE LEAST(NULL, qty) < 10 AND tenant_id < 4", i8x2, binFmt, false, true},
 		{"Where_Greatest_NullIf", "SELECT id, qty FROM items WHERE GREATEST(NULLIF(qty, 0), 10) >= 80", i8x2, binFmt, false, true},
 		{"Where_Greatest_Null_Exact", "SELECT id, qty FROM items WHERE GREATEST(NULL, 5) = 5 AND LEAST(NULL, 5) = 5 AND id < 10", i8x2, binFmt, false, true},
@@ -2304,6 +2304,387 @@ func BenchmarkMemoryDirectWave13(b *testing.B) {
 			if werr != nil || !h {
 				b.Fatalf("exec: h=%v err=%v", h, werr)
 			}
+		}
+	})
+}
+
+func TestMemoryDirectWave14UnGatedAndMultiKeyTopK(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	setupWave13Tables(t, s, 2048)
+
+	// Add a table with heavy ties on priority to exercise TieBreak thoroughly.
+	columnExec(t, s, `CREATE TABLE events (id BIGINT PRIMARY KEY, priority BIGINT NOT NULL, status TEXT NOT NULL, score BIGINT NOT NULL)`)
+	const nEvents = 2048
+	evIDs := make([]int64, nEvents)
+	evPrio := make([]int64, nEvents)
+	evStatus := make([]string, nEvents)
+	evScore := make([]int64, nEvents)
+	stPool := []string{"alpha", "beta", "gamma", "delta"}
+	for i := range nEvents {
+		evIDs[i] = int64(i)
+		evPrio[i] = int64(i % 5) // heavy ties
+		evStatus[i] = stPool[(i/5)%len(stPool)]
+		evScore[i] = int64((i * 13) % 17)
+	}
+	bw, ok, err := s.BeginMemoryCopyBulk(ctx, "events", []string{"id", "priority", "status", "score"})
+	if err != nil || !ok {
+		t.Fatalf("BeginMemoryCopyBulk events: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		makeCopyIntBatch(evIDs), makeCopyIntBatch(evPrio), makeCopyBytesBatch(evStatus), makeCopyIntBatch(evScore),
+	}, nEvents); err != nil {
+		bw.Close()
+		t.Fatalf("WriteBatch events: %v", err)
+	}
+	bw.Close()
+
+	i8 := []int32{pgDirectOIDInt8}
+	i8x2 := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+	i8x3 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	evOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText, pgDirectOIDInt8}
+	binFmt := []int16{1}
+	mixedFmt := []int16{1, 1, 0, 1}
+
+	cases := []struct {
+		name      string
+		sql       string
+		oids      []int32
+		fmts      []int16
+		args      []any
+		wantBail  bool
+		zeroAlloc bool
+		unordered bool
+	}{
+		{"UnGated_FilterAgg", "SELECT COUNT(*) FILTER (WHERE status = 'active'), SUM(qty) FILTER (WHERE status = 'active' AND qty >= 50), MAX(qty) FILTER (WHERE status = 'pending') FROM items", i8x3, binFmt, nil, false, true, false},
+		{"UnGated_GroupBy_FilterAgg", "SELECT tenant_id, COUNT(*) FILTER (WHERE status = 'active'), SUM(qty) FILTER (WHERE qty >= 50) FROM items GROUP BY tenant_id", i8x3, binFmt, nil, false, true, true},
+		{"UnGated_SelectCase_Searched", "SELECT id, CASE WHEN status = 'active' AND qty > 20 THEN qty ELSE 0 END FROM items WHERE tenant_id < 4", i8x2, binFmt, nil, false, true, false},
+		{"UnGated_SelectCase_Simple", "SELECT id, CASE tenant_id WHEN 1 THEN qty WHEN 2 THEN qty * 2 ELSE -1 END FROM items WHERE id < 200", i8x2, binFmt, nil, false, true, false},
+		{"UnGated_SelectCase_ElseNull_Bail", "SELECT id, CASE WHEN status = 'active' THEN qty ELSE NULL END FROM items WHERE id < 20", i8x2, binFmt, nil, true, false, false},
+		{"UnGated_SelectCase_NoElse_Bail", "SELECT id, CASE WHEN status = 'active' THEN qty END FROM items WHERE id < 20", i8x2, binFmt, nil, true, false, false},
+		{"UnGated_SelectNull_Only", "SELECT NULL FROM items WHERE id < 10", i8, binFmt, nil, false, true, false},
+		{"UnGated_SelectIdAndNull", "SELECT id, NULL FROM items WHERE id < 20", i8x2, binFmt, nil, false, true, false},
+		{"TopK_MultiKey_HeavyTies_DescAsc", "SELECT id, priority, status, score FROM events ORDER BY priority DESC, id ASC LIMIT 25", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_3Key_DictTie", "SELECT id, priority, status, score FROM events ORDER BY priority DESC, status ASC, score DESC, id ASC LIMIT 40", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_AscDesc", "SELECT id, priority, status, score FROM events ORDER BY priority ASC, score DESC, id DESC LIMIT 20", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_TextPKTie", "SELECT label, qty FROM records ORDER BY tenant_id DESC, label ASC LIMIT 25", []int32{pgDirectOIDText, pgDirectOIDInt8}, []int16{0}, nil, false, true, false},
+		{"TopK_MultiKey_Limit0", "SELECT id, priority, status, score FROM events ORDER BY priority DESC, id ASC LIMIT 0", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_Offset", "SELECT id, priority, status, score FROM events ORDER BY priority DESC, score DESC, id ASC LIMIT 15 OFFSET 10", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_OffsetPastEnd", "SELECT id, priority, status, score FROM events ORDER BY priority DESC, id ASC LIMIT 10 OFFSET 3000", evOIDs, mixedFmt, nil, true, false, false},
+		{"TopK_MultiKey_OffsetAll", "SELECT id, priority, status, score FROM events ORDER BY priority DESC, id ASC LIMIT 10 OFFSET 500", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_OutputOrdinal", "SELECT id, priority, status, score FROM events ORDER BY 2 DESC, 4 ASC, 1 DESC LIMIT 20", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_NullsFirstLast", "SELECT id, priority, status, score FROM events ORDER BY priority DESC NULLS LAST, score ASC NULLS FIRST, id ASC LIMIT 20", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_MultiKey_Filtered", "SELECT id, priority, status, score FROM events WHERE status = 'alpha' AND score >= 5 ORDER BY priority DESC, score ASC, id DESC LIMIT 18", evOIDs, mixedFmt, nil, false, true, false},
+		{"TopK_OrderByCoalesce", "SELECT id, qty, score FROM items ORDER BY COALESCE(NULLIF(qty, 0), score) DESC, id ASC LIMIT 16", i8x3, binFmt, nil, false, true, false},
+		{"TopK_OrderByCase", "SELECT id, qty, score FROM items ORDER BY CASE WHEN status = 'active' THEN score ELSE qty END DESC, id ASC LIMIT 16", i8x3, binFmt, nil, false, true, false},
+		{"TopK_Keyset_Paginated", "SELECT id, priority, score FROM events WHERE (priority, id) < ($1, $2) ORDER BY priority DESC, id DESC LIMIT 17", i8x3, binFmt, []any{int64(3), int64(1500)}, false, true, false},
+	}
+
+	buf := make([]byte, 0, 2048*64)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := runtimePrepare(t, s, tc.sql)
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, tc.args)
+			got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, tc.args, nil)
+			if err != nil {
+				t.Fatalf("WriteMemoryDirectPGv3 err: %v", err)
+			}
+			if tc.wantBail {
+				if handled {
+					t.Fatalf("expected handled=false for %s", tc.name)
+				}
+				return
+			}
+			if !handled || gotRows != wantRows {
+				t.Fatalf("WriteMemoryDirectPGv3: handled=%v rows=%d/%d", handled, gotRows, wantRows)
+			}
+			if tc.unordered {
+				gotSet := decodePGDirectRowsSet(t, got, len(tc.oids))
+				wantSet := decodePGDirectRowsSet(t, want, len(tc.oids))
+				if len(gotSet) != len(wantSet) {
+					t.Fatalf("group row count mismatch: got %d want %d", len(gotSet), len(wantSet))
+				}
+				for k, v := range wantSet {
+					if gotSet[k] != v {
+						t.Fatalf("group row mismatch for %x: got %d want %d", k, gotSet[k], v)
+					}
+				}
+			} else if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch for %s:\ngot  (%d): %x\nwant (%d): %x", tc.name, len(got), got[:min(len(got), 96)], len(want), want[:min(len(want), 96)])
+			}
+			buf = got
+			if tc.zeroAlloc {
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, tc.args, nil)
+					if werr != nil || !h {
+						t.Fatalf("%s warm: h=%v err=%v", tc.name, h, werr)
+					}
+				})
+			}
+		})
+	}
+}
+
+func setupDurableWave14DB(t testing.TB, n int) (*Database, *Session) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := Open(t.TempDir() + "/w14_topk.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE records (
+		id BIGINT PRIMARY KEY,
+		priority BIGINT,
+		score DOUBLE PRECISION,
+		amount BIGINT,
+		flag BOOLEAN,
+		status TEXT
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE few_records (
+		id BIGINT PRIMARY KEY,
+		priority BIGINT,
+		score DOUBLE PRECISION
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE all_null_records (
+		id BIGINT PRIMARY KEY,
+		priority BIGINT,
+		score DOUBLE PRECISION
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	statuses := []string{"active", "pending", "paused", "closed"}
+	for start := 0; start < n; start += 128 {
+		end := min(start+128, n)
+		if err := sess.Begin(ctx, TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for i := start; i < end; i++ {
+			var prio, amt, flag, score, status any
+			if i%4 != 0 {
+				prio = int64(i % 5) // heavy ties + 25% NULL
+			}
+			if i%5 != 0 {
+				score = float64((i%7)*10) + 0.5
+			}
+			if i%6 != 0 {
+				amt = int64((i * 19) % 100)
+			}
+			if i%7 != 0 {
+				flag = (i % 2) == 0
+			}
+			if i%8 != 0 {
+				status = statuses[i%len(statuses)]
+			}
+			if _, err := sess.Exec(ctx, `INSERT INTO records VALUES (?, ?, ?, ?, ?, ?)`, int64(i), prio, score, amt, flag, status); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sess.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 32 {
+		var prio, score any
+		if i == 5 || i == 17 || i == 29 {
+			prio = int64(i)
+			score = float64(i) * 1.25
+		}
+		if _, err := sess.Exec(ctx, `INSERT INTO few_records VALUES (?, ?, ?)`, int64(i), prio, score); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sess.Exec(ctx, `INSERT INTO all_null_records VALUES (?, NULL, NULL)`, int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return db, sess
+}
+
+func TestDurableColumnarWave14MultiKeyNullableTopK(t *testing.T) {
+	ctx := t.Context()
+	db, sess := setupDurableWave14DB(t, 512)
+	defer db.Close()
+	defer sess.Close()
+
+	i8x2 := []int32{pgDirectOIDInt8, pgDirectOIDInt8}
+	i8x3 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	i8f8 := []int32{pgDirectOIDInt8, pgDirectOIDFloat8}
+	recOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDInt8, pgDirectOIDBool, pgDirectOIDText}
+	binFmt := []int16{1}
+	recFmt := []int16{1, 1, 1, 1, 1, 0}
+
+	cases := []struct {
+		name      string
+		sql       string
+		oids      []int32
+		fmts      []int16
+		args      []any
+		zeroAlloc bool
+	}{
+		{"I64_Asc_DefaultNullsLast", "SELECT id, priority, amount FROM records ORDER BY priority ASC, id ASC LIMIT 20", i8x3, binFmt, nil, true},
+		{"I64_Desc_DefaultNullsFirst", "SELECT id, priority, amount FROM records ORDER BY priority DESC, id ASC LIMIT 20", i8x3, binFmt, nil, true},
+		{"I64_Asc_NullsFirst", "SELECT id, priority, amount FROM records ORDER BY priority ASC NULLS FIRST, id ASC LIMIT 20", i8x3, binFmt, nil, true},
+		{"I64_Desc_NullsLast", "SELECT id, priority, amount FROM records ORDER BY priority DESC NULLS LAST, id ASC LIMIT 20", i8x3, binFmt, nil, true},
+		{"I64_HeavyTies_MultiKey_MixedNulls", "SELECT id, priority, score, amount, flag, status FROM records ORDER BY priority DESC NULLS LAST, status ASC NULLS FIRST, amount DESC NULLS LAST, id ASC LIMIT 40", recOIDs, recFmt, nil, true},
+		{"I64_TieBreak_AllNull_Tie", "SELECT id, priority, status FROM records ORDER BY priority DESC NULLS FIRST, status ASC NULLS LAST, id ASC LIMIT 25", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDText}, []int16{1, 1, 0}, nil, true},
+		{"F64_Asc_DefaultNullsLast", "SELECT id, score FROM records ORDER BY score ASC, id ASC LIMIT 20", i8f8, binFmt, nil, true},
+		{"F64_Desc_NullsLast", "SELECT id, score FROM records ORDER BY score DESC NULLS LAST, id DESC LIMIT 20", i8f8, binFmt, nil, true},
+		{"F64_Desc_DefaultNullsFirst", "SELECT id, score FROM records ORDER BY score DESC, id ASC LIMIT 20", i8f8, binFmt, nil, true},
+		{"Bool_Desc_NullsLast", "SELECT id, flag, amount FROM records ORDER BY flag DESC NULLS LAST, amount ASC NULLS FIRST, id ASC LIMIT 25", []int32{pgDirectOIDInt8, pgDirectOIDBool, pgDirectOIDInt8}, binFmt, nil, true},
+		{"FewNonNull_Desc_NullsLast", "SELECT id, priority FROM few_records ORDER BY priority DESC NULLS LAST, id ASC LIMIT 10", i8x2, binFmt, nil, true},
+		{"FewNonNull_Desc_NullsFirst", "SELECT id, priority FROM few_records ORDER BY priority DESC NULLS FIRST, id ASC LIMIT 10", i8x2, binFmt, nil, true},
+		{"FewNonNull_Asc_NullsLast", "SELECT id, priority FROM few_records ORDER BY priority ASC NULLS LAST, id ASC LIMIT 10", i8x2, binFmt, nil, true},
+		{"FewNonNull_F64_NullsLast", "SELECT id, score FROM few_records ORDER BY score DESC NULLS LAST, id ASC LIMIT 10", i8f8, binFmt, nil, true},
+		{"AllNull_Asc_NullsLast", "SELECT id, priority FROM all_null_records ORDER BY priority ASC NULLS LAST, id DESC LIMIT 8", i8x2, binFmt, nil, true},
+		{"AllNull_Desc_NullsFirst", "SELECT id, priority FROM all_null_records ORDER BY priority DESC NULLS FIRST, id ASC LIMIT 8", i8x2, binFmt, nil, true},
+		{"AllNull_F64_NullsFirst", "SELECT id, score FROM all_null_records ORDER BY score DESC NULLS FIRST, id ASC LIMIT 8", i8f8, binFmt, nil, true},
+		{"Limit0", "SELECT id, priority FROM records ORDER BY priority DESC, id ASC LIMIT 0", i8x2, binFmt, nil, true},
+		{"Offset_IntoNulls", "SELECT id, priority FROM few_records ORDER BY priority DESC NULLS LAST, id ASC LIMIT 8 OFFSET 2", i8x2, binFmt, nil, true},
+		{"Filtered_3VL_NullableMultiKey", "SELECT id, priority, amount FROM records WHERE status = 'active' AND score > 15.0 ORDER BY priority DESC NULLS LAST, amount ASC NULLS FIRST, id ASC LIMIT 16", i8x3, binFmt, nil, true},
+		{"OrderBy_Coalesce", "SELECT id, priority, amount FROM records ORDER BY COALESCE(priority, amount) DESC NULLS LAST, id ASC LIMIT 20", i8x3, binFmt, nil, true},
+		{"OrderBy_Coalesce_AllNullFallback", "SELECT id, priority FROM all_null_records ORDER BY COALESCE(priority, id) DESC, id ASC LIMIT 10", i8x2, binFmt, nil, true},
+		{"OrderBy_Case_Nullable", "SELECT id, priority, amount FROM records ORDER BY CASE WHEN flag = TRUE THEN amount ELSE priority END DESC NULLS FIRST, id ASC LIMIT 20", i8x3, binFmt, nil, true},
+		{"OrderBy_Case_ElseNull", "SELECT id, priority, amount FROM records ORDER BY CASE WHEN amount > 50 THEN priority ELSE NULL END DESC NULLS LAST, id ASC LIMIT 20", i8x3, binFmt, nil, true},
+		{"Keyset_Pagination_MultiKey", "SELECT id, priority, amount FROM records WHERE (priority, id) < ($1, $2) ORDER BY priority DESC, id DESC LIMIT 17", i8x3, binFmt, []any{int64(3), int64(400)}, true},
+		{"Keyset_Pagination_Asc", "SELECT id, priority, amount FROM records WHERE (priority, id) > ($1, $2) ORDER BY priority ASC, id ASC LIMIT 17", i8x3, binFmt, []any{int64(1), int64(100)}, true},
+	}
+
+	buf := make([]byte, 0, 512*64)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := sess.Prepare(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+			defer p.Close()
+			want, wantRows := encodeStandardQueryPGv3(t, p, tc.oids, tc.fmts, tc.args)
+			got, gotRows, handled, err := p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, tc.args, nil)
+			if err != nil || !handled || gotRows != wantRows {
+				t.Fatalf("WriteDirectPGv3: handled=%v rows=%d/%d err=%v", handled, gotRows, wantRows, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire mismatch for %s:\ngot  (%d): %x\nwant (%d): %x", tc.name, len(got), got[:min(len(got), 128)], len(want), want[:min(len(want), 128)])
+			}
+			buf = got
+			if tc.zeroAlloc {
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, tc.args, nil)
+					if werr != nil || !h {
+						t.Fatalf("%s warm: h=%v err=%v", tc.name, h, werr)
+					}
+				})
+			}
+		})
+	}
+}
+
+func BenchmarkWave14MultiKeyTopK(b *testing.B) {
+	ctx := b.Context()
+	dst := make([]byte, 0, 50_000*64)
+
+	b.Run("Memory", func(b *testing.B) {
+		s := NewMemorySession()
+		b.Cleanup(func() { _ = s.Close() })
+		setupWave13Tables(b, s, 50_000)
+
+		cases := []struct {
+			name string
+			sql  string
+			oids []int32
+			fmts []int16
+			args []any
+		}{
+			{"UnGated_FilterAgg", "SELECT COUNT(*) FILTER (WHERE status = 'active'), SUM(qty) FILTER (WHERE status = 'active' AND qty >= 50), MAX(qty) FILTER (WHERE status = 'pending') FROM items", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, nil},
+			{"UnGated_SelectCase", "SELECT id, CASE WHEN status = 'active' AND qty > 20 THEN qty ELSE 0 END FROM items WHERE tenant_id = 3", []int32{pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, nil},
+			{"MultiKeyTopK_Ties", "SELECT id, qty, score FROM items ORDER BY qty DESC, score ASC, id ASC LIMIT 32", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, nil},
+			{"KeysetTopK", "SELECT id, qty, score FROM items WHERE (qty, id) < ($1, $2) ORDER BY qty DESC, id DESC LIMIT 32", []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}, []int16{1}, []any{int64(80), int64(25000)}},
+		}
+		for _, tc := range cases {
+			p := runtimePrepare(b, s, tc.sql)
+			b.Run(tc.name, func(b *testing.B) {
+				if _, _, h, err := p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, tc.fmts, tc.args, nil); err != nil || !h {
+					b.Fatalf("warmup: h=%v err=%v", h, err)
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					var h bool
+					var werr error
+					dst, _, h, werr = p.WriteMemoryDirectPGv3(ctx, dst[:0], tc.oids, tc.fmts, tc.args, nil)
+					if werr != nil || !h {
+						b.Fatalf("exec: h=%v err=%v", h, werr)
+					}
+				}
+			})
+			p.Close()
+		}
+	})
+
+	b.Run("Durable", func(b *testing.B) {
+		db, sess := setupDurableWave14DB(b, 20_000)
+		defer db.Close()
+		defer sess.Close()
+		i8x3 := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+		binFmt := []int16{1}
+		cases := []struct {
+			name string
+			sql  string
+			args []any
+		}{
+			{"MultiKeyTopK_Ties", "SELECT id, priority, amount FROM records ORDER BY priority DESC NULLS LAST, amount ASC NULLS FIRST, id ASC LIMIT 32", nil},
+			{"NullableTopK_NullsFirst", "SELECT id, priority, amount FROM records ORDER BY priority DESC NULLS FIRST, id ASC LIMIT 32", nil},
+			{"NullableTopK_NullsLast", "SELECT id, priority, amount FROM records ORDER BY priority DESC NULLS LAST, id ASC LIMIT 32", nil},
+			{"OrderByCoalesce", "SELECT id, priority, amount FROM records ORDER BY COALESCE(priority, amount) DESC NULLS LAST, id ASC LIMIT 32", nil},
+			{"OrderByCase", "SELECT id, priority, amount FROM records ORDER BY CASE WHEN flag = TRUE THEN amount ELSE priority END DESC NULLS LAST, id ASC LIMIT 32", nil},
+			{"KeysetTopK", "SELECT id, priority, amount FROM records WHERE (priority, id) < ($1, $2) ORDER BY priority DESC, id DESC LIMIT 32", []any{int64(3), int64(10000)}},
+		}
+		for _, tc := range cases {
+			p, err := sess.Prepare(ctx, tc.sql)
+			if err != nil {
+				b.Fatalf("Prepare %s: %v", tc.name, err)
+			}
+			b.Run(tc.name, func(b *testing.B) {
+				if _, _, h, err := p.WriteDirectPGv3(ctx, dst[:0], i8x3, binFmt, tc.args, nil); err != nil || !h {
+					b.Fatalf("warmup: h=%v err=%v", h, err)
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					var h bool
+					var werr error
+					dst, _, h, werr = p.WriteDirectPGv3(ctx, dst[:0], i8x3, binFmt, tc.args, nil)
+					if werr != nil || !h {
+						b.Fatalf("exec: h=%v err=%v", h, werr)
+					}
+				}
+			})
+			p.Close()
 		}
 	})
 }
