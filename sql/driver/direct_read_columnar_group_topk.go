@@ -111,31 +111,46 @@ type durableGroupOrderTerm struct {
 }
 
 type durableGroupByPlan struct {
-	s           *stmt
-	is2Col      bool
-	grpCols     [2]int
-	grpTyps     [2]columnbatch.ColType
-	cols        []int
-	floatCols   []int
-	params      []durableParamBind
-	decs        []durableDecimalBind
-	strCols     []int
-	strTgts     []durableStrTargetBind
-	bounds      []durableBoundNode
-	aggBounds   []int
-	aggSpecs    []durableMultiAggCol
-	jitAggs     []exprjit.AggSpec
-	nodes       []exprjit.Node
-	numExprCols int
-	filtNode    int
-	grpExprCol0 int
-	grpExprCol1 int
-	presenceAgg int
-	outCols     []durableGroupOutCol
-	orderBy     []durableGroupOrderTerm
-	hashProg    *exprjit.CompiledProgram
-	denseProg   *exprjit.CompiledProgram
-	denseMaxGrp int
+	s             *stmt
+	is2Col        bool
+	grpCols       [2]int
+	grpTyps       [2]columnbatch.ColType
+	grpTruncUnit  [2]int64
+	grpTruncWeek  [2]bool
+	grpTruncExpr  [2]*sqlast.ScalarExpr
+	grpTruncBuf   [2][]int64
+	grpTruncGen   [2]uint64
+	grpTruncRows  [2]int
+	cols          []int
+	colKinds      []durableColKind
+	floatCols     []int
+	params        []durableParamBind
+	decs          []durableDecimalBind
+	temporalBinds []durableTemporalBind
+	uuidBinds     []durableUUIDBind
+	nowBinds      []durableNowBind
+	maxTruncUnit  int64
+	strCols       []int
+	strTgts       []durableStrTargetBind
+	probeSets     []durableProbeSet
+	bitsets       []durableBitsetBind
+	bounds        []durableBoundNode
+	maxPrec       bool
+	usesFloat     bool
+	aggBounds     []int
+	aggSpecs      []durableMultiAggCol
+	jitAggs       []exprjit.AggSpec
+	nodes         []exprjit.Node
+	numExprCols   int
+	filtNode      int
+	grpExprCol0   int
+	grpExprCol1   int
+	presenceAgg   int
+	outCols       []durableGroupOutCol
+	orderBy       []durableGroupOrderTerm
+	hashProg      *exprjit.CompiledProgram
+	denseProg     *exprjit.CompiledProgram
+	denseMaxGrp   int
 }
 
 type durableGroupScratch struct {
@@ -145,9 +160,14 @@ type durableGroupScratch struct {
 	touched   []uint32
 	aggVals   [exprjit.MaxAggs][]int64
 	aggCounts [exprjit.MaxAggs][]uint64
+	argRows   [exprjit.MaxAggs][]int64
 	order     []uint32
 	dirtyCap  int
 	dirtyAggs int
+}
+
+func isArgRowAgg(op exprjit.AggOp) bool {
+	return op == exprjit.AggArgMaxI64 || op == exprjit.AggArgMinI64
 }
 
 func (s *durableGroupScratch) ensureHash(capN int, aggs []exprjit.AggSpec, is2Col bool) {
@@ -170,6 +190,9 @@ func (s *durableGroupScratch) ensureHash(capN int, aggs []exprjit.AggSpec, is2Co
 		if a.Op != exprjit.AggCount && len(s.aggVals[ai]) < capN {
 			s.aggVals[ai] = make([]int64, capN)
 		}
+		if isArgRowAgg(a.Op) && len(s.argRows[ai]) < capN {
+			s.argRows[ai] = make([]int64, capN)
+		}
 	}
 }
 
@@ -180,6 +203,9 @@ func (s *durableGroupScratch) ensureDense(capN int, aggs []exprjit.AggSpec) {
 		}
 		if a.Op != exprjit.AggCount && len(s.aggVals[ai]) < capN {
 			s.aggVals[ai] = make([]int64, capN)
+		}
+		if isArgRowAgg(a.Op) && len(s.argRows[ai]) < capN {
+			s.argRows[ai] = make([]int64, capN)
 		}
 	}
 }
@@ -195,11 +221,16 @@ func (s *durableGroupScratch) clearTouched(touched []uint32, nAggs int, is2Col b
 	for ai := range nAggs {
 		cnt := s.aggCounts[ai]
 		val := s.aggVals[ai]
+		arg := s.argRows[ai]
 		hasVal := len(val) > 0
+		hasArg := len(arg) > 0
 		for _, slot := range touched {
 			cnt[slot] = 0
 			if hasVal {
 				val[slot] = 0
+			}
+			if hasArg {
+				arg[slot] = 0
 			}
 		}
 	}
@@ -221,6 +252,9 @@ func (s *durableGroupScratch) clearFull(capN, nAggs int, isHash, is2Col bool) {
 		}
 		if len(s.aggVals[ai]) > 0 {
 			clear(s.aggVals[ai][:min(capN, len(s.aggVals[ai]))])
+		}
+		if len(s.argRows[ai]) > 0 {
+			clear(s.argRows[ai][:min(capN, len(s.argRows[ai]))])
 		}
 	}
 	s.dirtyCap = 0
@@ -1754,17 +1788,68 @@ func (sc *directColumnarScan) execTopK(
 	return out, int64(len(outRows)), true, nil
 }
 
-func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema, sel *sqlast.SelectStmt, headers []string) ([]int, bool) {
-	nGrp := len(sel.GroupBy)
+func matchGroupDateTrunc(se *sqlast.ScalarExpr, cSchema *query.ColumnarSchema, colKinds []typedColumnKind) (phys int, unit int64, isWeek bool, ok bool) {
+	if se == nil || se.Kind != sqlast.ScalarFunc || se.Value.Kind != sqlast.OperandString ||
+		!strings.EqualFold(se.Value.Text, "date_trunc") || len(se.Whens) != 2 {
+		return -1, 0, false, false
+	}
+	uArg, cArg := se.Whens[0].Result, se.Whens[1].Result
+	if uArg == nil || uArg.Kind != sqlast.ScalarLiteral || uArg.Value.Kind != sqlast.OperandString {
+		return -1, 0, false, false
+	}
+	if cArg == nil || cArg.Kind != sqlast.ScalarPath || cArg.Path == nil {
+		return -1, 0, false, false
+	}
+	unit, isWeek, ok = groupDateTruncUnit(uArg.Value.Text)
+	if !ok {
+		return -1, 0, false, false
+	}
+	name, okC := directColumn(cArg.Path)
+	if !okC {
+		return -1, 0, false, false
+	}
+	phys = cSchema.IndexOf(name)
+	if phys < 0 || phys >= len(cSchema.Types) || cSchema.Types[phys] != columnbatch.TypeBytes {
+		return -1, 0, false, false
+	}
+	if phys >= len(colKinds) || (colKinds[phys] != typedTimestamp && colKinds[phys] != typedTimestampTZ) {
+		return -1, 0, false, false
+	}
+	return phys, unit, isWeek, true
+}
+
+func (b *durableWhereBuilder) allocTruncGroupSlot(phys int) (int, bool) {
+	if len(b.exprPhys) >= exprjit.MaxCols {
+		return -1, false
+	}
+	slot := len(b.exprPhys)
+	for len(b.exprKinds) < slot {
+		b.exprKinds = append(b.exprKinds, dColDefault)
+	}
+	b.exprPhys = append(b.exprPhys, phys)
+	b.exprKinds = append(b.exprKinds, dColTemporalTrunc)
+	if !slices.Contains(b.scanCols, phys) {
+		b.scanCols = append(b.scanCols, phys)
+	}
+	return slot, true
+}
+
+func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema, colKinds []typedColumnKind, sel *sqlast.SelectStmt, headers []string) ([]int, bool) {
+	grpScalars := sel.GroupByScalarExprs()
+	nGrp := len(sel.GroupBy) + len(grpScalars)
 	if nGrp < 1 || nGrp > 2 || len(sel.Columns) == 0 || len(sel.Columns) != len(headers) {
 		return nil, false
 	}
 	var grpPhys [2]int
 	var grpTyps [2]columnbatch.ColType
-	wb := durableWhereBuilder{s: s, cSchema: cSchema}
+	var grpTruncUnit [2]int64
+	var grpTruncWeek [2]bool
+	var grpTruncExpr [2]*sqlast.ScalarExpr
+	wb := durableWhereBuilder{s: s, cSchema: cSchema, colKinds: colKinds, allowInSets: true}
 	var grpExprCols [2]int
-	for g := range nGrp {
-		name, ok := directColumn(sel.GroupBy[g])
+	g := 0
+	for _, path := range sel.GroupBy {
+		name, ok := directColumn(path)
 		if !ok {
 			return nil, false
 		}
@@ -1780,11 +1865,29 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		}
 		grpPhys[g] = phys
 		grpTyps[g] = typ
-		ni, _, _, okC := wb.groupColNode(sel.GroupBy[g])
+		ni, _, _, okC := wb.groupColNode(path)
 		if !okC {
 			return nil, false
 		}
 		grpExprCols[g] = int(wb.nodes[ni].Col)
+		g++
+	}
+	for _, se := range grpScalars {
+		phys, unit, isWeek, okT := matchGroupDateTrunc(se, cSchema, colKinds)
+		if !okT {
+			return nil, false
+		}
+		slot, okS := wb.allocTruncGroupSlot(phys)
+		if !okS {
+			return nil, false
+		}
+		grpPhys[g] = phys
+		grpTyps[g] = columnbatch.TypeBytes
+		grpTruncUnit[g] = unit
+		grpTruncWeek[g] = isWeek
+		grpTruncExpr[g] = se
+		grpExprCols[g] = slot
+		g++
 	}
 	filtNode := -1
 	if sel.Where != nil {
@@ -1794,7 +1897,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		}
 		filtNode = int(fn)
 	}
-	outCols, aggSpecs, jitAggs, aggBounds, ok := buildDurableGroupCols(&wb, sel, grpPhys[:nGrp], grpTyps[:nGrp])
+	outCols, aggSpecs, jitAggs, aggBounds, ok := buildDurableGroupCols(&wb, sel, grpPhys[:nGrp], grpTyps[:nGrp], grpTruncExpr[:nGrp])
 	if !ok {
 		return nil, false
 	}
@@ -1812,13 +1915,18 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 	if len(jitAggs) == 0 {
 		return nil, false
 	}
-	orderBy, ok := resolveDurableGroupOrderBy(sel, cSchema, grpPhys[:nGrp])
+	orderBy, ok := resolveDurableGroupOrderBy(sel, cSchema, grpPhys[:nGrp], grpTruncExpr[:nGrp])
 	if !ok {
 		return nil, false
 	}
 	grpCol2 := -1
 	if nGrp == 2 {
 		grpCol2 = grpExprCols[1]
+	}
+	if len(wb.nodes) == 0 {
+		if _, okN := wb.push(exprjit.ColRef(uint8(grpExprCols[0]))); !okN {
+			return nil, false
+		}
 	}
 	hashCP, err := durableWhereJITCache.Compile(&exprjit.Program{
 		Nodes: wb.nodes, NumCols: len(wb.exprPhys),
@@ -1847,35 +1955,47 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		}
 	}
 	sc.groupBy = &durableGroupByPlan{
-		s:           s,
-		is2Col:      nGrp == 2,
-		grpCols:     grpPos,
-		grpTyps:     grpTyps,
-		cols:        remapIndices(wb.exprPhys, scanCols),
-		floatCols:   remapIndices(wb.floatPhys, scanCols),
-		params:      wb.params,
-		decs:        remapDecBinds(wb.decs, scanCols),
-		strCols:     remapIndices(wb.strPhys, scanCols),
-		strTgts:     wb.strTgts,
-		bounds:      remapBounds(wb.bounds, scanCols),
-		aggBounds:   aggBounds,
-		aggSpecs:    aggSpecs,
-		jitAggs:     jitAggs,
-		nodes:       wb.nodes,
-		numExprCols: len(wb.exprPhys),
-		filtNode:    filtNode,
-		grpExprCol0: grpExprCols[0],
-		grpExprCol1: grpCol2,
-		presenceAgg: presenceAgg,
-		outCols:     outCols,
-		orderBy:     orderBy,
-		hashProg:    hashCP,
+		s:             s,
+		is2Col:        nGrp == 2,
+		grpCols:       grpPos,
+		grpTyps:       grpTyps,
+		grpTruncUnit:  grpTruncUnit,
+		grpTruncWeek:  grpTruncWeek,
+		grpTruncExpr:  grpTruncExpr,
+		cols:          remapIndices(wb.exprPhys, scanCols),
+		colKinds:      wb.exprKinds,
+		floatCols:     remapIndices(wb.floatPhys, scanCols),
+		params:        wb.params,
+		decs:          remapDecBinds(wb.decs, scanCols),
+		temporalBinds: wb.temporalBinds,
+		uuidBinds:     wb.uuidBinds,
+		nowBinds:      wb.nowBinds,
+		maxTruncUnit:  wb.maxTruncUnit,
+		strCols:       remapIndices(wb.strPhys, scanCols),
+		strTgts:       wb.strTgts,
+		probeSets:     remapProbeSets(wb.probeSets, scanCols),
+		bitsets:       remapBitsets(wb.bitsets, scanCols),
+		bounds:        remapBounds(wb.bounds, scanCols),
+		maxPrec:       wb.maxI64Prec,
+		usesFloat:     wb.usesFloat,
+		aggBounds:     aggBounds,
+		aggSpecs:      aggSpecs,
+		jitAggs:       jitAggs,
+		nodes:         wb.nodes,
+		numExprCols:   len(wb.exprPhys),
+		filtNode:      filtNode,
+		grpExprCol0:   grpExprCols[0],
+		grpExprCol1:   grpCol2,
+		presenceAgg:   presenceAgg,
+		outCols:       outCols,
+		orderBy:       orderBy,
+		hashProg:      hashCP,
 	}
 	return scanCols, true
 }
 
 func buildDurableGroupCols(
-	wb *durableWhereBuilder, sel *sqlast.SelectStmt, grpPhys []int, grpTyps []columnbatch.ColType,
+	wb *durableWhereBuilder, sel *sqlast.SelectStmt, grpPhys []int, grpTyps []columnbatch.ColType, grpTruncExpr []*sqlast.ScalarExpr,
 ) (outCols []durableGroupOutCol, aggSpecs []durableMultiAggCol, jitAggs []exprjit.AggSpec, aggBounds []int, ok bool) {
 	outCols = make([]durableGroupOutCol, len(sel.Columns))
 	for i := range sel.Columns {
@@ -1885,7 +2005,21 @@ func buildDurableGroupCols(
 		}
 		agg, path, scalar, isAgg := colAggSpec(c)
 		if !isAgg {
-			if c.Scalar != nil || c.Path == nil {
+			if c.Scalar != nil {
+				kIdx := -1
+				for k, te := range grpTruncExpr {
+					if te != nil && sqlast.SameScalarExpr(c.Scalar, te) {
+						kIdx = k
+						break
+					}
+				}
+				if kIdx < 0 {
+					return nil, nil, nil, nil, false
+				}
+				outCols[i] = durableGroupOutCol{isKey: true, keyIdx: kIdx, colPos: grpPhys[kIdx]}
+				continue
+			}
+			if c.Path == nil {
 				return nil, nil, nil, nil, false
 			}
 			name, okC := directColumn(c.Path)
@@ -1893,7 +2027,13 @@ func buildDurableGroupCols(
 				return nil, nil, nil, nil, false
 			}
 			phys := wb.cSchema.IndexOf(name)
-			kIdx := slices.Index(grpPhys, phys)
+			kIdx := -1
+			for k := range grpPhys {
+				if grpTruncExpr[k] == nil && grpPhys[k] == phys {
+					kIdx = k
+					break
+				}
+			}
 			if kIdx < 0 {
 				return nil, nil, nil, nil, false
 			}
@@ -1955,14 +2095,14 @@ func buildDurableGroupCols(
 	return outCols, aggSpecs, jitAggs, aggBounds, true
 }
 
-func resolveDurableGroupOrderBy(sel *sqlast.SelectStmt, cSchema *query.ColumnarSchema, grpPhys []int) ([]durableGroupOrderTerm, bool) {
+func resolveDurableGroupOrderBy(sel *sqlast.SelectStmt, cSchema *query.ColumnarSchema, grpPhys []int, grpTruncExpr []*sqlast.ScalarExpr) ([]durableGroupOrderTerm, bool) {
 	if len(sel.OrderBy) == 0 {
 		return nil, true
 	}
 	terms := make([]durableGroupOrderTerm, len(sel.OrderBy))
 	for i := range sel.OrderBy {
 		ord := &sel.OrderBy[i]
-		if ord.Nulls != 0 || ord.Scalar != nil {
+		if ord.Nulls != 0 {
 			return nil, false
 		}
 		if ord.Output > 0 {
@@ -1972,21 +2112,53 @@ func resolveDurableGroupOrderBy(sel *sqlast.SelectStmt, cSchema *query.ColumnarS
 			terms[i] = durableGroupOrderTerm{outCol: ord.Output - 1, desc: ord.Desc}
 			continue
 		}
+		if ord.Scalar != nil {
+			found := -1
+			for ci := range sel.Columns {
+				rc := &sel.Columns[ci]
+				if rc.Agg == sqlast.AggNone && rc.Scalar != nil && sqlast.SameScalarExpr(ord.Scalar, rc.Scalar) {
+					found = ci
+					break
+				}
+			}
+			if found < 0 {
+				return nil, false
+			}
+			terms[i] = durableGroupOrderTerm{outCol: found, desc: ord.Desc}
+			continue
+		}
 		name, ok := directColumn(ord.Path)
 		if !ok {
 			return nil, false
 		}
-		phys := cSchema.IndexOf(name)
-		if slices.Index(grpPhys, phys) < 0 {
-			return nil, false
-		}
 		found := -1
-		for ci := range sel.Columns {
-			rc := &sel.Columns[ci]
-			if rc.Agg == sqlast.AggNone && rc.Scalar == nil && rc.Path != nil {
-				if cn, okC := directColumn(rc.Path); okC && cSchema.IndexOf(cn) == phys {
+		if ord.Path != nil && len(ord.Path.Segments) == 1 && !ord.Path.Segments[0].IsIndex {
+			for ci := range sel.Columns {
+				if rc := &sel.Columns[ci]; rc.Alias != "" && rc.Alias == ord.Path.Segments[0].Key {
 					found = ci
 					break
+				}
+			}
+		}
+		if found < 0 {
+			phys := cSchema.IndexOf(name)
+			hasPlain := false
+			for k := range grpPhys {
+				if grpTruncExpr[k] == nil && grpPhys[k] == phys {
+					hasPlain = true
+					break
+				}
+			}
+			if !hasPlain {
+				return nil, false
+			}
+			for ci := range sel.Columns {
+				rc := &sel.Columns[ci]
+				if rc.Agg == sqlast.AggNone && rc.Scalar == nil && rc.Path != nil {
+					if cn, okC := directColumn(rc.Path); okC && cSchema.IndexOf(cn) == phys {
+						found = ci
+						break
+					}
 				}
 			}
 		}
@@ -1996,6 +2168,41 @@ func resolveDurableGroupOrderBy(sel *sqlast.SelectStmt, cSchema *query.ColumnarS
 		terms[i] = durableGroupOrderTerm{outCol: found, desc: ord.Desc}
 	}
 	return terms, true
+}
+
+func (gp *durableGroupByPlan) fillTruncKey(g int, cc *directColumnarCache, in *exprjit.EvalInput) bool {
+	unit := gp.grpTruncUnit[g]
+	if unit <= 0 {
+		return true
+	}
+	col := &cc.cols[gp.grpCols[g]]
+	if !col.ensureTemporal(cc.arena, cc.rows) || col.tsKind == typedDate {
+		return false
+	}
+	if gp.grpTruncGen[g] != cc.gen || gp.grpTruncRows[g] != cc.rows {
+		if cap(gp.grpTruncBuf[g]) < cc.rows {
+			gp.grpTruncBuf[g] = make([]int64, cc.rows)
+		}
+		dst := gp.grpTruncBuf[g][:cc.rows]
+		src := col.tsMicros[:cc.rows]
+		isWeek := gp.grpTruncWeek[g]
+		for i, ts := range src {
+			v, ok := floorTruncMicros(ts, unit, isWeek)
+			if !ok {
+				return false
+			}
+			dst[i] = v
+		}
+		gp.grpTruncBuf[g] = dst
+		gp.grpTruncGen[g] = cc.gen
+		gp.grpTruncRows[g] = cc.rows
+	}
+	exprCol := gp.grpExprCol0
+	if g == 1 {
+		exprCol = gp.grpExprCol1
+	}
+	in.Cols[exprCol] = gp.grpTruncBuf[g][:cc.rows]
+	return true
 }
 
 func (gp *durableGroupByPlan) ensureDenseProg(hi int64) bool {
@@ -2065,17 +2272,21 @@ func (sc *directColumnarScan) execGroupBy(
 	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	if !prepareDurableEvalInput(
-		cc, gp.cols, gp.floatCols, true, false,
-		gp.params, gp.decs, gp.strCols, gp.strTgts, gp.bounds,
+	if !prepareDurableEvalInputTyped(
+		cc, gp.cols, gp.colKinds, gp.floatCols, gp.usesFloat, gp.maxPrec,
+		gp.params, gp.decs, gp.temporalBinds, gp.uuidBinds, gp.nowBinds, gp.maxTruncUnit, sc.curNowMicros,
+		gp.strCols, gp.strTgts, gp.bounds,
 		&sc.boundBuf, &sc.strTargetBuf, args, in,
-	) {
+	) || !bindDurableInSets(gp.probeSets, gp.bitsets, cc, args, in) {
+		return dst, 0, false, nil
+	}
+	if !gp.fillTruncKey(0, cc, in) || (gp.is2Col && !gp.fillTruncKey(1, cc, in)) {
 		return dst, 0, false, nil
 	}
 	for ai, sp := range gp.aggSpecs {
 		if (sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && !sp.isFloat {
 			iv := &sc.boundBuf[gp.aggBounds[ai]]
-			if !sumFitsInt64(iv.loI, iv.hiI, cc.rows) {
+			if !iv.isNull && !sumFitsInt64(iv.loI, iv.hiI, cc.rows) {
 				return dst, 0, false, nil
 			}
 		}
@@ -2085,7 +2296,7 @@ func (sc *directColumnarScan) execGroupBy(
 	defer durableGroupScratchPool.Put(gs)
 
 	useDense := false
-	if !gp.is2Col && gp.presenceAgg >= 0 {
+	if !gp.is2Col && gp.presenceAgg >= 0 && gp.grpTruncUnit[0] == 0 {
 		switch gp.grpTyps[0] {
 		case columnbatch.TypeBool:
 			useDense = gp.ensureDenseProg(1)
@@ -2226,7 +2437,7 @@ func cmpGroupSlot(a, b uint32, cc *directColumnarCache, gp *durableGroupByPlan, 
 			} else {
 				va, vb = gs.keys2[a], gs.keys2[b]
 			}
-			if gp.grpTyps[oc.keyIdx] == columnbatch.TypeBytes {
+			if gp.grpTyps[oc.keyIdx] == columnbatch.TypeBytes && gp.grpTruncUnit[oc.keyIdx] == 0 {
 				gc := &cc.cols[gp.grpCols[oc.keyIdx]]
 				cmp = compareStrView16(gc.dictViews[va], gc.dictViews[vb], gc.strArena.Bytes())
 			} else if va < vb {
@@ -2358,17 +2569,21 @@ func emitGroupRowsPGv3(
 				} else {
 					key = gs.keys2[slot]
 				}
-				switch gp.grpTyps[oc.keyIdx] {
-				case columnbatch.TypeBytes:
-					gc := &cc.cols[gp.grpCols[oc.keyIdx]]
-					raw := strView16Bytes(gc.dictViews[key], gc.strArena.Bytes(), &inlineBuf)
-					out, ok = appendPGDirectText(out, raw, oid, fmtCode)
-				case columnbatch.TypeBool:
-					out, ok = appendPGDirectBool(out, key != 0, oid, fmtCode)
-				case columnbatch.TypeDecimal:
-					out, ok = appendPGDirectDecimal(out, key, cc.cols[gp.grpCols[oc.keyIdx]].scale, oid, fmtCode)
-				default:
-					out, ok = appendPGDirectInt64(out, key, oid, fmtCode)
+				if gp.grpTruncUnit[oc.keyIdx] > 0 {
+					out, ok = appendPGDirectTemporalMicros(out, key, oid, fmtCode)
+				} else {
+					switch gp.grpTyps[oc.keyIdx] {
+					case columnbatch.TypeBytes:
+						gc := &cc.cols[gp.grpCols[oc.keyIdx]]
+						raw := strView16Bytes(gc.dictViews[key], gc.strArena.Bytes(), &inlineBuf)
+						out, ok = appendPGDirectText(out, raw, oid, fmtCode)
+					case columnbatch.TypeBool:
+						out, ok = appendPGDirectBool(out, key != 0, oid, fmtCode)
+					case columnbatch.TypeDecimal:
+						out, ok = appendPGDirectDecimal(out, key, cc.cols[gp.grpCols[oc.keyIdx]].scale, oid, fmtCode)
+					default:
+						out, ok = appendPGDirectInt64(out, key, oid, fmtCode)
+					}
 				}
 			} else {
 				cnt := gs.aggCounts[oc.aggIdx][slot]

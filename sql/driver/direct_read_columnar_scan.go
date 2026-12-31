@@ -66,6 +66,7 @@ type directColumnarScan struct {
 	multiAgg           *durableMultiAggPlan
 	topK               *durableTopKPlan
 	groupBy            *durableGroupByPlan
+	distinctOn         *durableDistinctOnPlan
 	point              *durableColumnarPointPlan
 	boundBuf           []durableBoundInterval
 	selBuf             []uint32
@@ -391,7 +392,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 		db.mu.RUnlock()
 		s.directColScan = sc
 	}
-	if sc.table == nil && sc.multiAgg == nil && sc.groupBy == nil {
+	if sc.table == nil && sc.multiAgg == nil && sc.groupBy == nil && sc.distinctOn == nil {
 		return nil
 	}
 	return sc
@@ -404,7 +405,8 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		return
 	}
 	sel := s.tree.Select
-	if len(sel.GroupBy) == 0 && t.collection == nil && !isDirectAggSelect(sel) {
+	if len(sel.GroupBy) == 0 && len(sel.GroupByScalarExprs()) == 0 && len(sel.DistinctOnExprs()) == 0 &&
+		t.collection == nil && !isDirectAggSelect(sel) {
 		return
 	}
 	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || from.Lateral != nil ||
@@ -415,11 +417,24 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	}
 	cSchema, headers := t.columnarSchema, s.query.Columns()
 	colKinds := columnarTypedKinds(t.meta, cSchema)
-	if len(sel.GroupBy) > 0 {
+	if len(sel.DistinctOnExprs()) > 0 {
+		if s.computed != nil || len(sel.GroupBy) > 0 || len(sel.GroupByScalarExprs()) > 0 || t.collection == nil {
+			return
+		}
+		scanCols, projPos, pkIdx, pkPos, ok := sc.planDistinctOn(s, t, cSchema, colKinds, sel, headers)
+		if !ok {
+			return
+		}
+		sc.cache.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, false)
+		sc.cache.setColKinds(colKinds)
+		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
+		return
+	}
+	if len(sel.GroupBy) > 0 || len(sel.GroupByScalarExprs()) > 0 {
 		if s.computed != nil {
 			return
 		}
-		scanCols, ok := sc.planGroupBy(s, cSchema, sel, headers)
+		scanCols, ok := sc.planGroupBy(s, cSchema, colKinds, sel, headers)
 		if !ok {
 			return
 		}
@@ -701,10 +716,12 @@ func validateDurableColumnarWireShape(colOIDs []int32, formats []int16) (anyFall
 			pgDirectOIDUUID:
 		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
 			anyFallible = true
-		case pgDirectOIDNumeric, pgDirectOIDDate, pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+		case pgDirectOIDNumeric, pgDirectOIDDate:
 			if f != 0 {
 				return false, true, false
 			}
+			hasNumeric = true
+		case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
 			hasNumeric = true
 		default:
 			return false, false, false
@@ -758,7 +775,16 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	if sc == nil {
 		return dst, 0, false, nil
 	}
+	if sc.distinctOn != nil {
+		if len(sc.distinctOn.nowBinds) > 0 {
+			sc.curNowMicros = resolveDurableNowMicros(ctx, p.session.conn)
+		}
+		return sc.execDistinctOn(ctx, dst, colOIDs, formats, args, anyFallible, flush)
+	}
 	if sc.groupBy != nil {
+		if len(sc.groupBy.nowBinds) > 0 {
+			sc.curNowMicros = resolveDurableNowMicros(ctx, p.session.conn)
+		}
 		return sc.execGroupBy(ctx, dst, colOIDs, formats, args, anyFallible, flush)
 	}
 	if sc.multiAgg != nil {
