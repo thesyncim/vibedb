@@ -4,7 +4,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/pkg/s3fifo"
 )
@@ -139,8 +138,10 @@ func canPoolSharedStmt(s *stmt) bool {
 	return s.mutation != nil && s.serialMutationSafe
 }
 
+const estimatedStmtBytes = 768
+
 func estimateSharedStmtBytes(s *stmt) int64 {
-	n := int64(unsafe.Sizeof(*s)) + int64(len(s.poolKeySQL)) + int64(len(s.text)) + int64(len(s.origText)) + 1024
+	n := int64(estimatedStmtBytes) + int64(len(s.poolKeySQL)) + int64(len(s.text)) + int64(len(s.origText)) + 1024
 	if s.query != nil {
 		n += 1024
 	}

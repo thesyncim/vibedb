@@ -5,7 +5,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/pkg/s3fifo"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -196,8 +195,10 @@ func (m *sharedWireMeta) rowDescription(formats []int16) ([]byte, error) {
 	return encodeRowDescriptionFrame(nil, m.cols, formats)
 }
 
+const estimatedSharedWireMetaBytes = 512
+
 func (m *sharedWireMeta) estimateBytes() int64 {
-	n := int64(unsafe.Sizeof(*m)) + int64(len(m.sql)) + int64(len(m.lowered)) + int64(len(m.tag))
+	n := int64(estimatedSharedWireMetaBytes) + int64(len(m.sql)) + int64(len(m.lowered)) + int64(len(m.tag))
 	n += int64(len(m.paramOrder)) * 8
 	n += int64(len(m.paramOIDs)+len(m.colParamOIDs)+len(m.directColOIDs)) * 4
 	n += int64(len(m.dmlValueParams)) + int64(len(m.shapeArgKinds))

@@ -3,7 +3,6 @@ package driver
 import (
 	"math"
 	"sync"
-	"unsafe"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/s3fifo"
@@ -165,8 +164,10 @@ func emptyColumnarSlab(typ columnbatch.ColType) *directColumnarCol {
 	return &directColumnarCol{typ: typ, allASCII: true, sortedAscPK: true}
 }
 
+const estimatedDirectColumnarColBytes = 512
+
 func finalizeColumnarSlabBytes(col *directColumnarCol) int64 {
-	n := int64(unsafe.Sizeof(*col))
+	n := int64(estimatedDirectColumnarColBytes)
 	n += int64(cap(col.nulls)) * 8
 	n += int64(cap(col.ints)) * 8
 	n += int64(cap(col.floats)) * 8
