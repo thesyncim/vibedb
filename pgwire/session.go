@@ -38,6 +38,7 @@ func (s *Server) newSession(conn net.Conn) *session {
 			appliedReadStaleness: DefaultReadStaleness,
 		},
 	}
+	session.unnamedBind.init(&session.msg)
 	session.clockCtx.Context = session.baseContext
 	session.baseContext = &session.clockCtx
 	session.setTransport(conn)
@@ -437,6 +438,7 @@ func (s *session) release() {
 		_ = s.sql.Close()
 		s.sql = nil
 	}
+	s.unnamedBind = bindSlot{}
 }
 
 // flush pushes buffered output, applying the write deadline.

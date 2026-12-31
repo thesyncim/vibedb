@@ -54,11 +54,6 @@ func TestDriverWriteScratchSurvivesGC(t *testing.T) {
 	// A later failed row can leave the live range shorter than the borrows.
 	encoder.vals, encoder.seeds = encoder.vals[:0], encoder.seeds[:0]
 	encoder.release()
-	req := acquireDirectWriteReq()
-	req.doc, req.retry = doc, true
-	req.signal()
-	<-req.done
-	req.release()
 	_, tape, err := buildPooledJSONIndex(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -73,11 +68,6 @@ func TestDriverWriteScratchSurvivesGC(t *testing.T) {
 		t.Fatal("encoder lost its storage or retained a borrowed document")
 	}
 	encoder.release()
-	req = directWriteReqs.Get()
-	if req == nil || req.done == nil || len(req.done) != 0 || req.doc != nil || req.retry {
-		t.Fatal("request lost its signal or retained a previous write")
-	}
-	req.release()
 	tape = jsonIndexPool.Get()
 	if tape == nil || cap(*tape) > jsonIndexPoolMaxCap {
 		t.Fatal("index tape lost or oversized")

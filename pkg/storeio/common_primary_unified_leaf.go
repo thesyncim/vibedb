@@ -61,6 +61,38 @@ func (b *UnifiedPrimaryLeafBuilder) syncPlannerRecords(records []CommonPrimaryLe
 	return p
 }
 
+// ClearBorrowed ends the builder's use of the current records, page views,
+// and returned keys. Call it when the last MergedKey consumer is finished,
+// including after a failed merge, before recycling those inputs. The result
+// page in caller-owned dst remains valid. This operation is synchronous and
+// requires exclusive access to b. It preserves scratch capacity and builder
+// configuration (including typed renderers and summary definitions).
+func (b *UnifiedPrimaryLeafBuilder) ClearBorrowed() {
+	if b == nil {
+		return
+	}
+	// The input slice belongs to the caller. Only clear our own descriptor
+	// storage, including tails from larger merges or failed partial builds.
+	b.records = nil
+	b.plannerRecords = memlife.ResetSlice(b.plannerRecords[:cap(b.plannerRecords)], -1)
+	if p := b.planner; p != nil {
+		p.Records, p.GraphRecords = nil, nil
+		p.GraphPlaced, p.Unplaced = false, false
+		clear(p.Shapes[:cap(p.Shapes)])
+		p.ResetExtractState()
+	}
+	b.merge.source = b.merge.source[:0]
+	c := &b.compact
+	c.streamValues = memlife.ResetSlice(c.streamValues[:cap(c.streamValues)], -1)
+	c.patchMods = memlife.ResetSlice(c.patchMods[:cap(c.patchMods)], -1)
+	c.patchValues = memlife.ResetSlice(c.patchValues[:cap(c.patchValues)], -1)
+	c.union.unionDocs = memlife.ResetSlice(c.union.unionDocs[:cap(c.union.unionDocs)], -1)
+	c.union.fastColVals = memlife.ResetSlice(c.union.fastColVals[:cap(c.union.fastColVals)], -1)
+	c.stream.fsstHintBody, c.stream.fsstHintView, c.stream.tableDict = nil, nil, nil
+	c.stream.inner.SetFSSTHintBody(nil)
+	c.stream.inner.SetTableDict(nil)
+}
+
 // SetOpaqueValues configures the builder to treat every inline value as an
 // uninterpreted byte string. Opaque rows use one whole-value span so the
 // compact stripe can retain its binary stream coding, while the unified
@@ -277,7 +309,6 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 		return false
 	}
 	if cap(b.plannerRecords) > CompactPrimaryStripeMaxRows ||
-		cap(b.records) > CompactPrimaryStripeMaxRows ||
 		cap(b.compact.payload) > unifiedBuilderPoolMaxBytes ||
 		cap(b.compact.rawDocs) > unifiedBuilderPoolMaxBytes ||
 		cap(b.compact.stream.structuralBuf) > unifiedBuilderPoolMaxBytes ||
@@ -286,7 +317,7 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 		return false
 	}
 	b.plannerRecords = memlife.ResetSlice(b.plannerRecords[:cap(b.plannerRecords)], CompactPrimaryStripeMaxRows)
-	b.records = memlife.ResetSlice(b.records[:cap(b.records)], CompactPrimaryStripeMaxRows)
+	b.records = nil // borrowed from the caller
 
 	b.compactSummaryPointers = memlife.ResetSlice(b.compactSummaryPointers[:cap(b.compactSummaryPointers)], PageCatalogMaxSkipIndexes)
 	b.compactSummaryMin = memlife.ResetSlice(b.compactSummaryMin[:cap(b.compactSummaryMin)], PageCatalogMaxSkipIndexes)
@@ -365,7 +396,6 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 	st.tableDict = nil
 
 	m := &b.merge
-	m.records = memlife.ResetSlice(m.records[:cap(m.records)], CompactPrimaryStripeMaxRows)
 	m.source = memlife.ReuseCap(m.source, CompactPrimaryStripeMaxRows)
 	m.shapeOf = memlife.ReuseCap(m.shapeOf, CompactPrimaryStripeMaxRows)
 	m.ordinal = memlife.ReuseCap(m.ordinal, CompactPrimaryStripeMaxRows)

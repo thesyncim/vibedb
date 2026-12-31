@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"errors"
+	"slices"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
@@ -30,6 +31,14 @@ func (c *Table) mergePrimaryBatchColumns(
 	c.batchPrimaryChanges = c.batchPrimaryChanges[:0]
 	c.batchPrimaryReplacements = c.batchPrimaryReplacements[:0]
 	c.batchWaitingChanges = c.batchWaitingChanges[:0]
+	// keepPrimaryBatchLeafImage and the split path copy their results.
+	// Release the builder before dropping the overlay and input views.
+	defer func() {
+		c.primaryUnifiedBuilder.ClearBorrowed()
+		clear(c.batchPrimaryChanges)
+		clear(c.batchPrimaryReplacements)
+		clear(c.batchWaitingChanges)
+	}()
 	overlay := c.overlay()
 	if overlay.pendingBucket(leaf.resident.Bucket) {
 		if c.batchWaitingChanges, err = overlay.appendBucketChanges(
@@ -276,6 +285,9 @@ func (o *primaryUnifiedOverlay) appendBucketChanges(
 	if err != nil {
 		return dst, err
 	}
+	// Deduplication gives the exact output length. Reserve it once before
+	// installing any borrowed key or value in a growing change vector.
+	dst = slices.Grow(dst, len(indexes))
 	records := o.records
 	arena := o.arena
 	arenaLen := uint32(len(arena))

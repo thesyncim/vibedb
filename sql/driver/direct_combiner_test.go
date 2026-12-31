@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -426,7 +427,7 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 	}
 
 	mkInsert := func(val int64) *directWriteReq {
-		r := acquireDirectWriteReq()
+		r := new(directWriteReq)
 		r.kind = directWriteInsert
 		r.tableName = "items"
 		r.epoch = epoch
@@ -436,7 +437,7 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 		return r
 	}
 	mkUpdate := func(delta int64) *directWriteReq {
-		r := acquireDirectWriteReq()
+		r := new(directWriteReq)
 		r.kind = directWriteUpdate
 		r.tableName = "items"
 		r.epoch = epoch
@@ -478,7 +479,7 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 		{"upd3", r4, nil, true},
 	} {
 		if tc.r != r0 {
-			<-tc.r.done
+			tc.r.pending.Wait()
 		}
 		if !tc.r.handled {
 			t.Fatalf("%s: handled=false", tc.name)
@@ -493,7 +494,6 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 		if tc.wantUpd && !tc.r.updated {
 			t.Fatalf("%s: updated=false", tc.name)
 		}
-		tc.r.release()
 	}
 
 	// Verify final row value is strictly 10 + 5 + 7 + 3 = 25.
@@ -634,6 +634,101 @@ func TestDirectCombinerAdaptiveEWMAAndInFlight(t *testing.T) {
 	awaitDirectWriteWave(&ql, 5, int64(50*time.Millisecond), true, false)
 	if elapsed := time.Since(start); elapsed > 5*time.Millisecond {
 		t.Fatalf("awaitDirectWriteWave did not return immediately when target met: %s", elapsed)
+	}
+}
+
+// A promoted follower that observes close must return both its own
+// request and the followers it inherited, even when the signal precedes
+// the submitter's wait. Run the same connections through a second round.
+func TestDirectWritePromotedCloseRetry(t *testing.T) {
+	var clients [2]conn
+	var db database
+	var tbl table
+	dc := &tbl.directCombiner
+	db.closed = true
+	done := make(chan bool, len(clients))
+	for range 2 {
+		dc.running = true
+		for i := range clients {
+			go func() {
+				req := &clients[i].direct
+				req.key, req.doc = []byte("key"), []byte("{}")
+				req.kind, req.tableName = directWriteInsert, "items"
+				db.mu.RLock()
+				handled, updated, retry, err := db.submitDirectWrite(&tbl, req)
+				done <- !handled && !updated && retry && err == nil
+			}()
+		}
+		for deadline := time.Now().Add(5 * time.Second); dc.queueLen.Load() != int32(len(clients)); {
+			if time.Now().After(deadline) {
+				t.Fatal("followers did not enter the queue")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		dc.mu.Lock()
+		leader := dc.popLeaderLocked()
+		dc.mu.Unlock()
+		leader.pending.Done()
+		timeout := time.After(5 * time.Second)
+		for range clients {
+			select {
+			case retry := <-done:
+				if !retry {
+					t.Fatal("closed database did not request a retry")
+				}
+			case <-timeout:
+				t.Fatal("promoted writer left a waiter blocked")
+			}
+		}
+		for i := range clients {
+			if !reflect.ValueOf(clients[i].direct.directWriteData).IsZero() {
+				t.Fatalf("client %d retained a previous request", i)
+			}
+		}
+		if dc.head != nil || dc.tail != nil || dc.queued != 0 || dc.running {
+			t.Fatal("closed database retained a queued writer")
+		}
+	}
+}
+
+// Keep a whole burst outstanding before handing leadership back. One
+// iteration includes all clients, without scheduler parking or storage I/O.
+func directWriteHandoff(dc *directWriteCombiner, clients []conn) {
+	for i := range clients {
+		req := &clients[i].direct
+		req.operand = int64(i)
+		dc.enqueueLocked(req)
+	}
+	for i := range clients {
+		req := dc.popLeaderLocked()
+		req.pending.Done()
+		req.pending.Wait()
+		if req.operand != int64(i) || !req.promoted {
+			panic("incorrect handoff")
+		}
+		req.reset()
+	}
+}
+
+func TestDirectWriteHandoffReusesRequests(t *testing.T) {
+	var dc directWriteCombiner
+	clients := make([]conn, 128)
+	assertZeroAllocs(t, "128 simultaneous requests", 100, func() {
+		directWriteHandoff(&dc, clients)
+	})
+}
+
+func BenchmarkDirectWriteHandoff(b *testing.B) {
+	for _, n := range []int{4, 32, 128} {
+		b.Run(fmt.Sprintf("Clients%d", n), func(b *testing.B) {
+			var dc directWriteCombiner
+			clients := make([]conn, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				directWriteHandoff(&dc, clients)
+			}
+			b.ReportMetric(float64(reflect.TypeFor[directWriteReq]().Size()), "request-B/client")
+		})
 	}
 }
 

@@ -235,14 +235,13 @@ func (p *reactorPool) handOffToShard(sess *session, origConn net.Conn, shardIdx 
 	dupFD := -1
 	var dupErr error
 	if err := raw.Control(func(fd uintptr) {
-		dupFD, dupErr = unix.Dup(int(fd))
+		dupFD, dupErr = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
 	}); err != nil || dupErr != nil || dupFD < 0 {
 		if dupFD >= 0 {
 			_ = unix.Close(dupFD)
 		}
 		return false
 	}
-	unix.CloseOnExec(dupFD)
 	if err := unix.SetNonblock(dupFD, true); err != nil {
 		_ = unix.Close(dupFD)
 		return false

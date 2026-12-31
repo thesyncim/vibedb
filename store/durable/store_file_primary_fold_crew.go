@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // primaryFoldLeavesPerWorker is how many leaves a crew encodes per worker
@@ -39,6 +40,25 @@ type primaryFoldLane struct {
 
 	appendRecords []storeio.CommonPrimaryLeafRecord
 	appendSpans   []ingestAppendDocSpan
+}
+
+// A checkpoint encodes directly into its result slot. Run cuts and ingest
+// instead borrow a temporary page until they copy out their image. The lane
+// retains one such page only if it has served either of those operations.
+func (lane *primaryFoldLane) workPage() []byte {
+	if lane.page == nil {
+		lane.page = make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
+	}
+	return lane.page
+}
+
+// Only the fallback that renders complete rows needs a mutation workspace.
+// The writer supplies its own. Each helper grows its own on first fallback.
+func (lane *primaryFoldLane) rowScratch() *storeio.PrimaryLeafMutationScratch {
+	if lane.rows == nil {
+		lane.rows = storeio.NewPrimaryLeafMutationScratch(storeio.CommonPrimaryLeafMaxExtentBytes)
+	}
+	return lane.rows
 }
 
 // primaryFoldedLeaf is a leaf's checkpoint image.
@@ -153,8 +173,6 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 			owner := crew
 			crew.lanes[i] = primaryFoldLane{
 				start:   func() { owner.run(&owner.lanes[i]) },
-				page:    make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes),
-				rows:    storeio.NewPrimaryLeafMutationScratch(storeio.CommonPrimaryLeafMaxExtentBytes),
 				builder: storeio.NewUnifiedPrimaryLeafBuilder(),
 			}
 		}
@@ -166,26 +184,9 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 		crew.work = make(chan bool, workers)
 	}
 	for i := range crew.lanes[:workers] {
-		builder := crew.lanes[i].builder
-		builder.SetTypedDocument(c.renderTypedDocument)
-		builder.SetKeepCodecs(true)
-		if err := builder.SetCompactPrimarySummaries(nil); err != nil {
+		if err := crew.lanes[i].configure(c); err != nil {
 			for j := range i + 1 {
-				crew.lanes[j].builder.SetTypedDocument(nil)
-			}
-			primaryFoldCrews.put(crew)
-			return nil, err
-		}
-		if err := builder.SetOpaqueValues(c.options.OpaqueValues); err != nil {
-			for j := range i + 1 {
-				crew.lanes[j].builder.SetTypedDocument(nil)
-			}
-			primaryFoldCrews.put(crew)
-			return nil, err
-		}
-		if err := builder.SetCompactPrimarySummaries(c.options.skipIndexes); err != nil {
-			for j := range i + 1 {
-				crew.lanes[j].builder.SetTypedDocument(nil)
+				crew.lanes[j].detach()
 			}
 			primaryFoldCrews.put(crew)
 			return nil, err
@@ -196,6 +197,44 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 		go crew.lanes[i].start()
 	}
 	return crew, nil
+}
+
+func (lane *primaryFoldLane) configure(c *Table) error {
+	b := lane.builder
+	b.SetTypedDocument(c.renderTypedDocument)
+	b.SetKeepCodecs(true)
+	if err := b.SetOpaqueValues(c.options.OpaqueValues); err != nil {
+		return err
+	}
+	if len(c.options.skipIndexes) == 0 {
+		return nil
+	}
+	return b.SetCompactPrimarySummaries(c.options.skipIndexes)
+}
+
+// detach runs before a crew can be used by another table, including when
+// configuration fails before the helpers start. A nil summary list is valid
+// for every builder and removes its immutable catalog references.
+func (lane *primaryFoldLane) detach() {
+	lane.builder.SetTypedDocument(nil)
+	lane.builder.SetBulkFSSTHints(false)
+	lane.builder.SetBulkCanonical(false)
+	if !lane.builder.MergesColumns() {
+		_ = lane.builder.SetCompactPrimarySummaries(nil)
+	}
+	lane.stripe = storeio.CompactPrimaryStripeView{}
+	lane.releaseChanges()
+	clear(lane.appendRecords[:cap(lane.appendRecords)])
+	lane.appendRecords = lane.appendRecords[:0]
+	lane.appendSpans = lane.appendSpans[:0]
+}
+
+func (lane *primaryFoldLane) releaseChanges() {
+	// A full leaf can replace all its keys in one wave. Never retain
+	// unbounded tombstone histories, or stale views in a shorter wave.
+	lane.changes = memlife.ResetSlice(lane.changes[:cap(lane.changes)], 2*storeio.CompactPrimaryStripeMaxRows)
+	// The serial lane reuses the table's unindexed batch replacements too.
+	lane.replacements = memlife.ResetSlice(lane.replacements[:cap(lane.replacements)], 2*storeio.CompactPrimaryStripeMaxRows)
 }
 
 // encode encodes the next leaves of pending and returns their images, which
@@ -260,9 +299,15 @@ func (crew *primaryFoldCrew) encodeLeaf(
 		lease.Header(), lease.Page(), c.storeID, pending.leafRoute.Bucket,
 	)
 	if !ok {
+		lane.stripe = storeio.CompactPrimaryStripeView{}
 		return false
 	}
-	defer func() { lane.stripe = storeio.CompactPrimaryStripeView{} }()
+	// Copy the image and first key before detaching the planner. The
+	// cache page stays pinned until no lane or builder can refer to it.
+	defer func() {
+		lane.builder.ClearBorrowed()
+		lane.stripe = storeio.CompactPrimaryStripeView{}
+	}()
 	if cap(dst.image) < storeio.CommonPrimaryLeafMaxExtentBytes {
 		dst.image = make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
 	}
@@ -299,17 +344,8 @@ func (crew *primaryFoldCrew) finish() {
 		crew.work <- false
 	}
 	crew.wave.Wait()
-	for i := range crew.lanes {
-		lane := &crew.lanes[i]
-		lane.builder.SetTypedDocument(nil)
-		lane.builder.SetBulkFSSTHints(false)
-		lane.builder.SetBulkCanonical(false)
-		lane.stripe = storeio.CompactPrimaryStripeView{}
-		clear(lane.changes[:cap(lane.changes)])
-		clear(lane.replacements[:cap(lane.replacements)])
-		clear(lane.appendRecords[:cap(lane.appendRecords)])
-		lane.appendRecords = lane.appendRecords[:0]
-		lane.appendSpans = lane.appendSpans[:0]
+	for i := range crew.lanes[:crew.workers] {
+		crew.lanes[i].detach()
 	}
 	crew.table, crew.base, crew.visible, crew.pending = nil, nil, nil, nil
 	primaryFoldCrews.put(crew)
@@ -333,13 +369,17 @@ func (c *Table) encodeFoldedPrimaryLeaf(
 	if merged || err != nil {
 		return primaryFoldedLeaf{image: image, firstKey: firstKey, rows: rows, was: stripe.Len()}, err
 	}
-	records, err := stripe.RenderRecordsWithScratch(lane.rows)
+	records, err := stripe.RenderRecordsWithScratch(lane.rowScratch())
 	if err != nil {
 		return primaryFoldedLeaf{}, fmt.Errorf(
 			"render compact checkpoint bucket=%d rows=%d: %w", bucket, stripe.Len(), err,
 		)
 	}
 	if c.overlay().pendingBucket(bucket) {
+		// applyBucket can substitute borrowed overlay slices into the row
+		// workspace. Clear those headers after encoding on every return.
+		// The first key itself remains borrowed until the caller copies it.
+		defer clear(records[:cap(records)])
 		_, waiting := c.overlay().pendingBucketDeltas(bucket)
 		records = slices.Grow(records, max(waiting, 0))
 		records, err = c.overlay().applyBucket(records, bucket, visible.root.Generation)

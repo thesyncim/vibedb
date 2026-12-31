@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibejson v0.12.1
-	github.com/thesyncim/vibekit v0.10.2
+	github.com/thesyncim/vibekit v0.11.0
 )
 
 require (

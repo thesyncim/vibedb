@@ -212,3 +212,54 @@ type noRows struct{}
 func (*noRows) Get(context.Context, [][]byte, *RowBatch, []bool) error { return nil }
 func (*noRows) Ordered() bool                                          { return false }
 func (*noRows) Scan(context.Context, Span, *Pushdown, int, Sink) error { return nil }
+
+func BenchmarkFirstRowChange(b *testing.B) {
+	key, old, doc := []byte("a"), []byte("before"), []byte("after")
+	b.ReportAllocs()
+	for b.Loop() {
+		var c Changes
+		c.Update(key, old, key, doc)
+		if c.Moves(0) {
+			b.Fatal("unexpected move")
+		}
+		c.Reset()
+	}
+}
+
+func TestFirstRowChangeZeroAlloc(t *testing.T) {
+	key, old, doc := []byte("a"), []byte("before"), []byte("after")
+	if n := testing.AllocsPerRun(100, func() {
+		var c Changes
+		c.Update(key, old, key, doc)
+		if c.Moves(0) {
+			t.Fatal("unexpected move")
+		}
+		c.Reset()
+	}); n != 0 {
+		t.Fatalf("first update allocated %g objects", n)
+	}
+	var c Changes
+	c.Insert(key, doc)
+	c.Update(key, old, key, doc)
+	c.Delete(key, old)
+	if k, d := c.Old(0); k != nil || d != nil {
+		t.Fatal("insert has old row")
+	}
+	if k, d := c.Old(1); string(k) != "a" || string(d) != "before" || cap(d) != len(d) {
+		t.Fatal("old row misaligned or unbounded")
+	}
+	if k, d := c.New(2); k != nil || d != nil {
+		t.Fatal("delete has new row")
+	}
+	c.Reset()
+	for _, r := range []*changeRows{&c.old, &c.new} {
+		if r.n != 0 || r.first.key != nil || r.first.doc != nil || len(r.tail) != 0 || cap(r.tail) < 2 {
+			t.Fatal("unexpected reset state")
+		}
+		for _, row := range r.tail[:cap(r.tail)] {
+			if row.key != nil || row.doc != nil {
+				t.Fatal("retained row after reset")
+			}
+		}
+	}
+}

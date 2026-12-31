@@ -7,6 +7,8 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/primaryleaf"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const unifiedRowInWholeHeap = -2
@@ -20,7 +22,6 @@ type CompactPrimaryChange struct {
 
 // compactPrimaryMergeScratch is the merge's reusable storage.
 type compactPrimaryMergeScratch struct {
-	records []CommonPrimaryLeafRecord
 	source  []int32 // merged row -> base row, or ^change
 	shapeOf []uint16
 	ordinal []uint16
@@ -59,7 +60,8 @@ func CanMergeCompactPrimaryStripe(base *CompactPrimaryStripeView, builder *Unifi
 // rendered or parsed. changes are in key order without duplicates. Slots
 // become lexical ranks. rows is the number of rows left, whose keys the
 // builder's MergedKey returns until its next use. Rows that don't fit, or more
-// than maxRows, are ErrCommonPrimaryLeafFull.
+// than maxRows, are ErrCommonPrimaryLeafFull. Call builder.ClearBorrowed after
+// consuming the keys, before recycling base or changes, even on an error.
 func MergeCompactPrimaryStripe(
 	dst []byte,
 	header CommonPrimaryLeafHeader,
@@ -107,11 +109,17 @@ func mergeCompactPrimaryStripe(
 	if !CanMergeCompactPrimaryStripe(base, builder) {
 		return nil, 0, fmt.Errorf("%w: compact merge input", ErrInvalidWrite)
 	}
-	defer func() { builder.merge.columns, builder.merge.from = builder.merge.columns[:0], nil }()
+	defer func() {
+		// Columns borrow the base page only for encoding. A fallback can
+		// shorten the batch before we get here, so also clear the tail.
+		m := &builder.merge
+		m.from = nil
+		m.columns = memlife.ResetSlice(m.columns[:cap(m.columns)], -1)
+	}()
 	if err := builder.loadMerge(base, header, changes, from, to, maxRows); err != nil {
 		return nil, len(builder.merge.source), err
 	}
-	rows = len(builder.records)
+	rows = len(builder.plannerRecords)
 	payload, err := buildPreparedCompactPrimaryStripePayloadRows(rows, builder)
 	if err != nil {
 		return nil, rows, err
@@ -129,24 +137,49 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 	if err := m.order(base, changes); err != nil {
 		return err
 	}
-	if to = min(to, len(m.source)); from >= to && from != 0 {
+	if to = min(to, len(m.source)); from < 0 || to < 0 || from >= to && from != 0 {
 		return fmt.Errorf("%w: compact merge part", ErrInvalidWrite)
 	} else if to-from != len(m.source) {
 		m.replaces = false
 		m.source = m.source[:copy(m.source, m.source[from:to])]
-		m.records = m.records[:copy(m.records, m.records[from:to])]
+	}
+	// Materialize just the selected rows, directly in planner storage. This
+	// is also the key directory for a full leaf that the caller must split.
+	p := b.ensurePlanner()
+	b.records = nil
+	b.plannerRecords = slices.Grow(b.plannerRecords[:0], len(m.source))[:len(m.source)]
+	changed, typedBytes := 0, 0
+	for at, source := range m.source {
+		record := &b.plannerRecords[at]
+		if source < 0 {
+			change := &changes[^source]
+			*record = primaryleaf.CommonPrimaryLeafRecord{
+				Key: change.Key,
+				Value: primaryleaf.CommonPrimaryLeafValue{
+					Inline: change.Value.Inline, Overflow: toFramePageRef(change.Value.Overflow),
+				},
+			}
+			changed++
+			if p.TypedDocument != nil && isVRT1Row(change.Value.Inline) {
+				typedBytes += min(len(change.Value.Inline), unifiedBuilderPoolMaxBytes-typedBytes)
+			}
+		} else {
+			*record = primaryleaf.CommonPrimaryLeafRecord{Key: m.key(int(source))}
+			if ref, overflow := base.OverflowRef(int(source)); overflow {
+				record.Value.Overflow = toFramePageRef(ref)
+			}
+		}
 	}
 	if len(m.source) > min(maxRows, CompactPrimaryStripeMaxRows) {
 		return ErrCommonPrimaryLeafFull
 	}
-	p := b.ensurePlanner()
-	b.syncPlannerRecords(m.records)
+	p.Records = b.plannerRecords
 	p.GraphRecords, p.GraphPlaced, p.Unplaced = nil, false, true
 	p.Heap = p.Heap[:0]
 	p.Rows = slices.Grow(p.Rows[:0], len(m.source))[:0]
 	p.Shapes = p.Shapes[:0]
 	if b.beginColumns(base, header) {
-		if kept, err := b.loadColumns(base); kept || err != nil {
+		if kept, err := b.loadColumns(base, changed, typedBytes); kept || err != nil {
 			m.from = base
 			return err
 		}
@@ -178,8 +211,7 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 			// The row is its only value. Growing the heap leaves the bytes of
 			// this slice as they are.
 			span := p.Spans[int(m.first[stored])+int(m.ordinal[source])]
-			b.records[at].Value.Inline = p.Heap[span.Start:span.End:span.End]
-			b.plannerRecords[at].Value.Inline = b.records[at].Value.Inline
+			b.plannerRecords[at].Value.Inline = p.Heap[span.Start:span.End:span.End]
 			if err := mapPrimaryLeafErr(p.ExtractRow(at, len(m.source))); err != nil {
 				return err
 			}
@@ -251,17 +283,20 @@ func (b *UnifiedPrimaryLeafBuilder) loadMergeUnion(base *CompactPrimaryStripeVie
 		}
 		start := end
 		end = m.rawEnds[at]
-		m.records[at].Value = CommonPrimaryLeafValue{Inline: m.rawDocs[start:end:end]}
+		b.plannerRecords[at].Value.Inline = m.rawDocs[start:end:end]
 	}
-	p := b.ensurePlanner()
-	b.syncPlannerRecords(m.records)
-	p.GraphRecords, p.GraphPlaced, p.Unplaced = nil, false, true
-	return mapPrimaryLeafErr(p.ExtractRows(len(m.source)))
+	return mapPrimaryLeafErr(b.planner.ExtractRows(len(m.source)))
 }
 
 // order merges the base keys with the changes and lists the rows that remain.
 func (m *compactPrimaryMergeScratch) order(base *CompactPrimaryStripeView, changes []CompactPrimaryChange) error {
 	m.keys, m.keyEnds = m.keys[:0], slices.Grow(m.keyEnds[:0], base.rows)
+	// A replacement usually has the same width as the base keys. Bound
+	// the estimate before multiplying even when an input key is malformed.
+	if len(changes) != 0 && base.rows != 0 {
+		width := min(len(changes[0].Key), unifiedBuilderPoolMaxBytes/base.rows)
+		m.keys = slices.Grow(m.keys, base.rows*width)
+	}
 	var keyState compactStreamSequentialState
 	for row := range base.rows {
 		start := len(m.keys)
@@ -281,7 +316,6 @@ func (m *compactPrimaryMergeScratch) order(base *CompactPrimaryStripeView, chang
 		m.keyEnds = append(m.keyEnds, uint32(len(m.keys)))
 	}
 	m.source = slices.Grow(m.source[:0], base.rows+len(changes))
-	m.records = slices.Grow(m.records[:0], base.rows+len(changes))
 	m.replaces = true
 	at := 0
 	for row := 0; row < base.rows || at < len(changes); {
@@ -293,12 +327,7 @@ func (m *compactPrimaryMergeScratch) order(base *CompactPrimaryStripeView, chang
 			}
 		}
 		if order < 0 {
-			record := CommonPrimaryLeafRecord{Key: m.key(row)}
-			if ref, overflow := base.OverflowRef(row); overflow {
-				record.Value.Overflow = ref
-			}
 			m.source = append(m.source, int32(row))
-			m.records = append(m.records, record)
 			row++
 			continue
 		}
@@ -311,7 +340,6 @@ func (m *compactPrimaryMergeScratch) order(base *CompactPrimaryStripeView, chang
 		}
 		if !change.Remove {
 			m.source = append(m.source, ^int32(at))
-			m.records = append(m.records, CommonPrimaryLeafRecord{Key: change.Key, Value: change.Value})
 		}
 		at++
 		if order == 0 {
@@ -435,10 +463,10 @@ func (b *UnifiedPrimaryLeafBuilder) adoptShape(base *CompactPrimaryStripeView, s
 	return nil
 }
 
-// MergedKey returns the key of a row of the last merge.
+// MergedKey borrows a key until the next builder use or ClearBorrowed.
 func (b *UnifiedPrimaryLeafBuilder) MergedKey(row int) []byte {
-	if row >= len(b.merge.records) {
+	if row < 0 || row >= len(b.merge.source) || row >= len(b.plannerRecords) {
 		return nil
 	}
-	return b.merge.records[row].Key
+	return b.plannerRecords[row].Key
 }

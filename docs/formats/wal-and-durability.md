@@ -329,6 +329,13 @@ every accepted record and the exact truncation boundary:
 
 ### Buffering, group commit, and fsync barriers
 
+- Each SQL connection owns one direct write request. Its key and operands
+  remain valid through queueing, promotion and durable completion. The
+  leader signals after its last access. The submitting connection consumes
+  the result and clears the request before another statement can use it.
+- A checkpoint worker borrows its input changes through the final merged key
+  lookup. It drops row, column and page references before another table can
+  reuse the worker. Row buffers and work pages grow only on paths using them.
 - `RecoveryJournal` optionally coalesces sequential appends in a 64 KiB buffer
   (`recoveryJournalWriteBufSize = 65536`). A flush error stays sticky until
   `Recycle` drops the affected window.

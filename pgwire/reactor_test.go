@@ -684,6 +684,120 @@ func TestReactorReadAfterWriteReturnsInline(t *testing.T) {
 	}
 }
 
+func TestReactorWaiterHandoffZeroAlloc(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	rc := &reactorConn{fd: fds[0]}
+	defer rc.finalize()
+	for _, fd := range fds {
+		if err := unix.SetNonblock(fd, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := newReactorPoller()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	first, err := rc.waiter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The runtime deadline may expire while the shard owns the socket.
+	// Its next event still belongs to the shard, then to the new worker.
+	b := []byte{42}
+	if _, err := first.Read(b, time.Now().Add(-time.Second)); err != os.ErrDeadlineExceeded {
+		t.Fatalf("expired read: %v", err)
+	}
+	until := time.Now().Add(time.Minute)
+	turn := func() {
+		p.queueRead(rc.fd)
+		if n, err := unix.Write(fds[1], b); n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+		// An interrupted poll reports zero events, even with data ready.
+		deadline := time.Now().Add(time.Second)
+		for {
+			n, err := p.wait(1000)
+			if n == 0 && err == nil && time.Now().Before(deadline) {
+				continue
+			}
+			if n != 1 || err != nil {
+				t.Fatalf("read event: %d, %v", n, err)
+			}
+			break
+		}
+		p.deleteSync(rc.fd, reactorArmRead)
+		w, err := rc.waiter()
+		if err != nil || w != first {
+			t.Fatalf("waiter replaced: %v", err)
+		}
+		b[0] = 0
+		if n, err := w.Read(b, until); n != 1 || err != nil || b[0] != 42 {
+			t.Fatalf("handoff read: %d, %v, %x", n, err, b)
+		}
+	}
+	if got := testing.AllocsPerRun(30, turn); got != 0 {
+		t.Fatalf("worker handoff allocated %g objects", got)
+	}
+	rc.finalize()
+	if rc.wait != nil || !rc.fdClosed {
+		t.Fatal("socket still owned by closed connection")
+	}
+	if n, err := unix.Read(fds[1], b); n != 0 || err != nil {
+		t.Fatalf("peer did not observe EOF: %d, %v", n, err)
+	}
+}
+
+func TestReactorWaiterAdoptionFailure(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	// A blocking socket cannot be used with the runtime poller. The
+	// failed transfer closes it and neither shutdown nor finalization may
+	// touch the now reusable descriptor.
+	rc := &reactorConn{fd: fds[0]}
+	if w, err := rc.waiter(); err == nil || w != nil || !rc.closed.Load() || !rc.fdClosed {
+		t.Fatalf("adoption left a stale socket: %v, %v", w, err)
+	}
+	rc.Shutdown()
+	rc.finalize()
+}
+
+func TestReactorWorkerBuffersZeroAlloc(t *testing.T) {
+	// More simultaneously borrowed pairs than the shared idle pool holds.
+	var conns [128]reactorConn
+	for i := range conns {
+		rc := &conns[i]
+		rc.fdClosed = true
+		work := rc.workerBuffers()
+		work.rx[0], work.tx[0] = byte(i), byte(^i)
+	}
+	if got := testing.AllocsPerRun(30, func() {
+		for i := range conns {
+			work := conns[i].workerBuffers()
+			if work.rx[0] != byte(i) || work.tx[0] != byte(^i) {
+				t.Fatal("buffer reused during an active lease")
+			}
+		}
+	}); got != 0 {
+		t.Fatalf("reborrowing worker buffers allocated %g objects", got)
+	}
+	for i := range conns {
+		rc := &conns[i]
+		rc.finalize()
+		rc.finalize()
+		if rc.buffers != nil {
+			t.Fatal("closed connection retained worker storage")
+		}
+	}
+}
+
 func TestReactorZeroAllocStickyAndPartialRead(t *testing.T) {
 	_, srv := setupReactorTestDB(t)
 	s, conn := newFusedTestSession(t, srv, true)
@@ -790,7 +904,7 @@ func TestReactorZeroAllocStickyAndPartialRead(t *testing.T) {
 	}
 
 	// A complete read and trailing partial frame must not retain the
-	// worker's receive storage when the worker gives up its lease.
+	// worker's receive storage on the next borrow.
 	joined := append(append(work.rx[:0], req...), req[:mid]...)
 	if got := burst.step(rc, joined, work.tx[:]); got != stickyBuffered {
 		t.Fatalf("partial tail action %d", got)

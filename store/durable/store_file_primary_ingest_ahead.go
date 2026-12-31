@@ -178,7 +178,6 @@ func (c *Table) ingestReadAhead(
 		for i := range a.leaves {
 			c.ingestMergeColumns(ws, &lane, &a.leaves[i])
 		}
-		clear(lane.changes)
 		ws.changes = lane.changes[:0]
 		c.schemaIndexScratch, c.primaryUnifiedCanonical = lane.index, lane.documents[:0]
 		return nil
@@ -246,6 +245,11 @@ func (c *Table) ingestMergeColumns(ws *ingestWorkspace, lane *primaryFoldLane, l
 	}
 	a := &ws.ahead
 	lane.changes, lane.documents = lane.changes[:0], lane.documents[:0]
+	defer func() {
+		lane.builder.ClearBorrowed()
+		clear(lane.changes)
+		lane.changes = lane.changes[:0]
+	}()
 	for row := l.from; row < l.to; row++ {
 		key, remove := a.key(row), a.rows[row].remove
 		rank, found := stripe.FindKey(key)
@@ -291,7 +295,7 @@ func (c *Table) ingestMergeColumns(ws *ingestWorkspace, lane *primaryFoldLane, l
 	}
 	header := storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: ws.generation, Bucket: l.leaf.bucket}
 	image, n, err := storeio.MergeCompactPrimaryStripe(
-		lane.page, header, &stripe, lane.changes, storeio.CompactPrimaryStripeMaxRows, lane.builder,
+		lane.workPage(), header, &stripe, lane.changes, storeio.CompactPrimaryStripeMaxRows, lane.builder,
 	)
 	if err != nil || n != rows {
 		return

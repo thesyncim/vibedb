@@ -3,24 +3,11 @@
 package pgwire
 
 import (
-	"time"
+	"net"
 
 	"github.com/thesyncim/vibekit/reactor"
 	"golang.org/x/sys/unix"
 )
-
-type reactorWaiter struct {
-	*reactor.Waiter
-	readUntil time.Time
-}
-
-func newReactorWaiter(fd int) (*reactorWaiter, error) {
-	w, err := reactor.NewWaiter(fd)
-	if err != nil {
-		return nil, err
-	}
-	return &reactorWaiter{Waiter: w}, nil
-}
 
 func ignoringInterrupts(call func(int, []byte) (int, error), fd int, b []byte) (int, error) {
 	for {
@@ -30,30 +17,25 @@ func ignoringInterrupts(call func(int, []byte) (int, error), fd int, b []byte) (
 	}
 }
 
-func (w *reactorWaiter) Read(b []byte, until time.Time) (int, error) {
-	n, err := w.Waiter.Read(b, until)
-	if err == nil || !until.Equal(w.readUntil) {
-		w.readUntil = until
-	}
-	return n, err
-}
-
-// waiter returns the connection's waiter, for its worker.
-func (rc *reactorConn) waiter() (*reactorWaiter, error) {
-	if rc.wait == nil {
-		w, err := newReactorWaiter(rc.fd)
-		if err != nil {
-			return nil, err
-		}
-		rc.wait = w
-	}
-	return rc.wait, nil
-}
-
-// endWait lets go of the waiter before the connection leaves its worker.
-func (rc *reactorConn) endWait() {
+// The disarmed socket's current worker is the sole waiter user. On first
+// use, transfer close responsibility under closeMu so concurrent Shutdown
+// cannot touch a recycled fd if adoption fails. A rearmed socket keeps its
+// waiter dormant until the next worker takes over.
+func (rc *reactorConn) waiter() (*reactor.Waiter, error) {
 	if rc.wait != nil {
-		_ = rc.wait.Close()
-		rc.wait = nil
+		return rc.wait, nil
 	}
+	rc.closeMu.Lock()
+	defer rc.closeMu.Unlock()
+	if rc.fdClosed || rc.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	w, err := reactor.AdoptWaiter(rc.fd)
+	if err != nil {
+		rc.fdClosed = true
+		rc.closed.Store(true)
+		return nil, err
+	}
+	rc.wait = w
+	return w, nil
 }

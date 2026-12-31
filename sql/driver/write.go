@@ -661,12 +661,14 @@ func validateDocument(
 	if len(document) > maxDocumentBytes {
 		return durable.ErrDocumentTooLarge
 	}
-	need := len(document)/8 + 8
+	// A wider scalar needs no additional entries. Use byte length only
+	// when reserving a new tape or after the parser reports a full one.
+	seed := len(document)/8 + 8
+	if cap(*tape) == 0 {
+		*tape = make([]vibejson.IndexEntry, seed)
+	}
 	limit := len(document) + 2
 	for {
-		if cap(*tape) < need {
-			*tape = make([]vibejson.IndexEntry, need)
-		}
 		index, err := vibejson.BuildIndex(
 			document, (*tape)[:cap(*tape)],
 		)
@@ -680,7 +682,8 @@ func validateDocument(
 			}
 			return schema.ValidateIndex(index)
 		}
-		need = min(2*cap(*tape), limit)
+		need := min(max(seed, 2*cap(*tape)), limit)
+		*tape = make([]vibejson.IndexEntry, need)
 	}
 }
 

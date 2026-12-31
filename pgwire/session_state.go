@@ -229,9 +229,9 @@ type sessionObjects struct {
 	// Allocate scratch only on first use and release all references after
 	// each statement, including failures.
 	simplePortal *portal
-	// sparePortal caches one closed extended-protocol portal across Sync and
-	// Close('P') so steady-state Bind/Execute/Sync loops avoid reallocating the
-	// portal struct and its argument stores.
+	// The unnamed portal has a single, session-owned slot. Other portal
+	// users can recycle one additional object through sparePortal.
+	unnamedBind bindSlot
 	sparePortal *portal
 	// simpleCache reuses lowered preparations across identical simple-query
 	// texts; see simple_cache.go. It shares the prepared-input byte budget

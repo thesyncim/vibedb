@@ -18,9 +18,10 @@ dataset, CPU count, and durability settings constant when comparing two builds.
 ## Mixed PostgreSQL workload
 
 [BenchmarkMixedPGWireTCP](../../pgwire/mixed_tcp_test.go) opens a temporary
-file database with the default SQL durability settings. One or four loopback
-TCP clients each prepare an UPDATE and a point SELECT and warm up with
-500 statements. Each client owns a disjoint range of the 1,000 seeded rows.
+file database with the default SQL durability settings. Each of 1, 4, 32 or 128
+loopback TCP clients prepares an UPDATE and a point SELECT, then warms up
+with 500 statements. The clients divide all 1,000 seeded rows into disjoint
+ranges, including the remainder when the client count does not divide 1,000.
 A cycle updates a changing key, reads it back and reads three other keys.
 Each timed operation includes one binary-parameter Bind/Execute/Sync round
 trip and checks the result, command tag and idle transaction status.
@@ -29,36 +30,46 @@ trip and checks the result, command tag and idle transaction status.
 go test ./pgwire -run '^$' -bench '^BenchmarkMixedPGWireTCP$' -cpu=4 -benchmem -benchtime=30s -count=3
 ```
 
-Compare equal statement counts with `-benchtime=1500000x`. The process totals
+For a fixed count across all clients, use `-benchtime=1000000x`. Select one
+level with `-bench '^BenchmarkMixedPGWireTCP$/^Clients128$'`. Run each level
+in a fresh process to include first checkpoint growth in its own sample.
+Alternate the order of baseline and candidate binaries on the same host.
+
+The process totals
 `heap-allocs`, `heap-B` and `gc-cycles` cover the timed interval across clients,
 server, database, dependencies and Go runtime. Divide the totals by the
 iteration count before comparing runs of different lengths. Integer
 `allocs/op` and `B/op` can round down to zero. These counters exclude mapped
 storage and native allocations. The separate `tracked-allocs`, `tracked-frees`
 and `tracked-live-B-delta` metrics cover VibeMem's tagged resources. The
-fixture drains idle storage arenas and spill mappings and checks store, I/O arena, spill and
-scratch lease counters against the pre-open snapshot after shutdown.
+fixture drains idle storage arenas and spill mappings and checks store,
+I/O arena, spill and scratch lease counters against the pre-open snapshot after shutdown.
 
-Capture every sampled Go heap allocation in a separate run. The profile test
-forces garbage collection at the boundaries of a 10,000-statement interval.
-The difference includes profile capture, worker startup and any lease
-reacquisition after the pause. Inspect both object counts and bytes.
+Capture full-rate Go heap profiles separately. Each profile brackets the
+requested number of statements with forced collections. The default is
+10,000 statements. Profile capture and client startup can contribute to
+the difference. The example excludes profile serialization from the report.
+Inspect both object counts and bytes, and compare short and long samples to
+separate growth of reusable buffers from allocation on every operation.
 
 ```sh
 dir=$(mktemp -d)
 go test -c -o "$dir/pgwire.test" ./pgwire
-VIBEDB_PGWIRE_PROFILE="$dir/mixed" "$dir/pgwire.test" -test.run '^TestMixedPGWireProfile$' -test.cpu=4 -test.memprofilerate=1
-for n in 1 4; do
+for n in 4 32 128; do
   base="$dir/mixed.Clients$n"
+  VIBEDB_PGWIRE_PROFILE="$dir/mixed" VIBEDB_PGWIRE_PROFILE_STATEMENTS=500000 \
+    "$dir/pgwire.test" -test.run "^TestMixedPGWireProfile$/^Clients${n}$" \
+    -test.cpu=4 -test.memprofilerate=1 -test.timeout=15m
   for metric in alloc_objects alloc_space; do
-    go tool pprof -top "-$metric" -base "$base.start" "$dir/pgwire.test" "$base.end"
+    go tool pprof -top "-$metric" -ignore='runtime/pprof' \
+      -base "$base.start" "$dir/pgwire.test" "$base.end"
   done
 done
 ```
 
-For checkpoint costs, profile a longer fixed-count benchmark with
-`-test.memprofilerate=1 -test.memprofile=FILE` and compare against a shorter
-run of the same client count. Independent runs include scheduling noise.
+For a long GC trace, run the benchmark with `GODEBUG=gctrace=1` and
+`-benchtime=135s`. Separate runtime-forced collections from heap pressure
+and exclude benchmark calibration when interpreting the trace.
 
 ## Embedded SQL allocations
 

@@ -321,6 +321,7 @@ type conn struct {
 	mutationCtx      cooperativeContext
 	memory           *memoryConnector
 	turn             writeTurn
+	direct           directWriteReq
 	warmKey          []byte
 	db               *database
 	exec             query.Exec
