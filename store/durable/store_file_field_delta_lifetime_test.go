@@ -84,7 +84,7 @@ func TestFieldDeltaRepeatedKeysZeroAlloc(t *testing.T) {
 		}
 	}
 	fc := tbl.fieldDeltas.Load()
-	if fc == nil || len(fc.changed) != 0 || len(fc.staged) != 0 || len(fc.entries) != 0 {
+	if fc == nil || len(fc.staged) != 0 || len(fc.entries) != 0 {
 		t.Fatal("combiner did not release its wave")
 	}
 	for i := range fc.mutationBuf {
@@ -142,7 +142,7 @@ func TestFieldDeltaCombinerClose(t *testing.T) {
 func TestFieldDeltaScratchGrowthReleasesKeys(t *testing.T) {
 	var fc fieldDeltaCombiner
 	for _, count := range []int{4, 5, groupCommitMaxBatch + 1, 1} {
-		fc.initScratch()
+		fc.initScratch(count)
 		fc.buckets = append(fc.buckets, fieldDeltaBucketState{})
 		fc.arena = append(fc.arena, 1)
 		for i := range count {

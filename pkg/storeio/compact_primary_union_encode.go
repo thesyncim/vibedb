@@ -270,21 +270,13 @@ func buildUnionFirstStripePayload(
 	unionOutShape, outShapeCount, shapeWidth, shapeCodeBytes, restarts, rankBytes :=
 		u.prepareUnionRemap(rowCount, shapeCount, hasOverflow, builder)
 
-	scratch.streamValues = slices.Grow(scratch.streamValues[:0], rowCount)[:rowCount]
-	keys := scratch.streamValues
-	for row := range rowCount {
-		keys[row] = builder.keyAt(row)
-	}
 	payload := initCompactPrimaryHeader(u.payload, rowCount, outShapeCount, shapeWidth)
 	flags := byte(compactPrimaryHasUnion)
 	if hasOverflow {
 		flags |= compactPrimaryHasOverflow
 	}
 	keyStart := len(payload)
-	keyEncoding, kept := builder.keepKeys(keys)
-	if !kept {
-		keyEncoding = scratch.stream.encodeKeys(keys)
-	}
+	keyEncoding := builder.encodeKeys(rowCount)
 	var err error
 	if payload, err = keyEncoding.appendBinary(payload); err != nil {
 		u.payload = payload

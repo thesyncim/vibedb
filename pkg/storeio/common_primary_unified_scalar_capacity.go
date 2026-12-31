@@ -58,6 +58,9 @@ func (s *compactPrimaryBuildScratch) capacityBytes() uint64 {
 	bytes += uint64(cap(s.patchGroups)) *
 		uint64(unsafe.Sizeof(compactPrimaryStreamPatch{}))
 	bytes += uint64(cap(s.shapeDeltas)) * uint64(unsafe.Sizeof(int(0)))
+	if s.bulkShapeHints != nil {
+		bytes += uint64(unsafe.Sizeof(bulkShapeStorage{}))
+	}
 	bytes += s.stream.capacityBytes()
 	return bytes
 }

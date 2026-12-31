@@ -48,7 +48,7 @@ type Update struct {
 }
 
 // Each implements Source.
-func (u *Update) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+func (u *Update) Each(ctx context.Context, c *tableaccess.Changes, dst Emitter) error {
 	for {
 		more, err := u.next(ctx)
 		if err != nil || !more {
@@ -57,7 +57,7 @@ func (u *Update) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 		for i := range u.old.Len() {
 			c.Update(u.old.Key(i), u.old.Doc(i), nil, nil)
 		}
-		if err := emit(); err != nil {
+		if err := dst.Emit(); err != nil {
 			return err
 		}
 	}

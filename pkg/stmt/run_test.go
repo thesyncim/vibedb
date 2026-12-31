@@ -55,10 +55,10 @@ func stored(t *testing.T, txn *tableaccess.LocalTxn) (keys []string) {
 // inserts is a Source of new rows, two to a batch.
 type inserts []string
 
-func (s inserts) Each(_ context.Context, c *tableaccess.Changes, emit func() error) error {
+func (s inserts) Each(_ context.Context, c *tableaccess.Changes, dst Emitter) error {
 	for _, key := range s {
 		if c.Insert([]byte(key), []byte(`{}`)); c.Len() == 2 {
-			if err := emit(); err != nil {
+			if err := dst.Emit(); err != nil {
 				return err
 			}
 		}
@@ -247,10 +247,10 @@ func (discard) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) erro
 
 type sameRow struct{ key, doc []byte }
 
-func (s *sameRow) Each(_ context.Context, c *tableaccess.Changes, emit func() error) error {
+func (s *sameRow) Each(_ context.Context, c *tableaccess.Changes, dst Emitter) error {
 	for i := range 500 {
 		if c.Insert(s.key, s.doc); i%100 == 99 {
-			if err := emit(); err != nil {
+			if err := dst.Emit(); err != nil {
 				return err
 			}
 		}

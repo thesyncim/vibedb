@@ -40,23 +40,25 @@ func applyRules(ctx context.Context, rules Rules, in, out *tableaccess.Changes, 
 	return nil
 }
 
+// Emitter consumes a batch synchronously. A Source borrows the emitter
+// and changes batch only during Each. It must not retain either or call
+// Emit concurrently. After Emit returns the source may reuse the row bytes.
+type Emitter interface {
+	// Mark takes the statement mark for Writer.Touched. Sources that
+	// need it must call Mark before reading or emitting their first row.
+	Mark() (tableaccess.Mark, error)
+	Emit() error
+}
+
 // Source produces a statement's changes: VALUES, a query, the rows an UPDATE
 // or DELETE selects, or a MERGE's actions. It reads tables through scans,
 // which do not see what the statement writes meanwhile.
 type Source interface {
-	// Each fills c with the next changes and calls emit after each bounded
-	// batch. emit makes the changes and empties c; what c lends must stay
-	// valid until then. Changes left in c when Each returns are made too. An
-	// error from emit ends the statement: return it.
-	Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error
-}
-
-// Marked is a Source that asks which rows its own statement already changed:
-// ON CONFLICT DO UPDATE and MERGE. Run gives it the statement's mark, for
-// Writer.Touched, before Each.
-type Marked interface {
-	Source
-	Since(mark tableaccess.Mark)
+	// Each fills c and calls dst.Emit after each bounded batch. Emit
+	// applies and empties c on success. A failure ends the statement
+	// and Each must return that error. Any last changes left in c are
+	// applied after Each returns, so their rows must outlive Each.
+	Each(ctx context.Context, c *tableaccess.Changes, dst Emitter) error
 }
 
 // Rules are a table's per-row rules, in PostgreSQL's order: defaults, BEFORE
@@ -95,8 +97,7 @@ type Write struct {
 	to   Target
 	rows int64
 	mark tableaccess.Mark
-	held bool         // mark is taken
-	emit func() error // w.flush, bound once
+	held bool // mark is taken
 	undo uncanceled
 }
 
@@ -125,16 +126,13 @@ type Target struct {
 // Run makes every change src produces and returns how many rows it changed.
 // A failed statement leaves nothing behind.
 func (w *Write) Run(ctx context.Context, src Source, to Target) (int64, error) {
-	if w.emit == nil {
-		w.emit = func() error { return w.flush(false) }
-	}
 	w.ctx, w.to, w.rows, w.held = ctx, to, 0, false
 	err := w.run(src)
-	rows, mark := w.rows, w.mark
-	w.ctx, w.to = nil, Target{}
+	rows, mark, held := w.rows, w.mark, w.held
+	w.ctx, w.to, w.mark, w.held = nil, Target{}, tableaccess.Mark{}, false
 	w.in.Reset()
 	w.out.Reset()
-	if !w.held {
+	if !held {
 		if err != nil {
 			rows = 0
 		}
@@ -166,24 +164,9 @@ func (e *UndoError) Error() string {
 
 func (e *UndoError) Unwrap() []error { return []error{e.Cause, e.Undo} }
 
-// hold takes the statement's mark, unless it has one.
-func (w *Write) hold() (err error) {
-	if !w.held && w.to.Txn != nil {
-		w.mark, err = w.to.Txn.Mark(w.ctx)
-		w.held = err == nil
-	}
-	return err
-}
-
 func (w *Write) run(src Source) error {
 	w.in.Reset()
-	if s, ok := src.(Marked); ok {
-		if err := w.hold(); err != nil {
-			return err
-		}
-		s.Since(w.mark)
-	}
-	if err := src.Each(w.ctx, &w.in, w.emit); err != nil {
+	if err := src.Each(w.ctx, &w.in, w); err != nil {
 		return err
 	}
 	if err := w.flush(true); err != nil {
@@ -196,6 +179,20 @@ func (w *Write) run(src Source) error {
 	}
 	return nil
 }
+
+// Mark takes the statement mark once during Run. Without a Txn the
+// caller handles undo and the mark is zero.
+func (w *Write) Mark() (tableaccess.Mark, error) {
+	var err error
+	if !w.held && w.to.Txn != nil {
+		w.mark, err = w.to.Txn.Mark(w.ctx)
+		w.held = err == nil
+	}
+	return w.mark, err
+}
+
+// Emit consumes the current batch during Run.
+func (w *Write) Emit() error { return w.flush(false) }
 
 // flush makes the changes waiting in w.in and empties it. last says the
 // source has no more.
@@ -212,7 +209,7 @@ func (w *Write) apply(c *tableaccess.Changes, whole bool) error {
 		return nil
 	}
 	if !whole {
-		if err := w.hold(); err != nil {
+		if _, err := w.Mark(); err != nil {
 			return err
 		}
 	}

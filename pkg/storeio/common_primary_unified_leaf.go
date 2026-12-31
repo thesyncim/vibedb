@@ -89,8 +89,8 @@ func (b *UnifiedPrimaryLeafBuilder) ClearBorrowed() {
 	c.union.unionDocs = memlife.ResetSlice(c.union.unionDocs[:cap(c.union.unionDocs)], -1)
 	c.union.fastColVals = memlife.ResetSlice(c.union.fastColVals[:cap(c.union.fastColVals)], -1)
 	c.stream.fsstHintBody, c.stream.fsstHintView, c.stream.tableDict = nil, nil, nil
-	c.stream.inner.SetFSSTHintBody(nil)
-	c.stream.inner.SetTableDict(nil)
+	c.stream.inner.ClearBorrowed()
+	c.union.core.ClearBorrowed()
 }
 
 // SetOpaqueValues configures the builder to treat every inline value as an

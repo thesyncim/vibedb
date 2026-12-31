@@ -64,7 +64,7 @@ func (lane *primaryFoldLane) rowScratch() *storeio.PrimaryLeafMutationScratch {
 // primaryFoldedLeaf is a leaf's checkpoint image.
 type primaryFoldedLeaf struct {
 	image    []byte
-	firstKey []byte // empty when the leaf's rows kept their keys
+	firstKey []byte // only needed when the leaf shrank and still has rows
 	rows     int
 	was      int // rows before the checkpoint
 }
@@ -170,15 +170,12 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 	if old := len(crew.lanes); old < workers {
 		crew.lanes = slices.Grow(crew.lanes, workers-old)[:workers]
 		for i := old; i < workers; i++ {
-			owner := crew
-			crew.lanes[i] = primaryFoldLane{
-				start:   func() { owner.run(&owner.lanes[i]) },
-				builder: storeio.NewUnifiedPrimaryLeafBuilder(),
+			crew.lanes[i].builder = storeio.NewUnifiedPrimaryLeafBuilder()
+			if i != 0 { // The writer runs lane zero synchronously.
+				owner := crew
+				crew.lanes[i].start = func() { owner.run(&owner.lanes[i]) }
 			}
 		}
-	}
-	if needLeaves := workers * primaryFoldLeavesPerWorker; len(crew.leaves) < needLeaves {
-		crew.leaves = slices.Grow(crew.leaves, needLeaves-len(crew.leaves))[:needLeaves]
 	}
 	if cap(crew.work) < workers {
 		crew.work = make(chan bool, workers)
@@ -237,13 +234,41 @@ func (lane *primaryFoldLane) releaseChanges() {
 	lane.replacements = memlife.ResetSlice(lane.replacements[:cap(lane.replacements)], 2*storeio.CompactPrimaryStripeMaxRows)
 }
 
-// encode encodes the next leaves of pending and returns their images, which
-// stay valid until its next call.
+// encode lends the writer one wave of results until the next encode or finish.
+// The writer holds the table lock and stages each image in order, copying it
+// into the transaction before advancing. Serial fallback can overwrite only
+// slot zero, which by then was declined or has already been consumed. Slot one
+// uses the mutation workspace's separate page, never its rendering heap.
+// Overflow restaging has its own buffers. Later slots need private images.
 func (crew *primaryFoldCrew) encode(pending []filePrimaryPendingParent) []primaryFoldSlot {
-	leaves := crew.leaves[:min(len(pending), crew.workers*primaryFoldLeavesPerWorker)]
-	crew.pending = pending[:len(leaves)]
-	crew.each(len(leaves), nil)
+	crew.releaseWriterPages()
+	n := min(len(pending), crew.workers*primaryFoldLeavesPerWorker)
+	if n == 0 {
+		return nil
+	}
+	if old := len(crew.leaves); old < n {
+		crew.leaves = slices.Grow(crew.leaves, n-old)[:n]
+	}
+	leaves := crew.leaves[:n:n]
+	const extent = storeio.CommonPrimaryLeafMaxExtentBytes
+	if page := crew.table.primaryLeafScratch; len(page) >= extent {
+		leaves[0].image = page[:extent:extent]
+	}
+	if page := crew.table.primaryLeafMutationScratch.PageScratch(); n > 1 && len(page) >= extent {
+		leaves[1].image = page[:extent:extent]
+	}
+	crew.pending = pending[:n:n]
+	crew.each(n, nil)
+	crew.pending = nil
 	return leaves
+}
+
+// End both borrows even on a shorter final wave or failed placement. The
+// process-wide cache must never retain a table's memory after writer unlock.
+func (crew *primaryFoldCrew) releaseWriterPages() {
+	for i := range min(2, len(crew.leaves)) {
+		crew.leaves[i].image = nil
+	}
 }
 
 // each runs task for count leaves and returns when all are done.
@@ -285,6 +310,8 @@ func (crew *primaryFoldCrew) encodeWave(lane *primaryFoldLane) {
 func (crew *primaryFoldCrew) encodeLeaf(
 	lane *primaryFoldLane, pending *filePrimaryPendingParent, dst *primaryFoldedLeaf,
 ) bool {
+	dst.firstKey = dst.firstKey[:0]
+	dst.rows, dst.was = 0, 0
 	c := crew.table
 	lease, err := c.cache.Acquire(pending.volatileRef)
 	if err != nil {
@@ -327,7 +354,9 @@ func (crew *primaryFoldCrew) encodeLeaf(
 	} else {
 		dst.image = append(dst.image[:0], leaf.image...)
 	}
-	dst.firstKey = append(dst.firstKey[:0], leaf.firstKey...)
+	if leaf.rows > 0 && leaf.rows < leaf.was {
+		dst.firstKey = append(dst.firstKey, leaf.firstKey...)
+	}
 	dst.rows, dst.was = leaf.rows, leaf.was
 	return true
 }
@@ -347,6 +376,7 @@ func (crew *primaryFoldCrew) finish() {
 	for i := range crew.lanes[:crew.workers] {
 		crew.lanes[i].detach()
 	}
+	crew.releaseWriterPages()
 	crew.table, crew.base, crew.visible, crew.pending = nil, nil, nil, nil
 	primaryFoldCrews.put(crew)
 }

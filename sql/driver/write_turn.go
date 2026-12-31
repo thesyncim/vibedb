@@ -28,10 +28,6 @@ const writeTurnsFor = 500 * time.Microsecond
 // writeTurnRows is the most rows of an INSERT that runs for another client.
 const writeTurnRows = 16
 
-// writeTurnPoll is how often a queued statement looks for a cancellation that
-// has no channel. Its turn wakes it at once.
-const writeTurnPoll = time.Millisecond
-
 // writeTurn is one statement's work under the database's exclusive lock. Each
 // connection has one, because it runs one statement at a time.
 type writeTurn struct {
@@ -51,17 +47,15 @@ type writeTurn struct {
 	ack      durable.WriteAck
 	panicked any
 
-	next  *writeTurn
-	wake  chan writeTurnSignal
-	timer *time.Timer
+	next   *writeTurn
+	waiter *lockWaiter
+	signal writeTurnSignal
 }
 
 func (t *writeTurn) set(
 	c *conn, ctx context.Context, statement *query.DMLStatement, args []any, prepared *stmt,
 ) {
-	if t.wake == nil {
-		t.conn, t.wake = c, make(chan writeTurnSignal, 1)
-	}
+	t.conn = c
 	t.ctx, t.statement, t.args, t.prepared = ctx, statement, args, prepared
 }
 
@@ -88,6 +82,8 @@ func (q *writeTurns) join(t *writeTurn) (lead bool) {
 		q.led = true
 		return true
 	}
+	// Install the private waiter before the queue can expose this turn.
+	t.waiter = t.conn.db.mu.takeWaiter()
 	if q.tail == nil {
 		q.head = t
 	} else {
@@ -150,7 +146,7 @@ func (q *writeTurns) pass() {
 	}
 	t := q.pop()
 	q.mu.Unlock()
-	t.wake <- turnLead
+	t.notify(turnLead)
 }
 
 // runTurn runs t's statement under the exclusive lock, here or on the goroutine
@@ -158,6 +154,7 @@ func (q *writeTurns) pass() {
 // a statement that has not run and needs a transaction.
 func (d *database) runTurn(t *writeTurn) (res sqldriver.Result, trigger bool, err error) {
 	defer func() {
+		t.conn = nil
 		t.ctx, t.statement, t.args, t.prepared, t.returning, t.cursor = nil, nil, nil, nil, nil, nil
 		t.res, t.err, t.trigger, t.panicked = nil, nil, false, nil
 	}()
@@ -264,29 +261,37 @@ func (c *conn) warmRow(table *durable.Table, operand *sqlast.Operand, args []any
 	}
 }
 
-// awaitTurn waits until t ran or is at the head of the queue.
+// notify is the final access by the owner that popped a queued turn.
+// The receive publishes both the signal and the statement result.
+func (t *writeTurn) notify(signal writeTurnSignal) {
+	t.signal = signal
+	t.waiter.wake <- struct{}{}
+}
+
+// awaitTurn returns the waiter only after unlinking the turn or receiving
+// its one notification. Cancellation cannot reclaim a turn already taken.
 func (d *database) awaitTurn(t *writeTurn) (writeTurnSignal, error) {
-	if !contextCanCancel(t.ctx) {
-		return <-t.wake, nil
-	}
-	if t.timer == nil {
-		t.timer = time.NewTimer(writeTurnPoll)
-	} else {
-		t.timer.Reset(writeTurnPoll)
-	}
-	defer t.timer.Stop()
+	w := t.waiter
+	defer func() {
+		t.waiter = nil
+		d.mu.releaseWaiter(w)
+	}()
+	poll := w.poll(t.ctx)
 	done := t.ctx.Done()
 	for {
 		select {
-		case signal := <-t.wake:
-			return signal, nil
+		case <-w.wake:
+			return t.signal, nil
 		case <-done:
-			done = nil
-		case <-t.timer.C:
-			t.timer.Reset(writeTurnPoll)
+		case <-poll:
+			w.timer.Reset(contextLockPoll)
 		}
-		if err := contextCancellationError(t.ctx); err != nil && d.turns.leave(t) {
-			return 0, err
+		if err := contextCancellationError(t.ctx); err != nil {
+			if d.turns.leave(t) {
+				return 0, err
+			}
+			<-w.wake
+			return t.signal, nil
 		}
 	}
 }
@@ -312,12 +317,12 @@ func (d *database) leadTurns(t *writeTurn) {
 		turn := ran
 		ran, turn.next = turn.next, nil
 		if turn != t && !turn.ack.SameTable(t.ack) {
-			turn.wake <- turnRan
+			turn.notify(turnRan)
 			continue
 		}
 		turn.wait()
 		if turn != t {
-			turn.wake <- turnDone
+			turn.notify(turnDone)
 		}
 	}
 }

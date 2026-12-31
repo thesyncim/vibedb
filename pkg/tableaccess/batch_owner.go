@@ -49,3 +49,43 @@ func (b *RowBatch) Scrub() {
 func (b *RowBatch) ScrubbedBytes() int64 {
 	return 4*int64(cap(b.off)) + 24*int64(cap(b.views))
 }
+
+// PointScratch supplies the first row's backing storage for a point lookup.
+// The caller owns it separately from the batch. Ordinary scans pay no space
+// for it. A larger document or a second row grows the usual batch buffers.
+type PointScratch struct {
+	data  [96]byte
+	off   [3]uint32
+	views [2][]byte
+}
+
+// Bind lends idle storage to an empty Get destination. Existing capacity
+// takes precedence. Neither value may be copied or used for Take until
+// Release, which the caller must invoke even when Get fails.
+func (s *PointScratch) Bind(b *RowBatch) {
+	if cap(b.data) == 0 {
+		b.data = s.data[:0]
+	}
+	if cap(b.off) == 0 {
+		b.off = s.off[:0]
+	}
+	if cap(b.views) == 0 {
+		b.views = s.views[:0]
+	}
+}
+
+// Release ends the borrow and resets b. Keep independently grown buffers
+// with b and clear any views that growth left behind in the scratch.
+func (s *PointScratch) Release(b *RowBatch) {
+	b.Reset()
+	clear(s.views[:])
+	if cap(b.data) == len(s.data) && &b.data[:1][0] == &s.data[0] {
+		b.data = nil
+	}
+	if cap(b.off) == len(s.off) && &b.off[:1][0] == &s.off[0] {
+		b.off = nil
+	}
+	if cap(b.views) == len(s.views) && &b.views[:1][0] == &s.views[0] {
+		b.views = nil
+	}
+}

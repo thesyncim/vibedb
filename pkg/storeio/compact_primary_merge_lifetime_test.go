@@ -32,11 +32,16 @@ func compactMergeFixture(tb testing.TB) (CompactPrimaryStripeView, []CompactPrim
 }
 
 func BenchmarkCompactMergeCheckpoint(b *testing.B) {
+	b.Run("keep", func(b *testing.B) { benchmarkCompactMerge(b, true) })
+	b.Run("search", func(b *testing.B) { benchmarkCompactMerge(b, false) })
+}
+
+func benchmarkCompactMerge(b *testing.B, keep bool) {
 	for _, cold := range []bool{false, true} {
 		b.Run(fmt.Sprintf("cold=%t", cold), func(b *testing.B) {
 			base, changes, header, dst := compactMergeFixture(b)
 			builder := NewUnifiedPrimaryLeafBuilder()
-			builder.SetKeepCodecs(true)
+			builder.SetKeepCodecs(keep)
 			if !cold {
 				if _, _, err := MergeCompactPrimaryStripe(dst, header, &base, changes, CompactPrimaryStripeMaxRows, builder); err != nil {
 					b.Fatal(err)
@@ -47,7 +52,7 @@ func BenchmarkCompactMergeCheckpoint(b *testing.B) {
 			for b.Loop() {
 				if cold {
 					builder = NewUnifiedPrimaryLeafBuilder()
-					builder.SetKeepCodecs(true)
+					builder.SetKeepCodecs(keep)
 				}
 				if _, n, err := MergeCompactPrimaryStripe(dst, header, &base, changes, CompactPrimaryStripeMaxRows, builder); err != nil || n != len(changes) {
 					b.Fatal(n, err)
@@ -177,4 +182,150 @@ func TestCompactMergeClearPreservesCallerRecords(t *testing.T) {
 	if string(records[0].Key) != "a" || string(records[0].Value.Inline) != "1" {
 		t.Fatal("pool reset wiped caller-owned input")
 	}
+}
+
+func TestCompactMergeKeptScratch(t *testing.T) {
+	base, changes, header, dst := compactMergeFixture(t)
+	builder := NewUnifiedPrimaryLeafBuilder()
+	builder.SetKeepCodecs(true)
+	merge := func(changes []CompactPrimaryChange) {
+		if _, n, err := MergeCompactPrimaryStripe(dst, header, &base, changes, CompactPrimaryStripeMaxRows, builder); err != nil || n != base.Len() {
+			t.Fatal(n, err)
+		}
+		if len(builder.planner.Spans) != 2*len(changes) || cap(builder.merge.cpSpans) != 0 || cap(builder.compact.streamValues) != 0 {
+			t.Fatalf("unexpected materialization of stored values: %d spans, %d stored offsets, %d descriptors",
+				len(builder.planner.Spans), cap(builder.merge.cpSpans), cap(builder.compact.streamValues))
+		}
+		for _, c := range builder.merge.inlineColumns {
+			if c.data != nil || c.dictDir != nil || c.dictData != nil || c.dict != nil {
+				t.Fatal("inline column still borrows a page")
+			}
+		}
+		builder.ClearBorrowed()
+	}
+	merge(changes)
+	if got := testing.AllocsPerRun(25, func() {
+		merge(changes[:1])
+		merge(changes)
+	}); got != 0 {
+		t.Fatalf("alternating replacement batches allocated %g times", got)
+	}
+}
+
+func TestCompactMergeDictionaryScratch(t *testing.T) {
+	// Keep the first dictionary, add new spellings to the other two. Each
+	// fallback must consume its own offsets before the following column.
+	const rows = 256
+	records := make([]CommonPrimaryLeafRecord, rows)
+	for i := range records {
+		records[i].Key = mergeKey(i)
+		records[i].Value.Inline = fmt.Appendf(nil, `{"a":"code%d","b":"old","c":"prior"}`, i%2)
+	}
+	header := CommonPrimaryLeafHeader{StoreID: [16]byte{1}, Generation: 1, Bucket: 3}
+	page, err := EncodeBestCompactPrimaryStripe(make([]byte, CommonPrimaryLeafMaxExtentBytes), header, header.StoreID, records, NewUnifiedPrimaryLeafBuilder())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, ok := AdmittedCompactPrimaryStripe(page, header.StoreID, header.Bucket)
+	if !ok {
+		t.Fatal("base rejected")
+	}
+	header.Generation++
+	builder := NewUnifiedPrimaryLeafBuilder()
+	builder.SetKeepCodecs(true)
+	updates := []CompactPrimaryChange{{Key: records[0].Key, Value: CommonPrimaryLeafValue{Inline: []byte(`{"a":"code1","b":"new","c":"changed"}`)}}}
+	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+	out, n, err := MergeCompactPrimaryStripe(dst, header, &base, updates, CompactPrimaryStripeMaxRows, builder)
+	if err != nil || n != rows {
+		t.Fatal(n, err)
+	}
+	if len(builder.merge.cpSpans) != rows || len(builder.planner.Heap) != 0 {
+		t.Fatalf("stored scratch retained %d offsets and %d heap bytes", len(builder.merge.cpSpans), len(builder.planner.Heap))
+	}
+	dict := builder.compact.stream.dict[3]
+	if cap(dict) == 0 {
+		t.Fatal("fixture did not keep a dictionary")
+	}
+	for _, v := range dict[:cap(dict)] {
+		if v != nil {
+			t.Fatal("dictionary retained a base page entry")
+		}
+	}
+	want := bytes.Clone(updates[0].Value.Inline)
+	builder.ClearBorrowed()
+	clear(page)
+	clear(updates[0].Value.Inline)
+	view, ok := AdmittedCompactPrimaryStripe(out, header.StoreID, header.Bucket)
+	if !ok {
+		t.Fatal("result rejected after release")
+	}
+	var value []byte
+	for i := range rows {
+		if i != 0 {
+			want = records[i].Value.Inline
+		}
+		value, ok = view.AppendValue(value[:0], i)
+		if !ok || !bytes.Equal(value, want) {
+			t.Fatalf("row %d got %q want %q", i, value, want)
+		}
+	}
+}
+
+func TestCompactMergeBulkHintsLifetime(t *testing.T) {
+	idle, src, worker := NewUnifiedPrimaryLeafBuilder(), NewUnifiedPrimaryLeafBuilder(), NewUnifiedPrimaryLeafBuilder()
+	idle.SetBulkFSSTHints(false)
+	if idle.compact.bulkShapeHints != nil || idle.compact.bulkShapeSkipHi != nil {
+		t.Fatal("reserved inactive bulk storage")
+	}
+	src.SetBulkFSSTHints(true)
+	src.compact.bulkShapeSkipHi[0][0] = 42
+	worker.CopyBulkFSSTHintsFrom(src)
+	src.SetBulkFSSTHints(false)
+	if worker.compact.bulkShapeSkipHi[0][0] != 42 {
+		t.Fatal("copy retained source storage")
+	}
+	worker.CopyBulkFSSTHintsFrom(idle)
+	if worker.compact.bulkFSSTEnabled || worker.compact.bulkShapeSkipHi[0][0] != 0 {
+		t.Fatal("disabled source left stale worker hints")
+	}
+	if got := testing.AllocsPerRun(20, func() {
+		worker.SetBulkFSSTHints(true)
+		worker.SetBulkFSSTHints(false)
+	}); got != 0 {
+		t.Fatalf("re-enabling allocated %g times", got)
+	}
+}
+
+// The periodic codec search (keep disabled) can use the incoming rows
+// directly if no base value survives. The output must match a fresh encode.
+func TestCompactMergeFullReplacement(t *testing.T) {
+	base, changes, header, dst := compactMergeFixture(t)
+	builder := NewUnifiedPrimaryLeafBuilder()
+	records := make([]CommonPrimaryLeafRecord, len(changes))
+	for i, change := range changes {
+		records[i] = CommonPrimaryLeafRecord{Key: change.Key, Value: change.Value}
+	}
+	want, err := EncodeBestCompactPrimaryStripe(make([]byte, len(dst)), header, header.StoreID, records, NewUnifiedPrimaryLeafBuilder())
+	if err != nil {
+		t.Fatal(err)
+	}
+	merge := func() {
+		got, n, err := MergeCompactPrimaryStripe(dst, header, &base, changes, CompactPrimaryStripeMaxRows, builder)
+		if err != nil || n != len(changes) || !bytes.Equal(got, want) || !bytes.Equal(builder.MergedKey(n-1), changes[n-1].Key) {
+			t.Fatalf("full replacement mismatch: rows=%d err=%v", n, err)
+		}
+		builder.ClearBorrowed()
+	}
+	merge()
+	if cap(builder.merge.cpSpans) != 0 || cap(builder.merge.shapeOf) != 0 || cap(builder.merge.rawEnds) != 0 {
+		t.Fatal("decoded overwritten rows")
+	}
+	if got := testing.AllocsPerRun(25, merge); got != 0 {
+		t.Fatalf("warm replacement allocated %g", got)
+	}
+	changes[3].Value.Inline = nil
+	if _, _, err := MergeCompactPrimaryStripe(dst, header, &base, changes, CompactPrimaryStripeMaxRows, builder); err == nil {
+		t.Fatal("empty replacement value accepted")
+	}
+	builder.ClearBorrowed()
 }

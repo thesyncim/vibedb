@@ -106,6 +106,7 @@ type typedRowEncoder struct {
 	text    []byte // unescaped strings of the current row
 	rows    []byte
 	seeds   []typedSeed
+	row     [128]byte // first small tuple, borrowed through the synchronous Put
 }
 
 // typedSeed locates one encoded row in typedRowEncoder.rows.
@@ -164,9 +165,16 @@ func (e *typedRowEncoder) append(dst []byte, schema *durable.TypedTupleSchema, d
 		return dst, false
 	}
 	ncols := schema.ColumnCount()
-	e.vals = slices.Grow(e.vals[:0], ncols)[:ncols]
+	// Values borrow text only until EncodeTypedTupleInto returns. Small
+	// rows need no pooled value slots, even on a newly acquired encoder.
+	var local [4]durable.TypedValue
+	vals := local[:]
+	if ncols > len(local) {
+		e.vals = slices.Grow(e.vals[:0], ncols)[:ncols]
+		vals = e.vals
+	}
+	vals = vals[:ncols]
 	e.text = e.text[:0]
-	vals := e.vals
 	for ci := range ncols {
 		kind, kerr := schema.ColumnKind(ci)
 		if kerr != nil {
@@ -260,8 +268,18 @@ func (e *typedRowEncoder) append(dst []byte, schema *durable.TypedTupleSchema, d
 }
 
 // encodeSeeds encodes every seed, or reports false if one has no binary form.
+// A single Put uses the original seed key and all of e.rows. Only a batch
+// needs a separate directory, e.seeds, to address its individual tuples.
 func (e *typedRowEncoder) encodeSeeds(schema *durable.TypedTupleSchema, seeds []seedDocument) bool {
 	e.rows, e.seeds = e.rows[:0], e.seeds[:0]
+	if len(seeds) == 1 {
+		if cap(e.rows) == 0 {
+			e.rows = e.row[:0]
+		}
+		var ok bool
+		e.rows, ok = e.append(e.rows, schema, seeds[0].document)
+		return ok
+	}
 	for i := range seeds {
 		start := len(e.rows)
 		var ok bool
