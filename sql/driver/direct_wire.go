@@ -152,7 +152,7 @@ func (p *Prepared) WriteDirectPGv3Params(
 	formats []int16,
 	params *[DirectWireMaxParams]DirectWireParam,
 	paramCount int,
-	_ func([]byte) error,
+	flush func([]byte) error,
 ) (written []byte, rows int64, handled bool, err error) {
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
 		p.closed || p.statement == nil || p.session.state != SessionIdle || p.session.current != nil {
@@ -161,7 +161,8 @@ func (p *Prepared) WriteDirectPGv3Params(
 	if params == nil || paramCount < 0 || paramCount > DirectWireMaxParams {
 		return dst, 0, false, nil
 	}
-	if _, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, paramCount, true); cerr != nil {
+	anyFallible, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, paramCount, true)
+	if cerr != nil {
 		return dst, 0, true, cerr
 	} else if !ok {
 		return dst, 0, false, nil
@@ -171,6 +172,9 @@ func (p *Prepared) WriteDirectPGv3Params(
 		if ok {
 			return out, n, true, nil
 		}
+	}
+	if sc := p.statement.directColumnarScan(); sc != nil && sc.prefixRange != nil {
+		return sc.execPrefixRangeWireParams(ctx, dst, colOIDs, formats, p.statement, params, paramCount, anyFallible, flush)
 	}
 	return dst, 0, false, nil
 }
