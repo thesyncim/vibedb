@@ -42,16 +42,18 @@ const (
 	dBoundSqrtF64
 	dBoundModI64
 	dBoundBitwiseI64
+	dBoundShiftI64
 )
 
 type durableBoundNode struct {
-	kind   durableBoundKind
-	op     sqlast.ScalarOp
-	colPos int // physical col index during build, remapped to cc.cols index after sort
-	pSlot  uint8
-	a, b   int
-	constI int64
-	constF float64
+	kind      durableBoundKind
+	op        sqlast.ScalarOp
+	colPos    int // physical col index during build, remapped to cc.cols index after sort
+	pSlot     uint8
+	widthBits uint8 // 16, 32, or 64 for dBoundShiftI64
+	a, b      int
+	constI    int64
+	constF    float64
 }
 
 type durableBoundInterval struct {
@@ -1653,6 +1655,35 @@ func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool)
 		}
 		return b.operandVal(&se.Value, isF)
 	case sqlast.ScalarUnary:
+		if se.Op == sqlast.ScalarBitNot {
+			if scalarIsFloatHint(se.Left, b.cSchema) {
+				return durableExprVal{}, false
+			}
+			sub, ok := b.lowerScalar(se.Left, false)
+			if !ok || sub.isFloat {
+				return durableExprVal{}, false
+			}
+			b.hasArith = true
+			if sub.isConst {
+				v := ^sub.constI
+				ni, ok := b.push(exprjit.ConstI64(v))
+				if !ok {
+					return durableExprVal{}, false
+				}
+				bi, ok := b.pushBound(durableBoundNode{kind: dBoundConstI64, constI: v})
+				return durableExprVal{node: ni, bound: bi, isConst: true, constI: v}, ok
+			}
+			kNeg1, ok := b.push(exprjit.ConstI64(-1))
+			if !ok {
+				return durableExprVal{}, false
+			}
+			ni, ok := b.push(exprjit.Binary(exprjit.OpBitXor, sub.node, kNeg1))
+			if !ok {
+				return durableExprVal{}, false
+			}
+			bi, ok := b.pushBound(durableBoundNode{kind: dBoundBitwiseI64, op: sqlast.ScalarBitNot, a: sub.bound, b: -1})
+			return durableExprVal{node: ni, bound: bi}, ok
+		}
 		sub, ok := b.lowerScalar(se.Left, hintFloat)
 		if !ok {
 			return durableExprVal{}, false
@@ -1878,6 +1909,136 @@ func scalarFloatOp(op sqlast.ScalarOp) (exprjit.Op, bool) {
 	}
 }
 
+func intSQLTypeWidthBits(t sqlast.SQLType) (uint8, bool) {
+	switch t {
+	case sqlast.SQLTypeInt2:
+		return 16, true
+	case sqlast.SQLTypeInt4:
+		return 32, true
+	case sqlast.SQLTypeInt8:
+		return 64, true
+	default:
+		return 0, false
+	}
+}
+
+func resolveScalarIntSQLType(se *sqlast.ScalarExpr, lookup func(segments []sqlast.Segment) sqlast.SQLType) (sqlast.SQLType, bool) {
+	if se == nil {
+		return sqlast.SQLTypeUnknown, false
+	}
+	switch se.Kind {
+	case sqlast.ScalarPath:
+		if se.Path == nil || lookup == nil {
+			return sqlast.SQLTypeUnknown, false
+		}
+		t := lookup(se.Path.Segments)
+		if !t.IsInteger() {
+			return sqlast.SQLTypeUnknown, false
+		}
+		return t, true
+	case sqlast.ScalarLiteral:
+		t := sqlast.OperandType(se.Value)
+		if !t.IsInteger() {
+			return sqlast.SQLTypeUnknown, false
+		}
+		return t, true
+	case sqlast.ScalarUnary:
+		t, ok := resolveScalarIntSQLType(se.Left, lookup)
+		if !ok {
+			return sqlast.SQLTypeUnknown, false
+		}
+		if se.Op == sqlast.ScalarBitNot {
+			return t, true
+		}
+		if se.Op == sqlast.ScalarPositive || se.Op == sqlast.ScalarNegative {
+			nt := sqlast.NegateType(t)
+			return nt, nt.IsInteger()
+		}
+		return sqlast.SQLTypeUnknown, false
+	case sqlast.ScalarBinary:
+		if se.Op.BitShift() {
+			return resolveScalarIntSQLType(se.Left, lookup)
+		}
+		switch se.Op {
+		case sqlast.ScalarAdd, sqlast.ScalarSubtract, sqlast.ScalarMultiply, sqlast.ScalarDivide,
+			sqlast.ScalarModulo, sqlast.ScalarBitAnd, sqlast.ScalarBitOr, sqlast.ScalarBitXor:
+			l, okL := resolveScalarIntSQLType(se.Left, lookup)
+			r, okR := resolveScalarIntSQLType(se.Right, lookup)
+			if !okL || !okR {
+				return sqlast.SQLTypeUnknown, false
+			}
+			at := sqlast.ArithmeticType(l, r)
+			return at, at.IsInteger()
+		}
+		return sqlast.SQLTypeUnknown, false
+	case sqlast.ScalarFunc:
+		if se.Value.Kind == sqlast.OperandString && strings.EqualFold(se.Value.Text, "abs") && len(se.Whens) == 1 {
+			return resolveScalarIntSQLType(se.Whens[0].Result, lookup)
+		}
+		return sqlast.SQLTypeUnknown, false
+	default:
+		return sqlast.SQLTypeUnknown, false
+	}
+}
+
+func shiftLeftIntervalBounds(aLo, aHi, k int64, widthBits uint8) (lo, hi int64, ok bool) {
+	if k < 0 || k >= int64(widthBits) {
+		return 0, 0, false
+	}
+	if k == 0 {
+		switch widthBits {
+		case 16:
+			if aLo < math.MinInt16 || aHi > math.MaxInt16 {
+				return 0, 0, false
+			}
+		case 32:
+			if aLo < math.MinInt32 || aHi > math.MaxInt32 {
+				return 0, 0, false
+			}
+		case 64:
+		default:
+			return 0, 0, false
+		}
+		return aLo, aHi, true
+	}
+	switch widthBits {
+	case 16:
+		if aLo < (math.MinInt16>>uint(k)) || aHi > (math.MaxInt16>>uint(k)) {
+			return 0, 0, false
+		}
+		return aLo << uint(k), aHi << uint(k), true
+	case 32:
+		if aLo < (math.MinInt32>>uint(k)) || aHi > (math.MaxInt32>>uint(k)) {
+			return 0, 0, false
+		}
+		return aLo << uint(k), aHi << uint(k), true
+	case 64:
+		if aLo >= (math.MinInt64>>uint(k)) && aHi <= (math.MaxInt64>>uint(k)) {
+			return aLo << uint(k), aHi << uint(k), true
+		}
+		return math.MinInt64, math.MaxInt64, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func (b *durableWhereBuilder) resolveShiftWidth(se *sqlast.ScalarExpr) (uint8, bool) {
+	if b.s == nil || b.s.conn == nil || b.s.tree == nil || b.s.tree.Select == nil || len(b.s.tree.Select.From) != 1 {
+		return 0, false
+	}
+	tableName := b.s.tree.Select.From[0].Name
+	if tableName == "" {
+		return 0, false
+	}
+	t, ok := resolveScalarIntSQLType(se, func(segments []sqlast.Segment) sqlast.SQLType {
+		return b.s.conn.ResolveColumnType(tableName, segments)
+	})
+	if !ok {
+		return 0, false
+	}
+	return intSQLTypeWidthBits(t)
+}
+
 func scalarIntOp(op sqlast.ScalarOp) (exprjit.Op, bool) {
 	switch op {
 	case sqlast.ScalarAdd:
@@ -1919,6 +2080,46 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 	switch se.Op {
 	case sqlast.ScalarCoalesce, sqlast.ScalarLeast, sqlast.ScalarGreatest, sqlast.ScalarNullIf:
 		return b.lowerScalarConditional(se, hintFloat)
+	case sqlast.ScalarShiftLeft, sqlast.ScalarShiftRight:
+		if scalarIsFloatHint(se.Left, b.cSchema) || scalarIsFloatHint(se.Right, b.cSchema) {
+			return durableExprVal{}, false
+		}
+		widthBits, okW := b.resolveShiftWidth(se.Left)
+		if !okW {
+			return durableExprVal{}, false
+		}
+		lhs, ok1 := b.lowerScalar(se.Left, false)
+		rhs, ok2 := b.lowerScalar(se.Right, false)
+		if !ok1 || !ok2 || lhs.isFloat || rhs.isFloat || !rhs.isConst {
+			return durableExprVal{}, false
+		}
+		k := rhs.constI
+		if k < 0 {
+			return durableExprVal{}, false
+		}
+		var op exprjit.Op
+		if se.Op == sqlast.ScalarShiftRight {
+			if k >= int64(widthBits) {
+				k = int64(widthBits - 1)
+			}
+			op = exprjit.OpShr
+		} else {
+			if k >= int64(widthBits) {
+				return durableExprVal{}, false
+			}
+			op = exprjit.OpShl
+		}
+		kNode, okK := b.push(exprjit.ConstI64(k))
+		if !okK {
+			return durableExprVal{}, false
+		}
+		ni, ok := b.push(exprjit.Binary(op, lhs.node, kNode))
+		if !ok {
+			return durableExprVal{}, false
+		}
+		b.hasArith = true
+		bi, ok := b.pushBound(durableBoundNode{kind: dBoundShiftI64, op: se.Op, a: lhs.bound, constI: k, widthBits: widthBits})
+		return durableExprVal{node: ni, bound: bi}, ok
 	case sqlast.ScalarModulo, sqlast.ScalarBitAnd, sqlast.ScalarBitOr, sqlast.ScalarBitXor:
 		if scalarIsFloatHint(se.Left, b.cSchema) || scalarIsFloatHint(se.Right, b.cSchema) {
 			return durableExprVal{}, false
@@ -2373,7 +2574,16 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 			}
 			iv.loI, iv.hiI = lo, hi
 		case dBoundBitwiseI64:
-			a, b := &ivs[bn.a], &ivs[bn.b]
+			a := &ivs[bn.a]
+			if bn.op == sqlast.ScalarBitNot {
+				if a.isNull {
+					iv.loI, iv.hiI, iv.isNull = 0, 0, true
+					continue
+				}
+				iv.loI, iv.hiI = ^a.hiI, ^a.loI
+				continue
+			}
+			b := &ivs[bn.b]
 			if a.isNull || b.isNull {
 				iv.loI, iv.hiI, iv.isNull = 0, 0, true
 				continue
@@ -2392,6 +2602,21 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 			} else {
 				iv.loI, iv.hiI = math.MinInt64, math.MaxInt64
 			}
+		case dBoundShiftI64:
+			a := &ivs[bn.a]
+			if a.isNull {
+				iv.loI, iv.hiI, iv.isNull = 0, 0, true
+				continue
+			}
+			if bn.op == sqlast.ScalarShiftRight {
+				iv.loI, iv.hiI = a.loI>>uint(bn.constI), a.hiI>>uint(bn.constI)
+				continue
+			}
+			lo, hi, ok := shiftLeftIntervalBounds(a.loI, a.hiI, bn.constI, bn.widthBits)
+			if !ok {
+				return false
+			}
+			iv.loI, iv.hiI = lo, hi
 		case dBoundBinI64:
 			a, b := &ivs[bn.a], &ivs[bn.b]
 			if a.isNull || b.isNull {

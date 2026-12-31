@@ -905,3 +905,290 @@ func BenchmarkDurableHighCardStrInHashProbe(b *testing.B) {
 		}
 	})
 }
+
+func TestDurableAndMemoryBitNotAndShiftParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	i8 := []int32{pgDirectOIDInt8}
+	i4 := []int32{pgDirectOIDInt4}
+	i2 := []int32{pgDirectOIDInt2}
+	binFmt := []int16{1}
+
+	checkDurable := func(t *testing.T, sess *Session, name, sql string, oids []int32, fmts []int16, wantHandled bool, checkZeroAlloc bool) *Prepared {
+		t.Helper()
+		p, err := sess.Prepare(ctx, sql)
+		if err != nil {
+			t.Fatalf("%s prepare (%s): %v", name, sql, err)
+		}
+		buf := make([]byte, 0, 16384)
+		got, gotRows, handled, err := p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+		if err != nil {
+			_ = p.Close()
+			t.Fatalf("%s direct (%s): %v", name, sql, err)
+		}
+		if handled != wantHandled {
+			_ = p.Close()
+			t.Fatalf("%s handled=%v, want %v (sql=%s)", name, handled, wantHandled, sql)
+		}
+		if !wantHandled {
+			return p
+		}
+		want, wantRows := encodeQueryAnyRef(t, sess, sql, oids, fmts)
+		if gotRows != wantRows {
+			_ = p.Close()
+			t.Fatalf("%s row count mismatch (sql=%s): gotRows=%d wantRows=%d", name, sql, gotRows, wantRows)
+		}
+		if !bytes.Equal(got, want) {
+			_ = p.Close()
+			t.Fatalf("%s byte mismatch (sql=%s): got=%x want=%x", name, sql, got, want)
+		}
+		buf = make([]byte, 0, max(16384, len(got)+64))
+		if _, _, h2, err2 := p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil); err2 != nil || !h2 {
+			_ = p.Close()
+			t.Fatalf("%s call 2: h=%v err=%v", name, h2, err2)
+		}
+		if checkZeroAlloc && !raceDetectorEnabled() {
+			allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = p.WriteDirectPGv3(ctx, buf[:0], oids, fmts, nil, nil)
+				if werr != nil || !h {
+					t.Fatalf("%s alloc run: h=%v err=%v", name, h, werr)
+				}
+			})
+			if allocs != 0 {
+				_ = p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", name, allocs)
+			}
+		}
+		return p
+	}
+
+	t.Run("durable_columnar", func(t *testing.T) {
+		db, err := Open(filepath.Join(t.TempDir(), "wave_g.vdb"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		sess, err := db.NewSession(ctx)
+		if err != nil {
+			t.Fatalf("session: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if _, err := sess.Exec(ctx, `CREATE TABLE wg_dur (
+			id BIGINT PRIMARY KEY,
+			grp BIGINT,
+			x BIGINT,
+			i4 INTEGER,
+			i4s INTEGER,
+			i2 SMALLINT,
+			i2s SMALLINT
+		) USING columnar`); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO wg_dur (id, grp, x, i4, i4s, i2, i2s) VALUES `)
+		const nRows = 128
+		for i := range nRows {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			id := i + 1
+			grp := i % 5
+			x := int64(i - 64)
+			v4 := int64((i - 64) * 100000)
+			if i == 1 {
+				v4 = math.MinInt32
+			}
+			v4s := int64(i - 64) // non-wrapping for << 2
+			v2 := int64((i - 64) * 300)
+			if i == 2 {
+				v2 = math.MinInt16
+			}
+			v2s := int64(i - 64) // non-wrapping for << 2
+			if i%17 == 0 {
+				fmt.Fprintf(&sb, "(%d, %d, NULL, NULL, NULL, NULL, NULL)", id, grp)
+			} else {
+				fmt.Fprintf(&sb, "(%d, %d, %d, %d, %d, %d, %d)", id, grp, x, v4, v4s, v2, v2s)
+			}
+		}
+		if _, err := sess.Exec(ctx, sb.String()); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		cases := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"where_bitnot", `SELECT id FROM wg_dur WHERE (0 | ~x) > 0`, i8},
+			{"where_shl0", `SELECT id FROM wg_dur WHERE (x << 0) > 0`, i8},
+			{"where_shl3", `SELECT id FROM wg_dur WHERE (x << 3) > 80`, i8},
+			{"where_shl63_wrap", `SELECT id FROM wg_dur WHERE (x << 63) < 0`, i8},
+			{"where_shr0", `SELECT id FROM wg_dur WHERE (x >> 0) < 0`, i8},
+			{"where_shr3", `SELECT id FROM wg_dur WHERE (x >> 3) < -2`, i8},
+			{"where_shr63", `SELECT id FROM wg_dur WHERE (x >> 63) = -1`, i8},
+			{"where_shr100_clamp", `SELECT id FROM wg_dur WHERE (x >> 100) = -1`, i8},
+			{"where_int4_bitnot", `SELECT id FROM wg_dur WHERE (0 | ~i4) > 0`, i8},
+			{"where_int4_shr2", `SELECT id FROM wg_dur WHERE (i4 >> 2) < 0`, i8},
+			{"where_int4_shr40_clamp", `SELECT id FROM wg_dur WHERE (i4 >> 40) = -1`, i8},
+			{"where_int4_shl2_safe", `SELECT id FROM wg_dur WHERE (i4s << 2) > 40`, i8},
+			{"where_int2_bitnot", `SELECT id FROM wg_dur WHERE (0 | ~i2) > 0`, i8},
+			{"where_int2_shr2", `SELECT id FROM wg_dur WHERE (i2 >> 2) < 0`, i8},
+			{"where_int2_shr20_clamp", `SELECT id FROM wg_dur WHERE (i2 >> 20) = -1`, i8},
+			{"where_int2_shl2_safe", `SELECT id FROM wg_dur WHERE (i2s << 2) > 40`, i8},
+			{"where_combo", `SELECT id FROM wg_dur WHERE ((255 & ~x) >> 1) > 80`, i8},
+			{"proj_all", `SELECT id, ~x, x << 3, x >> 3, x >> 100, ~i4, i4 >> 2, i4 >> 40, i4s << 2, ~i2, i2 >> 2, i2 >> 20, i2s << 2, (~x & 255) >> 1 FROM wg_dur`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDInt2, pgDirectOIDInt2, pgDirectOIDInt2, pgDirectOIDInt8}},
+			{"multi_agg", `SELECT COUNT(~x), SUM(~x), MIN(x >> 3), MAX(x << 3), SUM((~x & 255) >> 1) FROM wg_dur`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+			{"groupby_shift", `SELECT grp, SUM(x >> 2), SUM(i4s << 2) FROM wg_dur GROUP BY grp`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+			{"topk_bitnot_shift", `SELECT id, x FROM wg_dur WHERE ((255 & ~x) >> 1) > 50 ORDER BY id DESC LIMIT 10`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8}},
+		}
+		for _, tc := range cases {
+			p := checkDurable(t, sess, tc.name, tc.sql, tc.oids, binFmt, true, true)
+			_ = p.Close()
+		}
+
+		// Clean fallbacks (negative shift, shift >= 64, wrapping INT4/INT2 left-shift).
+		fallbacks := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"fb_shl_neg", `SELECT x << -1 FROM wg_dur`, i8},
+			{"fb_shr_neg", `SELECT x >> -1 FROM wg_dur`, i8},
+			{"fb_shl_64", `SELECT x << 64 FROM wg_dur`, i8},
+			{"fb_int4_shl_wrap", `SELECT i4 << 20 FROM wg_dur`, i4},
+			{"fb_int2_shl_wrap", `SELECT i2 << 10 FROM wg_dur`, i2},
+		}
+		for _, tc := range fallbacks {
+			p := checkDurable(t, sess, tc.name, tc.sql, tc.oids, binFmt, false, false)
+			_ = p.Close()
+		}
+	})
+
+	t.Run("memory_direct", func(t *testing.T) {
+		s := NewMemorySession()
+		defer func() { _ = s.Close() }()
+		columnExec(t, s, `CREATE TABLE wg_mem (
+			id BIGINT PRIMARY KEY,
+			x BIGINT NOT NULL,
+			i4 INTEGER NOT NULL,
+			i4s INTEGER NOT NULL,
+			i2 SMALLINT NOT NULL,
+			i2s SMALLINT NOT NULL
+		)`)
+		const nRows = 128
+		ids := make([]int64, nRows)
+		xs := make([]int64, nRows)
+		i4s := make([]int64, nRows)
+		i4ss := make([]int64, nRows)
+		i2s := make([]int64, nRows)
+		i2ss := make([]int64, nRows)
+		for i := range nRows {
+			ids[i] = int64(i + 1)
+			xs[i] = int64(i - 64)
+			v4 := int64((i - 64) * 100000)
+			if i == 1 {
+				v4 = math.MinInt32
+			}
+			i4s[i] = v4
+			i4ss[i] = int64(i - 64)
+			v2 := int64((i - 64) * 300)
+			if i == 2 {
+				v2 = math.MinInt16
+			}
+			i2s[i] = v2
+			i2ss[i] = int64(i - 64)
+		}
+		bw, ok, err := s.BeginMemoryCopyBulk(ctx, "wg_mem", []string{"id", "x", "i4", "i4s", "i2", "i2s"})
+		if err != nil || !ok {
+			t.Fatalf("BeginMemoryCopyBulk: ok=%v err=%v", ok, err)
+		}
+		if err := bw.WriteBatch([]CopyColumnBatch{
+			makeCopyIntBatch(ids), makeCopyIntBatch(xs),
+			makeCopyIntBatch(i4s), makeCopyIntBatch(i4ss),
+			makeCopyIntBatch(i2s), makeCopyIntBatch(i2ss),
+		}, nRows); err != nil {
+			bw.Close()
+			t.Fatalf("WriteBatch: %v", err)
+		}
+		bw.Close()
+
+		memCases := []struct {
+			name string
+			sql  string
+			oids []int32
+		}{
+			{"mem_where_bitnot", `SELECT id FROM wg_mem WHERE (0 | ~x) > 0`, i8},
+			{"mem_where_shl3", `SELECT id FROM wg_mem WHERE (x << 3) > 80`, i8},
+			{"mem_where_shl63_wrap", `SELECT id FROM wg_mem WHERE (x << 63) < 0`, i8},
+			{"mem_where_shr3", `SELECT id FROM wg_mem WHERE (x >> 3) < -2`, i8},
+			{"mem_where_shr100_clamp", `SELECT id FROM wg_mem WHERE (x >> 100) = -1`, i8},
+			{"mem_where_int4_shr40_clamp", `SELECT id FROM wg_mem WHERE (i4 >> 40) = -1`, i8},
+			{"mem_where_int4_shl2_safe", `SELECT id FROM wg_mem WHERE (i4s << 2) > 40`, i8},
+			{"mem_where_int2_shr20_clamp", `SELECT id FROM wg_mem WHERE (i2 >> 20) = -1`, i8},
+			{"mem_where_int2_shl2_safe", `SELECT id FROM wg_mem WHERE (i2s << 2) > 40`, i8},
+			{"mem_where_combo", `SELECT id FROM wg_mem WHERE ((255 & ~x) >> 1) > 80`, i8},
+			{"mem_proj_all", `SELECT id, ~x, x << 3, x >> 3, x >> 100, ~i4, i4 >> 2, i4 >> 40, i4s << 2, ~i2, i2 >> 2, i2 >> 20, i2s << 2, (~x & 255) >> 1 FROM wg_mem`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDInt2, pgDirectOIDInt2, pgDirectOIDInt2, pgDirectOIDInt8}},
+			{"mem_multi_agg", `SELECT SUM(~x), MIN(x >> 3), MAX(x << 3), SUM((~x & 255) >> 1) FROM wg_mem`,
+				[]int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}},
+		}
+		for _, tc := range memCases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := s.Prepare(ctx, tc.sql)
+				if err != nil {
+					t.Fatalf("prepare (%s): %v", tc.sql, err)
+				}
+				defer func() { _ = p.Close() }()
+				buf := make([]byte, 0, 16384)
+				got, gotRows, handled, err := p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+				if err != nil || !handled {
+					t.Fatalf("WriteMemoryDirectPGv3 (%s): handled=%v err=%v", tc.sql, handled, err)
+				}
+				want, wantRows := encodeQueryAnyRef(t, s, tc.sql, tc.oids, binFmt)
+				if gotRows != wantRows {
+					t.Fatalf("row count mismatch (%s): gotRows=%d wantRows=%d", tc.sql, gotRows, wantRows)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("%s byte mismatch (sql=%s): got=%x want=%x", tc.name, tc.sql, got, want)
+				}
+				assertWarmZeroAllocs(t, tc.name, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteMemoryDirectPGv3(ctx, buf[:0], tc.oids, binFmt, nil, nil)
+					if werr != nil || !h {
+						t.Fatalf("warm alloc: h=%v err=%v", h, werr)
+					}
+				})
+			})
+		}
+
+		// Memory clean fallbacks (negative shift, shift >= 64, wrapping INT4/INT2 left-shift).
+		memFallbacks := []struct {
+			sql  string
+			oids []int32
+		}{
+			{`SELECT x << -1 FROM wg_mem`, i8},
+			{`SELECT x >> -1 FROM wg_mem`, i8},
+			{`SELECT x << 64 FROM wg_mem`, i8},
+			{`SELECT i4 << 20 FROM wg_mem`, i4},
+			{`SELECT i2 << 10 FROM wg_mem`, i2},
+		}
+		for _, tc := range memFallbacks {
+			p, err := s.Prepare(ctx, tc.sql)
+			if err != nil {
+				t.Fatalf("prepare fallback (%s): %v", tc.sql, err)
+			}
+			_, _, handled, err := p.WriteMemoryDirectPGv3(ctx, nil, tc.oids, binFmt, nil, nil)
+			_ = p.Close()
+			if err != nil || handled {
+				t.Fatalf("expected clean fallback for %s, got handled=%v err=%v", tc.sql, handled, err)
+			}
+		}
+	})
+}

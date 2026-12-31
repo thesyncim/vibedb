@@ -345,7 +345,7 @@ func encodeQueryAnyRef(tb testing.TB, sess *Session, q string, oids []int32, fmt
 			}
 			fc := pgDirectFormatFor(fmts, i)
 			switch oid {
-			case pgDirectOIDInt8:
+			case pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2:
 				v, _ := cell.Int64()
 				out, _ = appendPGDirectInt64(out, v, oid, fc)
 			case pgDirectOIDFloat8:

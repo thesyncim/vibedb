@@ -96,6 +96,8 @@ var smtCoverageManifest = map[string]string{
 	"exprjit.OpBitAnd":     "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpBitOr":      "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpBitXor":     "vibeexpr_bridge/interval_bounds_i64.smt2",
+	"exprjit.OpShl":        "vibeexpr_bridge/interval_bounds_i64.smt2",
+	"exprjit.OpShr":        "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpMin2":       "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpMax2":       "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"exprjit.OpColRef":     "vibeexpr:semantics/int64.smt2",
@@ -192,6 +194,7 @@ var smtCoverageManifest = map[string]string{
 	"dBoundSqrtF64":     "vibeexpr_bridge/interval_bounds_real.smt2",
 	"dBoundModI64":      "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
 	"dBoundBitwiseI64":  "vibeexpr_bridge/interval_bounds_i64.smt2",
+	"dBoundShiftI64":    "vibeexpr_bridge/interval_bounds_i64.smt2",
 	"dBoundBinI64":      "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
 	"dBoundBinF64":      "vibeexpr_bridge/interval_bounds_real.smt2",
 	"dBoundCoalesceI64": "vibeexpr_bridge/interval_bounds_arith_lia.smt2",
@@ -242,6 +245,7 @@ func TestVibeexprOperationSMTCoverageMatrix(t *testing.T) {
 				if strings.HasPrefix(m, "dBound") &&
 					!strings.HasPrefix(m, "dBoundAbs") && !strings.HasPrefix(m, "dBoundSqrt") &&
 					!strings.HasPrefix(m, "dBoundMod") && !strings.HasPrefix(m, "dBoundBitwise") &&
+					!strings.HasPrefix(m, "dBoundShift") &&
 					!strings.HasPrefix(m, "dBoundBin") &&
 					!strings.HasPrefix(m, "dBoundCoalesce") && !strings.HasPrefix(m, "dBoundCol") &&
 					!strings.HasPrefix(m, "dBoundConst") && !strings.HasPrefix(m, "dBoundI64ToF64") &&

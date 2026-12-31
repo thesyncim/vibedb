@@ -8,6 +8,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/memlife"
@@ -871,6 +872,30 @@ func (b *memoryExprBuilder) lowerScalarVal(se *sqlast.ScalarExpr, hintFloat bool
 		}
 		return memoryExprVal{}, false
 	case sqlast.ScalarUnary:
+		if se.Op == sqlast.ScalarBitNot {
+			if b.memoryScalarIsFloatHint(se.Left) {
+				return memoryExprVal{}, false
+			}
+			sub, ok := b.lowerScalarVal(se.Left, false)
+			if !ok || sub.isFloat {
+				return memoryExprVal{}, false
+			}
+			if sub.isNull {
+				ni, okN := b.nullNode(false)
+				return memoryExprVal{node: ni, isNull: true}, okN
+			}
+			if sub.isConst {
+				v := ^sub.constI
+				ni, okN := b.push(exprjit.ConstI64(v))
+				return memoryExprVal{node: ni, isConst: true, constI: v, loI: v, hiI: v}, okN
+			}
+			kNeg1, okK := b.push(exprjit.ConstI64(-1))
+			if !okK {
+				return memoryExprVal{}, false
+			}
+			ni, okN := b.push(exprjit.Binary(exprjit.OpBitXor, sub.node, kNeg1))
+			return memoryExprVal{node: ni, loI: ^sub.hiI, hiI: ^sub.loI}, okN
+		}
 		sub, ok := b.lowerScalarVal(se.Left, hintFloat)
 		if !ok {
 			return memoryExprVal{}, false
@@ -910,6 +935,52 @@ func (b *memoryExprBuilder) lowerScalarVal(se *sqlast.ScalarExpr, hintFloat bool
 			return b.lowerScalarMinMax(se, hintFloat, se.Op == sqlast.ScalarGreatest)
 		case sqlast.ScalarDistinct, sqlast.ScalarNotDistinct:
 			return b.lowerScalarDistinct(se, se.Op == sqlast.ScalarNotDistinct)
+		case sqlast.ScalarShiftLeft, sqlast.ScalarShiftRight:
+			if b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right) {
+				return memoryExprVal{}, false
+			}
+			widthBits, okW := b.resolveShiftWidth(se.Left)
+			if !okW {
+				return memoryExprVal{}, false
+			}
+			lhs, ok1 := b.lowerScalarVal(se.Left, false)
+			rhs, ok2 := b.lowerScalarVal(se.Right, false)
+			if !ok1 || !ok2 || lhs.isFloat || rhs.isFloat {
+				return memoryExprVal{}, false
+			}
+			if lhs.isNull || rhs.isNull {
+				ni, okN := b.nullNode(false)
+				return memoryExprVal{node: ni, isNull: true}, okN
+			}
+			if !rhs.isConst || rhs.constI < 0 {
+				return memoryExprVal{}, false
+			}
+			k := rhs.constI
+			var op exprjit.Op
+			var lo, hi int64
+			if se.Op == sqlast.ScalarShiftRight {
+				if k >= int64(widthBits) {
+					k = int64(widthBits - 1)
+				}
+				op = exprjit.OpShr
+				lo, hi = lhs.loI>>uint(k), lhs.hiI>>uint(k)
+			} else {
+				if k >= int64(widthBits) {
+					return memoryExprVal{}, false
+				}
+				var okB bool
+				lo, hi, okB = shiftLeftIntervalBounds(lhs.loI, lhs.hiI, k, widthBits)
+				if !okB {
+					return memoryExprVal{}, false
+				}
+				op = exprjit.OpShl
+			}
+			kNode, okK := b.push(exprjit.ConstI64(k))
+			if !okK {
+				return memoryExprVal{}, false
+			}
+			ni, okN := b.push(exprjit.Binary(op, lhs.node, kNode))
+			return memoryExprVal{node: ni, loI: lo, hiI: hi}, okN
 		case sqlast.ScalarModulo, sqlast.ScalarBitAnd, sqlast.ScalarBitOr, sqlast.ScalarBitXor:
 			if b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right) {
 				return memoryExprVal{}, false
@@ -1368,6 +1439,28 @@ func (b *memoryExprBuilder) lowerScalarInt(se *sqlast.ScalarExpr) (int32, int64,
 		return -1, 0, 0, false
 	}
 	return ev.node, ev.loI, ev.hiI, true
+}
+
+func (b *memoryExprBuilder) resolveShiftWidth(se *sqlast.ScalarExpr) (uint8, bool) {
+	if b.d == nil || b.d.schema == nil {
+		return 0, false
+	}
+	schema := b.d.schema
+	t, ok := resolveScalarIntSQLType(se, func(segments []sqlast.Segment) sqlast.SQLType {
+		var buf [128]byte
+		path := sqlast.PathExpr{Segments: segments}
+		ptr := byteview.String(path.AppendPointer(buf[:0]))
+		for i := range schema.Fields {
+			if f := &schema.Fields[i]; f.Path == ptr {
+				return columnSQLType(f.SQLType, f.ExactNumeric, jsonTypeFromStore(store.SchemaType(f.Types)))
+			}
+		}
+		return sqlast.SQLTypeUnknown
+	})
+	if !ok {
+		return 0, false
+	}
+	return intSQLTypeWidthBits(t)
 }
 
 func scalarBinaryOpBounds(sop sqlast.ScalarOp, aLo, aHi, bLo, bHi int64) (exprjit.Op, int64, int64, bool) {
