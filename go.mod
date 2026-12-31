@@ -18,3 +18,6 @@ require (
 )
 
 require github.com/cespare/xxhash/v2 v2.3.0 // indirect
+
+// Temporary local replace pointing to vibeexpr perf/jit-codegen-sota until tagged/pushed.
+replace github.com/thesyncim/vibeexpr => /Users/thesyncim/GolandProjects/vibedb-handoff/wt/vibeexpr-jit-sota

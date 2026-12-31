@@ -609,6 +609,7 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	}
 	in.OutIndices = sc.selBuf[:cc.rows]
 	var res exprjit.EvalResult
+	sc.whereProg.applyColRanges(cc, sc.whereCols)
 	if err := sc.whereProg.eval(in, &res); err != nil {
 		return nil, false
 	}

@@ -1,6 +1,7 @@
 package proofs
 
 import (
+	"bytes"
 	"math"
 	"testing"
 
@@ -142,7 +143,7 @@ func TestAllSimpleJITOpsEmitAndVerifyAllArchs(t *testing.T) {
 	}
 	defer func() { _ = jit.Close() }()
 
-	arm64SIMD, amd64SIMD := 0, 0
+	arm64SIMD, amd64SIMD, amd64AVX512 := 0, 0, 0
 	for _, tc := range cases {
 		vp, err := exprjit.VerifyIR(&tc.prog)
 		if err != nil {
@@ -196,6 +197,13 @@ func TestAllSimpleJITOpsEmitAndVerifyAllArchs(t *testing.T) {
 					t.Fatalf("[%s] EmitAMD64AVX2 failed: len=%d err=%v", tc.name, len(ba), err)
 				}
 				amd64SIMD++
+			}
+			if vp.EligibleForAMD64AVX512() {
+				b512, err := vp.EmitAMD64AVX512()
+				if err != nil || len(b512) == 0 {
+					t.Fatalf("[%s] EmitAMD64AVX512 failed: len=%d err=%v", tc.name, len(b512), err)
+				}
+				amd64AVX512++
 			}
 		}
 
@@ -279,6 +287,98 @@ func TestAllSimpleJITOpsEmitAndVerifyAllArchs(t *testing.T) {
 		}
 	}
 
-	t.Logf("verified %d/%d simple JIT ops on ARM64 + AMD64 scalar (NEON=%d, AVX2=%d SIMD) + bit-exact host JIT vs interpreter parity",
-		len(cases), len(cases), arm64SIMD, amd64SIMD)
+	t.Logf("verified %d/%d simple JIT ops on ARM64 + AMD64 scalar (NEON=%d, AVX2=%d, AVX512=%d SIMD) + bit-exact host JIT vs interpreter parity",
+		len(cases), len(cases), arm64SIMD, amd64SIMD, amd64AVX512)
+}
+
+func TestWireBinaryNoNullEmitAndVerifyAllArchs(t *testing.T) {
+	schemas := []struct {
+		name  string
+		specs []exprjit.WireColSpec
+	}{
+		{
+			name:  "int64_only",
+			specs: []exprjit.WireColSpec{{Kind: exprjit.WireColInt64, ColIdx: 0}, {Kind: exprjit.WireColInt64, ColIdx: 1}},
+		},
+		{
+			name:  "float64_only",
+			specs: []exprjit.WireColSpec{{Kind: exprjit.WireColFloat64, ColIdx: 0}, {Kind: exprjit.WireColFloat64, ColIdx: 1}},
+		},
+		{
+			name:  "bool_only",
+			specs: []exprjit.WireColSpec{{Kind: exprjit.WireColBool, ColIdx: 0}, {Kind: exprjit.WireColBool, ColIdx: 1}},
+		},
+		{
+			name: "mixed",
+			specs: []exprjit.WireColSpec{
+				{Kind: exprjit.WireColInt64, ColIdx: 0},
+				{Kind: exprjit.WireColFloat64, ColIdx: 1},
+				{Kind: exprjit.WireColBool, ColIdx: 2},
+			},
+		},
+	}
+
+	const rows = 16
+	i0 := make([]int64, rows)
+	i1 := make([]int64, rows)
+	i2 := make([]int64, rows)
+	f0 := make([]float64, rows)
+	f1 := make([]float64, rows)
+	for r := range rows {
+		i0[r] = int64(r*17 - 100)
+		i1[r] = int64(r * 1000)
+		i2[r] = int64(r & 1)
+		f0[r] = float64(r) * 1.25
+		f1[r] = float64(-r) * 0.5
+	}
+
+	for _, sc := range schemas {
+		t.Run(sc.name, func(t *testing.T) {
+			a64, _, err := exprjit.EmitARM64WireBinaryNoNull(sc.specs)
+			if err != nil || len(a64) == 0 {
+				t.Fatalf("EmitARM64WireBinaryNoNull(%s) failed: len=%d err=%v", sc.name, len(a64), err)
+			}
+			x64, err := exprjit.EmitAMD64WireBinaryNoNull(sc.specs)
+			if err != nil || len(x64) == 0 {
+				t.Fatalf("EmitAMD64WireBinaryNoNull(%s) failed: len=%d err=%v", sc.name, len(x64), err)
+			}
+			cw, err := exprjit.CompileWireBinary(sc.specs)
+			if err != nil {
+				t.Fatalf("CompileWireBinary(%s): %v", sc.name, err)
+			}
+			defer func() { _ = cw.Close() }()
+
+			maxBytes := int(cw.Plan().MaxRowBytes()) * rows
+			makeIn := func(out []byte) exprjit.WireBinaryInput {
+				in := exprjit.WireBinaryInput{RowCount: rows, Out: out}
+				switch sc.name {
+				case "int64_only":
+					in.Cols[0], in.Cols[1] = i0, i1
+				case "float64_only":
+					in.F64Cols[0], in.F64Cols[1] = f0, f1
+				case "bool_only":
+					in.Cols[0], in.Cols[1] = i2, i2
+				case "mixed":
+					in.Cols[0], in.F64Cols[1], in.Cols[2] = i0, f1, i2
+				}
+				return in
+			}
+
+			gotBuf := make([]byte, maxBytes)
+			wantBuf := make([]byte, maxBytes)
+			inGot := makeIn(gotBuf)
+			inWant := makeIn(wantBuf)
+			nGot, err := cw.Emit(&inGot)
+			if err != nil {
+				t.Fatalf("CompileWireBinary.Emit: %v", err)
+			}
+			nWant, err := exprjit.EvalWireBinaryFallback(sc.specs, &inWant)
+			if err != nil {
+				t.Fatalf("EvalWireBinaryFallback: %v", err)
+			}
+			if nGot != nWant || !bytes.Equal(gotBuf[:nGot], wantBuf[:nWant]) {
+				t.Fatalf("wire binary mismatch: gotLen=%d wantLen=%d", nGot, nWant)
+			}
+		})
+	}
 }

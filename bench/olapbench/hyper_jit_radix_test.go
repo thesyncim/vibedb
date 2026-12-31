@@ -102,7 +102,7 @@ func TestOLAPJITEngineParityAndZeroAllocs(t *testing.T) {
 	// Verify JIT-MULTI-2 extensions: NEON-eligible TPCH-Q1, EvalHitsQ7MultiAgg,
 	// EvalDateYearSum (OpDivConst), EvalClampSum (OpMin2/OpMax2), EvalNonNullCount (OpIsNotNull).
 	vpQ1, err := exprjit.VerifyIR(eng.tpchQ1)
-	if err != nil || !exprjit.EligibleForARM64NEON(vpQ1) {
+	if err != nil || !vpQ1.EligibleForARM64NEON() {
 		t.Fatalf("expected tpchQ1 to be NEON-eligible (err=%v)", err)
 	}
 	var w1qCnt uint64

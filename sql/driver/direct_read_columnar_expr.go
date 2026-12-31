@@ -2163,8 +2163,10 @@ func prepareDurableEvalInput(
 	if len(bounds) > 0 {
 		if cap(*boundBuf) < len(bounds) {
 			*boundBuf = make([]durableBoundInterval, len(bounds))
+		} else {
+			*boundBuf = (*boundBuf)[:len(bounds)]
 		}
-		if !evalBoundNodes(bounds, cc, in, (*boundBuf)[:len(bounds)]) {
+		if !evalBoundNodes(bounds, cc, in, *boundBuf) {
 			return false
 		}
 	}
@@ -2568,6 +2570,7 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 			in.OutNulls = out.nulls
 		}
 		var res exprjit.EvalResult
+		pp.prog.applyColRanges(cc, pp.cols)
 		err := pp.prog.eval(in, &res)
 		durableWhereInputPool.Put(in)
 		if err != nil {
@@ -2611,6 +2614,7 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 			durableWhereInputPool.Put(in)
 			return dst, 0, false
 		}
+		mp.prog.applyColRanges(cc, mp.cols)
 		err := mp.prog.eval(in, &res)
 		durableWhereInputPool.Put(in)
 		if err != nil {
