@@ -32,25 +32,6 @@ type prefixPKColSpec struct {
 	kind pkColKind
 }
 
-type prefixExecState struct {
-	ctx        context.Context
-	dst        []byte
-	out        []byte
-	baseLen    int
-	colOIDs    []int32
-	formats    []int16
-	lim        int64
-	off        int64
-	skipped    int64
-	emitted    int64
-	anyFall    bool
-	flushedAny bool
-	encFailed  bool
-	ctxErr     error
-	flushErr   error
-	flush      func([]byte) error
-}
-
 type durableColumnarPrefixPlan struct {
 	pkCols      []prefixPKColSpec
 	maxKeyBytes int
@@ -68,8 +49,6 @@ type durableColumnarPrefixPlan struct {
 	hiBuf       []byte
 	lowerBuf    []byte
 	upperBuf    []byte
-	execState   prefixExecState
-	emitFn      func(batch *columnbatch.Batch, startRow, endRow int) error
 }
 
 func planDurableColumnarPrefix(
@@ -177,7 +156,6 @@ func planDurableColumnarPrefix(
 		limitOp:     sel.Limit,
 		offsetOp:    sel.Offset,
 	}
-	pr.emitFn = pr.emitBatch
 	return pr
 }
 
@@ -717,90 +695,83 @@ func (sc *directColumnarScan) execPrefixRangeCommon(
 		return dst, 0, true, nil
 	}
 	baseLen := len(dst)
-	pr.execState = prefixExecState{
-		ctx:     ctx,
-		dst:     dst,
-		out:     dst[:baseLen],
-		baseLen: baseLen,
-		colOIDs: colOIDs,
-		formats: formats,
-		lim:     lim,
-		off:     off,
-		anyFall: anyFallible,
-		flush:   flush,
-	}
-	err := sc.table.ScanColumnarRangeInto(lower, upper, lowerExclusive, pr.fetchCols, &pr.batch, nil, pr.emitFn)
-	st := &pr.execState
+	out := dst[:baseLen]
+	var (
+		skipped    int64
+		emitted    int64
+		flushedAny bool
+		encFailed  bool
+		ctxErr     error
+		flushErr   error
+	)
+	err := sc.table.ScanColumnarRangeInto(lower, upper, lowerExclusive, pr.fetchCols, &pr.batch, nil, func(batch *columnbatch.Batch, startRow, endRow int) error {
+		row := startRow
+		if skipped < off {
+			skip := min(int64(endRow-row), off-skipped)
+			skipped += skip
+			row += int(skip)
+			if row >= endRow {
+				return nil
+			}
+		}
+		for ; row < endRow; row++ {
+			if emitted&1023 == 0 && emitted > 0 {
+				if cErr := contextCheckpoint(ctx); cErr != nil {
+					ctxErr = cErr
+					return cErr
+				}
+			}
+			rowStart := len(out)
+			nextOut, okRow := appendColumnarBatchRowAtPGv3(out, batch, row, pr.projPos, colOIDs, formats)
+			if !okRow {
+				if !flushedAny {
+					out = dst[:baseLen]
+				} else {
+					out = nextOut[:rowStart]
+				}
+				encFailed = true
+				return errColumnarWireFailed
+			}
+			out = nextOut
+			emitted++
+			var stop bool
+			var fErr error
+			if out, _, _, stop, fErr = maybeFlushPGDirect(out, baseLen, int(emitted), anyFallible, &flushedAny, flush); stop {
+				if fErr != nil {
+					flushErr = fErr
+					return fErr
+				}
+				encFailed = true
+				return errColumnarWireFailed
+			}
+			if lim >= 0 && emitted >= lim {
+				return errPrefixLimitStop
+			}
+		}
+		return nil
+	})
 	if errors.Is(err, errPrefixLimitStop) {
-		return st.out, st.emitted, true, nil
+		return out, emitted, true, nil
 	}
-	if st.ctxErr != nil {
-		return st.out[:0], st.emitted, true, st.ctxErr
+	if ctxErr != nil {
+		return out[:0], emitted, true, ctxErr
 	}
-	if st.flushErr != nil {
-		return st.out[:0], st.emitted, true, st.flushErr
+	if flushErr != nil {
+		return out[:0], emitted, true, flushErr
 	}
-	if st.encFailed {
-		if st.flushedAny {
-			return st.out[:0], st.emitted, true, errColumnarWireFailed
+	if encFailed {
+		if flushedAny {
+			return out[:0], emitted, true, errColumnarWireFailed
 		}
 		return dst[:baseLen], 0, false, nil
 	}
 	if err != nil {
-		if st.flushedAny {
-			return st.out[:0], st.emitted, true, err
+		if flushedAny {
+			return out[:0], emitted, true, err
 		}
 		return dst[:baseLen], 0, false, nil
 	}
-	return st.out, st.emitted, true, nil
-}
-
-func (pr *durableColumnarPrefixPlan) emitBatch(batch *columnbatch.Batch, startRow, endRow int) error {
-	st := &pr.execState
-	row := startRow
-	if st.skipped < st.off {
-		skip := min(int64(endRow-row), st.off-st.skipped)
-		st.skipped += skip
-		row += int(skip)
-		if row >= endRow {
-			return nil
-		}
-	}
-	for ; row < endRow; row++ {
-		if st.emitted&1023 == 0 && st.emitted > 0 {
-			if err := contextCheckpoint(st.ctx); err != nil {
-				st.ctxErr = err
-				return err
-			}
-		}
-		rowStart := len(st.out)
-		out, ok := appendColumnarBatchRowAtPGv3(st.out, batch, row, pr.projPos, st.colOIDs, st.formats)
-		if !ok {
-			if !st.flushedAny {
-				st.out = st.dst[:st.baseLen]
-			} else {
-				st.out = out[:rowStart]
-			}
-			st.encFailed = true
-			return errColumnarWireFailed
-		}
-		st.out = out
-		st.emitted++
-		var stop bool
-		var fErr error
-		if st.out, _, _, stop, fErr = maybeFlushPGDirect(st.out, st.baseLen, int(st.emitted), st.anyFall, &st.flushedAny, st.flush); stop {
-			if fErr != nil {
-				st.flushErr = fErr
-				return fErr
-			}
-			st.encFailed = true
-			return errColumnarWireFailed
-		}
-		if st.lim >= 0 && st.emitted >= st.lim {
-			return errPrefixLimitStop
-		}
-	}
-	return nil
+	return out, emitted, true, nil
 }
 
 func appendColumnarBatchRowAtPGv3(
