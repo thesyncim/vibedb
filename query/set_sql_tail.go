@@ -199,8 +199,17 @@ func (r *statementSetSQL) bindTail(args []any) error {
 			}
 		}
 		direction := sqlOrderDirection(term.Desc, term.Nulls)
+		var sem semanticOrder
+		if ordinal < len(r.descriptor.schema) {
+			switch r.descriptor.schema[ordinal].Representation {
+			case OutputSQLInterval:
+				sem = semanticInterval
+			case OutputSQLTimeTZ:
+				sem = semanticTimeTZ
+			}
+		}
 		r.tailQuery.orderBy = append(r.tailQuery.orderBy, orderSpec{
-			path: r.ordinalSpec[ordinal], dir: direction,
+			path: r.ordinalSpec[ordinal], dir: direction, sem: sem,
 		})
 	}
 	if hasLimit && !r.tail.FetchWithTies {
@@ -301,7 +310,7 @@ func (r *statementSetSQL) compareSetTailOrderRows(res *Result, a, b int) int {
 		}
 		sa := scalarFromResultCell(res.Columns[col].Cells[a], &bufA)
 		sb := scalarFromResultCell(res.Columns[col].Cells[b], &bufB)
-		if cmp := compareOrderedScalar(sa, sb, spec.dir); cmp != 0 {
+		if cmp := compareOrderedScalarSemantic(spec.sem, sa, sb, spec.dir); cmp != 0 {
 			return cmp
 		}
 	}

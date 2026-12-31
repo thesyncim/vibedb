@@ -35,7 +35,23 @@ func bytesEqualFoldASCII(b []byte, lit string) bool {
 // `ALL($1)` into Go scalar values suitable for native `In` / `Cmp` lowering.
 // It accepts JSON array strings/bytes (e.g. `[1,2]`, `["a","b"]`), PostgreSQL
 // array text literals (e.g. `{1,2}`, `{"a,b",NULL}`), and typed Go slices.
+func isStringBackedSQLType(t sqlast.SQLType) bool {
+	switch t {
+	case sqlast.SQLTypeText, sqlast.SQLTypeBPChar, sqlast.SQLTypeName,
+		sqlast.SQLTypeTimestamp, sqlast.SQLTypeTimestampTZ, sqlast.SQLTypeDate,
+		sqlast.SQLTypeTime, sqlast.SQLTypeTimeTZ, sqlast.SQLTypeInterval,
+		sqlast.SQLTypeUUID, sqlast.SQLTypeBytea:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *compiler) parseArrayParamValues(arg any) (vals []any, hasNull, isNull bool, err error) {
+	return c.parseArrayParamValuesForType(arg, sqlast.SQLTypeUnknown)
+}
+
+func (c *compiler) parseArrayParamValuesForType(arg any, targetType sqlast.SQLType) (vals []any, hasNull, isNull bool, err error) {
 	switch v := arg.(type) {
 	case nil:
 		return nil, false, true, nil
@@ -43,16 +59,16 @@ func (c *compiler) parseArrayParamValues(arg any) (vals []any, hasNull, isNull b
 		if v == nil {
 			return nil, false, true, nil
 		}
-		return c.parseArrayTextValues(byteview.Bytes(*v))
+		return c.parseArrayTextValues(byteview.Bytes(*v), targetType)
 	case string:
-		return c.parseArrayTextValues(byteview.Bytes(v))
+		return c.parseArrayTextValues(byteview.Bytes(v), targetType)
 	case []byte:
 		if v == nil {
 			return nil, false, true, nil
 		}
-		return c.parseArrayTextValues(v)
+		return c.parseArrayTextValues(v, targetType)
 	case vibejson.RawValue:
-		return c.parseArrayTextValues(v.Src)
+		return c.parseArrayTextValues(v.Src, targetType)
 	case []int64:
 		if v == nil {
 			return nil, false, true, nil
@@ -149,7 +165,7 @@ func (c *compiler) parseArrayParamValues(arg any) (vals []any, hasNull, isNull b
 	}
 }
 
-func (c *compiler) parseArrayTextValues(raw []byte) (vals []any, hasNull, isNull bool, err error) {
+func (c *compiler) parseArrayTextValues(raw []byte, targetType sqlast.SQLType) (vals []any, hasNull, isNull bool, err error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, false, false, fmt.Errorf(
@@ -231,7 +247,7 @@ func (c *compiler) parseArrayTextValues(raw []byte) (vals []any, hasNull, isNull
 		return vals, hasNull, false, nil
 	}
 	if trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
-		return c.parsePGArrayLiteralValues(trimmed)
+		return c.parsePGArrayLiteralValues(trimmed, targetType)
 	}
 	return nil, false, false, fmt.Errorf(
 		"%w: ANY/ALL array parameter must start with '[' (JSON array) or '{' (PostgreSQL array)",
@@ -239,7 +255,7 @@ func (c *compiler) parseArrayTextValues(raw []byte) (vals []any, hasNull, isNull
 	)
 }
 
-func (c *compiler) parsePGArrayLiteralValues(literal []byte) (vals []any, hasNull, isNull bool, err error) {
+func (c *compiler) parsePGArrayLiteralValues(literal []byte, targetType sqlast.SQLType) (vals []any, hasNull, isNull bool, err error) {
 	inner := literal[1 : len(literal)-1]
 	if len(bytes.TrimSpace(inner)) == 0 {
 		return nil, false, false, nil
@@ -305,27 +321,29 @@ func (c *compiler) parsePGArrayLiteralValues(literal []byte) (vals []any, hasNul
 			hasNull = true
 			continue
 		}
-		if len(tok) == 4 && tok[0] == 't' && tok[1] == 'r' && tok[2] == 'u' && tok[3] == 'e' || len(tok) == 1 && tok[0] == 't' {
-			vals = append(vals, true)
-			continue
-		}
-		if len(tok) == 5 && tok[0] == 'f' && tok[1] == 'a' && tok[2] == 'l' && tok[3] == 's' && tok[4] == 'e' || len(tok) == 1 && tok[0] == 'f' {
-			vals = append(vals, false)
-			continue
-		}
-		if iv, pErr := strconv.ParseInt(byteview.String(tok), 10, 64); pErr == nil {
-			vals = append(vals, iv)
-			continue
-		}
-		if vibejson.ValidNumber(tok) {
-			if c != nil {
-				box := c.nums.one()
-				*box = Number(c.intern(tok))
-				vals = append(vals, box)
-			} else {
-				vals = append(vals, Number(string(tok)))
+		if !isStringBackedSQLType(targetType) {
+			if len(tok) == 4 && tok[0] == 't' && tok[1] == 'r' && tok[2] == 'u' && tok[3] == 'e' || len(tok) == 1 && tok[0] == 't' {
+				vals = append(vals, true)
+				continue
 			}
-			continue
+			if len(tok) == 5 && tok[0] == 'f' && tok[1] == 'a' && tok[2] == 'l' && tok[3] == 's' && tok[4] == 'e' || len(tok) == 1 && tok[0] == 'f' {
+				vals = append(vals, false)
+				continue
+			}
+			if iv, pErr := strconv.ParseInt(byteview.String(tok), 10, 64); pErr == nil {
+				vals = append(vals, iv)
+				continue
+			}
+			if vibejson.ValidNumber(tok) {
+				if c != nil {
+					box := c.nums.one()
+					*box = Number(c.intern(tok))
+					vals = append(vals, box)
+				} else {
+					vals = append(vals, Number(string(tok)))
+				}
+				continue
+			}
 		}
 		if c != nil {
 			box := c.strs.one()

@@ -217,92 +217,110 @@ func appendJSONStringContent(dst []byte, s []byte) ([]byte, bool) {
 	return dst, escaped
 }
 
-func (ext *statementExtAgg) evalHaving(e *sqlast.Expr, row []Cell, args []any) bool {
+func (ext *statementExtAgg) evalHaving(e *sqlast.Expr, row []Cell, args []any) tri {
 	if e == nil {
-		return true
+		return triTrue
 	}
 	switch e.Kind {
 	case sqlast.ExprAnd:
+		out := triTrue
 		for _, kid := range e.Kids {
-			if !ext.evalHaving(kid, row, args) {
-				return false
+			out = andTri(out, ext.evalHaving(kid, row, args))
+			if out == triFalse {
+				return triFalse
 			}
 		}
-		return true
+		return out
 	case sqlast.ExprOr:
+		out := triFalse
 		for _, kid := range e.Kids {
-			if ext.evalHaving(kid, row, args) {
-				return true
+			out = orTri(out, ext.evalHaving(kid, row, args))
+			if out == triTrue {
+				return triTrue
 			}
 		}
-		return false
+		return out
 	case sqlast.ExprNot:
 		if len(e.Kids) == 1 {
-			return !ext.evalHaving(e.Kids[0], row, args)
+			return notTri(ext.evalHaving(e.Kids[0], row, args))
 		}
-		return false
+		return triFalse
 	}
 	colIdx := -1
+	var sem semanticOrder
 	for i := range ext.havingCols {
 		if ext.havingCols[i].expr == e {
 			colIdx = ext.havingCols[i].col
+			sem = ext.havingCols[i].sem
 			break
 		}
 	}
 	if colIdx < 0 || colIdx >= len(row) {
-		return false
+		return triFalse
 	}
 	left := row[colIdx]
 	switch e.Kind {
 	case sqlast.ExprIsNull:
+		out := boolTri(left.IsNull())
 		if e.Negated {
-			return !left.IsNull()
+			return notTri(out)
 		}
-		return left.IsNull()
+		return out
 	case sqlast.ExprCompare:
 		if left.IsNull() {
-			return false
+			return triUnknown
 		}
 		right, rok := operandToExtAggCell(e.Value, args)
 		if !rok || right.IsNull() {
-			return false
+			return triUnknown
 		}
-		c := compareExtAggCells(left, right)
-		return (e.Op == sqlast.OpEq && c == 0) || (e.Op == sqlast.OpNe && c != 0) ||
-			(e.Op == sqlast.OpLt && c < 0) || (e.Op == sqlast.OpLe && c <= 0) ||
-			(e.Op == sqlast.OpGt && c > 0) || (e.Op == sqlast.OpGe && c >= 0)
+		c := compareExtAggCellsSemantic(sem, left, right)
+		return boolTri(acceptSign(c, Op(e.Op)))
 	case sqlast.ExprBetween:
-		if left.IsNull() || len(e.List) < 2 {
-			return false
+		if len(e.List) < 2 {
+			return triFalse
 		}
 		lo, lok := operandToExtAggCell(e.List[0], args)
 		hi, hok := operandToExtAggCell(e.List[1], args)
-		if !lok || !hok || lo.IsNull() || hi.IsNull() {
-			return false
+		loTri := triUnknown
+		if !left.IsNull() && lok && !lo.IsNull() {
+			loTri = boolTri(compareExtAggCellsSemantic(sem, left, lo) >= 0)
 		}
-		in := compareExtAggCells(left, lo) >= 0 && compareExtAggCells(left, hi) <= 0
+		hiTri := triUnknown
+		if !left.IsNull() && hok && !hi.IsNull() {
+			hiTri = boolTri(compareExtAggCellsSemantic(sem, left, hi) <= 0)
+		}
+		out := andTri(loTri, hiTri)
 		if e.Negated {
-			return !in
+			return notTri(out)
 		}
-		return in
+		return out
 	case sqlast.ExprIn:
 		if left.IsNull() {
-			return false
+			return triUnknown
 		}
-		matched := false
+		out := triFalse
+		unknown := false
 		for _, op := range e.List {
 			v, vok := operandToExtAggCell(op, args)
-			if vok && !v.IsNull() && compareExtAggCells(left, v) == 0 {
-				matched = true
+			if !vok || v.IsNull() {
+				unknown = true
+				continue
+			}
+			if compareExtAggCellsSemantic(sem, left, v) == 0 {
+				out = triTrue
 				break
 			}
 		}
-		if e.Negated {
-			return !matched
+		if out == triFalse && unknown {
+			out = triUnknown
 		}
-		return matched
+		if e.Negated {
+			return notTri(out)
+		}
+		return out
 	}
-	return false
+	return triFalse
 }
 
 func operandToExtAggCell(op sqlast.Operand, args []any) (Cell, bool) {
@@ -421,6 +439,15 @@ func paramToExtAggCell(v any) (Cell, bool) {
 	return Cell{}, false
 }
 
+func compareExtAggCellsSemantic(sem semanticOrder, a, b Cell) int {
+	if sem == semanticDefault {
+		return compareExtAggCells(a, b)
+	}
+	var scratchA, scratchB [64]byte
+	ba, bb := scratchA[:0], scratchB[:0]
+	return compareSemantic(sem, scalarFromResultCell(a, &ba), scalarFromResultCell(b, &bb))
+}
+
 func compareExtAggCells(a, b Cell) int {
 	if a.kind == TypeNumber && b.kind == TypeNumber {
 		if a.flag&cellInteger != 0 && b.flag&cellInteger != 0 {
@@ -491,7 +518,7 @@ func extExtremeReplaces(kind sqlast.AggKind, o ExtremeOrder, cell, cur Cell) boo
 // start at a and b.
 func (ext *statementExtAgg) compareOrderKeys(sp *extAggColumnSpec, a, b uint32) int {
 	for i, order := range sp.orderCols {
-		if c := compareExtAggOrderCells(ext.orderKeys[int(a)+i], ext.orderKeys[int(b)+i], order.desc, order.nullsFirst); c != 0 {
+		if c := compareExtAggOrderCellsSemantic(order.sem, ext.orderKeys[int(a)+i], ext.orderKeys[int(b)+i], order.desc, order.nullsFirst); c != 0 {
 			return c
 		}
 	}
@@ -499,6 +526,10 @@ func (ext *statementExtAgg) compareOrderKeys(sp *extAggColumnSpec, a, b uint32) 
 }
 
 func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {
+	return compareExtAggOrderCellsSemantic(semanticDefault, a, b, desc, nullsFirst)
+}
+
+func compareExtAggOrderCellsSemantic(sem semanticOrder, a, b Cell, desc, nullsFirst bool) int {
 	aNull, bNull := a.IsNull(), b.IsNull()
 	if aNull || bNull {
 		if aNull == bNull {
@@ -509,7 +540,7 @@ func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {
 		}
 		return 1
 	}
-	c := compareExtAggCells(a, b)
+	c := compareExtAggCellsSemantic(sem, a, b)
 	if desc {
 		return -c
 	}

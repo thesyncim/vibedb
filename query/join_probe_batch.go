@@ -101,9 +101,13 @@ func (b *joinBuild) runProbeBatchPairs(dst []joinProbePair, scalarKeys []scalar,
 }
 
 func (b *joinBuild) runProbeBatchRows(dst []uint32, scalarKeys []scalar, intKeys []int64, useInt bool, kind joinProbeKind, opts joinProbeOptions, arena *joinProbeArena) ([]uint32, joinProbeStats) {
-	if useInt && kind == joinProbeSemi && !opts.DisableBloom && b.allInt64 && b.sem == semanticDefault &&
-		len(b.int64Keys) >= 64 && len(intKeys) >= max(256, len(b.int64Keys)*4) && exprjit.NativeJITSupported() {
-		b.ensureNativeSemiTables()
+	if (kind == joinProbeSemi || kind == joinProbeAnti) && !opts.DisableBloom && b.sem == semanticDefault && exprjit.NativeJITSupported() {
+		switch {
+		case useInt && b.allInt64 && len(b.int64Keys) >= 64 && len(intKeys) >= max(256, len(b.int64Keys)*4):
+			b.ensureNativeSemiTables()
+		case !useInt && b.allString && len(b.values) >= 64 && len(scalarKeys) >= max(256, len(b.values)*4):
+			b.ensureNativeSemiTables()
+		}
 	}
 	return runProbeBatch(b, dst, scalarKeys, intKeys, useInt, kind, opts, arena, false,
 		func(dst []uint32, n int) []uint32 {

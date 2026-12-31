@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"math"
 	"strconv"
 
 	"github.com/thesyncim/vibedb-ext/fixpoint"
@@ -89,6 +90,10 @@ func toFixpointCell(c Cell) fixpoint.Cell {
 		if c.flag&cellInteger != 0 {
 			return fixpoint.NumberIntCell(int64(c.word), c.raw)
 		}
+		if len(c.raw) == 0 {
+			var buf [32]byte
+			return fixpoint.NumberCell(c.AppendJSON(buf[:0]))
+		}
 		return fixpoint.NumberCell(c.raw)
 	case TypeString:
 		return fixpoint.StringRawCell(c.text, c.raw)
@@ -121,7 +126,10 @@ func fromFixpointCell(c fixpoint.Cell) Cell {
 			if v, err := strconv.ParseInt(byteview.String(b), 10, 64); err == nil {
 				return Cell{kind: TypeNumber, word: uint64(v), flag: cellInteger}
 			}
-			return Cell{kind: TypeNumber, flag: cellNumberRaw}
+			if f, err := strconv.ParseFloat(byteview.String(b), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return Cell{kind: TypeNumber, word: math.Float64bits(f)}
+			}
+			return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: append([]byte(nil), b...)}
 		}
 		if v, err := strconv.ParseInt(byteview.String(raw), 10, 64); err == nil && raw[0] != '+' {
 			return Cell{kind: TypeNumber, word: uint64(v), flag: cellInteger | cellNumberRaw, raw: raw}

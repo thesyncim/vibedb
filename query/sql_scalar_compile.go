@@ -398,9 +398,15 @@ func foldTextBooleanConstant(expr *sqlast.ScalarExpr) (sqlast.Operand, bool, boo
 		switch operand.Kind {
 		case sqlast.OperandString:
 			if tsKind := expr.CastHint.TimestampTypeKind(); tsKind != sqlast.TimestampTypeNone {
-				if canonical, ok := sqlast.CanonicalizeTimestampForKind(operand.Text, tsKind); ok {
-					operand.Text = canonical
+				canonical, ok := sqlast.CanonicalizeTimestampForKind(operand.Text, tsKind)
+				if !ok {
+					typeName := "timestamp"
+					if tsKind == sqlast.TimestampTypeWithTZ {
+						typeName = "timestamp with time zone"
+					}
+					return sqlast.Operand{}, true, false, fmt.Errorf("query: invalid input syntax for type %s: %q", typeName, operand.Text)
 				}
+				operand.Text = canonical
 			} else if expr.CastHint == sqlast.ScalarCastHintBPChar && expr.TypeMod > 0 {
 				operand.Text = strings.TrimRight(truncateRunes(operand.Text, int(expr.TypeMod)), " ")
 			} else if expr.CastHint == sqlast.ScalarCastHintQChar {

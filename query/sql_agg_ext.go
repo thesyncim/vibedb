@@ -25,12 +25,14 @@ type extAggColumnSpec struct {
 	wholeRowCols  []int
 	wholeRowNames bytemap.OrderedSlab
 	argType       sqlast.SQLType // the argument path's static type
+	sem           semanticOrder
 }
 
 type extAggOrderSpec struct {
 	colIdx     int
 	desc       bool
 	nullsFirst bool
+	sem        semanticOrder
 }
 
 type extAggStrNode struct {
@@ -68,12 +70,14 @@ type extAggState struct {
 type havingColEntry struct {
 	expr *sqlast.Expr
 	col  int
+	sem  semanticOrder
 }
 
 type statementExtAgg struct {
 	input        *Statement
 	grouped      bool
 	groupCols    []int
+	groupSem     []semanticOrder
 	specs        []extAggColumnSpec
 	visibleCount int
 	names        []string
@@ -339,8 +343,14 @@ func appendExtAggOrderCols(
 			continue
 		}
 		oColIdx := appendExtAggInputCol(inputTree, sqlast.ResultColumn{Scalar: oterm.Scalar, Path: oterm.Path, Pos: oterm.Pos})
+		var sem semanticOrder
+		if oterm.Scalar != nil {
+			sem = semanticOrderOf(sqlast.ScalarType(oterm.Scalar))
+		} else if oterm.Path != nil {
+			sem = semanticOrderOf(oterm.Path.Type)
+		}
 		spec.orderCols = append(spec.orderCols, extAggOrderSpec{
-			colIdx: oColIdx, desc: oterm.Desc, nullsFirst: extAggNullsFirst(oterm.Desc, oterm.Nulls),
+			colIdx: oColIdx, desc: oterm.Desc, nullsFirst: extAggNullsFirst(oterm.Desc, oterm.Nulls), sem: sem,
 		})
 	}
 }
@@ -386,6 +396,9 @@ func (ext *statementExtAgg) buildOutputSpec(
 	if spec.agg != sqlast.AggNone {
 		if !tryBuildExtAggWholeRowJSON(tree, inputTree, aggPath, &spec) && aggPath != nil {
 			spec.argType = aggPath.Type
+			if spec.agg == sqlast.AggMin || spec.agg == sqlast.AggMax {
+				spec.sem = semanticOrderOf(aggPath.Type)
+			}
 			spec.inputCol = appendExtAggInputCol(inputTree, sqlast.ResultColumn{Path: aggPath, Pos: col.Pos})
 		}
 		appendExtAggOrderCols(inputTree, aggOrder, &spec)
@@ -395,6 +408,11 @@ func (ext *statementExtAgg) buildOutputSpec(
 		return spec
 	}
 	spec.isGroupKey, spec.groupKeyIdx = true, -1
+	if col.Scalar != nil {
+		spec.sem = semanticOrderOf(sqlast.ScalarType(col.Scalar))
+	} else if col.Path != nil {
+		spec.sem = semanticOrderOf(col.Path.Type)
+	}
 	switch {
 	case col.Scalar != nil:
 		for gi, gscalar := range groupByScalars {
@@ -434,31 +452,36 @@ func (ext *statementExtAgg) collectHavingCols(
 	}
 	if e.Column >= 0 && e.Column < len(ext.specs) &&
 		(!e.AggDistinct || ext.specs[e.Column].distinct) {
-		ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: e.Column})
+		ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: e.Column, sem: ext.specs[e.Column].sem})
 		return
 	}
 	if e.Agg != sqlast.AggNone {
 		inputCol := -1
+		var sem semanticOrder
 		if e.Path != nil {
 			inputCol = len(inputTree.Columns)
 			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: e.Path, Pos: e.Pos})
+			if e.Agg == sqlast.AggMin || e.Agg == sqlast.AggMax {
+				sem = semanticOrderOf(e.Path.Type)
+			}
 		}
 		idx := len(ext.specs)
 		ext.specs = append(ext.specs, extAggColumnSpec{
-			agg: e.Agg, distinct: e.AggDistinct, inputCol: inputCol, filterCol: -1, hidden: true,
+			agg: e.Agg, distinct: e.AggDistinct, inputCol: inputCol, filterCol: -1, hidden: true, sem: sem,
 		})
-		ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx})
+		ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx, sem: sem})
 		return
 	}
 	if e.Path != nil {
 		spec := e.Path.Spec()
 		for gIdx, gpath := range tree.GroupBy {
 			if gpath.Spec() == spec {
+				sem := semanticOrderOf(e.Path.Type)
 				idx := len(ext.specs)
 				ext.specs = append(ext.specs, extAggColumnSpec{
-					isGroupKey: true, groupKeyIdx: gIdx, inputCol: -1, filterCol: -1, hidden: true,
+					isGroupKey: true, groupKeyIdx: gIdx, inputCol: -1, filterCol: -1, hidden: true, sem: sem,
 				})
-				ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx})
+				ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx, sem: sem})
 				return
 			}
 		}
@@ -480,10 +503,22 @@ func resolveExtAggOrderBy(src string, tree *sqlast.SelectStmt) ([]extAggOrderSpe
 			return nil, sqlast.NewFeatureNotSupportedError(src, pos,
 				"ORDER BY in a query grouped by computed expressions must name a SELECT-list output")
 		}
+		var sem semanticOrder
+		col := &tree.Columns[colIdx]
+		if col.Agg == sqlast.AggNone {
+			if col.Scalar != nil {
+				sem = semanticOrderOf(sqlast.ScalarType(col.Scalar))
+			} else if col.Path != nil {
+				sem = semanticOrderOf(col.Path.Type)
+			}
+		} else if (col.Agg == sqlast.AggMin || col.Agg == sqlast.AggMax) && col.Path != nil {
+			sem = semanticOrderOf(col.Path.Type)
+		}
 		out = append(out, extAggOrderSpec{
 			colIdx:     colIdx,
 			desc:       term.Desc,
 			nullsFirst: extAggNullsFirst(term.Desc, term.Nulls),
+			sem:        sem,
 		})
 	}
 	return out, nil
@@ -521,10 +556,12 @@ func prepareExtendedAggregateStatement(
 
 	for _, gpath := range tree.GroupBy {
 		ext.groupCols = append(ext.groupCols, appendExtAggInputCol(&inputTree, sqlast.ResultColumn{Path: gpath, Pos: gpath.Pos}))
+		ext.groupSem = append(ext.groupSem, semanticOrderOf(gpath.Type))
 	}
 	scalarGroupBase := len(tree.GroupBy)
 	for _, gscalar := range groupByScalars {
 		ext.groupCols = append(ext.groupCols, appendExtAggInputCol(&inputTree, sqlast.ResultColumn{Scalar: gscalar, Pos: gscalar.Pos}))
+		ext.groupSem = append(ext.groupSem, semanticOrderOf(sqlast.ScalarType(gscalar)))
 	}
 
 	for i := range tree.Columns {

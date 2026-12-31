@@ -135,14 +135,24 @@ func (ext *statementExtAgg) resolveGroup(
 		inserted bool
 	)
 	if singleGroupCol {
-		idx, inserted, err = ext.groupTable.findOrInsertSingleCell(
-			cursor.Cell(ext.groupCols[0]), &ext.keyScratch,
-			budget, charged, "extended aggregate group table",
-		)
+		if sem := ext.groupSem[0]; sem != semanticDefault {
+			kb := appendExtKeyCellSemantic(ext.keyScratch[:0], sem, cursor.Cell(ext.groupCols[0]), &ext.valArena)
+			ext.keyScratch = kb
+			idx, inserted, err = ext.groupTable.findOrInsert(kb, budget, charged, "extended aggregate group table")
+		} else {
+			idx, inserted, err = ext.groupTable.findOrInsertSingleCell(
+				cursor.Cell(ext.groupCols[0]), &ext.keyScratch,
+				budget, charged, "extended aggregate group table",
+			)
+		}
 	} else {
 		kb := ext.keyScratch[:0]
-		for _, colIdx := range ext.groupCols {
-			kb = appendExtKeyCell(kb, cursor.Cell(colIdx))
+		for i, colIdx := range ext.groupCols {
+			if sem := ext.groupSem[i]; sem != semanticDefault {
+				kb = appendExtKeyCellSemantic(kb, sem, cursor.Cell(colIdx), &ext.valArena)
+			} else {
+				kb = appendExtKeyCell(kb, cursor.Cell(colIdx))
+			}
 		}
 		ext.keyScratch = kb
 		idx, inserted, err = ext.groupTable.findOrInsert(kb, budget, charged, "extended aggregate group table")
@@ -249,8 +259,8 @@ func (ext *statementExtAgg) accumulateSpec(
 		}
 	}
 	if sp.distinct {
-		_, inserted, err := ext.distinctTable.findOrInsertDistinctCell(
-			uint32(gIdx), uint16(specIdx), cell, &ext.keyScratch,
+		_, inserted, err := ext.distinctTable.findOrInsertDistinctCellSemantic(
+			uint32(gIdx), uint16(specIdx), sp.sem, cell, &ext.keyScratch,
 			budget, charged, "extended aggregate distinct set",
 		)
 		if err != nil || !inserted {
@@ -380,7 +390,7 @@ func (ext *statementExtAgg) finalizeGroups(
 				}
 			}
 		}
-		if ext.having != nil && !ext.evalHaving(ext.having, row, args) {
+		if ext.having != nil && ext.evalHaving(ext.having, row, args) != triTrue {
 			continue
 		}
 		ext.surviving = append(ext.surviving, int32(g))
@@ -576,7 +586,7 @@ func (ext *statementExtAgg) finalizeSurvivingGroups(
 			rowA := ext.finalCells[int(a)*numSpecs:]
 			rowB := ext.finalCells[int(b)*numSpecs:]
 			for _, ord := range ext.orderBy {
-				if c := compareExtAggOrderCells(rowA[ord.colIdx], rowB[ord.colIdx], ord.desc, ord.nullsFirst); c != 0 {
+				if c := compareExtAggOrderCellsSemantic(ord.sem, rowA[ord.colIdx], rowB[ord.colIdx], ord.desc, ord.nullsFirst); c != 0 {
 					return c
 				}
 			}
