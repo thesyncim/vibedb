@@ -573,7 +573,7 @@ func TestJITWorkloadCoverage10Classes(t *testing.T) {
 			HashAggCounts:  [exprjit.MaxAggs][]uint64{0: outCounts},
 			HashAggArgRows: [exprjit.MaxAggs][]int64{0: outRows},
 		}
-		cp, err := durableWhereJITCache.Compile(prog)
+		cp, err := query.SharedExprJIT().Cache().Compile(prog)
 		if err != nil {
 			t.Fatalf("AggArgMaxI64 compile: %v", err)
 		}
@@ -651,7 +651,7 @@ func TestJITWorkloadCoverage10Classes(t *testing.T) {
 			BitsetSlotsBits: [exprjit.MaxBitsets]uint64{0: 4},
 			OutIndices:      outIdx,
 		}
-		cp, err := durableWhereJITCache.Compile(prog)
+		cp, err := query.SharedExprJIT().Cache().Compile(prog)
 		if err != nil {
 			t.Fatalf("OpBitsetSlot compile: %v", err)
 		}

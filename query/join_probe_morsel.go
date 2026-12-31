@@ -90,7 +90,10 @@ func getNativeProbeCache() *exprjit.CodeCache {
 		if !exprjit.NativeJITSupported() {
 			return
 		}
-		nativeSemiJoinCC = exprjit.NewCodeCache(0)
+		nativeSemiJoinCC = SharedExprJIT().Cache()
+		if nativeSemiJoinCC == nil {
+			nativeSemiJoinCC = exprjit.NewCodeCache(0)
+		}
 	})
 	return nativeSemiJoinCC
 }

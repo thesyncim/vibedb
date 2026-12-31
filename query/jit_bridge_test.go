@@ -114,3 +114,21 @@ func TestTieredExprExecutorCallOneParityAndZeroAllocs(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTieredExprExecutorBoundedSeenRing(t *testing.T) {
+	exec := NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
+	defer func() { _ = exec.Close() }()
+
+	for i := uint64(0); i < tieredSeenCap*2+123; i++ {
+		exec.recordSeen(i*0x9e3779b97f4a7c15 + 1)
+	}
+	exec.seenMu.RLock()
+	got := len(exec.seen)
+	exec.seenMu.RUnlock()
+	if got > tieredSeenCap {
+		t.Fatalf("seen len = %d > cap %d", got, tieredSeenCap)
+	}
+	if got != tieredSeenCap {
+		t.Fatalf("seen len = %d, want %d after wrap", got, tieredSeenCap)
+	}
+}

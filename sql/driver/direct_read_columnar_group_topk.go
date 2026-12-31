@@ -62,6 +62,7 @@ type durableTopKPlan struct {
 	ordHasNullOp    bool
 	hasFilter       bool
 	prog            exprjit.Program
+	colRanges       [exprjit.MaxCols]exprjit.ColRange
 	cols            []int
 	colKinds        []durableColKind
 	floatCols       []int
@@ -154,8 +155,8 @@ type durableGroupByPlan struct {
 	presenceAgg   int
 	outCols       []durableGroupOutCol
 	orderBy       []durableGroupOrderTerm
-	hashProg      *exprjit.CompiledProgram
-	denseProg     *exprjit.CompiledProgram
+	hashProg      durableExprProg
+	denseProg     durableExprProg
 	denseMaxGrp   int
 }
 
@@ -450,20 +451,20 @@ func bindDurableTopKOrderCol(tp *durableTopKPlan, cc *directColumnarCache) bool 
 	if tp.isScalarOrder {
 		return true
 	}
-	ordCol := &cc.cols[tp.orderPos]
+	ordCol := cc.cols[tp.orderPos]
 	switch {
 	case tp.isTemporalOrder:
-		if !ordCol.ensureTemporal(cc.arena, cc.rows) {
+		if !ordCol.ensureTemporal(cc.colKind(tp.orderPos), cc.rows) {
 			return false
 		}
 		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = ordCol.tsMicros, ordCol.nulls, ordCol.hasNulls
 	case tp.isUUIDOrder:
-		if !ordCol.ensureUUID(cc.arena, cc.rows) {
+		if !ordCol.ensureUUID(cc.rows) {
 			return false
 		}
 		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = ordCol.uuidHi, ordCol.nulls, ordCol.hasNulls
 	case tp.isJSONBStrOrder:
-		j, okJ := ordCol.ensureJSONB(cc.arena, cc.rows)
+		j, okJ := ordCol.ensureJSONB(cc.rows)
 		if !okJ {
 			return false
 		}
@@ -475,7 +476,7 @@ func bindDurableTopKOrderCol(tp *durableTopKPlan, cc *directColumnarCache) bool 
 		tp.curOrdI64, tp.curOrdNulls, tp.curOrdHasNulls = pfx, nulls, true
 		tp.curOrdViews, tp.curOrdArena = views, arena
 	case tp.isJSONBNumOrder:
-		j, okJ := ordCol.ensureJSONB(cc.arena, cc.rows)
+		j, okJ := ordCol.ensureJSONB(cc.rows)
 		if !okJ {
 			return false
 		}
@@ -603,15 +604,15 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 				return false
 			}
 			useDynamicFilter = false
-			cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+			var wp durableExprProg
+			if !wp.init(exprjit.Program{
 				Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 				FilterNode: filtNode, ValueNode: -1, GroupCol: -1,
 				Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict,
-			})
-			if err != nil {
+			}) {
 				return false
 			}
-			sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, whereUsesFloat
+			sc.whereProg, sc.whereParams, sc.usesFloatWhere = wp, wb.params, whereUsesFloat
 			sc.whereColKinds = wb.exprKinds
 			sc.whereDecs = wb.decs
 			sc.whereTemporalBinds = wb.temporalBinds
@@ -631,7 +632,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	var prog exprjit.Program
 	ordExprCol := -1
 	isFloat := ordSpec.ordTyp == columnbatch.TypeFloat64 || ordSpec.isJSONBNumOrder
-	if sc.whereProg == nil {
+	if !sc.whereProg.active() {
 		var ordNode int32
 		var okO bool
 		switch {
@@ -676,12 +677,12 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 	scanCols = wb.scanCols
 	if hasComputed {
 		if scanCols, ok = sc.planProjections(s, cSchema, sel, scanCols); !ok {
-			sc.whereProg = nil
+			sc.whereProg.clear()
 			return false
 		}
 	}
 	slices.Sort(scanCols)
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		if len(sc.whereArrays) > 0 {
 			sc.whereCols = remapWhereArrayCols(whereExprPhys, scanCols)
 		} else {
@@ -711,7 +712,7 @@ func (sc *directColumnarScan) planTopK(s *stmt, cSchema *query.ColumnarSchema, s
 			projPos[i] = slices.Index(scanCols, phys)
 		}
 	}
-	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
+	sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, projPos, 0, 0, false)
 	sc.cache.setColKinds(colKinds)
 	if len(sc.projs) > 0 {
 		sc.projOverride = make([]*directColumnarCol, len(projPhys))
@@ -830,7 +831,7 @@ func (tp *durableTopKPlan) ensureExec(k int) (*exprjit.DynamicTopKExecutor, erro
 		MinMode:    !tp.desc,
 		NullsFirst: tp.nullsFirst,
 		TieBreak:   tp.tieBreakFn,
-		Cache:      durableWhereJITCache,
+		Cache:      query.SharedExprJIT().Cache(),
 	})
 	if err != nil {
 		return nil, err
@@ -864,7 +865,7 @@ func (tp *durableTopKPlan) compareTie(rowA, rowB int32) int {
 	ra, rb := int(rowA), int(rowB)
 	for i := range tp.tieKeys {
 		tk := &tp.tieKeys[i]
-		col := &cc.cols[tk.pos]
+		col := cc.cols[tk.pos]
 		var aNull, bNull bool
 		if tk.isJSONBStr {
 			if tp.curOrdHasNulls {
@@ -1665,19 +1666,19 @@ func (sc *directColumnarScan) execTopK(
 	}
 	for i := range tp.tieKeys {
 		tk := &tp.tieKeys[i]
-		col := &cc.cols[tk.pos]
+		col := cc.cols[tk.pos]
 		if tk.typ == columnbatch.TypeBytes {
 			switch {
 			case isTemporalTypedKind(tk.kind):
-				if !col.ensureTemporal(cc.arena, cc.rows) {
+				if !col.ensureTemporal(cc.colKind(tk.pos), cc.rows) {
 					return dst, 0, false, nil
 				}
 			case tk.kind == typedUUID || tk.isUUIDLo:
-				if !col.ensureUUID(cc.arena, cc.rows) {
+				if !col.ensureUUID(cc.rows) {
 					return dst, 0, false, nil
 				}
 			default:
-				if !col.ensureStrViews(cc.arena, cc.rows) {
+				if !col.ensureStrViews(cc.rows) {
 					return dst, 0, false, nil
 				}
 			}
@@ -1697,7 +1698,7 @@ func (sc *directColumnarScan) execTopK(
 	}()
 
 	var outRows []uint32
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		sel, okW := sc.evalWhere(args)
 		if !okW {
 			return dst, 0, false, nil
@@ -1751,6 +1752,7 @@ func (sc *directColumnarScan) execTopK(
 				!bindDurableStrProbes(tp.strProbes, args, in) {
 				return dst, 0, false, nil
 			}
+			applyDurableColRangesToProg(&tp.prog, &tp.colRanges, cc, tp.cols)
 			for _, pos := range tp.cols {
 				if pos >= 0 && cc.cols[pos].hasNulls {
 					anyInputNull = true
@@ -1975,14 +1977,14 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 			return nil, false
 		}
 	}
-	hashCP, err := durableWhereJITCache.Compile(&exprjit.Program{
+	var hashProg durableExprProg
+	if !hashProg.init(exprjit.Program{
 		Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 		FilterNode: filtNode, ValueNode: -1,
 		GroupCol: grpExprCols[0], GroupCol2: grpCol2, HasGroupCol2: nGrp == 2,
 		Sink: exprjit.SinkHashGroupMultiAgg, FloatMode: exprjit.FloatStrict,
 		Aggs: jitAggs,
-	})
-	if err != nil {
+	}) {
 		return nil, false
 	}
 	scanCols := wb.scanCols
@@ -2038,7 +2040,7 @@ func (sc *directColumnarScan) planGroupBy(s *stmt, cSchema *query.ColumnarSchema
 		presenceAgg:   presenceAgg,
 		outCols:       outCols,
 		orderBy:       orderBy,
-		hashProg:      hashCP,
+		hashProg:      hashProg,
 	}
 	return scanCols, true
 }
@@ -2224,8 +2226,8 @@ func (gp *durableGroupByPlan) fillTruncKey(g int, cc *directColumnarCache, in *e
 	if unit <= 0 {
 		return true
 	}
-	col := &cc.cols[gp.grpCols[g]]
-	if !col.ensureTemporal(cc.arena, cc.rows) || col.tsKind == typedDate {
+	col := cc.cols[gp.grpCols[g]]
+	if !col.ensureTemporal(cc.colKind(gp.grpCols[g]), cc.rows) || col.tsKind == typedDate {
 		return false
 	}
 	if gp.grpTruncGen[g] != cc.gen || gp.grpTruncRows[g] != cc.rows {
@@ -2262,20 +2264,20 @@ func (gp *durableGroupByPlan) ensureDenseProg(hi int64) bool {
 	if int(hi) >= need || need > durableDenseMaxGroups {
 		return false
 	}
-	if gp.denseProg != nil && gp.denseMaxGrp >= need {
+	if gp.denseProg.active() && gp.denseMaxGrp >= need {
 		return true
 	}
-	cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+	var dp durableExprProg
+	if !dp.init(exprjit.Program{
 		Nodes: gp.nodes, NumCols: gp.numExprCols,
 		FilterNode: gp.filtNode, ValueNode: -1,
 		GroupCol: gp.grpExprCol0, GroupCol2: -1, MaxGroups: need,
 		Sink: exprjit.SinkGroupMultiAgg, FloatMode: exprjit.FloatStrict,
 		Aggs: gp.jitAggs,
-	})
-	if err != nil {
+	}) {
 		return false
 	}
-	gp.denseProg, gp.denseMaxGrp = cp, need
+	gp.denseProg, gp.denseMaxGrp = dp, need
 	return true
 }
 
@@ -2315,7 +2317,7 @@ func (sc *directColumnarScan) execGroupBy(
 	if cc.rows == 0 {
 		return dst, 0, true, nil
 	}
-	g0 := &cc.cols[gp.grpCols[0]]
+	g0 := cc.cols[gp.grpCols[0]]
 	if g0.hasNulls || (gp.is2Col && cc.cols[gp.grpCols[1]].hasNulls) {
 		return dst, 0, false, nil
 	}
@@ -2370,7 +2372,8 @@ func (sc *directColumnarScan) execGroupBy(
 				in.HashAggVals[ai] = gs.aggVals[ai][:capN]
 			}
 		}
-		if err := gp.denseProg.Eval(in, &res); err != nil {
+		gp.denseProg.applyColRanges(cc, gp.cols)
+		if err := gp.denseProg.eval(in, &res); err != nil {
 			gs.clearFull(capN, len(gp.jitAggs), false, false)
 			return dst, 0, false, nil
 		}
@@ -2399,7 +2402,8 @@ func (sc *directColumnarScan) execGroupBy(
 				}
 			}
 			res = exprjit.EvalResult{}
-			if err := gp.hashProg.Eval(in, &res); err != nil {
+			gp.hashProg.applyColRanges(cc, gp.cols)
+			if err := gp.hashProg.eval(in, &res); err != nil {
 				gs.clearFull(capN, len(gp.jitAggs), true, gp.is2Col)
 				return dst, 0, false, nil
 			}
@@ -2489,7 +2493,7 @@ func cmpGroupSlot(a, b uint32, cc *directColumnarCache, gp *durableGroupByPlan, 
 				va, vb = gs.keys2[a], gs.keys2[b]
 			}
 			if gp.grpTyps[oc.keyIdx] == columnbatch.TypeBytes && gp.grpTruncUnit[oc.keyIdx] == 0 {
-				gc := &cc.cols[gp.grpCols[oc.keyIdx]]
+				gc := cc.cols[gp.grpCols[oc.keyIdx]]
 				cmp = compareStrView16(gc.dictViews[va], gc.dictViews[vb], gc.strArena.Bytes())
 			} else if va < vb {
 				cmp = -1
@@ -2625,7 +2629,7 @@ func emitGroupRowsPGv3(
 				} else {
 					switch gp.grpTyps[oc.keyIdx] {
 					case columnbatch.TypeBytes:
-						gc := &cc.cols[gp.grpCols[oc.keyIdx]]
+						gc := cc.cols[gp.grpCols[oc.keyIdx]]
 						raw := strView16Bytes(gc.dictViews[key], gc.strArena.Bytes(), &inlineBuf)
 						out, ok = appendPGDirectText(out, raw, oid, fmtCode)
 					case columnbatch.TypeBool:

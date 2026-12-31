@@ -18,6 +18,19 @@ import (
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
+func durableProgIsNative(d *durableExprProg) bool {
+	if !d.active() {
+		return false
+	}
+	cp, err := query.SharedExprJIT().Cache().Compile(&d.prog)
+	if err != nil {
+		return false
+	}
+	native := cp.IsNative()
+	cp.Release()
+	return native
+}
+
 func setupWireBinOrdersDB(tb testing.TB, rows int, nullable bool) (*Database, *Session) {
 	tb.Helper()
 	ctx := context.Background()
@@ -203,15 +216,17 @@ func TestDurablePKRangeWireBinaryParityAndZeroAlloc(t *testing.T) {
 			if _, _, handled, err := p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil); err != nil || !handled {
 				t.Fatalf("warm call failed: handled=%v err=%v", handled, err)
 			}
-			if allocs := testing.AllocsPerRun(100, func() {
-				var h bool
-				var werr error
-				buf, _, h, werr = p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil)
-				if werr != nil || !h {
-					t.Fatalf("alloc test call failed: handled=%v err=%v", h, werr)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(100, func() {
+					var h bool
+					var werr error
+					buf, _, h, werr = p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil)
+					if werr != nil || !h {
+						t.Fatalf("alloc test call failed: handled=%v err=%v", h, werr)
+					}
+				}); allocs != 0 {
+					t.Fatalf("warm binary WriteDirectPGv3Int64 allocs = %.2f, want 0", allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("warm binary WriteDirectPGv3Int64 allocs = %.2f, want 0", allocs)
 			}
 
 			// Generation invalidation after UPDATE / INSERT / DELETE.
@@ -384,7 +399,7 @@ func encodeQueryAnyRef(tb testing.TB, sess *Session, q string, oids []int32, fmt
 			}
 			fc := pgDirectFormatFor(fmts, i)
 			switch oid {
-			case pgDirectOIDInt8:
+			case pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2:
 				v, _ := cell.Int64()
 				out, _ = appendPGDirectInt64(out, v, oid, fc)
 			case pgDirectOIDFloat8:
@@ -479,7 +494,7 @@ func TestDurableColumnarWriteDirectPGv3ParityAndZeroAlloc(t *testing.T) {
 					}
 					if tc.wantNative && exprjit.NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") {
 						sc := p.statement.directColumnarScan()
-						if sc == nil || sc.whereProg == nil || !sc.whereProg.IsNative() {
+						if sc == nil || !durableProgIsNative(&sc.whereProg) {
 							t.Fatalf("expected native whereProg for %s", tc.name)
 						}
 					}
@@ -849,7 +864,7 @@ func TestDurableColumnarArithmeticWhereParityAndSafety(t *testing.T) {
 					defer p.Close()
 					if wantNative {
 						sc := p.statement.directColumnarScan()
-						if sc == nil || sc.whereProg == nil || !sc.whereProg.IsNative() {
+						if sc == nil || !durableProgIsNative(&sc.whereProg) {
 							t.Fatalf("expected native whereProg for %s", tc.name)
 						}
 					}
@@ -970,7 +985,7 @@ func TestDurableColumnarProjectJITParityAndZeroAlloc(t *testing.T) {
 							t.Fatalf("expected SinkProject plan for %s", tc.name)
 						}
 						for j := range sc.projs {
-							if !sc.projs[j].prog.IsNative() {
+							if !durableProgIsNative(&sc.projs[j].prog) {
 								t.Fatalf("expected native proj[%d] for %s", j, tc.name)
 							}
 						}
@@ -1081,7 +1096,7 @@ func TestDurableColumnarDirectMultiAggParityAndZeroAlloc(t *testing.T) {
 					defer p.Close()
 					if wantNative {
 						sc := p.statement.directColumnarScan()
-						if sc == nil || sc.multiAgg == nil || !sc.multiAgg.prog.IsNative() {
+						if sc == nil || sc.multiAgg == nil || !durableProgIsNative(&sc.multiAgg.prog) {
 							t.Fatalf("expected native SinkMultiAgg for %s", tc.name)
 						}
 					}
@@ -1466,29 +1481,33 @@ func TestDurableColumnarStrViewArithWhereParityAndZeroAlloc(t *testing.T) {
 			buf := make([]byte, 0, 16384)
 			pLit := runWave9BParityCase(t, sess, `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = 'paid' AND price * qty > 300`, aggOIDs, binFmt, nil, true)
 			defer pLit.Close()
-			if allocs := testing.AllocsPerRun(50, func() {
-				var h bool
-				var err error
-				buf, _, h, err = pLit.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, nil, nil)
-				if err != nil || !h {
-					t.Fatalf("lit alloc: h=%v err=%v", h, err)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var err error
+					buf, _, h, err = pLit.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, nil, nil)
+					if err != nil || !h {
+						t.Fatalf("lit alloc: h=%v err=%v", h, err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("StrView16+Arith agg allocs = %.2f, want 0", allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("StrView16+Arith agg allocs = %.2f, want 0", allocs)
 			}
 
 			pParam := runWave9BParityCase(t, sess, `SELECT COUNT(*), SUM(qty), SUM(price * qty) FROM orders9b WHERE status = $1 AND note LIKE $2`, aggOIDs, binFmt, []any{"paid", "alpha%"}, true)
 			defer pParam.Close()
 			paramArgs := []any{"paid", "alpha%"}
-			if allocs := testing.AllocsPerRun(50, func() {
-				var h bool
-				var err error
-				buf, _, h, err = pParam.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, paramArgs, nil)
-				if err != nil || !h {
-					t.Fatalf("param alloc: h=%v err=%v", h, err)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(50, func() {
+					var h bool
+					var err error
+					buf, _, h, err = pParam.WriteDirectPGv3(ctx, buf[:0], aggOIDs, binFmt, paramArgs, nil)
+					if err != nil || !h {
+						t.Fatalf("param alloc: h=%v err=%v", h, err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("StrView16 param allocs = %.2f, want 0", allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("StrView16 param allocs = %.2f, want 0", allocs)
 			}
 
 			fallbacks := []struct {
@@ -1564,15 +1583,17 @@ func TestDurableColumnarDirectTopKParityAndZeroAlloc(t *testing.T) {
 	pWarm := runWave9BParityCase(t, sess, `SELECT id, region, qty FROM orders9b WHERE status = 'paid' AND qty > 5 ORDER BY id DESC LIMIT 20 OFFSET 3`, i8x3, binFmt, nil, true)
 	defer pWarm.Close()
 	buf := make([]byte, 0, 8192)
-	if allocs := testing.AllocsPerRun(50, func() {
-		var h bool
-		var err error
-		buf, _, h, err = pWarm.WriteDirectPGv3(ctx, buf[:0], i8x3, binFmt, nil, nil)
-		if err != nil || !h {
-			t.Fatalf("topk alloc: h=%v err=%v", h, err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(50, func() {
+			var h bool
+			var err error
+			buf, _, h, err = pWarm.WriteDirectPGv3(ctx, buf[:0], i8x3, binFmt, nil, nil)
+			if err != nil || !h {
+				t.Fatalf("topk alloc: h=%v err=%v", h, err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("durable TopK warm allocs = %.2f, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("durable TopK warm allocs = %.2f, want 0", allocs)
 	}
 
 	dbN, sessN := setupColumnarWave9BOrdersDB(t, 300, true, true)
@@ -1686,16 +1707,18 @@ func TestDurableColumnarDirectGroupByParityAndZeroAlloc(t *testing.T) {
 	}
 	for _, tc := range allocCases {
 		p := runWave9BParityCase(t, sess, tc.sql, tc.oids, binFmt, tc.args, true)
-		if allocs := testing.AllocsPerRun(50, func() {
-			var h bool
-			var err error
-			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil)
-			if err != nil || !h {
-				t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+		if !raceDetectorEnabled() {
+			if allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var err error
+				buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, binFmt, tc.args, nil)
+				if err != nil || !h {
+					t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+				}
+			}); allocs != 0 {
+				p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 			}
-		}); allocs != 0 {
-			p.Close()
-			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 		p.Close()
 	}
@@ -1937,7 +1960,7 @@ func TestDurableColumnarDictGroupByParityAndZeroAlloc(t *testing.T) {
 		pDense.Close()
 		t.Fatalf("dense warmup: h=%v err=%v", h, err)
 	}
-	if sc := pDense.statement.directColumnarScan(); sc == nil || sc.groupBy == nil || sc.groupBy.denseProg == nil {
+	if sc := pDense.statement.directColumnarScan(); sc == nil || sc.groupBy == nil || !sc.groupBy.denseProg.active() {
 		pDense.Close()
 		t.Fatal("expected denseProg to be compiled for 1-col dict GROUP BY")
 	}
@@ -1955,16 +1978,18 @@ func TestDurableColumnarDictGroupByParityAndZeroAlloc(t *testing.T) {
 	}
 	for _, tc := range allocCases {
 		p := runWave9BParityCase(t, sess, tc.sql, tc.oids, tc.fmts, nil, true)
-		if allocs := testing.AllocsPerRun(50, func() {
-			var h bool
-			var err error
-			buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
-			if err != nil || !h {
-				t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+		if !raceDetectorEnabled() {
+			if allocs := testing.AllocsPerRun(50, func() {
+				var h bool
+				var err error
+				buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], tc.oids, tc.fmts, nil, nil)
+				if err != nil || !h {
+					t.Fatalf("%s alloc: h=%v err=%v", tc.name, h, err)
+				}
+			}); allocs != 0 {
+				p.Close()
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 			}
-		}); allocs != 0 {
-			p.Close()
-			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 		p.Close()
 	}
@@ -2424,15 +2449,17 @@ func TestDurableColumnarBoolAndDecimalParityAndZeroAlloc(t *testing.T) {
 				if _, _, h, err := pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil); err != nil || !h {
 					t.Fatalf("bool+dec warm: h=%v err=%v", h, err)
 				}
-				if allocs := testing.AllocsPerRun(50, func() {
-					var h bool
-					var werr error
-					buf, _, h, werr = pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil)
-					if werr != nil || !h {
-						t.Fatalf("bool+dec alloc: h=%v err=%v", h, werr)
+				if !raceDetectorEnabled() {
+					if allocs := testing.AllocsPerRun(50, func() {
+						var h bool
+						var werr error
+						buf, _, h, werr = pWarm.WriteDirectPGv3(ctx, buf[:0], oids, txtFmt, nil, nil)
+						if werr != nil || !h {
+							t.Fatalf("bool+dec alloc: h=%v err=%v", h, werr)
+						}
+					}); allocs != 0 {
+						t.Fatalf("bool+dec warm allocs = %.2f, want 0", allocs)
 					}
-				}); allocs != 0 {
-					t.Fatalf("bool+dec warm allocs = %.2f, want 0", allocs)
 				}
 			}
 		})
@@ -2598,16 +2625,18 @@ func TestDurableColumnarStrIsNullAnd3VLParityAndZeroAlloc(t *testing.T) {
 			}
 			for _, ac := range allocCases {
 				p := runWave9BParityCase(t, sess, ac.sql, ac.oids, ac.fmts, nil, true)
-				if allocs := testing.AllocsPerRun(50, func() {
-					var h bool
-					var err error
-					buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], ac.oids, ac.fmts, nil, nil)
-					if err != nil || !h {
-						t.Fatalf("%s alloc: h=%v err=%v", ac.name, h, err)
+				if !raceDetectorEnabled() {
+					if allocs := testing.AllocsPerRun(50, func() {
+						var h bool
+						var err error
+						buf, _, h, err = p.WriteDirectPGv3(ctx, buf[:0], ac.oids, ac.fmts, nil, nil)
+						if err != nil || !h {
+							t.Fatalf("%s alloc: h=%v err=%v", ac.name, h, err)
+						}
+					}); allocs != 0 {
+						p.Close()
+						t.Fatalf("%s warm allocs = %.2f, want 0", ac.name, allocs)
 					}
-				}); allocs != 0 {
-					p.Close()
-					t.Fatalf("%s warm allocs = %.2f, want 0", ac.name, allocs)
 				}
 				p.Close()
 			}
@@ -2643,6 +2672,9 @@ func TestDurableColumnarStrIsNullAnd3VLParityAndZeroAlloc(t *testing.T) {
 			}
 			// Sweep prior garbage and drain async finalizers before measuring
 			// warm allocs so background cleanup does not cause spurious flakes.
+			if raceDetectorEnabled() {
+				return
+			}
 			var allocs float64
 			for range 3 {
 				runtime.GC()
@@ -2801,6 +2833,9 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 				t.Fatalf("%s alloc: h=%v err=%v", name, h, err)
 			}
 		}
+		if raceDetectorEnabled() {
+			return
+		}
 		var allocs float64
 		for range 3 {
 			runtime.GC()
@@ -2836,7 +2871,7 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 			p := runWave9BParityCase(t, sessN, tc.sql, oids, binFmt, tc.args, true)
 			defer p.Close()
 			sc := p.statement.directColumnarScan()
-			if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg != nil {
+			if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg.active() {
 				t.Fatalf("%s: expected 1-pass DynamicTopKExecutor route (hasFilter=true, whereProg=nil), got %+v", tc.name, sc)
 			}
 			runZeroAllocs(t, p, oids, binFmt, tc.args, tc.name)
@@ -2865,7 +2900,7 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 			t.Fatalf("decimal Top-K wire mismatch: got %d bytes, want %d bytes", len(got), len(want))
 		}
 		sc := p.statement.directColumnarScan()
-		if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg != nil {
+		if sc == nil || sc.topK == nil || !sc.topK.hasFilter || sc.whereProg.active() {
 			t.Fatalf("expected 1-pass DynamicTopKExecutor route for decimal Top-K")
 		}
 		runZeroAllocs(t, p, decOIDs, txtFmt, nil, "Decimal_BoolWhere_3VL")
@@ -2877,7 +2912,7 @@ func TestDurableColumnarUnifiedTopKRoutingAnd3VLZeroAlloc(t *testing.T) {
 		p := runWave9BParityCase(t, sessN, q, oids, binFmt, nil, true)
 		defer p.Close()
 		sc := p.statement.directColumnarScan()
-		if sc == nil || sc.topK == nil || sc.topK.hasFilter || sc.whereProg == nil {
+		if sc == nil || sc.topK == nil || sc.topK.hasFilter || !sc.whereProg.active() {
 			t.Fatalf("expected SinkFilterIndices + topKSelect route for StrView16 filtered Top-K")
 		}
 		runZeroAllocs(t, p, oids, binFmt, nil, "StrView_KeepFilterSelect")
@@ -3030,6 +3065,9 @@ func assertWave13ZeroAllocs(t *testing.T, p *Prepared, oids []int32, fmts []int1
 		if err != nil || !h {
 			t.Fatalf("%s alloc: h=%v err=%v", name, h, err)
 		}
+	}
+	if raceDetectorEnabled() {
+		return
 	}
 	var allocs float64
 	for range 3 {
@@ -3267,18 +3305,8 @@ func TestDurableColumnarWave13ConditionalFilterInStrKeyset(t *testing.T) {
 		assertWave13Fallback(t, sess, `SELECT id, qty FROM items WHERE qty IN (1, 2, NULL)`, []int32{i8, i8}, binFmt, nil)
 		assertWave13Fallback(t, sess, `SELECT id, qty FROM items WHERE qty NOT IN (1, 2, NULL)`, []int32{i8, i8}, binFmt, nil)
 		assertWave13Fallback(t, sess, `SELECT id, tenant_id FROM items WHERE tenant_id = ANY($1)`, []int32{i8, i8}, binFmt, []any{[]int64{}})
-		// >8-string IN on nullable column is now handled natively via OpStrViewHashProbe.
-		wantStrIn, wantStrInRows := encodeQueryAnyRef(t, sess, `SELECT id, label FROM items_ref WHERE label IN ('a','b','c','d','e','f','g','h','i','j')`, []int32{i8, txt}, txtFmt)
-		pStrIn, err := sess.Prepare(ctx, `SELECT id, label FROM items WHERE label IN ('a','b','c','d','e','f','g','h','i','j')`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pStrIn.Close()
-		gotStrIn, gotStrInRows, hStrIn, errStrIn := pStrIn.WriteDirectPGv3(ctx, nil, []int32{i8, txt}, txtFmt, nil, nil)
-		if errStrIn != nil || !hStrIn || gotStrInRows != wantStrInRows || !bytes.Equal(gotStrIn, wantStrIn) {
-			t.Fatalf("nullable >8-string IN via OpStrViewHashProbe: h=%v rows=%d/%d err=%v", hStrIn, gotStrInRows, wantStrInRows, errStrIn)
-		}
-		assertWave13ZeroAllocs(t, pStrIn, []int32{i8, txt}, txtFmt, nil, "nullable_str_in_10")
+		// Wave E: >8-string IN on nullable columns runs natively via OpStrViewHashProbe with 0 allocs warm.
+		runWave13Parity(t, sess, `SELECT id, label FROM items WHERE label IN ('a','b','c','d','e','f','g','h','i','j')`, []int32{i8, txt}, txtFmt, nil, true)
 	})
 
 	t.Run("StringMatchingAndASCIIGuard", func(t *testing.T) {
@@ -3415,6 +3443,198 @@ func BenchmarkDurableColumnarWave13(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				_, _ = encodeQueryAnyRef(b, sess, refSQL, bc.oids, bc.fmts, bc.args...)
+			}
+		})
+	}
+}
+
+func setupWireBinBoolOrdersDB(tb testing.TB, rows int, nullable bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "wirebinbool.vdb"))
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatalf("session: %v", err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE orders_bool (
+		id BIGINT PRIMARY KEY,
+		amount BIGINT,
+		price DOUBLE PRECISION,
+		paid BOOLEAN
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatalf("create: %v", err)
+	}
+	const chunk = 64
+	var buf bytes.Buffer
+	for start := 1; start <= rows; start += chunk {
+		end := min(start+chunk-1, rows)
+		buf.Reset()
+		buf.WriteString(`INSERT INTO orders_bool (id, amount, price, paid) VALUES `)
+		for id := start; id <= end; id++ {
+			if id > start {
+				buf.WriteByte(',')
+			}
+			amt := fmt.Sprintf("%d", (id*37)%100000)
+			pr := fmt.Sprintf("%.2f", float64(id)*1.25)
+			pd := "false"
+			if id%2 == 0 {
+				pd = "true"
+			}
+			if nullable && id%11 == 0 {
+				amt = "NULL"
+			}
+			if nullable && id%5 == 0 {
+				pr = "NULL"
+			}
+			if nullable && id%7 == 0 {
+				pd = "NULL"
+			}
+			fmt.Fprintf(&buf, "(%d, %s, %s, %s)", id, amt, pr, pd)
+		}
+		if _, err := sess.Exec(ctx, buf.String()); err != nil {
+			_ = sess.Close()
+			_ = db.Close()
+			tb.Fatalf("insert %d..%d: %v", start, end, err)
+		}
+	}
+	return db, sess
+}
+
+func TestDurableWireBinaryBoolParityAndZeroAlloc(t *testing.T) {
+	specs := []exprjit.WireColSpec{
+		{Kind: exprjit.WireColInt64, ColIdx: 0},
+		{Kind: exprjit.WireColInt64, ColIdx: 1},
+		{Kind: exprjit.WireColFloat64, ColIdx: 2},
+		{Kind: exprjit.WireColBool, ColIdx: 3},
+	}
+	wb, err := query.SharedExprJIT().CompileWire(specs)
+	if err != nil || wb == nil {
+		t.Fatalf("CompileWire(bool): %v", err)
+	}
+	if exprjit.NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") && !wb.IsNative() {
+		t.Fatalf("expected native CompileWire encoder for WireColBool on %s", runtime.GOARCH)
+	}
+	ctx := context.Background()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDBool}
+	fmts := []int16{1}
+	qRange := `SELECT id, amount, price, paid FROM orders_bool WHERE id >= $1 AND id <= $2`
+	qSel := `SELECT id, amount, price, paid FROM orders_bool WHERE amount > $1`
+
+	for _, nullable := range []bool{false, true} {
+		name := "nonnull"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupWireBinBoolOrdersDB(t, 300, nullable)
+			defer db.Close()
+			defer sess.Close()
+
+			pRange, err := sess.Prepare(ctx, qRange)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pRange.Close()
+			var buf []byte
+			for _, rng := range [][2]int64{{1, 128}, {65, 192}, {4, 70}, {66, 140}} {
+				want, wantRows := encodeQueryAnyRef(t, sess, qRange, oids, fmts, rng[0], rng[1])
+				var gotRows int64
+				var handled bool
+				buf, gotRows, handled, err = pRange.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, rng, 2, nil)
+				if err != nil || !handled || gotRows != wantRows || !bytes.Equal(buf, want) {
+					t.Fatalf("range %v: handled=%v rows=%d want=%d err=%v eq=%v", rng, handled, gotRows, wantRows, err, bytes.Equal(buf, want))
+				}
+			}
+
+			// Warm 0 allocs/op on 64-aligned native WireColBool range.
+			buf = make([]byte, 0, 8192)
+			if _, _, h, err := pRange.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil); err != nil || !h {
+				t.Fatalf("warmup range: h=%v err=%v", h, err)
+			}
+			assertZeroAllocs(t, "WireColBool range", 100, func() {
+				var h bool
+				var werr error
+				buf, _, h, werr = pRange.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, [2]int64{1, 128}, 2, nil)
+				if werr != nil || !h {
+					t.Fatalf("alloc range: h=%v err=%v", h, werr)
+				}
+			})
+
+			// Selective scan with WireColBool.
+			pSel, err := sess.Prepare(ctx, qSel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pSel.Close()
+			want, wantRows := encodeQueryAnyRef(t, sess, qSel, oids, fmts, int64(50000))
+			var got []byte
+			buf, gotRows, handled, err := pSel.WriteDirectPGv3(ctx, buf[:0], oids, fmts, []any{int64(50000)}, func(b []byte) error {
+				got = append(got, b...)
+				return nil
+			})
+			got = append(got, buf...)
+			if err != nil || !handled || gotRows != wantRows || !bytes.Equal(got, want) {
+				t.Fatalf("selective mismatch: handled=%v rows=%d want=%d err=%v eq=%v", handled, gotRows, wantRows, err, bytes.Equal(got, want))
+			}
+		})
+	}
+}
+
+func BenchmarkDurablePKRangeWireBinaryInt8Float8Bool(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupWireBinBoolOrdersDB(b, 50_000, false)
+	defer db.Close()
+	defer sess.Close()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDBool}
+	fmts := []int16{1}
+	q := `SELECT id, amount, price, paid FROM orders_bool WHERE id >= $1 AND id <= $2`
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+
+	for _, span := range []int64{100, 500} {
+		rng := [2]int64{1, span}
+		buf := make([]byte, 0, int(span)*64)
+		b.Run(fmt.Sprintf("span=%d/CompileWireBinary", span), func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, rng, 2, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				buf, _, h, werr = p.WriteDirectPGv3Int64(ctx, buf[:0], oids, fmts, rng, 2, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/GoAppendRow", span), func(b *testing.B) {
+			cc := p.statement.directRead().col
+			if !cc.ensure(p.statement.directRead().table) {
+				b.Fatal("cache ensure failed")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				out := buf[:0]
+				for row := range int(span) {
+					var ok bool
+					out, ok = cc.appendRow(out, row, oids, fmts)
+					if !ok {
+						b.Fatal("appendRow failed")
+					}
+				}
+				buf = out
 			}
 		})
 	}

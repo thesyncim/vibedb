@@ -193,6 +193,8 @@ type Server struct {
 	notifyUnsubOnce   sync.Once
 	notifyClosed      atomic.Bool
 	catalogMeta       *catalogMetadataRegistry
+	wireMeta          *wireMetaCache
+	shapeFreq         shapeFreqTable
 	serverVersion     string
 	serverVersionNum  string
 	versionString     string
@@ -273,6 +275,7 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		notifyBroker:     broker,
 		notifyOrigin:     origin,
 		catalogMeta:      newCatalogMetadataRegistry(),
+		wireMeta:         newWireMetaCache(defaultWireMetaCacheBytes),
 		reactors:         newReactorPool(defaultReactorShards(), opts.PinReactorCores, opts.UseIOUringReactor),
 	}
 	if broker != nil {

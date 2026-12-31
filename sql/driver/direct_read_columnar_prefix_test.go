@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -569,5 +570,310 @@ func BenchmarkColumnarPrefixCompositeUUIDWide(b *testing.B) {
 		if werr != nil || !h || r != 60 {
 			b.Fatalf("r=%d h=%v err=%v", r, h, werr)
 		}
+	}
+}
+
+func setupPrefixWireBinDB(tb testing.TB, nRows int, withNulls bool) (*Database, *Session) {
+	tb.Helper()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(tb.TempDir(), "prefix_wire_bin.vdb"))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE pw_single (
+		id BIGINT PRIMARY KEY,
+		i4 INT,
+		i2 SMALLINT,
+		price DOUBLE PRECISION,
+		paid BOOLEAN
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE pw_comp (
+		tenant_id BIGINT NOT NULL,
+		seq BIGINT NOT NULL,
+		i4 INT,
+		i2 SMALLINT,
+		price DOUBLE PRECISION,
+		paid BOOLEAN,
+		PRIMARY KEY (tenant_id, seq)
+	) USING columnar`); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	var bSingle, bComp strings.Builder
+	bSingle.WriteString(`INSERT INTO pw_single (id, i4, i2, price, paid) VALUES `)
+	bComp.WriteString(`INSERT INTO pw_comp (tenant_id, seq, i4, i2, price, paid) VALUES `)
+	for i := 1; i <= nRows; i++ {
+		if i > 1 {
+			bSingle.WriteByte(',')
+			bComp.WriteByte(',')
+		}
+		i4s := fmt.Sprintf("%d", i*100-50000)
+		i2s := fmt.Sprintf("%d", (i%2000)-1000)
+		prs := fmt.Sprintf("%.2f", float64(i)*1.25)
+		pds := "false"
+		if i%3 == 0 {
+			pds = "true"
+		}
+		if withNulls {
+			if i%7 == 0 {
+				i4s = "NULL"
+			}
+			if i%11 == 0 {
+				i2s = "NULL"
+			}
+			if i%13 == 0 {
+				prs = "NULL"
+			}
+			if i%5 == 0 {
+				pds = "NULL"
+			}
+		}
+		fmt.Fprintf(&bSingle, "(%d, %s, %s, %s, %s)", i, i4s, i2s, prs, pds)
+		tid := int64(1 + (i-1)/250)
+		seq := int64(((i - 1) % 250) + 1)
+		fmt.Fprintf(&bComp, "(%d, %d, %s, %s, %s, %s)", tid, seq, i4s, i2s, prs, pds)
+	}
+	if _, err := sess.Exec(ctx, bSingle.String()); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, bComp.String()); err != nil {
+		_ = sess.Close()
+		_ = db.Close()
+		tb.Fatal(err)
+	}
+	return db, sess
+}
+
+func encodePrefixWireRef(tb testing.TB, sess *Session, q string, oids []int32, args ...any) ([]byte, int64) {
+	tb.Helper()
+	rows, err := sess.Query(context.Background(), q, args...)
+	if err != nil {
+		tb.Fatalf("ref query %q: %v", q, err)
+	}
+	defer rows.Close()
+	var out []byte
+	var cnt int64
+	for rows.Next() {
+		out = append(out, 'D', 0, 0, 0, 0)
+		start := len(out) - 5
+		out = binary.BigEndian.AppendUint16(out, uint16(len(oids)))
+		for i, oid := range oids {
+			cell := rows.Cell(i)
+			if cell.IsNull() {
+				out = binary.BigEndian.AppendUint32(out, 0xffffffff)
+				continue
+			}
+			switch oid {
+			case pgDirectOIDInt8:
+				v, _ := cell.Int64()
+				out = binary.BigEndian.AppendUint32(out, 8)
+				out = binary.BigEndian.AppendUint64(out, uint64(v))
+			case pgDirectOIDInt4:
+				v, _ := cell.Int64()
+				out = binary.BigEndian.AppendUint32(out, 4)
+				out = binary.BigEndian.AppendUint32(out, uint32(int32(v)))
+			case pgDirectOIDInt2:
+				v, _ := cell.Int64()
+				out = binary.BigEndian.AppendUint32(out, 2)
+				out = binary.BigEndian.AppendUint16(out, uint16(int16(v)))
+			case pgDirectOIDFloat8:
+				v, _ := cell.Float64()
+				out = binary.BigEndian.AppendUint32(out, 8)
+				out = binary.BigEndian.AppendUint64(out, math.Float64bits(v))
+			case pgDirectOIDBool:
+				b, _ := cell.Bool()
+				out = binary.BigEndian.AppendUint32(out, 1)
+				if b {
+					out = append(out, 1)
+				} else {
+					out = append(out, 0)
+				}
+			default:
+				tb.Fatalf("unexpected oid %d", oid)
+			}
+		}
+		binary.BigEndian.PutUint32(out[start+1:start+5], uint32(len(out)-start-1))
+		cnt++
+	}
+	if err := rows.Close(); err != nil {
+		tb.Fatalf("ref close: %v", err)
+	}
+	return out, cnt
+}
+
+func TestColumnarPrefixBinaryWireJITParityAndZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDFloat8, pgDirectOIDBool}
+	binFmt := []int16{1}
+
+	for _, withNulls := range []bool{false, true} {
+		name := "nonnull"
+		if withNulls {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, sess := setupPrefixWireBinDB(t, 500, withNulls)
+			defer sess.Close()
+			defer db.Close()
+
+			cases := []struct {
+				label string
+				sql   string
+				args  []any
+				wantN int64
+			}{
+				{
+					label: "single_range_full",
+					sql:   `SELECT id, i4, i2, price, paid FROM pw_single WHERE id >= $1 AND id <= $2`,
+					args:  []any{int64(1), int64(250)},
+					wantN: 250,
+				},
+				{
+					label: "single_range_offset_limit",
+					sql:   `SELECT id, i4, i2, price, paid FROM pw_single WHERE id >= $1 AND id <= $2 OFFSET 5 LIMIT 130`,
+					args:  []any{int64(1), int64(300)},
+					wantN: 130,
+				},
+				{
+					label: "comp_prefix_full",
+					sql:   `SELECT seq, i4, i2, price, paid FROM pw_comp WHERE tenant_id = $1 AND seq >= $2`,
+					args:  []any{int64(1), int64(1)},
+					wantN: 250,
+				},
+				{
+					label: "comp_prefix_offset_limit",
+					sql:   `SELECT seq, i4, i2, price, paid FROM pw_comp WHERE tenant_id = $1 AND seq >= $2 OFFSET 5 LIMIT 130`,
+					args:  []any{int64(2), int64(1)},
+					wantN: 130,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.label, func(t *testing.T) {
+					p, err := sess.Prepare(ctx, tc.sql)
+					if err != nil {
+						t.Fatalf("prepare: %v", err)
+					}
+					defer p.Close()
+
+					buf := make([]byte, 0, 16384)
+					got, gotN, handled, err := p.WriteDirectPGv3(ctx, buf[:0], oids, binFmt, tc.args, nil)
+					if err != nil || !handled || gotN != tc.wantN {
+						t.Fatalf("WriteDirectPGv3: gotN=%d want=%d handled=%v err=%v", gotN, tc.wantN, handled, err)
+					}
+					want, wantN := encodePrefixWireRef(t, sess, tc.sql, oids, tc.args...)
+					if gotN != wantN || !bytes.Equal(got, want) {
+						t.Fatalf("binary byte mismatch: gotN=%d wantN=%d gotLen=%d wantLen=%d", gotN, wantN, len(got), len(want))
+					}
+
+					// Exercise streaming flush callback path (non-nil flush).
+					var flushed bytes.Buffer
+					tail, fN, fH, fErr := p.WriteDirectPGv3(ctx, buf[:0], oids, binFmt, tc.args, func(chunk []byte) error {
+						flushed.Write(chunk)
+						return nil
+					})
+					if fErr != nil || !fH || fN != tc.wantN {
+						t.Fatalf("flush WriteDirectPGv3: fN=%d fH=%v fErr=%v", fN, fH, fErr)
+					}
+					flushed.Write(tail)
+					if !bytes.Equal(flushed.Bytes(), want) {
+						t.Fatalf("flushed binary byte mismatch: gotLen=%d wantLen=%d", flushed.Len(), len(want))
+					}
+
+					// Warm 0 allocs/op (non-race builds).
+					if !raceDetectorEnabled() && !strings.Contains(tc.label, "offset_limit") {
+						allocs := testing.AllocsPerRun(200, func() {
+							var n int64
+							var h bool
+							var werr error
+							buf, n, h, werr = p.WriteDirectPGv3(ctx, buf[:0], oids, binFmt, tc.args, nil)
+							if werr != nil || !h || n != tc.wantN {
+								t.Fatalf("hot exec: n=%d h=%v err=%v", n, h, werr)
+							}
+						})
+						if allocs != 0 {
+							t.Fatalf("%s warm allocs = %.2f, want 0", tc.label, allocs)
+						}
+					}
+				})
+			}
+		})
+	}
+
+	// Verify graceful fallback on int2 overflow (> MaxInt16) without corrupting output.
+	t.Run("int2_overflow_fallback", func(t *testing.T) {
+		db, sess := setupPrefixWireBinDB(t, 64, false)
+		defer sess.Close()
+		defer db.Close()
+		if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO pw_single (id, i4, i2, price, paid) VALUES (65, 100, %d, 1.0, true)`, math.MaxInt16+1)); err != nil {
+			t.Fatal(err)
+		}
+		p, err := sess.Prepare(ctx, `SELECT id, i4, i2, price, paid FROM pw_single WHERE id >= $1 AND id <= $2`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		_, _, handled, err := p.WriteDirectPGv3(ctx, nil, oids, binFmt, []any{int64(1), int64(65)}, nil)
+		if err != nil || handled {
+			t.Fatalf("expected clean fallback on int2 overflow, got handled=%v err=%v", handled, err)
+		}
+	})
+}
+
+func BenchmarkColumnarPrefixBinaryWireJIT(b *testing.B) {
+	ctx := context.Background()
+	db, sess := setupPrefixWireBinDB(b, 500, false)
+	defer sess.Close()
+	defer db.Close()
+
+	oids := []int32{pgDirectOIDInt8, pgDirectOIDInt4, pgDirectOIDInt2, pgDirectOIDFloat8, pgDirectOIDBool}
+	binFmt := []int16{1}
+	const q = `SELECT id, i4, i2, price, paid FROM pw_single WHERE id >= $1 AND id <= $2`
+	p, err := sess.Prepare(ctx, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+
+	for _, span := range []int64{200, 500} {
+		args := []any{int64(1), span}
+		buf := make([]byte, 0, int(span)*64)
+		b.Run(fmt.Sprintf("span=%d/WriteDirectPGv3_JIT", span), func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3(ctx, buf[:0], oids, binFmt, args, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var n int64
+				var h bool
+				var werr error
+				buf, n, h, werr = p.WriteDirectPGv3(ctx, buf[:0], oids, binFmt, args, nil)
+				if werr != nil || !h || n != span {
+					b.Fatalf("exec: n=%d h=%v err=%v", n, h, werr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("span=%d/ReferenceQuery", span), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				out, n := encodePrefixWireRef(b, sess, q, oids, args...)
+				if n != span || len(out) == 0 {
+					b.Fatalf("ref: n=%d len=%d", n, len(out))
+				}
+			}
+		})
 	}
 }

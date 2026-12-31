@@ -627,6 +627,12 @@ func joinAllocsPerRun(tb testing.TB, q *Query, catalog durable.DatabaseSnapshot,
 		runtime.ReadMemStats(&after)
 		return after.Mallocs - before.Mallocs, after.TotalAlloc - before.TotalAlloc
 	}
+	if raceDetectorEnabled() {
+		for range 2 {
+			run()
+		}
+		return 0, 0
+	}
 	for range 30 {
 		for range runs {
 			run()

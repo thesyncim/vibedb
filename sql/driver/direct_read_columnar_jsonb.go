@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -53,7 +54,8 @@ type jsonbBindMeta struct {
 	hasStrCol     bool
 	needleRaw     []byte // encoded vibeexpr/jsonb needle for literal @>
 	argIdx        int    // >= 0 for dynamic param ($1) in @> / ?
-	dynGen        uint64
+	dynOwner      *directJSONBCol
+	dynEnc        jsonb.Encoder
 	dynParam      []byte
 	dynArgBuf     []byte
 	dynNeedle     []byte
@@ -171,6 +173,7 @@ type jsonbContainsCacheEntry struct {
 }
 
 type directJSONBCol struct {
+	mu            sync.Mutex
 	built         bool
 	ok            bool
 	allObjects    bool
@@ -183,7 +186,7 @@ type directJSONBCol struct {
 	tmpBuf        []byte
 	shred         []jsonbKeyData
 	shredIdx      map[string]int
-	fbKeys        []jsonbKeyData
+	fbKeys        []*jsonbKeyData
 	fbIdx         map[string]int
 	fbEvict       int
 	contains      []jsonbContainsCacheEntry
@@ -329,89 +332,78 @@ func jsonbKindToTypeCode(k jsonb.Kind) int64 {
 	}
 }
 
-func (c *directColumnarCol) ensureJSONB(arena []byte, rows int) (*directJSONBCol, bool) {
+func (c *directColumnarCol) ensureJSONB(rows int) (*directJSONBCol, bool) {
 	if c.typ != columnbatch.TypeDynamic {
 		return nil, false
 	}
-	if c.jsonb == nil {
-		c.jsonb = &directJSONBCol{}
-	}
+	c.jsonbOnce.Do(func() {
+		j := &directJSONBCol{
+			built:      true,
+			allObjects: true,
+			rows:       rows,
+			gen:        1,
+		}
+		c.jsonb = j
+		if len(c.byteOff) < rows || len(c.byteLen) < rows {
+			return
+		}
+		j.col.Offsets = make([]uint32, rows+1)
+		j.rowIDs = growI64Slice(j.rowIDs, rows)
+		if c.hasNulls {
+			nw := columnbatch.NullWords(rows)
+			j.rowNulls = make([]uint64, nw)
+			copy(j.rowNulls, c.nulls[:min(len(c.nulls), nw)])
+		}
+		var freq map[string]int
+		arena := c.arena
+		arenaLen := uint64(len(arena))
+		for r := range rows {
+			j.rowIDs[r] = int64(r)
+			j.col.Offsets[r] = uint32(len(j.col.Data))
+			if c.hasNulls && c.isNull(r) {
+				continue
+			}
+			off := uint64(c.byteOff[r])
+			ln := uint64(c.byteLen[r])
+			if off > arenaLen || ln > arenaLen-off {
+				return
+			}
+			prevLen := len(j.col.Data)
+			var err error
+			j.col.Data, err = j.enc.Encode(j.col.Data, arena[off:off+ln])
+			if err != nil || uint64(len(j.col.Data)) > math.MaxUint32 {
+				return
+			}
+			doc := jsonb.Value(j.col.Data[prevLen:])
+			if doc.Kind() != jsonb.Object {
+				j.allObjects = false
+				continue
+			}
+			if freq == nil {
+				freq = make(map[string]int, 32)
+			}
+			nPairs := doc.Len()
+			for pi := range nPairs {
+				kb, _, ok := doc.Pair(pi)
+				if !ok {
+					break
+				}
+				ks := byteview.String(kb)
+				if cnt, exists := freq[ks]; exists {
+					freq[ks] = cnt + 1
+				} else if len(freq) < 256 {
+					freq[string(kb)] = 1
+				}
+			}
+		}
+		j.col.Offsets[rows] = uint32(len(j.col.Data))
+		j.shredHotKeys(freq, rows)
+		j.ok = true
+	})
 	j := c.jsonb
-	if j.built {
-		return j, j.ok
-	}
-	j.built = true
-	j.ok = false
-	j.allObjects = true
-	j.rows = rows
-	j.gen++
-	if len(c.byteOff) < rows || len(c.byteLen) < rows {
+	if j == nil || !j.ok {
 		return j, false
 	}
-	j.col.Data = j.col.Data[:0]
-	if cap(j.col.Offsets) < rows+1 {
-		j.col.Offsets = make([]uint32, rows+1)
-	} else {
-		j.col.Offsets = j.col.Offsets[:rows+1]
-	}
-	j.rowIDs = growI64Slice(j.rowIDs, rows)
-	if c.hasNulls {
-		nw := columnbatch.NullWords(rows)
-		if cap(j.rowNulls) < nw {
-			j.rowNulls = make([]uint64, nw)
-		} else {
-			j.rowNulls = j.rowNulls[:nw]
-		}
-		clear(j.rowNulls)
-		copy(j.rowNulls, c.nulls[:min(len(c.nulls), nw)])
-	} else {
-		j.rowNulls = j.rowNulls[:0]
-	}
-
-	var freq map[string]int
-	arenaLen := uint64(len(arena))
-	for r := range rows {
-		j.rowIDs[r] = int64(r)
-		j.col.Offsets[r] = uint32(len(j.col.Data))
-		if c.hasNulls && c.isNull(r) {
-			continue
-		}
-		off := uint64(c.byteOff[r])
-		ln := uint64(c.byteLen[r])
-		if off > arenaLen || ln > arenaLen-off {
-			return j, false
-		}
-		prevLen := len(j.col.Data)
-		var err error
-		j.col.Data, err = j.enc.Encode(j.col.Data, arena[off:off+ln])
-		if err != nil || uint64(len(j.col.Data)) > math.MaxUint32 {
-			return j, false
-		}
-		doc := jsonb.Value(j.col.Data[prevLen:])
-		if doc.Kind() != jsonb.Object {
-			j.allObjects = false
-			continue
-		}
-		if freq == nil {
-			freq = make(map[string]int, 32)
-		}
-		nPairs := doc.Len()
-		for pi := range nPairs {
-			kb, _, ok := doc.Pair(pi)
-			if !ok {
-				break
-			}
-			ks := byteview.String(kb)
-			if cnt, exists := freq[ks]; exists {
-				freq[ks] = cnt + 1
-			} else if len(freq) < 256 {
-				freq[string(kb)] = 1
-			}
-		}
-	}
-	j.col.Offsets[rows] = uint32(len(j.col.Data))
-	j.shredHotKeys(freq, rows)
-	j.ok = true
 	return j, true
 }
 
@@ -586,6 +578,8 @@ func (j *directJSONBCol) shredHotKeys(freq map[string]int, rows int) {
 }
 
 func (j *directJSONBCol) getKeyData(key string) *jsonbKeyData {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if idx, ok := j.shredIdx[key]; ok {
 		return &j.shred[idx]
 	}
@@ -593,34 +587,41 @@ func (j *directJSONBCol) getKeyData(key string) *jsonbKeyData {
 		j.fbIdx = make(map[string]int, 8)
 	}
 	if idx, ok := j.fbIdx[key]; ok {
-		return &j.fbKeys[idx]
+		return j.fbKeys[idx]
 	}
 	if len(j.fbKeys) >= maxJSONBFallbackKeys {
-		// Replace evicted slot with a fresh struct so slices already bound
-		// into the active EvalInput are never mutated in place.
+		// Replace evicted slot with a fresh struct so pointers and slices
+		// already handed out to concurrent callers are never mutated in place.
 		idx := j.fbEvict % len(j.fbKeys)
 		j.fbEvict++
 		delete(j.fbIdx, j.fbKeys[idx].key)
-		j.fbKeys[idx] = jsonbKeyData{
+		kd := &jsonbKeyData{
 			key:        key,
 			keyBytes:   []byte(key),
 			isFallback: true,
 		}
+		j.fbKeys[idx] = kd
 		j.fbIdx[key] = idx
-		return &j.fbKeys[idx]
+		return kd
 	}
 	idx := len(j.fbKeys)
-	j.fbKeys = append(j.fbKeys, jsonbKeyData{})
-	kd := &j.fbKeys[idx]
-	kd.reset()
-	kd.key = key
-	kd.keyBytes = append(kd.keyBytes[:0], key...)
-	kd.isFallback = true
+	kd := &jsonbKeyData{
+		key:        key,
+		keyBytes:   []byte(key),
+		isFallback: true,
+	}
+	j.fbKeys = append(j.fbKeys, kd)
 	j.fbIdx[key] = idx
 	return kd
 }
 
 func (j *directJSONBCol) ensureTags(kd *jsonbKeyData) ([]int64, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.ensureTagsLocked(kd)
+}
+
+func (j *directJSONBCol) ensureTagsLocked(kd *jsonbKeyData) ([]int64, bool) {
 	if kd.tagsBuilt {
 		return kd.tags[:j.rows], true
 	}
@@ -636,6 +637,8 @@ func (j *directJSONBCol) ensureTags(kd *jsonbKeyData) ([]int64, bool) {
 }
 
 func (j *directJSONBCol) ensurePresent(kd *jsonbKeyData) ([]int64, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if kd.presentBuilt {
 		return kd.present[:j.rows], true
 	}
@@ -675,6 +678,8 @@ func (j *directJSONBCol) ensurePresent(kd *jsonbKeyData) ([]int64, bool) {
 }
 
 func (j *directJSONBCol) ensureI64(kd *jsonbKeyData) ([]int64, []uint64, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if kd.i64Built {
 		return kd.i64s[:j.rows], kd.i64Nulls, true
 	}
@@ -686,7 +691,7 @@ func (j *directJSONBCol) ensureI64(kd *jsonbKeyData) ([]int64, []uint64, bool) {
 		return nil, nil, false
 	}
 	// Check whether any row has a non-integer number so CASE WHEN type='number' chooses f64 when needed.
-	tags, ok := j.ensureTags(kd)
+	tags, ok := j.ensureTagsLocked(kd)
 	if !ok {
 		return nil, nil, false
 	}
@@ -701,6 +706,8 @@ func (j *directJSONBCol) ensureI64(kd *jsonbKeyData) ([]int64, []uint64, bool) {
 }
 
 func (j *directJSONBCol) ensureF64(kd *jsonbKeyData) ([]float64, []uint64, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if kd.f64Built {
 		return kd.f64s[:j.rows], kd.f64Nulls, !kd.hasBigNum
 	}
@@ -739,6 +746,8 @@ func (j *directJSONBCol) ensureF64(kd *jsonbKeyData) ([]float64, []uint64, bool)
 }
 
 func (j *directJSONBCol) ensureBool(kd *jsonbKeyData) ([]int64, []uint64, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if kd.boolBuilt {
 		return kd.bools[:j.rows], kd.boolNulls, true
 	}
@@ -754,6 +763,12 @@ func (j *directJSONBCol) ensureBool(kd *jsonbKeyData) ([]int64, []uint64, bool) 
 }
 
 func (j *directJSONBCol) ensureStrViews(kd *jsonbKeyData, rawOnly bool) ([]exprjit.StringView16, []byte, []uint64, bool, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.ensureStrViewsLocked(kd, rawOnly)
+}
+
+func (j *directJSONBCol) ensureStrViewsLocked(kd *jsonbKeyData, rawOnly bool) ([]exprjit.StringView16, []byte, []uint64, bool, bool) {
 	if rawOnly && kd.rawStrBuilt {
 		return kd.rawStrViews[:j.rows], kd.rawStrArena.Bytes(), kd.rawStrNulls, kd.rawStrAllASCII, true
 	}
@@ -851,6 +866,8 @@ func (j *directJSONBCol) ensureStrViews(kd *jsonbKeyData, rawOnly bool) ([]exprj
 }
 
 func (j *directJSONBCol) evalUnshreddedStrPred(kd *jsonbKeyData, target []byte, prefix bool) ([]uint64, []uint64, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	rows := j.rows
 	nw := max(1, columnbatch.NullWords(rows))
 	if kd.fbStrEqGen == j.gen && kd.fbStrEqPrefix == prefix && bytes.Equal(kd.fbStrEqTarget, target) && len(kd.fbStrEqMask) >= nw {
@@ -880,7 +897,9 @@ func encodeStrPrefixBEBiased(raw []byte) int64 {
 }
 
 func (j *directJSONBCol) ensureStrPrefixBE(kd *jsonbKeyData) ([]int64, []exprjit.StringView16, []byte, []uint64, bool) {
-	views, arena, nulls, _, ok := j.ensureStrViews(kd, false)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	views, arena, nulls, _, ok := j.ensureStrViewsLocked(kd, false)
 	if !ok {
 		return nil, nil, nil, nil, false
 	}
@@ -902,6 +921,8 @@ func (j *directJSONBCol) ensureStrPrefixBE(kd *jsonbKeyData) ([]int64, []exprjit
 }
 
 func (j *directJSONBCol) ensureNumericCast(kd *jsonbKeyData) ([]int64, []float64, []uint64, bool, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if kd.numParseBuilt {
 		return kd.numParseI64, kd.numParseF64, kd.numParseNulls, kd.numParseAllInt, kd.numParseOK
 	}
@@ -984,6 +1005,8 @@ func (j *directJSONBCol) evalContainsBitmap(needle jsonb.Value, dst []uint64) []
 }
 
 func (j *directJSONBCol) ensureContainsCached(needleRaw []byte) []uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	for i := range j.contains {
 		if bytes.Equal(j.contains[i].needle, needleRaw) {
 			return j.contains[i].bits
@@ -1323,8 +1346,8 @@ func bindJSONBExprInputCol(
 	if meta == nil {
 		return false, false
 	}
-	col := &cc.cols[pos]
-	j, okJ := col.ensureJSONB(cc.arena, cc.rows)
+	col := cc.cols[pos]
+	j, okJ := col.ensureJSONB(cc.rows)
 	if !okJ {
 		return false, false
 	}
@@ -1419,7 +1442,7 @@ func resolveJSONBBitmap(j *directJSONBCol, meta *jsonbBindMeta, args []any) ([]u
 		return nil, false
 	}
 	meta.dynArgBuf = raw
-	if meta.dynGen == j.gen && bytes.Equal(meta.dynParam, raw) && len(meta.dynBits) > 0 {
+	if meta.dynOwner == j && bytes.Equal(meta.dynParam, raw) && len(meta.dynBits) > 0 {
 		return meta.dynBits, true
 	}
 	meta.dynParam = append(meta.dynParam[:0], raw...)
@@ -1429,13 +1452,13 @@ func resolveJSONBBitmap(j *directJSONBCol, meta *jsonbBindMeta, args []any) ([]u
 	} else {
 		// Dynamic attrs @> $1
 		var err error
-		meta.dynNeedle, err = j.enc.Encode(meta.dynNeedle[:0], raw)
+		meta.dynNeedle, err = meta.dynEnc.Encode(meta.dynNeedle[:0], raw)
 		if err != nil {
 			return nil, false
 		}
 		meta.dynBits = j.evalContainsBitmap(jsonb.Value(meta.dynNeedle), meta.dynBits)
 	}
-	meta.dynGen = j.gen
+	meta.dynOwner = j
 	return meta.dynBits, true
 }
 
@@ -1446,7 +1469,7 @@ func bindJSONBStrViewCol(
 	if meta == nil {
 		return nil, nil, nil, false, false, false
 	}
-	j, okJ := cc.cols[pos].ensureJSONB(cc.arena, cc.rows)
+	j, okJ := cc.cols[pos].ensureJSONB(cc.rows)
 	if !okJ {
 		return nil, nil, nil, false, true, false
 	}

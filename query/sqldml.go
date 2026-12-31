@@ -132,6 +132,8 @@ func (k DMLKind) String() string {
 
 // A DMLStatement is a prepared INSERT, UPDATE, DELETE, or CREATE.
 //
+// DMLStatement is a prepared data-modification statement.
+//
 // It is single-consumer and not safe for concurrent use, for the same reason
 // [Statement] is: it holds the filter statement whose compiler is rewound on
 // every bind. A connection pool gives each connection its own.
@@ -492,6 +494,18 @@ func (d *DMLStatement) InsertFlatKeyJSONBytes() uint64 {
 		return 0
 	}
 	return d.insertFlatKeyJSONBytes
+}
+
+// DetachArgs clears argument references retained from the last execution on
+// nested filter/source statements so a pooled DMLStatement never pins
+// caller-owned values in memory.
+func (d *DMLStatement) DetachArgs() {
+	if d == nil {
+		return
+	}
+	d.filter.DetachArgs()
+	d.joinFilter.DetachArgs()
+	d.source.DetachArgs()
 }
 
 // Release drops the buffers the statement retains, invalidating its plan.

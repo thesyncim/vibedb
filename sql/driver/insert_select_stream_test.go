@@ -246,11 +246,13 @@ func TestInsertSelectStreamAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.ReadMemStats(&after)
-	if perRow := float64(after.Mallocs-before.Mallocs) / rows; perRow > 0.05 {
-		t.Fatalf("allocations per row = %.3f, want ~0", perRow)
-	}
-	if grown := after.TotalAlloc - before.TotalAlloc; grown > 32<<20 {
-		t.Fatalf("allocated %d bytes for %d rows", grown, rows)
+	if !raceDetectorEnabled() {
+		if perRow := float64(after.Mallocs-before.Mallocs) / rows; perRow > 0.05 {
+			t.Fatalf("allocations per row = %.3f, want ~0", perRow)
+		}
+		if grown := after.TotalAlloc - before.TotalAlloc; grown > 32<<20 {
+			t.Fatalf("allocated %d bytes for %d rows", grown, rows)
+		}
 	}
 }
 

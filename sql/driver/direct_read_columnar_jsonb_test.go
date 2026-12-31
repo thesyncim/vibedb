@@ -454,7 +454,7 @@ func TestDurableColumnarTemporalUUIDTopKParityAndZeroAlloc(t *testing.T) {
 			continue
 		}
 		sc := p.statement.directColScan
-		if sc == nil || sc.topK == nil || sc.whereProg != nil {
+		if sc == nil || sc.topK == nil || sc.whereProg.active() {
 			p.Close()
 			t.Errorf("%q did not route to DynamicTopKExecutor (sc=%v)", tc.sql, sc)
 			continue

@@ -51,18 +51,27 @@ type directColumnarCol struct {
 	ints          []int64
 	floats        []float64
 	bools         []uint64
+	boolIntsOnce  sync.Once
 	boolIntsBuilt bool
 	boolInts      []int64
 	byteOff       []uint32
 	byteLen       []uint32
+	arena         []byte
+	rows          int
+	sortedAscPK   bool
+	retainedBytes int64
+	strViewsOnce  sync.Once
 	strViewsBuilt bool
+	strViewsOK    bool
 	strViews      []exprjit.StringView16
 	strArena      exprjit.StringArena
+	dictOnce      sync.Once
 	dictBuilt     bool
 	dictTooHigh   bool
 	dictCodes     []int64
 	dictViews     []exprjit.StringView16
 	allASCII      bool
+	tsOnce        sync.Once
 	tsBuilt       bool
 	tsOK          bool
 	tsKind        typedColumnKind
@@ -70,54 +79,13 @@ type directColumnarCol struct {
 	loTS          int64
 	hiTS          int64
 	tsMicros      []int64
+	uuidOnce      sync.Once
 	uuidBuilt     bool
 	uuidOK        bool
 	uuidHi        []int64
 	uuidLo        []int64
+	jsonbOnce     sync.Once
 	jsonb         *directJSONBCol
-}
-
-func (c *directColumnarCol) reset(typ columnbatch.ColType) {
-	c.typ = typ
-	c.scale = 0
-	c.hasNulls = false
-	c.hasNaN = false
-	c.hasInf = false
-	c.hasMinMax = false
-	c.loI64 = 0
-	c.hiI64 = 0
-	c.loF64 = 0
-	c.hiF64 = 0
-	c.nulls = c.nulls[:0]
-	c.ints = c.ints[:0]
-	c.floats = c.floats[:0]
-	c.bools = c.bools[:0]
-	c.boolIntsBuilt = false
-	c.boolInts = c.boolInts[:0]
-	c.byteOff = c.byteOff[:0]
-	c.byteLen = c.byteLen[:0]
-	c.strViewsBuilt = false
-	c.strViews = c.strViews[:0]
-	c.strArena.Reset()
-	c.dictBuilt = false
-	c.dictTooHigh = false
-	c.dictCodes = c.dictCodes[:0]
-	c.dictViews = c.dictViews[:0]
-	c.allASCII = true
-	c.tsBuilt = false
-	c.tsOK = false
-	c.tsKind = typedNone
-	c.hasMinMaxTS = false
-	c.loTS = 0
-	c.hiTS = 0
-	c.tsMicros = c.tsMicros[:0]
-	c.uuidBuilt = false
-	c.uuidOK = false
-	c.uuidHi = c.uuidHi[:0]
-	c.uuidLo = c.uuidLo[:0]
-	if c.jsonb != nil {
-		c.jsonb.reset()
-	}
 }
 
 func isTemporalTypedKind(k typedColumnKind) bool {
@@ -237,96 +205,88 @@ func parseUUIDAnyBiased(raw string) (hi, lo int64, ok bool) {
 	return hi, lo, true
 }
 
-func (c *directColumnarCol) ensureTemporal(arena []byte, rows int) bool {
-	if c.typ != columnbatch.TypeBytes || !isTemporalTypedKind(c.sqlKind) {
+func (c *directColumnarCol) ensureTemporal(kind typedColumnKind, rows int) bool {
+	if c.typ != columnbatch.TypeBytes || !isTemporalTypedKind(kind) {
 		return false
 	}
-	if c.tsBuilt {
-		return c.tsOK
-	}
-	c.tsBuilt = true
-	c.tsOK = false
-	c.tsKind = c.sqlKind
-	c.hasMinMaxTS = false
-	if len(c.byteOff) < rows || len(c.byteLen) < rows {
-		return false
-	}
-	if cap(c.tsMicros) < rows {
-		c.tsMicros = make([]int64, rows)
-	} else {
-		c.tsMicros = c.tsMicros[:rows]
-	}
-	arenaLen := uint64(len(arena))
-	for i := range rows {
-		if c.hasNulls && c.isNull(i) {
-			c.tsMicros[i] = 0
-			continue
+	c.tsOnce.Do(func() {
+		c.tsKind = kind
+		if len(c.byteOff) < rows || len(c.byteLen) < rows {
+			c.tsBuilt = true
+			return
 		}
-		off := uint64(c.byteOff[i])
-		ln := uint64(c.byteLen[i])
-		if off > arenaLen || ln > arenaLen-off {
-			return false
+		buf := make([]int64, rows)
+		arenaLen := uint64(len(c.arena))
+		var lo, hi int64
+		hasMM := false
+		for i := range rows {
+			if c.hasNulls && c.isNull(i) {
+				continue
+			}
+			off := uint64(c.byteOff[i])
+			ln := uint64(c.byteLen[i])
+			if off > arenaLen || ln > arenaLen-off {
+				c.tsBuilt = true
+				return
+			}
+			v, ok := parseTemporalValue(kind, byteview.String(c.arena[off:off+ln]))
+			if !ok {
+				c.tsBuilt = true
+				return
+			}
+			buf[i] = v
+			if !hasMM {
+				lo, hi, hasMM = v, v, true
+			} else if v < lo {
+				lo = v
+			} else if v > hi {
+				hi = v
+			}
 		}
-		v, ok := parseTemporalValue(c.sqlKind, byteview.String(arena[off:off+ln]))
-		if !ok {
-			return false
-		}
-		c.tsMicros[i] = v
-		if !c.hasMinMaxTS {
-			c.loTS, c.hiTS, c.hasMinMaxTS = v, v, true
-		} else if v < c.loTS {
-			c.loTS = v
-		} else if v > c.hiTS {
-			c.hiTS = v
-		}
-	}
-	c.tsOK = true
-	return true
+		c.tsMicros = buf
+		c.loTS, c.hiTS, c.hasMinMaxTS = lo, hi, hasMM
+		c.tsOK = true
+		c.tsBuilt = true
+	})
+	return c.tsOK && c.tsKind == kind && len(c.tsMicros) >= rows
 }
 
-func (c *directColumnarCol) ensureUUID(arena []byte, rows int) bool {
-	if c.typ != columnbatch.TypeBytes || c.sqlKind != typedUUID {
+func (c *directColumnarCol) ensureUUID(rows int) bool {
+	if c.typ != columnbatch.TypeBytes {
 		return false
 	}
-	if c.uuidBuilt {
-		return c.uuidOK
-	}
-	c.uuidBuilt = true
-	c.uuidOK = false
-	if len(c.byteOff) < rows || len(c.byteLen) < rows {
-		return false
-	}
-	if cap(c.uuidHi) < rows {
-		c.uuidHi = make([]int64, rows)
-	} else {
-		c.uuidHi = c.uuidHi[:rows]
-	}
-	if cap(c.uuidLo) < rows {
-		c.uuidLo = make([]int64, rows)
-	} else {
-		c.uuidLo = c.uuidLo[:rows]
-	}
-	arenaLen := uint64(len(arena))
-	for i := range rows {
-		if c.hasNulls && c.isNull(i) {
-			c.uuidHi[i] = 0
-			c.uuidLo[i] = 0
-			continue
+	c.uuidOnce.Do(func() {
+		if len(c.byteOff) < rows || len(c.byteLen) < rows {
+			c.uuidBuilt = true
+			return
 		}
-		off := uint64(c.byteOff[i])
-		ln := uint64(c.byteLen[i])
-		if off > arenaLen || ln > arenaLen-off {
-			return false
+		his := make([]int64, rows)
+		los := make([]int64, rows)
+		arenaLen := uint64(len(c.arena))
+		for i := range rows {
+			if c.hasNulls && c.isNull(i) {
+				continue
+			}
+			off := uint64(c.byteOff[i])
+			ln := uint64(c.byteLen[i])
+			if off > arenaLen || ln > arenaLen-off {
+				c.uuidBuilt = true
+				return
+			}
+			hi, lo, ok := parseCanonicalUUIDBiased(c.arena[off : off+ln])
+			if !ok {
+				c.uuidBuilt = true
+				return
+			}
+			his[i] = hi
+			los[i] = lo
 		}
-		hi, lo, ok := parseCanonicalUUIDBiased(arena[off : off+ln])
-		if !ok {
-			return false
-		}
-		c.uuidHi[i] = hi
-		c.uuidLo[i] = lo
-	}
-	c.uuidOK = true
-	return true
+		c.uuidHi = his
+		c.uuidLo = los
+		c.uuidOK = true
+		c.uuidBuilt = true
+	})
+	return c.uuidOK && len(c.uuidHi) >= rows && len(c.uuidLo) >= rows
 }
 
 func isPlainBytewiseTextKind(k typedColumnKind) bool {
@@ -358,29 +318,24 @@ func columnarTypedKinds(meta *tableMeta, cSchema *query.ColumnarSchema) []typedC
 	}
 	return kinds
 }
-
 func (c *directColumnarCol) ensureBoolInts(rows int) bool {
 	if c.typ != columnbatch.TypeBool {
 		return false
 	}
-	if c.boolIntsBuilt {
-		return true
-	}
-	if cap(c.boolInts) < rows {
-		c.boolInts = make([]int64, rows)
-	} else {
-		c.boolInts = c.boolInts[:rows]
-	}
-	for r := range rows {
-		w := r >> 6
-		var b int64
-		if w < len(c.bools) {
-			b = int64((c.bools[w] >> uint(r&63)) & 1)
+	c.boolIntsOnce.Do(func() {
+		buf := make([]int64, rows)
+		for r := range rows {
+			w := r >> 6
+			var b int64
+			if w < len(c.bools) {
+				b = int64((c.bools[w] >> uint(r&63)) & 1)
+			}
+			buf[r] = b
 		}
-		c.boolInts[r] = b
-	}
-	c.boolIntsBuilt = true
-	return true
+		c.boolInts = buf
+		c.boolIntsBuilt = true
+	})
+	return c.boolIntsBuilt && len(c.boolInts) >= rows
 }
 
 func strView16Bytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.StringView16MaxInline]byte) []byte {
@@ -421,114 +376,107 @@ func compareStrView16(a, b exprjit.StringView16, arena []byte) int {
 	return bytes.Compare(strView16Bytes(a, arena, &bufA), strView16Bytes(b, arena, &bufB))
 }
 
-func (c *directColumnarCol) ensureGroupDict(arena []byte, rows int) ([]int64, []exprjit.StringView16, bool) {
+func (c *directColumnarCol) ensureGroupDict(rows int) ([]int64, []exprjit.StringView16, bool) {
 	if c.typ != columnbatch.TypeBytes || c.hasNulls || rows <= 0 {
 		return nil, nil, false
 	}
-	if c.dictBuilt {
-		if c.dictTooHigh {
-			return nil, nil, false
+	c.dictOnce.Do(func() {
+		if !c.ensureStrViews(rows) {
+			c.dictBuilt = true
+			c.dictTooHigh = true
+			return
 		}
-		return c.dictCodes[:rows], c.dictViews, true
-	}
-	if !c.ensureStrViews(arena, rows) {
-		c.dictBuilt = true
-		c.dictTooHigh = true
-		return nil, nil, false
-	}
-	c.dictBuilt = true
-	if cap(c.dictCodes) < rows {
-		c.dictCodes = make([]int64, rows)
-	} else {
-		c.dictCodes = c.dictCodes[:rows]
-	}
-	c.dictViews = c.dictViews[:0]
-	var inlineMap map[exprjit.StringView16]int64
-	var oolMap map[string]int64
-	viewArena := c.strArena.Bytes()
-	arenaLen := uint64(len(viewArena))
-	for r, sv := range c.strViews[:rows] {
-		if sv.Len <= exprjit.StringView16MaxInline {
-			if inlineMap == nil {
-				inlineMap = make(map[exprjit.StringView16]int64, min(rows, 64))
-			}
-			if code, ok := inlineMap[sv]; ok {
-				c.dictCodes[r] = code
+		codes := make([]int64, rows)
+		var views []exprjit.StringView16
+		var inlineMap map[exprjit.StringView16]int64
+		var oolMap map[string]int64
+		viewArena := c.strArena.Bytes()
+		arenaLen := uint64(len(viewArena))
+		for r, sv := range c.strViews[:rows] {
+			if sv.Len <= exprjit.StringView16MaxInline {
+				if inlineMap == nil {
+					inlineMap = make(map[exprjit.StringView16]int64, min(rows, 64))
+				}
+				if code, ok := inlineMap[sv]; ok {
+					codes[r] = code
+					continue
+				}
+				if len(views) >= directGroupDictMaxDistinct {
+					c.dictBuilt = true
+					c.dictTooHigh = true
+					return
+				}
+				code := int64(len(views))
+				inlineMap[sv] = code
+				views = append(views, sv)
+				codes[r] = code
 				continue
 			}
-			if len(c.dictViews) >= directGroupDictMaxDistinct {
-				c.dictTooHigh = true
-				c.dictCodes = c.dictCodes[:0]
-				c.dictViews = c.dictViews[:0]
-				return nil, nil, false
+			if oolMap == nil {
+				oolMap = make(map[string]int64, min(rows, 64))
 			}
-			code := int64(len(c.dictViews))
-			inlineMap[sv] = code
-			c.dictViews = append(c.dictViews, sv)
-			c.dictCodes[r] = code
-			continue
+			off := uint64(sv.Tail)
+			end := off + uint64(sv.Len)
+			if end > arenaLen {
+				c.dictBuilt = true
+				c.dictTooHigh = true
+				return
+			}
+			raw := viewArena[off:end]
+			if code, ok := oolMap[string(raw)]; ok {
+				codes[r] = code
+				continue
+			}
+			if len(views) >= directGroupDictMaxDistinct {
+				c.dictBuilt = true
+				c.dictTooHigh = true
+				return
+			}
+			code := int64(len(views))
+			oolMap[string(raw)] = code
+			views = append(views, sv)
+			codes[r] = code
 		}
-		if oolMap == nil {
-			oolMap = make(map[string]int64, min(rows, 64))
-		}
-		off := uint64(sv.Tail)
-		end := off + uint64(sv.Len)
-		if end > arenaLen {
-			c.dictTooHigh = true
-			c.dictCodes = c.dictCodes[:0]
-			c.dictViews = c.dictViews[:0]
-			return nil, nil, false
-		}
-		raw := viewArena[off:end]
-		if code, ok := oolMap[string(raw)]; ok {
-			c.dictCodes[r] = code
-			continue
-		}
-		if len(c.dictViews) >= directGroupDictMaxDistinct {
-			c.dictTooHigh = true
-			c.dictCodes = c.dictCodes[:0]
-			c.dictViews = c.dictViews[:0]
-			return nil, nil, false
-		}
-		code := int64(len(c.dictViews))
-		oolMap[string(raw)] = code
-		c.dictViews = append(c.dictViews, sv)
-		c.dictCodes[r] = code
+		c.dictCodes = codes
+		c.dictViews = views
+		c.dictBuilt = true
+	})
+	if c.dictTooHigh || len(c.dictCodes) < rows {
+		return nil, nil, false
 	}
 	return c.dictCodes[:rows], c.dictViews, true
 }
 
-func (c *directColumnarCol) ensureStrViews(arena []byte, rows int) bool {
+func (c *directColumnarCol) ensureStrViews(rows int) bool {
 	if c.typ != columnbatch.TypeBytes {
 		return false
 	}
-	if c.strViewsBuilt {
-		return true
-	}
-	if len(c.byteOff) < rows || len(c.byteLen) < rows {
-		return false
-	}
-	if cap(c.strViews) < rows {
-		c.strViews = make([]exprjit.StringView16, rows)
-	} else {
-		c.strViews = c.strViews[:rows]
-	}
-	c.strArena.Reset()
-	arenaLen := uint64(len(arena))
-	for i := range rows {
-		if c.hasNulls && c.isNull(i) {
-			c.strViews[i] = exprjit.StringView16{}
-			continue
+	c.strViewsOnce.Do(func() {
+		if len(c.byteOff) < rows || len(c.byteLen) < rows {
+			c.strViewsBuilt = true
+			return
 		}
-		off := uint64(c.byteOff[i])
-		ln := uint64(c.byteLen[i])
-		if off > arenaLen || ln > arenaLen-off {
-			return false
+		views := make([]exprjit.StringView16, rows)
+		c.strArena.Reset()
+		arenaLen := uint64(len(c.arena))
+		for i := range rows {
+			if c.hasNulls && c.isNull(i) {
+				views[i] = exprjit.StringView16{}
+				continue
+			}
+			off := uint64(c.byteOff[i])
+			ln := uint64(c.byteLen[i])
+			if off > arenaLen || ln > arenaLen-off {
+				c.strViewsBuilt = true
+				return
+			}
+			views[i] = c.strArena.Append(c.arena[off : off+ln])
 		}
-		c.strViews[i] = c.strArena.Append(arena[off : off+ln])
-	}
-	c.strViewsBuilt = true
-	return true
+		c.strViews = views
+		c.strViewsOK = true
+		c.strViewsBuilt = true
+	})
+	return c.strViewsOK && len(c.strViews) >= rows
 }
 
 func (c *directColumnarCol) isNull(row int) bool {
@@ -559,11 +507,14 @@ type directColumnarCache struct {
 	rows          int
 	pkIdx         int
 	pkPos         int
+	db            *database
+	tableID       uint64
+	cSchema       *query.ColumnarSchema
 	scanCols      []int
 	projPos       []int
 	projOverride  []*directColumnarCol
-	cols          []directColumnarCol
-	arena         []byte
+	cols          []*directColumnarCol
+	colKinds      []typedColumnKind
 	batch         columnbatch.Batch
 	point         *columnarPointPlan // non-nil for direct single-row PK lookups (no full cache rebuild)
 }
@@ -572,7 +523,7 @@ func (c *directColumnarCache) outCol(i int) *directColumnarCol {
 	if i < len(c.projOverride) && c.projOverride[i] != nil {
 		return c.projOverride[i]
 	}
-	return &c.cols[c.projPos[i]]
+	return c.cols[c.projPos[i]]
 }
 
 func isDirectColumnarTypeSupported(t columnbatch.ColType) bool {
@@ -630,50 +581,89 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 		if !cc.point.bind(cSchema, "", cols) {
 			return
 		}
-		cc.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, desc)
+		cc.initPlan(s.conn.db, t.ensureSlabTableID(), cSchema, scanCols, projPos, pkIdx, pkPos, desc)
 		d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
 		d.initPointValue(true)
 		d.table = t.collection
 		return
 	}
 	cc.point = nil
-	cc.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, desc)
+	cc.initPlan(s.conn.db, t.ensureSlabTableID(), cSchema, scanCols, projPos, pkIdx, pkPos, desc)
 
 	d.key, d.cols, d.computed, d.col = key, cols, s.computed, cc
 	d.table = t.collection
 }
 
-func (c *directColumnarCache) initPlan(cSchema *query.ColumnarSchema, scanCols, projPos []int, pkIdx, pkPos int, desc bool) {
+func (c *directColumnarCache) initPlan(db *database, tableID uint64, cSchema *query.ColumnarSchema, scanCols, projPos []int, pkIdx, pkPos int, desc bool) {
 	c.loaded, c.eligible, c.desc, c.allInt8NoNull = false, false, desc, false
 	c.pointTracked, c.pointReuse, c.pointPromote, c.pointGen = false, 0, 0, 0
 	c.gen, c.rows, c.pkIdx, c.pkPos = 0, 0, pkIdx, pkPos
+	c.db, c.tableID, c.cSchema = db, tableID, cSchema
 	c.scanCols, c.projPos, c.projOverride = scanCols, projPos, nil
 	if cap(c.cols) < len(scanCols) {
-		c.cols = make([]directColumnarCol, len(scanCols))
+		c.cols = make([]*directColumnarCol, len(scanCols))
 	} else {
 		c.cols = c.cols[:len(scanCols)]
-	}
-	for i, idx := range scanCols {
-		c.cols[i].sqlKind = typedNone
-		c.cols[i].reset(cSchema.Types[idx])
+		clear(c.cols)
 	}
 }
 
 func (c *directColumnarCache) setColKinds(kinds []typedColumnKind) {
+	if len(kinds) == 0 || len(c.scanCols) == 0 {
+		c.colKinds = c.colKinds[:0]
+		return
+	}
+	if cap(c.colKinds) < len(c.scanCols) {
+		c.colKinds = make([]typedColumnKind, len(c.scanCols))
+	} else {
+		c.colKinds = c.colKinds[:len(c.scanCols)]
+	}
 	for i, phys := range c.scanCols {
 		if phys >= 0 && phys < len(kinds) {
-			c.cols[i].sqlKind = kinds[phys]
+			c.colKinds[i] = kinds[phys]
 		} else {
-			c.cols[i].sqlKind = typedNone
+			c.colKinds[i] = typedNone
 		}
 	}
 }
 
-func (c *directColumnarCache) resetCols() {
-	for i := range c.cols {
-		c.cols[i].reset(c.cols[i].typ)
+func (c *directColumnarCache) colKind(pos int) typedColumnKind {
+	if pos >= 0 && pos < len(c.colKinds) {
+		return c.colKinds[pos]
 	}
-	c.arena = c.arena[:0]
+	return typedNone
+}
+
+func (c *directColumnarCache) refreshAllInt8NoNull() {
+	allInt8 := true
+	for _, pos := range c.projPos {
+		col := c.cols[pos]
+		if col == nil || col.typ != columnbatch.TypeInt64 || col.hasNulls {
+			allInt8 = false
+			break
+		}
+	}
+	c.allInt8NoNull = allInt8
+}
+
+func (c *directColumnarCache) tryAttachCachedSlabs(curGen uint64) bool {
+	if c.db == nil || c.tableID == 0 {
+		return false
+	}
+	cs := c.db.colSlabs.Load()
+	if cs == nil {
+		return false
+	}
+	rows, ok := cs.peekAll(c.tableID, curGen, c.scanCols, c.cols, true, c.pkPos)
+	if !ok {
+		return false
+	}
+	c.loaded = true
+	c.gen = curGen
+	c.rows = rows
+	c.eligible = true
+	c.refreshAllInt8NoNull()
+	return true
 }
 
 func (c *directColumnarCache) ensure(table *durable.Table) bool {
@@ -681,98 +671,33 @@ func (c *directColumnarCache) ensure(table *durable.Table) bool {
 }
 
 func (c *directColumnarCache) ensureCols(table *durable.Table, requireSortedPK bool) bool {
-	if table == nil {
+	if table == nil || c.db == nil || c.tableID == 0 {
 		return false
 	}
 	curGen := table.Generation()
 	if c.loaded && c.gen == curGen {
 		return c.eligible
 	}
-	var snap durable.Snapshot
-	if err := table.SnapshotInto(&snap); err != nil {
-		return false
-	}
-	defer snap.Close()
-
-	snapGen := snap.Generation()
-	if c.loaded && c.gen == snapGen {
-		return c.eligible
-	}
+	cs := c.db.ensureColSlabs()
+	snapGen, rowCount, ok := cs.loadMissing(c.tableID, table, c.cSchema, c.scanCols, c.cols, requireSortedPK, c.pkPos)
 	c.loaded = true
 	c.gen = snapGen
-	c.eligible = false
-	c.rows = 0
-	c.allInt8NoNull = false
-
-	total := snap.Len()
-	if total > directColumnarMaxCachedRows {
-		return false
-	}
-	c.resetCols()
-	if total == 0 {
-		c.eligible = true
-		return true
-	}
-
-	rowCount := 0
-	var prevPK int64
-	ok := true
-	err := snap.ScanColumnarInto(c.scanCols, &c.batch, func(b *columnbatch.Batch) error {
-		if b.Rows == 0 {
-			return nil
-		}
-		if len(b.Cols) != len(c.cols) || rowCount+b.Rows > directColumnarMaxCachedRows {
-			ok = false
-			return durable.ErrClosed
-		}
-		if requireSortedPK {
-			pkCol := &b.Cols[c.pkPos]
-			if pkCol.Type != columnbatch.TypeInt64 || pkCol.HasNulls() {
-				ok = false
-				return durable.ErrClosed
-			}
-			for i := range b.Rows {
-				v := pkCol.I64[i]
-				if (rowCount > 0 || i > 0) && v <= prevPK {
-					ok = false
-					return durable.ErrClosed
-				}
-				prevPK = v
-			}
-		}
-		for s := range c.cols {
-			src := &b.Cols[s]
-			dst := &c.cols[s]
-			if src.Type != dst.typ {
-				ok = false
-				return durable.ErrClosed
-			}
-			if !appendDirectColumnarBatchCol(dst, src, b.Rows, rowCount, &c.arena) {
-				ok = false
-				return durable.ErrClosed
-			}
-		}
-		rowCount += b.Rows
-		return nil
-	})
-	if err != nil || !ok {
+	if !ok {
+		c.eligible = false
+		c.rows = 0
+		c.allInt8NoNull = false
 		return false
 	}
 	c.rows = rowCount
-	allInt8 := true
-	for _, pos := range c.projPos {
-		col := &c.cols[pos]
-		if col.typ != columnbatch.TypeInt64 || col.hasNulls {
-			allInt8 = false
-			break
-		}
-	}
-	c.allInt8NoNull = allInt8
+	c.refreshAllInt8NoNull()
 	c.eligible = true
 	return true
 }
 
 func growBitmap(dst []uint64, words int) []uint64 {
+	if len(dst) >= words {
+		return dst
+	}
 	if cap(dst) < words {
 		next := make([]uint64, words)
 		copy(next, dst)
@@ -958,6 +883,10 @@ func (d *directRead) appendColumnarPoint(dst []byte, oids []int32, formats []int
 	cc := d.col
 	curGen := d.table.Generation()
 	if cc.loaded && cc.gen == curGen && cc.eligible {
+		return cc.appendPointCached(dst, target, oids, formats)
+	}
+	if cc.tryAttachCachedSlabs(curGen) {
+		cc.pointGen = curGen
 		return cc.appendPointCached(dst, target, oids, formats)
 	}
 	if !cc.pointTracked || cc.pointGen != curGen {
@@ -1220,37 +1149,19 @@ func (d *directRead) appendColumnarRange(dst []byte, oids []int32, formats []int
 	return cc.encodeRows(dst, len(dst), lo, hi, cc.desc, oids, formats, directRangeBytes, false)
 }
 
-type wireBinCacheKey struct {
-	width   uint8
-	f64Mask uint32
-}
-
-var (
-	durableWireBinMu    sync.RWMutex
-	durableWireBinCache map[wireBinCacheKey]*exprjit.CompiledWireBinary
-	wireBinaryInputPool = memlife.NewPool(
-		func() *exprjit.WireBinaryInput { return &exprjit.WireBinaryInput{} },
-		func(in *exprjit.WireBinaryInput) bool {
-			*in = exprjit.WireBinaryInput{}
-			return true
-		},
-	)
+var wireBinaryInputPool = memlife.NewPool(
+	func() *exprjit.WireBinaryInput { return &exprjit.WireBinaryInput{} },
+	func(in *exprjit.WireBinaryInput) bool {
+		*in = exprjit.WireBinaryInput{}
+		return true
+	},
 )
 
 func getCompiledWireBinary(width int, f64Mask uint32) *exprjit.CompiledWireBinary {
-	key := wireBinCacheKey{width: uint8(width), f64Mask: f64Mask}
-	durableWireBinMu.RLock()
-	wb := durableWireBinCache[key]
-	durableWireBinMu.RUnlock()
-	if wb != nil {
-		return wb
+	if width <= 0 || width > exprjit.MaxCols {
+		return nil
 	}
-	durableWireBinMu.Lock()
-	defer durableWireBinMu.Unlock()
-	if wb = durableWireBinCache[key]; wb != nil {
-		return wb
-	}
-	specs := make([]exprjit.WireColSpec, width)
+	var specs [exprjit.MaxCols]exprjit.WireColSpec
 	for i := range width {
 		kind := exprjit.WireColInt64
 		if f64Mask&(uint32(1)<<uint(i)) != 0 {
@@ -1258,15 +1169,9 @@ func getCompiledWireBinary(width int, f64Mask uint32) *exprjit.CompiledWireBinar
 		}
 		specs[i] = exprjit.WireColSpec{Kind: kind, ColIdx: i}
 	}
-	wb, err := exprjit.CompileWireBinary(specs)
+	wb, err := query.SharedExprJIT().CompileWire(specs[:width])
 	if err != nil {
 		return nil
-	}
-	if durableWireBinCache == nil {
-		durableWireBinCache = make(map[wireBinCacheKey]*exprjit.CompiledWireBinary, 8)
-	}
-	if len(durableWireBinCache) < 64 {
-		durableWireBinCache[key] = wb
 	}
 	return wb
 }
@@ -1276,7 +1181,7 @@ func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb 
 	if width == 0 || width > exprjit.MaxCols {
 		return nil, false, false
 	}
-	var f64Mask uint32
+	var specs [exprjit.MaxCols]exprjit.WireColSpec
 	for i := range width {
 		if pgDirectFormatFor(formats, i) != 1 {
 			return nil, false, false
@@ -1285,20 +1190,39 @@ func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb 
 		anyNulls = anyNulls || col.hasNulls
 		switch col.typ {
 		case columnbatch.TypeInt64:
-			if oids[i] != pgDirectOIDInt8 {
+			switch oids[i] {
+			case pgDirectOIDInt8:
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+			case pgDirectOIDInt4:
+				if !col.hasMinMax || col.loI64 < math.MinInt32 || col.hiI64 > math.MaxInt32 {
+					return nil, false, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+			case pgDirectOIDInt2:
+				if !col.hasMinMax || col.loI64 < math.MinInt16 || col.hiI64 > math.MaxInt16 {
+					return nil, false, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+			default:
 				return nil, false, false
 			}
 		case columnbatch.TypeFloat64:
 			if oids[i] != pgDirectOIDFloat8 {
 				return nil, false, false
 			}
-			f64Mask |= uint32(1) << uint(i)
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
+		case columnbatch.TypeBool:
+			if oids[i] != pgDirectOIDBool {
+				return nil, false, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
 		default:
 			return nil, false, false
 		}
 	}
-	wb = getCompiledWireBinary(width, f64Mask)
-	return wb, anyNulls, wb != nil
+	var err error
+	wb, err = query.SharedExprJIT().CompileWire(specs[:width])
+	return wb, anyNulls, err == nil && wb != nil
 }
 
 func (c *directColumnarCache) tryEncodeWireBinary(
@@ -1340,9 +1264,15 @@ func (c *directColumnarCache) tryEncodeWireBinary(
 	}
 	for i := range oids {
 		col := c.outCol(i)
-		if col.typ == columnbatch.TypeFloat64 {
+		switch col.typ {
+		case columnbatch.TypeFloat64:
 			in.F64Cols[i] = col.floats[rowLo:rowHi]
-		} else {
+		case columnbatch.TypeBool:
+			if !col.ensureBoolInts(c.rows) {
+				return dst[:start], 0, false
+			}
+			in.Cols[i] = col.boolInts[rowLo:rowHi]
+		default:
 			in.Cols[i] = col.ints[rowLo:rowHi]
 		}
 		if col.hasNulls {
@@ -1417,11 +1347,11 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 				out, ok = appendPGDirectTemporalMicros(out, col.tsMicros[row], oids[i], fmtCode)
 			} else {
 				off, ln := col.byteOff[row], col.byteLen[row]
-				out, ok = appendPGDirectColumnarBytes(out, c.arena[off:off+ln], oids[i], fmtCode)
+				out, ok = appendPGDirectColumnarBytes(out, col.arena[off:off+ln], oids[i], fmtCode)
 			}
 		case columnbatch.TypeDynamic:
 			off, ln := col.byteOff[row], col.byteLen[row]
-			out, ok = appendPGDirectJSONRaw(out, c.arena[off:off+ln], oids[i], fmtCode)
+			out, ok = appendPGDirectJSONRaw(out, col.arena[off:off+ln], oids[i], fmtCode)
 		}
 		if !ok {
 			return dst, false

@@ -333,6 +333,11 @@ func (s *session) handleBind() error {
 		return newError(sqlstateInvalidStatementName,
 			fmt.Sprintf("prepared statement %q does not exist", m.name))
 	}
+	if stmt.runtime == nil && stmt.sharedMeta != nil {
+		if err := s.materializeSharedRuntime(stmt); err != nil {
+			return err
+		}
+	}
 	if m.portal != "" {
 		if _, exists := s.portals.get(m.portal); exists {
 			return newError(sqlstateDuplicateCursor,
@@ -477,6 +482,11 @@ func (s *session) handleDescribe() error {
 		if !ok {
 			return newError(sqlstateInvalidStatementName,
 				fmt.Sprintf("prepared statement %q does not exist", m.name))
+		}
+		if stmt.runtime == nil && stmt.sharedMeta != nil {
+			if err := s.materializeSharedRuntime(stmt); err != nil {
+				return err
+			}
 		}
 		if _, err := rowDescriptionSize(stmt.cols); err != nil {
 			return err

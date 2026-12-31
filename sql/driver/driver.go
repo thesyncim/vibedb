@@ -325,7 +325,9 @@ type conn struct {
 	db               *database
 	exec             query.Exec
 	args             []any
+	runtimeArgs      []any
 	timeArgs         []any
+	pointScratch     connPointScratch
 	pointDocs        store.Segment
 	pointSource      query.ValidatedRawSource
 	pointRaw         []byte

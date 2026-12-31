@@ -5,10 +5,10 @@ import (
 	"context"
 	"math"
 	"slices"
-	"sync"
-	"sync/atomic"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/pgv3enc"
@@ -216,6 +216,17 @@ func memoryScalarGuaranteedNonNull(se *sqlast.ScalarExpr) bool {
 			}
 		}
 		return len(se.Whens) > 0
+	case sqlast.ScalarFunc:
+		if se.Value.Kind != sqlast.OperandString {
+			return false
+		}
+		if strings.EqualFold(se.Value.Text, "abs") || strings.EqualFold(se.Value.Text, "sqrt") {
+			return len(se.Whens) == 1 && memoryScalarGuaranteedNonNull(se.Whens[0].Result)
+		}
+		if strings.EqualFold(se.Value.Text, "mod") {
+			return len(se.Whens) == 2 && memoryScalarGuaranteedNonNull(se.Whens[0].Result) && memoryScalarGuaranteedNonNull(se.Whens[1].Result)
+		}
+		return false
 	default:
 		return false
 	}
@@ -261,6 +272,17 @@ func isPureMemoryScalarProjInner(se *sqlast.ScalarExpr) bool {
 			}
 		}
 		return true
+	case sqlast.ScalarFunc:
+		if se.Value.Kind != sqlast.OperandString {
+			return false
+		}
+		if strings.EqualFold(se.Value.Text, "abs") || strings.EqualFold(se.Value.Text, "sqrt") {
+			return len(se.Whens) == 1 && isPureMemoryScalarProjInner(se.Whens[0].Result)
+		}
+		if strings.EqualFold(se.Value.Text, "mod") {
+			return len(se.Whens) == 2 && isPureMemoryScalarProjInner(se.Whens[0].Result) && isPureMemoryScalarProjInner(se.Whens[1].Result)
+		}
+		return false
 	default:
 		return false
 	}
@@ -982,33 +1004,11 @@ func appendMemoryColumnPGv3(dst []byte, d *memoryColumns, first int64, slot, row
 
 const memoryWireBinaryMaxCols = 16
 
-var (
-	memoryWireBinaryMu    sync.Mutex
-	memoryWireBinaryPlans [memoryWireBinaryMaxCols + 1]atomic.Pointer[exprjit.CompiledWireBinary]
-)
-
 func getMemoryWireBinaryInt64(width int) *exprjit.CompiledWireBinary {
 	if width < 1 || width > memoryWireBinaryMaxCols {
 		return nil
 	}
-	if cw := memoryWireBinaryPlans[width].Load(); cw != nil {
-		return cw
-	}
-	memoryWireBinaryMu.Lock()
-	defer memoryWireBinaryMu.Unlock()
-	if cw := memoryWireBinaryPlans[width].Load(); cw != nil {
-		return cw
-	}
-	specs := make([]exprjit.WireColSpec, width)
-	for i := range width {
-		specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
-	}
-	cw, err := exprjit.CompileWireBinary(specs)
-	if err != nil {
-		return nil
-	}
-	memoryWireBinaryPlans[width].Store(cw)
-	return cw
+	return getCompiledWireBinary(width, 0)
 }
 
 func tryWriteMemoryDirectScanBinaryWire(
@@ -1023,6 +1023,8 @@ func tryWriteMemoryDirectScanBinaryWire(
 	if ms != nil {
 		f64Mask = ms.colF64Mask
 	}
+	var specs [memoryWireBinaryMaxCols]exprjit.WireColSpec
+	hasNarrow := false
 	for i, s := range slots {
 		if pgDirectFormatFor(formats, i) != 1 {
 			return dst[:baseLen], 0, false
@@ -1032,20 +1034,49 @@ func tryWriteMemoryDirectScanBinaryWire(
 			if colOIDs[i] != pgDirectOIDFloat8 {
 				return dst[:baseLen], 0, false
 			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
 			continue
 		}
-		if colOIDs[i] != pgDirectOIDInt8 {
+		if colOIDs[i] == pgDirectOIDInt8 {
+			if s >= 0 && (!d.isIntCol(s) || d.fields[s].text != nil) {
+				return dst[:baseLen], 0, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+			continue
+		}
+		if s < 0 || !d.isIntCol(s) || d.fields[s].text != nil {
 			return dst[:baseLen], 0, false
 		}
-		if s >= 0 && (!d.isIntCol(s) || d.fields[s].text != nil) {
+		lo, hi, okB := d.intColBounds(s, tbl.rows.first, tbl.rows.count)
+		if !okB {
+			return dst[:baseLen], 0, false
+		}
+		switch colOIDs[i] {
+		case pgDirectOIDInt4:
+			if lo < math.MinInt32 || hi > math.MaxInt32 {
+				return dst[:baseLen], 0, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+			hasNarrow = true
+		case pgDirectOIDInt2:
+			if lo < math.MinInt16 || hi > math.MaxInt16 {
+				return dst[:baseLen], 0, false
+			}
+			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+			hasNarrow = true
+		default:
 			return dst[:baseLen], 0, false
 		}
 	}
 	var cw *exprjit.CompiledWireBinary
-	if f64Mask == 0 {
+	if f64Mask == 0 && !hasNarrow {
 		cw = getMemoryWireBinaryInt64(len(slots))
 	} else {
-		cw = getCompiledWireBinary(len(slots), f64Mask)
+		var err error
+		cw, err = query.SharedExprJIT().CompileWire(specs[:len(slots)])
+		if err != nil {
+			return dst[:baseLen], 0, false
+		}
 	}
 	if cw == nil {
 		return dst[:baseLen], 0, false

@@ -504,7 +504,7 @@ func TestFileColumnarGroupMultiAggStrViewFallbacksAndZeroAllocs(t *testing.T) {
 			}
 		})
 		runtime.GOMAXPROCS(prev)
-		if allocs != 0 {
+		if !raceDetectorEnabled() && allocs != 0 {
 			t.Fatalf("expected 0 allocs/op warm, got %.2f", allocs)
 		}
 	})
@@ -931,6 +931,202 @@ func BenchmarkVCSDWave13Ops(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestFileColumnarHighCardStrInHashProbeParityAndZeroAlloc(t *testing.T) {
+	const rows = 1500
+	dir := t.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "hc_str.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "uuid_col", Type: columnbatch.TypeBytes},
+		{Name: "grp", Type: columnbatch.TypeInt64},
+		{Name: "val", Type: columnbatch.TypeInt64},
+	}
+	makeUUID := func(i int) string {
+		return fmt.Sprintf("550e8400-e29b-41d4-a716-%012x", i)
+	}
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	b.ResetSchema(specs...)
+	keysBuf := make([]byte, rows*8)
+	keys := make([][]byte, rows)
+	for i := range rows {
+		kb := keysBuf[i*8 : i*8+8]
+		binary.BigEndian.PutUint64(kb, uint64(i))
+		keys[i] = kb
+		b.Cols[0].AppendInt64(int64(i + 1))
+		if i%23 == 0 {
+			b.Cols[1].AppendNull()
+		} else {
+			b.Cols[1].AppendBytes([]byte(makeUUID(i)))
+		}
+		b.Cols[2].AppendInt64(int64(i % 7))
+		b.Cols[3].AppendInt64(int64(i * 3))
+	}
+	b.Rows = rows
+	if err := tbl.PutColumnarBatches(keys, []*columnbatch.Batch{b}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	defer func() { _ = snap.Close() }()
+	schema := &ColumnarSchema{
+		Columns: []string{"id", "uuid_col", "grp", "val"},
+	}
+
+	var inBuilder strings.Builder
+	var wantCount int64
+	var wantSum int64
+	var wantNotCount int64
+	var wantNotSum int64
+	var wantGrpCnt, wantGrpSum, wantNotGrpCnt, wantNotGrpSum [7]int64
+	inSet := make(map[string]bool, 24)
+	for i := range 24 {
+		u := makeUUID(i*37 + 1)
+		if i == 23 {
+			u = makeUUID(999999) // miss
+		}
+		inSet[u] = true
+		if i > 0 {
+			inBuilder.WriteString(", ")
+		}
+		inBuilder.WriteByte('\'')
+		inBuilder.WriteString(u)
+		inBuilder.WriteByte('\'')
+	}
+	for i := range rows {
+		if i%23 == 0 {
+			continue
+		}
+		g := i % 7
+		v := int64(i * 3)
+		if inSet[makeUUID(i)] {
+			wantCount++
+			wantSum += v
+			wantGrpCnt[g]++
+			wantGrpSum[g] += v
+		} else {
+			wantNotCount++
+			wantNotSum += v
+			wantNotGrpCnt[g]++
+			wantNotGrpSum[g] += v
+		}
+	}
+	inList := inBuilder.String()
+
+	checkFilterAgg := func(name, sql string, expCnt, expSum int64) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			stmt, err := PrepareStatement(sql)
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer stmt.Release()
+			p, err := stmt.q.compiled()
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			var ex Exec
+			defer ex.Release()
+			ex.Result.beginResultBudget(-1, -1)
+			ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+			sc := ex.file.ensureColumnar()
+			projCols := p.buildColumnarProjection(schema.Columns, sc)
+			handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{})
+			if err != nil || !handled {
+				t.Fatalf("%s: handled=%v err=%v", name, handled, err)
+			}
+			gotCnt, ok1 := ex.Result.Columns[0].Cells[0].Int64()
+			gotSum, ok2 := ex.Result.Columns[1].Cells[0].Int64()
+			if !ok1 || !ok2 || gotCnt != expCnt || gotSum != expSum {
+				t.Fatalf("%s mismatch: got=(%d,%d) want=(%d,%d)", name, gotCnt, gotSum, expCnt, expSum)
+			}
+			if !raceDetectorEnabled() {
+				prev := runtime.GOMAXPROCS(1)
+				allocs := testing.AllocsPerRun(50, func() {
+					ex.Result.fileData.reset()
+					if h, e := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{}); !h || e != nil {
+						t.Fatalf("%s warm: handled=%v err=%v", name, h, e)
+					}
+				})
+				runtime.GOMAXPROCS(prev)
+				if allocs != 0 {
+					t.Fatalf("%s warm allocs = %.2f, want 0", name, allocs)
+				}
+			}
+		})
+	}
+
+	checkGroupAgg := func(name, sql string, expCnt, expSum [7]int64) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			stmt, err := PrepareStatement(sql)
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer stmt.Release()
+			p, err := stmt.q.compiled()
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			var ex Exec
+			defer ex.Release()
+			ex.Result.beginResultBudget(-1, -1)
+			ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
+			sc := ex.file.ensureColumnar()
+			projCols := p.buildColumnarProjection(schema.Columns, sc)
+			handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{})
+			if err != nil || !handled {
+				t.Fatalf("%s: handled=%v err=%v", name, handled, err)
+			}
+			var gotCnt, gotSum [7]int64
+			for r := range ex.Result.RowCount {
+				g, okG := ex.Result.Columns[0].Cells[r].Int64()
+				c, okC := ex.Result.Columns[1].Cells[r].Int64()
+				s, okS := ex.Result.Columns[2].Cells[r].Int64()
+				if !okG || !okC || !okS || g < 0 || g >= 7 {
+					t.Fatalf("%s row %d bad values: g=%d(%v) c=%d(%v) s=%d(%v)", name, r, g, okG, c, okC, s, okS)
+				}
+				gotCnt[g], gotSum[g] = c, s
+			}
+			if gotCnt != expCnt || gotSum != expSum {
+				t.Fatalf("%s mismatch:\n gotCnt=%v wantCnt=%v\n gotSum=%v wantSum=%v", name, gotCnt, expCnt, gotSum, expSum)
+			}
+			if !raceDetectorEnabled() {
+				prev := runtime.GOMAXPROCS(1)
+				allocs := testing.AllocsPerRun(50, func() {
+					ex.Result.fileData.reset()
+					if h, e := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{}); !h || e != nil {
+						t.Fatalf("%s warm: handled=%v err=%v", name, h, e)
+					}
+				})
+				runtime.GOMAXPROCS(prev)
+				if allocs != 0 {
+					t.Fatalf("%s warm allocs = %.2f, want 0", name, allocs)
+				}
+			}
+		})
+	}
+
+	checkFilterAgg("high_card_uuid_in", fmt.Sprintf(`SELECT COUNT(*), SUM(val) FROM t WHERE uuid_col IN (%s)`, inList), wantCount, wantSum)
+	checkFilterAgg("high_card_uuid_not_in", fmt.Sprintf(`SELECT COUNT(*), SUM(val) FROM t WHERE uuid_col NOT IN (%s)`, inList), wantNotCount, wantNotSum)
+	checkFilterAgg("high_card_uuid_in_with_null", fmt.Sprintf(`SELECT COUNT(*), SUM(val) FROM t WHERE uuid_col IN (%s, NULL)`, inList), wantCount, wantSum)
+	checkGroupAgg("high_card_uuid_in_groupby", fmt.Sprintf(`SELECT grp, COUNT(*), SUM(val) FROM t WHERE uuid_col IN (%s) GROUP BY grp`, inList), wantGrpCnt, wantGrpSum)
+	checkGroupAgg("high_card_uuid_not_in_groupby", fmt.Sprintf(`SELECT grp, COUNT(*), SUM(val) FROM t WHERE uuid_col NOT IN (%s) GROUP BY grp`, inList), wantNotGrpCnt, wantNotGrpSum)
+	checkGroupAgg("high_card_uuid_in_with_null_groupby", fmt.Sprintf(`SELECT grp, COUNT(*), SUM(val) FROM t WHERE uuid_col IN (%s, NULL) GROUP BY grp`, inList), wantGrpCnt, wantGrpSum)
 }
 
 func makeTestUUID(hi, lo uint64) string {

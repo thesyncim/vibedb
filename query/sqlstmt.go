@@ -715,3 +715,15 @@ func (s *Statement) ensureNested() *nestedStatements {
 	}
 	return s.nested
 }
+
+// DetachArgs clears argument references retained from the last execution so a
+// pooled Statement never pins caller-owned values in memory.
+func (s *Statement) DetachArgs() {
+	if s == nil {
+		return
+	}
+	if len(s.args) > 0 {
+		clear(s.args)
+		s.args = s.args[:0]
+	}
+}

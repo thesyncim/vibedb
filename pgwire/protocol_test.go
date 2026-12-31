@@ -1961,12 +1961,14 @@ func TestWarmDataRowPreflightIsAllocationFree(t *testing.T) {
 	if err := verifyDataRows(cursor, cols, nil); err != nil {
 		t.Fatalf("warm DataRow preflight: %v", err)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
-		if err := verifyDataRows(cursor, cols, nil); err != nil {
-			panic(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if err := verifyDataRows(cursor, cols, nil); err != nil {
+				panic(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm DataRow preflight allocated %.2f times, want zero", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("warm DataRow preflight allocated %.2f times, want zero", allocs)
 	}
 }
 

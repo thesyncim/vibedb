@@ -411,6 +411,7 @@ func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memor
 		}
 	}
 	var res exprjit.EvalResult
+	applyMemoryColRanges(&exec.wireProg, d, tbl.rows.first, tbl.rows.count, b.colMap[:b.numCols], &exec.wireColRanges)
 	if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
 		return dst[:baseLen], 0, false, nil
 	}
@@ -677,6 +678,7 @@ func writeMemoryDirectHashGroupMultiAgg(
 			}
 		}
 		res = exprjit.EvalResult{}
+		applyMemoryColRanges(&exec.wireProg, d, tbl.rows.first, tbl.rows.count, b.colMap[:b.numCols], &exec.wireColRanges)
 		if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
 			gs.clearFull(capN, nAggs, true, is2Col)
 			return dst[:baseLen], 0, false, nil

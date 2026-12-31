@@ -30,7 +30,16 @@ func (s *session) drainInlineFrames(data, out []byte) ([]byte, int) {
 		start, answered := pos, len(out)
 		if tag == msgParse {
 			parse := s.parseAgain(data[pos:])
-			if pos += parse; parse == 0 || pos+5 > len(data) || data[pos] != msgBind {
+			if parse == 0 {
+				nextOut, consumed, ok := s.tryInlineSharedParseBindExec(data[pos:], out)
+				if !ok {
+					return out, start
+				}
+				out = nextOut
+				pos += consumed
+				continue
+			}
+			if pos += parse; pos+5 > len(data) || data[pos] != msgBind {
 				return out, start
 			}
 			tag = msgBind

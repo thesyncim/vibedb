@@ -473,12 +473,14 @@ func TestNativeScalarBinaryEncodingZeroAllocs(t *testing.T) {
 			if err := w.writeDataRow(cells, cols, tc.formats); err != nil {
 				t.Fatalf("warm row: %v", err)
 			}
-			if allocs := testing.AllocsPerRun(100, func() {
-				if err := w.writeDataRow(cells, cols, tc.formats); err != nil {
-					panic(err)
+			if !raceDetectorEnabled() {
+				if allocs := testing.AllocsPerRun(100, func() {
+					if err := w.writeDataRow(cells, cols, tc.formats); err != nil {
+						panic(err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("writeDataRow(%s) allocated %.2f times, want 0", tc.name, allocs)
 				}
-			}); allocs != 0 {
-				t.Fatalf("writeDataRow(%s) allocated %.2f times, want 0", tc.name, allocs)
 			}
 		})
 	}

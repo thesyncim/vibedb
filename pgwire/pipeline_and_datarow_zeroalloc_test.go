@@ -858,12 +858,14 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 	if err := verifyDataRows(rc.Snapshot(), cols, formats); err != nil {
 		t.Fatalf("verifyDataRows: %v", err)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
-		if err := verifyDataRows(rc.Snapshot(), cols, formats); err != nil {
-			panic(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if err := verifyDataRows(rc.Snapshot(), cols, formats); err != nil {
+				panic(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("verifyDataRows (binary typed cols) allocated %.2f times, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("verifyDataRows (binary typed cols) allocated %.2f times, want 0", allocs)
 	}
 
 	// Verify appendDataRow and writeDataRow allocate 0 across all 19 binary typed columns
@@ -877,26 +879,30 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 	if fields := decodeSingleDataRowFrame(t, dst); len(fields) != len(cols) {
 		t.Fatalf("encoded %d fields, want %d", len(fields), len(cols))
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
-		var err error
-		dst, err = appendDataRow(dst[:0], cells, cols, formats)
-		if err != nil {
-			panic(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(100, func() {
+			var err error
+			dst, err = appendDataRow(dst[:0], cells, cols, formats)
+			if err != nil {
+				panic(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("appendDataRow (binary typed cols) allocated %.2f times, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("appendDataRow (binary typed cols) allocated %.2f times, want 0", allocs)
 	}
 
 	w := newWriter(io.Discard, 1<<20)
 	if err := w.writeDataRow(cells, cols, formats); err != nil {
 		t.Fatalf("warm writeDataRow: %v", err)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
-		if err := w.writeDataRow(cells, cols, formats); err != nil {
-			panic(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if err := w.writeDataRow(cells, cols, formats); err != nil {
+				panic(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("writeDataRow (binary typed cols) allocated %.2f times, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("writeDataRow (binary typed cols) allocated %.2f times, want 0", allocs)
 	}
 
 	// Close first cursor before opening a second cursor on the same SQL session.
@@ -922,17 +928,19 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 	if cntCells[0].Payload() != nil {
 		t.Fatalf("expected computed COUNT(*) cell to have nil Payload(), got %q", cntCells[0].Payload())
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
-		if err := verifyDataRows(cntRC.Snapshot(), cntCols, formats); err != nil {
-			panic(err)
+	if !raceDetectorEnabled() {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if err := verifyDataRows(cntRC.Snapshot(), cntCols, formats); err != nil {
+				panic(err)
+			}
+			var err error
+			dst, err = appendDataRow(dst[:0], cntCells, cntCols, formats)
+			if err != nil {
+				panic(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("computed numeric verifyDataRows+appendDataRow allocated %.2f times, want 0", allocs)
 		}
-		var err error
-		dst, err = appendDataRow(dst[:0], cntCells, cntCols, formats)
-		if err != nil {
-			panic(err)
-		}
-	}); allocs != 0 {
-		t.Fatalf("computed numeric verifyDataRows+appendDataRow allocated %.2f times, want 0", allocs)
 	}
 }
 

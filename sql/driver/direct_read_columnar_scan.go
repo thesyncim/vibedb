@@ -18,7 +18,6 @@ import (
 
 var (
 	errColumnarWireFailed = errors.New("vibedb: native wire binary encoding failed mid-stream")
-	durableWhereJITCache  = exprjit.NewCodeCache(0)
 	durableWhereInputPool = memlife.NewPool(
 		func() *exprjit.EvalInput { return &exprjit.EvalInput{} },
 		func(in *exprjit.EvalInput) bool {
@@ -38,10 +37,11 @@ type durableParamBind struct {
 type directColumnarScan struct {
 	epoch              *catalogLayoutEpoch
 	table              *durable.Table
+	tableID            uint64
 	cache              directColumnarCache
 	limit              *sqlast.Operand
 	offset             *sqlast.Operand
-	whereProg          *exprjit.CompiledProgram
+	whereProg          durableExprProg
 	whereCols          []int // exprCol -> index in cache.cols
 	whereColKinds      []durableColKind
 	whereFloatCols     []int // float cols in cache.cols needing NaN/Inf check
@@ -393,6 +393,7 @@ func (s *stmt) directColumnarScan() *directColumnarScan {
 
 func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	sc.table = nil
+	sc.tableID = t.ensureSlabTableID()
 	if t.meta == nil || !t.meta.Columnar || t.meta.isMaterializedView() || t.meta.Partitioning != nil ||
 		t.columnarSchema == nil || len(t.columnarSchema.Columns) == 0 || s.query == nil {
 		return
@@ -418,7 +419,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok {
 			return
 		}
-		sc.cache.initPlan(cSchema, scanCols, projPos, pkIdx, pkPos, false)
+		sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, projPos, pkIdx, pkPos, false)
 		sc.cache.setColKinds(colKinds)
 		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
 		return
@@ -431,7 +432,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok {
 			return
 		}
-		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, nil, 0, 0, false)
 		sc.cache.setColKinds(colKinds)
 		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
 		return
@@ -444,7 +445,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok {
 			return
 		}
-		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, nil, 0, 0, false)
 		sc.cache.setColKinds(colKinds)
 		sc.limit, sc.table = sel.Limit, t.collection
 		return
@@ -588,17 +589,17 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if !ok || !wb.extValid() {
 			return
 		}
-		cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+		var wp durableExprProg
+		if !wp.init(exprjit.Program{
 			Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 			FilterNode: int(root), ValueNode: -1, GroupCol: -1,
 			Sink: exprjit.SinkFilterIndices, FloatMode: exprjit.FloatStrict,
-		})
-		if err != nil {
+		}) {
 			return
 		}
 		scanCols = wb.scanCols
 		whereExprPhys, whereFloatPhys, whereStrPhys = wb.exprPhys, wb.floatPhys, wb.strPhys
-		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		sc.whereProg, sc.whereParams, sc.usesFloatWhere = wp, wb.params, wb.usesFloat
 		sc.whereColKinds = wb.exprKinds
 		sc.whereDecs = wb.decs
 		sc.whereTemporalBinds = wb.temporalBinds
@@ -618,12 +619,12 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if hasComputed {
 		var ok bool
 		if scanCols, ok = sc.planProjections(s, cSchema, sel, scanCols); !ok {
-			sc.whereProg = nil
+			sc.whereProg.clear()
 			return
 		}
 	}
 	slices.Sort(scanCols)
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		if len(sc.whereArrays) > 0 {
 			sc.whereCols = remapWhereArrayCols(whereExprPhys, scanCols)
 		} else {
@@ -650,7 +651,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 			projPos[i] = slices.Index(scanCols, phys)
 		}
 	}
-	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
+	sc.cache.initPlan(s.conn.db, sc.tableID, cSchema, scanCols, projPos, 0, 0, false)
 	sc.cache.setColKinds(colKinds)
 	if len(sc.projs) > 0 {
 		sc.projOverride = make([]*directColumnarCol, len(projPhys))
@@ -687,7 +688,8 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	}
 	in.OutIndices = sc.selBuf[:cc.rows]
 	var res exprjit.EvalResult
-	if err := sc.whereProg.Eval(in, &res); err != nil {
+	sc.whereProg.applyColRanges(cc, sc.whereCols)
+	if err := sc.whereProg.eval(in, &res); err != nil {
 		return nil, false
 	}
 	return sc.selBuf[:res.Count], true
@@ -776,10 +778,24 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 		return dst, 0, false, nil
 	}
 	s := p.statement
-	sc := s.directColumnarScan()
-	if sc == nil {
-		return dst, 0, false, nil
+	baseLen := len(dst)
+	for attempt := range 2 {
+		sc := s.directColumnarScan()
+		if sc == nil {
+			return dst[:baseLen], 0, false, nil
+		}
+		out, n, handled, werr := p.execDurableColumnarScan(ctx, s, sc, dst[:baseLen], colOIDs, formats, args, anyFallible, flush)
+		if handled || werr != nil || attempt == 1 || !sc.arrayNeedsReplan {
+			return out, n, handled, werr
+		}
 	}
+	return dst[:baseLen], 0, false, nil
+}
+
+func (p *Prepared) execDurableColumnarScan(
+	ctx context.Context, s *stmt, sc *directColumnarScan, dst []byte, colOIDs []int32, formats []int16, args []any,
+	anyFallible bool, flush func([]byte) error,
+) ([]byte, int64, bool, error) {
 	if sc.distinctOn != nil {
 		if len(sc.distinctOn.nowBinds) > 0 {
 			sc.curNowMicros = resolveDurableNowMicros(ctx, p.session.conn)
@@ -867,6 +883,7 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	if len(colOIDs) != len(sc.cache.projPos) {
 		return dst, 0, false, nil
 	}
+	var ok bool
 	lim := int64(-1)
 	if sc.limit != nil {
 		if lim, ok = resolveDurableIntArg(s, sc.limit, args); !ok || lim < 0 {
@@ -885,7 +902,7 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	}
 	var sel []uint32
 	totalRows := cc.rows
-	if sc.whereProg != nil {
+	if sc.whereProg.active() {
 		if len(sc.whereNowBinds) > 0 {
 			sc.curNowMicros = resolveDurableNowMicros(ctx, p.session.conn)
 		}

@@ -51,7 +51,7 @@ const (
 
 // shapeSet remembers the last shapes put into it by their hash.
 type shapeSet struct {
-	hashes [32]uint64
+	hashes [128]uint64
 	next   uint8
 }
 
@@ -359,11 +359,19 @@ func (s *session) planShape(text string, stmt *prepared) {
 		return
 	}
 	h := maphash.Bytes(shapeSeed, p.text)
+	seen := false
+	if s.server != nil {
+		seen = s.server.shapeFreq.seenOrMark(h)
+	} else if p.seen.has(h) {
+		seen = true
+	} else {
+		p.seen.add(h)
+	}
 	switch {
 	case p.refused.has(h):
-	case !p.seen.has(h):
-		p.seen.add(h)
+	case !seen:
 	default:
+		pubEpoch := s.publishedCatalogEpoch()
 		if s.cachedSimpleBytes(p.text, true) != nil {
 			return
 		}
@@ -376,8 +384,21 @@ func (s *session) planShape(text string, stmt *prepared) {
 				}
 				continue
 			}
-			if slices.EqualFunc(shape.cols, stmt.cols, sameColumn) && s.storeSimple(string(p.text), shape) {
-				return
+			if slices.EqualFunc(shape.cols, stmt.cols, sameColumn) {
+				shapeKey := string(p.text)
+				if pubEpoch != 0 && s.publishedCatalogEpoch() == pubEpoch && len(p.values) <= sqldriver.DirectWireMaxParams {
+					kinds := make([]byte, len(p.values))
+					for i, v := range p.values {
+						kinds[i] = v.kind
+					}
+					meta := newSharedWireMeta(shape, pubEpoch, true, kinds)
+					shape.sharedMeta = meta
+					shape.sharedPoint = meta.sharedPoint
+					s.server.wireMeta.put(s.database, pubEpoch, s.typedResults, true, shapeKey, nil, meta)
+				}
+				if s.storeSimple(shapeKey, shape) {
+					return
+				}
 			}
 			shape.release()
 		}
@@ -636,29 +657,172 @@ func (s *session) bindShapeFast(p *portal, stmt *prepared, text string) bool {
 }
 
 // appendShaped answers the simple Query text into dst when it reads rows by
-// their key with a plan that the session has.
+// their key with a plan in L1 simpleCache or L2 Server.wireMeta (including
+// multi-parameter composite PKs and UUID/text literals).
 func (s *session) appendShaped(text string, dst []byte) ([]byte, bool) {
-	if s.simpleCacheLen() == 0 || s.rate != nil || s.failed || len(s.directPending) != 0 ||
+	if s.rate != nil || s.failed || len(s.directPending) != 0 ||
 		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange || s.notifyPending.Load() ||
-		s.sql == nil || s.sql.State() != sqldriver.SessionIdle || len(text) < 6 || text[0]|0x20 != 's' ||
-		!s.shape.scan(text) || len(s.shape.values) > 2 {
+		s.sql == nil || s.sql.State() != sqldriver.SessionIdle || len(text) < 6 || text[0]|0x20 != 's' {
 		return dst, false
 	}
-	stmt := s.cachedSimpleBytes(s.shape.text, true)
-	if stmt == nil {
+	hasL1 := s.simpleCacheLen() != 0
+	pubEpoch := s.publishedCatalogEpoch()
+	var (
+		exec  BackendSharedPointExecutor
+		hasL2 bool
+	)
+	if pubEpoch != 0 {
+		exec, hasL2 = s.sql.(BackendSharedPointExecutor)
+	}
+	if !hasL1 && !hasL2 {
 		return dst, false
 	}
-	var params [2]int64
-	for i, v := range s.shape.values {
-		if v.kind == shapeString {
+	scanned := s.shape.scan(text)
+	// Fast L1 path for exact int64 shapes already in this session.
+	if hasL1 && scanned && len(s.shape.values) <= 2 {
+		if stmt := s.cachedSimpleBytes(s.shape.text, true); stmt != nil {
+			allInt := true
+			var params [2]int64
+			for i, v := range s.shape.values {
+				if v.kind == shapeString {
+					allInt = false
+					break
+				}
+				params[i] = v.number
+			}
+			if allInt {
+				if out, ok := s.appendDirectRows(dst, stmt, params, len(s.shape.values), nil, true); ok {
+					s.destroyUnnamed()
+					return out, true
+				}
+			}
+		}
+	}
+	// L2 server-wide wireMetaCache path (handles thousands of distinct shapes
+	// and exact queries, including composite (int, uuid, uuid) PKs).
+	if !hasL2 {
+		return dst, false
+	}
+	if scanned && len(s.shape.values) <= sqldriver.DirectWireMaxParams {
+		meta := s.server.wireMeta.get(s.database, pubEpoch, s.typedResults, true, byteview.String(s.shape.text), nil)
+		if meta != nil && meta.sharedPoint != nil && len(meta.cols) > 0 {
+			if out, ok := s.execSharedShapeMeta(dst, exec, meta, text); ok {
+				s.destroyUnnamed()
+				return out, true
+			}
+		}
+	}
+	// Exact SQL with zero parameters (e.g. SELECT ... WHERE id = 42 before promotion).
+	if meta := s.server.wireMeta.get(s.database, pubEpoch, s.typedResults, false, text, nil); meta != nil &&
+		meta.sharedPoint != nil && meta.wireParams == 0 && len(meta.cols) > 0 {
+		desc, derr := meta.rowDescription(nil)
+		if derr != nil {
 			return dst, false
 		}
-		params[i] = v.number
+		s.beginCancelable()
+		defer s.endCancelable()
+		if s.takeCancel() {
+			return dst, false
+		}
+		out := append(dst, desc...)
+		out, rows, handled, err := exec.ExecSharedPointPGv3Int64(
+			s.operationContext(), meta.sharedPoint, out, meta.directColOIDs, nil, [2]int64{}, 0,
+		)
+		_ = s.takeCancel()
+		if !handled || err != nil {
+			return dst, false
+		}
+		s.destroyUnnamed()
+		out = appendFusedCommandCompleteSelect(out, rows)
+		return appendReadyForQuery(out, s.transactionStatus()), true
 	}
-	out, ok := s.appendDirectRows(dst, stmt, params, len(s.shape.values), nil, true)
-	if !ok {
+	return dst, false
+}
+
+func (s *session) execSharedShapeMeta(dst []byte, exec BackendSharedPointExecutor, meta *sharedWireMeta, text string) ([]byte, bool) {
+	vals := s.shape.values
+	nWire := len(vals)
+	if nWire != meta.wireParams || nWire > sqldriver.DirectWireMaxParams || len(meta.shapeArgKinds) != nWire {
 		return dst, false
 	}
-	s.destroyUnnamed()
-	return out, true
+	allInt := nWire <= 2 && meta.directSeqParamCount != 0
+	for i := range nWire {
+		if vals[i].kind != meta.shapeArgKinds[i] {
+			return dst, false
+		}
+		if vals[i].kind == shapeString {
+			allInt = false
+		}
+	}
+	desc, derr := meta.rowDescription(nil)
+	if derr != nil {
+		return dst, false
+	}
+	s.beginCancelable()
+	defer s.endCancelable()
+	if s.takeCancel() {
+		return dst, false
+	}
+	out := append(dst, desc...)
+	var (
+		rows    int64
+		handled bool
+		err     error
+	)
+	if allInt && (meta.directSeqParamCount == -1 || int(meta.directSeqParamCount) == nWire) {
+		var ip [2]int64
+		for i := range nWire {
+			ip[i] = vals[i].number
+		}
+		out, rows, handled, err = exec.ExecSharedPointPGv3Int64(
+			s.operationContext(), meta.sharedPoint, out, meta.directColOIDs, nil, ip, nWire,
+		)
+	} else {
+		raws := s.shape.bind(text)
+		wireParams := &s.fusedFlusher.wireParams
+		nArgs := nWire
+		if meta.paramOrder != nil {
+			nArgs = len(meta.paramOrder)
+			if nArgs > sqldriver.DirectWireMaxParams {
+				_ = s.takeCancel()
+				return dst, false
+			}
+		}
+		for a := range nArgs {
+			wi := a
+			if meta.paramOrder != nil {
+				wi = meta.paramOrder[a] - 1
+				if wi < 0 || wi >= nWire {
+					clear(wireParams[:a])
+					_ = s.takeCancel()
+					return dst, false
+				}
+			}
+			v := vals[wi]
+			if v.kind == shapeString {
+				if !utf8.Valid(raws[wi]) {
+					clear(wireParams[:a])
+					_ = s.takeCancel()
+					return dst, false
+				}
+				wireParams[a] = sqldriver.DirectWireParam{OID: oidText, Format: formatText, Raw: raws[wi]}
+			} else {
+				var oid int32 = oidInt8
+				if v.kind == shapeInt4 {
+					oid = oidInt4
+				}
+				wireParams[a] = sqldriver.DirectWireParam{OID: oid, Format: formatText, Raw: raws[wi]}
+			}
+		}
+		out, rows, handled, err = exec.ExecSharedPointPGv3Params(
+			s.operationContext(), meta.sharedPoint, out, meta.directColOIDs, nil, wireParams, nArgs,
+		)
+		clear(wireParams[:nArgs])
+	}
+	_ = s.takeCancel()
+	if !handled || err != nil {
+		return dst, false
+	}
+	out = appendFusedCommandCompleteSelect(out, rows)
+	return appendReadyForQuery(out, s.transactionStatus()), true
 }

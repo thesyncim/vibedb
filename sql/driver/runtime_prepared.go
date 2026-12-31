@@ -582,9 +582,21 @@ func (p *Prepared) Close() error {
 		return errors.Join(err, closeErr)
 	}
 	err := p.CloseCursor()
-	if p.statement != nil {
-		if closeErr := p.statement.Close(); err == nil {
-			err = closeErr
+	if s := p.statement; s != nil {
+		pooled := false
+		if !s.closed && p.layout != nil && p.session != nil && p.session.conn != nil &&
+			p.session.conn.db != nil && !p.session.conn.db.closedAtomic.Load() &&
+			p.session.conn.memory == nil && p.session.conn.tempEpoch() == 0 &&
+			p.LayoutCurrent() {
+			db := p.session.conn.db
+			if curEpoch := db.layoutEpoch.Load(); curEpoch != nil && curEpoch.identity == p.layout {
+				pooled = db.ensurePlanCache().checkin(curEpoch, s)
+			}
+		}
+		if !pooled {
+			if closeErr := s.Close(); err == nil {
+				err = closeErr
+			}
 		}
 	}
 	if p.session != nil {

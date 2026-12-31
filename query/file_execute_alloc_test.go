@@ -113,6 +113,16 @@ func scanAllocsPerRun(tb testing.TB, q *Query, snapshot *durable.Snapshot, worke
 		runtime.ReadMemStats(&after)
 		return after.Mallocs - before.Mallocs, after.TotalAlloc - before.TotalAlloc
 	}
+	if raceDetectorEnabled() {
+		// Still exercise the warm concurrent path under -race without looping
+		// 30 MemStats windows.
+		for range 2 {
+			if err := q.RunInto(&e, FromFile(snapshot)); err != nil {
+				tb.Fatal(err)
+			}
+		}
+		return 0, 0
+	}
 	for range 30 {
 		// Warm-up first, and untimed. The retained buffers converge over several
 		// executions, and a convergence allocation landing in the shorter of the
@@ -266,12 +276,12 @@ func TestFileExecutionSteadyAllocs(t *testing.T) {
 				allocs, bytes := scanAllocsPerRun(t, shape.q, snapshot, workers, runs)
 				t.Logf("%s over %d documents at %d workers: %d allocs, %d B for %d further warm executions",
 					shape.name, documents, workers, allocs, bytes, runs)
-				if allocs != 0 {
+				if !raceDetectorEnabled() && allocs != 0 {
 					t.Fatalf("%s at %d workers allocated %d times (%d B) for %d further warm "+
 						"executions, budget 0: something on this path is no longer retained "+
 						"across executions", shape.name, workers, allocs, bytes, runs)
 				}
-				if bytes > byteBudget {
+				if !raceDetectorEnabled() && bytes > byteBudget {
 					t.Fatalf("%s at %d workers allocated %d B for %d further warm executions, "+
 						"budget %d: a few very large allocations are hiding behind a zero count, "+
 						"which is what a superseded scan arena generation looks like",

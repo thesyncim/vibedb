@@ -1670,7 +1670,7 @@ func (sc *directColumnarScan) evalWhereExt(args []any) ([]uint32, bool) {
 			if pos < 0 {
 				continue
 			}
-			col := &cc.cols[pos]
+			col := cc.cols[pos]
 			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
 				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
 					return nil, false
@@ -1705,7 +1705,8 @@ func (sc *directColumnarScan) evalWhereExt(args []any) ([]uint32, bool) {
 	}
 	in.OutIndices = sc.selBuf[:cc.rows]
 	var res exprjit.EvalResult
-	if err := sc.whereProg.Eval(in, &res); err != nil {
+	sc.whereProg.applyColRanges(cc, sc.whereCols)
+	if err := sc.whereProg.eval(in, &res); err != nil {
 		return nil, false
 	}
 	return sc.selBuf[:res.Count], true
@@ -1716,7 +1717,7 @@ func bindDurableColsSkippingArrays(cc *directColumnarCache, exprCols []int, colK
 		if pos < 0 {
 			continue
 		}
-		col := &cc.cols[pos]
+		col := cc.cols[pos]
 		ck := dColDefault
 		if i < len(colKinds) {
 			ck = colKinds[i]
@@ -1728,7 +1729,7 @@ func bindDurableColsSkippingArrays(cc *directColumnarCache, exprCols []int, colK
 			}
 			continue
 		case dColTemporal:
-			if !col.ensureTemporal(cc.arena, cc.rows) {
+			if !col.ensureTemporal(cc.colKind(pos), cc.rows) {
 				return false
 			}
 			if maxTruncUnit > 0 && col.tsKind != typedDate && col.hasMinMaxTS && col.loTS < math.MinInt64+maxTruncUnit {
@@ -1736,12 +1737,12 @@ func bindDurableColsSkippingArrays(cc *directColumnarCache, exprCols []int, colK
 			}
 			in.Cols[i] = col.tsMicros[:cc.rows]
 		case dColUUIDHi:
-			if !col.ensureUUID(cc.arena, cc.rows) {
+			if !col.ensureUUID(cc.rows) {
 				return false
 			}
 			in.Cols[i] = col.uuidHi[:cc.rows]
 		case dColUUIDLo:
-			if !col.ensureUUID(cc.arena, cc.rows) {
+			if !col.ensureUUID(cc.rows) {
 				return false
 			}
 			in.Cols[i] = col.uuidLo[:cc.rows]
@@ -1755,7 +1756,7 @@ func bindDurableColsSkippingArrays(cc *directColumnarCache, exprCols []int, colK
 				}
 				in.Cols[i] = col.boolInts[:cc.rows]
 			case columnbatch.TypeBytes:
-				codes, _, dok := col.ensureGroupDict(cc.arena, cc.rows)
+				codes, _, dok := col.ensureGroupDict(cc.rows)
 				if !dok {
 					return false
 				}
@@ -2068,14 +2069,7 @@ func (ps *durableStrProbeSet) rebuildFromStrings(strs []string) {
 	}
 	ps.cacheArena = arena
 	ps.cacheOffs = offs
-	if cap(ps.tmpSlices) < len(strs) {
-		ps.tmpSlices = make([][]byte, len(strs))
-	}
-	slicesBuf := ps.tmpSlices[:len(strs)]
-	for i := range strs {
-		slicesBuf[i] = arena[offs[i]:offs[i+1]]
-	}
-	ps.tbl = exprjit.BuildStrProbeTable(slicesBuf)
+	exprjit.BuildStrProbeTableStringsInto(&ps.tbl, strs)
 }
 
 func bindDurableStrProbes(sets []durableStrProbeSet, args []any, in *exprjit.EvalInput) bool {

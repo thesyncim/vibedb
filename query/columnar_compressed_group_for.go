@@ -288,7 +288,7 @@ func (b *compressedGroupBuilder) emitColRef(idx int) (int32, bool) {
 	}
 	if b.s.rawColNodeIdx[idx] < 0 {
 		b.s.in.CompressedBase[idx] = b.s.forBase[idx]
-		return b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.s.forBW[idx]), 0))
+		return b.push(forOrBitPacked(uint8(idx), uint64(b.s.forBW[idx]), b.s.forBase[idx]))
 	}
 	ni := b.s.rawColNodeIdx[idx]
 	if b.s.forBase[idx] != 0 {
@@ -334,7 +334,7 @@ func (b *compressedGroupBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, 
 					rn := b.s.rawColNodeIdx[idx]
 					if rn < 0 {
 						var okR bool
-						rn, okR = b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.s.forBW[idx]), 0))
+						rn, okR = b.push(exprjit.ColRefBitPacked(uint8(idx), uint64(b.s.forBW[idx])))
 						if !okR {
 							return -1, false
 						}
@@ -944,7 +944,7 @@ func (p *plan) tryEvalCompressedGroupMultiAggJIT(
 			alpRangeSafeInt53Sum(s.forBase[tIdx], s.forBW[tIdx], s.alpFac[tIdx], blockRows) &&
 			forRawSumSafe(s.forBW[tIdx], blockRows) {
 			var okV bool
-			vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(s.forBW[tIdx]), 0))
+			vn, okV = b.push(exprjit.ColRefBitPacked(uint8(tIdx), uint64(s.forBW[tIdx])))
 			if !okV {
 				return false
 			}
@@ -957,7 +957,7 @@ func (p *plan) tryEvalCompressedGroupMultiAggJIT(
 				vn = s.rawColNodeIdx[tIdx]
 			} else {
 				var okV bool
-				vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(s.forBW[tIdx]), 0))
+				vn, okV = b.push(exprjit.ColRefBitPacked(uint8(tIdx), uint64(s.forBW[tIdx])))
 				if !okV {
 					return false
 				}

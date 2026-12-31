@@ -14,16 +14,8 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 )
 
-var (
-	vcsdInstantOnce sync.Once
-	vcsdInstantJIT  *TieredExprExecutor
-)
-
 func getVCSDInstantJIT() *TieredExprExecutor {
-	vcsdInstantOnce.Do(func() {
-		vcsdInstantJIT = NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
-	})
-	return vcsdInstantJIT
+	return SharedExprJIT()
 }
 
 var (
@@ -312,11 +304,12 @@ type vcsdExprBuilder struct {
 	nF64P         int
 	nStrTgt       int
 	nProbe        int
-	nBitset       int
 	nStrProbe     int
+	nBitset       int
 	nCols         int
 	nColsUsed     int
 	usesStrView   bool
+	usesStrProbe  bool
 }
 
 func (b *vcsdExprBuilder) setStrViewSlots(slots []int8) {
@@ -484,7 +477,10 @@ func decimalLitToScaledI64(lit scalar, scale int8, op Op) (int64, exprjit.Op, bo
 
 func (b *vcsdExprBuilder) push(n exprjit.Node) (int32, bool) {
 	limit := exprjit.MaxOps
-	if b.usesStrView {
+	if b.usesStrProbe {
+		// Composable OpStrViewHashProbe reserves spill slots MaxOps-9..MaxOps-1.
+		limit = exprjit.MaxOps - 9
+	} else if b.usesStrView {
 		// Composable OpStrView16Cmp reserves spill slots MaxOps-3..MaxOps-1.
 		limit = exprjit.MaxOps - 3
 	}
@@ -566,7 +562,7 @@ func (b *vcsdExprBuilder) emitColRef(idx int, t columnbatch.ColType) (int32, boo
 	}
 	if b.rawColNodeIdx[idx] < 0 {
 		b.in.CompressedBase[idx] = b.comp.forBase[idx]
-		return b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
+		return b.push(forOrBitPacked(uint8(idx), uint64(b.comp.forBW[idx]), b.comp.forBase[idx]))
 	}
 	// A folded literal comparison already emitted a zero-base raw ColRefFOR node
 	// for this column; keep CompressedBase[idx] == 0 so it is not double-added.
@@ -653,7 +649,7 @@ func (b *vcsdExprBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, bool) {
 					rn := b.rawColNodeIdx[idx]
 					if rn < 0 {
 						var okR bool
-						rn, okR = b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.comp.forBW[idx]), 0))
+						rn, okR = b.push(exprjit.ColRefBitPacked(uint8(idx), uint64(b.comp.forBW[idx])))
 						if !okR {
 							return -1, false
 						}
@@ -1306,6 +1302,7 @@ func (b *vcsdExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	if strStart < 0 {
 		return -1, false
 	}
+	strLits := w.lits[strStart:]
 	c := b.cachedCols[idx]
 	codes, views, ok := c.ensureGroupDict()
 	if !ok {
@@ -1321,7 +1318,6 @@ func (b *vcsdExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	}
 	bs := b.bitsets[slot][:words]
 	clear(bs)
-	strLits := w.lits[strStart:]
 	var inlineBuf [exprjit.StringView16MaxInline]byte
 	for code, sv := range views {
 		raw := vcsdStrViewBytes(sv, c.strArena, &inlineBuf)
@@ -1758,7 +1754,7 @@ func (c *vcsdStrProbeCache) rebuild(lits []scalar, nonNullCount int) {
 	for i := range nonNullCount {
 		buf[i] = arena[offs[i]:offs[i+1]]
 	}
-	c.tbl = exprjit.BuildStrProbeTable(buf)
+	exprjit.BuildStrProbeTableInto(&c.tbl, buf)
 }
 
 type vcsdJITScratch struct {

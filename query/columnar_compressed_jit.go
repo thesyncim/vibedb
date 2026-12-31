@@ -59,6 +59,15 @@ func absUint64I64(v int64) uint64 {
 
 var exactPow10 = [10]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000}
 
+// forOrBitPacked emits OpColRefBitPacked when base == 0 (unlocking Wave 6
+// narrow 4S/8x32 compressed SIMD) and OpColRefFOR otherwise.
+func forOrBitPacked(col uint8, bw uint64, base int64) exprjit.Node {
+	if base == 0 {
+		return exprjit.ColRefBitPacked(col, bw)
+	}
+	return exprjit.ColRefFOR(col, bw, 0)
+}
+
 func forRawSumSafe(bw uint8, rows int) bool {
 	if rows <= 0 || bw == 0 {
 		return true
@@ -304,7 +313,7 @@ func tryEvalCompressedStripeAggJIT(
 		if vn < 0 && valType == columnbatch.TypeFloat64 && s.compMeta.isALP[spec.valIdx] &&
 			alpRangeSafeInt53Sum(valBase, valBW, valFac, blockRows) {
 			var okV bool
-			vn, okV = b.push(exprjit.ColRefFOR(uint8(spec.valIdx), uint64(valBW), 0))
+			vn, okV = b.push(exprjit.ColRefBitPacked(uint8(spec.valIdx), uint64(valBW)))
 			if !okV {
 				s.nI64P, s.nF64P = b.nI64P, b.nF64P
 				ww.markJITUnsupported(sig)
@@ -317,7 +326,7 @@ func tryEvalCompressedStripeAggJIT(
 		} else if vn < 0 && valType == columnbatch.TypeInt64 && valBase != 0 &&
 			forRangeSafeSum(valBase, valBW, blockRows) {
 			var okV bool
-			vn, okV = b.push(exprjit.ColRefFOR(uint8(spec.valIdx), uint64(valBW), 0))
+			vn, okV = b.push(exprjit.ColRefBitPacked(uint8(spec.valIdx), uint64(valBW)))
 			if !okV {
 				s.nI64P, s.nF64P = b.nI64P, b.nF64P
 				ww.markJITUnsupported(sig)
@@ -917,7 +926,7 @@ func (b *compressedMultiBuilder) emitColRef(idx int, t columnbatch.ColType) (int
 	}
 	if b.s.rawColNodeIdx[idx] < 0 {
 		b.s.in.CompressedBase[idx] = b.s.forBase[idx]
-		return b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.s.forBW[idx]), 0))
+		return b.push(forOrBitPacked(uint8(idx), uint64(b.s.forBW[idx]), b.s.forBase[idx]))
 	}
 	ni := b.s.rawColNodeIdx[idx]
 	if b.s.forBase[idx] != 0 {
@@ -998,7 +1007,7 @@ func (b *compressedMultiBuilder) lowerCmpLit(vp int, op Op, lit scalar) (int32, 
 					rn := b.s.rawColNodeIdx[idx]
 					if rn < 0 {
 						var okR bool
-						rn, okR = b.push(exprjit.ColRefFOR(uint8(idx), uint64(b.s.forBW[idx]), 0))
+						rn, okR = b.push(exprjit.ColRefBitPacked(uint8(idx), uint64(b.s.forBW[idx])))
 						if !okR {
 							return -1, false
 						}
@@ -1277,7 +1286,7 @@ func evalCompressedMultiAggDirect(
 			alpRangeSafeInt53Sum(s.forBase[tIdx], s.forBW[tIdx], s.alpFac[tIdx], blockRows) &&
 			forRawSumSafe(s.forBW[tIdx], blockRows) {
 			var okV bool
-			vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(s.forBW[tIdx]), 0))
+			vn, okV = b.push(exprjit.ColRefBitPacked(uint8(tIdx), uint64(s.forBW[tIdx])))
 			if !okV {
 				ww.markJITUnsupported(sig)
 				return 0, false, nil
@@ -1291,7 +1300,7 @@ func evalCompressedMultiAggDirect(
 				vn = s.rawColNodeIdx[tIdx]
 			} else {
 				var okV bool
-				vn, okV = b.push(exprjit.ColRefFOR(uint8(tIdx), uint64(s.forBW[tIdx]), 0))
+				vn, okV = b.push(exprjit.ColRefBitPacked(uint8(tIdx), uint64(s.forBW[tIdx])))
 				if !okV {
 					ww.markJITUnsupported(sig)
 					return 0, false, nil

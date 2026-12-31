@@ -45,8 +45,8 @@ type durableDistinctOnPlan struct {
 	numExprCols     int
 	filtNode        int
 	grpExprCol      int
-	hashProg        *exprjit.CompiledProgram
-	denseProg       *exprjit.CompiledProgram
+	hashProg        durableExprProg
+	denseProg       durableExprProg
 	denseMaxGrp     int
 }
 
@@ -282,14 +282,14 @@ func (sc *directColumnarScan) planDistinctOn(
 		jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggArgMinI64, ValueNode: z})
 		jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1})
 	}
-	hashCP, err := durableWhereJITCache.Compile(&exprjit.Program{
+	var hashProg durableExprProg
+	if !hashProg.init(exprjit.Program{
 		Nodes: wb.nodes, NumCols: len(wb.exprPhys),
 		FilterNode: filtNode, ValueNode: -1,
 		GroupCol: grpExprCol, GroupCol2: -1,
 		Sink: exprjit.SinkHashGroupMultiAgg, FloatMode: exprjit.FloatStrict,
 		Aggs: jitAggs,
-	})
-	if err != nil {
+	}) {
 		return nil, nil, 0, 0, false
 	}
 	scanCols = wb.scanCols
@@ -336,7 +336,7 @@ func (sc *directColumnarScan) planDistinctOn(
 		numExprCols:     len(wb.exprPhys),
 		filtNode:        filtNode,
 		grpExprCol:      grpExprCol,
-		hashProg:        hashCP,
+		hashProg:        hashProg,
 	}
 	return scanCols, projPos, pkIdx, pkPos, true
 }
@@ -349,17 +349,17 @@ func (dp *durableDistinctOnPlan) ensureDenseProg(hi int64) bool {
 	if int(hi) >= need || need > durableDenseMaxGroups {
 		return false
 	}
-	if dp.denseProg != nil && dp.denseMaxGrp >= need {
+	if dp.denseProg.active() && dp.denseMaxGrp >= need {
 		return true
 	}
-	cp, err := durableWhereJITCache.Compile(&exprjit.Program{
+	var cp durableExprProg
+	if !cp.init(exprjit.Program{
 		Nodes: dp.nodes, NumCols: dp.numExprCols,
 		FilterNode: dp.filtNode, ValueNode: -1,
 		GroupCol: dp.grpExprCol, GroupCol2: -1, MaxGroups: need,
 		Sink: exprjit.SinkGroupMultiAgg, FloatMode: exprjit.FloatStrict,
 		Aggs: dp.jitAggs,
-	})
-	if err != nil {
+	}) {
 		return false
 	}
 	dp.denseProg, dp.denseMaxGrp = cp, need
@@ -387,7 +387,7 @@ func cmpDistinctOnSlot(a, b uint32, cc *directColumnarCache, dp *durableDistinct
 	}
 	var cmp int
 	if dp.keyTyp == columnbatch.TypeBytes && !dp.keyIsTemporal {
-		gc := &cc.cols[dp.keyPos]
+		gc := cc.cols[dp.keyPos]
 		cmp = compareStrView16(gc.dictViews[va], gc.dictViews[vb], gc.strArena.Bytes())
 	} else if va < vb {
 		cmp = -1
@@ -471,7 +471,7 @@ func (sc *directColumnarScan) execDistinctOn(
 	if cc.rows == 0 {
 		return dst, 0, true, nil
 	}
-	g0 := &cc.cols[dp.keyPos]
+	g0 := cc.cols[dp.keyPos]
 	if g0.hasNulls {
 		return dst, 0, false, nil
 	}
@@ -508,7 +508,8 @@ func (sc *directColumnarScan) execDistinctOn(
 		gs.ensureDense(capN, dp.jitAggs)
 		gs.dirtyCap, gs.dirtyAggs = capN, len(dp.jitAggs)
 		bindDistinctOnAggSlices(in, gs, dp.jitAggs, capN)
-		if err := dp.denseProg.Eval(in, &res); err != nil {
+		dp.denseProg.applyColRanges(cc, dp.cols)
+		if err := dp.denseProg.eval(in, &res); err != nil {
 			gs.clearFull(capN, len(dp.jitAggs), false, false)
 			return dst, 0, false, nil
 		}
@@ -529,7 +530,8 @@ func (sc *directColumnarScan) execDistinctOn(
 			in.HashTouched = gs.touched[:capN]
 			bindDistinctOnAggSlices(in, gs, dp.jitAggs, capN)
 			res = exprjit.EvalResult{}
-			if err := dp.hashProg.Eval(in, &res); err != nil {
+			dp.hashProg.applyColRanges(cc, dp.cols)
+			if err := dp.hashProg.eval(in, &res); err != nil {
 				gs.clearFull(capN, len(dp.jitAggs), true, false)
 				return dst, 0, false, nil
 			}

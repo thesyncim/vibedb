@@ -497,7 +497,7 @@ func getVCSDTopKExecutor(k int, minMode, nullsFirst bool) *exprjit.DynamicTopKEx
 	}
 	var err error
 	if ex, err = exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
-		K: k, MinMode: minMode, NullsFirst: nullsFirst, Cache: getVCSDInstantJIT().cache,
+		K: k, MinMode: minMode, NullsFirst: nullsFirst, Cache: getVCSDInstantJIT().Cache(),
 	}); err != nil {
 		return nil
 	}
@@ -562,7 +562,7 @@ func (tc *vcsdTopKTieCtx) ensureExec(k int, minMode, nullsFirst bool) *exprjit.D
 	}
 	ex, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
 		K: k, MinMode: minMode, NullsFirst: nullsFirst, TieBreak: tc.tieBreakFn,
-		Cache: getVCSDInstantJIT().cache,
+		Cache: getVCSDInstantJIT().Cache(),
 	})
 	if err != nil {
 		return nil

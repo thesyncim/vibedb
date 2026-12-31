@@ -90,7 +90,7 @@ func (d *resultDepSource) reset() {
 func (d *resultDepSource) Cell(dep, row int) qcell.Cell {
 	c := d.r.Columns[dep].Cells[row]
 	qc := toQCell(c)
-	if qc.Kind == qcell.KindNumber && !qc.IsInt && len(qc.Raw) == 0 {
+	if qc.Kind == qcell.KindNumber && !qc.IsInt && len(qc.Raw) == 0 && c.flag&cellNumberRaw == 0 {
 		var tmp [32]byte
 		s := strconv.AppendFloat(tmp[:0], math.Float64frombits(qc.Word), 'g', -1, 64)
 		used := int(d.buf[63] & 0x7f)
