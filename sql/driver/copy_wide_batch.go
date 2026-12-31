@@ -1,15 +1,284 @@
 package driver
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/pgv3enc"
+	"github.com/thesyncim/vibekit/textscan"
 )
+
+func isWideCopySpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' || b == '\v'
+}
+
+func skipWideArrayWSAndComma(inner []byte, i int) (int, bool) {
+	for i < len(inner) && isWideCopySpace(inner[i]) {
+		i++
+	}
+	if i < len(inner) {
+		if inner[i] != ',' {
+			return i, false
+		}
+		i++
+		if i == len(inner) {
+			return i, false
+		}
+	}
+	return i, true
+}
+
+func appendWidePGArrayToJSON(dst, src []byte, elemKind arrayElemKind, boolArr bool) ([]byte, bool) {
+	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' {
+		return dst, false
+	}
+	start := len(dst)
+	dst = append(dst, '[')
+	inner := src[1 : len(src)-1]
+	allSpace := true
+	for _, b := range inner {
+		if !isWideCopySpace(b) {
+			allSpace = false
+			break
+		}
+	}
+	if allSpace {
+		return append(dst, ']'), true
+	}
+	first := true
+	for i := 0; i < len(inner); {
+		if !first {
+			dst = append(dst, ',')
+		}
+		first = false
+		for i < len(inner) && isWideCopySpace(inner[i]) {
+			i++
+		}
+		if i >= len(inner) {
+			return dst[:start], false
+		}
+		if inner[i] == '{' {
+			depth := 0
+			inQuote := false
+			subStart := i
+			for i < len(inner) {
+				c := inner[i]
+				if inQuote {
+					if c == '\\' && i+1 < len(inner) {
+						i += 2
+						continue
+					}
+					if c == '"' {
+						inQuote = false
+					}
+					i++
+					continue
+				}
+				if c == '"' {
+					inQuote = true
+				} else if c == '{' {
+					depth++
+				} else if c == '}' {
+					depth--
+					if depth == 0 {
+						i++
+						break
+					}
+				}
+				i++
+			}
+			if depth != 0 {
+				return dst[:start], false
+			}
+			var ok bool
+			dst, ok = appendWidePGArrayToJSON(dst, inner[subStart:i], elemKind, boolArr)
+			if !ok {
+				return dst[:start], false
+			}
+			i, ok = skipWideArrayWSAndComma(inner, i)
+			if !ok {
+				return dst[:start], false
+			}
+			continue
+		}
+		if inner[i] == '"' {
+			i++
+			dst = append(dst, '"')
+			closed := false
+			for i < len(inner) {
+				c := inner[i]
+				if c == '\\' && i+1 < len(inner) {
+					i++
+					dst = textscan.AppendJSONEscapedByte(dst, inner[i])
+					i++
+					continue
+				}
+				if c == '"' {
+					if i+1 < len(inner) && inner[i+1] == '"' {
+						dst = textscan.AppendJSONEscapedByte(dst, '"')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				dst = textscan.AppendJSONEscapedByte(dst, c)
+				i++
+			}
+			if !closed {
+				return dst[:start], false
+			}
+			dst = append(dst, '"')
+			var ok bool
+			i, ok = skipWideArrayWSAndComma(inner, i)
+			if !ok {
+				return dst[:start], false
+			}
+			continue
+		}
+		elemStart := i
+		for i < len(inner) && inner[i] != ',' {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i += 2
+				continue
+			}
+			i++
+		}
+		rawElem := pgv3enc.TrimASCIIBytes(inner[elemStart:i])
+		if i < len(inner) && inner[i] == ',' {
+			i++
+			if i == len(inner) {
+				return dst[:start], false
+			}
+		}
+		if len(rawElem) == 0 {
+			return dst[:start], false
+		}
+		if len(rawElem) == 4 &&
+			(rawElem[0]|0x20) == 'n' && (rawElem[1]|0x20) == 'u' &&
+			(rawElem[2]|0x20) == 'l' && (rawElem[3]|0x20) == 'l' {
+			dst = append(dst, "null"...)
+			continue
+		}
+		if elemKind == arrElemInt {
+			v, perr := strconv.ParseInt(string(rawElem), 10, 64)
+			if perr != nil {
+				return dst[:start], false
+			}
+			dst = strconv.AppendInt(dst, v, 10)
+			continue
+		}
+		if boolArr {
+			switch len(rawElem) {
+			case 1:
+				if rawElem[0] == 't' || rawElem[0] == 'T' || rawElem[0] == '1' {
+					dst = append(dst, "true"...)
+					continue
+				}
+				if rawElem[0] == 'f' || rawElem[0] == 'F' || rawElem[0] == '0' {
+					dst = append(dst, "false"...)
+					continue
+				}
+			case 4:
+				if (rawElem[0]|0x20) == 't' && (rawElem[1]|0x20) == 'r' && (rawElem[2]|0x20) == 'u' && (rawElem[3]|0x20) == 'e' {
+					dst = append(dst, "true"...)
+					continue
+				}
+			case 5:
+				if (rawElem[0]|0x20) == 'f' && (rawElem[1]|0x20) == 'a' && (rawElem[2]|0x20) == 'l' && (rawElem[3]|0x20) == 's' && (rawElem[4]|0x20) == 'e' {
+					dst = append(dst, "false"...)
+					continue
+				}
+			}
+			return dst[:start], false
+		}
+		dst = append(dst, '"')
+		for j := 0; j < len(rawElem); j++ {
+			if rawElem[j] == '\\' && j+1 < len(rawElem) {
+				j++
+			}
+			dst = textscan.AppendJSONEscapedByte(dst, rawElem[j])
+		}
+		dst = append(dst, '"')
+	}
+	return append(dst, ']'), true
+}
+
+func appendWideDynamicJSON(dstCol *columnbatch.Column, raw []byte) {
+	r := dstCol.Rows
+	if r >= storeio.ColumnarWideLeafMaxRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	w := r >> 6
+	for len(dstCol.Nulls) <= w {
+		dstCol.Nulls = append(dstCol.Nulls, 0)
+	}
+	off := len(dstCol.Arena)
+	dstCol.Arena = append(dstCol.Arena, raw...)
+	dstCol.Kinds = append(dstCol.Kinds, uint8(columnbatch.DynJSON))
+	dstCol.Words = append(dstCol.Words, columnbatch.PackRef(off, len(raw)))
+	dstCol.Rows++
+}
+
+func (w *wideColumnarCopyWriter) appendWideDynamicRun(
+	dstCol *columnbatch.Column,
+	cb *CopyColumnBatch,
+	ds wideDynSpec,
+	specName string,
+	start, end int,
+) error {
+	hasNulls := cb.NullCount > 0
+	data, offs := cb.Data, cb.Offsets
+	for r := start; r < end; r++ {
+		if hasNulls && cb.IsNull(r) {
+			dstCol.AppendWideNull()
+			continue
+		}
+		trimmed := bytes.TrimSpace(data[offs[r]:offs[r+1]])
+		var payload []byte
+		switch ds.kind {
+		case wideDynArray:
+			if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+				var ok bool
+				w.dynScratch, ok = appendWidePGArrayToJSON(w.dynScratch[:0], trimmed, ds.elemKind, ds.boolArr)
+				if !ok {
+					return fmt.Errorf("invalid input syntax for type array in column %q", specName)
+				}
+				payload = w.dynScratch
+			} else if len(trimmed) > 0 && trimmed[0] == '[' && vibejson.Validate(trimmed) == nil {
+				payload = trimmed
+			} else {
+				return fmt.Errorf("invalid input syntax for type array in column %q", specName)
+			}
+		case wideDynJSON, wideDynJSONB:
+			if len(trimmed) == 0 || vibejson.Validate(trimmed) != nil {
+				label := "json"
+				if ds.kind == wideDynJSONB {
+					label = "jsonb"
+				}
+				return fmt.Errorf("invalid input syntax for type %s in column %q", label, specName)
+			}
+			payload = trimmed
+		default:
+			return fmt.Errorf("vibedb: unsupported dynamic column %q", specName)
+		}
+		if len(payload) > columnbatch.MaxCellLen {
+			return fmt.Errorf("vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+				specName, len(payload), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge)
+		}
+		appendWideDynamicJSON(dstCol, payload)
+	}
+	return nil
+}
 
 func validateWideBytesCell(specName string, raw []byte) error {
 	if len(raw) > columnbatch.MaxCellLen {
@@ -22,7 +291,7 @@ func validateWideBytesCell(specName string, raw []byte) error {
 	return nil
 }
 
-func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, cb *CopyColumnBatch, typ columnbatch.ColType, specName string, start, end int) error {
+func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, cb *CopyColumnBatch, typ columnbatch.ColType, specName string, physIdx, start, end int) error {
 	if cb == nil {
 		for r := start; r < end; r++ {
 			dstCol.AppendWideNull()
@@ -98,6 +367,12 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 			}
 			dstCol.AppendWideBytes(raw)
 		}
+	case columnbatch.TypeDynamic:
+		var ds wideDynSpec
+		if physIdx < len(w.dynSpecs) {
+			ds = w.dynSpecs[physIdx]
+		}
+		return w.appendWideDynamicRun(dstCol, cb, ds, specName, start, end)
 	}
 	return nil
 }
@@ -125,7 +400,7 @@ func (w *wideColumnarCopyWriter) appendRunToPartitionLocked(pb *widePartitionBuf
 			if inIdx >= 0 {
 				cb = &cols[inIdx]
 			}
-			if err := w.appendColRunToWide(&pb.wb.Cols[pi], cb, w.colTypes[pi], w.specs[pi].Name, start, chunkEnd); err != nil {
+			if err := w.appendColRunToWide(&pb.wb.Cols[pi], cb, w.colTypes[pi], w.specs[pi].Name, pi, start, chunkEnd); err != nil {
 				return err
 			}
 		}
@@ -294,9 +569,10 @@ func (w *wideColumnarCopyWriter) preflightWideDupLocked(tbl *table, pb *widePart
 }
 
 func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitionBuf) error {
-	// Non-empty existing partitions (or tables needing legacy re-seal) use the
-	// synchronous path directly.
-	if pb.hadExisting || pb.needsSeal {
+	// Non-empty existing partitions, tables needing legacy re-seal, or
+	// out-of-order PK batches on unclustered tables (which must preserve
+	// canonical PK ordering for point lookups) use flushPartitionLocked.
+	if pb.hadExisting || pb.needsSeal || (len(w.clusterByCols) == 0 && !pb.strictlyAsc) {
 		return w.flushPartitionLocked(pb, false)
 	}
 	tbl, err := w.ensurePartitionTableLocked(pb)

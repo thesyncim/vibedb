@@ -172,7 +172,7 @@ func (s *session) tryCopyFromColumnar(
 	if len(cmd.forceNull) > 0 || len(cmd.forceNotNull) > 0 {
 		return false, nil
 	}
-	specs, specsOK := copyStageSpecsForColumns(meta.colKinds)
+	specs, specsOK := copyStageSpecsForCopy(cmd.format, meta.colKinds, meta.colInfos)
 	if !specsOK {
 		return false, nil
 	}
