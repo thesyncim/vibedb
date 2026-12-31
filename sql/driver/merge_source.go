@@ -89,6 +89,12 @@ func (s *MergeSource) Each(ctx context.Context, c *tableaccess.Changes, emit fun
 	}
 	defer release()
 	inserts := newInsertRows(0, s.meta, s.schema, sqlast.InsertOverridingNone, s.env, s.maxBytes, &s.tape)
+	inserts.triggerPlan = s.triggerPlan
+	if s.triggerPlan != nil {
+		prev := s.triggerPlan.ctx
+		s.triggerPlan.ctx = ctx
+		defer func() { s.triggerPlan.ctx = prev }()
+	}
 	s.changed.Reset()
 	flush := func() error {
 		err := emit()

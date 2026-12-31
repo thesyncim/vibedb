@@ -763,6 +763,7 @@ func TestVCSDWave13ASCII8ColsLargeInDistinctAndZeroAllocs(t *testing.T) {
 		ex.Result.beginResultBudget(-1, -1)
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
+		sc.setSchemaSidecars(schema)
 		projCols := p.buildColumnarProjection(schema.Columns, sc)
 		handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{})
 		if err != nil {
@@ -1058,7 +1059,19 @@ func buildWave14TemporalUUIDSnapshot(t testing.TB, rows int) (*durable.Snapshot,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = snap.Close() })
-	schema := &ColumnarSchema{Columns: []string{"id", "created_at", "event_date", "deleted_at", "entity_id", "nullable_id", "raw_note", "score"}}
+	schema := &ColumnarSchema{
+		Columns: []string{"id", "created_at", "event_date", "deleted_at", "entity_id", "nullable_id", "raw_note", "score"},
+		Sidecars: []ColumnarSidecarKind{
+			ColumnarSidecarNone,      // id
+			ColumnarSidecarTimestamp, // created_at
+			ColumnarSidecarDate,      // event_date
+			ColumnarSidecarTimestamp, // deleted_at
+			ColumnarSidecarUUID,      // entity_id
+			ColumnarSidecarUUID,      // nullable_id
+			ColumnarSidecarNone,      // raw_note
+			ColumnarSidecarNone,      // score
+		},
+	}
 	return snap, schema
 }
 
@@ -1220,6 +1233,7 @@ func TestVCSDWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 		ex.Result.beginResultBudget(-1, -1)
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
+		sc.setSchemaSidecars(schema)
 		projCols := p.buildColumnarProjection(schema.Columns, sc)
 		handled, err := p.tryRunFileColumnarFilterAggJIT(&ex, snap, projCols, sc, ExecStats{})
 		if err != nil || !handled {
@@ -1346,6 +1360,7 @@ func TestVCSDWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 		ex.Result.beginResultBudget(-1, -1)
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
+		sc.setSchemaSidecars(schema)
 		projCols := p.buildColumnarProjection(schema.Columns, sc)
 		handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{})
 		if err != nil || !handled {
@@ -1406,6 +1421,7 @@ func TestVCSDWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 		ex.Result.beginResultBudget(-1, -1)
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
+		sc.setSchemaSidecars(schema)
 		projCols := p.buildColumnarProjection(schema.Columns, sc)
 		handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{})
 		if err != nil || !handled {
@@ -1443,6 +1459,7 @@ func TestVCSDWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 			}
 			var ex Exec
 			sc := ex.file.ensureColumnar()
+			sc.setSchemaSidecars(schema)
 			projCols := p.buildColumnarProjection(schema.Columns, sc)
 			got, ok := evalVCSDCachedWhereIndicesLimited(p, snap, projCols, sc, 4096, 100)
 			if !ok || got != 100 {
@@ -1463,6 +1480,146 @@ func TestVCSDWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 	runFilterAggCount(`SELECT COUNT(*), SUM(score) FROM t WHERE raw_note = '2025-01-01T00:00:00.000000Z'`, 4095, true)
 	// 8. Uppercase UUID literal matches canonical lowercase rows per RFC 4122.
 	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id = '%s'`, strings.ToUpper(u80)), wantMidEq, true)
+}
+
+func TestVCSDWave14PlainTextNoSpeculativeSidecars(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "w14_text.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tbl.Close() })
+
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "ts_text", Type: columnbatch.TypeBytes},
+		{Name: "uuid_text", Type: columnbatch.TypeBytes},
+	}
+	tsRows := []string{
+		"1970-01-01T00:00:00.000000Z",
+		"1970-01-01T01:00:00.000000+01:00",
+		"1969-12-31T23:00:00.000000-01:00",
+		"1970-01-01T00:00:00.000000Z",
+	}
+	uuidRows := []string{
+		"550E8400-E29B-41D4-A716-446655440000",
+		"550e8400-e29b-41d4-a716-446655440000",
+		"550E8400-E29B-41D4-A716-446655440000",
+		"550e8400-e29b-41d4-a716-446655440000",
+	}
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	b.ResetSchema(specs...)
+	keys := make([][]byte, len(tsRows))
+	for i := range tsRows {
+		kb := make([]byte, 8)
+		binary.BigEndian.PutUint64(kb, uint64(i))
+		keys[i] = kb
+		b.Cols[0].AppendInt64(int64(i + 1))
+		b.Cols[1].AppendBytes([]byte(tsRows[i]))
+		b.Cols[2].AppendBytes([]byte(uuidRows[i]))
+	}
+	b.Rows = len(tsRows)
+	if err := tbl.PutColumnarBatches(keys, []*columnbatch.Batch{b}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+
+	// Populate a reused Exec with typed sidecars first to prove no leak across executions.
+	typedSchema := &ColumnarSchema{
+		Columns:  []string{"id", "ts_text", "uuid_text"},
+		Types:    []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeBytes, columnbatch.TypeBytes},
+		Sidecars: []ColumnarSidecarKind{ColumnarSidecarNone, ColumnarSidecarTimestamp, ColumnarSidecarUUID},
+	}
+	plainSchema := &ColumnarSchema{
+		Columns: []string{"id", "ts_text", "uuid_text"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeBytes, columnbatch.TypeBytes},
+	}
+
+	var ex Exec
+	defer ex.Release()
+	ex.Options.Workers = 1
+
+	runSQL := func(schema *ColumnarSchema, sql string) *Result {
+		t.Helper()
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%q): %v", sql, err)
+		}
+		defer stmt.Release()
+		if _, err := stmt.RunInto(&ex, FromFileColumnar(snap, schema), nil); err != nil {
+			t.Fatalf("RunInto(%q): %v", sql, err)
+		}
+		return &ex.Result
+	}
+
+	// Warm Exec with typed schema: offsets fold (all 4 equal epoch) and UUIDs fold (all 4 equal).
+	if r := runSQL(typedSchema, `SELECT COUNT(*) FROM t WHERE ts_text = '1970-01-01T00:00:00.000000Z'`); r.RowCount != 1 {
+		t.Fatalf("typed ts rowcount = %d", r.RowCount)
+	} else if got, _ := r.Columns[0].Cells[0].Int64(); got != 4 {
+		t.Fatalf("typed ts count = %d, want 4", got)
+	}
+	if r := runSQL(typedSchema, `SELECT COUNT(*) FROM t WHERE uuid_text = '550e8400-e29b-41d4-a716-446655440000'`); r.RowCount != 1 {
+		t.Fatalf("typed uuid rowcount = %d", r.RowCount)
+	} else if got, _ := r.Columns[0].Cells[0].Int64(); got != 4 {
+		t.Fatalf("typed uuid count = %d, want 4", got)
+	}
+
+	// Reuse the same Exec with plain TEXT schema (Sidecars == nil): raw byte equality only!
+	if r := runSQL(plainSchema, `SELECT COUNT(*) FROM t WHERE ts_text = '1970-01-01T00:00:00.000000Z'`); r.RowCount != 1 {
+		t.Fatalf("plain ts rowcount = %d", r.RowCount)
+	} else if got, _ := r.Columns[0].Cells[0].Int64(); got != 2 {
+		t.Fatalf("plain ts folded offsets: got %d, want 2", got)
+	}
+	if r := runSQL(plainSchema, `SELECT COUNT(*) FROM t WHERE uuid_text = '550e8400-e29b-41d4-a716-446655440000'`); r.RowCount != 1 {
+		t.Fatalf("plain uuid rowcount = %d", r.RowCount)
+	} else if got, _ := r.Columns[0].Cells[0].Int64(); got != 2 {
+		t.Fatalf("plain uuid folded casing: got %d, want 2", got)
+	}
+	if r := runSQL(plainSchema, `SELECT uuid_text, COUNT(*) FROM t GROUP BY uuid_text ORDER BY uuid_text ASC`); r.RowCount != 2 {
+		t.Fatalf("plain uuid GROUP BY collapsed casing: got %d groups, want 2", r.RowCount)
+	} else {
+		g0, _ := r.Columns[0].Cells[0].Text()
+		g1, _ := r.Columns[0].Cells[1].Text()
+		if g0 != "550E8400-E29B-41D4-A716-446655440000" || g1 != "550e8400-e29b-41d4-a716-446655440000" {
+			t.Fatalf("plain uuid GROUP BY altered casing: got %q, %q", g0, g1)
+		}
+	}
+
+	// Verify direct bindVCSDCachedGroupCols also refuses speculative UUID sidecar without schema permission.
+	stmt, err := PrepareStatement(`SELECT uuid_text, COUNT(*) FROM t GROUP BY uuid_text ORDER BY uuid_text ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+	p, err := stmt.q.compiled()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := ex.file.ensureColumnar()
+	sc.setSchemaSidecars(plainSchema)
+	projCols := p.buildColumnarProjection(plainSchema.Columns, sc)
+	if handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{}); err != nil {
+		t.Fatal(err)
+	} else if handled {
+		if ex.Result.RowCount != 2 {
+			t.Fatalf("plain direct JIT uuid GROUP BY collapsed casing: got %d, want 2", ex.Result.RowCount)
+		}
+		g0, _ := ex.Result.Columns[0].Cells[0].Text()
+		g1, _ := ex.Result.Columns[0].Cells[1].Text()
+		if g0 != "550E8400-E29B-41D4-A716-446655440000" || g1 != "550e8400-e29b-41d4-a716-446655440000" {
+			t.Fatalf("plain direct JIT uuid GROUP BY altered casing: got %q, %q", g0, g1)
+		}
+	}
 }
 
 func BenchmarkVCSDWave14TemporalUUID(b *testing.B) {
@@ -1507,6 +1664,7 @@ func BenchmarkVCSDWave14TemporalUUID(b *testing.B) {
 		ex.Result.beginResultBudget(-1, -1)
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
+		sc.setSchemaSidecars(schema)
 		projCols := p.buildColumnarProjection(schema.Columns, sc)
 		if tc.group {
 			if handled, err := p.tryRunFileColumnarGroupMultiAggJIT(&ex, snap, projCols, sc, ExecStats{}); !handled || err != nil {

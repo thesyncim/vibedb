@@ -295,6 +295,7 @@ type vcsdExprBuilder struct {
 	strColSlot    []int8
 	strAllASCII   uint8
 	bytesMode     []uint8
+	sidecars      []ColumnarSidecarKind
 	uuidLoIdx     []int8
 	cachedCols    []*vcsdCachedCol
 	probeKeys     *[exprjit.MaxProbeTables][]int64
@@ -332,6 +333,7 @@ func (b *vcsdExprBuilder) attachVCSDScratch(s *vcsdJITScratch, cols []*vcsdCache
 	b.scales = s.scales[:n]
 	b.strAllASCII = s.strAllASCII
 	b.bytesMode = s.bytesMode[:n]
+	b.sidecars = s.sidecar[:n]
 	b.uuidLoIdx = s.uuidLoIdx[:n]
 	b.cachedCols = cols
 	b.probeKeys = &s.probeKeys
@@ -746,7 +748,14 @@ func (b *vcsdExprBuilder) lowerStrViewCmp(vp int, op exprjit.StrView16Op, target
 }
 
 func (b *vcsdExprBuilder) bindTSCol(idx int, litIsDate bool) (int32, bool) {
-	if b.cachedCols == nil || b.bytesMode == nil || idx < 0 || idx >= len(b.cachedCols) || b.types[idx] != columnbatch.TypeBytes {
+	if b.cachedCols == nil || b.bytesMode == nil || b.sidecars == nil || idx < 0 || idx >= len(b.cachedCols) || idx >= len(b.sidecars) || b.types[idx] != columnbatch.TypeBytes {
+		return -1, false
+	}
+	want := ColumnarSidecarTimestamp
+	if litIsDate {
+		want = ColumnarSidecarDate
+	}
+	if b.sidecars[idx] != want {
 		return -1, false
 	}
 	if b.bytesMode[idx] != vcsdBytesUnbound && b.bytesMode[idx] != vcsdBytesTS {
@@ -779,8 +788,9 @@ func (b *vcsdExprBuilder) bindTSCol(idx int, litIsDate bool) (int32, bool) {
 }
 
 func (b *vcsdExprBuilder) bindUUIDCol(idx int) (hiNode, loNode int32, ok bool) {
-	if b.cachedCols == nil || b.bytesMode == nil || b.uuidLoIdx == nil ||
-		idx < 0 || idx >= len(b.cachedCols) || b.types[idx] != columnbatch.TypeBytes {
+	if b.cachedCols == nil || b.bytesMode == nil || b.sidecars == nil || b.uuidLoIdx == nil ||
+		idx < 0 || idx >= len(b.cachedCols) || idx >= len(b.sidecars) || b.sidecars[idx] != ColumnarSidecarUUID ||
+		b.types[idx] != columnbatch.TypeBytes {
 		return -1, -1, false
 	}
 	if b.bytesMode[idx] != vcsdBytesUnbound && b.bytesMode[idx] != vcsdBytesUUID {
@@ -1758,6 +1768,7 @@ type vcsdJITScratch struct {
 	strColSlot  [exprjit.MaxCols]int8
 	strAllASCII uint8
 	bytesMode   [exprjit.MaxCols]uint8
+	sidecar     [exprjit.MaxCols]ColumnarSidecarKind
 	uuidLoIdx   [exprjit.MaxCols]int8
 	nColsUsed   int
 	cols        [exprjit.MaxCols]*vcsdCachedCol
@@ -1780,6 +1791,7 @@ var vcsdJITPool = memlife.NewPool(
 		clear(s.scales[:])
 		clear(s.strColSlot[:])
 		clear(s.bytesMode[:])
+		clear(s.sidecar[:])
 		s.uuidLoIdx = vcsdInt8Neg1Init
 		s.nColsUsed = 0
 		clear(s.cols[:])
@@ -1892,6 +1904,12 @@ func vcsdColRowCount(c *vcsdCachedCol, t columnbatch.ColType) int {
 	}
 }
 
+func populateVCSDSidecars(s *vcsdJITScratch, sc *fileColumnarScratch, phys []int) {
+	for i, p := range phys {
+		s.sidecar[i] = sc.sidecarAt(p)
+	}
+}
+
 func resolveVCSDPhysCols(slots []int, projCols []int, phys []int) bool {
 	for i, sl := range slots {
 		if sl >= len(projCols) {
@@ -1915,6 +1933,7 @@ func evalVCSDCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []
 		return 0, false
 	}
 	defer releaseVCSDCols(fCols)
+	populateVCSDSidecars(s, sc, fPhys[:nf])
 	s.in.RowCount = rowCount
 	if !bindVCSDCachedCols(s, fCols) {
 		return 0, false
@@ -1953,6 +1972,7 @@ func evalVCSDCachedWhereIndicesLimited(
 		return 0, false
 	}
 	defer releaseVCSDCols(fCols)
+	populateVCSDSidecars(s, sc, fPhys[:nf])
 	if !bindVCSDCachedCols(s, fCols) {
 		return 0, false
 	}
@@ -2211,6 +2231,7 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 		return false, nil
 	}
 	defer releaseVCSDCols(cols)
+	populateVCSDSidecars(s, sc, physBuf[:nCols])
 	if !bindVCSDCachedCols(s, cols) {
 		return false, nil
 	}
@@ -2398,6 +2419,7 @@ func (p *plan) tryRunFileColumnarMultiAggJIT(
 		return false, nil
 	}
 	defer releaseVCSDCols(cols)
+	populateVCSDSidecars(s, sc, physBuf[:nCols])
 	if !bindVCSDCachedCols(s, cols) || !validateVCSDMultiAggCols(p, aggColIdx[:len(p.columns)], s.types[:nCols], cols) {
 		return false, nil
 	}

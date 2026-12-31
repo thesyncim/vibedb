@@ -483,3 +483,67 @@ func TestColumnarSQLSecondaryFeaturesAndEdgeCases(t *testing.T) {
 		t.Fatalf("COMMIT FOR UPDATE: %v", err)
 	}
 }
+
+func TestColumnarTextNoTemporalUUIDFolding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "columnar_text_raw.vdb")
+	db, err := sql.Open("vibedb", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`
+		CREATE TABLE raw_events (
+			id BIGINT PRIMARY KEY,
+			ts_text TEXT,
+			uuid_text VARCHAR(64)
+		) USING columnar
+	`); err != nil {
+		t.Fatalf("CREATE TABLE raw_events: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO raw_events (id, ts_text, uuid_text) VALUES
+			(1, '1970-01-01T00:00:00.000000Z', '550E8400-E29B-41D4-A716-446655440000'),
+			(2, '1970-01-01T01:00:00.000000+01:00', '550e8400-e29b-41d4-a716-446655440000'),
+			(3, '1969-12-31T23:00:00.000000-01:00', '550E8400-E29B-41D4-A716-446655440000'),
+			(4, '1970-01-01T00:00:00.000000Z', '550e8400-e29b-41d4-a716-446655440000')
+	`); err != nil {
+		t.Fatalf("INSERT raw_events: %v", err)
+	}
+
+	var tsCount, uuidCount int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM raw_events WHERE ts_text = '1970-01-01T00:00:00.000000Z'`).Scan(&tsCount); err != nil {
+		t.Fatalf("ts COUNT: %v", err)
+	}
+	if tsCount != 2 {
+		t.Fatalf("TEXT timestamp offset folded: got %d, want 2", tsCount)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM raw_events WHERE uuid_text = '550e8400-e29b-41d4-a716-446655440000'`).Scan(&uuidCount); err != nil {
+		t.Fatalf("uuid COUNT: %v", err)
+	}
+	if uuidCount != 2 {
+		t.Fatalf("VARCHAR uuid casing folded: got %d, want 2", uuidCount)
+	}
+
+	rows, err := db.Query(`SELECT uuid_text, COUNT(*) FROM raw_events GROUP BY uuid_text ORDER BY uuid_text ASC`)
+	if err != nil {
+		t.Fatalf("GROUP BY uuid_text: %v", err)
+	}
+	defer rows.Close()
+	var groups []string
+	for rows.Next() {
+		var u string
+		var c int64
+		if err := rows.Scan(&u, &c); err != nil {
+			t.Fatal(err)
+		}
+		groups = append(groups, fmt.Sprintf("%s=%d", u, c))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := "550E8400-E29B-41D4-A716-446655440000=2,550e8400-e29b-41d4-a716-446655440000=2"
+	if got := strings.Join(groups, ","); got != want {
+		t.Fatalf("GROUP BY uuid_text = %q, want %q", got, want)
+	}
+}
