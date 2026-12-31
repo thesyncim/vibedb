@@ -3,9 +3,11 @@ package query
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -519,4 +521,216 @@ func (w *Workspace) tinScratch(build *durable.TinBuild) *tin.SealedReadScratch {
 		w.matchTinScratch = new(tin.SealedReadScratch)
 	}
 	return w.matchTinScratch
+}
+
+// --- Hybrid FTS (vibetin) -> vibeexpr OpBitsetSlot bridge ---
+
+var (
+	tinBitsetCacheOnce sync.Once
+	tinBitsetCache     *exprjit.CodeCache
+)
+
+func getTinBitsetCodeCache() *exprjit.CodeCache {
+	tinBitsetCacheOnce.Do(func() {
+		tinBitsetCache = exprjit.NewCodeCache(0)
+	})
+	return tinBitsetCache
+}
+
+// fillDocIDBitset packs matching vibetin document ordinals into an LSB-first
+// []uint64 bitset suitable for EvalInput.Bitsets[slot] / OpBitsetSlot,
+// reusing dst capacity. An empty match set returns (dst[:0], 0), which causes
+// OpBitsetSlot (when bound with nil slice and 0 bits) to reject every row
+// without scanning or zeroing. Any bits set in deleted are cleared word-wise.
+func fillDocIDBitset(
+	dst []uint64,
+	ids []tin.DocID,
+	totalDocs int,
+	deleted []uint64,
+) ([]uint64, uint64) {
+	if len(ids) == 0 {
+		return dst[:0], 0
+	}
+	maxID := uint64(0)
+	for _, id := range ids {
+		if uint64(id) > maxID {
+			maxID = uint64(id)
+		}
+	}
+	needBits := maxID + 1
+	if totalDocs > 0 && uint64(totalDocs) > needBits {
+		needBits = uint64(totalDocs)
+	}
+	words := int((needBits + 63) >> 6)
+	if cap(dst) < words {
+		dst = make([]uint64, words)
+	} else {
+		dst = dst[:words]
+		clear(dst)
+	}
+	for _, id := range ids {
+		u := uint64(id)
+		dst[u>>6] |= uint64(1) << (u & 63)
+	}
+	if len(deleted) > 0 {
+		lim := min(len(dst), len(deleted))
+		for i := range lim {
+			dst[i] &^= deleted[i]
+		}
+	}
+	return dst, needBits
+}
+
+// tinBitsetBridge holds reusable posting bitsets and scratch docID buffers
+// that feed vibetin match results directly into vibeexpr EvalInput.Bitsets
+// slots for fused single-pass FTS + residual filter / BM25 Top-K execution.
+type tinBitsetBridge struct {
+	bitsets [exprjit.MaxBitsets][]uint64
+	bits    [exprjit.MaxBitsets]uint64
+	docIDs  []tin.DocID
+}
+
+// reset clears logical bitset lengths while preserving backing capacities.
+func (b *tinBitsetBridge) reset() {
+	for i := range b.bitsets {
+		b.bitsets[i] = b.bitsets[i][:0]
+		b.bits[i] = 0
+	}
+	b.docIDs = b.docIDs[:0]
+}
+
+// fillSlotFromDocIDs packs ids into slot, applying optional deletion mask.
+func (b *tinBitsetBridge) fillSlotFromDocIDs(
+	slot int,
+	ids []tin.DocID,
+	totalDocs int,
+	deleted []uint64,
+) (uint64, bool) {
+	if slot < 0 || slot >= exprjit.MaxBitsets {
+		return 0, false
+	}
+	bs, nBits := fillDocIDBitset(b.bitsets[slot], ids, totalDocs, deleted)
+	b.bitsets[slot] = bs
+	b.bits[slot] = nBits
+	return nBits, true
+}
+
+// loadBuildSlot evaluates q against a generation-pinned durable.TinBuild
+// (respecting phrase/boolean/empty queries, snapshots, and layered tombstones)
+// and packs the resulting docIDs into bitset slot.
+func (b *tinBitsetBridge) loadBuildSlot(
+	w *Workspace,
+	build *durable.TinBuild,
+	q tin.Query,
+	slot, totalDocs int,
+	deleted []uint64,
+) (uint64, error) {
+	if slot < 0 || slot >= exprjit.MaxBitsets {
+		return 0, fmt.Errorf("query: bitset slot %d out of [0,%d)", slot, exprjit.MaxBitsets)
+	}
+	if !build.Ready() {
+		return 0, fmt.Errorf("query: tin build is not ready")
+	}
+	ids, err := build.Match(q, w.tinScratch(build), b.docIDs[:0])
+	if err != nil {
+		return 0, err
+	}
+	b.docIDs = ids
+	nBits, _ := b.fillSlotFromDocIDs(slot, ids, totalDocs, deleted)
+	return nBits, nil
+}
+
+// loadIndexSlot evaluates q against an in-memory tin.Index and packs the
+// matching docIDs into bitset slot, clearing any deleted ordinals.
+func (b *tinBitsetBridge) loadIndexSlot(
+	ix *tin.Index,
+	q tin.Query,
+	slot, totalDocs int,
+	deleted []uint64,
+) (uint64, bool) {
+	if ix == nil || slot < 0 || slot >= exprjit.MaxBitsets {
+		return 0, false
+	}
+	ids := ix.Match(q, b.docIDs[:0])
+	b.docIDs = ids
+	return b.fillSlotFromDocIDs(slot, ids, totalDocs, deleted)
+}
+
+// bindSlot attaches slot's packed bitset (or nil/0 for an empty match set)
+// to EvalInput for OpBitsetSlot probing.
+func (b *tinBitsetBridge) bindSlot(in *exprjit.EvalInput, slot int) {
+	if in == nil || slot < 0 || slot >= exprjit.MaxBitsets {
+		return
+	}
+	if b.bits[slot] == 0 || len(b.bitsets[slot]) == 0 {
+		in.Bitsets[slot] = nil
+		in.BitsetSlotsBits[slot] = 0
+		return
+	}
+	in.Bitsets[slot] = b.bitsets[slot]
+	in.BitsetSlotsBits[slot] = b.bits[slot]
+}
+
+// compileTinBitsetFilterProgram compiles a verified SinkFilterIndices program
+// that fuses OpBitsetSlot(slot, docIDCol) with an optional residual DAG filter
+// (numeric/string predicates) in one pass.
+func compileTinBitsetFilterProgram(
+	slot uint8,
+	docIDCol uint8,
+	residualNodes []exprjit.Node,
+	residualFilter int,
+	numCols int,
+) (*exprjit.CompiledProgram, error) {
+	if int(slot) >= exprjit.MaxBitsets {
+		return nil, fmt.Errorf("query: bitset slot %d out of [0,%d)", slot, exprjit.MaxBitsets)
+	}
+	if numCols <= 0 || numCols > exprjit.MaxCols || int(docIDCol) >= numCols {
+		return nil, fmt.Errorf("query: invalid docID column %d for %d columns", docIDCol, numCols)
+	}
+	nodes := make([]exprjit.Node, len(residualNodes), len(residualNodes)+3)
+	copy(nodes, residualNodes)
+	idNode := int32(len(nodes))
+	nodes = append(nodes, exprjit.ColRef(docIDCol))
+	bsNode := int32(len(nodes))
+	nodes = append(nodes, exprjit.BitsetSlot(slot, idNode))
+	filtNode := int(bsNode)
+	if residualFilter >= 0 {
+		if residualFilter >= len(residualNodes) {
+			return nil, fmt.Errorf("query: residual filter node %d out of range", residualFilter)
+		}
+		andNode := int32(len(nodes))
+		nodes = append(nodes, exprjit.Binary(exprjit.OpAnd, bsNode, int32(residualFilter)))
+		filtNode = int(andNode)
+	}
+	return getTinBitsetCodeCache().Compile(&exprjit.Program{
+		Nodes:      nodes,
+		NumCols:    numCols,
+		FilterNode: filtNode,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkFilterIndices,
+	})
+}
+
+// evalTinBitsetFilter executes a compiled OpBitsetSlot (+ residual filter)
+// program into outIdx[:RowCount] with zero warm allocations.
+func evalTinBitsetFilter(
+	cp *exprjit.CompiledProgram,
+	in *exprjit.EvalInput,
+	outIdx []uint32,
+) ([]uint32, error) {
+	if cp == nil || in == nil {
+		return outIdx[:0], fmt.Errorf("query: nil bitset filter program or input")
+	}
+	if cap(outIdx) < in.RowCount {
+		outIdx = make([]uint32, in.RowCount)
+	} else {
+		outIdx = outIdx[:in.RowCount]
+	}
+	in.OutIndices = outIdx
+	var res exprjit.EvalResult
+	if err := cp.Eval(in, &res); err != nil {
+		return outIdx[:0], err
+	}
+	return outIdx[:res.Count], nil
 }
