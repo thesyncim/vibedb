@@ -326,6 +326,7 @@ type conn struct {
 	db               *database
 	exec             query.Exec
 	args             []any
+	smallArgs        [2]any
 	runtimeArgs      []any
 	timeArgs         []any
 	pointScratch     connPointScratch
@@ -336,6 +337,7 @@ type conn struct {
 	pointKeyRaw      []byte
 	pointKeyEnds     []int
 	pointKeys        []string
+	onePointKey      [1]string
 	pointKeyOrder    []int
 	batchProbe       durable.BatchProbeScratch
 	fileRange        query.FileRangeSource
@@ -346,7 +348,6 @@ type conn struct {
 	insertSeeds  []seedDocument
 	fileUpsert   *fileUpsert
 	fileInsert   *fileInsert
-	fileChange   *fileChange
 	memoryInsert *memoryInsert
 	memoryChange *memoryChange
 	insertKeyRaw []byte
@@ -511,7 +512,7 @@ func (c *conn) Close() error {
 	c.exec = query.Exec{}
 	c.args = nil
 	c.timeArgs = nil
-	c.fileInsert, c.fileChange, c.fileUpsert, c.memoryInsert, c.memoryChange = nil, nil, nil, nil, nil
+	c.fileInsert, c.fileUpsert, c.memoryInsert, c.memoryChange = nil, nil, nil, nil
 	c.triggerScratch = nil
 	c.clearTransientState()
 	if c.memory != nil {
@@ -577,6 +578,8 @@ func (c *conn) clearTransientState() {
 	c.pointKeyRaw = nil
 	c.pointKeyEnds = nil
 	c.pointKeys = nil
+	clear(c.onePointKey[:])
+	clear(c.smallArgs[:])
 	c.matchKeys = nil
 	c.insertSeeds = nil
 	c.insertKeyRaw = nil

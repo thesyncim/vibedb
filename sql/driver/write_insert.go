@@ -120,8 +120,8 @@ func putSeedsAtomic(collection *durable.Table, seeds []seedDocument) error {
 		e := acquireTypedRowEncoder()
 		defer e.release()
 		if e.encodeSeeds(typed, seeds) {
-			if len(e.seeds) == 1 {
-				_, err := collection.Put(e.seeds[0].key, e.rows)
+			if len(seeds) == 1 {
+				_, err := collection.Put(byteview.Bytes(seeds[0].key), e.rows)
 				return mapDurableUniqueConstraintError(err)
 			}
 			return mapDurableUniqueConstraintError(durable.PutBatch(collection, e.seeds, func(row typedSeed) ([]byte, []byte) {

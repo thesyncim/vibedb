@@ -34,8 +34,8 @@ type compactPrimaryBuildScratch struct {
 	enableVCC1         bool
 	bulkFSSTEnabled    bool
 	bulkFSSTHints      [][]byte
-	bulkShapeHints     [128]bulkShapeFSSTCache
-	bulkShapeSkipHi    [128][3]uint64
+	bulkShapeHints     []bulkShapeFSSTCache
+	bulkShapeSkipHi    [][3]uint64
 	bulkUnionPreferred bool
 	bulkUnionRecheck   uint8
 	bulkRawTargetBytes int
@@ -65,6 +65,13 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkCanonical(enabled bool) {
 
 type bulkShapeFSSTCache = compactprimary.BulkShapeFSSTCache
 
+// Only bulk ingest learns shapes across leaves. One builder-owned allocation
+// on first enable keeps the 128-entry cache out of every checkpoint lane.
+type bulkShapeStorage struct {
+	hints  [128]bulkShapeFSSTCache
+	skipHi [128][3]uint64
+}
+
 func clearBulkShapeSlot(c *bulkShapeFSSTCache) { c.Clear() }
 
 // SetBulkFSSTHints toggles cross-leaf FSST symbol-table reuse during bulk
@@ -75,6 +82,11 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkFSSTHints(enabled bool) {
 		return
 	}
 	b.compact.bulkFSSTEnabled = enabled
+	if enabled && b.compact.bulkShapeHints == nil {
+		storage := new(bulkShapeStorage)
+		b.compact.bulkShapeHints = storage.hints[:]
+		b.compact.bulkShapeSkipHi = storage.skipHi[:]
+	}
 	if !enabled {
 		for i := range b.compact.bulkFSSTHints {
 			b.compact.bulkFSSTHints[i] = b.compact.bulkFSSTHints[i][:0]
@@ -97,11 +109,14 @@ func (b *UnifiedPrimaryLeafBuilder) CopyBulkFSSTHintsFrom(src *UnifiedPrimaryLea
 		return
 	}
 	bc, sc := &b.compact, &src.compact
-	bc.bulkFSSTEnabled = sc.bulkFSSTEnabled
+	b.SetBulkFSSTHints(sc.bulkFSSTEnabled)
+	if !sc.bulkFSSTEnabled {
+		return
+	}
 	bc.bulkUnionPreferred = sc.bulkUnionPreferred
 	bc.bulkUnionRecheck = sc.bulkUnionRecheck
 	bc.bulkRawTargetBytes = sc.bulkRawTargetBytes
-	bc.bulkShapeSkipHi = sc.bulkShapeSkipHi
+	copy(bc.bulkShapeSkipHi, sc.bulkShapeSkipHi)
 	bc.union.copyBulkHintsFrom(&sc.union)
 	if len(sc.bulkFSSTHints) > len(bc.bulkFSSTHints) {
 		bc.bulkFSSTHints = slices.Grow(bc.bulkFSSTHints, len(sc.bulkFSSTHints)-len(bc.bulkFSSTHints))[:len(sc.bulkFSSTHints)]
@@ -576,12 +591,17 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 
 	streamsStart := len(payload)
 	for _, encodedRow := range shapeRows {
+		if builder.merge.from != nil && builder.merge.source[encodedRow] >= 0 {
+			continue // the stored shape was checked by beginColumns
+		}
 		row := &builder.planner.Rows[int(encodedRow)]
 		if int(row.SpanEnd-row.SpanStart) != plan.Holes {
 			return nil, fmt.Errorf("%w: compact stripe hole count", ErrInvalidWrite)
 		}
 	}
-	scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
+	if builder.merge.from == nil {
+		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
+	}
 	scratch.vcc.reset()
 	var hintStreamRaw []byte
 	var hintRows int
@@ -596,6 +616,9 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 		scratch.stream.fsstHintBody = nil
 		scratch.stream.skipFSST = false
 		if builder.merge.from != nil {
+			// Rendered changes occupy the heap prefix throughout the merge.
+			// Stored spellings added by this column expire after appendBinary.
+			heapStart := len(builder.planner.Heap)
 			stream, mErr := builder.mergeColumn(hole, shapeRows)
 			if mErr != nil {
 				return nil, mErr
@@ -605,6 +628,7 @@ func (scratch *compactPrimaryBuildScratch) encodeStandardShape(
 			if payload, err = stream.appendBinary(payload); err != nil {
 				return nil, err
 			}
+			builder.planner.Heap = builder.planner.Heap[:heapStart]
 			continue
 		}
 		if hintActive {
@@ -741,22 +765,13 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	)
 	scratch.shapeEnds, scratch.shapeOrder, scratch.shapeCodes = shapeEnds, shapeOrder, shapeCodes
 
-	scratch.streamValues = slices.Grow(scratch.streamValues[:0], rowCount)[:rowCount]
-	keys := scratch.streamValues
-	for row := range rowCount {
-		keys[row] = builder.keyAt(row)
-	}
-
 	payload := initCompactPrimaryHeader(scratch.payload, rowCount, outShapeCount, shapeWidth)
 	scratch.payload = payload
 	if hasOverflow {
 		payload[11] = compactPrimaryHasOverflow
 	}
 	keyStart := len(payload)
-	keyEncoding, kept := builder.keepKeys(keys)
-	if !kept {
-		keyEncoding = scratch.stream.encodeKeys(keys)
-	}
+	keyEncoding := builder.encodeKeys(rowCount)
 	var err error
 	if payload, err = keyEncoding.appendBinary(payload); err != nil {
 		return nil, err

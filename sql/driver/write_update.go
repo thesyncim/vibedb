@@ -13,14 +13,89 @@ import (
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
+	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
-// fileChange is what a connection keeps for UPDATE and DELETE of file tables
-// outside a transaction.
+// File UPDATE and DELETE run under the exclusive database lock. Keep one
+// idle workspace per database, including small buffers for a point write.
+// A nested change cannot take an active workspace.
 type fileChange struct {
 	work   changeWork
 	access fileAccess
+	seed   [1]seedDocument
+	tape   [24]vibejson.IndexEntry
+	raw    [256]byte // typed input followed by its decoded JSON image
+	doc    [128]byte
+	key    [32]byte
+}
+
+var fileChangeLeases scratchlease.WithFirst[fileChange]
+
+func (d *database) takeFileChangeLocked() *fileChange {
+	f := d.fileChange
+	d.fileChange = nil
+	if f == nil {
+		f = fileChangeLeases.Acquire()
+	}
+	if f.access.rows == nil {
+		f.access.rows = f.seed[:0]
+	}
+	if f.access.raw == nil {
+		f.access.raw = f.raw[:0]
+	}
+	u := &f.work.rows
+	if u.set.doc == nil {
+		u.set.doc = f.doc[:0]
+	}
+	if u.set.tape == nil {
+		u.set.tape = f.tape[:0]
+	}
+	if u.keys == nil {
+		u.keys = f.key[:0]
+	}
+	return f
+}
+
+// Called after the last synchronous Commit or on any earlier exit.
+// RETURNING has already copied its images into the connection's pointDocs.
+func (d *database) putFileChangeLocked(f *fileChange) {
+	f.work.end()
+	// A panic can skip the statement runner's normal release of borrows.
+	// Discard the whole lease before writeTurn forwards the panic.
+	if cause := recover(); cause != nil {
+		f.release()
+		panic(cause)
+	}
+	a := &f.access
+	clear(f.seed[:])
+	*a = fileAccess{
+		claims:  a.claims,
+		rows:    memlife.ResetSlice(a.rows, maxRetainedInsertSeeds),
+		removed: memlife.ResetSlice(a.removed, maxRetainedAccessBytes/16),
+		raw:     memlife.ReuseBytes(a.raw, maxRetainedAccessBytes),
+	}
+	if d.fileChange != nil || d.closed {
+		f.release()
+		return
+	}
+	d.fileChange = f
+}
+
+func (f *fileChange) release() {
+	if seen := f.work.joined.seen; seen != nil {
+		_ = seen.Close()
+	}
+	fileChangeLeases.Release(f)
+}
+
+func (d *database) releaseFileChangeLocked() {
+	if f := d.fileChange; f != nil {
+		d.fileChange = nil
+		f.release()
+	}
 }
 
 // changeRowsLocked runs an UPDATE or DELETE of a file table outside a
@@ -42,30 +117,18 @@ func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStateme
 			return res, derr
 		}
 	}
-	if c.fileChange == nil {
-		c.fileChange = new(fileChange)
-	}
-	name, w, access := statement.Table(), &c.fileChange.work, &c.fileChange.access
-	*access = fileAccess{c: c, table: t, name: name, limits: limits, claims: access.claims, rows: c.insertSeeds[:0], removed: access.removed[:0], raw: access.raw}
-	defer func() {
-		c.insertSeeds, access.rows = access.rows, nil
-		c.resetInsertSeeds()
-		clear(access.removed)
-		if 16*cap(access.removed) > maxRetainedAccessBytes {
-			access.removed = nil
-		}
-		if cap(access.raw) > maxRetainedAccessBytes {
-			access.raw = nil
-		}
-		access.c, access.table, access.keys = nil, nil, nil
-		w.end()
-	}()
+	f := c.db.takeFileChangeLocked()
+	defer c.db.putFileChangeLocked(f)
+	name, w, access := statement.Table(), &f.work, &f.access
+	access.c, access.table, access.name, access.limits = c, t, name, limits
 
 	update := statement.Kind() == query.DMLUpdate
 	var source dml.Source = &w.remove
 	var rules dml.Rules
 	if update {
-		if err := c.beginUpdateRows(&w.rows, statement, args, t, t.schema, &c.insertTape, limits); err != nil {
+		// SET finishes reading the source index before the replacement is
+		// validated, so those two phases can share one tape.
+		if err := c.beginUpdateRows(&w.rows, statement, args, t, t.schema, &w.rows.set.tape, limits); err != nil {
 			return nil, err
 		}
 		w.update.Table = &w.rows
@@ -96,7 +159,9 @@ func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStateme
 		w.after = append(w.after, &w.returning)
 	}
 	rows := dml.Rows{Reader: access, Keys: keys, Whole: true}
+	access.oneRow = len(keys) == 1
 	if update {
+		w.rows.oneRow = access.oneRow
 		w.update.Select(rows)
 	} else {
 		w.remove.Select(rows)

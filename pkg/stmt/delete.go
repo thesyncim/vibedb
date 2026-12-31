@@ -15,7 +15,7 @@ type Delete struct {
 }
 
 // Each implements Source.
-func (d *Delete) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+func (d *Delete) Each(ctx context.Context, c *tableaccess.Changes, dst Emitter) error {
 	if d.KeysOnly {
 		d.size = maxTargetRows
 		if d.Whole {
@@ -29,7 +29,7 @@ func (d *Delete) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 			for _, key := range d.keys {
 				c.Delete(key, nil)
 			}
-			if err := emit(); err != nil {
+			if err := dst.Emit(); err != nil {
 				return err
 			}
 		}
@@ -42,7 +42,7 @@ func (d *Delete) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 		for i := range d.old.Len() {
 			c.Delete(d.old.Key(i), d.old.Doc(i))
 		}
-		if err := emit(); err != nil {
+		if err := dst.Emit(); err != nil {
 			return err
 		}
 	}

@@ -14,6 +14,11 @@ import (
 
 var errGone = errors.New("gone")
 
+type emitFunc func() error
+
+func (emitFunc) Mark() (tableaccess.Mark, error) { return tableaccess.Mark{}, nil }
+func (f emitFunc) Emit() error                   { return f() }
+
 // rowReader is a table of rows in memory.
 type rowReader map[string]string
 
@@ -51,7 +56,7 @@ func TestRowsReadEveryKeyOnceInOrder(t *testing.T) {
 			var c tableaccess.Changes
 			var got []string
 			largest := 0
-			err := d.Each(t.Context(), &c, func() error {
+			err := d.Each(t.Context(), &c, emitFunc(func() error {
 				bytes := 0
 				for i := range c.Len() {
 					key, doc := c.Old(i)
@@ -64,7 +69,7 @@ func TestRowsReadEveryKeyOnceInOrder(t *testing.T) {
 				largest = max(largest, bytes)
 				c.Reset()
 				return nil
-			})
+			}))
 			if err != nil || !slices.Equal(got, keys) {
 				t.Fatalf("%d rows of %d bytes: got %d, %v", test.rows, test.width, len(got), err)
 			}
@@ -80,7 +85,7 @@ func TestRowsReportAMissingRow(t *testing.T) {
 	delete(table, keys[70])
 	d := Delete{Rows: Rows{Reader: table, Keys: keys, Gone: errGone}}
 	var c tableaccess.Changes
-	if err := d.Each(t.Context(), &c, func() error { c.Reset(); return nil }); !errors.Is(err, errGone) {
+	if err := d.Each(t.Context(), &c, emitFunc(func() error { c.Reset(); return nil })); !errors.Is(err, errGone) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -104,7 +109,7 @@ func TestUpdateHandsOnTheRowsBeforeARefusedOne(t *testing.T) {
 			u := Update{Rows: Rows{Reader: table, Keys: keys, Gone: errGone}, Table: &refuseRow{refused}}
 			var c, out tableaccess.Changes
 			written := 0
-			err := u.Each(t.Context(), &c, func() error {
+			err := u.Each(t.Context(), &c, emitFunc(func() error {
 				for from := 0; from < c.Len(); {
 					out.Reset()
 					n, err := u.Apply(t.Context(), &c, from, &out)
@@ -119,7 +124,7 @@ func TestUpdateHandsOnTheRowsBeforeARefusedOne(t *testing.T) {
 				}
 				c.Reset()
 				return nil
-			})
+			}))
 			if !errors.Is(err, errGone) || written != refused {
 				t.Fatalf("wrote %d rows before row %d, %v", written, refused, err)
 			}
@@ -159,7 +164,7 @@ func TestUpdateSharesRowsInOrder(t *testing.T) {
 			u := Update{Rows: Rows{Reader: table, Keys: keys, Gone: errGone}, Table: &splitRow{refused: refused}}
 			var c, out tableaccess.Changes
 			written := 0
-			err := u.Each(t.Context(), &c, func() error {
+			err := u.Each(t.Context(), &c, emitFunc(func() error {
 				for from := 0; from < c.Len(); {
 					out.Reset()
 					n, err := u.Apply(t.Context(), &c, from, &out)
@@ -180,7 +185,7 @@ func TestUpdateSharesRowsInOrder(t *testing.T) {
 				}
 				c.Reset()
 				return nil
-			})
+			}))
 			if refused < 0 {
 				if err != nil || written != len(keys) {
 					t.Fatalf("wrote %d rows, %v", written, err)

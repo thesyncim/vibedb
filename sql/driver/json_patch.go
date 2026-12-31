@@ -259,6 +259,14 @@ const (
 // checked-out tape untouched and use unretained storage below.
 var jsonIndexPool scratchlease.Pool[[]vibejson.IndexEntry]
 
+// Start with one static tape in the existing eight-slot pool. The pool
+// grants exclusive ownership just as it does for later, concurrent users.
+var firstJSONIndex = (&[jsonIndexPoolDefaultCap]vibejson.IndexEntry{})[:]
+
+func init() {
+	jsonIndexPool.Put(&firstJSONIndex)
+}
+
 // buildPooledJSONIndex validates and indexes document using a pooled entry
 // buffer so steady-state callers perform zero heap allocations for indexing.
 // Callers must pass the returned pool handle to releasePooledJSONIndex before
@@ -301,7 +309,11 @@ func buildPooledJSONIndex(document []byte) (vibejson.Index, *[]vibejson.IndexEnt
 }
 
 func releasePooledJSONIndex(bufPtr *[]vibejson.IndexEntry) {
-	jsonIndexPool.Put(bufPtr)
+	if !jsonIndexPool.Put(bufPtr) && bufPtr == &firstJSONIndex {
+		// If concurrent owners filled the pool, don't retain a grown tape
+		// through the static header after it loses its slot.
+		firstJSONIndex = nil
+	}
 }
 
 func patchJSONObject(document []byte, patches []jsonObjectPatch, maxDocumentBytes int) ([]byte, error) {

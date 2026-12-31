@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	dml "github.com/thesyncim/vibedb/pkg/stmt"
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -77,7 +78,7 @@ func (s *MergeSource) into(meta *tableMeta, schema *store.Schema, env ExprEnv, m
 }
 
 // Each implements stmt.Source.
-func (s *MergeSource) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+func (s *MergeSource) Each(ctx context.Context, c *tableaccess.Changes, emit dml.Emitter) error {
 	if len(s.Rows) == 0 {
 		return nil
 	}
@@ -97,7 +98,7 @@ func (s *MergeSource) Each(ctx context.Context, c *tableaccess.Changes, emit fun
 	}
 	s.changed.Reset()
 	flush := func() error {
-		err := emit()
+		err := emit.Emit()
 		s.arena = s.arena[:0]
 		inserts.canonical = inserts.canonical[:0]
 		return err

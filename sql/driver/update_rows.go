@@ -37,6 +37,7 @@ type updateRows struct {
 	functions   *wasmFuncRegistry
 	triggers    bool
 	synthetic   bool
+	oneRow      bool // file statement with exactly one selected key
 	triggerPlan *localTriggerPlan
 	tape        *[]vibejson.IndexEntry
 
@@ -301,6 +302,12 @@ func (u *updateRows) UpdateRow(ctx context.Context, row int, key, old []byte) ([
 	}
 	if len(document) == 0 || len(u.document) != 0 && &document[0] == &u.document[0] {
 		return newKey, document, nil
+	}
+	// A one-row statement can lend the assignment buffer until Commit.
+	// No following row can overwrite it. Other transformations may return
+	// shorter-lived storage, so only lend our own buffer.
+	if u.oneRow && cap(u.set.doc) != 0 && &document[0] == &u.set.doc[:1][0] {
+		return newKey, document[:len(document):len(document)], nil
 	}
 	// The next row reuses the buffers this one was built in.
 	start := len(u.docs)

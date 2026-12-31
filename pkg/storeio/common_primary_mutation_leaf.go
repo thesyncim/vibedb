@@ -35,6 +35,17 @@ func NewPrimaryLeafMutationScratchIn(storage []byte) *PrimaryLeafMutationScratch
 	return s
 }
 
+// PageScratch lends the caller the writable page partition until the next
+// use of that page or teardown of its owner. RenderRecordsWithScratch can
+// run while the caller owns the page because its heap is disjoint. The
+// caller must finish all reads of the assembled page before reusing it.
+func (s *PrimaryLeafMutationScratch) PageScratch() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.page[:len(s.page):len(s.page)]
+}
+
 func (s *PrimaryLeafMutationScratch) grow(size int) {
 	// A checkpoint merges up to one posting window of pending inserts
 	// into the rendered base in place, even on an unindexed 256-row stripe.

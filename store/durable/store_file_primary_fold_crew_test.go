@@ -115,8 +115,8 @@ func TestFoldCrewStartGrowsLanesInPlace(t *testing.T) {
 	if &crew4.lanes[0].workPage()[0] != p0 || crew4.lanes[0].rowScratch() != r0 {
 		t.Fatalf("existing lane fallback storage was replaced on grow")
 	}
-	if len(crew4.leaves) < 4*primaryFoldLeavesPerWorker || cap(crew4.work) < 4 {
-		t.Fatalf("crew leaves/work not grown: leaves=%d workCap=%d", len(crew4.leaves), cap(crew4.work))
+	if len(crew4.leaves) != 0 || cap(crew4.work) < 4 {
+		t.Fatalf("unused result slots or short work queue: leaves=%d workCap=%d", len(crew4.leaves), cap(crew4.work))
 	}
 	// Hold one task on each lane until all four have started. The runner
 	// reused from the two-lane crew must see the current slice after growth.

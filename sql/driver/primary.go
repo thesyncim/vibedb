@@ -281,6 +281,7 @@ func (c *conn) bindPointPredicateKeys(
 	// Borrowed strings from the prior execution must stop being reachable
 	// before their backing arena is reused.
 	clear(c.pointKeys)
+	clear(c.onePointKey[:])
 	c.pointKeys = c.pointKeys[:0]
 	c.pointKeyRaw = c.pointKeyRaw[:0]
 	c.pointKeyEnds = c.pointKeyEnds[:0]
@@ -344,6 +345,15 @@ func (c *conn) bindPointPredicateKeys(
 			continue
 		}
 		candidate := c.pointKeyRaw[start:]
+		if len(operands) == 1 {
+			// A single key is already final. No offsets or deduplication
+			// are needed before lending its bytes to the caller.
+			if cap(c.pointKeys) == 0 {
+				c.pointKeys = c.onePointKey[:0]
+			}
+			c.pointKeys = append(c.pointKeys, byteview.String(candidate))
+			return c.pointKeys, nil
+		}
 		duplicate := false
 		priorStart := 0
 		for _, priorEnd := range c.pointKeyEnds {

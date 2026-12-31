@@ -333,9 +333,29 @@ every accepted record and the exact truncation boundary:
   remain valid through queueing, promotion and durable completion. The
   leader signals after its last access. The submitting connection consumes
   the result and clears the request before another statement can use it.
-- A checkpoint worker borrows its input changes through the final merged key
-  lookup. It drops row, column and page references before another table can
-  reuse the worker. Row buffers and work pages grow only on paths using them.
+- The general SQL write queue borrows a VibeMem waiter only for followers.
+  A cancellation can withdraw a queued turn. Once another writer has taken
+  that turn, its owner waits for the completion signal before returning the
+  waiter. Contended database locks share the same bounded idle list. Only
+  cooperative cancellation flags need a polling timer.
+- File UPDATE and DELETE borrow one database workspace under the writer
+  lock. Nested writes get separate storage. RETURNING copies its rows to the
+  connection before the workspace is cleared. Database close releases the
+  idle lease.
+- On unindexed compact leaves wider than 256 rows, batched integer updates
+  publish a shared slot with the pending records. The low hash byte is only
+  a hint. Reads and folds compare full keys, and updates to one key in a
+  wave run in submission order. Indexed leaves keep stable posting slots.
+  The journal records one final value per changed key. When a record no
+  longer fits, the writer can grow or recycle the journal and resolve the
+  request again before publishing. The direct batch API declines waves
+  over 256 requests before changing any rows.
+- Each checkpoint worker drops borrowed page, dictionary and row references
+  after the last merged key lookup. Replacement-only merges can keep the
+  key stream and decode one stored column at a time. The first two output
+  images in a wave can borrow disjoint writer pages. The writer copies each
+  image into its transaction in order, and detaches the pages before the
+  next wave or on exit, including a failed checkpoint.
 - `RecoveryJournal` optionally coalesces sequential appends in a 64 KiB buffer
   (`recoveryJournalWriteBufSize = 65536`). A flush error stays sticky until
   `Recycle` drops the affected window.

@@ -142,7 +142,7 @@ func TestFieldDeltaCombinerClose(t *testing.T) {
 func TestFieldDeltaScratchGrowthReleasesKeys(t *testing.T) {
 	var fc fieldDeltaCombiner
 	for _, count := range []int{4, 5, groupCommitMaxBatch + 1, 1} {
-		fc.initScratch()
+		fc.initScratch(count)
 		fc.buckets = append(fc.buckets, fieldDeltaBucketState{})
 		fc.arena = append(fc.arena, 1)
 		for i := range count {

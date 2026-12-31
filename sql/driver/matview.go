@@ -80,13 +80,14 @@ type matViewRows struct {
 
 	keys    [][]byte
 	changes *tableaccess.Changes
-	emit    func() error
+	emit    dml.Emitter
 	batch   []byte // the rows the changes lend
 	next    uint64
 }
 
-func (r *matViewRows) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+func (r *matViewRows) Each(ctx context.Context, c *tableaccess.Changes, emit dml.Emitter) error {
 	r.changes, r.emit = c, emit
+	defer func() { r.changes, r.emit = nil, nil }()
 	r.keys = make([][]byte, len(r.outputs))
 	for i, name := range r.outputs {
 		r.keys[i] = appendJSONString(nil, name)
@@ -111,7 +112,7 @@ func (r *matViewRows) consume(cursor *query.Cursor) error {
 	r.batch = appendMatViewRowKey(r.batch, r.next)
 	r.batch = appendMaterializedRow(r.batch, cursor, r.keys)
 	if n := r.changes.Len(); n == r.maxRows || n > 0 && len(r.batch) > r.maxBytes {
-		if err := r.emit(); err != nil {
+		if err := r.emit.Emit(); err != nil {
 			return err
 		}
 		r.batch = append(r.batch[:0], r.batch[start:]...)

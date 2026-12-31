@@ -25,9 +25,9 @@ type zeroAllocUpsertSource struct {
 	key, doc []byte
 }
 
-func (s zeroAllocUpsertSource) Each(_ context.Context, c *tableaccess.Changes, emit func() error) error {
+func (s zeroAllocUpsertSource) Each(_ context.Context, c *tableaccess.Changes, dst Emitter) error {
 	c.Insert(s.key, s.doc)
-	return emit()
+	return dst.Emit()
 }
 
 type zeroAllocUpsertTable struct {

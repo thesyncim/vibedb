@@ -22,6 +22,8 @@ const (
 // Rows are the rows an UPDATE or DELETE changes. The statement selects all
 // their keys before its first write, so it never meets a row it wrote, and
 // changes them in key order, so every engine reports the same row's error.
+// Do not copy a running selection. End detaches all point storage before
+// the owner is reused, including when a reader or emitter fails.
 type Rows struct {
 	Reader tableaccess.Reader
 	Keys   []string // in key order
@@ -41,12 +43,15 @@ type Rows struct {
 	oneKey   [1][]byte // avoids slice heap allocs on cold single-row UPDATE/DELETE
 	oneFound [1]bool
 	old      tableaccess.RowBatch
+	point    tableaccess.PointScratch
 }
 
 // Select sets the rows and keeps the buffers of the statement before.
 func (r *Rows) Select(rows Rows) {
-	rows.keys, rows.found, rows.old = r.keys, r.found, r.old
-	*r = rows
+	if r.at != 0 {
+		r.end()
+	}
+	r.Reader, r.Keys, r.Gone, r.Whole = rows.Reader, rows.Keys, rows.Gone, rows.Whole
 }
 
 // next reads the next batch of rows into r.old. more is false at the end.
@@ -55,6 +60,9 @@ func (r *Rows) next(ctx context.Context) (more bool, err error) {
 		return false, nil
 	}
 	r.old.Reset()
+	if len(r.Keys) == 1 {
+		r.point.Bind(&r.old)
+	}
 	for rows := 0; ; {
 		start := r.old.Bytes()
 		switch {
@@ -117,7 +125,7 @@ func (r *Rows) end() {
 	if cap(keys) == len(r.oneKey) && &keys[:1][0] == &r.oneKey[0] {
 		keys = nil
 	} else {
-		clear(keys)
+		clear(keys[:cap(keys)])
 		keys = keys[:0]
 	}
 	if cap(found) == len(r.oneFound) && &found[:1][0] == &r.oneFound[0] {
@@ -125,10 +133,12 @@ func (r *Rows) end() {
 	} else {
 		found = found[:0]
 	}
-	old := r.old
-	old.Reset()
-	if r.most > maxRetainedBytes {
-		old = tableaccess.RowBatch{}
+	drop := r.most > maxRetainedBytes || r.old.Bytes() > maxRetainedBytes
+	r.point.Release(&r.old)
+	if drop {
+		r.old = tableaccess.RowBatch{}
 	}
-	*r = Rows{keys: keys, found: found, old: old}
+	r.keys, r.found = keys, found
+	r.Reader, r.Keys, r.Gone, r.Whole = nil, nil, nil, false
+	r.at, r.size, r.read, r.most = 0, 0, 0, 0
 }

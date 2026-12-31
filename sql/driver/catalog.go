@@ -607,6 +607,7 @@ type database struct {
 	catalogCommitBuf []byte
 	mu               databaseLock
 	turns            writeTurns
+	fileChange       *fileChange // idle only, protected by mu
 	path             string
 	dataDir          string
 	lockFile         *os.File

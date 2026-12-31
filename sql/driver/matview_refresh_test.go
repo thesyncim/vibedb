@@ -89,6 +89,9 @@ func TestMaterializedViewStreamsBatches(t *testing.T) {
 			if err != nil {
 				return err
 			}
+			if src.changes != nil || src.emit != nil {
+				t.Fatal("materialized view retained a completed statement")
+			}
 			if n != rows || sink.rows != rows || sink.most > 100 || sink.disorder {
 				t.Errorf("%s: %d rows, %+v", q, n, sink)
 			}
@@ -100,6 +103,9 @@ func TestMaterializedViewStreamsBatches(t *testing.T) {
 		src := &matViewRows{conn: c, query: "SELECT n FROM src", outputs: []string{"n"}, maxRows: 100, maxBytes: 1 << 20}
 		if _, err := new(dml.Write).Run(t.Context(), src, dml.Target{Writer: &refreshBatches{fail: context.Canceled}}); err == nil {
 			t.Error("a failed batch did not fail the statement")
+		}
+		if src.changes != nil || src.emit != nil {
+			t.Fatal("materialized view retained a failed statement")
 		}
 		return nil
 	})

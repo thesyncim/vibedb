@@ -77,14 +77,14 @@ func (w *insertWork) end() {
 // Each implements dml.Source. It only counts the rows of VALUES or the query:
 // Apply encodes each one, because an expression in it may draw from the
 // sequence that the row's defaults draw from next.
-func (w *insertWork) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+func (w *insertWork) Each(ctx context.Context, c *tableaccess.Changes, emit dml.Emitter) error {
 	if w.encode {
 		return w.encodeEach(ctx, c, emit)
 	}
 	total := len(w.values.insert.Rows) + len(w.selected)
 	for i := range total {
 		if c.Insert(nil, nil); c.Len() == w.batch && i+1 < total {
-			if err := emit(); err != nil {
+			if err := emit.Emit(); err != nil {
 				return err
 			}
 		}
@@ -118,7 +118,7 @@ func (w *insertWork) encodeRow(ctx context.Context) ([]byte, string, error) {
 
 // encodeEach encodes rows directly into c in batches of w.batch, avoiding an
 // intermediate placeholder batch when Upsert runs without separate Rules.
-func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emit dml.Emitter) error {
 	f := &w.values
 	w.resetBatchArenas()
 	if p := f.rows.triggerPlan; p != nil {
@@ -135,7 +135,7 @@ func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emi
 				return err
 			}
 			if c.Len() != 0 {
-				if first := emit(); first != nil {
+				if first := emit.Emit(); first != nil {
 					return first
 				}
 			}
@@ -144,7 +144,7 @@ func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emi
 		c.Insert(byteview.Bytes(key), document)
 		w.row++
 		if c.Len() == w.batch {
-			if err := emit(); err != nil {
+			if err := emit.Emit(); err != nil {
 				return err
 			}
 			w.resetBatchArenas()
