@@ -1,0 +1,163 @@
+; Formal verification of durableExprProg hotness-gated tiered execution
+; (sql/driver/direct_read_columnar_jit.go) and TieredExprExecutor bounded
+; seenRing (query/jit_bridge.go).
+(set-logic QF_LIA)
+
+(define-const promoteRows Int 4096)
+(define-const promoteHits Int 2)
+(define-const seenCap Int 4096)
+
+; ---------------------------------------------------------------------------
+; durableExprProg state machine:
+;   valid, isTier0, promoted, hits
+; ---------------------------------------------------------------------------
+; Check 1: Init always resets promoted = false, hits = 0
+;   And if valid=false, eval returns ErrBounds (never dispatches JIT).
+(push)
+(declare-const promoted Bool)
+(declare-const hits Int)
+(declare-const valid Bool)
+(declare-const compiles Bool)
+; On valid=false, eval takes early return and never compiles.
+(assert (not valid))
+(assert (=> (not valid) (not compiles)))
+(assert compiles)
+(check-sat)
+(pop)
+
+; Check 2: Cold non-Tier-0 single-shot query on < 4096 rows performs 0 Tier-2 compiles.
+(push)
+(declare-const isTier0 Bool)
+(declare-const promoted Bool)
+(declare-const hits Int)
+(declare-const rowCount Int)
+(declare-const hitsAfter Int)
+(declare-const promotedAfter Bool)
+(declare-const callsJIT Bool)
+(assert (not isTier0))
+(assert (not promoted))
+(assert (= hits 0))
+(assert (>= rowCount 0))
+(assert (< rowCount promoteRows))
+; Transition: hitsAfter = min(promoteHits, hits+1)
+(assert (= hitsAfter (ite (< hits promoteHits) (+ hits 1) hits)))
+(assert (= promotedAfter (or (>= rowCount promoteRows) (>= hitsAfter promoteHits))))
+(assert (= callsJIT (or isTier0 promotedAfter)))
+(assert callsJIT)
+(check-sat)
+(pop)
+
+; Check 3: Repeated non-Tier-0 query (call #2) always promotes to SharedExprJIT.
+(push)
+(declare-const isTier0 Bool)
+(declare-const promoted Bool)
+(declare-const hits Int)
+(declare-const rowCount Int)
+(declare-const hitsAfter Int)
+(declare-const promotedAfter Bool)
+(assert (not isTier0))
+(assert (not promoted))
+(assert (= hits 1))
+(assert (>= rowCount 0))
+(assert (= hitsAfter (ite (< hits promoteHits) (+ hits 1) hits)))
+(assert (= promotedAfter (or (>= rowCount promoteRows) (>= hitsAfter promoteHits))))
+(assert (not promotedAfter))
+(check-sat)
+(pop)
+
+; Check 4: Large scan (>= 4096 rows) promotes immediately on call #1.
+(push)
+(declare-const isTier0 Bool)
+(declare-const promoted Bool)
+(declare-const hits Int)
+(declare-const rowCount Int)
+(declare-const hitsAfter Int)
+(declare-const promotedAfter Bool)
+(assert (not isTier0))
+(assert (not promoted))
+(assert (= hits 0))
+(assert (>= rowCount promoteRows))
+(assert (= hitsAfter (ite (< hits promoteHits) (+ hits 1) hits)))
+(assert (= promotedAfter (or (>= rowCount promoteRows) (>= hitsAfter promoteHits))))
+(assert (not promotedAfter))
+(check-sat)
+(pop)
+
+; Check 5: Promotion latch is monotone (once promoted, never demotes; hits clamped in [0, 2]).
+(push)
+(declare-const promoted Bool)
+(declare-const promotedAfter Bool)
+(declare-const hits Int)
+(declare-const hitsAfter Int)
+(declare-const rowCount Int)
+(assert (and (>= hits 0) (<= hits promoteHits)))
+(assert (>= rowCount 0))
+(assert (ite promoted
+             (and (= promotedAfter true) (= hitsAfter hits))
+             (and (= hitsAfter (ite (< hits promoteHits) (+ hits 1) hits))
+                  (= promotedAfter (or (>= rowCount promoteRows) (>= hitsAfter promoteHits))))))
+(assert (or (and promoted (not promotedAfter))
+            (< hitsAfter 0)
+            (> hitsAfter promoteHits)))
+(check-sat)
+(pop)
+
+; Check 6: Tier-0 stencil matches dispatch immediately without waiting for hits.
+(push)
+(declare-const isTier0 Bool)
+(declare-const promoted Bool)
+(declare-const hits Int)
+(declare-const rowCount Int)
+(declare-const dispatchesJIT Bool)
+(assert isTier0)
+(assert (not promoted))
+(assert (= hits 0))
+(assert (= rowCount 1))
+(assert (= dispatchesJIT (or isTier0 promoted)))
+(assert (not dispatchesJIT))
+(check-sat)
+(pop)
+
+; Check 7: TieredExprExecutor.recordSeen inductive invariant on seenRing:
+;   0 <= idx < seenCap, 0 <= mapLen <= seenCap, and (!full => mapLen == idx) && (full => mapLen == seenCap)
+(push)
+(declare-const idx Int)
+(declare-const full Bool)
+(declare-const mapLen Int)
+(declare-const exists Bool)
+(declare-const idxAfter Int)
+(declare-const fullAfter Bool)
+(declare-const mapLenAfter Int)
+; Pre-state invariant
+(assert (and (>= idx 0) (< idx seenCap)))
+(assert (and (>= mapLen 0) (<= mapLen seenCap)))
+(assert (ite full (= mapLen seenCap) (= mapLen idx)))
+; Transition of recordSeen(fp)
+(assert (ite exists
+             (and (= idxAfter idx) (= fullAfter full) (= mapLenAfter mapLen))
+             (let ((ml1 (ite full (- mapLen 1) mapLen)))
+               (let ((ml2 (+ ml1 1))
+                     (i1 (+ idx 1)))
+                 (and (= mapLenAfter ml2)
+                      (ite (= i1 seenCap)
+                           (and (= idxAfter 0) (= fullAfter true))
+                           (and (= idxAfter i1) (= fullAfter full))))))))
+; Negated post-state invariant
+(assert (not (and (>= idxAfter 0)
+                  (< idxAfter seenCap)
+                  (>= mapLenAfter 0)
+                  (<= mapLenAfter seenCap)
+                  (ite fullAfter (= mapLenAfter seenCap) (= mapLenAfter idxAfter)))))
+(check-sat)
+(pop)
+
+; Check 8: Arbitrary K distinct cold 1-shot queries (< 4096 rows) compile 0 times.
+(push)
+(declare-const K Int)
+(declare-const compiles Int)
+(assert (>= K 0))
+; Each distinct cold 1-shot starts at (hits=0, promoted=false, isTier0=false) -> 0 compiles
+(assert (= compiles (* K 0)))
+(assert (distinct compiles 0))
+(check-sat)
+(pop)

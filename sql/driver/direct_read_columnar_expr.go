@@ -2081,6 +2081,9 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 			case sqlast.ScalarMultiply:
 				c0, c1, c2, c3 = a.loF*b.loF, a.loF*b.hiF, a.hiF*b.loF, a.hiF*b.hiF
 			case sqlast.ScalarDivide:
+				if b.loF <= 0 && b.hiF >= 0 {
+					return false
+				}
 				c0, c1, c2, c3 = a.loF/b.loF, a.loF/b.hiF, a.hiF/b.loF, a.hiF/b.hiF
 			default:
 				return false

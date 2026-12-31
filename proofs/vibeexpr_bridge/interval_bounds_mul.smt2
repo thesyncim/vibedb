@@ -1,0 +1,118 @@
+; Formal verification of exact int64 multiplication, interval multiplication,
+; sumFitsInt64, and exhaustive truncating integer division monotonicity over
+; exact mathematical integers (QF_NIA).
+(set-logic QF_NIA)
+
+(define-const minI64 Int (- 9223372036854775808))
+(define-const maxI64 Int 9223372036854775807)
+(define-const two63  Int 9223372036854775808)
+(define-const two64  Int 18446744073709551616)
+
+(define-fun inI64 ((x Int)) Bool (and (<= minI64 x) (<= x maxI64)))
+(define-fun absInt ((x Int)) Int (ite (< x 0) (- x) x))
+(define-fun min2 ((a Int) (b Int)) Int (ite (<= a b) a b))
+(define-fun max2 ((a Int) (b Int)) Int (ite (>= a b) a b))
+(define-fun min4 ((a Int) (b Int) (c Int) (d Int)) Int (min2 (min2 a b) (min2 c d)))
+(define-fun max4 ((a Int) (b Int) (c Int) (d Int)) Int (max2 (max2 a b) (max2 c d)))
+
+(define-fun mulOK ((a Int) (b Int) (hi Int) (lo Int)) Bool
+  (and (= hi 0)
+       (ite (distinct (< a 0) (< b 0))
+            (<= lo two63)
+            (<= lo maxI64))))
+
+; Check 1: mulI64Exact accepts (a, b) iff exact product a*b lies in [MinInt64, MaxInt64]
+(push)
+(declare-const a Int) (declare-const b Int)
+(declare-const hi Int) (declare-const lo Int)
+(assert (inI64 a)) (assert (inI64 b))
+(assert (>= hi 0)) (assert (>= lo 0)) (assert (< lo two64))
+(assert (= (* (absInt a) (absInt b)) (+ (* hi two64) lo)))
+(assert (distinct (mulOK a b hi lo) (inI64 (* a b))))
+(check-sat)
+(pop)
+
+; Check 2: When mulI64Exact succeeds, its returned signed value equals a*b exactly
+(push)
+(declare-const a Int) (declare-const b Int)
+(declare-const hi Int) (declare-const lo Int)
+(assert (inI64 a)) (assert (inI64 b))
+(assert (>= hi 0)) (assert (>= lo 0)) (assert (< lo two64))
+(assert (= (* (absInt a) (absInt b)) (+ (* hi two64) lo)))
+(assert (mulOK a b hi lo))
+(assert (let ((res (ite (distinct (< a 0) (< b 0)) (- lo) lo)))
+          (distinct res (* a b))))
+(check-sat)
+(pop)
+
+; Check 3: mulIntervalExact 4-corner soundness (all x in [aLo,aHi], y in [bLo,bHi])
+(push)
+(declare-const aLo Int) (declare-const aHi Int)
+(declare-const bLo Int) (declare-const bHi Int)
+(declare-const x Int) (declare-const y Int)
+(assert (and (inI64 aLo) (inI64 aHi) (inI64 bLo) (inI64 bHi)))
+(assert (and (<= aLo x) (<= x aHi) (<= bLo y) (<= y bHi)))
+(assert (and (inI64 (* aLo bLo)) (inI64 (* aLo bHi))
+             (inI64 (* aHi bLo)) (inI64 (* aHi bHi))))
+(assert (let ((lo (min4 (* aLo bLo) (* aLo bHi) (* aHi bLo) (* aHi bHi)))
+              (hi (max4 (* aLo bLo) (* aLo bHi) (* aHi bLo) (* aHi bHi))))
+          (not (and (inI64 (* x y))
+                    (<= lo (* x y))
+                    (<= (* x y) hi)))))
+(check-sat)
+(pop)
+
+; Check 4: sumFitsInt64(lo, hi, rows) implies exact sum of rows values in [lo, hi] fits in int64
+(push)
+(declare-const lo Int) (declare-const hi Int)
+(declare-const rows Int) (declare-const sum Int)
+(declare-const h Int) (declare-const l Int)
+(assert (inI64 lo)) (assert (inI64 hi))
+(assert (<= lo hi)) (assert (> rows 0))
+(assert (>= h 0)) (assert (>= l 0)) (assert (< l two64))
+(assert (let ((maxAbs (max2 (absInt lo) (absInt hi))))
+          (and (= (* maxAbs rows) (+ (* h two64) l))
+               (= h 0)
+               (<= l maxI64)
+               (<= (* lo rows) sum)
+               (<= sum (* hi rows)))))
+(assert (not (inI64 sum)))
+(check-sat)
+(pop)
+
+; Check 5a: Truncating integer division monotonicity for ANY d > 0:
+;   a <= x <= b => qa <= qx <= qb
+(push)
+(declare-const a Int) (declare-const x Int) (declare-const b Int) (declare-const d Int)
+(declare-const qa Int) (declare-const ra Int)
+(declare-const qx Int) (declare-const rx Int)
+(declare-const qb Int) (declare-const rb Int)
+(assert (and (<= a x) (<= x b) (> d 0)))
+(assert (and (= a (+ (* qa d) ra)) (< (absInt ra) d) (ite (>= a 0) (>= ra 0) (<= ra 0))))
+(assert (and (= x (+ (* qx d) rx)) (< (absInt rx) d) (ite (>= x 0) (>= rx 0) (<= rx 0))))
+(assert (and (= b (+ (* qb d) rb)) (< (absInt rb) d) (ite (>= b 0) (>= rb 0) (<= rb 0))))
+(assert (not (and (<= qa qx) (<= qx qb))))
+(check-sat)
+(pop)
+
+; Check 5b: Truncating integer division monotonicity for ANY d < 0:
+;   a <= x <= b => qb <= qx <= qa
+(push)
+(declare-const a Int) (declare-const x Int) (declare-const b Int) (declare-const d Int)
+(declare-const qa Int) (declare-const ra Int)
+(declare-const qx Int) (declare-const rx Int)
+(declare-const qb Int) (declare-const rb Int)
+(assert (and (<= a x) (<= x b) (< d 0)))
+(assert (and (= a (+ (* qa d) ra)) (< (absInt ra) (- d)) (ite (>= a 0) (>= ra 0) (<= ra 0))))
+(assert (and (= x (+ (* qx d) rx)) (< (absInt rx) (- d)) (ite (>= x 0) (>= rx 0) (<= rx 0))))
+(assert (and (= b (+ (* qb d) rb)) (< (absInt rb) (- d)) (ite (>= b 0) (>= rb 0) (<= rb 0))))
+(assert (not (and (<= qb qx) (<= qx qa))))
+(check-sat)
+(pop)
+
+; Check 5c: Exhaustiveness of Check 5a and Check 5b over all d != 0
+(push)
+(declare-const d Int)
+(assert (distinct (distinct d 0) (or (> d 0) (< d 0))))
+(check-sat)
+(pop)
