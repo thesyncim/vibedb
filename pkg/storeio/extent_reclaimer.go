@@ -164,6 +164,16 @@ func (r *ExtentReclaimer) Retire(extent FreeExtent) error {
 // RetireBatch atomically reserves retirement metadata for a publication. No
 // extent is recorded if capacity, shape, or overlap validation fails.
 func (r *ExtentReclaimer) RetireBatch(extents []FreeExtent) error {
+	return r.retireBatch(extents, true)
+}
+
+// ReturnBatch restores extents previously popped by AppendReusable without
+// double-counting them in retiredBytes.
+func (r *ExtentReclaimer) ReturnBatch(extents []FreeExtent) error {
+	return r.retireBatch(extents, false)
+}
+
+func (r *ExtentReclaimer) retireBatch(extents []FreeExtent, countRetired bool) error {
 	if r == nil {
 		return fmt.Errorf("%w: nil extent reclaimer", ErrInvalidWrite)
 	}
@@ -187,7 +197,9 @@ func (r *ExtentReclaimer) RetireBatch(extents []FreeExtent) error {
 		r.compactPendingLocked(1)
 		r.pending = append(r.pending, extent)
 		r.pendingBytes += extent.Length
-		r.retiredBytes += extent.Length
+		if countRetired {
+			r.retiredBytes += extent.Length
+		}
 		return nil
 	}
 	if r.indexed && r.intervals.len() != len(pending) ||
@@ -229,7 +241,9 @@ func (r *ExtentReclaimer) RetireBatch(extents []FreeExtent) error {
 	start := len(r.pending)
 	r.pending = append(r.pending, extents...)
 	r.pendingBytes += addedBytes
-	r.retiredBytes += addedBytes
+	if countRetired {
+		r.retiredBytes += addedBytes
+	}
 	added := r.pending[start:]
 	if len(added) > 1 && !reclamationGenerationOrdered(added) {
 		slices.SortStableFunc(added, compareReclamationGeneration)

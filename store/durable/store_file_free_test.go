@@ -803,3 +803,58 @@ func TestFileStoreResidentIndexedFirstFitAllocatesNothing(t *testing.T) {
 		t.Fatalf("resident indexed first fit allocations = %g, want 0", allocations)
 	}
 }
+
+func TestTrimBatchToFoldReserveSortsBeforeTrimmingAndKeepsRetiredBytes(t *testing.T) {
+	leases, err := storeio.NewGenerationLeases(storeio.GenerationLeaseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reclaimer, err := storeio.NewExtentReclaimer(leases, storeio.ExtentReclaimerOptions{MaxRetiredExtents: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three extents in two segments (segment size = 1 << 20), deliberately out of offset order.
+	const segBytes = uint64(1 << 20)
+	orig := []storeio.FreeExtent{
+		{Offset: 4096, Length: 4096, RetiredGeneration: 1},
+		{Offset: segBytes * 2, Length: 4096, RetiredGeneration: 2},
+		{Offset: 8192, Length: 4096, RetiredGeneration: 3},
+	}
+	if err := reclaimer.RetireBatch(orig); err != nil {
+		t.Fatalf("RetireBatch: %v", err)
+	}
+	wantRetired := reclaimer.Stats().RetiredBytes
+
+	c := &Table{}
+	c.reclaimer = reclaimer
+	c.freeSegments = []storeio.FreeSegment{
+		{FirstOffset: 4096},
+		{FirstOffset: segBytes},
+		{FirstOffset: segBytes * 2},
+	}
+	c.freeDirty = make([]bool, 3)
+	// Leave exactly 1 segment of fold budget after accounting for already-dirty segments.
+	c.freeDirtyCount = c.freeFoldPageLimitFor(0)/2 - 1
+	batch, err := reclaimer.AppendReusable(make([]storeio.FreeExtent, 0, 3), 10, 10, 3)
+	if err != nil {
+		t.Fatalf("AppendReusable: %v", err)
+	}
+	// Put batch out of offset order to simulate generation order, then sort as refreshReusable does.
+	batch[0], batch[1], batch[2] = orig[0], orig[1], orig[2]
+	slices.SortFunc(batch, compareFreeExtentOffset)
+
+	trimmed, err := c.trimBatchToFoldReserve(batch, 0) // budget = 1 segment
+	if err != nil {
+		t.Fatalf("trimBatchToFoldReserve: %v", err)
+	}
+	// Sorted order keeps BOTH extents in segment 0 and returns segment 2's extent.
+	if len(trimmed) != 2 || trimmed[0].Offset != 4096 || trimmed[1].Offset != 8192 {
+		t.Fatalf("trimmed = %+v, want both segment-0 extents", trimmed)
+	}
+	if got := reclaimer.Stats().RetiredBytes; got != wantRetired {
+		t.Fatalf("RetiredBytes = %d after trim, want %d (must not double-count)", got, wantRetired)
+	}
+	if got := reclaimer.Stats().PendingBytes; got != 4096 {
+		t.Fatalf("PendingBytes = %d after trim, want 4096", got)
+	}
+}

@@ -255,6 +255,10 @@ func (c *Table) refreshReusableFor(
 	if err != nil {
 		return err
 	}
+	if len(batch) == 0 {
+		return nil
+	}
+	slices.SortFunc(batch, compareFreeExtentOffset)
 	// Reclamation is the only thing that scatters changes across segments, and a
 	// fold has to rewrite every segment one commit dirtied. Trimming the batch by
 	// the segments it would dirty is therefore what keeps a fold bounded, and it
@@ -267,7 +271,6 @@ func (c *Table) refreshReusableFor(
 	if len(batch) == 0 {
 		return nil
 	}
-	slices.SortFunc(batch, compareFreeExtentOffset)
 	c.freeReclaimed = batch
 	return c.mergeReusable(batch)
 }
@@ -318,7 +321,7 @@ func (c *Table) trimBatchToFoldReserve(
 			// tail has to be handed back rather than simply not used. Dropping it
 			// would lose the extents outright: nothing else remembers them, which
 			// is the same shape as the restart leak this subsystem just closed.
-			if err := c.reclaimer.RetireBatch(batch[i:]); err != nil {
+			if err := c.reclaimer.ReturnBatch(batch[i:]); err != nil {
 				return nil, err
 			}
 			return batch[:i], nil
