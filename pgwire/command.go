@@ -374,8 +374,8 @@ func (s *scanner) parseTransactionModes(mode *transactionMode, statement string)
 }
 
 // parseSavepointCommandCancelable admits SAVEPOINT, RELEASE [SAVEPOINT], and
-// ROLLBACK TO [SAVEPOINT] name. The name is a bare identifier; quoted names
-// and parameters are outside this surface.
+// ROLLBACK TO [SAVEPOINT] name. Unquoted identifiers fold ASCII letters to
+// lowercase; double-quoted identifiers unquote "" to " and preserve case.
 func parseSavepointCommandCancelable(src string, kind statementKind, check func() error) (string, error) {
 	return scanWithCancel(src, check, func(s *scanner) (string, error) {
 		var cmd string
@@ -404,9 +404,23 @@ func parseSavepointCommandCancelable(src string, kind statementKind, check func(
 		if kind != kindSavepoint && eqUpperASCII(s.peekWord(), "SAVEPOINT") {
 			s.word()
 		}
-		name := s.word()
-		if name == "" {
-			return "", newError(sqlstateSyntaxError, cmd+" requires a savepoint name")
+		s.skip()
+		var name string
+		if s.Pos < len(s.Src) && s.Src[s.Pos] == '"' {
+			q, ok := s.readDoubleQuoted()
+			if !ok {
+				return "", newError(sqlstateSyntaxError, "unterminated quoted identifier")
+			}
+			if q == "" {
+				return "", newError(sqlstateSyntaxError, "zero-length delimited identifier")
+			}
+			name = q
+		} else {
+			name = s.word()
+			if name == "" {
+				return "", newError(sqlstateSyntaxError, cmd+" requires a savepoint name")
+			}
+			name = toLowerASCIIIfNeeded(name)
 		}
 		if !s.atEnd() {
 			return "", newError(sqlstateSyntaxError, "malformed "+cmd+" command")

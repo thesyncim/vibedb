@@ -3,6 +3,7 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"strconv"
 	"time"
 
@@ -644,10 +645,28 @@ func (s *session) tryInlineSharedParseBindExec(data, dst []byte) ([]byte, int, b
 			if i < len(meta.paramOIDs) {
 				declaredOID = meta.paramOIDs[i]
 			}
-			v, isNull, parsed := view.decodeInt64(bindBody, i, declaredOID)
+			v, isNull, parsed := view.decodeFusedInt64Strict(bindBody, i, declaredOID)
 			if !parsed || isNull {
 				allInt = false
 				break
+			}
+			if declaredOID == 0 {
+				var pt sqldriver.ParamType
+				if i < len(meta.paramTypes) {
+					pt = meta.paramTypes[i]
+				}
+				var colOID int32
+				if i < len(meta.colParamOIDs) {
+					colOID = meta.colParamOIDs[i]
+				}
+				if (pt == sqldriver.ParamTypeInt2 || colOID == oidInt2) && (v < math.MinInt16 || v > math.MaxInt16) {
+					_ = s.takeCancel()
+					return dst, 0, false
+				}
+				if (pt == sqldriver.ParamTypeInt4 || colOID == oidInt4) && (v < math.MinInt32 || v > math.MaxInt32) {
+					_ = s.takeCancel()
+					return dst, 0, false
+				}
 			}
 			ip[i] = v
 		}
@@ -667,6 +686,7 @@ func (s *session) tryInlineSharedParseBindExec(data, dst []byte) ([]byte, int, b
 			}
 		}
 		wireParams := &s.fusedFlusher.wireParams
+		defer clear(wireParams[:nArgs])
 		for a := range nArgs {
 			wi := a
 			if meta.paramOrder != nil {

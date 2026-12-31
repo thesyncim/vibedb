@@ -3,15 +3,18 @@ package driver
 import (
 	"context"
 	"encoding/binary"
+	"math"
 	"slices"
+	"strconv"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
-	"strconv"
 )
+
+const pgDirectOIDUnknown = int32(705)
 
 // connPointScratch holds per-connection, single-consumer scratch storage so
 // concurrent sessions execute immutable *SharedPointPlan templates lock-free
@@ -422,19 +425,49 @@ func parseSharedWireParamInt64(p *DirectWireParam) (int64, bool) {
 		return 0, false
 	}
 	if p.Format == 1 {
-		switch len(p.Raw) {
-		case 2:
+		switch p.OID {
+		case pgDirectOIDInt2:
+			if len(p.Raw) != 2 {
+				return 0, false
+			}
 			return int64(int16(binary.BigEndian.Uint16(p.Raw))), true
-		case 4:
+		case pgDirectOIDInt4:
+			if len(p.Raw) != 4 {
+				return 0, false
+			}
 			return int64(int32(binary.BigEndian.Uint32(p.Raw))), true
-		case 8:
+		case pgDirectOIDInt8:
+			if len(p.Raw) != 8 {
+				return 0, false
+			}
 			return int64(binary.BigEndian.Uint64(p.Raw)), true
 		default:
 			return 0, false
 		}
 	}
+	if p.Format != 0 {
+		return 0, false
+	}
+	switch p.OID {
+	case 0, pgDirectOIDUnknown, pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDInt8:
+	default:
+		return 0, false
+	}
 	v, err := strconv.ParseInt(byteview.String(p.Raw), 10, 64)
-	return v, err == nil
+	if err != nil {
+		return 0, false
+	}
+	switch p.OID {
+	case pgDirectOIDInt2:
+		if v < math.MinInt16 || v > math.MaxInt16 {
+			return 0, false
+		}
+	case pgDirectOIDInt4:
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 // ExecSharedPointPGv3Params executes an immutable single- or composite-PK
@@ -459,6 +492,11 @@ func (s *Session) ExecSharedPointPGv3Params(
 		var iParams [2]int64
 		if paramCount >= 1 {
 			if params[0].IsNull {
+				if paramCount >= 2 && !params[1].IsNull {
+					if _, ok := parseSharedWireParamInt64(&params[1]); !ok {
+						return dst, 0, false, nil
+					}
+				}
 				if _, ok, cerr := s.checkSharedPointPreflight(ctx, sp, colOIDs, formats); cerr != nil {
 					return dst, 0, true, cerr
 				} else if !ok {

@@ -19,6 +19,7 @@ func TestRulesRefuseRelativeLiterals(t *testing.T) {
 	const refusal = "relative to now"
 	refused := []string{
 		`d <= 'today'`, `d <= 'today'::date`, `d <= DATE 'tomorrow'`, `d > 'yesterday'`, `ts < 'now'`, `ts < 'now'::timestamp`,
+		`daterange(d, d + 1) @> 'today'::date`,
 	}
 	for _, path := range []string{":memory:", t.TempDir() + "/rules.vdb"} {
 		db, err := stdsql.Open("vibedb", path)

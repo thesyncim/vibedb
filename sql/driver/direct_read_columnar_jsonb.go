@@ -873,17 +873,19 @@ func (j *directJSONBCol) evalUnshreddedStrPred(kd *jsonbKeyData, target []byte, 
 	if kd.fbStrEqGen == j.gen && kd.fbStrEqPrefix == prefix && bytes.Equal(kd.fbStrEqTarget, target) && len(kd.fbStrEqMask) >= nw {
 		return kd.fbStrEqMask[:nw], kd.fbStrEqNulls[:nw], true
 	}
-	kd.fbStrEqMask = growU64Cleared(kd.fbStrEqMask, nw)
-	kd.fbStrEqNulls = growU64Cleared(kd.fbStrEqNulls, nw)
+	mask := make([]uint64, nw)
+	nulls := make([]uint64, nw)
 	var err error
 	if prefix {
-		_, err = exprjit.EvalJSONBStrPrefixBatch(j.col, kd.keyBytes, target, j.rowNulls, kd.fbStrEqMask, kd.fbStrEqNulls)
+		_, err = exprjit.EvalJSONBStrPrefixBatch(j.col, kd.keyBytes, target, j.rowNulls, mask, nulls)
 	} else {
-		_, err = exprjit.EvalJSONBStrEqBatch(j.col, kd.keyBytes, target, j.rowNulls, kd.fbStrEqMask, kd.fbStrEqNulls)
+		_, err = exprjit.EvalJSONBStrEqBatch(j.col, kd.keyBytes, target, j.rowNulls, mask, nulls)
 	}
 	if err != nil {
 		return nil, nil, false
 	}
+	kd.fbStrEqMask = mask
+	kd.fbStrEqNulls = nulls
 	kd.fbStrEqTarget = append(kd.fbStrEqTarget[:0], target...)
 	kd.fbStrEqPrefix = prefix
 	kd.fbStrEqGen = j.gen
