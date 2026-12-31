@@ -689,7 +689,7 @@ func (s *session) tryInlineSharedParseBindExec(data, dst []byte) ([]byte, int, b
 	}
 	s.replaceUnnamedPortal()
 	if stats != nil {
-		s.server.recordStatementStatForSharedMeta(meta, s.database, s.user, time.Since(execStart), rows)
+		s.server.recordStatementStatForSharedMeta(meta, s.database, s.user, uint64(s.pid), time.Since(execStart), rows)
 	}
 	out = appendFusedCommandCompleteSelect(out, rows)
 	return appendReadyForQuery(out, s.transactionStatus()), bindEnd + tailLen, true

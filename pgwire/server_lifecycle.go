@@ -499,11 +499,11 @@ func (s *Server) recordStatementStatForPrepared(stmt *prepared, database, user s
 	s.stmtStats.recordForPrepared(stmt, database, user, dur, rows)
 }
 
-func (s *Server) recordStatementStatForSharedMeta(meta *sharedWireMeta, database, user string, dur time.Duration, rows int64) {
+func (s *Server) recordStatementStatForSharedMeta(meta *sharedWireMeta, database, user string, shardIdx uint64, dur time.Duration, rows int64) {
 	if s == nil || s.stmtStats == nil {
 		return
 	}
-	s.stmtStats.recordForSharedMeta(meta, database, user, dur, rows)
+	s.stmtStats.recordForSharedMeta(meta, database, user, shardIdx, dur, rows)
 }
 
 func (s *Server) resetStatementStats() {
