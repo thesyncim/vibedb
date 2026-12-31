@@ -632,6 +632,10 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 				local.hasHNSWEfSearch = true
 			} else {
 				c.hnswEfSearch = 0
+				if local != nil {
+					local.hnswEfSearch = 0
+					local.hasHNSWEfSearch = false
+				}
 			}
 			return result{}, nil
 		}
@@ -644,6 +648,10 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 			local.hasHNSWEfSearch = true
 		} else if !stmt.Local {
 			c.hnswEfSearch = val
+			if local != nil {
+				local.hnswEfSearch = 0
+				local.hasHNSWEfSearch = false
+			}
 		}
 		return result{}, nil
 	case "pg_trgm.similarity_threshold":
@@ -652,9 +660,15 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 			if stmt.Local && local != nil {
 				local.trgmSimThreshold = 0.3
 				local.hasTrgmSimThreshold = true
-			} else if c.sidecars != nil {
-				c.sidecars.trgmSimThreshold = 0
-				c.sidecars.hasTrgmSimThreshold = false
+			} else {
+				if c.sidecars != nil {
+					c.sidecars.trgmSimThreshold = 0
+					c.sidecars.hasTrgmSimThreshold = false
+				}
+				if local != nil {
+					local.trgmSimThreshold = 0
+					local.hasTrgmSimThreshold = false
+				}
 			}
 			return result{}, nil
 		}
@@ -669,6 +683,25 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 			sc := c.ensureSidecars()
 			sc.trgmSimThreshold = float32(f)
 			sc.hasTrgmSimThreshold = true
+			if local != nil {
+				local.trgmSimThreshold = 0
+				local.hasTrgmSimThreshold = false
+			}
+		}
+		return result{}, nil
+	case "all":
+		if stmt.Reset {
+			c.hnswEfSearch = 0
+			if c.sidecars != nil {
+				c.sidecars.trgmSimThreshold = 0
+				c.sidecars.hasTrgmSimThreshold = false
+			}
+			if local := c.txLocalSettings(); local != nil {
+				local.hnswEfSearch = 0
+				local.hasHNSWEfSearch = false
+				local.trgmSimThreshold = 0
+				local.hasTrgmSimThreshold = false
+			}
 		}
 		return result{}, nil
 	default:
