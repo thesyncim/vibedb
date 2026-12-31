@@ -53,6 +53,12 @@ func (j *statementRelationJoin) runStage(
 		if stage.onScalars.aggLimit, err = normalizeAggregateBytes(options); err != nil {
 			return 0, 0, 0, true, false, err
 		}
+		onOpts := options
+		if !onOpts.Replay {
+			onOpts.Clock = onOpts.Clock.resolved()
+		}
+		stage.onScalars.scalar.bindRuntimeOptions(onOpts)
+		defer stage.onScalars.scalar.unbindRuntimeOptions()
 	}
 	buildRows = right.rows
 	buildRight = true

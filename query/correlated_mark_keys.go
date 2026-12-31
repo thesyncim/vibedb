@@ -20,7 +20,11 @@ func (b *markBinding) hashInner(cols [][]scalar, row int, work *heapWorkBudget) 
 			continue
 		}
 		b.keyKinds[i] |= uint8(1) << uint8(value.kind)
-		part, err := b.hashBuildScalar(value, work)
+		var sem semanticOrder
+		if i < len(b.plan.keySem) {
+			sem = b.plan.keySem[i]
+		}
+		part, err := b.hashBuildScalar(sem, value, work)
 		if err != nil {
 			return 0, false, err
 		}
@@ -47,7 +51,11 @@ func (b *markBinding) hashOuter(cols [][]scalar, row int, scratch *evalScratch) 
 				return 0, false
 			}
 		}
-		part, ok := scratch.hashMarkScalar(b.seed, value)
+		var sem semanticOrder
+		if i < len(b.plan.keySem) {
+			sem = b.plan.keySem[i]
+		}
+		part, ok := scratch.hashMarkScalar(b.seed, sem, value)
 		if !ok {
 			return 0, false
 		}
@@ -83,7 +91,11 @@ func (b *markBinding) findInnerGroup(hash uint64, cols [][]scalar, row int, work
 		}
 		equal := true
 		for i, col := range b.plan.innerKeys {
-			ok, err := b.equalBuildCell(b.keys[g.key+i], cols[col][row], work)
+			var sem semanticOrder
+			if i < len(b.plan.keySem) {
+				sem = b.plan.keySem[i]
+			}
+			ok, err := b.equalBuildCell(sem, b.keys[g.key+i], cols[col][row], work)
 			if err != nil {
 				return markEmpty, err
 			}
@@ -110,7 +122,11 @@ func (b *markBinding) findOuterGroup(hash uint64, cols [][]scalar, row int, scra
 		}
 		equal := true
 		for i, col := range b.plan.outer {
-			if !scratch.equalMarkCell(b, b.keys[g.key+i], cols[col][row]) {
+			var sem semanticOrder
+			if i < len(b.plan.keySem) {
+				sem = b.plan.keySem[i]
+			}
+			if !scratch.equalMarkCell(b, sem, b.keys[g.key+i], cols[col][row]) {
 				equal = false
 				break
 			}

@@ -765,7 +765,7 @@ func (p *plan) runVCSDDenseGroupMultiAgg(
 	}
 
 	order := gs.order[:0]
-	desc := len(p.groupPostOrder) == 0 && len(p.order) == 1 && p.order[0].dir.descending() && spec.groupDictViews[0] == nil
+	desc := len(p.groupPostOrder) == 0 && len(p.order) > 0 && p.order[0].dir.descending() && spec.groupDictViews[0] == nil
 	checkAll := spec.presenceSlot < 0
 	var pres []uint64
 	if !checkAll {

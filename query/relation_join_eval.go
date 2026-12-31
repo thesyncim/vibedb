@@ -118,7 +118,11 @@ func (j *statementRelationJoin) evalJoinBetween(expr *sqlast.Expr, cell scalar, 
 	if err != nil {
 		return triFalse, err
 	}
-	return andTri(compareTri(cell, havingLit{value: lo, known: okLo}, Ge), compareTri(cell, havingLit{value: hi, known: okHi}, Le)), nil
+	sem := semanticOrderOf(expr.Path.Type)
+	return andTri(
+		compareTriSemantic(sem, cell, havingLit{value: lo, known: okLo}, Ge),
+		compareTriSemantic(sem, cell, havingLit{value: hi, known: okHi}, Le),
+	), nil
 }
 
 func (j *statementRelationJoin) evalJoinIn(expr *sqlast.Expr, cell scalar, args []any) (tri, error) {

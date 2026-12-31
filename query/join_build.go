@@ -6,6 +6,7 @@ import (
 	"hash/maphash"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibedb/store"
@@ -102,7 +103,7 @@ const (
 type joinBuildAux struct {
 	bloomHashes     []uint64
 	nativeOnce      sync.Once
-	nativeReady     bool
+	nativeReady     atomic.Bool
 	nativeKind      joinNativeKeyKind
 	nativeKeys      []int64
 	nativeOcc       []uint64
@@ -198,7 +199,7 @@ func (b *joinBuild) reset() {
 	if b.aux != nil {
 		b.aux.bloomHashes = b.aux.bloomHashes[:0]
 		b.aux.nativeOnce = sync.Once{}
-		b.aux.nativeReady = false
+		b.aux.nativeReady.Store(false)
 		b.aux.nativeKind = joinNativeNone
 		b.aux.nativeKeys = b.aux.nativeKeys[:0]
 		b.aux.nativeOcc = b.aux.nativeOcc[:0]
@@ -221,11 +222,11 @@ func (b *joinBuild) ensureAux() *joinBuildAux {
 }
 
 func (b *joinBuild) nativeSemiReady() bool {
-	return b.aux != nil && b.aux.nativeReady
+	return b.aux != nil && b.aux.nativeReady.Load()
 }
 
 func (b *joinBuild) nativeSemiExact() bool {
-	return b.aux != nil && b.aux.nativeReady && b.aux.nativeKind == joinNativeInt64
+	return b.aux != nil && b.aux.nativeReady.Load() && b.aux.nativeKind == joinNativeInt64
 }
 
 func hashStringJoinDigest(seed maphash.Seed, s string) int64 {
@@ -307,7 +308,7 @@ func (b *joinBuild) ensureNativeSemiTables() *joinBuildAux {
 			}
 			aux.nativeBloomMask = bloomMask
 			aux.nativeKind = joinNativeInt64
-			aux.nativeReady = true
+			aux.nativeReady.Store(true)
 		case b.allString && len(b.values) > 0:
 			slotMask, bloomMask := aux.initNativeBuffers(len(b.values))
 			for i := range b.values {
@@ -315,7 +316,7 @@ func (b *joinBuild) ensureNativeSemiTables() *joinBuildAux {
 			}
 			aux.nativeBloomMask = bloomMask
 			aux.nativeKind = joinNativeString
-			aux.nativeReady = true
+			aux.nativeReady.Store(true)
 		case b.isComposite && aux.compActive && len(aux.compEntries) > 0:
 			slotMask, bloomMask := aux.initNativeBuffers(len(aux.compEntries))
 			for i := range aux.compEntries {
@@ -324,10 +325,10 @@ func (b *joinBuild) ensureNativeSemiTables() *joinBuildAux {
 			}
 			aux.nativeBloomMask = bloomMask
 			aux.nativeKind = joinNativeComposite
-			aux.nativeReady = true
+			aux.nativeReady.Store(true)
 		}
 	})
-	if !aux.nativeReady {
+	if !aux.nativeReady.Load() {
 		return nil
 	}
 	return aux

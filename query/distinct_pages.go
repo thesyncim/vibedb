@@ -87,7 +87,15 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 		charge := keyGroupFixedBytes(d.visibleCount)
 		for i := range d.visibleCount {
 			v := c.Cell(i)
-			key = appendExtKeyCell(key, v)
+			var sem semanticOrder
+			if i < len(d.onColSem) {
+				sem = d.onColSem[i]
+			}
+			if sem != semanticDefault {
+				key = appendExtKeyCellSemantic(key, sem, v, &d.valArena)
+			} else {
+				key = appendExtKeyCell(key, v)
+			}
 			charge = saturatedBytes(charge, saturatedProduct(4, resultCellPayloadBytes(v)))
 		}
 		d.keyScratch = key

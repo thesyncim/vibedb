@@ -590,7 +590,7 @@ func (s *Statement) finalizeTimeBucketGroups(
 				row[i] = tbExtremeCell(st, st.MaxI64, st.MaxF64, &ext.valArena)
 			}
 		}
-		if ext.having == nil || ext.evalHaving(ext.having, row, args) {
+		if ext.having == nil || ext.evalHaving(ext.having, row, args) == triTrue {
 			ext.surviving = append(ext.surviving, int32(g))
 		}
 	}

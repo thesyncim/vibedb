@@ -444,16 +444,19 @@ func (p *plan) canRunColumnarFastPlan() bool {
 	if len(p.joins) != 0 || len(p.marks) != 0 || p.matchCount != 0 || p.correlationSlots != 0 || p.tinTopK.set {
 		return false
 	}
+	if len(p.groupOrders) != 0 {
+		return false
+	}
 	if len(p.order) != 0 {
 		if p.grouped {
 			for i := range p.order {
-				if p.order[i].slot < 0 {
+				if p.order[i].slot < 0 || p.order[i].sem != semanticDefault {
 					return false
 				}
 			}
 		} else if !p.singleRow && p.hasLimit && p.limit >= 0 && p.limit <= columnarMaxTopNLimit {
 			for i := range p.order {
-				if p.order[i].value < 0 {
+				if p.order[i].value < 0 || p.order[i].sem != semanticDefault {
 					return false
 				}
 			}
