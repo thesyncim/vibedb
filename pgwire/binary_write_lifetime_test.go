@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -96,6 +98,21 @@ func BenchmarkBinaryWriteTurn(b *testing.B) {
 }
 
 func TestBinaryWriteTurnZeroAlloc(t *testing.T) {
+	// AllocsPerRun counts the whole process. Run the exact check away from
+	// background work left by other server tests, without retries or rounding.
+	const isolated = "VIBEDB_ISOLATED_BINARY_WRITE"
+	if os.Getenv(isolated) != "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "-test.run=^TestBinaryWriteTurnZeroAlloc$", "-test.cpu=1")
+		cmd.Env = append(os.Environ(), isolated+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("binary write allocation check: %v\n%s", err, out)
+		}
+		return
+	}
 	for _, tc := range binaryWriteCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			if n := testing.AllocsPerRun(1, func() {
