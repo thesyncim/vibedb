@@ -553,7 +553,7 @@ type ExecStats struct {
 
 	PrimaryRangeBounded bool
 	IndexBounded        bool
-	// ColumnarScan is true when execution streamed directly from "VCSD"
+	// ColumnarScan is true when execution streamed directly from "VCLF"
 	// on-disk columnar leaves without JSON materialization.
 	ColumnarScan bool
 	Workers      int
