@@ -257,4 +257,14 @@ func TestViewAndMatViewGraphRefreshAndSequenceCollisions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("refreshTargetLocked(rail) = %v, want ErrWrongObjectType", err)
 	}
+
+	// Verify transactional REFRESH MATERIALIZED VIEW also rejects a property graph.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `REFRESH MATERIALIZED VIEW rail`); !errors.Is(err, ErrWrongObjectType) || !strings.Contains(err.Error(), "property graph") {
+		t.Fatalf("tx REFRESH MATERIALIZED VIEW rail = %v, want ErrWrongObjectType for property graph", err)
+	}
 }
