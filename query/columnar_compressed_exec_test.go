@@ -794,7 +794,7 @@ func TestDecodeWideStripeChunkWithScratchParityAndZeroAlloc(t *testing.T) {
 		_ = columnbatch.DecodeWideStripeChunkWithScratchInto(gotBatch, stripe, 0, 4096, cols, &sc)
 		_ = columnbatch.DecodeWideStripeChunkWithScratchInto(gotBatch, stripe, 4096, rows-4096, cols, &sc)
 	})
-	if allocs != 0 {
+	if !raceDetectorEnabled() && allocs != 0 {
 		t.Fatalf("DecodeWideStripeChunkWithScratchInto warm allocs = %.2f, want 0", allocs)
 	}
 }

@@ -92,36 +92,41 @@ type rowLockWaiter struct {
 // never held while waiting on a conflicting lock, and every transaction
 // releases its held locks in tx.finish() (both COMMIT and ROLLBACK).
 type rowLockTable struct {
-	mu      sync.Mutex
-	index   *bytemap.Table[uint32]
-	slots   []rowLockEntry
-	free    []uint32
-	waiters []rowLockWaiter // lazily populated only when a transaction blocks
+	mu        sync.Mutex
+	index     *bytemap.Table[uint32]
+	slots     []rowLockEntry
+	free      []uint32
+	waiters   []rowLockWaiter // lazily populated only when a transaction blocks
+	waiterPos map[*tx]int     // lazily initialized under mu; maps waiting tx -> index in waiters
 }
 
 func (rl *rowLockTable) setWaiterLocked(owner *tx, blockers []*tx) {
-	if idx := int(owner.waiterIdx) - 1; idx >= 0 {
+	if idx, ok := rl.waiterPos[owner]; ok {
 		rl.waiters[idx].blockers = blockers
 		return
 	}
+	if rl.waiterPos == nil {
+		rl.waiterPos = make(map[*tx]int, 4)
+	}
+	idx := len(rl.waiters)
 	rl.waiters = append(rl.waiters, rowLockWaiter{owner: owner, blockers: blockers})
-	owner.waiterIdx = int32(len(rl.waiters))
+	rl.waiterPos[owner] = idx
 }
 
 func (rl *rowLockTable) removeWaiterLocked(owner *tx) {
-	idx := int(owner.waiterIdx) - 1
-	if idx < 0 {
+	idx, ok := rl.waiterPos[owner]
+	if !ok {
 		return
 	}
 	last := len(rl.waiters) - 1
 	if idx != last {
 		moved := rl.waiters[last]
 		rl.waiters[idx] = moved
-		moved.owner.waiterIdx = int32(idx + 1)
+		rl.waiterPos[moved.owner] = idx
 	}
 	rl.waiters[last] = rowLockWaiter{}
 	rl.waiters = rl.waiters[:last]
-	owner.waiterIdx = 0
+	delete(rl.waiterPos, owner)
 }
 
 // hasWaitCycleLocked reports whether adding an edge from owner to each tx in
@@ -146,8 +151,8 @@ func (rl *rowLockTable) hasWaitCycleLocked(owner *tx, blockers []*tx) bool {
 		if curr == owner {
 			return true
 		}
-		wi := int(curr.waiterIdx) - 1
-		if wi < 0 || visited[wi] {
+		wi, ok := rl.waiterPos[curr]
+		if !ok || visited[wi] {
 			continue
 		}
 		visited[wi] = true
@@ -320,6 +325,9 @@ func (rl *rowLockTable) releaseFrom(owner *tx, startIdx int) {
 	}
 	var keyBuf [128]byte
 	rl.mu.Lock()
+	if startIdx == 0 {
+		rl.removeWaiterLocked(owner)
+	}
 	for i := startIdx; i < len(owner.rowLocks); i++ {
 		rl.releaseHolderLocked(owner, keyBuf[:], owner.rowLocks[i])
 	}

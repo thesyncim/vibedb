@@ -303,7 +303,7 @@ func (s *columnarSlabStore) loadMissingLeader(
 		case columnbatch.TypeFloat64:
 			c.floats = make([]float64, 0, total)
 		case columnbatch.TypeBool:
-			c.bools = make([]uint64, columnbatch.NullWords(total))
+			c.bools = make([]uint64, 0, columnbatch.NullWords(total))
 		case columnbatch.TypeBytes:
 			c.byteOff = make([]uint32, 0, total)
 			c.byteLen = make([]uint32, 0, total)

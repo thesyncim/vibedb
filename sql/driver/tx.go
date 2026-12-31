@@ -249,7 +249,6 @@ type tx struct {
 	distributedTarget     *distributedTargetCommit
 	primaryMutationGuard  *primaryMutationGuard
 	rowLocks              []rowLockKey
-	waiterIdx             int32 // 1-based slot in rowLockTable.waiters; 0 = not waiting
 	ddl                   *txDDLState
 	local                 localSettings
 	canonicalInsertActive bool

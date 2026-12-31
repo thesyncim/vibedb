@@ -414,6 +414,9 @@ func (c *directColumnarCache) ensureCols(table *durable.Table, requireSortedPK b
 }
 
 func growBitmap(dst []uint64, words int) []uint64 {
+	if len(dst) >= words {
+		return dst
+	}
 	if cap(dst) < words {
 		next := make([]uint64, words)
 		copy(next, dst)

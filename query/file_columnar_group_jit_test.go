@@ -503,7 +503,7 @@ func TestFileColumnarGroupMultiAggStrViewFallbacksAndZeroAllocs(t *testing.T) {
 			}
 		})
 		runtime.GOMAXPROCS(prev)
-		if allocs != 0 {
+		if !raceDetectorEnabled() && allocs != 0 {
 			t.Fatalf("expected 0 allocs/op warm, got %.2f", allocs)
 		}
 	})

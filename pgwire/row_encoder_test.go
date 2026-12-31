@@ -44,9 +44,19 @@ func (w *writer) writeDataRow(cells []query.Cell, cols []column, formats []int16
 	return w.err
 }
 
+var testVerifyBufs = memlife.NewPool(func() *[]byte {
+	b := make([]byte, 0, 4096)
+	return &b
+}, func(b *[]byte) bool {
+	*b = (*b)[:0]
+	return true
+})
+
 func verifyDataRows(rows query.Cursor, cols []column, formats []int16) error {
 	e := testEncoders.Get()
 	defer testEncoders.Put(e)
+	buf := testVerifyBufs.Get()
+	defer testVerifyBufs.Put(buf)
 	e.reset(cols, formats)
-	return e.verify(0, 0, rows, make([]byte, 0, 4096))
+	return e.verify(0, 0, rows, (*buf)[:0])
 }
