@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -34,32 +35,38 @@ type durableParamBind struct {
 }
 
 type directColumnarScan struct {
-	epoch          *catalogLayoutEpoch
-	table          *durable.Table
-	cache          directColumnarCache
-	limit          *sqlast.Operand
-	offset         *sqlast.Operand
-	whereProg      *exprjit.CompiledProgram
-	whereCols      []int // exprCol -> index in cache.cols
-	whereFloatCols []int // float cols in cache.cols needing NaN/Inf check
-	whereParams    []durableParamBind
-	whereDecs      []durableDecimalBind
-	whereStrCols   []int // strViewCol -> index in cache.cols
-	whereStrTgts   []durableStrTargetBind
-	whereProbeSets []durableProbeSet
-	whereBitsets   []durableBitsetBind
-	whereBounds    []durableBoundNode
-	whereMaxPrec   bool
-	usesFloatWhere bool
-	projs          []durableProjPlan
-	projOverride   []*directColumnarCol
-	multiAgg       *durableMultiAggPlan
-	topK           *durableTopKPlan
-	groupBy        *durableGroupByPlan
-	point          *durableColumnarPointPlan
-	boundBuf       []durableBoundInterval
-	selBuf         []uint32
-	strTargetBuf   [exprjit.MaxStrViewCols][]byte
+	epoch              *catalogLayoutEpoch
+	table              *durable.Table
+	cache              directColumnarCache
+	limit              *sqlast.Operand
+	offset             *sqlast.Operand
+	whereProg          *exprjit.CompiledProgram
+	whereCols          []int // exprCol -> index in cache.cols
+	whereColKinds      []durableColKind
+	whereFloatCols     []int // float cols in cache.cols needing NaN/Inf check
+	whereParams        []durableParamBind
+	whereDecs          []durableDecimalBind
+	whereTemporalBinds []durableTemporalBind
+	whereUUIDBinds     []durableUUIDBind
+	whereNowBinds      []durableNowBind
+	whereMaxTruncUnit  int64
+	curNowMicros       int64
+	whereStrCols       []int // strViewCol -> index in cache.cols
+	whereStrTgts       []durableStrTargetBind
+	whereProbeSets     []durableProbeSet
+	whereBitsets       []durableBitsetBind
+	whereBounds        []durableBoundNode
+	whereMaxPrec       bool
+	usesFloatWhere     bool
+	projs              []durableProjPlan
+	projOverride       []*directColumnarCol
+	multiAgg           *durableMultiAggPlan
+	topK               *durableTopKPlan
+	groupBy            *durableGroupByPlan
+	point              *durableColumnarPointPlan
+	boundBuf           []durableBoundInterval
+	selBuf             []uint32
+	strTargetBuf       [exprjit.MaxStrViewCols][]byte
 }
 
 type durableColumnarPointPlan struct {
@@ -202,6 +209,14 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 	case sqlast.ExprArrayQuant:
 		return b.lowerArrayQuantParam(ex)
 	case sqlast.ExprCompare:
+		if phys, k, isTyped := b.typedColPhys(ex.Path); isTyped {
+			if isTemporalTypedKind(k) {
+				return b.lowerTemporalCompare(ex, phys, k)
+			}
+			if k == typedUUID {
+				return b.lowerUUIDCompare(ex, phys)
+			}
+		}
 		if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
 			return b.lowerStrCompare(ex, phys)
 		}
@@ -260,6 +275,14 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		if len(ex.List) != 2 || ex.RightPath != nil {
 			return -1, false
 		}
+		if phys, k, isTyped := b.typedColPhys(ex.Path); isTyped {
+			if isTemporalTypedKind(k) {
+				return b.lowerTemporalBetween(ex, phys, k)
+			}
+			if k == typedUUID {
+				return b.lowerUUIDBetween(ex, phys)
+			}
+		}
 		lhs, _, colPhys, typ, ok := b.colNodeWithPhys(ex.Path)
 		if !ok || typ == columnbatch.TypeBool {
 			return -1, false
@@ -284,6 +307,14 @@ func (b *durableWhereBuilder) lower(ex *sqlast.Expr) (int32, bool) {
 		idx, ok := b.push(exprjit.Ternary(op, lhs, lo, hi))
 		return b.negateIf(idx, ok, ex.Negated)
 	case sqlast.ExprIsNull:
+		if phys, k, isTyped := b.typedColPhys(ex.Path); isTyped {
+			if isTemporalTypedKind(k) {
+				return b.lowerTemporalIsNull(phys, ex.Negated)
+			}
+			if k == typedUUID {
+				return b.lowerUUIDIsNull(phys, ex.Negated)
+			}
+		}
 		if phys, isBytes := b.bytesColPhys(ex.Path); isBytes {
 			return b.lowerStrIsNull(phys, ex.Negated)
 		}
@@ -380,12 +411,17 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		return
 	}
 	cSchema, headers := t.columnarSchema, s.query.Columns()
+	colKinds := columnarTypedKinds(t.meta, cSchema)
 	if len(sel.GroupBy) > 0 {
+		if s.computed != nil {
+			return
+		}
 		scanCols, ok := sc.planGroupBy(s, cSchema, sel, headers)
 		if !ok {
 			return
 		}
 		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.cache.setColKinds(colKinds)
 		sc.limit, sc.offset, sc.table = sel.Limit, sel.Offset, t.collection
 		return
 	}
@@ -393,16 +429,17 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		if len(sel.OrderBy) != 0 || sel.Offset != nil {
 			return
 		}
-		scanCols, ok := sc.planMultiAgg(s, cSchema, sel, headers)
+		scanCols, ok := sc.planMultiAgg(s, cSchema, colKinds, sel, headers)
 		if !ok {
 			return
 		}
 		sc.cache.initPlan(cSchema, scanCols, nil, 0, 0, false)
+		sc.cache.setColKinds(colKinds)
 		sc.limit, sc.table = sel.Limit, t.collection
 		return
 	}
 	if len(sel.OrderBy) > 0 {
-		if sel.Limit == nil || t.collection == nil {
+		if s.computed != nil || sel.Limit == nil || t.collection == nil {
 			return
 		}
 		if !sc.planTopK(s, cSchema, sel, headers) {
@@ -414,7 +451,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 	if sel.Offset != nil {
 		return
 	}
-	if len(sel.OrderBy) == 0 && len(sel.GroupBy) == 0 && sel.Where != nil &&
+	if s.computed == nil && len(sel.OrderBy) == 0 && len(sel.GroupBy) == 0 && sel.Where != nil &&
 		sel.Where.Kind == sqlast.ExprCompare && sel.Where.Op == sqlast.OpEq &&
 		!sel.Where.Negated && sel.Where.Subquery == nil && sel.Where.RightPath == nil &&
 		sel.Where.ScalarLeft == nil && sel.Where.ScalarRight == nil &&
@@ -519,6 +556,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		wb := durableWhereBuilder{
 			s:           s,
 			cSchema:     cSchema,
+			colKinds:    colKinds,
 			scanCols:    scanCols,
 			allowInSets: true,
 		}
@@ -537,7 +575,12 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		scanCols = wb.scanCols
 		whereExprPhys, whereFloatPhys, whereStrPhys = wb.exprPhys, wb.floatPhys, wb.strPhys
 		sc.whereProg, sc.whereParams, sc.usesFloatWhere = cp, wb.params, wb.usesFloat
+		sc.whereColKinds = wb.exprKinds
 		sc.whereDecs = wb.decs
+		sc.whereTemporalBinds = wb.temporalBinds
+		sc.whereUUIDBinds = wb.uuidBinds
+		sc.whereNowBinds = wb.nowBinds
+		sc.whereMaxTruncUnit = wb.maxTruncUnit
 		sc.whereStrTgts = wb.strTgts
 		sc.whereProbeSets = wb.probeSets
 		sc.whereBitsets = wb.bitsets
@@ -578,6 +621,7 @@ func (sc *directColumnarScan) plan(s *stmt, t *table) {
 		}
 	}
 	sc.cache.initPlan(cSchema, scanCols, projPos, 0, 0, false)
+	sc.cache.setColKinds(colKinds)
 	if len(sc.projs) > 0 {
 		sc.projOverride = make([]*directColumnarCol, len(projPhys))
 		for j := range sc.projs {
@@ -596,9 +640,11 @@ func (sc *directColumnarScan) evalWhere(args []any) ([]uint32, bool) {
 	cc := &sc.cache
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	if !prepareDurableEvalInput(
-		cc, sc.whereCols, sc.whereFloatCols, sc.usesFloatWhere, sc.whereMaxPrec,
-		sc.whereParams, sc.whereDecs, sc.whereStrCols, sc.whereStrTgts, sc.whereBounds,
+	if !prepareDurableEvalInputTyped(
+		cc, sc.whereCols, sc.whereColKinds, sc.whereFloatCols, sc.usesFloatWhere, sc.whereMaxPrec,
+		sc.whereParams, sc.whereDecs, sc.whereTemporalBinds, sc.whereUUIDBinds, sc.whereNowBinds,
+		sc.whereMaxTruncUnit, sc.curNowMicros,
+		sc.whereStrCols, sc.whereStrTgts, sc.whereBounds,
 		&sc.boundBuf, &sc.strTargetBuf, args, in,
 	) || !bindDurableInSets(sc.whereProbeSets, sc.whereBitsets, cc, args, in) {
 		return nil, false
@@ -630,7 +676,7 @@ func validateDurableColumnarWireShape(colOIDs []int32, formats []int16) (anyFall
 			pgDirectOIDUUID:
 		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
 			anyFallible = true
-		case pgDirectOIDNumeric:
+		case pgDirectOIDNumeric, pgDirectOIDDate, pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
 			if f != 0 {
 				return false, true, false
 			}
@@ -650,17 +696,17 @@ func (p *Prepared) checkDurableColumnarIdleSelect(
 	if !ok {
 		return false, false, nil
 	}
-	if !hasNumeric {
+	s, c := p.statement, p.session.conn
+	if !hasNumeric && s.computed == nil {
 		return p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, nArgs, false)
 	}
-	s, c := p.statement, p.session.conn
 	if !s.directIdleEligible || c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
 		c.pointExecution() != nil || s.outputProcedure() != nil ||
 		c.exec.Options.Graph != nil ||
 		(c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
 		return false, false, nil
 	}
-	if s.computed != nil || nArgs != s.NumInput() {
+	if (s.computed != nil && !computedAllTemporalFoldable(s.computed)) || nArgs != s.NumInput() {
 		return false, false, nil
 	}
 	if c.usable(ctx) != nil || c.open || s.checkRBAC() != nil {
@@ -702,6 +748,9 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 			if lim == 0 {
 				return dst, 0, true, nil
 			}
+		}
+		if len(sc.multiAgg.nowBinds) > 0 {
+			sc.curNowMicros = resolveDurableNowMicros(ctx, p.session.conn)
 		}
 		out, n, handled := sc.execMultiAgg(dst, colOIDs, formats, args)
 		return out, n, handled, nil
@@ -778,6 +827,9 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 	var sel []uint32
 	totalRows := cc.rows
 	if sc.whereProg != nil {
+		if len(sc.whereNowBinds) > 0 {
+			sc.curNowMicros = resolveDurableNowMicros(ctx, p.session.conn)
+		}
 		if sel, ok = sc.evalWhere(args); !ok {
 			return dst, 0, false, nil
 		}
@@ -851,6 +903,16 @@ func (p *Prepared) writeDurableColumnarDirectPGv3(
 		}
 	}
 	return out, int64(totalRows), true, nil
+}
+
+func resolveDurableNowMicros(ctx context.Context, c *conn) int64 {
+	if clock, ok := query.ContextClock(ctx); ok && clock.Transaction != 0 {
+		return clock.Transaction
+	}
+	if c.clock.external && c.exec.Options.Clock.Transaction != 0 {
+		return c.exec.Options.Clock.Transaction
+	}
+	return time.Now().UnixMicro()
 }
 
 func (c *directColumnarCache) streamWireBinary(

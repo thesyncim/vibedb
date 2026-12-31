@@ -7,12 +7,17 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibeexpr/pginput"
+	"github.com/thesyncim/vibeexpr/sqldatetime"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibekit/pgv3enc"
 	"github.com/thesyncim/vibemem/memlife"
@@ -24,11 +29,15 @@ const (
 	directColumnarMaxCachedRows = 262144
 	directColumnarPointMinReuse = 512
 	directGroupDictMaxDistinct  = 65536
+	pgDirectOIDDate             = int32(1082)
+	pgDirectOIDTimestamp        = int32(1114)
+	pgDirectOIDTimestamptz      = int32(1184)
 	pgDirectOIDNumeric          = int32(1700)
 )
 
 type directColumnarCol struct {
 	typ           columnbatch.ColType
+	sqlKind       typedColumnKind
 	scale         int8
 	hasNulls      bool
 	hasNaN        bool
@@ -54,6 +63,17 @@ type directColumnarCol struct {
 	dictCodes     []int64
 	dictViews     []exprjit.StringView16
 	allASCII      bool
+	tsBuilt       bool
+	tsOK          bool
+	tsKind        typedColumnKind
+	hasMinMaxTS   bool
+	loTS          int64
+	hiTS          int64
+	tsMicros      []int64
+	uuidBuilt     bool
+	uuidOK        bool
+	uuidHi        []int64
+	uuidLo        []int64
 }
 
 func (c *directColumnarCol) reset(typ columnbatch.ColType) {
@@ -83,6 +103,252 @@ func (c *directColumnarCol) reset(typ columnbatch.ColType) {
 	c.dictCodes = c.dictCodes[:0]
 	c.dictViews = c.dictViews[:0]
 	c.allASCII = true
+	c.tsBuilt = false
+	c.tsOK = false
+	c.tsKind = typedNone
+	c.hasMinMaxTS = false
+	c.loTS = 0
+	c.hiTS = 0
+	c.tsMicros = c.tsMicros[:0]
+	c.uuidBuilt = false
+	c.uuidOK = false
+	c.uuidHi = c.uuidHi[:0]
+	c.uuidLo = c.uuidLo[:0]
+}
+
+func isTemporalTypedKind(k typedColumnKind) bool {
+	return k == typedTimestamp || k == typedTimestampTZ || k == typedDate
+}
+
+func timeToUnixMicroChecked(t time.Time) (int64, bool) {
+	if t.Nanosecond()%1000 != 0 {
+		return 0, false
+	}
+	sec := t.Unix()
+	usec := int64(t.Nanosecond() / 1000)
+	// math.MinInt64 = -9223372036855*1e6 + 224192
+	// math.MaxInt64 =  9223372036854*1e6 + 775807
+	const minSec = -9223372036855
+	const maxSec = 9223372036854
+	if sec < minSec || sec > maxSec {
+		return 0, false
+	}
+	if sec == minSec {
+		if usec < 224192 {
+			return 0, false
+		}
+		return math.MinInt64 + (usec - 224192), true
+	}
+	if sec == maxSec && usec > 775807 {
+		return 0, false
+	}
+	return sec*1_000_000 + usec, true
+}
+
+func parseTemporalValue(kind typedColumnKind, raw string) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	if _, inf := sqldatetime.InfiniteTimestamp(raw); inf {
+		return 0, false
+	}
+	switch kind {
+	case typedDate:
+		s := strings.TrimSpace(raw)
+		if len(s) < 8 || s[0] < '0' || s[0] > '9' {
+			return 0, false
+		}
+		d, err := pginput.ParseDate(s, time.Time{})
+		if err != nil || d.Special != pginput.DateFinite || d.Year < 1 {
+			return 0, false
+		}
+		return time.Date(d.Year, time.Month(d.Month), d.Day, 0, 0, 0, 0, time.UTC).Unix() / 86400, true
+	case typedTimestamp:
+		t, ok := sqldatetime.ParseTimestampNoTZ(raw)
+		if !ok {
+			return 0, false
+		}
+		return timeToUnixMicroChecked(t)
+	case typedTimestampTZ:
+		t, ok := sqldatetime.ParseTimestamp(raw)
+		if !ok {
+			return 0, false
+		}
+		return timeToUnixMicroChecked(t)
+	default:
+		return 0, false
+	}
+}
+
+func hexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func uuidBytesToBiased(u *[16]byte) (hi, lo int64) {
+	const bias = uint64(1) << 63
+	uHi := binary.BigEndian.Uint64(u[0:8])
+	uLo := binary.BigEndian.Uint64(u[8:16])
+	return int64(uHi ^ bias), int64(uLo ^ bias)
+}
+
+func parseCanonicalUUIDBiased(raw []byte) (hi, lo int64, ok bool) {
+	if len(raw) != 36 || raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
+		return 0, 0, false
+	}
+	var u [16]byte
+	j := 0
+	for i := 0; i < 36; {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			i++
+			continue
+		}
+		hiN, ok1 := hexNibble(raw[i])
+		loN, ok2 := hexNibble(raw[i+1])
+		if !ok1 || !ok2 {
+			return 0, 0, false
+		}
+		u[j] = (hiN << 4) | loN
+		j++
+		i += 2
+	}
+	hi, lo = uuidBytesToBiased(&u)
+	return hi, lo, true
+}
+
+func parseUUIDAnyBiased(raw string) (hi, lo int64, ok bool) {
+	var u [16]byte
+	if !pginput.UUID(raw, &u) {
+		return 0, 0, false
+	}
+	hi, lo = uuidBytesToBiased(&u)
+	return hi, lo, true
+}
+
+func (c *directColumnarCol) ensureTemporal(arena []byte, rows int) bool {
+	if c.typ != columnbatch.TypeBytes || !isTemporalTypedKind(c.sqlKind) {
+		return false
+	}
+	if c.tsBuilt {
+		return c.tsOK
+	}
+	c.tsBuilt = true
+	c.tsOK = false
+	c.tsKind = c.sqlKind
+	c.hasMinMaxTS = false
+	if len(c.byteOff) < rows || len(c.byteLen) < rows {
+		return false
+	}
+	if cap(c.tsMicros) < rows {
+		c.tsMicros = make([]int64, rows)
+	} else {
+		c.tsMicros = c.tsMicros[:rows]
+	}
+	arenaLen := uint64(len(arena))
+	for i := range rows {
+		if c.hasNulls && c.isNull(i) {
+			c.tsMicros[i] = 0
+			continue
+		}
+		off := uint64(c.byteOff[i])
+		ln := uint64(c.byteLen[i])
+		if off > arenaLen || ln > arenaLen-off {
+			return false
+		}
+		v, ok := parseTemporalValue(c.sqlKind, byteview.String(arena[off:off+ln]))
+		if !ok {
+			return false
+		}
+		c.tsMicros[i] = v
+		if !c.hasMinMaxTS {
+			c.loTS, c.hiTS, c.hasMinMaxTS = v, v, true
+		} else if v < c.loTS {
+			c.loTS = v
+		} else if v > c.hiTS {
+			c.hiTS = v
+		}
+	}
+	c.tsOK = true
+	return true
+}
+
+func (c *directColumnarCol) ensureUUID(arena []byte, rows int) bool {
+	if c.typ != columnbatch.TypeBytes || c.sqlKind != typedUUID {
+		return false
+	}
+	if c.uuidBuilt {
+		return c.uuidOK
+	}
+	c.uuidBuilt = true
+	c.uuidOK = false
+	if len(c.byteOff) < rows || len(c.byteLen) < rows {
+		return false
+	}
+	if cap(c.uuidHi) < rows {
+		c.uuidHi = make([]int64, rows)
+	} else {
+		c.uuidHi = c.uuidHi[:rows]
+	}
+	if cap(c.uuidLo) < rows {
+		c.uuidLo = make([]int64, rows)
+	} else {
+		c.uuidLo = c.uuidLo[:rows]
+	}
+	arenaLen := uint64(len(arena))
+	for i := range rows {
+		if c.hasNulls && c.isNull(i) {
+			c.uuidHi[i] = 0
+			c.uuidLo[i] = 0
+			continue
+		}
+		off := uint64(c.byteOff[i])
+		ln := uint64(c.byteLen[i])
+		if off > arenaLen || ln > arenaLen-off {
+			return false
+		}
+		hi, lo, ok := parseCanonicalUUIDBiased(arena[off : off+ln])
+		if !ok {
+			return false
+		}
+		c.uuidHi[i] = hi
+		c.uuidLo[i] = lo
+	}
+	c.uuidOK = true
+	return true
+}
+
+func columnarTypedKinds(meta *tableMeta, cSchema *query.ColumnarSchema) []typedColumnKind {
+	if meta == nil || meta.Schema == nil || cSchema == nil || len(cSchema.Columns) == 0 {
+		return nil
+	}
+	var kinds []typedColumnKind
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if len(f.Path) < 2 || f.Path[0] != '/' || f.SQLType == "" {
+			continue
+		}
+		k, _ := classifyTypedSQLType(f.SQLType)
+		if !isTemporalTypedKind(k) && k != typedUUID {
+			continue
+		}
+		idx := cSchema.IndexOf(f.Path[1:])
+		if idx < 0 || idx >= len(cSchema.Types) || cSchema.Types[idx] != columnbatch.TypeBytes {
+			continue
+		}
+		if kinds == nil {
+			kinds = make([]typedColumnKind, len(cSchema.Columns))
+		}
+		kinds[idx] = k
+	}
+	return kinds
 }
 
 func (c *directColumnarCol) ensureBoolInts(rows int) bool {
@@ -380,7 +646,18 @@ func (c *directColumnarCache) initPlan(cSchema *query.ColumnarSchema, scanCols, 
 		c.cols = c.cols[:len(scanCols)]
 	}
 	for i, idx := range scanCols {
+		c.cols[i].sqlKind = typedNone
 		c.cols[i].reset(cSchema.Types[idx])
+	}
+}
+
+func (c *directColumnarCache) setColKinds(kinds []typedColumnKind) {
+	for i, phys := range c.scanCols {
+		if phys >= 0 && phys < len(kinds) {
+			c.cols[i].sqlKind = kinds[phys]
+		} else {
+			c.cols[i].sqlKind = typedNone
+		}
 	}
 }
 
@@ -794,9 +1071,40 @@ func appendColumnarBatchCellPGv3(dst []byte, col *columnbatch.Column, oid int32,
 	case columnbatch.TypeBool:
 		return appendPGDirectBool(dst, col.Bool(0), oid, fmtCode)
 	case columnbatch.TypeBytes:
-		return appendPGDirectText(dst, col.Bytes(0), oid, fmtCode)
+		return appendPGDirectColumnarBytes(dst, col.Bytes(0), oid, fmtCode)
 	default:
 		return dst, false
+	}
+}
+
+func appendPGDirectColumnarBytes(dst, raw []byte, oid int32, fmtCode int16) ([]byte, bool) {
+	switch oid {
+	case pgDirectOIDDate:
+		if fmtCode != 0 {
+			return dst, false
+		}
+		return pgv3enc.AppendBytes(dst, raw), true
+	case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+		if fmtCode != 0 {
+			return dst, false
+		}
+		if sqldatetime.IsCanonicalTimestamptzASCII(raw) {
+			return pgv3enc.AppendBytes(dst, raw), true
+		}
+		var t time.Time
+		var ok bool
+		if oid == pgDirectOIDTimestamptz {
+			t, ok = sqldatetime.ParseTimestamp(byteview.String(raw))
+		} else {
+			t, ok = sqldatetime.ParseTimestampNoTZ(byteview.String(raw))
+		}
+		if ok {
+			var buf [64]byte
+			return pgv3enc.AppendBytes(dst, sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], t)), true
+		}
+		return pgv3enc.AppendBytes(dst, raw), true
+	default:
+		return appendPGDirectText(dst, raw, oid, fmtCode)
 	}
 }
 
@@ -1027,8 +1335,14 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 		case columnbatch.TypeBool:
 			out, ok = appendPGDirectBool(out, col.boolVal(row), oids[i], fmtCode)
 		case columnbatch.TypeBytes:
-			off, ln := col.byteOff[row], col.byteLen[row]
-			out, ok = appendPGDirectText(out, c.arena[off:off+ln], oids[i], fmtCode)
+			if fmtCode == 0 && col.tsBuilt && col.tsOK && (oids[i] == pgDirectOIDTimestamptz || oids[i] == pgDirectOIDTimestamp) && col.tsKind != typedDate {
+				var buf [64]byte
+				out = pgv3enc.AppendBytes(out, sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], time.UnixMicro(col.tsMicros[row]).UTC()))
+				ok = true
+			} else {
+				off, ln := col.byteOff[row], col.byteLen[row]
+				out, ok = appendPGDirectColumnarBytes(out, c.arena[off:off+ln], oids[i], fmtCode)
+			}
 		}
 		if !ok {
 			return dst, false
