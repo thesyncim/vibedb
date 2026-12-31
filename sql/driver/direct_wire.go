@@ -19,7 +19,21 @@ const (
 	pgDirectOIDFloat8  int32 = 701
 	pgDirectOIDBPChar  int32 = 1042
 	pgDirectOIDVarchar int32 = 1043
+	pgDirectOIDUUID    int32 = 2950
+
+	// DirectWireMaxParams caps the parameter count accepted by
+	// WriteDirectPGv3Params for zero-alloc multi-parameter fused point lookups.
+	DirectWireMaxParams = 8
 )
+
+// DirectWireParam borrows one raw PGWire Bind parameter span without allocating
+// Go strings or boxing into []any.
+type DirectWireParam struct {
+	OID    int32
+	Format int16
+	IsNull bool
+	Raw    []byte
+}
 
 const (
 	pgDirectMaxDataRowBytes = 16 << 20
@@ -43,7 +57,8 @@ func validatePGDirectWireShape(colOIDs []int32, formats []int16) (anyFallible bo
 	for i := range width {
 		switch colOIDs[i] {
 		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar,
+			pgDirectOIDUUID:
 		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
 			anyFallible = true
 		default:
@@ -127,6 +142,39 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	return dst, 0, false, nil
 }
 
+// WriteDirectPGv3Params executes an eligible idle point SELECT (single or
+// composite PK, including int/text/uuid/bool) directly from zero-copy PGWire
+// Bind spans without allocating Go strings, []any, or query.Cell values.
+func (p *Prepared) WriteDirectPGv3Params(
+	ctx context.Context,
+	dst []byte,
+	colOIDs []int32,
+	formats []int16,
+	params *[DirectWireMaxParams]DirectWireParam,
+	paramCount int,
+	_ func([]byte) error,
+) (written []byte, rows int64, handled bool, err error) {
+	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
+		p.closed || p.statement == nil || p.session.state != SessionIdle || p.session.current != nil {
+		return dst, 0, false, nil
+	}
+	if params == nil || paramCount < 0 || paramCount > DirectWireMaxParams {
+		return dst, 0, false, nil
+	}
+	if _, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, paramCount, true); cerr != nil {
+		return dst, 0, true, cerr
+	} else if !ok {
+		return dst, 0, false, nil
+	}
+	if dp := p.statement.bindDirectPointPlan(p.session.conn.db); dp != nil {
+		out, n, ok := dp.appendFromWireParams(dst, colOIDs, formats, params, paramCount)
+		if ok {
+			return out, n, true, nil
+		}
+	}
+	return dst, 0, false, nil
+}
+
 // WriteDirectPGv3 executes an eligible idle SELECT and appends standard
 // PostgreSQL v3 DataRow ('D') frames straight into dst, bypassing
 // fastQueryResult, query.Cell materialization, and cursor iteration.
@@ -152,6 +200,15 @@ func (p *Prepared) WriteDirectPGv3(
 			return w, n, handled, werr
 		}
 		return dst, 0, false, nil
+	}
+	if _, ok, cerr := p.checkDirectDurableIdleSelect(ctx, colOIDs, formats, len(args), false); cerr != nil {
+		return dst, 0, true, cerr
+	} else if ok {
+		if dp := p.statement.bindDirectPointPlan(p.session.conn.db); dp != nil {
+			if out, n, handled := dp.appendFromArgs(dst, colOIDs, formats, args); handled {
+				return out, n, true, nil
+			}
+		}
 	}
 	return p.writeDurableColumnarDirectPGv3(ctx, dst, colOIDs, formats, args, flush)
 }
@@ -233,10 +290,12 @@ func isSimpleASCIIJSON(s []byte) bool {
 	return true
 }
 
-func appendPGDirectText(dst, text []byte, oid int32, _ int16) ([]byte, bool) {
+func appendPGDirectText(dst, text []byte, oid int32, format int16) ([]byte, bool) {
 	switch oid {
 	case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
 		return pgv3enc.AppendBytes(dst, text), true
+	case pgDirectOIDUUID:
+		return appendPGDirectUUID(dst, text, format)
 	case pgDirectOIDJSON:
 		if !isSimpleASCIIJSON(text) {
 			return dst, false

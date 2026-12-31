@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (s *stmt) queryStoredRows(ctx context.Context, args []any, primaryPaths, candidateKeys [][]byte) (*rows, error) {
@@ -80,6 +81,9 @@ func (s *stmt) bindTableRead(ctx context.Context, args []any, t *table, span *pr
 	}
 	if !t.isColumnar() && span != nil && span.path == t.meta.PrimaryKey {
 		return s.bindRangeRead(args, t, span, r)
+	}
+	if t.isColumnar() && span != nil && span.exactPoint && span.path == t.meta.PrimaryKey {
+		return s.bindColumnarExactPointRead(ctx, args, t, span, r)
 	}
 	if t.collection == nil {
 		r.source = query.FromSnapshot(store.Snapshot{})
@@ -160,6 +164,46 @@ func (s *stmt) runJoinIndexCursor(args []any, src query.Source, joinIdxSrc query
 	s.conn.exec.Options.Workers = prevWorkers
 	s.conn.unbindJoinIndexSource()
 	return cursor, err
+}
+
+func (s *stmt) bindColumnarExactPointRead(ctx context.Context, args []any, t *table, span *primaryRangeProgram, r *tableRead) error {
+	if t.collection == nil {
+		r.source = query.FromSnapshot(store.Snapshot{})
+		return nil
+	}
+	limits, err := t.mutationLimits()
+	if err != nil {
+		return err
+	}
+	bounds, eligible, empty, err := s.conn.bindPrimaryRangeProgram(span, args, limits.MaxKeyBytes)
+	if err != nil {
+		return err
+	}
+	if empty {
+		r.source = query.FromSnapshot(store.Snapshot{})
+		return nil
+	}
+	if !eligible || len(bounds.lower) == 0 {
+		return r.bindSnapshot(s.conn, t, false)
+	}
+	c := s.conn
+	if cap(c.pointKeys) < 1 {
+		c.pointKeys = make([]string, 1)
+	} else {
+		c.pointKeys = c.pointKeys[:1]
+	}
+	c.pointKeys[0] = byteview.String(bounds.lower)
+	r.source, err = c.pointTableSource(ctx, t, c.pointKeys[:1], false)
+	if err == nil && s.query.UsesFullText() {
+		r.snapshot, r.inlineQuerySnap, err = c.acquireQuerySnapshot(t.collection, false)
+		if err == nil {
+			r.source = r.source.WithFullTextSnapshot(r.snapshot)
+		}
+	}
+	if errors.Is(err, errPointMaterializationTooLarge) {
+		return r.bindSnapshot(c, t, false)
+	}
+	return err
 }
 
 func (s *stmt) bindRangeRead(args []any, t *table, span *primaryRangeProgram, r *tableRead) error {

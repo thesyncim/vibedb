@@ -650,29 +650,42 @@ func (c *Table) getColumnarAtState(
 			lease.Release()
 		}
 		if hasKeysOv {
-			keyOv, err := c.readColumnarOverflowBuf(kHead, kTotal, state)
+			var err error
+			rowIdx, found, err = c.findKeyInOverflowKeyChain(state, kHead, kTotal, rows, key)
 			if err != nil {
 				return false, err
-			}
-			defer keyOv.release()
-			var ok bool
-			rowIdx, found, ok = storeio.FindKeyInKeyBlock(keyOv.data, rows, key)
-			if !ok {
-				return false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
 		}
 		if !found {
 			return false, nil
 		}
-		stripe := inlineStripe
 		if hasStripeOv {
+			handled, err := c.decodeRowProjectedFromOverflowStripe(state, sHead, sTotal, rows, rowIdx, cols, dst)
+			if err != nil {
+				return false, err
+			}
+			if handled {
+				return true, nil
+			}
 			stripeOv, err := c.readColumnarOverflowBuf(sHead, sTotal, state)
 			if err != nil {
 				return false, err
 			}
 			defer stripeOv.release()
-			stripe = stripeOv.data
+			if rows <= columnbatch.MaxBatchRows {
+				if err := columnbatch.DecodeRowProjectedInto(dst, stripeOv.data, rowIdx, cols); err != nil {
+					return false, err
+				}
+			} else {
+				sc := columnarWidePointScratch.Get()
+				defer columnarWidePointScratch.Put(sc)
+				if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripeOv.data, rowIdx, 1, cols, sc); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
 		}
+		stripe := inlineStripe
 		if rows <= columnbatch.MaxBatchRows {
 			if err := columnbatch.DecodeRowProjectedInto(dst, stripe, rowIdx, cols); err != nil {
 				return false, err

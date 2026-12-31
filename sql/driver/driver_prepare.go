@@ -649,6 +649,9 @@ func (c *conn) classifyQueryCatalogFacts(ctx context.Context, src string, tree *
 			s.primaryPoint = s.pointCandidate && s.pointPath == t.meta.PrimaryKey
 		} else {
 			s.primaryRange = compileCompositePrimaryRangeProgram(drivingPredicate, t.meta.primaryKeyPaths())
+			if s.primaryRange != nil && s.primaryRange.exactPoint {
+				s.compositePointCandidate = true
+			}
 		}
 	}
 	if tree.Kind == sqlast.KindSelect && tree.Select != nil {

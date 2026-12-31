@@ -10,12 +10,16 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-const maxDirectPointColumns = 8
+const (
+	maxDirectPointColumns = 8
+	maxDirectPointWhere   = 8
+)
 
 // directPointProgram is an immutable prepare-time plan for a single-table
-// primary-key equality point SELECT projecting up to 8 top-level JSON fields:
+// primary-key equality point SELECT (single or composite PK up to 8 columns)
+// projecting up to 8 top-level fields:
 //
-//	SELECT col1[, col2...] FROM tbl WHERE keyCol = ?
+//	SELECT col1[, col2...] FROM tbl WHERE keyCol1 = ? [AND keyCol2 = ? ...]
 //
 // When executed against a storage-validated raw document (sourceValidatedRaw),
 // it scans the flat JSON object once with zero allocations, verifies exact
@@ -28,9 +32,66 @@ type directPointProgram struct {
 	whereKey    string
 	whereParam  int
 	paramType   ParameterType
+	whereCount  int
+	whereKeys   [maxDirectPointWhere]string
+	whereParams [maxDirectPointWhere]int
+	whereTypes  [maxDirectPointWhere]ParameterType
 	colCount    int
 	projKeys    [maxDirectPointColumns]string
 	projHeaders [maxDirectPointColumns]string
+}
+
+func collectDirectPointWhere(s *Statement, expr *sqlast.Expr, dst *directPointProgram) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Kind == sqlast.ExprAnd {
+		if expr.Negated || len(expr.Kids) == 0 {
+			return false
+		}
+		for _, kid := range expr.Kids {
+			if !collectDirectPointWhere(s, kid, dst) {
+				return false
+			}
+		}
+		return true
+	}
+	if expr.Kind != sqlast.ExprCompare || expr.Op != sqlast.OpEq || expr.Negated ||
+		expr.RightPath != nil || expr.Subquery != nil || expr.Path == nil ||
+		len(expr.Path.Segments) != 1 || expr.Path.Segments[0].IsIndex || expr.Path.JSONStep ||
+		expr.Agg != sqlast.AggNone {
+		return false
+	}
+	if dst.whereCount >= maxDirectPointWhere {
+		return false
+	}
+	key := expr.Path.Segments[0].Key
+	for i := range dst.whereCount {
+		if dst.whereKeys[i] == key {
+			return false
+		}
+	}
+	var pIdx = -1
+	var pt ParameterType
+	switch expr.Value.Kind {
+	case sqlast.OperandParam:
+		if expr.Value.Ordinal < 0 || expr.Value.Ordinal >= s.params {
+			return false
+		}
+		pIdx = expr.Value.Ordinal
+		if pIdx < len(s.paramTypes) && s.paramTypes[pIdx] != ParameterTypeUnspecified {
+			pt = s.paramTypes[pIdx]
+		}
+	case sqlast.OperandNumber, sqlast.OperandString, sqlast.OperandBool:
+	default:
+		return false
+	}
+	idx := dst.whereCount
+	dst.whereKeys[idx] = key
+	dst.whereParams[idx] = pIdx
+	dst.whereTypes[idx] = pt
+	dst.whereCount++
+	return true
 }
 
 func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
@@ -52,12 +113,7 @@ func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
 		return false
 	}
 	w := t.Where
-	if w == nil || w.Kind != sqlast.ExprCompare || w.Op != sqlast.OpEq || w.Negated ||
-		w.RightPath != nil || w.Subquery != nil || w.Path == nil ||
-		len(w.Path.Segments) != 1 || w.Path.Segments[0].IsIndex || w.Path.JSONStep {
-		return false
-	}
-	if w.Value.Kind != sqlast.OperandParam || w.Value.Ordinal < 0 || w.Value.Ordinal >= s.params {
+	if w == nil {
 		return false
 	}
 	n := len(t.Columns)
@@ -72,44 +128,78 @@ func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
 			return false
 		}
 	}
-	*dst = directPointProgram{
-		whereKey:   w.Path.Segments[0].Key,
-		whereParam: w.Value.Ordinal,
-		colCount:   n,
+	var prog directPointProgram
+	prog.colCount = n
+	if !collectDirectPointWhere(s, w, &prog) || prog.whereCount == 0 {
+		return false
 	}
-	if dst.whereParam < len(s.paramTypes) {
-		pt := s.paramTypes[dst.whereParam]
-		if pt != ParameterTypeUnspecified {
-			dst.paramType = pt
-		}
+	// Preserve single-PK param requirement for existing single-PK callers.
+	if prog.whereCount == 1 && prog.whereParams[0] < 0 {
+		return false
 	}
+	prog.whereKey = prog.whereKeys[0]
+	prog.whereParam = prog.whereParams[0]
+	prog.paramType = prog.whereTypes[0]
 	for i := 0; i < n; i++ {
 		c := &t.Columns[i]
-		dst.projKeys[i] = c.Path.Segments[0].Key
-		dst.projHeaders[i] = s.names[i]
+		prog.projKeys[i] = c.Path.Segments[0].Key
+		prog.projHeaders[i] = s.names[i]
 	}
+	*dst = prog
 	return true
 }
 
 // IsDirectPoint reports whether s has a compiled zero-alloc direct point
-// projection program (SELECT col1[, col2...] FROM tbl WHERE keyCol = ?).
+// projection program (SELECT col1[, col2...] FROM tbl WHERE keyCol1 = ? [AND ...]).
 func (s *Statement) IsDirectPoint() bool {
 	return s != nil && s.hasDirectPoint
 }
 
 // DirectPointSpec returns the equality key, placeholder ordinal, and projected
-// column names of a compiled direct point SELECT.
+// column names of a compiled single-column direct point SELECT.
 func (s *Statement) DirectPointSpec() (whereKey string, whereParam int, projKeys []string, ok bool) {
-	if s == nil || !s.hasDirectPoint {
+	if s == nil || !s.hasDirectPoint || s.directPoint.whereCount != 1 {
 		return "", 0, nil, false
 	}
 	p := &s.directPoint
 	return p.whereKey, p.whereParam, p.projKeys[:p.colCount], true
 }
 
+// DirectPointWhereCount returns the number of equality predicates in the
+// compiled direct point SELECT (1 for single PK, 2..8 for composite PK).
+func (s *Statement) DirectPointWhereCount() int {
+	if s == nil || !s.hasDirectPoint {
+		return 0
+	}
+	return s.directPoint.whereCount
+}
+
+// DirectPointProjKeys returns the projected top-level column names of the
+// compiled direct point SELECT.
+func (s *Statement) DirectPointProjKeys() []string {
+	if s == nil || !s.hasDirectPoint {
+		return nil
+	}
+	p := &s.directPoint
+	return p.projKeys[:p.colCount]
+}
+
+func (prog *directPointProgram) validateAllParams(args []any) bool {
+	for i := range prog.whereCount {
+		pIdx := prog.whereParams[i]
+		if pIdx < 0 {
+			continue
+		}
+		if pIdx >= len(args) || !directPointEmptyArgValid(prog.whereTypes[i], args[pIdx]) {
+			return false
+		}
+	}
+	return true
+}
+
 // FillDirectPointEmpty populates an empty 0-row Exec.Result for an authoritative
 // primary-key miss without invoking the full statement executor. Returns
-// (Cursor{}, false, nil) if the bound parameter requires fallback error/coercion
+// (Cursor{}, false, nil) if any bound parameter requires fallback error/coercion
 // handling by the general executor.
 func (s *Statement) FillDirectPointEmpty(e *Exec, args []any) (Cursor, bool, error) {
 	if s == nil || !s.hasDirectPoint || e == nil || e.Result.rootIntermediateActive {
@@ -119,10 +209,7 @@ func (s *Statement) FillDirectPointEmpty(e *Exec, args []any) (Cursor, bool, err
 		return Cursor{}, false, nil
 	}
 	prog := &s.directPoint
-	if len(args) != s.params {
-		return Cursor{}, false, nil
-	}
-	if !directPointEmptyArgValid(prog.paramType, args[prog.whereParam]) {
+	if len(args) != s.params || !prog.validateAllParams(args) {
 		return Cursor{}, false, nil
 	}
 	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
@@ -252,7 +339,7 @@ func (s *Statement) FillDirectPointColumnar(
 	}
 	prog := &s.directPoint
 	nCols := prog.colCount
-	if len(args) != s.params || batch == nil || batch.Rows != 1 ||
+	if prog.whereCount != 1 || len(args) != s.params || batch == nil || batch.Rows != 1 ||
 		wherePos < 0 || wherePos >= len(batch.Cols) || len(projPos) < nCols {
 		return Cursor{}, false, nil
 	}
@@ -339,7 +426,7 @@ func (s *Statement) FillDirectPointValues(
 		return Cursor{}, false, nil
 	}
 	prog := &s.directPoint
-	if len(args) != s.params || len(vals) < prog.colCount {
+	if prog.whereCount != 1 || len(args) != s.params || len(vals) < prog.colCount {
 		return Cursor{}, false, nil
 	}
 	// Verify exact typed equality on whereVal against args[whereParam].
@@ -451,6 +538,188 @@ func (s *Statement) FillDirectPointValues(
 	return s.cursor(res), true, nil
 }
 
+// FillDirectPointColumnarDirect populates Exec.Result directly from a 1-row
+// projected columnbatch.Batch when the caller has already proven exact
+// canonical equality on every PK component (e.g. composite PK lookup).
+func (s *Statement) FillDirectPointColumnarDirect(
+	e *Exec,
+	batch *columnbatch.Batch,
+	projPos []int,
+	args []any,
+) (Cursor, bool, error) {
+	if s == nil || !s.hasDirectPoint || e == nil || e.Result.rootIntermediateActive {
+		return Cursor{}, false, nil
+	}
+	if e.Options.Cancel != nil && e.Options.Cancel.Canceled() {
+		return Cursor{}, false, nil
+	}
+	prog := &s.directPoint
+	nCols := prog.colCount
+	if len(args) != s.params || batch == nil || batch.Rows != 1 || len(projPos) < nCols {
+		return Cursor{}, false, nil
+	}
+	if !prog.validateAllParams(args) {
+		return Cursor{}, false, nil
+	}
+	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
+	if limitErr != nil {
+		return Cursor{}, true, limitErr
+	}
+	if resultRows >= 0 && resultRows < 1 {
+		return Cursor{}, false, nil
+	}
+	var used int64
+	for i := 0; i < nCols; i++ {
+		pIdx := projPos[i]
+		if pIdx < 0 || pIdx >= len(batch.Cols) {
+			return Cursor{}, false, nil
+		}
+		col := &batch.Cols[pIdx]
+		switch col.Type {
+		case columnbatch.TypeInt64:
+			used += 20
+		case columnbatch.TypeFloat64:
+			if !col.IsNull(0) {
+				f := col.F64[0]
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return Cursor{}, false, nil
+				}
+			}
+			used += 24
+		case columnbatch.TypeDecimal:
+			used += 24
+		case columnbatch.TypeBool:
+			used += int64(len(nullBytes))
+		case columnbatch.TypeBytes:
+			if col.IsNull(0) {
+				used += int64(len(nullBytes))
+			} else {
+				used += int64(len(col.Bytes(0)))
+			}
+		default:
+			return Cursor{}, false, nil
+		}
+	}
+	if resultBytes >= 0 && used > resultBytes {
+		return Cursor{}, false, nil
+	}
+	e.clearBorrowedViews()
+	res := &e.Result
+	res.borrowed = resultBorrow{}
+	res.fileData.reset()
+	res.beginResultBudget(resultRows, resultBytes)
+	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
+	for i := 0; i < nCols; i++ {
+		res.Columns[i].Cells[0] = columnarCellAt(&batch.Cols[projPos[i]], 0, res)
+	}
+	res.RowCount = 1
+	e.Stats = ExecStats{
+		Workers:       1,
+		RowsTotal:     1,
+		RowsScanned:   1,
+		CandidateRows: 1,
+		PeakBatchRows: 1,
+	}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
+	return s.cursor(res), true, nil
+}
+
+// FillDirectPointValuesDirect populates Exec.Result directly from typed scalar
+// values decoded from a compact primary leaf when the caller has already proven
+// exact canonical equality on every PK component (e.g. composite PK lookup).
+func (s *Statement) FillDirectPointValuesDirect(
+	e *Exec,
+	vals []durable.PointFieldValue,
+	args []any,
+) (Cursor, bool, error) {
+	if s == nil || !s.hasDirectPoint || e == nil || e.Result.rootIntermediateActive {
+		return Cursor{}, false, nil
+	}
+	if e.Options.Cancel != nil && e.Options.Cancel.Canceled() {
+		return Cursor{}, false, nil
+	}
+	prog := &s.directPoint
+	nCols := prog.colCount
+	if len(args) != s.params || len(vals) < nCols || !prog.validateAllParams(args) {
+		return Cursor{}, false, nil
+	}
+	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
+	if limitErr != nil {
+		return Cursor{}, true, limitErr
+	}
+	if resultRows >= 0 && resultRows < 1 {
+		return Cursor{}, false, nil
+	}
+	if resultBytes >= 0 {
+		var used int64
+		for i := 0; i < nCols; i++ {
+			switch vals[i].Kind {
+			case durable.PointFieldString:
+				used += int64(len(vals[i].Raw)) + int64(len(vals[i].Text))
+			case durable.PointFieldInt64:
+				if len(vals[i].Raw) != 0 {
+					used += int64(len(vals[i].Raw))
+				} else {
+					used += 20
+				}
+			case durable.PointFieldBool, durable.PointFieldNull, durable.PointFieldMissing:
+				used += int64(len(nullBytes))
+			default:
+				return Cursor{}, false, nil
+			}
+		}
+		if used > resultBytes {
+			return Cursor{}, false, nil
+		}
+	} else {
+		for i := 0; i < nCols; i++ {
+			switch vals[i].Kind {
+			case durable.PointFieldInt64, durable.PointFieldString, durable.PointFieldBool,
+				durable.PointFieldNull, durable.PointFieldMissing:
+			default:
+				return Cursor{}, false, nil
+			}
+		}
+	}
+	e.clearBorrowedViews()
+	res := &e.Result
+	res.borrowed = resultBorrow{}
+	res.beginResultBudget(resultRows, resultBytes)
+	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
+	for i := 0; i < nCols; i++ {
+		col := &res.Columns[i]
+		val := vals[i]
+		switch val.Kind {
+		case durable.PointFieldInt64:
+			col.Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(val.IntVal), raw: val.Raw}
+		case durable.PointFieldString:
+			col.Cells[0] = Cell{kind: TypeString, text: byteview.String(val.Text), raw: val.Raw}
+		case durable.PointFieldBool:
+			if val.BoolVal {
+				col.Cells[0] = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
+			} else {
+				col.Cells[0] = Cell{kind: TypeBool, raw: falseBytes}
+			}
+		case durable.PointFieldNull:
+			col.Cells[0] = Cell{kind: TypeNull, raw: nullBytes}
+		case durable.PointFieldMissing:
+			col.Cells[0] = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
+		default:
+			return Cursor{}, false, nil
+		}
+	}
+	res.RowCount = 1
+	e.Stats = ExecStats{
+		Workers:       1,
+		RowsTotal:     1,
+		RowsScanned:   1,
+		CandidateRows: 1,
+		PeakBatchRows: 1,
+	}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
+	return s.cursor(res), true, nil
+}
+
 // RunDirectPointRaw executes a compiled direct point SELECT directly against
 // raw without entering RunInto's clock-pinning, intermediate-budget, or
 // lowering layers. Returns (Cursor{}, false, nil) on any fallback condition.
@@ -469,7 +738,7 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 		return Cursor{}, false, nil
 	}
 	prog := &s.directPoint
-	if len(args) != s.params || e.Result.rootIntermediateActive {
+	if prog.whereCount != 1 || len(args) != s.params || e.Result.rootIntermediateActive {
 		return Cursor{}, false, nil
 	}
 
