@@ -81,8 +81,8 @@ func TestScanResistanceAndGhostPromotion(t *testing.T) {
 	}
 	probe := sameShard[0]
 	c.Put(probe, probe, 42, 256, func(cand uint64) bool { return cand == probe })
-	// Evict probe from Small (smallMaxBytes = 409 bytes -> 2nd item forces eviction).
-	for _, k := range sameShard[1:10] {
+	// Evict probe from Small once shard exceeds maxBytes (16 * 256 = 4096).
+	for _, k := range sameShard[1:20] {
 		c.Put(k, k, k, 256, func(cand uint64) bool { return cand == k })
 	}
 	if _, ok := c.Get(probe, func(cand uint64) bool { return cand == probe }); ok {
@@ -192,5 +192,34 @@ func TestConcurrentStress(t *testing.T) {
 	wg.Wait()
 	if got := c.Bytes(); got > c.MaxBytes() {
 		t.Fatalf("Bytes() = %d > MaxBytes() = %d after concurrent stress", got, c.MaxBytes())
+	}
+}
+
+func TestNoPrematureEvictionUnderBudget(t *testing.T) {
+	var evicted atomic.Int64
+	const shardBudget = int64(4096)
+	c := New[uint64, uint64](numShards*shardBudget, func(_ uint64, _ uint64) {
+		evicted.Add(1)
+	})
+	sh := c.shardFor(1)
+	var keys []uint64
+	for k := uint64(1); len(keys) < 13; k++ {
+		if c.shardFor(k) == sh {
+			keys = append(keys, k)
+		}
+	}
+	// 13 * 256 = 3328 <= 85% of 4096 (even though >> 10% smallMaxBytes).
+	for _, k := range keys {
+		if !c.Put(k, k, k*3, 256, func(cand uint64) bool { return cand == k }) {
+			t.Fatalf("Put(%d) rejected", k)
+		}
+	}
+	if got := evicted.Load(); got != 0 {
+		t.Fatalf("evicted %d entries while under shard budget (3328/%d)", got, shardBudget)
+	}
+	for _, k := range keys {
+		if v, ok := c.Get(k, func(cand uint64) bool { return cand == k }); !ok || v != k*3 {
+			t.Fatalf("Get(%d) = (%d, %v), want (%d, true)", k, v, ok, k*3)
+		}
 	}
 }

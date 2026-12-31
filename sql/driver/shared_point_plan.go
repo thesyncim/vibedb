@@ -192,15 +192,21 @@ func (p *Prepared) SharedPointPlan() *SharedPointPlan {
 			rbacAction:    s.rbacAction,
 		}
 		if d.valueKind == directValueLiteral {
-			sp.int64Lit = int64(binary.LittleEndian.Uint64(d.literalKey[:8]))
-		}
-		if sp.columnar {
-			sp.slabTableID = d.col.tableID
-			if !sp.buildColumnarMeta(d.col.cSchema, d.key, sp.projCols) {
+			if lit, ok := extractInt64OperandRaw(d.value, [2]int64{}, 0); ok {
+				sp.int64Lit = lit
+			} else {
 				sp = nil
 			}
-		} else {
-			sp.pkPos = -1
+		}
+		if sp != nil {
+			if sp.columnar {
+				sp.slabTableID = d.col.tableID
+				if !sp.buildColumnarMeta(d.col.cSchema, d.key, sp.projCols) {
+					sp = nil
+				}
+			} else {
+				sp.pkPos = -1
+			}
 		}
 	}
 	if sp == nil {

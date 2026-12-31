@@ -14,13 +14,13 @@ import (
 const (
 	defaultWireMetaCacheBytes = 32 << 20 // 32 MiB server-wide S3-FIFO budget
 	wireMetaMaxSQLBytes       = 8 << 10
-	shapeFreqShards           = 64
+	shapeFreqShards           = 256
 	shapeFreqSlotsPerShard    = 64
 )
 
-// shapeFreqTable is a fixed 32 KiB (64 x 64 atomic uint64) lock-free frequency
-// sketch shared across all sessions on a Server so >32 distinct ad-hoc Simple
-// Query shapes promote cleanly on their 2nd occurrence from any connection.
+// shapeFreqTable is a fixed 128 KiB (256 x 64 atomic uint64) lock-free frequency
+// sketch shared across all sessions on a Server so 10,000+ distinct ad-hoc
+// Simple Query shapes promote cleanly on their 2nd occurrence from any connection.
 type shapeFreqTable struct {
 	shards [shapeFreqShards]struct {
 		slots [shapeFreqSlotsPerShard]atomic.Uint64

@@ -182,18 +182,19 @@ func (s *shard[K, V]) ghostAddLocked(hash uint64) {
 }
 
 func (s *shard[K, V]) evictLocked(evicted []evictedItem[K, V]) []evictedItem[K, V] {
-	for s.small.bytes > s.smallMaxBytes && s.small.len > 1 {
-		e := s.small.popTail()
-		if e.freq.Swap(0) > 0 {
-			e.inMain = true
-			s.main.pushHead(e)
-		} else {
-			s.removeBucketLocked(e)
-			s.ghostAddLocked(e.hash)
-			evicted = append(evicted, evictedItem[K, V]{key: e.key, val: e.val})
-		}
-	}
 	for s.small.bytes+s.main.bytes > s.maxBytes {
+		if s.small.bytes > s.smallMaxBytes && s.small.len > 0 {
+			e := s.small.popTail()
+			if e.freq.Swap(0) > 0 {
+				e.inMain = true
+				s.main.pushHead(e)
+			} else {
+				s.removeBucketLocked(e)
+				s.ghostAddLocked(e.hash)
+				evicted = append(evicted, evictedItem[K, V]{key: e.key, val: e.val})
+			}
+			continue
+		}
 		if s.main.len > 0 {
 			e := s.main.popTail()
 			if f := e.freq.Load(); f > 0 {
