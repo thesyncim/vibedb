@@ -79,6 +79,21 @@ type wideKeySpan struct {
 	start, end uint32
 }
 
+type wideDynKind uint8
+
+const (
+	wideDynNone wideDynKind = iota
+	wideDynJSON
+	wideDynJSONB
+	wideDynArray
+)
+
+type wideDynSpec struct {
+	kind     wideDynKind
+	elemKind arrayElemKind
+	boolArr  bool
+}
+
 type wideColumnarCopyWriter struct {
 	ctx           context.Context
 	db            *database
@@ -92,10 +107,14 @@ type wideColumnarCopyWriter struct {
 
 	specs          []columnbatch.ColSpec
 	colTypes       []columnbatch.ColType
+	dynSpecs       []wideDynSpec
 	inputForPhys   []int
 	nullable       []bool
 	pkPhysIdx      int
 	pkType         columnbatch.ColType
+	pkPhysIdxs     []int
+	pkColKinds     []pkColKind
+	pkTypes        []columnbatch.ColType
 	partKeyPhysIdx int
 	partKeyType    columnbatch.ColType
 	clusterByCols  []int
@@ -106,6 +125,7 @@ type wideColumnarCopyWriter struct {
 	bufIndex   bytemap.Table[uint32]
 	bufs       []*widePartitionBuf
 	numBuf     [64]byte
+	dynScratch []byte
 	discarded  bool
 	flushed    bool
 
@@ -122,6 +142,99 @@ type wideColumnarCopyWriter struct {
 	freeJobs  []*widePrepJob
 	firstErr  error
 	totFlight int
+}
+
+func isBoolArraySQLType(sqlType string) bool {
+	up := strings.ToUpper(strings.TrimSpace(sqlType))
+	if !strings.HasSuffix(up, "[]") {
+		return false
+	}
+	base := strings.TrimSpace(up[:len(up)-2])
+	return base == "BOOL" || base == "BOOLEAN"
+}
+
+func classifyWideDynCol(f *schemaFieldMeta) (wideDynSpec, bool) {
+	if f.ExactNumeric && (store.SchemaType(f.Types)&store.SchemaNumber) != 0 {
+		return wideDynSpec{}, false
+	}
+	if isVectorSQLType(f.SQLType) {
+		return wideDynSpec{}, false
+	}
+	up := strings.ToUpper(strings.TrimSpace(f.SQLType))
+	if up == "JSON" {
+		return wideDynSpec{kind: wideDynJSON}, true
+	}
+	if up == "JSONB" {
+		return wideDynSpec{kind: wideDynJSONB}, true
+	}
+	st := store.SchemaType(f.Types) &^ store.SchemaNull
+	switch st {
+	case store.SchemaArray:
+		return wideDynSpec{
+			kind:     wideDynArray,
+			elemKind: classifyArraySQLType(f.SQLType),
+			boolArr:  isBoolArraySQLType(f.SQLType),
+		}, true
+	case store.SchemaObject, store.SchemaObject | store.SchemaArray:
+		return wideDynSpec{kind: wideDynJSONB}, true
+	default:
+		return wideDynSpec{}, false
+	}
+}
+
+func resolveWideCopyPKs(
+	tbl *table,
+	layout transactionTableLayout,
+	cols []columnbatch.ColSpec,
+) (pkPhysIdxs []int, pkColKinds []pkColKind, pkTypes []columnbatch.ColType, ok bool) {
+	meta := tbl.meta
+	if len(meta.PrimaryKeys) > 1 {
+		if len(meta.PrimaryKeys) > compositePKMaxCols {
+			return nil, nil, nil, false
+		}
+		n := len(meta.PrimaryKeys)
+		pkPhysIdxs = make([]int, n)
+		pkColKinds = make([]pkColKind, n)
+		pkTypes = make([]columnbatch.ColType, n)
+		for k, ptr := range meta.PrimaryKeys {
+			name, okName := unescapeTopLevelPointerKey(ptr)
+			if !okName {
+				return nil, nil, nil, false
+			}
+			pi := findColumnarColIndex(cols, name)
+			if pi < 0 {
+				return nil, nil, nil, false
+			}
+			kind := resolvePKColKind(tbl, ptr, name)
+			ct := cols[pi].Type
+			switch kind {
+			case pkKindInt64, pkKindInt4, pkKindInt2:
+				if ct != columnbatch.TypeInt64 {
+					return nil, nil, nil, false
+				}
+			case pkKindUUID, pkKindText:
+				if ct != columnbatch.TypeBytes {
+					return nil, nil, nil, false
+				}
+			case pkKindBool:
+				if ct != columnbatch.TypeBool {
+					return nil, nil, nil, false
+				}
+			default:
+				return nil, nil, nil, false
+			}
+			pkPhysIdxs[k] = pi
+			pkColKinds[k] = kind
+			pkTypes[k] = ct
+		}
+		return pkPhysIdxs, pkColKinds, pkTypes, true
+	}
+	pkName := layout.copyPrimaryName()
+	pi := findColumnarColIndex(cols, pkName)
+	if pi < 0 {
+		return nil, nil, nil, false
+	}
+	return []int{pi}, []pkColKind{resolvePKColKind(tbl, layout.primaryKey, pkName)}, []columnbatch.ColType{cols[pi].Type}, true
 }
 
 func (s *Session) beginWideColumnarCopyLocked(
@@ -146,14 +259,6 @@ func (s *Session) beginWideColumnarCopyLocked(
 	if len(fields) != len(tbl.columnarCols) {
 		return nil, false, nil
 	}
-	for i := range fields {
-		if fields[i].GeneratedExpr != "" || fields[i].Identity != "" {
-			return nil, false, nil
-		}
-		if tbl.columnarCols[i].Type == columnbatch.TypeDynamic {
-			return nil, false, nil
-		}
-	}
 	if existing := t.tables.get(layout.name); existing != nil && (existing.writes.Spill() != nil || existing.writes.count() > 0 || existing.copyWide != nil) {
 		return nil, false, nil
 	}
@@ -162,19 +267,39 @@ func (s *Session) beginWideColumnarCopyLocked(
 	if !input.init(cols) {
 		return nil, false, nil
 	}
-	pkName := layout.copyPrimaryName()
+	pkPhysIdxs, pkColKinds, pkTypes, pkOK := resolveWideCopyPKs(tbl, layout, tbl.columnarCols)
+	if !pkOK {
+		return nil, false, nil
+	}
 	nCols := len(tbl.columnarCols)
+	isPKCol := make([]bool, nCols)
+	for _, pi := range pkPhysIdxs {
+		isPKCol[pi] = true
+	}
 	inputForPhys := make([]int, nCols)
 	nullable := make([]bool, nCols)
 	colTypes := make([]columnbatch.ColType, nCols)
-	pkPhysIdx := -1
+	var dynSpecs []wideDynSpec
 	matched := 0
 	for pi, spec := range tbl.columnarCols {
+		if fields[pi].GeneratedExpr != "" || fields[pi].Identity != "" {
+			return nil, false, nil
+		}
 		colTypes[pi] = spec.Type
+		if spec.Type == columnbatch.TypeDynamic {
+			ds, okDyn := classifyWideDynCol(&fields[pi])
+			if !okDyn {
+				return nil, false, nil
+			}
+			if dynSpecs == nil {
+				dynSpecs = make([]wideDynSpec, nCols)
+			}
+			dynSpecs[pi] = ds
+		}
 		inIdx := input.position(spec.Name)
 		if inIdx < 0 {
 			inputForPhys[pi] = -1
-			if spec.Name == pkName || fields[pi].DefaultSQL != "" || fields[pi].Required ||
+			if isPKCol[pi] || fields[pi].DefaultSQL != "" || fields[pi].Required ||
 				(store.SchemaType(fields[pi].Types)&store.SchemaNull) == 0 {
 				return nil, false, nil
 			}
@@ -182,14 +307,16 @@ func (s *Session) beginWideColumnarCopyLocked(
 			inputForPhys[pi] = inIdx
 			matched++
 		}
-		if spec.Name == pkName {
-			pkPhysIdx = pi
-		}
-		nullable[pi] = spec.Name != pkName && !fields[pi].Required &&
+		nullable[pi] = !isPKCol[pi] && !fields[pi].Required &&
 			(store.SchemaType(fields[pi].Types)&store.SchemaNull) != 0
 	}
-	if matched != len(cols) || pkPhysIdx < 0 || inputForPhys[pkPhysIdx] < 0 {
+	if matched != len(cols) {
 		return nil, false, nil
+	}
+	for _, pi := range pkPhysIdxs {
+		if inputForPhys[pi] < 0 {
+			return nil, false, nil
+		}
 	}
 
 	isPartitioned := meta.Partitioning.isParent()
@@ -225,9 +352,6 @@ func (s *Session) beginWideColumnarCopyLocked(
 			}
 		}
 	}
-	if len(clusterByCols) == 0 {
-		clusterByCols = []int{pkPhysIdx}
-	}
 	if len(skipTextCols) == 0 {
 		for i := range tbl.columnarCols {
 			if tbl.columnarCols[i].Type == columnbatch.TypeBytes {
@@ -252,10 +376,14 @@ func (s *Session) beginWideColumnarCopyLocked(
 		limits:         layout.limits,
 		specs:          tbl.columnarCols,
 		colTypes:       colTypes,
+		dynSpecs:       dynSpecs,
 		inputForPhys:   inputForPhys,
 		nullable:       nullable,
-		pkPhysIdx:      pkPhysIdx,
-		pkType:         tbl.columnarCols[pkPhysIdx].Type,
+		pkPhysIdx:      pkPhysIdxs[0],
+		pkType:         pkTypes[0],
+		pkPhysIdxs:     pkPhysIdxs,
+		pkColKinds:     pkColKinds,
+		pkTypes:        pkTypes,
 		partKeyPhysIdx: partKeyPhysIdx,
 		partKeyType:    partKeyType,
 		clusterByCols:  clusterByCols,
@@ -340,6 +468,11 @@ func (w *wideColumnarCopyWriter) validateBatchKinds(cols []CopyColumnBatch) erro
 			want = store.SchemaBool
 		case columnbatch.TypeBytes:
 			want = store.SchemaString
+		case columnbatch.TypeDynamic:
+			if cols[inIdx].Kind != CopyColumnBytes {
+				return fmt.Errorf("vibedb: unsupported COPY batch kind for dynamic column %q", w.specs[pi].Name)
+			}
+			continue
 		default:
 			return fmt.Errorf("vibedb: unsupported columnar COPY column type for %q", w.specs[pi].Name)
 		}
@@ -350,7 +483,57 @@ func (w *wideColumnarCopyWriter) validateBatchKinds(cols []CopyColumnBatch) erro
 	return nil
 }
 
+func (w *wideColumnarCopyWriter) encodeCompositePK(pb *widePartitionBuf, cols []CopyColumnBatch, row int) (start, end uint32, err error) {
+	kStart := len(pb.keyArena)
+	for k, pi := range w.pkPhysIdxs {
+		cb := &cols[w.inputForPhys[pi]]
+		if cb.NullCount > 0 && cb.IsNull(row) {
+			return 0, 0, fmt.Errorf("null value in column %q of relation %q violates not-null constraint", w.specs[pi].Name, w.parentName)
+		}
+		rem := w.limits.MaxKeyBytes - (len(pb.keyArena) - kStart)
+		switch w.pkColKinds[k] {
+		case pkKindInt64, pkKindInt4, pkKindInt2:
+			v := cb.Ints[row]
+			if !pkIntBoundsOK(w.pkColKinds[k], v) {
+				return 0, 0, fmt.Errorf("integer out of range in primary key column %q", w.specs[pi].Name)
+			}
+			var tmp [16]byte
+			enc := orderedkey.AppendInt64Ascending(tmp[:0], v)
+			if len(enc) > rem {
+				return 0, 0, durable.ErrKeyTooLarge
+			}
+			pb.keyArena = append(pb.keyArena, enc...)
+		case pkKindUUID:
+			raw := cb.BytesAt(row)
+			if rem < 38 {
+				return 0, 0, durable.ErrKeyTooLarge
+			}
+			var ok bool
+			pb.keyArena, ok = appendCanonicalUUIDTextOrderedKey(pb.keyArena, raw, rem)
+			if !ok {
+				return 0, 0, fmt.Errorf("invalid input syntax for type uuid: %q", raw)
+			}
+		case pkKindText:
+			pb.keyArena, err = appendOrderedCopyPKBytes(pb.keyArena, cb.BytesAt(row), rem)
+			if err != nil {
+				return 0, 0, err
+			}
+		case pkKindBool:
+			if rem < 1 {
+				return 0, 0, durable.ErrKeyTooLarge
+			}
+			pb.keyArena, _ = orderedkey.AppendBool(pb.keyArena, cb.Bools[row], orderedkey.Ascending)
+		default:
+			return 0, 0, errors.New("vibedb: unsupported primary key type")
+		}
+	}
+	return uint32(kStart), uint32(len(pb.keyArena)), nil
+}
+
 func (w *wideColumnarCopyWriter) encodePK(pb *widePartitionBuf, cols []CopyColumnBatch, row int) (start, end uint32, err error) {
+	if len(w.pkPhysIdxs) > 1 {
+		return w.encodeCompositePK(pb, cols, row)
+	}
 	cb := &cols[w.inputForPhys[w.pkPhysIdx]]
 	if cb.NullCount > 0 && cb.IsNull(row) {
 		return 0, 0, fmt.Errorf("null value in column %q of relation %q violates not-null constraint", w.specs[w.pkPhysIdx].Name, w.parentName)

@@ -47,7 +47,7 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 	// sealed wide "VCSB" block with monotonically increasing physical keys —
 	// zero tiny 4,096-row leaves, zero re-read, zero re-encode, and ONE COW
 	// root swap + fsync per partition on commit (or per 64 MiB RAM cap).
-	if !pb.hadExisting && !pb.needsSeal {
+	if !pb.hadExisting && !pb.needsSeal && (len(w.clusterByCols) > 0 || pb.strictlyAsc) {
 		blockBase := uint64(1) + pb.rowsFlushed
 		prepared, err := durable.PrepareColumnarWideBlock(
 			keys, &pb.wb, w.clusterByCols, w.skipTextCols, blockBase, &pb.wideBuilder,
@@ -83,6 +83,21 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 		return nil
 	}
 
+	// If this partition previously dispatched ascending wide blocks and is now
+	// falling back to B-tree merge (e.g. out-of-order PKs on an unclustered
+	// table), commit those pending blocks first so row visibility and ordering
+	// remain exact.
+	if pb.inFlight > 0 || len(pb.readyPrep) > 0 {
+		if err := w.waitPartitionPrep(pb); err != nil {
+			return err
+		}
+	}
+	if len(pb.pendingBlocks) > 0 {
+		if err := w.commitPartitionPendingLocked(pb); err != nil {
+			return err
+		}
+	}
+
 	// Non-empty existing partition: append via PutColumnarBatches (preserves
 	// all existing rows) and seal into clustered wide "VCSB" blocks on final EOF.
 	numBatches := (pb.wb.Rows + columnbatch.MaxBatchRows - 1) / columnbatch.MaxBatchRows
@@ -101,7 +116,7 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 			dstCol := &b.Cols[ci]
 			for row := start; row < end; row++ {
 				if srcCol.IsNull(row) {
-					dstCol.AppendNull()
+					appendNullToColumn(dstCol)
 					continue
 				}
 				switch srcCol.Type {
@@ -113,6 +128,21 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 					dstCol.AppendBool(srcCol.Bool(row))
 				case columnbatch.TypeBytes:
 					dstCol.AppendBytes(srcCol.Bytes(row))
+				case columnbatch.TypeDynamic:
+					switch srcCol.DynamicKindAt(row) {
+					case columnbatch.DynNull:
+						dstCol.AppendDynamicNull()
+					case columnbatch.DynJSON:
+						dstCol.AppendDynamicJSON(srcCol.DynamicBytes(row))
+					case columnbatch.DynBytes:
+						dstCol.AppendDynamicBytes(srcCol.DynamicBytes(row))
+					case columnbatch.DynBool:
+						dstCol.AppendDynamicBool(srcCol.DynamicBool(row))
+					case columnbatch.DynInt64:
+						dstCol.AppendDynamicInt64(srcCol.DynamicInt64(row))
+					case columnbatch.DynFloat64:
+						dstCol.AppendDynamicFloat64(srcCol.DynamicFloat64(row))
+					}
 				}
 			}
 		}
@@ -182,7 +212,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 		if pb.wb.Rows == 0 {
 			continue
 		}
-		if !pb.hadExisting && !pb.needsSeal {
+		if !pb.hadExisting && !pb.needsSeal && (len(w.clusterByCols) > 0 || pb.strictlyAsc) {
 			if err := w.enqueuePartitionBatchLocked(tbl, pb, false); err != nil {
 				return err
 			}

@@ -76,7 +76,6 @@ const (
 		TableCapNoIdentity
 
 	wideColumnarCopyRequiredCaps = TableCapHasSchema |
-		TableCapSinglePK |
 		TableCapNoSecondaryIdx |
 		TableCapNoTriggers |
 		TableCapNoChecks |
@@ -155,7 +154,8 @@ func (meta *tableMeta) computeCaps() TableCaps {
 	if caps.Has(copyBulkRequiredCaps) && meta.Partitioning == nil {
 		caps |= TableCapCopyBulkEligible
 	}
-	if meta.Columnar && caps.Has(wideColumnarCopyRequiredCaps) && !meta.Partitioning.isChild() {
+	if meta.Columnar && caps.Has(wideColumnarCopyRequiredCaps) && !meta.Partitioning.isChild() &&
+		(meta.PrimaryKey != "" || (len(meta.PrimaryKeys) > 0 && len(meta.PrimaryKeys) <= compositePKMaxCols)) {
 		caps |= TableCapWideColumnarCopyEligible
 	}
 	return caps
