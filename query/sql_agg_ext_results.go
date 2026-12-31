@@ -432,6 +432,11 @@ func paramToExtAggCell(v any) (Cell, bool) {
 		return extAggNumberCell(string(x))
 	case *Number:
 		return extPtrCell(x, func(n Number) (Cell, bool) { return extAggNumberCell(string(n)) })
+	case *[]byte:
+		return extPtrCell(x, func(b []byte) (Cell, bool) {
+			c, err := ParseJSONCell(b)
+			return c, err == nil
+		})
 	case []byte:
 		c, err := ParseJSONCell(x)
 		return c, err == nil
@@ -523,10 +528,6 @@ func (ext *statementExtAgg) compareOrderKeys(sp *extAggColumnSpec, a, b uint32) 
 		}
 	}
 	return 0
-}
-
-func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {
-	return compareExtAggOrderCellsSemantic(semanticDefault, a, b, desc, nullsFirst)
 }
 
 func compareExtAggOrderCellsSemantic(sem semanticOrder, a, b Cell, desc, nullsFirst bool) int {

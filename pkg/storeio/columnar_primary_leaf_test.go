@@ -218,7 +218,7 @@ func TestColumnarPrimaryLeafFailClosedCorruption(t *testing.T) {
 		}
 	}
 
-	// 2. Resealed bad version / flags / reserved / counts fail closed.
+	// 2. Resealed bad magic, flags, lengths and counts fail closed.
 	mutateAndReseal := func(mutate func(payload []byte)) []byte {
 		corrupt := append([]byte(nil), page...)
 		hdr, payload, err := OpenPage(corrupt)
@@ -242,9 +242,14 @@ func TestColumnarPrimaryLeafFailClosedCorruption(t *testing.T) {
 		name   string
 		mutate func([]byte)
 	}{
-		{"bad_version", func(p []byte) { p[4] = 99 }},
-		{"bad_flags", func(p []byte) { p[5] = 1 }},
-		{"bad_reserved", func(p []byte) { binary.LittleEndian.PutUint32(p[20:24], 1) }},
+		{"stripe_as_leaf", func(p []byte) { copy(p, columnbatch.StripeMagic) }},
+		{"leaf_as_stripe", func(p []byte) {
+			at := columnbatch.LeafHeaderBytes + int(binary.LittleEndian.Uint32(p[12:16]))
+			copy(p[at:], columnbatch.LeafMagic)
+		}},
+		{"bad_low_flags", func(p []byte) { p[4] = 0x80 }},
+		{"bad_high_flags", func(p []byte) { p[5] = 1 }},
+		{"unexpected_skip_bytes", func(p []byte) { binary.LittleEndian.PutUint32(p[20:24], 1) }},
 		{"bad_col_count", func(p []byte) { binary.LittleEndian.PutUint16(p[6:8], 99) }},
 		{"bad_row_count", func(p []byte) { binary.LittleEndian.PutUint32(p[8:12], 63) }},
 		{"bad_section_len", func(p []byte) { binary.LittleEndian.PutUint32(p[12:16], 999999) }},
@@ -273,7 +278,7 @@ func FuzzColumnarLeafCodec(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(seedPage, []byte("user:00000010"), uint8(0), uint8(3))
-	f.Add([]byte("VCSB"), []byte("k"), uint8(1), uint8(2))
+	f.Add([]byte("VCLF"), []byte("k"), uint8(1), uint8(2))
 
 	f.Fuzz(func(t *testing.T, raw []byte, lookupKey []byte, colA, colB uint8) {
 		bounds := CommonPrimaryLeafBounds{

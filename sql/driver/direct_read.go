@@ -53,7 +53,7 @@ type directRead struct {
 	oids    []int32
 	formats []int16
 
-	col *directColumnarCache // non-nil for USING columnar (VCSB) tables
+	col *directColumnarCache // non-nil for USING columnar (VCLF) tables
 }
 
 // directBound is one side of a range of keys.

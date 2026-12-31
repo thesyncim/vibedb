@@ -239,7 +239,8 @@ func TestWideColumnar65536ReopenVerifyAndSkip(t *testing.T) {
 }
 
 func TestColumnarWideClusterMatchesStableOrder(t *testing.T) {
-	keys, batch := makeLogWideBatch(1024, 0, -1, "")
+	_, batch := makeLogWideBatch(1024, 0, -1, "")
+	var scratch wideClusterScratch
 	// Compare counting sort, ranked suffixes, and a prefix that exceeds
 	// the bucket budget against a stable comparison of the original rows.
 	for _, cols := range [][]int{{3, 4, 1}, {3, 1, 4}, {1, 4}, {4, 3, 4}} {
@@ -255,15 +256,16 @@ func TestColumnarWideClusterMatchesStableOrder(t *testing.T) {
 			}
 			return 0
 		})
-		sorted, physicalKeys, err := clusterSortWideBlock(batch, keys, cols, 17)
+		sorted, err := scratch.cluster(batch, cols)
 		if err != nil {
 			t.Fatalf("cluster by %v: %v", cols, err)
 		}
 		for i, row := range order {
-			if sorted.Cols[0].I64[i] != batch.Cols[0].I64[row] || binary.BigEndian.Uint64(physicalKeys[i]) != uint64(17+i) {
-				t.Fatalf("cluster by %v at position %d: want source row %d and physical key %d", cols, i, row, 17+i)
+			if sorted.Cols[0].I64[i] != batch.Cols[0].I64[row] {
+				t.Fatalf("cluster by %v at position %d: want source row %d", cols, i, row)
 			}
 		}
+		scratch.detach()
 	}
 }
 
@@ -281,7 +283,7 @@ func TestWideColumnarSealClusterAndReseal(t *testing.T) {
 	}
 	defer tbl.Close()
 
-	// Insert 40,000 rows in standard <= 4096-row VCSB leaves.
+	// Insert 40,000 rows in standard <= 4096-row VCLF leaves.
 	const totalRows = 40_000
 	services := []string{"zeta", "alpha", "mu", "beta"}
 	var keys [][]byte
@@ -458,14 +460,13 @@ func TestWideColumnarMultiBlockSealAppendAndVerify(t *testing.T) {
 	keys0, wb0 := makeLogWideBatch(block0Rows, 1_700_000_000_000, 1000, "needle_blk0")
 	keys1, wb1 := makeLogWideBatch(block1Rows, 1_700_000_000_000+int64(block0Rows)*100, 500, "needle_blk1")
 
-	var bldr storeio.ColumnarWideLeafBuilder
-	p0, err := PrepareColumnarWideBlock(keys0, wb0, []int{3, 0}, []int{3, 4}, 1, &bldr)
-	if err != nil {
-		t.Fatalf("PrepareColumnarWideBlock 0: %v", err)
+	var scratch WideBlockScratch
+	var p0, p1 PreparedWideBlock
+	if err := p0.Prepare(keys0, wb0, []int{3, 0}, []int{3, 4}, 1, &scratch); err != nil {
+		t.Fatalf("Prepare 0: %v", err)
 	}
-	p1, err := PrepareColumnarWideBlock(keys1, wb1, []int{3, 0}, []int{3, 4}, uint64(block0Rows+1), &bldr)
-	if err != nil {
-		t.Fatalf("PrepareColumnarWideBlock 1: %v", err)
+	if err := p1.Prepare(keys1, wb1, []int{3, 0}, []int{3, 4}, uint64(block0Rows+1), &scratch); err != nil {
+		t.Fatalf("Prepare 1: %v", err)
 	}
 	if err := tbl.PutColumnarWideBlocks([]PreparedWideBlock{p0, p1}); err != nil {
 		t.Fatalf("PutColumnarWideBlocks: %v", err)
@@ -677,11 +678,12 @@ func TestColumnarWideAppendRetryAndPinnedExpiry(t *testing.T) {
 	}()
 
 	const rows = 256
+	var scratch WideBlockScratch
 	prepare := func(first uint64) PreparedWideBlock {
 		t.Helper()
 		keys, batch := makeLogWideBatchWithRange(rows, first, int64(first), 1, 0, -1, "")
-		block, err := PrepareColumnarWideBlock(keys, batch, nil, nil, 1, nil)
-		if err != nil {
+		var block PreparedWideBlock
+		if err := block.Prepare(keys, batch, nil, nil, 1, &scratch); err != nil {
 			t.Fatal(err)
 		}
 		return block
@@ -776,17 +778,15 @@ func TestWideColumnarExpireBeforeO1DropKeepAndStraddle(t *testing.T) {
 	}
 	wantDropped1 := uint64(blockRows) - wantKept1
 
-	var bldr storeio.ColumnarWideLeafBuilder
-	p0, err := PrepareColumnarWideBlock(keys0, wb0, nil, []int{3, 4}, 1, &bldr)
-	if err != nil {
+	var scratch WideBlockScratch
+	var p0, p1, p2 PreparedWideBlock
+	if err := p0.Prepare(keys0, wb0, nil, []int{3, 4}, 1, &scratch); err != nil {
 		t.Fatalf("Prepare 0: %v", err)
 	}
-	p1, err := PrepareColumnarWideBlock(keys1, wb1, nil, []int{3, 4}, 1, &bldr)
-	if err != nil {
+	if err := p1.Prepare(keys1, wb1, nil, []int{3, 4}, 1, &scratch); err != nil {
 		t.Fatalf("Prepare 1: %v", err)
 	}
-	p2, err := PrepareColumnarWideBlock(keys2, wb2, nil, []int{3, 4}, 1, &bldr)
-	if err != nil {
+	if err := p2.Prepare(keys2, wb2, nil, []int{3, 4}, 1, &scratch); err != nil {
 		t.Fatalf("Prepare 2: %v", err)
 	}
 	if err := tbl.PutColumnarWideBlocks([]PreparedWideBlock{p0, p1, p2}); err != nil {
@@ -957,12 +957,14 @@ func BenchmarkEncodeBytesColRanks(b *testing.B) {
 	if col.Type != columnbatch.TypeBytes {
 		col = &wb.Cols[3]
 	}
+	var scratch bytesRankScratch
+	ranks, _ := scratch.encode(nil, col, wb.Rows)
+	var card int
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		ranks, card, ok := encodeBytesColRanks(col, wb.Rows, 4096)
-		if !ok || len(ranks) != wb.Rows || card <= 1 {
-			b.Fatalf("encodeBytesColRanks: ok=%v len=%d card=%d", ok, len(ranks), card)
+	for b.Loop() {
+		ranks, card = scratch.encode(ranks, col, wb.Rows)
+		if len(ranks) != wb.Rows || card <= 1 {
+			b.Fatalf("encode: len=%d card=%d", len(ranks), card)
 		}
 	}
 }
@@ -977,22 +979,14 @@ func materializeKeysForTest(v *ColumnarRawBlockView, dst [][]byte, arena []byte)
 		}
 		return dst, arena, nil
 	}
-	var keyBuf []byte
-	if v.sc != nil {
-		keyBuf = v.sc.keyBuf[:0]
-	}
-	var err error
-	keyBuf, err = v.table.readColumnarOverflowChainInto(
-		keyBuf, v.wide.KeyOverflowHead(), v.wide.KeyBlockTotalBytes(), v.state,
+	keyBuf, err := v.table.readColumnarOverflowChainInto(
+		nil, v.wide.KeyOverflowHead(), v.wide.KeyBlockTotalBytes(), v.state,
 	)
-	if v.sc != nil {
-		v.sc.keyBuf = keyBuf
-	}
 	if err != nil {
 		return dst, arena, err
 	}
 	var ok bool
-	dst, arena, ok = storeio.DecodeKeyBlockInto(keyBuf, v.wide.Rows(), dst, arena)
+	dst, arena, ok = columnbatch.DecodeKeyBlockInto(keyBuf, v.wide.Rows(), dst, arena)
 	if !ok {
 		return dst, arena, storeio.ErrCommonPrimaryLeafCorrupt
 	}

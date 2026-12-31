@@ -6,7 +6,7 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
-// --- Vectorized GROUP BY over "VCSB" ---
+// --- Vectorized GROUP BY over "VCSD" ---
 
 type columnarGroupKeyVal struct {
 	isNull bool

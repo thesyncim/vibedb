@@ -361,8 +361,8 @@ func TestFileColumnarGroupDictStringJITParity(t *testing.T) {
 }
 
 func TestFileColumnarGroupDictStringJITFallbacks(t *testing.T) {
-	// 1. High-cardinality string column exceeding vcsbGroupDictMaxDistinct (65536).
-	highCardSnap, highCardSchema := buildDictGroupSnapshot(t, vcsbGroupDictMaxDistinct+1, func(i int) dictGroupTestRow {
+	// 1. High-cardinality string column exceeding vcsdGroupDictMaxDistinct (65536).
+	highCardSnap, highCardSchema := buildDictGroupSnapshot(t, vcsdGroupDictMaxDistinct+1, func(i int) dictGroupTestRow {
 		return dictGroupTestRow{
 			id:   int64(i),
 			s1:   fmt.Sprintf("u%06d", i),
@@ -443,12 +443,12 @@ func TestFileColumnarGroupDictStringJITFallbacks(t *testing.T) {
 	}
 }
 
-func TestVCSBLazyDictBuildAndConcurrency(t *testing.T) {
+func TestVCSDLazyDictBuildAndConcurrency(t *testing.T) {
 	snap, _ := buildDictGroupSnapshot(t, 4_000, genDictMixedRow)
 	// Lookup physical col 1 (s1). Dict must NOT be built yet.
-	c, _, _, _, ok := lookupVCSBCachedCols(snap, 1, -1)
+	c, _, _, _, ok := lookupVCSDCachedCols(snap, 1, -1)
 	if !ok {
-		t.Fatal("lookupVCSBCachedCols failed")
+		t.Fatal("lookupVCSDCachedCols failed")
 	}
 	defer c.release()
 	if c.dictOK || c.dictTooHigh || c.dictCodes != nil || c.dictViews != nil {

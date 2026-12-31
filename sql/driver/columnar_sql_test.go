@@ -110,7 +110,7 @@ func TestColumnarSQLEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("AVG got %v, want %v", gotAvg, wantAvg)
 	}
 
-	// 5. EXPLAIN and EXPLAIN ANALYZE report columnar_vcsb_scan + projected column count
+	// 5. EXPLAIN and EXPLAIN ANALYZE report columnar_scan + projected column count
 	var explainText string
 	if err := db.QueryRow(`EXPLAIN SELECT SUM(amount), COUNT(*) FROM orders WHERE status = 1`).Scan(&explainText); err != nil {
 		t.Fatalf("EXPLAIN: %v", err)
@@ -124,8 +124,8 @@ func TestColumnarSQLEndToEndLifecycle(t *testing.T) {
 	if err := json.Unmarshal([]byte(explainText), &explainDoc); err != nil {
 		t.Fatalf("unmarshal EXPLAIN: %v (%s)", err, explainText)
 	}
-	if explainDoc.Plan.AccessPath != "columnar_vcsb_scan" {
-		t.Fatalf("EXPLAIN access_path = %q, want columnar_vcsb_scan", explainDoc.Plan.AccessPath)
+	if explainDoc.Plan.AccessPath != "columnar_scan" {
+		t.Fatalf("EXPLAIN access_path = %q, want columnar_scan", explainDoc.Plan.AccessPath)
 	}
 	if explainDoc.Plan.ColumnarProjectedCols == nil || *explainDoc.Plan.ColumnarProjectedCols != 2 {
 		t.Fatalf("EXPLAIN columnar_projected_cols = %v, want 2", explainDoc.Plan.ColumnarProjectedCols)
@@ -310,8 +310,8 @@ func TestColumnarSQLEndToEndLifecycle(t *testing.T) {
 	if err := db2.QueryRow(`EXPLAIN SELECT SUM(amount), COUNT(*) FROM orders WHERE status = 1`).Scan(&reopenExplain); err != nil {
 		t.Fatalf("EXPLAIN after reopen: %v", err)
 	}
-	if !strings.Contains(reopenExplain, `"columnar_vcsb_scan"`) {
-		t.Fatalf("EXPLAIN after reopen lost columnar_vcsb_scan: %s", reopenExplain)
+	if !strings.Contains(reopenExplain, `"columnar_scan"`) {
+		t.Fatalf("EXPLAIN after reopen lost columnar_scan: %s", reopenExplain)
 	}
 
 	// 13. TRUNCATE preserves columnar mode
@@ -432,8 +432,8 @@ func TestColumnarSQLSecondaryFeaturesAndEdgeCases(t *testing.T) {
 	if err := db.QueryRow(`EXPLAIN SELECT COUNT(*) FROM customers WHERE status = 1`).Scan(&explainAfterAlter); err != nil {
 		t.Fatalf("EXPLAIN after ALTER TABLE: %v", err)
 	}
-	if !strings.Contains(explainAfterAlter, `"columnar_vcsb_scan"`) {
-		t.Fatalf("EXPLAIN after ALTER TABLE lost columnar_vcsb_scan: %s", explainAfterAlter)
+	if !strings.Contains(explainAfterAlter, `"columnar_scan"`) {
+		t.Fatalf("EXPLAIN after ALTER TABLE lost columnar_scan: %s", explainAfterAlter)
 	}
 
 	// 7. FOREIGN KEY referencing columnar parent + ON DELETE CASCADE on columnar child

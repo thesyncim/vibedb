@@ -378,16 +378,16 @@ func TestCrashFaultSingleTableRowLifecycle(t *testing.T) {
 	t.Logf("TestCrashFaultSingleTableRowLifecycle scenarios=%d", scenarios.Load())
 }
 
-// TestCrashFaultVCSBColumnarLifecycle exercises standalone durable.Table with
-// wide columnar VCSB batches across inserts, deletes, Flush, and CompactOnline
+// TestCrashFaultVCLFColumnarLifecycle exercises standalone durable.Table with
+// wide columnar VCLF batches across inserts, deletes, Flush, and CompactOnline
 // under torn WAL tails, 512B zeroed sectors, bit-flips, and out-of-order syncs.
-func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
-	t.Logf("TestCrashFaultVCSBColumnarLifecycle seed=0x%x", crashFaultSeed+1)
+func TestCrashFaultVCLFColumnarLifecycle(t *testing.T) {
+	t.Logf("TestCrashFaultVCLFColumnarLifecycle seed=0x%x", crashFaultSeed+1)
 	rng := rand.New(rand.NewSource(crashFaultSeed + 1))
 	opts := Options{Durability: DurabilitySync}
 
 	workDir := t.TempDir()
-	storePath := filepath.Join(workDir, "vcsb.vdb")
+	storePath := filepath.Join(workDir, "vclf.vdb")
 	f, err := os.OpenFile(storePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -433,7 +433,7 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 		})
 	}
 
-	// Batch 1: 60 VCSB rows.
+	// Batch 1: 60 VCLF rows.
 	keys1, batch1 := buildColumnarTestBatch(0, 60)
 	if err := col.PutColumnarBatch(keys1, batch1); err != nil {
 		columnbatch.PutBatch(batch1)
@@ -443,7 +443,7 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 	for i := range 60 {
 		model[fmt.Sprintf("row:%08d", i)] = int64(i)
 	}
-	snapNow("vcsb-init")
+	snapNow("vclf-init")
 
 	// Batch 2a: delete 15 rows.
 	if _, err := col.DeleteColumnarKeys(keys1[:15]); err != nil {
@@ -452,7 +452,7 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 	for i := range 15 {
 		delete(model, fmt.Sprintf("row:%08d", i))
 	}
-	snapNow("vcsb-del")
+	snapNow("vclf-del")
 
 	// Batch 2b: insert 20 new rows.
 	keys2, batch2 := buildColumnarTestBatch(60, 20)
@@ -464,18 +464,18 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 	for i := 60; i < 80; i++ {
 		model[fmt.Sprintf("row:%08d", i)] = int64(i)
 	}
-	snapNow("vcsb-upd-del")
+	snapNow("vclf-upd-del")
 
 	// Checkpoint + compact.
 	if err := col.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	snapNow("vcsb-flush")
+	snapNow("vclf-flush")
 
 	if _, err := col.CompactOnline(); err != nil {
 		t.Fatalf("CompactOnline: %v", err)
 	}
-	snapNow("vcsb-compact")
+	snapNow("vclf-compact")
 
 	if err := col.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -524,7 +524,7 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 			}
 			// Also note if intermediate legal state (e.g. after delete before batch 2).
 			// Strictly disallow resurrected deleted keys past batch 2 or impossible values.
-			t.Fatalf("%s: SILENT CORRUPTION / ILLEGAL VCSB STATE len=%d (not matching any snapshot model)", label, len(got))
+			t.Fatalf("%s: SILENT CORRUPTION / ILLEGAL VCLF STATE len=%d (not matching any snapshot model)", label, len(got))
 			return nil
 		})
 		if panicked != nil {
@@ -535,7 +535,7 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 	for idx, s := range history {
 		baseStore := s.disk.files[storeBase]
 		baseJournal := s.disk.files[journalBase]
-		// Zero 512B sectors in primary VCSB store (superblocks + VCSB leaf page).
+		// Zero 512B sectors in primary VCLF store (superblocks + VCLF leaf page).
 		for _, off := range []int{0, 512, 4096, 8192, len(baseStore) - 512} {
 			if off >= 0 && off < len(baseStore) {
 				f := cloneFiles(s.disk.files)
@@ -543,7 +543,7 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 				checkImage(fmt.Sprintf("%s/s-zero512/%d", s.disk.name, off), f)
 			}
 		}
-		// Bit-flips in primary VCSB store.
+		// Bit-flips in primary VCLF store.
 		for i := range 16 {
 			off := rng.Intn(len(baseStore))
 			f := cloneFiles(s.disk.files)
@@ -577,7 +577,7 @@ func TestCrashFaultVCSBColumnarLifecycle(t *testing.T) {
 		}
 	}
 
-	t.Logf("TestCrashFaultVCSBColumnarLifecycle scenarios=%d", scenarios.Load())
+	t.Logf("TestCrashFaultVCLFColumnarLifecycle scenarios=%d", scenarios.Load())
 }
 
 // TestCrashFaultMultiTableApplyTableWrites exercises multi-table atomic

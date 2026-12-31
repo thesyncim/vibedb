@@ -153,7 +153,9 @@ func TestCopyBulkPendingConflictArena(t *testing.T) {
 	}
 	pb.appendPendingConflictSpans()
 	extra := []byte("extra-key-after-spans")
-	pb.appendPendingConflictKey(extra)
+	pb.keyArena = append(pb.keyArena[:0], extra...)
+	pb.keySpans = append(pb.keySpans[:0], wideKeySpan{end: uint32(len(extra))})
+	pb.appendPendingConflictSpans()
 
 	if pb.Len() != len(keys)+1 {
 		t.Fatalf("pb.Len() = %d, want %d", pb.Len(), len(keys)+1)

@@ -784,6 +784,15 @@ func (s *Statement) argument(arg any) (any, bool, error) {
 		box := s.c.strs.one()
 		*box = s.c.internString(v)
 		return box, true, nil
+	case *[]byte:
+		if v == nil {
+			return nil, false, nil
+		}
+		// Native bind slots borrow the request frame. Intern the literal
+		// before the frame can be reused, just as for []byte arguments.
+		box := s.c.strs.one()
+		*box = s.c.intern(*v)
+		return box, true, nil
 	case []byte:
 		// A byte slice binds as a string literal, not as a JSON document.
 		// database/sql hands text through as []byte from several drivers'

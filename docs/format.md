@@ -532,12 +532,18 @@ stores sorted keys followed by a typed stripe in matching row order:
 
 | Payload bytes | Field |
 | --- | --- |
-| 0–4 | `VCSB` |
-| 4–8 | u8 version 1, zero flags byte, u16 column count |
+| 0–4 | `VCLF` |
+| 4–8 | u16 flags, u16 column count |
 | 8–20 | Three u32 values giving row count, key block bytes, and stripe bytes |
-| 20–24 | Four reserved zero bytes |
+| 20–24 | u32 skip metadata length in bytes |
 
-The key block begins at byte 24 with one little-endian u32 offset per
+The [leaf flags](formats/storage-leaves.md#14-typed-columnar-primary-leaves-vclf)
+identify wide leaves, external stripe and key references, and ordinal keys.
+A clustered run stores an eight-byte big-endian base at byte 24. Add the
+zero-based row index to recover a key. An inline or external `VCSD` stripe
+uses the same directory.
+
+An explicit inline key block starts with one little-endian u32 offset per
 16 rows (rounded up). Each offset is relative to the start of the key
 block and points to a full key encoded as an unsigned varint length
 followed by that many bytes.
@@ -1066,7 +1072,7 @@ session-based acquisition.
 - [Format architecture](formats/ARCHITECTURE.md) maps each format family to
   the package that owns it.
 - [Storage leaves and sidecar bundle](formats/storage-leaves.md) covers the
-  `VCS1` and `VCSB` leaves, their column encodings, and the `VSB1` sidecar
+  `VCS1` and `VCLF` leaves, their column encodings, and the `VSB1` sidecar
   bundle.
 - [Index formats](formats/indexes.md) covers learned, exact, full-text,
   vector, spatial, and columnar secondary indexes.

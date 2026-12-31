@@ -454,7 +454,7 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	})
 }
 
-// materializeColumnarBatchesLocked publishes a newly-materialized "VCSB"
+// materializeColumnarBatchesLocked publishes a newly-materialized "VCLF"
 // columnar table seeded directly from typed column batches (zero JSON roundtrip).
 func (d *database) materializeColumnarBatchesLocked(
 	name string,

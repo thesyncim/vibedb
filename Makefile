@@ -9,7 +9,7 @@ BENCH ?= ^Benchmark(DocumentPointProgram|PartitionRowsOnePass|TranslateTailEntry
 BENCHTIME ?= 250ms
 COUNT ?= 1
 
-.PHONY: build test bench vet info docs-check
+.PHONY: build test bench vet info docs-check allocation-contracts
 build:
 	$(GO) build $(PACKAGES)
 
@@ -28,3 +28,6 @@ info:
 
 docs-check:
 	$(PYTHON) scripts/docs/check.py
+
+allocation-contracts:
+	$(PYTHON) scripts/ci/allocation_contracts.py $(GO)

@@ -523,6 +523,33 @@ func TestComplexRouterParameterizedParityAndZeroAllocs(t *testing.T) {
 		check("p1_non_simple_fallback", p1SQL, []any{1, "english", "alpha", "simple", "person", 30}, nil, false, false)
 		check("p1_null_fallback", p1SQL, []any{1, "simple", nil, "simple", "person", 30}, nil, false, false)
 		check("p2_param", p2SQL, []any{1, "acct-1", 10}, []string{"ent-1", "ent-4"}, true, true)
+		ps, err := dc.PrepareContext(ctx, p2SQL)
+		if err != nil {
+			return err
+		}
+		defer ps.Close()
+		args := []sqldriver.NamedValue{
+			{Ordinal: 1, Value: int64(1)}, {Ordinal: 2, Value: "acct-1"}, {Ordinal: 3, Value: int64(10)},
+		}
+		rows, err := ps.(*stmt).QueryContext(ctx, args)
+		if err != nil {
+			return err
+		}
+		if _, ok := rows.(*complexRouterRows); !ok {
+			_ = rows.Close()
+			t.Fatalf("unexpected result type %T", rows)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for i, arg := range dc.args {
+			if arg != nil {
+				t.Fatalf("retained argument %d after query", i)
+			}
+		}
+		if idle := dc.db.complexCache().rowSlot.Load(); idle == nil || idle.idx != nil || idle.headers != nil {
+			t.Fatal("idle router slot retained plan or snapshot")
+		}
 		check("p3_param", p3SQL, []any{1, "acct-1", 10}, []string{"ent-1", "ent-4"}, true, true)
 		p3LatParamSQL := `WITH filtered AS MATERIALIZED (
 		SELECT e.entity_id, GREATEST(e.last_event_at, e.created_at) AS ord

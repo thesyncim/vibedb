@@ -298,8 +298,8 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		coord.probeFreqWeightedFn = join.probeFreqWeighted
 		coord.probeFreqSemiAntiFn = join.probeFreqSemiAnti
 	}
-	join.planColumns()
 	defer join.coord.releaseDimensions()
+	join.planColumns()
 
 	sc.cSc.stripeValidations = 0
 	sc.cSc.stripeValidationBytes = 0
@@ -585,6 +585,13 @@ func releaseJoinBatches(batches []*columnbatch.Batch) {
 }
 
 func (sc *joinExecScratch) releaseDimensions() {
+	// All workers have joined. The spec borrows snapshots and predicates
+	// for this execution only. The cached method values bind to active's
+	// address and remain valid across resets.
+	sc.specCopy = CompressedJoinSpec{}
+	sc.active = compressedJoin{}
+	clear(sc.rowCells)
+	clear(sc.rowSlices)
 	releaseJoinBatches(sc.dimDecoded)
 	releaseJoinBatches(sc.dimJoinCols)
 	sc.dimDecoded = sc.dimDecoded[:0]
@@ -640,6 +647,7 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if err := openStripeOnce(sc, stripe); err != nil {
 		return err
 	}
+	defer sc.releaseStripe()
 	vs := &sc.verified
 	sel, hasSel, residual, _, err := evalStripePreds(vs, v.Rows(), preds, sc)
 	if err != nil || hasSel && len(sel) == 0 {

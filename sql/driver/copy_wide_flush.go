@@ -1,11 +1,9 @@
 package driver
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"strconv"
-	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -13,13 +11,6 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
-
-func (w *wideColumnarCopyWriter) hasPendingPrep(pb *widePartitionBuf) bool {
-	w.resMu.Lock()
-	has := pb.inFlight > 0 || len(pb.readyPrep) > 0
-	w.resMu.Unlock()
-	return has
-}
 
 func (w *wideColumnarCopyWriter) encodeBatchRowLogicalKey(dst []byte, cols []columnbatch.Column, row int) ([]byte, error) {
 	if len(w.pkPhysIdxs) > 1 {
@@ -66,7 +57,8 @@ func (w *wideColumnarCopyWriter) convertPendingBlocksToBatchesLocked(pb *widePar
 	if len(pb.pendingBlocks) == 0 {
 		return nil
 	}
-	var keyBuf []byte
+	var scratch columnbatch.CompressedOpScratch
+	var ends [columnbatch.MaxBatchRows]int
 	for bi := range pb.pendingBlocks {
 		blk := &pb.pendingBlocks[bi]
 		stripe := blk.Stripe()
@@ -75,32 +67,51 @@ func (w *wideColumnarCopyWriter) convertPendingBlocksToBatchesLocked(pb *widePar
 			cr := min(columnbatch.MaxBatchRows, total-off)
 			b := columnbatch.GetBatch()
 			b.ResetSchema(w.specs...)
-			if err := columnbatch.DecodeWideStripeChunkInto(b, stripe, off, cr, nil); err != nil {
+			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(b, stripe, off, cr, nil, &scratch); err != nil {
 				columnbatch.PutBatch(b)
 				return err
 			}
+			// A batch owns one logical key arena. Form clipped views only
+			// after growth to avoid retaining old backing arrays.
+			var keyBuf []byte
 			for r := range cr {
 				var err error
-				keyBuf, err = w.encodeBatchRowLogicalKey(keyBuf[:0], b.Cols, r)
+				keyBuf, err = w.encodeBatchRowLogicalKey(keyBuf, b.Cols, r)
 				if err != nil {
 					columnbatch.PutBatch(b)
 					return err
 				}
-				pb.pendingBatchKeys = append(pb.pendingBatchKeys, bytes.Clone(keyBuf))
+				ends[r] = len(keyBuf)
+			}
+			start := 0
+			for _, end := range ends[:cr] {
+				key := keyBuf[start:end:end]
+				pb.pendingBatchKeys = append(pb.pendingBatchKeys, key)
+				if pb.seenKeys != nil {
+					pb.seenKeys.Add(key)
+				}
+				start = end
 			}
 			pb.pendingBatches = append(pb.pendingBatches, b)
 		}
 	}
-	pb.pendingBlocks = nil
-	pb.pendingBytes = 0
+	pb.releaseBlocks()
 	pb.needsSeal = true
 	return nil
 }
 
-func (w *wideColumnarCopyWriter) stageWideBatchAsLegacy(pb *widePartitionBuf, keys [][]byte) {
-	keyArena := bytes.Clone(pb.keyArena)
+func (w *wideColumnarCopyWriter) stageMergeBatch(pb *widePartitionBuf) {
+	// Move this key arena to the staged batches. Subsequent input must
+	// grow a fresh arena while the transaction still owns these views.
+	keyArena := pb.keyArena
+	pb.keyArena = nil
+	if pb.seenKeys == nil {
+		pb.seenKeys = bytemap.NewSet(len(pb.keySpans))
+	}
 	for _, sp := range pb.keySpans {
-		pb.pendingBatchKeys = append(pb.pendingBatchKeys, keyArena[sp.start:sp.end:sp.end])
+		key := keyArena[sp.start:sp.end:sp.end]
+		pb.pendingBatchKeys = append(pb.pendingBatchKeys, key)
+		pb.seenKeys.Add(key)
 	}
 	for start := 0; start < pb.wb.Rows; start += columnbatch.MaxBatchRows {
 		end := min(start+columnbatch.MaxBatchRows, pb.wb.Rows)
@@ -144,12 +155,6 @@ func (w *wideColumnarCopyWriter) stageWideBatchAsLegacy(pb *widePartitionBuf, ke
 		b.Rows = end - start
 		pb.pendingBatches = append(pb.pendingBatches, b)
 	}
-	if pb.seenKeys == nil {
-		pb.seenKeys = bytemap.NewSet(len(keys))
-	}
-	for _, k := range keys {
-		pb.seenKeys.Add(k)
-	}
 	pb.needsSeal = true
 	pb.flushCount++
 }
@@ -158,8 +163,8 @@ func (w *wideColumnarCopyWriter) checkExistingBatchesPKDup(tbl *table, pb *wideP
 	if tbl == nil || tbl.collection == nil || len(pb.pendingBatches) == 0 {
 		return nil
 	}
-	snap, err := tbl.collection.Snapshot()
-	if err != nil {
+	var snap durable.Snapshot
+	if err := tbl.collection.SnapshotInto(&snap); err != nil {
 		return err
 	}
 	defer snap.Close()
@@ -281,79 +286,31 @@ func (w *wideColumnarCopyWriter) checkExistingBatchesPKDup(tbl *table, pb *wideP
 	return scanErr
 }
 
-// flushPartitionLocked stages pb's accumulated WideBatch in memory without
-// mutating tbl.collection so validation failures and ROLLBACK remain atomic.
-// Caller holds w.db.mu.Lock().
-func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, finalSeal bool) error {
-	if pb.wb.Rows == 0 {
-		if finalSeal && w.hasPendingPrep(pb) {
-			if err := w.waitPartitionPrep(pb); err != nil {
-				return err
-			}
-		}
-		if finalSeal && pb.hadExisting && len(pb.pendingBlocks) > 0 {
-			return w.convertPendingBlocksToBatchesLocked(pb)
-		}
-		return nil
-	}
-	keys := pb.buildKeys()
-	tbl, err := w.ensurePartitionTableLocked(pb)
-	if err != nil {
+// stagePartitionLocked joins any earlier ordered jobs before switching to
+// a merge. All input stays private until every partition passes validation.
+func (w *wideColumnarCopyWriter) stagePartitionLocked(pb *widePartitionBuf) error {
+	if err := w.waitPartitionPrep(pb); err != nil {
 		return err
 	}
-	if !pb.hadExisting && !pb.flushedToDisk && tbl.collection != nil && !tbl.collection.IsEmpty() {
-		pb.hadExisting = true
-	}
-	if err := w.preflightWideDupLocked(tbl, pb, true); err != nil {
-		return err
-	}
-
-	// Direct-to-wide fast path for empty partitions (both single-block AND
-	// multi-block >65,536 rows!): encode each <=65,536-row buffer ONCE into a
-	// sealed wide "VCSB" block and hold it in memory until flushAllLocked.
-	if !pb.hadExisting && !pb.needsSeal && (len(w.clusterByCols) > 0 || pb.strictlyAsc) {
-		blockBase := uint64(1) + pb.rowsFlushed
-		prepared, err := durable.PrepareColumnarWideBlock(
-			keys, &pb.wb, w.clusterByCols, w.skipTextCols, blockBase, &pb.wideBuilder,
-		)
+	if pb.wb.Rows > 0 {
+		tbl, err := w.ensurePartitionTableLocked(pb)
 		if err != nil {
 			return err
 		}
-		pb.rowsFlushed += uint64(prepared.Rows())
-		pb.pendingBlocks = append(pb.pendingBlocks, prepared)
-		pb.pendingBytes += prepared.ApproxBytes()
-		pb.flushCount++
-
-		if !tbl.conflicts.recordWriteIfNoActive() {
-			for _, k := range keys {
-				pb.appendPendingConflictKey(k)
-			}
+		if !pb.hadExisting && tbl.collection != nil && !tbl.collection.IsEmpty() {
+			pb.hadExisting = true
 		}
-
-		// Preserve prevKey across mid-stream flushes while strictly ascending so
-		// monotonic PK streams never allocate a seenKeys hash map.
-		if !finalSeal && pb.strictlyAsc {
-			pb.resetBatchKeepPrev()
-		} else {
-			pb.resetBatch()
-		}
-		return nil
-	}
-
-	// Wait for any previously dispatched async wide blocks and fold them into
-	// pendingBatches so row visibility, ordering, and atomicity remain exact.
-	if w.hasPendingPrep(pb) {
-		if err := w.waitPartitionPrep(pb); err != nil {
+		if err := w.preflightWideDupLocked(tbl, pb); err != nil {
 			return err
 		}
 	}
-	if len(pb.pendingBlocks) > 0 {
-		if err := w.convertPendingBlocksToBatchesLocked(pb); err != nil {
-			return err
-		}
+	if err := w.convertPendingBlocksToBatchesLocked(pb); err != nil {
+		return err
 	}
-	w.stageWideBatchAsLegacy(pb, keys)
-	pb.resetBatch()
+	if pb.wb.Rows > 0 {
+		w.stageMergeBatch(pb)
+		pb.resetBatchKeepPrev()
+	}
 	return nil
 }
 
@@ -365,83 +322,56 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 	}
 	w.db = db
 
-	// 1. Re-check hadExisting under db.mu in case a concurrent writer populated
+	// Re-check hadExisting under db.mu in case a concurrent writer populated
 	// an initially empty partition while this COPY was streaming.
 	for _, pb := range w.bufs {
-		if !pb.hadExisting && !pb.flushedToDisk {
+		if !pb.hadExisting {
 			if tbl := db.tables.get(pb.tableName); tbl != nil && tbl.collection != nil && !tbl.collection.IsEmpty() {
 				pb.hadExisting = true
 			}
 		}
 	}
 
-	// 2. Wait for any in-flight async PrepareColumnarWideBlock jobs for
-	// partitions that need cross-block duplicate checking, then preflight
-	// duplicate checks across all buffered partitions before publishing anything.
+	// Check cross-block duplicates before publishing any partition.
 	for _, pb := range w.bufs {
 		if pb.wb.Rows == 0 {
 			continue
 		}
-		if err := w.preflightWideDupLocked(db.tables.get(pb.tableName), pb, true); err != nil {
+		if err := w.preflightWideDupLocked(db.tables.get(pb.tableName), pb); err != nil {
 			return err
 		}
 	}
 
-	// 3. Materialize any unmaterialized partition durable.Tables under db.mu
-	// and dispatch all empty-partition tail buffers concurrently to the bounded
-	// worker pool for parallel clusterSort + EncodeWideStripe + VTT1 prep.
-	var legacyBufs []*widePartitionBuf
+	// Reserve outputs in dispatch order and wait for every worker before
+	// reading any of the prepared blocks or staging a merge.
 	for _, pb := range w.bufs {
-		hasWork := pb.wb.Rows > 0 || len(pb.pendingBlocks) > 0 || len(pb.pendingBatches) > 0 || w.hasPendingPrep(pb)
-		var tbl *table
-		if hasWork {
-			var err error
-			if tbl, err = w.ensurePartitionTableLocked(pb); err != nil {
-				return err
-			}
-		} else if db.tables.get(pb.tableName) == nil {
-			return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+		tbl, err := w.ensurePartitionTableLocked(pb)
+		if err != nil {
+			return err
 		}
-		if pb.hadExisting || pb.needsSeal || len(pb.pendingBatches) > 0 || (pb.wb.Rows > 0 && len(w.clusterByCols) == 0 && !pb.strictlyAsc) {
-			legacyBufs = append(legacyBufs, pb)
-			continue
-		}
-		if pb.wb.Rows > 0 {
+		pb.table = tbl
+		if pb.wb.Rows > 0 && !pb.hadExisting && !pb.needsSeal && (len(w.clusterByCols) > 0 || pb.strictlyAsc) {
 			if err := w.enqueuePartitionBatchLocked(tbl, pb, false); err != nil {
 				return err
 			}
 		}
 	}
-
-	// 4. Wait for ALL async PrepareColumnarWideBlock jobs to complete and gather
-	// every partition's pre-encoded blocks in deterministic block order.
 	if err := w.waitAllPrep(); err != nil {
 		return err
 	}
-
-	// 5. Stage all legacy (non-empty existing or out-of-order unclustered)
-	// partitions into pendingBatches and validate duplicates before publishing.
-	for _, pb := range legacyBufs {
-		if err := w.flushPartitionLocked(pb, true); err != nil {
-			return err
-		}
-		if len(pb.pendingBatches) > 0 {
-			if err := w.checkExistingBatchesPKDup(db.tables.get(pb.tableName), pb); err != nil {
+	for _, pb := range w.bufs {
+		if pb.hadExisting || pb.needsSeal || pb.wb.Rows > 0 {
+			if err := w.stagePartitionLocked(pb); err != nil {
+				return err
+			}
+			if err := w.checkExistingBatchesPKDup(pb.table, pb); err != nil {
 				return err
 			}
 		}
 	}
 
-	// 6. Commit & fsync all ready independent .vjc partitions in parallel.
-	// Catalog and conflict recording stay strictly serialized under db.mu.
-	type wideCommitTask struct {
-		pb         *widePartitionBuf
-		tbl        *table
-		appendMode bool
-		blocks     []durable.PreparedWideBlock
-		err        error
-	}
-	var tasks []wideCommitTask
+	// Resolve every table under db.mu before sending any publication.
+	// Each worker has exclusive access to one partition's commit result.
 	for _, pb := range w.bufs {
 		if len(pb.pendingBlocks) == 0 {
 			continue
@@ -450,62 +380,38 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 		if tbl == nil || tbl.collection == nil {
 			return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
 		}
-		if !pb.hadExisting && !pb.flushedToDisk && !tbl.collection.IsEmpty() {
+		if !tbl.collection.IsEmpty() {
 			return ErrTransactionConflict
 		}
-		tasks = append(tasks, wideCommitTask{
-			pb:         pb,
-			tbl:        tbl,
-			appendMode: pb.flushedToDisk,
-			blocks:     pb.pendingBlocks,
-		})
+		pb.table = tbl
 	}
-
-	if len(tasks) == 1 {
-		tk := &tasks[0]
-		tk.err = putOrAppendWideBlocks(tk.tbl, tk.appendMode, tk.blocks)
-	} else if len(tasks) > 1 {
-		nWorkers := min(w.poolWorkers, len(tasks))
-		if nWorkers < 1 {
-			nWorkers = 1
+	for _, pb := range w.bufs {
+		if len(pb.pendingBlocks) > 0 {
+			w.jobCh <- wideCopyTask{commit: pb}
 		}
-		taskCh := make(chan int, len(tasks))
-		for i := range tasks {
-			taskCh <- i
-		}
-		close(taskCh)
-		var wg sync.WaitGroup
-		for range nWorkers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for idx := range taskCh {
-					tk := &tasks[idx]
-					tk.err = putOrAppendWideBlocks(tk.tbl, tk.appendMode, tk.blocks)
-				}
-			}()
-		}
-		wg.Wait()
 	}
+	// Join all publishers before inspecting errors or recycling any arena.
+	w.stopPool()
 
-	// Check errors and finalize conflict tracking serially under db.mu.
 	var firstCommitErr error
-	for i := range tasks {
-		tk := &tasks[i]
-		if tk.err != nil {
+	for _, pb := range w.bufs {
+		if len(pb.pendingBlocks) == 0 {
+			continue
+		}
+		if pb.commitErr != nil {
 			if firstCommitErr == nil {
-				firstCommitErr = tk.err
+				firstCommitErr = pb.commitErr
 			}
 			continue
 		}
-		recordCommittedPartitionLocked(tk.tbl, tk.pb)
+		recordCommittedPartitionLocked(pb.table, pb)
 	}
 	if firstCommitErr != nil {
 		return firstCommitErr
 	}
 
-	// 7. Commit all legacy partitions via PutColumnarBatches + SealWideColumnar.
-	for _, pb := range legacyBufs {
+	// Merge existing or unordered partitions and reseal their wide leaves.
+	for _, pb := range w.bufs {
 		if len(pb.pendingBatches) == 0 {
 			continue
 		}
@@ -551,12 +457,9 @@ func (w *wideColumnarCopyWriter) discard() {
 		pb.pendingBatches = nil
 		pb.pendingBatchKeys = nil
 		pb.seenKeys = nil
-		pb.pendingBlocks = nil
-		pb.pendingBytes = 0
+		pb.releaseBlocks()
 		pb.pendingConflictArena = nil
 		pb.pendingConflictSpans = nil
-		pb.readyPrep = nil
-		pb.wideBuilder.Reset()
 	}
 	w.bufIndex.Reset()
 	w.bufs = nil

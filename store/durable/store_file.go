@@ -143,7 +143,7 @@ type tableHotRead struct {
 	// ftruncate). ftruncate must never shrink the backing file below this bound.
 	exactRootProtectedFileEnd atomic.Uint64
 	// nonColumnarGen caches the committed physical generation most recently
-	// proven to begin with a non-empty VCS1 compact leaf (no prior VCSB leaf),
+	// proven to begin with a non-empty VCS1 compact leaf (no prior VCLF leaf),
 	// avoiding re-validating leaf 0's compact alphabet on every VCS1 FromFile
 	// query's columnar auto-detect probe.
 	nonColumnarGen atomic.Uint64
@@ -682,7 +682,7 @@ type Table struct {
 	overlaySpare *primaryUnifiedOverlay
 	// overflowDir is a fixed-size lock-free cache of immutable overflow chain
 	// span directories (2 KiB constant memory at any table scale).
-	overflowDir [256]atomic.Pointer[columnarOverflowDirEntry]
+	overflowDir [columnarOverflowDirSlots]atomic.Pointer[columnarOverflowDirEntry]
 	// wideCache bounds memory retained by decoded wide-leaf columns and
 	// uncompressed restart-anchor key blocks attached to overflowDir entries.
 	wideCache wideColumnarCache

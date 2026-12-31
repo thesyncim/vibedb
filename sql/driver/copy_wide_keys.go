@@ -18,26 +18,17 @@ func (pb *widePartitionBuf) Len() int { return len(pb.pendingConflictSpans) }
 
 func (pb *widePartitionBuf) Key(index int) []byte {
 	sp := pb.pendingConflictSpans[index]
-	return pb.pendingConflictArena[sp.start:sp.end]
-}
-
-func (pb *widePartitionBuf) appendPendingConflictKey(key []byte) {
-	start := uint32(len(pb.pendingConflictArena))
-	pb.pendingConflictArena = append(pb.pendingConflictArena, key...)
-	pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideKeySpan{
-		start: start,
-		end:   uint32(len(pb.pendingConflictArena)),
-	})
+	return pb.pendingConflictArena[sp.start:sp.end:sp.end]
 }
 
 func (pb *widePartitionBuf) appendPendingConflictSpans() {
-	base := uint32(len(pb.pendingConflictArena))
+	base := len(pb.pendingConflictArena)
 	pb.pendingConflictArena = append(pb.pendingConflictArena, pb.keyArena...)
 	pb.pendingConflictSpans = slices.Grow(pb.pendingConflictSpans, len(pb.keySpans))
 	for _, sp := range pb.keySpans {
-		pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideKeySpan{
-			start: base + sp.start,
-			end:   base + sp.end,
+		pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideConflictSpan{
+			start: base + int(sp.start),
+			end:   base + int(sp.end),
 		})
 	}
 }
@@ -73,6 +64,7 @@ func (pb *widePartitionBuf) resetBatch() {
 func (pb *widePartitionBuf) resetBatchKeepPrev() {
 	pb.wb.Reset()
 	pb.keySpans = pb.keySpans[:0]
+	clear(pb.keys)
 	pb.keys = pb.keys[:0]
 	pb.keyArena = pb.keyArena[:0]
 }
@@ -321,8 +313,8 @@ func (w *wideColumnarCopyWriter) checkExistingCompositePKDup(tbl *table, pb *wid
 	if tbl == nil || tbl.collection == nil || pb.wb.Rows == 0 {
 		return nil
 	}
-	snap, err := tbl.collection.Snapshot()
-	if err != nil {
+	var snap durable.Snapshot
+	if err := tbl.collection.SnapshotInto(&snap); err != nil {
 		return err
 	}
 	defer snap.Close()
@@ -392,8 +384,8 @@ func (w *wideColumnarCopyWriter) checkPendingCompositePKDup(pb *widePartitionBuf
 }
 
 // checkExistingPKDup verifies that no PK value in pb.wb.Cols[w.pkPhysIdx]
-// already exists in tbl.collection (works for both legacy VCSB leaves AND wide
-// VCSB blocks whose physical keyBlock was cluster-rekeyed).
+// already exists in a standard or wide leaf. Clustered leaves use ordinal
+// physical keys, so check the SQL primary key column.
 func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitionBuf) error {
 	if len(w.pkPhysIdxs) > 1 {
 		return w.checkExistingCompositePKDup(tbl, pb)
@@ -401,8 +393,8 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 	if tbl == nil || tbl.collection == nil || pb.wb.Rows == 0 {
 		return nil
 	}
-	snap, err := tbl.collection.Snapshot()
-	if err != nil {
+	var snap durable.Snapshot
+	if err := tbl.collection.SnapshotInto(&snap); err != nil {
 		return err
 	}
 	defer snap.Close()

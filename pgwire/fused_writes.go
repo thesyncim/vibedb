@@ -23,6 +23,18 @@ type writeRun struct {
 	describe bool // the client asked for the description of each portal
 }
 
+// configureDirectWrites resolves optional capabilities before the statement
+// is published. Repeated type assertions can allocate runtime cache entries
+// on a later write even after thousands of allocation-free executions.
+func (p *prepared) configureDirectWrites() {
+	switch p.runtime.Kind() {
+	case sqlast.KindInsert:
+		p.insertBatch, _ = p.runtime.(BackendDirectPGv3InsertBatch)
+	case sqlast.KindUpdate, sqlast.KindDelete:
+		p.execBatch, _ = p.runtime.(BackendDirectPGv3ExecInt64Batch)
+	}
+}
+
 // writesDirectly reports whether p may run without a portal when it is given n
 // parameters.
 func (p *prepared) writesDirectly(n int) bool {
@@ -33,12 +45,12 @@ func (p *prepared) writesDirectly(n int) bool {
 	insert := false
 	switch p.runtime.Kind() {
 	case sqlast.KindInsert:
-		if _, ok := p.runtime.(BackendDirectPGv3InsertBatch); !ok || args > sqldriver.DirectInsertMaxParams {
+		if p.insertBatch == nil || args > sqldriver.DirectInsertMaxParams {
 			return false
 		}
 		insert = true
 	case sqlast.KindUpdate, sqlast.KindDelete:
-		if _, ok := p.runtime.(BackendDirectPGv3ExecInt64Batch); !ok || args > len(fusedBESFlusher{}.dmlParams[0]) {
+		if p.execBatch == nil || args > len(fusedBESFlusher{}.dmlParams[0]) {
 			return false
 		}
 	default:
@@ -94,14 +106,17 @@ func (s *session) runWrites(stmt *prepared, k int) bool {
 	affected, errs := f.dmlAffected[:k], f.dmlErrs[:k]
 	ok := false
 	if stmt.runtime.Kind() == sqlast.KindInsert {
-		ok = stmt.runtime.(BackendDirectPGv3InsertBatch).ExecDirectPGv3InsertBatch(
-			s.operationContext(), f.insRows[:k], stmt.directArgs(), affected, errs)
-		clear(f.insRows[:k])
+		// The backend may coerce argument slots in place. Drop every
+		// reference to borrowed Bind or binary input at the handoff's end.
+		defer clear(f.insRows[:k])
+		ok = stmt.insertBatch.ExecDirectPGv3InsertBatch(
+			s.operationContext(), f.insRows[:k:k], stmt.directArgs(), affected, errs)
 	} else {
-		ok = stmt.runtime.(BackendDirectPGv3ExecInt64Batch).ExecDirectPGv3Int64Batch(
+		ok = stmt.execBatch.ExecDirectPGv3Int64Batch(
 			s.operationContext(), f.dmlParams[:k], stmt.directArgs(), affected, errs)
 	}
 	if !ok {
+		clear(errs)
 		return false
 	}
 	if stats != nil {
@@ -163,12 +178,20 @@ func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok boo
 	defer s.endCancelable()
 	for {
 		if s.takeCancel() {
+			if run.kind == sqlast.KindInsert {
+				clear(s.fusedFlusher.insRows[:run.n])
+			}
 			return run, false
 		}
 		if s.runWrites(stmt, run.n) {
 			break
 		}
 		if run.n == 1 {
+			return run, false
+		}
+		// A declined insert has already released or coerced its input.
+		// Rebind row zero from the original frame for the single retry.
+		if run.kind == sqlast.KindInsert && (!parseBindZeroCopy(body, &view) || !s.bindWrite(stmt, &view, body, 0)) {
 			return run, false
 		}
 		run.n, run.used = 1, tail
@@ -185,6 +208,7 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 		for arg := range stmt.directArgs() {
 			p := stmt.directParam(arg)
 			if !view.decodeFusedInsertArg(body, p, stmt.parameterOID(p), &f.insRows[i].Args[arg]) {
+				f.insRows[i] = sqldriver.DirectInsertRow{}
 				return false
 			}
 		}
@@ -478,6 +502,9 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 		}
 		if directOK {
 			if s.takeCancel() {
+				if insert {
+					f.insRows[0] = sqldriver.DirectInsertRow{}
+				}
 				return false, nil
 			}
 			if s.runWrites(stmt, 1) {

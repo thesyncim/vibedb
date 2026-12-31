@@ -301,7 +301,7 @@ func TestSQLOraclePGWireDifferential(t *testing.T) {
 	}
 }
 
-func TestSQLOracleColumnarVCSBVsDocumentVCS1AndWindowJSONB(t *testing.T) {
+func TestSQLOracleColumnarVsDocumentAndWindowJSONB(t *testing.T) {
 	t.Parallel()
 	numSeeds := envPositiveInt("VIBEDB_SQLORACLE_SEEDS", 4)
 	queriesPerSeed := envPositiveInt("VIBEDB_SQLORACLE_COLUMNAR_QUERIES", 60)
@@ -312,7 +312,7 @@ func TestSQLOracleColumnarVCSBVsDocumentVCS1AndWindowJSONB(t *testing.T) {
 			docDB := openOracleDB(t)
 			colDB := openOracleDB(t)
 			idxDB := openOracleDB(t)
-			if err := extsqloracle.RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB, seed, queriesPerSeed); err != nil {
+			if err := extsqloracle.RunColumnarVsDocumentSeed(docDB, colDB, idxDB, seed, queriesPerSeed); err != nil {
 				t.Fatal(err)
 			}
 		})

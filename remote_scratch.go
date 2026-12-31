@@ -41,7 +41,12 @@ func (r *Remote) initPortalScratch() {
 	b.next.Names, b.next.Schema = b.names[:0], b.schema[:0]
 }
 
+// Call only after retiring the active cursor. Detach every frame view before
+// releasing either lease to a potentially concurrent session.
 func (r *Remote) releaseScratch() {
+	r.result = query.Result{}
+	r.data, r.cells, r.decoded = nil, nil, nil
+	r.portalData, r.portals, r.previewData = nil, nil, nil
 	if b := r.portalScratch; b != nil {
 		r.portalScratch = nil
 		portalLease.Release(b)

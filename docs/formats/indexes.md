@@ -37,7 +37,6 @@ sidecars.
 | Primary exact leaf pack | `VXP1` | Envelopes 1+ `VJTL`/`VJDS` leaves in one `<= 64 KiB` page | Durable page payload (raw or LZ4) | Replaced when pack has zero live members |
 | Hybrid roaring postings | `VRP1` | `AND`, `OR`, `AND NOT`, cardinality, docID scans | Zero-copy `noscan` buffer | Immutable; reused inside `BSI1` and sidecars |
 | Adaptive in-RAM posting set | *(in-memory)* | Secondary exact posting algebra over `uint32` docIDs | Heap `ExactPostingSet` (Array/Run/Bitset) | Caller-mutated; concurrent reads when immutable |
-| Multi-level PGM learned index | `VLI2` | Lower-bound / range routing on sorted `uint64`/`int64` keys | Zero-copy `noscan` buffer | Immutable per build; rebuilt on container write |
 | Learned-CDF leaf directory | `LCI1` | O(1) fence routing on monotone leaf keys (`<= 64` dynamic splits) | Cached in `leafDirLCI` per router generation | Bounded 64-entry delta buffer; synchronous `Rebuild` |
 | Binary Fuse filter (8/16-bit) | `BFF1` | Point-membership pruning (0% false negatives) | Immutable `noscan` slice | Rebuilt on write; safe for concurrent `Contains` |
 | Elias-Fano monotone sequence | `EF01` | Compressed sorted `uint64` postings, `At`, `NextGEQ` | Immutable `noscan` slices | Rebuilt on write; concurrent read-only queries |
@@ -66,8 +65,7 @@ sidecars.
   in the header (covering `[0, crcOff) ∥ [crcOff+4, end)` or payload only) and
   others append a 4-byte trailer over `[0, len-4)`. Every table below states
   the exact coverage range.
-- **Pointer-free (`noscan`) views:** Zero-copy view types (`VLI2View`,
-  `RoaringView`, `BSIView`, `DictBSIView`, `VCS1StatsView`, `VamanaRaBitQ`
+- **Pointer-free (`noscan`) views:** Zero-copy view types (`RoaringView`, `BSIView`, `DictBSIView`, `VCS1StatsView`, `VamanaRaBitQ`
   zero-copy mode, `SealedIndexV2`) store only slice headers, offsets, and
   scalar values so Go's GC performs zero pointer scanning over raw buffers.
 - **Memory safety:** Callers owning a borrowed buffer (`raw`, `encoded`, or
@@ -346,49 +344,7 @@ slices, achieving zero warm allocations with `ExactPostingScratch`.
 
 ## 3.3 Learned Indexes, Filters, and Succinct Sequences
 
-<a id="vli2-multi-level-pgm-learned-index"></a>
-
-### 3.3.1 `VLI2` Multi-Level PGM Learned Index
-
-Authoritative source: [`internal/storeio/vli2_pgm_index_impl_test.go`](../../pkg/storeio/vli2_pgm_index_impl_test.go).
-
-`VLI2` encodes a multi-level Piecewise Geometric Model (PGM) index over sorted
-non-decreasing `uint64` or signed `int64` keys (bijectively mapped via
-`uint64(k) ^ (1 << 63)` so signed order equals unsigned order). Each level
-guarantees predictions fall within `±epsilon` positions of the true lower
-bound. Construction stops adding upper levels once the top level has `<= 16`
-segments (`vli2TopLinearThreshold = 16`).
-
-**Header (40 bytes, little-endian):**
-
-| Offset | Length | Type | Field / constraint |
-| ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VLI2"` (`0x32494c56` LE) |
-| 4 | 1 | `u8` | `version`: `1` |
-| 5 | 1 | `u8` | `keyKind`: `0=uint64`, `1=int64` |
-| 6 | 1 | `u8` | Reserved (must be `0`) |
-| 7 | 1 | `u8` | `numLevels` (`0` iff `numKeys == 0`; else `[1, 64]`) |
-| 8 | 4 | `u32` | `epsilon` in `[1, 1<<20]` (`VLI2DefaultEpsilon = 16`) |
-| 12 | 4 | `u32` | `totalSegs` (`0` iff `numKeys == 0`) |
-| 16 | 8 | `u64` | `numKeys` |
-| 24 | 8 | `u64` | `minKey` (`<= maxKey` when `numKeys > 0`) |
-| 32 | 8 | `u64` | `maxKey` |
-
-**Body and trailer:**
-1. **Level offset table** (`(numLevels + 1) * 4` B, LE `u32`): `offs[0] == 0`,
-   strictly ascending, `offs[numLevels] == totalSegs`. Empty indexes still write
-   `offs[0] = 0` (total size `40 + 4 + 4 = 48` B).
-2. **Segment array** (`totalSegs * 24` B, LE): `[0, 8)` `key: u64` (strictly
-   ascending within each level), `[8, 16)` `slope: f64` (finite, `>= 0`),
-   `[16, 24)` `intercept: i64` (bounded in `[-epsilon-4, numKeys+epsilon+4]`).
-   Prediction: `intercept + round(float64(k - key) * slope)` for `k > key`.
-3. **Trailer** (4 B, LE): Castagnoli CRC32C over `[0, len-4)`.
-
-`OpenVLI2ViewInto` validates exact `uint64` length, CRC32C before touching
-offsets, and every segment invariant with zero heap allocations. Sentinels:
-`ErrVLI2Corrupt`, `ErrVLI2Unsorted`, `ErrVLI2InvalidEpsilon`.
-
-### 3.3.2 `LCI1` Learned-CDF Leaf Directory
+### 3.3.1 `LCI1` Learned-CDF Leaf Directory
 
 Authoritative sources: [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go),
 [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go).
@@ -432,7 +388,7 @@ differing in at most 8 trailing bytes. Ineligible key spaces cache
 `eligible = false` and fall back to `ResidentPrimaryRouter.Route`. Sentinels:
 `ErrInvalidArg`, `ErrCorrupt`, `ErrDeltaFull`, `ErrDuplicate`.
 
-### 3.3.3 `BFF1` Binary Fuse Filter (8-bit and 16-bit)
+### 3.3.2 `BFF1` Binary Fuse Filter (8-bit and 16-bit)
 
 Authoritative source: [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go).
 
@@ -459,7 +415,7 @@ Payload: `arrayLen` bytes (8-bit) or `arrayLen * 2` bytes LE (16-bit).
 Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`. Probe hashes use
 `bffMix64(key + seed)` and `bits.Mul64(h, segCountLen)`.
 
-### 3.3.4 `EF01` Elias-Fano Monotone Sequence
+### 3.3.3 `EF01` Elias-Fano Monotone Sequence
 
 Authoritative source: [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go).
 
@@ -493,7 +449,7 @@ Payload order (LE): `lower`, `upper`, `sel1Super`, `sel1Long`, `sel0Super`,
 `sel0Long`. Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`.
 `UnmarshalInto` validates popcounts, directory entries, and zero padding bits.
 
-### 3.3.5 `TRG1` Roaring Trigram Index
+### 3.3.4 `TRG1` Roaring Trigram Index
 
 Authoritative source: [`index/trigram_roaring.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/trigram_roaring.go).
 
@@ -523,7 +479,7 @@ ascending `gram`), `chunks[nChk]` (`16 B`: `key: u16`, `kind: u8`, `rsv: u8`,
 (`u64`), `runs[nRun]` (`u32`). Trailing 4-byte LE Castagnoli CRC32C covers
 `[0, len-4)`. Sentinel: `ErrTrigramCorrupt`.
 
-### 3.3.6 Pointer-Free Slab-Indexed `ART`
+### 3.3.5 Pointer-Free Slab-Indexed `ART`
 
 Authoritative source: [`index/art_swar.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/art_swar.go).
 
@@ -935,7 +891,7 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 
 | Legacy Magic | Prior Source Path | Status |
 | --- | --- | --- |
-| `RS01` | `query/sota_radix_spline_index.go` | Deleted (superseded by `VLI2` / `LCI1`) |
+| `RS01` | `query/sota_radix_spline_index.go` | Deleted (superseded by `LCI1`) |
 | `VRB1` | `query/sota_ribbon_semijoin_filter.go` | Deleted (superseded by `BFF1`) |
 | `SRF1` | `internal/storeio/surf_filter.go` | Deleted |
 | `DRF1` | `internal/storeio/rosetta_filter.go` | Deleted |
@@ -961,7 +917,6 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `VJDS` dense term leaf | [`vibetin/termleaf/dense.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
 | `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../pkg/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |
 | `VRP1` roaring postings | [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go) | `BuildVRP1Into`, `OpenVRP1Into`, `RoaringView`, `RoaringScratch`, `RoaringKind` |
-| `VLI2` PGM index | [`internal/storeio/vli2_pgm_index_impl_test.go`](../../pkg/storeio/vli2_pgm_index_impl_test.go), [`vibecodec/vli2/vli2_pgm_build.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vli2/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
 | `LCI1` learned-CDF dir | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go), [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) | `LearnedCDF`, `BuildLearnedCDF`, `OpenLCI1`, `leafDirLCI`, `lciMinLeaves` |
 | `BFF1` Binary Fuse filter | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) | `BinaryFuse8`, `BinaryFuse16`, `BuildBinaryFuse8`, `OpenBinaryFuse8`, `OpenBinaryFuse16` |
 | `EF01` Elias-Fano sequence | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) | `EliasFano`, `BuildEliasFano`, `MarshalInto`, `UnmarshalEliasFano`, `UnmarshalInto` |

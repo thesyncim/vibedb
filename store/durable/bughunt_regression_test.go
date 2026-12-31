@@ -47,24 +47,25 @@ func makeTestWideBatch(specs []columnbatch.ColSpec, rows int, allNull bool) (*co
 			for r := range rows {
 				col.SetNull(r)
 			}
-		} else {
-			switch specs[c].Type {
-			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-				col.I64 = make([]int64, rows)
-				for r := range rows {
-					col.I64[r] = int64(r)
-				}
-			case columnbatch.TypeFloat64:
-				col.F64 = make([]float64, rows)
-				for r := range rows {
-					col.F64[r] = float64(r)
-				}
-			case columnbatch.TypeBool:
-				col.Bools = make([]uint64, nw)
-				for r := range rows {
-					if r%2 == 0 {
-						col.Bools[r>>6] |= uint64(1) << uint(r&63)
-					}
+		}
+		// WideBatch inputs own full typed vectors even for NULL rows.
+		// A decoded all-NULL column may omit them, as tested below.
+		switch specs[c].Type {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			col.I64 = make([]int64, rows)
+			for r := range rows {
+				col.I64[r] = int64(r)
+			}
+		case columnbatch.TypeFloat64:
+			col.F64 = make([]float64, rows)
+			for r := range rows {
+				col.F64[r] = float64(r)
+			}
+		case columnbatch.TypeBool:
+			col.Bools = make([]uint64, nw)
+			for r := range rows {
+				if r%2 == 0 {
+					col.Bools[r>>6] |= uint64(1) << uint(r&63)
 				}
 			}
 		}
@@ -96,9 +97,13 @@ func TestWideCacheAllNull(t *testing.T) {
 			c.SetNull(r)
 		}
 	}
+	tbl := openTestColumnarTable(t, specs, Options{})
+	var entry columnarOverflowDirEntry
+	cached := getOrInitWideDecodedCols(&entry, len(specs), rows)
 	cloned := make([]*columnbatch.Column, len(specs))
 	for i := range srcCols {
-		cloned[i] = cloneColumnImmutable(&srcCols[i])
+		cloned[i] = tbl.cloneColumnImmutable(&srcCols[i], i)
+		cached.slots[i].Store(cloned[i])
 		switch specs[i].Type {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 			if len(cloned[i].I64) < rows {
@@ -115,7 +120,9 @@ func TestWideCacheAllNull(t *testing.T) {
 		}
 	}
 	var dst columnbatch.Batch
-	copyColumnarRowRangeInto(&dst, cloned, 0, rows)
+	if !tbl.tryLockFreeWideCacheCopy(&entry, 0, rows, nil, &dst) {
+		t.Fatal("missing cached all-NULL columns")
+	}
 	if dst.Rows != rows {
 		t.Fatalf("dst.Rows = %d, want %d", dst.Rows, rows)
 	}
@@ -128,7 +135,6 @@ func TestWideCacheAllNull(t *testing.T) {
 		}
 	}
 	// And end-to-end wide block with all-NULL values.
-	tbl := openTestColumnarTable(t, specs, Options{})
 	wb, keys := makeTestWideBatch(specs, 256, true)
 	if err := tbl.PutColumnarWideBatch(keys, wb, nil, nil); err != nil {
 		t.Fatal(err)
@@ -137,6 +143,13 @@ func TestWideCacheAllNull(t *testing.T) {
 	gotRows := 0
 	if err := tbl.ScanColumnarInto(nil, &batch, func(b *columnbatch.Batch) error {
 		gotRows += b.Rows
+		for i := range b.Cols {
+			for r := range b.Rows {
+				if !b.Cols[i].IsNull(r) {
+					t.Fatalf("non-NULL value at column %d row %d", i, r)
+				}
+			}
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)

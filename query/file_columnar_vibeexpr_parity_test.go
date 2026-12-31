@@ -424,7 +424,7 @@ func TestFileColumnarVibeexprFloat64NaNAndInfFailClosedParity(t *testing.T) {
 }
 
 func TestFileColumnarVibeexprStreamingBatchJIT300kParity(t *testing.T) {
-	const totalRows = 300_000 // > vcsbCacheMaxRows (262,144)
+	const totalRows = 300_000 // > vcsdCacheMaxRows (262,144)
 	gen := func(i int) wave6Row {
 		return wave6Row{
 			id:     int64(i + 1),
@@ -438,8 +438,8 @@ func TestFileColumnarVibeexprStreamingBatchJIT300kParity(t *testing.T) {
 		}
 	}
 	colSnap, _, schema := buildWave6Snapshots(t, totalRows, gen, false)
-	if colSnap.Len() <= vcsbCacheMaxRows {
-		t.Fatalf("expected > %d rows, got %d", vcsbCacheMaxRows, colSnap.Len())
+	if colSnap.Len() <= vcsdCacheMaxRows {
+		t.Fatalf("expected > %d rows, got %d", vcsdCacheMaxRows, colSnap.Len())
 	}
 	src := FromFileColumnar(colSnap, schema)
 
@@ -550,7 +550,7 @@ func BenchmarkFileColumnarFloat64WhereAgg(b *testing.B) {
 	var ex Exec
 	ex.Options.Workers = 1
 	src := FromFileColumnar(colSnap, schema)
-	// Warm JIT + VCSB cache.
+	// Warm JIT + VCSD cache.
 	if _, err := stmt.RunInto(&ex, src, nil); err != nil {
 		b.Fatal(err)
 	}

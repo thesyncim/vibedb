@@ -612,7 +612,7 @@ func BenchmarkFileColumnarTopNStrViewJIT(b *testing.B) {
 	}
 }
 
-func buildWave13VCSBSnapshot(t testing.TB, rows int, nonASCII bool) (*durable.Snapshot, *ColumnarSchema) {
+func buildWave13VCSDSnapshot(t testing.TB, rows int, nonASCII bool) (*durable.Snapshot, *ColumnarSchema) {
 	t.Helper()
 	dir := t.TempDir()
 	f, err := os.OpenFile(filepath.Join(dir, "w13.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -695,12 +695,12 @@ func buildWave13VCSBSnapshot(t testing.TB, rows int, nonASCII bool) (*durable.Sn
 	return snap, schema
 }
 
-func TestVCSBWave13ASCII8ColsLargeInDistinctAndZeroAllocs(t *testing.T) {
-	asciiSnap, schema := buildWave13VCSBSnapshot(t, 4096, false)
-	utf8Snap, _ := buildWave13VCSBSnapshot(t, 4096, true)
+func TestVCSDWave13ASCII8ColsLargeInDistinctAndZeroAllocs(t *testing.T) {
+	asciiSnap, schema := buildWave13VCSDSnapshot(t, 4096, false)
+	utf8Snap, _ := buildWave13VCSDSnapshot(t, 4096, true)
 
-	// 1. Verify allASCII tracking on vcsbCachedCol (including out-of-line UTF-8).
-	colA, _, _, _, ok := lookupVCSBCachedCols(asciiSnap, 4, -1)
+	// 1. Verify allASCII tracking on vcsdCachedCol (including out-of-line UTF-8).
+	colA, _, _, _, ok := lookupVCSDCachedCols(asciiSnap, 4, -1)
 	if !ok {
 		t.Fatal("lookup ascii c0 failed")
 	}
@@ -708,7 +708,7 @@ func TestVCSBWave13ASCII8ColsLargeInDistinctAndZeroAllocs(t *testing.T) {
 	if !colA.allASCII {
 		t.Fatal("expected ascii c0 allASCII=true")
 	}
-	colU, _, _, _, ok := lookupVCSBCachedCols(utf8Snap, 4, -1)
+	colU, _, _, _, ok := lookupVCSDCachedCols(utf8Snap, 4, -1)
 	if !ok {
 		t.Fatal("lookup utf8 c0 failed")
 	}
@@ -812,7 +812,7 @@ func TestVCSBWave13ASCII8ColsLargeInDistinctAndZeroAllocs(t *testing.T) {
 	runFilterAgg(asciiSnap, `SELECT COUNT(*), SUM(amount) FROM t WHERE (tenant_id != qty) OR (tenant_id IS NULL AND qty IS NOT NULL) OR (tenant_id IS NOT NULL AND qty IS NULL)`, true, true)
 	runFilterAgg(asciiSnap, `SELECT COUNT(*), SUM(amount) FROM t WHERE (tenant_id = qty) OR (tenant_id IS NULL AND qty IS NULL)`, true, true)
 	// 6. Verify 3VL NULL literal directly inside compiledPredicate predIn (SQL lowers
-	// NOT (x IN (..., NULL)) to empty predOr before reaching VCSB JIT).
+	// NOT (x IN (..., NULL)) to empty predOr before reaching VCSD JIT).
 	t.Run("predIn_with_null_lit_3vl", func(t *testing.T) {
 		intLits := make([]scalar, 0, 17)
 		intLits = append(intLits, scalar{kind: kindNull})
@@ -869,8 +869,8 @@ func TestVCSBWave13ASCII8ColsLargeInDistinctAndZeroAllocs(t *testing.T) {
 	})
 }
 
-func BenchmarkVCSBWave13Ops(b *testing.B) {
-	snap, schema := buildWave13VCSBSnapshot(b, 65536, false)
+func BenchmarkVCSDWave13Ops(b *testing.B) {
+	snap, schema := buildWave13VCSDSnapshot(b, 65536, false)
 	largeIntList := "0"
 	for i := 1; i < 256; i++ {
 		largeIntList += fmt.Sprintf(", %d", i*200)
@@ -1130,7 +1130,7 @@ func TestFileColumnarHighCardStrInHashProbeParityAndZeroAlloc(t *testing.T) {
 
 func makeTestUUID(hi, lo uint64) string {
 	var dst [36]byte
-	formatVCSBUUID(&dst, int64(hi^vcsbUUIDBias), int64(lo^vcsbUUIDBias))
+	formatVCSDUUID(&dst, int64(hi^vcsdUUIDBias), int64(lo^vcsdUUIDBias))
 	return string(dst[:])
 }
 
@@ -1258,28 +1258,28 @@ func buildWave14TemporalUUIDSnapshot(t testing.TB, rows int) (*durable.Snapshot,
 	return snap, schema
 }
 
-func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
+func TestVCSDWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 	// 1. Strict parser unit checks (pre-1970, TZ offsets, microsecond boundaries, invalid inputs).
 	t.Run("parsers", func(t *testing.T) {
-		us, isDate, ok := parseVCSBTemporalBytes([]byte("1970-01-01T00:00:00.000000Z"))
+		us, isDate, ok := parseVCSDTemporalBytes([]byte("1970-01-01T00:00:00.000000Z"))
 		if !ok || isDate || us != 0 {
 			t.Fatalf("epoch = (%d, %v, %v)", us, isDate, ok)
 		}
-		usNeg, isDate, ok := parseVCSBTemporalBytes([]byte("1969-12-31T23:59:59.999999Z"))
+		usNeg, isDate, ok := parseVCSDTemporalBytes([]byte("1969-12-31T23:59:59.999999Z"))
 		if !ok || isDate || usNeg != -1 {
 			t.Fatalf("epoch-1us = (%d, %v, %v)", usNeg, isDate, ok)
 		}
-		usTZPos, _, ok1 := parseVCSBTemporalBytes([]byte("1970-01-01T01:00:00+01:00"))
-		usTZNeg, _, ok2 := parseVCSBTemporalBytes([]byte("1969-12-31T23:00:00-01:00"))
+		usTZPos, _, ok1 := parseVCSDTemporalBytes([]byte("1970-01-01T01:00:00+01:00"))
+		usTZNeg, _, ok2 := parseVCSDTemporalBytes([]byte("1969-12-31T23:00:00-01:00"))
 		if !ok1 || !ok2 || usTZPos != 0 || usTZNeg != 0 {
 			t.Fatalf("TZ epoch mismatch: +01=%d(%v) -01=%d(%v)", usTZPos, ok1, usTZNeg, ok2)
 		}
-		dNeg, isDate, ok := parseVCSBTemporalBytes([]byte("1969-12-31"))
+		dNeg, isDate, ok := parseVCSDTemporalBytes([]byte("1969-12-31"))
 		if !ok || !isDate || dNeg != -1 {
 			t.Fatalf("date 1969-12-31 = (%d, %v, %v)", dNeg, isDate, ok)
 		}
-		dMin, _, okMin := parseVCSBTemporalBytes([]byte("0001-01-01"))
-		dMax, _, okMax := parseVCSBTemporalBytes([]byte("9999-12-31"))
+		dMin, _, okMin := parseVCSDTemporalBytes([]byte("0001-01-01"))
+		dMax, _, okMax := parseVCSDTemporalBytes([]byte("9999-12-31"))
 		if !okMin || !okMax || dMin >= dNeg || dMax <= 0 {
 			t.Fatalf("date bounds: min=%d(%v) max=%d(%v)", dMin, okMin, dMax, okMax)
 		}
@@ -1293,8 +1293,8 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 			"0001-01-01T00:00:00+01:00",
 		}
 		for _, s := range invalidTS {
-			if _, _, ok := parseVCSBTemporalBytes([]byte(s)); ok {
-				t.Fatalf("expected parseVCSBTemporalBytes(%q) to fail", s)
+			if _, _, ok := parseVCSDTemporalBytes([]byte(s)); ok {
+				t.Fatalf("expected parseVCSDTemporalBytes(%q) to fail", s)
 			}
 		}
 
@@ -1310,17 +1310,17 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 		}
 		var prevHi, prevLo int64
 		for i, s := range ordered {
-			hi, lo, ok := parseVCSBCanonicalUUID([]byte(s))
+			hi, lo, ok := parseVCSDCanonicalUUID([]byte(s))
 			if !ok {
-				t.Fatalf("parseVCSBCanonicalUUID(%q) failed", s)
+				t.Fatalf("parseVCSDCanonicalUUID(%q) failed", s)
 			}
 			if i > 0 && !(hi > prevHi || (hi == prevHi && lo > prevLo)) {
 				t.Fatalf("UUID order broken at %d (%s): (%d,%d) <= (%d,%d)", i, s, hi, lo, prevHi, prevLo)
 			}
 			var buf [36]byte
-			formatVCSBUUID(&buf, hi, lo)
+			formatVCSDUUID(&buf, hi, lo)
 			if string(buf[:]) != s {
-				t.Fatalf("formatVCSBUUID roundtrip: got %q want %q", string(buf[:]), s)
+				t.Fatalf("formatVCSDUUID roundtrip: got %q want %q", string(buf[:]), s)
 			}
 			prevHi, prevLo = hi, lo
 		}
@@ -1330,8 +1330,8 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 			"00000000-0000-0000-0000-00000000000g",   // non-hex
 			"00000000-0000-0000-00000-00000000000",   // misplaced hyphen
 		} {
-			if _, _, ok := parseVCSBCanonicalUUID([]byte(bad)); ok {
-				t.Fatalf("expected parseVCSBCanonicalUUID(%q) to fail", bad)
+			if _, _, ok := parseVCSDCanonicalUUID([]byte(bad)); ok {
+				t.Fatalf("expected parseVCSDCanonicalUUID(%q) to fail", bad)
 			}
 		}
 	})
@@ -1340,14 +1340,14 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 
 	// 2. Sidecar build + release() cleanup verification (no leak, no panic).
 	t.Run("sidecar_release_cleanup", func(t *testing.T) {
-		tsCol, uuidCol, _, _, ok := lookupVCSBCachedCols(snap, 1, 4)
+		tsCol, uuidCol, _, _, ok := lookupVCSDCachedCols(snap, 1, 4)
 		if !ok {
 			t.Fatal("lookup failed")
 		}
-		// Copy into standalone uncached vcsbCachedCol to test release() reaches ref==0.
-		localTS := &vcsbCachedCol{colType: tsCol.colType, strViews: tsCol.strViews, strArena: tsCol.strArena, nulls: tsCol.nulls, hasNulls: tsCol.hasNulls}
+		// Copy into standalone uncached vcsdCachedCol to test release() reaches ref==0.
+		localTS := &vcsdCachedCol{colType: tsCol.colType, strViews: tsCol.strViews, strArena: tsCol.strArena, nulls: tsCol.nulls, hasNulls: tsCol.hasNulls}
 		localTS.ref.Store(1)
-		localUUID := &vcsbCachedCol{colType: uuidCol.colType, strViews: uuidCol.strViews, strArena: uuidCol.strArena, nulls: uuidCol.nulls, hasNulls: uuidCol.hasNulls}
+		localUUID := &vcsdCachedCol{colType: uuidCol.colType, strViews: uuidCol.strViews, strArena: uuidCol.strArena, nulls: uuidCol.nulls, hasNulls: uuidCol.hasNulls}
 		localUUID.ref.Store(1)
 		tsCol.release()
 		uuidCol.release()
@@ -1370,7 +1370,7 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 
 	// 3. Non-canonical column rejects tsMicros / uuid sidecars cleanly.
 	t.Run("non_canonical_rejects_sidecars", func(t *testing.T) {
-		noteCol, _, _, _, ok := lookupVCSBCachedCols(snap, 6, -1)
+		noteCol, _, _, _, ok := lookupVCSDCachedCols(snap, 6, -1)
 		if !ok {
 			t.Fatal("lookup raw_note failed")
 		}
@@ -1382,7 +1382,7 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 			t.Fatal("expected raw_note ensureUUID=false")
 		}
 		// Date column must reject ensureUUID, UUID column must reject ensureTSMicros.
-		dateCol, uuidCol, _, _, ok := lookupVCSBCachedCols(snap, 2, 4)
+		dateCol, uuidCol, _, _, ok := lookupVCSDCachedCols(snap, 2, 4)
 		if !ok {
 			t.Fatal("lookup date/uuid failed")
 		}
@@ -1618,7 +1618,7 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 		}
 	})
 
-	// 6c. Chunked LIMIT path (evalVCSBCachedWhereIndicesLimited) for tsMicros and UUID sidecars.
+	// 6c. Chunked LIMIT path (evalVCSDCachedWhereIndicesLimited) for tsMicros and UUID sidecars.
 	t.Run("chunked_limit_indices_ts_and_uuid", func(t *testing.T) {
 		for _, tc := range []struct {
 			sql       string
@@ -1640,13 +1640,13 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 			var ex Exec
 			sc := ex.file.ensureColumnar()
 			projCols := p.buildColumnarProjection(schema.Columns, sc)
-			got, ok := evalVCSBCachedWhereIndicesLimited(p, snap, projCols, sc, 4096, 100)
+			got, ok := evalVCSDCachedWhereIndicesLimited(p, snap, projCols, sc, 4096, 100)
 			if !ok || got != 100 {
 				ex.Release()
 				stmt.Release()
 				t.Fatalf("%s limit=100: ok=%v got=%d want=100", tc.sql, ok, got)
 			}
-			gotAll, ok := evalVCSBCachedWhereIndicesLimited(p, snap, projCols, sc, 4096, 10000)
+			gotAll, ok := evalVCSDCachedWhereIndicesLimited(p, snap, projCols, sc, 4096, 10000)
 			ex.Release()
 			stmt.Release()
 			if !ok || gotAll != tc.wantCount {
@@ -1661,7 +1661,7 @@ func TestVCSBWave14TemporalUUIDSidecarsAndFallback(t *testing.T) {
 	runFilterAggCount(fmt.Sprintf(`SELECT COUNT(*), SUM(score) FROM t WHERE entity_id = '%s'`, strings.ToUpper(u80)), wantMidEq, true)
 }
 
-func BenchmarkVCSBWave14TemporalUUID(b *testing.B) {
+func BenchmarkVCSDWave14TemporalUUID(b *testing.B) {
 	snap, schema := buildWave14TemporalUUIDSnapshot(b, 65536)
 	u7f := makeTestUUID(0x7fffffffffffffff, 0xffffffffffffffff)
 	cases := []struct {

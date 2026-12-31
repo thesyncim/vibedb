@@ -222,12 +222,7 @@ func (r *Remote) Close() error {
 	}
 	r.direct.Names = nil
 	r.direct.Schema = nil
-	r.data = nil
-	r.send = nil
-	r.recv = nil
-	r.result = query.Result{}
-	r.cells = nil
-	r.decoded, r.portalData, r.portals, r.previewData = nil, nil, nil, nil
+	r.send, r.recv = nil, nil
 	r.releaseScratch()
 	return err
 }
@@ -386,7 +381,7 @@ func (p *remotePlan) Close() error {
 }
 func (p *remotePlan) execute(ctx context.Context, op byte, args []any) (packet, error) {
 	r := p.owner
-	if len(args) > 65535 || len(p.text) > remoteLimit {
+	if len(args) > maxRemoteParams || len(p.text) > remoteLimit {
 		return nil, ErrRemoteLimit
 	}
 	b := r.send.start(op).uint(p.ID)

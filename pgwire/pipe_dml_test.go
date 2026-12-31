@@ -115,9 +115,23 @@ func newSpyPipeSession(t *testing.T, spy *spyBatchDMLStmt) (*session, *x5Countin
 		paramKinds: []sqldriver.ParamKind{sqldriver.ParamScalar},
 		paramTypes: []sqldriver.ParamType{sqldriver.ParamTypeUnspecified},
 	}
+	st.configureDirectWrites()
 	s.statements.set("upd", st)
 	s.binaryStmts = []*prepared{st}
 	return s, conn
+}
+
+func TestPipeDMLCapabilitiesLifetime(t *testing.T) {
+	spy := &spyBatchDMLStmt{kind: sqlast.KindUpdate}
+	s, _ := newSpyPipeSession(t, spy)
+	stmt := s.binaryStmts[0]
+	if stmt.execBatch != spy || stmt.insertBatch != nil {
+		t.Fatal("wrong update capability")
+	}
+	stmt.release()
+	if stmt.runtime != nil || stmt.execBatch != nil {
+		t.Fatal("closed statement still retains the update backend")
+	}
 }
 
 func buildPGv3PipeUpdates(stmtName string, ids []int64) []byte {
@@ -233,13 +247,15 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 		spy1 := &spyBatchDMLStmt{kind: sqlast.KindUpdate, handled: true}
 		spy2 := &spyBatchDMLStmt{kind: sqlast.KindDelete, handled: true}
 		s, conn := newSpyPipeSession(t, spy1)
-		s.statements.set("del", &prepared{
+		del := &prepared{
 			sql:        "DELETE FROM items WHERE id = $1",
 			runtime:    spy2,
 			wireParams: 1,
 			paramKinds: []sqldriver.ParamKind{sqldriver.ParamScalar},
 			paramTypes: []sqldriver.ParamType{sqldriver.ParamTypeUnspecified},
-		})
+		}
+		del.configureDirectWrites()
+		s.statements.set("del", del)
 		combined := append(buildPGv3PipeUpdates("upd", ids[:4]), buildPGv3PipeUpdates("del", ids[:3])...)
 		got := runSessionBytes(t, s, conn, combined)
 		if spy1.batchCalls.Load() != 1 || len(spy1.lastBatch) != 4 {

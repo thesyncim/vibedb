@@ -418,6 +418,7 @@ func (s *stmt) QueryContext(
 		return r, err
 	}
 	if r, ok, err := s.tryExecComplexRouterQuery(ctx, args); ok {
+		clear(args)
 		return r, err
 	}
 	return s.queryRows(ctx, args)
@@ -772,11 +773,4 @@ func (c *conn) inImplicitTx(ctx context.Context, run func() (sqldriver.Result, e
 		return nil, err
 	}
 	return res, nil
-}
-
-func (s *stmt) driverHost() DriverHost {
-	if s == nil || s.conn == nil {
-		return nil
-	}
-	return s.conn.db.driverHost()
 }

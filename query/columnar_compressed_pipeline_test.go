@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -411,6 +412,7 @@ func TestWeightedZeroPairJoinAndOracle(t *testing.T) {
 
 	// Warm allocation check on weighted zero-pair join.
 	var allocExec Exec
+	defer allocExec.Release()
 	allocSpec := spec
 	allocSpec.Workers = 1
 	allocSpec.Outputs = allocSpec.Outputs[:5] // region, cnt, sum_c, min_c, max_c
@@ -418,7 +420,7 @@ func TestWeightedZeroPairJoinAndOracle(t *testing.T) {
 	if _, ok, err := CompressedDictEquiJoinInto(&allocExec, allocSpec); err != nil || !ok {
 		t.Fatalf("alloc warmup: ok=%v err=%v", ok, err)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		cur, ok, err := CompressedDictEquiJoinInto(&allocExec, allocSpec)
 		if err != nil || !ok {
 			t.Fatalf("alloc run: ok=%v err=%v", ok, err)
@@ -426,10 +428,8 @@ func TestWeightedZeroPairJoinAndOracle(t *testing.T) {
 		for cur.Next() {
 		}
 	})
-	// CompressedDictEquiJoinInto has 4 pre-existing harness allocs/op (304 B);
-	// probeFreqWeighted adds 0 new allocs.
-	if allocs > 4 {
-		t.Fatalf("expected <= 4 warm allocs/op (0 new beyond baseline) on weighted zero-pair join, got %.2f", allocs)
+	if allocs != 0 {
+		t.Fatalf("weighted join allocated %.2f objects per warm execution", allocs)
 	}
 
 	// Small unique dimension table (EncPlain/non-dict) must still hit the zero-pair freq path.

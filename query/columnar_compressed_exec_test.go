@@ -535,8 +535,8 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 		})
 	}
 
-	t.Logf("BENCH 262,144 rows (4x65,536 wide VCSB blocks):")
-	t.Logf("  raw JSON: %.2f MiB | wide VCSB stripes: %.2f MiB (%.1fx) | total .vjc file bytes: %.2f MiB (%.1fx)",
+	t.Logf("BENCH 262,144 rows (4x65,536 wide VCSD blocks):")
+	t.Logf("  raw JSON: %.2f MiB | wide VCSD stripes: %.2f MiB (%.1fx) | total .vjc file bytes: %.2f MiB (%.1fx)",
 		float64(totalJSONBytes)/(1<<20),
 		float64(rawStripeBytes)/(1<<20),
 		float64(totalJSONBytes)/float64(rawStripeBytes),

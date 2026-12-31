@@ -325,6 +325,7 @@ type conn struct {
 	exec             query.Exec
 	args             []any
 	runtimeArgs      []any
+	timeArgs         []any
 	pointScratch     connPointScratch
 	pointDocs        store.Segment
 	pointSource      query.ValidatedRawSource
@@ -506,7 +507,7 @@ func (c *conn) Close() error {
 	c.owner = nil
 	c.exec = query.Exec{}
 	c.args = nil
-	c.runtimeArgs = nil
+	c.timeArgs = nil
 	c.fileInsert, c.fileChange, c.fileUpsert, c.memoryInsert, c.memoryChange = nil, nil, nil, nil, nil
 	c.triggerScratch = nil
 	c.clearTransientState()

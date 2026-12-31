@@ -270,7 +270,7 @@ func TestColumnarSQLBulkInsertTopNGroupByCountStar(t *testing.T) {
 		t.Fatalf("GROUP BY total count = %d, want 10000", groupTotal)
 	}
 
-	// EXPLAIN must report columnar_vcsb_scan for both Top-N and GROUP BY ... ORDER BY.
+	// EXPLAIN must report columnar_scan for both Top-N and GROUP BY ... ORDER BY.
 	for _, q := range []string{
 		`EXPLAIN SELECT id, amount FROM orders ORDER BY amount DESC, id ASC LIMIT 10`,
 		`EXPLAIN SELECT status, region, COUNT(*) FROM orders GROUP BY status, region ORDER BY status, region`,
@@ -279,8 +279,8 @@ func TestColumnarSQLBulkInsertTopNGroupByCountStar(t *testing.T) {
 		if err := db.QueryRow(q).Scan(&planText); err != nil {
 			t.Fatalf("EXPLAIN %q: %v", q, err)
 		}
-		if !strings.Contains(planText, "columnar_vcsb_scan") {
-			t.Fatalf("EXPLAIN %q missing columnar_vcsb_scan: %s", q, planText)
+		if !strings.Contains(planText, "columnar_scan") {
+			t.Fatalf("EXPLAIN %q missing columnar_scan: %s", q, planText)
 		}
 	}
 

@@ -244,6 +244,7 @@ func (s *session) materializeSharedRuntime(stmt *prepared) error {
 		return s.backendError(err, meta.sql)
 	}
 	stmt.runtime = runtime
+	stmt.configureDirectWrites()
 	if len(stmt.directColOIDs) != 0 {
 		if dw, ok := runtime.(BackendDirectPGv3Int64Writer); ok {
 			stmt.directWriter = dw

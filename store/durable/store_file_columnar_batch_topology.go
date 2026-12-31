@@ -377,8 +377,9 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
 	var (
-		keys     [][]byte
-		keyArena []byte
+		keys        [][]byte
+		keyArena    []byte
+		ordinalKeys ColumnarKeys
 	)
 	stopErr := errors.New("columnar range stop")
 
@@ -398,6 +399,25 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 				defer stripeOv.release()
 				stripe = stripeOv.data
 			}
+			if base, ordinal := view.OrdinalBase(); ordinal {
+				start, end, done := ordinalRange(base, totalRows, effLower, effUpper, false)
+				for off := start; off < end; off += columnbatch.MaxBatchRows {
+					n := min(columnbatch.MaxBatchRows, end-off)
+					if err := columnbatch.DecodeWideStripeChunkInto(batch, stripe, off, n, nil); err != nil {
+						return err
+					}
+					ordinalKeys.fillOrdinals(base+uint64(off), n)
+					var err error
+					scratch, err = emitColumnarBatchRows(ordinalKeys.Keys, 0, batch, 0, n, effUpper, prefix, scratch, stopErr, fn)
+					if err != nil {
+						return err
+					}
+				}
+				if done {
+					return stopErr
+				}
+				return nil
+			}
 			if view.HasKeysOverflow() {
 				keyOv, kErr := c.readColumnarOverflowBuf(view.KeyOverflowHead(), view.KeyBlockTotalBytes(), state)
 				if kErr != nil {
@@ -405,7 +425,7 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 				}
 				defer keyOv.release()
 				var kOK bool
-				keys, keyArena, kOK = storeio.DecodeKeyBlockInto(keyOv.data, totalRows, keys[:0], keyArena[:0])
+				keys, keyArena, kOK = columnbatch.DecodeKeyBlockInto(keyOv.data, totalRows, keys[:0], keyArena[:0])
 				if !kOK {
 					return storeio.ErrCommonPrimaryLeafCorrupt
 				}

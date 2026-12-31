@@ -752,8 +752,8 @@ func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, e
 	return result, err
 }
 
-// Query executes SQL and returns a new cursor. Use QueryInto to reuse the
-// cursor as well as the most recent eligible read plan.
+// Query executes SQL and returns a new cursor owned by the caller. Close it
+// before the next operation. QueryInto lets the caller reuse cursor storage.
 func (s *Session) Query(ctx context.Context, text string, args ...any) (*Cursor, error) {
 	cur := new(Cursor)
 	if err := s.QueryInto(ctx, text, args, cur); err != nil {
@@ -762,9 +762,11 @@ func (s *Session) Query(ctx context.Context, text string, args ...any) (*Cursor,
 	return cur, nil
 }
 
-// QueryInto executes SQL into caller-owned cursor storage. Close dst before
-// reuse. A session remembers one short direct SELECT outside transactions.
-// Use Prepare when alternating statements or controlling plan lifetime.
+// QueryInto executes SQL into caller-owned cursor storage. The argument slice
+// is consumed synchronously. Keep pointed-to values alive and unchanged through
+// Close, which ends all row and cell borrows and permits reusing dst. A session
+// remembers one short direct SELECT outside transactions. Use Prepare when
+// alternating statements or controlling plan lifetime.
 func (s *Session) QueryInto(ctx context.Context, text string, args []any, dst *Cursor) error {
 	if err := s.ready(ctx); err != nil {
 		return s.fail(err)
@@ -773,7 +775,9 @@ func (s *Session) QueryInto(ctx context.Context, text string, args []any, dst *C
 	if err != nil {
 		return err
 	}
-	err = p.QueryInto(ctx, args, dst)
+	// readForCall only creates local plans. Calling the concrete path keeps
+	// the variadic slice from Query off the heap across the backend boundary.
+	err = p.queryInto(ctx, args, nil, nil, dst)
 	if err != nil {
 		if s.lastRead == p {
 			s.lastRead, s.lastSQL = nil, nil

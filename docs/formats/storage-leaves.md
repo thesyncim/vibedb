@@ -8,7 +8,7 @@ pointers?
 
 On disk, every durable table page lives inside a fixed 64-byte header,
 8-byte Castagnoli CRC32C trailer `SJPAGE00` envelope whose `PageKind` byte
-selects exactly one decoder—primarily `VCS1` compact document stripes or `VCSB`
+selects exactly one decoder—primarily `VCS1` compact document stripes or `VCLF`
 typed columnar leaves, supplemented by fixed-schema `VRS1`/`VRT1`
 storage and snapshot-pinned `VSB1` sidecar bundles. In memory, tables use
 off-heap anonymous `storemem.Block` regions. Multi-byte integers throughout this
@@ -18,11 +18,12 @@ explicitly stated otherwise, byte ranges are half-open `[start, end)`, and
 shared table in `internal/crc32c.Table`, computed via `storeio.PageChecksum`).
 
 **All formats described here are unstable development formats.**
-`storeio.DevelopmentFormatVersion` is `0` for `SJPAGE00`/`SJINL000` envelopes,
-and leaf/codec headers use version byte `1` (or `2` for `VSB1`). Decoders fail
-closed on unknown magic tags, unsupported versions, non-zero reserved or flag
-bits, truncated inputs, trailing bytes, integer overflows, and checksum
-mismatches.
+`SJPAGE00` and `SJINL000` envelopes use `storeio.DevelopmentFormatVersion`
+(`0`). The `VCLF` leaf and `VCSD` stripe are identified by their magic bytes
+alone and have no version field. Other headers specify their versions below.
+Decoders reject unknown magic tags, unsupported versions, non-zero reserved
+bits, unknown flags, truncated inputs, trailing bytes, integer overflows,
+and checksum mismatches.
 
 ---
 
@@ -33,50 +34,34 @@ in-memory SQL engines from codecs used in specific bridges, benchmarks, or
 standalone packages.
 
 ```text
-+-----------------------------------------------------------------------------+
-|                            SQL / Driver Layer                               |
-|  VCS1 docs  |  VCSB columnar  |  VRS1/VRT1 fixed-schema  |  PAX1/InMem RAM  |
-+------+------+--------+--------+------------+-------------+---------+--------+
-       |               |                     |                       |
-       v               v                     v                       v
-+--------------+ +--------------+   +-----------------+    +------------------+
-| PagePrimary  | | PagePrimary  |   | VRT1 typed      |    | internal/paxblock|
-| Leaf: "VCS1" | | Leaf: "VCSB" |   | tuples + VRS1   |    | hot -> "PAX1"    |
-| (compact     | | (columnbatch |   | compact stripes |    | wrapping "UCT1"  |
-|  shapes, VS, | |  StripeEnc)  |   |                 |    | ("CTR1" / "XCR1" |
-|  VTD1/VFD1)  | |              |   |                 |    |  / Raw) + BFF1   |
-+------+-------+ +------+-------+   +--------+--------+    +------------------+
-       |                |                    |
-       +--------+-------+                    |
-                v                            v
-+-------------------------------+  +------------------------------------------+
-| SJPAGE00 Envelope (64B + 8B)  |  | Optional VSB1 v2 Snapshot Sidecar Bundle |
-| PageCache (off-heap / S3-FIFO)|  | VZM1 | TBI1/BSI1 | TDI1/VBD1 | TVC1/VCD1 |
-| Direct I/O on Linux (O_DIRECT)|  |      |           |           | VST1 stats|
-+-------------------------------+  +------------------------------------------+
+SQL and COPY
+  ├─ Document rows        → VCS1 compact stripes
+  ├─ Typed columns        → VCLF leaves → VCSD stripes
+  └─ Fixed-schema tuples  → VRT1 tuples → VRS1 stripes
+
+Durable primary leaves use SJPAGE00 pages with a 64-byte header and
+an 8-byte trailer. VSB1 sidecars hold optional indexes and statistics.
 ```
 
 | Format / Magic | Hex (LE `u32` / bytes) | Role | Wiring status |
 | --- | --- | --- | --- |
-| `SJPAGE00` | 8 B ASCII | Common physical page envelope | **Live** — every durable page (`internal/storeio`) |
-| `SJINL000` | 8 B ASCII | Inline root superblock (2 copies) | **Live** — dual 4 KiB roots (`internal/storeio`) |
+| `SJPAGE00` | 8 B ASCII | Common physical page envelope | **Live** — every durable page (`pkg/storeio`) |
+| `SJINL000` | 8 B ASCII | Inline root superblock (2 copies) | **Live** — dual 4 KiB roots (`pkg/storeio`) |
 | `VCS1` (leaf) | `0x31534356` | Compact document primary stripe | **Live** — default `PagePrimaryLeaf` (`store/durable`) |
-| `VCSB` | `0x42534356` | Typed columnar primary leaf | **Live** — columnar `PagePrimaryLeaf` (`store/durable`, `internal/columnbatch`) |
-| `VRS1` | `0x31535256` | Fixed-schema compact typed stripe | **Live** — `VRT1` compact primary-leaf stripe format (`internal/storeio`) |
+| `VCLF` | `0x464c4356` | Typed columnar primary leaf | **Live** — columnar `PagePrimaryLeaf` (`store/durable`, `pkg/storeio`) |
+| `VCSD` | `0x44534356` | Typed columnar stripe | **Live** — inline and external stripes (`vibecodec/columnbatch`) |
+| `VRS1` | `0x31535256` | Fixed-schema compact typed stripe | **Live** — `VRT1` compact primary-leaf stripe format (`pkg/storeio`) |
 | `VRT1` | `0x31545256` | Fixed-schema single-row typed tuple | **Live** — `Table.SetTypedTupleSchema` (`store/durable`) |
 | `VS` | `0x5356` (2 B) | Structural string/value column (incl. FSST, ALP, VRT1) | **Live** — embedded in `VCS1`, `VRS1` |
 | `VTD1` | `0x31445456` | Shared table template + FSST dict | **Live** — referenced by `VCS1` leaves |
 | `VFD1` / `VFC1` | `0x31444656` / `0x31434656` | Shared-`TableDict` FSST column | **Live** — embedded in `VCS1` leaves |
 | `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal | **Live** — embedded in `VS`, `VRS1` |
 | `VRA1` | `0x31415256` | 8-way interleaved rANS byte codec | **Live** — embedded in `CTR1`, `XCR1` |
-| `BWV1` | `0x31565742` | MSB-first ByteSlice integer banks | **Live (optional/codec)** — `pkg/storeio` |
-| `BSL1` | `0x314c5342` | Vertical LSB-first bit-sliced integer planes (`BitSliceColumn`) | **Live (optional/codec)** — `pkg/storeio`, `vibecodec/bwv1` |
-| `UCT1` | `0x31544355` | MDL-racing container (`CTR1`/`XCR1`/Raw) | **Live** — `PAX1`, `internal/colwire`, `internal/replicatedstate`, `shardservice`, `sql/driver/memory_fast_exec.go` |
-| `CTR1` | `0x31525443` | Unified MDL columnar tree frame | **Live** — backend inside `UCT1` (`internal/codec`) |
-| `XCR1` | `0x31524358` | FD-quotient + conditional `VRA1` codec | **Live** — backend inside `UCT1` (`internal/codec`) |
-| `AFM1`, `HXP1`, `GSH1`, `CMDL`, `CNCD` | see Section 1.7 | Sub-codecs inside `CTR1` | **Live** — `internal/codec` |
-| `FRL1` | `0x314c5246` | Cross-column formula synthesis frame | **Codec library** — `internal/codec/formula_synth.go` |
-| `PAX1` | `0x31584150` | Sealed hybrid in-memory block | **Codec library** — `vibecodec/paxblock` (`store/pax_*.go`, `store/inmem_*.go`, and `sql/driver/memory_pax_exec.go` retired) |
+| `BWV1` | `0x31565742` | MSB-first ByteSlice integer banks | **Live** — cluster `VZT1` predicate payload |
+| `UCT1` | `0x31544355` | Columnar container (`CTR1`/`XCR1`/raw) | **Live** — cluster snapshots and grouped pushdown |
+| `CTR1` | `0x31525443` | Unified MDL columnar tree frame | **Live** — backend inside `UCT1` (`vibecodec/codec`) |
+| `XCR1` | `0x31524358` | FD-quotient + conditional `VRA1` codec | **Live** — backend inside `UCT1` (`vibecodec/codec`) |
+| `AFM1`, `HXP1`, `GSH1`, `CMDL`, `CNCD` | see Section 1.7 | Sub-codecs inside `CTR1` | **Live** — `vibecodec/codec` |
 | `VSB1` | `0x31425356` | Snapshot-pinned sidecar bundle (v2) | **Live** — `store/durable` sidecar bundle |
 | `VZM1` | `0x314d5a56` | Extent zonemaps | **Live** — `VSB1` section 0 |
 | `TBI1` / `BSI1` | `0x31494254` / `0x31495342` | Table numeric bit-sliced index | **Live** — `VSB1` section 1 |
@@ -84,7 +69,7 @@ standalone packages.
 | `TVC1` / `VCD1` / `VDF1` | `0x31435654` / `0x31444356` / `0x31464456` | Cross-column delta / FD fold | **Live** — `VSB1` section 3 |
 | `VST1` (stats) | `0x31545356` | Table/column stats block | **Live** — `VSB1` section 4 |
 | `VRP1` / `VBM1` | `0x31505256` / `0x314d4256` | Hybrid postings / canonical 64K bitmap | **Live** — `BSI1`, bitmap codecs |
-| `VSK1` | `0x314b5356` | Smart skip index (Fuse/Token/Trigram) | **Live** — `internal/storeio` |
+| `VSK1` | `0x314b5356` | Smart skip index (Fuse/Token/Trigram) | **Live** — `pkg/storeio` |
 
 > [!NOTE]
 > The following legacy tags documented in earlier revisions no longer exist in
@@ -108,9 +93,9 @@ All historical 4-byte ASCII magic collisions in this layer have been resolved:
 ## 1.2 Physical Page Envelope (`SJPAGE00`), Checksums, and Direct I/O
 
 Every durable table file begins with two fixed `InlineSuperblockSize` (`4096` B)
-root copies identified by `"SJINL000"` (`internal/storeio/inline_superblock.go`).
+root copies identified by `"SJINL000"` (`pkg/storeio/inline_superblock.go`).
 All other durable pages use the common `SJPAGE00` envelope
-(`internal/storeio/page.go`). The physical allocation quantum is
+(`pkg/storeio/page.go`). The physical allocation quantum is
 `physicalPageQuantum = 4096` B (4 KiB), and `MaxPhysicalPageSize = 64 << 20`
 (64 MiB).
 
@@ -179,7 +164,7 @@ All other durable pages use the common `SJPAGE00` envelope
 | 8 | `PagePrimaryLocator` | Tablet local-ID locator (`BucketID` -> leaf ref & slot) |
 | 9 | `PageTabletRoute` | Segmented route block over tablet leaves |
 | 10 | `PagePrimaryAnchor` | Lexical anchor map fencing `BucketID` intervals |
-| 11 | `PagePrimaryLeaf` | Ordered primary leaf (`VCS1` or `VCSB`) |
+| 11 | `PagePrimaryLeaf` | Ordered primary leaf (`VCS1` or `VCLF`) |
 | 12 | `PagePrimaryExactRoot` | Immutable exact-index root beside primary graph |
 | 13 | `PagePrimaryExactLeaf` | Canonical exact-index term leaf (see [Indexes](indexes.md)) |
 | 14 | `PagePrimaryExactCatalog` | Depth-bounded exact-index catalog page |
@@ -193,7 +178,7 @@ All other durable pages use the common `SJPAGE00` envelope
 ### `PageRef` (32 bytes)
 
 Every pointer in the durable table graph is a fixed `PageRefSize = 32` byte
-descriptor (`internal/storeio/state_root.go`) encoding `Offset`, `LogicalID`,
+descriptor (`pkg/storeio/state_root.go`) encoding `Offset`, `LogicalID`,
 `Generation`, `Length`, and `Kind`.
 
 ### Inline Superblock (`SJINL000`)
@@ -215,12 +200,12 @@ using the Castagnoli polynomial (`vibekit/crc32c.Table`).
 - All other builds use `hash/crc32.Checksum`.
 - In-place page patching uses pure-Go `GF(2)` shift matrices via
   [`vibecodec/crc32cpatch`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/crc32cpatch/crc32cpatch.go)
-  (wrapped in `internal/storeio/crc32c_gf2_patch_impl_test.go`, 4 KiB static table) to
+  (wrapped in `pkg/storeio/crc32c_gf2_patch_impl_test.go`, 4 KiB static table) to
   update the trailer CRC32C in O(1) without re-hashing unchanged bytes.
 
 ### Direct I/O and `PageCache`
 
-`OpenPageCacheFile` and `OpenPageCommitFile` (`internal/storeio/page_file.go`)
+`OpenPageCacheFile` and `OpenPageCommitFile` (`pkg/storeio/page_file.go`)
 accept `DirectOff`, `DirectTry`, and `DirectRequire`. On Linux
 (`page_file_linux.go`), `Try` and `Require` reopen the same inode through
 `/proc/self/fd/<fd>` with `O_DIRECT` so read policy never mutates the writer's
@@ -238,7 +223,7 @@ zero-rehash admission via `PageCacheOptions.ValidateLoaded`.
 
 ## 1.3 Compact Document Primary Leaves (`VCS1`)
 
-`VCS1` (`internal/storeio/compact_primary_stripe.go`) is the default
+`VCS1` (`pkg/storeio/compact_primary_stripe.go`) is the default
 schema-free document encoding inside `PagePrimaryLeaf`. It groups rows sharing
 the same JSON structural skeleton (shape) into columnar scalar streams, using
 extent classes rounded up to 4 KiB quanta up to `CommonPrimaryLeafMaxExtentBytes`
@@ -317,7 +302,7 @@ to its ordered scalar-hole spans.
 
 ### Shared Table Dictionary (`VTD1`, `VFD1`, `VFC1`)
 
-Defined in `internal/storeio/table_dict.go`:
+Defined in `pkg/storeio/table_dict.go`:
 
 - **`VTD1` dictionary** (`28` B header + template section + FSST section + `4` B trailing CRC32C):
   `magic("VTD1", 4 B)`, `version(u16=1)`, `flags(u16)`, `gen(u64)`,
@@ -331,54 +316,110 @@ Defined in `internal/storeio/table_dict.go`:
 
 ---
 
-## 1.4 Typed Columnar Primary Leaves (`VCSB`)
+## 1.4 Typed Columnar Primary Leaves (`VCLF`)
 
 When a table stores typed batches directly without JSON framing,
-`PagePrimaryLeaf` carries a `VCSB` leaf (`internal/storeio/columnar_primary_leaf.go`)
-wrapping a `columnbatch` stripe (`internal/columnbatch/stripe_codec.go`).
+`PagePrimaryLeaf` carries a `VCLF` leaf (`pkg/storeio/columnar_primary_leaf.go`)
+wrapping a `VCSD` stripe from `vibecodec/columnbatch`.
 `admitColumnarPrimaryLeaf` (`store/durable/store_file_columnar.go`) accepts
-empty `VCS1` and empty `VCSB` leaves alike, but fails closed with
+empty `VCS1` and empty `VCLF` leaves alike, but fails closed with
 `ErrColumnarLeafMismatch` if a non-empty `VCS1` leaf exists in a columnar table.
 
-### `VCSB` primary leaf wrapper (24-byte header, little-endian)
+### `VCLF` primary leaf wrapper (24-byte header, little-endian)
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VCSB"` (`0x42534356`) |
-| 4 | 1 | `u8` | `ColumnarPrimaryLeafVersion = 1` |
-| 5 | 1 | `u8` | `flags` (must be `0`) |
-| 6 | 2 | `u16` | `colCount` (`<= columnbatch.MaxBatchCols = 4096`) |
-| 8 | 4 | `u32` | `rows` (`<= ColumnarPrimaryLeafMaxRows = 4096`) |
-| 12 | 4 | `u32` | `keyBlockLen` |
-| 16 | 4 | `u32` | `stripeLen` |
-| 20 | 4 | `u32` | Reserved (must be `0`) |
-| 24 | `keyBlockLen` | `byte[]` | Restart-anchor front-coded sorted keys (restart interval `16`) |
-| `24+keyBlockLen` | `stripeLen` | `byte[]` | Embedded `columnbatch` `VCSB` stripe |
+| 0 | 4 | ASCII | Magic `"VCLF"` (`0x464c4356`) |
+| 4 | 2 | `u16` | Flags. Zero denotes a standard leaf. Bit 0 selects a wide leaf with skip metadata. Bits 1, 2 and 3 select an external stripe, external keys and ordinal keys respectively. |
+| 6 | 2 | `u16` | Column count, at most 4,096 |
+| 8 | 4 | `u32` | Row count, at most 4,096 on standard leaves or 65,536 on wide leaves |
+| 12 | 4 | `u32` | Key section length in bytes |
+| 16 | 4 | `u32` | Stripe section length in bytes |
+| 20 | 4 | `u32` | Skip section length in bytes, zero on standard leaves |
 
-Key block layout: `ceil(rows / 16) * 4` B LE offset table, followed by
-`uvarint(len) + key` at restart anchors (`i % 16 == 0`), and either
-`(shared<<4 | suffixLen) + suffix` (when both `< 15`) or
-`0xFF + uvarint(shared) + uvarint(suffixLen) + suffix` otherwise.
+Sections follow in header order and fill the payload exactly. Only wide leaves
+can use bits 1–3. The reader rejects unknown magic values and flags.
+
+**Clustered keys.** A nonempty ordinal run stores its first key as one
+big-endian uint64. Row `i` has physical key `base + i`. The last key must
+fit in uint64. Ordinals stay inline even when the stripe spills. Lookup
+uses subtraction and range scans preserve bytewise prefix and exclusive
+bound semantics. A scan that requests keys materializes them in caller
+scratch. The SQL primary key remains a column and participates in duplicate
+and conflict checks.
+
+**Other sorted keys.** A restart table contains `ceil(rows / 16)`
+little-endian uint32 offsets. Each anchor stores `uvarint(len) + key`.
+Intervening keys use `(shared<<4 | suffixLen) + suffix` when both counts
+are below 15, and `0xFF + uvarint(shared) + uvarint(suffixLen) + suffix`
+otherwise. This encoding preserves gaps after filtering.
+
+**External sections.** An overflow reference contains a `PageRef` and
+the uint32 logical byte length. An external key reference also includes
+the first and last keys, each prefixed by a uint16 length. An external
+stripe holds the same directory and data as an inline stripe, with a
+4 MiB limit. Wide leaves end in a `WSK1` skip section that can contain
+`VTT1` filters.
 
 Leaf payload ceiling is `ColumnarPrimaryLeafMaxPayload = 65536 - 64 - 8 = 65464` B
 (`ErrCommonPrimaryLeafFull` if exceeded). Extent sizing rounds up to 4 KiB
 quanta via `ColumnarPrimaryLeafExtentClass`.
 
-### Inner `columnbatch` `VCSB` stripe (16-byte header, little-endian)
+### Inner `columnbatch` `VCSD` stripe (16-byte header, little-endian)
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VCSB"` (`0x42534356`) |
-| 4 | 1 | `u8` | `StripeVersion = 1` |
-| 5 | 1 | `u8` | `flags` (must be `0`) |
-| 6 | 2 | `u16` | `numCols` (`<= MaxBatchCols = 4096`) |
+| 0 | 4 | ASCII | Magic `"VCSD"` (`0x44534356`) |
+| 4 | 4 | `u32` | `numCols` (`<= MaxBatchCols = 4096`) |
 | 8 | 4 | `u32` | `numRows` (`<= MaxBatchRows = 4096`, or `MaxWideStripeRows = 65536` for `ValidateWideStripe`) |
-| 12 | 4 | `u32` | Castagnoli CRC32C over `buf[0:12] ∥ buf[16:]` |
+| 12 | 4 | `u32` | CRC32C of bytes 0–11 followed by the directory |
 
-Each column entry encodes: `nameLen: u16` (`<= 256`), `name`, `colType: u8`,
-`enc: u8`, `colFlags: u8` (`1=allValid`, `2=allNull`; `3` rejected), `scale: i8`,
-`payloadLen: u32` (`<= 64 MiB` arena cap), optional `NullWords(rows) * 8` B
-validity bitmap (unused tail bits zeroed), and codec payload.
+The directory starts at byte 16 and contains one 12-byte entry per column.
+Each entry uses little-endian fields.
+
+| Entry offset | Type | Meaning |
+| ---: | --- | --- |
+| 0 | `u32` | Absolute exclusive end of the column span |
+| 4 | `u32` | CRC32C of the complete span, including the name |
+| 8 | `u16` | Bits 0–8 hold the name length (0–256), bits 9–10 hold validity flags, bits 11–13 hold the physical type, bits 14–15 must be zero |
+| 10 | `u8` | Physical encoding |
+| 11 | `i8` | Decimal scale |
+
+The first span begins at `16 + 12 * numCols`. Each subsequent span begins
+at the preceding end. The final end equals the stripe length. Each span
+contains the name, an optional null bitmap and the encoded data. Validity
+flags 0, 1 and 2 mean bitmap present, all valid and all null. Value 3 is
+invalid. A bitmap occupies `NullWords(rows) * 8` bytes.
+
+The [directory reader](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_directory.go)
+checks prefix integrity and bounds before accessing column bytes. Projected
+overflow reads verify each requested span independently. Full validation
+checks every span. Compressed operators and scalar decoders use the same
+entry offsets. Page checksums remain mandatory.
+
+A `PreparedWideBlock` owns the encoded bytes until its next preparation or
+reset. Its worker can reuse `WideBlockScratch` as soon as `Prepare` returns.
+Each COPY partition reserves slots in dispatch order. Workers publish into
+those slots, and conflict checks wait for the workers. At 64 MiB of staged
+blocks a partition waits for outstanding preparation. All blocks stay staged
+until commit, so active memory can grow with the size of the transaction.
+Publication and abort both join the workers before releasing the blocks.
+The shared pool keeps up to eight idle groups, each limited to 256 block
+descriptors and 8 MiB of arenas.
+
+During a raw scan, inline stripes, keys and skip views borrow the pinned leaf for
+the callback. `AppendStripeInto` copies data into caller-owned storage.
+
+The overflow page map sizes its prefix from the leaf's column count.
+The first reader verifies that width before publishing the directory.
+The cache slot, active readers and decoded-cache records hold independent
+references. Eviction removes only that owner's reference. The last release
+detaches the descriptor and cached values, then returns bounded prefix
+and span storage to the memory library for reuse.
+
+Single-batch scans read spans directly, including full
+projections. A full scan spanning multiple batches gathers the encoded
+stripe once into reusable scratch to avoid decompressing pages repeatedly.
 
 `columnbatch.Encoding` tags (`1..11`): `EncRaw` (`1`), `EncDeltaFOR` (`2`),
 `EncDict` (`3`), `EncRLE` (`4`), `EncConst` (`5`), `EncAllNull` (`6`),
@@ -413,7 +454,7 @@ three formats share the column kind enum (`MaxVRT1StripeColumns = 1024`,
 columns are packed densely in schema order; text columns store `varCount * 4` B
 offsets relative to `varDataOff`.
 
-### `VRS1` compact columnar stripe (`internal/storeio/compact_primary_vrt1.go`)
+### `VRS1` compact columnar stripe (`pkg/storeio/compact_primary_vrt1.go`)
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -434,7 +475,7 @@ body.
 
 The historical `TVR1` sidecar envelope and `sql/driver` `VRS1` query/JIT/join
 stack have been retired; active `VRT1` typed tuples and `VRS1` compact
-primary-leaf stripes remain live in `internal/storeio` and `store/durable`.
+primary-leaf stripes remain live in `pkg/storeio` and `store/durable`.
 
 ---
 
@@ -459,7 +500,7 @@ Float64 encoding verifies bit-exactness with
 `-0.0`, NaN payloads, infinities, and subnormals are routed through the
 exception stream without precision loss.
 
-### `VS` structural string column and FSST (`internal/storeio/structural_column.go`, [`vibecodec/structuralfsst`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go))
+### `VS` structural string column and FSST (`pkg/storeio/structural_column.go`, [`vibecodec/structuralfsst`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go))
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -476,7 +517,7 @@ literal byte; trailing `255` or any code `>= symCnt` fails with
 `ErrStructuralCorrupt`. `kind = 6` (`StructuralVRT1`) byte-plane-transposes
 fixed-schema `VRT1` tuple prefixes with FSST/raw variable tails.
 
-### `BWV1` MSB-first ByteSlice banks (`internal/storeio/bwv1_byteslice.go`)
+### `BWV1` MSB-first ByteSlice banks (`pkg/storeio/bwv1_byteslice.go`)
 
 Stores integers as contiguous MSB-first byte banks (`banks[firstDiff..7]`) so
 range predicates short-circuit at the most significant differing byte. Signed
@@ -501,7 +542,7 @@ elided.
 SIMD scan kernels reside in `bwv1_byteslice_simd_amd64.go` and
 `bwv1_byteslice_simd_arm64.go`.
 
-### `VRA1` 8-way interleaved rANS (`internal/storeio/rans_column_codec.go`)
+### `VRA1` 8-way interleaved rANS (`pkg/storeio/rans_column_codec.go`)
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -514,11 +555,10 @@ SIMD scan kernels reside in `bwv1_byteslice_simd_amd64.go` and
 
 ---
 
-## 1.7 Modern Multi-Column Codec Suite (`internal/codec/`)
+## 1.7 Multi-Column Codecs (`vibecodec/codec`)
 
-The `internal/codec` package implements dual-CRC32C (header CRC + body CRC)
-columnar containers used by `PAX1`, `internal/colwire`, `internal/replicatedstate`,
-`shardservice/exprjit_pushdown.go`, and `sql/driver/memory_fast_exec.go`.
+The cluster uses `vibecodec/codec` for snapshot chunks and grouped
+pushdown results. These containers have separate header and body checksums.
 
 ### `UCT1` unified MDL-racing container (`unified_table_codec.go`)
 
@@ -571,7 +611,6 @@ residuals). `xcrNoParent = 0xFFFF`; `xcrMaxFDParents = 6`.
 | `AFM1` | 24 B (`ver=1`, `mode`, `exp`, `fac`, `count`, `patches`, `bodyLen`) | hdr `[20,24)` + body trailer | `alp_markov.go` | Modes: `Raw`, `Const`, `RANS`, `ByteXORRANS`, `ByteDeltaRANS`, `ALP` |
 | `HXP1` | 28 B (`ver=1`, `flags`, `fixedLen:u16`, `n`, `dashMask:u64`, `bodyLen`) | hdr `[24,28)` + body trailer | `hex_pack.go` | Flags: `Upper`, `FixedLen`, `HasDash` (4-bit nibble packing) |
 | `GSH1` | 28 B (`ver=1`, `mode`, `tidBits`, `0`, `rows`, `tpls`, `fbs`, `bodyLen`) | hdr `[24,28)` + body trailer | `shred.go` | `ShredMaxTemplates = 4096`, `ShredMaxSegs = 32` |
-| `FRL1` | 24 B (`ver=1`, `0`, `nCols:u16`, `rows`, `bodyLen`, `0`) | hdr `[20,24)` + body trailer | `formula_synth.go` | `frlMaxCols = 128`, `frlMaxRows = 1<<22`, `frlMaxStrBytes = 256 MiB` |
 | `CMDL` | 24 B (`ver=1`, `0`, `maxInDeg=2`, `maxDepth=3`, `epoch:u64`, `cols`, `0`) | trailing 4 B over `[0, len-4)` | `cond_mdl.go` | Bayes-net DAG, `cmdlMaxCols = 256`, `cmdlMaxArena = 1<<22` |
 | `CNCD` | 28 B (`ver=1`, `bitWidth`, `parentCount`, `0`, `rows`, `cardY`, `packedLen`, `patchBMLen`, `patchCount`) | trailing 4 B over `[0, len-4)` | `cond.go` | `DecodeCodeAt`: `<= 3` lookups for non-patched rows |
 
@@ -579,7 +618,7 @@ residuals). `xcrNoParent = 0xFFFF`; `xcrMaxFDParents = 6`.
 
 ## 1.8 Sidecar Bundle (`VSB1`), Correlation, Bitmaps, and Skip Indexes
 
-### `VSB1` snapshot-pinned sidecar bundle (`internal/storeio/vsb1_sidecar_bundle.go`)
+### `VSB1` snapshot-pinned sidecar bundle (`pkg/storeio/vsb1_sidecar_bundle.go`)
 
 `VSB1` (version `2`) bundles five optional snapshot-pinned sections in one
 atomic, mmap-loadable file bounded by `vsbMaxFileBytes = (1<<31) - 1`.
@@ -653,41 +692,17 @@ Durable section wrappers in `store/durable/`:
 
 ## 1.9 In-Memory Engines and Off-Heap Storage
 
-VibeDB maintains three complementary in-memory layers with zero Go pointers in
-hot data arrays:
-
-1. **Anonymous off-heap blocks (`internal/storemem/block.go`)**: `storemem.Allocate`
-   allocates zeroed fixed-size regions outside the Go heap on Unix (pointer-free
-   slice fallback elsewhere), tracked atomically via `memlife.TagStoreMem` and
-   exposed through `storemem.MappedBytes()`. `Block.Close` is idempotent and
-   retains the mapping metadata on release error so callers can retry. Used by
-   `store` mapped documents/keys/packed indexes and `store/durable` scratch.
-2. **Hybrid hot/sealed `PAX1` blocks ([`vibecodec/paxblock/seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go))**:
-   Mutable hot rows ingest into typed column slices; `Block.Seal` synchronously
-   (zero background goroutines) seals them into an immutable `PAX1` frame
-   (the former `store/inmem_*.go` and `store/pax_*.go` wrappers have been retired):
-
-| Offset | Length | Type | Field / constraint |
-| ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"PAX1"` (`0x31584150`) |
-| 4 | 1 | `u8` | `paxVersion = 1` |
-| 5 | 1 | `u8` | `flags`: bit `0` (`paxFlagPKFilter`), bit `1` (`paxFlagPostings`) |
-| 6 | 2 | `u16` | `nCols` |
-| 8 | 4 | `u32` | `rows` |
-| 12 | 4 | `i32` | `pkCol` (`-1` if none) |
-| 16 | 4 | `u32` | `uctLen` (embedded `UCT1` frame) |
-| 20 | 4 | `u32` | `bffLen` (optional `BinaryFuse8` PK filter; see [Indexes](indexes.md)) |
-| 24 | 4 | `u32` | `postLen` (optional boolean mini posting lists) |
-| 28 | 4 | `u32` | Header CRC32C over `[0, 28)` |
-| 32 | `nCols * 20` | struct[] | Column metadata: `kind(1)`, `nullable(1)`, `zmFlags(1)`, `0(1)`, `min(8)`, `max(8)` |
-| var | `uctLen + bffLen + postLen` | `byte[]` | `UCT1` body, optional `BFF1` filter, optional postings |
-| `len-4` | 4 | `u32` | Castagnoli CRC32C over `[32, len-4)` |
+`storemem.Allocate` allocates zeroed regions outside the Go heap on Unix
+and uses pointer-free slices on other platforms. The store uses these
+blocks for mapped documents, keys, packed indexes and durable scratch.
+`storemem.MappedBytes()` reports mapped memory. `Block.Close` is idempotent
+and retains the mapping metadata on release error so callers can retry.
 
 ---
 
 ## 1.10 Concurrency, Ownership, and Lifetime Rules
 
-From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
+From `store/durable/OWNERSHIP.md` and `pkg/storeio/page_cache.go`:
 
 - **File ownership:** if the caller supplied an `*os.File` to `Create` or `Open`,
   the caller closes it **only after** `table.CloseCompleted()` returns `true`.
@@ -716,26 +731,26 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 
 | Limit / Error | Value / package | Enforced by |
 | --- | --- | --- |
-| `physicalPageQuantum` / `InlineSuperblockSize` | `4096` B | `internal/storeio` |
-| `MaxPhysicalPageSize` | `64 MiB` | `internal/storeio` |
-| `CommonPrimaryLeafMaxExtentBytes` | `64 KiB` | `internal/storeio` |
-| `CommonPrimaryLeafMaxKeyBytes` | `256` B | `internal/storeio` |
-| `CompactPrimaryStripeMaxRows` / `ColumnarPrimaryLeafMaxRows` / `MaxBatchRows` | `4096` | `internal/storeio`, `internal/columnbatch` |
-| `MaxWideStripeRows` | `65536` | `internal/columnbatch` |
-| `MaxBatchCols` | `4096` | `internal/columnbatch` |
-| `MaxVRT1StripeColumns` / `MaxTypedTupleColumns` | `1024` | `internal/storeio`, `store/durable` |
-| `MaxVRT1StripeRows` | `1 << 20` | `internal/storeio` |
-| `alpMaxRows` / `structuralMaxRows` | `1 << 24` | `internal/storeio` |
-| `vpc2MaxFrameLen` / `vpc2MaxRawBody` / `stripeMaxArenaSize` | `64 MiB` | `internal/storeio`, `internal/columnbatch` |
-| `vsbMaxFileBytes` | `(1 << 31) - 1` | `internal/storeio` |
-| `ErrPageCorrupt`, `ErrPageCacheClosed`, `ErrPageCachePinned`, `ErrPageCacheReference`, `ErrPageLeaseClosed`, `ErrDirectIOUnsupported` | `internal/storeio` | Page envelope, cache, direct I/O |
-| `ErrSuperblockCorrupt`, `ErrSuperblockNotFound`, `ErrSuperblockConflict`, `ErrInlineFreeDeltaFull` | `internal/storeio` | Superblocks & inline free delta |
-| `ErrCommonPrimaryLeafCorrupt`, `ErrCommonPrimaryLeafFull` | `internal/storeio` | `VCS1` / `VCSB` leaves |
-| `ErrColumnarLeafMismatch`, `ErrColumnarSchemaMismatch` | `store/durable` | Mixed `VCS1`/`VCSB` guard |
-| `ErrCompactVRT1Corrupt`, `ErrCompactVRT1Schema`, `ErrCompactVRT1Type`, `ErrTypedTupleCorrupt`, `ErrTypedTupleSchema`, `ErrTypedTupleType` | `internal/storeio`, `store/durable` | `VRS1`, `VRT1` |
-| `ErrALPCorrupt`, `ErrALPWrongMode`, `ErrStructuralCorrupt`, `ErrStructuralWrongKind`, `ErrBWV1Corrupt`, `ErrRANSCorrupt`, `ErrTableDictCorrupt` | `internal/storeio` | Column codecs & `VTD1` |
-| `ErrUnifiedTableCorrupt`, `ErrTreeCorrupt`, `ErrXCR1Corrupt`, `ErrHexPackCorrupt` | `internal/codec` | `UCT1`, `CTR1`, `XCR1`, `HXP1` |
-| `ErrVSB1Corrupt`, `ErrVSK1Corrupt` | `internal/storeio` | Sidecar bundle & skip index |
+| `physicalPageQuantum` / `InlineSuperblockSize` | `4096` B | `pkg/storeio` |
+| `MaxPhysicalPageSize` | `64 MiB` | `pkg/storeio` |
+| `CommonPrimaryLeafMaxExtentBytes` | `64 KiB` | `pkg/storeio` |
+| `CommonPrimaryLeafMaxKeyBytes` | `256` B | `pkg/storeio` |
+| `CompactPrimaryStripeMaxRows` / `ColumnarPrimaryLeafMaxRows` / `MaxBatchRows` | `4096` | `pkg/storeio`, `vibecodec/columnbatch` |
+| `MaxWideStripeRows` | `65536` | `vibecodec/columnbatch` |
+| `MaxBatchCols` | `4096` | `vibecodec/columnbatch` |
+| `MaxVRT1StripeColumns` / `MaxTypedTupleColumns` | `1024` | `pkg/storeio`, `store/durable` |
+| `MaxVRT1StripeRows` | `1 << 20` | `pkg/storeio` |
+| `alpMaxRows` / `structuralMaxRows` | `1 << 24` | `pkg/storeio` |
+| `vpc2MaxFrameLen` / `vpc2MaxRawBody` / `stripeMaxArenaSize` | `64 MiB` | `pkg/storeio`, `vibecodec/columnbatch` |
+| `vsbMaxFileBytes` | `(1 << 31) - 1` | `pkg/storeio` |
+| `ErrPageCorrupt`, `ErrPageCacheClosed`, `ErrPageCachePinned`, `ErrPageCacheReference`, `ErrPageLeaseClosed`, `ErrDirectIOUnsupported` | `pkg/storeio` | Page envelope, cache, direct I/O |
+| `ErrSuperblockCorrupt`, `ErrSuperblockNotFound`, `ErrSuperblockConflict`, `ErrInlineFreeDeltaFull` | `pkg/storeio` | Superblocks & inline free delta |
+| `ErrCommonPrimaryLeafCorrupt`, `ErrCommonPrimaryLeafFull` | `pkg/storeio` | `VCS1` / `VCLF` leaves |
+| `ErrColumnarLeafMismatch`, `ErrColumnarSchemaMismatch` | `store/durable` | Mixed `VCS1`/`VCLF` guard |
+| `ErrCompactVRT1Corrupt`, `ErrCompactVRT1Schema`, `ErrCompactVRT1Type`, `ErrTypedTupleCorrupt`, `ErrTypedTupleSchema`, `ErrTypedTupleType` | `pkg/storeio`, `store/durable` | `VRS1`, `VRT1` |
+| `ErrALPCorrupt`, `ErrALPWrongMode`, `ErrStructuralCorrupt`, `ErrStructuralWrongKind`, `ErrBWV1Corrupt`, `ErrRANSCorrupt`, `ErrTableDictCorrupt` | `pkg/storeio` | Column codecs & `VTD1` |
+| `ErrUnifiedTableCorrupt`, `ErrTreeCorrupt`, `ErrXCR1Corrupt`, `ErrHexPackCorrupt` | `vibecodec/codec` | `UCT1`, `CTR1`, `XCR1`, `HXP1` |
+| `ErrVSB1Corrupt`, `ErrVSK1Corrupt` | `pkg/storeio` | Sidecar bundle & skip index |
 
 ---
 
@@ -758,29 +773,29 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`compact_stream_alias.go`](../../pkg/storeio/compact_stream_alias.go),
   [`unified_canonical_form.go`](../../pkg/storeio/unified_canonical_form.go) (`AppendCanonicalIndexed`, `CanonicalSpanIndex`),
   [`table_dict.go`](../../pkg/storeio/table_dict.go) (`TableDict`).
-- **`VCSB` typed columnar leaves & `columnbatch`:**
+- **`VCLF` leaves and `VCSD` stripes**
   [`columnar_primary_leaf.go`](../../pkg/storeio/columnar_primary_leaf.go) (`ColumnarPrimaryLeafBuilder`, `EncodeBestColumnarPrimaryLeaf`),
   [`store_file_columnar.go`](../../store/durable/store_file_columnar.go) (`ScanColumnarInto`, `ScanColumnarParallel`),
-  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
-  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
-  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
+  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
+  [`stripe_directory.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_directory.go) (`OpenStripeDirectory`, `StripeDirectory.DecodeChunkInto`),
+  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
+  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/v0.15.1/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
 - **`VRS1` / `VRT1` fixed-schema storage:**
   [`compact_primary_vrt1.go`](../../pkg/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
   [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`).
-- **Column compression codecs (`internal/storeio/`):**
+- **Column compression codecs (`pkg/storeio/`):**
   [`alp_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go) (`ALPView`, `ALPMode`),
   [`structural_column.go`](../../pkg/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),
   [`structural_fsst.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go),
   [`bwv1_byteslice.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/bwv1/bwv1_byteslice.go) (`BWV1Column`, `EncodeBWV1Int64`),
   [`rans_column_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/rans/rans_column_codec.go) (`RANSMode`, `RANSScratch`).
-- **Modern multi-column codec suite (`internal/codec/`):**
+- **Multi-column codecs (`vibecodec/codec`)**
   [`unified_table_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/unified_table_codec.go) (`UnifiedTableMagic`, `EncodeUnifiedTableInto`),
   [`tree.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/tree.go) (`TreeMagic`, `TreeFrame`, `TreeStrategy`),
   [`fd_quotient_xcr1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/fd_quotient_xcr1.go) (`XCR1Magic`, `XCR1Mode`),
   [`alp_markov.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/alp_markov.go) (`ALPMagic`),
   [`hex_pack.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/hex_pack.go) (`HexPackMagic`),
   [`shred.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/shred.go) (`ShredMagic`),
-  [`formula_synth.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/formula_synth.go) (`FormulaMagic`),
   [`cond_mdl.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond_mdl.go) (`OpenCondModel`),
   [`cond.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond.go) (`OpenCondColumn`).
 - **Sidecars, correlation, bitmaps, skip indexes:**
@@ -802,5 +817,4 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`codec.go`](https://github.com/thesyncim/vibekit/blob/main/bitmap/codec.go).
 - **In-memory engines:**
   [`store.go`](../../store/store.go),
-  [`seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go) (`Block.Seal`, `SealStats`),
   [`block.go`](../../internal/storemem/block.go) (`Block`, `MappedBytes`).

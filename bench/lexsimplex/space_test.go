@@ -82,7 +82,7 @@ func TestMain(m *testing.M) {
 
 // TestLexSimplexSpaceEfficiency measures exact on-disk bytes (.vjc, .rjournal,
 // .tin, catalog/txn.vtm) and live Go heap across VibeDB Row (VCS1), Row+Indexes+TIN,
-// Columnar (VCSB), and 1024-dim vector encoding options, comparing directly against
+// Columnar (VCLF), and 1024-dim vector encoding options, comparing directly against
 // LexSimplex's real PostgreSQL 16 (27.44 GiB, 687.8 MiB RAM) baseline.
 func TestLexSimplexSpaceEfficiency(t *testing.T) {
 	cfg := lexsimplex.SpaceScaleConfig()
@@ -186,7 +186,7 @@ func TestLexSimplexSpaceEfficiency(t *testing.T) {
 	reopenTinAlloc, reopenTinInuse, _ := heapSnapshotBytes()
 	_ = tinDB2.Close()
 
-	// === Profile C: VibeDB Columnar (USING columnar / VCSB) ===
+	// === Profile C: VibeDB Columnar (USING columnar / VCLF) ===
 	dirCol := filepath.Join(t.TempDir(), "columnar")
 	if err := os.MkdirAll(dirCol, 0o755); err != nil {
 		t.Fatal(err)
@@ -351,7 +351,7 @@ func TestLexSimplexSpaceEfficiency(t *testing.T) {
 	}
 	printRow("Row (VCS1) + Exact Indexes", rowStats.TotalLogicalBytes, diskRowExact)
 	printRow("Row (VCS1) + Exact + TIN FTS", rowStats.TotalLogicalBytes, diskRowTin)
-	printRow("Columnar (VCSB) Analytics (3 tbls)", colLogicalTotal, diskCol)
+	printRow("Columnar (VCLF) Analytics (3 tbls)", colLogicalTotal, diskCol)
 	printRow("1024-dim Vectors (1k JSON array)", int64(vecN*4096), diskVecJSON)
 	printRow("1024-dim Vectors (1k Base64 f32)", int64(vecN*4096), diskVecB64)
 

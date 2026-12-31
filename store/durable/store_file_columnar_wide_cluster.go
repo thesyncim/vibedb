@@ -3,12 +3,10 @@ package durable
 import (
 	"bytes"
 	"cmp"
-	"encoding/binary"
-	"fmt"
-	"math"
 	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibemem/memlife"
 )
@@ -46,129 +44,141 @@ func compareWideColRows(col *columnbatch.Column, a, b int) int {
 	}
 }
 
+// wideClusterScratch owns its permutation, integer ranks and reordering
+// buffers. Sorted column names and byte arenas borrow from the input until detach.
+type wideClusterScratch struct {
+	sorted               columnbatch.WideBatch
+	ranker               bytesRankScratch
+	ranks                [][]uint32
+	cards, order, counts []int
+	bucketIDs            []uint32
+}
+
+func (s *wideClusterScratch) detach() {
+	for i := range s.sorted.Cols {
+		s.sorted.Cols[i].Name = ""
+		s.sorted.Cols[i].Arena = nil
+	}
+	s.sorted.Cols = s.sorted.Cols[:0]
+	s.sorted.Rows = 0
+}
+
+// Limit retained column capacity across all current and previous schemas.
+func trimWideBatch(batch *columnbatch.WideBatch) {
+	budget := int64(2 * storeio.ColumnarWideMaxStripeBytes)
+	all := batch.Cols[:cap(batch.Cols)]
+	for i := range all {
+		col := &all[i]
+		n := estimateColumnBytes(col)
+		if n > budget {
+			*col = columnbatch.Column{}
+			continue
+		}
+		budget -= n
+		col.Reset()
+		col.Name = ""
+	}
+	batch.Cols = all[:0]
+	batch.Rows = 0
+}
+
+func (s *wideClusterScratch) resetBounded() {
+	trimWideBatch(&s.sorted)
+	budget := storeio.ColumnarWideMaxStripeBytes / 4
+	ranks := s.ranks[:cap(s.ranks)]
+	for i := range ranks {
+		ranks[i] = memlife.ReuseCap(ranks[i], budget)
+		budget -= cap(ranks[i])
+	}
+	s.ranks = memlife.ReuseCap(ranks, 2*columnbatch.MaxBatchCols)
+	s.cards = memlife.ReuseCap(s.cards, 2*columnbatch.MaxBatchCols)
+	s.order = memlife.ReuseCap(s.order, 2*storeio.ColumnarWideLeafMaxRows)
+	s.counts = memlife.ReuseCap(s.counts, 2*maxBucketProduct)
+	s.bucketIDs = memlife.ReuseCap(s.bucketIDs, 2*storeio.ColumnarWideLeafMaxRows)
+}
+
+const (
+	maxRankCard      = 4096
+	maxBucketProduct = 16384
+	maxRankArena     = 1 << 20
+)
+
 type bytesRankScratch struct {
-	dict          *bytemap.Table[uint32]
-	distinctArena []byte
-	distinctOff   []uint32
-	perm          []uint32
-	remap         []uint32
+	dict                 bytemap.Table[uint32]
+	samples, perm, remap []uint32
 }
 
-var bytesRankScratchPool = memlife.NewPool[bytesRankScratch](func() *bytesRankScratch {
-	return &bytesRankScratch{
-		dict:        bytemap.NewTable[uint32](64),
-		distinctOff: make([]uint32, 0, 65),
-	}
-}, (*bytesRankScratch).reset)
-
-func acquireBytesRankScratch() *bytesRankScratch {
-	s := bytesRankScratchPool.Get()
-	s.distinctOff = append(s.distinctOff, 0)
-	return s
-}
-
-func (s *bytesRankScratch) reset() bool {
-	const maxRanks = 16384
-	if s.dict.Len() > maxRanks || s.dict.SlotCount() > 4*maxRanks || s.dict.ArenaBytes() > 1<<20 {
-		return false
-	}
-	s.dict.Reset()
-	s.distinctArena = memlife.ReuseBytes(s.distinctArena, 1<<20)
-	s.distinctOff = memlife.ReuseCap(s.distinctOff, 2*maxRanks)
-	s.perm = memlife.ReuseCap(s.perm, 2*maxRanks)
-	s.remap = memlife.ReuseCap(s.remap, 2*maxRanks)
-	return true
-}
-
-// encodeBytesColRanks assigns dense lexicographic integer ranks (0 = NULL,
-// 1..K = sorted distinct values) to a low-cardinality TypeBytes column so
-// clustering sort compares uint32 integers instead of calling bytes.Compare
-// O(N log N) times. Returns (nil, 0, false) if distinct count exceeds maxCard.
-func encodeBytesColRanks(col *columnbatch.Column, rows, maxCard int) ([]uint32, int, bool) {
-	if col.Type != columnbatch.TypeBytes || rows == 0 {
-		return nil, 0, false
-	}
-	s := acquireBytesRankScratch()
-	defer bytesRankScratchPool.Put(s)
-	rawIDs := make([]uint32, rows)
-	for r := 0; r < rows; r++ {
-		if col.IsNull(r) {
-			rawIDs[r] = 0
+// encode assigns dense lexicographic ranks. Each distinct value is copied
+// only into the dictionary. Sorting compares source rows via their indices.
+// Excessive cardinality or bytes fall back to direct comparisons.
+func (s *bytesRankScratch) encode(dst []uint32, col *columnbatch.Column, rows int) ([]uint32, int) {
+	defer s.dict.Reset()
+	s.samples = s.samples[:0]
+	ids := slices.Grow(dst[:0], rows)[:rows]
+	for i := range ids {
+		if col.IsNull(i) {
+			ids[i] = 0
 			continue
 		}
-		b := col.Bytes(r)
-		if id, ok := s.dict.Get(b); ok {
-			rawIDs[r] = id
-			continue
+		b := col.Bytes(i)
+		if len(b) > maxRankArena-s.dict.ArenaBytes() {
+			return ids[:0], 0
 		}
-		nDistinct := len(s.distinctOff) - 1
-		if nDistinct >= maxCard || uint64(len(s.distinctArena))+uint64(len(b)) > math.MaxUint32 {
-			return nil, 0, false
+		id, inserted := s.dict.GetOrPut(b, uint32(len(s.samples)+1))
+		if inserted {
+			if len(s.samples) == maxRankCard {
+				return ids[:0], 0
+			}
+			s.samples = append(s.samples, uint32(i))
 		}
-		id := uint32(nDistinct + 1)
-		s.dict.Put(b, id)
-		s.distinctArena = append(s.distinctArena, b...)
-		s.distinctOff = append(s.distinctOff, uint32(len(s.distinctArena)))
-		rawIDs[r] = id
+		ids[i] = id
 	}
-	nDistinct := len(s.distinctOff) - 1
-	if nDistinct == 0 {
-		return rawIDs, 1, true
+
+	n := len(s.samples)
+	s.perm = slices.Grow(s.perm[:0], n)[:n]
+	for i := range s.perm {
+		s.perm[i] = uint32(i)
 	}
-	// Map original insertion IDs (1..K) to lexicographically sorted ranks (1..K).
-	perm := slices.Grow(s.perm[:0], nDistinct)[:nDistinct]
-	for i := range perm {
-		perm[i] = uint32(i)
-	}
-	arena := s.distinctArena
-	offs := s.distinctOff
-	slices.SortFunc(perm, func(a, b uint32) int {
-		return bytes.Compare(arena[offs[a]:offs[a+1]], arena[offs[b]:offs[b+1]])
+	slices.SortFunc(s.perm, func(a, b uint32) int {
+		return bytes.Compare(col.Bytes(int(s.samples[a])), col.Bytes(int(s.samples[b])))
 	})
-	remap := slices.Grow(s.remap[:0], nDistinct+1)[:nDistinct+1]
-	remap[0] = 0
-	for rankIdx, origIdx := range perm {
-		remap[origIdx+1] = uint32(rankIdx + 1)
+	s.remap = slices.Grow(s.remap[:0], n+1)[:n+1]
+	s.remap[0] = 0
+	for rank, id := range s.perm {
+		s.remap[id+1] = uint32(rank + 1)
 	}
-	for r, id := range rawIDs {
-		rawIDs[r] = remap[id]
+	for i, id := range ids {
+		ids[i] = s.remap[id]
 	}
-	s.perm = perm
-	s.remap = remap
-	return rawIDs, nDistinct + 1, true
+	return ids, n + 1
 }
 
-func reorderFixedSlice[T any](src []T, order []int, nulls []uint64, allNonNull bool) []T {
-	out := make([]T, len(order))
+func reorderFixedSlice[T any](dst, src []T, order []int, nulls []uint64, allNonNull bool) []T {
+	out := slices.Grow(dst[:0], len(order))[:len(order)]
 	if allNonNull {
 		for i, srcRow := range order {
 			out[i] = src[srcRow]
 		}
 		return out
 	}
+	var zero T
 	for i, srcRow := range order {
 		if (nulls[i>>6] & (uint64(1) << (uint(i) & 63))) == 0 {
 			out[i] = src[srcRow]
+		} else {
+			out[i] = zero
 		}
 	}
 	return out
-}
-
-func columnAllNonNull(col *columnbatch.Column) bool {
-	for _, w := range col.Nulls {
-		if w != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
 	rows := len(order)
 	nWords := columnbatch.NullWords(rows)
 	dst.Rows = rows
-	dst.Nulls = make([]uint64, nWords)
-	allNonNull := columnAllNonNull(src)
+	dst.Nulls = slices.Grow(dst.Nulls[:0], nWords)[:nWords]
+	clear(dst.Nulls)
+	allNonNull := !src.HasNulls()
 	if !allNonNull {
 		for i, srcRow := range order {
 			if src.IsNull(srcRow) {
@@ -180,11 +190,12 @@ func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
 
 	switch src.Type {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		dst.I64 = reorderFixedSlice(src.I64, order, dst.Nulls, allNonNull)
+		dst.I64 = reorderFixedSlice(dst.I64, src.I64, order, dst.Nulls, allNonNull)
 	case columnbatch.TypeFloat64:
-		dst.F64 = reorderFixedSlice(src.F64, order, dst.Nulls, allNonNull)
+		dst.F64 = reorderFixedSlice(dst.F64, src.F64, order, dst.Nulls, allNonNull)
 	case columnbatch.TypeBool:
-		out := make([]uint64, nWords)
+		out := slices.Grow(dst.Bools[:0], nWords)[:nWords]
+		clear(out)
 		for i, srcRow := range order {
 			if (allNonNull || (dst.Nulls[i>>6]&(uint64(1)<<(uint(i)&63))) == 0) && src.Bool(srcRow) {
 				out[i>>6] |= uint64(1) << (uint(i) & 63)
@@ -192,76 +203,80 @@ func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
 		}
 		dst.Bools = out
 	case columnbatch.TypeBytes:
-		refs := make([]uint64, rows)
-		arena := make([]byte, 0, len(src.Arena))
-		srcArena := src.Arena
-		srcRefs := src.Refs
-		if allNonNull {
-			for i, srcRow := range order {
-				off, length := columnbatch.UnpackRef(srcRefs[srcRow])
-				dstOff := len(arena)
-				arena = append(arena, srcArena[off:off+length]...)
-				refs[i] = columnbatch.PackRef(dstOff, length)
-			}
-		} else {
-			for i, srcRow := range order {
-				if (dst.Nulls[i>>6] & (uint64(1) << (uint(i) & 63))) != 0 {
-					continue
-				}
-				off, length := columnbatch.UnpackRef(srcRefs[srcRow])
-				dstOff := len(arena)
-				arena = append(arena, srcArena[off:off+length]...)
-				refs[i] = columnbatch.PackRef(dstOff, length)
-			}
-		}
-		dst.Refs = refs
-		dst.Arena = arena
+		// The stripe encoder gathers live values. Reorder only references
+		// here, including when many rows share one large input cell.
+		dst.Refs = reorderFixedSlice(dst.Refs, src.Refs, order, dst.Nulls, allNonNull)
+		dst.Arena = src.Arena[:len(src.Arena):len(src.Arena)]
+	case columnbatch.TypeDynamic:
+		dst.Kinds = reorderFixedSlice(dst.Kinds, src.Kinds, order, dst.Nulls, allNonNull)
+		dst.Words = reorderFixedSlice(dst.Words, src.Words, order, dst.Nulls, allNonNull)
+		dst.Arena = src.Arena[:len(src.Arena):len(src.Arena)]
 	default:
-		// Fallback for dynamic or future column types.
-		dst.Rows = 0
-		dst.Nulls = dst.Nulls[:0]
-		for _, srcRow := range order {
-			if err := appendWideColValueFrom(dst, src, srcRow); err != nil {
-				return err
-			}
-		}
+		return columnbatch.ErrInvalidColumn
 	}
 	return nil
 }
 
-func clusterSortWideBlock(
-	wb *columnbatch.WideBatch,
-	keys [][]byte,
-	clusterByCols []int,
-	blockBaseRow uint64,
-) (*columnbatch.WideBatch, [][]byte, error) {
-	if len(clusterByCols) == 0 {
-		return wb, keys, nil
-	}
+func (s *wideClusterScratch) cluster(wb *columnbatch.WideBatch, clusterByCols []int) (*columnbatch.WideBatch, error) {
 	for _, ci := range clusterByCols {
 		if ci < 0 || ci >= len(wb.Cols) {
-			return nil, nil, fmt.Errorf("%w: clusterBy col %d out of range [0,%d)", columnbatch.ErrInvalidColumn, ci, len(wb.Cols))
+			return nil, columnbatch.ErrInvalidColumn
 		}
 	}
+	// Sorted ingest and resealing need neither a permutation nor a copy of
+	// every column. Stop at the first inversion on unsorted input.
+	if wideClusterOrdered(wb, clusterByCols) {
+		return wb, nil
+	}
+	prefix, count := s.rankBytes(wb, clusterByCols)
 	rows := wb.Rows
-	const maxRankCard = 4096
-	const maxBucketProduct = 16384
+	s.order = slices.Grow(s.order[:0], rows)[:rows]
+	order := s.order
+	if count > 1 {
+		s.groupPrefix(prefix, count)
+	} else {
+		for i := range order {
+			order[i] = i
+		}
+	}
+	if prefix < len(clusterByCols) {
+		s.sortTail(wb, clusterByCols, prefix, count)
+	}
 
-	// Pre-rank low-cardinality TypeBytes cluster_by columns so comparisons are
-	// integer compares instead of O(N log N) bytes.Compare calls.
-	ranks := make([][]uint32, len(clusterByCols))
-	cards := make([]int, len(clusterByCols))
-	prefixRanked := 0
-	bucketCount := 1
+	sorted := &s.sorted
+	sorted.Cols = slices.Grow(sorted.Cols[:0], len(wb.Cols))[:len(wb.Cols)]
+	sorted.Rows = rows
+	for ci := range wb.Cols {
+		col := &wb.Cols[ci]
+		sorted.Cols[ci].Init(columnbatch.ColSpec{Name: col.Name, Type: col.Type, Scale: col.Scale})
+		if err := reorderWideColumn(&sorted.Cols[ci], &wb.Cols[ci], order); err != nil {
+			return nil, err
+		}
+	}
+	return sorted, nil
+}
+
+// rankBytes replaces repeated byte comparisons with integer comparisons.
+// Its return values describe the leading columns suitable for counting sort.
+func (s *wideClusterScratch) rankBytes(wb *columnbatch.WideBatch, clusterByCols []int) (prefixRanked, bucketCount int) {
+	rows := wb.Rows
+	width := len(clusterByCols)
+	s.ranks = slices.Grow(s.ranks[:0], width)[:width]
+	s.cards = slices.Grow(s.cards[:0], width)[:width]
+	ranks, cards := s.ranks, s.cards
+	remaining := storeio.ColumnarWideMaxStripeBytes / 4
+	bucketCount = 1
 	for k, ci := range clusterByCols {
-		if wb.Cols[ci].Type != columnbatch.TypeBytes {
+		ranks[k] = ranks[k][:0]
+		if wb.Cols[ci].Type != columnbatch.TypeBytes || remaining < rows {
 			continue
 		}
-		r, card, ok := encodeBytesColRanks(&wb.Cols[ci], rows, maxRankCard)
-		if !ok {
+		remaining -= rows
+		var card int
+		ranks[k], card = s.ranker.encode(ranks[k], &wb.Cols[ci], rows)
+		if card == 0 {
 			continue
 		}
-		ranks[k] = r
 		// Only a contiguous prefix can use counting sort. Later ranked
 		// columns still accelerate comparisons inside each bucket.
 		if k == prefixRanked && bucketCount <= maxBucketProduct/card {
@@ -271,139 +286,99 @@ func clusterSortWideBlock(
 		}
 	}
 
-	var order []int
-	compareTail := func(a, b, startK int) int {
-		for k := startK; k < len(clusterByCols); k++ {
-			if rk := ranks[k]; rk != nil {
-				if c := cmp.Compare(rk[a], rk[b]); c != 0 {
+	return prefixRanked, bucketCount
+}
+
+// groupPrefix stably partitions the permutation by its ranked prefix.
+func (s *wideClusterScratch) groupPrefix(prefixRanked, bucketCount int) {
+	order := s.order
+	rows := len(order)
+	s.counts = slices.Grow(s.counts[:0], bucketCount+1)[:bucketCount+1]
+	clear(s.counts)
+	counts := s.counts[1:]
+	s.bucketIDs = slices.Grow(s.bucketIDs[:0], rows)[:rows]
+	bucketIDs := s.bucketIDs
+	for i := 0; i < rows; i++ {
+		b := 0
+		for k := 0; k < prefixRanked; k++ {
+			b = b*s.cards[k] + int(s.ranks[k][i])
+		}
+		bucketIDs[i] = uint32(b)
+		counts[b]++
+	}
+	// Turn counts into start cursors, then advance them in stable
+	// row order. The final cursors are bucket ends with a leading 0.
+	sum := 0
+	for b, n := range counts {
+		counts[b] = sum
+		sum += n
+	}
+	for i, b := range bucketIDs {
+		order[counts[b]] = i
+		counts[b]++
+	}
+}
+
+func (s *wideClusterScratch) sortTail(wb *columnbatch.WideBatch, columns []int, prefix, buckets int) {
+	var chronological []int64
+	if prefix+1 == len(columns) {
+		c := &wb.Cols[columns[prefix]]
+		if (c.Type == columnbatch.TypeInt64 || c.Type == columnbatch.TypeDecimal) && !c.HasNulls() {
+			chronological = c.I64
+		}
+	}
+	compare := func(a, b int) int {
+		if chronological != nil {
+			if c := cmp.Compare(chronological[a], chronological[b]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		}
+		for k := prefix; k < len(columns); k++ {
+			if ranks := s.ranks[k]; len(ranks) != 0 {
+				if c := cmp.Compare(ranks[a], ranks[b]); c != 0 {
 					return c
 				}
-				continue
-			}
-			if c := compareWideColRows(&wb.Cols[clusterByCols[k]], a, b); c != 0 {
+			} else if c := compareWideColRows(&wb.Cols[columns[k]], a, b); c != 0 {
 				return c
 			}
 		}
+		// Break ties by source row to preserve input order.
 		return cmp.Compare(a, b)
 	}
+	for i := range buckets {
+		rows := s.order
+		if buckets > 1 {
+			rows = rows[s.counts[i]:s.counts[i+1]]
+		}
+		if len(rows) < 2 {
+			continue
+		}
+		// Stable partitioning often leaves a timestamp suffix already sorted.
+		if chronological != nil {
+			j := 1
+			for j < len(rows) && chronological[rows[j-1]] <= chronological[rows[j]] {
+				j++
+			}
+			if j == len(rows) {
+				continue
+			}
+		}
+		slices.SortFunc(rows, compare)
+	}
+}
 
-	if prefixRanked > 0 && bucketCount > 1 && bucketCount <= maxBucketProduct {
-		// Stable counting sort on composite low-cardinality prefix key, then sort
-		// only within each small bucket (fast insertion sort for mostly-sorted ts!).
-		counts := make([]int, bucketCount)
-		bucketIDs := make([]uint32, rows)
-		for i := 0; i < rows; i++ {
-			b := 0
-			for k := 0; k < prefixRanked; k++ {
-				b = b*cards[k] + int(ranks[k][i])
+func wideClusterOrdered(wb *columnbatch.WideBatch, cols []int) bool {
+	for i := 1; i < wb.Rows; i++ {
+		for _, idx := range cols {
+			cmp := compareWideColRows(&wb.Cols[idx], i-1, i)
+			if cmp > 0 {
+				return false
 			}
-			bucketIDs[i] = uint32(b)
-			counts[b]++
-		}
-		offsets := make([]int, bucketCount+1)
-		for b := 0; b < bucketCount; b++ {
-			offsets[b+1] = offsets[b] + counts[b]
-		}
-		cursor := counts
-		copy(cursor, offsets[:bucketCount])
-		order = make([]int, rows)
-		for i := 0; i < rows; i++ {
-			b := bucketIDs[i]
-			pos := cursor[b]
-			order[pos] = i
-			cursor[b] = pos + 1
-		}
-		// Sort each bucket on remaining clusterByCols (often a single int64 ts).
-		if prefixRanked < len(clusterByCols) {
-			// Fast specialized path for single trailing non-null int64/decimal column.
-			remColIdx := clusterByCols[prefixRanked]
-			singleInt64 := prefixRanked+1 == len(clusterByCols) &&
-				(wb.Cols[remColIdx].Type == columnbatch.TypeInt64 || wb.Cols[remColIdx].Type == columnbatch.TypeDecimal)
-			var i64Vals []int64
-			if singleInt64 {
-				col := &wb.Cols[remColIdx]
-				if columnAllNonNull(col) {
-					i64Vals = col.I64
-				} else {
-					singleInt64 = false
-				}
-			}
-			for b := 0; b < bucketCount; b++ {
-				lo, hi := offsets[b], offsets[b+1]
-				if hi-lo <= 1 {
-					continue
-				}
-				slice := order[lo:hi]
-				if singleInt64 {
-					// Quick ascending check: chronological inputs hit O(bucket) directly!
-					sorted := true
-					prev := i64Vals[slice[0]]
-					for j := 1; j < len(slice); j++ {
-						cur := i64Vals[slice[j]]
-						if cur < prev {
-							sorted = false
-							break
-						}
-						prev = cur
-					}
-					if sorted {
-						continue
-					}
-					if len(slice) <= 64 {
-						for j := 1; j < len(slice); j++ {
-							keyRow := slice[j]
-							keyVal := i64Vals[keyRow]
-							p := j - 1
-							for p >= 0 && (i64Vals[slice[p]] > keyVal || (i64Vals[slice[p]] == keyVal && slice[p] > keyRow)) {
-								slice[p+1] = slice[p]
-								p--
-							}
-							slice[p+1] = keyRow
-						}
-						continue
-					}
-					slices.SortFunc(slice, func(a, b int) int {
-						if c := cmp.Compare(i64Vals[a], i64Vals[b]); c != 0 {
-							return c
-						}
-						return cmp.Compare(a, b)
-					})
-					continue
-				}
-				slices.SortFunc(slice, func(a, b int) int {
-					return compareTail(a, b, prefixRanked)
-				})
+			if cmp < 0 {
+				break
 			}
 		}
-	} else {
-		order = make([]int, rows)
-		for i := range order {
-			order[i] = i
-		}
-		slices.SortFunc(order, func(a, b int) int {
-			return compareTail(a, b, 0)
-		})
 	}
-
-	specs := make([]columnbatch.ColSpec, len(wb.Cols))
-	for i := range wb.Cols {
-		specs[i] = columnbatch.ColSpec{Name: wb.Cols[i].Name, Type: wb.Cols[i].Type, Scale: wb.Cols[i].Scale}
-	}
-	var sorted columnbatch.WideBatch
-	sorted.ResetSchema(specs...)
-	sorted.Rows = rows
-	for ci := range wb.Cols {
-		if err := reorderWideColumn(&sorted.Cols[ci], &wb.Cols[ci], order); err != nil {
-			return nil, nil, err
-		}
-	}
-	// Assign strictly ascending 8-byte BE physical keys for the clustered block.
-	newKeys := make([][]byte, rows)
-	keyArena := make([]byte, rows*8)
-	for i := 0; i < rows; i++ {
-		off := i * 8
-		binary.BigEndian.PutUint64(keyArena[off:off+8], blockBaseRow+uint64(i))
-		newKeys[i] = keyArena[off : off+8 : off+8]
-	}
-	return &sorted, newKeys, nil
+	return true
 }

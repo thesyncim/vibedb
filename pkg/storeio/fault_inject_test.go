@@ -165,7 +165,7 @@ func TestTornWriteCompactPrimaryStripe(t *testing.T) {
 }
 
 // TestTornWriteColumnarPrimaryLeaf injects truncation, 512B zeroed sector tears,
-// bit-flips, and trailing garbage against VCSB columnar primary leaves.
+// bit-flips, and trailing garbage against VCLF columnar primary leaves.
 func TestTornWriteColumnarPrimaryLeaf(t *testing.T) {
 	t.Logf("TestTornWriteColumnarPrimaryLeaf seed=0x%x", tornWriteFaultSeed)
 	rng := rand.New(rand.NewSource(tornWriteFaultSeed + 2))
@@ -216,7 +216,7 @@ func TestTornWriteColumnarPrimaryLeaf(t *testing.T) {
 			t.Fatalf("%s: PANIC: %v", label, panicked)
 		}
 		if openErr == nil {
-			t.Fatalf("%s: expected explicit error on mutated VCSB leaf, got nil", label)
+			t.Fatalf("%s: expected explicit error on mutated VCLF leaf, got nil", label)
 		}
 	}
 

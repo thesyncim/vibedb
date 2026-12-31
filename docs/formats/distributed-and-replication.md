@@ -26,7 +26,7 @@ without transcoding through JSON or row-oriented cells? VibeDB layers
 specialized framing codecs over validated storage streams:
 
 ```text
-Storage Leaf (VCS1 / VCSB)
+Storage leaf (VCS1 or VCLF containing VCSD)
    |
    +--> CWPT (passthrough raw streams) -------+--> shardservice ResponseRows
    |       \                                  |

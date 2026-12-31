@@ -40,7 +40,7 @@ func TestColumnarCompactOnline(t *testing.T) {
 
 	report, err := col.CompactOnline()
 	if err != nil {
-		t.Fatalf("CompactOnline on VCSB table failed: %v", err)
+		t.Fatalf("CompactOnline on VCLF table failed: %v", err)
 	}
 	if report.Documents != 10000 {
 		t.Fatalf("CompactOnline Documents=%d want 10000", report.Documents)

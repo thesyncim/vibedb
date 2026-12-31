@@ -114,6 +114,9 @@ type prepared struct {
 	directWriter   BackendDirectPGv3Int64Writer
 	sharedPoint    *sqldriver.SharedPointPlan
 	sharedMeta     *sharedWireMeta
+	// Direct interfaces borrow runtime until release, like directWriter.
+	insertBatch BackendDirectPGv3InsertBatch
+	execBatch   BackendDirectPGv3ExecInt64Batch
 
 	// Per-prepared pg_stat_statements direct entry cache; invalidated
 	// whenever stmtStatsRegistry publishes a new table pointer (reset,
@@ -167,6 +170,7 @@ func (p *prepared) release() {
 	p.directWriter = nil
 	p.sharedPoint = nil
 	p.sharedMeta = nil
+	p.insertBatch, p.execBatch = nil, nil
 	p.directSeqParamCount = 0
 	p.statTable = nil
 	p.statEntry = nil
@@ -550,6 +554,7 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 			}
 			if err == nil {
 				p.runtime = runtime
+				p.configureDirectWrites()
 				meta.applyTo(p)
 				if meta.sharedPoint == nil {
 					if prov, ok := runtime.(BackendSharedPointProvider); ok {
@@ -648,6 +653,7 @@ func (s *session) prepareRuntimeStmt(p *prepared, text string, declaredOIDs []in
 		}
 	}
 	p.runtime = runtime
+	p.configureDirectWrites()
 	p.paramOrder = order
 	p.wireParams = runtime.NumParams()
 	if order != nil {

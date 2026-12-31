@@ -39,6 +39,8 @@ jobs:
           fi
       - name: Validate test shard selection
         run: python3 -m unittest discover -s scripts/ci -p '*_test.py'
+      - name: Check allocation contracts in VibeDB and its pinned dependencies
+        run: make allocation-contracts
       - name: Reject stale generated contracts
         shell: bash
         run: |
@@ -48,9 +50,9 @@ jobs:
       - name: Require complete competitive evidence matrix
         working-directory: bench/competitive
         run: go test -count=1 ./internal/coverage ./cmd/publishcheck
-      - name: Focused LATERAL race tests
+      - name: Focused LATERAL and lifetime race tests
         if: ${{ !cancelled() && steps.go.outcome == 'success' }}
-        run: go test -race -p=3 -count=1 -timeout=10m -run 'Lateral' ./query ./sql/driver ./pgwire
+        run: go test -race -p=3 -count=1 -timeout=10m -run 'Lateral|ColumnarScanScratchLifetime|ColumnarResizedWorkerLifetime|WideCopyPrepareOrderAndReuse|WideCopyPrepareAbort|RuntimeTimestampBindLifetime|BinaryInsertReleases|BinaryReplyReuse|RemoteBindReleasesBorrowedFrame' ./query ./sql/driver ./pgwire .
       - name: Save Go build cache
         if: ${{ always() && steps.go.outputs.cache-key != '' && steps.go.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4

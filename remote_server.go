@@ -28,12 +28,15 @@ type descriptor struct {
 	Names     []string
 	Schema    []query.OutputColumn
 }
+
 type remoteServer struct {
 	db        DB
 	plans     map[uint32]*Prepared
 	next      uint32
 	args      []any
 	slots     []bindSlot
+	argBuf    [4]any
+	slotBuf   [4]bindSlot
 	rows      Cursor
 	schema    []query.OutputColumn
 	lastSQL   string
@@ -49,6 +52,8 @@ type remoteServer struct {
 // The protocol supplies no authentication, encryption or identity override.
 // Cancel ctx to terminate this session. A disconnect closes the DB, including
 // any outstanding transaction. Never share db between connections.
+// A DB implementation borrows parameter pointers and their data only during
+// execution and row consumption. Retained portal data must be independent.
 func ServeRemote(ctx context.Context, conn net.Conn, db DB) (err error) {
 	if conn == nil || db == nil || ctx == nil {
 		return ErrRemoteProtocol
@@ -258,12 +263,19 @@ func (s *remoteServer) execute(ctx context.Context, op byte, in, out packet) (pa
 		return out, driver.ErrPreparedClosed
 	}
 	n := int(in.u32())
-	if n < 0 || n > 65535 || n > len(in) {
+	if n < 0 || n > maxRemoteParams || n > len(in) {
 		return out, ErrRemoteProtocol
 	}
+	// Storage belongs to this connection through its last request. Bound
+	// growth by the protocol limit and release every frame view at return,
+	// including on a partial bind. Common arities need no separate storage.
 	if cap(s.slots) < n {
-		s.slots = make([]bindSlot, n)
-		s.args = make([]any, n)
+		if n <= len(s.slotBuf) {
+			s.slots, s.args = s.slotBuf[:], s.argBuf[:]
+		} else {
+			s.slots = make([]bindSlot, n)
+			s.args = make([]any, n)
+		}
 	}
 	s.slots, s.args = s.slots[:n], s.args[:n]
 	defer clear(s.args)

@@ -325,7 +325,7 @@ type fileWorkspace struct {
 	// fastFilter holds reusable sink state for single-column fast COUNT/MIN/MAX.
 	fastFilter fastColumnFilterState
 
-	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
+	// columnar holds reusable scratch buffers for direct "VCSD" columnar scans.
 	columnar *fileColumnarScratch
 
 	// Reusable SOTA vectorized execution state (VecVM, AdaptiveInt64GroupBy, VecTopK).
@@ -553,7 +553,7 @@ type ExecStats struct {
 
 	PrimaryRangeBounded bool
 	IndexBounded        bool
-	// ColumnarScan is true when execution streamed directly from "VCSB"
+	// ColumnarScan is true when execution streamed directly from "VCLF"
 	// on-disk columnar leaves without JSON materialization.
 	ColumnarScan bool
 	Workers      int

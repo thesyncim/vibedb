@@ -504,7 +504,7 @@ func TestStatementScalarTwoPlusFloat64Columnar(t *testing.T) {
 	}{
 		{1, 10, 5, 16.5, 4.5},
 		{2, 20, 1, 1234.56789, 7.25},
-		{3, 30, 2, -0.0, 99.125},
+		{3, 30, 2, math.Copysign(0, -1), 99.125},
 	}
 	keys := make([][]byte, len(rows))
 	for i, rw := range rows {
@@ -588,7 +588,7 @@ func BenchmarkFileColumnarStrView16ComposableJIT(b *testing.B) {
 		ex.Result.beginResultBudget(-1, -1)
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
-		// Warm VCSB cache and JIT code cache.
+		// Warm VCSD cache and JIT code cache.
 		if handled, err := p.runFileColumnarFast(ex, snap, schema.Columns, sc, ExecStats{}); !handled || err != nil {
 			b.Fatalf("warmup: handled=%v err=%v", handled, err)
 		}
@@ -722,9 +722,7 @@ func BenchmarkFileColumnarTopNJIT(b *testing.B) {
 		ex.Workspace.aggregateBudget.begin(defaultAggregateBytes)
 		sc := ex.file.ensureColumnar()
 		projCols := p.buildColumnarProjection(schema.Columns, sc)
-		var orderSlotsBuf [16]int
-		var projSlotsBuf [32]int
-		orderSlots, projSlots := p.fillTopNSlots(sc, orderSlotsBuf[:], projSlotsBuf[:])
+		orderSlots, projSlots := p.fillTopNSlots(sc)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {

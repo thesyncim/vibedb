@@ -124,7 +124,7 @@ func formatTestResult(r *query.Result) string {
 	return out
 }
 
-func TestVCSBFilterAggJITAndDenseGroupParity(t *testing.T) {
+func TestVCSDFilterAggJITAndDenseGroupParity(t *testing.T) {
 	_, colSnap, docSnap, schema := buildColAndDocOrders(t, 2048, func(id int64) (int64, bool, int64, bool) {
 		return id % 5, false, id * 10, false
 	})
@@ -175,7 +175,7 @@ func TestVCSBFilterAggJITAndDenseGroupParity(t *testing.T) {
 	}
 }
 
-func TestVCSBFilterAggJITNullsAndOverflowAndInvalidation(t *testing.T) {
+func TestVCSDFilterAggJITNullsAndOverflowAndInvalidation(t *testing.T) {
 	t.Run("NullFilterAndNullValue", func(t *testing.T) {
 		_, colSnap, docSnap, schema := buildColAndDocOrders(t, 512, func(id int64) (int64, bool, int64, bool) {
 			return id % 4, id%7 == 0, id * 5, id%11 == 0
@@ -319,7 +319,7 @@ func TestVCSBFilterAggJITNullsAndOverflowAndInvalidation(t *testing.T) {
 	})
 
 	t.Run("WarmZeroAllocsAndConcurrent", func(t *testing.T) {
-		snap, schema := setupVCSBOrders20k(t, false)
+		snap, schema := setupVCSDOrders20k(t, false)
 		src := query.FromFileColumnar(snap, schema)
 		stmtAgg, err := query.PrepareStatement(`SELECT SUM(amount), COUNT(*) FROM orders WHERE status = 1`)
 		if err != nil {
@@ -720,7 +720,7 @@ func TestFileColumnarStrViewIsNullIsNotNullAnd3VL(t *testing.T) {
 	}
 }
 
-func TestVCSBStrViewLikeILikeLargeInAnd3VLParity(t *testing.T) {
+func TestVCSDStrViewLikeILikeLargeInAnd3VLParity(t *testing.T) {
 	dir := t.TempDir()
 	colFile, err := os.OpenFile(filepath.Join(dir, "w13_col.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -974,8 +974,8 @@ func TestVCSBStrViewLikeILikeLargeInAnd3VLParity(t *testing.T) {
 	}
 }
 
-func TestVCSBWave14MultiKeyNullableTopNParity(t *testing.T) {
-	colSrc, docSrc, cleanup := buildVCSBWave14TopNFixture(t, 2048)
+func TestVCSDWave14MultiKeyNullableTopNParity(t *testing.T) {
+	colSrc, docSrc, cleanup := buildVCSDWave14TopNFixture(t, 2048)
 	defer cleanup()
 
 	queries := []string{
@@ -1045,7 +1045,7 @@ func TestVCSBWave14MultiKeyNullableTopNParity(t *testing.T) {
 	}
 }
 
-func buildVCSBWave14TopNFixture(tb testing.TB, rows int) (colSrc, docSrc query.Source, cleanup func()) {
+func buildVCSDWave14TopNFixture(tb testing.TB, rows int) (colSrc, docSrc query.Source, cleanup func()) {
 	tb.Helper()
 	dir := tb.TempDir()
 	colFile, err := os.OpenFile(filepath.Join(dir, "w14_col.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -1197,8 +1197,8 @@ func buildVCSBWave14TopNFixture(tb testing.TB, rows int) (colSrc, docSrc query.S
 	}
 }
 
-func BenchmarkVCSBWave14MultiKeyTopN(b *testing.B) {
-	colSrc, _, cleanup := buildVCSBWave14TopNFixture(b, 20_000)
+func BenchmarkVCSDWave14MultiKeyTopN(b *testing.B) {
+	colSrc, _, cleanup := buildVCSDWave14TopNFixture(b, 20_000)
 	defer cleanup()
 
 	cases := []struct {

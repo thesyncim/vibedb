@@ -52,11 +52,24 @@ command rejection.
 
 ## Allocations, platform code, and `unsafe`
 
-Encoders should append into caller-owned destination buffers (for example,
-`AppendRecord(dst []byte, ...)`) rather than allocating fresh slices. Enforce
-allocation bounds with `testing.AllocsPerRun`; the
-[benchmark gate](../../bench/gate/README.md) rejects any regression in gated
-`allocs/op` and any `B/op` increase above 5%.
+Every operation in the library and its dependencies has an owner and a
+last use. Document which arguments are borrowed, what backs the result and
+who releases retained state. Callbacks and asynchronous handoffs need an
+explicit end to the borrow. On failure, cancellation, eviction and shutdown,
+detach views and wait for outstanding users before recycling their storage.
+
+Use caller-owned destinations, worker scratch and bounded memory-library
+leases to avoid internal per-operation allocation. Measure setup, growth and
+owned results separately. For a strict allocation check, put the entire
+measured sequence in one `testing.AllocsPerRun(1, fn)` call. This catches
+an occasional allocation that an integer average can hide. Run concurrency
+and teardown tests under the race detector separately.
+
+`make allocation-contracts` checks representative operations in the library
+and all ten pinned companion modules. A skipped or missing test fails the
+[contract check](../../scripts/ci/allocation_contracts.py).
+The [benchmark gate](../../bench/gate/README.md) also checks for changes
+in allocation counts and increases in bytes per operation above 5%.
 
 Place platform-specific code in files suffixed with `_linux.go`,
 `_darwin.go`, or `_windows.go`, paired with a build-tagged `_other.go`

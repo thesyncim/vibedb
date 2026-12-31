@@ -4,23 +4,34 @@ import (
 	"bytes"
 	"encoding/binary"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
 	columnarOverflowDirSlots      = 256
-	columnarOverflowKeyRestartInt = 16
-	columnarOverflowMaxKeyBytes   = 256
+	columnarOverflowKeyRestartInt = columnbatch.KeyRestartInterval
+	columnarOverflowMaxKeyBytes   = columnbatch.MaxLeafKeyBytes
 	columnarOverflowMaxRunBytes   = columnarOverflowKeyRestartInt * (16 + columnarOverflowMaxKeyBytes)
 	columnarOverflowMaxPageBytes  = int(storeio.MaxPhysicalPageSize)
-	columnarOverflowMaxMiniStripe = 4 << 20
-	columnarStripeHeaderBytes     = 16
-	columnarStripeMaxColName      = 256
 )
+
+// overflowStripe copies the leaf's framing before its page lease is released.
+// The prefix length follows from the leaf, not from unverified overflow bytes.
+type overflowStripe struct {
+	head       storeio.PageRef
+	total      uint32
+	rows, cols int
+}
+
+func stripeRef(view *storeio.ColumnarPrimaryLeafView) overflowStripe {
+	return overflowStripe{head: view.StripeOverflowHead(), total: view.StripeTotalBytes(), rows: view.Len(), cols: view.NumCols()}
+}
 
 type overflowPageSpan struct {
 	ref        storeio.PageRef
@@ -29,40 +40,79 @@ type overflowPageSpan struct {
 	compressed bool
 }
 
-type overflowStripeColSpan struct {
-	startOff uint32
-	endOff   uint32
-}
-
-type overflowStripeColIndex struct {
-	numCols int
-	rows    int
-	cols    []overflowStripeColSpan
-}
-
-// columnarOverflowDirEntry is an immutable, lock-free descriptor for one
-// overflow page chain. It never retains raw page pointers across calls.
+// A slot owns one reference, each reader owns one through its last use of
+// the spans or directory, and each decoded-cache record owns one until
+// eviction. Replacing a slot cannot invalidate a concurrent or nested scan.
 type columnarOverflowDirEntry struct {
+	refs           atomic.Int64
 	storeID        [16]byte
-	generation     uint64
 	head           storeio.PageRef
 	total          uint32
 	spans          []overflowPageSpan
-	stripeCols     atomic.Pointer[overflowStripeColIndex]
+	prefix         []byte
+	dirMu          sync.Mutex
+	dir            columnbatch.StripeDirectory
+	stripeCols     atomic.Pointer[columnbatch.StripeDirectory]
 	cachedKeyBlock atomic.Pointer[wideCachedKeyBlock]
 	decodedCols    atomic.Pointer[wideDecodedCols]
 }
 
+const maxStripePrefix = columnbatch.StripeHeaderSize + columnbatch.MaxBatchCols*columnbatch.StripeEntrySize
+
+// Prefixes are smaller than the 64 KiB slab tier. Keep their byte arenas
+// and pointer-free page spans with the bounded lease, including across GC.
+var overflowDirPool scratchlease.Pool[columnarOverflowDirEntry]
+
+// A racing reader can still have the address of an evicted entry. Never
+// resurrect zero or overwrite refs during recycling. A successful retain
+// may refer to a later use of the address, so recheck the slot and identity.
+func (e *columnarOverflowDirEntry) retain() bool {
+	for n := e.refs.Load(); n > 0; n = e.refs.Load() {
+		if e.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *columnarOverflowDirEntry) release() {
+	if e.refs.Add(-1) == 0 {
+		e.recycle()
+	}
+}
+
+func (e *columnarOverflowDirEntry) recycle() {
+	e.stripeCols.Store(nil)
+	e.dir = columnbatch.StripeDirectory{}
+	e.cachedKeyBlock.Store(nil)
+	e.decodedCols.Store(nil)
+	e.prefix = memlife.ReuseBytes(e.prefix, maxStripePrefix)
+	// Allow two spans per 4 KiB of a maximum-size stripe. Very long
+	// fragmented chains are valid but do not set the idle memory budget.
+	e.spans = memlife.ReuseCap(e.spans, 2*storeio.ColumnarWideMaxStripeBytes/4096)
+	overflowDirPool.Put(e)
+}
+
+func (c *Table) replaceOverflowDir(slot int, next *columnarOverflowDirEntry) {
+	if old := c.overflowDir[slot].Swap(next); old != nil {
+		old.release()
+	}
+}
+
 type overflowChainReader struct {
+	missing       []int
+	inlineMissing [64]int
 	pageBuf       []byte
-	miniStripe    []byte
+	columnBuf     []byte
 	cachedEntry   *columnarOverflowDirEntry
 	cachedSpanIdx int
 }
 
 var overflowChainReaderPool = memlife.NewPool(
 	func() *overflowChainReader {
-		return &overflowChainReader{cachedSpanIdx: -1}
+		r := &overflowChainReader{cachedSpanIdx: -1}
+		r.missing = r.inlineMissing[:0]
+		return r
 	},
 	func(r *overflowChainReader) bool {
 		r.cachedEntry = nil
@@ -70,8 +120,8 @@ var overflowChainReaderPool = memlife.NewPool(
 		if cap(r.pageBuf) > columnarOverflowMaxPageBytes*2 {
 			r.pageBuf = nil
 		}
-		if cap(r.miniStripe) > columnarOverflowMaxMiniStripe {
-			r.miniStripe = nil
+		if cap(r.columnBuf) > storeio.ColumnarWideMaxStripeBytes {
+			r.columnBuf = nil
 		}
 		return true
 	},
@@ -89,35 +139,66 @@ func (c *Table) getOrBuildOverflowDir(
 	head storeio.PageRef,
 	expectTotal uint32,
 	state *fileStoreState,
+	width int,
 ) (*columnarOverflowDirEntry, error) {
 	if head == (storeio.PageRef{}) || head.Kind != storeio.PageOverflow || expectTotal == 0 {
 		return nil, ErrOverflowChainCorrupt
 	}
+	var prefixBytes int
+	if width != 0 {
+		if width < 0 || width > columnbatch.MaxBatchCols {
+			return nil, columnbatch.ErrCorruptStream
+		}
+		prefixBytes = columnbatch.StripeHeaderSize + width*columnbatch.StripeEntrySize
+		if prefixBytes > int(expectTotal) || expectTotal > storeio.ColumnarWideMaxStripeBytes {
+			return nil, columnbatch.ErrCorruptStream
+		}
+	}
 	slot := overflowDirSlot(head)
-	if cur := c.overflowDir[slot].Load(); cur != nil &&
-		cur.storeID == c.storeID &&
-		cur.generation == head.Generation &&
-		cur.head == head &&
-		cur.total == expectTotal {
-		return cur, nil
+	if cur := c.overflowDir[slot].Load(); cur != nil && cur.retain() {
+		if c.overflowDir[slot].Load() == cur && cur.storeID == c.storeID && cur.head == head && cur.total == expectTotal {
+			if len(cur.prefix) != prefixBytes {
+				cur.release()
+				return nil, columnbatch.ErrCorruptStream
+			}
+			return cur, nil
+		}
+		cur.release()
 	}
 
+	entry := overflowDirPool.Get()
+	if entry == nil {
+		entry = new(columnarOverflowDirEntry)
+	}
+	if err := c.readOverflowSpans(entry, head, uint64(expectTotal), state); err != nil {
+		entry.recycle()
+		return nil, err
+	}
+	if cap(entry.prefix) < prefixBytes {
+		entry.prefix = make([]byte, prefixBytes)
+	} else {
+		entry.prefix = entry.prefix[:prefixBytes]
+	}
+	entry.storeID = c.storeID
+	entry.head, entry.total = head, expectTotal
+	entry.refs.Store(2) // slot and caller, only after complete initialization
+	c.replaceOverflowDir(slot, entry)
+	return entry, nil
+}
+
+func (c *Table) readOverflowSpans(entry *columnarOverflowDirEntry, head storeio.PageRef, want uint64, state *fileStoreState) error {
 	quantum := uint32(c.options.PageSize)
 	fileEnd := state.fileEnd
 	nextLogicalID := state.root.NextLogicalID
-	want := uint64(expectTotal)
-	var (
-		spans []overflowPageSpan
-		have  uint64
-		ref   = head
-	)
+	var have uint64
+	ref := head
 	for pages := 0; ref != (storeio.PageRef{}); pages++ {
 		if pages > 0 && uint64(pages) > want {
-			return nil, ErrOverflowChainCorrupt
+			return ErrOverflowChainCorrupt
 		}
 		lease, err := c.cache.Acquire(ref)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		hdr, herr := storeio.PeekAdmittedCachedOverflowHeader(
 			lease.Header(), lease.Payload(), fileEnd, nextLogicalID, quantum,
@@ -133,12 +214,12 @@ func (c *Table) getOrBuildOverflowDir(
 		}
 		lease.Release()
 		if herr != nil {
-			return nil, herr
+			return herr
 		}
 		if hdr.Total != want || hdr.Offset != have || uncompLen == 0 || uint64(uncompLen) > want-have {
-			return nil, ErrOverflowChainCorrupt
+			return ErrOverflowChainCorrupt
 		}
-		spans = append(spans, overflowPageSpan{
+		entry.spans = append(entry.spans, overflowPageSpan{
 			ref:        ref,
 			offset:     have,
 			uncompLen:  uncompLen,
@@ -147,18 +228,10 @@ func (c *Table) getOrBuildOverflowDir(
 		have += uint64(uncompLen)
 		ref = hdr.Next
 	}
-	if have != want || len(spans) == 0 {
-		return nil, ErrOverflowChainCorrupt
+	if have != want || len(entry.spans) == 0 {
+		return ErrOverflowChainCorrupt
 	}
-	entry := &columnarOverflowDirEntry{
-		storeID:    c.storeID,
-		generation: head.Generation,
-		head:       head,
-		total:      expectTotal,
-		spans:      spans,
-	}
-	c.overflowDir[slot].Store(entry)
-	return entry, nil
+	return nil
 }
 
 func (r *overflowChainReader) findSpan(entry *columnarOverflowDirEntry, off uint64) int {
@@ -257,7 +330,7 @@ func (r *overflowChainReader) readAt(
 	return nil
 }
 
-// findKeyInOverflowKeyChain searches a restart-anchor front-coded VCSB overflow
+// findKeyInOverflowKeyChain searches a restart-anchor front-coded VCLF overflow
 // key chain by reading only the restart offsets/anchors on the binary-search
 // path and the single winning <=16-key restart block.
 func (c *Table) findKeyInOverflowKeyChain(
@@ -270,14 +343,19 @@ func (c *Table) findKeyInOverflowKeyChain(
 	if rows <= 0 || len(key) == 0 || len(key) > columnarOverflowMaxKeyBytes {
 		return 0, false, nil
 	}
-	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state)
+	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state, 0)
 	if err != nil {
 		return 0, false, err
 	}
+	defer entry.release()
 	if kb, kerr := c.getOrCacheOverflowKeyBlock(state, entry, rows); kerr != nil {
 		return 0, false, kerr
 	} else if kb != nil {
-		return findKeyInCachedKeyBlock(kb.data, rows, key)
+		i, found, ok := columnbatch.SeekKeyBlock(kb.data, rows, key)
+		if !ok {
+			return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		return i, found, nil
 	}
 	numRestarts := (rows + columnarOverflowKeyRestartInt - 1) / columnarOverflowKeyRestartInt
 	tableBytes := uint64(numRestarts) * 4
@@ -427,123 +505,70 @@ func (c *Table) findKeyInOverflowKeyChain(
 	return 0, false, nil
 }
 
-func (c *Table) getOrBuildOverflowStripeColIndex(
-	state *fileStoreState,
-	entry *columnarOverflowDirEntry,
-	r *overflowChainReader,
-) (*overflowStripeColIndex, error) {
-	if idx := entry.stripeCols.Load(); idx != nil {
-		return idx, nil
+// overflowDirectory retains only the checked prefix. It owns no page references.
+func (c *Table) overflowDirectory(state *fileStoreState, entry *columnarOverflowDirEntry, r *overflowChainReader) (*columnbatch.StripeDirectory, error) {
+	if dir := entry.stripeCols.Load(); dir != nil {
+		return dir, nil
 	}
-	total := uint64(entry.total)
-	if total < columnarStripeHeaderBytes {
+	prefix := entry.prefix[:len(entry.prefix):len(entry.prefix)]
+	if len(prefix) == 0 {
 		return nil, columnbatch.ErrCorruptStream
 	}
-	var hdr [columnarStripeHeaderBytes]byte
-	if err := r.readAt(c, state, entry, 0, hdr[:]); err != nil {
+	entry.dirMu.Lock()
+	defer entry.dirMu.Unlock()
+	if dir := entry.stripeCols.Load(); dir != nil {
+		return dir, nil
+	}
+	if err := r.readAt(c, state, entry, 0, prefix); err != nil {
 		return nil, err
 	}
-	if hdr[0] != 'V' || hdr[1] != 'C' || hdr[2] != 'S' || hdr[3] != 'B' ||
-		hdr[4] != columnbatch.StripeVersion || hdr[5] != 0 {
+	dir, err := columnbatch.OpenStripeDirectory(prefix, int(entry.total))
+	if err != nil {
+		return nil, err
+	}
+	if columnbatch.StripeHeaderSize+dir.NumCols()*columnbatch.StripeEntrySize != len(prefix) {
 		return nil, columnbatch.ErrCorruptStream
 	}
-	numCols := int(binary.LittleEndian.Uint16(hdr[6:8]))
-	rows := int(binary.LittleEndian.Uint32(hdr[8:12]))
-	if numCols < 0 || numCols > columnbatch.MaxBatchCols || rows < 0 || uint32(rows) > columnbatch.MaxWideStripeRows {
-		return nil, columnbatch.ErrBoundsExceeded
-	}
-	cols := make([]overflowStripeColSpan, numCols)
-	pos := uint64(columnarStripeHeaderBytes)
-	var (
-		lenBuf  [2]byte
-		metaBuf [8]byte
-	)
-	for i := range numCols {
-		startOff := pos
-		if pos+2 > total {
-			return nil, columnbatch.ErrCorruptStream
-		}
-		if err := r.readAt(c, state, entry, pos, lenBuf[:]); err != nil {
-			return nil, err
-		}
-		nameLen := uint64(binary.LittleEndian.Uint16(lenBuf[:]))
-		pos += 2
-		if nameLen > columnarStripeMaxColName || pos+nameLen+8 > total {
-			return nil, columnbatch.ErrCorruptStream
-		}
-		pos += nameLen
-		if err := r.readAt(c, state, entry, pos, metaBuf[:]); err != nil {
-			return nil, err
-		}
-		payloadLen := uint64(binary.LittleEndian.Uint32(metaBuf[4:8]))
-		pos += 8
-		if payloadLen > total-pos {
-			return nil, columnbatch.ErrCorruptStream
-		}
-		pos += payloadLen
-		cols[i] = overflowStripeColSpan{
-			startOff: uint32(startOff),
-			endOff:   uint32(pos),
-		}
-	}
-	if pos != total {
-		return nil, columnbatch.ErrCorruptStream
-	}
-	idx := &overflowStripeColIndex{
-		numCols: numCols,
-		rows:    rows,
-		cols:    cols,
-	}
-	entry.stripeCols.Store(idx)
-	return idx, nil
+	entry.dir = dir
+	entry.stripeCols.Store(&entry.dir)
+	return &entry.dir, nil
 }
 
-// decodeRowProjectedFromOverflowStripe reads ONLY the overflow pages overlapping
-// the requested columns, builds a minimal valid VCSB mini-stripe in pooled
-// scratch, and decodes the single row at rowIdx. Returns handled=false when
-// the caller should fall back to full-stripe decoding (cols == nil or all cols).
-func (c *Table) decodeRowProjectedFromOverflowStripe(
+// decodeOverflowColumns bounds scratch by the largest selected column.
+func (c *Table) decodeOverflowColumns(state *fileStoreState, entry *columnarOverflowDirEntry, r *overflowChainReader, dir *columnbatch.StripeDirectory, start, count int, cols []int, dst *columnbatch.Batch) error {
+	sc := columnarWidePointScratch.Get()
+	defer columnarWidePointScratch.Put(sc)
+	return dir.DecodeChunkInto(dst, start, count, cols, sc, func(off, n int) ([]byte, error) {
+		if cap(r.columnBuf) < n {
+			r.columnBuf = make([]byte, n)
+		}
+		buf := r.columnBuf[:n:n]
+		return buf, r.readAt(c, state, entry, uint64(off), buf)
+	})
+}
+
+func (c *Table) readOverflowRow(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	rows int,
+	stripe overflowStripe,
 	rowIdx int,
 	cols []int,
 	dst *columnbatch.Batch,
-) (handled bool, err error) {
-	if rowIdx < 0 || rowIdx >= rows {
-		return true, columnbatch.ErrBoundsExceeded
+) (bool, error) {
+	if handled, err := c.copyRowsFromWideCache(state, stripe, rowIdx, 1, cols, dst); err != nil || handled {
+		return err == nil, err
 	}
-	if cols != nil && len(cols) == 0 {
-		dst.Cols = dst.Cols[:0]
-		dst.Rows = 1
-		dst.ClearSel()
-		return true, nil
+	if cols != nil {
+		if handled, err := c.decodeOverflowProjection(state, stripe, rowIdx, 1, cols, dst); err != nil || handled {
+			return err == nil, err
+		}
 	}
-	if handled, err := c.copyRowsFromWideCache(state, sHead, sTotal, rows, rowIdx, 1, cols, dst); err != nil || handled {
-		return handled, err
-	}
-	if cols == nil {
-		return false, nil
-	}
-	entry, err := c.getOrBuildOverflowDir(sHead, sTotal, state)
+	ov, err := c.readColumnarOverflowBuf(stripe.head, stripe.total, state)
 	if err != nil {
-		return true, err
+		return false, err
 	}
-	r := overflowChainReaderPool.Get()
-	r.cachedEntry = nil
-	r.cachedSpanIdx = -1
-	defer overflowChainReaderPool.Put(r)
-
-	colIdx, err := c.getOrBuildOverflowStripeColIndex(state, entry, r)
-	if err != nil {
-		return true, err
-	}
-	if colIdx.rows != rows {
-		return true, columnbatch.ErrCorruptStream
-	}
-	if len(cols) >= colIdx.numCols {
-		return false, nil
-	}
-	return c.decodeMiniStripeChunk(state, entry, r, colIdx, rowIdx, 1, cols, dst)
+	defer ov.release()
+	sc := columnarWidePointScratch.Get()
+	defer columnarWidePointScratch.Put(sc)
+	err = columnbatch.DecodeWideStripeChunkWithScratchInto(dst, ov.data, rowIdx, 1, cols, sc)
+	return err == nil, err
 }

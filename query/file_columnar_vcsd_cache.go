@@ -15,18 +15,18 @@ import (
 )
 
 const (
-	vcsbCacheSlots                 = 8
-	vcsbCacheMaxRows               = 262144
-	vcsbDenseGroupCap              = 1024
-	vcsbMaxStrArenaSize            = 16 << 20
-	vcsbGroupDictMaxDistinct       = 65536
-	vcsbMinDateUnixSec       int64 = -62135596800 // 0001-01-01T00:00:00Z
-	vcsbMaxDateUnixSec       int64 = 253402300799 // 9999-12-31T23:59:59Z
-	vcsbMaxTZOffsetSec             = 15*3600 + 59*60 + 59
-	vcsbUUIDBias                   = uint64(1) << 63
+	vcsdCacheSlots                 = 8
+	vcsdCacheMaxRows               = 262144
+	vcsdDenseGroupCap              = 1024
+	vcsdMaxStrArenaSize            = 16 << 20
+	vcsdGroupDictMaxDistinct       = 65536
+	vcsdMinDateUnixSec       int64 = -62135596800 // 0001-01-01T00:00:00Z
+	vcsdMaxDateUnixSec       int64 = 253402300799 // 9999-12-31T23:59:59Z
+	vcsdMaxTZOffsetSec             = 15*3600 + 59*60 + 59
+	vcsdUUIDBias                   = uint64(1) << 63
 )
 
-type vcsbCachedCol struct {
+type vcsdCachedCol struct {
 	ref          atomic.Int64
 	physCol      int
 	colType      columnbatch.ColType
@@ -63,13 +63,13 @@ type vcsbCachedCol struct {
 	uuidLo       []int64
 }
 
-func (c *vcsbCachedCol) retain() {
+func (c *vcsdCachedCol) retain() {
 	if c != nil {
 		c.ref.Add(1)
 	}
 }
 
-func (c *vcsbCachedCol) release() {
+func (c *vcsdCachedCol) release() {
 	if c != nil && c.ref.Add(-1) == 0 {
 		if c.valsOff != nil {
 			c.valsOff.Release()
@@ -111,7 +111,7 @@ func (c *vcsbCachedCol) release() {
 	}
 }
 
-func vcsbStrViewBytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.StringView16MaxInline]byte) []byte {
+func vcsdStrViewBytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.StringView16MaxInline]byte) []byte {
 	n := int(sv.Len)
 	if n > exprjit.StringView16MaxInline {
 		off := int(sv.Tail)
@@ -135,7 +135,7 @@ func vcsbStrViewBytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.Strin
 	return buf[:n]
 }
 
-func vcsbStrViewCompare(a, b exprjit.StringView16, arena []byte) int {
+func vcsdStrViewCompare(a, b exprjit.StringView16, arena []byte) int {
 	if a.Prefix != b.Prefix {
 		return cmp.Compare(a.Prefix, b.Prefix)
 	}
@@ -146,10 +146,10 @@ func vcsbStrViewCompare(a, b exprjit.StringView16, arena []byte) int {
 		return cmp.Compare(a.Len, b.Len)
 	}
 	var bufA, bufB [exprjit.StringView16MaxInline]byte
-	return bytes.Compare(vcsbStrViewBytes(a, arena, &bufA), vcsbStrViewBytes(b, arena, &bufB))
+	return bytes.Compare(vcsdStrViewBytes(a, arena, &bufA), vcsdStrViewBytes(b, arena, &bufB))
 }
 
-func (c *vcsbCachedCol) ensureGroupDict() (codes []int64, views []exprjit.StringView16, ok bool) {
+func (c *vcsdCachedCol) ensureGroupDict() (codes []int64, views []exprjit.StringView16, ok bool) {
 	if c == nil || c.colType != columnbatch.TypeBytes || c.hasNulls || len(c.strViews) == 0 {
 		return nil, nil, false
 	}
@@ -162,7 +162,7 @@ func (c *vcsbCachedCol) ensureGroupDict() (codes []int64, views []exprjit.String
 	return c.dictCodes, c.dictViews, true
 }
 
-func (c *vcsbCachedCol) buildGroupDict() {
+func (c *vcsdCachedCol) buildGroupDict() {
 	n := len(c.strViews)
 	if n == 0 || c.hasNulls {
 		return
@@ -188,7 +188,7 @@ func (c *vcsbCachedCol) buildGroupDict() {
 				codes[r] = code
 				continue
 			}
-			if len(views) >= vcsbGroupDictMaxDistinct {
+			if len(views) >= vcsdGroupDictMaxDistinct {
 				if codesOff != nil {
 					codesOff.Release()
 				}
@@ -217,7 +217,7 @@ func (c *vcsbCachedCol) buildGroupDict() {
 			codes[r] = code
 			continue
 		}
-		if len(views) >= vcsbGroupDictMaxDistinct {
+		if len(views) >= vcsdGroupDictMaxDistinct {
 			if codesOff != nil {
 				codesOff.Release()
 			}
@@ -235,11 +235,11 @@ func (c *vcsbCachedCol) buildGroupDict() {
 	c.dictOK = true
 }
 
-func vcsbIsNullAt(c *vcsbCachedCol, r int) bool {
+func vcsdIsNullAt(c *vcsdCachedCol, r int) bool {
 	return c.hasNulls && (c.nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
 }
 
-func parseVCSBDigits2(b []byte) (int, bool) {
+func parseVCSDDigits2(b []byte) (int, bool) {
 	d0, d1 := b[0]-'0', b[1]-'0'
 	if d0 > 9 || d1 > 9 {
 		return 0, false
@@ -247,7 +247,7 @@ func parseVCSBDigits2(b []byte) (int, bool) {
 	return int(d0)*10 + int(d1), true
 }
 
-func parseVCSBDigits4(b []byte) (int, bool) {
+func parseVCSDDigits4(b []byte) (int, bool) {
 	d0, d1, d2, d3 := b[0]-'0', b[1]-'0', b[2]-'0', b[3]-'0'
 	if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
 		return 0, false
@@ -255,7 +255,7 @@ func parseVCSBDigits4(b []byte) (int, bool) {
 	return int(d0)*1000 + int(d1)*100 + int(d2)*10 + int(d3), true
 }
 
-func vcsbDaysInMonth(y, m int) int {
+func vcsdDaysInMonth(y, m int) int {
 	switch m {
 	case 4, 6, 9, 11:
 		return 30
@@ -269,9 +269,9 @@ func vcsbDaysInMonth(y, m int) int {
 	}
 }
 
-// vcsbDaysFromCivil returns signed days since 1970-01-01 using Howard
+// vcsdDaysFromCivil returns signed days since 1970-01-01 using Howard
 // Hinnant's civil-from-days inverse algorithm (exact for years 0001..9999).
-func vcsbDaysFromCivil(y, m, d int) int64 {
+func vcsdDaysFromCivil(y, m, d int) int64 {
 	if m <= 2 {
 		y--
 	}
@@ -291,7 +291,7 @@ func vcsbDaysFromCivil(y, m, d int) int64 {
 	return int64(era)*146097 + int64(doe) - 719468
 }
 
-func parseVCSBTZOffset(s []byte) (int, bool) {
+func parseVCSDTZOffset(s []byte) (int, bool) {
 	if len(s) == 0 {
 		return 0, true
 	}
@@ -311,38 +311,38 @@ func parseVCSBTZOffset(s []byte) (int, bool) {
 	var ok bool
 	switch len(rest) {
 	case 2:
-		hh, ok = parseVCSBDigits2(rest[0:2])
+		hh, ok = parseVCSDDigits2(rest[0:2])
 	case 4:
-		hh, ok = parseVCSBDigits2(rest[0:2])
+		hh, ok = parseVCSDDigits2(rest[0:2])
 		if ok {
-			mm, ok = parseVCSBDigits2(rest[2:4])
+			mm, ok = parseVCSDDigits2(rest[2:4])
 		}
 	case 5:
 		if rest[2] != ':' {
 			return 0, false
 		}
-		hh, ok = parseVCSBDigits2(rest[0:2])
+		hh, ok = parseVCSDDigits2(rest[0:2])
 		if ok {
-			mm, ok = parseVCSBDigits2(rest[3:5])
+			mm, ok = parseVCSDDigits2(rest[3:5])
 		}
 	case 6:
-		hh, ok = parseVCSBDigits2(rest[0:2])
+		hh, ok = parseVCSDDigits2(rest[0:2])
 		if ok {
-			mm, ok = parseVCSBDigits2(rest[2:4])
+			mm, ok = parseVCSDDigits2(rest[2:4])
 		}
 		if ok {
-			ss, ok = parseVCSBDigits2(rest[4:6])
+			ss, ok = parseVCSDDigits2(rest[4:6])
 		}
 	case 8:
 		if rest[2] != ':' || rest[5] != ':' {
 			return 0, false
 		}
-		hh, ok = parseVCSBDigits2(rest[0:2])
+		hh, ok = parseVCSDDigits2(rest[0:2])
 		if ok {
-			mm, ok = parseVCSBDigits2(rest[3:5])
+			mm, ok = parseVCSDDigits2(rest[3:5])
 		}
 		if ok {
-			ss, ok = parseVCSBDigits2(rest[6:8])
+			ss, ok = parseVCSDDigits2(rest[6:8])
 		}
 	default:
 		return 0, false
@@ -351,7 +351,7 @@ func parseVCSBTZOffset(s []byte) (int, bool) {
 		return 0, false
 	}
 	off := hh*3600 + mm*60 + ss
-	if off > vcsbMaxTZOffsetSec {
+	if off > vcsdMaxTZOffsetSec {
 		return 0, false
 	}
 	if neg {
@@ -360,25 +360,25 @@ func parseVCSBTZOffset(s []byte) (int, bool) {
 	return off, true
 }
 
-// parseVCSBTemporalBytes strictly parses canonical ISO/PG DATE (YYYY-MM-DD)
+// parseVCSDTemporalBytes strictly parses canonical ISO/PG DATE (YYYY-MM-DD)
 // into integer days since 1970-01-01 (isDate=true) or canonical ISO/PG
 // TIMESTAMP[TZ] (YYYY-MM-DD[Tt ]HH:MM:SS(.f{1,6})?(Z|[+-]HH[:MM[:SS]])?) into
 // UTC microseconds since epoch (isDate=false). Rejects infinity, relative
 // keywords, whitespace padding, >6 fractional digits, and out-of-range values.
-func parseVCSBTemporalBytes(raw []byte) (val int64, isDate bool, ok bool) {
+func parseVCSDTemporalBytes(raw []byte) (val int64, isDate bool, ok bool) {
 	if len(raw) != 10 && len(raw) < 19 {
 		return 0, false, false
 	}
 	if raw[4] != '-' || raw[7] != '-' {
 		return 0, false, false
 	}
-	y, okY := parseVCSBDigits4(raw[0:4])
-	m, okM := parseVCSBDigits2(raw[5:7])
-	d, okD := parseVCSBDigits2(raw[8:10])
-	if !okY || !okM || !okD || y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > vcsbDaysInMonth(y, m) {
+	y, okY := parseVCSDDigits4(raw[0:4])
+	m, okM := parseVCSDDigits2(raw[5:7])
+	d, okD := parseVCSDDigits2(raw[8:10])
+	if !okY || !okM || !okD || y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > vcsdDaysInMonth(y, m) {
 		return 0, false, false
 	}
-	days := vcsbDaysFromCivil(y, m, d)
+	days := vcsdDaysFromCivil(y, m, d)
 	if len(raw) == 10 {
 		return days, true, true
 	}
@@ -386,9 +386,9 @@ func parseVCSBTemporalBytes(raw []byte) (val int64, isDate bool, ok bool) {
 	if (sep != 'T' && sep != 't' && sep != ' ') || raw[13] != ':' || raw[16] != ':' {
 		return 0, false, false
 	}
-	hh, okH := parseVCSBDigits2(raw[11:13])
-	mm, okMin := parseVCSBDigits2(raw[14:16])
-	ss, okS := parseVCSBDigits2(raw[17:19])
+	hh, okH := parseVCSDDigits2(raw[11:13])
+	mm, okMin := parseVCSDDigits2(raw[14:16])
+	ss, okS := parseVCSDDigits2(raw[17:19])
 	if !okH || !okMin || !okS || hh > 23 || mm > 59 || ss > 59 {
 		return 0, false, false
 	}
@@ -410,18 +410,18 @@ func parseVCSBTemporalBytes(raw []byte) (val int64, isDate bool, ok bool) {
 		}
 		rest = rest[i:]
 	}
-	tzSec, okTZ := parseVCSBTZOffset(rest)
+	tzSec, okTZ := parseVCSDTZOffset(rest)
 	if !okTZ {
 		return 0, false, false
 	}
 	sec := days*86400 + int64(hh)*3600 + int64(mm)*60 + int64(ss) - int64(tzSec)
-	if sec < vcsbMinDateUnixSec || sec > vcsbMaxDateUnixSec {
+	if sec < vcsdMinDateUnixSec || sec > vcsdMaxDateUnixSec {
 		return 0, false, false
 	}
 	return sec*1_000_000 + fracMicros, false, true
 }
 
-func vcsbHexNibble(b byte) byte {
+func vcsdHexNibble(b byte) byte {
 	switch {
 	case b >= '0' && b <= '9':
 		return b - '0'
@@ -434,11 +434,11 @@ func vcsbHexNibble(b byte) byte {
 	}
 }
 
-func vcsbHexU64(raw []byte, pairs [8]int) (uint64, bool) {
+func vcsdHexU64(raw []byte, pairs [8]int) (uint64, bool) {
 	var out uint64
 	for _, off := range pairs {
-		hi := vcsbHexNibble(raw[off])
-		lo := vcsbHexNibble(raw[off+1])
+		hi := vcsdHexNibble(raw[off])
+		lo := vcsdHexNibble(raw[off+1])
 		if hi|lo > 15 {
 			return 0, false
 		}
@@ -448,29 +448,29 @@ func vcsbHexU64(raw []byte, pairs [8]int) (uint64, bool) {
 }
 
 var (
-	vcsbUUIDHiPairs = [8]int{0, 2, 4, 6, 9, 11, 14, 16}
-	vcsbUUIDLoPairs = [8]int{19, 21, 24, 26, 28, 30, 32, 34}
+	vcsdUUIDHiPairs = [8]int{0, 2, 4, 6, 9, 11, 14, 16}
+	vcsdUUIDLoPairs = [8]int{19, 21, 24, 26, 28, 30, 32, 34}
 )
 
-// parseVCSBCanonicalUUID strictly parses a canonical 36-byte hyphenated UUID
+// parseVCSDCanonicalUUID strictly parses a canonical 36-byte hyphenated UUID
 // (8-4-4-4-12 hex, case-insensitive) into big-endian uint64 halves bias-XORed
 // with 1<<63 so signed int64 order matches exact RFC 4122 unsigned order.
-func parseVCSBCanonicalUUID(raw []byte) (hi, lo int64, ok bool) {
+func parseVCSDCanonicalUUID(raw []byte) (hi, lo int64, ok bool) {
 	if len(raw) != 36 || raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
 		return 0, 0, false
 	}
-	uHi, okHi := vcsbHexU64(raw, vcsbUUIDHiPairs)
-	uLo, okLo := vcsbHexU64(raw, vcsbUUIDLoPairs)
+	uHi, okHi := vcsdHexU64(raw, vcsdUUIDHiPairs)
+	uLo, okLo := vcsdHexU64(raw, vcsdUUIDLoPairs)
 	if !okHi || !okLo {
 		return 0, 0, false
 	}
-	return int64(uHi ^ vcsbUUIDBias), int64(uLo ^ vcsbUUIDBias), true
+	return int64(uHi ^ vcsdUUIDBias), int64(uLo ^ vcsdUUIDBias), true
 }
 
-func formatVCSBUUID(dst *[36]byte, hi, lo int64) {
+func formatVCSDUUID(dst *[36]byte, hi, lo int64) {
 	var raw [16]byte
-	binary.BigEndian.PutUint64(raw[0:8], uint64(hi)^vcsbUUIDBias)
-	binary.BigEndian.PutUint64(raw[8:16], uint64(lo)^vcsbUUIDBias)
+	binary.BigEndian.PutUint64(raw[0:8], uint64(hi)^vcsdUUIDBias)
+	binary.BigEndian.PutUint64(raw[8:16], uint64(lo)^vcsdUUIDBias)
 	const hexDigits = "0123456789abcdef"
 	di := 0
 	for i, b := range raw {
@@ -484,17 +484,17 @@ func formatVCSBUUID(dst *[36]byte, hi, lo int64) {
 	}
 }
 
-func (c *vcsbCachedCol) firstNonNullRow() (int, bool) {
+func (c *vcsdCachedCol) firstNonNullRow() (int, bool) {
 	n := len(c.strViews)
 	for r := range n {
-		if !vcsbIsNullAt(c, r) {
+		if !vcsdIsNullAt(c, r) {
 			return r, true
 		}
 	}
 	return -1, false
 }
 
-func (c *vcsbCachedCol) ensureTSMicros() (vals []int64, isDate bool, ok bool) {
+func (c *vcsdCachedCol) ensureTSMicros() (vals []int64, isDate bool, ok bool) {
 	if c == nil || c.colType != columnbatch.TypeBytes || len(c.strViews) == 0 {
 		return nil, false, false
 	}
@@ -507,13 +507,13 @@ func (c *vcsbCachedCol) ensureTSMicros() (vals []int64, isDate bool, ok bool) {
 	return c.tsMicros, c.tsIsDate, true
 }
 
-func (c *vcsbCachedCol) buildTSMicros() {
+func (c *vcsdCachedCol) buildTSMicros() {
 	first, hasRow := c.firstNonNullRow()
 	if !hasRow {
 		return
 	}
 	var buf [exprjit.StringView16MaxInline]byte
-	_, isDate, ok := parseVCSBTemporalBytes(vcsbStrViewBytes(c.strViews[first], c.strArena, &buf))
+	_, isDate, ok := parseVCSDTemporalBytes(vcsdStrViewBytes(c.strViews[first], c.strArena, &buf))
 	if !ok {
 		return
 	}
@@ -527,10 +527,10 @@ func (c *vcsbCachedCol) buildTSMicros() {
 		vals = make([]int64, n)
 	}
 	for r := first; r < n; r++ {
-		if vcsbIsNullAt(c, r) {
+		if vcsdIsNullAt(c, r) {
 			continue
 		}
-		v, rowIsDate, rowOK := parseVCSBTemporalBytes(vcsbStrViewBytes(c.strViews[r], c.strArena, &buf))
+		v, rowIsDate, rowOK := parseVCSDTemporalBytes(vcsdStrViewBytes(c.strViews[r], c.strArena, &buf))
 		if !rowOK || rowIsDate != isDate {
 			if off != nil {
 				off.Release()
@@ -545,7 +545,7 @@ func (c *vcsbCachedCol) buildTSMicros() {
 	c.tsOK = true
 }
 
-func (c *vcsbCachedCol) ensureUUID() (hi, lo []int64, ok bool) {
+func (c *vcsdCachedCol) ensureUUID() (hi, lo []int64, ok bool) {
 	if c == nil || c.colType != columnbatch.TypeBytes || len(c.strViews) == 0 {
 		return nil, nil, false
 	}
@@ -558,13 +558,13 @@ func (c *vcsbCachedCol) ensureUUID() (hi, lo []int64, ok bool) {
 	return c.uuidHi, c.uuidLo, true
 }
 
-func (c *vcsbCachedCol) buildUUID() {
+func (c *vcsdCachedCol) buildUUID() {
 	first, hasRow := c.firstNonNullRow()
 	if !hasRow {
 		return
 	}
 	var buf [exprjit.StringView16MaxInline]byte
-	if _, _, ok := parseVCSBCanonicalUUID(vcsbStrViewBytes(c.strViews[first], c.strArena, &buf)); !ok {
+	if _, _, ok := parseVCSDCanonicalUUID(vcsdStrViewBytes(c.strViews[first], c.strArena, &buf)); !ok {
 		return
 	}
 	n := len(c.strViews)
@@ -583,10 +583,10 @@ func (c *vcsbCachedCol) buildUUID() {
 		loVals = make([]int64, n)
 	}
 	for r := first; r < n; r++ {
-		if vcsbIsNullAt(c, r) {
+		if vcsdIsNullAt(c, r) {
 			continue
 		}
-		hi, lo, rowOK := parseVCSBCanonicalUUID(vcsbStrViewBytes(c.strViews[r], c.strArena, &buf))
+		hi, lo, rowOK := parseVCSDCanonicalUUID(vcsdStrViewBytes(c.strViews[r], c.strArena, &buf))
 		if !rowOK {
 			if hiOff != nil {
 				hiOff.Release()
@@ -606,29 +606,29 @@ func (c *vcsbCachedCol) buildUUID() {
 	c.uuidOK = true
 }
 
-func releaseVCSBCols(cols []*vcsbCachedCol) {
+func releaseVCSDCols(cols []*vcsdCachedCol) {
 	for _, c := range cols {
 		c.release()
 	}
 }
 
-type vcsbSnapCacheEntry struct {
+type vcsdSnapCacheEntry struct {
 	router   *storeio.ResidentPrimaryRouter
 	gen      uint64
 	rows     uint64
 	batches  uint64
 	peakRows int
-	cols     []*vcsbCachedCol
+	cols     []*vcsdCachedCol
 	badCols  uint64
 }
 
-var vcsbColCache struct {
+var vcsdColCache struct {
 	mu      sync.RWMutex
 	nextIdx int
-	entries [vcsbCacheSlots]*vcsbSnapCacheEntry
+	entries [vcsdCacheSlots]*vcsdSnapCacheEntry
 }
 
-func (e *vcsbSnapCacheEntry) findCol(physCol int) (*vcsbCachedCol, bool, bool) {
+func (e *vcsdSnapCacheEntry) findCol(physCol int) (*vcsdCachedCol, bool, bool) {
 	for _, c := range e.cols {
 		if c.physCol == physCol {
 			return c, true, false
@@ -640,8 +640,8 @@ func (e *vcsbSnapCacheEntry) findCol(physCol int) (*vcsbCachedCol, bool, bool) {
 	return nil, false, false
 }
 
-func findVCSBCacheEntryLocked(router *storeio.ResidentPrimaryRouter, gen, rows uint64) int {
-	for i, e := range vcsbColCache.entries {
+func findVCSDCacheEntryLocked(router *storeio.ResidentPrimaryRouter, gen, rows uint64) int {
+	for i, e := range vcsdColCache.entries {
 		if e != nil && e.router == router && e.gen == gen && e.rows == rows {
 			return i
 		}
@@ -649,36 +649,36 @@ func findVCSBCacheEntryLocked(router *storeio.ResidentPrimaryRouter, gen, rows u
 	return -1
 }
 
-func swapVCSBCacheEntryLocked(slot int, next *vcsbSnapCacheEntry) []*vcsbCachedCol {
-	old := vcsbColCache.entries[slot]
-	vcsbColCache.entries[slot] = next
+func swapVCSDCacheEntryLocked(slot int, next *vcsdSnapCacheEntry) []*vcsdCachedCol {
+	old := vcsdColCache.entries[slot]
+	vcsdColCache.entries[slot] = next
 	if old == nil {
 		return nil
 	}
 	return old.cols
 }
 
-func markVCSBBadCol(router *storeio.ResidentPrimaryRouter, gen, rows uint64, badCol int) {
+func markVCSDBadCol(router *storeio.ResidentPrimaryRouter, gen, rows uint64, badCol int) {
 	if badCol < 0 || badCol >= 64 {
 		return
 	}
 	mask := uint64(1) << uint(badCol)
-	var evicted []*vcsbCachedCol
-	vcsbColCache.mu.Lock()
-	if i := findVCSBCacheEntryLocked(router, gen, rows); i >= 0 {
-		next := *vcsbColCache.entries[i]
+	var evicted []*vcsdCachedCol
+	vcsdColCache.mu.Lock()
+	if i := findVCSDCacheEntryLocked(router, gen, rows); i >= 0 {
+		next := *vcsdColCache.entries[i]
 		next.badCols |= mask
-		vcsbColCache.entries[i] = &next
-		vcsbColCache.mu.Unlock()
+		vcsdColCache.entries[i] = &next
+		vcsdColCache.mu.Unlock()
 		return
 	}
-	evicted = swapVCSBCacheEntryLocked(vcsbColCache.nextIdx, &vcsbSnapCacheEntry{router: router, gen: gen, rows: rows, badCols: mask})
-	vcsbColCache.nextIdx = (vcsbColCache.nextIdx + 1) % vcsbCacheSlots
-	vcsbColCache.mu.Unlock()
-	releaseVCSBCols(evicted)
+	evicted = swapVCSDCacheEntryLocked(vcsdColCache.nextIdx, &vcsdSnapCacheEntry{router: router, gen: gen, rows: rows, badCols: mask})
+	vcsdColCache.nextIdx = (vcsdColCache.nextIdx + 1) % vcsdCacheSlots
+	vcsdColCache.mu.Unlock()
+	releaseVCSDCols(evicted)
 }
 
-func copyVCSBNulls(nulls *[]uint64, nullsOff **exprjit.OffHeapUint64Slice, hasNulls *bool, col *columnbatch.Column, off, totalRows int) {
+func copyVCSDNulls(nulls *[]uint64, nullsOff **exprjit.OffHeapUint64Slice, hasNulls *bool, col *columnbatch.Column, off, totalRows int) {
 	if !col.HasNulls() {
 		return
 	}
@@ -701,7 +701,7 @@ func copyVCSBNulls(nulls *[]uint64, nullsOff **exprjit.OffHeapUint64Slice, hasNu
 	}
 }
 
-func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.StringArena, off, totalRows int) bool {
+func (c *vcsdCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.StringArena, off, totalRows int) bool {
 	if c.colType == 0 {
 		switch col.Type {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
@@ -731,7 +731,7 @@ func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 	} else if col.Type != c.colType || (c.colType == columnbatch.TypeDecimal && col.Scale != c.scale) {
 		return false
 	}
-	copyVCSBNulls(&c.nulls, &c.nullsOff, &c.hasNulls, col, off, totalRows)
+	copyVCSDNulls(&c.nulls, &c.nullsOff, &c.hasNulls, col, off, totalRows)
 	switch c.colType {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 		copy(c.vals[off:off+col.Rows], col.I64[:col.Rows])
@@ -774,10 +774,10 @@ func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 				continue
 			}
 			raw := col.Bytes(r)
-			if len(raw) > exprjit.StringView16MaxInline && len(arena.Bytes())+len(raw) > vcsbMaxStrArenaSize {
+			if len(raw) > exprjit.StringView16MaxInline && len(arena.Bytes())+len(raw) > vcsdMaxStrArenaSize {
 				return false
 			}
-			if c.allASCII && !vcsbBytesAllASCII(raw) {
+			if c.allASCII && !vcsdBytesAllASCII(raw) {
 				c.allASCII = false
 			}
 			c.strViews[off+r] = arena.Append(raw)
@@ -786,7 +786,7 @@ func (c *vcsbCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 	return true
 }
 
-func vcsbBytesAllASCII(b []byte) bool {
+func vcsdBytesAllASCII(b []byte) bool {
 	for len(b) >= 8 {
 		if (uint64(b[0]) | uint64(b[1]) | uint64(b[2]) | uint64(b[3]) |
 			uint64(b[4]) | uint64(b[5]) | uint64(b[6]) | uint64(b[7])) >= 0x80 {
@@ -802,16 +802,16 @@ func vcsbBytesAllASCII(b []byte) bool {
 	return true
 }
 
-func (c *vcsbCachedCol) finalize(arena *exprjit.StringArena) *vcsbCachedCol {
+func (c *vcsdCachedCol) finalize(arena *exprjit.StringArena) *vcsdCachedCol {
 	c.strArena = arena.Bytes()
 	if c.colType == columnbatch.TypeInt64 || c.colType == columnbatch.TypeDecimal {
-		c.safeSum = vcsbInt64SliceSafeSum(c.vals)
+		c.safeSum = vcsdInt64SliceSafeSum(c.vals)
 	}
 	c.ref.Store(1)
 	return c
 }
 
-func vcsbInt64SliceSafeSum(vals []int64) bool {
+func vcsdInt64SliceSafeSum(vals []int64) bool {
 	var posSat, negSat uint64
 	for _, v := range vals {
 		mask := uint64(v >> 63)
@@ -825,12 +825,12 @@ func vcsbInt64SliceSafeSum(vals []int64) bool {
 	return true
 }
 
-func vcsbSnapshotCacheKey(snap *durable.Snapshot) (*storeio.ResidentPrimaryRouter, uint64, uint64, bool) {
+func vcsdSnapshotCacheKey(snap *durable.Snapshot) (*storeio.ResidentPrimaryRouter, uint64, uint64, bool) {
 	if snap == nil {
 		return nil, 0, 0, false
 	}
 	rows := snap.Len()
-	if rows == 0 || rows > vcsbCacheMaxRows {
+	if rows == 0 || rows > vcsdCacheMaxRows {
 		return nil, 0, 0, false
 	}
 	router := snap.PrimaryRouter()
@@ -841,15 +841,15 @@ func vcsbSnapshotCacheKey(snap *durable.Snapshot) (*storeio.ResidentPrimaryRoute
 	return router, gen, rows, true
 }
 
-func lookupVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsbCachedCol, batches uint64, peakRows int, ok bool) {
-	router, gen, rows, eligible := vcsbSnapshotCacheKey(snap)
+func lookupVCSDCachedCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsdCachedCol, batches uint64, peakRows int, ok bool) {
+	router, gen, rows, eligible := vcsdSnapshotCacheKey(snap)
 	if !eligible {
 		return nil, nil, 0, 0, false
 	}
-	vcsbColCache.mu.RLock()
-	var ent *vcsbSnapCacheEntry
-	if i := findVCSBCacheEntryLocked(router, gen, rows); i >= 0 {
-		ent = vcsbColCache.entries[i]
+	vcsdColCache.mu.RLock()
+	var ent *vcsdSnapCacheEntry
+	if i := findVCSDCacheEntryLocked(router, gen, rows); i >= 0 {
+		ent = vcsdColCache.entries[i]
 	}
 	if ent != nil {
 		var hitA, badA, hitB, badB bool
@@ -865,22 +865,22 @@ func lookupVCSBCachedCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsbCac
 			if b != a {
 				b.retain()
 			}
-			vcsbColCache.mu.RUnlock()
+			vcsdColCache.mu.RUnlock()
 			return a, b, batches, peakRows, true
 		}
-		vcsbColCache.mu.RUnlock()
+		vcsdColCache.mu.RUnlock()
 		if badA || badB {
 			return nil, nil, 0, 0, false
 		}
 	} else {
-		vcsbColCache.mu.RUnlock()
+		vcsdColCache.mu.RUnlock()
 	}
 
-	// Build missing column(s) in a single VCSB scan.
-	return buildVCSBCachedCols(snap, router, gen, rows, colA, colB)
+	// Build missing column(s) in a single VCSD scan.
+	return buildVCSDCachedCols(snap, router, gen, rows, colA, colB)
 }
 
-func lookupVCSBCachedColsN(snap *durable.Snapshot, physCols []int, out []*vcsbCachedCol) (batches uint64, peakRows int, ok bool) {
+func lookupVCSDCachedColsN(snap *durable.Snapshot, physCols []int, out []*vcsdCachedCol) (batches uint64, peakRows int, ok bool) {
 	if len(physCols) == 0 || len(physCols) > len(out) {
 		return 0, 0, false
 	}
@@ -889,9 +889,9 @@ func lookupVCSBCachedColsN(snap *durable.Snapshot, physCols []int, out []*vcsbCa
 		if i+1 < len(physCols) {
 			colB = physCols[i+1]
 		}
-		a, b, bt, pr, hit := lookupVCSBCachedCols(snap, physCols[i], colB)
+		a, b, bt, pr, hit := lookupVCSDCachedCols(snap, physCols[i], colB)
 		if !hit {
-			releaseVCSBCols(out[:i])
+			releaseVCSDCols(out[:i])
 			clear(out[:i])
 			return 0, 0, false
 		}
@@ -903,12 +903,12 @@ func lookupVCSBCachedColsN(snap *durable.Snapshot, physCols []int, out []*vcsbCa
 	return batches, peakRows, true
 }
 
-func buildVCSBCachedCols(
+func buildVCSDCachedCols(
 	snap *durable.Snapshot,
 	router *storeio.ResidentPrimaryRouter,
 	gen, rows uint64,
 	colA, colB int,
-) (a, b *vcsbCachedCol, batches uint64, peakRows int, ok bool) {
+) (a, b *vcsdCachedCol, batches uint64, peakRows int, ok bool) {
 	n := int(rows)
 	needB := colB >= 0 && colB != colA
 	projLen := 1
@@ -917,7 +917,7 @@ func buildVCSBCachedCols(
 	if needB {
 		proj[1], projLen = colB, 2
 	}
-	a, b = &vcsbCachedCol{physCol: colA}, &vcsbCachedCol{physCol: colB}
+	a, b = &vcsdCachedCol{physCol: colA}, &vcsdCachedCol{physCol: colB}
 	a.ref.Store(1)
 	b.ref.Store(1)
 	var arenaA, arenaB exprjit.StringArena
@@ -951,7 +951,7 @@ func buildVCSBCachedCols(
 		a.release()
 		b.release()
 		if badCol >= 0 {
-			markVCSBBadCol(router, gen, rows, badCol)
+			markVCSDBadCol(router, gen, rows, badCol)
 		}
 		return nil, nil, 0, 0, false
 	}
@@ -962,19 +962,19 @@ func buildVCSBCachedCols(
 		b = a
 	}
 
-	var evicted []*vcsbCachedCol
-	vcsbColCache.mu.Lock()
-	targetIdx := findVCSBCacheEntryLocked(router, gen, rows)
-	nextCols := make([]*vcsbCachedCol, 0, 2)
+	var evicted []*vcsdCachedCol
+	vcsdColCache.mu.Lock()
+	targetIdx := findVCSDCacheEntryLocked(router, gen, rows)
+	nextCols := make([]*vcsdCachedCol, 0, 2)
 	if targetIdx >= 0 {
-		cur := vcsbColCache.entries[targetIdx]
-		nextCols = make([]*vcsbCachedCol, len(cur.cols), len(cur.cols)+2)
+		cur := vcsdColCache.entries[targetIdx]
+		nextCols = make([]*vcsdCachedCol, len(cur.cols), len(cur.cols)+2)
 		for i, c := range cur.cols {
 			c.retain()
 			nextCols[i] = c
 		}
 	}
-	addCol := func(c *vcsbCachedCol) {
+	addCol := func(c *vcsdCachedCol) {
 		for _, ec := range nextCols {
 			if ec.physCol == c.physCol {
 				return
@@ -987,15 +987,15 @@ func buildVCSBCachedCols(
 	if needB {
 		addCol(b)
 	}
-	next := &vcsbSnapCacheEntry{router: router, gen: gen, rows: rows, batches: batches, peakRows: peakRows, cols: nextCols}
+	next := &vcsdSnapCacheEntry{router: router, gen: gen, rows: rows, batches: batches, peakRows: peakRows, cols: nextCols}
 	if targetIdx >= 0 {
-		next.badCols = vcsbColCache.entries[targetIdx].badCols
-		evicted = swapVCSBCacheEntryLocked(targetIdx, next)
+		next.badCols = vcsdColCache.entries[targetIdx].badCols
+		evicted = swapVCSDCacheEntryLocked(targetIdx, next)
 	} else {
-		evicted = swapVCSBCacheEntryLocked(vcsbColCache.nextIdx, next)
-		vcsbColCache.nextIdx = (vcsbColCache.nextIdx + 1) % vcsbCacheSlots
+		evicted = swapVCSDCacheEntryLocked(vcsdColCache.nextIdx, next)
+		vcsdColCache.nextIdx = (vcsdColCache.nextIdx + 1) % vcsdCacheSlots
 	}
-	vcsbColCache.mu.Unlock()
-	releaseVCSBCols(evicted)
+	vcsdColCache.mu.Unlock()
+	releaseVCSDCols(evicted)
 	return a, b, batches, peakRows, true
 }

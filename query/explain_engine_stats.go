@@ -265,7 +265,7 @@ func (analysis *ExplainAnalysis) resolveEngine() ExplainEngine {
 		return ExplainEngineColumnPlan
 	case analysis.ActualAccessPath == "primary-key-point":
 		return ExplainEngineDirectPoint
-	case analysis.Stats.ColumnarScan || analysis.ActualAccessPath == "columnar_vcsb_scan":
+	case analysis.Stats.ColumnarScan || analysis.ActualAccessPath == columnarScanPath:
 		return ExplainEngineLateMat
 	case analysis.Stats.JoinBuilds != 0 || analysis.ActualAccessPath == "hash-build-and-probe":
 		return ExplainEngineSwissHashJoin

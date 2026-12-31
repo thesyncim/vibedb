@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"sort"
 	"testing"
+
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
-func TestFindKeyInKeyBlockParityAndZeroAlloc(t *testing.T) {
+func TestColumnarSeekParityAndZeroAlloc(t *testing.T) {
 	for _, n := range []int{0, 1, 15, 16, 17, 32, 4096} {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			keys := make([][]byte, n)
@@ -31,29 +33,29 @@ func TestFindKeyInKeyBlockParityAndZeroAlloc(t *testing.T) {
 					t.Fatalf("EncodeColumnarKeyBlockInto: %v", err)
 				}
 			}
-			refKeys, _, ok := DecodeKeyBlockInto(block, n, nil, nil)
+			refKeys, _, ok := columnbatch.DecodeKeyBlockInto(block, n, nil, nil)
 			if !ok || len(refKeys) != n {
 				t.Fatalf("DecodeKeyBlockInto: ok=%v len=%d want=%d", ok, len(refKeys), n)
 			}
 
 			// Probe every hit and miss (< first, between, > last).
 			for i := range n {
-				gotIdx, found, valid := FindKeyInKeyBlock(block, n, keys[i])
+				gotIdx, found, valid := columnbatch.SeekKeyBlock(block, n, keys[i])
 				if !valid || !found || gotIdx != i {
 					t.Fatalf("hit %d (%q): got=(%d,%v,%v)", i, keys[i], gotIdx, found, valid)
 				}
 				miss := append(append([]byte(nil), keys[i]...), '!')
-				if gotIdx, found, valid := FindKeyInKeyBlock(block, n, miss); !valid || found {
+				if gotIdx, found, valid := columnbatch.SeekKeyBlock(block, n, miss); !valid || found {
 					t.Fatalf("miss after %d: got=(%d,%v,%v)", i, gotIdx, found, valid)
 				}
 			}
-			if _, found, valid := FindKeyInKeyBlock(block, n, []byte{0x00}); !valid || found {
+			if _, found, valid := columnbatch.SeekKeyBlock(block, n, []byte{0x00}); !valid || found {
 				t.Fatalf("miss before first: found=%v valid=%v", found, valid)
 			}
-			if _, found, valid := FindKeyInKeyBlock(block, n, []byte{0xff, 0xff}); !valid || found {
+			if _, found, valid := columnbatch.SeekKeyBlock(block, n, []byte{0xff, 0xff}); !valid || found {
 				t.Fatalf("miss after last: found=%v valid=%v", found, valid)
 			}
-			if _, found, valid := FindKeyInKeyBlock(block, n, nil); !valid || found {
+			if _, found, valid := columnbatch.SeekKeyBlock(block, n, nil); !valid || found {
 				t.Fatalf("empty key: found=%v valid=%v", found, valid)
 			}
 
@@ -61,13 +63,13 @@ func TestFindKeyInKeyBlockParityAndZeroAlloc(t *testing.T) {
 				hitKey := keys[3333]
 				missKey := append(append([]byte(nil), keys[2222]...), 'z')
 				hitAllocs := testing.AllocsPerRun(500, func() {
-					idx, found, valid := FindKeyInKeyBlock(block, n, hitKey)
+					idx, found, valid := columnbatch.SeekKeyBlock(block, n, hitKey)
 					if !valid || !found || idx != 3333 {
 						t.Fatalf("unexpected hit result: %d %v %v", idx, found, valid)
 					}
 				})
 				missAllocs := testing.AllocsPerRun(500, func() {
-					_, found, valid := FindKeyInKeyBlock(block, n, missKey)
+					_, found, valid := columnbatch.SeekKeyBlock(block, n, missKey)
 					if !valid || found {
 						t.Fatalf("unexpected miss result: %v %v", found, valid)
 					}
@@ -80,7 +82,7 @@ func TestFindKeyInKeyBlockParityAndZeroAlloc(t *testing.T) {
 	}
 }
 
-func TestFindKeyInKeyBlockCorruption(t *testing.T) {
+func TestColumnarSeekCorruption(t *testing.T) {
 	keys := make([][]byte, 40)
 	for i := range keys {
 		keys[i] = []byte(fmt.Sprintf("key-%06d", i*2))
@@ -123,14 +125,14 @@ func TestFindKeyInKeyBlockCorruption(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, ok := FindKeyInKeyBlock(tc.data, tc.rows, tc.probe); ok {
+			if _, _, ok := columnbatch.SeekKeyBlock(tc.data, tc.rows, tc.probe); ok {
 				t.Fatalf("expected corruption rejection for %s", tc.name)
 			}
 		})
 	}
 }
 
-func BenchmarkFindKeyInKeyBlock4096(b *testing.B) {
+func BenchmarkColumnarSeek4096(b *testing.B) {
 	keys := make([][]byte, 4096)
 	for i := range keys {
 		keys[i] = []byte(fmt.Sprintf("acct-%010d", i*2))
@@ -145,7 +147,7 @@ func BenchmarkFindKeyInKeyBlock4096(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			idx, found, ok := FindKeyInKeyBlock(block, 4096, hitKey)
+			idx, found, ok := columnbatch.SeekKeyBlock(block, 4096, hitKey)
 			if !ok || !found || idx != 2731 {
 				b.Fatalf("bad result: %d %v %v", idx, found, ok)
 			}
@@ -155,7 +157,7 @@ func BenchmarkFindKeyInKeyBlock4096(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			_, found, ok := FindKeyInKeyBlock(block, 4096, missKey)
+			_, found, ok := columnbatch.SeekKeyBlock(block, 4096, missKey)
 			if !ok || found {
 				b.Fatalf("bad result: %v %v", found, ok)
 			}
@@ -165,7 +167,7 @@ func BenchmarkFindKeyInKeyBlock4096(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			decoded, _, ok := DecodeKeyBlockInto(block, 4096, nil, nil)
+			decoded, _, ok := columnbatch.DecodeKeyBlockInto(block, 4096, nil, nil)
 			if !ok {
 				b.Fatal("decode failed")
 			}

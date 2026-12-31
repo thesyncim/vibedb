@@ -195,7 +195,7 @@ func TestCompressedStripeMultiAggJITParity(t *testing.T) {
 		t.Skip("native JIT disabled or unsupported")
 	}
 	t.Logf("compressedMultiAggNativeOK=%v", compressedMultiAggNativeOK())
-	// 66 * 4096 = 270,336 > vcsbCacheMaxRows so vcsbColCache never shadows compressed stripe JIT.
+	// 66 * 4096 = 270,336 > vcsdCacheMaxRows so vcsdColCache never shadows compressed stripe JIT.
 	const totalRows = 66 * 4096
 	for _, nullable := range []bool{false, true} {
 		name := "nonnull"
@@ -787,8 +787,8 @@ func TestCompressedJoinHashProbeI64JITParity(t *testing.T) {
 				if !ok {
 					t.Fatal("expected matchI64HashAggPlan=true")
 				}
-				if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
-					t.Fatal("buildInt64DimIndexOpt failed")
+				if !join.buildInt64DimIndex(&sc.cSc, false) {
+					t.Fatal("buildInt64DimIndex failed")
 				}
 				if !join.initI64HashAggPlan(&ap) {
 					t.Fatal("expected initI64HashAggPlan=true")
@@ -854,47 +854,8 @@ func BenchmarkCompressedStripeMultiAggJIT(b *testing.B) {
 				}
 			}
 		})
-		b.Run(tc.name+"/DecodeFallback", func(b *testing.B) {
-			p, err := stmt.q.compiled()
-			if err != nil {
-				b.Fatal(err)
-			}
-			sc := &fileColumnarScratch{}
-			defer sc.release()
-			projCols := p.buildColumnarProjection(schema.Columns, sc)
-			var opScratch columnbatch.CompressedOpScratch
-			var rawScan durable.ColumnarRawScanScratch
-			var stripeBuf []byte
-			var pred columnarPredScratch
-			dst := columnbatch.GetBatch()
-			defer columnbatch.PutBatch(dst)
-			b.ResetTimer()
-			b.ReportAllocs()
-			for range b.N {
-				sc.aggs = p.resetColumnarAggs(sc.aggs)
-				if err := snap.ScanColumnarRawStripesInto(&rawScan, func(v *durable.ColumnarRawBlockView) error {
-					stripe, err := v.MaterializeStripeInto(stripeBuf)
-					if err != nil {
-						return err
-					}
-					if v.HasStripeOverflow() {
-						stripeBuf = stripe
-					}
-					for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
-						chunkRows := min(columnbatch.MaxBatchRows, v.Rows()-start)
-						if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, start, chunkRows, projCols, &opScratch); err != nil {
-							return err
-						}
-						if err := p.accumulateColumnarSingleRowBatch(sc, dst, sc.aggs, p.where, &pred, nil); err != nil {
-							return err
-						}
-					}
-					return nil
-				}); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
+		benchmarkReferenceAgg(b, tc.name, stmt, snap, schema)
+		stmt.Release()
 	}
 }
 
@@ -966,8 +927,8 @@ func BenchmarkCompressedJoinHashProbeI64JIT(b *testing.B) {
 				if err := join.buildDimensions(&sc.cSc); err != nil {
 					b.Fatal(err)
 				}
-				if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
-					b.Fatal("buildInt64DimIndexOpt failed")
+				if !join.buildInt64DimIndex(&sc.cSc, false) {
+					b.Fatal("buildInt64DimIndex failed")
 				}
 				join.prepareWorkers(sc)
 				if _, err := scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeInt64Stripe); err != nil {
@@ -1887,8 +1848,8 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 				if err := join.buildDimensions(&sc.cSc); err != nil {
 					t.Fatal(err)
 				}
-				if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
-					t.Fatal("buildInt64DimIndexOpt failed")
+				if !join.buildInt64DimIndex(&sc.cSc, false) {
+					t.Fatal("buildInt64DimIndex failed")
 				}
 				join.prepareWorkers(sc)
 				hits := 0
@@ -1962,8 +1923,8 @@ func TestCompressedJoinI64ExpandedJITParity(t *testing.T) {
 		if err := join.buildDimensions(&sc.cSc); err != nil {
 			t.Fatal(err)
 		}
-		if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
-			t.Fatal("buildInt64DimIndexOpt failed")
+		if !join.buildInt64DimIndex(&sc.cSc, false) {
+			t.Fatal("buildInt64DimIndex failed")
 		}
 		ap, ok := join.matchI64HashAggPlan()
 		if !ok {
@@ -2155,8 +2116,8 @@ func BenchmarkCompressedJoinHashProbeI64JITExpanded(b *testing.B) {
 				if err := join.buildDimensions(&sc.cSc); err != nil {
 					b.Fatal(err)
 				}
-				if !join.buildInt64DimIndexOpt(&sc.cSc, false) {
-					b.Fatal("buildInt64DimIndexOpt failed")
+				if !join.buildInt64DimIndex(&sc.cSc, false) {
+					b.Fatal("buildInt64DimIndex failed")
 				}
 				join.prepareWorkers(sc)
 				if _, err := scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probeInt64Stripe); err != nil {

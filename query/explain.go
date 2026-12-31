@@ -6,6 +6,8 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+const columnarScanPath = "columnar_scan"
+
 // ExplainOptions supplies immutable source metadata to an EXPLAIN request.
 // It is deliberately cold: ordinary execution does not construct or inspect
 // one. When IndexCatalogKnown is false, the renderer reports logical
@@ -368,13 +370,13 @@ func (p *plan) explainJSONAnalysis(
 	}
 	if options.ColumnarStorage && !options.PrimaryPoint {
 		if projCols, ok := sourcePlan.columnarProjectedCount(options.ColumnarSchema); ok {
-			plan.AccessPath = "columnar_vcsb_scan"
+			plan.AccessPath = columnarScanPath
 			plan.ColumnarProjectedCols = &projCols
 		}
 	}
 	if analysis != nil && analysis.Stats.ColumnarScan {
 		if plan.Analyze != nil && plan.Analyze.ActualAccessPath == "" {
-			plan.Analyze.ActualAccessPath = "columnar_vcsb_scan"
+			plan.Analyze.ActualAccessPath = columnarScanPath
 		}
 		if plan.ColumnarProjectedCols == nil {
 			projCols := analysis.Stats.ColumnarProjectedCols

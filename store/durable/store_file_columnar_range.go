@@ -2,7 +2,9 @@ package durable
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
@@ -41,7 +43,7 @@ func upperBoundColumnarKeys(keys [][]byte, target []byte) int {
 	return lo
 }
 
-// ScanColumnarRangeInto streams non-empty "VCSB" columnar primary leaves whose
+// ScanColumnarRangeInto streams non-empty "VCLF" columnar primary leaves whose
 // keys fall within [lower, upper) (or (lower, upper) when lowerExclusive is
 // true), decoding ONLY the requested column indices directly into the reusable
 // dst batch and invoking fn(dst, startRow, endRow) for each matching slice.
@@ -90,7 +92,7 @@ func (c *Table) ScanColumnarRangeInto(
 	return snap.ScanColumnarRangeInto(lower, upper, lowerExclusive, cols, dst, keys, fn)
 }
 
-// ScanColumnarRangeInto streams matching "VCSB" columnar rows within
+// ScanColumnarRangeInto streams matching "VCLF" columnar rows within
 // [lower, upper) (or (lower, upper) when lowerExclusive is true) from this
 // Snapshot's pinned generation, decoding ONLY cols into dst.
 func (s *Snapshot) ScanColumnarRangeInto(
@@ -391,6 +393,59 @@ func (c *Table) walkPrimaryCatalogLeafNodeFrom(
 	return nil
 }
 
+// ordinalBound applies bytewise ordering to an eight-byte big-endian run.
+// A prefix falls before its zero extension. A longer key falls after its
+// first eight bytes. Clamp before adding one so the last key can be MaxUint64.
+func ordinalBound(base uint64, rows int, key []byte, exclusive bool) int {
+	var buf [8]byte
+	copy(buf[:], key)
+	n := binary.BigEndian.Uint64(buf[:])
+	if n < base {
+		return 0
+	}
+	diff := n - base
+	if diff >= uint64(rows) {
+		return rows
+	}
+	if len(key) > 8 || len(key) == 8 && exclusive {
+		diff++
+	}
+	return int(diff)
+}
+
+func ordinalRange(base uint64, rows int, lower, upper []byte, exclusive bool) (start, end int, done bool) {
+	if len(lower) > 0 {
+		start = ordinalBound(base, rows, lower, exclusive)
+	}
+	end = rows
+	if len(upper) > 0 {
+		end = ordinalBound(base, rows, upper, false)
+	}
+	return start, end, end < rows
+}
+
+// fillOrdinals materializes at most the current callback's keys.
+func (k *ColumnarKeys) fillOrdinals(base uint64, count int) {
+	k.Keys = slices.Grow(k.Keys[:0], count)[:count]
+	k.arena = slices.Grow(k.arena[:0], count*8)[:count*8]
+	for i := range count {
+		key := k.arena[i*8 : i*8+8 : i*8+8]
+		binary.BigEndian.PutUint64(key, base+uint64(i))
+		k.Keys[i] = key
+	}
+}
+
+func (k *ColumnarKeys) selectChunk(full [][]byte, base uint64, off, count int) {
+	if k == nil {
+		return
+	}
+	if full == nil {
+		k.fillOrdinals(base+uint64(off), count)
+		return
+	}
+	k.Keys = full[off : off+count : off+count]
+}
+
 func columnarRangeBounds(keys [][]byte, lower, upper []byte, lowerExclusive bool) (startRow, endRow int, done bool) {
 	total := len(keys)
 	if len(lower) != 0 {
@@ -454,12 +509,13 @@ func (c *Table) decodeColumnarRangeLease(
 		}
 	}
 
-	if view.HasStripeOverflow() || view.HasKeysOverflow() || total > columnbatch.MaxBatchRows {
+	_, ordinal := view.OrdinalBase()
+	if ordinal || view.HasStripeOverflow() || view.HasKeysOverflow() || total > columnbatch.MaxBatchRows {
 		done, err := c.streamWideColumnarRangeLease(state, lease, &view, lower, upper, lowerExclusive, cols, dst, keys, fn)
 		return true, done, err
 	}
 
-	// Standard v1 leaf: check whether the whole leaf fits strictly inside [lower, upper).
+	// Standard leaf. check whether the whole leaf fits strictly inside [lower, upper).
 	allInside := true
 	if len(lower) != 0 {
 		cmp := bytes.Compare(firstKey, lower)
@@ -519,19 +575,19 @@ func (c *Table) streamWideColumnarRangeLease(
 ) (done bool, err error) {
 	total := view.Len()
 	hasStripeOv := view.HasStripeOverflow()
-	sHead := view.StripeOverflowHead()
-	sTotal := view.StripeTotalBytes()
+	stripe := stripeRef(view)
 	hasKeysOv := view.HasKeysOverflow()
 	kHead := view.KeyOverflowHead()
 	kTotal := view.KeyBlockTotalBytes()
 
+	base, ordinal := view.OrdinalBase()
 	kbuf := keys
-	if kbuf == nil {
+	if kbuf == nil && !ordinal && !hasKeysOv {
 		kbuf = columnarRangeKeysPool.Get()
 		defer columnarRangeKeysPool.Put(kbuf)
 	}
 	var inlineStripe []byte
-	if !hasKeysOv {
+	if !hasKeysOv && !ordinal {
 		var ok bool
 		kbuf.Keys, kbuf.arena, ok = view.DecodeKeysInto(kbuf.Keys[:0], kbuf.arena[:0])
 		if !ok {
@@ -573,7 +629,8 @@ func (c *Table) streamWideColumnarRangeLease(
 				keyOv  columnarOverflowBuf
 				hasOv  bool
 			)
-			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state); eErr == nil {
+			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state, 0); eErr == nil {
+				defer entry.release()
 				if kb, kbErr := c.getOrCacheOverflowKeyBlock(state, entry, total); kbErr != nil {
 					return false, kbErr
 				} else if kb != nil {
@@ -590,7 +647,7 @@ func (c *Table) streamWideColumnarRangeLease(
 				hasOv = true
 			}
 			var ok bool
-			kbuf.Keys, kbuf.arena, ok = storeio.DecodeKeyBlockInto(kbData, total, kbuf.Keys[:0], kbuf.arena[:0])
+			kbuf.Keys, kbuf.arena, ok = columnbatch.DecodeKeyBlockInto(kbData, total, kbuf.Keys[:0], kbuf.arena[:0])
 			if hasOv {
 				keyOv.release()
 			}
@@ -599,6 +656,8 @@ func (c *Table) streamWideColumnarRangeLease(
 			}
 			startRow, endRow, done = columnarRangeBounds(kbuf.Keys, lower, upper, lowerExclusive)
 		}
+	} else if ordinal {
+		startRow, endRow, done = ordinalRange(base, total, lower, upper, lowerExclusive)
 	} else {
 		startRow, endRow, done = columnarRangeBounds(kbuf.Keys, lower, upper, lowerExclusive)
 	}
@@ -606,17 +665,14 @@ func (c *Table) streamWideColumnarRangeLease(
 		return done, nil
 	}
 
-	fullKeys := kbuf.Keys
-	if hasStripeOv {
-		if err := c.streamWideOverflowRangeChunks(state, sHead, sTotal, total, startRow, endRow, cols, dst, keys, fullKeys, fn); err != nil {
-			return false, err
-		}
-		if keys != nil {
-			keys.Keys = fullKeys
-		}
-		return done, nil
+	var fullKeys [][]byte
+	if keys != nil && !ordinal {
+		fullKeys = keys.Keys
+		defer func() { keys.Keys = fullKeys }()
 	}
-
+	if hasStripeOv {
+		return done, c.streamWideOverflowRangeChunks(state, stripe, startRow, endRow, cols, dst, keys, fullKeys, base, fn)
+	}
 	sc := columnarWidePointScratch.Get()
 	defer columnarWidePointScratch.Put(sc)
 	for off := startRow; off < endRow; off += columnbatch.MaxBatchRows {
@@ -624,28 +680,23 @@ func (c *Table) streamWideColumnarRangeLease(
 		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, inlineStripe, off, chunkRows, cols, sc); err != nil {
 			return false, err
 		}
-		if keys != nil {
-			keys.Keys = fullKeys[off : off+chunkRows]
-		}
+		keys.selectChunk(fullKeys, base, off, chunkRows)
 		if err := fn(dst, 0, chunkRows); err != nil {
 			return false, err
 		}
-	}
-	if keys != nil {
-		keys.Keys = fullKeys
 	}
 	return done, nil
 }
 
 func (c *Table) streamWideOverflowRangeChunks(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	total, startRow, endRow int,
+	stripe overflowStripe,
+	startRow, endRow int,
 	cols []int,
 	dst *columnbatch.Batch,
 	keys *ColumnarKeys,
 	fullKeys [][]byte,
+	base uint64,
 	fn func(batch *columnbatch.Batch, startRow, endRow int) error,
 ) error {
 	var (
@@ -664,12 +715,12 @@ func (c *Table) streamWideOverflowRangeChunks(
 	for off := startRow; off < endRow; {
 		chunkEnd := min(endRow, (off/wideCacheChunkRows+1)*wideCacheChunkRows)
 		chunkRows := chunkEnd - off
-		handled, cErr := c.copyRowsFromWideCache(state, sHead, sTotal, total, off, chunkRows, cols, dst)
+		handled, cErr := c.copyRowsFromWideCache(state, stripe, off, chunkRows, cols, dst)
 		if cErr != nil {
 			return cErr
 		}
 		if !handled && cols != nil && len(cols) > 0 {
-			handled, cErr = c.decodeRangeChunkFromOverflowMiniStripe(state, sHead, sTotal, total, off, chunkRows, cols, dst)
+			handled, cErr = c.decodeOverflowProjection(state, stripe, off, chunkRows, cols, dst)
 			if cErr != nil {
 				return cErr
 			}
@@ -677,7 +728,7 @@ func (c *Table) streamWideOverflowRangeChunks(
 		if !handled {
 			if !hasFull {
 				var sErr error
-				stripeOv, sErr = c.readColumnarOverflowBuf(sHead, sTotal, state)
+				stripeOv, sErr = c.readColumnarOverflowBuf(stripe.head, stripe.total, state)
 				if sErr != nil {
 					return sErr
 				}
@@ -688,9 +739,7 @@ func (c *Table) streamWideOverflowRangeChunks(
 				return err
 			}
 		}
-		if keys != nil {
-			keys.Keys = fullKeys[off : off+chunkRows]
-		}
+		keys.selectChunk(fullKeys, base, off, chunkRows)
 		if err := fn(dst, 0, chunkRows); err != nil {
 			return err
 		}
@@ -699,38 +748,38 @@ func (c *Table) streamWideOverflowRangeChunks(
 	return nil
 }
 
-func (c *Table) decodeRangeChunkFromOverflowMiniStripe(
+func (c *Table) decodeOverflowProjection(
 	state *fileStoreState,
-	sHead storeio.PageRef,
-	sTotal uint32,
-	rows, rowStart, rowCount int,
+	stripe overflowStripe,
+	rowStart, rowCount int,
 	cols []int,
 	dst *columnbatch.Batch,
 ) (bool, error) {
-	entry, err := c.getOrBuildOverflowDir(sHead, sTotal, state)
+	entry, err := c.getOrBuildOverflowDir(stripe.head, stripe.total, state, stripe.cols)
 	if err != nil {
 		return true, err
 	}
+	defer entry.release()
 	r := overflowChainReaderPool.Get()
 	r.cachedEntry = nil
 	r.cachedSpanIdx = -1
 	defer overflowChainReaderPool.Put(r)
 
-	colIdx, err := c.getOrBuildOverflowStripeColIndex(state, entry, r)
+	colIdx, err := c.overflowDirectory(state, entry, r)
 	if err != nil {
 		return true, err
 	}
-	if colIdx.rows != rows {
+	if colIdx.Rows() != stripe.rows {
 		return true, columnbatch.ErrCorruptStream
 	}
-	if len(cols) >= colIdx.numCols {
+	if len(cols) >= colIdx.NumCols() {
 		return false, nil
 	}
-	return c.decodeMiniStripeChunk(state, entry, r, colIdx, rowStart, rowCount, cols, dst)
+	return true, c.decodeOverflowColumns(state, entry, r, colIdx, rowStart, rowCount, cols, dst)
 }
 
 // findRangeInOverflowKeyChain finds [startRow, endRow) inside a restart-anchor
-// front-coded VCSB overflow key chain in O(log(rows/16)) reads without
+// front-coded VCLF overflow key chain in O(log(rows/16)) reads without
 // materializing the full key block.
 func (c *Table) findRangeInOverflowKeyChain(
 	state *fileStoreState,
@@ -743,25 +792,31 @@ func (c *Table) findRangeInOverflowKeyChain(
 	if rows <= 0 {
 		return 0, 0, false, nil
 	}
-	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state)
+	entry, err := c.getOrBuildOverflowDir(kHead, kTotal, state, 0)
 	if err != nil {
 		return 0, 0, false, err
 	}
+	defer entry.release()
 	if kb, kerr := c.getOrCacheOverflowKeyBlock(state, entry, rows); kerr != nil {
 		return 0, 0, false, kerr
 	} else if kb != nil {
 		startRow = 0
 		if len(lower) != 0 {
-			startRow, err = boundRowInCachedKeyBlock(kb.data, rows, lower, lowerExclusive)
-			if err != nil {
-				return 0, 0, false, err
+			var exact, ok bool
+			startRow, exact, ok = columnbatch.SeekKeyBlock(kb.data, rows, lower)
+			if !ok {
+				return 0, 0, false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			if exact && lowerExclusive {
+				startRow++
 			}
 		}
 		endRow = rows
 		if len(upper) != 0 {
-			endRow, err = boundRowInCachedKeyBlock(kb.data, rows, upper, false)
-			if err != nil {
-				return 0, 0, false, err
+			var ok bool
+			endRow, _, ok = columnbatch.SeekKeyBlock(kb.data, rows, upper)
+			if !ok {
+				return 0, 0, false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
 			if endRow < rows {
 				done = true

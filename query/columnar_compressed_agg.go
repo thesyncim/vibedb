@@ -37,8 +37,6 @@ type topNScanCtx struct {
 	projCols     []int
 	orderSlots   []int
 	projSlots    []int
-	orderBuf     [16]int
-	projBuf      [32]int
 	hasUnhandled bool
 	unbounded    bool
 	k            int
@@ -226,6 +224,8 @@ func evalSingleRowAggJITBlock(ctx *singleRowAggScanCtx, wIdx int, blockRows int,
 	if err := openStripeOnce(&ww.cSc, stripe); err != nil {
 		return err
 	}
+	defer ww.cSc.releaseStripe()
+	defer clear(jitSc.in.CompressedCols[:ctx.aggSpec.nCols])
 	vs := &ww.cSc.verified
 	strat := chooseScalarAggStrategy(vs, ctx.aggSpec.physCols[:ctx.aggSpec.nCols], blockRows, ctx.p.where != nil, ctx.aggSpec.hasSumOrAvg, true)
 	if strat == aggStrategyDirect && !ctx.hasUnhandled {
@@ -267,6 +267,8 @@ func evalSingleRowMultiAggJITBlock(ctx *singleRowAggScanCtx, wIdx int, blockRows
 	if err := openStripeOnce(&ww.cSc, stripe); err != nil {
 		return err
 	}
+	defer ww.cSc.releaseStripe()
+	defer clear(mSc.in.CompressedCols[:ctx.multiAggSpec.nCols])
 	vs := &ww.cSc.verified
 	hasSumOrAvg := false
 	for ti := range ctx.multiAggSpec.nTargets {
@@ -513,12 +515,20 @@ func (p *plan) runMultiColumnarGroupedAgg(
 	return true, nil
 }
 
-func (p *plan) fillTopNSlots(sc *fileColumnarScratch, orderBuf, projBuf []int) (orderSlots, projSlots []int) {
-	orderSlots = stackOrAlloc(orderBuf, len(p.order))
+// Both scan modes bind once per query. The executor owns the slots, and all
+// parallel readers finish before the next binding can replace them.
+func (p *plan) fillTopNSlots(sc *fileColumnarScratch) (orderSlots, projSlots []int) {
+	n := len(p.order) + len(p.columns)
+	buf := sc.slotBuf[:]
+	if n > len(buf) {
+		sc.extraSlots = resetSliceCap(sc.extraSlots, n)
+		buf = sc.extraSlots
+	}
+	orderSlots = buf[:len(p.order):len(p.order)]
 	for i, o := range p.order {
 		orderSlots[i] = sc.valToBatch[o.value]
 	}
-	projSlots = stackOrAlloc(projBuf, len(p.columns))
+	projSlots = buf[len(p.order):n:n]
 	for i, pc := range p.columns {
 		projSlots[i] = sc.valToBatch[pc.value]
 	}
@@ -615,7 +625,7 @@ func (p *plan) runMultiColumnarTopN(
 		}
 	}
 	ctx := &sc.topNCtx
-	orderSlots, projSlots := p.fillTopNSlots(sc, ctx.orderBuf[:], ctx.projBuf[:])
+	orderSlots, projSlots := p.fillTopNSlots(sc)
 
 	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
 	ws := sc.ensureWorkers(workers)
@@ -663,6 +673,7 @@ func (p *plan) runMultiColumnarTopN(
 			if merr := openStripeOnce(sc0, stripe); merr != nil {
 				return merr
 			}
+			defer sc0.releaseStripe()
 			vs := &sc0.verified
 			sel, hasSel, residual, matched, merr := evalStripePreds(vs, v.Rows(), preds, sc0)
 			if merr != nil || (hasSel && len(sel) == 0) {
@@ -821,7 +832,12 @@ func (p *plan) runMultiColumnarFallback(
 	_ = hasUnhandled
 	sc.fallbackSeg.Reset()
 	var allColsBuf [64]int
-	allCols := stackOrAlloc(allColsBuf[:], len(colNames))
+	allCols := allColsBuf[:]
+	if len(colNames) > len(allCols) {
+		sc.extraSlots = resetSliceCap(sc.extraSlots, len(colNames))
+		allCols = sc.extraSlots
+	}
+	allCols = allCols[:len(colNames)]
 	for i := range allCols {
 		allCols[i] = i
 	}

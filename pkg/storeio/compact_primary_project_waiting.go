@@ -35,11 +35,18 @@ type TypedRowProjector interface {
 func (v *CompactPrimaryStripeView) MergeMaskWaitingRows(
 	rows []MaskWaitingRow, projKeys []string, skipKeys bool, typed TypedRowProjector, sc *MaskProjectScratch,
 ) (int, bool) {
+	if sc == nil || v == nil || sc.borrowedRows || len(rows) > maxMaskSelectedRows-sc.rowCount {
+		return 0, false
+	}
 	old, total := sc.rowCount, sc.rowCount+len(rows)
 	if len(rows) == 0 {
 		return old, true
 	}
 	columns := len(projKeys)
+	if columns == 0 || columns != sc.colCount || len(sc.slots) != old ||
+		(!skipKeys && (len(sc.keyOffsets) != old || len(sc.keyEnds) != old)) {
+		return 0, false
+	}
 	sc.cols = slices.Grow(sc.cols, columns*total-len(sc.cols))[:columns*total]
 	sc.slots = slices.Grow(sc.slots, len(rows))[:total]
 	if !skipKeys {
@@ -49,29 +56,32 @@ func (v *CompactPrimaryStripeView) MergeMaskWaitingRows(
 	// A run is the leaf's rows between two waiting ones. Every row moves
 	// towards the end, so going backwards keeps the ones still to move intact.
 	// Columns go first, last one first, for the same reason.
-	sc.waitingAt = sc.waitingAt[:0]
+	var positions [maxMaskSelectedRows]int
+	waitingAt := positions[:len(rows)]
 	for i := range rows {
 		before := old
 		if !skipKeys {
 			before, _ = slices.BinarySearch(sc.ranks[:old], v.FirstRankFrom(rows[i].Key))
 		}
-		sc.waitingAt = append(sc.waitingAt, before)
+		waitingAt[i] = before
 	}
 	for c := columns - 1; c >= 0; c-- {
-		moveMaskRows(sc.cols[c*old:], c*(total-old), old, sc.waitingAt)
+		moveMaskRows(sc.cols[c*old:], c*(total-old), old, waitingAt)
 	}
-	moveMaskRows(sc.slots, 0, old, sc.waitingAt)
+	moveMaskRows(sc.slots, 0, old, waitingAt)
 	if !skipKeys {
-		moveMaskRows(sc.keyOffsets, 0, old, sc.waitingAt)
-		moveMaskRows(sc.keyEnds, 0, old, sc.waitingAt)
+		moveMaskRows(sc.keyOffsets, 0, old, waitingAt)
+		moveMaskRows(sc.keyEnds, 0, old, waitingAt)
 	}
 	sc.rowCount, sc.colCount = total, columns
 	var text *[]byte
-	if sc.waitingText = sc.waitingText[:0]; sc.KeepRaw {
+	// Existing typed cells may borrow the start of waitingText.
+	if sc.KeepRaw {
 		text = &sc.waitingText
 	}
+	sc.borrowedRows = true
 	for i := range rows {
-		at := sc.waitingAt[i] + i
+		at := waitingAt[i] + i
 		sc.slots[at] = rows[i].Slot
 		if !skipKeys {
 			sc.keyOffsets[at] = uint32(len(sc.keyBuf))
@@ -85,6 +95,8 @@ func (v *CompactPrimaryStripeView) MergeMaskWaitingRows(
 			projected = projectWaitingRow(value, projKeys, sc.cols[at:], total, sc.KeepRaw)
 		}
 		if !projected {
+			clear(sc.cols)
+			sc.borrowedRows = false
 			sc.rowCount = 0
 			return 0, false
 		}

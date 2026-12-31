@@ -857,3 +857,92 @@ func TestTimestampCanonicalizerDeepCTEAndLongArithmetic(t *testing.T) {
 		t.Fatalf("2-row mutation CTE returned %d rows, want 2", rowCount)
 	}
 }
+
+func TestRuntimeTimestampBindZeroAlloc(t *testing.T) {
+	ts := time.Date(2026, 12, 31, 23, 58, 59, 123456789, time.FixedZone("west", -3600))
+	nullable := sql.NullTime{Time: ts.Add(time.Second), Valid: true}
+	in := []any{&ts, nullable, ts, (*time.Time)(nil), &nullable, sql.NullTime{}}
+	order := []int{2, 1, 3, 5, 1, 4, 6}
+	want := []string{
+		"2027-01-01T00:59:00.123456Z", "2027-01-01T00:58:59.123456Z",
+		"2027-01-01T00:58:59.123456Z", "2027-01-01T00:59:00.123456Z",
+		"2027-01-01T00:58:59.123456Z", "", "",
+	}
+	types := []sqlast.SQLType{sqlast.SQLTypeTimestamp, sqlast.SQLTypeTimestampTZ}
+	var c conn
+	run := func() {
+		args, err := c.runtimeValuesOrdered(nil, order, len(in), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := CoerceParameters(args, types, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		for i, arg := range args {
+			if arg == nil && want[i] == "" {
+				continue
+			}
+			if raw, ok := arg.([]byte); ok && string(raw) == want[i] && len(raw) == cap(raw) {
+				continue
+			}
+			t.Fatalf("bound value %d = %v, want %s", i, arg, want[i])
+		}
+		clear(args)
+	}
+	run()
+	assertZeroAllocs(t, "ordered timestamp bind", 100, run)
+	ts = ts.Add(time.Minute)
+	want[1], want[4] = "2027-01-01T00:59:59.123456Z", "2027-01-01T00:59:59.123456Z"
+	run()
+	if _, err := c.runtimeValuesOrdered(nil, []int{1, 0}, len(in), in); err == nil {
+		t.Fatal("invalid slot accepted")
+	}
+	for i, v := range c.args {
+		if v != nil {
+			t.Fatalf("slot %d survived failed bind", i)
+		}
+	}
+	run()
+}
+
+func TestRuntimeTimestampBindLifetime(t *testing.T) {
+	db, session := openRuntimeSession(t)
+	defer db.Close()
+	defer session.Close()
+	ctx := context.Background()
+	if _, err := session.Exec(ctx, "CREATE TABLE events (id BIGINT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	write := runtimePrepare(t, session, "INSERT INTO events (id, ts) VALUES ($1, $2)")
+	start := time.Date(2026, 12, 31, 23, 58, 59, 123456789, time.UTC)
+	for i := range 3 {
+		ts := start.Add(time.Minute * time.Duration(i))
+		if _, err := write.Exec(ctx, []any{int64(i), &ts}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := runtimePrepare(t, session, "SELECT ts FROM events WHERE ts >= $1 ORDER BY id")
+	var cur Cursor
+	for i := range 3 {
+		ts := start.Add(time.Minute * time.Duration(i))
+		if err := read.QueryInto(ctx, []any{&ts}, &cur); err != nil {
+			t.Fatal(err)
+		}
+		for j := i; j < 3; j++ {
+			if !cur.Next() {
+				t.Fatalf("missing row %d", j)
+			}
+			got, ok := cur.Cell(0).TextBytes()
+			want := sqlast.FormatCanonicalTimestamptzUTC(start.Add(time.Minute * time.Duration(j)))
+			if !ok || string(got) != want {
+				t.Fatalf("row %d: got %q, want %q", j, got, want)
+			}
+		}
+		if cur.Next() {
+			t.Fatal("extra row")
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -131,7 +131,7 @@ func TestColumnarMultiTabletMacroSplit(t *testing.T) {
 	if len(tablets) < 2 {
 		t.Fatalf("expected >= 2 tablets after macro-split, got %d (%v)", len(tablets), tablets)
 	}
-	t.Logf("VCSB macro-split: %d tablets (%v), macroSplits=%d", len(tablets), tablets, stats.PrimaryMacroSplits)
+	t.Logf("VCLF macro-split: %d tablets (%v), macroSplits=%d", len(tablets), tablets, stats.PrimaryMacroSplits)
 
 	// Verify snapshot isolation: pre-split snapshot must still observe exact 180 rows & sum.
 	dst := columnbatch.GetBatch()
@@ -199,7 +199,7 @@ func TestColumnarMultiTabletMacroSplit(t *testing.T) {
 		t.Fatalf("GetColumnarInto miss: found=%v err=%v", found, err)
 	}
 
-	// Verify CompactOnline on the multi-tablet VCSB table.
+	// Verify CompactOnline on the multi-tablet VCLF table.
 	if _, err := col.CompactOnline(); err != nil {
 		t.Fatalf("CompactOnline multi-tablet: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestColumnarMultiTabletMacroSplit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat after delete: %v", err)
 	}
-	t.Logf("VCSB multi-tablet delete: size before=%d after=%d", infoBeforeDelete.Size(), infoAfterDelete.Size())
+	t.Logf("VCLF multi-tablet delete: size before=%d after=%d", infoBeforeDelete.Size(), infoAfterDelete.Size())
 
 	// Flush, Close, Verify, and Reopen!
 	if err := col.Flush(); err != nil {
@@ -321,7 +321,7 @@ func TestColumnarSalvageCatalogLossAndCorruptLeaf(t *testing.T) {
 		}
 		if col, err := Open(src, Options{}); err == nil {
 			_ = col.Close()
-			t.Fatal("Open accepted VCSB store with destroyed catalog")
+			t.Fatal("Open accepted VCLF store with destroyed catalog")
 		}
 
 		outPath := filepath.Join(t.TempDir(), "salvaged.vdb")
@@ -344,12 +344,12 @@ func TestColumnarSalvageCatalogLossAndCorruptLeaf(t *testing.T) {
 
 		vReport, err := Verify(out)
 		if err != nil || !vReport.OK() {
-			t.Fatalf("Verify salvaged VCSB store: err=%v findings=%+v", err, vReport.Findings)
+			t.Fatalf("Verify salvaged VCLF store: err=%v findings=%+v", err, vReport.Findings)
 		}
 
 		col, err := Open(out, Options{})
 		if err != nil {
-			t.Fatalf("Open salvaged VCSB store: %v", err)
+			t.Fatalf("Open salvaged VCLF store: %v", err)
 		}
 		defer col.Close()
 		if col.Len() != totalRows {
@@ -377,7 +377,7 @@ func TestColumnarSalvageCatalogLossAndCorruptLeaf(t *testing.T) {
 		src, _ := createSource(t, totalRows)
 		defer src.Close()
 
-		// Find all live VCSB leaves on disk grouped by distinct LogicalID.
+		// Find all live VCLF leaves on disk grouped by distinct LogicalID.
 		leaves := verifyScanFile(t, src, storeio.PagePrimaryLeaf)
 		byLogical := make(map[uint64][]storeio.PageRef)
 		var logicalOrder []uint64
@@ -394,7 +394,7 @@ func TestColumnarSalvageCatalogLossAndCorruptLeaf(t *testing.T) {
 			}
 		}
 		if len(logicalOrder) < 3 {
-			t.Fatalf("expected >= 3 distinct VCSB leaf buckets, got %d", len(logicalOrder))
+			t.Fatalf("expected >= 3 distinct VCLF leaf buckets, got %d", len(logicalOrder))
 		}
 		// Corrupt bucket 1 via checksum break (all generations of that bucket).
 		victimChecksum := logicalOrder[1]
@@ -402,15 +402,20 @@ func TestColumnarSalvageCatalogLossAndCorruptLeaf(t *testing.T) {
 			verifyBreakChecksum(t, src, ref)
 		}
 		// Corrupt bucket 2 via payload bit-flip + page reseal (OpenPage succeeds,
-		// OpenColumnarPrimaryLeaf must reject fail-closed on stripe CRC32C).
+		// OpenColumnarPrimaryLeaf must reject the damaged final column).
 		victimPayload := logicalOrder[2]
 		for _, ref := range byLogical[victimPayload] {
 			page := make([]byte, ref.Length)
 			if _, err := src.ReadAt(page, int64(ref.Offset)); err != nil {
 				t.Fatal(err)
 			}
-			// Flip a byte inside the embedded columnar stripe payload and reseal page.
-			page[storeio.PageHeaderSize+40] ^= 0x80
+			payload := page[storeio.PageHeaderSize:]
+			h, err := columnbatch.ParseLeafHeader(payload)
+			if err != nil || h.Flags != 0 || h.StripeSecLen == 0 {
+				t.Fatalf("want standard leaf with inline stripe, got %+v, %v", h, err)
+			}
+			end := columnbatch.LeafHeaderBytes + int(h.KeySecLen) + int(h.StripeSecLen)
+			payload[end-1] ^= 0x80
 			if _, err := storeio.SealPage(page); err != nil {
 				t.Fatalf("SealPage: %v", err)
 			}

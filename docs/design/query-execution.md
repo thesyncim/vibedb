@@ -109,7 +109,13 @@ columns fall back to linear lookup.
 | Packed columns | Skip stripes via `WSK1`/`VTT1`, evaluate conjunctive `WHERE` (including same-column `OR` folded to `IN`) directly on compressed bytes, run direct/JIT scalar aggregates, fused 1- and 2-column dictionary or FOR/ALP `GROUP BY`, zero-pair weighted and semi/anti dictionary joins, and late-materialization Top-K before decoding surviving rows | Fall back to the general executor if an operator or encoding declines a stripe |
 | Full scan | Avoid index setup when scanning is appropriate | Visit the source under the same budgets and cancellation checks |
 
-For wide `VCSB` stripes, the compressed-domain executor keeps per-stripe
+A columnar access path appears as `columnar_scan` in the JSON plan.
+The [VCSD directory](../formats/storage-leaves.md#14-typed-columnar-primary-leaves-vclf)
+records each column's end offset and checksum. Scalar decoders and compressed
+operators use those offsets. A projected overflow scan can read the directory
+and selected spans without assembling an entire stripe.
+
+For wide `VCSD` stripes, the compressed-domain executor keeps per-stripe
 strategy selection adaptive (direct encoded, fused SIMD/JIT, or selective
 decode) and reports execution counters in `EXPLAIN ANALYZE` under `compressed`
 (`blocks_skipped_minmax`, `blocks_skipped_vtt1`, `dict_entries_evaluated`,

@@ -216,11 +216,11 @@ type Options struct {
 	// a container, oversized scalar, or overflow row makes only that stripe/path
 	// unprunable and never affects query correctness.
 	SkipIndexes []string
-	// ColumnarCols enables native "VCSB" typed columnar primary leaves for all
+	// ColumnarCols enables native "VCLF" typed columnar primary leaves for all
 	// batch, CheckpointGroup, point, and range operations on this table.
 	// When non-empty, each JSON object written via WriteBatch or Put is encoded
-	// directly into typed VCSB leaves matching these column specs, and AppendRaw,
-	// ContainsKey, and RangeRaw transparently project rows back from VCSB leaves.
+	// directly into typed VCLF leaves matching these column specs, and AppendRaw,
+	// ContainsKey, and RangeRaw transparently project rows back from VCLF leaves.
 	// Columnar tables do not maintain local exact/skip indexes or opaque values.
 	ColumnarCols []columnbatch.ColSpec
 	// PageSize is the base page of the ordered primary graph. It must be 4096:
