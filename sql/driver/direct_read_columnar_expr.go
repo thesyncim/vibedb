@@ -73,6 +73,7 @@ type durableProjPlan struct {
 	outColIdx    int
 	isFloat      bool
 	hasNullSynth bool
+	maxPrec      bool
 	prog         *exprjit.CompiledProgram
 	cols         []int // exprCol -> index in cc.cols
 	floatCols    []int // indices in cc.cols needing NaN/Inf check
@@ -178,6 +179,7 @@ type durableMultiAggPlan struct {
 	cols          []int // exprCol -> index in cc.cols
 	colKinds      []durableColKind
 	floatCols     []int // indices in cc.cols needing NaN/Inf check
+	maxPrec       bool
 	params        []durableParamBind
 	decs          []durableDecimalBind
 	temporalBinds []durableTemporalBind
@@ -613,7 +615,7 @@ func tryFoldNowExpr(se *sqlast.ScalarExpr, isDate bool) (durableNowBind, bool) {
 			if !okN {
 				return durableNowBind{}, false
 			}
-			if nb.months == 0 && nb.days == 0 && nb.dur == 0 {
+			if nb.months == 0 && nb.days == 0 && nb.dur == 0 && nb.preTruncUnit == 0 {
 				nb.preTruncUnit = unit
 			} else if nb.postTruncUnit == 0 {
 				nb.postTruncUnit = unit
@@ -683,7 +685,10 @@ func tryFoldLitTemporalExpr(se *sqlast.ScalarExpr, targetKind typedColumnKind) (
 	if se == nil {
 		return 0, false
 	}
-	if raw, _, ok := extractTemporalLitText(se); ok {
+	if raw, litKind, ok := extractTemporalLitText(se); ok {
+		if litKind != typedNone && litKind != targetKind {
+			return 0, false
+		}
 		return parseTemporalValue(targetKind, raw)
 	}
 	if se.Kind == sqlast.ScalarFunc && se.Value.Kind == sqlast.OperandString &&
@@ -1159,7 +1164,115 @@ func (b *durableWhereBuilder) bytesColPhys(path *sqlast.PathExpr) (int, bool) {
 	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeBytes {
 		return -1, false
 	}
+	if !isPlainBytewiseTextKind(b.colTypedKind(phys)) {
+		return -1, false
+	}
 	return phys, true
+}
+
+func (b *durableWhereBuilder) lowerInt64VsDecimalLit(lhs int32, op exprjit.Op, raw string, negated bool) (int32, bool) {
+	v, isExactInt, ok := parseDecimalLitFloorCeil(raw)
+	if !ok {
+		return -1, false
+	}
+	if isExactInt {
+		rhs, okR := b.push(exprjit.ConstI64(v))
+		if !okR {
+			return -1, false
+		}
+		idx, okE := b.push(exprjit.Binary(op, lhs, rhs))
+		return b.negateIf(idx, okE, negated)
+	}
+	var target int64
+	var iOp exprjit.Op
+	switch op {
+	case exprjit.OpLt, exprjit.OpLe:
+		target, iOp = v, exprjit.OpLe
+	case exprjit.OpGt, exprjit.OpGe:
+		if v == math.MaxInt64 {
+			return -1, false
+		}
+		target, iOp = v+1, exprjit.OpGe
+	default:
+		return -1, false
+	}
+	rhs, okR := b.push(exprjit.ConstI64(target))
+	if !okR {
+		return -1, false
+	}
+	idx, okE := b.push(exprjit.Binary(iOp, lhs, rhs))
+	return b.negateIf(idx, okE, negated)
+}
+
+func parseDecimalLitFloorCeil(raw string) (floorVal int64, isExactInt bool, ok bool) {
+	s := raw
+	if len(s) == 0 {
+		return 0, false, false
+	}
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if s[0] == '+' {
+		s = s[1:]
+	}
+	if len(s) == 0 {
+		return 0, false, false
+	}
+	dot := strings.IndexByte(s, '.')
+	intPart := s
+	fracPart := ""
+	if dot >= 0 {
+		intPart = s[:dot]
+		fracPart = s[dot+1:]
+	}
+	if len(intPart) == 0 && len(fracPart) == 0 {
+		return 0, false, false
+	}
+	for i := range len(intPart) {
+		if intPart[i] < '0' || intPart[i] > '9' {
+			return 0, false, false
+		}
+	}
+	hasNonZeroFrac := false
+	for i := range len(fracPart) {
+		c := fracPart[i]
+		if c < '0' || c > '9' {
+			return 0, false, false
+		}
+		if c != '0' {
+			hasNonZeroFrac = true
+		}
+	}
+	var mag int64
+	if len(intPart) > 0 {
+		u, err := strconv.ParseUint(intPart, 10, 64)
+		if err != nil {
+			return 0, false, false
+		}
+		if neg {
+			if hasNonZeroFrac {
+				if u >= 1<<63 {
+					return 0, false, false
+				}
+				return -int64(u) - 1, false, true
+			}
+			if u > 1<<63 {
+				return 0, false, false
+			}
+			return -int64(u), true, true
+		}
+		if u > math.MaxInt64 {
+			return 0, false, false
+		}
+		mag = int64(u)
+	} else if neg && hasNonZeroFrac {
+		return -1, false, true
+	}
+	if !hasNonZeroFrac {
+		return mag, true, true
+	}
+	return mag, false, true
 }
 
 func (b *durableWhereBuilder) bindStrCol(phys int) (uint8, bool) {
@@ -1788,6 +1901,9 @@ func (b *durableWhereBuilder) promoteToFloat(ev durableExprVal) (durableExprVal,
 		return ev, true
 	}
 	if ev.isConst {
+		if absU64(ev.constI) > 1<<53 {
+			return durableExprVal{}, false
+		}
 		f := float64(ev.constI)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return durableExprVal{}, false
@@ -1799,6 +1915,7 @@ func (b *durableWhereBuilder) promoteToFloat(ev durableExprVal) (durableExprVal,
 		bi, ok := b.pushBound(durableBoundNode{kind: dBoundConstF64, constF: f})
 		return durableExprVal{node: ni, bound: bi, isFloat: true, isConst: true, constF: f}, ok
 	}
+	b.maxI64Prec = true
 	ni, ok := b.push(exprjit.Unary(exprjit.OpI64ToF64, ev.node))
 	if !ok {
 		return durableExprVal{}, false
@@ -1899,8 +2016,10 @@ func (b *durableWhereBuilder) lowerScalarCase(se *sqlast.ScalarExpr, hintFloat b
 	hasSelVal := false
 	if se.Left != nil {
 		if se.Left.Kind == sqlast.ScalarPath {
-			if phys, isBytes := b.bytesColPhys(se.Left.Path); isBytes {
-				selStrPhys = phys
+			if _, _, isTyped := b.typedColPhys(se.Left.Path); !isTyped {
+				if phys, isBytes := b.bytesColPhys(se.Left.Path); isBytes {
+					selStrPhys = phys
+				}
 			}
 		}
 		if selStrPhys < 0 {
@@ -2853,6 +2972,9 @@ func (b *durableWhereBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat
 	}
 	b.hasArith = true
 	if lhs.isFloat || rhs.isFloat {
+		if lhs.isFloat != rhs.isFloat && (isUncastDecimalLit(se.Left) || isUncastDecimalLit(se.Right)) {
+			return durableExprVal{}, false
+		}
 		var ok bool
 		if lhs, ok = b.promoteToFloat(lhs); !ok {
 			return durableExprVal{}, false
@@ -3258,8 +3380,38 @@ func evalBoundNodes(bounds []durableBoundNode, cc *directColumnarCache, in *expr
 	return true
 }
 
+func isExactNumericParam(raw any) bool {
+	switch x := raw.(type) {
+	case int:
+		return absU64(int64(x)) <= uint64(1)<<53
+	case int8, int16, int32, uint8, uint16, uint32:
+		return true
+	case int64:
+		return absU64(x) <= uint64(1)<<53
+	case uint64:
+		return x <= uint64(1)<<53
+	case uint:
+		return uint64(x) <= uint64(1)<<53
+	case float32:
+		return !math.IsNaN(float64(x)) && !math.IsInf(float64(x), 0)
+	case float64:
+		return !math.IsNaN(x) && !math.IsInf(x, 0)
+	case string:
+		_, _, _, ok := parsePGExactFloat64(strings.TrimSpace(x))
+		return ok
+	case []byte:
+		_, _, _, ok := parsePGExactFloat64(strings.TrimSpace(string(x)))
+		return ok
+	default:
+		return false
+	}
+}
+
 func bindDurableParams(params []durableParamBind, args []any, in *exprjit.EvalInput) bool {
 	for _, pb := range params {
+		if pb.exactNumeric && !isExactNumericParam(args[pb.argIdx]) {
+			return false
+		}
 		if pb.isFloat {
 			f, ok := coerceDurableFloatArg(args[pb.argIdx])
 			if !ok || math.IsInf(f, 0) {
@@ -3437,6 +3589,34 @@ func prepareDurableEvalInput(
 	)
 }
 
+func intColsWithinF64Prec(cc *directColumnarCache, cols []int) bool {
+	for _, pos := range cols {
+		if pos < 0 {
+			continue
+		}
+		col := &cc.cols[pos]
+		if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
+			if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isUncastDecimalLit(se *sqlast.ScalarExpr) bool {
+	for se != nil && se.Kind == sqlast.ScalarUnary && (se.Op == sqlast.ScalarPositive || se.Op == sqlast.ScalarNegative) {
+		se = se.Left
+	}
+	if se == nil || se.Kind != sqlast.ScalarLiteral || se.Value.Kind != sqlast.OperandNumber {
+		return false
+	}
+	if se.Value.Type == sqlast.SQLTypeFloat8 {
+		return false
+	}
+	return strings.ContainsAny(se.Value.Text, ".eE")
+}
+
 func prepareDurableEvalInputTyped(
 	cc *directColumnarCache,
 	cols []int,
@@ -3461,18 +3641,8 @@ func prepareDurableEvalInputTyped(
 	if usesFloat && !floatColsClean(cc, floatCols) {
 		return false
 	}
-	if maxPrec {
-		for _, pos := range cols {
-			if pos < 0 {
-				continue
-			}
-			col := &cc.cols[pos]
-			if col.typ == columnbatch.TypeInt64 && col.hasMinMax {
-				if absU64(col.loI64) > 1<<53 || absU64(col.hiI64) > 1<<53 {
-					return false
-				}
-			}
-		}
+	if maxPrec && !intColsWithinF64Prec(cc, cols) {
+		return false
 	}
 	if !bindDurableParams(params, args, in) || !bindDurableDecimals(decs, cc, args, in) {
 		return false
@@ -3656,7 +3826,8 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 		}
 		wb := durableWhereBuilder{s: s, cSchema: cSchema, scanCols: scanCols}
 		ev, ok := wb.lowerScalar(c.Scalar, false)
-		if !ok || len(wb.strPhys) > 0 || len(wb.decs) > 0 || len(wb.probeSets) > 0 || len(wb.bitsets) > 0 {
+		if !ok || len(wb.strPhys) > 0 || len(wb.decs) > 0 || len(wb.probeSets) > 0 || len(wb.bitsets) > 0 ||
+			len(wb.exprKinds) > 0 || len(wb.temporalBinds) > 0 || len(wb.uuidBinds) > 0 || len(wb.nowBinds) > 0 {
 			return nil, false
 		}
 		sink := exprjit.SinkProjectI64
@@ -3680,6 +3851,7 @@ func (sc *directColumnarScan) planProjections(s *stmt, cSchema *query.ColumnarSc
 			outColIdx:    colIdx,
 			isFloat:      ev.isFloat,
 			hasNullSynth: wb.hasNullSynth,
+			maxPrec:      wb.maxI64Prec,
 			prog:         cp,
 			cols:         wb.exprPhys,  // remapped after final sort
 			floatCols:    wb.floatPhys, // remapped after final sort
@@ -3883,6 +4055,7 @@ func (sc *directColumnarScan) planMultiAgg(s *stmt, cSchema *query.ColumnarSchem
 		cols:          aggCols,
 		colKinds:      wb.exprKinds,
 		floatCols:     remapIndices(wb.floatPhys, scanCols),
+		maxPrec:       wb.maxI64Prec,
 		params:        wb.params,
 		decs:          remapDecBinds(wb.decs, scanCols),
 		temporalBinds: wb.temporalBinds,
@@ -3916,7 +4089,7 @@ func (sc *directColumnarScan) evalProjections(args []any, colOIDs []int32, nRows
 		} else if oid != pgDirectOIDInt8 && oid != pgDirectOIDInt4 && oid != pgDirectOIDInt2 && oid != pgDirectOIDFloat8 {
 			return false
 		}
-		if !floatColsClean(cc, pp.floatCols) {
+		if !floatColsClean(cc, pp.floatCols) || (pp.maxPrec && !intColsWithinF64Prec(cc, pp.cols)) {
 			return false
 		}
 		in := durableWhereInputPool.Get()
@@ -3984,7 +4157,7 @@ func (sc *directColumnarScan) execMultiAgg(dst []byte, colOIDs []int32, formats 
 	if cc.rows > 0 {
 		in := durableWhereInputPool.Get()
 		ok := prepareDurableEvalInputTyped(
-			cc, mp.cols, mp.colKinds, mp.floatCols, true, false,
+			cc, mp.cols, mp.colKinds, mp.floatCols, true, mp.maxPrec,
 			mp.params, mp.decs, mp.temporalBinds, mp.uuidBinds, mp.nowBinds, mp.maxTruncUnit, sc.curNowMicros,
 			mp.strCols, mp.strTgts, mp.bounds,
 			&sc.boundBuf, &sc.strTargetBuf, args, in,

@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/query"
@@ -3392,9 +3393,12 @@ func encodeQueryWave14Ref(tb testing.TB, sess *Session, q string, oids []int32, 
 			case pgDirectOIDFloat8:
 				v, _ := cell.Float64()
 				out, _ = appendPGDirectFloat64(out, v, oid, fc)
-			case pgDirectOIDText, pgDirectOIDDate, pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+			case pgDirectOIDText, pgDirectOIDDate:
 				s, _ := cell.Text()
 				out = pgv3enc.AppendBytes(out, []byte(s))
+			case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+				s, _ := cell.Text()
+				out = appendPGDirectTimestampText(out, []byte(s), oid == pgDirectOIDTimestamptz)
 			case pgDirectOIDUUID:
 				s, _ := cell.Text()
 				out, _ = appendPGDirectUUID(out, []byte(s), fc)
@@ -3870,5 +3874,177 @@ func BenchmarkDurableColumnarWave14(b *testing.B) {
 				_, _ = encodeQueryWave14Ref(b, sess, refSQL, bc.oids, bc.fmts, bc.args...)
 			}
 		})
+	}
+}
+
+func TestDirectReadBugHuntRegressions(t *testing.T) {
+	// 1. rollbackPGDirect must never report handled=false, err=nil after partial flush.
+	buf := make([]byte, 16)
+	out, rows, handled, err := rollbackPGDirect(buf, 0, 8, 5, true)
+	if !handled || err != errColumnarWireFailed || rows != 5 || len(out) != 0 {
+		t.Fatalf("rollbackPGDirect(flushed=true) = (%d, %d, %v, %v), want (0, 5, true, errColumnarWireFailed)", len(out), rows, handled, err)
+	}
+	out, rows, handled, err = rollbackPGDirect(buf, 4, 8, 5, false)
+	if handled || err != nil || rows != 0 || len(out) != 4 {
+		t.Fatalf("rollbackPGDirect(flushed=false) = (%d, %d, %v, %v), want (4, 0, false, nil)", len(out), rows, handled, err)
+	}
+
+	// 2. Wire shape validators reject BPChar and flag fallible OIDs/formats.
+	if _, ok := validatePGDirectWireShape([]int32{pgDirectOIDBPChar}, []int16{0}); ok {
+		t.Fatal("validatePGDirectWireShape accepted BPChar")
+	}
+	if _, _, ok := validateDurableColumnarWireShape([]int32{pgDirectOIDBPChar}, []int16{0}); ok {
+		t.Fatal("validateDurableColumnarWireShape accepted BPChar")
+	}
+	if fallible, ok := validatePGDirectWireShape([]int32{pgDirectOIDUUID}, []int16{1}); !ok || !fallible {
+		t.Fatalf("binary UUID shape = (fallible=%v, ok=%v), want (true, true)", fallible, ok)
+	}
+	if fallible, hasNum, ok := validateDurableColumnarWireShape([]int32{pgDirectOIDNumeric}, []int16{0}); !ok || !fallible || !hasNum {
+		t.Fatalf("numeric shape = (fallible=%v, hasNum=%v, ok=%v), want (true, true, true)", fallible, hasNum, ok)
+	}
+	if fallible, _, ok := validateDurableColumnarWireShape([]int32{pgDirectOIDTimestamptz}, []int16{1}); !ok || !fallible {
+		t.Fatalf("binary timestamptz shape = (fallible=%v, ok=%v), want (true, true)", fallible, ok)
+	}
+	if _, ok := appendPGDirectText(nil, []byte("a"), pgDirectOIDBPChar, 0); ok {
+		t.Fatal("appendPGDirectText accepted BPChar")
+	}
+
+	// 3. appendPGDirectJSONRaw emits raw JSON verbatim and rejects non-JSON OIDs.
+	rawJSON := []byte(`{"a":1,"b":"x"}`)
+	gotJSON, ok := appendPGDirectJSONRaw(nil, rawJSON, pgDirectOIDJSON, 0)
+	if !ok || !bytes.Equal(gotJSON[4:], rawJSON) {
+		t.Fatalf("appendPGDirectJSONRaw = (%q, %v), want raw JSON", gotJSON, ok)
+	}
+	if _, ok := appendPGDirectJSONRaw(nil, rawJSON, pgDirectOIDNumeric, 0); ok {
+		t.Fatal("appendPGDirectJSONRaw accepted Numeric OID")
+	}
+
+	// 4. appendPGDirectInt64 formats float8 text via float64(v).
+	gotF8, ok := appendPGDirectInt64(nil, 9007199254740993, pgDirectOIDFloat8, 0)
+	if !ok || string(gotF8[4:]) != "9.007199254740992e+15" {
+		t.Fatalf("appendPGDirectInt64(float8 text) = (%q, %v), want 9.007199254740992e+15", gotF8, ok)
+	}
+
+	// 5. appendPGDirectTemporalMicros uses PG text for timestamp(tz) and ISO-8601 for text OID.
+	us := time.Date(2025, 6, 5, 1, 2, 3, 0, time.UTC).UnixMicro()
+	gotTS, ok := appendPGDirectTemporalMicros(nil, us, pgDirectOIDTimestamptz, 0)
+	if !ok || string(gotTS[4:]) != "2025-06-05 01:02:03+00" {
+		t.Fatalf("appendPGDirectTemporalMicros(tstz) = (%q, %v)", gotTS, ok)
+	}
+	gotTxt, ok := appendPGDirectTemporalMicros(nil, us, pgDirectOIDText, 0)
+	if !ok || string(gotTxt[4:]) != "2025-06-05T01:02:03.000000Z" {
+		t.Fatalf("appendPGDirectTemporalMicros(text) = (%q, %v)", gotTxt, ok)
+	}
+
+	// 6. isPlainBytewiseTextKind rejects non-plain bytewise kinds.
+	for _, k := range []typedColumnKind{typedInterval, typedTimeTZ, typedTime, typedBytea, typedBPChar, typedUUID, typedDate} {
+		if isPlainBytewiseTextKind(k) {
+			t.Fatalf("isPlainBytewiseTextKind(%v) = true, want false", k)
+		}
+	}
+	for _, k := range []typedColumnKind{typedNone, typedText, typedVarchar, typedName} {
+		if !isPlainBytewiseTextKind(k) {
+			t.Fatalf("isPlainBytewiseTextKind(%v) = false, want true", k)
+		}
+	}
+
+	// 7. parseDecimalLitFloorCeil exactness.
+	decCases := []struct {
+		in      string
+		want    int64
+		isExact bool
+		ok      bool
+	}{
+		{"10.000", 10, true, true},
+		{"10.000000000000000001", 10, false, true},
+		{"-10.3", -11, false, true},
+		{"-.5", -1, false, true},
+		{"-0.00", 0, true, true},
+		{"1e5", 0, false, false},
+		{"9223372036854775808.0", 0, false, false},
+	}
+	for _, tc := range decCases {
+		got, ex, ok := parseDecimalLitFloorCeil(tc.in)
+		if ok != tc.ok || ex != tc.isExact || got != tc.want {
+			t.Fatalf("parseDecimalLitFloorCeil(%q) = (%d, %v, %v), want (%d, %v, %v)", tc.in, got, ex, ok, tc.want, tc.isExact, tc.ok)
+		}
+	}
+
+	// 8. parsePGOrJSONArrayItems leading whitespace & trailing comma rejection.
+	var items []string
+	var hasNull bool
+	if !parsePGOrJSONArrayItems(`{ "a" , "b" }`, &items, &hasNull) || len(items) != 2 || items[0] != "a" || items[1] != "b" {
+		t.Fatalf("parsePGOrJSONArrayItems spaced = (%v, %v)", items, hasNull)
+	}
+	if parsePGOrJSONArrayItems(`{a,}`, &items, &hasNull) || parsePGOrJSONArrayItems(`{a, }`, &items, &hasNull) {
+		t.Fatal("parsePGOrJSONArrayItems accepted trailing comma")
+	}
+
+	// 9. parsePGExactFloat64 & isASCIIIntString.
+	for _, bad := range []string{"1_000", "0x1p4", "1.2345678901234567", "9007199254740993"} {
+		if _, _, _, ok := parsePGExactFloat64(bad); ok {
+			t.Fatalf("parsePGExactFloat64(%q) succeeded, want false", bad)
+		}
+	}
+	if _, _, _, ok := parsePGExactFloat64("123.45"); !ok {
+		t.Fatal("parsePGExactFloat64(123.45) failed")
+	}
+	if !isASCIIIntString("0") || !isASCIIIntString("-12") || isASCIIIntString("foo") || isASCIIIntString("") {
+		t.Fatal("isASCIIIntString mismatch")
+	}
+
+	// 10. Partitioned parent, non-plain PK, and int64*0.1 bail safely with parity.
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "bughunt.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if _, err := sess.Exec(ctx, `CREATE TABLE dec_mix (id BIGINT PRIMARY KEY, qty BIGINT NOT NULL) USING columnar`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `INSERT INTO dec_mix VALUES (1, 3), (2, 4)`); err != nil {
+		t.Fatal(err)
+	}
+	pDec, err := sess.Prepare(ctx, `SELECT COUNT(*) FROM dec_mix WHERE qty * 0.1 = 0.3`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pDec.Close()
+	if _, _, handled, err := pDec.WriteDirectPGv3(ctx, nil, []int32{pgDirectOIDInt8}, []int16{0}, nil, nil); err != nil || handled {
+		t.Fatalf("qty * 0.1 = 0.3: handled=%v err=%v, want false/nil", handled, err)
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE char_pk (id CHAR(4) PRIMARY KEY, v BIGINT NOT NULL) USING columnar`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `INSERT INTO char_pk VALUES ('ab', 7)`); err != nil {
+		t.Fatal(err)
+	}
+	pChar, err := sess.Prepare(ctx, `SELECT v FROM char_pk WHERE id = $1 LIMIT 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pChar.Close()
+	if sc := pChar.statement.directColumnarScan(); sc != nil && sc.point != nil {
+		t.Fatal("directColumnarScan.plan accepted CHAR(4) PK in sc.point")
+	}
+	if _, err := sess.Exec(ctx, `CREATE TABLE proj_case (id BIGINT PRIMARY KEY, attrs JSONB NOT NULL) USING columnar`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Exec(ctx, `INSERT INTO proj_case VALUES (1, '{"a":1}'::jsonb)`); err != nil {
+		t.Fatal(err)
+	}
+	pCase, err := sess.Prepare(ctx, `SELECT CASE WHEN attrs ? 'a' THEN 1 ELSE 0 END FROM proj_case`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pCase.Close()
+	if _, _, handled, err := pCase.WriteDirectPGv3(ctx, nil, []int32{pgDirectOIDInt8}, []int16{0}, nil, nil); err != nil || handled {
+		t.Fatalf("CASE WHEN attrs ? 'a': handled=%v err=%v, want false/nil", handled, err)
 	}
 }

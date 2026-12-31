@@ -1035,9 +1035,11 @@ func TestWideCopyCanonicalizesTypedBytes(t *testing.T) {
 			for _, row := range refRows {
 				var rs int
 				want, rs = pgv3enc.BeginDataRow(want, uint16(len(tc.oids)))
-				for _, s := range row {
+				for j, s := range row {
 					if s == "<NULL>" {
 						want = pgv3enc.AppendNull(want)
+					} else if pgDirectFormatFor(tc.fmts, j) == 0 && (tc.oids[j] == pgDirectOIDTimestamp || tc.oids[j] == pgDirectOIDTimestamptz) {
+						want = appendPGDirectTimestampText(want, []byte(s), tc.oids[j] == pgDirectOIDTimestamptz)
 					} else {
 						want = pgv3enc.AppendBytes(want, []byte(s))
 					}

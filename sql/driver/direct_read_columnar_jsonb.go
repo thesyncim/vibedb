@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibeexpr/jsonb"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -18,7 +19,7 @@ import (
 
 const (
 	maxJSONBShredKeys     = 16
-	maxJSONBFallbackKeys  = 16
+	maxJSONBFallbackKeys  = max(32, exprjit.MaxCols)
 	maxJSONBContainsCache = 16
 )
 
@@ -170,21 +171,23 @@ type jsonbContainsCacheEntry struct {
 }
 
 type directJSONBCol struct {
-	built      bool
-	ok         bool
-	allObjects bool
-	rows       int
-	gen        uint64
-	col        exprjit.JSONBCol
-	enc        jsonb.Encoder
-	rowNulls   []uint64
-	rowIDs     []int64
-	tmpBuf     []byte
-	shred      []jsonbKeyData
-	shredIdx   map[string]int
-	fbKeys     []jsonbKeyData
-	fbIdx      map[string]int
-	contains   []jsonbContainsCacheEntry
+	built         bool
+	ok            bool
+	allObjects    bool
+	rows          int
+	gen           uint64
+	col           exprjit.JSONBCol
+	enc           jsonb.Encoder
+	rowNulls      []uint64
+	rowIDs        []int64
+	tmpBuf        []byte
+	shred         []jsonbKeyData
+	shredIdx      map[string]int
+	fbKeys        []jsonbKeyData
+	fbIdx         map[string]int
+	fbEvict       int
+	contains      []jsonbContainsCacheEntry
+	containsEvict int
 }
 
 func (j *directJSONBCol) reset() {
@@ -192,7 +195,6 @@ func (j *directJSONBCol) reset() {
 	j.ok = false
 	j.allObjects = true
 	j.rows = 0
-	j.gen = 0
 	j.col.Data = j.col.Data[:0]
 	j.col.Offsets = j.col.Offsets[:0]
 	j.rowNulls = j.rowNulls[:0]
@@ -484,7 +486,11 @@ func (j *directJSONBCol) shredHotKeys(freq map[string]int, rows int) {
 			for i := range j.shred {
 				sk := &j.shred[i]
 				sk.tags[r] = exprjit.JSONBTypeMissing
-				sk.present[r] = 0
+				if ok && doc.Exists(sk.keyBytes) {
+					sk.present[r] = 1
+				} else {
+					sk.present[r] = 0
+				}
 				setBit(sk.i64Nulls, r)
 				setBit(sk.f64Nulls, r)
 				setBit(sk.boolNulls, r)
@@ -590,15 +596,18 @@ func (j *directJSONBCol) getKeyData(key string) *jsonbKeyData {
 		return &j.fbKeys[idx]
 	}
 	if len(j.fbKeys) >= maxJSONBFallbackKeys {
-		// Evict oldest fallback slot to bound memory.
-		old := &j.fbKeys[0]
-		delete(j.fbIdx, old.key)
-		old.reset()
-		old.key = key
-		old.keyBytes = append(old.keyBytes[:0], key...)
-		old.isFallback = true
-		j.fbIdx[key] = 0
-		return old
+		// Replace evicted slot with a fresh struct so slices already bound
+		// into the active EvalInput are never mutated in place.
+		idx := j.fbEvict % len(j.fbKeys)
+		j.fbEvict++
+		delete(j.fbIdx, j.fbKeys[idx].key)
+		j.fbKeys[idx] = jsonbKeyData{
+			key:        key,
+			keyBytes:   []byte(key),
+			isFallback: true,
+		}
+		j.fbIdx[key] = idx
+		return &j.fbKeys[idx]
 	}
 	idx := len(j.fbKeys)
 	j.fbKeys = append(j.fbKeys, jsonbKeyData{})
@@ -702,14 +711,27 @@ func (j *directJSONBCol) ensureF64(kd *jsonbKeyData) ([]float64, []uint64, bool)
 	if _, err := exprjit.EvalJSONBGetF64Batch(j.col, kd.keyBytes, j.rowNulls, kd.f64s, kd.f64Nulls); err != nil {
 		return nil, nil, false
 	}
+	hasNulls := len(j.rowNulls) > 0
 	for r := range rows {
-		if getBit(kd.f64Nulls, r) {
+		if getBit(kd.f64Nulls, r) || (hasNulls && getBit(j.rowNulls, r)) {
 			continue
 		}
 		f := kd.f64s[r]
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			kd.hasBigNum = true
 			setBit(kd.f64Nulls, r)
+			continue
+		}
+		doc, ok := jsonbDocValueAt(j.col, r)
+		if !ok || doc.Kind() != jsonb.Object {
+			continue
+		}
+		sub, found := doc.Get(kd.keyBytes)
+		if found && sub.Kind() == jsonb.Number {
+			if _, _, _, exact := jsonbNumberExactFloat64(sub); !exact {
+				kd.hasBigNum = true
+				break
+			}
 		}
 	}
 	kd.f64Built = true
@@ -806,6 +828,9 @@ func (j *directJSONBCol) ensureStrViews(kd *jsonbKeyData, rawOnly bool) ([]exprj
 		var raw []byte
 		if kind == jsonb.String {
 			raw, _ = sub.Str()
+		} else if kind == jsonb.Object || kind == jsonb.Array {
+			// Bail so ->> formatting matches func_json.go's compact JSON output.
+			return nil, nil, nil, false, false
 		} else {
 			j.tmpBuf = sub.AppendUnquoted(j.tmpBuf[:0])
 			raw = j.tmpBuf
@@ -919,21 +944,15 @@ func (j *directJSONBCol) ensureNumericCast(kd *jsonbKeyData) ([]int64, []float64
 		case jsonb.String:
 			s, _ := sub.Str()
 			txt := strings.TrimSpace(byteview.String(s))
-			if iv, err := strconv.ParseInt(txt, 10, 64); err == nil {
-				abs := uint64(iv)
-				if iv < 0 {
-					abs = 0 - abs
-				}
-				if abs > (uint64(1) << 53) {
-					return nil, nil, nil, false, false
-				}
-				kd.numParseI64[r] = iv
-				kd.numParseF64[r] = float64(iv)
-			} else if fv, err := strconv.ParseFloat(txt, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-				allInt = false
-				kd.numParseF64[r] = fv
-			} else {
+			fv, iv, isInt, okP := parsePGExactFloat64(txt)
+			if !okP {
 				return nil, nil, nil, false, false
+			}
+			kd.numParseF64[r] = fv
+			if isInt {
+				kd.numParseI64[r] = iv
+			} else {
+				allInt = false
 			}
 		default:
 			return nil, nil, nil, false, false
@@ -971,16 +990,17 @@ func (j *directJSONBCol) ensureContainsCached(needleRaw []byte) []uint64 {
 		}
 	}
 	bits := j.evalContainsBitmap(jsonb.Value(needleRaw), nil)
-	if len(j.contains) >= maxJSONBContainsCache {
-		e := &j.contains[0]
-		e.needle = append(e.needle[:0], needleRaw...)
-		e.bits = j.evalContainsBitmap(jsonb.Value(needleRaw), e.bits)
-		return e.bits
-	}
-	j.contains = append(j.contains, jsonbContainsCacheEntry{
+	entry := jsonbContainsCacheEntry{
 		needle: append([]byte(nil), needleRaw...),
 		bits:   bits,
-	})
+	}
+	if len(j.contains) >= maxJSONBContainsCache {
+		idx := j.containsEvict % len(j.contains)
+		j.containsEvict++
+		j.contains[idx] = entry
+		return bits
+	}
+	j.contains = append(j.contains, entry)
 	return bits
 }
 
@@ -1008,12 +1028,128 @@ func (j *directJSONBCol) evalExistsBitmap(key []byte, dst []uint64) []uint64 {
 
 // --- AST matching helpers ---
 
+func columnarJSONBCols(meta *tableMeta, cSchema *query.ColumnarSchema) []bool {
+	if meta == nil || meta.Schema == nil || cSchema == nil || len(cSchema.Columns) == 0 {
+		return nil
+	}
+	var out []bool
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if len(f.Path) < 2 || f.Path[0] != '/' || !eqFoldASCII(f.SQLType, "JSONB") {
+			continue
+		}
+		idx := cSchema.IndexOf(f.Path[1:])
+		if idx < 0 || idx >= len(cSchema.Types) || cSchema.Types[idx] != columnbatch.TypeDynamic {
+			continue
+		}
+		if out == nil {
+			out = make([]bool, len(cSchema.Columns))
+		}
+		out[idx] = true
+	}
+	return out
+}
+
+func isASCIIIntString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' || s[0] == '+' {
+		if len(s) == 1 {
+			return false
+		}
+		i = 1
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parsePGExactFloat64(txt string) (f float64, iv int64, isInt, ok bool) {
+	if len(txt) == 0 {
+		return 0, 0, false, false
+	}
+	i := 0
+	if txt[i] == '+' || txt[i] == '-' {
+		i++
+		if i >= len(txt) {
+			return 0, 0, false, false
+		}
+	}
+	hasDot := false
+	hasExp := false
+	hasDigit := false
+	sig := 0
+	started := false
+	for i < len(txt) {
+		ch := txt[i]
+		switch {
+		case ch >= '0' && ch <= '9':
+			hasDigit = true
+			if ch != '0' {
+				started = true
+			}
+			if started {
+				sig++
+			}
+			i++
+		case ch == '.' && !hasDot:
+			hasDot = true
+			i++
+		case ch == 'e' || ch == 'E':
+			if !hasDigit {
+				return 0, 0, false, false
+			}
+			hasExp = true
+			i++
+			if i < len(txt) && (txt[i] == '+' || txt[i] == '-') {
+				i++
+			}
+			expDigits := 0
+			for i < len(txt) && txt[i] >= '0' && txt[i] <= '9' {
+				expDigits++
+				i++
+			}
+			if expDigits == 0 || i != len(txt) {
+				return 0, 0, false, false
+			}
+		default:
+			return 0, 0, false, false
+		}
+	}
+	if !hasDigit || sig > 15 {
+		return 0, 0, false, false
+	}
+	if !hasDot && !hasExp {
+		if v, err := strconv.ParseInt(txt, 10, 64); err == nil {
+			if absU64(v) > uint64(1)<<53 {
+				return 0, 0, false, false
+			}
+			return float64(v), v, true, true
+		}
+		return 0, 0, false, false
+	}
+	fv, err := strconv.ParseFloat(txt, 64)
+	if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
+		return 0, 0, false, false
+	}
+	return fv, 0, false, true
+}
+
+func (b *durableWhereBuilder) isJSONBCol(phys int) bool {
+	return b.ext != nil && phys >= 0 && phys < len(b.ext.jsonbCols) && b.ext.jsonbCols[phys]
+}
+
 func (b *durableWhereBuilder) jsonbColPhys(path *sqlast.PathExpr) (int, bool) {
 	if path == nil || path.JSONStep || len(path.Segments) != 1 || path.Segments[0].IsIndex {
 		return -1, false
 	}
 	phys := b.cSchema.IndexOf(path.Segments[0].Key)
-	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeDynamic {
+	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeDynamic || !b.isJSONBCol(phys) {
 		return -1, false
 	}
 	return phys, true
@@ -1027,7 +1163,7 @@ func (b *durableWhereBuilder) jsonbExtractKey(path *sqlast.PathExpr, wantJSONSte
 		return -1, "", false
 	}
 	phys = b.cSchema.IndexOf(path.Segments[0].Key)
-	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeDynamic {
+	if phys < 0 || phys >= len(b.cSchema.Types) || b.cSchema.Types[phys] != columnbatch.TypeDynamic || !b.isJSONBCol(phys) {
 		return -1, "", false
 	}
 	return phys, path.Segments[1].Key, true
@@ -1637,6 +1773,9 @@ func (b *durableWhereBuilder) matchJSONBExtractFunc(se *sqlast.ScalarExpr, fnNam
 		keyArg == nil || keyArg.Kind != sqlast.ScalarLiteral || keyArg.Value.Kind != sqlast.OperandString {
 		return -1, "", false
 	}
+	if isASCIIIntString(keyArg.Value.Text) {
+		return -1, "", false
+	}
 	phys, ok = b.jsonbColPhys(colArg.Path)
 	if !ok {
 		return -1, "", false
@@ -1724,8 +1863,7 @@ func isJSONBNumericCast(se *sqlast.ScalarExpr) bool {
 		return false
 	}
 	switch se.CastHint {
-	case sqlast.ScalarCastHintNone, sqlast.ScalarCastHintInt2, sqlast.ScalarCastHintInt4,
-		sqlast.ScalarCastHintInt8, sqlast.ScalarCastHintFloat4, sqlast.ScalarCastHintFloat8:
+	case sqlast.ScalarCastHintNone, sqlast.ScalarCastHintFloat8:
 		return true
 	default:
 		return false
@@ -1867,7 +2005,25 @@ func jsonbScalarLiteralOperand(se *sqlast.ScalarExpr) (sqlast.Operand, bool) {
 	case sqlast.ScalarLiteral:
 		return se.Value, true
 	case sqlast.ScalarCast:
-		return jsonbScalarLiteralOperand(se.Left)
+		op, ok := jsonbScalarLiteralOperand(se.Left)
+		if !ok {
+			return sqlast.Operand{}, false
+		}
+		switch se.Cast {
+		case sqlast.ScalarCastText:
+			if se.CastHint == sqlast.ScalarCastHintNone && op.Kind == sqlast.OperandString {
+				return op, true
+			}
+		case sqlast.ScalarCastNumeric:
+			if (se.CastHint == sqlast.ScalarCastHintNone || se.CastHint == sqlast.ScalarCastHintFloat8) && op.Kind == sqlast.OperandNumber {
+				return op, true
+			}
+		case sqlast.ScalarCastBoolean:
+			if se.CastHint == sqlast.ScalarCastHintNone && op.Kind == sqlast.OperandBool {
+				return op, true
+			}
+		}
+		return sqlast.Operand{}, false
 	case sqlast.ScalarUnary:
 		if se.Op == sqlast.ScalarPositive {
 			return jsonbScalarLiteralOperand(se.Left)
@@ -1948,6 +2104,19 @@ func (b *durableWhereBuilder) lowerJSONBCaseCompare(ex *sqlast.Expr) (int32, boo
 	}
 	switch {
 	case typeName == "number" && !rIsBool:
+		isExactParam := false
+		if arm.Result.CastHint == sqlast.ScalarCastHintNone {
+			switch rhsOp.Kind {
+			case sqlast.OperandNumber, sqlast.OperandString:
+				if _, _, _, exact := parsePGExactFloat64(strings.TrimSpace(rhsOp.Text)); !exact {
+					return -1, false
+				}
+			case sqlast.OperandParam:
+				isExactParam = true
+			default:
+				return -1, false
+			}
+		}
 		fNode, ok1 := b.jsonbNode(pPhys, jsonbModeF64, pKey)
 		if !ok1 {
 			return -1, false
@@ -1955,6 +2124,15 @@ func (b *durableWhereBuilder) lowerJSONBCaseCompare(ex *sqlast.Expr) (int32, boo
 		rhs, ok2 := b.operandNode(&rhsOp, true)
 		if !ok2 {
 			return -1, false
+		}
+		if isExactParam {
+			if argIdx, okP := resolveDirectParamIdx(b.s, rhsOp.Ordinal); okP {
+				for pi := range b.params {
+					if b.params[pi].argIdx == argIdx {
+						b.params[pi].exactNumeric = true
+					}
+				}
+			}
 		}
 		fOp := exprjit.OpF64Eq + (op - exprjit.OpEq)
 		idx, okE := b.push(exprjit.Binary(fOp, fNode, rhs))

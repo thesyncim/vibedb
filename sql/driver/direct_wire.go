@@ -55,17 +55,20 @@ func validatePGDirectWireShape(colOIDs []int32, formats []int16) (anyFallible bo
 		return false, false
 	}
 	for i := range width {
+		f := pgDirectFormatFor(formats, i)
+		if f != 0 && f != 1 {
+			return false, false
+		}
 		switch colOIDs[i] {
 		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
-			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar,
-			pgDirectOIDUUID:
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName:
+		case pgDirectOIDUUID:
+			if f == 1 {
+				anyFallible = true
+			}
 		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
 			anyFallible = true
 		default:
-			return false, false
-		}
-		f := pgDirectFormatFor(formats, i)
-		if f != 0 && f != 1 {
 			return false, false
 		}
 	}
@@ -244,7 +247,7 @@ func appendPGDirectInt64(dst []byte, v int64, oid int32, format int16) ([]byte, 
 		if format == 1 {
 			return pgv3enc.AppendFloat64Bin(dst, float64(v)), true
 		}
-		return pgv3enc.AppendInt64Text(dst, v), true
+		return pgv3enc.AppendFloat64Text(dst, float64(v)), true
 	case pgDirectOIDNumeric:
 		if format != 0 {
 			return dst, false
@@ -299,9 +302,16 @@ func isSimpleASCIIJSON(s []byte) bool {
 	return true
 }
 
+func appendPGDirectJSONRaw(dst, raw []byte, oid int32, format int16) ([]byte, bool) {
+	if oid != pgDirectOIDJSON || (format != 0 && format != 1) {
+		return dst, false
+	}
+	return pgv3enc.AppendBytes(dst, raw), true
+}
+
 func appendPGDirectText(dst, text []byte, oid int32, format int16) ([]byte, bool) {
 	switch oid {
-	case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
+	case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName:
 		return pgv3enc.AppendBytes(dst, text), true
 	case pgDirectOIDUUID:
 		return appendPGDirectUUID(dst, text, format)

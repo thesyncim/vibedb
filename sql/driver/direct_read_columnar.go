@@ -329,6 +329,10 @@ func (c *directColumnarCol) ensureUUID(arena []byte, rows int) bool {
 	return true
 }
 
+func isPlainBytewiseTextKind(k typedColumnKind) bool {
+	return k == typedNone || k == typedText || k == typedVarchar || k == typedName
+}
+
 func columnarTypedKinds(meta *tableMeta, cSchema *query.ColumnarSchema) []typedColumnKind {
 	if meta == nil || meta.Schema == nil || cSchema == nil || len(cSchema.Columns) == 0 {
 		return nil
@@ -340,7 +344,7 @@ func columnarTypedKinds(meta *tableMeta, cSchema *query.ColumnarSchema) []typedC
 			continue
 		}
 		k, _ := classifyTypedSQLType(f.SQLType)
-		if !isTemporalTypedKind(k) && k != typedUUID {
+		if k == typedNone {
 			continue
 		}
 		idx := cSchema.IndexOf(f.Path[1:])
@@ -1107,7 +1111,7 @@ func appendColumnarBatchCellPGv3(dst []byte, col *columnbatch.Column, oid int32,
 		if col.DynamicKindAt(0) != columnbatch.DynJSON {
 			return dst, false
 		}
-		return appendPGDirectColumnarBytes(dst, col.DynamicBytes(0), oid, fmtCode)
+		return appendPGDirectJSONRaw(dst, col.DynamicBytes(0), oid, fmtCode)
 	default:
 		return dst, false
 	}
@@ -1135,7 +1139,18 @@ func appendPGDirectTemporalMicros(dst []byte, us int64, oid int32, fmtCode int16
 		return dst, false
 	}
 	var buf [64]byte
-	return pgv3enc.AppendBytes(dst, sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], time.UnixMicro(us).UTC())), true
+	canon := sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], time.UnixMicro(us).UTC())
+	return appendPGDirectTimestampText(dst, canon, oid == pgDirectOIDTimestamptz), true
+}
+
+func appendPGDirectTimestampText(dst, text []byte, withTZ bool) []byte {
+	at := len(dst)
+	out, ok := pgv3enc.AppendTimestampText(append(dst, 0, 0, 0, 0), text, withTZ)
+	if !ok {
+		out = append(out, text...)
+	}
+	binary.BigEndian.PutUint32(out[at:], uint32(len(out)-at-4))
+	return out
 }
 
 func appendPGDirectColumnarBytes(dst, raw []byte, oid int32, fmtCode int16) ([]byte, bool) {
@@ -1149,21 +1164,23 @@ func appendPGDirectColumnarBytes(dst, raw []byte, oid int32, fmtCode int16) ([]b
 		if fmtCode != 0 {
 			return dst, false
 		}
+		withTZ := oid == pgDirectOIDTimestamptz
 		if sqldatetime.IsCanonicalTimestamptzASCII(raw) {
-			return pgv3enc.AppendBytes(dst, raw), true
+			return appendPGDirectTimestampText(dst, raw, withTZ), true
 		}
 		var t time.Time
 		var ok bool
-		if oid == pgDirectOIDTimestamptz {
+		if withTZ {
 			t, ok = sqldatetime.ParseTimestamp(byteview.String(raw))
 		} else {
 			t, ok = sqldatetime.ParseTimestampNoTZ(byteview.String(raw))
 		}
 		if ok {
 			var buf [64]byte
-			return pgv3enc.AppendBytes(dst, sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], t)), true
+			canon := sqldatetime.AppendCanonicalTimestamptzUTC(buf[:0], t)
+			return appendPGDirectTimestampText(dst, canon, withTZ), true
 		}
-		return pgv3enc.AppendBytes(dst, raw), true
+		return appendPGDirectTimestampText(dst, raw, withTZ), true
 	default:
 		return appendPGDirectText(dst, raw, oid, fmtCode)
 	}
@@ -1404,7 +1421,7 @@ func (c *directColumnarCache) appendRow(dst []byte, row int, oids []int32, forma
 			}
 		case columnbatch.TypeDynamic:
 			off, ln := col.byteOff[row], col.byteLen[row]
-			out, ok = appendPGDirectColumnarBytes(out, c.arena[off:off+ln], oids[i], fmtCode)
+			out, ok = appendPGDirectJSONRaw(out, c.arena[off:off+ln], oids[i], fmtCode)
 		}
 		if !ok {
 			return dst, false

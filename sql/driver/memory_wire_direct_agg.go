@@ -223,6 +223,19 @@ func writeMemoryDirectSingleIntAgg(dst []byte, baseLen int, tbl *tempTable, d *m
 			return dst[:baseLen], 0, false, nil
 		}
 	} else {
+		hasSumOrAvg := false
+		for i := range width {
+			if sel.Columns[i].Agg == sqlast.AggSum || sel.Columns[i].Agg == sqlast.AggAvg {
+				hasSumOrAvg = true
+				break
+			}
+		}
+		if hasSumOrAvg {
+			lo, hi, okB := d.intColBounds(valSlot, tbl.rows.first, tbl.rows.count)
+			if !okB || !sumFitsInt64(lo, hi, tbl.rows.count) {
+				return dst[:baseLen], 0, false, nil
+			}
+		}
 		sink = exprjit.SinkSumI64
 		for i := range width {
 			if sel.Columns[i].Agg == sqlast.AggMin || sel.Columns[i].Agg == sqlast.AggMax {
@@ -445,7 +458,21 @@ func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, bas
 }
 
 func writeMemoryDirectRadixGroupBy(dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error, keySlot, valSlot int) ([]byte, int64, bool, error) {
-	if valSlot < 0 {
+	if valSlot >= 0 {
+		hasSumOrAvg := false
+		for i := range sel.Columns {
+			if sel.Columns[i].Agg == sqlast.AggSum || sel.Columns[i].Agg == sqlast.AggAvg {
+				hasSumOrAvg = true
+				break
+			}
+		}
+		if hasSumOrAvg {
+			lo, hi, okB := d.intColBounds(valSlot, tbl.rows.first, tbl.rows.count)
+			if !okB || !sumFitsInt64(lo, hi, tbl.rows.count) {
+				return dst[:baseLen], 0, false, nil
+			}
+		}
+	} else {
 		valSlot = keySlot
 	}
 	var groups []pipe.GroupAgg
