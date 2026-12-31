@@ -56,7 +56,7 @@ func (cmd *copyCommand) exportSafeOptions() copyExportSafeOptions {
 	d, q, e := cmd.delimiter, cmd.quote, cmd.escape
 	isDigitOrSign := func(b byte) bool { return b == '-' || (b >= '0' && b <= '9') }
 	nullDigit := len(cmd.nullStr) > 0 && isDigitOrSign(cmd.nullStr[0])
-	tsOK := func(b byte) bool { return !isDigitOrSign(b) && b != ':' && b != ' ' && b != '+' }
+	tsOK := func(b byte) bool { return !isDigitOrSign(b) && b != ':' && b != ' ' && b != '+' && b != '.' }
 	return copyExportSafeOptions{
 		intSafe:  !nullDigit && !isDigitOrSign(d) && !isDigitOrSign(q) && !isDigitOrSign(e),
 		boolSafe: d != 't' && d != 'f' && q != 't' && q != 'f' && e != 't' && e != 'f' && cmd.nullStr != "t" && cmd.nullStr != "f",

@@ -350,8 +350,14 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		}
 		switch kind {
 		case copyBinInt2:
+			if v < math.MinInt16 || v > math.MaxInt16 {
+				return dst, scratch, newError(sqlstateNumericValueOutOfRange, "smallint out of range")
+			}
 			return pgv3enc.AppendInt16Bin(dst, int16(v)), scratch, nil
 		case copyBinInt4:
+			if v < math.MinInt32 || v > math.MaxInt32 {
+				return dst, scratch, newError(sqlstateNumericValueOutOfRange, "integer out of range")
+			}
 			return pgv3enc.AppendInt32Bin(dst, int32(v)), scratch, nil
 		default:
 			return pgv3enc.AppendInt64Bin(dst, v), scratch, nil

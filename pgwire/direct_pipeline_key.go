@@ -419,13 +419,6 @@ func resolveDirectPipelineKey(spec directPipelineSpec, args []any) (directPipeli
 	}
 }
 
-func isNumericPipelineKeyKind(kind uint8) bool {
-	return kind == directPipelineKeyKindInt64 ||
-		kind == directPipelineKeyKindUint64 ||
-		kind == directPipelineKeyKindFloat64 ||
-		kind == directPipelineKeyKindNumber
-}
-
 func hasNumericExponent(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] == 'e' || s[i] == 'E' {
@@ -443,13 +436,13 @@ func directPipelineKeysConflict(a, b directPipelineKey) bool {
 	if a == b {
 		return true
 	}
-	if a.kind == directPipelineKeyKindNumber || b.kind == directPipelineKeyKindNumber {
-		if isNumericPipelineKeyKind(a.kind) && isNumericPipelineKeyKind(b.kind) {
-			if a.kind != b.kind || hasNumericExponent(a.str) || hasNumericExponent(b.str) ||
-				hasNegLeadingZero(a.str) || hasNegLeadingZero(b.str) {
-				return true
-			}
-		}
+	if a.kind != b.kind {
+		return a.kind != directPipelineKeyKindNull && b.kind != directPipelineKeyKindNull
+	}
+	if a.kind == directPipelineKeyKindNumber &&
+		(hasNumericExponent(a.str) || hasNumericExponent(b.str) ||
+			hasNegLeadingZero(a.str) || hasNegLeadingZero(b.str)) {
+		return true
 	}
 	return false
 }

@@ -66,8 +66,9 @@ func runSnapshot(args []string) int {
 		if token == "" || *cert == "" || *key == "" {
 			return usageError(os.Stderr, "snapshot", "--listen requires --cert, --key and VIBEDB_SNAPSHOT_TOKEN")
 		}
-		server := http.Server{Addr: *listen, Handler: snapshot.Handler(abs, token), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
-		err = server.ListenAndServeTLS(*cert, *key)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err = serveSnapshotTLS(ctx, *listen, *cert, *key, snapshot.Handler(abs, token))
 	default:
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -81,4 +82,23 @@ func runSnapshot(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func serveSnapshotTLS(ctx context.Context, addr, cert, key string, handler http.Handler) error {
+	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ListenAndServeTLS(cert, key) }()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutErr := server.Shutdown(shutCtx)
+		serveErr := <-errCh
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return serveErr
+		}
+		return shutErr
+	}
 }

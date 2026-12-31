@@ -110,11 +110,17 @@ func TestCopyExportDirectParity(t *testing.T) {
 				"FORMAT text, DELIMITER '|', NULL 'NULLVAL'",
 				"FORMAT csv",
 				"FORMAT csv, HEADER",
+				"FORMAT csv, FORCE_QUOTE (label)",
 				"FORMAT csv, DELIMITER ';', QUOTE '''', ESCAPE ''''",
 				"FORMAT binary",
 			} {
 				checkCopyDirectMatchesStandard(t, ln.Addr().String(), "items", opts, "(id, s2, i4, f8, flag, label, raw, uid, ts)")
 				checkCopyDirectMatchesStandard(t, ln.Addr().String(), "items", opts, "(label, id, ts, flag)")
+			}
+			// Explicitly confirm FORCE_QUOTE actually quotes plain strings.
+			fq := runCopyOutTCP(t, ln.Addr().String(), "COPY items (id, label) TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (label))")
+			if !bytes.Contains(fq, []byte(`1,"plain"`)) {
+				t.Fatalf("FORCE_QUOTE did not quote plain label: %q", truncateBytes(fq, 240))
 			}
 		})
 	}
@@ -175,14 +181,31 @@ func runCopyOutTCP(t *testing.T, addr, q string) []byte {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
+	var sawDone, sawComplete bool
 	for {
 		tag, body := cedReadMsg(t, c)
 		switch tag {
 		case 'd':
+			if sawDone || sawComplete {
+				t.Fatalf("query %q: CopyData received after CopyDone/CommandComplete (done=%v complete=%v)", q, sawDone, sawComplete)
+			}
 			out.Write(body)
+		case 'c':
+			if sawDone || sawComplete {
+				t.Fatalf("query %q: unexpected CopyDone order (done=%v complete=%v)", q, sawDone, sawComplete)
+			}
+			sawDone = true
+		case 'C':
+			if !sawDone || sawComplete {
+				t.Fatalf("query %q: CommandComplete without preceding CopyDone (done=%v complete=%v)", q, sawDone, sawComplete)
+			}
+			sawComplete = true
 		case 'E':
 			t.Fatalf("query %q error: %s", q, string(body))
 		case 'Z':
+			if !sawDone || !sawComplete {
+				t.Fatalf("query %q: ReadyForQuery missing CopyDone/CommandComplete (done=%v complete=%v)", q, sawDone, sawComplete)
+			}
 			return out.Bytes()
 		}
 	}

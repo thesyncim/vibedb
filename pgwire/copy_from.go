@@ -355,7 +355,7 @@ func (r *copyFromRunner) run() (error, bool) {
 		if done {
 			break
 		}
-		if copyErr != nil || r.eofMarker {
+		if copyErr != nil || (r.eofMarker && r.cmd.format != copyFormatBinary) {
 			continue
 		}
 		if r.cmd.format == copyFormatBinary {
