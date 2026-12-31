@@ -135,7 +135,18 @@ func appendJSONPointer(dst []byte, segments []sqlast.Segment) []byte {
 // hash equal: numbers, and strings that spell one, by their float64 value,
 // other strings by their decoded text, and every object or array alike. ok is
 // false for a key with a NULL or missing part, which matches nothing.
+func appendHashJoinSemanticKey(key []byte, sem semanticOrder, raw vibejson.RawValue) ([]byte, scalarKind) {
+	var textStack [64]byte
+	textBuf := textStack[:0]
+	s := classifyRawInto(raw, &textBuf)
+	return appendSemanticGroupKey(key, sem, s), s.kind
+}
+
 func (h *hashJoin) hash(side int, doc []byte) (uint64, bool, error) {
+	var stage *relationJoinStage
+	if j := h.plan.relationJoin(); j != nil && len(j.stages) > 0 {
+		stage = &j.stages[0]
+	}
 	key, known := h.key[:0], true
 	for i, pointer := range h.keys[side] {
 		raw, found, err := pointer.GetRawTrusted(doc)
@@ -146,6 +157,14 @@ func (h *hashJoin) hash(side int, doc []byte) (uint64, bool, error) {
 		if !found || len(v) == 0 || v[0] == 'n' {
 			known = false
 			continue
+		}
+		if stage != nil {
+			if sem := stage.keySemAt(i); sem != semanticDefault {
+				var sk scalarKind
+				key, sk = appendHashJoinSemanticKey(key, sem, raw)
+				h.kinds[side][i] |= 1 << sk
+				continue
+			}
 		}
 		kind := kindContainer
 		switch c := v[0]; {

@@ -256,7 +256,7 @@ func (j *statementRelationJoin) verifyStageDocKeys(stage *relationJoinStage, doc
 		if !checkRight {
 			lVal, rVal = rv, outerKeys[k]
 		}
-		eqOK, cmpErr := joinScalarsEqual(stage.keyPositions[k], stage.keyReversed[k], lVal, rVal)
+		eqOK, cmpErr := joinScalarsEqual(stage.keySemAt(k), stage.keyPositions[k], stage.keyReversed[k], lVal, rVal)
 		if cmpErr != nil {
 			return false, cmpErr
 		}
@@ -736,6 +736,7 @@ func extractPhysicalDocScalar(
 }
 
 func joinScalarsEqual(
+	sem semanticOrder,
 	pos int,
 	reversed bool,
 	left, right scalar,
@@ -750,7 +751,9 @@ func joinScalarsEqual(
 				return left.ival == right.ival, nil
 			}
 		case kindString:
-			return left.sval == right.sval, nil
+			if sem == semanticDefault {
+				return left.sval == right.sval, nil
+			}
 		case kindBool:
 			return left.bval == right.bval, nil
 		}
@@ -758,7 +761,7 @@ func joinScalarsEqual(
 	if reversed {
 		left, right = right, left
 	}
-	tv, err := compareSQLPathScalars(pos, left, Eq, right)
+	tv, err := compareSQLPathScalarsSemantic(sem, pos, left, Eq, right)
 	if err != nil {
 		return false, err
 	}

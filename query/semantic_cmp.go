@@ -7,6 +7,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -67,7 +68,7 @@ func semanticText(s scalar) (string, bool) {
 	return "", false
 }
 
-func jsonbScalarBytes(s scalar, numBuf *[20]byte) ([]byte, bool) {
+func jsonbScalarBytes(s scalar, numBuf *[20]byte, strBuf *[]byte) ([]byte, bool) {
 	switch s.kind {
 	case kindNull:
 		return nullBytes, true
@@ -88,7 +89,15 @@ func jsonbScalarBytes(s scalar, numBuf *[20]byte) ([]byte, bool) {
 		if len(s.raw) >= 2 && s.raw[0] == '"' && s.raw[len(s.raw)-1] == '"' {
 			return s.raw, true
 		}
-		return byteview.Bytes(s.sval), len(s.sval) != 0
+		if len(s.raw) != 0 && vibejson.Valid(s.raw) {
+			return s.raw, true
+		}
+		b := byteview.Bytes(s.sval)
+		if len(b) != 0 && vibejson.Valid(b) {
+			return b, true
+		}
+		*strBuf = appendJSONString((*strBuf)[:0], s.sval)
+		return *strBuf, true
 	default:
 		return s.raw, len(s.raw) != 0
 	}
@@ -129,7 +138,9 @@ func appendSemanticGroupKey(dst []byte, o semanticOrder, s scalar) []byte {
 		}
 	case semanticJSONB:
 		var numBuf [20]byte
-		if raw, ok := jsonbScalarBytes(s, &numBuf); ok {
+		var strStack [128]byte
+		strBuf := strStack[:0]
+		if raw, ok := jsonbScalarBytes(s, &numBuf, &strBuf); ok {
 			var canonBuf [128]byte
 			canon := sqlscalar.AppendCanonicalJSONB(canonBuf[:0], raw)
 			dst = append(dst, gkSemJSONB)
@@ -159,7 +170,9 @@ func semanticGroupKeyBytes(o semanticOrder, s scalar) int64 {
 		}
 	case semanticJSONB:
 		var numBuf [20]byte
-		if raw, ok := jsonbScalarBytes(s, &numBuf); ok {
+		var strStack [128]byte
+		strBuf := strStack[:0]
+		if raw, ok := jsonbScalarBytes(s, &numBuf, &strBuf); ok {
 			var canonBuf [128]byte
 			canon := sqlscalar.AppendCanonicalJSONB(canonBuf[:0], raw)
 			n := int64(len(canon))

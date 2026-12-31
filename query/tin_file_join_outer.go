@@ -590,7 +590,7 @@ func (result *Result) sortFileTinJoined(p *plan, in *fileTinJoinInner, cancel *C
 	slices.SortStableFunc(in.orderPerm, func(a, b int) int {
 		aBase, bBase := a*nKeys, b*nKeys
 		for k := 0; k < nKeys; k++ {
-			if c := compareOrderedScalar(in.orderKeys[aBase+k], in.orderKeys[bBase+k], p.order[k].dir); c != 0 {
+			if c := compareOrderedScalarSemantic(p.order[k].sem, in.orderKeys[aBase+k], in.orderKeys[bBase+k], p.order[k].dir); c != 0 {
 				return c
 			}
 		}

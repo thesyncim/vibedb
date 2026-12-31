@@ -140,3 +140,48 @@ func TestSemanticJSONBComparePG18(t *testing.T) {
 		}
 	}
 }
+
+func TestSemanticJSONBR2UnquotedStrings(t *testing.T) {
+	cases := []struct {
+		name   string
+		unq    scalar
+		quoted scalar
+	}{
+		{
+			name:   "empty",
+			unq:    scalar{kind: kindString, sval: ""},
+			quoted: scalar{kind: kindString, sval: "", raw: []byte(`""`)},
+		},
+		{
+			name:   "plain",
+			unq:    scalar{kind: kindString, sval: "hello"},
+			quoted: scalar{kind: kindString, sval: "hello", raw: []byte(`"hello"`)},
+		},
+		{
+			name:   "escaped",
+			unq:    scalar{kind: kindString, sval: "a\"b\nc"},
+			quoted: scalar{kind: kindString, sval: "a\"b\nc", raw: []byte(`"a\"b\nc"`)},
+		},
+		{
+			name:   "spaces",
+			unq:    scalar{kind: kindString, sval: "   "},
+			quoted: scalar{kind: kindString, sval: "   ", raw: []byte(`"   "`)},
+		},
+	}
+	seed := maphash.MakeSeed()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ku := appendSemanticGroupKey(nil, semanticJSONB, tc.unq)
+			kq := appendSemanticGroupKey(nil, semanticJSONB, tc.quoted)
+			if !bytes.Equal(ku, kq) {
+				t.Fatalf("group key mismatch: %q vs %q", ku, kq)
+			}
+			if su, sq := semanticGroupKeyBytes(semanticJSONB, tc.unq), semanticGroupKeyBytes(semanticJSONB, tc.quoted); su != sq {
+				t.Fatalf("group key size mismatch: %d vs %d", su, sq)
+			}
+			if hu, hq := hashSemanticValue(seed, semanticJSONB, tc.unq), hashSemanticValue(seed, semanticJSONB, tc.quoted); hu != hq {
+				t.Fatalf("hash mismatch: %x vs %x", hu, hq)
+			}
+		})
+	}
+}

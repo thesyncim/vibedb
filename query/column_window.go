@@ -276,6 +276,12 @@ func (w *colWindows) bind(run *colRun) bool {
 		if call.n.n == 0 && (call.kind == sqlast.WindowNTile || call.kind == sqlast.WindowNthValue) {
 			return false // an error for the row executor to report
 		}
+		f := &call.frame
+		if f.unit == sqlast.WindowFrameRows &&
+			((f.start == sqlast.WindowPreceding && f.end == sqlast.WindowPreceding && f.low.n < f.high.n) ||
+				(f.start == sqlast.WindowFollowing && f.end == sqlast.WindowFollowing && f.low.n > f.high.n)) {
+			return false // an error (42P20) for the row executor to report
+		}
 	}
 	in, out := &w.inner.output, &w.block.output
 	in.keep, in.order, w.cut = -1, in.order[:0], -1
