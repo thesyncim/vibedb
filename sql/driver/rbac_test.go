@@ -788,3 +788,97 @@ func TestRBACApplyCreateRoleInRoles(t *testing.T) {
 		t.Fatalf("missing parent err = %v, want ErrRoleNotFound", err)
 	}
 }
+
+func TestRBACNestedMutationCTE(t *testing.T) {
+	const nestedSQL = `WITH a AS (INSERT INTO pub WITH b AS (DELETE FROM secret RETURNING *) SELECT * FROM b) SELECT * FROM a`
+
+	// Verify nested MutationSQL privileges are extracted and enforced by checkRBAC.
+	tree, err := sqlast.ParseStatement(nestedSQL)
+	if err != nil {
+		t.Fatalf("ParseStatement: %v", err)
+	}
+	d, err := openDatabase(filepath.Join(t.TempDir(), "nested_rbac.db"))
+	if err != nil {
+		t.Fatalf("openDatabase: %v", err)
+	}
+	defer d.closeTerminal()
+	d.mu.Lock()
+	d.catalog.Roles = testNameTable(map[string]*roleMeta{
+		"writer": {Login: true},
+	})
+	d.catalog.Grants = testGrants(map[string]map[string]uint8{
+		"writer": {"pub": uint8(sqlast.PrivInsert)},
+	})
+	d.publishRBACSnapshotLocked()
+	d.mu.Unlock()
+	checkStmt := &stmt{conn: &conn{db: d, activeRole: "writer"}}
+	checkStmt.populateRBAC(tree)
+	assertPermissionDenied(t, "nested mutation CTE checkRBAC", checkStmt.checkRBAC())
+
+	pool, _ := openRBACTestDB(t)
+	db := openPinnedConn(t, pool)
+	ctx := context.Background()
+
+	for _, ddl := range []string{
+		`CREATE TABLE pub (id INT PRIMARY KEY, val TEXT)`,
+		`CREATE TABLE secret (id INT PRIMARY KEY, val TEXT)`,
+		`INSERT INTO secret (id, val) VALUES (1, 'sensitive')`,
+		`CREATE ROLE writer`,
+		`GRANT INSERT ON pub TO writer`,
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("setup %q: %v", ddl, err)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `SET ROLE writer`); err != nil {
+		t.Fatalf("SET ROLE writer: %v", err)
+	}
+
+	rows, err := db.QueryContext(ctx, nestedSQL)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	if err == nil {
+		t.Fatalf("nested mutation CTE: expected error, got nil")
+	}
+	var unsupported *sqlast.FeatureNotSupportedError
+	if !errors.Is(err, ErrPermissionDenied) && !errors.As(err, &unsupported) {
+		t.Fatalf("nested mutation CTE: err = %T (%v), want ErrPermissionDenied or FeatureNotSupportedError", err, err)
+	}
+
+	if _, err := db.ExecContext(ctx, `RESET ROLE`); err != nil {
+		t.Fatalf("RESET ROLE: %v", err)
+	}
+	var secretCount, pubCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM secret`).Scan(&secretCount); err != nil {
+		t.Fatalf("count secret: %v", err)
+	}
+	if secretCount != 1 {
+		t.Fatalf("secret row count = %d, want 1", secretCount)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pub`).Scan(&pubCount); err != nil {
+		t.Fatalf("count pub: %v", err)
+	}
+	if pubCount != 0 {
+		t.Fatalf("pub row count = %d, want 0", pubCount)
+	}
+
+	// Verify CASE with array containment in both literal and parameterized forms.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE arr_t (id INT PRIMARY KEY, arr INT[])`); err != nil {
+		t.Fatalf("create arr_t: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO arr_t (id, arr) VALUES (1, ARRAY[1, 3, 5]), (2, ARRAY[2, 4])`); err != nil {
+		t.Fatalf("insert arr_t: %v", err)
+	}
+	var hit, miss int
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN arr @> ARRAY[?] THEN 1 ELSE 0 END FROM arr_t WHERE id = 1`, 3).Scan(&hit); err != nil {
+		t.Fatalf("CASE array contains (match): %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN arr @> ARRAY[?] THEN 1 ELSE 0 END FROM arr_t WHERE id = 2`, 3).Scan(&miss); err != nil {
+		t.Fatalf("CASE array contains (miss): %v", err)
+	}
+	if hit != 1 || miss != 0 {
+		t.Fatalf("CASE array contains = (%d, %d), want (1, 0)", hit, miss)
+	}
+}

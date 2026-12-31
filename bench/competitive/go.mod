@@ -8,7 +8,7 @@ require (
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.9.5
 	github.com/thesyncim/vibedb v0.0.0
-	github.com/thesyncim/vibedb-ext v0.12.12
+	github.com/thesyncim/vibedb-ext v0.12.14
 	github.com/thesyncim/vibejson v0.12.1
 	github.com/thesyncim/vibekit v0.11.0
 	go.etcd.io/bbolt v1.5.0
