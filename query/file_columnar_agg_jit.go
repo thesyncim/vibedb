@@ -275,6 +275,8 @@ type vcsbExprBuilder struct {
 	cachedCols    []*vcsbCachedCol
 	probeKeys     *[exprjit.MaxProbeTables][]int64
 	probeOcc      *[exprjit.MaxProbeTables][]uint64
+	strProbes     *[exprjit.MaxStrProbeTables]exprjit.StrProbeTable
+	strProbeTmp   *[]string
 	bitsets       *[exprjit.MaxBitsets][]uint64
 	nodes         []exprjit.Node
 	colNodeIdx    [exprjit.MaxCols]int32
@@ -285,9 +287,11 @@ type vcsbExprBuilder struct {
 	nF64P         int
 	nStrTgt       int
 	nProbe        int
+	nStrProbe     int
 	nBitset       int
 	nCols         int
 	usesStrView   bool
+	usesStrProbe  bool
 }
 
 func (b *vcsbExprBuilder) setStrViewSlots(slots []int8) {
@@ -306,6 +310,8 @@ func (b *vcsbExprBuilder) attachVCSBScratch(s *vcsbJITScratch, cols []*vcsbCache
 	b.cachedCols = cols
 	b.probeKeys = &s.probeKeys
 	b.probeOcc = &s.probeOcc
+	b.strProbes = &s.strProbes
+	b.strProbeTmp = &s.strProbeTmp
 	b.bitsets = &s.bitsets
 }
 
@@ -441,7 +447,10 @@ func decimalLitToScaledI64(lit scalar, scale int8, op Op) (int64, exprjit.Op, bo
 
 func (b *vcsbExprBuilder) push(n exprjit.Node) (int32, bool) {
 	limit := exprjit.MaxOps
-	if b.usesStrView {
+	if b.usesStrProbe {
+		// Composable OpStrViewHashProbe reserves spill slots MaxOps-9..MaxOps-1.
+		limit = exprjit.MaxOps - 9
+	} else if b.usesStrView {
 		// Composable OpStrView16Cmp reserves spill slots MaxOps-3..MaxOps-1.
 		limit = exprjit.MaxOps - 3
 	}
@@ -858,7 +867,7 @@ func (b *vcsbExprBuilder) lowerInI64OrDecimal(w *compiledPredicate, cn int32, t 
 }
 
 func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bool) {
-	if b.cachedCols == nil || b.bitsets == nil || b.nBitset >= exprjit.MaxBitsets || idx >= len(b.cachedCols) {
+	if b.cachedCols == nil || idx >= len(b.cachedCols) {
 		return -1, false
 	}
 	hasNullLit := false
@@ -881,55 +890,80 @@ func (b *vcsbExprBuilder) lowerInBytes(w *compiledPredicate, idx int) (int32, bo
 	if strStart < 0 {
 		return -1, false
 	}
+	strLits := w.lits[strStart:]
 	c := b.cachedCols[idx]
-	codes, views, ok := c.ensureGroupDict()
-	if !ok {
+	if b.bitsets != nil && b.nBitset < exprjit.MaxBitsets {
+		if codes, views, ok := c.ensureGroupDict(); ok {
+			words := (len(views) + 63) >> 6
+			slot := b.nBitset
+			if cap(b.bitsets[slot]) < words {
+				b.bitsets[slot] = make([]uint64, words)
+			}
+			bs := b.bitsets[slot][:words]
+			clear(bs)
+			var inlineBuf [exprjit.StringView16MaxInline]byte
+			for code, sv := range views {
+				raw := vcsbStrViewBytes(sv, c.strArena, &inlineBuf)
+				lo, hi := 0, len(strLits)
+				found := false
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					d := bytes.Compare(byteview.Bytes(strLits[mid].sval), raw)
+					if d < 0 {
+						lo = mid + 1
+					} else if d > 0 {
+						hi = mid
+					} else {
+						found = true
+						break
+					}
+				}
+				if found {
+					bs[code>>6] |= uint64(1) << uint(code&63)
+				}
+			}
+			b.in.Cols[idx] = codes
+			b.in.ColNoNullMask |= uint32(1) << uint(idx)
+			codeNode := b.colNodeIdx[idx]
+			if codeNode < 0 {
+				var okC bool
+				codeNode, okC = b.push(exprjit.ColRef(uint8(idx)))
+				if !okC {
+					return -1, false
+				}
+				b.colNodeIdx[idx] = codeNode
+			}
+			b.nBitset++
+			b.in.Bitsets[slot] = bs
+			b.in.BitsetSlotsBits[slot] = uint64(len(views))
+			node, ok := b.push(exprjit.BitsetSlot(uint8(slot), codeNode))
+			if !ok {
+				return -1, false
+			}
+			return b.finishInWithNullLit(node, hasNullLit)
+		}
+	}
+	// High-cardinality non-dictionary string/UUID column: probe natively via OpStrViewHashProbe.
+	if b.strColSlot == nil || idx >= len(b.strColSlot) || b.strProbes == nil || b.strProbeTmp == nil ||
+		b.nStrProbe >= exprjit.MaxStrProbeTables || len(b.nodes) >= exprjit.MaxOps-9 {
 		return -1, false
 	}
-	words := (len(views) + 63) >> 6
-	slot := b.nBitset
-	if cap(b.bitsets[slot]) < words {
-		b.bitsets[slot] = make([]uint64, words)
+	strSlot := b.strColSlot[idx]
+	if strSlot < 0 || int(strSlot) >= exprjit.MaxStrViewCols {
+		return -1, false
 	}
-	bs := b.bitsets[slot][:words]
-	clear(bs)
-	strLits := w.lits[strStart:]
-	var inlineBuf [exprjit.StringView16MaxInline]byte
-	for code, sv := range views {
-		raw := vcsbStrViewBytes(sv, c.strArena, &inlineBuf)
-		lo, hi := 0, len(strLits)
-		found := false
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			d := bytes.Compare(byteview.Bytes(strLits[mid].sval), raw)
-			if d < 0 {
-				lo = mid + 1
-			} else if d > 0 {
-				hi = mid
-			} else {
-				found = true
-				break
-			}
-		}
-		if found {
-			bs[code>>6] |= uint64(1) << uint(code&63)
-		}
+	tmp := (*b.strProbeTmp)[:0]
+	for _, l := range strLits {
+		tmp = append(tmp, l.sval)
 	}
-	b.in.Cols[idx] = codes
-	b.in.ColNoNullMask |= uint32(1) << uint(idx)
-	codeNode := b.colNodeIdx[idx]
-	if codeNode < 0 {
-		var okC bool
-		codeNode, okC = b.push(exprjit.ColRef(uint8(idx)))
-		if !okC {
-			return -1, false
-		}
-		b.colNodeIdx[idx] = codeNode
-	}
-	b.nBitset++
-	b.in.Bitsets[slot] = bs
-	b.in.BitsetSlotsBits[slot] = uint64(len(views))
-	node, ok := b.push(exprjit.BitsetSlot(uint8(slot), codeNode))
+	*b.strProbeTmp = tmp
+	slot := b.nStrProbe
+	exprjit.BuildStrProbeTableStringsInto(&b.strProbes[slot], tmp)
+	b.in.StrProbeTables[slot] = b.strProbes[slot]
+	b.nStrProbe++
+	b.usesStrView = true
+	b.usesStrProbe = true
+	node, ok := b.push(exprjit.StrViewHashProbe(uint8(strSlot), slot))
 	if !ok {
 		return -1, false
 	}
@@ -1265,6 +1299,8 @@ type vcsbJITScratch struct {
 	cols        [exprjit.MaxCols]*vcsbCachedCol
 	probeKeys   [exprjit.MaxProbeTables][]int64
 	probeOcc    [exprjit.MaxProbeTables][]uint64
+	strProbes   [exprjit.MaxStrProbeTables]exprjit.StrProbeTable
+	strProbeTmp []string
 	bitsets     [exprjit.MaxBitsets][]uint64
 	nodesBuf    [exprjit.MaxOps]exprjit.Node
 	in          exprjit.EvalInput
@@ -1278,6 +1314,7 @@ var vcsbJITPool = memlife.NewPool(
 		clear(s.strColSlot[:])
 		clear(s.cols[:])
 		s.strAllASCII = 0
+		s.strProbeTmp = s.strProbeTmp[:0]
 		s.in = exprjit.EvalInput{}
 		s.res = exprjit.EvalResult{}
 		return true
