@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -248,11 +249,27 @@ func parseSimpleMultiInsertHeader(src string, cols *[simpleInsertMaxCols]string)
 	return tableName, nCols, i, true
 }
 
-func classifySimpleMultiCol(sqlType string) (kind simpleMultiColKind, bits int, textLimit int, ok bool) {
+func classifySimpleMultiCol(f *schemaFieldMeta) (kind simpleMultiColKind, bits int, textLimit int, ok bool) {
 	textLimit = math.MaxInt
-	trimmed := strings.TrimSpace(sqlType)
+	if f == nil || f.ExactNumeric {
+		return smColUntyped, 0, textLimit, false
+	}
+	trimmed := strings.TrimSpace(f.SQLType)
 	if trimmed == "" {
-		return smColUntyped, 0, textLimit, true
+		switch store.SchemaType(f.Types) &^ store.SchemaNull {
+		case store.SchemaInteger:
+			return smColInt, 64, textLimit, true
+		case store.SchemaNumber, store.SchemaInteger | store.SchemaNumber:
+			return smColFloat, 0, textLimit, true
+		case store.SchemaBool:
+			return smColBool, 0, textLimit, true
+		case store.SchemaString:
+			return smColText, 0, textLimit, true
+		case 0:
+			return smColUntyped, 0, textLimit, true
+		default:
+			return smColUntyped, 0, textLimit, false
+		}
 	}
 	if b := fastIntBits(trimmed); b != 0 {
 		return smColInt, b, textLimit, true
@@ -384,7 +401,7 @@ func (sc *simpleMultiInsertScratch) compileColumns(
 			return false
 		}
 		matched[si] = true
-		kind, bits, limit, ok := classifySimpleMultiCol(f.SQLType)
+		kind, bits, limit, ok := classifySimpleMultiCol(f)
 		if !ok {
 			return false
 		}

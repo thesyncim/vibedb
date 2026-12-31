@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb-ext/txspill"
 	"github.com/thesyncim/vibedb/store"
@@ -17,21 +18,32 @@ import (
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
-func appendStoredFloat4(dst []byte, v float64, typed *typedColumn) ([]byte, error) {
+func normalizeFloat4Value(v float64, typed *typedColumn) (float32, error) {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return dst, errors.New("non-finite float value is not supported")
+		return 0, errors.New("non-finite float value is not supported")
 	}
 	f32 := float32(v)
 	if math.IsInf(float64(f32), 0) || (f32 == 0 && v != 0) {
-		return dst, typed.floatRangeError()
+		return 0, typed.floatRangeError()
 	}
 	if f32 == 0 {
 		f32 = 0 // not -0
+	}
+	return f32, nil
+}
+
+func appendStoredFloat4(dst []byte, v float64, typed *typedColumn) ([]byte, error) {
+	f32, err := normalizeFloat4Value(v, typed)
+	if err != nil {
+		return dst, err
 	}
 	return pginput.AppendFloat4(dst, f32), nil
 }
 
 func appendCopyBytesJSON(dst, valBuf, raw []byte, typed *typedColumn, now time.Time) (outDst, outValBuf, pkVal []byte, err error) {
+	if !utf8.Valid(raw) {
+		return dst, valBuf, nil, fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
+	}
 	if typed.kind == typedVarchar || typed.kind == typedBPChar {
 		if raw, err = typed.cutText(raw); err != nil {
 			return dst, valBuf, nil, err
@@ -117,7 +129,13 @@ func (w *CopyBulkWriter) appendEncodedPK(dst []byte, pkInt int64, pkFloat float6
 	case CopyColumnInt64:
 		return appendOrderedCopyPKNumber(dst, strconv.AppendInt(w.numBuf[:0], pkInt, 10), w.limits.MaxKeyBytes)
 	case CopyColumnFloat64:
-		return appendOrderedCopyPKNumber(dst, strconv.AppendFloat(w.numBuf[:0], pkFloat, 'g', -1, 64), w.limits.MaxKeyBytes)
+		if pkFloat == 0 {
+			pkFloat = 0
+		}
+		if w.pkTyped.kind == typedFloat4 {
+			return appendOrderedCopyPKNumber(dst, pginput.AppendFloat4(w.numBuf[:0], float32(pkFloat)), w.limits.MaxKeyBytes)
+		}
+		return appendOrderedCopyPKNumber(dst, pginput.AppendFloat8(w.numBuf[:0], pkFloat), w.limits.MaxKeyBytes)
 	case CopyColumnBool:
 		if w.limits.MaxKeyBytes < 1 {
 			return dst, durable.ErrKeyTooLarge
@@ -265,31 +283,46 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			case CopyColumnInt64:
 				v := cb.Ints[r]
 				if cm.typed.kind == typedFloat4 {
-					var ferr error
-					if docArena, ferr = appendStoredFloat4(docArena, float64(v), &cm.typed); ferr != nil {
+					f32, ferr := normalizeFloat4Value(float64(v), &cm.typed)
+					if ferr != nil {
 						return ferr
+					}
+					docArena = pginput.AppendFloat4(docArena, f32)
+					if cm.isPK {
+						pkFloat = float64(f32)
 					}
 				} else {
 					docArena = strconv.AppendInt(docArena, v, 10)
-				}
-				if cm.isPK {
-					pkInt = v
+					if cm.isPK {
+						if w.pkKind == CopyColumnFloat64 {
+							pkFloat = float64(v)
+						} else {
+							pkInt = v
+						}
+					}
 				}
 			case CopyColumnFloat64:
 				v := cb.Floats[r]
 				if cm.typed.kind == typedFloat4 {
-					var ferr error
-					if docArena, ferr = appendStoredFloat4(docArena, v, &cm.typed); ferr != nil {
+					f32, ferr := normalizeFloat4Value(v, &cm.typed)
+					if ferr != nil {
 						return ferr
+					}
+					docArena = pginput.AppendFloat4(docArena, f32)
+					if cm.isPK {
+						pkFloat = float64(f32)
 					}
 				} else {
 					var ok bool
 					if docArena, ok = appendStoredFloat(docArena, v); !ok {
 						return errors.New("non-finite float value is not supported")
 					}
-				}
-				if cm.isPK {
-					pkFloat = v
+					if cm.isPK {
+						if v == 0 {
+							v = 0
+						}
+						pkFloat = v
+					}
 				}
 			case CopyColumnBool:
 				b := cb.Bools[r]

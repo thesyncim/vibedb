@@ -12,7 +12,6 @@ import (
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibekit/pgv3enc"
 	"github.com/thesyncim/vibekit/textscan"
 )
 
@@ -36,8 +35,100 @@ func skipWideArrayWSAndComma(inner []byte, i int) (int, bool) {
 	return i, true
 }
 
+func parseWideBoolLiteral(raw []byte) (bool, bool) {
+	switch len(raw) {
+	case 1:
+		if raw[0] == 't' || raw[0] == 'T' || raw[0] == '1' {
+			return true, true
+		}
+		if raw[0] == 'f' || raw[0] == 'F' || raw[0] == '0' {
+			return false, true
+		}
+	case 4:
+		if (raw[0]|0x20) == 't' && (raw[1]|0x20) == 'r' && (raw[2]|0x20) == 'u' && (raw[3]|0x20) == 'e' {
+			return true, true
+		}
+	case 5:
+		if (raw[0]|0x20) == 'f' && (raw[1]|0x20) == 'a' && (raw[2]|0x20) == 'l' && (raw[3]|0x20) == 's' && (raw[4]|0x20) == 'e' {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func isPlainWideArrayInt(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	i := 0
+	if raw[0] == '-' {
+		i = 1
+	}
+	if i >= len(raw) || raw[i] < '0' || raw[i] > '9' {
+		return false
+	}
+	if raw[i] == '0' && i+1 < len(raw) {
+		return false
+	}
+	for ; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func appendWideArrayScalar(dst, rawElem []byte, elemKind arrayElemKind, boolArr, allowNull bool) ([]byte, bool) {
+	if allowNull && len(rawElem) == 4 &&
+		(rawElem[0]|0x20) == 'n' && (rawElem[1]|0x20) == 'u' &&
+		(rawElem[2]|0x20) == 'l' && (rawElem[3]|0x20) == 'l' {
+		return append(dst, "null"...), true
+	}
+	if elemKind == arrElemInt {
+		v, perr := strconv.ParseInt(string(rawElem), 10, 64)
+		if perr != nil {
+			return dst, false
+		}
+		return strconv.AppendInt(dst, v, 10), true
+	}
+	if boolArr {
+		b, ok := parseWideBoolLiteral(rawElem)
+		if !ok {
+			return dst, false
+		}
+		if b {
+			return append(dst, "true"...), true
+		}
+		return append(dst, "false"...), true
+	}
+	if allowNull && elemKind == arrElemAuto {
+		if isPlainWideArrayInt(rawElem) {
+			if v, perr := strconv.ParseInt(string(rawElem), 10, 64); perr == nil {
+				return strconv.AppendInt(dst, v, 10), true
+			}
+		}
+		if len(rawElem) == 1 && (rawElem[0] == 't' || rawElem[0] == 'T' || rawElem[0] == 'f' || rawElem[0] == 'F') {
+			if rawElem[0] == 't' || rawElem[0] == 'T' {
+				return append(dst, "true"...), true
+			}
+			return append(dst, "false"...), true
+		}
+		if len(rawElem) == 4 && (rawElem[0]|0x20) == 't' && (rawElem[1]|0x20) == 'r' && (rawElem[2]|0x20) == 'u' && (rawElem[3]|0x20) == 'e' {
+			return append(dst, "true"...), true
+		}
+		if len(rawElem) == 5 && (rawElem[0]|0x20) == 'f' && (rawElem[1]|0x20) == 'a' && (rawElem[2]|0x20) == 'l' && (rawElem[3]|0x20) == 's' && (rawElem[4]|0x20) == 'e' {
+			return append(dst, "false"...), true
+		}
+	}
+	dst = append(dst, '"')
+	for j := range rawElem {
+		dst = textscan.AppendJSONEscapedByte(dst, rawElem[j])
+	}
+	return append(dst, '"'), true
+}
+
 func appendWidePGArrayToJSON(dst, src []byte, elemKind arrayElemKind, boolArr bool) ([]byte, bool) {
-	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' {
+	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' || !utf8.Valid(src) {
 		return dst, false
 	}
 	start := len(dst)
@@ -53,6 +144,7 @@ func appendWidePGArrayToJSON(dst, src []byte, elemKind arrayElemKind, boolArr bo
 	if allSpace {
 		return append(dst, ']'), true
 	}
+	var unescBuf [64]byte
 	first := true
 	for i := 0; i < len(inner); {
 		if !first {
@@ -111,19 +203,22 @@ func appendWidePGArrayToJSON(dst, src []byte, elemKind arrayElemKind, boolArr bo
 		}
 		if inner[i] == '"' {
 			i++
-			dst = append(dst, '"')
+			unesc := unescBuf[:0]
 			closed := false
 			for i < len(inner) {
 				c := inner[i]
-				if c == '\\' && i+1 < len(inner) {
+				if c == '\\' {
+					if i+1 >= len(inner) {
+						return dst[:start], false
+					}
 					i++
-					dst = textscan.AppendJSONEscapedByte(dst, inner[i])
+					unesc = append(unesc, inner[i])
 					i++
 					continue
 				}
 				if c == '"' {
 					if i+1 < len(inner) && inner[i+1] == '"' {
-						dst = textscan.AppendJSONEscapedByte(dst, '"')
+						unesc = append(unesc, '"')
 						i += 2
 						continue
 					}
@@ -131,29 +226,49 @@ func appendWidePGArrayToJSON(dst, src []byte, elemKind arrayElemKind, boolArr bo
 					closed = true
 					break
 				}
-				dst = textscan.AppendJSONEscapedByte(dst, c)
+				unesc = append(unesc, c)
 				i++
 			}
 			if !closed {
 				return dst[:start], false
 			}
-			dst = append(dst, '"')
 			var ok bool
+			dst, ok = appendWideArrayScalar(dst, unesc, elemKind, boolArr, false)
+			if !ok {
+				return dst[:start], false
+			}
 			i, ok = skipWideArrayWSAndComma(inner, i)
 			if !ok {
 				return dst[:start], false
 			}
 			continue
 		}
-		elemStart := i
+		unesc := unescBuf[:0]
+		hadEscape := false
+		lastNonSpace := 0
 		for i < len(inner) && inner[i] != ',' {
-			if inner[i] == '\\' && i+1 < len(inner) {
-				i += 2
+			c := inner[i]
+			if c == '\\' {
+				if i+1 >= len(inner) {
+					return dst[:start], false
+				}
+				hadEscape = true
+				i++
+				unesc = append(unesc, inner[i])
+				lastNonSpace = len(unesc)
+				i++
 				continue
+			}
+			if c == '{' || c == '}' || c == '"' {
+				return dst[:start], false
+			}
+			unesc = append(unesc, c)
+			if !isWideCopySpace(c) {
+				lastNonSpace = len(unesc)
 			}
 			i++
 		}
-		rawElem := pgv3enc.TrimASCIIBytes(inner[elemStart:i])
+		rawElem := unesc[:lastNonSpace]
 		if i < len(inner) && inner[i] == ',' {
 			i++
 			if i == len(inner) {
@@ -163,52 +278,11 @@ func appendWidePGArrayToJSON(dst, src []byte, elemKind arrayElemKind, boolArr bo
 		if len(rawElem) == 0 {
 			return dst[:start], false
 		}
-		if len(rawElem) == 4 &&
-			(rawElem[0]|0x20) == 'n' && (rawElem[1]|0x20) == 'u' &&
-			(rawElem[2]|0x20) == 'l' && (rawElem[3]|0x20) == 'l' {
-			dst = append(dst, "null"...)
-			continue
-		}
-		if elemKind == arrElemInt {
-			v, perr := strconv.ParseInt(string(rawElem), 10, 64)
-			if perr != nil {
-				return dst[:start], false
-			}
-			dst = strconv.AppendInt(dst, v, 10)
-			continue
-		}
-		if boolArr {
-			switch len(rawElem) {
-			case 1:
-				if rawElem[0] == 't' || rawElem[0] == 'T' || rawElem[0] == '1' {
-					dst = append(dst, "true"...)
-					continue
-				}
-				if rawElem[0] == 'f' || rawElem[0] == 'F' || rawElem[0] == '0' {
-					dst = append(dst, "false"...)
-					continue
-				}
-			case 4:
-				if (rawElem[0]|0x20) == 't' && (rawElem[1]|0x20) == 'r' && (rawElem[2]|0x20) == 'u' && (rawElem[3]|0x20) == 'e' {
-					dst = append(dst, "true"...)
-					continue
-				}
-			case 5:
-				if (rawElem[0]|0x20) == 'f' && (rawElem[1]|0x20) == 'a' && (rawElem[2]|0x20) == 'l' && (rawElem[3]|0x20) == 's' && (rawElem[4]|0x20) == 'e' {
-					dst = append(dst, "false"...)
-					continue
-				}
-			}
+		var ok bool
+		dst, ok = appendWideArrayScalar(dst, rawElem, elemKind, boolArr, !hadEscape)
+		if !ok {
 			return dst[:start], false
 		}
-		dst = append(dst, '"')
-		for j := 0; j < len(rawElem); j++ {
-			if rawElem[j] == '\\' && j+1 < len(rawElem) {
-				j++
-			}
-			dst = textscan.AppendJSONEscapedByte(dst, rawElem[j])
-		}
-		dst = append(dst, '"')
 	}
 	return append(dst, ']'), true
 }
@@ -316,6 +390,11 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 			}
 		}
 	case columnbatch.TypeFloat64:
+		var typed typedColumn
+		if physIdx < len(w.colTyped) {
+			typed = w.colTyped[physIdx]
+		}
+		isFloat4 := typed.kind == typedFloat4
 		if cb.Kind == CopyColumnInt64 {
 			ints := cb.Ints
 			for r := start; r < end; r++ {
@@ -323,7 +402,15 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 					dstCol.AppendWideNull()
 					continue
 				}
-				dstCol.AppendWideFloat64(float64(ints[r]))
+				f := float64(ints[r])
+				if isFloat4 {
+					f32, ferr := normalizeFloat4Value(f, &typed)
+					if ferr != nil {
+						return ferr
+					}
+					f = float64(f32)
+				}
+				dstCol.AppendWideFloat64(f)
 			}
 		} else {
 			floats := cb.Floats
@@ -333,8 +420,19 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 					continue
 				}
 				f := floats[r]
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					return fmt.Errorf("vibedb: non-finite float in column %q", specName)
+				if isFloat4 {
+					f32, ferr := normalizeFloat4Value(f, &typed)
+					if ferr != nil {
+						return ferr
+					}
+					f = float64(f32)
+				} else {
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						return fmt.Errorf("vibedb: non-finite float in column %q", specName)
+					}
+					if f == 0 {
+						f = 0
+					}
 				}
 				dstCol.AppendWideFloat64(f)
 			}
@@ -360,7 +458,7 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 		if physIdx < len(w.colTyped) {
 			typed = w.colTyped[physIdx]
 		}
-		if typed.kind == typedNone || typed.kind == typedVarchar || typed.kind == typedBPChar || typed.kind == typedName {
+		if typed.kind == typedNone {
 			for r := start; r < end; r++ {
 				if hasNulls && cb.IsNull(r) {
 					dstCol.AppendWideNull()
@@ -485,21 +583,39 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 		k0 := pkCB.Ints[0]
 		if bStart, bEnd, ok := alignedBucket(k0, w.pm.IntervalNS); ok {
 			same := true
+			minK, maxK := k0, k0
 			for r := 1; r < rows; r++ {
-				if kv := pkCB.Ints[r]; kv < bStart || kv >= bEnd {
+				kv := pkCB.Ints[r]
+				if kv < bStart || kv >= bEnd {
 					same = false
 					break
 				}
+				if kv < minK {
+					minK = kv
+				} else if kv > maxK {
+					maxK = kv
+				}
 			}
 			if same {
-				childName, _, found := w.pm.findForKey(k0, "", true)
+				childName, isDefault, found := w.pm.findForKey(k0, "", true)
 				if !found {
 					var err error
 					if childName, err = w.createAutoPartitionLocked(bStart); err != nil {
 						return err
 					}
+					return w.appendToPartitionLocked(childName, cols, 0, rows)
 				}
-				return w.appendToPartitionLocked(childName, cols, 0, rows)
+				if !isDefault {
+					for i := range w.pm.Children {
+						ch := &w.pm.Children[i]
+						if ch.Name == childName {
+							if childContainsKey(*ch, minK, "", true) && childContainsKey(*ch, maxK, "", true) {
+								return w.appendToPartitionLocked(childName, cols, 0, rows)
+							}
+							break
+						}
+					}
+				}
 			}
 		}
 	}
@@ -613,12 +729,10 @@ func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitio
 		return err
 	}
 
-	// Keep per-partition buffered encoded blocks bounded under 64 MiB.
+	// Stage encoded blocks in memory until flushAllLocked so validation errors
+	// or ROLLBACK never leave partial writes visible in tbl.collection.
 	if pb.pendingBytes >= widePendingFlushBytes {
 		if err := w.waitPartitionPrep(pb); err != nil {
-			return err
-		}
-		if err := w.commitPartitionPendingLocked(pb); err != nil {
 			return err
 		}
 	}
@@ -673,6 +787,10 @@ func (w *wideColumnarCopyWriter) commitPartitionPendingLocked(pb *widePartitionB
 	tbl, err := w.ensurePartitionTableLocked(pb)
 	if err != nil {
 		return err
+	}
+	if !pb.hadExisting && !pb.flushedToDisk && tbl.collection != nil && !tbl.collection.IsEmpty() {
+		pb.hadExisting = true
+		return ErrTransactionConflict
 	}
 	if err := putOrAppendWideBlocks(tbl, pb.flushedToDisk, pb.pendingBlocks); err != nil {
 		return err

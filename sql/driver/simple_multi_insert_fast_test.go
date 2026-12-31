@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/store"
 )
 
 func testQueryInt64(t *testing.T, s *Session, q string, args ...any) int64 {
@@ -635,4 +637,65 @@ func TestSimpleMultiInsertCanonicalTypedColumns(t *testing.T) {
 	if _, err := s.Exec(ctx, `INSERT INTO exotic (id, amt, code, raw, tags) VALUES (2, '1.0', 'abcdef', '\x00', '{}')`); err == nil {
 		t.Fatal("expected CHAR(5) length violation error for 'abcdef'")
 	}
+}
+
+func TestSimpleMultiInsertEmptySQLTypeGenNullAndNegZero(t *testing.T) {
+	// Empty SQLType must use f.Types and f.ExactNumeric instead of smColUntyped.
+	if _, _, _, ok := classifySimpleMultiCol(&schemaFieldMeta{ExactNumeric: true, Types: uint16(store.SchemaNumber)}); ok {
+		t.Fatal("expected ExactNumeric field to be declined")
+	}
+	if k, _, _, ok := classifySimpleMultiCol(&schemaFieldMeta{Types: uint16(store.SchemaInteger)}); !ok || k != smColInt {
+		t.Fatalf("empty SQLType SchemaInteger: got kind=%v ok=%v", k, ok)
+	}
+	if _, _, _, ok := classifySimpleMultiCol(&schemaFieldMeta{Types: uint16(store.SchemaArray)}); ok {
+		t.Fatal("expected empty SQLType SchemaArray to be declined")
+	}
+
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "smi_edges.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Generated TSVECTOR with NULL source must bail cleanly so NULL is stored.
+	if _, err := s.Exec(ctx, `CREATE TABLE docs_gen (id BIGINT PRIMARY KEY, body TEXT, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`); err != nil {
+		t.Fatal(err)
+	}
+	qNull := `INSERT INTO docs_gen (id, body) VALUES (1, NULL)`
+	if r, h, e := s.TryExecSimpleMultiInsert(ctx, qNull); h || e != nil || r != 0 {
+		t.Fatalf("NULL generated TSVECTOR source: got (%d, %v, %v), want (0, false, nil)", r, h, e)
+	}
+	if _, err := s.Exec(ctx, qNull); err != nil {
+		t.Fatal(err)
+	}
+	if got := testQueryString(t, s, `SELECT COALESCE(tsv, '<NULL>') FROM docs_gen WHERE id = 1`); got != "<NULL>" {
+		t.Fatalf("generated tsv for NULL body = %q, want <NULL>", got)
+	}
+
+	// Negative zero float canonicalization.
+	if _, err := s.Exec(ctx, `CREATE TABLE flt_zero (id BIGINT PRIMARY KEY, x DOUBLE PRECISION)`); err != nil {
+		t.Fatal(err)
+	}
+	if r, h, e := s.TryExecSimpleMultiInsert(ctx, `INSERT INTO flt_zero (id, x) VALUES (1, -0.0)`); !h || e != nil || r != 1 {
+		t.Fatalf("float -0.0 insert: got (%d, %v, %v)", r, h, e)
+	}
+	cur, err := s.Query(ctx, `SELECT x FROM flt_zero WHERE id = 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() {
+		cur.Close()
+		t.Fatal("expected row for flt_zero")
+	}
+	if got := cur.Cell(0).String(); got != "0" {
+		cur.Close()
+		t.Fatalf("stored -0.0 = %q, want 0", got)
+	}
+	cur.Close()
 }

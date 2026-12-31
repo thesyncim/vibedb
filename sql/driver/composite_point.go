@@ -150,8 +150,10 @@ func resolvePKColKind(t *table, ptr string, colName string) pkColKind {
 					return pkKindInt2
 				case typedUUID:
 					return pkKindUUID
-				case typedText, typedVarchar, typedBPChar, typedName:
+				case typedText, typedVarchar:
 					return pkKindText
+				case typedBPChar, typedName:
+					return pkKindUnknown
 				case typedBool:
 					return pkKindBool
 				default:
