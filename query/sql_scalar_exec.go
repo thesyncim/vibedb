@@ -86,14 +86,10 @@ func (r *statementScalar) execute(
 	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
 }
 
-func (r *statementScalar) bindExecutionContext(s *Statement, exec *Exec, src Source, args []any, frame *statementFrame, options ExecOptions) {
+func (r *statementScalar) bindRuntimeOptions(options ExecOptions) {
 	r.state.Clock, r.state.Replay = toSClock(options.Clock), options.Replay
 	r.state.Sequences, r.state.CatalogFuncs, r.state.Settings = options.Sequences, options.CatalogFuncs, options.Settings
 	r.state.Host = r
-	if r.subqueries != nil {
-		r.subqueries.ctx = scalarSubqueryExecContext{owner: s, parent: exec, src: src, args: args, frame: frame, options: options}
-		r.resetSubqueryCache()
-	}
 	if r.extState != nil {
 		r.extState.graph = options.Graph
 	}
@@ -104,16 +100,28 @@ func (r *statementScalar) bindExecutionContext(s *Statement, exec *Exec, src Sou
 	}
 }
 
-func (r *statementScalar) unbindExecutionContext(frame *statementFrame) {
+func (r *statementScalar) unbindRuntimeOptions() {
 	r.state.Sequences, r.state.CatalogFuncs, r.state.Settings = nil, nil, nil
 	r.state.Clock, r.state.Replay = toSClock(Clock{}), false
-	if r.subqueries != nil {
-		r.subqueries.ctx = scalarSubqueryExecContext{}
-		r.releaseSubqueryRelations(frame)
-	}
 	if r.extState != nil {
 		r.extState.graph, r.extState.extensions, r.extState.customFuncs, r.extState.settings = nil, nil, nil, nil
 		r.extState.trgmThreshold, r.extState.trgmThresholdSet = 0, false
+	}
+}
+
+func (r *statementScalar) bindExecutionContext(s *Statement, exec *Exec, src Source, args []any, frame *statementFrame, options ExecOptions) {
+	r.bindRuntimeOptions(options)
+	if r.subqueries != nil {
+		r.subqueries.ctx = scalarSubqueryExecContext{owner: s, parent: exec, src: src, args: args, frame: frame, options: options}
+		r.resetSubqueryCache()
+	}
+}
+
+func (r *statementScalar) unbindExecutionContext(frame *statementFrame) {
+	r.unbindRuntimeOptions()
+	if r.subqueries != nil {
+		r.subqueries.ctx = scalarSubqueryExecContext{}
+		r.releaseSubqueryRelations(frame)
 	}
 	r.clearValues()
 	r.resetEvalArena()

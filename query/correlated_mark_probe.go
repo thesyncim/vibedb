@@ -60,10 +60,10 @@ func (b *markBinding) matches(cols [][]scalar, row int, scratch *evalScratch) bo
 			return false
 		}
 		first := b.scalarOf(g.first)
-		if _, err := compareSQLPathScalars(b.plan.valuePos, probe, b.plan.authoredOp, first); err != nil {
+		if _, err := compareSQLPathScalarsSemantic(b.plan.valueSem, b.plan.valuePos, probe, b.plan.authoredOp, first); err != nil {
 			scratch.parkError(err)
 			return false
 		}
-		return evalCmp(probe, b.plan.op, first)
+		return evalCmpSemantic(b.plan.valueSem, probe, b.plan.op, first)
 	}
 }

@@ -9,6 +9,7 @@ type statementDistinctOn struct {
 	input         *Statement
 	visibleCount  int
 	onColIndices  []int
+	onColSem      []semanticOrder
 	limitOperand  *sqlast.Operand
 	offsetOperand *sqlast.Operand
 
@@ -113,11 +114,27 @@ func prepareDistinctOnStatement(
 		return nil, err
 	}
 
+	colSem := func(c *sqlast.ResultColumn) semanticOrder {
+		if c.Scalar != nil {
+			return semanticOrderOf(sqlast.ScalarType(c.Scalar))
+		}
+		if c.Path != nil {
+			return semanticOrderOf(c.Path.Type)
+		}
+		return semanticDefault
+	}
+	onColSem := make([]semanticOrder, len(onIndices))
+	for i, ci := range onIndices {
+		if ci < len(inputTree.Columns) {
+			onColSem[i] = colSem(&inputTree.Columns[ci])
+		}
+	}
 	visNames := append([]string(nil), inputStmt.Columns()[:visibleCount]...)
 	d := &statementDistinctOn{
 		input:         inputStmt,
 		visibleCount:  visibleCount,
 		onColIndices:  onIndices,
+		onColSem:      onColSem,
 		limitOperand:  tree.Limit,
 		offsetOperand: tree.Offset,
 	}
@@ -128,7 +145,11 @@ func prepareDistinctOnStatement(
 				d.pageOrder = nil
 				break
 			}
-			d.pageOrder.order = append(d.pageOrder.order, planOrder{slot: o.Output - 1, dir: sqlOrderDirection(o.Desc, o.Nulls)})
+			d.pageOrder.order = append(d.pageOrder.order, planOrder{
+				slot: o.Output - 1,
+				dir:  sqlOrderDirection(o.Desc, o.Nulls),
+				sem:  colSem(&tree.Columns[o.Output-1]),
+			})
 		}
 	}
 	return &Statement{
@@ -295,14 +316,26 @@ func (s *Statement) runDistinctOnIntoFrame(
 		}
 		var inserted bool
 		if singleKey {
-			_, inserted, err = d.seen.findOrInsertSingleCell(
-				cursor.Cell(d.onColIndices[0]), &d.keyScratch,
-				budget, &charged, "DISTINCT ON key table",
-			)
+			if sem := d.onColSem[0]; sem != semanticDefault {
+				kb := appendExtKeyCellSemantic(d.keyScratch[:0], sem, cursor.Cell(d.onColIndices[0]), &d.valArena)
+				d.keyScratch = kb
+				_, inserted, err = d.seen.findOrInsert(
+					kb, budget, &charged, "DISTINCT ON key table",
+				)
+			} else {
+				_, inserted, err = d.seen.findOrInsertSingleCell(
+					cursor.Cell(d.onColIndices[0]), &d.keyScratch,
+					budget, &charged, "DISTINCT ON key table",
+				)
+			}
 		} else {
 			kb := d.keyScratch[:0]
-			for _, idx := range d.onColIndices {
-				kb = appendExtKeyCell(kb, cursor.Cell(idx))
+			for i, idx := range d.onColIndices {
+				if sem := d.onColSem[i]; sem != semanticDefault {
+					kb = appendExtKeyCellSemantic(kb, sem, cursor.Cell(idx), &d.valArena)
+				} else {
+					kb = appendExtKeyCell(kb, cursor.Cell(idx))
+				}
 			}
 			d.keyScratch = kb
 			_, inserted, err = d.seen.findOrInsert(

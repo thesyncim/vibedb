@@ -128,6 +128,7 @@ type WindowPages struct {
 	budget           PageBudget
 	window           PageWindow
 	keys             []int
+	keySem           []semanticOrder
 	prev             []Cell
 	arena, scratch   []byte
 	row, rank, dense int
@@ -138,6 +139,7 @@ type WindowPages struct {
 }
 type pageWindowColumn struct {
 	input          int
+	float          bool
 	ahead, through int
 	fallback       Cell
 	acc            aggAcc
@@ -232,20 +234,27 @@ func (a *WindowPages) prepare(s *Statement) error {
 		}
 		t.OrderBy = append(t.OrderBy, k)
 		a.keys = append(a.keys, w.inputOrdinal(p))
+		a.keySem = append(a.keySem, semanticOrderOf(p.Type))
 	}
 	for _, k := range spec.OrderBy {
 		nulls := windowNullPlacement(k.Desc, k.Nulls)
 		t.OrderBy = append(t.OrderBy, sqlast.OrderTerm{Path: k.Path, Desc: k.Desc, Nulls: nulls})
 		a.keys = append(a.keys, w.inputOrdinal(k.Path))
+		a.keySem = append(a.keySem, semanticOrderOf(k.Path.Type))
 	}
 	a.prev = make([]Cell, len(a.keys))
 	a.state = make([]pageWindowColumn, len(s.tree.Columns))
 	for i, c := range s.tree.Columns {
 		idx := w.originalInput[i]
+		isFloat := false
 		if c.Window != nil {
 			idx = w.inputOrdinal(c.Window.Argument)
+			if c.Window.Argument != nil {
+				isFloat = c.Window.Argument.Type.IsFloat()
+			}
 		}
 		a.state[i].input = idx
+		a.state[i].float = isFloat
 	}
 	if len(a.keys) == 0 {
 		a.input = w.input
@@ -274,9 +283,9 @@ func (a *WindowPages) Add(seg *store.Segment, args []any) error {
 
 func (a *WindowPages) rowKeysEqual(keys []int, in *Result, rowA, rowB int) bool {
 	a.scratch = a.scratch[:0]
-	for _, k := range keys {
+	for i, k := range keys {
 		cells := in.Columns[k].Cells
-		if compareScalar(scalarFromResultCell(cells[rowA], &a.scratch), scalarFromResultCell(cells[rowB], &a.scratch)) != 0 {
+		if compareSemantic(a.keySem[i], scalarFromResultCell(cells[rowA], &a.scratch), scalarFromResultCell(cells[rowB], &a.scratch)) != 0 {
 			return false
 		}
 	}
@@ -292,6 +301,9 @@ func accumulatePageWindow(st *pageWindowColumn, kind sqlast.WindowFunctionKind, 
 	}
 	if v.kind != kindNumber {
 		return nil
+	}
+	if st.float {
+		return st.acc.accumulateFloat(v)
 	}
 	ak := aggSum
 	if kind == sqlast.WindowAvg {
@@ -362,7 +374,7 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 	a.scratch = a.scratch[:0]
 	for i, k := range a.keys {
 		x := in.Columns[k].Cells[row]
-		if compareScalar(scalarFromResultCell(a.prev[i], &a.scratch), scalarFromResultCell(x, &a.scratch)) != 0 {
+		if compareSemantic(a.keySem[i], scalarFromResultCell(a.prev[i], &a.scratch), scalarFromResultCell(x, &a.scratch)) != 0 {
 			partition = partition || i < np
 			peer = true
 		}
@@ -453,7 +465,9 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 					break
 				}
 				var err error
-				if x.Kind == sqlast.WindowSum {
+				if st.float {
+					v, err = w.floatSumCell(&st.acc, x.Kind == sqlast.WindowAvg)
+				} else if x.Kind == sqlast.WindowSum {
 					v, err = w.exactSumCell(&st.acc)
 				} else {
 					v, err = w.exactAverageCell(&st.acc)
@@ -496,7 +510,7 @@ func (a *WindowPages) Close() error {
 	for i := range a.state {
 		st := &a.state[i]
 		retained += cap(st.data)
-		*st = pageWindowColumn{input: st.input, data: st.data[:0]}
+		*st = pageWindowColumn{input: st.input, float: st.float, data: st.data[:0]}
 	}
 	if w == nil || w.idlePages != nil || retained > 64<<10 || a.work.Result.ReuseCapacityBytes() > 128<<10 || len(a.state) > 16 || len(a.keys) > 16 || a.owner.params != 0 {
 		a.discard()
@@ -592,7 +606,7 @@ func (f *futureWindow) advance(a *WindowPages, e *Exec, partition bool, np int) 
 		}
 		a.scratch = a.scratch[:0]
 		for j, k := range a.keys[:np] {
-			if compareScalar(scalarFromResultCell(a.prev[j], &a.scratch), vals[k]) != 0 {
+			if compareSemantic(a.keySem[j], scalarFromResultCell(a.prev[j], &a.scratch), vals[k]) != 0 {
 				return nil
 			}
 		}
