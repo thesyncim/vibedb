@@ -494,7 +494,7 @@ func TestDurableAndMemoryNewExprJITOopsParityAndErrors(t *testing.T) {
 		}
 
 		// ABS(MinInt64) must fall back cleanly (never silently wrap to MinInt64).
-		if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO wd_dur (id, grp, x, f, pos_x, pos_f, a, b) VALUES (201, 0, %d, 1.0, 1, 1.0, 1, 1)`, math.MinInt64)); err != nil {
+		if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO wd_dur (id, grp, x, f, pos_x, pos_f, a, b) VALUES (201, 0, %d, 1.0, 1, 1.0, 1, 1)`, int64(math.MinInt64))); err != nil {
 			t.Fatalf("insert minint64: %v", err)
 		}
 		for _, errSQL := range []string{`SELECT ABS(x) FROM wd_dur`, `SELECT id FROM wd_dur WHERE ABS(x) > 0`} {

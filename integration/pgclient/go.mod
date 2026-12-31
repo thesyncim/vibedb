@@ -21,11 +21,11 @@ require (
 	github.com/thesyncim/vibecodec v0.15.1 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
 	github.com/thesyncim/vibedb-ext v0.12.11 // indirect
-	github.com/thesyncim/vibeexpr v0.8.1 // indirect
+	github.com/thesyncim/vibeexpr v0.9.1 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
-	github.com/thesyncim/vibejson v0.12.0 // indirect
-	github.com/thesyncim/vibekit v0.10.0 // indirect
-	github.com/thesyncim/vibemem v0.6.0 // indirect
+	github.com/thesyncim/vibejson v0.12.1 // indirect
+	github.com/thesyncim/vibekit v0.10.1 // indirect
+	github.com/thesyncim/vibemem v0.6.1 // indirect
 	github.com/thesyncim/vibetin v0.4.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	github.com/tmthrgd/go-hex v0.0.0-20190904060850-447a3041c3bc // indirect

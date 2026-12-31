@@ -115,10 +115,10 @@ type stmt struct {
 	primaryRangePathOwned   bool
 	// pool* retain the database-wide sharedPlanCache key only on cache-eligible
 	// preparations (cleared/unused on transient or read-reuse statements).
-	poolKeySQL     string
-	poolParamTypes []ParamType
-	poolPartialAgg bool
-	directIdleEligible      bool
+	poolKeySQL         string
+	poolParamTypes     []ParamType
+	poolPartialAgg     bool
+	directIdleEligible bool
 }
 
 var (

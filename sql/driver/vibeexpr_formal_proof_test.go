@@ -166,8 +166,8 @@ func TestVibeexprBridgeDifferentialOracle(t *testing.T) {
 		t.Fatalf("create oracle_comp: %v", err)
 	}
 	type compRow struct {
-		tenant     int64
-		u1, u2, v  string
+		tenant    int64
+		u1, u2, v string
 	}
 	compRows := make([]compRow, 0, 48)
 	tenants := []int64{math.MinInt64, -1, 0, 1, 42, math.MaxInt64}
@@ -474,5 +474,5 @@ func TestVibeexprBridgeDifferentialOracle(t *testing.T) {
 	t.Logf("verified %d direct columnar bridge queries + 5 div-zero queries + 400 SharedPointPlan lookups (total >= 1,600 oracle checks)", checkedDirect)
 }
 
-func ptrI64(v int64) *int64    { return &v }
+func ptrI64(v int64) *int64     { return &v }
 func ptrF64(v float64) *float64 { return &v }
