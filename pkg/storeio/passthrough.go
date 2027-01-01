@@ -26,7 +26,7 @@ const (
 	// canonical JSON spellings (strings, ints, bools, or nulls).
 	RawStreamDictionary
 	// RawStreamStructural carries a compactStreamStructural stream
-	// (Timestamp, UUID, IP, or FSST). SubKind holds the StructuralKind.
+	// (Timestamp, UUID, IP, FSST, ALP, or Template). SubKind holds the StructuralKind.
 	RawStreamStructural
 	// RawStreamPrefixInt carries a bare-integer compactStreamPrefixInt stream.
 	RawStreamPrefixInt

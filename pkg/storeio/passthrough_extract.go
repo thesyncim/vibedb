@@ -42,10 +42,12 @@ func (v *compactStreamView) classifyRaw() (RawStreamKind, uint8, bool) {
 			return RawStreamNone, 0, false
 		}
 		sk := StructuralKind(v.data[3])
-		if sk == StructuralRaw || sk > StructuralALP {
+		switch sk {
+		case StructuralTimestamp, StructuralUUID, StructuralIP, StructuralFSST, StructuralALP, StructuralTemplate:
+			return RawStreamStructural, uint8(sk), true
+		default:
 			return RawStreamNone, 0, false
 		}
-		return RawStreamStructural, uint8(sk), true
 	case compactStreamPrefixInt:
 		if !v.isBarePrefixInt() {
 			return RawStreamNone, 0, false
