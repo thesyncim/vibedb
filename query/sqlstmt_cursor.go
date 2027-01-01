@@ -20,11 +20,13 @@ type Cursor struct {
 	// row is the next result row to consider, cur the one Cell reads, skip the
 	// surviving rows OFFSET still has to discard, and left the rows still
 	// allowed under a cursor-applied LIMIT, or -1 when the plan applied the
-	// limit itself.
-	row  int
-	cur  int
-	skip int
-	left int
+	// limit itself. fastRows and fastCols cache bounds for the common
+	// unfiltered, zero-offset, unbounded-cursor-limit fast path.
+	row      int
+	cur      int
+	skip     int
+	left     int
+	fastRows int
 }
 
 // NewTextCursor creates a one-row text cursor for protocol metadata such as a
@@ -46,6 +48,25 @@ func NewTextCursor(header, text string) Cursor {
 
 // Next advances to the next surviving row, reporting false at the end.
 func (c *Cursor) Next() bool {
+	if c.row < c.fastRows {
+		c.cur = c.row
+		c.row++
+		return true
+	}
+	return c.nextSlow()
+}
+
+func (c *Cursor) nextSlow() bool {
+	if c.res == nil || c.left == 0 {
+		c.cur = -1
+		return false
+	}
+	if (c.st == nil || !c.st.having.active) && c.skip == 0 && c.left < 0 && c.row < c.res.RowCount {
+		c.fastRows = c.res.RowCount
+		c.cur = c.row
+		c.row++
+		return true
+	}
 	next, _ := c.NextWithCancel(nil)
 	return next
 }
@@ -108,9 +129,10 @@ func (c *Cursor) NextWithCancel(cancel *CancelFlag) (bool, error) {
 // Cell returns the value of output column col in the current row. Calling it
 // before the first Next, or after Next reported false, returns a null cell.
 func (c *Cursor) Cell(col int) Cell {
-	if c.cur < 0 || c.res == nil || col < 0 ||
-		(c.st != nil && col >= c.st.outputs) ||
-		(c.st == nil && col >= len(c.res.Columns)) {
+	if c.cur < 0 || c.res == nil || uint(col) >= uint(len(c.res.Columns)) {
+		return nullCell()
+	}
+	if c.st != nil && col >= c.st.outputs {
 		return nullCell()
 	}
 	return c.res.Columns[col].Cells[c.cur]

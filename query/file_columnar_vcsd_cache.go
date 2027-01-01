@@ -44,6 +44,7 @@ type vcsdCachedCol struct {
 	strArena        []byte
 	nulls           []uint64
 	hasNulls        bool
+	hasInline       bool
 	allASCII        bool
 	safeSum         bool
 	hasNaN          bool
@@ -982,6 +983,9 @@ func (c *vcsdCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 			}
 			if c.allASCII && !vcsdBytesAllASCII(raw) {
 				c.allASCII = false
+			}
+			if len(raw) <= exprjit.StringView16MaxInline {
+				c.hasInline = true
 			}
 			c.strViews[off+r] = arena.Append(raw)
 			c.strPrints[off+r] = vcsdStrPrint(raw)
