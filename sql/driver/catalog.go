@@ -134,10 +134,12 @@ type viewMeta struct {
 }
 
 type materializedViewMeta struct {
-	Query     string   `json:"query"`
-	Columns   []string `json:"columns,omitempty"`
-	Outputs   []string `json:"outputs"`
-	Populated bool     `json:"populated,omitempty"`
+	Query             string   `json:"query"`
+	Columns           []string `json:"columns,omitempty"`
+	Outputs           []string `json:"outputs"`
+	Populated         bool     `json:"populated,omitempty"`
+	ViewDependencies  []string `json:"view_dependencies,omitempty"`
+	TableDependencies []string `json:"table_dependencies,omitempty"`
 }
 
 // TableStats holds compact, persisted per-table and per-column statistics

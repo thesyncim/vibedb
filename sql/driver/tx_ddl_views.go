@@ -141,6 +141,9 @@ func (t *tx) stageDropView(
 	if exists, err := checkDropViewTarget(drop, t.effectiveTablesLocked(), t.views, false, identityTable); err != nil || !exists {
 		return result{}, err
 	}
+	if dep := firstDependentMatViewLocked(t, drop.Name, true); dep != "" {
+		return nil, fmt.Errorf("%w: view %q is required by materialized view %q; DROP dependent materialized views first", ErrDependentObjects, drop.Name, dep)
+	}
 	if dep := firstDependentView(t.views, drop.Name, true); dep != "" {
 		return nil, fmt.Errorf("%w: view %q is required by view %q; DROP dependent views first", ErrDependentObjects, drop.Name, dep)
 	}
@@ -194,7 +197,7 @@ func (t *tx) stageCreateMaterializedView(
 		}
 	}
 
-	meta, primary, err := newMaterializedViewMeta(definition, validated.Outputs)
+	meta, primary, err := newMaterializedViewMeta(definition, validated)
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +250,9 @@ func (t *tx) stageDropMaterializedView(
 	if err != nil || !exists {
 		return result{}, err
 	}
+	if dep := firstDependentMatViewLocked(t, name, false); dep != "" {
+		return nil, fmt.Errorf("%w: materialized view %q is required by materialized view %q; DROP dependent materialized views first", ErrDependentObjects, name, dep)
+	}
 	if dep := firstDependentView(t.views, name, false); dep != "" {
 		return nil, fmt.Errorf("%w: materialized view %q is required by view %q; DROP dependent views first", ErrDependentObjects, name, dep)
 	}
@@ -272,6 +278,10 @@ func (t *tx) stageRefreshMaterializedView(
 	}
 	tbl, err := checkRefreshMatViewTarget(refresh, t.effectiveTablesLocked(), t.views, t.effectivePropertyGraphsLocked().get(name) != nil, isTableMatView)
 	if err != nil {
+		d.mu.RUnlock()
+		return nil, err
+	}
+	if err := checkRefreshMatViewConcurrent(refresh, tbl.meta); err != nil {
 		d.mu.RUnlock()
 		return nil, err
 	}

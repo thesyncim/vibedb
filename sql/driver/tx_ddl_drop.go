@@ -83,10 +83,42 @@ func (t *tx) stageDropTable(
 		return nil, err
 	}
 	defer d.mu.Unlock()
-	if _, exists, err := t.validateTableDDLTargetLocked(statement.Tree(), name, drop.IfExists); err != nil {
-		return nil, err
-	} else if !exists {
-		return result{}, nil
+	tbl, exists, err := t.validateTableDDLTargetLocked(statement.Tree(), name, drop.IfExists)
+	if err != nil || !exists {
+		return result{}, err
+	}
+	if tbl.meta != nil && tbl.meta.Partitioning.isChild() {
+		return nil, fmt.Errorf(
+			"%w: cannot drop partition child %q directly inside a transaction; use DETACH PARTITION first",
+			ErrDependentObjects, name,
+		)
+	}
+	dropTargets := []string{name}
+	if tbl.meta != nil && tbl.meta.Partitioning.isParent() {
+		pm := tbl.meta.Partitioning
+		if !drop.Cascade {
+			if len(pm.Children) > 0 || pm.DefaultChild != "" {
+				return nil, fmt.Errorf(
+					"%w: partitioned table %q has %d attached partition(s); DROP partitions or use DROP TABLE ... CASCADE",
+					ErrDependentObjects, name, len(pm.Children),
+				)
+			}
+		} else {
+			for i := range pm.Children {
+				dropTargets = append(dropTargets, pm.Children[i].Name)
+			}
+			if pm.DefaultChild != "" {
+				dropTargets = append(dropTargets, pm.DefaultChild)
+			}
+		}
+	}
+	for _, target := range dropTargets {
+		if dep := firstDependentMatViewLocked(t, target, false); dep != "" {
+			return nil, fmt.Errorf(
+				"%w: table %q is required by materialized view %q; DROP dependent materialized views first",
+				ErrDependentObjects, target, dep,
+			)
+		}
 	}
 	if !drop.Cascade {
 		if dep := firstDependentView(t.views, name, false); dep != "" {
@@ -113,38 +145,50 @@ func (t *tx) stageDropTable(
 		return nil, err
 	}
 	ddl := t.ensureDDLState()
-	t.recordBaseTableLocked(name)
+	for _, target := range dropTargets {
+		t.recordBaseTableLocked(target)
+	}
 
-	// If CASCADE, remove referencing foreign keys from shadow copies of child tables.
+	// If CASCADE, remove dependent views and property graphs for every dropped target.
 	if drop.Cascade {
-		if depViews := dependentViews(t.views, name, false); len(depViews) != 0 {
-			t.ensureViewsClonedLocked()
-			for _, dep := range depViews {
-				t.recordBaseViewLocked(dep)
-				t.views.remove(dep)
-				ddl.markViewDropped(dep)
+		for _, target := range dropTargets {
+			if depViews := dependentViews(t.views, target, false); len(depViews) != 0 {
+				t.ensureViewsClonedLocked()
+				for _, dep := range depViews {
+					t.recordBaseViewLocked(dep)
+					t.views.remove(dep)
+					ddl.markViewDropped(dep)
+				}
 			}
-		}
-		var names [8]string
-		dropGraphs := appendSortedGraphNames(names[:0], t.effectivePropertyGraphsLocked(), func(meta *propertyGraphMeta) bool {
-			return meta.Vertices == name || meta.Edges == name
-		})
-		for _, gName := range dropGraphs {
-			t.recordBasePropertyGraphLocked(gName)
-			t.ensurePropertyGraphsClonedLocked().remove(gName)
-			ddl.markGraphDropped(gName)
-		}
-		if err := t.rewriteReferencingShadowFKsLocked(ctx, ddl, name, func(fks []foreignKeyMeta) []foreignKeyMeta {
-			return withoutReferencingFKs(fks, name)
-		}); err != nil {
-			return nil, err
+			var names [8]string
+			dropGraphs := appendSortedGraphNames(names[:0], t.effectivePropertyGraphsLocked(), func(meta *propertyGraphMeta) bool {
+				return meta.Vertices == target || meta.Edges == target
+			})
+			for _, gName := range dropGraphs {
+				t.recordBasePropertyGraphLocked(gName)
+				t.ensurePropertyGraphsClonedLocked().remove(gName)
+				ddl.markGraphDropped(gName)
+			}
 		}
 	}
 
-	t.dropShadowTableEntry(ddl, name, drop.Cascade)
+	for _, target := range dropTargets {
+		t.dropShadowTableEntry(ddl, target, drop.Cascade)
+		for _, seqName := range t.ownedSequencesLocked(target, "") {
+			t.dropSequenceLocked(seqName)
+		}
+	}
 
-	for _, seqName := range t.ownedSequencesLocked(name, "") {
-		t.dropSequenceLocked(seqName)
+	// Rewrite referencing foreign keys on surviving shadow tables after all
+	// dropped targets (parent + children) are marked dropped.
+	if drop.Cascade {
+		for _, target := range dropTargets {
+			if err := t.rewriteReferencingShadowFKsLocked(ctx, ddl, target, func(fks []foreignKeyMeta) []foreignKeyMeta {
+				return withoutReferencingFKs(fks, target)
+			}); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	ddl.opCount++

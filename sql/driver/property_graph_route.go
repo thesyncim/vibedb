@@ -39,13 +39,14 @@ func GraphProjection(schema *store.Schema, q graphwalk.Route, edgeKey string) (g
 		if !ok {
 			break
 		}
-		if len(f.Path) < 2 || f.Path[0] != '/' {
+		name, ok := unescapeTopLevelPointerKey(f.Path)
+		if !ok {
 			continue
 		}
-		if f.Path[1:] == q.Weight {
+		if name == q.Weight {
 			p.Weight = uint16(i + 1)
 		}
-		if f.Path[1:] == q.Filter {
+		if name == q.Filter {
 			p.Filter = uint16(i + 1)
 		}
 	}

@@ -388,6 +388,17 @@ func (g *sessionGraphs) finish() {
 	}
 	w.schema, w.typed = nil, nil
 	w.edgeKey = ""
+	w.txAdjBuilt, w.txAdjIncoming, w.txAdjBytes = false, false, 0
+	if len(w.txAdjHeads) > 1024 {
+		w.txAdjHeads = nil
+	} else {
+		clear(w.txAdjHeads)
+	}
+	if cap(w.txAdjEntries) > 1024 {
+		w.txAdjEntries = nil
+	} else {
+		w.txAdjEntries = w.txAdjEntries[:0]
+	}
 	w.Frontier.Finish()
 	w.graph = nil
 	if cap(w.masks) > 1024 {
@@ -493,26 +504,27 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 				tx.markSerializableRead(p.Vertices)
 				tx.markSerializableRead(p.Edges)
 			}
+			allowLive := tx.isolation == IsolationReadCommitted
 			var err error
-			if w.vtx, w.vsnap, err = bindGraphDDLSnapshot(tx.tables.get(p.Vertices), v, &w.vertexSnapshot); err != nil {
+			if w.vtx, w.vsnap, err = bindGraphDDLSnapshot(tx, tx.tables.get(p.Vertices), v, &w.vertexSnapshot, allowLive); err != nil {
 				return err
 			}
-			if w.etx, w.esnap, err = bindGraphDDLSnapshot(tx.tables.get(p.Edges), e, &w.edgeSnapshot); err != nil {
+			if w.etx, w.esnap, err = bindGraphDDLSnapshot(tx, tx.tables.get(p.Edges), e, &w.edgeSnapshot, allowLive); err != nil {
 				return err
 			}
 		} else {
 			vt, et := tx.tables.get(p.Vertices), tx.tables.get(p.Edges)
-			if vt == nil || et == nil || vt.incarnation != v || et.incarnation != e || tx.layoutEpoch != c.db.layoutEpoch.Load() {
+			if vt == nil || et == nil || vt.incarnation != v || et.incarnation != e {
 				return ErrTransactionConflict
 			}
 			if tx.isolation == IsolationSerializable {
 				tx.markSerializableRead(p.Vertices)
 				tx.markSerializableRead(p.Edges)
 			}
-			if err := materializeGraphTxTable(vt); err != nil {
+			if err := materializeGraphTxTable(tx, vt); err != nil {
 				return err
 			}
-			if err := materializeGraphTxTable(et); err != nil {
+			if err := materializeGraphTxTable(tx, et); err != nil {
 				return err
 			}
 			w.vtx, w.etx = vt, et
@@ -552,12 +564,17 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 	return nil
 }
 
-func materializeGraphTxTable(txTbl *txTable) error {
+func materializeGraphTxTable(tx *tx, txTbl *txTable) error {
 	if txTbl == nil {
 		return nil
 	}
 	if txTbl.livePointCut {
 		if err := txTbl.ensureMaterializedSnapshot(); err != nil {
+			return err
+		}
+	}
+	if txTbl.bulkStream != nil {
+		if err := txTbl.materializeBulkStream(tx); err != nil {
 			return err
 		}
 	}
@@ -569,15 +586,18 @@ func materializeGraphTxTable(txTbl *txTable) error {
 	return nil
 }
 
-func bindGraphDDLSnapshot(txTbl *txTable, tbl *table, ownSnap *durable.Snapshot) (*txTable, *durable.Snapshot, error) {
+func bindGraphDDLSnapshot(tx *tx, txTbl *txTable, tbl *table, ownSnap *durable.Snapshot, allowLive bool) (*txTable, *durable.Snapshot, error) {
 	if txTbl != nil {
-		if err := materializeGraphTxTable(txTbl); err != nil {
+		if err := materializeGraphTxTable(tx, txTbl); err != nil {
 			return nil, nil, err
 		}
 		if !txTbl.truncated {
 			return txTbl, txTbl.snapshot, nil
 		}
 		return txTbl, nil, nil
+	}
+	if !allowLive {
+		return nil, nil, ErrTransactionConflict
 	}
 	if tbl.collection != nil {
 		if err := tbl.collection.SnapshotInto(ownSnap); err != nil {

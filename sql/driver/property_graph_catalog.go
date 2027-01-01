@@ -167,8 +167,17 @@ func (p *propertyGraph) checkTables(v, e *table, checkMatView, revalidating bool
 }
 
 func (p *propertyGraph) validateTables(tables *nameTable[*table], revalidating bool) error {
-	_, err := p.checkTables(tables.get(p.Vertices), tables.get(p.Edges), true, revalidating)
-	return err
+	_, e := tables.get(p.Vertices), tables.get(p.Edges)
+	if _, err := p.checkTables(tables.get(p.Vertices), e, true, revalidating); err != nil {
+		return err
+	}
+	if err := validateGraphPredicateSchema(p.Predicate, e.meta.Schema); err != nil {
+		if revalidating {
+			return fmt.Errorf("vibedb: SQL catalog property graph %q: %w", p.Name, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (d *database) validatePropertyGraphCatalog() error {
@@ -408,6 +417,9 @@ func (c *conn) execMemoryPropertyGraphDDL(ctx context.Context, src string, tree 
 		return result{}, errors.New("vibedb: a property graph requires base tables, not materialized views")
 	}
 	if _, err := p.check(v.meta, e.meta); err != nil {
+		return result{}, err
+	}
+	if err := validateGraphPredicateSchema(p.Predicate, e.meta.Schema); err != nil {
 		return result{}, err
 	}
 	tc.beforeWrite()

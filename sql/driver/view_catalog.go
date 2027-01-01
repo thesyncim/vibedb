@@ -131,7 +131,7 @@ func duplicateViewOutputError(name, output string, positionBase int) error {
 	), positionBase)
 }
 
-func newMaterializedViewMeta(definition *sqlast.CreateViewStmt, outputs []string) (*tableMeta, vibejson.CompiledPointer, error) {
+func newMaterializedViewMeta(definition *sqlast.CreateViewStmt, validated *viewMeta) (*tableMeta, vibejson.CompiledPointer, error) {
 	primary, err := vibejson.CompilePointer(matViewPrimaryKey)
 	if err != nil {
 		return nil, vibejson.CompiledPointer{}, fmt.Errorf("vibedb: compile materialized view key pointer: %w", err)
@@ -139,10 +139,12 @@ func newMaterializedViewMeta(definition *sqlast.CreateViewStmt, outputs []string
 	meta := &tableMeta{
 		PrimaryKey: matViewPrimaryKey,
 		MaterializedView: &materializedViewMeta{
-			Query:     strings.Clone(definition.QuerySQL),
-			Columns:   cloneStringSlice(definition.Columns),
-			Outputs:   cloneStringSlice(outputs),
-			Populated: !definition.WithNoData,
+			Query:             strings.Clone(definition.QuerySQL),
+			Columns:           cloneStringSlice(definition.Columns),
+			Outputs:           cloneStringSlice(validated.Outputs),
+			Populated:         !definition.WithNoData,
+			ViewDependencies:  cloneStringSlice(validated.ViewDependencies),
+			TableDependencies: cloneStringSlice(validated.TableDependencies),
 		},
 	}
 	return meta, primary, nil

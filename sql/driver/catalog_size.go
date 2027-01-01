@@ -441,6 +441,12 @@ func addTableMetaSize(name string, meta *tableMeta, s *catalogSizer) error {
 		if err := s.strs(mv.Outputs, 32); err != nil {
 			return err
 		}
+		if err := s.strs(mv.ViewDependencies, 32); err != nil {
+			return err
+		}
+		if err := s.strs(mv.TableDependencies, 32); err != nil {
+			return err
+		}
 	}
 	if st := meta.Stats; st != nil {
 		if err := s.add(256); err != nil {

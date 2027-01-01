@@ -137,7 +137,9 @@ func appendMaterializedViewMeta(w vibejson.TrustedAppender, mv materializedViewM
 	w = w.RawUnchecked(`{"query":`).String(mv.Query)
 	w = appendOptStrArray(w, `,"columns":`, mv.Columns)
 	w = appendStringArray(w.RawUnchecked(`,"outputs":`), mv.Outputs)
-	return appendOptBool(w, `,"populated":true`, mv.Populated).RawByteUnchecked('}')
+	w = appendOptBool(w, `,"populated":true`, mv.Populated)
+	w = appendOptStrArray(w, `,"view_dependencies":`, mv.ViewDependencies)
+	return appendOptStrArray(w, `,"table_dependencies":`, mv.TableDependencies).RawByteUnchecked('}')
 }
 
 func appendTableStats(w vibejson.TrustedAppender, st TableStats) vibejson.TrustedAppender {

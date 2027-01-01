@@ -430,6 +430,12 @@ func (d *database) dropViewLocked(
 	if err != nil || !exists {
 		return result{}, err
 	}
+	if dependent := firstDependentMatView(d.tables, drop.Name, true); dependent != "" {
+		return nil, fmt.Errorf(
+			"%w: view %q is required by materialized view %q; DROP dependent materialized views first",
+			ErrDependentObjects, drop.Name, dependent,
+		)
+	}
 	if dependent := d.firstDependentViewLocked(drop.Name, true); dependent != "" {
 		return nil, fmt.Errorf(
 			"%w: view %q is required by view %q; DROP dependent views first",
@@ -571,4 +577,328 @@ func firstDependentView(views *nameTable[*viewMeta], name string, isView bool) s
 
 func (d *database) firstDependentViewLocked(name string, view bool) string {
 	return firstDependentView(d.catalog.Views, name, view)
+}
+
+func firstDependentMatView(tables *nameTable[*table], name string, isView bool) string {
+	if tables == nil {
+		return ""
+	}
+	var best string
+	for candidate, tbl := range tables.all {
+		if tbl == nil || tbl.meta == nil || tbl.meta.MaterializedView == nil || candidate == name {
+			continue
+		}
+		if best != "" && candidate >= best {
+			continue
+		}
+		mv := tbl.meta.MaterializedView
+		list := mv.TableDependencies
+		if isView {
+			list = mv.ViewDependencies
+		}
+		if slices.Contains(list, name) {
+			best = candidate
+		}
+	}
+	return best
+}
+
+func firstDependentMatViewLocked(t *tx, name string, isView bool) string {
+	var best string
+	t.forEachEffectiveTableLocked(func(candidate string, tbl *table) bool {
+		if tbl == nil || tbl.meta == nil || tbl.meta.MaterializedView == nil || candidate == name {
+			return true
+		}
+		if best != "" && candidate >= best {
+			return true
+		}
+		mv := tbl.meta.MaterializedView
+		list := mv.TableDependencies
+		if isView {
+			list = mv.ViewDependencies
+		}
+		if slices.Contains(list, name) {
+			best = candidate
+		}
+		return true
+	})
+	return best
+}
+
+func checkViewsAndMatViewsForTableAlter(
+	views *nameTable[*viewMeta],
+	forEachTable func(func(name string, tbl *table) bool),
+	tableName, verb, colPtr string,
+) error {
+	if colPtr == "" {
+		if dep := firstDependentView(views, tableName, false); dep != "" {
+			return fmt.Errorf("%w: cannot %s table %q because view %q depends on it", ErrDependentObjects, verb, tableName, dep)
+		}
+		var mvDep string
+		forEachTable(func(candidate string, tbl *table) bool {
+			if tbl == nil || tbl.meta == nil || tbl.meta.MaterializedView == nil || candidate == tableName {
+				return true
+			}
+			if slices.Contains(tbl.meta.MaterializedView.TableDependencies, tableName) && (mvDep == "" || candidate < mvDep) {
+				mvDep = candidate
+			}
+			return true
+		})
+		if mvDep != "" {
+			return fmt.Errorf("%w: cannot %s table %q because materialized view %q depends on it", ErrDependentObjects, verb, tableName, mvDep)
+		}
+		return nil
+	}
+	colName, ok := unescapeTopLevelPointerKey(colPtr)
+	if !ok {
+		return nil
+	}
+	var viewDep string
+	for candidate, meta := range views.all {
+		if meta == nil || !slices.Contains(meta.TableDependencies, tableName) {
+			continue
+		}
+		if viewDep != "" && candidate >= viewDep {
+			continue
+		}
+		if viewQueryReferencesColumn(meta.Query, tableName, colName) {
+			viewDep = candidate
+		}
+	}
+	if viewDep != "" {
+		return fmt.Errorf("%w: cannot %s column %q of table %q because view %q depends on it", ErrDependentObjects, verb, colName, tableName, viewDep)
+	}
+	var mvDep string
+	forEachTable(func(candidate string, tbl *table) bool {
+		if tbl == nil || tbl.meta == nil || tbl.meta.MaterializedView == nil || candidate == tableName {
+			return true
+		}
+		if mvDep != "" && candidate >= mvDep {
+			return true
+		}
+		mv := tbl.meta.MaterializedView
+		if !slices.Contains(mv.TableDependencies, tableName) {
+			return true
+		}
+		if viewQueryReferencesColumn(mv.Query, tableName, colName) {
+			mvDep = candidate
+		}
+		return true
+	})
+	if mvDep != "" {
+		return fmt.Errorf("%w: cannot %s column %q of table %q because materialized view %q depends on it", ErrDependentObjects, verb, colName, tableName, mvDep)
+	}
+	return nil
+}
+
+func viewQueryReferencesColumn(querySQL, tableName, colName string) bool {
+	tree, err := sqlast.Parse(querySQL)
+	if err != nil {
+		return true
+	}
+	var visited []*sqlast.SelectStmt
+	return selectReferencesColumn(tree, tableName, colName, &visited)
+}
+
+func selectReferencesColumn(st *sqlast.SelectStmt, tableName, colName string, visited *[]*sqlast.SelectStmt) bool {
+	if st == nil || slices.Contains(*visited, st) {
+		return false
+	}
+	*visited = append(*visited, st)
+	if st.Set != nil && setExprReferencesColumn(st.Set.Root, tableName, colName, visited) {
+		return true
+	}
+	for i := range st.From {
+		ref := &st.From[i]
+		if ref.Kind == sqlast.RelationDerived || ref.Kind == sqlast.RelationCTE {
+			if selectReferencesColumn(ref.Query, tableName, colName, visited) {
+				return true
+			}
+		}
+		if on := ref.On; on != nil {
+			if pathReferencesTableColumn(st, on.Left, tableName, colName) || pathReferencesTableColumn(st, on.Right, tableName, colName) {
+				return true
+			}
+			for j := range on.Keys {
+				if pathReferencesTableColumn(st, on.Keys[j].Left, tableName, colName) || pathReferencesTableColumn(st, on.Keys[j].Right, tableName, colName) {
+					return true
+				}
+			}
+			if on.Using && slices.Contains(on.UsingColumns, colName) {
+				if ref.Kind == sqlast.RelationTable && ref.Name == tableName {
+					return true
+				}
+				for j := range i {
+					if st.From[j].Kind == sqlast.RelationTable && st.From[j].Name == tableName {
+						return true
+					}
+				}
+			}
+		}
+	}
+	// Check bare SELECT-list paths (including wildcards * or alias.*),
+	// aggregate ORDER BY paths, and window paths.
+	for i := range st.Columns {
+		col := &st.Columns[i]
+		if p := col.Path; p != nil {
+			if len(p.Segments) == 0 {
+				if pathMatchesTable(st, p, tableName) {
+					return true
+				}
+			} else if pathReferencesTableColumn(st, p, tableName, colName) {
+				return true
+			}
+		}
+		for j := range col.AggOrder {
+			if pathReferencesTableColumn(st, col.AggOrder[j].Path, tableName, colName) {
+				return true
+			}
+		}
+		if w := col.Window; w != nil {
+			if pathReferencesTableColumn(st, w.Argument, tableName, colName) {
+				return true
+			}
+			for _, p := range w.Spec.PartitionBy {
+				if pathReferencesTableColumn(st, p, tableName, colName) {
+					return true
+				}
+			}
+			for j := range w.Spec.OrderBy {
+				if pathReferencesTableColumn(st, w.Spec.OrderBy[j].Path, tableName, colName) {
+					return true
+				}
+			}
+		}
+	}
+	for _, p := range st.GroupBy {
+		if pathReferencesTableColumn(st, p, tableName, colName) {
+			return true
+		}
+	}
+	for i := range st.OrderBy {
+		if pathReferencesTableColumn(st, st.OrderBy[i].Path, tableName, colName) {
+			return true
+		}
+	}
+	for i := range st.Windows {
+		for _, p := range st.Windows[i].Spec.PartitionBy {
+			if pathReferencesTableColumn(st, p, tableName, colName) {
+				return true
+			}
+		}
+		for j := range st.Windows[i].Spec.OrderBy {
+			if pathReferencesTableColumn(st, st.Windows[i].Spec.OrderBy[j].Path, tableName, colName) {
+				return true
+			}
+		}
+	}
+	found := false
+	_ = sqlast.EachExpr(st, func(sc *sqlast.ScalarExpr) error {
+		if !found && scalarReferencesTableColumn(st, sc, tableName, colName, visited) {
+			found = true
+		}
+		return nil
+	}, func(e *sqlast.Expr) error {
+		if !found && exprReferencesTableColumn(st, e, tableName, colName, visited) {
+			found = true
+		}
+		return nil
+	})
+	return found
+}
+
+func setExprReferencesColumn(expr *sqlast.SetExpr, tableName, colName string, visited *[]*sqlast.SelectStmt) bool {
+	if expr == nil {
+		return false
+	}
+	switch expr.Kind {
+	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
+		return selectReferencesColumn(expr.Select, tableName, colName, visited)
+	case sqlast.SetBinaryExpr:
+		return setExprReferencesColumn(expr.Left, tableName, colName, visited) || setExprReferencesColumn(expr.Right, tableName, colName, visited)
+	case sqlast.SetGroupExpr:
+		return setExprReferencesColumn(expr.Child, tableName, colName, visited)
+	default:
+		return false
+	}
+}
+
+func pathMatchesTable(st *sqlast.SelectStmt, p *sqlast.PathExpr, tableName string) bool {
+	if p.Source >= 0 && p.Source < len(st.From) {
+		ref := &st.From[p.Source]
+		return ref.Kind == sqlast.RelationTable && ref.Name == tableName
+	}
+	for i := range st.From {
+		if st.From[i].Kind == sqlast.RelationTable && st.From[i].Name == tableName {
+			return true
+		}
+	}
+	return false
+}
+
+func pathReferencesTableColumn(st *sqlast.SelectStmt, p *sqlast.PathExpr, tableName, colName string) bool {
+	if p == nil || len(p.Segments) == 0 {
+		return false
+	}
+	if p.MergedUsing != 0 {
+		for i := range st.From {
+			if st.From[i].Kind == sqlast.RelationTable && st.From[i].Name == tableName && !p.Segments[0].IsIndex && p.Segments[0].Key == colName {
+				return true
+			}
+		}
+		return false
+	}
+	if !pathMatchesTable(st, p, tableName) {
+		return false
+	}
+	return !p.Segments[0].IsIndex && p.Segments[0].Key == colName
+}
+
+func exprReferencesTableColumn(st *sqlast.SelectStmt, e *sqlast.Expr, tableName, colName string, visited *[]*sqlast.SelectStmt) bool {
+	if e == nil {
+		return false
+	}
+	if pathReferencesTableColumn(st, e.Path, tableName, colName) || pathReferencesTableColumn(st, e.RightPath, tableName, colName) {
+		return true
+	}
+	if e.Subquery != nil && selectReferencesColumn(e.Subquery, tableName, colName, visited) {
+		return true
+	}
+	if scalarReferencesTableColumn(st, e.ScalarLeft, tableName, colName, visited) || scalarReferencesTableColumn(st, e.ScalarRight, tableName, colName, visited) {
+		return true
+	}
+	for _, kid := range e.Kids {
+		if exprReferencesTableColumn(st, kid, tableName, colName, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+func scalarReferencesTableColumn(st *sqlast.SelectStmt, sc *sqlast.ScalarExpr, tableName, colName string, visited *[]*sqlast.SelectStmt) bool {
+	if sc == nil {
+		return false
+	}
+	if sc.Kind == sqlast.ScalarSubquery {
+		return selectReferencesColumn(sc.Subquery(), tableName, colName, visited)
+	}
+	if sc.Kind == sqlast.ScalarPredicate {
+		return exprReferencesTableColumn(st, sc.Predicate(), tableName, colName, visited)
+	}
+	if pathReferencesTableColumn(st, sc.Path, tableName, colName) {
+		return true
+	}
+	if scalarReferencesTableColumn(st, sc.Left, tableName, colName, visited) ||
+		scalarReferencesTableColumn(st, sc.Right, tableName, colName, visited) ||
+		scalarReferencesTableColumn(st, sc.Else, tableName, colName, visited) {
+		return true
+	}
+	for i := range sc.Whens {
+		if exprReferencesTableColumn(st, sc.Whens[i].Predicate, tableName, colName, visited) ||
+			scalarReferencesTableColumn(st, sc.Whens[i].Match, tableName, colName, visited) ||
+			scalarReferencesTableColumn(st, sc.Whens[i].Result, tableName, colName, visited) {
+			return true
+		}
+	}
+	return false
 }
