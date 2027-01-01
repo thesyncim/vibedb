@@ -11,7 +11,7 @@ require (
 	github.com/thesyncim/vibegraph v0.4.2
 	github.com/thesyncim/vibejson v0.12.1
 	github.com/thesyncim/vibekit v0.11.1
-	github.com/thesyncim/vibemem v0.6.3
+	github.com/thesyncim/vibemem v0.6.4
 	github.com/thesyncim/vibetin v0.4.2
 	github.com/thesyncim/vibevec v0.3.2
 	golang.org/x/sys v0.51.0
