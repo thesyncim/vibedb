@@ -442,12 +442,6 @@ func TestColumnarTextDifferential(t *testing.T) {
 			case 2:
 				q = fmt.Sprintf("SELECT id, %s FROM docs WHERE %s ORDER BY %s, id LIMIT %d", projCol, where, projCol, 1+r.Intn(25))
 				ordered = true
-				if strings.Contains(where, projCol+" IS NULL") {
-					t.Run("all_null_order_by", func(t *testing.T) {
-						t.Skip("awaiting colSort.rank fix in P-B")
-					})
-					continue
-				}
 			case 3:
 				q = fmt.Sprintf("SELECT id, %s FROM docs WHERE %s ORDER BY id", projCol, where)
 				ordered = true

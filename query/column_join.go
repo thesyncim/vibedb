@@ -77,12 +77,25 @@ func (s *colStore) add(vec func(i int) *colVec, n int) {
 			continue
 		}
 		if c.interned {
+			s.texts.texts.ensureSeed()
+			dict := v.dict
+			m := 0
 			for r, code := range out {
 				if v.null(r) {
 					out[r] = 0
 					continue
 				}
-				out[r] = s.texts.id(v.dict[code])
+				s.texts.batchHashes[m] = s.texts.texts.hashBytes(dict[code].text)
+				s.texts.batchCodes[m] = code
+				s.texts.batchRows[m] = int32(r)
+				m++
+				if m == colTextBatchSize {
+					s.texts.flushBatchRows(dict, m, out)
+					m = 0
+				}
+			}
+			if m > 0 {
+				s.texts.flushBatchRows(dict, m, out)
 			}
 			continue
 		}
@@ -116,7 +129,20 @@ func (s *colStore) add(vec func(i int) *colVec, n int) {
 	s.n += n
 }
 
-// vec views column i.
+// rawVec views column i without materializing interned []colString dicts.
+func (s *colStore) rawVec(i int) colVec {
+	c := &s.cols[i]
+	v := colVec{ints: c.ints, dict: c.dict, interned: c.interned}
+	if len(c.nulls) != 0 {
+		v.nulls = c.nulls
+	}
+	if c.typ.kind == colAvg {
+		v.aux = c.aux
+	}
+	return v
+}
+
+// vec views column i, materializing interned []colString dicts on demand.
 func (s *colStore) vec(i int) colVec {
 	c := &s.cols[i]
 	v := colVec{ints: c.ints, dict: c.dict, interned: c.interned}
@@ -127,7 +153,7 @@ func (s *colStore) vec(i int) colVec {
 		v.aux = c.aux
 	}
 	if c.interned {
-		v.dict = s.texts.dict
+		v.dict = s.texts.materialize()
 	}
 	return v
 }
