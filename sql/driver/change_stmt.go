@@ -105,6 +105,7 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 		if err != nil {
 			return nil, err
 		}
+		keys = state.filterUnmodifiedSinceMark(keys)
 	} else {
 		epqDone := false
 		for attempt := 0; attempt < maxRowLockReadCommittedRetries; attempt++ {
@@ -137,6 +138,7 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 				c.db.rowLocks.releaseFrom(t, lockMark)
 				return nil, err
 			}
+			keys = state.filterUnmodifiedSinceMark(keys)
 			if len(t.rowLocks) > lockMark {
 				var keep bytemap.Set
 				keep.Reserve(len(keys))
@@ -323,7 +325,7 @@ func (c *conn) mutationTargetSource(t *tx, m *txStatement, where *sqlast.Expr, a
 		return query.FromSnapshot(store.Snapshot{}), nil
 	case !bounded:
 		return source, nil
-	case state.writes.count() != 0:
+	case state.readWriteCount() != 0:
 		err := materializeFilteredOverlayInto(&state.emptyDocs, state, bounds)
 		return query.FromSegment(&state.emptyDocs), err
 	}

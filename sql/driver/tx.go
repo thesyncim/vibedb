@@ -53,6 +53,7 @@ func (w *txDMLWork) recycle() {
 }
 
 type txTable struct {
+	owner           *tx
 	work            *txDMLWork
 	access          *txTableAccess
 	readCut         driverReadCut
@@ -254,6 +255,18 @@ type tx struct {
 	ddl                   *txDDLState
 	local                 localSettings
 	canonicalInsertActive bool
+	// mutCTECutActive freezes reads to the savepoint mark at mutCTEMarkIdx
+	// (an index into savepoints, never a raw pointer) while writes append live.
+	mutCTECutActive bool
+	mutCTEMarkIdx   int
+}
+
+func (t *tx) clearMutCTECut() {
+	if t == nil {
+		return
+	}
+	t.mutCTECutActive = false
+	t.mutCTEMarkIdx = -1
 }
 
 var (
@@ -283,6 +296,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 	transaction.native = native
 	transaction.conn, transaction.readOnly, transaction.isolation, transaction.done = c, options.ReadOnly, isolation, false
 	transaction.accessReadOnly = false
+	transaction.clearMutCTECut()
 	if isolation == IsolationReadCommitted {
 		// Read Committed owns no table leases, overlays, or conflict-clock
 		// registrations until a statement names a physical dependency. The
@@ -409,6 +423,7 @@ func (transaction *tx) acquireTableShell(name string, layout transactionTableLay
 		state = &txTable{}
 	}
 	state.reset(name, layout, allocatePending)
+	state.owner = transaction
 	if !transaction.readOnly {
 		state.conflicts = &layout.incarnation.conflicts
 	}
@@ -597,6 +612,7 @@ func (t *tx) Rollback() error {
 
 func (t *tx) finish() {
 	t.done = true
+	t.clearMutCTECut()
 	t.stagingErr = nil
 	t.releaseSnapshots()
 	for _, state := range t.tables.all {
@@ -772,6 +788,7 @@ func (t *tx) releaseSnapshots() {
 			}
 		}
 		table.refreshCaptured = false
+		table.owner = nil
 		if !t.borrowedSnapshots && t.ddl == nil {
 			t.conn.keepTable(table)
 		}

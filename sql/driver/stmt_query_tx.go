@@ -99,7 +99,7 @@ func (s *stmt) transactionReadSource(ctx context.Context, args []any, state *txT
 	// A search over a point read parses against the base snapshot's tin
 	// index, which is the read state only when nothing is staged. Staged
 	// rows' terms live in the overlay, whose source indexes them.
-	fullTextBase := state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
+	fullTextBase := state.snapshot != nil && !state.truncated && state.readWriteCount() == 0 &&
 		(state.readCut == nil || state.readCut.FullOwnership())
 	if pointRead && s.query.UsesFullText() && !fullTextBase {
 		pointRead = false

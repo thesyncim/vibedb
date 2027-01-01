@@ -224,3 +224,83 @@ func TestMemoryGuardedDeleteRollback(t *testing.T) {
 	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 10)
 	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=3", 30)
 }
+
+func TestMemoryMutationCTEPreStatementSnapshotVisibility(t *testing.T) {
+	s := memoryViewSession(t)
+	ctx := t.Context()
+
+	// 1. DELETE CTE: outer query sees pre-DELETE count and value; post-statement sees delete.
+	memoryCTEValue(t, s, "WITH d AS (DELETE FROM scores WHERE id=2 RETURNING score) SELECT count(*) FROM scores", 2)
+	memoryViewInt(t, s, "SELECT count(*) FROM scores", 1)
+
+	// 2. UPDATE CTE: outer point lookup and scan see pre-UPDATE value.
+	memoryCTEValue(t, s, "WITH u AS (UPDATE scores SET score=99 WHERE id=1 RETURNING score) SELECT score FROM scores WHERE id=1", 10)
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 99)
+
+	// 3. INSERT CTE: outer sees pre-INSERT count.
+	memoryCTEValue(t, s, "WITH i AS (INSERT INTO scores (id,score) VALUES (2,20) RETURNING id) SELECT count(*) FROM scores", 1)
+	memoryViewInt(t, s, "SELECT count(*) FROM scores", 2)
+
+	// 4. TM_SelfModified: UPDATE+UPDATE, UPDATE+DELETE, DELETE+UPDATE.
+	memoryCTEValue(t, s, "WITH u1 AS (UPDATE scores SET score=score+1 WHERE id=2 RETURNING id), u2 AS (UPDATE scores SET score=score+100 WHERE id=2 RETURNING id) SELECT (SELECT count(*) FROM u1) * 10 + (SELECT count(*) FROM u2)", 10)
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=2", 21)
+
+	memoryCTEValue(t, s, "WITH u AS (UPDATE scores SET score=22 WHERE id=2 RETURNING id), d AS (DELETE FROM scores WHERE id=2 RETURNING id) SELECT (SELECT count(*) FROM u) * 10 + (SELECT count(*) FROM d)", 10)
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=2", 22)
+
+	memoryCTEValue(t, s, "WITH d AS (DELETE FROM scores WHERE id=2 RETURNING id), u AS (UPDATE scores SET score=999 WHERE id=2 RETURNING id) SELECT (SELECT count(*) FROM d) * 10 + (SELECT count(*) FROM u)", 10)
+	memoryViewInt(t, s, "SELECT count(*) FROM scores WHERE id=2", 0)
+
+	// 5. DELETE + INSERT same PK succeeds; outer sees old row.
+	memoryCTEValue(t, s, "WITH d AS (DELETE FROM scores WHERE id=1 RETURNING id), i AS (INSERT INTO scores (id,score) VALUES (1,123) RETURNING id) SELECT score FROM scores WHERE id=1", 99)
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 123)
+
+	// 6. INSERT ... SELECT from same table inside mutation CTE sees pre-statement rows.
+	memoryCTEValue(t, s, "WITH i AS (INSERT INTO scores (id,score) SELECT id+10, score+1 FROM scores RETURNING id) SELECT count(*) FROM scores", 1)
+	memoryViewInt(t, s, "SELECT count(*) FROM scores", 2)
+
+	// 7. Property graph walk inside memory mutation CTE sees pre-statement edges.
+	memoryViewExec(t, s,
+		"CREATE TABLE mg_nodes (id INT PRIMARY KEY)",
+		"CREATE TABLE mg_edges (id INT PRIMARY KEY, src INT NOT NULL REFERENCES mg_nodes (id), dst INT NOT NULL REFERENCES mg_nodes (id))",
+		"CREATE INDEX idx_mg_edges_src ON mg_edges (src)",
+		"CREATE INDEX idx_mg_edges_dst ON mg_edges (dst)",
+		"INSERT INTO mg_nodes (id) VALUES (1), (2), (3)",
+		"INSERT INTO mg_edges (id, src, dst) VALUES (1, 1, 2), (2, 2, 3)",
+		"CREATE PROPERTY GRAPH mem_g VERTEX TABLES (mg_nodes) EDGE TABLES (mg_edges SOURCE KEY (src) REFERENCES mg_nodes DESTINATION KEY (dst) REFERENCES mg_nodes)",
+	)
+	memoryCTEValue(t, s, "WITH d AS (DELETE FROM mg_edges WHERE id=2 RETURNING id) SELECT graph_distance('mem_g', 1, 3)", 2)
+	cur, err := s.Query(ctx, "SELECT graph_distance('mem_g', 1, 3)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() || !cur.Cell(0).IsNull() {
+		_ = cur.Close()
+		t.Fatalf("expected NULL graph_distance after delete")
+	}
+	_ = cur.Close()
+
+	// 8. Cursor-close timing: ON COMMIT DELETE ROWS temp table must NOT be truncated until cursor closes.
+	memoryViewExec(t, s,
+		"CREATE TEMP TABLE scratch (id INT PRIMARY KEY, v INT) ON COMMIT DELETE ROWS",
+	)
+	// Insert via autocommit mutation CTE and verify applyOnCommit waits for cursor close.
+	c, err := s.Query(ctx, "WITH i AS (INSERT INTO scratch (id, v) VALUES (1, 10) RETURNING id) SELECT id FROM i WHERE id = 1")
+	if err != nil {
+		t.Fatalf("open scratch mutCTE: %v", err)
+	}
+	if s.conn.temps.tables.get("scratch").rows.count != 1 {
+		_ = c.Close()
+		t.Fatalf("scratch truncated prematurely before cursor close: count=%d", s.conn.temps.tables.get("scratch").rows.count)
+	}
+	if !c.Next() {
+		_ = c.Close()
+		t.Fatal("expected 1 row")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s.conn.temps.tables.get("scratch").rows.count != 0 {
+		t.Fatalf("scratch not truncated on cursor close: count=%d", s.conn.temps.tables.get("scratch").rows.count)
+	}
+}

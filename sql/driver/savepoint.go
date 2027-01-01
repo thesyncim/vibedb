@@ -19,6 +19,7 @@ const savepointTableIndexThreshold = 8
 type savepointTableMark struct {
 	orderLen    int
 	stagedBytes int
+	lenDelta    int64
 	// undo records the first post-mark overwrite of each key that already
 	// existed in the overlay at the mark. Keys appended after the mark are
 	// discarded by truncating order; they need no undo entry. ROLLBACK TO does
@@ -182,7 +183,8 @@ func (t *tx) pushMark(name string) {
 		frame.tables = make([]savepointTableEntry, 0, t.tables.len())
 	}
 	for tableName, state := range t.tables.all {
-		frame.markTable(tableName, state.writes.count(), state.stagedBytes)
+		mark := frame.markTable(tableName, state.writes.count(), state.stagedBytes)
+		mark.lenDelta = state.writes.lenDelta()
 	}
 	t.savepoints = append(t.savepoints, frame)
 }
@@ -213,6 +215,9 @@ func (t *tx) releaseSavepoint(name string) error {
 	if !found {
 		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
 	}
+	if t.mutCTECutActive && index <= t.mutCTEMarkIdx {
+		t.clearMutCTECut()
+	}
 	clear(t.savepoints[index:])
 	t.savepoints = t.savepoints[:index]
 	if t.conn != nil && t.conn.temps != nil {
@@ -229,6 +234,9 @@ func (t *tx) rollbackToSavepoint(name string) error {
 	if !found {
 		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
 	}
+	if t.mutCTECutActive && index <= t.mutCTEMarkIdx {
+		t.clearMutCTECut()
+	}
 	if frame := t.savepoints[index]; frame.ddlBackup != nil {
 		t.releaseSince(&frame)
 		t.restoreDDLSavepoint(frame.ddlBackup)
@@ -242,7 +250,8 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		restored.tableIdx = nil
 		restored.tables = make([]savepointTableEntry, 0, t.tables.len())
 		for tableName, state := range t.tables.all {
-			restored.markTable(tableName, state.writes.count(), state.stagedBytes)
+			mark := restored.markTable(tableName, state.writes.count(), state.stagedBytes)
+			mark.lenDelta = state.writes.lenDelta()
 		}
 		restored.ddlBackup = t.captureDDLSavepoint()
 		if t.conn != nil && t.conn.temps != nil {
@@ -302,10 +311,13 @@ func (t *tx) restoreMark(index int) error {
 	for i := range frame.tables {
 		entry := &frame.tables[i]
 		orderLen, stagedBytes := entry.mark.orderLen, entry.mark.stagedBytes
+		var lenDelta int64
 		if state := t.tables.get(entry.name); state != nil {
 			orderLen, stagedBytes = state.writes.count(), state.stagedBytes
+			lenDelta = state.writes.lenDelta()
 		}
 		entry.mark.reset(orderLen, stagedBytes)
+		entry.mark.lenDelta = lenDelta
 	}
 	return nil
 }

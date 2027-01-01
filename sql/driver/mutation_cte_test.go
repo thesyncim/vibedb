@@ -313,3 +313,317 @@ func TestDataModifyingCTEParametersArityAndWireTypes(t *testing.T) {
 		t.Fatalf("expected Prepare error for invalid outer SELECT on mutation CTE")
 	}
 }
+
+func TestMutationCTEPreStatementSnapshotVisibility(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "mut_cte_snapshot.vdb"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	for _, stmt := range []string{
+		`CREATE TABLE t (id INT PRIMARY KEY, v INT, tag TEXT)`,
+		`CREATE INDEX idx_t_tag ON t (tag)`,
+		`CREATE TABLE other (tid INT PRIMARY KEY, label TEXT)`,
+		`INSERT INTO t (id, v, tag) VALUES (1, 10, 'alpha'), (2, 20, 'beta'), (3, 30, 'gamma')`,
+		`INSERT INTO other (tid, label) VALUES (1, 'one'), (2, 'two'), (3, 'three')`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	// 1. DELETE CTE: main query sees pre-DELETE rows; returns deleted row in d.
+	t.Run("delete_pre_stmt_view", func(t *testing.T) {
+		var delID, outerCnt int64
+		if err := db.QueryRowContext(ctx, `
+			WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id)
+			SELECT (SELECT id FROM d), (SELECT COUNT(*) FROM t)
+		`).Scan(&delID, &outerCnt); err != nil {
+			t.Fatalf("DELETE CTE snapshot: %v", err)
+		}
+		if delID != 1 || outerCnt != 3 {
+			t.Fatalf("got delID=%d outerCnt=%d, want 1, 3", delID, outerCnt)
+		}
+		var afterCnt int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&afterCnt); err != nil {
+			t.Fatalf("post-DELETE count: %v", err)
+		}
+		if afterCnt != 2 {
+			t.Fatalf("post-DELETE count = %d, want 2", afterCnt)
+		}
+	})
+
+	// 2. UPDATE CTE: main query sees pre-UPDATE value (both scan, point lookup, index lookup, and join).
+	t.Run("update_pre_stmt_view", func(t *testing.T) {
+		var newV, oldScanV, oldPointV, oldIdxV, oldJoinV int64
+		if err := db.QueryRowContext(ctx, `
+			WITH u AS (UPDATE t SET v = v + 100 WHERE id = 2 RETURNING v)
+			SELECT
+				(SELECT v FROM u),
+				(SELECT v FROM t WHERE id = 2),
+				(SELECT v FROM t WHERE tag = 'beta'),
+				(SELECT MAX(v) FROM t)
+		`).Scan(&newV, &oldPointV, &oldIdxV, &oldScanV); err != nil {
+			t.Fatalf("UPDATE CTE snapshot: %v", err)
+		}
+		if newV != 120 || oldPointV != 20 || oldIdxV != 20 || oldScanV != 30 {
+			t.Fatalf("got new=%d point=%d idx=%d max=%d, want 120, 20, 20, 30", newV, oldPointV, oldIdxV, oldScanV)
+		}
+
+		// Join against other table sees pre-UPDATE value (120 -> 220).
+		if err := db.QueryRowContext(ctx, `
+			WITH u AS (UPDATE t SET v = 220 WHERE id = 2 RETURNING v)
+			SELECT t.v FROM t JOIN other o ON t.id = o.tid WHERE o.label = 'two'
+		`).Scan(&oldJoinV); err != nil {
+			t.Fatalf("UPDATE CTE join snapshot: %v", err)
+		}
+		if oldJoinV != 120 {
+			t.Fatalf("join saw v=%d, want pre-statement 120", oldJoinV)
+		}
+
+		var afterV int64
+		if err := db.QueryRowContext(ctx, `SELECT v FROM t WHERE id = 2`).Scan(&afterV); err != nil || afterV != 220 {
+			t.Fatalf("post-UPDATE v=%d err=%v, want 220", afterV, err)
+		}
+	})
+
+	// 3. INSERT CTE: main query sees pre-INSERT count; next query sees inserted row.
+	t.Run("insert_pre_stmt_view", func(t *testing.T) {
+		var insID, preCnt int64
+		if err := db.QueryRowContext(ctx, `
+			WITH i AS (INSERT INTO t (id, v, tag) VALUES (4, 40, 'delta') RETURNING id)
+			SELECT i.id, (SELECT COUNT(*) FROM t) FROM i
+		`).Scan(&insID, &preCnt); err != nil {
+			t.Fatalf("INSERT CTE snapshot: %v", err)
+		}
+		if insID != 4 || preCnt != 2 {
+			t.Fatalf("got insID=%d preCnt=%d, want 4, 2", insID, preCnt)
+		}
+		var postCnt int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&postCnt); err != nil || postCnt != 3 {
+			t.Fatalf("post-INSERT count=%d err=%v, want 3", postCnt, err)
+		}
+	})
+
+	// 4. TM_SelfModified skip: UPDATE+UPDATE, UPDATE+DELETE, DELETE+UPDATE on the same row.
+	t.Run("tm_self_modified", func(t *testing.T) {
+		var c1, c2 int64
+		if err := db.QueryRowContext(ctx, `
+			WITH u1 AS (UPDATE t SET v = v + 1 WHERE id = 3 RETURNING id),
+			     u2 AS (UPDATE t SET v = v + 100 WHERE id = 3 RETURNING id)
+			SELECT (SELECT COUNT(*) FROM u1), (SELECT COUNT(*) FROM u2)
+		`).Scan(&c1, &c2); err != nil {
+			t.Fatalf("UPDATE+UPDATE CTE: %v", err)
+		}
+		if c1 != 1 || c2 != 0 {
+			t.Fatalf("UPDATE+UPDATE counts = (%d, %d), want (1, 0)", c1, c2)
+		}
+		var v int64
+		if err := db.QueryRowContext(ctx, `SELECT v FROM t WHERE id = 3`).Scan(&v); err != nil || v != 31 {
+			t.Fatalf("after UPDATE+UPDATE v=%d err=%v, want 31", v, err)
+		}
+
+		// UPDATE then DELETE on same row: UPDATE wins, DELETE skips.
+		if err := db.QueryRowContext(ctx, `
+			WITH u AS (UPDATE t SET v = 32 WHERE id = 3 RETURNING id),
+			     d AS (DELETE FROM t WHERE id = 3 RETURNING id)
+			SELECT (SELECT COUNT(*) FROM u), (SELECT COUNT(*) FROM d)
+		`).Scan(&c1, &c2); err != nil {
+			t.Fatalf("UPDATE+DELETE CTE: %v", err)
+		}
+		if c1 != 1 || c2 != 0 {
+			t.Fatalf("UPDATE+DELETE counts = (%d, %d), want (1, 0)", c1, c2)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT v FROM t WHERE id = 3`).Scan(&v); err != nil || v != 32 {
+			t.Fatalf("after UPDATE+DELETE v=%d err=%v, want 32", v, err)
+		}
+
+		// DELETE then UPDATE on same row: DELETE wins, UPDATE skips.
+		if err := db.QueryRowContext(ctx, `
+			WITH d AS (DELETE FROM t WHERE id = 3 RETURNING id),
+			     u AS (UPDATE t SET v = 999 WHERE id = 3 RETURNING id)
+			SELECT (SELECT COUNT(*) FROM d), (SELECT COUNT(*) FROM u)
+		`).Scan(&c1, &c2); err != nil {
+			t.Fatalf("DELETE+UPDATE CTE: %v", err)
+		}
+		if c1 != 1 || c2 != 0 {
+			t.Fatalf("DELETE+UPDATE counts = (%d, %d), want (1, 0)", c1, c2)
+		}
+		var exists int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM t WHERE id = 3`).Scan(&exists); err != nil || exists != 0 {
+			t.Fatalf("after DELETE+UPDATE exists=%d err=%v, want 0", exists, err)
+		}
+	})
+
+	// 5. Explicit tx: prior write + TM_SelfModified + user SAVEPOINT rollback.
+	t.Run("explicit_tx_savepoint_and_self_modified", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.ExecContext(ctx, `INSERT INTO t (id, v, tag) VALUES (10, 100, 'tx')`); err != nil {
+			t.Fatalf("insert in tx: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT user_sp`); err != nil {
+			t.Fatalf("savepoint: %v", err)
+		}
+		var preV, c1, c2 int64
+		if err := tx.QueryRowContext(ctx, `
+			WITH u1 AS (UPDATE t SET v = 101 WHERE id = 10 RETURNING id),
+			     u2 AS (UPDATE t SET v = 999 WHERE id = 10 RETURNING id)
+			SELECT (SELECT v FROM t WHERE id = 10), (SELECT COUNT(*) FROM u1), (SELECT COUNT(*) FROM u2)
+		`).Scan(&preV, &c1, &c2); err != nil {
+			t.Fatalf("tx mutation CTE: %v", err)
+		}
+		if preV != 100 || c1 != 1 || c2 != 0 {
+			t.Fatalf("got preV=%d c1=%d c2=%d, want 100, 1, 0", preV, c1, c2)
+		}
+		var curV int64
+		if err := tx.QueryRowContext(ctx, `SELECT v FROM t WHERE id = 10`).Scan(&curV); err != nil || curV != 101 {
+			t.Fatalf("after tx mutCTE v=%d err=%v, want 101", curV, err)
+		}
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT user_sp`); err != nil {
+			t.Fatalf("rollback to savepoint: %v", err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT v FROM t WHERE id = 10`).Scan(&curV); err != nil || curV != 100 {
+			t.Fatalf("after rollback to savepoint v=%d err=%v, want 100", curV, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+	})
+
+	// 6. DELETE + INSERT same PK succeeds; outer sees old row; live duplicate INSERT still fails.
+	t.Run("delete_reinsert_and_dup_insert", func(t *testing.T) {
+		var oldV int64
+		if err := db.QueryRowContext(ctx, `
+			WITH d AS (DELETE FROM t WHERE id = 10 RETURNING id),
+			     i AS (INSERT INTO t (id, v, tag) VALUES (10, 200, 'reborn') RETURNING id)
+			SELECT v FROM t WHERE id = 10
+		`).Scan(&oldV); err != nil {
+			t.Fatalf("DELETE+INSERT CTE: %v", err)
+		}
+		if oldV != 100 {
+			t.Fatalf("outer saw v=%d, want pre-statement 100", oldV)
+		}
+		var postV int64
+		if err := db.QueryRowContext(ctx, `SELECT v FROM t WHERE id = 10`).Scan(&postV); err != nil || postV != 200 {
+			t.Fatalf("post DELETE+INSERT v=%d err=%v, want 200", postV, err)
+		}
+
+		// Two INSERTs with same PK must still fail with duplicate key error.
+		if _, err := db.QueryContext(ctx, `
+			WITH i1 AS (INSERT INTO t (id, v, tag) VALUES (99, 1, 'x') RETURNING id),
+			     i2 AS (INSERT INTO t (id, v, tag) VALUES (99, 2, 'y') RETURNING id)
+			SELECT i1.id FROM i1, i2
+		`); err == nil {
+			t.Fatalf("expected duplicate PK error for conflicting INSERT CTEs")
+		}
+		var ghost int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM t WHERE id = 99`).Scan(&ghost); err != nil || ghost != 0 {
+			t.Fatalf("ghost row count=%d err=%v, want 0", ghost, err)
+		}
+	})
+
+	// 7. Property graph walk inside mutation CTE sees pre-statement edges.
+	t.Run("property_graph_pre_stmt_view", func(t *testing.T) {
+		for _, ddl := range []string{
+			`CREATE TABLE g_nodes (id INT PRIMARY KEY)`,
+			`CREATE TABLE g_edges (id INT PRIMARY KEY, src INT NOT NULL REFERENCES g_nodes (id), dst INT NOT NULL REFERENCES g_nodes (id))`,
+			`CREATE INDEX idx_g_edges_src ON g_edges (src)`,
+			`CREATE INDEX idx_g_edges_dst ON g_edges (dst)`,
+			`INSERT INTO g_nodes (id) VALUES (1), (2), (3)`,
+			`INSERT INTO g_edges (id, src, dst) VALUES (1, 1, 2), (2, 2, 3)`,
+			`CREATE PROPERTY GRAPH mut_g VERTEX TABLES (g_nodes) EDGE TABLES (g_edges SOURCE KEY (src) REFERENCES g_nodes DESTINATION KEY (dst) REFERENCES g_nodes)`,
+		} {
+			if _, err := db.ExecContext(ctx, ddl); err != nil {
+				t.Fatalf("graph setup %q: %v", ddl, err)
+			}
+		}
+		var preDist int64
+		if err := db.QueryRowContext(ctx, `
+			WITH d AS (DELETE FROM g_edges WHERE id = 2 RETURNING id)
+			SELECT graph_distance('mut_g', 1, 3)
+		`).Scan(&preDist); err != nil {
+			t.Fatalf("graph mutation CTE: %v", err)
+		}
+		if preDist != 2 {
+			t.Fatalf("graph_distance during DELETE CTE = %d, want pre-statement 2", preDist)
+		}
+		var postDist sql.NullInt64
+		if err := db.QueryRowContext(ctx, `SELECT graph_distance('mut_g', 1, 3)`).Scan(&postDist); err != nil {
+			t.Fatalf("post graph_distance: %v", err)
+		}
+		if postDist.Valid {
+			t.Fatalf("post graph_distance = %d, want NULL", postDist.Int64)
+		}
+	})
+
+	// 8. RC concurrent commit before statement is visible, and cut stays frozen.
+	t.Run("rc_statement_start_snapshot", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			t.Fatalf("begin RC: %v", err)
+		}
+		defer tx.Rollback()
+		var c0 int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&c0); err != nil {
+			t.Fatalf("initial RC count: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO t (id, v, tag) VALUES (50, 500, 'rc')`); err != nil {
+			t.Fatalf("concurrent insert: %v", err)
+		}
+		var preCnt int64
+		if err := tx.QueryRowContext(ctx, `
+			WITH i AS (INSERT INTO t (id, v, tag) VALUES (51, 510, 'rc2') RETURNING id)
+			SELECT COUNT(*) FROM t
+		`).Scan(&preCnt); err != nil {
+			t.Fatalf("RC mutation CTE: %v", err)
+		}
+		if preCnt != c0+1 {
+			t.Fatalf("RC mutation CTE saw %d rows, want %d (concurrent 50 visible, own 51 hidden)", preCnt, c0+1)
+		}
+		var postCnt int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&postCnt); err != nil || postCnt != c0+2 {
+			t.Fatalf("post RC mutation CTE count=%d err=%v, want %d", postCnt, err, c0+2)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit RC: %v", err)
+		}
+	})
+
+	// 9. Cursor-close commit timing: early Close releases gate cleanly and next query sees mutation.
+	t.Run("cursor_close_timing", func(t *testing.T) {
+		rows, err := db.QueryContext(ctx, `
+			WITH u AS (UPDATE t SET v = 777 WHERE id = 50 RETURNING id, v)
+			SELECT id, v FROM t WHERE id = 50
+		`)
+		if err != nil {
+			t.Fatalf("open cursor: %v", err)
+		}
+		if !rows.Next() {
+			_ = rows.Close()
+			t.Fatalf("expected 1 row")
+		}
+		var id, v int64
+		if err := rows.Scan(&id, &v); err != nil {
+			_ = rows.Close()
+			t.Fatalf("scan: %v", err)
+		}
+		if id != 50 || v != 500 {
+			_ = rows.Close()
+			t.Fatalf("got (%d, %d), want (50, 500)", id, v)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close cursor: %v", err)
+		}
+		var afterV int64
+		if err := db.QueryRowContext(ctx, `SELECT v FROM t WHERE id = 50`).Scan(&afterV); err != nil || afterV != 777 {
+			t.Fatalf("after close v=%d err=%v, want 777", afterV, err)
+		}
+	})
+}

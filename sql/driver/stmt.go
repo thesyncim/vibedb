@@ -700,7 +700,7 @@ func (t *tx) execSavepointStatement(tree *sqlast.Statement) error {
 // Serializable admission remains unchanged; this is only a physical source
 // choice after the existing transaction checks.
 func (s *stmt) transactionPrimaryRangeEligible(state *txTable) bool {
-	return state != nil && state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
+	return state != nil && state.snapshot != nil && !state.truncated && state.readWriteCount() == 0 &&
 		s.primaryRange != nil && s.primaryRange.path == state.primaryKey
 }
 

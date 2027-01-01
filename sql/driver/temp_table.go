@@ -165,23 +165,25 @@ type tempTxUndo struct {
 // tempCatalog owns all session-scoped temporary tables and their owned
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
-	portals         *PortalRegistry
-	recycled        *memoryColumns
-	spareProjection *columnProjection
-	updateScratch   *columnUpdateScratch
-	extensions      *ext.Manager
-	readSet         []query.NamedSnapshot // the last read's tables, never modified in place
-	views           *nameTable[*viewMeta]
-	propertyGraphs  *nameTable[*propertyGraph]
-	tables          *nameTable[*tempTable]
-	sequences       *nameTable[*localSequence]
-	epoch           uint64
-	inTx            bool
-	txReadOnly      bool
-	local           localSettings
-	txBase          tempCatalogSnapshot
-	txUndo          []tempTxUndo
-	savepoints      []tempSavepointFrame
+	portals          *PortalRegistry
+	recycled         *memoryColumns
+	spareProjection  *columnProjection
+	updateScratch    *columnUpdateScratch
+	extensions       *ext.Manager
+	readSet          []query.NamedSnapshot // the last read's tables, never modified in place
+	views            *nameTable[*viewMeta]
+	propertyGraphs   *nameTable[*propertyGraph]
+	tables           *nameTable[*tempTable]
+	mutCTEReadTables *nameTable[*tempTable]
+	mutCTEModified   map[string]*bytemap.Set
+	sequences        *nameTable[*localSequence]
+	epoch            uint64
+	inTx             bool
+	txReadOnly       bool
+	local            localSettings
+	txBase           tempCatalogSnapshot
+	txUndo           []tempTxUndo
+	savepoints       []tempSavepointFrame
 	// The ordinary CALL opens one mark. Nesting grows the slice as usual.
 	firstMark [1]tempSavepointFrame
 }
@@ -524,6 +526,8 @@ func (tc *tempCatalog) discardAll() {
 		return
 	}
 	tc.tables.reset()
+	tc.mutCTEReadTables = nil
+	tc.mutCTEModified = nil
 	tc.readSet = nil
 	tc.recycled = nil
 	tc.spareProjection = nil
@@ -565,6 +569,40 @@ func (tc *tempCatalog) lookup(name string) (tbl *tempTable, bare string, explici
 		return nil, bare, explicitTemp
 	}
 	return tc.tables.get(bare), bare, explicitTemp
+}
+
+func (tc *tempCatalog) readLookup(name string) (tbl *tempTable, bare string, explicitTemp bool) {
+	bare, explicitTemp = stripPGTempPrefix(name)
+	if tc == nil {
+		return nil, bare, explicitTemp
+	}
+	if tc.mutCTEReadTables != nil {
+		return tc.mutCTEReadTables.get(bare), bare, explicitTemp
+	}
+	return tc.tables.get(bare), bare, explicitTemp
+}
+
+func (tc *tempCatalog) markMutCTEModified(tableName, key string) {
+	if tc == nil || tc.mutCTEReadTables == nil {
+		return
+	}
+	if tc.mutCTEModified == nil {
+		tc.mutCTEModified = make(map[string]*bytemap.Set)
+	}
+	set := tc.mutCTEModified[tableName]
+	if set == nil {
+		set = bytemap.NewSet(8)
+		tc.mutCTEModified[tableName] = set
+	}
+	set.AddString(key)
+}
+
+func (tc *tempCatalog) isMutCTEModified(tableName, key string) bool {
+	if tc == nil || tc.mutCTEReadTables == nil || len(tc.mutCTEModified) == 0 {
+		return false
+	}
+	set := tc.mutCTEModified[tableName]
+	return set != nil && set.HasString(key)
 }
 
 func (tc *tempCatalog) tableInfos() []TableInfo {

@@ -486,9 +486,16 @@ func (c *conn) changeRowsMemory(ctx context.Context, s *stmt, tbl *tempTable, ar
 
 	var keys []string
 	var err error
+	readTbl := tbl
+	inMutCTE := c.temps != nil && c.temps.mutCTEReadTables != nil
+	if inMutCTE {
+		if rt, _, _ := c.temps.readLookup(tbl.name); rt != nil {
+			readTbl = rt
+		}
+	}
 	if join := s.mutation.JoinFilter(); join != nil {
 		deps := selectExecutablePhysicalDependencies(filter)
-		tables, sErr := c.snapshotTables(ctx, deps, tbl.name)
+		tables, sErr := c.snapshotTables(ctx, deps, readTbl.name)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -509,26 +516,36 @@ func (c *conn) changeRowsMemory(ctx context.Context, s *stmt, tbl *tempTable, ar
 		} else if s.tree.Delete != nil {
 			retSources = s.tree.Delete.ReturningSources
 		}
-		if err = w.joined.readTemp(ctx, &cur, tbl, updTree, retSources, limits.MaxKeyBytes, limits.MaxDocumentBytes); err != nil {
+		if err = w.joined.readTemp(ctx, &cur, readTbl, updTree, retSources, limits.MaxKeyBytes, limits.MaxDocumentBytes); err != nil {
 			return nil, err
 		}
 		keys = w.joined.keys
 	} else {
 		var point *sqlast.Expr
-		allowPoint := isUpdate || (!actions && returning == nil && tbl.incoming == 0)
-		if allowPoint && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && filter != nil && filter.Where != nil {
-			point = s.memoryMutationPoint(tbl, filter.Where)
+		allowPoint := isUpdate || (!actions && returning == nil && readTbl.incoming == 0)
+		if allowPoint && c.memory != nil && !readTbl.syntheticPK && len(readTbl.primaries) <= 1 && filter != nil && filter.Where != nil {
+			point = s.memoryMutationPoint(readTbl, filter.Where)
 		}
 		if point != nil {
-			keys, _, _, err = c.matchMemoryPoint(s, tbl, point, args)
-		} else if tbl.rows.count == 0 {
+			keys, _, _, err = c.matchMemoryPoint(s, readTbl, point, args)
+		} else if readTbl.rows.count == 0 {
 			keys = nil
 		} else {
-			keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, tbl, m)
+			keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, readTbl, m)
 		}
 		if err != nil {
 			return nil, err
 		}
+	}
+	if inMutCTE && len(keys) > 0 {
+		kept := keys[:0]
+		for _, key := range keys {
+			if !c.temps.isMutCTEModified(tbl.name, key) {
+				kept = append(kept, key)
+			}
+		}
+		clear(keys[len(kept):])
+		keys = kept
 	}
 
 	if len(keys) > 0 && !actions {
@@ -582,6 +599,13 @@ func (c *conn) changeRowsMemory(ctx context.Context, s *stmt, tbl *tempTable, ar
 	n, err := w.write.Run(ctx, source, dml.Target{Whole: privateDelete, Txn: access, Writer: access, Rules: rules, After: w.after})
 	if err != nil {
 		return nil, err
+	}
+	if inMutCTE {
+		for i := range access.undo {
+			if access.undo[i].old != nil {
+				c.temps.markMutCTEModified(tbl.name, access.undo[i].key)
+			}
+		}
 	}
 	if returning != nil {
 		*returned = w.returning.cursor
