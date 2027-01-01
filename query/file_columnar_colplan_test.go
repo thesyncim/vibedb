@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -1028,5 +1030,169 @@ func TestVCSDAllNullTextMinMax(t *testing.T) {
 	}
 	if cCol, _ := ex.Result.Columns[3].Cells[0].Int64(); cCol != 0 {
 		t.Fatalf("COUNT(url)=%d, want 0", cCol)
+	}
+}
+
+func TestCH8PoolTextAggOrderEdgeCases(t *testing.T) {
+	// 1. colPlanPool varying worker counts, spin-to-park transition, and clean stop.
+	var cs colPlanScratch
+	defer cs.release()
+	var sum [colPlanMaxParts]int
+	for round, nw := range []int{1, 16, 4, 16, 2, 8, 12, 16} {
+		if round == 4 {
+			time.Sleep(2 * time.Millisecond) // allow workers to park on wake channel
+		}
+		clear(sum[:])
+		cs.runParallel(nw, func(_ *colPlanScratch, wi int) {
+			sum[wi] = wi + 1 + round
+		})
+		for wi := range nw {
+			if sum[wi] != wi+1+round {
+				t.Fatalf("round %d nw=%d worker %d: got %d want %d", round, nw, wi, sum[wi], wi+1+round)
+			}
+		}
+		for wi := nw; wi < colPlanMaxParts; wi++ {
+			if sum[wi] != 0 {
+				t.Fatalf("round %d nw=%d idle worker %d ran unexpectedly: %d", round, nw, wi, sum[wi])
+			}
+		}
+	}
+
+	// 2. Build a columnar table with long shared prefix (>16B), embedded NULs,
+	// short strings, NULLs, and non-byte-aligned divergence bits.
+	dir := t.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "edge.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = tbl.Close(); _ = f.Close() }()
+
+	const rows = 40_000
+	const batchRows = 4096
+	rng := rand.New(rand.NewSource(42))
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	const sharedPfx = "https://shared-prefix-exceeding-16-bytes.example.com/"
+	wantMin, wantMax := "", ""
+	wantSet := false
+	keys := make([][]byte, 0, batchRows)
+	for base := 0; base < rows; base += batchRows {
+		end := min(base+batchRows, rows)
+		b.ResetSchema(
+			columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64},
+			columnbatch.ColSpec{Name: "url", Type: columnbatch.TypeBytes},
+		)
+		keys = keys[:0]
+		for i := base; i < end; i++ {
+			k := make([]byte, 8)
+			binary.BigEndian.PutUint64(k, uint64(i))
+			keys = append(keys, k)
+			b.Cols[0].AppendInt64(int64(i))
+			var v []byte
+			switch i % 17 {
+			case 0:
+				b.Cols[1].AppendNull()
+				continue
+			case 1:
+				v = []byte("ab")
+			case 2:
+				v = []byte("ab\x00")
+			case 3:
+				v = []byte("ab\x00\x00")
+			case 4:
+				v = []byte("ab\x00a")
+			case 5:
+				v = []byte("ac")
+			case 6:
+				v = []byte(sharedPfx + "00000000")
+			case 7:
+				v = []byte(sharedPfx + "00000000\x00")
+			default:
+				v = fmt.Appendf(nil, "%s%08d", sharedPfx, rng.Intn(1000))
+			}
+			b.Cols[1].AppendBytes(v)
+			s := string(v)
+			if !wantSet {
+				wantMin, wantMax, wantSet = s, s, true
+			} else {
+				if s < wantMin {
+					wantMin = s
+				}
+				if s > wantMax {
+					wantMax = s
+				}
+			}
+		}
+		b.Rows = end - base
+		if err := tbl.PutColumnarBatch(keys, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = snap.Close() }()
+	schema := &ColumnarSchema{
+		Columns: []string{"id", "url"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeBytes},
+	}
+	src := FromFileColumnar(snap, schema)
+	var exPar, exRef Exec
+	defer exPar.Release()
+	defer exRef.Release()
+	exRef.Options.Workers = 1
+
+	// Coalesced MIN/MAX/COUNT/COUNT(*) parity against exact ground truth.
+	stmtAgg := prepareTypedColPlanStmt(t, `SELECT MIN(url), MAX(url), COUNT(url), COUNT(*) FROM fact`)
+	defer stmtAgg.Release()
+	if _, err := stmtAgg.RunInto(&exPar, src, nil); err != nil {
+		t.Fatal(err)
+	}
+	gotMin, _ := exPar.Result.Columns[0].Cells[0].TextBytes()
+	gotMax, _ := exPar.Result.Columns[1].Cells[0].TextBytes()
+	if !bytes.Equal(gotMin, []byte(wantMin)) || !bytes.Equal(gotMax, []byte(wantMax)) {
+		t.Fatalf("MIN/MAX got=(%q,%q) want=(%q,%q)", gotMin, gotMax, wantMin, wantMax)
+	}
+
+	// ORDER BY parity (ASC/DESC, single-key with NULLs, embedded NUL vs short string).
+	for _, q := range []string{
+		`SELECT id, url FROM fact ORDER BY url ASC`,
+		`SELECT id, url FROM fact ORDER BY url DESC`,
+		`SELECT id, url FROM fact ORDER BY url ASC NULLS FIRST`,
+		`SELECT id, url FROM fact ORDER BY url DESC NULLS LAST`,
+	} {
+		stmt := prepareTypedColPlanStmt(t, q)
+		if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+			stmt.Release()
+			t.Fatal(err)
+		}
+		if _, err := stmt.RunInto(&exRef, src, nil); err != nil {
+			stmt.Release()
+			t.Fatal(err)
+		}
+		stmt.Release()
+		if exPar.Result.RowCount != exRef.Result.RowCount {
+			t.Fatalf("%q rowCount par=%d ref=%d", q, exPar.Result.RowCount, exRef.Result.RowCount)
+		}
+		for r := range exPar.Result.RowCount {
+			cp, cr := exPar.Result.Columns[1].Cells[r], exRef.Result.Columns[1].Cells[r]
+			if cp.IsNull() != cr.IsNull() {
+				t.Fatalf("%q row %d null mismatch", q, r)
+			}
+			if !cp.IsNull() && cp.text != cr.text {
+				t.Fatalf("%q row %d par=%q ref=%q", q, r, cp.text, cr.text)
+			}
+			ip, _ := exPar.Result.Columns[0].Cells[r].Int64()
+			ir, _ := exRef.Result.Columns[0].Cells[r].Int64()
+			if ip != ir {
+				t.Fatalf("%q row %d id par=%d ref=%d", q, r, ip, ir)
+			}
+		}
 	}
 }

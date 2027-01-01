@@ -87,48 +87,97 @@ func colPlanFastBytesHash64(b []byte) uint64 {
 	return hi ^ lo
 }
 
-// colPlanPool is a scratch-owned parked worker pool stopped on release() and
-// via runtime.AddCleanup. p.cs and p.fn are cleared after each run so parked
-// goroutines never pin colPlanScratch.
+const colPlanPoolSpinIters = 4096
+
+type colPlanWorkerState struct {
+	epoch  atomic.Uint64
+	parked atomic.Bool
+	wake   chan struct{}
+	_      [40]byte
+}
+
+// colPlanPool is a scratch-owned parked worker pool with bounded-spin epoch
+// dispatch, stopped on release() and via runtime.AddCleanup. p.cs and p.fn are
+// cleared after each run so parked goroutines never pin colPlanScratch.
 type colPlanPool struct {
-	cs     *colPlanScratch
-	fn     func(cs *colPlanScratch, workerIdx int)
-	wake   []chan struct{}
-	runWG  sync.WaitGroup
-	exitWG sync.WaitGroup
+	closed      atomic.Bool
+	done        atomic.Int32
+	coordParked atomic.Bool
+	doneCh      chan struct{}
+	cs          *colPlanScratch
+	fn          func(cs *colPlanScratch, workerIdx int)
+	states      []*colPlanWorkerState
+	exitWG      sync.WaitGroup
 }
 
 func (p *colPlanPool) ensureWorkers(n int) {
-	for len(p.wake) < n {
-		id := len(p.wake) + 1
-		wake := make(chan struct{}, 1)
-		p.wake = append(p.wake, wake)
+	for len(p.states) < n {
+		id := len(p.states) + 1
+		st := &colPlanWorkerState{wake: make(chan struct{}, 1)}
+		p.states = append(p.states, st)
 		p.exitWG.Add(1)
-		go p.serve(id, wake)
+		go p.serve(id, st)
 	}
 }
 
-func (p *colPlanPool) serve(id int, wake chan struct{}) {
+func (p *colPlanPool) serve(id int, st *colPlanWorkerState) {
 	defer p.exitWG.Done()
-	for range wake {
+	var seen uint64
+	for {
+		cur := st.epoch.Load()
+		if cur == seen {
+			for range colPlanPoolSpinIters {
+				cur = st.epoch.Load()
+				if cur != seen {
+					break
+				}
+			}
+		}
+		if cur == seen {
+			st.parked.Store(true)
+			cur = st.epoch.Load()
+			if cur != seen {
+				if !st.parked.Swap(false) {
+					if _, ok := <-st.wake; !ok {
+						return
+					}
+				}
+			} else {
+				if _, ok := <-st.wake; !ok {
+					return
+				}
+				cur = st.epoch.Load()
+			}
+		}
+		if p.closed.Load() {
+			return
+		}
+		if cur == seen {
+			continue
+		}
+		seen = cur
 		p.fn(p.cs, id)
-		p.runWG.Done()
+		if p.done.Add(-1) == 0 && p.coordParked.Swap(false) {
+			p.doneCh <- struct{}{}
+		}
 	}
 }
 
 func (p *colPlanPool) stop() {
-	for _, ch := range p.wake {
-		close(ch)
+	p.closed.Store(true)
+	for _, st := range p.states {
+		st.epoch.Add(1)
+		close(st.wake)
 	}
 	p.exitWG.Wait()
-	p.wake = nil
+	p.states = nil
 	p.cs = nil
 	p.fn = nil
 }
 
 func (cs *colPlanScratch) ensurePool() *colPlanPool {
 	if cs.pool == nil {
-		p := new(colPlanPool)
+		p := &colPlanPool{doneCh: make(chan struct{}, 1)}
 		cs.pool = p
 		cs.poolCleanup = runtime.AddCleanup(cs, (*colPlanPool).stop, p)
 		cs.poolHasCleanup = true
@@ -145,12 +194,31 @@ func (cs *colPlanScratch) runParallel(n int, fn func(cs *colPlanScratch, workerI
 	p.ensureWorkers(n - 1)
 	p.cs = cs
 	p.fn = fn
-	p.runWG.Add(n - 1)
+	p.done.Store(int32(n - 1))
+	p.coordParked.Store(false)
 	for i := 1; i < n; i++ {
-		p.wake[i-1] <- struct{}{}
+		st := p.states[i-1]
+		st.epoch.Add(1)
+		if st.parked.Swap(false) {
+			st.wake <- struct{}{}
+		}
 	}
 	fn(cs, 0)
-	p.runWG.Wait()
+	for range colPlanPoolSpinIters {
+		if p.done.Load() == 0 {
+			p.cs = nil
+			p.fn = nil
+			return
+		}
+	}
+	p.coordParked.Store(true)
+	if p.done.Load() == 0 {
+		if !p.coordParked.Swap(false) {
+			<-p.doneCh
+		}
+	} else {
+		<-p.doneCh
+	}
 	p.cs = nil
 	p.fn = nil
 }
@@ -164,17 +232,21 @@ func unpackColPlanRow(packed uint32) (worker, localRow int) {
 }
 
 type colPlanTextTask struct {
-	lo, hi int
-	lcp    int
-	step   uint8 // 0..7 byte within current 8-byte word; 8 means reload next word
-	diff   uint64
+	lo, hi  int
+	lcp     int
+	step    uint8 // 0..7 byte within current 8-byte word; 8 means reload next word
+	inSpare bool
+	noShort bool
+	diff    uint64
 }
 
 type colPlanOrderTask struct {
-	lo, hi int
-	lcp    int
-	step   uint8
-	diff   uint64
+	lo, hi  int
+	lcp     int
+	step    uint8
+	inSpare bool
+	noShort bool
+	diff    uint64
 }
 
 type colPlanKeyedRow struct {
