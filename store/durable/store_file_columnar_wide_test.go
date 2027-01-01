@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -991,4 +992,177 @@ func materializeKeysForTest(v *ColumnarRawBlockView, dst [][]byte, arena []byte)
 		return dst, arena, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	return dst, arena, nil
+}
+
+func TestScanColumnarRawStripesParallelCtxInto(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "raw_par.vjc")
+	f := openTestFile(t, path)
+	defer f.Close()
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "tag", Type: columnbatch.TypeBytes},
+	}
+	tbl, err := Create(f, Options{
+		ColumnarCols:  specs,
+		Durability:    DurabilitySync,
+		ResidentBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer tbl.Close()
+
+	// Single-leaf fast path + WSK1 verification.
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	b.ResetSchema(specs...)
+	keys := make([][]byte, 200)
+	for i := range keys {
+		k := make([]byte, 8)
+		binary.BigEndian.PutUint64(k, uint64(i+1))
+		keys[i] = k
+		b.Cols[0].AppendInt64(int64(i + 1))
+		b.Cols[1].AppendBytes([]byte(fmt.Sprintf("tag-%04d", i)))
+	}
+	b.Rows = len(keys)
+	if err := tbl.PutColumnarBatch(keys, b); err != nil {
+		t.Fatalf("PutColumnarBatch: %v", err)
+	}
+
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer snap.Close()
+
+	var sc ColumnarRawParallelScanScratch
+	defer sc.Release()
+	var seen atomic.Int64
+	if err := snap.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &seen, func(ctx any, _ int, v *ColumnarRawBlockView) error {
+		if !v.SkipMeta().Valid() {
+			return fmt.Errorf("expected WSK1 skip metadata on PutColumnarBatch leaf")
+		}
+		minV, maxV, hasNull, allNull, ok := v.SkipMeta().Int64Bounds(0)
+		if !ok || hasNull || allNull || minV != 1 || maxV != 200 {
+			return fmt.Errorf("unexpected id bounds: min=%d max=%d hasNull=%v allNull=%v ok=%v", minV, maxV, hasNull, allNull, ok)
+		}
+		ctx.(*atomic.Int64).Add(int64(v.Rows()))
+		return nil
+	}); err != nil {
+		t.Fatalf("single-leaf scan: %v", err)
+	}
+	if got := seen.Load(); got != 200 {
+		t.Fatalf("single-leaf rows=%d want 200", got)
+	}
+
+	// Expand into many leaves for multi-worker resident-router & catalog-fallback scans.
+	const totalBatches = 16
+	const rowsPerBatch = 2048
+	var wantRows int64 = 200
+	for bi := range totalBatches {
+		b.ResetSchema(specs...)
+		mk := make([][]byte, rowsPerBatch)
+		for i := range rowsPerBatch {
+			id := int64(1000 + bi*rowsPerBatch + i)
+			k := make([]byte, 8)
+			binary.BigEndian.PutUint64(k, uint64(id))
+			mk[i] = k
+			b.Cols[0].AppendInt64(id)
+			b.Cols[1].AppendBytes([]byte(fmt.Sprintf("payload-%06d-abcdef0123456789", id)))
+		}
+		b.Rows = rowsPerBatch
+		if err := tbl.PutColumnarBatch(mk, b); err != nil {
+			t.Fatalf("PutColumnarBatch %d: %v", bi, err)
+		}
+		wantRows += rowsPerBatch
+	}
+
+	snap2, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+	defer snap2.Close()
+
+	// Resident router parallel scan + 0 allocs/op warm.
+	var counts [4]atomic.Int64
+	fn := func(ctx any, w int, v *ColumnarRawBlockView) error {
+		if !v.SkipMeta().Valid() {
+			return fmt.Errorf("expected WSK1 skip metadata")
+		}
+		ctx.(*[4]atomic.Int64)[w].Add(int64(v.Rows()))
+		return nil
+	}
+	for range 2 {
+		if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &counts, fn); err != nil {
+			t.Fatalf("parallel scan: %v", err)
+		}
+	}
+	var gotTotal int64
+	for w := range 4 {
+		gotTotal += counts[w].Load()
+	}
+	if gotTotal != 2*wantRows {
+		t.Fatalf("parallel rows=%d want %d", gotTotal, 2*wantRows)
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &counts, fn); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm ScanColumnarRawStripesParallelCtxInto allocs=%v, want 0", allocs)
+	}
+
+	// workers <= 1 path.
+	var singleRows atomic.Int64
+	if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 1, &singleRows, func(ctx any, w int, v *ColumnarRawBlockView) error {
+		if w != 0 {
+			return fmt.Errorf("expected worker 0, got %d", w)
+		}
+		ctx.(*atomic.Int64).Add(int64(v.Rows()))
+		return nil
+	}); err != nil {
+		t.Fatalf("workers=1 scan: %v", err)
+	}
+	if singleRows.Load() != wantRows {
+		t.Fatalf("workers=1 rows=%d want %d", singleRows.Load(), wantRows)
+	}
+
+	// Error propagation across workers.
+	sentinel := errors.New("stop raw scan")
+	var tripped atomic.Bool
+	err = snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &tripped, func(ctx any, _ int, _ *ColumnarRawBlockView) error {
+		if ctx.(*atomic.Bool).CompareAndSwap(false, true) {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error, got %v", err)
+	}
+
+	// Catalog fallback path (primaryRouter == nil).
+	savedRouter := tbl.primaryRouter.Swap(nil)
+	defer tbl.primaryRouter.Store(savedRouter)
+	var catRows atomic.Int64
+	if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &catRows, func(ctx any, _ int, v *ColumnarRawBlockView) error {
+		ctx.(*atomic.Int64).Add(int64(v.Rows()))
+		return nil
+	}); err != nil {
+		t.Fatalf("catalog fallback scan: %v", err)
+	}
+	if catRows.Load() != wantRows {
+		t.Fatalf("catalog fallback rows=%d want %d", catRows.Load(), wantRows)
+	}
+
+	snap.Close()
+	snap2.Close()
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	report, err := Verify(f)
+	if err != nil || !report.OK() {
+		t.Fatalf("Verify failed: err=%v findings=%+v", err, report.Findings)
+	}
 }

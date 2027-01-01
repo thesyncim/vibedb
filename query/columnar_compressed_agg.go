@@ -2,9 +2,12 @@ package query
 
 import (
 	"errors"
+	"slices"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type singleRowAggScanCtx struct {
@@ -43,17 +46,18 @@ type topNScanCtx struct {
 }
 
 type projectionScanCtx struct {
-	p               *plan
-	e               *Exec
-	sc              *fileColumnarScratch
-	r               *Result
-	projCols        []int
-	hasUnhandled    bool
-	limit           int
-	rowsScanned     uint64
-	batches         uint64
-	peakRows        int
-	fullColsDecoded uint64
+	p            *plan
+	e            *Exec
+	sc           *fileColumnarScratch
+	ws           []fileColumnarWorker
+	r            *Result
+	projResults  []Result
+	projErrs     []error
+	projCols     []int
+	hasUnhandled bool
+	limit        int
+	workers      int
+	projMatched  atomic.Int64
 }
 
 // A compressed scan can skip row evaluation only when it resolved every
@@ -717,53 +721,187 @@ func (p *plan) runMultiColumnarTopN(
 	return true, nil
 }
 
-func evalProjectionBlock(ctx *projectionScanCtx, _ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func (p *plan) appendColumnarBatchWorker(
+	r *Result, b *columnbatch.Batch, valToBatch []int, pred *columnarPredScratch,
+	where *compiledPredicate, sel []uint16, limit int, checkBudget bool,
+) (int, error) {
+	sel, addCount, err := where.filterColumnar(b, valToBatch, sel, pred)
+	if err != nil || addCount == 0 {
+		return 0, err
+	}
+	if limit >= 0 && r.RowCount+addCount > limit {
+		addCount = limit - r.RowCount
+	}
+	if checkBudget {
+		if err := r.admitResultShape(len(p.columns), r.RowCount+addCount); err != nil {
+			return 0, err
+		}
+	}
+	for _, pc := range p.columns {
+		if pc.value < 0 {
+			return 0, errColumnarNeedFallback
+		}
+		slot := valToBatch[pc.value]
+		if slot >= 0 && b.Cols[slot].Type == columnbatch.TypeDynamic {
+			return 0, errColumnarNeedFallback
+		}
+	}
+	for ci, pc := range p.columns {
+		slot := valToBatch[pc.value]
+		dst := slices.Grow(r.Columns[ci].Cells, addCount)
+		if slot < 0 {
+			for range addCount {
+				dst = append(dst, nullCell())
+			}
+			r.Columns[ci].Cells = dst
+			continue
+		}
+		col := &b.Cols[slot]
+		if sel != nil {
+			for k := range addCount {
+				dst = append(dst, columnarCellAt(col, int(sel[k]), r))
+			}
+		} else {
+			for k := range addCount {
+				dst = append(dst, columnarCellAt(col, k, r))
+			}
+		}
+		r.Columns[ci].Cells = dst
+	}
+	r.RowCount += addCount
+	if limit >= 0 && r.RowCount >= limit {
+		return addCount, errStopColumnarScan
+	}
+	return addCount, nil
+}
+
+func mergeProjectionWorkers(r *Result, numCols, limit int, projResults []Result, workers int) error {
+	for w := range workers {
+		src := &projResults[w]
+		if src.RowCount == 0 {
+			continue
+		}
+		addCount := src.RowCount
+		if limit >= 0 {
+			rem := limit - r.RowCount
+			if rem <= 0 {
+				return nil
+			}
+			if addCount > rem {
+				addCount = rem
+			}
+		}
+		if err := r.admitResultShape(numCols, r.RowCount+addCount); err != nil {
+			return err
+		}
+		for ci := range numCols {
+			srcCells := src.Columns[ci].Cells[:addCount]
+			dst := slices.Grow(r.Columns[ci].Cells, addCount)
+			for _, cell := range srcCells {
+				if cell.kind == TypeString && len(cell.text) > 0 {
+					copied := r.fileData.appendBytes(byteview.Bytes(cell.text))
+					cell.text = byteview.String(copied)
+				} else if len(cell.raw) > 0 {
+					cell.raw = r.fileData.appendBytes(cell.raw)
+				}
+				dst = append(dst, cell)
+			}
+			r.Columns[ci].Cells = dst
+		}
+		r.RowCount += addCount
+	}
+	return nil
+}
+
+func evalProjectionBlock(rawCtx any, wIdx int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := rawCtx.(*projectionScanCtx)
 	if err := ctx.e.Workspace.cancel.err(); err != nil {
+		if ctx.workers > 1 {
+			ctx.projErrs[wIdx] = err
+		}
 		return err
 	}
-	sc := ctx.sc
-	cSc := sc.cWorkerScs[0]
+	if ctx.workers > 1 && ctx.limit >= 0 && ctx.projMatched.Load() >= int64(ctx.limit) {
+		return errStopColumnarScan
+	}
+	ww := &ctx.ws[wIdx]
+	cSc := &ww.cSc
 	dst := cSc.ensureDecodeBatch()
 	where := ctx.p.columnarResidual(ctx.hasUnhandled, residual)
-	if hasSel && shouldSparseDecode(v.Rows(), len(sel)) && where == nil && ctx.limit >= 0 && ctx.r.RowCount+len(sel) > ctx.limit {
-		if derr := vs.DecodeSelectedRowsInto(dst, sel[:ctx.limit-ctx.r.RowCount], ctx.projCols, &cSc.opScratch); derr != nil {
+	target := ctx.r
+	checkBudget := true
+	if ctx.workers > 1 {
+		target = &ctx.projResults[wIdx]
+		checkBudget = false
+	}
+	appendBatch := func(b *columnbatch.Batch, sel16 []uint16) error {
+		added, perr := ctx.p.appendColumnarBatchWorker(target, b, ctx.sc.valToBatch, &ww.pred, where, sel16, ctx.limit, checkBudget)
+		if ctx.workers > 1 && added > 0 && ctx.limit >= 0 {
+			if ctx.projMatched.Add(int64(added)) >= int64(ctx.limit) && perr == nil {
+				return errStopColumnarScan
+			}
+		}
+		if ctx.workers > 1 && perr != nil && !errors.Is(perr, errStopColumnarScan) {
+			ctx.projErrs[wIdx] = perr
+		}
+		return perr
+	}
+	if hasSel && shouldSparseDecode(v.Rows(), len(sel)) && where == nil && ctx.limit >= 0 && target.RowCount+len(sel) > ctx.limit {
+		if derr := vs.DecodeSelectedRowsInto(dst, sel[:ctx.limit-target.RowCount], ctx.projCols, &cSc.opScratch); derr != nil {
+			if ctx.workers > 1 {
+				ctx.projErrs[wIdx] = derr
+			}
 			return derr
 		}
-		if ok, aerr := ctx.e.Workspace.acceptColumnarBatch(dst.Rows, &ctx.rowsScanned, &ctx.batches, &ctx.peakRows); !ok {
+		if ok, aerr := ctx.e.Workspace.acceptColumnarBatch(dst.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+			if ctx.workers > 1 && aerr != nil {
+				ctx.projErrs[wIdx] = aerr
+			}
 			return aerr
 		}
-		return ctx.p.appendColumnarBatch(ctx.r, dst, sc, where, nil, ctx.limit)
+		return appendBatch(dst, nil)
 	}
-	if !hasSel && ctx.limit >= 0 {
+	if !hasSel && where == nil && ctx.limit >= 0 {
 		totalRows := v.Rows()
 		decodedChunk := false
 		for start := 0; start < totalRows; start += columnbatch.MaxBatchRows {
-			rem := ctx.limit - ctx.r.RowCount
+			rem := ctx.limit - target.RowCount
+			if ctx.workers > 1 {
+				if gRem := ctx.limit - int(ctx.projMatched.Load()); gRem < rem {
+					rem = gRem
+				}
+			}
 			if rem <= 0 {
 				return errStopColumnarScan
 			}
 			chunkRows := min(columnbatch.MaxBatchRows, totalRows-start, rem)
 			if derr := vs.DecodeWideChunkWithScratchInto(dst, start, chunkRows, ctx.projCols, &cSc.opScratch); derr != nil {
+				if ctx.workers > 1 {
+					ctx.projErrs[wIdx] = derr
+				}
 				return derr
 			}
 			if !decodedChunk {
 				decodedChunk = true
-				ctx.fullColsDecoded += uint64(len(ctx.projCols))
+				ww.fullColsDecoded += uint64(len(ctx.projCols))
 			}
-			if ok, aerr := ctx.e.Workspace.acceptColumnarBatch(dst.Rows, &ctx.rowsScanned, &ctx.batches, &ctx.peakRows); !ok {
+			if ok, aerr := ctx.e.Workspace.acceptColumnarBatch(dst.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+				if ctx.workers > 1 && aerr != nil {
+					ctx.projErrs[wIdx] = aerr
+				}
 				return aerr
 			}
-			if perr := ctx.p.appendColumnarBatch(ctx.r, dst, sc, where, nil, ctx.limit); perr != nil {
+			if perr := appendBatch(dst, nil); perr != nil {
 				return perr
 			}
 		}
 		return nil
 	}
 	var err error
-	sc.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.projCols, sel, hasSel, where, sc.sel16Buf, &cSc.opScratch, &ctx.rowsScanned, &ctx.batches, &ctx.peakRows, &ctx.fullColsDecoded,
-		func(b *columnbatch.Batch, sel16 []uint16) error {
-			return ctx.p.appendColumnarBatch(ctx.r, b, sc, where, sel16, ctx.limit)
-		})
+	ww.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.projCols, sel, hasSel, where, ww.sel16Buf, &cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows, &ww.fullColsDecoded, appendBatch)
+	if ctx.workers > 1 && err != nil && !errors.Is(err, errStopColumnarScan) {
+		ctx.projErrs[wIdx] = err
+	}
 	return err
 }
 
@@ -790,32 +928,89 @@ func (p *plan) runMultiColumnarProjection(
 		}
 	}
 
-	cScs := sc.ensureCompressedWorkers(1)
+	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
+	ws := sc.ensureWorkers(workers)
+	cScs := sc.ensureCompressedWorkers(workers)
+	resetColumnarWorkerStats(ws)
+
+	coord := cScs[0]
+	var projResults []Result
+	var projErrs []error
+	if workers > 1 {
+		if cap(coord.projResults) < workers {
+			grown := make([]Result, workers)
+			copy(grown, coord.projResults)
+			coord.projResults = grown
+		}
+		projResults = coord.projResults[:workers]
+		numCols := len(p.columns)
+		for w := range workers {
+			pr := &projResults[w]
+			if cap(pr.Columns) < numCols {
+				pr.Columns = make([]ResultColumn, numCols)
+			} else {
+				pr.Columns = pr.Columns[:numCols]
+			}
+			for ci := range numCols {
+				pr.Columns[ci].Cells = pr.Columns[ci].Cells[:0]
+			}
+			pr.RowCount = 0
+			pr.fileData.reset()
+			pr.resultRowsLimit = -1
+			pr.resultBytesLimit = -1
+			pr.rootIntermediateActive = false
+		}
+		if cap(coord.parErrs) < workers {
+			coord.parErrs = make([]error, workers)
+		}
+		projErrs = coord.parErrs[:workers]
+		clear(projErrs)
+	}
+
 	ctx := &sc.projCtx
 	ctx.p = p
 	ctx.e = e
 	ctx.sc = sc
+	ctx.ws = ws
 	ctx.r = r
+	ctx.projResults = projResults
+	ctx.projErrs = projErrs
 	ctx.projCols = projCols
 	ctx.hasUnhandled = hasUnhandled
 	ctx.limit = limit
-	ctx.rowsScanned = 0
-	ctx.batches = 0
-	ctx.peakRows = 0
-	ctx.fullColsDecoded = 0
+	ctx.workers = workers
+	ctx.projMatched.Store(0)
 
-	cs, scanErr := scanWideSnapshotsParallelCtx(snaps, 1, preds, cScs, ctx, evalProjectionBlock)
-	batches, peakRows, fullColsDecoded := ctx.batches, ctx.peakRows, ctx.fullColsDecoded
+	cs, scanErr := scanWideSnapshotsParallelRawCtx(snaps, workers, preds, cScs, ctx, evalProjectionBlock)
+	if workers > 1 {
+		if errors.Is(scanErr, errStopColumnarScan) {
+			for w := range workers {
+				if projErrs[w] != nil {
+					scanErr = projErrs[w]
+					break
+				}
+			}
+		}
+		clear(projErrs)
+	}
 	sc.projCtx = projectionScanCtx{}
-	cs.FullColumnsDecoded += fullColsDecoded
+	for w := range workers {
+		cs.FullColumnsDecoded += ws[w].fullColsDecoded
+	}
+	_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 	if errors.Is(scanErr, errColumnarNeedFallback) {
 		return false, nil
 	}
 	if scanErr != nil && !errors.Is(scanErr, errStopColumnarScan) {
 		return true, scanErr
 	}
+	if workers > 1 {
+		if merr := mergeProjectionWorkers(r, len(p.columns), limit, projResults, workers); merr != nil {
+			return true, merr
+		}
+	}
 	stats.ProjectedRows = uint64(r.RowCount)
-	e.finishMultiColumnarStats(sc, stats, cs, 1, len(projCols), batches, peakRows)
+	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
 	return true, nil
 }
 
