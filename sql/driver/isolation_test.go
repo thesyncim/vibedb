@@ -399,7 +399,7 @@ func TestReadCommittedDirtyKeysKeepTheirStatementObservation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := db.Exec(
-			`INSERT INTO docs (id, value) VALUES ('early', 'initial'), ('late', 'initial')`,
+			`INSERT INTO docs (id, value) VALUES ('late', 'initial')`,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -409,13 +409,15 @@ func TestReadCommittedDirtyKeysKeepTheirStatementObservation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// INSERT does not hold a row lock, allowing a competing autocommit
+		// write on the same key while keeping the dirty key's first observation.
 		if _, err := tx.Exec(
-			`UPDATE docs SET "$doc" = '{"id":"early","value":"pending"}' WHERE id = 'early'`,
+			`INSERT INTO docs (id, value) VALUES ('early', 'pending')`,
 		); err != nil {
 			t.Fatal(err)
 		}
 		for _, statement := range []string{
-			`UPDATE docs SET "$doc" = '{"id":"early","value":"outside"}' WHERE id = 'early'`,
+			`INSERT INTO docs (id, value) VALUES ('early', 'outside')`,
 			`UPDATE docs SET "$doc" = '{"id":"late","value":"outside"}' WHERE id = 'late'`,
 		} {
 			if _, err := db.Exec(statement); err != nil {
@@ -461,16 +463,18 @@ func TestReadCommittedPostOverflowStatementObservationSurvivesPeerFinish(t *test
 		t.Fatal(err)
 	}
 	seed := runtimePrepare(t, transactionSession,
-		`INSERT INTO docs (id, value) VALUES ('key', 'initial')`)
+		`INSERT INTO docs (id, value) VALUES ('seed', 'initial')`)
 	if _, err := seed.Exec(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	touch := runtimePrepare(t, transactionSession,
-		`SELECT value FROM docs WHERE id = 'key'`)
-	transactionUpdate := runtimePrepare(t, transactionSession,
-		`UPDATE docs SET "$doc" = ? WHERE id = ?`)
-	outsideUpdate := runtimePrepare(t, outside,
-		`UPDATE docs SET "$doc" = ? WHERE id = ?`)
+		`SELECT value FROM docs WHERE id = 'seed'`)
+	// INSERT does not hold a row lock, allowing a competing autocommit insert
+	// on the same key while testing post-overflow observation retention.
+	transactionInsert := runtimePrepare(t, transactionSession,
+		`INSERT INTO docs VALUES (?)`)
+	outsideInsert := runtimePrepare(t, outside,
+		`INSERT INTO docs VALUES (?)`)
 
 	if err := transactionSession.Begin(context.Background(), TxOptions{
 		Isolation: IsolationReadCommitted,
@@ -497,8 +501,8 @@ func TestReadCommittedPostOverflowStatementObservationSurvivesPeerFinish(t *test
 	}
 	db.mu.Unlock()
 
-	if _, err := transactionUpdate.Exec(context.Background(), []any{
-		[]byte(`{"id":"key","value":"transaction"}`), "key",
+	if _, err := transactionInsert.Exec(context.Background(), []any{
+		[]byte(`{"id":"key","value":"transaction"}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -510,8 +514,8 @@ func TestReadCommittedPostOverflowStatementObservationSurvivesPeerFinish(t *test
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := outsideUpdate.Exec(context.Background(), []any{
-		[]byte(`{"id":"key","value":"outside"}`), "key",
+	if _, err := outsideInsert.Exec(context.Background(), []any{
+		[]byte(`{"id":"key","value":"outside"}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
