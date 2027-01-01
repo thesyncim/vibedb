@@ -38,6 +38,7 @@ func (s *stmt) queryRowsCandidates(
 		s.conn.clock.depth == 0 && !s.mutationCTE && s.mutation == nil && !s.explain &&
 		!s.referencesGraph && !s.tempOp && !s.hasTempDep && s.portal == nil &&
 		s.outputProcedure() == nil && s.views == nil && s.conn.exec.Options.Graph == nil &&
+		(s.tree == nil || s.tree.Select == nil || s.tree.Select.LockMode == sqlast.RowLockNone) &&
 		(s.pointCandidate || s.compositePointCandidate) && len(s.dependencies) <= 1 && s.conn.db != nil &&
 		(s.conn.db.wasmFuncs == nil || s.conn.db.wasmFuncs.Count() == 0) {
 		if s.query.IsDirectPoint() {

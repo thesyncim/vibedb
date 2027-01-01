@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -35,6 +36,38 @@ func (u *conflictUpdate) Update(ctx context.Context, dst, old, excluded []byte) 
 	)
 	if err != nil || !ok {
 		return dst, 0, false, err
+	}
+	if u.c.tx != nil && u.c.tx.partConflict != nil {
+		pc := u.c.tx.partConflict
+		var keyScratch []byte
+		kNum, kStr, kIsNum, pkErr := extractDocPartitionKey(doc, pc.pm, &keyScratch)
+		if pkErr != nil {
+			return dst, 0, false, newPartitionError("23514", ErrCheckViolation, "vibedb: %s", pkErr.Error())
+		}
+		dstName, _, covered := pc.pm.findForKey(kNum, kStr, kIsNum)
+		if !covered {
+			return dst, 0, false, newPartitionError("23514", ErrCheckViolation,
+				"vibedb: new row for relation %q violates partition constraint: no partition covers key %q",
+				pc.parentName, kStr)
+		}
+		if dstName != pc.srcName {
+			var oldKey []byte
+			if !isSyntheticRowID(r.meta.PrimaryKey) {
+				var kErr error
+				oldKey, kErr = f.appendKey(nil, old)
+				if kErr != nil {
+					return dst, 0, false, kErr
+				}
+			}
+			pc.moves = append(pc.moves, partitionConflictMove{
+				srcName: pc.srcName,
+				oldKey:  oldKey,
+				oldDoc:  bytes.Clone(old),
+				dstName: dstName,
+				newDoc:  bytes.Clone(doc),
+			})
+			return dst, 0, false, nil
+		}
 	}
 	key := 0
 	if !u.keepsKey && !isSyntheticRowID(r.meta.PrimaryKey) {

@@ -131,79 +131,87 @@ type txMergeWriter struct {
 }
 
 func (w *txMergeWriter) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
-	t, state := w.t, w.state
-	if err := t.spillFailure(); err != nil {
+	if err := w.t.conn.applyTxMergeChanges(ctx, w.t, w.state, w.table, c); err != nil {
 		return 0, err
 	}
-	for i := range c.Len() {
+	return c.Len(), nil
+}
+
+func (c *conn) applyTxMergeChanges(ctx context.Context, t *tx, state *txTable, tableName string, ch *tableaccess.Changes) error {
+	if err := t.spillFailure(); err != nil {
+		return err
+	}
+	var staged [2]stagedTxMutation
+	var guard [1]string
+	for i := range ch.Len() {
 		if i&255 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
-				return i, err
+				return err
 			}
 		}
-		oldKey, _ := c.Old(i)
-		newKey, doc := c.New(i)
+		oldKey, _ := ch.Old(i)
+		newKey, doc := ch.New(i)
 		var batch []stagedTxMutation
-		switch c.Kind(i) {
+		switch ch.Kind(i) {
 		case tableaccess.Delete:
 			okStr := string(oldKey)
-			w.guard[0] = okStr
-			if err := t.consumePrimaryMutationGuard(w.table, w.guard[:]); err != nil {
-				return i, err
+			guard[0] = okStr
+			if err := t.consumePrimaryMutationGuard(tableName, guard[:]); err != nil {
+				return err
 			}
-			w.staged[0] = stagedTxMutation{key: okStr, remove: true, existed: true}
-			batch = w.staged[:1]
+			staged[0] = stagedTxMutation{key: okStr, remove: true, existed: true}
+			batch = staged[:1]
 		case tableaccess.Insert:
 			nkStr := string(newKey)
 			present, err := state.contains(nkStr)
 			if err != nil {
-				return i, err
+				return err
 			}
 			if present {
-				return i, t.conn.duplicateKey(nkStr)
+				return t.conn.duplicateKey(nkStr)
 			}
-			w.staged[0] = stagedTxMutation{key: nkStr, document: bytes.Clone(doc), existed: false}
-			batch = w.staged[:1]
+			staged[0] = stagedTxMutation{key: nkStr, document: bytes.Clone(doc), existed: false}
+			batch = staged[:1]
 		case tableaccess.Update:
 			okStr := string(oldKey)
-			w.guard[0] = okStr
-			if err := t.consumePrimaryMutationGuard(w.table, w.guard[:]); err != nil {
-				return i, err
+			guard[0] = okStr
+			if err := t.consumePrimaryMutationGuard(tableName, guard[:]); err != nil {
+				return err
 			}
-			if c.Moves(i) {
+			if ch.Moves(i) {
 				nkStr := string(newKey)
 				present, err := state.contains(nkStr)
 				if err != nil {
-					return i, err
+					return err
 				}
 				if present {
-					return i, t.conn.duplicateKey(nkStr)
+					return t.conn.duplicateKey(nkStr)
 				}
-				w.staged[0] = stagedTxMutation{key: okStr, remove: true, existed: true}
-				w.staged[1] = stagedTxMutation{key: nkStr, document: bytes.Clone(doc), existed: false}
-				batch = w.staged[:2]
+				staged[0] = stagedTxMutation{key: okStr, remove: true, existed: true}
+				staged[1] = stagedTxMutation{key: nkStr, document: bytes.Clone(doc), existed: false}
+				batch = staged[:2]
 			} else {
-				w.staged[0] = stagedTxMutation{key: okStr, document: bytes.Clone(doc), existed: true}
-				batch = w.staged[:1]
+				staged[0] = stagedTxMutation{key: okStr, document: bytes.Clone(doc), existed: true}
+				batch = staged[:1]
 			}
 		}
-		if err := t.admitStagedMutations(w.table, state, batch); err != nil {
-			return i, err
+		if err := t.admitStagedMutations(tableName, state, batch); err != nil {
+			return err
 		}
 		if err := t.resolveStagedMutationsContext(ctx, state, batch); err != nil {
-			return i, err
+			return err
 		}
 		if err := state.checkUnique(ctx, batch); err != nil {
-			return i, err
+			return err
 		}
 		if err := t.conn.db.validateTxExcludeLocked(state.name, state, batch); err != nil {
-			return i, err
+			return err
 		}
 		if err := t.applyResolvedMutations(state, batch); err != nil {
-			return i, err
+			return err
 		}
 	}
-	return c.Len(), nil
+	return nil
 }
 
 func (w *txMergeWriter) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {

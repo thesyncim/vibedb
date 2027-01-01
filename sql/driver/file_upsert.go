@@ -390,6 +390,9 @@ func (c *conn) runUpsertLocked(ctx context.Context, statement *query.DMLStatemen
 	if err != nil {
 		return 0, err
 	}
+	if tree.OnConflictUpdate != nil && t.meta.Partitioning != nil && t.meta.Partitioning.isChild() {
+		w.after = append(w.after, &partitionChildUpdateGuard{db: c.db, table: t, locked: true})
+	}
 	if returning != nil {
 		w.returning = returningRows{conn: c, statement: returning}
 		w.after = append(w.after, &w.returning)

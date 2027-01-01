@@ -45,33 +45,42 @@ func (c *conn) triggerAutocommit(ctx context.Context, mutation *query.DMLStateme
 	if c.implicitTx == nil {
 		c.implicitTx = new(tx)
 	}
-	tx, err := c.beginDriverTx(ctx, driver.TxOptions{}, c.implicitTx)
-	if err != nil {
-		c.implicitTx = nil
-		return nil, err
-	}
-	// Join-selected UPDATE and DELETE and secondary-unique upserts run on
-	// their own row selectors, as they do inside an explicit transaction.
-	var res driver.Result
-	handled := false
-	if prepared != nil && prepared.mutation == mutation {
-		res, handled, err = c.tx.tryExecExtendedMutationCore(ctx, prepared, args, returning, returned)
-	}
-	if !handled {
-		res, err = c.tx.execMutationCore(ctx, mutation, args, returning, returned, prepared)
-	}
-	if err != nil {
-		c.dropReturningStream()
-		if rollback := tx.Rollback(); rollback != nil {
-			return nil, errors.Join(err, rollback)
+	for attempt := 0; attempt < maxRowLockReadCommittedRetries; attempt++ {
+		tx, err := c.beginDriverTx(ctx, driver.TxOptions{}, c.implicitTx)
+		if err != nil {
+			c.implicitTx = nil
+			return nil, err
 		}
-		return nil, err
+		// Join-selected UPDATE and DELETE and secondary-unique upserts run on
+		// their own row selectors, as they do inside an explicit transaction.
+		var res driver.Result
+		handled := false
+		if prepared != nil && prepared.mutation == mutation {
+			res, handled, err = c.tx.tryExecExtendedMutationCore(ctx, prepared, args, returning, returned)
+		}
+		if !handled {
+			res, err = c.tx.execMutationCore(ctx, mutation, args, returning, returned, prepared)
+		}
+		if err != nil {
+			c.dropReturningStream()
+			if rollback := tx.Rollback(); rollback != nil {
+				return nil, errors.Join(err, rollback)
+			}
+			if errors.Is(err, ErrTransactionConflict) {
+				continue
+			}
+			return nil, err
+		}
+		if err = tx.Commit(); err != nil {
+			c.dropReturningStream()
+			if errors.Is(err, ErrTransactionConflict) {
+				continue
+			}
+			return nil, err
+		}
+		return res, nil
 	}
-	if err = tx.Commit(); err != nil {
-		c.dropReturningStream()
-		return nil, err
-	}
-	return res, nil
+	return nil, errors.New("vibedb: autocommit statement exceeded conflict retry limit")
 }
 
 func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {

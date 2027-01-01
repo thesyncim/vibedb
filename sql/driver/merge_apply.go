@@ -549,6 +549,9 @@ func (c *conn) runFileMerge(
 	triggers *dmlTriggers,
 	wantReturning bool,
 ) (int64, [][]byte, error) {
+	if targetMeta != nil && targetMeta.Partitioning.isParent() {
+		return c.runPartitionedFileMerge(ctx, m, plan, targetMeta, sourceDocs, args, execOpts, env, triggers, wantReturning)
+	}
 	t := c.tx
 	if t.done {
 		return 0, nil, errors.New("vibedb: transaction is finished")

@@ -337,11 +337,22 @@ func (t *writeTurn) run() {
 		}
 	}()
 	c := t.conn
-	if !c.db.closed && (c.triggerTargetLocked(t.statement) || c.streamInsertTargetLocked(t.statement, t.prepared) || c.partitionedParentTargetLocked(t.statement)) {
+	if !c.db.closed && (c.triggerTargetLocked(t.statement) || c.streamInsertTargetLocked(t.statement, t.prepared) || c.partitionedParentTargetLocked(t.statement) || c.rowLockConflictTargetLocked(t.statement)) {
 		t.trigger = true
 		return
 	}
 	t.res, t.err = c.changeTableLocked(t, &held)
+	if errors.Is(t.err, errRetryWithRowLocks) {
+		held = nil
+		t.res, t.err, t.trigger = nil, nil, true
+	}
+}
+
+func (c *conn) rowLockConflictTargetLocked(m *query.DMLStatement) bool {
+	if m == nil || (m.Kind() != query.DMLUpdate && m.Kind() != query.DMLDelete) {
+		return false
+	}
+	return c.db.rowLocks.hasActive()
 }
 
 // wait returns once the turn's rows, and those it read, are durable.
@@ -355,7 +366,7 @@ func (t *writeTurn) wait() {
 // briefLocked reports whether the statement changes a few rows that it names,
 // so that running it for its client delays the others in the queue little.
 func (t *writeTurn) briefLocked() bool {
-	if t.prepared == nil || !t.prepared.serialMutationSafe {
+	if t.prepared == nil || !t.prepared.serialMutationSafe || t.conn.db.rowLocks.hasActive() {
 		return false
 	}
 	tree := t.statement.Tree()

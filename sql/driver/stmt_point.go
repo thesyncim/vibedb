@@ -740,6 +740,13 @@ func (s *stmt) tryFastColumnarMultiInQuery(ctx context.Context, args []any) (*ro
 			if oneRow.Cols[i].Type != dstBatch.Cols[i].Type {
 				return nil, false, nil
 			}
+			if dstBatch.Cols[i].Type == columnbatch.TypeDecimal {
+				if dstBatch.Rows == 0 {
+					dstBatch.Cols[i].Scale = oneRow.Cols[i].Scale
+				} else if dstBatch.Cols[i].Scale != oneRow.Cols[i].Scale {
+					return nil, false, nil
+				}
+			}
 			if err := dstBatch.Cols[i].AppendFrom(&oneRow.Cols[i], 0); err != nil {
 				return nil, false, nil
 			}

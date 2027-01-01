@@ -98,9 +98,14 @@ func (d *database) releaseFileChangeLocked() {
 	}
 }
 
+var errRetryWithRowLocks = errors.New("vibedb: retry autocommit mutation with row locks")
+
 // changeRowsLocked runs an UPDATE or DELETE of a file table outside a
 // transaction. The caller holds the database lock.
 func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStatement, args []any, t *table, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
+	if c.db.rowLocks.hasActive() {
+		return nil, errRetryWithRowLocks
+	}
 	if returning != nil && returned == nil {
 		return nil, errors.New("vibedb: internal RETURNING cursor is nil")
 	}
@@ -149,7 +154,7 @@ func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStateme
 		access.keys = &w.keys
 	}
 	if update && t.meta.Partitioning != nil && t.meta.Partitioning.isChild() {
-		w.after = append(w.after, &partitionChildUpdateGuard{db: c.db, table: t})
+		w.after = append(w.after, &partitionChildUpdateGuard{db: c.db, table: t, locked: true})
 	}
 	if returning != nil {
 		w.returning = changedReturning{returningRows: returningRows{conn: c, statement: returning}}
@@ -218,14 +223,29 @@ func assignsKeyPointer(update *sqlast.UpdateStmt, meta *tableMeta, pointer strin
 
 // partitionChildUpdateGuard enforces child partition bounds on direct child UPDATEs.
 type partitionChildUpdateGuard struct {
-	db    *database
-	table *table
+	db     *database
+	table  *table
+	locked bool
 }
 
 func (g *partitionChildUpdateGuard) Changed(ctx context.Context, changes *tableaccess.Changes) error {
 	pm := g.table.meta.Partitioning
-	parent := g.db.tables.get(pm.Parent)
 	isDefault := len(pm.Children) == 0
+	var parent *table
+	if isDefault {
+		if g.locked {
+			parent = g.db.tables.get(pm.Parent)
+		} else {
+			g.db.mu.RLock()
+			parent = g.db.tables.get(pm.Parent)
+			if parent != nil && parent.meta != nil && parent.meta.Partitioning != nil {
+				cloned := parent.meta.clone()
+				cloned.Partitioning = parent.meta.Partitioning.clone()
+				parent = &table{meta: cloned}
+			}
+			g.db.mu.RUnlock()
+		}
+	}
 	var keyScratch []byte
 	for i := range changes.Len() {
 		if changes.Kind(i) == tableaccess.Delete {
