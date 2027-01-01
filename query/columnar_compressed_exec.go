@@ -1146,14 +1146,16 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		}
 	} else if p.canRunColumnarUnboundedOrder() {
 		projCols := p.buildColumnarProjection(colNames, sc)
-		handled, err := p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
-		if handled {
-			return err
+		if p.hasLimit || len(preds) > 0 || hasUnhandled || stats.RowsTotal <= maxUnboundedOrderRows {
+			handled, err := p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
+			if handled {
+				return err
+			}
+			if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+				return err
+			}
 		}
-		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
-			return err
-		}
-		handled, err = p.runColumnarFullOrder(e, snaps, sc.singleSnapWide || len(snaps) > 1, projCols, preds, hasUnhandled, sc, stats)
+		handled, err := p.runColumnarFullOrder(e, snaps, sc.singleSnapWide || len(snaps) > 1, projCols, preds, hasUnhandled, sc, stats)
 		if handled {
 			return err
 		}
