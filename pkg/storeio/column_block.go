@@ -122,6 +122,7 @@ type ColumnBlockWorkspace struct {
 	wantTplBits []uint64
 	tplPage     *templatepage.Page
 	tplFilter   *templatepage.FilterScratch
+	tplScratch  templatepage.Template
 	tplArena    []byte
 	tplRows     [][]byte
 	tplPreds    []templatepage.Predicate
@@ -242,6 +243,9 @@ func (w *ColumnBlockWorkspace) Scrub() {
 	if w.tplPage != nil {
 		*w.tplPage = templatepage.Page{}
 	}
+	clear(w.tplScratch.Literals[:cap(w.tplScratch.Literals)])
+	w.tplScratch.Literals = w.tplScratch.Literals[:0]
+	w.tplScratch.Parts = w.tplScratch.Parts[:0]
 	w.pieces.scrub()
 	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
 		for i := range columns {

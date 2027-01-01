@@ -95,6 +95,7 @@ func (r *Result) beginResultBudget(rows int, bytes int64) {
 	r.tinScoresActive = false
 	r.tinSkipOffset = 0
 	r.fileData.reset()
+	r.unpinVCSDCols()
 }
 
 func (r *Result) admitResultShape(columns, rows int) error {
@@ -276,6 +277,7 @@ func (r *Result) abortResult() {
 	r.tinScoresActive = false
 	r.tinSkipOffset = 0
 	r.fileData.reset()
+	r.unpinVCSDCols()
 	r.resultBytesUsed = 0
 }
 

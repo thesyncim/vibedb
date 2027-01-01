@@ -702,12 +702,15 @@ func (w *ColumnBlockWorkspace) matchStructuralStream(
 	}
 }
 
-func templateMayHaveEscape(p *templatepage.Page) bool {
+func templateMayHaveEscape(p *templatepage.Page, tpl *templatepage.Template) bool {
 	if bytes.IndexByte(p.Bytes(), '\\') < 0 {
 		return false
 	}
+	defer clear(tpl.Literals[:cap(tpl.Literals)])
 	for t := range p.TemplateCount() {
-		tpl := p.TemplateAt(t)
+		if !p.TemplateInto(t, tpl) {
+			return true
+		}
 		for _, lit := range tpl.Literals {
 			if bytes.IndexByte(lit, '\\') >= 0 {
 				return true
@@ -784,7 +787,7 @@ func (w *ColumnBlockWorkspace) matchTemplateStream(
 	if err := templatepage.OpenInto(w.tplPage, src[structuralHdrLen:]); err != nil || w.tplPage.RowCount() != int(rows) {
 		return false, false
 	}
-	if templateMayHaveEscape(w.tplPage) {
+	if templateMayHaveEscape(w.tplPage, &w.tplScratch) {
 		return false, false
 	}
 	if want.Op == ColumnWantPrefix && bytes.IndexAny(want.Value, "%_\\") >= 0 {

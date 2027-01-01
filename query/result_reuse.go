@@ -46,6 +46,7 @@ func (r *Result) ResetForReuse(maxBytes int64) {
 		column.Header = ""
 	}
 	r.fileData.scrubAndReset()
+	r.unpinVCSDCols()
 	columns, data := r.Columns[:0], r.fileData
 	*r = Result{Columns: columns, fileData: data}
 }

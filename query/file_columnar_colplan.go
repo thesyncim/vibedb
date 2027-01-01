@@ -1166,6 +1166,7 @@ func (p *plan) tryMergeAndMaterializeSingleBytesCountStar(
 	}
 	if totalRows > 0 {
 		r.fileData.resetExact(totalBytes)
+		r.unpinVCSDCols()
 		st.dstBytes = r.fileData.alloc(totalBytes)
 		st.result = r
 		cp.runParallel(numParts, colPlanGroupEmitPartFn)
@@ -1199,6 +1200,10 @@ type colPlanScratch struct {
 	textAggWk      []colPlanTextAggWorker
 	grpMerge       colPlanGroupMergeState
 	bytesJoin      colBytesJoinScratch
+	vcsdDistinct   colPlanVCSDDistinctState
+	vcsdTextAgg    colPlanVCSDTextAggState
+	vcsdGroup      colPlanVCSDGroupState
+	vcsdOrder      colPlanVCSDOrderState
 	fullOrderCtx   columnarFullOrderCtx
 	textAggCtx     columnarTextAggCtx
 	distinctCtx    columnarCountDistinctCtx
@@ -2463,6 +2468,7 @@ func (cp *colPlanScratch) materializeOrderParallel(r *Result, workers, outRows i
 			}
 		}
 		r.fileData.resetExact(totalAll)
+		r.unpinVCSDCols()
 		for bi := range nByteCols {
 			colTotal := 0
 			for w := range workers {
@@ -2494,6 +2500,9 @@ func (p *plan) runColumnarFullOrder(
 ) (bool, error) {
 	if len(projCols) == 0 {
 		return false, nil
+	}
+	if handled, err := p.tryRunColumnarFullOrderVCSD(e, snaps, projCols, preds, hasUnhandled, sc, stats); handled || err != nil {
+		return handled, err
 	}
 	cp := &sc.colPlan
 	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
@@ -2974,6 +2983,9 @@ func (p *plan) runColumnarSingleRowTextAgg(
 		e.finishFileColumnarStats(stats, 1, len(projCols), 0, 0, 0)
 		return true, nil
 	}
+	if handled, err := p.tryRunColumnarSingleRowTextAggVCSD(e, snaps, projCols, preds, hasUnhandled, sc, stats); handled || err != nil {
+		return handled, err
+	}
 	cp := &sc.colPlan
 	if cap(cp.textExtremes) < len(p.columns) {
 		cp.textExtremes = make([]colPlanTextExtreme, len(p.columns))
@@ -3242,6 +3254,9 @@ func ColumnarCountDistinctBytes(
 	opts, oerr := normalizeFileOptions(e.Options)
 	if oerr != nil {
 		return 0, true, oerr
+	}
+	if cnt, ok, err := tryColumnarCountDistinctBytesVCSD(e, snaps, col, preds, opts.workers); ok || err != nil {
+		return cnt, ok, err
 	}
 	workers := columnarBlockWorkerCount(opts.workers, len(snaps), totalRows)
 	if workers > colPlanMaxParts {

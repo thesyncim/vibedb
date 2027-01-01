@@ -25,9 +25,11 @@ import (
 // unescaped string shares its text view with the one owned JSON payload
 // rather than retaining a second copy.
 type Result struct {
-	Columns  []ResultColumn
-	RowCount int
-	fileData byteSlabArena
+	Columns     []ResultColumn
+	RowCount    int
+	fileData    byteSlabArena
+	pinnedVCSD  [16]*vcsdCachedCol
+	pinnedVCSDN int
 
 	// resultRowsLimit and resultBytesLimit are installed from ExecOptions at
 	// the beginning of every execution. resultBytesUsed charges the logical
@@ -114,6 +116,7 @@ func (r *Result) Release() {
 	r.Columns = nil
 	r.RowCount = 0
 	r.fileData.release()
+	r.unpinVCSDCols()
 	r.resultRowsLimit = 0
 	r.resultBytesLimit = 0
 	r.resultBytesUsed = 0
@@ -258,6 +261,35 @@ func cellFromScalar(s scalar) Cell {
 		// target document. SQL text access remains exclusive to TypeString.
 		return Cell{kind: TypeJSON, raw: s.raw, text: s.sval}
 	}
+}
+
+// pinVCSDCol retains c for the lifetime of r so out-of-line string cells may
+// borrow c.strArena with zero copies until r is reset or released.
+func (r *Result) pinVCSDCol(c *vcsdCachedCol) {
+	if c == nil || r.pinnedVCSDN >= len(r.pinnedVCSD) {
+		return
+	}
+	for i := range r.pinnedVCSDN {
+		if r.pinnedVCSD[i] == c {
+			return
+		}
+	}
+	c.retain()
+	r.pinnedVCSD[r.pinnedVCSDN] = c
+	r.pinnedVCSDN++
+}
+
+// unpinVCSDCols releases all cached columns pinned by r.
+func (r *Result) unpinVCSDCols() {
+	n := r.pinnedVCSDN
+	if n == 0 {
+		return
+	}
+	for i := range n {
+		r.pinnedVCSD[i].release()
+		r.pinnedVCSD[i] = nil
+	}
+	r.pinnedVCSDN = 0
 }
 
 // ownFileCell moves the variable-width parts of cell into the Result's

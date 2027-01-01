@@ -467,6 +467,7 @@ func (p *plan) runEmptyFileDatabaseInto(
 	catalog durable.DatabaseSnapshot,
 ) error {
 	e.Result.fileData.reset()
+	e.Result.unpinVCSDCols()
 	e.Stats = ExecStats{}
 	if err := e.Workspace.cancel.err(); err != nil {
 		return err

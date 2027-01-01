@@ -479,6 +479,11 @@ func (p *plan) runMultiColumnarGroupedAgg(
 		if handled, err := p.tryRunFileColumnarDenseInt64Group(e, snaps[0], projCols, sc, stats); handled || err != nil {
 			return handled, err
 		}
+		if len(preds) == 0 && !hasUnhandled {
+			if handled, err := p.tryRunColumnarGroupByBytesVCSD(e, snaps[0], projCols, sc, stats); handled || err != nil {
+				return handled, err
+			}
+		}
 	}
 
 	sc.groups.reset()
