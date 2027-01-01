@@ -360,7 +360,16 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		return false, err
 	}
 	if parentTable.isColumnar() {
-		found := false
+		var skipKey func([]byte) bool
+		if p.tableEditsLen(parentName) > 0 || p.txPendingCount(parentName) > 0 {
+			skipKey = func(key []byte) bool {
+				return p.isKeyShadowed(parentName, byteview.String(key))
+			}
+		}
+		found, handled, cErr := columnarTupleExistsInSnapshot(context.Background(), parentTable, snap, refCols, perm, rawVals, skipKey)
+		if handled {
+			return found, cErr
+		}
 		scanErr := parentTable.rangeSnapshotRaw(snap, parentTable.collection.MaxKeyBytes(), func(key, doc []byte) error {
 			if p.isKeyShadowed(parentName, byteview.String(key)) {
 				return nil

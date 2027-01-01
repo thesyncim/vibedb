@@ -5,7 +5,7 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"encoding/binary"
-	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"strconv"
@@ -724,11 +724,12 @@ func matchSemiJoinVal(ptr vibejson.CompiledPointer, doc []byte, target semiJoinV
 		if inner, ok := unescapedJSONStringInner(raw); ok {
 			return byteview.String(inner) == target.s, nil
 		}
-		var decoded string
-		if uerr := json.Unmarshal(raw, &decoded); uerr != nil {
+		var stackBuf [128]byte
+		decoded, ok, uerr := unquoteJSONStringBytes(raw, stackBuf[:0])
+		if uerr != nil || !ok {
 			return false, uerr
 		}
-		return decoded == target.s, nil
+		return byteview.String(decoded) == target.s, nil
 	default:
 		return false, nil
 	}
@@ -784,14 +785,55 @@ func unescapedJSONStringInner(raw []byte) ([]byte, bool) {
 }
 
 func unquoteJSONStringBytes(raw, dst []byte) ([]byte, bool, error) {
-	if inner, ok := unescapedJSONStringInner(raw); ok {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return dst[:0], false, errors.New("invalid JSON string")
+	}
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		for _, c := range inner {
+			if c < 0x20 {
+				return dst[:0], false, errors.New("invalid control character in JSON string")
+			}
+		}
 		return append(dst[:0], inner...), true, nil
 	}
-	var decoded string
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	if err := validateJSONStringEscapes(inner); err != nil {
 		return dst[:0], false, err
 	}
-	return append(dst[:0], decoded...), true, nil
+	return vibejson.AppendDecodedJSONString(dst[:0], inner), true, nil
+}
+
+func validateJSONStringEscapes(inner []byte) error {
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c < 0x20 {
+			return errors.New("invalid control character in JSON string")
+		}
+		if c != '\\' {
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			return errors.New("unterminated JSON string escape")
+		}
+		switch inner[i] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case 'u':
+			if i+4 >= len(inner) {
+				return errors.New("truncated JSON \\u escape")
+			}
+			for j := 1; j <= 4; j++ {
+				h := inner[i+j]
+				if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
+					return errors.New("invalid hex digit in JSON \\u escape")
+				}
+			}
+			i += 4
+		default:
+			return errors.New("invalid JSON string escape")
+		}
+	}
+	return nil
 }
 
 func parseJSONInt64Fast(raw []byte) (int64, bool) {

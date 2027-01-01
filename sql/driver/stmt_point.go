@@ -47,7 +47,7 @@ func (s *stmt) bindFastPointPlan(db *database) *fastPointPlan {
 			!t.meta.isUnpopulatedMatView() && t.collection != nil {
 			if s.compositePointCandidate && len(t.meta.PrimaryKeys) > 1 {
 				projKeys := s.query.DirectPointProjKeys()
-				if len(projKeys) > 0 && len(projKeys) <= 8 && s.computed == nil {
+				if len(projKeys) > 0 && len(projKeys) <= 32 && s.computed == nil {
 					if comp, compOK := bindCompositePKPlan(s, t, s.query.DrivingPredicate()); compOK &&
 						comp.exactCanonical && s.query.DirectPointWhereCount() == comp.arity {
 						fp.collection = t.collection
@@ -69,7 +69,7 @@ func (s *stmt) bindFastPointPlan(db *database) *fastPointPlan {
 				}
 			} else if s.pointPath == t.rowKeyPath() {
 				if limits, limitErr := t.mutationLimits(); limitErr == nil {
-					if whereKey, whereParam, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= 8 {
+					if whereKey, whereParam, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= 32 {
 						fp.collection = t.collection
 						fp.columnar = t.isColumnar()
 						fp.maxKeyBytes = limits.MaxKeyBytes
@@ -275,7 +275,7 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 			}
 			return nil, false, nil
 		}
-		var values [8]durable.PointFieldValue
+		var values [32]durable.PointFieldValue
 		if s.pointProjSc == nil {
 			s.pointProjSc = new(durable.PointFieldScratch)
 		}
@@ -372,7 +372,7 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 			}
 		}
 	} else {
-		var values [8]durable.PointFieldValue
+		var values [32]durable.PointFieldValue
 		if s.pointProjSc == nil {
 			s.pointProjSc = new(durable.PointFieldScratch)
 		}
@@ -446,6 +446,375 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	}
 	c.open = true
 	return c.resetRows(s, cur, nil), true, nil
+}
+
+// tryFastTxColumnarPointQuery executes a clean, unshadowed transactional
+// primary-key point lookup on a VCLF columnar table without JSON reconstruction.
+func (s *stmt) tryFastTxColumnarPointQuery(ctx context.Context, args []any, state *txTable) (*rows, bool, error) {
+	if state == nil || state.snapshot == nil || state.truncated || state.pointBacked ||
+		state.bulkStream != nil || state.copySlab != nil || state.incarnation == nil ||
+		!state.incarnation.isColumnar() || state.incarnation.columnarSchema == nil {
+		return nil, false, nil
+	}
+	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
+		return nil, true, err
+	}
+	if s.computed != nil || len(s.paramColumnTypes) != 0 {
+		return nil, false, nil
+	}
+	fp := s.bindFastPointPlan(s.conn.db)
+	if fp == nil || !fp.columnar || fp.colPlan.schema != state.incarnation.columnarSchema {
+		return nil, false, nil
+	}
+	if !fp.isComposite && s.pointPath != state.rowKeyPath() {
+		return nil, false, nil
+	}
+	c := s.conn
+	if _, err := driverQueryMemory(c.exec.Options); err != nil {
+		return nil, false, nil
+	}
+	var keyStack [512]byte
+	var keyBytes []byte
+	if fp.isComposite {
+		var isNull, ok bool
+		keyBytes, isNull, ok = fp.compPlan.encodeFromArgs(keyStack[:0], args, false)
+		if !ok {
+			return nil, false, nil
+		}
+		if isNull {
+			if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+				if fillErr != nil {
+					return nil, true, fillErr
+				}
+				c.open = true
+				return c.resetRows(s, cur, nil), true, nil
+			}
+			return nil, false, nil
+		}
+	} else {
+		if fp.simpleParam && fp.whereParam >= 0 && fp.whereParam < len(args) {
+			var matchable, ok bool
+			keyBytes, matchable, ok = encodeDirectPointScalarKey(keyStack[:0], args[fp.whereParam], fp.maxKeyBytes)
+			if ok {
+				if !matchable {
+					if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+						if fillErr != nil {
+							return nil, true, fillErr
+						}
+						c.open = true
+						return c.resetRows(s, cur, nil), true, nil
+					}
+					return nil, false, nil
+				}
+			} else {
+				keys, keyErr := c.bindPointPredicateKeys(s.pointPredicate, args, fp.maxKeyBytes)
+				if keyErr != nil || len(keys) != 1 {
+					return nil, false, nil
+				}
+				keyBytes = byteview.Bytes(keys[0])
+			}
+		} else {
+			keys, keyErr := c.bindPointPredicateKeys(s.pointPredicate, args, fp.maxKeyBytes)
+			if keyErr != nil || len(keys) != 1 {
+				return nil, false, nil
+			}
+			keyBytes = byteview.Bytes(keys[0])
+		}
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, true, err
+	}
+	if c.tx.isolation == IsolationSerializable {
+		c.tx.trackSerializablePointRead(state, byteview.String(keyBytes))
+	}
+	if !state.Keep(keyBytes) {
+		if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+			if fillErr != nil {
+				return nil, true, fillErr
+			}
+			c.open = true
+			return c.resetRows(s, cur, nil), true, nil
+		}
+		return nil, false, nil
+	}
+	if mut, shadowed := state.writes.get(byteview.String(keyBytes)); shadowed {
+		if mut.Remove {
+			if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+				if fillErr != nil {
+					return nil, true, fillErr
+				}
+				c.open = true
+				return c.resetRows(s, cur, nil), true, nil
+			}
+		}
+		return nil, false, nil
+	}
+	status, pErr := fp.colPlan.lookupSnapshot(state.snapshot, keyBytes)
+	switch status {
+	case durable.PointHit:
+		var (
+			cur     query.Cursor
+			filled  bool
+			fillErr error
+		)
+		if fp.isComposite {
+			cur, filled, fillErr = s.query.FillDirectPointColumnarDirect(&c.exec, &fp.colPlan.batch, fp.colPlan.projPos, args)
+		} else {
+			cur, filled, fillErr = s.query.FillDirectPointColumnar(&c.exec, &fp.colPlan.batch, fp.colPlan.wherePos, fp.colPlan.projPos, args)
+		}
+		if filled {
+			if fillErr != nil {
+				return nil, true, fillErr
+			}
+			c.open = true
+			return c.resetRows(s, cur, nil), true, nil
+		}
+	case durable.PointAbsent:
+		if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
+			if fillErr != nil {
+				return nil, true, fillErr
+			}
+			c.open = true
+			return c.resetRows(s, cur, nil), true, nil
+		}
+	case durable.PointError:
+		return nil, true, pErr
+	}
+	return nil, false, nil
+}
+
+// tryFastColumnarMultiInQuery executes SELECT c1..cK FROM col_tbl WHERE pk IN (...)
+// directly over projected leaf-sorted columnar probes without JSON reconstruction.
+func (s *stmt) tryFastColumnarMultiInQuery(ctx context.Context, args []any) (*rows, bool, error) {
+	whereKey, projKeys, ok := s.query.DirectInPointSpec()
+	if !ok || s.pointPredicate == nil || s.pointPredicate.Kind != sqlast.ExprIn || s.pointPredicate.Negated {
+		return nil, false, nil
+	}
+	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
+		return nil, true, err
+	}
+	if err := s.checkQueryReady(ctx); err != nil {
+		return nil, true, err
+	}
+	c := s.conn
+	if _, err := driverQueryMemory(c.exec.Options); err != nil {
+		return nil, false, nil
+	}
+	db := c.db
+	if db.closedAtomic.Load() {
+		return nil, false, nil
+	}
+	epoch := db.layoutEpoch.Load()
+	if epoch == nil {
+		return nil, false, nil
+	}
+	db.mu.RLock()
+	t, foundTbl := db.tables.find(s.query.Table())
+	var (
+		col     *durable.Table
+		schema  *query.ColumnarSchema
+		pkType  columnbatch.ColType
+		maxKey  int
+		okBind  bool
+		colPlan columnarPointPlan
+	)
+	if foundTbl && t != nil && t.meta != nil && t.meta.Partitioning == nil &&
+		!t.meta.isUnpopulatedMatView() && t.collection != nil && t.isColumnar() &&
+		s.pointPath == t.rowKeyPath() && t.columnarSchema != nil {
+		if pkIdx := t.columnarSchema.IndexOf(whereKey); pkIdx >= 0 && pkIdx < len(t.columnarSchema.Types) {
+			pkType = t.columnarSchema.Types[pkIdx]
+			if pkType == columnbatch.TypeInt64 || pkType == columnbatch.TypeBytes || pkType == columnbatch.TypeBool {
+				if limits, lErr := t.mutationLimits(); lErr == nil {
+					if colPlan.bind(t.columnarSchema, "", projKeys) {
+						col = t.collection
+						schema = t.columnarSchema
+						maxKey = limits.MaxKeyBytes
+						okBind = true
+					}
+				}
+			}
+		}
+	}
+	db.mu.RUnlock()
+	if !okBind || schema == nil || col == nil {
+		return nil, false, nil
+	}
+	// Ensure every non-null IN operand strictly matches the columnar PK type
+	// so type coercion/error semantics never drift from the general executor.
+	if !columnarInOperandsMatchPK(s.pointPredicate.List, args, pkType) {
+		return nil, false, nil
+	}
+	keys, keyErr := c.bindPointPredicateKeys(s.pointPredicate, args, maxKey)
+	if keyErr != nil {
+		return nil, false, nil
+	}
+	if len(keys) == 0 {
+		dstBatch := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(dstBatch)
+		dstBatch.Reset()
+		dstBatch.Cols = make([]columnbatch.Column, len(colPlan.fetchCols))
+		for i, phys := range colPlan.fetchCols {
+			dstBatch.Cols[i].Init(columnbatch.ColSpec{Name: schema.Columns[phys], Type: schema.Types[phys]})
+		}
+		if cur, filled, fillErr := s.query.FillDirectMultiPointColumnar(&c.exec, dstBatch, colPlan.projPos, args); filled {
+			if fillErr != nil {
+				return nil, true, fillErr
+			}
+			c.open = true
+			return c.resetRows(s, cur, nil), true, nil
+		}
+		return nil, false, nil
+	}
+	var stackOrder [64]int
+	var order []int
+	if len(keys) <= len(stackOrder) {
+		order = stackOrder[:len(keys)]
+	} else {
+		if cap(c.pointKeyOrder) < len(keys) {
+			c.pointKeyOrder = make([]int, len(keys))
+		}
+		order = c.pointKeyOrder[:len(keys)]
+	}
+	for i := range keys {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(i, j int) int {
+		if keys[i] < keys[j] {
+			return -1
+		}
+		if keys[i] > keys[j] {
+			return 1
+		}
+		return 0
+	})
+	if err := col.SnapshotInto(&c.insertSnapshot); err != nil {
+		if errors.Is(err, durable.ErrClosed) || db.layoutEpoch.Load() != epoch {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	defer c.insertSnapshot.Close()
+	bs := c.insertSnapshot.BeginBatchProbe(&c.batchProbe)
+	defer bs.End()
+
+	oneRow := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(oneRow)
+	dstBatch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(dstBatch)
+	dstBatch.Reset()
+	if cap(dstBatch.Cols) < len(colPlan.fetchCols) {
+		dstBatch.Cols = make([]columnbatch.Column, len(colPlan.fetchCols))
+	} else {
+		dstBatch.Cols = dstBatch.Cols[:len(colPlan.fetchCols)]
+	}
+	for i, phys := range colPlan.fetchCols {
+		dstBatch.Cols[i].Init(columnbatch.ColSpec{Name: schema.Columns[phys], Type: schema.Types[phys]})
+	}
+
+	var prevKey string
+	hasPrev := false
+	for _, idx := range order {
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, true, err
+		}
+		key := keys[idx]
+		if hasPrev && key == prevKey {
+			continue
+		}
+		prevKey = key
+		hasPrev = true
+		found, err := bs.ProbeColumnarInto(byteview.Bytes(key), colPlan.fetchCols, oneRow)
+		if err != nil {
+			if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+				return nil, false, nil
+			}
+			return nil, true, err
+		}
+		if !found || oneRow.Rows == 0 {
+			continue
+		}
+		if len(oneRow.Cols) != len(dstBatch.Cols) {
+			return nil, false, nil
+		}
+		for i := range dstBatch.Cols {
+			if oneRow.Cols[i].Type != dstBatch.Cols[i].Type {
+				return nil, false, nil
+			}
+			if err := dstBatch.Cols[i].AppendFrom(&oneRow.Cols[i], 0); err != nil {
+				return nil, false, nil
+			}
+		}
+		dstBatch.Rows++
+	}
+	cur, filled, fillErr := s.query.FillDirectMultiPointColumnar(&c.exec, dstBatch, colPlan.projPos, args)
+	if !filled {
+		return nil, false, nil
+	}
+	if fillErr != nil {
+		return nil, true, fillErr
+	}
+	c.open = true
+	return c.resetRows(s, cur, nil), true, nil
+}
+
+func columnarInOperandsMatchPK(list []sqlast.Operand, args []any, pkType columnbatch.ColType) bool {
+	for _, op := range list {
+		switch op.Kind {
+		case sqlast.OperandNull:
+			continue
+		case sqlast.OperandNumber:
+			if pkType != columnbatch.TypeInt64 {
+				return false
+			}
+			if _, ok := parseExactInt64JSON(byteview.Bytes(op.Text)); !ok {
+				return false
+			}
+		case sqlast.OperandString:
+			if pkType != columnbatch.TypeBytes {
+				return false
+			}
+		case sqlast.OperandBool:
+			if pkType != columnbatch.TypeBool {
+				return false
+			}
+		case sqlast.OperandParam:
+			if op.Ordinal < 0 || op.Ordinal >= len(args) {
+				return false
+			}
+			v := args[op.Ordinal]
+			if v == nil {
+				continue
+			}
+			switch pkType {
+			case columnbatch.TypeInt64:
+				switch x := v.(type) {
+				case int64, *int64:
+					_ = x
+				default:
+					return false
+				}
+			case columnbatch.TypeBytes:
+				switch x := v.(type) {
+				case string, *string:
+					_ = x
+				default:
+					return false
+				}
+			case columnbatch.TypeBool:
+				switch x := v.(type) {
+				case bool, *bool:
+					_ = x
+				default:
+					return false
+				}
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // pointTableSource copies only the primary-key candidates into a

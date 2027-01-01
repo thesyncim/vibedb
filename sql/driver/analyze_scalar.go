@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -20,12 +21,50 @@ const (
 )
 
 type scalarBound struct {
-	kind   scalarKind
-	boolV  bool
-	intV   int64
-	isInt  bool
-	floatV float64
-	raw    []byte
+	kind        scalarKind
+	boolV       bool
+	intV        int64
+	isInt       bool
+	rawPending  bool
+	rawUnquoted bool
+	decScale    int8
+	floatV      float64
+	raw         []byte
+}
+
+func (b *scalarBound) materializeRaw() {
+	if !b.rawPending && !b.rawUnquoted {
+		return
+	}
+	if b.rawUnquoted {
+		quoted := appendColumnarJSONString(make([]byte, 0, len(b.raw)+2), b.raw)
+		b.raw = quoted
+		b.rawUnquoted = false
+		b.rawPending = false
+		return
+	}
+	switch b.kind {
+	case scalarBool:
+		if b.boolV {
+			b.raw = append(b.raw[:0], "true"...)
+		} else {
+			b.raw = append(b.raw[:0], "false"...)
+		}
+	case scalarNumber:
+		if b.decScale > 0 {
+			b.raw = appendColumnarScaledInt64(b.raw[:0], b.intV, int(b.decScale))
+		} else if b.isInt {
+			b.raw = strconv.AppendInt(b.raw[:0], b.intV, 10)
+		} else {
+			b.raw = pginput.AppendFloat8(b.raw[:0], b.floatV)
+		}
+	}
+	b.rawPending = false
+}
+
+func (b *scalarBound) jsonString() string {
+	b.materializeRaw()
+	return string(b.raw)
 }
 
 func parseScalarBound(raw []byte, jsonKind byte) (scalarBound, bool) {
@@ -69,7 +108,7 @@ func compareScalarBound(a, b scalarBound) int {
 		}
 		return 1
 	case scalarNumber:
-		if a.isInt && b.isInt {
+		if a.isInt && b.isInt && a.decScale == b.decScale {
 			if a.intV < b.intV {
 				return -1
 			}
@@ -86,6 +125,15 @@ func compareScalarBound(a, b scalarBound) int {
 		}
 		return 0
 	case scalarString:
+		if a.rawUnquoted && b.rawUnquoted {
+			return bytes.Compare(a.raw, b.raw)
+		}
+		if a.rawUnquoted || b.rawUnquoted {
+			aa, bb := a, b
+			aa.materializeRaw()
+			bb.materializeRaw()
+			return compareJSONStrings(aa.raw, bb.raw)
+		}
 		return compareJSONStrings(a.raw, b.raw)
 	default:
 		return 0

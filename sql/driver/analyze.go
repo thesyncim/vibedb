@@ -359,7 +359,12 @@ func computeTableStats(
 		}
 		var err error
 		if meta != nil && meta.Columnar {
-			err = scanColumnarSnapshotDocs(snapshot, observeDoc)
+			var handled bool
+			rowCount, handled, err = analyzeColumnarSnapshot(ctx, meta, snapshot, &cols, &colIndex, restrictCols, addCol)
+			if !handled && err == nil {
+				rowCount = 0
+				err = scanColumnarSnapshotDocs(snapshot, observeDoc)
+			}
 		} else {
 			vrtSchema := snapshot.TypedTupleSchema()
 			var jsonBuf []byte
@@ -471,8 +476,8 @@ func computeTableStats(
 				DistinctEstimate: distinct,
 			}
 			if acc.hasMinMax {
-				cs.MinJSON = string(acc.minVal.raw)
-				cs.MaxJSON = string(acc.maxVal.raw)
+				cs.MinJSON = acc.minVal.jsonString()
+				cs.MaxJSON = acc.maxVal.jsonString()
 			}
 			stats.Columns[i] = cs
 		}

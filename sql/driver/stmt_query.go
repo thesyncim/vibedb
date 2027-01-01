@@ -33,15 +33,22 @@ func (s *stmt) queryRowsCandidates(
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
-	if !candidateRead && s.query != nil && s.query.IsDirectPoint() &&
+	if !candidateRead && s.query != nil &&
 		s.conn.pointExecution() == nil && s.conn.tx == nil && !s.conn.inExplicitTransaction() &&
 		s.conn.clock.depth == 0 && !s.mutationCTE && s.mutation == nil && !s.explain &&
 		!s.referencesGraph && !s.tempOp && !s.hasTempDep && s.portal == nil &&
 		s.outputProcedure() == nil && s.views == nil && s.conn.exec.Options.Graph == nil &&
 		(s.pointCandidate || s.compositePointCandidate) && len(s.dependencies) <= 1 && s.conn.db != nil &&
 		(s.conn.db.wasmFuncs == nil || s.conn.db.wasmFuncs.Count() == 0) {
-		if r, ok, err := s.tryFastDirectPointQuery(ctx, args); ok {
-			return r, err
+		if s.query.IsDirectPoint() {
+			if r, ok, err := s.tryFastDirectPointQuery(ctx, args); ok {
+				return r, err
+			}
+		} else if s.pointCandidate && s.pointPredicate != nil && s.pointPredicate.Kind == sqlast.ExprIn &&
+			s.computed == nil && len(s.paramColumnTypes) == 0 {
+			if r, ok, err := s.tryFastColumnarMultiInQuery(ctx, args); ok {
+				return r, err
+			}
 		}
 	}
 	s.conn.enterStatement(ctx)

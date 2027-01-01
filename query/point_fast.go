@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	maxDirectPointColumns = 8
+	maxDirectPointColumns = 32
 	maxDirectPointWhere   = 8
 )
 
@@ -320,6 +320,141 @@ func directPointColumnarWhereMatch(pt ParameterType, whereCol *columnbatch.Colum
 	default:
 		return false
 	}
+}
+
+// DirectInPointSpec reports whether s is a single-table primary-key IN query
+// with no GROUP BY/ORDER BY/LIMIT/DISTINCT/aggregates projecting 1..32 simple
+// top-level columns.
+func (s *Statement) DirectInPointSpec() (whereKey string, projKeys []string, ok bool) {
+	if s == nil || s.tree == nil || s.nested != nil || s.distinctOn != nil || s.extAgg != nil || s.tablePlan != nil {
+		return "", nil, false
+	}
+	if s.hasLimit || s.driverLimit || s.offset != 0 || s.subqueryLimit != 0 || s.requiresCatalog || s.correlation != nil {
+		return "", nil, false
+	}
+	if len(s.having.nodes) != 0 || s.UsesFullText() {
+		return "", nil, false
+	}
+	t := s.tree
+	if t.With != nil || t.Set != nil || t.Distinct || t.GroupBy != nil || t.Having != nil ||
+		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Limit != nil || t.Offset != nil {
+		return "", nil, false
+	}
+	if len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Name == "" {
+		return "", nil, false
+	}
+	w := t.Where
+	if w == nil || w.Kind != sqlast.ExprIn || w.Negated || w.RightPath != nil || w.Subquery != nil ||
+		w.Path == nil || len(w.Path.Segments) != 1 || w.Path.Segments[0].IsIndex || w.Path.JSONStep || w.Agg != sqlast.AggNone {
+		return "", nil, false
+	}
+	n := len(t.Columns)
+	if n == 0 || n > maxDirectPointColumns || s.outputs != n || len(s.names) != n {
+		return "", nil, false
+	}
+	keys := make([]string, n)
+	for i := range n {
+		c := &t.Columns[i]
+		if c.Agg != sqlast.AggNone || c.AggDistinct || c.AggFilter != nil || len(c.AggOrder) != 0 ||
+			c.Window != nil || c.Scalar != nil || c.Path == nil ||
+			len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex || c.Path.JSONStep {
+			return "", nil, false
+		}
+		keys[i] = c.Path.Segments[0].Key
+	}
+	return w.Path.Segments[0].Key, keys, true
+}
+
+// FillDirectMultiPointColumnar populates Exec.Result directly from a multi-row
+// projected columnbatch.Batch produced by leaf-sorted columnar IN probes, with
+// zero JSON encoding or vibejson re-parsing.
+func (s *Statement) FillDirectMultiPointColumnar(
+	e *Exec,
+	batch *columnbatch.Batch,
+	projPos []int,
+	args []any,
+) (Cursor, bool, error) {
+	if s == nil || s.tree == nil || e == nil || e.Result.rootIntermediateActive {
+		return Cursor{}, false, nil
+	}
+	if e.Options.Cancel != nil && e.Options.Cancel.Canceled() {
+		return Cursor{}, false, nil
+	}
+	nCols := s.outputs
+	if len(args) != s.params || batch == nil || nCols <= 0 || nCols > maxDirectPointColumns ||
+		len(s.names) != nCols || len(projPos) < nCols {
+		return Cursor{}, false, nil
+	}
+	rows := batch.Rows
+	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
+	if limitErr != nil {
+		return Cursor{}, true, limitErr
+	}
+	if resultRows >= 0 && rows > resultRows {
+		return Cursor{}, false, nil
+	}
+	var used int64
+	for i := range nCols {
+		pIdx := projPos[i]
+		if pIdx < 0 || pIdx >= len(batch.Cols) {
+			return Cursor{}, false, nil
+		}
+		col := &batch.Cols[pIdx]
+		switch col.Type {
+		case columnbatch.TypeInt64:
+			used += int64(rows) * 20
+		case columnbatch.TypeFloat64:
+			for r := range rows {
+				if !col.IsNull(r) {
+					f := col.F64[r]
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						return Cursor{}, false, nil
+					}
+				}
+			}
+			used += int64(rows) * 24
+		case columnbatch.TypeDecimal:
+			used += int64(rows) * 24
+		case columnbatch.TypeBool:
+			used += int64(rows) * int64(len(nullBytes))
+		case columnbatch.TypeBytes:
+			for r := range rows {
+				if col.IsNull(r) {
+					used += int64(len(nullBytes))
+				} else {
+					used += int64(len(col.Bytes(r)))
+				}
+			}
+		default:
+			return Cursor{}, false, nil
+		}
+	}
+	if resultBytes >= 0 && used > resultBytes {
+		return Cursor{}, false, nil
+	}
+	e.clearBorrowedViews()
+	res := &e.Result
+	res.borrowed = resultBorrow{}
+	res.fileData.reset()
+	res.beginResultBudget(resultRows, resultBytes)
+	prepareMultiRowColumns(res, s.names, rows)
+	for i := range nCols {
+		srcCol := &batch.Cols[projPos[i]]
+		dstCells := res.Columns[i].Cells
+		for r := range rows {
+			dstCells[r] = columnarCellAt(srcCol, r, res)
+		}
+	}
+	res.RowCount = rows
+	e.Stats = ExecStats{
+		Workers:       1,
+		RowsTotal:     uint64(rows),
+		RowsScanned:   uint64(rows),
+		CandidateRows: uint64(rows),
+		PeakBatchRows: rows,
+	}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
+	return s.cursor(res), true, nil
 }
 
 // FillDirectPointColumnar populates Exec.Result directly from a 1-row projected
@@ -843,13 +978,13 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 		}
 
 		isWhere := byteview.String(key) == prog.whereKey
-		projMask := uint8(0)
+		projMask := uint32(0)
 		for i := 0; i < nCols; i++ {
 			if byteview.String(key) == prog.projKeys[i] {
 				if projSeen[i] {
 					return Cursor{}, false, nil
 				}
-				projMask |= 1 << i
+				projMask |= uint32(1) << i
 			}
 		}
 		if isWhere && whereSeen {
@@ -885,7 +1020,7 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 		}
 		if projMask != 0 {
 			for i := 0; i < nCols; i++ {
-				if projMask&(1<<i) != 0 {
+				if projMask&(uint32(1)<<i) != 0 {
 					projSeen[i] = true
 					projCells[i] = cell
 				}
@@ -955,6 +1090,10 @@ func prepareEmptyColumns(res *Result, headers []string) {
 }
 
 func prepareSingleRowColumns(res *Result, headers []string) {
+	prepareMultiRowColumns(res, headers, 1)
+}
+
+func prepareMultiRowColumns(res *Result, headers []string, rows int) {
 	nCols := len(headers)
 	if cap(res.Columns) < nCols {
 		res.Columns = make([]ResultColumn, nCols)
@@ -964,10 +1103,10 @@ func prepareSingleRowColumns(res *Result, headers []string) {
 	for i := range nCols {
 		col := &res.Columns[i]
 		col.Header = headers[i]
-		if cap(col.Cells) < 1 {
-			col.Cells = make([]Cell, 1)
+		if cap(col.Cells) < rows {
+			col.Cells = make([]Cell, rows)
 		} else {
-			col.Cells = col.Cells[:1]
+			col.Cells = col.Cells[:rows]
 		}
 	}
 }

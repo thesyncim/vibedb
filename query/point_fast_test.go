@@ -1,9 +1,12 @@
 package query
 
 import (
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
@@ -107,5 +110,116 @@ func TestDirectPointRawParityAndZeroAllocs(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("RunDirectPointRaw allocated %.2f allocs/run", allocs)
+	}
+}
+
+func TestDirectPoint32ColsAndMultiInZeroAlloc(t *testing.T) {
+	// 32-column DirectPoint verifies uint32 projMask covers bits 0..31.
+	names := make([]string, 32)
+	fields := make([]string, 32)
+	names[0] = "id"
+	fields[0] = `"id":42`
+	for i := 1; i < 32; i++ {
+		names[i] = fmt.Sprintf("c%d", i)
+		fields[i] = fmt.Sprintf(`"c%d":%d`, i, 1000+i)
+	}
+	sql32 := fmt.Sprintf("SELECT %s FROM wide WHERE id = ?", strings.Join(names, ", "))
+	st, err := PrepareStatement(sql32)
+	if err != nil {
+		t.Fatalf("PrepareStatement(32 cols): %v", err)
+	}
+	defer st.Release()
+	if !st.IsDirectPoint() {
+		t.Fatalf("expected 32-column SELECT to compile DirectPoint")
+	}
+	raw := []byte("{" + strings.Join(fields, ",") + "}")
+	var src ValidatedRawSource
+	src.Bind(raw)
+	var eFast, eRef Exec
+	args := []any{int64(42)}
+	curFast, handled, err := st.RunDirectPointRaw(&eFast, raw, args, FromValidatedRaw(&src))
+	if err != nil || !handled {
+		t.Fatalf("32-col RunDirectPointRaw handled=%v err=%v", handled, err)
+	}
+	curRef, err := st.RunInto(&eRef, FromValidatedRaw(&src), args)
+	if err != nil {
+		t.Fatalf("32-col RunInto err=%v", err)
+	}
+	if !curFast.Next() || !curRef.Next() || curFast.Width() != 32 || curRef.Width() != 32 {
+		t.Fatalf("unexpected row/width for 32-col DirectPoint")
+	}
+	for i := range 32 {
+		vf, okf := curFast.Cell(i).Int64()
+		vr, okr := curRef.Cell(i).Int64()
+		if !okf || !okr || vf != vr {
+			t.Fatalf("col %d mismatch: (%d,%v) vs (%d,%v)", i, vf, okf, vr, okr)
+		}
+	}
+	if allocs := alloctest.PerRun(100, func() {
+		_, ok, err := st.RunDirectPointRaw(&eFast, raw, args, FromValidatedRaw(&src))
+		if !ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("32-col RunDirectPointRaw allocated %.2f allocs/run", allocs)
+	}
+
+	// DirectInPointSpec + FillDirectMultiPointColumnar parity & zero-alloc.
+	inStmt, err := PrepareStatement("SELECT id, c1, c31 FROM wide WHERE id IN (?, ?, ?)")
+	if err != nil {
+		t.Fatalf("PrepareStatement IN: %v", err)
+	}
+	defer inStmt.Release()
+	whereKey, projKeys, ok := inStmt.DirectInPointSpec()
+	if !ok || whereKey != "id" || len(projKeys) != 3 {
+		t.Fatalf("DirectInPointSpec = (%q, %v, %v)", whereKey, projKeys, ok)
+	}
+	var batch columnbatch.Batch
+	batch.Cols = make([]columnbatch.Column, 3)
+	batch.Cols[0].Init(columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64})
+	batch.Cols[1].Init(columnbatch.ColSpec{Name: "c1", Type: columnbatch.TypeInt64})
+	batch.Cols[2].Init(columnbatch.ColSpec{Name: "c31", Type: columnbatch.TypeBytes})
+	batch.Cols[0].AppendInt64(1)
+	batch.Cols[1].AppendInt64(10)
+	batch.Cols[2].AppendString("alpha")
+	batch.Cols[0].AppendInt64(2)
+	batch.Cols[1].AppendInt64(20)
+	batch.Cols[2].AppendString("beta")
+	batch.Rows = 2
+	inArgs := []any{int64(1), int64(2), int64(3)}
+	projPos := []int{0, 1, 2}
+	var eMulti Exec
+	cur, filled, err := inStmt.FillDirectMultiPointColumnar(&eMulti, &batch, projPos, inArgs)
+	if err != nil || !filled {
+		t.Fatalf("FillDirectMultiPointColumnar filled=%v err=%v", filled, err)
+	}
+	if !cur.Next() {
+		t.Fatal("missing row 0")
+	}
+	if v, _ := cur.Cell(0).Int64(); v != 1 {
+		t.Fatalf("row 0 id=%d", v)
+	}
+	if s, _ := cur.Cell(2).Text(); s != "alpha" {
+		t.Fatalf("row 0 c31=%q", s)
+	}
+	if !cur.Next() {
+		t.Fatal("missing row 1")
+	}
+	if v, _ := cur.Cell(0).Int64(); v != 2 {
+		t.Fatalf("row 1 id=%d", v)
+	}
+	if s, _ := cur.Cell(2).Text(); s != "beta" {
+		t.Fatalf("row 1 c31=%q", s)
+	}
+	if cur.Next() {
+		t.Fatal("expected exactly 2 rows")
+	}
+	if allocs := alloctest.PerRun(100, func() {
+		_, filled, err := inStmt.FillDirectMultiPointColumnar(&eMulti, &batch, projPos, inArgs)
+		if !filled || err != nil {
+			t.Fatalf("filled=%v err=%v", filled, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("FillDirectMultiPointColumnar allocated %.2f allocs/run", allocs)
 	}
 }

@@ -148,16 +148,18 @@ type fkPlanScratch struct {
 	snapshots    [4]*durable.Snapshot
 	single       [4][]byte
 
-	actions   cascadeActions
-	children  []fkMatchedRow
-	matchKeys []byte
-	docs      [4]struct{ old, patch, rewrite []byte }
-	ndocs     int
-	paths     [8]fkPathScratch
-	next      uint8
-	schema    *database
-	wrappers  []*table
-	seen      fkTupleSet
+	actions      cascadeActions
+	children     []fkMatchedRow
+	matchKeys    []byte
+	docs         [4]struct{ old, patch, rewrite []byte }
+	ndocs        int
+	paths        [8]fkPathScratch
+	next         uint8
+	schema       *database
+	wrappers     []*table
+	seen         fkTupleSet
+	columnarKeys durable.ColumnarKeys
+	fkColSpec    columnarFKSpec
 }
 
 func (env ExprEnv) newFKMutationPlan(db *database, transaction *tx) *fkMutationPlan {
@@ -331,6 +333,7 @@ func (p *fkMutationPlan) close() {
 func (p *fkMutationPlan) resetForPool() bool {
 	p.privatePoint = false
 	s := &p.scratch
+	s.columnarKeys.Reset()
 	if len(p.tables) > 16 || len(s.wrappers) > 16 || cap(s.children) > 128 || cap(s.matchKeys) > 4096 || cap(s.actions.rows) > 128 || cap(s.actions.statements) > 16 || cap(s.wrappers) > 32 {
 		return false
 	}

@@ -40,6 +40,14 @@ func (s *stmt) queryTransactionRows(ctx context.Context, args []any, primaryPath
 	if open != nil && state.snapshot != nil && s.pageCursorEligible() {
 		return nil, open.openPaged(ctx, s, args, nil, state)
 	}
+	if !candidateRead && open == nil && s.conn.columns == nil && s.query != nil &&
+		s.query.IsDirectPoint() && state.incarnation != nil && state.incarnation.isColumnar() &&
+		!s.query.UsesFullText() && s.views == nil && !s.query.RequiresCatalog() && !s.explain &&
+		(s.pointCandidate || s.compositePointCandidate) {
+		if r, handled, err := s.tryFastTxColumnarPointQuery(ctx, args, state); handled {
+			return r, err
+		}
+	}
 	source, pointRead, txNeedVectorExt, err := s.transactionReadSource(ctx, args, state, candidateKeys)
 	if err != nil {
 		return nil, err
