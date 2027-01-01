@@ -2,7 +2,6 @@ package query
 
 import (
 	"bytes"
-	"hash/maphash"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
@@ -10,127 +9,6 @@ import (
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
-
-// colInterner numbers the distinct strings of a run's keys, so joining,
-// grouping and testing equality compare integers.
-type colInterner struct {
-	seed   maphash.Seed
-	table  []int32 // 1 + index into dict
-	hashes []uint32
-	dict   []colString
-	arena  byteSlabArena
-
-	// digits finds the strings of a stored digit pattern by their number.
-	digits   []colDigits
-	patterns int
-	spelled  []byte
-}
-
-// colDigits numbers strings spelled prefix, a number in width digits, suffix.
-type colDigits struct {
-	prefix, suffix []byte
-	width          int
-	ids            []int32 // 1 + the id of the string with that number
-}
-
-func (t *colInterner) reset() {
-	for i := range t.digits[:t.patterns] {
-		clear(t.digits[i].ids)
-	}
-	t.patterns = 0
-	if len(t.dict) != 0 {
-		clear(t.table)
-		clear(t.dict)
-	}
-	t.hashes, t.dict = t.hashes[:0], t.dict[:0]
-	t.arena.reset()
-}
-
-func (t *colInterner) id(s colString) int64 {
-	if 2*len(t.dict) >= len(t.table) {
-		t.grow()
-	}
-	h := uint32(maphash.Bytes(t.seed, s.text))
-	mask := uint32(len(t.table) - 1)
-	for at := h & mask; ; at = (at + 1) & mask {
-		i := t.table[at]
-		if i == 0 {
-			t.dict = append(t.dict, t.arena.copyColString(s))
-			t.hashes = append(t.hashes, h)
-			t.table[at] = int32(len(t.dict))
-			return int64(len(t.dict) - 1)
-		}
-		if t.hashes[i-1] == h && string(t.dict[i-1].text) == string(s.text) {
-			return int64(i - 1)
-		}
-	}
-}
-
-func (t *colInterner) grow() {
-	if t.table == nil {
-		t.seed = maphash.MakeSeed()
-	}
-	t.table = make([]int32, max(256, 2*len(t.table)))
-	mask := uint32(len(t.table) - 1)
-	for i, h := range t.hashes {
-		at := h & mask
-		for t.table[at] != 0 {
-			at = (at + 1) & mask
-		}
-		t.table[at] = int32(i + 1)
-	}
-}
-
-func (t *colInterner) bytes() int64 {
-	size := int64(4*cap(t.table)+4*cap(t.hashes)+48*cap(t.dict)) + int64(t.arena.cap())
-	for i := range t.digits {
-		size += 4 * int64(cap(t.digits[i].ids))
-	}
-	return size
-}
-
-// numbered writes the ids of b's strings to out without spelling those it knows.
-// It reports false for a pattern that needs unescaping or lacks its quotes.
-func (t *colInterner) numbered(b *storeio.ColumnBlock, out []int64) bool {
-	var d *colDigits
-	for i := range t.digits[:t.patterns] {
-		p := &t.digits[i]
-		if p.width == b.Width && bytes.Equal(p.prefix, b.Prefix) && bytes.Equal(p.suffix, b.Suffix) {
-			d = p
-			break
-		}
-	}
-	if d == nil {
-		if len(b.Prefix) == 0 || b.Prefix[0] != '"' || len(b.Suffix) == 0 ||
-			bytes.IndexByte(b.Prefix, '\\') >= 0 || bytes.IndexByte(b.Suffix, '\\') >= 0 {
-			return false
-		}
-		if t.patterns == len(t.digits) {
-			t.digits = append(t.digits, colDigits{})
-		}
-		d = &t.digits[t.patterns]
-		t.patterns++
-		d.prefix, d.suffix = append(d.prefix[:0], b.Prefix...), append(d.suffix[:0], b.Suffix...)
-		d.width = b.Width
-	}
-	for i, v := range b.Ints[:b.Count] {
-		if uint64(v) < uint64(len(d.ids)) && d.ids[v] != 0 {
-			out[i] = int64(d.ids[v] - 1)
-			continue
-		}
-		t.spelled = appendColDigits(t.spelled[:0], b, v)
-		id := t.id(colString{raw: t.spelled, text: t.spelled[1 : len(t.spelled)-1]})
-		// The table stays within a few entries for each string that was seen.
-		if uint64(v) >= uint64(len(d.ids)) && uint64(v) < uint64(4*len(t.dict)+4096) {
-			d.ids = append(d.ids, make([]int32, int(v)+1-len(d.ids)/2)...)
-		}
-		if uint64(v) < uint64(len(d.ids)) {
-			d.ids[v] = int32(id + 1)
-		}
-		out[i] = id
-	}
-	return true
-}
 
 // appendColDigits spells the value v of a digit block.
 func appendColDigits(dst []byte, b *storeio.ColumnBlock, v int64) []byte {
@@ -141,43 +19,6 @@ func appendColDigits(dst []byte, b *storeio.ColumnBlock, v int64) []byte {
 		dst = append(dst, '0')
 	}
 	return append(append(dst, text...), b.Suffix...)
-}
-
-// intern rewrites v's codes to the interner's. ids and ints are v's to reuse.
-func (t *colInterner) intern(v *colVec, n int, ids, ints *[]int64) {
-	if v.interned {
-		return
-	}
-	if v.constant {
-		n = 1
-	}
-	out := colGrow(*ints, n)
-	*ints = out
-	if len(v.dict) > 2*n {
-		for r, code := range v.ints[:n] {
-			out[r] = 0
-			if v.nulls == nil || !v.nulls[r] {
-				out[r] = t.id(v.dict[code])
-			}
-		}
-	} else {
-		known := colGrow(*ids, len(v.dict))
-		*ids = known
-		for i := range known {
-			known[i] = -1
-		}
-		for r, code := range v.ints[:n] {
-			out[r] = 0
-			if v.nulls != nil && v.nulls[r] {
-				continue
-			}
-			if known[code] < 0 {
-				known[code] = t.id(v.dict[code])
-			}
-			out[r] = known[code]
-		}
-	}
-	v.ints, v.dict, v.interned, v.lines = out, t.dict, true, nil
 }
 
 func (arena *byteSlabArena) copyColString(s colString) colString {
@@ -253,7 +94,8 @@ func (c *colReader) read(texts *colInterner, b *storeio.ColumnBlock, rows int) (
 		out.lines = &c.lines
 	}
 	if interned {
-		out.dict, out.interned = texts.dict, true
+		// Scan outputs can flow directly into expressions that index v.dict.
+		out.dict, out.interned = texts.materialize(), true
 	}
 	switch {
 	case b.Nulls != nil:

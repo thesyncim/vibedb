@@ -9,6 +9,7 @@ import (
 
 type colSortKey struct {
 	vec        colVec
+	texts      *colTexts // non-nil when vec is interned without a materialized dict
 	typ        colType
 	desc       bool
 	nullsFirst bool
@@ -22,16 +23,17 @@ type colKeyed struct {
 // colSort orders rows by several keys, and rows with equal keys by number,
 // packing as many leading keys as fit into a single uint64.
 type colSort struct {
-	keys   []colSortKey
-	items  []colKeyed
-	spare  []colKeyed
-	packed int     // how many keys the integers hold
-	low    []uint8 // low[k] is the number of bits below key k-1; low[0] is unused
-	ranks  []int64
-	codes  []int64
-	gs     []germanString
-	rowGS  [][]germanString
-	rowOK  []bool
+	keys     []colSortKey
+	items    []colKeyed
+	spare    []colKeyed
+	packed   int     // how many keys the integers hold
+	low      []uint8 // low[k] is the number of bits below key k-1; low[0] is unused
+	ranks    []int64
+	codes    []int64
+	gs       []germanString
+	rowGS    [][]germanString
+	rowOK    []bool
+	txtStack []colTextTask
 }
 
 const (
@@ -67,6 +69,10 @@ func (s *colSort) first(n, keep int) {
 		}
 		s.low = append(s.low, 0)
 	}
+	if s.packed == 0 && len(s.keys) > 0 && s.keys[0].typ.kind == colText && !s.keys[0].vec.constant && n >= colTextRadixMin {
+		s.sortTextKey(s.items[:n], 0, keep)
+		return
+	}
 	sorted := true
 	for i := 1; i < n && sorted; i++ {
 		sorted = s.items[i-1].key <= s.items[i].key
@@ -96,18 +102,23 @@ func (s *colSort) first(n, keep int) {
 		}
 		return cmp.Compare(a.row, b.row)
 	}
-	for lo := 0; lo < n; {
+	nextIsText := s.keys[s.packed].typ.kind == colText && !s.keys[s.packed].vec.constant
+	for lo := 0; lo < n && lo < keep; {
 		hi := lo + 1
 		for hi < n && s.items[hi].key == s.items[lo].key {
 			hi++
 		}
 		if hi-lo > 1 {
-			if hi-lo >= 16 {
-				s.prepareTextHeaders(s.items[lo:hi], s.packed, len(s.keys))
-			}
-			slices.SortFunc(s.items[lo:hi], cmpItem)
-			if hi-lo >= 16 {
-				clear(s.rowOK[s.packed:len(s.keys)])
+			if nextIsText && hi-lo >= colTextRadixMin {
+				s.sortTextKey(s.items[lo:hi], s.packed, keep-lo)
+			} else {
+				if hi-lo >= 16 {
+					s.prepareTextHeaders(s.items[lo:hi], s.packed, len(s.keys))
+				}
+				slices.SortFunc(s.items[lo:hi], cmpItem)
+				if hi-lo >= 16 {
+					clear(s.rowOK[s.packed:len(s.keys)])
+				}
 			}
 		}
 		lo = hi
@@ -177,7 +188,7 @@ func (s *colSort) pack(k, n, room int) (width int, ok bool) {
 	switch {
 	case key.typ.integral() || key.typ.kind == colBool:
 	case key.typ.kind == colText:
-		if !s.rank(v, n) {
+		if !s.rank(key, n) {
 			return 0, false
 		}
 		ints = s.codes
@@ -266,7 +277,7 @@ func (s *colSort) prepareTextHeaders(items []colKeyed, from, to int) {
 				continue
 			}
 			var ok bool
-			if buf[r], ok = newGermanStringHeader(v.dict[v.ints[r]].text); !ok {
+			if buf[r], ok = newGermanStringHeader(key.textBytes(r)); !ok {
 				okAll = false
 				break
 			}
@@ -275,15 +286,29 @@ func (s *colSort) prepareTextHeaders(items []colKeyed, from, to int) {
 	}
 }
 
-func (s *colSort) rank(v *colVec, n int) bool {
-	s.ranks, s.gs = colGrow(s.ranks, len(v.dict)), colGrow(s.gs, len(v.dict))
+func (s *colSort) rank(key *colSortKey, n int) bool {
+	v := &key.vec
+	dictLen := len(v.dict)
+	if key.texts != nil {
+		dictLen = key.texts.len()
+	}
+	s.ranks, s.gs = colGrow(s.ranks, dictLen), colGrow(s.gs, dictLen)
 	clear(s.ranks)
+	dictText := func(code int64) []byte {
+		if key.texts != nil {
+			return key.texts.textAt(code)
+		}
+		return v.dict[code].text
+	}
 	used := s.codes[:0]
 	for r, code := range v.ints[:n] {
-		if s.ranks[code] == 0 && !(v.nulls != nil && v.nulls[r]) {
+		if v.nulls != nil && v.nulls[r] {
+			continue
+		}
+		if s.ranks[code] == 0 {
 			s.ranks[code] = 1
 			var ok bool
-			if s.gs[code], ok = newGermanStringHeader(v.dict[code].text); !ok {
+			if s.gs[code], ok = newGermanStringHeader(dictText(code)); !ok {
 				s.codes = used
 				return false
 			}
@@ -295,11 +320,11 @@ func (s *colSort) rank(v *colVec, n int) bool {
 	}
 	gs := s.gs
 	slices.SortFunc(used, func(a, b int64) int {
-		return compareGermanHeader(gs[a], gs[b], v.dict[a].text, v.dict[b].text)
+		return compareGermanHeader(gs[a], gs[b], dictText(a), dictText(b))
 	})
 	rank := int64(0)
 	for i, code := range used {
-		if i > 0 && !equalGermanHeader(gs[code], gs[used[i-1]], v.dict[code].text, v.dict[used[i-1]].text) {
+		if i > 0 && !equalGermanHeader(gs[code], gs[used[i-1]], dictText(code), dictText(used[i-1])) {
 			rank++
 		}
 		s.ranks[code] = rank
@@ -340,10 +365,10 @@ func (s *colSort) compare(a, b int32, from, to int) int {
 				if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
 					c = compareGermanHeader(ga, gb, nil, nil)
 				} else if c = cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c == 0 {
-					c = compareGermanHeader(ga, gb, v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
+					c = compareGermanHeader(ga, gb, key.textBytes(a), key.textBytes(b))
 				}
 			} else {
-				c = bytes.Compare(v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
+				c = bytes.Compare(key.textBytes(a), key.textBytes(b))
 			}
 		case colAvg:
 			c = colCompareAvg(v.ints[a], v.aux[a], v.ints[b], v.aux[b])
@@ -369,7 +394,7 @@ func (s *colSort) same(i, j, n int) bool {
 }
 
 func (s *colSort) bytes() int64 {
-	total := int64(16*(cap(s.items)+cap(s.spare)+cap(s.gs)) + 8*(cap(s.ranks)+cap(s.codes)))
+	total := int64(16*(cap(s.items)+cap(s.spare)+cap(s.gs)) + 8*(cap(s.ranks)+cap(s.codes)) + 32*cap(s.txtStack))
 	for i := range s.rowGS {
 		total += int64(16 * cap(s.rowGS[i]))
 	}

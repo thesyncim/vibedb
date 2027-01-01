@@ -317,7 +317,11 @@ func (a *colAgg) add(run *colRun, g *colGrouping, b *colBatch) error {
 		}
 		var text colString
 		if a.typ.kind == colText {
-			text = v.dict[x]
+			if v.interned {
+				text = run.texts.get(x)
+			} else {
+				text = v.dict[x]
+			}
 		}
 		if err := a.fold(g, gid, x, 1, text); err != nil {
 			return err
@@ -607,7 +611,12 @@ func (o *colOutput) sort() {
 	}
 	keys := o.sorter.begin(len(o.order))
 	for i, t := range o.order {
-		keys[i] = colSortKey{vec: o.rows.vec(t.col), typ: o.types[t.col], desc: t.desc, nullsFirst: t.nullsFirst}
+		v := o.rows.rawVec(t.col)
+		var texts *colTexts
+		if v.interned && o.rows.texts != nil {
+			texts = &o.rows.texts.texts
+		}
+		keys[i] = colSortKey{vec: v, texts: texts, typ: o.types[t.col], desc: t.desc, nullsFirst: t.nullsFirst}
 	}
 	o.sorter.first(n, keep)
 	for i := range o.idx {
