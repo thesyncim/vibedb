@@ -8,25 +8,49 @@ import (
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibemem/memlife"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
-type fieldDeltaBatchWaiter struct {
-	rem     atomic.Int32
-	done    chan struct{}
-	promote chan *fieldDeltaReq
-	reqs    []*fieldDeltaReq
+// One caller owns the requests and wake channel until it has copied every
+// result. The combiner borrows request addresses from admission through the
+// last completion. A non-nil wake transfers leadership, nil returns ownership.
+type fieldDeltaSubmission struct {
+	wake      chan *fieldDeltaReq
+	reqs      []fieldDeltaReq
+	remaining int // decremented only by the leader under fc.mu
 }
 
-var fieldDeltaBatchWaiterPool = memlife.NewPool[fieldDeltaBatchWaiter](func() *fieldDeltaBatchWaiter {
-	return &fieldDeltaBatchWaiter{
-		done:    make(chan struct{}, 1),
-		promote: make(chan *fieldDeltaReq, 1),
-		reqs:    make([]*fieldDeltaReq, 0, 16),
+func (fc *fieldDeltaCombiner) takeSubmission(n int) *fieldDeltaSubmission {
+	s := fc.idle.Get()
+	if s == nil {
+		s = &fieldDeltaSubmission{wake: make(chan *fieldDeltaReq, 1)}
 	}
-}, func(w *fieldDeltaBatchWaiter) bool {
-	w.reqs = memlife.ResetSlice(w.reqs, groupCommitMaxBatch)
-	return true
-})
+	// A queued call is bounded by groupCommitMaxBatch. Never grow the
+	// array after publishing any of its elements to the queue.
+	if cap(s.reqs) < n {
+		size := n
+		if n > 1 {
+			size = min(groupCommitMaxBatch, max(16, n, 2*cap(s.reqs)))
+		}
+		s.reqs = make([]fieldDeltaReq, size)
+	}
+	s.reqs = s.reqs[:n]
+	s.remaining = n
+	return s
+}
+
+func (fc *fieldDeltaCombiner) releaseSubmission(s *fieldDeltaSubmission) {
+	// No sender remains after the final wake or a rejected admission.
+	// Detach references without wiping the private inline key storage.
+	for i := range s.reqs {
+		r := &s.reqs[i]
+		r.err, r.owner = nil, nil
+		r.keyLen, r.fieldKeyLen = 0, 0
+	}
+	s.reqs = s.reqs[:0]
+	s.remaining = 0
+	fc.idle.Put(s)
+}
 
 type fieldDeltaReq struct {
 	keyBuf      [fieldDeltaInlineKeyCap]byte
@@ -38,22 +62,11 @@ type fieldDeltaReq struct {
 	handled     bool
 	updated     bool
 	err         error
-	done        chan struct{}
-	batchWaiter *fieldDeltaBatchWaiter
-	promoted    bool
+	owner       *fieldDeltaSubmission
 }
 
 func (r *fieldDeltaReq) key() []byte      { return r.keyBuf[:r.keyLen] }
 func (r *fieldDeltaReq) fieldKey() []byte { return r.fieldKeyBuf[:r.fieldKeyLen] }
-func (r *fieldDeltaReq) signal()          { r.done <- struct{}{} }
-
-var fieldDeltaReqPool = memlife.NewPool[fieldDeltaReq](func() *fieldDeltaReq {
-	return &fieldDeltaReq{done: make(chan struct{}, 1)}
-}, func(r *fieldDeltaReq) bool {
-	r.keyLen, r.fieldKeyLen = 0, 0
-	r.err, r.batchWaiter = nil, nil
-	return true
-})
 
 type fieldDeltaStaged struct {
 	key        []byte
@@ -85,6 +98,7 @@ type fieldDeltaCombiner struct {
 	lastBatchSize atomic.Int32
 	lastWaveBatch atomic.Bool
 	mu            sync.Mutex
+	idle          scratchlease.Elastic[fieldDeltaSubmission]
 	queue         []*fieldDeltaReq
 	group         [groupCommitMaxBatch]*fieldDeltaReq
 	arena         []byte
@@ -207,7 +221,7 @@ func (fc *fieldDeltaCombiner) resetScratch() {
 		fc.bTable[fc.bKeys[i]] = -1
 	}
 	fc.bUsed = 0
-	// Do not retain caller-owned keys or views of pooled request slots.
+	// Do not retain caller-owned keys or views of queued requests.
 	// Keep only a normal combiner wave's worth of reusable storage.
 	fc.staged = memlife.ResetSlice(fc.staged, groupCommitMaxBatch)
 	fc.refused = memlife.ResetSlice(fc.refused, groupCommitMaxBatch)
@@ -264,7 +278,8 @@ func (fc *fieldDeltaCombiner) bucketState(bucket storeio.BucketID) int {
 	}
 }
 
-func initFieldDeltaReq(req *fieldDeltaReq, key, fieldKey []byte, op FieldDeltaOp, operand int64, bw *fieldDeltaBatchWaiter) {
+func (s *fieldDeltaSubmission) initRequest(i int, key, fieldKey []byte, op FieldDeltaOp, operand int64) {
+	req := &s.reqs[i]
 	req.keyLen = uint8(copy(req.keyBuf[:], key))
 	req.fieldKeyLen = uint8(copy(req.fieldKeyBuf[:], fieldKey))
 	req.op = op
@@ -272,8 +287,7 @@ func initFieldDeltaReq(req *fieldDeltaReq, key, fieldKey []byte, op FieldDeltaOp
 	req.handled = false
 	req.updated = false
 	req.err = nil
-	req.batchWaiter = bw
-	req.promoted = false
+	req.owner = s
 }
 
 func (c *Table) validFieldDeltaOp(key, fieldKey []byte) bool {
@@ -291,113 +305,85 @@ func (c *Table) submitFieldDeltaGroup(
 	if fc == nil {
 		return false, false, nil
 	}
-	req := fieldDeltaReqPool.Get()
-	initFieldDeltaReq(req, key, fieldKey, op, operand, nil)
-
-	fc.mu.Lock()
-	if fc.stopped {
-		fc.mu.Unlock()
-		fieldDeltaReqPool.Put(req)
-		return false, false, nil
-	}
-	if !fc.running {
-		fc.running = true
-		fc.leaderState.Store(-1)
-		c.mutationWait.Add(1)
-		fc.mu.Unlock()
-		c.runFieldDeltaLeader(fc, req)
-	} else {
-		fc.queue = append(fc.queue, req)
-		fc.queueLen.Store(int32(len(fc.queue)))
-		fc.mu.Unlock()
-		<-req.done
-		if req.promoted {
-			req.promoted = false
-			c.runFieldDeltaLeader(fc, req)
-		}
-	}
-	handled, updated, err = req.handled, req.updated, req.err
-	fieldDeltaReqPool.Put(req)
-	return handled, updated, err
+	s := fc.takeSubmission(1)
+	defer fc.releaseSubmission(s)
+	s.initRequest(0, key, fieldKey, op, operand)
+	c.submitFieldDeltas(fc, s)
+	req := &s.reqs[0]
+	return req.handled, req.updated, req.err
 }
 
 func (c *Table) submitFieldDeltaBatchGroup(fc *fieldDeltaCombiner, ops []FieldDeltaBatchOp, eligible int) error {
-	bw := fieldDeltaBatchWaiterPool.Get()
-	reqs := bw.reqs[:0]
-	if cap(reqs) < eligible {
-		reqs = make([]*fieldDeltaReq, 0, eligible)
+	s := fc.takeSubmission(eligible)
+	defer fc.releaseSubmission(s)
+	n := 0
+	for i := range ops {
+		op := &ops[i]
+		if c.validFieldDeltaOp(op.Key, op.FieldKey) {
+			s.initRequest(n, op.Key, op.FieldKey, op.Op, op.Operand)
+			n++
+		}
 	}
+	c.submitFieldDeltas(fc, s)
+
+	var firstErr error
+	n = 0
 	for i := range ops {
 		op := &ops[i]
 		if !c.validFieldDeltaOp(op.Key, op.FieldKey) {
 			continue
 		}
-		req := fieldDeltaReqPool.Get()
-		initFieldDeltaReq(req, op.Key, op.FieldKey, op.Op, op.Operand, bw)
-		reqs = append(reqs, req)
+		req := &s.reqs[n]
+		n++
+		op.Handled, op.Updated, op.Err = req.handled, req.updated, req.err
+		if firstErr == nil {
+			firstErr = req.err
+		}
 	}
-	bw.reqs = reqs
-	bw.rem.Store(int32(len(reqs)))
+	return firstErr
+}
 
+// A group boundary can split a submission. Its caller stays available
+// for promotion until the last group has finished using its requests.
+func (c *Table) submitFieldDeltas(fc *fieldDeltaCombiner, s *fieldDeltaSubmission) {
 	fc.mu.Lock()
 	if fc.stopped {
 		fc.mu.Unlock()
-		for _, req := range reqs {
-			fieldDeltaReqPool.Put(req)
-		}
-		fieldDeltaBatchWaiterPool.Put(bw)
-		return nil
+		return
 	}
+	var leader *fieldDeltaReq
+	pending := s.reqs
 	if !fc.running {
 		fc.running = true
 		fc.leaderState.Store(-1)
 		c.mutationWait.Add(1)
-		fc.queue = append(fc.queue, reqs[1:]...)
-		fc.queueLen.Store(int32(len(fc.queue)))
-		fc.mu.Unlock()
-		c.runFieldDeltaLeader(fc, reqs[0])
-	} else {
-		fc.queue = append(fc.queue, reqs...)
-		fc.queueLen.Store(int32(len(fc.queue)))
-		fc.mu.Unlock()
+		leader, pending = &pending[0], pending[1:]
 	}
-	for {
-		select {
-		case promoted := <-bw.promote:
-			c.runFieldDeltaLeader(fc, promoted)
-		case <-bw.done:
-			goto batchDone
+	if len(pending) > 0 {
+		if fc.queue == nil {
+			fc.queue = make([]*fieldDeltaReq, 0, groupCommitMaxBatch)
 		}
+		for i := range pending {
+			fc.queue = append(fc.queue, &pending[i])
+		}
+		fc.queueLen.Store(int32(len(fc.queue)))
 	}
-batchDone:
+	fc.mu.Unlock()
 
-	var firstErr error
-	ri := 0
-	for i := range ops {
-		op := &ops[i]
-		if !c.validFieldDeltaOp(op.Key, op.FieldKey) {
-			continue
-		}
-		req := reqs[ri]
-		ri++
-		op.Handled = req.handled
-		op.Updated = req.updated
-		op.Err = req.err
-		if firstErr == nil && req.err != nil {
-			firstErr = req.err
-		}
-		fieldDeltaReqPool.Put(req)
+	if leader == nil {
+		leader = <-s.wake
 	}
-	bw.reqs = reqs
-	fieldDeltaBatchWaiterPool.Put(bw)
-	return firstErr
+	for leader != nil {
+		c.runFieldDeltaLeader(fc, leader)
+		leader = <-s.wake
+	}
 }
 
 func (c *Table) runFieldDeltaLeader(fc *fieldDeltaCombiner, self *fieldDeltaReq) {
-	isBatch := self.batchWaiter != nil || fc.lastWaveBatch.Load()
+	isBatch := len(self.owner.reqs) > 1
 	prev := int(fc.lastBatchSize.Load())
-	if isBatch {
-		if prev >= 2 || self.batchWaiter != nil {
+	if isBatch || fc.lastWaveBatch.Load() {
+		if prev >= 2 || isBatch {
 			awaitCombinerWaveMode(&fc.queueLen, groupCommitMaxBatch-1, nil, true)
 		}
 	} else if prev >= 2 {
@@ -437,19 +423,16 @@ func (c *Table) finishFieldDeltaLeader(
 	group []*fieldDeltaReq,
 	batchSize int,
 ) {
-	var nextLeader *fieldDeltaReq
 	hadBatch := false
 	fc.mu.Lock()
 	for i := range group {
 		req := group[i]
 		group[i] = nil
-		if bw := req.batchWaiter; bw != nil {
-			hadBatch = true
-			if bw.rem.Add(-1) == 0 {
-				bw.done <- struct{}{}
-			}
-		} else if i >= 1 {
-			req.signal()
+		s := req.owner
+		hadBatch = hadBatch || len(s.reqs) > 1
+		s.remaining--
+		if s.remaining == 0 {
+			s.wake <- nil
 		}
 	}
 	if len(fc.queue) > 0 {
@@ -460,7 +443,7 @@ func (c *Table) finishFieldDeltaLeader(
 			fc.lastBatchSize.Store(0)
 			fc.lastWaveBatch.Store(false)
 		}
-		nextLeader = fc.queue[0]
+		nextLeader := fc.queue[0]
 		rem := len(fc.queue) - 1
 		if rem > 0 {
 			copy(fc.queue, fc.queue[1:])
@@ -468,16 +451,8 @@ func (c *Table) finishFieldDeltaLeader(
 		fc.queue[rem] = nil
 		fc.queue = fc.queue[:rem]
 		fc.queueLen.Store(int32(rem))
-		if bw := nextLeader.batchWaiter; bw != nil {
-			// Hand leadership directly to the next batch waiter's goroutine so
-			// this leader returns its own client reply immediately.
-			fc.mu.Unlock()
-			bw.promote <- nextLeader
-			return
-		}
-		nextLeader.promoted = true
 		fc.mu.Unlock()
-		nextLeader.signal()
+		nextLeader.owner.wake <- nextLeader
 		return
 	}
 	fc.queue = memlife.ResetSlice(fc.queue, 2*groupCommitMaxBatch)
