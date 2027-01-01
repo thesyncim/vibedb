@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -620,14 +621,84 @@ func parseOperandBool(op sqlast.Operand, args []any) (bool, bool) {
 	return false, false
 }
 
+type columnarJoinScratch struct {
+	factSnap     durable.Snapshot
+	dimSnap      durable.Snapshot
+	factPartPool []*durable.Snapshot
+	dimPartPool  []*durable.Snapshot
+	factSnaps    []*durable.Snapshot
+	dimSnaps     []*durable.Snapshot
+	preds        [2][]query.CompressedPredicate
+	tmpPreds     [2][]query.CompressedPredicate
+	outputs      []query.CompressedJoinOutput
+	orders       []query.CompressedJoinOrder
+	bytesBuf     []byte
+	bytesSlices  [][]byte
+	i64Slices    []int64
+}
+
+func (c *conn) ensureColJoin() *columnarJoinScratch {
+	if c.colJoin == nil {
+		c.colJoin = new(columnarJoinScratch)
+	}
+	return c.colJoin
+}
+
+func (sc *columnarJoinScratch) reset() {
+	sc.factSnaps = sc.factSnaps[:0]
+	sc.dimSnaps = sc.dimSnaps[:0]
+	sc.preds[0] = sc.preds[0][:0]
+	sc.preds[1] = sc.preds[1][:0]
+	sc.tmpPreds[0] = sc.tmpPreds[0][:0]
+	sc.tmpPreds[1] = sc.tmpPreds[1][:0]
+	sc.outputs = sc.outputs[:0]
+	sc.orders = sc.orders[:0]
+	sc.bytesBuf = sc.bytesBuf[:0]
+	sc.bytesSlices = sc.bytesSlices[:0]
+	sc.i64Slices = sc.i64Slices[:0]
+}
+
+func (sc *columnarJoinScratch) closeSnapshots() error {
+	var err error
+	err = errors.Join(err, sc.factSnap.Close(), sc.dimSnap.Close())
+	for _, sn := range sc.factPartPool {
+		err = errors.Join(err, sn.Close())
+	}
+	for _, sn := range sc.dimPartPool {
+		err = errors.Join(err, sn.Close())
+	}
+	return err
+}
+
+func (sc *columnarJoinScratch) copyString(s string) []byte {
+	start := len(sc.bytesBuf)
+	sc.bytesBuf = append(sc.bytesBuf, s...)
+	return sc.bytesBuf[start:len(sc.bytesBuf)]
+}
+
+func (sc *columnarJoinScratch) singleBytes(b []byte) [][]byte {
+	start := len(sc.bytesSlices)
+	sc.bytesSlices = append(sc.bytesSlices, b)
+	return sc.bytesSlices[start:len(sc.bytesSlices)]
+}
+
+func (sc *columnarJoinScratch) singleI64(v int64) []int64 {
+	start := len(sc.i64Slices)
+	sc.i64Slices = append(sc.i64Slices, v)
+	return sc.i64Slices[start:len(sc.i64Slices)]
+}
+
 func extractJoinCompressedPreds(
 	where *sqlast.Expr,
 	tbls [2]*table,
 	args []any,
-) (preds [2][]query.CompressedPredicate, ok bool) {
+	sc *columnarJoinScratch,
+	preds *[2][]query.CompressedPredicate,
+) bool {
 	if where == nil {
-		return preds, true
+		return true
 	}
+	saved0, saved1 := len(preds[0]), len(preds[1])
 	var walk func(e *sqlast.Expr) bool
 	walk = func(e *sqlast.Expr) bool {
 		if e == nil {
@@ -677,7 +748,7 @@ func extractJoinCompressedPreds(
 				case sqlast.OpEq:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HiI64: v, HasLo: true, HasHi: true})
 				case sqlast.OpNe:
-					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64NotIn, Col: ci, I64In: []int64{v}})
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64NotIn, Col: ci, I64In: sc.singleI64(v)})
 				case sqlast.OpGe:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HasLo: true})
 				case sqlast.OpGt:
@@ -730,12 +801,12 @@ func extractJoinCompressedPreds(
 				if !sok {
 					return false
 				}
-				b := []byte(sv)
+				b := sc.copyString(sv)
 				switch e.Op {
 				case sqlast.OpEq:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesEq, Col: ci, BytesVal: b})
 				case sqlast.OpNe:
-					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesNotIn, Col: ci, BytesIn: [][]byte{b}})
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesNotIn, Col: ci, BytesIn: sc.singleBytes(b)})
 				case sqlast.OpGe:
 					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesRange, Col: ci, LoBytes: b, HasLo: true})
 				case sqlast.OpLe:
@@ -774,7 +845,7 @@ func extractJoinCompressedPreds(
 				if !okLo || !okHi {
 					return false
 				}
-				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesRange, Col: ci, LoBytes: []byte(lo), HiBytes: []byte(hi), HasLo: true, HasHi: true})
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesRange, Col: ci, LoBytes: sc.copyString(lo), HiBytes: sc.copyString(hi), HasLo: true, HasHi: true})
 				return true
 			default:
 				return false
@@ -791,133 +862,162 @@ func extractJoinCompressedPreds(
 				Kind:            query.PredBytesLike,
 				Col:             ci,
 				Pattern:         pat,
-				PatternBytes:    []byte(pat),
+				PatternBytes:    sc.copyString(pat),
 				CaseInsensitive: e.Insensitive,
 			})
 			return true
 		case sqlast.ExprIn:
-			if len(e.List) == 0 || len(e.List) > 64 {
-				return false
-			}
-			if e.Negated {
-				// Decline NULL in NOT IN list to preserve SQL 3VL via fallback executor.
-				switch {
-				case ct == columnbatch.TypeBytes:
-					needles := make([][]byte, len(e.List))
-					for i, op := range e.List {
-						sv, sok := parseOperandString(op, args)
-						if !sok {
-							return false
-						}
-						needles[i] = []byte(sv)
-					}
-					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesNotIn, Col: ci, BytesIn: needles})
-					return true
-				case isIntLike:
-					needles := make([]int64, len(e.List))
-					for i, op := range e.List {
-						v, vok := parseOperandInt64(op, args)
-						if !vok {
-							return false
-						}
-						needles[i] = v
-					}
-					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64NotIn, Col: ci, I64In: needles})
-					return true
-				default:
-					return false
-				}
-			}
-			switch {
-			case ct == columnbatch.TypeBytes:
-				if len(e.List) == 1 {
-					sv, sok := parseOperandString(e.List[0], args)
-					if !sok {
-						return false
-					}
-					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesEq, Col: ci, BytesVal: []byte(sv)})
-					return true
-				}
-				needles := make([][]byte, len(e.List))
-				for i, op := range e.List {
-					sv, sok := parseOperandString(op, args)
-					if !sok {
-						return false
-					}
-					needles[i] = []byte(sv)
-				}
-				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesIn, Col: ci, BytesIn: needles})
-				return true
-			case isIntLike:
-				if len(e.List) == 1 {
-					v, vok := parseOperandInt64(e.List[0], args)
-					if !vok {
-						return false
-					}
-					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HiI64: v, HasLo: true, HasHi: true})
-					return true
-				}
-				needles := make([]int64, len(e.List))
-				for i, op := range e.List {
-					v, vok := parseOperandInt64(op, args)
-					if !vok {
-						return false
-					}
-					needles[i] = v
-				}
-				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64In, Col: ci, I64In: needles})
-				return true
-			default:
-				return false
-			}
+			return extractJoinInPred(e, ct, isIntLike, ci, src, args, sc, preds)
 		default:
 			return false
 		}
 	}
 	if !walk(where) {
-		return [2][]query.CompressedPredicate{}, false
+		preds[0] = preds[0][:saved0]
+		preds[1] = preds[1][:saved1]
+		return false
 	}
-	return preds, true
+	return true
 }
 
-func (s *stmt) snapshotTableOrPartitionsLocked(t *table, where *sqlast.Expr, srcIdx int, args []any) ([]*durable.Snapshot, bool, error) {
+func extractJoinInPred(
+	e *sqlast.Expr,
+	ct columnbatch.ColType,
+	isIntLike bool,
+	ci int,
+	src int,
+	args []any,
+	sc *columnarJoinScratch,
+	preds *[2][]query.CompressedPredicate,
+) bool {
+	if len(e.List) == 0 || len(e.List) > 64 {
+		return false
+	}
+	if e.Negated {
+		// Decline NULL in NOT IN list to preserve SQL 3VL via fallback executor.
+		switch {
+		case ct == columnbatch.TypeBytes:
+			start := len(sc.bytesSlices)
+			for _, op := range e.List {
+				sv, sok := parseOperandString(op, args)
+				if !sok {
+					return false
+				}
+				sc.bytesSlices = append(sc.bytesSlices, sc.copyString(sv))
+			}
+			preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesNotIn, Col: ci, BytesIn: sc.bytesSlices[start:]})
+			return true
+		case isIntLike:
+			start := len(sc.i64Slices)
+			for _, op := range e.List {
+				v, vok := parseOperandInt64(op, args)
+				if !vok {
+					return false
+				}
+				sc.i64Slices = append(sc.i64Slices, v)
+			}
+			preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64NotIn, Col: ci, I64In: sc.i64Slices[start:]})
+			return true
+		default:
+			return false
+		}
+	}
+	switch {
+	case ct == columnbatch.TypeBytes:
+		if len(e.List) == 1 {
+			sv, sok := parseOperandString(e.List[0], args)
+			if !sok {
+				return false
+			}
+			preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesEq, Col: ci, BytesVal: sc.copyString(sv)})
+			return true
+		}
+		start := len(sc.bytesSlices)
+		for _, op := range e.List {
+			sv, sok := parseOperandString(op, args)
+			if !sok {
+				return false
+			}
+			sc.bytesSlices = append(sc.bytesSlices, sc.copyString(sv))
+		}
+		preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesIn, Col: ci, BytesIn: sc.bytesSlices[start:]})
+		return true
+	case isIntLike:
+		if len(e.List) == 1 {
+			v, vok := parseOperandInt64(e.List[0], args)
+			if !vok {
+				return false
+			}
+			preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HiI64: v, HasLo: true, HasHi: true})
+			return true
+		}
+		start := len(sc.i64Slices)
+		for _, op := range e.List {
+			v, vok := parseOperandInt64(op, args)
+			if !vok {
+				return false
+			}
+			sc.i64Slices = append(sc.i64Slices, v)
+		}
+		preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64In, Col: ci, I64In: sc.i64Slices[start:]})
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *stmt) snapshotTableOrPartitionsIntoLocked(
+	t *table,
+	where *sqlast.Expr,
+	srcIdx int,
+	args []any,
+	single *durable.Snapshot,
+	partPool *[]*durable.Snapshot,
+	dst *[]*durable.Snapshot,
+) (bool, error) {
+	*dst = (*dst)[:0]
 	if t == nil {
-		return nil, false, nil
+		return false, nil
 	}
 	if !t.meta.Partitioning.isParent() {
 		if !t.isColumnar() {
-			return nil, false, nil
+			return false, nil
 		}
 		if t.collection == nil {
-			return nil, true, nil
+			return true, nil
 		}
-		snap, err := t.collection.Snapshot()
-		if err != nil {
-			return nil, false, err
+		if err := t.collection.SnapshotInto(single); err != nil {
+			return false, err
 		}
-		return []*durable.Snapshot{snap}, true, nil
+		*dst = append(*dst, single)
+		return true, nil
 	}
 	pm := t.meta.Partitioning
 	rng := extractPartitionRangeForSource(where, srcIdx, pm.KeyColumn, pm.KeyType, args)
 	matched, _, _ := pm.prune(rng)
-	snaps := make([]*durable.Snapshot, 0, len(matched))
 	for _, chName := range matched {
 		ch := s.conn.db.tables.get(chName)
 		if ch == nil || ch.collection == nil {
 			continue
 		}
 		if !ch.isColumnar() {
-			closeDurableSnapshots(snaps)
-			return nil, false, nil
+			closeDurableSnapshots(*dst)
+			*dst = (*dst)[:0]
+			return false, nil
 		}
-		snap, err := ch.collection.Snapshot()
-		if err != nil {
-			closeDurableSnapshots(snaps)
-			return nil, false, err
+		idx := len(*dst)
+		if idx == len(*partPool) {
+			*partPool = append(*partPool, new(durable.Snapshot))
 		}
-		snaps = append(snaps, snap)
+		snap := (*partPool)[idx]
+		if err := ch.collection.SnapshotInto(snap); err != nil {
+			closeDurableSnapshots(*dst)
+			*dst = (*dst)[:0]
+			return false, err
+		}
+		*dst = append(*dst, snap)
 	}
-	return snaps, true, nil
+	return true, nil
 }
 
 func closeDurableSnapshots(snaps []*durable.Snapshot) {
@@ -995,12 +1095,13 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 		return nil, false, nil
 	}
 
+	sc := s.conn.ensureColJoin()
+	sc.reset()
 	tbls := [2]*table{t0, t1}
-	preds, predsOK := extractJoinCompressedPreds(sel.Where, tbls, args)
-	if !predsOK {
+	if !extractJoinCompressedPreds(sel.Where, tbls, args, sc, &sc.preds) {
 		return nil, false, nil
 	}
-	if !extractJoinOnFilterPreds(f1.On.Expr, tbls, factJoinCol, dimJoinCol, args, &preds) {
+	if !extractJoinOnFilterPreds(f1.On.Expr, tbls, factJoinCol, dimJoinCol, args, sc, &sc.preds) {
 		return nil, false, nil
 	}
 
@@ -1015,16 +1116,18 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 		}
 	}
 
-	outputs, ok := s.buildColumnarOutputs(sel, tbls, grouped, groupSide, groupCol)
+	outputs, ok := s.buildColumnarOutputsInto(sel, tbls, grouped, groupSide, groupCol, sc.outputs)
 	if !ok {
 		return nil, false, nil
 	}
+	sc.outputs = outputs
 
 	headers := s.query.Columns()
-	orders, ordersOK := buildColumnarOrders(sel, tbls, outputs, headers)
+	orders, ordersOK := buildColumnarOrdersInto(sel, tbls, outputs, headers, sc.orders)
 	if !ordersOK {
 		return nil, false, nil
 	}
+	sc.orders = orders
 
 	hasLimit := false
 	limit := 0
@@ -1048,7 +1151,7 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 		offset = int(v)
 	}
 
-	factSnaps, fOK, fErr := s.snapshotTableOrPartitionsLocked(t0, sel.Where, 0, args)
+	fOK, fErr := s.snapshotTableOrPartitionsIntoLocked(t0, sel.Where, 0, args, &sc.factSnap, &sc.factPartPool, &sc.factSnaps)
 	if fErr != nil {
 		s.conn.db.mu.RUnlock()
 		return nil, true, fErr
@@ -1056,29 +1159,30 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 	if !fOK {
 		return nil, false, nil
 	}
-	dimSnaps, dOK, dErr := s.snapshotTableOrPartitionsLocked(t1, sel.Where, 1, args)
+	dOK, dErr := s.snapshotTableOrPartitionsIntoLocked(t1, sel.Where, 1, args, &sc.dimSnap, &sc.dimPartPool, &sc.dimSnaps)
 	if dErr != nil {
-		closeDurableSnapshots(factSnaps)
+		closeDurableSnapshots(sc.factSnaps)
 		s.conn.db.mu.RUnlock()
 		return nil, true, dErr
 	}
 	if !dOK {
-		closeDurableSnapshots(factSnaps)
+		closeDurableSnapshots(sc.factSnaps)
 		return nil, false, nil
 	}
 
 	s.conn.db.mu.RUnlock()
 
-	totalRows0 := orientColumnarJoinSides(&factSnaps, &dimSnaps, &factJoinCol, &dimJoinCol, &preds, grouped, &groupSide, groupCol, outputs)
+	factSnaps, dimSnaps := sc.factSnaps, sc.dimSnaps
+	totalRows0 := orientColumnarJoinSides(&factSnaps, &dimSnaps, &factJoinCol, &dimJoinCol, &sc.preds, grouped, &groupSide, groupCol, outputs)
 
 	workers := driverDynamicWorkers(s.conn.exec.Options.Workers, totalRows0, false)
 	cur, handled, err := query.CompressedDictEquiJoinInto(&s.conn.exec, query.CompressedJoinSpec{
 		FactSnaps: factSnaps,
 		FactCol:   factJoinCol,
-		FactPreds: preds[0],
+		FactPreds: sc.preds[0],
 		DimSnaps:  dimSnaps,
 		DimCol:    dimJoinCol,
-		DimPreds:  preds[1],
+		DimPreds:  sc.preds[1],
 		Grouped:   grouped,
 		GroupSide: groupSide,
 		GroupCol:  groupCol,
@@ -1112,6 +1216,7 @@ func extractJoinOnFilterPreds(
 	tbls [2]*table,
 	factJoinCol, dimJoinCol int,
 	args []any,
+	sc *columnarJoinScratch,
 	preds *[2][]query.CompressedPredicate,
 ) bool {
 	if onExpr == nil {
@@ -1135,12 +1240,9 @@ func extractJoinOnFilterPreds(
 			}
 			continue
 		}
-		onPreds, onOK := extractJoinCompressedPreds(term, tbls, args)
-		if !onOK {
+		if !extractJoinCompressedPreds(term, tbls, args, sc, preds) {
 			return false
 		}
-		preds[0] = append(preds[0], onPreds[0]...)
-		preds[1] = append(preds[1], onPreds[1]...)
 	}
 	return true
 }

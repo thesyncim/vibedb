@@ -19,94 +19,94 @@ type columnarSemiJoinMatch struct {
 	factWhere   *sqlast.Expr
 }
 
-func matchColumnarExistsSubquery(sub *sqlast.SelectStmt, factTbl, dimTbl *table, args []any) (factCol, dimCol int, dimPreds []query.CompressedPredicate, ok bool) {
+func matchColumnarExistsSubquery(sub *sqlast.SelectStmt, factTbl, dimTbl *table, args []any, sc *columnarJoinScratch) (factCol, dimCol int, ok bool) {
 	if sub == nil || sub.Set != nil || sub.With != nil || sub.GroupBy != nil || sub.Having != nil ||
 		len(sub.OrderBy) > 0 || sub.Limit != nil || sub.Offset != nil || sub.Correlation == nil {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
 	if len(sub.From) != 1 || sub.From[0].Kind != sqlast.RelationTable || sub.Where == nil {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
 	var termsBuf [16]*sqlast.Expr
 	terms := flattenAndExprs(sub.Where, termsBuf[:0])
-	tbls := [2]*table{factTbl, dimTbl}
 	factCol, dimCol = -1, -1
 	for _, term := range terms {
 		if term.Kind == sqlast.ExprCompare && term.Op == sqlast.OpEq && !term.Negated && term.Subquery == nil && term.RightPath != nil {
 			if outerCol, bound := lookupCorrKey(sub.Correlation, term.RightPath); bound {
 				if factCol >= 0 {
-					return -1, -1, nil, false // multi-column correlation falls back
+					return -1, -1, false // multi-column correlation falls back
 				}
 				dc, dok := dimTbl.resolveTopLevelColumnIndex(term.Path)
 				fc, fok := factTbl.resolveTopLevelColumnIndex(&sqlast.PathExpr{Segments: []sqlast.Segment{{Key: outerCol}}})
 				if !dok || !fok {
-					return -1, -1, nil, false
+					return -1, -1, false
 				}
 				factCol, dimCol = fc, dc
 				continue
 			}
 			if outerCol, bound := lookupCorrKey(sub.Correlation, term.Path); bound {
 				if factCol >= 0 {
-					return -1, -1, nil, false
+					return -1, -1, false
 				}
 				dc, dok := dimTbl.resolveTopLevelColumnIndex(term.RightPath)
 				fc, fok := factTbl.resolveTopLevelColumnIndex(&sqlast.PathExpr{Segments: []sqlast.Segment{{Key: outerCol}}})
 				if !dok || !fok {
-					return -1, -1, nil, false
+					return -1, -1, false
 				}
 				factCol, dimCol = fc, dc
 				continue
 			}
 		}
 		if term.Subquery != nil || term.RightPath != nil {
-			return -1, -1, nil, false
+			return -1, -1, false
 		}
-		ps, pok := extractJoinCompressedPreds(term, [2]*table{dimTbl, factTbl}, args)
-		if !pok || len(ps[1]) != 0 {
-			return -1, -1, nil, false
+		sc.tmpPreds[0] = sc.tmpPreds[0][:0]
+		sc.tmpPreds[1] = sc.tmpPreds[1][:0]
+		if !extractJoinCompressedPreds(term, [2]*table{dimTbl, factTbl}, args, sc, &sc.tmpPreds) || len(sc.tmpPreds[1]) != 0 {
+			return -1, -1, false
 		}
-		dimPreds = append(dimPreds, ps[0]...)
+		sc.preds[1] = append(sc.preds[1], sc.tmpPreds[0]...)
 	}
 	if factCol < 0 || dimCol < 0 {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
-	_ = tbls
-	return factCol, dimCol, dimPreds, true
+	return factCol, dimCol, true
 }
 
-func matchColumnarInSubquery(term *sqlast.Expr, factTbl, dimTbl *table, args []any) (factCol, dimCol int, dimPreds []query.CompressedPredicate, ok bool) {
+func matchColumnarInSubquery(term *sqlast.Expr, factTbl, dimTbl *table, args []any, sc *columnarJoinScratch) (factCol, dimCol int, ok bool) {
 	// Strictly decline NOT IN to preserve SQL 3VL NULL-in-subquery semantics.
 	if term.Negated || term.Subquery == nil || term.Path == nil {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
 	sub := term.Subquery
 	if sub.Set != nil || sub.With != nil || sub.GroupBy != nil || sub.Having != nil ||
 		len(sub.OrderBy) > 0 || sub.Limit != nil || sub.Offset != nil || sub.Correlation != nil {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
 	if len(sub.From) != 1 || sub.From[0].Kind != sqlast.RelationTable || len(sub.Columns) != 1 {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
 	col := &sub.Columns[0]
 	if col.Agg != sqlast.AggNone || col.Scalar != nil || col.Window != nil || col.Path == nil {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
 	fc, fok := factTbl.resolveTopLevelColumnIndex(term.Path)
 	dc, dok := dimTbl.resolveTopLevelColumnIndex(col.Path)
 	if !fok || !dok {
-		return -1, -1, nil, false
+		return -1, -1, false
 	}
 	if sub.Where != nil {
-		ps, pok := extractJoinCompressedPreds(sub.Where, [2]*table{dimTbl, factTbl}, args)
-		if !pok || len(ps[1]) != 0 {
-			return -1, -1, nil, false
+		sc.tmpPreds[0] = sc.tmpPreds[0][:0]
+		sc.tmpPreds[1] = sc.tmpPreds[1][:0]
+		if !extractJoinCompressedPreds(sub.Where, [2]*table{dimTbl, factTbl}, args, sc, &sc.tmpPreds) || len(sc.tmpPreds[1]) != 0 {
+			return -1, -1, false
 		}
-		dimPreds = ps[0]
+		sc.preds[1] = append(sc.preds[1], sc.tmpPreds[0]...)
 	}
-	return fc, dc, dimPreds, true
+	return fc, dc, true
 }
 
-func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *table, args []any) (columnarSemiJoinMatch, bool) {
+func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *table, args []any, sc *columnarJoinScratch) (columnarSemiJoinMatch, bool) {
 	var m columnarSemiJoinMatch
 	var termsBuf [16]*sqlast.Expr
 	terms := flattenAndExprs(sel.Where, termsBuf[:0])
@@ -125,7 +125,7 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 			if dimTbl == nil || !dimTbl.isColumnar() || len(dimTbl.columnarCols) == 0 {
 				return m, false
 			}
-			fc, dc, dp, ok := matchColumnarExistsSubquery(ex.Subquery, factTbl, dimTbl, args)
+			fc, dc, ok := matchColumnarExistsSubquery(ex.Subquery, factTbl, dimTbl, args, sc)
 			if !ok {
 				return m, false
 			}
@@ -133,7 +133,7 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 			if ex.Negated {
 				mode = columnbatch.JoinSemi
 			}
-			m.mode, m.dimTable, m.factJoinCol, m.dimJoinCol, m.dimPreds, m.dimWhere = mode, dimTbl, fc, dc, dp, ex.Subquery.Where
+			m.mode, m.dimTable, m.factJoinCol, m.dimJoinCol, m.dimWhere = mode, dimTbl, fc, dc, ex.Subquery.Where
 			foundSub = true
 		case sqlast.ExprExists:
 			if foundSub || term.Subquery == nil || len(term.Subquery.From) != 1 || term.Subquery.From[0].Kind != sqlast.RelationTable {
@@ -143,7 +143,7 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 			if dimTbl == nil || !dimTbl.isColumnar() || len(dimTbl.columnarCols) == 0 {
 				return m, false
 			}
-			fc, dc, dp, ok := matchColumnarExistsSubquery(term.Subquery, factTbl, dimTbl, args)
+			fc, dc, ok := matchColumnarExistsSubquery(term.Subquery, factTbl, dimTbl, args, sc)
 			if !ok {
 				return m, false
 			}
@@ -151,15 +151,16 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 			if term.Negated {
 				mode = columnbatch.JoinAnti
 			}
-			m.mode, m.dimTable, m.factJoinCol, m.dimJoinCol, m.dimPreds, m.dimWhere = mode, dimTbl, fc, dc, dp, term.Subquery.Where
+			m.mode, m.dimTable, m.factJoinCol, m.dimJoinCol, m.dimWhere = mode, dimTbl, fc, dc, term.Subquery.Where
 			foundSub = true
 		case sqlast.ExprIn:
 			if term.Subquery == nil {
-				ps, pok := extractJoinCompressedPreds(term, [2]*table{factTbl, nil}, args)
-				if !pok || len(ps[1]) != 0 {
+				sc.tmpPreds[0] = sc.tmpPreds[0][:0]
+				sc.tmpPreds[1] = sc.tmpPreds[1][:0]
+				if !extractJoinCompressedPreds(term, [2]*table{factTbl, nil}, args, sc, &sc.tmpPreds) || len(sc.tmpPreds[1]) != 0 {
 					return m, false
 				}
-				m.factPreds = append(m.factPreds, ps[0]...)
+				sc.preds[0] = append(sc.preds[0], sc.tmpPreds[0]...)
 				continue
 			}
 			if foundSub || term.Negated || len(term.Subquery.From) != 1 || term.Subquery.From[0].Kind != sqlast.RelationTable {
@@ -169,26 +170,29 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 			if dimTbl == nil || !dimTbl.isColumnar() || len(dimTbl.columnarCols) == 0 {
 				return m, false
 			}
-			fc, dc, dp, ok := matchColumnarInSubquery(term, factTbl, dimTbl, args)
+			fc, dc, ok := matchColumnarInSubquery(term, factTbl, dimTbl, args, sc)
 			if !ok {
 				return m, false
 			}
-			m.mode, m.dimTable, m.factJoinCol, m.dimJoinCol, m.dimPreds, m.dimWhere = columnbatch.JoinSemi, dimTbl, fc, dc, dp, term.Subquery.Where
+			m.mode, m.dimTable, m.factJoinCol, m.dimJoinCol, m.dimWhere = columnbatch.JoinSemi, dimTbl, fc, dc, term.Subquery.Where
 			foundSub = true
 		default:
 			if term.Subquery != nil || term.RightPath != nil {
 				return m, false
 			}
-			ps, pok := extractJoinCompressedPreds(term, [2]*table{factTbl, nil}, args)
-			if !pok || len(ps[1]) != 0 {
+			sc.tmpPreds[0] = sc.tmpPreds[0][:0]
+			sc.tmpPreds[1] = sc.tmpPreds[1][:0]
+			if !extractJoinCompressedPreds(term, [2]*table{factTbl, nil}, args, sc, &sc.tmpPreds) || len(sc.tmpPreds[1]) != 0 {
 				return m, false
 			}
-			m.factPreds = append(m.factPreds, ps[0]...)
+			sc.preds[0] = append(sc.preds[0], sc.tmpPreds[0]...)
 		}
 	}
 	if !foundSub {
 		return m, false
 	}
+	m.factPreds = sc.preds[0]
+	m.dimPreds = sc.preds[1]
 	ft := factTbl.columnarCols[m.factJoinCol].Type
 	dt := m.dimTable.columnarCols[m.dimJoinCol].Type
 	if ft != dt {
@@ -206,12 +210,17 @@ func (s *stmt) matchColumnarSemiJoinLocked(sel *sqlast.SelectStmt, factTbl *tabl
 	return m, true
 }
 
-func (s *stmt) buildColumnarOutputs(sel *sqlast.SelectStmt, tbls [2]*table, grouped bool, groupSide uint8, groupCol int) ([]query.CompressedJoinOutput, bool) {
+func (s *stmt) buildColumnarOutputsInto(sel *sqlast.SelectStmt, tbls [2]*table, grouped bool, groupSide uint8, groupCol int, dst []query.CompressedJoinOutput) ([]query.CompressedJoinOutput, bool) {
 	headers := s.query.Columns()
 	if len(headers) != len(sel.Columns) {
 		return nil, false
 	}
-	outputs := make([]query.CompressedJoinOutput, len(sel.Columns))
+	outputs := dst[:0]
+	if cap(outputs) < len(sel.Columns) {
+		outputs = make([]query.CompressedJoinOutput, len(sel.Columns))
+	} else {
+		outputs = outputs[:len(sel.Columns)]
+	}
 	for i := range sel.Columns {
 		rc := &sel.Columns[i]
 		if rc.AggDistinct || rc.AggFilter != nil || rc.Window != nil || rc.Scalar != nil {
@@ -268,8 +277,8 @@ func (s *stmt) buildColumnarOutputs(sel *sqlast.SelectStmt, tbls [2]*table, grou
 	return outputs, true
 }
 
-func buildColumnarOrders(sel *sqlast.SelectStmt, tbls [2]*table, outputs []query.CompressedJoinOutput, headers []string) ([]query.CompressedJoinOrder, bool) {
-	var orders []query.CompressedJoinOrder
+func buildColumnarOrdersInto(sel *sqlast.SelectStmt, tbls [2]*table, outputs []query.CompressedJoinOutput, headers []string, dst []query.CompressedJoinOrder) ([]query.CompressedJoinOrder, bool) {
+	orders := dst[:0]
 	for i := range sel.OrderBy {
 		ot := &sel.OrderBy[i]
 		if ot.Nulls != 0 || ot.Scalar != nil {
@@ -330,7 +339,9 @@ func (s *stmt) tryExecColumnarSemiJoinLocked(ctx context.Context, args []any) (*
 	if factTbl == nil || !factTbl.isColumnar() || len(factTbl.columnarCols) == 0 {
 		return nil, false, nil
 	}
-	m, ok := s.matchColumnarSemiJoinLocked(sel, factTbl, args)
+	sc := s.conn.ensureColJoin()
+	sc.reset()
+	m, ok := s.matchColumnarSemiJoinLocked(sel, factTbl, args, sc)
 	if !ok {
 		return nil, false, nil
 	}
@@ -345,10 +356,11 @@ func (s *stmt) tryExecColumnarSemiJoinLocked(ctx context.Context, args []any) (*
 			return nil, false, nil
 		}
 	}
-	outputs, ok := s.buildColumnarOutputs(sel, tbls, grouped, groupSide, groupCol)
+	outputs, ok := s.buildColumnarOutputsInto(sel, tbls, grouped, groupSide, groupCol, sc.outputs)
 	if !ok {
 		return nil, false, nil
 	}
+	sc.outputs = outputs
 	hasLimit, limit, offset := false, 0, 0
 	if sel.Limit != nil {
 		if sel.FetchWithTies() {
@@ -367,12 +379,13 @@ func (s *stmt) tryExecColumnarSemiJoinLocked(ctx context.Context, args []any) (*
 		}
 		offset = int(v)
 	}
-	orders, ordersOK := buildColumnarOrders(sel, tbls, outputs, s.query.Columns())
+	orders, ordersOK := buildColumnarOrdersInto(sel, tbls, outputs, s.query.Columns(), sc.orders)
 	if !ordersOK {
 		return nil, false, nil
 	}
+	sc.orders = orders
 
-	factSnaps, fOK, fErr := s.snapshotTableOrPartitionsLocked(factTbl, sel.Where, 0, args)
+	fOK, fErr := s.snapshotTableOrPartitionsIntoLocked(factTbl, sel.Where, 0, args, &sc.factSnap, &sc.factPartPool, &sc.factSnaps)
 	if fErr != nil {
 		s.conn.db.mu.RUnlock()
 		return nil, true, fErr
@@ -380,18 +393,19 @@ func (s *stmt) tryExecColumnarSemiJoinLocked(ctx context.Context, args []any) (*
 	if !fOK {
 		return nil, false, nil
 	}
-	dimSnaps, dOK, dErr := s.snapshotTableOrPartitionsLocked(m.dimTable, m.dimWhere, 0, args)
+	dOK, dErr := s.snapshotTableOrPartitionsIntoLocked(m.dimTable, m.dimWhere, 0, args, &sc.dimSnap, &sc.dimPartPool, &sc.dimSnaps)
 	if dErr != nil {
-		closeDurableSnapshots(factSnaps)
+		closeDurableSnapshots(sc.factSnaps)
 		s.conn.db.mu.RUnlock()
 		return nil, true, dErr
 	}
 	if !dOK {
-		closeDurableSnapshots(factSnaps)
+		closeDurableSnapshots(sc.factSnaps)
 		return nil, false, nil
 	}
 	s.conn.db.mu.RUnlock()
 
+	factSnaps, dimSnaps := sc.factSnaps, sc.dimSnaps
 	var totalFactRows uint64
 	for _, sn := range factSnaps {
 		totalFactRows += sn.Len()
