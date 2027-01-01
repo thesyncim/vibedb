@@ -561,6 +561,41 @@ type colGroupMergeScratch struct {
 	gatherIDs  [][2][]int64
 }
 
+func (gs *colGroupMergeScratch) bytes() int64 {
+	var n int64
+	for wi := range gs.parts {
+		for p := range gs.parts[wi] {
+			n += int64(cap(gs.parts[wi][p])) * 4
+		}
+	}
+	for wi := range gs.distParts {
+		for p := range gs.distParts[wi] {
+			for ai := range gs.distParts[wi][p] {
+				n += int64(cap(gs.distParts[wi][p][ai])) * 16
+			}
+		}
+	}
+	for wi := range gs.gParts {
+		n += int64(cap(gs.gParts[wi])) * 4
+	}
+	for wi := range gs.gPos {
+		n += int64(cap(gs.gPos[wi])) * 4
+	}
+	for p := range gs.partRuns {
+		n += gs.partRuns[p].texts.bytes()
+	}
+	for p := range gs.partGroups {
+		if pg := gs.partGroups[p]; pg != nil {
+			n += pg.groups.bytes() + int64(pg.arena.cap())
+			for i := range pg.aggs {
+				a := &pg.aggs[i]
+				n += int64(8*(cap(a.acc)+cap(a.count))+48*cap(a.best)) + a.seen.bytes()
+			}
+		}
+	}
+	return n
+}
+
 func (gs *colGroupMergeScratch) prepare(W, P, nAggs int, hasDistinct bool) {
 	if cap(gs.parts) < W {
 		gs.parts = make([][][]int32, W)

@@ -107,10 +107,15 @@ const colPlanKeepBytes = 4 << 20
 func (p *colPlan) finish() {
 	r := &p.run
 	r.exec, r.src, r.args = nil, Source{}, nil
-	if r.used+r.texts.bytes()+p.distScratch.bytes() > colPlanKeepBytes {
+	if r.used+r.texts.bytes() > colPlanKeepBytes {
 		p.block, p.crew, r.texts = nil, nil, colInterner{}
 		p.active = nil
+		p.barrier.active = nil
+	}
+	if p.distScratch.bytes() > colPlanKeepBytes {
 		p.distScratch = colDistinctMergeScratch{}
+	}
+	if p.grpScratch.bytes() > colPlanKeepBytes {
 		p.grpScratch = colGroupMergeScratch{}
 	}
 }
@@ -232,7 +237,7 @@ func (b *colBlock) bind(run *colRun) (bool, error) {
 		if !ok {
 			return false, nil
 		}
-		s.rows, s.scan.charged = int(snap.Len()), 0
+		s.rows, s.scan.charged, s.scan.placed = int(snap.Len()), 0, 0
 		s.lower, s.upper = s.lower[:0], s.upper[:0]
 		s.scan.offset, s.scan.limit, s.scan.chunk = 0, -1, 0
 		run.stats.RowsTotal += uint64(s.rows)
