@@ -6,11 +6,177 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+func TestColPlanParallelDifferentialAndZeroAlloc(t *testing.T) {
+	const rows = 100_000
+	fs, _, fSchema, _, cleanup := buildColPlanBenchTables(t, rows)
+	defer cleanup()
+
+	var exPar, exRef Exec
+	defer exPar.Release()
+	defer exRef.Release()
+	exRef.Options.Workers = 1
+	src := FromFileColumnar(fs, fSchema)
+
+	// 1. Full ORDER BY url ASC, id ASC & DESC, id ASC: bit-for-bit parity.
+	for _, sql := range []string{
+		`SELECT id, url FROM fact ORDER BY url ASC, id ASC`,
+		`SELECT id, url FROM fact ORDER BY url DESC, id ASC`,
+		`SELECT id, url FROM fact WHERE amount >= 5000 ORDER BY url ASC, id ASC`,
+		`SELECT MIN(url), MAX(url) FROM fact`,
+		`SELECT MIN(url), MAX(url), COUNT(*) FROM fact`,
+	} {
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%q): %v", sql, err)
+		}
+		if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("par RunInto(%q): %v", sql, err)
+		}
+		if _, err := stmt.RunInto(&exRef, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("ref RunInto(%q): %v", sql, err)
+		}
+		if exPar.Result.RowCount != exRef.Result.RowCount {
+			stmt.Release()
+			t.Fatalf("%q rowCount par=%d ref=%d", sql, exPar.Result.RowCount, exRef.Result.RowCount)
+		}
+		for ci := range exPar.Result.Columns {
+			cp := exPar.Result.Columns[ci].Cells
+			cr := exRef.Result.Columns[ci].Cells
+			for r := range exPar.Result.RowCount {
+				if cp[r].IsNull() != cr[r].IsNull() {
+					stmt.Release()
+					t.Fatalf("%q col %d row %d null mismatch", sql, ci, r)
+				}
+				if cp[r].IsNull() {
+					continue
+				}
+				if ip, ok := cp[r].Int64(); ok {
+					ir, _ := cr[r].Int64()
+					if ip != ir {
+						stmt.Release()
+						t.Fatalf("%q col %d row %d i64 par=%d ref=%d", sql, ci, r, ip, ir)
+					}
+				} else if string(cp[r].text) != string(cr[r].text) {
+					stmt.Release()
+					t.Fatalf("%q col %d row %d str par=%q ref=%q", sql, ci, r, cp[r].text, cr[r].text)
+				}
+			}
+		}
+		stmt.Release()
+	}
+
+	// 2. COUNT(DISTINCT) across url (high-card), host (dict), sku (dict).
+	snaps := []*durable.Snapshot{fs}
+	for _, col := range []int{1, 2, 3} {
+		cntPar, okP, errP := ColumnarCountDistinctBytes(&exPar, snaps, col, nil)
+		cntRef, okR, errR := ColumnarCountDistinctBytes(&exRef, snaps, col, nil)
+		if errP != nil || errR != nil || !okP || !okR || cntPar != cntRef {
+			t.Fatalf("col %d count distinct par=(%d,%v,%v) ref=(%d,%v,%v)", col, cntPar, okP, errP, cntRef, okR, errR)
+		}
+	}
+
+	// 3. GROUP BY url COUNT(*) parity.
+	stmtGrp, err := PrepareStatement(`SELECT url, COUNT(*) FROM fact GROUP BY url`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmtGrp.Release()
+	if _, err := stmtGrp.RunInto(&exPar, src, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmtGrp.RunInto(&exRef, src, nil); err != nil {
+		t.Fatal(err)
+	}
+	if exPar.Result.RowCount != exRef.Result.RowCount {
+		t.Fatalf("group_by_url rows par=%d ref=%d", exPar.Result.RowCount, exRef.Result.RowCount)
+	}
+	want := make(map[string]int64, exRef.Result.RowCount)
+	for r := range exRef.Result.RowCount {
+		k := "<NULL>"
+		if !exRef.Result.Columns[0].Cells[r].IsNull() {
+			k = string(exRef.Result.Columns[0].Cells[r].text)
+		}
+		c, _ := exRef.Result.Columns[1].Cells[r].Int64()
+		want[k] = c
+	}
+	for r := range exPar.Result.RowCount {
+		k := "<NULL>"
+		if !exPar.Result.Columns[0].Cells[r].IsNull() {
+			k = string(exPar.Result.Columns[0].Cells[r].text)
+		}
+		c, _ := exPar.Result.Columns[1].Cells[r].Int64()
+		if w, ok := want[k]; !ok || w != c {
+			t.Fatalf("group_by_url key %q par=%d want=(%d,%v)", k, c, w, ok)
+		}
+		delete(want, k)
+	}
+	if len(want) != 0 {
+		t.Fatalf("group_by_url missing %d keys", len(want))
+	}
+
+	// 4. Warm zero-alloc check at parallel scale (100k rows).
+	// Set explicit worker count because testing.AllocsPerRun sets GOMAXPROCS(1).
+	parWorkers := runtime.GOMAXPROCS(0)
+	if parWorkers < 2 {
+		parWorkers = 2
+	}
+	exPar.Options.Workers = parWorkers
+	if _, ok, err := ColumnarCountDistinctBytes(&exPar, snaps, 1, nil); err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if allocs := testing.AllocsPerRun(10, func() {
+		if _, ok, err := ColumnarCountDistinctBytes(&exPar, snaps, 1, nil); err != nil || !ok {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("parallel CountDistinctURL warm allocs=%v, want 0", allocs)
+	}
+	for range 2 {
+		if _, err := stmtGrp.RunInto(&exPar, src, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(10, func() {
+		if _, err := stmtGrp.RunInto(&exPar, src, nil); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("parallel GroupByURL warm allocs=%v, want 0", allocs)
+	}
+	for _, sql := range []string{
+		`SELECT id, url FROM fact ORDER BY url ASC, id ASC`,
+	} {
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+				stmt.Release()
+				t.Fatal(err)
+			}
+		}
+		allocs := testing.AllocsPerRun(10, func() {
+			if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+				stmt.Release()
+				t.Fatal(err)
+			}
+		})
+		stmt.Release()
+		if allocs != 0 {
+			t.Errorf("parallel %q warm allocs=%v, want 0", sql, allocs)
+		}
+	}
+}
 
 func buildColPlanBenchTables(tb testing.TB, rows int) (factSnap *durable.Snapshot, dimSnap *durable.Snapshot, factSchema, dimSchema *ColumnarSchema, cleanup func()) {
 	tb.Helper()
@@ -357,6 +523,26 @@ func BenchmarkColPlanVsFallback(b *testing.B) {
 		for b.Loop() {
 			if _, ok, err := ColumnarCountDistinctBytes(&ex, snaps, 1, nil); err != nil || !ok {
 				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
+
+	b.Run("GroupByURL_ColPlan", func(b *testing.B) {
+		stmt, err := PrepareStatement(`SELECT url, COUNT(*) FROM fact GROUP BY url`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer stmt.Release()
+		var ex Exec
+		defer ex.Release()
+		if _, err := stmt.RunInto(&ex, FromFileColumnar(fs, fSchema), nil); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := stmt.RunInto(&ex, FromFileColumnar(fs, fSchema), nil); err != nil {
+				b.Fatal(err)
 			}
 		}
 	})

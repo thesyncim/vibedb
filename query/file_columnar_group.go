@@ -219,6 +219,66 @@ func (g *columnarGroupTable) findOrInsert(
 	return g.insertEntry(slot, hash, keyStart, g.initAggStates(planCols)), true
 }
 
+func (g *columnarGroupTable) findOrInsertBytes(
+	hash uint64,
+	col *columnbatch.Column,
+	colType columnbatch.ColType,
+	scale int8,
+	planCols []planColumn,
+	row int,
+) (int, bool) {
+	if len(g.buckets) == 0 {
+		g.ensureCapacity(64)
+	} else if (len(g.entries)+1)*2 > len(g.buckets) {
+		g.ensureCapacity(len(g.buckets) * 2)
+	}
+	mask := uint64(len(g.buckets) - 1)
+	slot := hash & mask
+	isNull := col.IsNull(row)
+	var raw []byte
+	if !isNull {
+		raw = col.Bytes(row)
+	}
+	for {
+		idx := g.buckets[slot]
+		if idx == 0 {
+			break
+		}
+		ei := idx - 1
+		e := &g.entries[ei]
+		if e.hash == hash {
+			kv := &g.keys[e.keyStart]
+			if isNull {
+				if kv.isNull {
+					return int(ei), true
+				}
+			} else if !kv.isNull && kv.typ == colType && g.keyStrs[e.keyStart].EqualBytes(raw, g.arena) {
+				return int(ei), true
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	keyStart := len(g.keys)
+	arenaStart := len(g.arena)
+	if isNull {
+		g.keys = append(g.keys, columnarGroupKeyVal{isNull: true, typ: colType})
+		g.keyStrs = append(g.keyStrs, germanString{})
+	} else {
+		gs, ok := makeGermanString(raw, &g.arena, 0)
+		if !ok {
+			g.arena = g.arena[:arenaStart]
+			return -1, false
+		}
+		kv := columnarGroupKeyVal{typ: colType, scale: scale, strLen: len(raw)}
+		if !gs.IsInline() {
+			kv.strOff = int(gs.Offset())
+		}
+		g.keys = append(g.keys, kv)
+		g.keyStrs = append(g.keyStrs, gs)
+	}
+	return g.insertEntry(slot, hash, keyStart, g.initAggStates(planCols)), true
+}
+
 type columnarAggOpCode uint8
 
 const (
