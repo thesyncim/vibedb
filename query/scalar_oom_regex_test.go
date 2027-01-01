@@ -127,7 +127,7 @@ func TestScalarEvalArenaOOMBombs(t *testing.T) {
 		},
 		{
 			name:              "jsonb_set_dup_key_amplification_bomb",
-			sql:               `SELECT JSONB_SET(doc, '{k}', REPEAT('z', 100000)) FROM docs`,
+			sql:               `SELECT JSONB_SET(doc, '{k}', '"' || REPEAT('z', 100000) || '"') FROM docs`,
 			intermediateBytes: 512 << 10,
 			maxAllocDelta:     4 << 20,
 		},
@@ -145,7 +145,7 @@ func TestScalarEvalArenaOOMBombs(t *testing.T) {
 		},
 		{
 			name:              "regexp_replace_backref_expand_10gb",
-			sql:               `SELECT REGEXP_REPLACE(REPEAT('a', 100000), '(.*)', REPEAT('$1', 100000))`,
+			sql:               `SELECT REGEXP_REPLACE(REPEAT('a', 100000), '(.*)', REPEAT('\1', 100000))`,
 			intermediateBytes: 0,
 			maxAllocDelta:     4 << 20,
 		},
@@ -297,7 +297,7 @@ func TestRegexpLiteralPrecompileBypassesGlobalCachePerRow(t *testing.T) {
 	sql := `SELECT REGEXP_LIKE(s, 'foo-[0-9]+', 'i'),
 	               REGEXP_COUNT(s, '[0-9]+'),
 	               REGEXP_SUBSTR(s, 'foo-[0-9]+', 'i'),
-	               REGEXP_REPLACE(s, '([a-z]+)-([0-9]+)', '$2:$1', 'ig')
+	               REGEXP_REPLACE(s, '([a-z]+)-([0-9]+)', '\2:\1', 'ig')
 	        FROM docs ORDER BY id`
 	stmt, err := PrepareStatement(sql)
 	if err != nil {
@@ -402,8 +402,8 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 		{"^a", "", "Z"},
 		{"^a|b", "", "Z"},
 		{"[0-9]+", "", "#"},
-		{`([a-z]+)-([0-9]+)`, "", "$2:$1"},
-		{`([a-z]+)-([0-9]+)`, "i", "${2}:$$:${1}"},
+		{`([a-z]+)-([0-9]+)`, "", `\2:\1`},
+		{`([a-z]+)-([0-9]+)`, "i", `\2:\&:\1`},
 		{`\b[a-z]+\b`, "", "W"},
 		{`\B`, "", "|"},
 		{"é*", "", "*"},
@@ -446,7 +446,10 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 				}
 			}
 
-			// 3. regexp_replace (global) parity against re.ReplaceAllString(src, repl)
+			// Convert PG replacement syntax (\1..\9, \&, \\) to RE2 ExpandString
+			// syntax for reference parity checking against stdlib regexp.
+			reRepl := strings.NewReplacer(`\&`, `${0}`, `\1`, `${1}`, `\2`, `${2}`, `\\`, `\`, `$`, `$$`).Replace(p.repl)
+			// 3. regexp_replace (global) parity against re.ReplaceAllString(src, reRepl)
 			var arena []byte
 			var charge int64
 			budget := intermediateBudget{limit: 1 << 20}
@@ -454,7 +457,7 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("appendRegexpReplace global (pat=%q flags=%q src=%q): %v", p.pat, p.flags, src, err)
 			}
-			wantGlobal := re.ReplaceAllString(src, p.repl)
+			wantGlobal := re.ReplaceAllString(src, reRepl)
 			if gotGlobal != wantGlobal {
 				t.Fatalf("regexp_replace global(pat=%q flags=%q src=%q repl=%q) = %q, want %q",
 					p.pat, p.flags, src, p.repl, gotGlobal, wantGlobal)
@@ -474,7 +477,7 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 			} else {
 				var buf []byte
 				buf = append(buf, src[:loc[0]]...)
-				buf = re.ExpandString(buf, p.repl, src, loc)
+				buf = re.ExpandString(buf, reRepl, src, loc)
 				buf = append(buf, src[loc[1]:]...)
 				wantSingle = string(buf)
 			}
