@@ -276,6 +276,8 @@ func decodeMaterializedViewMetaVibe(c *vibejson.DecodeCursor, dst *materializedV
 		{&d.Columns, maxCatalogViewColumns, "materialized view columns"},
 		{&d.Outputs, maxCatalogViewColumns, "materialized view outputs"},
 		{dst: &d.Populated},
+		{&d.ViewDependencies, maxCatalogViewDependencies, "materialized view view dependencies"},
+		{&d.TableDependencies, maxCatalogViewDependencies, "materialized view table dependencies"},
 	})
 	if err == nil {
 		*dst = d

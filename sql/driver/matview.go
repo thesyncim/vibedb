@@ -295,7 +295,7 @@ func (c *conn) execCreateMaterializedView(
 		return nil, err
 	}
 
-	meta, primary, err := newMaterializedViewMeta(definition, validated.Outputs)
+	meta, primary, err := newMaterializedViewMeta(definition, validated)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +462,31 @@ func (d *database) refreshTargetLocked(refresh *sqlast.RefreshMaterializedViewSt
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	return checkRefreshMatViewTarget(refresh, d.tables, d.catalog.Views, d.catalog.PropertyGraphs.get(refresh.Name) != nil, isTableMatView)
+	t, err := checkRefreshMatViewTarget(refresh, d.tables, d.catalog.Views, d.catalog.PropertyGraphs.get(refresh.Name) != nil, isTableMatView)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRefreshMatViewConcurrent(refresh, t.meta); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func checkRefreshMatViewConcurrent(refresh *sqlast.RefreshMaterializedViewStmt, meta *tableMeta) error {
+	if !refresh.Concurrently {
+		return nil
+	}
+	if meta != nil {
+		for _, idx := range meta.Indexes {
+			if idx.Unique && idx.Method == "" {
+				return nil
+			}
+		}
+	}
+	return &wasmFuncError{
+		code: "55000",
+		msg:  fmt.Sprintf("vibedb: cannot refresh materialized view %q concurrently: create a unique index with no WHERE clause on one or more columns of the materialized view", refresh.Name),
+	}
 }
 
 func (d *database) replaceMaterializedViewLocked(ctx context.Context, name string, old *table, built *matViewStore) error {
@@ -495,6 +519,12 @@ func (d *database) dropMaterializedViewLocked(
 	t, exists, err := checkDropMatViewTarget(drop, d.tables, d.catalog.Views, false, isTableMatView)
 	if err != nil || !exists {
 		return result{}, err
+	}
+	if dependent := firstDependentMatView(d.tables, name, false); dependent != "" {
+		return nil, fmt.Errorf(
+			"%w: materialized view %q is required by materialized view %q; DROP dependent materialized views first",
+			ErrDependentObjects, name, dependent,
+		)
 	}
 	if dependent := d.firstDependentViewLocked(name, false); dependent != "" {
 		return nil, fmt.Errorf(

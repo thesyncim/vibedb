@@ -68,6 +68,12 @@ func (d *database) dropTableLockedContextJob(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
+	if dependent := firstDependentMatView(d.tables, name, false); dependent != "" {
+		return nil, fmt.Errorf(
+			"%w: table %q is required by materialized view %q; DROP dependent materialized views first",
+			ErrDependentObjects, name, dependent,
+		)
+	}
 	if !drop.Cascade {
 		if dependent := d.firstDependentViewLocked(name, false); dependent != "" {
 			return nil, fmt.Errorf(
@@ -108,6 +114,14 @@ func (d *database) dropTableLockedContextJob(
 		}
 		if pm.DefaultChild != "" {
 			childNames = append(childNames, pm.DefaultChild)
+		}
+		for _, childName := range childNames {
+			if dependent := firstDependentMatView(d.tables, childName, false); dependent != "" {
+				return nil, fmt.Errorf(
+					"%w: table %q is required by materialized view %q; DROP dependent materialized views first",
+					ErrDependentObjects, childName, dependent,
+				)
+			}
 		}
 		if _, err := d.dropPartitionChildrenBatchedLocked(ctx, name, pm, childNames, "CASCADE DROP"); err != nil {
 			return nil, err

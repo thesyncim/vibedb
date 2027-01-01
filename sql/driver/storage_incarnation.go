@@ -258,6 +258,8 @@ func (source *tableMeta) clone() *tableMeta {
 		mv := *source.MaterializedView
 		mv.Columns = cloneStringSlice(source.MaterializedView.Columns)
 		mv.Outputs = cloneStringSlice(source.MaterializedView.Outputs)
+		mv.ViewDependencies = cloneStringSlice(source.MaterializedView.ViewDependencies)
+		mv.TableDependencies = cloneStringSlice(source.MaterializedView.TableDependencies)
 		clone.MaterializedView = &mv
 	}
 	if source.Stats != nil {

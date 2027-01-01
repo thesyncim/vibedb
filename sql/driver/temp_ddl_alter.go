@@ -40,6 +40,11 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 	if err := c.checkAlterTempDeps(bare, tbl, def.Action); err != nil {
 		return nil, err
 	}
+	if def.Action == sqlast.AlterRenameTable {
+		if err := c.checkAlterTempPropertyGraphs(bare, def.Action, "", tbl.meta); err != nil {
+			return nil, err
+		}
+	}
 	limits := tempMutationLimits()
 	next := tbl.clone()
 
@@ -107,6 +112,9 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 	case sqlast.AlterDropConstraint:
 		if alt != nil {
+			if err := c.checkAlterTempDropConstraintGraphs(bare, next.meta, alt.NewName); err != nil {
+				return nil, err
+			}
 			if !c.temps.dropMemoryForeignKey(next, alt.NewName) && !next.meta.dropCheckConstraint(alt.NewName) {
 				if !def.IfExists && !alt.IfExists {
 					return nil, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, alt.NewName, bare)
@@ -124,9 +132,47 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 	}
 
+	switch def.Action {
+	case sqlast.AlterDropColumn, sqlast.AlterRenameColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull:
+		if err := c.checkAlterTempPropertyGraphs(bare, def.Action, def.Field.Path, next.meta); err != nil {
+			return nil, err
+		}
+	}
 	c.temps.tables.set(bare, next)
 	c.finishTempDDL(true)
 	return result{}, nil
+}
+
+func (c *conn) checkAlterTempDropConstraintGraphs(bare string, meta *tableMeta, constraintName string) error {
+	if c.memory == nil || c.temps.propertyGraphs.len() == 0 {
+		return nil
+	}
+	prospective := meta.clone()
+	if !prospective.dropForeignKeyOrCheck(constraintName) {
+		return nil
+	}
+	return c.checkAlterTempPropertyGraphs(bare, sqlast.AlterDropConstraint, "", prospective)
+}
+
+func (c *conn) checkAlterTempPropertyGraphs(bare string, action sqlast.AlterTableAction, colPtr string, proposedMeta *tableMeta) error {
+	if c.memory == nil || c.temps.propertyGraphs.len() == 0 {
+		return nil
+	}
+	metas := newNameTable[*propertyGraphMeta](c.temps.propertyGraphs.len())
+	for name, g := range c.temps.propertyGraphs.all {
+		if g != nil && (g.Vertices == bare || g.Edges == bare) {
+			metas.set(name, propertyGraphMetaFromDef(g.SessionGraphDefinition))
+		}
+	}
+	if metas.len() == 0 {
+		return nil
+	}
+	return checkPropertyGraphsForTableAlter(metas, bare, action, colPtr, proposedMeta, func(name string) *tableMeta {
+		if t := c.temps.tables.get(name); t != nil {
+			return t.meta
+		}
+		return nil
+	}, false)
 }
 
 func (c *conn) checkAlterTempDeps(bare string, tbl *tempTable, action sqlast.AlterTableAction) error {
@@ -134,15 +180,6 @@ func (c *conn) checkAlterTempDeps(bare string, tbl *tempTable, action sqlast.Alt
 	case sqlast.AlterRenameTable, sqlast.AlterRenameColumn, sqlast.AlterDropColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull, sqlast.AlterDropConstraint:
 	default:
 		return nil
-	}
-	if c.memory != nil && c.temps.propertyGraphs.len() != 0 {
-		if dep := firstDependentMemoryPropertyGraph(c.temps.propertyGraphs, bare); dep != "" {
-			verb := "alter"
-			if action == sqlast.AlterRenameTable {
-				verb = "rename"
-			}
-			return fmt.Errorf("%w: cannot %s table %q because property graph %q depends on it", ErrDependentObjects, verb, bare, dep)
-		}
 	}
 	if action == sqlast.AlterDropNotNull || action == sqlast.AlterDropConstraint {
 		return nil

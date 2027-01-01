@@ -478,6 +478,9 @@ func (d *database) alterDropColumnLocked(
 	if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterDropColumn, definition.Field.Path, prospective); err != nil {
 		return err
 	}
+	if err := checkViewsAndMatViewsForTableAlter(d.catalog.Views, d.forEachTableLocked, definition.Table, "drop", definition.Field.Path); err != nil {
+		return err
+	}
 	var mutateMeta func(*tableMeta)
 	if checksChanged {
 		mutateMeta = func(meta *tableMeta) {
@@ -714,6 +717,9 @@ func (d *database) alterRenameColumnLocked(
 	if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterRenameColumn, definition.Field.Path, prospective); err != nil {
 		return err
 	}
+	if err := checkViewsAndMatViewsForTableAlter(d.catalog.Views, d.forEachTableLocked, definition.Table, "rename", definition.Field.Path); err != nil {
+		return err
+	}
 	var renamedMeta schemaFieldMeta
 	if t.meta != nil {
 		renamedMeta, _ = t.meta.Schema.findField(definition.Field.Path)
@@ -868,6 +874,17 @@ func (d *database) alterRenameConstraintLocked(
 	return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, definition.Table)
 }
 
+func (d *database) forEachTableLocked(fn func(name string, tbl *table) bool) {
+	if d.tables == nil {
+		return
+	}
+	for name, tbl := range d.tables.all {
+		if !fn(name, tbl) {
+			return
+		}
+	}
+}
+
 func (d *database) alterRenameTableLocked(t *table, definition query.AlterTableDefinition) error {
 	if _, exists := d.tables.find(definition.NewName); exists {
 		return fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
@@ -876,6 +893,9 @@ func (d *database) alterRenameTableLocked(t *table, definition query.AlterTableD
 		return fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
 	}
 	if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterRenameTable, "", t.meta); err != nil {
+		return err
+	}
+	if err := checkViewsAndMatViewsForTableAlter(d.catalog.Views, d.forEachTableLocked, definition.Table, "rename", ""); err != nil {
 		return err
 	}
 	d.tables.set(definition.NewName, t)

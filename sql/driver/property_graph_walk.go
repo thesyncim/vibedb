@@ -37,6 +37,11 @@ type graphWalk struct {
 	vertexSnapshot, edgeSnapshot durable.Snapshot
 	vsnap, esnap                 *durable.Snapshot
 	vtx, etx                     *txTable
+	txAdjBuilt                   bool
+	txAdjIncoming                bool
+	txAdjBytes                   int64
+	txAdjHeads                   map[uint32]int
+	txAdjEntries                 []txGraphAdjEntry
 	index                        durable.IndexWorkspace
 	masks                        []store.Mask
 	entry                        [1]vibejson.IndexEntry
@@ -51,6 +56,11 @@ type graphWalk struct {
 	probes int
 	number [10]byte
 	key    [64]byte
+}
+
+type txGraphAdjEntry struct {
+	writeIdx int
+	next     int
 }
 
 func (w *graphWalk) NodeCount() uint32 { return w.count }
@@ -201,8 +211,13 @@ func (w *graphWalk) visitEdge(key, doc []byte) error {
 // bindEdgeSnapshot resolves the endpoint columns of binary edge rows.
 func (w *graphWalk) bindEdgeSnapshot() {
 	w.typed = w.esnap.TypedTupleSchema()
-	w.fromCol = w.typed.ColumnIndex(w.graph.Source[1:])
-	w.toCol = w.typed.ColumnIndex(w.graph.Target[1:])
+	w.fromCol, w.toCol = -1, -1
+	if src, ok := unescapeTopLevelPointerKey(w.graph.Source); ok {
+		w.fromCol = w.typed.ColumnIndex(src)
+	}
+	if dst, ok := unescapeTopLevelPointerKey(w.graph.Target); ok {
+		w.toCol = w.typed.ColumnIndex(dst)
+	}
 }
 
 func (w *graphWalk) expand(id uint32) error {
@@ -243,26 +258,72 @@ func (w *graphWalk) expand(id uint32) error {
 			}
 		}
 	}
-	if w.etx != nil {
-		for wi := range w.etx.writes.count() {
+	if w.etx != nil && w.etx.writes.count() != 0 {
+		if err := w.ensureTxAdj(source); err != nil {
+			return err
+		}
+		for i := w.txAdjHeads[id]; i != 0; {
 			if err := w.step(); err != nil {
 				return err
 			}
-			_, m := w.etx.writes.at(wi)
-			if m.Remove {
-				continue
-			}
-			from, err := graphEndpoint(source, m.Document())
-			if err != nil {
+			e := w.txAdjEntries[i-1]
+			_, m := w.etx.writes.at(e.writeIdx)
+			if err := w.accept(m.Document()); err != nil {
 				return err
 			}
-			if from == id {
-				if err := w.accept(m.Document()); err != nil {
-					return err
-				}
-			}
+			i = e.next
 		}
 	}
+	return nil
+}
+
+func (w *graphWalk) ensureTxAdj(source *vibejson.CompiledPointer) error {
+	if w.txAdjBuilt && w.txAdjIncoming == w.incoming {
+		return nil
+	}
+	// If previously built for the opposite direction, refund nothing here
+	// because checkIndexBudget resets w.Limit at the start of each search.
+	clear(w.txAdjHeads)
+	w.txAdjEntries = w.txAdjEntries[:0]
+	w.txAdjBuilt = false
+	w.txAdjBytes = 0
+	if w.txAdjHeads == nil {
+		w.txAdjHeads = make(map[uint32]int)
+	}
+	var used int64
+	// Walk in reverse so prepended linked-list chains preserve ascending write order.
+	for wi := w.etx.writes.count() - 1; wi >= 0; wi-- {
+		if err := w.step(); err != nil {
+			return err
+		}
+		_, m := w.etx.writes.at(wi)
+		if m.Remove {
+			continue
+		}
+		from, err := graphEndpoint(source, m.Document())
+		if err != nil {
+			return err
+		}
+		stepBytes := int64(16) // txGraphAdjEntry
+		prev := w.txAdjHeads[from]
+		if prev == 0 {
+			stepBytes += 32 // map slot overhead estimate
+		}
+		if w.Limit >= 0 && used+stepBytes > w.Limit {
+			clear(w.txAdjHeads)
+			w.txAdjEntries = w.txAdjEntries[:0]
+			return ErrGraphLimit
+		}
+		used += stepBytes
+		w.txAdjEntries = append(w.txAdjEntries, txGraphAdjEntry{writeIdx: wi, next: prev})
+		w.txAdjHeads[from] = len(w.txAdjEntries)
+	}
+	if w.Limit >= 0 {
+		w.Limit -= used
+	}
+	w.txAdjBytes = used
+	w.txAdjBuilt = true
+	w.txAdjIncoming = w.incoming
 	return nil
 }
 
@@ -317,6 +378,12 @@ func (w *graphWalk) checkIndexBudget() error {
 			return ErrGraphLimit
 		}
 		w.Limit -= need
+	}
+	if w.txAdjBuilt && w.txAdjIncoming == w.incoming && w.Limit >= 0 {
+		if w.txAdjBytes > w.Limit {
+			return ErrGraphLimit
+		}
+		w.Limit -= w.txAdjBytes
 	}
 	return nil
 }

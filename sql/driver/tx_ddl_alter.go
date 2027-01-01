@@ -235,6 +235,9 @@ func (op *alterTableOp) dropColumn() (bool, error) {
 	if err := op.nextMeta.checkGeneratedColumnDependency(op.def.Table, op.def.Field.Path, "drop"); err != nil {
 		return false, err
 	}
+	if err := checkViewsAndMatViewsForTableAlter(op.tx.views, op.tx.forEachEffectiveTableLocked, op.def.Table, "drop", op.def.Field.Path); err != nil {
+		return false, err
+	}
 	schema, noOp, err := op.nextMeta.compileDropColumnSchema(op.def.Field.Path, op.def.IfExists)
 	if err != nil || noOp {
 		return false, err
@@ -540,6 +543,9 @@ func (op *alterTableOp) renameColumn() (bool, error) {
 	if err := op.nextMeta.checkGeneratedColumnDependency(op.def.Table, op.def.Field.Path, "rename"); err != nil {
 		return false, err
 	}
+	if err := checkViewsAndMatViewsForTableAlter(op.tx.views, op.tx.forEachEffectiveTableLocked, op.def.Table, "rename", op.def.Field.Path); err != nil {
+		return false, err
+	}
 	newPtr := string(appendUpdateColumnPointer(nil, op.def.NewName))
 	renamedMeta, _ := op.nextMeta.Schema.findField(op.def.Field.Path)
 	schema, noOp, err := op.nextMeta.compileRenameColumnSchema(op.def.Field.Path, newPtr)
@@ -655,6 +661,9 @@ func (op *alterTableOp) renameTable() (bool, error) {
 		return false, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, op.def.NewName)
 	}
 	if err := checkPropertyGraphsForTableAlter(op.tx.effectivePropertyGraphsLocked(), op.def.Table, sqlast.AlterRenameTable, "", op.nextMeta, op.otherTableMeta, true); err != nil {
+		return false, err
+	}
+	if err := checkViewsAndMatViewsForTableAlter(op.tx.views, op.tx.forEachEffectiveTableLocked, op.def.Table, "rename", ""); err != nil {
 		return false, err
 	}
 	ddl := op.tx.ensureDDLState()

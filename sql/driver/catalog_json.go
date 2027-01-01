@@ -65,7 +65,7 @@ var (
 	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names", "triggers", "partitioning")
 	partitioningFields         = vibejson.MakeFieldSet("key_column", "key_type", "retention_ns", "interval_ns", "cluster_by", "skip_columns", "default_child", "children", "parent")
 	childPartitionFields       = vibejson.MakeFieldSet("name", "lower", "upper", "has_lower", "has_upper", "lower_num", "upper_num", "is_numeric")
-	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
+	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated", "view_dependencies", "table_dependencies")
 	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")
 	columnStatsFields          = vibejson.MakeFieldSet("name", "null_count", "non_null_count", "distinct_estimate", "min_json", "max_json")
 	foreignKeyMetaFields       = vibejson.MakeFieldSet("name", "columns", "ref_table", "ref_columns", "on_delete", "on_update")
