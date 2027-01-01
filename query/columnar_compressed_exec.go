@@ -1134,7 +1134,12 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		case p.grouped:
 			handled, err = p.runMultiColumnarGroupedAgg(e, snaps, projCols, preds, hasUnhandled, sc, stats)
 		case len(p.order) != 0:
-			handled, err = p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
+			if len(snaps) == 1 && !hasUnhandled && p.where == nil && len(preds) == 0 {
+				handled, err = p.tryRunFileColumnarVCSDTextTopN(e, snaps[0], projCols, sc, stats)
+			}
+			if !handled && err == nil {
+				handled, err = p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
+			}
 		default:
 			handled, err = p.runMultiColumnarProjection(e, snaps, projCols, preds, hasUnhandled, sc, stats)
 		}
@@ -1147,7 +1152,14 @@ func (p *plan) runMultiFileColumnarSnapshots(
 	} else if p.canRunColumnarUnboundedOrder() {
 		projCols := p.buildColumnarProjection(colNames, sc)
 		if p.hasLimit || len(preds) > 0 || hasUnhandled || stats.RowsTotal <= maxUnboundedOrderRows {
-			handled, err := p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
+			var handled bool
+			var err error
+			if len(snaps) == 1 && !hasUnhandled && p.where != nil {
+				handled, err = p.tryRunFileColumnarVCSDFilteredOrder(e, snaps[0], projCols, sc, stats)
+			}
+			if !handled && err == nil {
+				handled, err = p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
+			}
 			if handled {
 				return err
 			}

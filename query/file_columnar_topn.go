@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
 
@@ -229,17 +230,20 @@ func extractBatchKeyVal(col *columnbatch.Column, row int, arena *[]byte) columna
 // (worst winner at index 0) with zero Go pointers per row so warm Top-N scans
 // allocate nothing.
 type columnarTopNHeap struct {
-	limit     int
-	numOrder  int
-	numProj   int
-	orderDirs []Direction
-	slots     []int                 // heap of slot indices into orderVals/projVals
-	orderVals []columnarGroupKeyVal // stride numOrder per slot
-	projVals  []columnarGroupKeyVal // stride numProj per slot
-	arena     []byte
-	arenaTmp  []byte
-	liveBytes int
-	count     int
+	limit              int
+	numOrder           int
+	numProj            int
+	orderDirs          []Direction
+	slots              []int                 // heap of slot indices into orderVals/projVals
+	orderVals          []columnarGroupKeyVal // stride numOrder per slot
+	projVals           []columnarGroupKeyVal // stride numProj per slot
+	arena              []byte
+	arenaTmp           []byte
+	liveBytes          int
+	count              int
+	vcsdPool           *vcsdParPool
+	vcsdPoolCleanup    runtime.Cleanup
+	vcsdPoolHasCleanup bool
 }
 
 func (h *columnarTopNHeap) reset(limit int, order []planOrder, numProj int) {
@@ -260,6 +264,14 @@ func (h *columnarTopNHeap) reset(limit int, order []planOrder, numProj int) {
 }
 
 func (h *columnarTopNHeap) release() {
+	if h.vcsdPoolHasCleanup {
+		h.vcsdPoolCleanup.Stop()
+		h.vcsdPoolHasCleanup = false
+	}
+	if h.vcsdPool != nil {
+		h.vcsdPool.stop()
+		h.vcsdPool = nil
+	}
 	h.orderDirs = nil
 	h.slots = nil
 	h.orderVals = nil
@@ -1182,6 +1194,9 @@ func (p *plan) runFileColumnarTopN(
 		return false, nil
 	}
 	if handled, err := p.tryRunFileColumnarTopNJIT(e, snapshot, projCols, sc, stats); handled || err != nil {
+		return handled, err
+	}
+	if handled, err := p.tryRunFileColumnarVCSDTextTopN(e, snapshot, projCols, sc, stats); handled || err != nil {
 		return handled, err
 	}
 

@@ -2092,6 +2092,10 @@ func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 		coord.i64AggPlan = i64HashAggPlan{}
 		return Cursor{}, false, nil
 	}
+	if cur, handled, err := j.tryRunInt64HashJoinVCSD(e, sc); handled || err != nil {
+		coord.i64AggPlan = i64HashAggPlan{}
+		return cur, handled, err
+	}
 	if coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
 		coord.i64AggPlan = i64HashAggPlan{}
 		return e.finalizeEmptyJoinResult(sc, *j.spec, j.aggregate)
