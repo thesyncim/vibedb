@@ -359,7 +359,7 @@ func (j *compressedJoin) buildFreqDimensions(sc *CompressedExecScratch) (handled
 				// surviving dim rows to populate the frequency table.
 				singleCol := [1]int{j.spec.DimCol}
 				rows := v.Rows()
-				batch := sc.ensureDecodeBatch()
+				batch := dim.ensureFreqKeyBatch()
 				dim.buildFullColsDecoded++
 				addRow := func(c *columnbatch.Column, local int) bool {
 					if c.IsNull(local) {

@@ -77,6 +77,7 @@ type joinExecScratch struct {
 	i64DimNonNull int
 	freq          joinFreqTable
 	freqView      columnbatch.DictFreqView
+	freqKeyBatch  *columnbatch.Batch
 	freqSel       []uint32
 	freqNullWords []uint64
 	freqNullSel   []uint32
@@ -598,6 +599,13 @@ func releaseJoinBatches(batches []*columnbatch.Batch) {
 		columnbatch.PutBatch(b)
 	}
 	clear(batches)
+}
+
+func (sc *joinExecScratch) ensureFreqKeyBatch() *columnbatch.Batch {
+	if sc.freqKeyBatch == nil {
+		sc.freqKeyBatch = columnbatch.GetBatch()
+	}
+	return sc.freqKeyBatch
 }
 
 func (sc *joinExecScratch) releaseDimensions() {

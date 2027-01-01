@@ -84,6 +84,14 @@ type fileColumnarWorker struct {
 	fusedGroupSlots         []columnbatch.FusedWeightedGroupSlot
 	fusedGroupTouched       []uint32
 	topKStripeWinners       []uint32
+	groupJIT                *compressedGroupJITScratch
+}
+
+func (w *fileColumnarWorker) ensureGroupJIT() *compressedGroupJITScratch {
+	if w.groupJIT == nil {
+		w.groupJIT = &compressedGroupJITScratch{}
+	}
+	return w.groupJIT
 }
 
 func (w *fileColumnarWorker) hasJITUnsupported(sig uint64) bool {
@@ -122,6 +130,7 @@ func (w *fileColumnarWorker) release() {
 	w.fusedGroupSlots = nil
 	w.fusedGroupTouched = nil
 	w.topKStripeWinners = nil
+	w.groupJIT = nil
 }
 
 // fileColumnarScratch owns reusable buffers for direct "VCSD" columnar scans,

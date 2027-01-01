@@ -290,6 +290,9 @@ func (sc *CompressedExecScratch) Release() {
 	if sc.i64FactKeys != nil {
 		columnbatch.PutBatch(sc.i64FactKeys)
 	}
+	if sc.join.freqKeyBatch != nil {
+		columnbatch.PutBatch(sc.join.freqKeyBatch)
+	}
 	releaseJoinBatches(sc.join.dimDecodedSpare)
 	releaseJoinBatches(sc.join.dimJoinColsSpare)
 	*sc = CompressedExecScratch{}

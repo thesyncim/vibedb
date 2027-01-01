@@ -56,19 +56,15 @@ type compressedGroupJITScratch struct {
 	nF64P         int
 }
 
-var compressedGroupJITPool = memlife.NewPool(
-	func() *compressedGroupJITScratch { return &compressedGroupJITScratch{} },
-	func(s *compressedGroupJITScratch) bool {
-		// The spec borrows the plan, batch mapping and two FOR views.
-		s.spec.p, s.spec.valToBatch = nil, nil
-		clear(s.spec.grpViews[:])
-		s.in = exprjit.EvalInput{}
-		s.res = exprjit.EvalResult{}
-		s.nI64P = 0
-		s.nF64P = 0
-		return true
-	},
-)
+func (s *compressedGroupJITScratch) reset() {
+	// The spec borrows the plan, batch mapping and two FOR views.
+	s.spec.p, s.spec.valToBatch = nil, nil
+	clear(s.spec.grpViews[:])
+	s.in = exprjit.EvalInput{}
+	s.res = exprjit.EvalResult{}
+	s.nI64P = 0
+	s.nF64P = 0
+}
 
 func (s *compressedGroupJITScratch) ensureDenseBufs(slots, nAggs int) {
 	for ai := range nAggs {
@@ -870,8 +866,8 @@ func (p *plan) tryEvalCompressedGroupMultiAggJIT(
 	if !exprjit.NativeJITSupported() || !compressedGroupMultiAggNativeOK() {
 		return false
 	}
-	s := compressedGroupJITPool.Get()
-	defer compressedGroupJITPool.Put(s)
+	s := ww.ensureGroupJIT()
+	defer s.reset()
 	spec, ok := p.matchCompressedGroupAgg(sc, vs, projCols, needWhere)
 	if !ok {
 		return false

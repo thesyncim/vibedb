@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"flag"
 	"fmt"
+	"io/fs"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -92,18 +93,30 @@ func main() {
 		{name: "count_distinct_sku", sql: `SELECT COUNT(DISTINCT sku) FROM items`},
 		{name: "join_dim_host", sql: fmt.Sprintf(`SELECT COUNT(*) FROM items i JOIN dims d ON i.other_id = d.id WHERE d.host = '%s'`, dimHosts[3])},
 		{name: "filtered_order_by_id", sql: fmt.Sprintf(`SELECT id, url, host FROM items WHERE host = '%s' ORDER BY id`, targetHost)},
+		{name: "order_by_url_full", sql: `SELECT id, url FROM items ORDER BY url`},
+		{name: "order_by_url_limit5", sql: `SELECT id, url FROM items ORDER BY url DESC LIMIT 5`},
+		{name: "group_by_url", sql: `SELECT url, COUNT(*) FROM items GROUP BY url`},
+		{name: "count_distinct_url", sql: `SELECT COUNT(DISTINCT url) FROM items`},
+		{name: "minmax_url", sql: `SELECT MIN(url), MAX(url) FROM items`},
+		{name: "text_join_sku", sql: `SELECT COUNT(*) FROM items i JOIN dims d ON i.host = d.host`},
 	}
 
 	var allResults []benchResult
+	var sizeLines []string
 	for _, m := range modes {
-		res, err := runMode(filepath.Join(tmpDir, m+".vdb"), m, *rows, *iters, *warmup, dimHosts, queries, *profWorkload, *memProfile)
+		res, sizes, err := runMode(filepath.Join(tmpDir, m+".vdb"), m, *rows, *iters, *warmup, dimHosts, queries, *profWorkload, *memProfile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "mode %s failed: %v\n", m, err)
 			os.Exit(1)
 		}
 		allResults = append(allResults, res...)
+		sizeLines = append(sizeLines, sizes...)
 	}
 
+	fmt.Println()
+	for _, s := range sizeLines {
+		fmt.Println(s)
+	}
 	fmt.Println()
 	fmt.Printf("%-10s %-22s %12s %12s %14s %8s %14s\n",
 		"MODE", "WORKLOAD", "MEDIAN_MS", "ALLOCS/OP", "BYTES/OP", "ROWS", "CHECKSUM")
@@ -130,11 +143,66 @@ func makeUUID(id int64) string {
 		uint32(h>>32), uint16(h>>16), uint16(h), uint16(l>>48), l&0xffffffffffff)
 }
 
-func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries []querySpec, profWorkload, memProfile string) ([]benchResult, error) {
+func pathTotalBytes(path string) (int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	if info.IsDir() {
+		err = filepath.WalkDir(path, func(_ string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			fi, fiErr := d.Info()
+			if fiErr != nil {
+				return fiErr
+			}
+			total += fi.Size()
+			return nil
+		})
+		return total, err
+	}
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name != base && !strings.HasPrefix(name, base+".") && !strings.HasPrefix(name, base+"-") {
+			continue
+		}
+		if e.IsDir() {
+			sub, subErr := pathTotalBytes(filepath.Join(dir, name))
+			if subErr != nil {
+				return 0, subErr
+			}
+			total += sub
+			continue
+		}
+		fi, fiErr := e.Info()
+		if fiErr != nil {
+			return 0, fiErr
+		}
+		total += fi.Size()
+	}
+	return total, nil
+}
+
+func formatSizeLine(mode, stage string, bytes int64) string {
+	return fmt.Sprintf("SIZE_BYTES mode=%s stage=%s bytes=%d mb=%.2f", mode, stage, bytes, float64(bytes)/(1024*1024))
+}
+
+func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries []querySpec, profWorkload, memProfile string) ([]benchResult, []string, error) {
 	ctx := context.Background()
 	db, err := sql.Open("vibedb", path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	using := ""
@@ -143,11 +211,11 @@ func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries
 	}
 	if _, err := db.Exec(`CREATE TABLE dims (id BIGINT PRIMARY KEY, host TEXT, label TEXT)` + using); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("create dims: %w", err)
+		return nil, nil, fmt.Errorf("create dims: %w", err)
 	}
 	if _, err := db.Exec(`CREATE TABLE items (id BIGINT PRIMARY KEY, url TEXT, host TEXT, sku TEXT, uuid TEXT, amount BIGINT, other_id BIGINT)` + using); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("create items: %w", err)
+		return nil, nil, fmt.Errorf("create items: %w", err)
 	}
 
 	var dimSB strings.Builder
@@ -160,7 +228,7 @@ func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries
 	}
 	if _, err := db.Exec(dimSB.String()); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("insert dims: %w", err)
+		return nil, nil, fmt.Errorf("insert dims: %w", err)
 	}
 
 	rng := rand.New(rand.NewSource(42))
@@ -206,13 +274,18 @@ func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries
 		}
 		if _, err := db.Exec(sb.String()); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("insert chunk %d..%d: %w", start, end, err)
+			return nil, nil, fmt.Errorf("insert chunk %d..%d: %w", start, end, err)
 		}
 	}
 	insertDur := time.Since(insertStart)
 	if err := db.Close(); err != nil {
-		return nil, fmt.Errorf("close after load: %w", err)
+		return nil, nil, fmt.Errorf("close after load: %w", err)
 	}
+	ingestBytes, err := pathTotalBytes(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("stat after ingest: %w", err)
+	}
+	sizes := []string{formatSizeLine(mode, "after_ingest", ingestBytes)}
 
 	var results []benchResult
 	results = append(results, benchResult{
@@ -224,25 +297,35 @@ func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries
 
 	rt, err := sqldriver.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer func() { _ = rt.Close() }()
+	rtClosed := false
+	defer func() {
+		if !rtClosed {
+			_ = rt.Close()
+		}
+	}()
 	sess, err := rt.NewSession(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer func() { _ = sess.Close() }()
+	sessClosed := false
+	defer func() {
+		if !sessClosed {
+			_ = sess.Close()
+		}
+	}()
 
 	var cursor sqldriver.Cursor
 	for _, q := range queries {
 		ps, err := sess.Prepare(ctx, q.sql)
 		if err != nil {
-			return nil, fmt.Errorf("prepare %s: %w", q.name, err)
+			return nil, nil, fmt.Errorf("prepare %s: %w", q.name, err)
 		}
 		for range warmup {
 			if _, _, err := drainPrepared(ctx, ps, &cursor); err != nil {
 				_ = ps.Close()
-				return nil, fmt.Errorf("warmup %s: %w", q.name, err)
+				return nil, nil, fmt.Errorf("warmup %s: %w", q.name, err)
 			}
 		}
 		profiling := profWorkload != "" && q.name == profWorkload && memProfile != ""
@@ -264,7 +347,7 @@ func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries
 					runtime.MemProfileRate = oldRate
 				}
 				_ = ps.Close()
-				return nil, fmt.Errorf("exec %s: %w", q.name, err)
+				return nil, nil, fmt.Errorf("exec %s: %w", q.name, err)
 			}
 			samples = append(samples, float64(time.Since(t0).Nanoseconds())/1e6)
 			outRows = rc
@@ -296,19 +379,48 @@ func runMode(path, mode string, rows, iters, warmup int, hosts []string, queries
 	}
 
 	updStart := time.Now()
-	res, err := sess.Exec(ctx, `UPDATE items SET host = 'updated.prod.example.com' WHERE sku = 'SKU-000042'`)
-	if err != nil {
-		return nil, fmt.Errorf("bulk_update: %w", err)
+	var updRows int
+	const updIDWindow = 500000
+	if rows <= updIDWindow {
+		res, err := sess.Exec(ctx, `UPDATE items SET host = 'updated.prod.example.com' WHERE sku = 'SKU-000042'`)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bulk_update: %w", err)
+		}
+		updRows = int(res.RowsAffected)
+	} else {
+		for lo := 1; lo <= rows; lo += updIDWindow {
+			hi := min(lo+updIDWindow-1, rows)
+			q := fmt.Sprintf(`UPDATE items SET host = 'updated.prod.example.com' WHERE sku = 'SKU-000042' AND id >= %d AND id <= %d`, lo, hi)
+			res, err := sess.Exec(ctx, q)
+			if err != nil {
+				return nil, nil, fmt.Errorf("bulk_update [%d..%d]: %w", lo, hi, err)
+			}
+			updRows += int(res.RowsAffected)
+		}
 	}
 	updDur := time.Since(updStart)
 	results = append(results, benchResult{
 		mode:     mode,
 		name:     "bulk_update",
 		medianMS: float64(updDur.Microseconds()) / 1000.0,
-		rows:     int(res.RowsAffected),
+		rows:     updRows,
 	})
 
-	return results, nil
+	sessClosed = true
+	if err := sess.Close(); err != nil {
+		return nil, nil, fmt.Errorf("close session after update: %w", err)
+	}
+	rtClosed = true
+	if err := rt.Close(); err != nil {
+		return nil, nil, fmt.Errorf("close runtime after update: %w", err)
+	}
+	updBytes, err := pathTotalBytes(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("stat after update: %w", err)
+	}
+	sizes = append(sizes, formatSizeLine(mode, "after_update", updBytes))
+
+	return results, sizes, nil
 }
 
 func drainPrepared(ctx context.Context, ps *sqldriver.Prepared, rs *sqldriver.Cursor) (int, int64, error) {

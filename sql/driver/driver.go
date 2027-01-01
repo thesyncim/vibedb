@@ -387,6 +387,7 @@ type conn struct {
 	jobOwner       string
 	columnarSnap   durable.Snapshot
 	querySnap      durable.Snapshot
+	colJoin        *columnarJoinScratch
 	colKeys        [][]byte
 	colDocs        [][]byte
 	hnswEfSearch   int
@@ -569,7 +570,11 @@ func (c *conn) requireDirectWriteAllowed() error {
 }
 
 func (c *conn) closeSnapshots() error {
-	return errors.Join(c.joinSnapshot.Close(), c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close())
+	var colJoinErr error
+	if c.colJoin != nil {
+		colJoinErr = c.colJoin.closeSnapshots()
+	}
+	return errors.Join(c.joinSnapshot.Close(), c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close(), colJoinErr)
 }
 
 func (c *conn) clearTransientState() {
@@ -591,6 +596,7 @@ func (c *conn) clearTransientState() {
 	c.querySnap = durable.Snapshot{}
 	c.querySnapInUse = false
 	c.columnarSnap = durable.Snapshot{}
+	c.colJoin = nil
 	c.colKeys = nil
 	c.colDocs = nil
 	c.rowset = rows{closed: true}
