@@ -3,7 +3,7 @@ package scratchlease
 
 import vmsl "github.com/thesyncim/vibemem/scratchlease"
 
-// Pool retains up to eight idle pointers. Its zero value is empty.
+// Pool retains up to 32 idle pointers. Its zero value is empty.
 type Pool[T any] = vmsl.Pool[T]
 
 // Elastic caches up to 64 idle buffers. Its zero value is empty.

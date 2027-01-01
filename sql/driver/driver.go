@@ -45,7 +45,7 @@ const driverQueryWorkers = 1
 const (
 	driverParallelMinRows     = 4096
 	driverParallelFullMinRows = 16384
-	driverMaxAutoWorkers      = 8
+	driverMaxAutoWorkers      = 16
 )
 
 // driverDynamicWorkers selects a bounded worker count for one query execution.

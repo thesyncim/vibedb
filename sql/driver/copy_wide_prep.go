@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// The pool holds up to eight idle groups. While a group is active the
+// The pool holds up to 32 idle groups. While a group is active the
 // partition exclusively owns its slice and each job owns its reserved arena.
 var wideCopyBlocks scratchlease.Pool[[]durable.PreparedWideBlock]
 

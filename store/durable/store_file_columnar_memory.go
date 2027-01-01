@@ -16,7 +16,7 @@ var overflowAllocator = sync.OnceValue(func() *vibemem.Allocator {
 	return vibemem.New(vibemem.WithMaxEmptyExtentsPerBin(0))
 })
 
-// Each pool accepts eight idle owners. Key and stripe entries stay separate
+// Each pool accepts 32 idle owners. Key and stripe entries stay separate
 // so a small directory cannot strand a large key buffer. The caps apply to
 // individual leases, including size-class rounding.
 const (
