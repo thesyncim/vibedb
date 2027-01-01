@@ -56,6 +56,34 @@ func (s *stmt) queryStoredRows(ctx context.Context, args []any, primaryPaths, ca
 	if len(t.meta.PrimaryKeys) <= 1 {
 		primaryPath = t.meta.PrimaryKey
 	}
+	if t.isColumnar() && !candidateRead {
+		r, handled, relocked, cdErr := s.tryExecColumnarCountDistinctLocked(ctx, t, args)
+		if handled {
+			return r, cdErr
+		}
+		if relocked {
+			if err := s.validateViewDependenciesLocked(); err != nil {
+				s.conn.db.mu.RUnlock()
+				return nil, err
+			}
+			t, ok = s.conn.db.tables.find(s.query.Table())
+			if !ok {
+				s.conn.db.mu.RUnlock()
+				return nil, s.missingDependency(s.query.Table(), false)
+			}
+			if t.meta.isUnpopulatedMatView() {
+				s.conn.db.mu.RUnlock()
+				return nil, errUnpopulatedMatView(s.query.Table())
+			}
+			if t.meta.Partitioning.isParent() {
+				return s.queryPartitionedRows(ctx, t, args)
+			}
+			primaryPath = ""
+			if len(t.meta.PrimaryKeys) <= 1 {
+				primaryPath = t.meta.PrimaryKey
+			}
+		}
+	}
 	var read tableRead
 	err := s.bindTableRead(ctx, args, t, span, candidateKeys, &read)
 	s.conn.db.mu.RUnlock()

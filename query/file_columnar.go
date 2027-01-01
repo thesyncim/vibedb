@@ -3,8 +3,8 @@ package query
 import (
 	"errors"
 	"math"
+	"runtime"
 	"strconv"
-	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store"
@@ -136,53 +136,55 @@ func (w *fileColumnarWorker) release() {
 // fileColumnarScratch owns reusable buffers for direct "VCSD" columnar scans,
 // keeping warm executions at 0 allocs/op.
 type fileColumnarScratch struct {
-	batch           columnbatch.Batch
-	projectionIndex []projectionSlot
-	projCols        []int
-	valToBatch      []int
-	numToBatch      []int
-	pred            columnarPredScratch
-	hashes          []uint64
-	aggs            []columnarAggState
-	aggOps          []columnarAggOp
-	groups          columnarGroupTable
-	mergeParts      []columnarGroupTable
-	groupOrder      []int
-	partOrder       []uint64
-	topN            columnarTopNHeap
-	workers         []fileColumnarWorker
-	cSc             CompressedExecScratch
-	cPreds          []CompressedPredicate
-	cPredBytesIn    [][]byte
-	cPredI64In      []int64
-	cWorkerScs      []*CompressedExecScratch
-	singleRowCtx    singleRowAggScanCtx
-	groupedCtx      groupedAggScanCtx
-	topNCtx         topNScanCtx
-	singleParCtx    singleRowAggParallelCtx
-	groupParCtx     groupParallelScanCtx
-	topNParCtx      topNParallelScanCtx
-	colParScan      durable.ColumnarParallelScanScratch
-	colPlan         colPlanScratch
-	slotBuf         [48]int
-	extraSlots      []int
-	projCtx         projectionScanCtx
-	singleSnap      [1]*durable.Snapshot
-	singleSnapWide  bool
-	sel16Buf        []uint16
-	strSelIdx       []uint32
-	topKIdx         []int32
-	topKI64         []int64
-	topKF64         []float64
-	gatherKeys      []int64
-	gatherVals      []int64
-	compressedStats CompressedExecStats
-	mergeWG         sync.WaitGroup
-	mergeOKs        [64]bool
-	cachedNames     []string
-	physSidecars    []ColumnarSidecarKind
-	fallbackSeg     store.Segment
-	rowJSON         []byte
+	batch               columnbatch.Batch
+	projectionIndex     []projectionSlot
+	projCols            []int
+	valToBatch          []int
+	numToBatch          []int
+	pred                columnarPredScratch
+	hashes              []uint64
+	aggs                []columnarAggState
+	aggOps              []columnarAggOp
+	groups              columnarGroupTable
+	mergeParts          []columnarGroupTable
+	groupOrder          []int
+	partOrder           []uint64
+	topN                columnarTopNHeap
+	workers             []fileColumnarWorker
+	cSc                 CompressedExecScratch
+	cPreds              []CompressedPredicate
+	cPredBytesIn        [][]byte
+	cPredI64In          []int64
+	cWorkerScs          []*CompressedExecScratch
+	singleRowCtx        singleRowAggScanCtx
+	groupedCtx          groupedAggScanCtx
+	topNCtx             topNScanCtx
+	singleParCtx        singleRowAggParallelCtx
+	groupParCtx         groupParallelScanCtx
+	topNParCtx          topNParallelScanCtx
+	colParScan          durable.ColumnarParallelScanScratch
+	colPlan             colPlanScratch
+	slotBuf             [48]int
+	extraSlots          []int
+	projCtx             projectionScanCtx
+	singleSnap          [1]*durable.Snapshot
+	singleSnapWide      bool
+	sel16Buf            []uint16
+	strSelIdx           []uint32
+	topKIdx             []int32
+	topKI64             []int64
+	topKF64             []float64
+	gatherKeys          []int64
+	gatherVals          []int64
+	compressedStats     CompressedExecStats
+	mergePool           *groupMergePool
+	mergePoolCleanup    runtime.Cleanup
+	mergePoolHasCleanup bool
+	mergeOKs            [64]bool
+	cachedNames         []string
+	physSidecars        []ColumnarSidecarKind
+	fallbackSeg         store.Segment
+	rowJSON             []byte
 }
 
 func (s *fileColumnarScratch) setSchemaSidecars(schema *ColumnarSchema) {
@@ -203,6 +205,14 @@ func (s *fileColumnarScratch) sidecarAt(phys int) ColumnarSidecarKind {
 func (s *fileColumnarScratch) release() {
 	if s == nil {
 		return
+	}
+	if s.mergePoolHasCleanup {
+		s.mergePoolCleanup.Stop()
+		s.mergePoolHasCleanup = false
+	}
+	if s.mergePool != nil {
+		s.mergePool.stop()
+		s.mergePool = nil
 	}
 	s.batch = columnbatch.Batch{}
 	s.projectionIndex = nil

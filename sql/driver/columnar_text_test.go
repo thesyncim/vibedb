@@ -1,6 +1,7 @@
 package driver_test
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math/rand"
@@ -8,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func openPairedTextDBs(t *testing.T, createBody string) (docDB, colDB *sql.DB) {
@@ -587,8 +590,117 @@ func TestColumnarFullOrderMinMaxDistinctJoin(t *testing.T) {
 		{`SELECT COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host WHERE d.host = 'alpha.example.com'`, false},
 		{`SELECT COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host WHERE d.host = ''`, false},
 		{`SELECT COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host WHERE d.host = 'no-match'`, false},
+		// Standalone COUNT(DISTINCT text) fast path and edge cases.
+		{`SELECT COUNT(DISTINCT url) FROM items_colplan`, false},
+		{`SELECT COUNT(DISTINCT url) AS distinct_urls FROM items_colplan`, false},
+		{`SELECT COUNT(DISTINCT url) FROM items_colplan WHERE host = 'alpha.example.com'`, false},
+		{`SELECT COUNT(DISTINCT url) FROM items_colplan WHERE id < 0`, false},
+		{`SELECT COUNT(DISTINCT txt) FROM all_null_txt`, false},
+		{`SELECT COUNT(DISTINCT url) FROM items_colplan LIMIT 1`, false},
+		{`SELECT COUNT(DISTINCT url) FROM items_colplan LIMIT 0`, false},
+		{`SELECT COUNT(DISTINCT url) FROM items_colplan OFFSET 1`, false},
+		{`SELECT COUNT(DISTINCT id) FROM items_colplan`, false},
 	}
 	for _, tc := range queries {
 		assertQueriesEqual(t, docDB, colDB, tc.q, tc.ordered)
+	}
+}
+
+func TestColumnarTextWorkloadsWarmZeroAlloc(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "col.vdb")
+	db, err := sql.Open("vibedb", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE items (id BIGINT PRIMARY KEY, url TEXT, host TEXT, sku TEXT, amount BIGINT) USING columnar`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create: %v", err)
+	}
+	const totalRows = 12000
+	const chunk = 400
+	for start := 1; start <= totalRows; start += chunk {
+		end := min(start+chunk-1, totalRows)
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO items (id, url, host, sku, amount) VALUES `)
+		for id := start; id <= end; id++ {
+			if id > start {
+				sb.WriteByte(',')
+			}
+			var urlSQL, hostSQL, skuSQL string
+			if id%29 == 0 {
+				urlSQL = "NULL"
+			} else {
+				urlSQL = fmt.Sprintf(`'https://api.example.com/v2/items/%06d/detail?tab=overview'`, id%5000)
+			}
+			if id%23 == 0 {
+				hostSQL = "NULL"
+			} else {
+				hostSQL = fmt.Sprintf(`'svc-%02d.edge.example.net'`, id%32)
+			}
+			if id%19 == 0 {
+				skuSQL = "NULL"
+			} else {
+				skuSQL = fmt.Sprintf(`'SKU-%06d'`, id%500)
+			}
+			fmt.Fprintf(&sb, "(%d,%s,%s,%s,%d)", id, urlSQL, hostSQL, skuSQL, int64(id%1000)*10)
+		}
+		if _, err := db.Exec(sb.String()); err != nil {
+			_ = db.Close()
+			t.Fatalf("insert %d..%d: %v", start, end, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close after load: %v", err)
+	}
+
+	ctx := context.Background()
+	rt, err := sqldriver.Open(path)
+	if err != nil {
+		t.Fatalf("runtime open: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+	sess, err := rt.NewSession(ctx)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{"count_distinct_url", `SELECT COUNT(DISTINCT url) FROM items`},
+		{"count_distinct_url_where", `SELECT COUNT(DISTINCT url) FROM items WHERE host = 'svc-03.edge.example.net'`},
+		{"group_by_url", `SELECT url, COUNT(*) FROM items GROUP BY url`},
+		{"group_by_host", `SELECT host, COUNT(*), SUM(amount) FROM items GROUP BY host`},
+		{"order_by_url_full", `SELECT id, url FROM items ORDER BY url`},
+		{"order_by_url_limit5", `SELECT id, url FROM items ORDER BY url DESC LIMIT 5`},
+		{"minmax_url", `SELECT MIN(url), MAX(url) FROM items`},
+	}
+
+	var cur sqldriver.Cursor
+	for _, tc := range queries {
+		ps, err := sess.Prepare(ctx, tc.sql)
+		if err != nil {
+			t.Fatalf("prepare %s: %v", tc.name, err)
+		}
+		drain := func() {
+			if err := ps.QueryInto(ctx, nil, &cur); err != nil {
+				t.Fatalf("QueryInto %s: %v", tc.name, err)
+			}
+			for cur.Next() {
+			}
+			if err := cur.Close(); err != nil {
+				t.Fatalf("cur.Close %s: %v", tc.name, err)
+			}
+		}
+		drain()
+		drain()
+		allocs := testing.AllocsPerRun(10, drain)
+		_ = ps.Close()
+		if allocs != 0 {
+			t.Errorf("%s warm allocs=%v, want 0", tc.name, allocs)
+		}
 	}
 }

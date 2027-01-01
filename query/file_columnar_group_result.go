@@ -2,14 +2,17 @@ package query
 
 import (
 	"cmp"
+	"math"
+	"math/bits"
+	"runtime"
+	"slices"
+	"sync"
+
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/memlife"
-	"math"
-	"math/bits"
-	"slices"
 )
 
 type columnarDenseGroupScratch struct {
@@ -682,6 +685,83 @@ func (p *plan) materializeColumnarGroups(e *Exec, sc *fileColumnarScratch) (bool
 	return true, nil
 }
 
+type groupMergeDispatch struct {
+	parts        []columnarGroupTable
+	ws           []fileColumnarWorker
+	workers      int
+	numGroupCols int
+	cols         []planColumn
+	partShift    uint
+	oks          *[64]bool
+}
+
+func (d *groupMergeDispatch) clearRefs() {
+	d.parts = nil
+	d.ws = nil
+	d.cols = nil
+	d.oks = nil
+	d.workers = 0
+	d.numGroupCols = 0
+	d.partShift = 0
+}
+
+func (d *groupMergeDispatch) runPart(pi int) bool {
+	dst := &d.parts[pi]
+	for w := 0; w < d.workers; w++ {
+		if len(d.ws[w].groups.entries) == 0 {
+			continue
+		}
+		if !dst.mergeFromPartition(&d.ws[w].groups, d.numGroupCols, d.cols, pi, d.partShift) {
+			return false
+		}
+	}
+	return true
+}
+
+type groupMergePool struct {
+	d      groupMergeDispatch
+	wake   []chan struct{}
+	runWG  sync.WaitGroup
+	exitWG sync.WaitGroup
+}
+
+func (p *groupMergePool) ensureWorkers(n int) {
+	for len(p.wake) < n {
+		idx := len(p.wake) + 1
+		wake := make(chan struct{}, 1)
+		p.wake = append(p.wake, wake)
+		p.exitWG.Add(1)
+		go p.serve(idx, wake)
+	}
+}
+
+func (p *groupMergePool) serve(pi int, wake chan struct{}) {
+	defer p.exitWG.Done()
+	for range wake {
+		p.d.oks[pi] = p.d.runPart(pi)
+		p.runWG.Done()
+	}
+}
+
+func (p *groupMergePool) stop() {
+	for _, ch := range p.wake {
+		close(ch)
+	}
+	p.exitWG.Wait()
+	p.wake = nil
+	p.d.clearRefs()
+}
+
+func (sc *fileColumnarScratch) ensureGroupMergePool() *groupMergePool {
+	if sc.mergePool == nil {
+		p := new(groupMergePool)
+		sc.mergePool = p
+		sc.mergePoolCleanup = runtime.AddCleanup(sc, (*groupMergePool).stop, p)
+		sc.mergePoolHasCleanup = true
+	}
+	return sc.mergePool
+}
+
 func (p *plan) mergeAndMaterializeColumnarGroups(
 	e *Exec,
 	sc *fileColumnarScratch,
@@ -703,29 +783,29 @@ func (p *plan) mergeAndMaterializeColumnarGroups(
 			for pi := 0; pi < numParts; pi++ {
 				parts[pi].reset()
 			}
-			wg := &sc.mergeWG
 			oks := &sc.mergeOKs
-			mergePart := func(pi int) bool {
-				dst := &parts[pi]
-				for w := 0; w < workers; w++ {
-					if len(ws[w].groups.entries) == 0 {
-						continue
-					}
-					if !dst.mergeFromPartition(&ws[w].groups, numGroupCols, p.columns, pi, partShift) {
-						return false
-					}
+			mp := sc.ensureGroupMergePool()
+			mp.d = groupMergeDispatch{
+				parts:        parts,
+				ws:           ws,
+				workers:      workers,
+				numGroupCols: numGroupCols,
+				cols:         p.columns,
+				partShift:    partShift,
+				oks:          oks,
+			}
+			if numParts > 1 {
+				mp.ensureWorkers(numParts - 1)
+				mp.runWG.Add(numParts - 1)
+				for pi := 1; pi < numParts; pi++ {
+					mp.wake[pi-1] <- struct{}{}
 				}
-				return true
 			}
-			for pi := 1; pi < numParts; pi++ {
-				wg.Add(1)
-				go func(idx int) {
-					defer wg.Done()
-					oks[idx] = mergePart(idx)
-				}(pi)
+			oks[0] = mp.d.runPart(0)
+			if numParts > 1 {
+				mp.runWG.Wait()
 			}
-			oks[0] = mergePart(0)
-			wg.Wait()
+			mp.d.clearRefs()
 			for pi := 0; pi < numParts; pi++ {
 				if !oks[pi] {
 					return false, nil
