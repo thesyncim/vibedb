@@ -165,7 +165,7 @@ func (c *Table) appendColumnarBatchTail(
 		return false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	n := view.Len()
-	if n == 0 || n >= storeio.ColumnarPrimaryLeafMaxRows {
+	if view.IsWide() || n == 0 || n >= storeio.ColumnarPrimaryLeafMaxRows {
 		return false, nil
 	}
 	mut := &c.batchPrimaryMutations[leaf.mutationAt]

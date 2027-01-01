@@ -411,8 +411,8 @@ func TestColumnarSalvageCatalogLossAndCorruptLeaf(t *testing.T) {
 			}
 			payload := page[storeio.PageHeaderSize:]
 			h, err := columnbatch.ParseLeafHeader(payload)
-			if err != nil || h.Flags != 0 || h.StripeSecLen == 0 {
-				t.Fatalf("want standard leaf with inline stripe, got %+v, %v", h, err)
+			if err != nil || h.Flags&^columnbatch.LeafFlagWideSkip != 0 || h.StripeSecLen == 0 {
+				t.Fatalf("want inline stripe leaf, got %+v, %v", h, err)
 			}
 			end := columnbatch.LeafHeaderBytes + int(h.KeySecLen) + int(h.StripeSecLen)
 			payload[end-1] ^= 0x80

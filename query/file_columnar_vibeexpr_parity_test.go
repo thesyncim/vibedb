@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -322,6 +323,53 @@ func TestFileColumnarVibeexprStrView16NullableValAndCountStar(t *testing.T) {
 	})
 }
 
+func runColVsDocTopKParity(t *testing.T, colSrc, docSrc Source, sqls []string) {
+	t.Helper()
+	for _, sql := range sqls {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := PrepareStatement(sql)
+			if err != nil {
+				t.Fatalf("PrepareStatement: %v", err)
+			}
+			defer stmt.Release()
+			var got, want Exec
+			defer got.Release()
+			defer want.Release()
+			got.Options.Workers = 1
+			for run := range 2 {
+				if _, err := stmt.RunInto(&got, colSrc, nil); err != nil {
+					t.Fatalf("col run %d: %v", run, err)
+				}
+				if !got.Stats.ColumnarScan {
+					t.Fatalf("expected ColumnarScan=true on %q", sql)
+				}
+			}
+			if _, err := stmt.RunInto(&want, docSrc, nil); err != nil {
+				t.Fatalf("doc run: %v", err)
+			}
+			if got.Result.RowCount != want.Result.RowCount || len(got.Result.Columns) != len(want.Result.Columns) {
+				t.Fatalf("SQL %q shape mismatch: got=(%d,%d) want=(%d,%d)",
+					sql, got.Result.RowCount, len(got.Result.Columns), want.Result.RowCount, len(want.Result.Columns))
+			}
+			gotRows := make([]string, got.Result.RowCount)
+			wantRows := make([]string, want.Result.RowCount)
+			for r := range got.Result.RowCount {
+				gKey, wKey := got.Result.Columns[1].Cells[r], want.Result.Columns[1].Cells[r]
+				if gKey.String() != wKey.String() {
+					t.Fatalf("SQL %q row %d order-key mismatch: got=%s want=%s", sql, r, gKey.String(), wKey.String())
+				}
+				gotRows[r] = got.Result.Columns[0].Cells[r].String() + "," + gKey.String() + "," + got.Result.Columns[2].Cells[r].String()
+				wantRows[r] = want.Result.Columns[0].Cells[r].String() + "," + wKey.String() + "," + want.Result.Columns[2].Cells[r].String()
+			}
+			slices.Sort(gotRows)
+			slices.Sort(wantRows)
+			if !slices.Equal(gotRows, wantRows) {
+				t.Fatalf("SQL %q tie-set mismatch:\n  got  %v\n  want %v", sql, gotRows, wantRows)
+			}
+		})
+	}
+}
+
 func TestFileColumnarVibeexprTopKAndFilteredGroupByParity(t *testing.T) {
 	// Non-null score & val/grp for Top-K / filtered dense+radix GROUP BY JIT paths.
 	genNonNull := func(i int) wave6Row {
@@ -333,12 +381,16 @@ func TestFileColumnarVibeexprTopKAndFilteredGroupByParity(t *testing.T) {
 	colSrc := FromFileColumnar(colSnap, schema)
 	docSrc := FromFile(docSnap)
 
-	runColVsDocParity(t, colSrc, docSrc, []string{
+	runColVsDocTopKParity(t, colSrc, docSrc, []string{
 		// Top-K projecting TypeBytes + TypeFloat64 + TypeInt64 (exercises Bug Fix 1).
+		// Single-key ORDER BY leaves tie order unspecified; assert exact sort-key
+		// sequence and exact row multiset parity with the document engine.
 		`SELECT id, score, name FROM t ORDER BY score DESC LIMIT 12`,
 		`SELECT id, score, name FROM t WHERE val > 0 ORDER BY score ASC LIMIT 12`,
 		`SELECT id, score, name FROM t WHERE score >= -5.0 AND score <= 30.0 ORDER BY score DESC LIMIT 15`,
 		`SELECT id, val, name FROM t WHERE grp >= 10 AND grp <= 40 ORDER BY val DESC LIMIT 10`,
+	})
+	runColVsDocParity(t, colSrc, docSrc, []string{
 		// Filtered dense GROUP BY (0..63)
 		`SELECT grp, COUNT(*), SUM(val) FROM t WHERE score > 0.0 GROUP BY grp ORDER BY grp ASC`,
 		`SELECT grp, COUNT(*), SUM(val) FROM t WHERE score > 0.0 GROUP BY grp ORDER BY grp DESC LIMIT 8`,

@@ -3,6 +3,9 @@ package durable
 import (
 	"encoding/binary"
 	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
@@ -175,6 +178,382 @@ func (c *Table) visitColumnarRawLease(
 	blockView.wide = wv
 	defer func() { blockView.wide = storeio.ColumnarWideLeafView{} }()
 	return fn(blockView)
+}
+
+func (c *Table) visitColumnarRawLeaseCtx(
+	lease *storeio.PageLease, bucket storeio.BucketID,
+	blockView *ColumnarRawBlockView,
+	ctx any, worker int,
+	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
+) error {
+	defer lease.Release()
+	wv, empty, err := admitColumnarWideLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
+	if err != nil || empty {
+		return err
+	}
+	blockView.wide = wv
+	defer func() { blockView.wide = storeio.ColumnarWideLeafView{} }()
+	return fn(ctx, worker, blockView)
+}
+
+type columnarRawScanJob struct {
+	c              *Table
+	state          *fileStoreState
+	router         *storeio.ResidentPrimaryRouter
+	useRouter      bool
+	residentRoutes []storeio.ResidentPrimaryRoute
+	catalogRoutes  []storeio.SegmentedTabletRouterRoute
+	totalRoutes    int
+	ctx            any
+	fn             func(ctx any, worker int, v *ColumnarRawBlockView) error
+	nextIdx        atomic.Int64
+	stopFlag       atomic.Bool
+	errs           []error
+}
+
+type columnarRawScanPool struct {
+	job    *columnarRawScanJob
+	views  []ColumnarRawBlockView
+	wake   []chan struct{}
+	runWG  sync.WaitGroup
+	exitWG sync.WaitGroup
+}
+
+func (p *columnarRawScanPool) ensureWorkers(n int) {
+	for len(p.wake) < n {
+		id := len(p.wake) + 1
+		wake := make(chan struct{}, 1)
+		p.wake = append(p.wake, wake)
+		p.views = append(p.views, ColumnarRawBlockView{})
+		p.exitWG.Add(1)
+		go p.serve(id, wake)
+	}
+}
+
+func (p *columnarRawScanPool) serve(workerID int, wake chan struct{}) {
+	defer p.exitWG.Done()
+	for range wake {
+		job := p.job
+		runColumnarRawScanWorker(job, workerID, &p.views[workerID-1])
+		p.runWG.Done()
+	}
+}
+
+func (p *columnarRawScanPool) stop() {
+	for _, ch := range p.wake {
+		close(ch)
+	}
+	p.exitWG.Wait()
+	p.wake = nil
+	p.views = nil
+	p.job = nil
+}
+
+func runColumnarRawScanWorker(job *columnarRawScanJob, workerID int, blockView *ColumnarRawBlockView) {
+	const chunkLeaves = 4
+	c := job.c
+	state := job.state
+	router := job.router
+	useRouter := job.useRouter
+	ctx := job.ctx
+	fn := job.fn
+	totalRoutes := job.totalRoutes
+	blockView.table = c
+	blockView.state = state
+	defer func() { *blockView = ColumnarRawBlockView{} }()
+	for !job.stopFlag.Load() {
+		start := int(job.nextIdx.Add(chunkLeaves) - chunkLeaves)
+		if start >= totalRoutes {
+			return
+		}
+		end := min(start+chunkLeaves, totalRoutes)
+		for i := start; i < end; i++ {
+			if job.stopFlag.Load() {
+				return
+			}
+			var (
+				lease  storeio.PageLease
+				bucket storeio.BucketID
+				err    error
+			)
+			if useRouter {
+				route := job.residentRoutes[i]
+				bucket = route.Bucket
+				lease, err = router.AcquireLeaf(c.cache, route)
+			} else {
+				route := job.catalogRoutes[i]
+				bucket = route.Bucket
+				lease, err = c.cache.Acquire(route.Ref)
+			}
+			if err == nil {
+				err = c.visitColumnarRawLeaseCtx(&lease, bucket, blockView, ctx, workerID, fn)
+			}
+			if err != nil {
+				job.errs[workerID] = err
+				job.stopFlag.Store(true)
+				return
+			}
+		}
+	}
+}
+
+// ColumnarRawParallelScanScratch owns reusable route slices, worker state, and
+// a parked worker pool for ScanColumnarRawStripesParallelCtxInto so warm
+// zero-copy parallel raw scans allocate 0 B/op. Not safe for concurrent use by
+// multiple goroutines.
+type ColumnarRawParallelScanScratch struct {
+	residentRoutes []storeio.ResidentPrimaryRoute
+	catalogRoutes  []storeio.SegmentedTabletRouterRoute
+	blockView0     ColumnarRawBlockView
+	job            columnarRawScanJob
+	pool           *columnarRawScanPool
+	cleanup        runtime.Cleanup
+	hasCleanup     bool
+}
+
+// Release stops parked workers and clears retained route buffers.
+func (s *ColumnarRawParallelScanScratch) Release() {
+	if s == nil {
+		return
+	}
+	if s.hasCleanup {
+		s.cleanup.Stop()
+		s.hasCleanup = false
+	}
+	if s.pool != nil {
+		s.pool.stop()
+		s.pool = nil
+	}
+	s.residentRoutes = nil
+	s.catalogRoutes = nil
+	s.blockView0 = ColumnarRawBlockView{}
+	s.job = columnarRawScanJob{}
+}
+
+func (s *ColumnarRawParallelScanScratch) ensurePool() *columnarRawScanPool {
+	if s.pool == nil {
+		p := new(columnarRawScanPool)
+		s.pool = p
+		s.cleanup = runtime.AddCleanup(s, (*columnarRawScanPool).stop, p)
+		s.hasCleanup = true
+	}
+	return s.pool
+}
+
+// ScanColumnarRawStripesParallelCtxInto visits every non-empty "VCLF" columnar
+// primary leaf in this Snapshot's pinned generation in parallel across up to
+// workers goroutines, yielding zero-copy ColumnarRawBlockView handles directly
+// over pinned cache leases (no staging memcpy). Reuses scratch and its parked
+// worker pool for 0-alloc warm scans. The view and any borrowed inline bytes
+// expire when fn returns. Order across workers is unspecified.
+func (s *Snapshot) ScanColumnarRawStripesParallelCtxInto(
+	scratch *ColumnarRawParallelScanScratch,
+	workers int,
+	ctx any,
+	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
+) error {
+	if s == nil || s.collection == nil || s.state == nil {
+		return ErrClosed
+	}
+	if fn == nil {
+		return nil
+	}
+	if s.state.root.PrimaryRoot == (storeio.PageRef{}) {
+		return nil
+	}
+	if gen := s.state.root.Generation; gen != 0 && s.collection.nonColumnarGen.Load() == gen {
+		return ErrColumnarLeafMismatch
+	}
+	if scratch == nil {
+		var tmp ColumnarRawParallelScanScratch
+		defer tmp.Release()
+		return s.ScanColumnarRawStripesParallelCtxInto(&tmp, workers, ctx, fn)
+	}
+	c := s.collection
+	state := s.state
+	catBounds := c.primaryCatalogBounds(state)
+
+	// Direct single-leaf fast path (0 goroutines, 0 closures, 0 allocs warm).
+	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
+		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		bucket := storeio.BucketID(bucketU)
+		lease, err := c.cache.Acquire(state.root.PrimaryRoot)
+		if err != nil {
+			return err
+		}
+		blockView := &scratch.blockView0
+		blockView.table = c
+		blockView.state = state
+		defer func() { *blockView = ColumnarRawBlockView{} }()
+		return c.visitColumnarRawLeaseCtx(&lease, bucket, blockView, ctx, 0, fn)
+	}
+
+	router := c.primaryRouter.Load()
+	if workers <= 1 {
+		blockView := &scratch.blockView0
+		blockView.table = c
+		blockView.state = state
+		defer func() { *blockView = ColumnarRawBlockView{} }()
+		if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
+			n := router.Len()
+			for rank := 0; rank < n; rank++ {
+				route, ok := router.RouteAtRank(rank)
+				if !ok {
+					return storeio.ErrSegmentedTabletRouterCorrupt
+				}
+				if route.Ref.Generation <= state.root.Generation {
+					lease, err := router.AcquireLeaf(c.cache, route)
+					if err != nil {
+						return err
+					}
+					if err := c.visitColumnarRawLeaseCtx(&lease, route.Bucket, blockView, ctx, 0, fn); err != nil {
+						return err
+					}
+					continue
+				}
+				_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
+				if !floorOK {
+					return storeio.ErrSegmentedTabletRouterCorrupt
+				}
+				rootedRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
+				if err != nil {
+					return err
+				}
+				lease, err := c.cache.Acquire(rootedRoute.Ref)
+				if err != nil {
+					return err
+				}
+				if err := c.visitColumnarRawLeaseCtx(&lease, rootedRoute.Bucket, blockView, ctx, 0, fn); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+			lease, err := c.cache.Acquire(route.Ref)
+			if err != nil {
+				return err
+			}
+			return c.visitColumnarRawLeaseCtx(&lease, route.Bucket, blockView, ctx, 0, fn)
+		})
+	}
+
+	useRouter := false
+	scratch.residentRoutes = scratch.residentRoutes[:0]
+	scratch.catalogRoutes = scratch.catalogRoutes[:0]
+	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
+		n := router.Len()
+		if cap(scratch.residentRoutes) < n {
+			scratch.residentRoutes = make([]storeio.ResidentPrimaryRoute, 0, n)
+		}
+		allCurrent := true
+		for rank := 0; rank < n; rank++ {
+			route, ok := router.RouteAtRank(rank)
+			if !ok {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			if route.Ref.Generation > state.root.Generation {
+				allCurrent = false
+				break
+			}
+			scratch.residentRoutes = append(scratch.residentRoutes, route)
+		}
+		if allCurrent && router.Generation() == state.root.Generation {
+			useRouter = true
+		} else {
+			scratch.residentRoutes = scratch.residentRoutes[:0]
+		}
+	}
+	if !useRouter {
+		if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+			scratch.catalogRoutes = append(scratch.catalogRoutes, route)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	totalRoutes := len(scratch.catalogRoutes)
+	if useRouter {
+		totalRoutes = len(scratch.residentRoutes)
+	}
+	if totalRoutes == 0 {
+		return nil
+	}
+	if totalRoutes == 1 {
+		blockView := &scratch.blockView0
+		blockView.table = c
+		blockView.state = state
+		defer func() { *blockView = ColumnarRawBlockView{} }()
+		var (
+			lease  storeio.PageLease
+			bucket storeio.BucketID
+			err    error
+		)
+		if useRouter {
+			route := scratch.residentRoutes[0]
+			bucket = route.Bucket
+			lease, err = router.AcquireLeaf(c.cache, route)
+		} else {
+			route := scratch.catalogRoutes[0]
+			bucket = route.Bucket
+			lease, err = c.cache.Acquire(route.Ref)
+		}
+		if err != nil {
+			return err
+		}
+		return c.visitColumnarRawLeaseCtx(&lease, bucket, blockView, ctx, 0, fn)
+	}
+	if workers > totalRoutes {
+		workers = totalRoutes
+	}
+	job := &scratch.job
+	if cap(job.errs) < workers {
+		job.errs = make([]error, workers)
+	}
+	errs := job.errs[:workers]
+	clear(errs)
+	job.c = c
+	job.state = state
+	job.router = router
+	job.useRouter = useRouter
+	job.residentRoutes = scratch.residentRoutes
+	job.catalogRoutes = scratch.catalogRoutes
+	job.totalRoutes = totalRoutes
+	job.ctx = ctx
+	job.fn = fn
+	job.nextIdx.Store(0)
+	job.stopFlag.Store(false)
+	job.errs = errs
+
+	pool := scratch.ensurePool()
+	pool.ensureWorkers(workers - 1)
+	pool.job = job
+	pool.runWG.Add(workers - 1)
+	for w := 1; w < workers; w++ {
+		pool.wake[w-1] <- struct{}{}
+	}
+	runColumnarRawScanWorker(job, 0, &scratch.blockView0)
+	pool.runWG.Wait()
+	pool.job = nil
+
+	var firstErr error
+	for w := 0; w < workers; w++ {
+		if firstErr == nil && errs[w] != nil {
+			firstErr = errs[w]
+		}
+	}
+	clear(errs)
+	job.c = nil
+	job.state = nil
+	job.router = nil
+	job.residentRoutes = nil
+	job.catalogRoutes = nil
+	job.ctx = nil
+	job.fn = nil
+	return firstErr
 }
 
 type columnarOverflowBuf struct {

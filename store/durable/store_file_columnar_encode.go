@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math/bits"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
@@ -19,6 +20,11 @@ type columnarRewrite struct {
 	leaves                        [8]storeio.SegmentedTabletRouterLeaf
 	stagedLeaves, merged, encoded [8]columnarEncodedLeaf
 	builder                       storeio.ColumnarPrimaryLeafBuilder
+	wideBuilder                   storeio.ColumnarWideLeafBuilder
+	stripeEnc                     columnbatch.StripeEncoder
+	keyBlock                      []byte
+	stripeBuf                     []byte
+	skipBuf                       []byte
 	staged                        []byte
 	stagedLease                   memlife.SlabLease
 	fences                        []byte
@@ -163,6 +169,23 @@ func (w *columnarRewrite) reset() {
 		w.arena = nil
 	}
 	w.builder.ResetScratch()
+	w.wideBuilder.Reset()
+	w.stripeEnc.ResetScratch()
+	if cap(w.keyBlock) > 2*storeio.CommonPrimaryLeafMaxExtentBytes {
+		w.keyBlock = nil
+	} else {
+		w.keyBlock = w.keyBlock[:0]
+	}
+	if cap(w.stripeBuf) > 2*storeio.CommonPrimaryLeafMaxExtentBytes {
+		w.stripeBuf = nil
+	} else {
+		w.stripeBuf = w.stripeBuf[:0]
+	}
+	if cap(w.skipBuf) > 2*storeio.CommonPrimaryLeafMaxExtentBytes {
+		w.skipBuf = nil
+	} else {
+		w.skipBuf = w.skipBuf[:0]
+	}
 }
 
 func (w *columnarRewrite) release() {
@@ -403,21 +426,49 @@ func encodeOneColumnarLeafFitting(
 	// a leaf after another one usually takes one. count rows fit, over do not.
 	count, over := 0, len(keys)+1
 	var page []byte // of count rows, unless a later attempt took its place
-	encode := func(rows int) error {
+	encode := func(rows int) (int, error) {
 		view := batch
 		if rows < len(keys) {
 			view = splitBatch
 			if err := batch.SliceRowsInto(splitBatch, 0, rows); err != nil {
-				return err
+				return 0, err
 			}
 		}
-		var err error
-		page, err = storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:rows], view, &w.builder)
-		return err
+		keyBlock, err := storeio.EncodeColumnarKeyBlockInto(w.keyBlock[:0], keys[:rows])
+		if err != nil {
+			return 0, err
+		}
+		w.keyBlock = keyBlock
+		stripeData, err := w.stripeEnc.EncodeBatch(w.stripeBuf[:0], view)
+		if err != nil {
+			return 0, fmt.Errorf("%w: columnar stripe encode: %w", storeio.ErrInvalidWrite, err)
+		}
+		w.stripeBuf = stripeData
+		wb := columnbatch.WideBatch{Cols: view.Cols, Rows: view.Rows}
+		skipMeta, err := storeio.BuildColumnarWideSkipMetaInto(w.skipBuf[:0], &wb, nil, &w.wideBuilder)
+		if err != nil {
+			return 0, err
+		}
+		w.skipBuf = skipMeta
+		size := columnbatch.LeafHeaderBytes + len(keyBlock) + len(stripeData) + len(skipMeta)
+		if size > storeio.ColumnarPrimaryLeafMaxPayload {
+			return size, storeio.ErrCommonPrimaryLeafFull
+		}
+		var inlined bool
+		page, inlined, err = storeio.BuildColumnarWideLeafInline(
+			w.page[:], hdr, storeio.WideKeys{Data: keyBlock}, stripeData, skipMeta,
+			rows, len(view.Cols), &w.wideBuilder,
+		)
+		if err != nil {
+			return size, err
+		}
+		if !inlined {
+			return size, storeio.ErrCommonPrimaryLeafFull
+		}
+		return size, nil
 	}
 	for try, rows := 1, w.fit.fill(len(keys)); ; try++ {
-		err := encode(rows)
-		size := w.builder.Size()
+		size, err := encode(rows)
 		switch {
 		case err == nil:
 			count = rows
@@ -441,7 +492,7 @@ func encodeOneColumnarLeafFitting(
 		return columnarEncodedLeaf{}, 0, storeio.ErrCommonPrimaryLeafFull
 	}
 	if page == nil {
-		if err := encode(count); err != nil {
+		if _, err := encode(count); err != nil {
 			return columnarEncodedLeaf{}, 0, err
 		}
 	}
