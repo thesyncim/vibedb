@@ -642,6 +642,34 @@ func (p *plan) processColumnarGroupBatch(
 				}
 				return nil
 			}
+			if gCol.Type == columnbatch.TypeBytes {
+				h := resetSliceCap(*hashes, active)
+				clear(h)
+				h = columnbatch.HashColumn64(gCol, sel, h)
+				*hashes = h
+				countStarOnly := len(ops) == 1 && ops[0].code == aggOpCountStar
+				countAggIdx := 0
+				if countStarOnly {
+					countAggIdx = ops[0].aggIdx
+				}
+				for idx := 0; idx < active; idx++ {
+					row := idx
+					if sel != nil {
+						row = int(sel[idx])
+					}
+					gIdx, ok := groups.findOrInsertBytes(h[idx], gCol, columnbatch.TypeBytes, 0, p.columns, row)
+					if !ok {
+						return errColumnarNeedFallback
+					}
+					aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+					if countStarOnly {
+						aggs[countAggIdx].count++
+					} else if !applyColumnarAggOps(aggs, ops, b, row) {
+						return errColumnarNeedFallback
+					}
+				}
+				return nil
+			}
 		}
 	}
 	h := resetSliceCap(*hashes, active)
@@ -698,6 +726,9 @@ func (p *plan) mergeAndMaterializeColumnarGroups(
 			totalEntries += len(ws[w].groups.entries)
 		}
 		if totalEntries >= columnarPartMergeMinRows {
+			if handled, err := p.tryMergeAndMaterializeSingleBytesCountStar(e, sc, ws, workers); handled || err != nil {
+				return handled, err
+			}
 			numParts := nextPow2AtMost(workers, 16)
 			partShift := uint(64 - bits.TrailingZeros(uint(numParts)))
 			parts := sc.ensureMergeParts(numParts)

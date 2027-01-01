@@ -7,7 +7,10 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -26,7 +29,139 @@ import (
 //      encoded-dict join declines (e.g., EncPlain/EncFSST or large non-dict
 //      dimensions).
 
-const colPlanTextRadixMin = 32
+const (
+	colPlanTextRadixMin   = 32
+	colPlanMaxParts       = 16
+	colPlanRowWorkerShift = 24
+	colPlanRowLocalMask   = (1 << colPlanRowWorkerShift) - 1
+	colPlanDistinctTagSft = 32
+	colPlanDistinctIdxSft = 40
+	colPlanDistinctGenMsk = uint64(0xffffffff)
+	colPlanDistinctMaxIdx = (1 << 24) - 1
+)
+
+// colPlanFastBytesHash64 computes a fast, pure-Go 64-bit hash (wyhash-style
+// mixing with bits.Mul64, zero unsafe) for single-query in-memory hash tables.
+func colPlanFastBytesHash64(b []byte) uint64 {
+	const (
+		s0 = 0xa0761d6478bd642f
+		s1 = 0xe7037ed1a0b428db
+		s2 = 0x8ebc6af09c88c6e3
+		s3 = 0x589965cc75374cc3
+	)
+	n := len(b)
+	seed := uint64(n) ^ s0
+	var a, c uint64
+	if n <= 16 {
+		if n >= 4 {
+			a = (uint64(binary.LittleEndian.Uint32(b)) << 32) | uint64(binary.LittleEndian.Uint32(b[(n>>3)<<2:]))
+			c = (uint64(binary.LittleEndian.Uint32(b[n-4:])) << 32) | uint64(binary.LittleEndian.Uint32(b[n-4-((n>>3)<<2):]))
+		} else if n > 0 {
+			a = (uint64(b[0]) << 16) | (uint64(b[n>>1]) << 8) | uint64(b[n-1])
+		}
+	} else {
+		p := b
+		if len(p) > 48 {
+			see1, see2 := seed, seed
+			for len(p) > 48 {
+				hi0, lo0 := bits.Mul64(binary.LittleEndian.Uint64(p)^s1, binary.LittleEndian.Uint64(p[8:])^seed)
+				seed = hi0 ^ lo0
+				hi1, lo1 := bits.Mul64(binary.LittleEndian.Uint64(p[16:])^s2, binary.LittleEndian.Uint64(p[24:])^see1)
+				see1 = hi1 ^ lo1
+				hi2, lo2 := bits.Mul64(binary.LittleEndian.Uint64(p[32:])^s3, binary.LittleEndian.Uint64(p[40:])^see2)
+				see2 = hi2 ^ lo2
+				p = p[48:]
+			}
+			seed ^= see1 ^ see2
+		}
+		for len(p) > 16 {
+			hi, lo := bits.Mul64(binary.LittleEndian.Uint64(p)^s1, binary.LittleEndian.Uint64(p[8:])^seed)
+			seed = hi ^ lo
+			p = p[16:]
+		}
+		a = binary.LittleEndian.Uint64(b[n-16:])
+		c = binary.LittleEndian.Uint64(b[n-8:])
+	}
+	hi, lo := bits.Mul64(a^s1, c^seed)
+	hi, lo = bits.Mul64(lo^s0^uint64(n), hi^s1)
+	return hi ^ lo
+}
+
+// colPlanPool is a scratch-owned parked worker pool stopped on release() and
+// via runtime.AddCleanup. p.cs and p.fn are cleared after each run so parked
+// goroutines never pin colPlanScratch.
+type colPlanPool struct {
+	cs     *colPlanScratch
+	fn     func(cs *colPlanScratch, workerIdx int)
+	wake   []chan struct{}
+	runWG  sync.WaitGroup
+	exitWG sync.WaitGroup
+}
+
+func (p *colPlanPool) ensureWorkers(n int) {
+	for len(p.wake) < n {
+		id := len(p.wake) + 1
+		wake := make(chan struct{}, 1)
+		p.wake = append(p.wake, wake)
+		p.exitWG.Add(1)
+		go p.serve(id, wake)
+	}
+}
+
+func (p *colPlanPool) serve(id int, wake chan struct{}) {
+	defer p.exitWG.Done()
+	for range wake {
+		p.fn(p.cs, id)
+		p.runWG.Done()
+	}
+}
+
+func (p *colPlanPool) stop() {
+	for _, ch := range p.wake {
+		close(ch)
+	}
+	p.exitWG.Wait()
+	p.wake = nil
+	p.cs = nil
+	p.fn = nil
+}
+
+func (cs *colPlanScratch) ensurePool() *colPlanPool {
+	if cs.pool == nil {
+		p := new(colPlanPool)
+		cs.pool = p
+		cs.poolCleanup = runtime.AddCleanup(cs, (*colPlanPool).stop, p)
+		cs.poolHasCleanup = true
+	}
+	return cs.pool
+}
+
+func (cs *colPlanScratch) runParallel(n int, fn func(cs *colPlanScratch, workerIdx int)) {
+	if n <= 1 {
+		fn(cs, 0)
+		return
+	}
+	p := cs.ensurePool()
+	p.ensureWorkers(n - 1)
+	p.cs = cs
+	p.fn = fn
+	p.runWG.Add(n - 1)
+	for i := 1; i < n; i++ {
+		p.wake[i-1] <- struct{}{}
+	}
+	fn(cs, 0)
+	p.runWG.Wait()
+	p.cs = nil
+	p.fn = nil
+}
+
+func packColPlanRow(worker, localRow int) uint32 {
+	return (uint32(worker) << colPlanRowWorkerShift) | uint32(localRow)
+}
+
+func unpackColPlanRow(packed uint32) (worker, localRow int) {
+	return int(packed >> colPlanRowWorkerShift), int(packed & colPlanRowLocalMask)
+}
 
 type colPlanTextTask struct {
 	lo, hi int
@@ -35,9 +170,16 @@ type colPlanTextTask struct {
 	diff   uint64
 }
 
+type colPlanOrderTask struct {
+	lo, hi int
+	lcp    int
+	step   uint8
+	diff   uint64
+}
+
 type colPlanKeyedRow struct {
 	key uint64
-	row int32
+	row uint32
 }
 
 // colPlanCol stores one typed column accumulated across batches with zero Go
@@ -276,78 +418,857 @@ func (te *colPlanTextExtreme) updateMax(v []byte) {
 	}
 }
 
+type colPlanOrderWorker struct {
+	cols        []colPlanCol
+	initialized bool
+	rows        int
+	txtStack    []colPlanTextTask
+	hists       [256]int32
+	nullCount   int
+	byteTotals  []int
+	byteOffsets []int
+}
+
+func (ow *colPlanOrderWorker) resetTable(nCols int) {
+	if cap(ow.cols) < nCols {
+		ow.cols = make([]colPlanCol, nCols)
+	} else {
+		ow.cols = ow.cols[:nCols]
+	}
+	ow.initialized = false
+	ow.rows = 0
+	ow.nullCount = 0
+}
+
+func (ow *colPlanOrderWorker) release() {
+	for i := range ow.cols {
+		ow.cols[i].release()
+	}
+	*ow = colPlanOrderWorker{}
+}
+
+func (ow *colPlanOrderWorker) appendBatch(b *columnbatch.Batch, sel []uint16) bool {
+	add := b.Rows
+	if sel != nil {
+		add = len(sel)
+	}
+	if add == 0 {
+		return true
+	}
+	if len(b.Cols) != len(ow.cols) {
+		return false
+	}
+	if !ow.initialized {
+		for i := range ow.cols {
+			t := b.Cols[i].Type
+			if t == columnbatch.TypeDynamic {
+				return false
+			}
+			ow.cols[i].reset(t, b.Cols[i].Scale)
+		}
+		ow.initialized = true
+	}
+	baseRow := ow.rows
+	if baseRow+add > colPlanRowLocalMask {
+		return false
+	}
+	for i := range ow.cols {
+		if b.Cols[i].Type != ow.cols[i].typ {
+			return false
+		}
+		if !ow.cols[i].appendFromBatch(&b.Cols[i], sel, baseRow) {
+			return false
+		}
+	}
+	ow.rows = baseRow + add
+	return true
+}
+
 type columnarFullOrderCtx struct {
 	p               *plan
 	e               *Exec
 	sc              *fileColumnarScratch
 	cp              *colPlanScratch
-	cSc             *CompressedExecScratch
+	cScs            []*CompressedExecScratch
+	sel16Bufs       [][]uint16
+	preds           []columnarPredScratch
 	projCols        []int
 	hasUnhandled    bool
+	rowsScanned     []uint64
+	batches         []uint64
+	peakRows        []int
+	fullColsDecoded []uint64
+}
+
+type colPlanTextAggWorker struct {
+	extremes        []colPlanTextExtreme
+	aggs            []columnarAggState
+	sel16Buf        []uint16
+	pred            columnarPredScratch
+	freqView        columnbatch.DictFreqView
 	rowsScanned     uint64
 	batches         uint64
 	peakRows        int
 	fullColsDecoded uint64
+}
+
+func (tw *colPlanTextAggWorker) release() {
+	tw.pred.release()
+	*tw = colPlanTextAggWorker{}
 }
 
 type columnarTextAggCtx struct {
-	p               *plan
-	e               *Exec
-	sc              *fileColumnarScratch
-	cp              *colPlanScratch
-	cSc             *CompressedExecScratch
-	projCols        []int
-	hasUnhandled    bool
-	rowsScanned     uint64
-	batches         uint64
-	peakRows        int
-	fullColsDecoded uint64
+	p            *plan
+	e            *Exec
+	sc           *fileColumnarScratch
+	cp           *colPlanScratch
+	cScs         []*CompressedExecScratch
+	projCols     []int
+	hasUnhandled bool
+	workers      []colPlanTextAggWorker
+}
+
+type colPlanDistinctShard struct {
+	buckets []uint64 // (idx<<40) | (tag<<32) | gen
+	gen     uint64
+	hashes  []uint64
+	offs    []uint32
+	lens    []uint32
+}
+
+func (s *colPlanDistinctShard) reset() {
+	s.gen++
+	if s.gen == 0 || s.gen > colPlanDistinctGenMsk {
+		clear(s.buckets)
+		s.gen = 1
+	}
+	s.hashes = s.hashes[:0]
+	s.offs = s.offs[:0]
+	s.lens = s.lens[:0]
+}
+
+func (s *colPlanDistinctShard) release() {
+	*s = colPlanDistinctShard{}
+}
+
+func (s *colPlanDistinctShard) grow(newBuckets int) {
+	if cap(s.buckets) < newBuckets {
+		s.buckets = make([]uint64, newBuckets)
+	} else {
+		s.buckets = s.buckets[:newBuckets]
+		clear(s.buckets)
+	}
+	s.gen = 1
+	mask := uint64(newBuckets - 1)
+	for i, h := range s.hashes {
+		slot := h & mask
+		for (s.buckets[slot] & colPlanDistinctGenMsk) == s.gen {
+			slot = (slot + 1) & mask
+		}
+		tag := (h >> 56) << colPlanDistinctTagSft
+		s.buckets[slot] = s.gen | tag | (uint64(i) << colPlanDistinctIdxSft)
+	}
+}
+
+func (s *colPlanDistinctShard) add(h uint64, v []byte, arena *[]byte) (ok bool) {
+	if len(s.buckets) == 0 {
+		s.grow(64)
+	} else if (len(s.hashes)+1)*4 > len(s.buckets)*3 {
+		s.grow(len(s.buckets) * 2)
+	}
+	mask := uint64(len(s.buckets) - 1)
+	tag := (h >> 56) << colPlanDistinctTagSft
+	slot := h & mask
+	gen := s.gen
+	ar := *arena
+	for {
+		b := s.buckets[slot]
+		if (b & colPlanDistinctGenMsk) != gen {
+			break
+		}
+		if (b & (uint64(0xff) << colPlanDistinctTagSft)) == tag {
+			ei := b >> colPlanDistinctIdxSft
+			if s.hashes[ei] == h && int(s.lens[ei]) == len(v) {
+				off := uint64(s.offs[ei])
+				if bytes.Equal(ar[off:off+uint64(len(v))], v) {
+					return true
+				}
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	if len(s.hashes) >= colPlanDistinctMaxIdx {
+		return false
+	}
+	off := len(ar)
+	if uint64(off)+uint64(len(v)) > math.MaxUint32 {
+		return false
+	}
+	ar = append(ar, v...)
+	*arena = ar
+	ei := uint64(len(s.hashes))
+	s.hashes = append(s.hashes, h)
+	s.offs = append(s.offs, uint32(off))
+	s.lens = append(s.lens, uint32(len(v)))
+	s.buckets[slot] = gen | tag | (ei << colPlanDistinctIdxSft)
+	return true
+}
+
+type colPlanDistinctMergeSet struct {
+	buckets []uint64 // (idx<<40) | (tag<<32) | gen
+	gen     uint64
+	hashes  []uint64
+	owners  []uint16
+	offs    []uint32
+	lens    []uint32
+}
+
+func (m *colPlanDistinctMergeSet) reset() {
+	m.gen++
+	if m.gen == 0 || m.gen > colPlanDistinctGenMsk {
+		clear(m.buckets)
+		m.gen = 1
+	}
+	m.hashes = m.hashes[:0]
+	m.owners = m.owners[:0]
+	m.offs = m.offs[:0]
+	m.lens = m.lens[:0]
+}
+
+func (m *colPlanDistinctMergeSet) grow(newBuckets int) {
+	if cap(m.buckets) < newBuckets {
+		m.buckets = make([]uint64, newBuckets)
+	} else {
+		m.buckets = m.buckets[:newBuckets]
+		clear(m.buckets)
+	}
+	m.gen = 1
+	mask := uint64(newBuckets - 1)
+	for i, h := range m.hashes {
+		slot := h & mask
+		for (m.buckets[slot] & colPlanDistinctGenMsk) == m.gen {
+			slot = (slot + 1) & mask
+		}
+		tag := (h >> 56) << colPlanDistinctTagSft
+		m.buckets[slot] = m.gen | tag | (uint64(i) << colPlanDistinctIdxSft)
+	}
+}
+
+func (m *colPlanDistinctMergeSet) seedFrom(src *colPlanDistinctShard, owner uint16) bool {
+	n := len(src.hashes)
+	if n == 0 {
+		return true
+	}
+	if n > colPlanDistinctMaxIdx {
+		return false
+	}
+	need := 64
+	for need*3 < n*4 {
+		need <<= 1
+	}
+	if len(m.buckets) < need {
+		m.grow(need)
+	}
+	mask := uint64(len(m.buckets) - 1)
+	gen := m.gen
+	for i, h := range src.hashes {
+		slot := h & mask
+		for (m.buckets[slot] & colPlanDistinctGenMsk) == gen {
+			slot = (slot + 1) & mask
+		}
+		tag := (h >> 56) << colPlanDistinctTagSft
+		m.buckets[slot] = gen | tag | (uint64(i) << colPlanDistinctIdxSft)
+		m.hashes = append(m.hashes, h)
+		m.owners = append(m.owners, owner)
+		m.offs = append(m.offs, src.offs[i])
+		m.lens = append(m.lens, src.lens[i])
+	}
+	return true
+}
+
+func (m *colPlanDistinctMergeSet) addBorrowed(h uint64, owner uint16, off, ln uint32, workers []colPlanDistinctWorker) bool {
+	if len(m.buckets) == 0 {
+		m.grow(64)
+	} else if (len(m.hashes)+1)*4 > len(m.buckets)*3 {
+		m.grow(len(m.buckets) * 2)
+	}
+	mask := uint64(len(m.buckets) - 1)
+	tag := (h >> 56) << colPlanDistinctTagSft
+	slot := h & mask
+	gen := m.gen
+	v := workers[owner].arena[uint64(off) : uint64(off)+uint64(ln)]
+	for {
+		b := m.buckets[slot]
+		if (b & colPlanDistinctGenMsk) != gen {
+			break
+		}
+		if (b & (uint64(0xff) << colPlanDistinctTagSft)) == tag {
+			ei := b >> colPlanDistinctIdxSft
+			if m.hashes[ei] == h && m.lens[ei] == ln {
+				ew := m.owners[ei]
+				eOff := uint64(m.offs[ei])
+				if bytes.Equal(workers[ew].arena[eOff:eOff+uint64(ln)], v) {
+					return true
+				}
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	if len(m.hashes) >= colPlanDistinctMaxIdx {
+		return false
+	}
+	ei := uint64(len(m.hashes))
+	m.hashes = append(m.hashes, h)
+	m.owners = append(m.owners, owner)
+	m.offs = append(m.offs, off)
+	m.lens = append(m.lens, ln)
+	m.buckets[slot] = gen | tag | (ei << colPlanDistinctIdxSft)
+	return true
+}
+
+type colPlanDistinctWorker struct {
+	shards   [colPlanMaxParts]colPlanDistinctShard
+	arena    []byte
+	freqView columnbatch.DictFreqView
+	sel16Buf []uint16
+	ok       bool
+}
+
+func (dw *colPlanDistinctWorker) reset(numParts int) {
+	for p := range numParts {
+		dw.shards[p].reset()
+	}
+	dw.arena = dw.arena[:0]
+	dw.ok = true
+}
+
+func (dw *colPlanDistinctWorker) release() {
+	for p := range dw.shards {
+		dw.shards[p].release()
+	}
+	*dw = colPlanDistinctWorker{}
+}
+
+func (dw *colPlanDistinctWorker) addBytes(v []byte, partMask uint64) bool {
+	h := colPlanFastBytesHash64(v)
+	p := int((h >> 48) & partMask)
+	return dw.shards[p].add(h, v, &dw.arena)
 }
 
 type columnarCountDistinctCtx struct {
-	e      *Exec
-	sc     *fileColumnarScratch
-	set    *columnarBytesDistinctSet
-	cSc    *CompressedExecScratch
-	col    int
-	cols   [1]int
-	count  int64
-	okType bool
+	e        *Exec
+	cScs     []*CompressedExecScratch
+	workers  []colPlanDistinctWorker
+	nWorkers int
+	numParts int
+	partMask uint64
+	col      int
+	cols     [1]int
+}
+
+type colPlanOrderParState struct {
+	workers          int
+	outRows          int
+	orderCols        []int
+	orderDirs        []Direction
+	orderDirBuf      [16]Direction
+	projSlots        []int
+	primCol          int
+	primDir          Direction
+	primDesc         bool
+	primDescMask     uint64
+	workLo           int
+	workHi           int
+	tasks            []colPlanOrderTask
+	nextTask         atomic.Int32
+	splitLo          int
+	splitHi          int
+	splitOrigLcp     int
+	splitLcp         int
+	splitRef         []byte
+	splitVerifiedLcp atomic.Int32
+	splitShift       uint
+	splitHasShort    bool
+	splitDiff        atomic.Uint64
+	splitOffsets     [256]int32
+	splitCounts      [256]int32
+	nullOffsets      [64]int32
+	workOffsets      [64]int32
+	result           *Result
+	outByteCols      []int
+	outByteDst       [][]byte
+	outByteOffs      [][]int
+}
+
+type colPlanGroupMergeSet struct {
+	buckets   []uint64 // (idx<<40) | (tag<<32) | gen
+	gen       uint64
+	hashes    []uint64
+	owners    []uint16
+	srcEntry  []uint32
+	counts    []int64
+	isNull    []bool
+	byteTotal int
+	ok        bool
+}
+
+func (m *colPlanGroupMergeSet) reset() {
+	m.gen++
+	if m.gen == 0 || m.gen > colPlanDistinctGenMsk {
+		clear(m.buckets)
+		m.gen = 1
+	}
+	m.hashes = m.hashes[:0]
+	m.owners = m.owners[:0]
+	m.srcEntry = m.srcEntry[:0]
+	m.counts = m.counts[:0]
+	m.isNull = m.isNull[:0]
+	m.byteTotal = 0
+	m.ok = true
+}
+
+func (m *colPlanGroupMergeSet) grow(newBuckets int) {
+	if cap(m.buckets) < newBuckets {
+		m.buckets = make([]uint64, newBuckets)
+	} else {
+		m.buckets = m.buckets[:newBuckets]
+		clear(m.buckets)
+	}
+	m.gen = 1
+	mask := uint64(newBuckets - 1)
+	for i, h := range m.hashes {
+		slot := h & mask
+		for (m.buckets[slot] & colPlanDistinctGenMsk) == m.gen {
+			slot = (slot + 1) & mask
+		}
+		tag := (h >> 56) << colPlanDistinctTagSft
+		m.buckets[slot] = m.gen | tag | (uint64(i) << colPlanDistinctIdxSft)
+	}
+}
+
+func (m *colPlanGroupMergeSet) addBorrowed(
+	h uint64,
+	owner uint16,
+	seIdx uint32,
+	cnt int64,
+	srcNull bool,
+	srcGS germanString,
+	srcArena []byte,
+	srcLen int,
+	ws []fileColumnarWorker,
+	aggColCount int,
+) bool {
+	if len(m.buckets) == 0 {
+		m.grow(64)
+	} else if (len(m.hashes)+1)*4 > len(m.buckets)*3 {
+		m.grow(len(m.buckets) * 2)
+	}
+	mask := uint64(len(m.buckets) - 1)
+	tag := (h >> 56) << colPlanDistinctTagSft
+	slot := h & mask
+	gen := m.gen
+	for {
+		b := m.buckets[slot]
+		if (b & colPlanDistinctGenMsk) != gen {
+			break
+		}
+		if (b & (uint64(0xff) << colPlanDistinctTagSft)) == tag {
+			ei := b >> colPlanDistinctIdxSft
+			if m.hashes[ei] == h && m.isNull[ei] == srcNull {
+				if srcNull {
+					m.counts[ei] += cnt
+					return true
+				}
+				ew := m.owners[ei]
+				eg := &ws[ew].groups
+				ek := &eg.entries[m.srcEntry[ei]]
+				if eg.keyStrs[ek.keyStart].Equal(srcGS, eg.arena, srcArena) {
+					m.counts[ei] += cnt
+					return true
+				}
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	if len(m.hashes) >= colPlanDistinctMaxIdx {
+		return false
+	}
+	ei := uint64(len(m.hashes))
+	m.hashes = append(m.hashes, h)
+	m.owners = append(m.owners, owner)
+	m.srcEntry = append(m.srcEntry, seIdx)
+	m.counts = append(m.counts, cnt)
+	m.isNull = append(m.isNull, srcNull)
+	if !srcNull {
+		m.byteTotal += srcLen
+	}
+	m.buckets[slot] = gen | tag | (ei << colPlanDistinctIdxSft)
+	_ = aggColCount
+	return true
+}
+
+type colPlanGroupMergeState struct {
+	ws         []fileColumnarWorker
+	workers    int
+	numParts   int
+	partShift  uint
+	countAggCI int
+	partIdx    [][colPlanMaxParts][]uint32
+	partOK     []bool
+	sets       [colPlanMaxParts]colPlanGroupMergeSet
+	rowOff     [colPlanMaxParts]int
+	byteOff    [colPlanMaxParts]int
+	dstBytes   []byte
+	result     *Result
+	cols       []planColumn
+}
+
+func colPlanGroupScatterFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.grpMerge
+	g := &st.ws[wIdx].groups
+	parts := &st.partIdx[wIdx]
+	for p := range st.numParts {
+		parts[p] = parts[p][:0]
+	}
+	if len(g.entries) == 0 {
+		st.partOK[wIdx] = true
+		return
+	}
+	shift := st.partShift
+	for ei := range g.entries {
+		se := &g.entries[ei]
+		kv := &g.keys[se.keyStart]
+		if !kv.isNull && kv.typ != columnbatch.TypeBytes {
+			st.partOK[wIdx] = false
+			return
+		}
+		p := int(se.hash >> shift)
+		parts[p] = append(parts[p], uint32(ei))
+	}
+	st.partOK[wIdx] = true
+}
+
+func (m *colPlanGroupMergeSet) seedFromPart(
+	ws []fileColumnarWorker,
+	owner uint16,
+	idxs []uint32,
+	aggCI int,
+) bool {
+	n := len(idxs)
+	if n == 0 {
+		return true
+	}
+	if n > colPlanDistinctMaxIdx {
+		return false
+	}
+	need := 64
+	for need*3 < n*4 {
+		need <<= 1
+	}
+	if len(m.buckets) < need {
+		m.grow(need)
+	}
+	mask := uint64(len(m.buckets) - 1)
+	gen := m.gen
+	g := &ws[owner].groups
+	for i, seIdx := range idxs {
+		se := &g.entries[seIdx]
+		kv := &g.keys[se.keyStart]
+		h := se.hash
+		slot := h & mask
+		for (m.buckets[slot] & colPlanDistinctGenMsk) == gen {
+			slot = (slot + 1) & mask
+		}
+		tag := (h >> 56) << colPlanDistinctTagSft
+		m.buckets[slot] = gen | tag | (uint64(i) << colPlanDistinctIdxSft)
+		var cnt int64
+		if aggCI >= 0 {
+			cnt = g.aggs[se.aggStart+aggCI].count
+		}
+		m.hashes = append(m.hashes, h)
+		m.owners = append(m.owners, owner)
+		m.srcEntry = append(m.srcEntry, seIdx)
+		m.counts = append(m.counts, cnt)
+		m.isNull = append(m.isNull, kv.isNull)
+		if !kv.isNull {
+			m.byteTotal += kv.strLen
+		}
+	}
+	return true
+}
+
+func colPlanGroupMergePartFn(cp *colPlanScratch, pi int) {
+	st := &cp.grpMerge
+	m := &st.sets[pi]
+	m.reset()
+	ws := st.ws
+	aggCI := st.countAggCI
+	seeded := false
+	for w := range st.workers {
+		idxs := st.partIdx[w][pi]
+		if len(idxs) == 0 {
+			continue
+		}
+		owner := uint16(w)
+		if !seeded {
+			if !m.seedFromPart(ws, owner, idxs, aggCI) {
+				m.ok = false
+				return
+			}
+			seeded = true
+			continue
+		}
+		g := &ws[w].groups
+		for _, seIdx := range idxs {
+			se := &g.entries[seIdx]
+			kv := &g.keys[se.keyStart]
+			var cnt int64
+			if aggCI >= 0 {
+				cnt = g.aggs[se.aggStart+aggCI].count
+			}
+			gs := g.keyStrs[se.keyStart]
+			if !m.addBorrowed(se.hash, owner, seIdx, cnt, kv.isNull, gs, g.arena, kv.strLen, ws, len(st.cols)) {
+				m.ok = false
+				return
+			}
+		}
+	}
+}
+
+func colPlanGroupEmitPartFn(cp *colPlanScratch, pi int) {
+	st := &cp.grpMerge
+	m := &st.sets[pi]
+	n := len(m.hashes)
+	if n == 0 {
+		return
+	}
+	rowBase := st.rowOff[pi]
+	at := st.byteOff[pi]
+	dst := st.dstBytes
+	r := st.result
+	ws := st.ws
+	for ci, pc := range st.cols {
+		cells := r.Columns[ci].Cells
+		if pc.agg == aggNone {
+			curAt := at
+			for i := range n {
+				if m.isNull[i] {
+					cells[rowBase+i] = nullCell()
+					continue
+				}
+				g := &ws[m.owners[i]].groups
+				se := &g.entries[m.srcEntry[i]]
+				gs := g.keyStrs[se.keyStart]
+				var raw []byte
+				var inlineBuf [germanInlineLimit]byte
+				if gs.IsInline() {
+					raw = gs.AppendTo(inlineBuf[:0], nil)
+				} else {
+					raw = gs.ArenaBytes(g.arena)
+				}
+				end := curAt + len(raw)
+				copy(dst[curAt:end], raw)
+				cells[rowBase+i] = Cell{kind: TypeString, text: byteview.String(dst[curAt:end:end])}
+				curAt = end
+			}
+		} else {
+			for i := range n {
+				cells[rowBase+i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(m.counts[i])}
+			}
+		}
+	}
+}
+
+func (p *plan) tryMergeAndMaterializeSingleBytesCountStar(
+	e *Exec,
+	sc *fileColumnarScratch,
+	ws []fileColumnarWorker,
+	workers int,
+) (handled bool, err error) {
+	if workers <= 1 || workers > 64 || len(p.groupCols) != 1 ||
+		len(p.order) != 0 || len(p.groupPostOrder) != 0 || p.hasLimit {
+		return false, nil
+	}
+	countAggCI := -1
+	for ci, pc := range p.columns {
+		switch pc.agg {
+		case aggNone:
+			if pc.slot != 0 {
+				return false, nil
+			}
+		case aggCount:
+			if pc.value >= 0 {
+				return false, nil
+			}
+			if countAggCI < 0 {
+				countAggCI = ci
+			}
+		default:
+			return false, nil
+		}
+	}
+	if len(p.columns) == 0 {
+		return false, nil
+	}
+
+	cp := &sc.colPlan
+	numParts := nextPow2AtMost(workers, colPlanMaxParts)
+	partShift := uint(64 - bits.TrailingZeros(uint(numParts)))
+	st := &cp.grpMerge
+	if cap(st.partIdx) < workers {
+		grown := make([][colPlanMaxParts][]uint32, workers)
+		copy(grown, st.partIdx[:cap(st.partIdx)])
+		st.partIdx = grown
+	} else {
+		st.partIdx = st.partIdx[:workers]
+	}
+	if cap(st.partOK) < workers {
+		st.partOK = make([]bool, workers)
+	} else {
+		st.partOK = st.partOK[:workers]
+	}
+	st.ws = ws
+	st.workers = workers
+	st.numParts = numParts
+	st.partShift = partShift
+	st.countAggCI = countAggCI
+	st.cols = p.columns
+
+	cp.runParallel(workers, colPlanGroupScatterFn)
+	for w := range workers {
+		if !st.partOK[w] {
+			st.ws = nil
+			st.cols = nil
+			return false, nil
+		}
+	}
+
+	cp.runParallel(numParts, colPlanGroupMergePartFn)
+	totalRows := 0
+	totalBytes := 0
+	for pi := range numParts {
+		if !st.sets[pi].ok {
+			st.ws = nil
+			st.cols = nil
+			return false, nil
+		}
+		st.rowOff[pi] = totalRows
+		st.byteOff[pi] = totalBytes
+		totalRows += len(st.sets[pi].hashes)
+		totalBytes += st.sets[pi].byteTotal
+	}
+
+	r := &e.Result
+	if err := r.prepare(p, totalRows); err != nil {
+		st.ws = nil
+		st.cols = nil
+		return true, err
+	}
+	if totalRows > 0 {
+		r.fileData.resetExact(totalBytes)
+		st.dstBytes = r.fileData.alloc(totalBytes)
+		st.result = r
+		cp.runParallel(numParts, colPlanGroupEmitPartFn)
+		st.dstBytes = nil
+		st.result = nil
+	}
+	st.ws = nil
+	st.cols = nil
+	r.RowCount = totalRows
+	return true, nil
 }
 
 // colPlanScratch owns reusable buffers for zero-JSON full ORDER BY, text
 // MIN/MAX, and COUNT(DISTINCT text).
 type colPlanScratch struct {
-	cols         []colPlanCol
-	initialized  bool
-	rows         int
-	items        []colPlanKeyedRow
-	spare        []colPlanKeyedRow
-	txtStack     []colPlanTextTask
-	textExtremes []colPlanTextExtreme
-	distinct     columnarBytesDistinctSet
-	bytesJoin    colBytesJoinScratch
-	fullOrderCtx columnarFullOrderCtx
-	textAggCtx   columnarTextAggCtx
-	distinctCtx  columnarCountDistinctCtx
+	cols           []colPlanCol
+	initialized    bool
+	rows           int
+	items          []colPlanKeyedRow
+	spare          []colPlanKeyedRow
+	txtStack       []colPlanTextTask
+	textExtremes   []colPlanTextExtreme
+	distinctWk     []colPlanDistinctWorker
+	distinctMerge  [colPlanMaxParts]colPlanDistinctMergeSet
+	distinctOK     [colPlanMaxParts]bool
+	distinctCnt    [colPlanMaxParts]int64
+	distinctN      int
+	distinctP      int
+	orderWk        []colPlanOrderWorker
+	orderState     colPlanOrderParState
+	textAggWk      []colPlanTextAggWorker
+	grpMerge       colPlanGroupMergeState
+	bytesJoin      colBytesJoinScratch
+	fullOrderCtx   columnarFullOrderCtx
+	textAggCtx     columnarTextAggCtx
+	distinctCtx    columnarCountDistinctCtx
+	pool           *colPlanPool
+	poolCleanup    runtime.Cleanup
+	poolHasCleanup bool
+}
+
+func (cs *colPlanScratch) ensureDistinctWorkers(n int) []colPlanDistinctWorker {
+	if cap(cs.distinctWk) < n {
+		grown := make([]colPlanDistinctWorker, n)
+		copy(grown, cs.distinctWk[:cap(cs.distinctWk)])
+		cs.distinctWk = grown
+	} else {
+		cs.distinctWk = cs.distinctWk[:n]
+	}
+	return cs.distinctWk
+}
+
+func (cs *colPlanScratch) ensureOrderWorkers(n int) []colPlanOrderWorker {
+	if cap(cs.orderWk) < n {
+		grown := make([]colPlanOrderWorker, n)
+		copy(grown, cs.orderWk[:cap(cs.orderWk)])
+		cs.orderWk = grown
+	} else {
+		cs.orderWk = cs.orderWk[:n]
+	}
+	return cs.orderWk
+}
+
+func (cs *colPlanScratch) ensureTextAggWorkers(n int) []colPlanTextAggWorker {
+	if cap(cs.textAggWk) < n {
+		grown := make([]colPlanTextAggWorker, n)
+		copy(grown, cs.textAggWk[:cap(cs.textAggWk)])
+		cs.textAggWk = grown
+	} else {
+		cs.textAggWk = cs.textAggWk[:n]
+	}
+	return cs.textAggWk
 }
 
 func (cs *colPlanScratch) release() {
+	if cs.poolHasCleanup {
+		cs.poolCleanup.Stop()
+		cs.poolHasCleanup = false
+	}
+	if cs.pool != nil {
+		cs.pool.stop()
+		cs.pool = nil
+	}
 	for i := range cs.cols {
 		cs.cols[i].release()
 	}
-	cs.cols = nil
-	cs.initialized = false
-	cs.rows = 0
-	cs.items = nil
-	cs.spare = nil
-	cs.txtStack = nil
-	cs.textExtremes = nil
-	cs.distinct.release()
+	dw := cs.distinctWk[:cap(cs.distinctWk)]
+	for i := range dw {
+		dw[i].release()
+	}
+	ow := cs.orderWk[:cap(cs.orderWk)]
+	for i := range ow {
+		ow[i].release()
+	}
+	tw := cs.textAggWk[:cap(cs.textAggWk)]
+	for i := range tw {
+		tw[i].release()
+	}
+	for i := range cs.fullOrderCtx.preds[:cap(cs.fullOrderCtx.preds)] {
+		cs.fullOrderCtx.preds[i].release()
+	}
 	cs.bytesJoin.release()
-	cs.fullOrderCtx = columnarFullOrderCtx{}
-	cs.textAggCtx = columnarTextAggCtx{}
-	cs.distinctCtx = columnarCountDistinctCtx{}
+	*cs = colPlanScratch{}
 }
 
 func (cs *colPlanScratch) resetTable(nCols int) {
@@ -489,7 +1410,7 @@ func (cs *colPlanScratch) sortRows(orderCols []int, orderDirs []Direction, keep 
 		cs.items = cs.items[:n]
 	}
 	for i := range n {
-		cs.items[i] = colPlanKeyedRow{row: int32(i)}
+		cs.items[i] = colPlanKeyedRow{row: uint32(i)}
 	}
 	slot0 := orderCols[0]
 	if slot0 >= 0 && cs.cols[slot0].typ == columnbatch.TypeBytes {
@@ -763,25 +1684,802 @@ func (p *plan) canRunColumnarFullOrder() bool {
 	return p.canEvalColumnarPathsAndWhere()
 }
 
-func evalColumnarFullOrderBlock(ctx *columnarFullOrderCtx, _ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func evalColumnarFullOrderBlock(rawCtx any, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := rawCtx.(*columnarFullOrderCtx)
 	if err := ctx.e.Workspace.cancel.err(); err != nil {
 		return err
 	}
-	dst := ctx.cSc.ensureDecodeBatch()
+	cSc := ctx.cScs[wIdx]
+	dst := cSc.ensureDecodeBatch()
 	where := ctx.p.columnarResidual(ctx.hasUnhandled, residual)
+	ow := &ctx.cp.orderWk[wIdx]
 	var err error
-	ctx.sc.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.projCols, sel, hasSel, where, ctx.sc.sel16Buf, &ctx.cSc.opScratch, &ctx.rowsScanned, &ctx.batches, &ctx.peakRows, &ctx.fullColsDecoded,
+	ctx.sel16Bufs[wIdx], err = decodeWideOrSparse(ctx.e, dst, vs, blockRows, ctx.projCols, sel, hasSel, where, ctx.sel16Bufs[wIdx], &cSc.opScratch, &ctx.rowsScanned[wIdx], &ctx.batches[wIdx], &ctx.peakRows[wIdx], &ctx.fullColsDecoded[wIdx],
 		func(b *columnbatch.Batch, sel16 []uint16) error {
-			sel16, active, ferr := where.filterColumnar(b, ctx.sc.valToBatch, sel16, &ctx.sc.pred)
+			sel16, active, ferr := where.filterColumnar(b, ctx.sc.valToBatch, sel16, &ctx.preds[wIdx])
 			if ferr != nil || active == 0 {
 				return ferr
 			}
-			if !ctx.cp.appendBatch(b, sel16) {
+			if !ow.appendBatch(b, sel16) {
 				return errColumnarNeedFallback
 			}
 			return nil
 		})
 	return err
+}
+
+func (cp *colPlanScratch) orderColAt(packed uint32, slot int) (*colPlanCol, int) {
+	w, local := unpackColPlanRow(packed)
+	return &cp.orderWk[w].cols[slot], local
+}
+
+func (cp *colPlanScratch) orderBytesAt(packed uint32, slot int) []byte {
+	w, local := unpackColPlanRow(packed)
+	return cp.orderWk[w].cols[slot].bytesAt(local)
+}
+
+func (cp *colPlanScratch) comparePackedOrderRows(rowA, rowB uint32, orderCols []int, orderDirs []Direction, startKey int) int {
+	wA, lA := unpackColPlanRow(rowA)
+	wB, lB := unpackColPlanRow(rowB)
+	colsA := cp.orderWk[wA].cols
+	colsB := cp.orderWk[wB].cols
+	for i := startKey; i < len(orderCols); i++ {
+		slot := orderCols[i]
+		if slot < 0 {
+			continue
+		}
+		aNull := colsA[slot].isNull(lA)
+		bNull := colsB[slot].isNull(lB)
+		if aNull || bNull {
+			if c := compareOrderedNulls(aNull, bNull, orderDirs[i]); c != 0 {
+				return c
+			}
+			continue
+		}
+		var d int
+		switch colsA[slot].typ {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			d = cmp.Compare(colsA[slot].i64[lA], colsB[slot].i64[lB])
+		case columnbatch.TypeFloat64:
+			d = cmpFloat64PG(colsA[slot].f64[lA], colsB[slot].f64[lB])
+		case columnbatch.TypeBool:
+			d = cmpBool(colsA[slot].boolAt(lA), colsB[slot].boolAt(lB))
+		case columnbatch.TypeBytes:
+			d = bytes.Compare(colsA[slot].bytesAt(lA), colsB[slot].bytesAt(lB))
+		}
+		if c := applyOrderDir(d, orderDirs[i]); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(rowA, rowB)
+}
+
+func (cp *colPlanScratch) sortSmallPacked(items []colPlanKeyedRow, orderCols []int, orderDirs []Direction, startKey int) {
+	if len(items) <= 1 {
+		return
+	}
+	slices.SortFunc(items, func(a, b colPlanKeyedRow) int {
+		return cp.comparePackedOrderRows(a.row, b.row, orderCols, orderDirs, startKey)
+	})
+}
+
+func (cp *colPlanScratch) sortTextRunPacked(
+	items, spare []colPlanKeyedRow,
+	slot int,
+	orderCols []int,
+	orderDirs []Direction,
+	initLcp int,
+	initStep uint8,
+	initDiff uint64,
+	stackBuf []colPlanTextTask,
+) []colPlanTextTask {
+	desc := orderDirs[0].descending()
+	var descMask uint64
+	if desc {
+		descMask = ^uint64(0)
+	}
+	var counts [256]int32
+	var offsets [256]int32
+	stack := stackBuf[:0]
+	stack = append(stack, colPlanTextTask{lo: 0, hi: len(items), lcp: initLcp, step: initStep, diff: initDiff})
+
+	for len(stack) > 0 {
+		task := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		lo, hi, lcp, step, diff := task.lo, task.hi, task.lcp, task.step, task.diff
+		if hi-lo <= 1 {
+			continue
+		}
+		if hi-lo < colPlanTextRadixMin {
+			cp.sortSmallPacked(items[lo:hi], orderCols, orderDirs, 0)
+			continue
+		}
+		if step == 8 {
+			ref := cp.orderBytesAt(items[lo].row, slot)
+			cand := colPlanCommonPrefixLen(ref, cp.orderBytesAt(items[hi-1].row, slot), lcp)
+			if cand > lcp {
+				mid := lo + (hi-lo)/2
+				cand = colPlanCommonPrefixLen(ref[:cand], cp.orderBytesAt(items[mid].row, slot), lcp)
+				for i := lo + 1; i < hi && cand > lcp; i++ {
+					cand = colPlanCommonPrefixLen(ref[:cand], cp.orderBytesAt(items[i].row, slot), lcp)
+				}
+				lcp = cand
+			}
+			firstWord := colPlanLoadBE64(ref, lcp) ^ descMask
+			items[lo].key = firstWord
+			var orDiff uint64
+			hasShort := len(ref) <= lcp+8
+			for i := lo + 1; i < hi; i++ {
+				t := cp.orderBytesAt(items[i].row, slot)
+				w := colPlanLoadBE64(t, lcp) ^ descMask
+				items[i].key = w
+				orDiff |= w ^ firstWord
+				if len(t) <= lcp+8 {
+					hasShort = true
+				}
+			}
+			if orDiff == 0 {
+				if !hasShort {
+					stack = append(stack, colPlanTextTask{lo: lo, hi: hi, lcp: lcp + 8, step: 8})
+					continue
+				}
+				stack = cp.splitTextWordTiePacked(items, spare, slot, lo, hi, lcp, desc, orderCols, orderDirs, stack)
+				continue
+			}
+			step = uint8(bits.LeadingZeros64(orDiff) / 8)
+			diff = orDiff
+		}
+
+		shift := uint(7-step) * 8
+		clear(counts[:])
+		for i := lo; i < hi; i++ {
+			counts[(items[i].key>>shift)&0xff]++
+		}
+		at := int32(0)
+		for b, c := range counts {
+			offsets[b] = at
+			at += c
+		}
+		for i := lo; i < hi; i++ {
+			b := (items[i].key >> shift) & 0xff
+			spare[lo+int(offsets[b])] = items[i]
+			offsets[b]++
+		}
+		subLo := lo
+		nextStep := step + 1
+		for nextStep < 8 && (diff>>(uint(7-nextStep)*8))&0xff == 0 {
+			nextStep++
+		}
+		var subTasks [256]colPlanTextTask
+		nt := 0
+		for b := 0; b < 256; b++ {
+			c := int(counts[b])
+			if c == 0 {
+				continue
+			}
+			subHi := subLo + c
+			copy(items[subLo:subHi], spare[subLo:subHi])
+			if c > 1 {
+				if nextStep < 8 {
+					subTasks[nt] = colPlanTextTask{lo: subLo, hi: subHi, lcp: lcp, step: nextStep, diff: diff}
+					nt++
+				} else {
+					stack = cp.splitTextWordTiePacked(items, spare, slot, subLo, subHi, lcp, desc, orderCols, orderDirs, stack)
+				}
+			}
+			subLo = subHi
+		}
+		for i := nt - 1; i >= 0; i-- {
+			stack = append(stack, subTasks[i])
+		}
+	}
+	return stack[:0]
+}
+
+func (cp *colPlanScratch) splitTextWordTiePacked(
+	items, spare []colPlanKeyedRow,
+	slot, lo, hi, lcp int,
+	desc bool,
+	orderCols []int,
+	orderDirs []Direction,
+	stack []colPlanTextTask,
+) []colPlanTextTask {
+	var counts [10]int32
+	var offsets [10]int32
+	for i := lo; i < hi; i++ {
+		rem := len(cp.orderBytesAt(items[i].row, slot)) - lcp
+		if rem > 8 {
+			rem = 9
+		} else if rem < 0 {
+			rem = 0
+		}
+		counts[rem]++
+	}
+	if counts[9] == int32(hi-lo) {
+		return append(stack, colPlanTextTask{lo: lo, hi: hi, lcp: lcp + 8, step: 8})
+	}
+	at := int32(0)
+	if !desc {
+		for b := 0; b < 10; b++ {
+			offsets[b] = at
+			at += counts[b]
+		}
+	} else {
+		for b := 9; b >= 0; b-- {
+			offsets[b] = at
+			at += counts[b]
+		}
+	}
+	for i := lo; i < hi; i++ {
+		rem := len(cp.orderBytesAt(items[i].row, slot)) - lcp
+		if rem > 8 {
+			rem = 9
+		} else if rem < 0 {
+			rem = 0
+		}
+		spare[lo+int(offsets[rem])] = items[i]
+		offsets[rem]++
+	}
+	subLo := lo
+	if !desc {
+		for b := 0; b < 10; b++ {
+			c := int(counts[b])
+			if c == 0 {
+				continue
+			}
+			subHi := subLo + c
+			copy(items[subLo:subHi], spare[subLo:subHi])
+			if b == 9 {
+				stack = append(stack, colPlanTextTask{lo: subLo, hi: subHi, lcp: lcp + 8, step: 8})
+			} else {
+				cp.sortSmallPacked(items[subLo:subHi], orderCols, orderDirs, 1)
+			}
+			subLo = subHi
+		}
+	} else {
+		for b := 9; b >= 0; b-- {
+			c := int(counts[b])
+			if c == 0 {
+				continue
+			}
+			subHi := subLo + c
+			copy(items[subLo:subHi], spare[subLo:subHi])
+			if b == 9 {
+				stack = append(stack, colPlanTextTask{lo: subLo, hi: subHi, lcp: lcp + 8, step: 8})
+			} else {
+				cp.sortSmallPacked(items[subLo:subHi], orderCols, orderDirs, 1)
+			}
+			subLo = subHi
+		}
+	}
+	return stack
+}
+
+func colPlanOrderCountNullsFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	ow := &cp.orderWk[wIdx]
+	if ow.rows == 0 || !ow.cols[st.primCol].hasNulls {
+		ow.nullCount = 0
+		return
+	}
+	col := &ow.cols[st.primCol]
+	nc := 0
+	for r := range ow.rows {
+		if col.isNull(r) {
+			nc++
+		}
+	}
+	ow.nullCount = nc
+}
+
+func colPlanOrderScatterInitialFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	ow := &cp.orderWk[wIdx]
+	if ow.rows == 0 {
+		return
+	}
+	col := &ow.cols[st.primCol]
+	nAt := int(st.nullOffsets[wIdx])
+	wAt := int(st.workOffsets[wIdx])
+	items := cp.items
+	if !col.hasNulls {
+		for r := range ow.rows {
+			items[wAt] = colPlanKeyedRow{row: packColPlanRow(wIdx, r)}
+			wAt++
+		}
+		return
+	}
+	for r := range ow.rows {
+		packed := packColPlanRow(wIdx, r)
+		if col.isNull(r) {
+			items[nAt] = colPlanKeyedRow{row: packed}
+			nAt++
+		} else {
+			items[wAt] = colPlanKeyedRow{row: packed}
+			wAt++
+		}
+	}
+}
+
+func colPlanOrderSplitVerifyLcpFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	lo, hi := st.splitLo, st.splitHi
+	n := hi - lo
+	chunk := (n + st.workers - 1) / st.workers
+	a := lo + wIdx*chunk
+	b := min(hi, a+chunk)
+	if a >= b {
+		return
+	}
+	ref := st.splitRef
+	origLcp := st.splitOrigLcp
+	cand := st.splitLcp
+	slot := st.primCol
+	items := cp.items
+	for i := a; i < b && cand > origLcp; i++ {
+		cand = colPlanCommonPrefixLen(ref[:cand], cp.orderBytesAt(items[i].row, slot), origLcp)
+	}
+	if cand < st.splitLcp {
+		for {
+			cur := int(st.splitVerifiedLcp.Load())
+			if cand >= cur || st.splitVerifiedLcp.CompareAndSwap(int32(cur), int32(cand)) {
+				break
+			}
+		}
+	}
+}
+
+func colPlanOrderSplitLoadFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	lo, hi := st.splitLo, st.splitHi
+	n := hi - lo
+	chunk := (n + st.workers - 1) / st.workers
+	a := lo + wIdx*chunk
+	b := min(hi, a+chunk)
+	if a >= b {
+		return
+	}
+	items := cp.items
+	slot := st.primCol
+	lcp := st.splitLcp
+	descMask := st.primDescMask
+	first := colPlanLoadBE64(cp.orderBytesAt(items[lo].row, slot), lcp) ^ descMask
+	var localDiff uint64
+	for i := a; i < b; i++ {
+		w := colPlanLoadBE64(cp.orderBytesAt(items[i].row, slot), lcp) ^ descMask
+		items[i].key = w
+		localDiff |= w ^ first
+	}
+	if localDiff != 0 {
+		for {
+			cur := st.splitDiff.Load()
+			next := cur | localDiff
+			if next == cur || st.splitDiff.CompareAndSwap(cur, next) {
+				break
+			}
+		}
+	}
+}
+
+func colPlanOrderSplitHistFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	lo, hi := st.splitLo, st.splitHi
+	n := hi - lo
+	chunk := (n + st.workers - 1) / st.workers
+	a := lo + wIdx*chunk
+	b := min(hi, a+chunk)
+	hist := &cp.orderWk[wIdx].hists
+	clear(hist[:])
+	if a >= b {
+		return
+	}
+	items := cp.items
+	shift := st.splitShift
+	for i := a; i < b; i++ {
+		hist[(items[i].key>>shift)&0xff]++
+	}
+}
+
+func colPlanOrderSplitScatterFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	lo, hi := st.splitLo, st.splitHi
+	n := hi - lo
+	chunk := (n + st.workers - 1) / st.workers
+	a := lo + wIdx*chunk
+	b := min(hi, a+chunk)
+	if a >= b {
+		return
+	}
+	items := cp.items
+	spare := cp.spare
+	shift := st.splitShift
+	var offs [256]int32
+	for bv := range 256 {
+		o := st.splitOffsets[bv]
+		for w := range wIdx {
+			o += cp.orderWk[w].hists[bv]
+		}
+		offs[bv] = o
+	}
+	for i := a; i < b; i++ {
+		item := items[i]
+		bv := (item.key >> shift) & 0xff
+		spare[lo+int(offs[bv])] = item
+		offs[bv]++
+	}
+}
+
+func colPlanOrderCopyBackFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	lo, hi := st.splitLo, st.splitHi
+	n := hi - lo
+	chunk := (n + st.workers - 1) / st.workers
+	a := lo + wIdx*chunk
+	b := min(hi, a+chunk)
+	if a < b {
+		copy(cp.items[a:b], cp.spare[a:b])
+	}
+}
+
+func colPlanOrderSortTasksFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	tasks := st.tasks
+	ow := &cp.orderWk[wIdx]
+	stack := ow.txtStack[:0]
+	for {
+		ti := int(st.nextTask.Add(1) - 1)
+		if ti >= len(tasks) {
+			break
+		}
+		t := tasks[ti]
+		if t.hi-t.lo <= 1 {
+			continue
+		}
+		stack = cp.sortTextRunPacked(
+			cp.items[t.lo:t.hi], cp.spare[t.lo:t.hi],
+			st.primCol, st.orderCols, st.orderDirs,
+			t.lcp, t.step, t.diff, stack,
+		)
+	}
+	ow.txtStack = stack[:0]
+}
+
+func colPlanOrderMeasureBytesFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	outRows := st.outRows
+	chunk := (outRows + st.workers - 1) / st.workers
+	lo := wIdx * chunk
+	hi := min(outRows, lo+chunk)
+	ow := &cp.orderWk[wIdx]
+	totals := ow.byteTotals[:len(st.outByteCols)]
+	clear(totals)
+	if lo >= hi {
+		return
+	}
+	items := cp.items
+	for bi, ci := range st.outByteCols {
+		slot := st.projSlots[ci]
+		var sum int
+		for outIdx := lo; outIdx < hi; outIdx++ {
+			w, lr := unpackColPlanRow(items[outIdx].row)
+			col := &cp.orderWk[w].cols[slot]
+			if !col.isNull(lr) {
+				sum += int(col.byteLen[lr])
+			}
+		}
+		totals[bi] = sum
+	}
+}
+
+func colPlanOrderEmitFn(cp *colPlanScratch, wIdx int) {
+	st := &cp.orderState
+	outRows := st.outRows
+	chunk := (outRows + st.workers - 1) / st.workers
+	lo := wIdx * chunk
+	hi := min(outRows, lo+chunk)
+	if lo >= hi {
+		return
+	}
+	items := cp.items
+	r := st.result
+	ow := &cp.orderWk[wIdx]
+	byteIdx := 0
+	for ci := range r.Columns {
+		slot := st.projSlots[ci]
+		cells := r.Columns[ci].Cells
+		if slot < 0 {
+			for outIdx := lo; outIdx < hi; outIdx++ {
+				cells[outIdx] = nullCell()
+			}
+			continue
+		}
+		typ := cp.orderWk[0].cols[slot].typ
+		if typ == columnbatch.TypeBytes {
+			dst := st.outByteDst[byteIdx]
+			at := ow.byteOffsets[byteIdx]
+			byteIdx++
+			for outIdx := lo; outIdx < hi; outIdx++ {
+				w, lr := unpackColPlanRow(items[outIdx].row)
+				col := &cp.orderWk[w].cols[slot]
+				if col.isNull(lr) {
+					cells[outIdx] = nullCell()
+					continue
+				}
+				raw := col.bytesAt(lr)
+				end := at + len(raw)
+				copy(dst[at:end], raw)
+				cells[outIdx] = Cell{kind: TypeString, text: byteview.String(dst[at:end:end])}
+				at = end
+			}
+			continue
+		}
+		for outIdx := lo; outIdx < hi; outIdx++ {
+			w, lr := unpackColPlanRow(items[outIdx].row)
+			col := &cp.orderWk[w].cols[slot]
+			if col.isNull(lr) {
+				cells[outIdx] = nullCell()
+				continue
+			}
+			switch typ {
+			case columnbatch.TypeInt64:
+				cells[outIdx] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(col.i64[lr])}
+			case columnbatch.TypeFloat64:
+				cells[outIdx] = Cell{kind: TypeNumber, word: math.Float64bits(col.f64[lr])}
+			case columnbatch.TypeBool:
+				cells[outIdx] = columnarBoolCell(col.boolAt(lr))
+			}
+		}
+	}
+}
+
+func (cp *colPlanScratch) sortOrderParallel(workers, totalRows int, orderCols []int, orderDirs []Direction) {
+	if cap(cp.items) < totalRows {
+		cp.items = make([]colPlanKeyedRow, totalRows)
+	} else {
+		cp.items = cp.items[:totalRows]
+	}
+	if cap(cp.spare) < totalRows {
+		cp.spare = make([]colPlanKeyedRow, totalRows)
+	} else {
+		cp.spare = cp.spare[:totalRows]
+	}
+	st := &cp.orderState
+	st.workers = workers
+	st.orderCols = orderCols
+	st.orderDirs = orderDirs
+	st.primCol = orderCols[0]
+	st.primDir = orderDirs[0]
+	st.primDesc = st.primDir.descending()
+	st.primDescMask = 0
+	if st.primDesc {
+		st.primDescMask = ^uint64(0)
+	}
+	anyNulls := false
+	for w := range workers {
+		if cp.orderWk[w].rows > 0 && cp.orderWk[w].cols[st.primCol].hasNulls {
+			anyNulls = true
+			break
+		}
+	}
+	if anyNulls {
+		cp.runParallel(workers, colPlanOrderCountNullsFn)
+	} else {
+		for w := range workers {
+			cp.orderWk[w].nullCount = 0
+		}
+	}
+
+	totalNulls := 0
+	for w := range workers {
+		totalNulls += cp.orderWk[w].nullCount
+	}
+	nonNulls := totalRows - totalNulls
+	nullLo, nullHi, workLo, workHi := 0, 0, 0, nonNulls
+	if totalNulls > 0 {
+		if st.primDir.nullsFirst() {
+			nullLo, nullHi = 0, totalNulls
+			workLo, workHi = totalNulls, totalRows
+		} else {
+			workLo, workHi = 0, nonNulls
+			nullLo, nullHi = nonNulls, totalRows
+		}
+	}
+	nAt, wAt := int32(nullLo), int32(workLo)
+	for w := range workers {
+		st.nullOffsets[w] = nAt
+		st.workOffsets[w] = wAt
+		nc := cp.orderWk[w].nullCount
+		nAt += int32(nc)
+		wAt += int32(cp.orderWk[w].rows - nc)
+	}
+	cp.runParallel(workers, colPlanOrderScatterInitialFn)
+
+	if nullHi > nullLo {
+		cp.sortSmallPacked(cp.items[nullLo:nullHi], orderCols, orderDirs, 1)
+	}
+	if workHi-workLo <= 1 {
+		return
+	}
+	st.workLo, st.workHi = workLo, workHi
+	tasks := st.tasks[:0]
+	tasks = append(tasks, colPlanOrderTask{lo: workLo, hi: workHi, lcp: 0, step: 8})
+	splitThresh := max(4096, nonNulls/(workers*2))
+	maxTasks := min(256, max(64, workers*4))
+	for len(tasks) < maxTasks {
+		best := -1
+		bestLen := splitThresh
+		for i := range tasks {
+			t := tasks[i]
+			if t.hi-t.lo > bestLen {
+				bestLen = t.hi - t.lo
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		t := tasks[best]
+		tasks = append(tasks[:best], tasks[best+1:]...)
+		lcp, step, diff, okSplit := cp.splitOrderTaskParallel(workers, t)
+		if !okSplit {
+			// Cannot split further cleanly; leave as single task (sorted by worker).
+			tasks = append(tasks, colPlanOrderTask{lo: t.lo, hi: t.hi, lcp: lcp, step: 8})
+			break
+		}
+		shift := uint(7-step) * 8
+		clear(st.splitCounts[:])
+		for w := range workers {
+			for b := range 256 {
+				st.splitCounts[b] += cp.orderWk[w].hists[b]
+			}
+		}
+		var at int32
+		for b, c := range st.splitCounts {
+			st.splitOffsets[b] = at
+			at += c
+		}
+		st.splitShift = shift
+		cp.runParallel(workers, colPlanOrderSplitScatterFn)
+		cp.runParallel(workers, colPlanOrderCopyBackFn)
+
+		nextStep := step + 1
+		for nextStep < 8 && (diff>>(uint(7-nextStep)*8))&0xff == 0 {
+			nextStep++
+		}
+		subLo := t.lo
+		for b := range 256 {
+			c := int(st.splitCounts[b])
+			if c == 0 {
+				continue
+			}
+			subHi := subLo + c
+			if c > 1 {
+				tasks = append(tasks, colPlanOrderTask{lo: subLo, hi: subHi, lcp: lcp, step: nextStep, diff: diff})
+			}
+			subLo = subHi
+		}
+	}
+	// Largest tasks first for optimal work stealing tail latency.
+	slices.SortFunc(tasks, func(a, b colPlanOrderTask) int {
+		return cmp.Compare(b.hi-b.lo, a.hi-a.lo)
+	})
+	st.tasks = tasks
+	st.nextTask.Store(0)
+	cp.runParallel(workers, colPlanOrderSortTasksFn)
+	st.orderCols = nil
+	st.orderDirs = nil
+}
+
+func (cp *colPlanScratch) splitOrderTaskParallel(workers int, t colPlanOrderTask) (lcp int, step uint8, diff uint64, ok bool) {
+	st := &cp.orderState
+	lo, hi := t.lo, t.hi
+	lcp = t.lcp
+	step = t.step
+	diff = t.diff
+	slot := st.primCol
+	if step == 8 {
+		// Sample 64 evenly-spaced rows for candidate LCP, then verify exactly
+		// across all rows in parallel so we never skip a differing byte.
+		ref := cp.orderBytesAt(cp.items[lo].row, slot)
+		cand := len(ref)
+		stride := max(1, (hi-lo)/64)
+		for i := lo + stride; i < hi && cand > lcp; i += stride {
+			cand = colPlanCommonPrefixLen(ref[:cand], cp.orderBytesAt(cp.items[i].row, slot), lcp)
+		}
+		if cand > lcp {
+			st.splitLo, st.splitHi = lo, hi
+			st.splitOrigLcp, st.splitLcp = lcp, cand
+			st.splitRef = ref[:cand]
+			st.splitVerifiedLcp.Store(int32(cand))
+			cp.runParallel(workers, colPlanOrderSplitVerifyLcpFn)
+			lcp = int(st.splitVerifiedLcp.Load())
+			st.splitRef = nil
+		}
+		st.splitLo, st.splitHi, st.splitLcp = lo, hi, lcp
+		st.splitDiff.Store(0)
+		cp.runParallel(workers, colPlanOrderSplitLoadFn)
+		orDiff := st.splitDiff.Load()
+		if orDiff == 0 {
+			// Fall back to sequential word-tie or deeper lcp.
+			return lcp, 8, 0, false
+		}
+		step = uint8(bits.LeadingZeros64(orDiff) / 8)
+		diff = orDiff
+	}
+	st.splitLo, st.splitHi, st.splitLcp = lo, hi, lcp
+	st.splitShift = uint(7-step) * 8
+	cp.runParallel(workers, colPlanOrderSplitHistFn)
+	return lcp, step, diff, true
+}
+
+func (cp *colPlanScratch) materializeOrderParallel(r *Result, workers, outRows int, projSlots []int) bool {
+	if outRows < 16384 || workers <= 1 {
+		return false
+	}
+	for _, slot := range projSlots {
+		if slot < 0 {
+			continue
+		}
+		if cp.orderWk[0].cols[slot].typ == columnbatch.TypeDecimal {
+			return false
+		}
+	}
+	st := &cp.orderState
+	st.workers = workers
+	st.outRows = outRows
+	st.projSlots = projSlots
+	st.result = r
+	st.outByteCols = st.outByteCols[:0]
+	for ci, slot := range projSlots {
+		if slot >= 0 && cp.orderWk[0].cols[slot].typ == columnbatch.TypeBytes {
+			st.outByteCols = append(st.outByteCols, ci)
+		}
+	}
+	nByteCols := len(st.outByteCols)
+	if nByteCols > 0 {
+		for w := range workers {
+			ow := &cp.orderWk[w]
+			if cap(ow.byteTotals) < nByteCols {
+				ow.byteTotals = make([]int, nByteCols)
+			} else {
+				ow.byteTotals = ow.byteTotals[:nByteCols]
+			}
+			if cap(ow.byteOffsets) < nByteCols {
+				ow.byteOffsets = make([]int, nByteCols)
+			} else {
+				ow.byteOffsets = ow.byteOffsets[:nByteCols]
+			}
+		}
+		cp.runParallel(workers, colPlanOrderMeasureBytesFn)
+		if cap(st.outByteDst) < nByteCols {
+			st.outByteDst = make([][]byte, nByteCols)
+		} else {
+			st.outByteDst = st.outByteDst[:nByteCols]
+		}
+		totalAll := 0
+		for bi := range nByteCols {
+			for w := range workers {
+				totalAll += cp.orderWk[w].byteTotals[bi]
+			}
+		}
+		r.fileData.resetExact(totalAll)
+		for bi := range nByteCols {
+			colTotal := 0
+			for w := range workers {
+				cp.orderWk[w].byteOffsets[bi] = colTotal
+				colTotal += cp.orderWk[w].byteTotals[bi]
+			}
+			st.outByteDst[bi] = r.fileData.alloc(colTotal)
+		}
+	}
+	cp.runParallel(workers, colPlanOrderEmitFn)
+	st.result = nil
+	st.orderCols = nil
+	st.orderDirs = nil
+	st.projSlots = nil
+	clear(st.outByteDst)
+	r.RowCount = outRows
+	return true
 }
 
 func (p *plan) runColumnarFullOrder(
@@ -798,7 +2496,14 @@ func (p *plan) runColumnarFullOrder(
 		return false, nil
 	}
 	cp := &sc.colPlan
-	cp.resetTable(len(projCols))
+	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
+	if workers > 64 {
+		workers = 64
+	}
+	owSlice := cp.ensureOrderWorkers(workers)
+	for w := range workers {
+		owSlice[w].resetTable(len(projCols))
+	}
 
 	var (
 		cs          CompressedExecStats
@@ -807,37 +2512,53 @@ func (p *plan) runColumnarFullOrder(
 		batches     uint64
 		peakRows    int
 	)
-	if isWide || len(snaps) > 1 {
-		cScs := sc.ensureCompressedWorkers(1)
-		ctx := &cp.fullOrderCtx
-		*ctx = columnarFullOrderCtx{
-			p:            p,
-			e:            e,
-			sc:           sc,
-			cp:           cp,
-			cSc:          cScs[0],
-			projCols:     projCols,
-			hasUnhandled: hasUnhandled,
-		}
-		cs, scanErr = scanWideSnapshotsParallelCtx(snaps, 1, preds, cScs, ctx, evalColumnarFullOrderBlock)
-		rowsScanned, batches, peakRows = ctx.rowsScanned, ctx.batches, ctx.peakRows
-		cs.FullColumnsDecoded += ctx.fullColsDecoded
-		*ctx = columnarFullOrderCtx{}
+	cScs := sc.ensureCompressedWorkers(workers)
+	ctx := &cp.fullOrderCtx
+	if cap(ctx.sel16Bufs) < workers {
+		ctx.sel16Bufs = make([][]uint16, workers)
 	} else {
-		scanErr = snaps[0].ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
-				return err
-			}
-			sel16, active, ferr := p.where.filterColumnar(b, sc.valToBatch, nil, &sc.pred)
-			if ferr != nil || active == 0 {
-				return ferr
-			}
-			if !cp.appendBatch(b, sel16) {
-				return errColumnarNeedFallback
-			}
-			return nil
-		})
+		ctx.sel16Bufs = ctx.sel16Bufs[:workers]
 	}
+	if cap(ctx.preds) < workers {
+		grown := make([]columnarPredScratch, workers)
+		copy(grown, ctx.preds[:cap(ctx.preds)])
+		ctx.preds = grown
+	} else {
+		ctx.preds = ctx.preds[:workers]
+	}
+	if cap(ctx.rowsScanned) < workers {
+		ctx.rowsScanned = make([]uint64, workers)
+		ctx.batches = make([]uint64, workers)
+		ctx.peakRows = make([]int, workers)
+		ctx.fullColsDecoded = make([]uint64, workers)
+	} else {
+		ctx.rowsScanned = ctx.rowsScanned[:workers]
+		ctx.batches = ctx.batches[:workers]
+		ctx.peakRows = ctx.peakRows[:workers]
+		ctx.fullColsDecoded = ctx.fullColsDecoded[:workers]
+	}
+	clear(ctx.rowsScanned)
+	clear(ctx.batches)
+	clear(ctx.peakRows)
+	clear(ctx.fullColsDecoded)
+	ctx.p = p
+	ctx.e = e
+	ctx.sc = sc
+	ctx.cp = cp
+	ctx.cScs = cScs
+	ctx.projCols = projCols
+	ctx.hasUnhandled = hasUnhandled
+	cs, scanErr = scanWideBlocksParallelCtx(snaps, workers, preds, cScs, ctx, evalColumnarFullOrderBlock)
+	for w := range workers {
+		rowsScanned += ctx.rowsScanned[w]
+		batches += ctx.batches[w]
+		if ctx.peakRows[w] > peakRows {
+			peakRows = ctx.peakRows[w]
+		}
+		cs.FullColumnsDecoded += ctx.fullColsDecoded[w]
+	}
+	ctx.p, ctx.e, ctx.sc, ctx.cp, ctx.cScs, ctx.projCols = nil, nil, nil, nil, nil, nil
+	_ = rowsScanned
 	if errors.Is(scanErr, errColumnarNeedFallback) {
 		return false, nil
 	}
@@ -845,7 +2566,11 @@ func (p *plan) runColumnarFullOrder(
 		return true, scanErr
 	}
 
-	outRows := cp.rows
+	totalRows := 0
+	for w := range workers {
+		totalRows += owSlice[w].rows
+	}
+	outRows := totalRows
 	if p.hasLimit {
 		if p.limit <= 0 {
 			outRows = 0
@@ -855,38 +2580,100 @@ func (p *plan) runColumnarFullOrder(
 	}
 	if outRows > 0 {
 		orderCols, projSlots := p.fillTopNSlots(sc)
-		var dirBuf [16]Direction
 		var orderDirs []Direction
-		if len(p.order) <= len(dirBuf) {
-			orderDirs = dirBuf[:len(p.order)]
+		if len(p.order) <= len(cp.orderState.orderDirBuf) {
+			orderDirs = cp.orderState.orderDirBuf[:len(p.order)]
 		} else {
 			orderDirs = make([]Direction, len(p.order))
 		}
 		for i := range p.order {
 			orderDirs[i] = p.order[i].dir
 		}
-		cp.sortRows(orderCols, orderDirs, outRows)
 
-		r := &e.Result
-		if err := r.prepare(p, outRows); err != nil {
-			return true, err
-		}
-		items := cp.items[:outRows]
-		for ci := range p.columns {
-			slot := projSlots[ci]
-			cells := r.Columns[ci].Cells
-			if slot < 0 {
-				for outIdx := range outRows {
-					cells[outIdx] = nullCell()
+		if workers > 1 && totalRows >= 4096 &&
+			orderCols[0] >= 0 && firstOrderWorkerColType(owSlice[:workers], orderCols[0]) == columnbatch.TypeBytes {
+			// Ensure worker 0 holds schema info (may have 0 rows on skewed split).
+			firstNonEmpty := -1
+			for w := range workers {
+				if owSlice[w].rows > 0 {
+					firstNonEmpty = w
+					break
 				}
-				continue
 			}
-			col := &cp.cols[slot]
-			for outIdx, item := range items {
-				cells[outIdx] = col.cellAt(int(item.row), r)
+			if firstNonEmpty > 0 {
+				owSlice[0], owSlice[firstNonEmpty] = owSlice[firstNonEmpty], owSlice[0]
+			}
+			cp.sortOrderParallel(workers, totalRows, orderCols, orderDirs)
+			r := &e.Result
+			if err := r.prepare(p, outRows); err != nil {
+				return true, err
+			}
+			if !cp.materializeOrderParallel(r, workers, outRows, projSlots) {
+				items := cp.items[:outRows]
+				for ci := range p.columns {
+					slot := projSlots[ci]
+					cells := r.Columns[ci].Cells
+					if slot < 0 {
+						for outIdx := range outRows {
+							cells[outIdx] = nullCell()
+						}
+						continue
+					}
+					for outIdx, item := range items {
+						col, lr := cp.orderColAt(item.row, slot)
+						cells[outIdx] = col.cellAt(lr, r)
+					}
+				}
+				r.RowCount = outRows
+			}
+		} else {
+			// Single-worker or non-bytes primary order key: gather into cp.cols.
+			if workers == 1 {
+				cp.cols, owSlice[0].cols = owSlice[0].cols, cp.cols
+				cp.initialized = owSlice[0].initialized
+				cp.rows = owSlice[0].rows
+			} else {
+				cp.resetTable(len(projCols))
+				cp.initialized = false
+				for w := range workers {
+					ow := &owSlice[w]
+					if ow.rows == 0 {
+						continue
+					}
+					if !cp.initialized {
+						for ci := range ow.cols {
+							cp.cols[ci].reset(ow.cols[ci].typ, ow.cols[ci].scale)
+						}
+						cp.initialized = true
+					}
+					cp.appendOrderWorkerCols(ow)
+				}
+			}
+			cp.sortRows(orderCols, orderDirs, outRows)
+			r := &e.Result
+			if err := r.prepare(p, outRows); err != nil {
+				return true, err
+			}
+			items := cp.items[:outRows]
+			for ci := range p.columns {
+				slot := projSlots[ci]
+				cells := r.Columns[ci].Cells
+				if slot < 0 {
+					for outIdx := range outRows {
+						cells[outIdx] = nullCell()
+					}
+					continue
+				}
+				col := &cp.cols[slot]
+				for outIdx, item := range items {
+					cells[outIdx] = col.cellAt(int(item.row), r)
+				}
+			}
+			r.RowCount = outRows
+			if workers == 1 {
+				owSlice[0].cols, cp.cols = cp.cols, owSlice[0].cols
 			}
 		}
-		r.RowCount = outRows
 	} else {
 		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
@@ -894,12 +2681,56 @@ func (p *plan) runColumnarFullOrder(
 	}
 
 	stats.ProjectedRows = uint64(outRows)
-	if isWide || len(snaps) > 1 {
-		e.finishMultiColumnarStats(sc, stats, cs, 1, len(projCols), batches, peakRows)
-	} else {
-		e.finishFileColumnarStats(stats, 1, len(projCols), rowsScanned, batches, peakRows)
-	}
+	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), batches, peakRows)
 	return true, nil
+}
+
+func firstOrderWorkerColType(ows []colPlanOrderWorker, slot int) columnbatch.ColType {
+	for i := range ows {
+		if ows[i].initialized && ows[i].rows > 0 {
+			return ows[i].cols[slot].typ
+		}
+	}
+	return columnbatch.TypeDynamic
+}
+
+func (cp *colPlanScratch) appendOrderWorkerCols(ow *colPlanOrderWorker) {
+	baseRow := cp.rows
+	add := ow.rows
+	for i := range cp.cols {
+		dst := &cp.cols[i]
+		src := &ow.cols[i]
+		if src.hasNulls {
+			dst.hasNulls = true
+			dst.ensureNullWords(baseRow + add)
+			for r := range add {
+				if src.isNull(r) {
+					dst.nulls[(baseRow+r)>>6] |= uint64(1) << uint((baseRow+r)&63)
+				}
+			}
+		}
+		switch src.typ {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			dst.i64 = append(dst.i64, src.i64...)
+		case columnbatch.TypeFloat64:
+			dst.f64 = append(dst.f64, src.f64...)
+		case columnbatch.TypeBool:
+			dst.ensureBoolWords(baseRow + add)
+			for r := range add {
+				if src.boolAt(r) {
+					dst.bools[(baseRow+r)>>6] |= uint64(1) << uint((baseRow+r)&63)
+				}
+			}
+		case columnbatch.TypeBytes:
+			baseOff := uint32(len(dst.arena))
+			dst.arena = append(dst.arena, src.arena...)
+			dst.byteLen = append(dst.byteLen, src.byteLen...)
+			for _, off := range src.byteOff {
+				dst.byteOff = append(dst.byteOff, baseOff+off)
+			}
+		}
+	}
+	cp.rows = baseRow + add
 }
 
 // --- 2. Zero-JSON Single-Row MIN(text) / MAX(text) ---
@@ -1006,16 +2837,122 @@ func (p *plan) accumulateColumnarSingleRowTextBatch(
 	return nil
 }
 
-func evalColumnarTextAggBlock(ctx *columnarTextAggCtx, _ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func (p *plan) tryEvalTextMinMaxStripeFast(
+	sc *fileColumnarScratch,
+	tw *colPlanTextAggWorker,
+	cSc *CompressedExecScratch,
+	vs *columnbatch.VerifiedStripe,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+) bool {
+	for _, pc := range p.columns {
+		if (pc.agg != aggMin && pc.agg != aggMax) || pc.num >= 0 {
+			return false
+		}
+	}
+	for _, pc := range p.columns {
+		slot := sc.valToBatch[pc.value]
+		if slot < 0 || slot >= len(projCols) {
+			return false
+		}
+		physCol := projCols[slot]
+		enc, colType, _, allNull, _, ok := vs.ColLayout(physCol)
+		if !ok || colType != columnbatch.TypeBytes {
+			return false
+		}
+		if allNull {
+			continue
+		}
+		if enc != columnbatch.EncDict && enc != columnbatch.EncRLE && enc != columnbatch.EncConst {
+			return false
+		}
+	}
+	for ci, pc := range p.columns {
+		slot := sc.valToBatch[pc.value]
+		physCol := projCols[slot]
+		_, _, _, allNull, _, _ := vs.ColLayout(physCol)
+		if allNull {
+			continue
+		}
+		var selSlice []uint32
+		if hasSel {
+			selSlice = sel
+		}
+		okFreq, ferr := vs.AccumulateDictCodeFreq(physCol, selSlice, hasSel, &tw.freqView, &cSc.opScratch)
+		if ferr != nil || !okFreq {
+			tw.freqView.DictLikeView = columnbatch.DictLikeView{}
+			return false
+		}
+		te := &tw.extremes[ci]
+		for _, code := range tw.freqView.Touched {
+			v := tw.freqView.BytesAt(code)
+			if pc.agg == aggMin {
+				te.updateMin(v)
+			} else {
+				te.updateMax(v)
+			}
+		}
+		tw.freqView.DictLikeView = columnbatch.DictLikeView{}
+	}
+	return true
+}
+
+func (p *plan) canSkipWideBlockForTextExtremes(
+	sm columnbatch.WideSkipView,
+	sc *fileColumnarScratch,
+	projCols []int,
+	extremes []colPlanTextExtreme,
+) bool {
+	if !sm.Valid() {
+		return false
+	}
+	for ci, pc := range p.columns {
+		if (pc.agg != aggMin && pc.agg != aggMax) || pc.num >= 0 {
+			return false
+		}
+		slot := sc.valToBatch[pc.value]
+		if slot < 0 || slot >= len(projCols) {
+			return false
+		}
+		minB, maxB, maxTrunc, allNull, ok := sm.BytesMinMax(projCols[slot])
+		if !ok {
+			return false
+		}
+		if allNull {
+			continue
+		}
+		te := &extremes[ci]
+		if pc.agg == aggMin {
+			if !te.hasMin || bytes.Compare(minB, te.minBuf) < 0 {
+				return false
+			}
+		} else {
+			if !te.hasMax || maxTrunc || bytes.Compare(maxB, te.maxBuf) > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func evalColumnarTextAggBlock(rawCtx any, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := rawCtx.(*columnarTextAggCtx)
 	if err := ctx.e.Workspace.cancel.err(); err != nil {
 		return err
 	}
-	dst := ctx.cSc.ensureDecodeBatch()
+	tw := &ctx.workers[wIdx]
+	cSc := ctx.cScs[wIdx]
 	where := ctx.p.columnarResidual(ctx.hasUnhandled, residual)
+	if where == nil && ctx.p.tryEvalTextMinMaxStripeFast(ctx.sc, tw, cSc, vs, ctx.projCols, sel, hasSel) {
+		tw.batches++
+		return nil
+	}
+	dst := cSc.ensureDecodeBatch()
 	var err error
-	ctx.sc.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.projCols, sel, hasSel, where, ctx.sc.sel16Buf, &ctx.cSc.opScratch, &ctx.rowsScanned, &ctx.batches, &ctx.peakRows, &ctx.fullColsDecoded,
+	tw.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, blockRows, ctx.projCols, sel, hasSel, where, tw.sel16Buf, &cSc.opScratch, &tw.rowsScanned, &tw.batches, &tw.peakRows, &tw.fullColsDecoded,
 		func(b *columnbatch.Batch, sel16 []uint16) error {
-			return ctx.p.accumulateColumnarSingleRowTextBatch(ctx.sc, b, ctx.sc.aggs, ctx.cp.textExtremes, where, &ctx.sc.pred, sel16)
+			return ctx.p.accumulateColumnarSingleRowTextBatch(ctx.sc, b, tw.aggs, tw.extremes, where, &tw.pred, sel16)
 		})
 	return err
 }
@@ -1055,30 +2992,93 @@ func (p *plan) runColumnarSingleRowTextAgg(
 		batches     uint64
 		peakRows    int
 	)
-	if isWide || len(snaps) > 1 {
-		cScs := sc.ensureCompressedWorkers(1)
-		ctx := &cp.textAggCtx
-		*ctx = columnarTextAggCtx{
-			p:            p,
-			e:            e,
-			sc:           sc,
-			cp:           cp,
-			cSc:          cScs[0],
-			projCols:     projCols,
-			hasUnhandled: hasUnhandled,
-		}
-		cs, scanErr = scanWideSnapshotsParallelCtx(snaps, 1, preds, cScs, ctx, evalColumnarTextAggBlock)
-		rowsScanned, batches, peakRows = ctx.rowsScanned, ctx.batches, ctx.peakRows
-		cs.FullColumnsDecoded += ctx.fullColsDecoded
-		*ctx = columnarTextAggCtx{}
-	} else {
-		scanErr = snaps[0].ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
-				return err
-			}
-			return p.accumulateColumnarSingleRowTextBatch(sc, b, sc.aggs, cp.textExtremes, p.where, &sc.pred, nil)
-		})
+	workers := columnarBlockWorkerCount(stats.Workers, len(snaps), stats.RowsTotal)
+	if workers > 64 {
+		workers = 64
 	}
+	tws := cp.ensureTextAggWorkers(workers)
+	for w := range workers {
+		tw := &tws[w]
+		if cap(tw.extremes) < len(p.columns) {
+			tw.extremes = make([]colPlanTextExtreme, len(p.columns))
+		} else {
+			tw.extremes = tw.extremes[:len(p.columns)]
+		}
+		for i := range tw.extremes {
+			tw.extremes[i].reset()
+		}
+		tw.aggs = p.resetColumnarAggs(tw.aggs)
+		tw.rowsScanned = 0
+		tw.batches = 0
+		tw.peakRows = 0
+		tw.fullColsDecoded = 0
+	}
+	cScs := sc.ensureCompressedWorkers(workers)
+	ctx := &cp.textAggCtx
+	*ctx = columnarTextAggCtx{
+		p:            p,
+		e:            e,
+		sc:           sc,
+		cp:           cp,
+		cScs:         cScs,
+		projCols:     projCols,
+		hasUnhandled: hasUnhandled,
+		workers:      tws,
+	}
+	if workers == 1 && len(snaps) == 1 && p.where == nil && len(preds) == 0 && !hasUnhandled {
+		sc0 := cScs[0]
+		sc0.stripeValidations = 0
+		sc0.stripeValidationBytes = 0
+		scanErr = snaps[0].ScanColumnarRawStripesInto(&sc0.rawScan, func(v *durable.ColumnarRawBlockView) error {
+			if p.canSkipWideBlockForTextExtremes(v.SkipMeta(), sc, projCols, tws[0].extremes) {
+				rows := uint64(v.Rows())
+				cs.BlocksTotal++
+				cs.BlocksSkippedMinMax++
+				cs.RowsTotal += rows
+				cs.RowsSkipped += rows
+				return nil
+			}
+			stripe, skip, merr := recordAndMaterializeBlock(&cs, sc0, v, preds)
+			if merr != nil || skip {
+				return merr
+			}
+			if merr := openStripeOnce(sc0, stripe); merr != nil {
+				return merr
+			}
+			defer sc0.releaseStripe()
+			return evalColumnarTextAggBlock(ctx, 0, v.Rows(), &sc0.verified, nil, false, nil)
+		})
+		cs.StripeValidations = sc0.stripeValidations
+		cs.StripeValidationBytes = sc0.stripeValidationBytes
+	} else {
+		cs, scanErr = scanWideBlocksParallelCtx(snaps, workers, preds, cScs, ctx, evalColumnarTextAggBlock)
+	}
+	*ctx = columnarTextAggCtx{}
+	if scanErr == nil {
+		for w := range workers {
+			tw := &tws[w]
+			rowsScanned += tw.rowsScanned
+			batches += tw.batches
+			if tw.peakRows > peakRows {
+				peakRows = tw.peakRows
+			}
+			cs.FullColumnsDecoded += tw.fullColsDecoded
+			for ci, pc := range p.columns {
+				if (pc.agg == aggMin || pc.agg == aggMax) && pc.num < 0 {
+					src := &tw.extremes[ci]
+					dst := &cp.textExtremes[ci]
+					if pc.agg == aggMin && src.hasMin {
+						dst.updateMin(src.minBuf)
+					} else if pc.agg == aggMax && src.hasMax {
+						dst.updateMax(src.maxBuf)
+					}
+				} else if !sc.aggs[ci].merge(&tw.aggs[ci]) {
+					scanErr = errColumnarNeedFallback
+				}
+			}
+		}
+	}
+	_ = rowsScanned
 	if errors.Is(scanErr, errColumnarNeedFallback) {
 		return false, nil
 	}
@@ -1116,104 +3116,61 @@ func (p *plan) runColumnarSingleRowTextAgg(
 		}
 		r.Columns[i].Cells[0] = cell
 	}
-	if isWide || len(snaps) > 1 {
-		cs.OutputGroups = 1
-		e.finishMultiColumnarStats(sc, stats, cs, 1, len(projCols), batches, peakRows)
-	} else {
-		e.finishFileColumnarStats(stats, 1, len(projCols), rowsScanned, batches, peakRows)
-	}
+	cs.OutputGroups = 1
+	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), batches, peakRows)
 	return true, nil
 }
 
 // --- 3. Zero-JSON COUNT(DISTINCT text) over columnbatch.Batch / VerifiedStripe ---
 
-type columnarBytesDistinctSet struct {
-	buckets []int32 // 1-based entry index, 0 = empty
-	hashes  []uint64
-	offs    []uint32
-	lens    []uint32
-	arena   []byte
-}
-
-func (s *columnarBytesDistinctSet) reset() {
-	clear(s.buckets)
-	s.hashes = s.hashes[:0]
-	s.offs = s.offs[:0]
-	s.lens = s.lens[:0]
-	s.arena = s.arena[:0]
-}
-
-func (s *columnarBytesDistinctSet) release() {
-	*s = columnarBytesDistinctSet{}
-}
-
-func (s *columnarBytesDistinctSet) grow(newBuckets int) {
-	s.buckets = make([]int32, newBuckets)
-	mask := uint64(newBuckets - 1)
-	for i, h := range s.hashes {
-		slot := h & mask
-		for s.buckets[slot] != 0 {
-			slot = (slot + 1) & mask
-		}
-		s.buckets[slot] = int32(i + 1)
-	}
-}
-
-func (s *columnarBytesDistinctSet) add(v []byte) (added bool, ok bool) {
-	if len(s.buckets) == 0 {
-		s.grow(64)
-	} else if (len(s.hashes)+1)*2 > len(s.buckets) {
-		s.grow(len(s.buckets) * 2)
-	}
-	h := columnbatch.CanonicalHash64(v)
-	mask := uint64(len(s.buckets) - 1)
-	slot := h & mask
-	for {
-		idx := s.buckets[slot]
-		if idx == 0 {
-			break
-		}
-		ei := idx - 1
-		if s.hashes[ei] == h && int(s.lens[ei]) == len(v) {
-			off := uint64(s.offs[ei])
-			if bytes.Equal(s.arena[off:off+uint64(len(v))], v) {
-				return false, true
-			}
-		}
-		slot = (slot + 1) & mask
-	}
-	off := len(s.arena)
-	if uint64(off)+uint64(len(v)) > math.MaxUint32 {
-		return false, false
-	}
-	s.arena = append(s.arena, v...)
-	s.hashes = append(s.hashes, h)
-	s.offs = append(s.offs, uint32(off))
-	s.lens = append(s.lens, uint32(len(v)))
-	s.buckets[slot] = int32(len(s.hashes))
-	return true, true
-}
-
-func evalColumnarCountDistinctBlock(ctx *columnarCountDistinctCtx, _ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func evalColumnarCountDistinctBlock(rawCtx any, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := rawCtx.(*columnarCountDistinctCtx)
 	if err := ctx.e.Workspace.cancel.err(); err != nil {
 		return err
 	}
+	dw := &ctx.workers[wIdx]
 	if len(residual) != 0 {
 		// Residual predicates require additional columns; caller falls back.
-		ctx.okType = false
+		dw.ok = false
 		return errColumnarNeedFallback
 	}
-	if vs.ColType(ctx.col) != columnbatch.TypeBytes {
-		ctx.okType = false
+	enc, colType, hasNulls, allNull, _, okLayout := vs.ColLayout(ctx.col)
+	if !okLayout || colType != columnbatch.TypeBytes {
+		dw.ok = false
 		return errColumnarNeedFallback
 	}
-	dst := ctx.cSc.ensureDecodeBatch()
+	if allNull {
+		return nil
+	}
+	cSc := ctx.cScs[wIdx]
+	if enc == columnbatch.EncConst || enc == columnbatch.EncDict || enc == columnbatch.EncRLE {
+		var selSlice []uint32
+		if hasSel {
+			selSlice = sel
+		}
+		okFreq, ferr := vs.AccumulateDictCodeFreq(ctx.col, selSlice, hasSel, &dw.freqView, &cSc.opScratch)
+		if ferr == nil && okFreq {
+			for _, code := range dw.freqView.Touched {
+				if !dw.addBytes(dw.freqView.BytesAt(code), ctx.partMask) {
+					dw.freqView.DictLikeView = columnbatch.DictLikeView{}
+					dw.ok = false
+					return errColumnarNeedFallback
+				}
+			}
+			dw.freqView.DictLikeView = columnbatch.DictLikeView{}
+			return nil
+		}
+		dw.freqView.DictLikeView = columnbatch.DictLikeView{}
+	}
+	_ = hasNulls
+
+	dst := cSc.ensureDecodeBatch()
 	var err error
-	ctx.sc.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.cols[:], sel, hasSel, nil, ctx.sc.sel16Buf, &ctx.cSc.opScratch, nil, nil, nil, nil,
+	dw.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, blockRows, ctx.cols[:], sel, hasSel, nil, dw.sel16Buf, &cSc.opScratch, nil, nil, nil, nil,
 		func(b *columnbatch.Batch, sel16 []uint16) error {
 			c := &b.Cols[0]
 			if c.Type != columnbatch.TypeBytes {
-				ctx.okType = false
+				dw.ok = false
 				return errColumnarNeedFallback
 			}
 			if sel16 == nil {
@@ -1221,13 +3178,9 @@ func evalColumnarCountDistinctBlock(ctx *columnarCountDistinctCtx, _ int, v *dur
 					if c.IsNull(row) {
 						continue
 					}
-					added, ok := ctx.set.add(c.Bytes(row))
-					if !ok {
-						ctx.okType = false
+					if !dw.addBytes(c.Bytes(row), ctx.partMask) {
+						dw.ok = false
 						return errColumnarNeedFallback
-					}
-					if added {
-						ctx.count++
 					}
 				}
 			} else {
@@ -1236,19 +3189,37 @@ func evalColumnarCountDistinctBlock(ctx *columnarCountDistinctCtx, _ int, v *dur
 					if c.IsNull(row) {
 						continue
 					}
-					added, ok := ctx.set.add(c.Bytes(row))
-					if !ok {
-						ctx.okType = false
+					if !dw.addBytes(c.Bytes(row), ctx.partMask) {
+						dw.ok = false
 						return errColumnarNeedFallback
-					}
-					if added {
-						ctx.count++
 					}
 				}
 			}
 			return nil
 		})
 	return err
+}
+
+func colPlanDistinctMergeFn(cp *colPlanScratch, part int) {
+	m := &cp.distinctMerge[part]
+	m.reset()
+	ws := cp.distinctWk[:cp.distinctN]
+	if !m.seedFrom(&ws[0].shards[part], 0) {
+		cp.distinctOK[part] = false
+		return
+	}
+	for w := 1; w < cp.distinctN; w++ {
+		sh := &ws[w].shards[part]
+		owner := uint16(w)
+		for i, h := range sh.hashes {
+			if !m.addBorrowed(h, owner, sh.offs[i], sh.lens[i], ws) {
+				cp.distinctOK[part] = false
+				return
+			}
+		}
+	}
+	cp.distinctCnt[part] = int64(len(m.hashes))
+	cp.distinctOK[part] = true
 }
 
 // ColumnarCountDistinctBytes counts distinct non-NULL byte/text values in col
@@ -1264,30 +3235,69 @@ func ColumnarCountDistinctBytes(
 	if len(snaps) == 0 {
 		return 0, true, nil
 	}
-	sc := e.file.ensureColumnar()
-	set := &sc.colPlan.distinct
-	set.reset()
-	cScs := sc.ensureCompressedWorkers(1)
-	ctx := &sc.colPlan.distinctCtx
-	*ctx = columnarCountDistinctCtx{
-		e:      e,
-		sc:     sc,
-		set:    set,
-		cSc:    cScs[0],
-		col:    col,
-		cols:   [1]int{col},
-		okType: true,
+	totalRows, nonEmpty := countNonEmptySnaps(snaps)
+	if nonEmpty == 0 || totalRows == 0 {
+		return 0, true, nil
 	}
-	_, scanErr := scanWideSnapshotsParallelCtx(snaps, 1, preds, cScs, ctx, evalColumnarCountDistinctBlock)
-	count, okType := ctx.count, ctx.okType
+	opts, oerr := normalizeFileOptions(e.Options)
+	if oerr != nil {
+		return 0, true, oerr
+	}
+	workers := columnarBlockWorkerCount(opts.workers, len(snaps), totalRows)
+	if workers > colPlanMaxParts {
+		workers = colPlanMaxParts
+	}
+	numParts := 1
+	if workers > 1 {
+		numParts = nextPow2AtMost(workers, colPlanMaxParts)
+	}
+	sc := e.file.ensureColumnar()
+	cp := &sc.colPlan
+	dws := cp.ensureDistinctWorkers(workers)
+	for w := range workers {
+		dws[w].reset(numParts)
+	}
+	cScs := sc.ensureCompressedWorkers(workers)
+	ctx := &cp.distinctCtx
+	*ctx = columnarCountDistinctCtx{
+		e:        e,
+		cScs:     cScs,
+		workers:  dws,
+		nWorkers: workers,
+		numParts: numParts,
+		partMask: uint64(numParts - 1),
+		col:      col,
+		cols:     [1]int{col},
+	}
+	_, scanErr := scanWideBlocksParallelCtx(snaps, workers, preds, cScs, ctx, evalColumnarCountDistinctBlock)
 	*ctx = columnarCountDistinctCtx{}
-	if errors.Is(scanErr, errColumnarNeedFallback) || !okType {
+	allOK := true
+	for w := range workers {
+		if !dws[w].ok {
+			allOK = false
+			break
+		}
+	}
+	if errors.Is(scanErr, errColumnarNeedFallback) || !allOK {
 		return 0, false, nil
 	}
 	if scanErr != nil {
 		return 0, true, scanErr
 	}
-	return count, true, nil
+	if workers == 1 {
+		return int64(len(dws[0].shards[0].hashes)), true, nil
+	}
+	cp.distinctN = workers
+	cp.distinctP = numParts
+	cp.runParallel(numParts, colPlanDistinctMergeFn)
+	var total int64
+	for p := range numParts {
+		if !cp.distinctOK[p] {
+			return 0, false, nil
+		}
+		total += cp.distinctCnt[p]
+	}
+	return total, true, nil
 }
 
 // ColumnarCountDistinctBytesCursor executes SELECT COUNT(DISTINCT col) over
