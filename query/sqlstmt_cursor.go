@@ -20,13 +20,14 @@ type Cursor struct {
 	// row is the next result row to consider, cur the one Cell reads, skip the
 	// surviving rows OFFSET still has to discard, and left the rows still
 	// allowed under a cursor-applied LIMIT, or -1 when the plan applied the
-	// limit itself. fastRows and fastCols cache bounds for the common
-	// unfiltered, zero-offset, unbounded-cursor-limit fast path.
-	row      int
-	cur      int
-	skip     int
-	left     int
-	fastRows int
+	// limit itself. fast caches that the cursor is unfiltered, zero-offset,
+	// and has no cursor-applied limit; Next still checks c.res.RowCount live
+	// so invalidating/resetting c.res stops stale cursors immediately.
+	row  int
+	cur  int
+	skip int
+	left int
+	fast bool
 }
 
 // NewTextCursor creates a one-row text cursor for protocol metadata such as a
@@ -48,7 +49,7 @@ func NewTextCursor(header, text string) Cursor {
 
 // Next advances to the next surviving row, reporting false at the end.
 func (c *Cursor) Next() bool {
-	if c.row < c.fastRows {
+	if c.fast && c.row < c.res.RowCount {
 		c.cur = c.row
 		c.row++
 		return true
@@ -57,12 +58,13 @@ func (c *Cursor) Next() bool {
 }
 
 func (c *Cursor) nextSlow() bool {
+	c.fast = false
 	if c.res == nil || c.left == 0 {
 		c.cur = -1
 		return false
 	}
 	if (c.st == nil || !c.st.having.active) && c.skip == 0 && c.left < 0 && c.row < c.res.RowCount {
-		c.fastRows = c.res.RowCount
+		c.fast = true
 		c.cur = c.row
 		c.row++
 		return true
