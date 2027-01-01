@@ -89,9 +89,34 @@ for n in 32 128; do
 done
 ```
 
-For a long GC trace, run the benchmark with `GODEBUG=gctrace=1` and
-`-benchtime=135s`. Separate runtime-forced collections from heap pressure
-and exclude benchmark calibration when interpreting the trace.
+To diagnose GC cycles, add `GODEBUG=gctrace=1` to the fixed-count
+benchmark and capture standard error separately. Go 1.27 prints
+`GC forced` before a time-triggered collection after roughly two minutes
+without GC. The `(forced)` suffix on a collection instead marks an
+explicit request such as benchmark calibration. Exclude setup and
+calibration when matching the trace against the timed `gc-cycles` total.
+Keep GC enabled. Even a workload with no further heap growth can run
+long enough for a time-triggered cycle.
+
+Use `-traces` in place of `-top` in the profile command to see the callers
+of `sync.(*Pool).pinSlow` and `sync.(*poolChain).pushHead`. Count these
+objects separately from goroutines parking on a mutex or wait group.
+The VibeMem page cache keeps pin slots in the cache across collections.
+`TestContendedPinAfterGC` checks the first pin after two collections
+with eight live leases. Run the dependency test with
+`go test -count=1 -run '^TestContendedPinAfterGC$' github.com/thesyncim/vibemem/pagecache`.
+
+To compare contended page pins and queued integer updates across GC
+boundaries, run the following benchmarks separately from the TCP workload.
+The post-GC cases include two collections per iteration to clear both
+generations of Go pool storage. Compare allocation counts with the warm
+case. The timing includes the collections.
+
+```sh
+go test -cpu=1 -count=8 -run '^$' -benchmem -benchtime=100x \
+  -bench '^(BenchmarkQueuedFieldDelta|BenchmarkContendedPinAfterGC)$' \
+  ./store/durable github.com/thesyncim/vibemem/pagecache
+```
 
 To separate the first use of statement and checkpoint storage from warm
 reuse, run the focused benchmarks alongside the TCP workload.

@@ -131,7 +131,7 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		)
 		return op.Err
 	}
-	// Fast uncontended 1-client path: skip sync.Pool and channel round-trip.
+	// Fast uncontended 1-client path: skip queue admission and the channel round trip.
 	fc := c.getOrCreateFieldDeltaCombiner()
 	if fc == nil {
 		return nil

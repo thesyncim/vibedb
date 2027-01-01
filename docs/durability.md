@@ -190,6 +190,25 @@ covered by the barrier, and dropping queue references to earlier roots
 (existing snapshots keep their own references). A later barrier never
 moves a journal-backed reader back to an older checkpoint.
 
+### Queued integer updates
+
+A table queues contended single-key and batch field updates in FIFO order.
+Each caller checks out one submission from the table's VibeMem scratch
+storage. It copies eligible keys into that submission before enqueueing.
+The queue borrows fixed addresses until the leader finishes or aborts the
+last request. A batch can cross a writer-group boundary. The same channel
+transfers leadership to its caller and signals completion after the last
+result. A caller reads the results, drops error and owner references, then
+returns the submission. A caller rejected during shutdown returns it
+without waiting.
+
+The table retains at most 64 idle submissions. A new concurrency high
+water mark, a wider batch or a larger queue can require storage. Each
+submission holds at most 256 requests. Wider batches take the direct
+writer path. Shutdown stops admission before draining the last leader.
+The idle storage becomes collectible with the detached combiner after
+the last caller returns.
+
 ### I/O and barrier options
 
 | Option | Behavior |
@@ -357,6 +376,12 @@ The page cache reserves 16 parsed stripe headers per 256-frame metadata
 block. A collision replaces only cached geometry. The frame number, epoch
 and page identity must still match. Returned views borrow bytes from the
 caller's live page lease. The header cache retains no page pointers.
+
+VibeMem protects the leased page with a slot owned by the cache or,
+when all its probes miss, the frame's atomic pin counter. A failed
+identity check drops the pin immediately. A successful read holds it
+through the last use of the payload and all derived views. Collection
+neither releases a pin nor requires a pool refill on the next read.
 
 Each durable table reserves memory for extent tracking, free-space
 metadata, and temporary writer buffers, which Linux and macOS back
