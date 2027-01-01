@@ -277,7 +277,8 @@ func (s *Statement) safeCTEFusionShape(def *statementCTE) bool {
 	outer := s.tree
 	column := &outer.Columns[0]
 	if column.Agg != sqlast.AggNone || column.Alias != "" || column.Path == nil ||
-		len(column.Path.Segments) != 0 || outer.Distinct || outer.Where != nil ||
+		len(column.Path.Segments) != 0 || outer.Distinct || len(outer.DistinctOnExprs()) != 0 ||
+		selectHasWindows(outer) || outer.Set != nil || outer.Where != nil ||
 		len(outer.GroupBy) != 0 || outer.Having != nil || len(outer.OrderBy) != 0 ||
 		outer.Limit != nil || outer.Offset != nil || len(outer.From) != 1 {
 		return false
@@ -288,8 +289,10 @@ func (s *Statement) safeCTEFusionShape(def *statementCTE) bool {
 		return false
 	}
 	body := def.tree
-	if body == nil || body.With != nil || body.Distinct || len(body.From) != 1 ||
-		body.From[0].Kind != sqlast.RelationTable || len(body.GroupBy) != 0 ||
+	if body == nil || body.With != nil || body.Distinct || len(body.DistinctOnExprs()) != 0 ||
+		selectHasWindows(body) || body.Set != nil || len(body.From) != 1 ||
+		body.From[0].Kind != sqlast.RelationTable || body.From[0].Query != nil ||
+		body.From[0].Lateral != nil || len(body.GroupBy) != 0 ||
 		body.Having != nil || len(body.OrderBy) != 0 || body.Limit != nil ||
 		body.Offset != nil || !cte.ConjunctivePredicate(body.Where) {
 		return false
@@ -300,6 +303,12 @@ func (s *Statement) safeCTEFusionShape(def *statementCTE) bool {
 		}
 	}
 	return true
+}
+
+// CanFuseCTE reports whether s is a single CTE reference safely fused with its
+// defining SELECT without an intervening materialization boundary.
+func (s *Statement) CanFuseCTE() bool {
+	return s != nil && s.canFuseCTE()
 }
 
 func (s *Statement) canFuseCTE() bool {
@@ -345,11 +354,23 @@ func (s *Statement) resolveDrivingPredicate() *sqlast.Expr {
 	if window := s.window(); window != nil {
 		return window.input.DrivingPredicate()
 	}
+	if s.derived() != nil {
+		return nil
+	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.DrivingPredicate()
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.DrivingPredicate()
+	}
 	if s.relationJoin() != nil {
 		return nil
 	}
-	if s.canFuseCTE() {
-		return s.cteReference().def.tree.Where
+	if s.cteReference() != nil {
+		if s.canFuseCTE() {
+			return s.cteReference().def.tree.Where
+		}
+		return nil
 	}
 	return s.tree.Where
 }
