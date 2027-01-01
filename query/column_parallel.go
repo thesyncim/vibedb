@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"errors"
 	"math/bits"
 	"slices"
@@ -48,137 +49,196 @@ type colMergePhase uint8
 
 const (
 	colMergeDone colMergePhase = iota
+	colPhaseScan
 	colMergeGroupScatter
 	colMergeGroupMerge
 	colMergeDistScatter
 	colMergeDistMerge
 )
 
-func (cb *colBarrier) init(workers int) {
-	if cb.cond.L == nil {
-		cb.cond.L = &cb.mu
-	}
-	cb.waiting = 0
-	cb.workers = workers
-	cb.phase = colMergeDone
+// colWorkerPool parks reusable worker goroutines for a colPlan, mirroring
+// wideBlockPool so repeated executions spawn zero goroutines and avoid
+// sync.Cond sudog allocations. It retains no reference to colPlan while idle
+// so runtime.AddCleanup can always reclaim abandoned plans.
+type colWorkerPool struct {
+	wake   []chan struct{}
+	exitWG sync.WaitGroup
+	runWG  sync.WaitGroup
+
+	phase       colMergePhase
+	crew        []*colWorker
+	spans       *colSpans
+	group       *colGrouping
+	run         *colRun
+	active      []*colWorker
+	grpScratch  *colGroupMergeScratch
+	distScratch *colDistinctMergeScratch
+	W, P        int
+	workers     int
+	mask        uint32
+	aggIdx      int
+	isText      bool
+	hasDistinct bool
+	aggKind     sqlast.AggKind
 }
 
-// waitWorkers blocks worker 0 until workers 1..W-1 have arrived at the barrier.
-func (cb *colBarrier) waitWorkers() {
-	cb.mu.Lock()
-	for cb.waiting < cb.workers-1 {
-		cb.cond.Wait()
+func (wp *colWorkerPool) ensureWorkers(n int) {
+	for len(wp.wake) < n {
+		idx := len(wp.wake) + 1
+		wake := make(chan struct{}, 1)
+		wp.wake = append(wp.wake, wake)
+		wp.exitWG.Add(1)
+		go wp.serve(idx, wake)
 	}
-	cb.mu.Unlock()
 }
 
-// release sets the next phase and wakes workers 1..W-1.
-func (cb *colBarrier) release(phase colMergePhase) {
-	cb.mu.Lock()
-	cb.phase = phase
-	cb.waiting = 0
-	cb.gen++
-	cb.cond.Broadcast()
-	cb.mu.Unlock()
+func (wp *colWorkerPool) serve(idx int, wake chan struct{}) {
+	defer wp.exitWG.Done()
+	for range wake {
+		switch wp.phase {
+		case colPhaseScan:
+			w := wp.crew[idx]
+			if w.err = w.work(wp.spans, idx, wp.workers); w.err != nil {
+				wp.spans.stop.Store(true)
+			}
+		case colMergeGroupScatter:
+			if idx < wp.W {
+				scatterGroupWorker(wp.group, wp.grpScratch, wp.active[idx].block.group, idx, wp.mask, wp.hasDistinct)
+			}
+		case colMergeGroupMerge:
+			for part := idx; part < wp.P; part += wp.workers {
+				mergeGroupPartition(wp.grpScratch, wp.active, part, wp.W, wp.hasDistinct)
+			}
+		case colMergeDistScatter:
+			if idx < wp.W {
+				scatterDistinctWorker(wp.distScratch, wp.active[idx].block.group, idx, wp.aggIdx, wp.isText, wp.mask)
+			}
+		case colMergeDistMerge:
+			for part := idx; part < wp.P; part += wp.workers {
+				mergeDistinctPartition(wp.distScratch, wp.active, part, wp.W, wp.aggKind, wp.isText, wp.run)
+			}
+		}
+		wp.runWG.Done()
+	}
 }
 
-// workerWait blocks a helper worker until worker 0 publishes the next phase.
-func (cb *colBarrier) workerWait() colMergePhase {
-	cb.mu.Lock()
-	myGen := cb.gen
-	cb.waiting++
-	if cb.waiting == cb.workers-1 {
-		cb.cond.Broadcast()
+func (wp *colWorkerPool) launch(phase colMergePhase, workers int) {
+	wp.phase = phase
+	wp.workers = workers
+	n := workers - 1
+	wp.runWG.Add(n)
+	for i := range n {
+		wp.wake[i] <- struct{}{}
 	}
-	for cb.gen == myGen {
-		cb.cond.Wait()
+}
+
+func (wp *colWorkerPool) wait() {
+	wp.runWG.Wait()
+}
+
+func (wp *colWorkerPool) clearRefs() {
+	wp.crew = nil
+	wp.spans = nil
+	wp.group = nil
+	wp.run = nil
+	wp.active = nil
+	wp.grpScratch = nil
+	wp.distScratch = nil
+	wp.W, wp.P, wp.workers = 0, 0, 0
+}
+
+func (wp *colWorkerPool) stop() {
+	for _, ch := range wp.wake {
+		close(ch)
 	}
-	p := cb.phase
-	cb.mu.Unlock()
-	return p
+	wp.exitWG.Wait()
+	wp.wake = nil
+	wp.clearRefs()
 }
 
 // colWorker runs a copy of a plan's pipeline over some key ranges of the
 // driving table. It shares the plan's finished hash tables.
 type colWorker struct {
-	block   *colBlock
-	run     colRun
-	err     error
-	idx     int
-	plan    *colPlan
-	usePool bool
+	block *colBlock
+	run   colRun
+	err   error
+	idx   int
 }
 
-// colSpans deals out key ranges.
+// colSpans deals out contiguous key ranges deterministically per worker so
+// repeated executions keep leaf/cache locality and stable per-worker sizing.
 type colSpans struct {
-	mu       sync.Mutex
-	cursor   durable.SpanCursor
-	lower    []byte // of the next range
-	first    []byte // the end of the first range, until a worker takes it
-	hasFirst bool
-	upper    []byte // of all ranges
-	done     bool
-	stop     atomic.Bool // no more rows are needed, or a worker failed
+	cursor durable.SpanCursor
+	// Cached split boundaries partitioning [lower, upper) into len(ends)+1
+	// disjoint contiguous intervals.
+	lower  []byte
+	upper  []byte
+	rows   int
+	splits []byte
+	ends   []int
+	// Scratch used while scanning SpanCursor.
+	tmp  []byte
+	stop atomic.Bool // no more rows are needed, or a worker failed
 }
 
-// next copies the next range to the worker, or reports false.
-func (s *colSpans) next(w *colWorker) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.done || s.stop.Load() {
-		return false, nil
+func (s *colSpans) splitKey(i int) []byte {
+	start := 0
+	if i > 0 {
+		start = s.ends[i-1]
 	}
-	d := w.block.driver
-	d.lower = append(d.lower[:0], s.lower...)
-	if s.hasFirst {
-		d.upper = append(d.upper[:0], s.first...)
-		s.hasFirst = false
-	} else {
-		upper, more, err := s.cursor.Next(d.upper[:0])
+	return s.splits[start:s.ends[i]:s.ends[i]]
+}
+
+func (s *colSpans) count() int { return len(s.ends) + 1 }
+
+func (s *colSpans) prepare(snap *durable.Snapshot, lower, upper []byte, rows int) (bool, error) {
+	s.stop.Store(false)
+	if len(s.ends) > 0 && s.rows == rows && bytes.Equal(s.lower, lower) && bytes.Equal(s.upper, upper) {
+		return true, nil
+	}
+	s.lower = append(s.lower[:0], lower...)
+	s.upper = append(s.upper[:0], upper...)
+	s.rows = rows
+	s.splits = s.splits[:0]
+	s.ends = s.ends[:0]
+	if err := snap.Spans(&s.cursor, s.lower, s.upper, colSpanRows, colSpanBytes); err != nil {
+		return false, err
+	}
+	defer s.cursor.Close()
+	for {
+		key, more, err := s.cursor.Next(s.tmp[:0])
 		if err != nil {
 			return false, err
 		}
-		d.upper = upper
-		if s.done = !more; s.done {
-			d.upper = append(d.upper[:0], s.upper...)
+		s.tmp = key
+		if !more {
+			break
 		}
+		s.splits = append(s.splits, key...)
+		s.ends = append(s.ends, len(s.splits))
 	}
-	s.lower = append(s.lower[:0], d.upper...)
-	return true, nil
+	return len(s.ends) > 0, nil
 }
 
-func runColWorker(w *colWorker) {
-	p := w.plan
-	defer p.wg.Done()
-	if w.err = w.work(&p.spans); w.err != nil {
-		p.spans.stop.Store(true)
+// rangeFor assigns worker idx its contiguous slice of [lower, upper).
+func (s *colSpans) rangeFor(idx, workers int, loDst, hiDst []byte) (lo, hi []byte, ok bool) {
+	n := s.count()
+	loSpan := (idx * n) / workers
+	hiSpan := ((idx + 1) * n) / workers
+	if loSpan >= hiSpan {
+		return loDst[:0], hiDst[:0], false
 	}
-	if !w.usePool {
-		return
+	if loSpan == 0 {
+		loDst = append(loDst[:0], s.lower...)
+	} else {
+		loDst = append(loDst[:0], s.splitKey(loSpan-1)...)
 	}
-	cb := &p.barrier
-	for {
-		switch cb.workerWait() {
-		case colMergeDone:
-			return
-		case colMergeGroupScatter:
-			if w.idx < cb.W {
-				scatterGroupWorker(cb.group, &p.grpScratch, cb.active[w.idx].block.group, w.idx, cb.mask, cb.hasDistinct)
-			}
-		case colMergeGroupMerge:
-			for part := w.idx; part < cb.P; part += cb.workers {
-				mergeGroupPartition(&p.grpScratch, cb.active, part, cb.W, cb.hasDistinct)
-			}
-		case colMergeDistScatter:
-			if w.idx < cb.W {
-				scatterDistinctWorker(&p.distScratch, cb.active[w.idx].block.group, w.idx, cb.aggIdx, cb.isText, cb.mask)
-			}
-		case colMergeDistMerge:
-			for part := w.idx; part < cb.P; part += cb.workers {
-				mergeDistinctPartition(&p.distScratch, cb.active, part, cb.W, cb.aggKind, cb.isText, cb.run)
-			}
-		}
+	if hiSpan == n {
+		hiDst = append(hiDst[:0], s.upper...)
+	} else {
+		hiDst = append(hiDst[:0], s.splitKey(hiSpan-1)...)
 	}
+	return loDst, hiDst, true
 }
 
 // scanDriver runs the pipeline over the driving table, on several cores when it
@@ -197,78 +257,54 @@ func (b *colBlock) scanDriver() error {
 	}
 	p := b.plan
 	spans := &p.spans
-	spans.lower = append(spans.lower[:0], b.driver.lower...)
-	spans.upper = b.driver.upper
-	spans.hasFirst = false
-	spans.done = false
-	spans.stop.Store(false)
-	if err := snap.Spans(&spans.cursor, spans.lower, spans.upper, colSpanRows, colSpanBytes); err != nil {
-		return err
-	}
-	defer spans.cursor.Close()
-	first, more, err := spans.cursor.Next(spans.first[:0])
+	multi, err := spans.prepare(snap, b.driver.lower, b.driver.upper, b.driver.rows)
 	if err != nil {
 		return err
 	}
-	spans.first = first
-	if !more { // a short range of a large table
+	if !multi { // a short range of a large table
 		return b.driver.each(b.drive)
 	}
-	spans.hasFirst = true
+	workers = min(workers, spans.count())
+	if workers < 2 {
+		return b.driver.each(b.drive)
+	}
 	for len(p.crew) < workers {
 		block := compileColumnPlan(p.tree)
 		if block == nil {
 			return b.driver.each(b.drive)
 		}
-		w := &colWorker{block: block, idx: len(p.crew), plan: p}
+		w := &colWorker{block: block, idx: len(p.crew)}
 		block.attach(&w.run)
 		p.crew = append(p.crew, w)
 	}
 	// Share one hash seed across all workers so merge phases reuse hashes.
 	b.run.texts.texts.ensureSeed()
 	crew := p.crew[:workers]
-	usePool := b.group != nil
-	if usePool {
-		p.barrier.init(workers)
-	}
 	for i, w := range crew {
-		w.idx, w.plan, w.usePool = i, p, usePool
+		w.idx = i
 		if !w.join(b) {
 			return errColumnPlan
 		}
 	}
-	for _, w := range crew[1:] {
-		p.wg.Add(1)
-		go runColWorker(w)
-	}
-	if crew[0].err = crew[0].work(spans); crew[0].err != nil {
+	wp := p.ensurePool()
+	wp.ensureWorkers(workers - 1)
+	wp.crew = crew
+	wp.spans = spans
+	defer wp.clearRefs()
+
+	wp.launch(colPhaseScan, workers)
+	if crew[0].err = crew[0].work(spans, 0, workers); crew[0].err != nil {
 		spans.stop.Store(true)
 	}
+	wp.wait()
 	b.run.stats.Workers = workers
-	if usePool {
-		p.barrier.waitWorkers()
-		var scanErr error
-		for _, w := range crew {
-			if w.err != nil && !errors.Is(w.err, errColumnDone) {
-				scanErr = w.err
-				break
-			}
-		}
-		if scanErr != nil {
-			p.barrier.release(colMergeDone)
-			p.wg.Wait()
-			return scanErr
-		}
-		err = b.absorbGroups(crew)
-		p.barrier.release(colMergeDone)
-		p.wg.Wait()
-		return err
-	}
-	p.wg.Wait()
 	for _, w := range crew {
 		if w.err != nil && !errors.Is(w.err, errColumnDone) {
 			return w.err
 		}
+	}
+	if b.group != nil {
+		return b.absorbGroups(crew, wp)
 	}
 	for _, w := range crew {
 		if err := b.absorb(w); err != nil {
@@ -346,17 +382,18 @@ func (w *colWorker) join(b *colBlock) bool {
 	return true
 }
 
-func (w *colWorker) work(spans *colSpans) error {
+func (w *colWorker) work(spans *colSpans, idx, workers int) error {
 	defer func() { w.run.exec, w.run.src, w.run.args, w.run.parent = nil, Source{}, nil, nil }()
-	for {
-		more, err := spans.next(w)
-		if !more || err != nil {
-			return err
-		}
-		if err := w.block.driver.each(w.block.drive); err != nil {
-			return err
-		}
+	if spans.stop.Load() {
+		return nil
 	}
+	d := w.block.driver
+	lo, hi, ok := spans.rangeFor(idx, workers, d.lower, d.upper)
+	if !ok {
+		return nil
+	}
+	d.lower, d.upper = lo, hi
+	return d.each(w.block.drive)
 }
 
 func (b *colBlock) absorbStats(w *colWorker) {
@@ -375,6 +412,10 @@ func (b *colBlock) absorb(w *colWorker) error {
 	if b.group != nil {
 		return b.group.merge(b.run, w.block.group)
 	}
+	if w.block.output.topK.active {
+		b.output.topK.merge(&w.block.output.topK)
+		return nil
+	}
 	from, o := &w.block.output, &b.output
 	if from.rows.n == 0 {
 		return nil
@@ -391,7 +432,7 @@ func (b *colBlock) absorb(w *colWorker) error {
 // absorbGroups merges all workers' groups into b.group, taking over worker 0's
 // groups without copying when merging sequentially, or using hash-partitioned
 // parallel merge when worker count and cardinality justify it.
-func (b *colBlock) absorbGroups(crew []*colWorker) error {
+func (b *colBlock) absorbGroups(crew []*colWorker, wp *colWorkerPool) error {
 	active := b.plan.active[:0]
 	for _, w := range crew {
 		b.absorbStats(w)
@@ -408,10 +449,10 @@ func (b *colBlock) absorbGroups(crew []*colWorker) error {
 		return nil
 	}
 	if b.group.canParallelGroupMerge(active) {
-		return b.group.mergeParallel(b.run, active, &b.plan.grpScratch, &b.plan.barrier)
+		return b.group.mergeParallel(b.run, active, &b.plan.grpScratch, wp, len(crew))
 	}
 	if b.group.canParallelDistinctMerge(active) {
-		return b.group.mergeDistinctParallel(b.run, active, &b.plan.distScratch, &b.plan.barrier)
+		return b.group.mergeDistinctParallel(b.run, active, &b.plan.distScratch, wp, len(crew))
 	}
 	// Take over the first active worker's groups and interner without copying.
 	b.group.takeOver(b.run, active[0].block.group, &active[0].run)
@@ -742,7 +783,7 @@ func mergeGroupPartition(gs *colGroupMergeScratch, active []*colWorker, p, W int
 // mergeParallel partitions worker groups by hash into P independent buckets,
 // merges each bucket concurrently without locks, and concatenates the merged
 // partitions in deterministic order 0..P-1.
-func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker, gs *colGroupMergeScratch, cb *colBarrier) error {
+func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker, gs *colGroupMergeScratch, wp *colWorkerPool, workers int) error {
 	W := len(active)
 	P := colMergePartitionCount(W)
 	mask := uint32(P - 1)
@@ -756,11 +797,11 @@ func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker, gs *colGro
 	}
 
 	gs.prepare(W, P, len(g.aggs), hasDistinct)
-	cb.group, cb.run, cb.active = g, run, active
-	cb.W, cb.P, cb.mask, cb.hasDistinct = W, P, mask, hasDistinct
-	cb.release(colMergeGroupScatter)
+	wp.group, wp.run, wp.active, wp.grpScratch = g, run, active, gs
+	wp.W, wp.P, wp.mask, wp.hasDistinct = W, P, mask, hasDistinct
+	wp.launch(colMergeGroupScatter, workers)
 	scatterGroupWorker(g, gs, active[0].block.group, 0, mask, hasDistinct)
-	cb.waitWorkers()
+	wp.wait()
 
 	for p := range P {
 		pr := &gs.partRuns[p]
@@ -774,11 +815,11 @@ func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker, gs *colGro
 			pg.reset(pr)
 		}
 	}
-	cb.release(colMergeGroupMerge)
-	for p := 0; p < P; p += cb.workers {
+	wp.launch(colMergeGroupMerge, workers)
+	for p := 0; p < P; p += workers {
 		mergeGroupPartition(gs, active, p, W, hasDistinct)
 	}
-	cb.waitWorkers()
+	wp.wait()
 	for _, err := range gs.partErrs[:P] {
 		if err != nil {
 			return err
@@ -1083,7 +1124,7 @@ func mergeDistinctPartition(ds *colDistinctMergeScratch, active []*colWorker, p,
 
 // mergeDistinctParallel merges global (0-GROUP-BY) COUNT/SUM/AVG/MIN/MAX(DISTINCT)
 // aggregates across workers by partitioning distinct keys by hash into P buckets.
-func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker, ds *colDistinctMergeScratch, cb *colBarrier) error {
+func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker, ds *colDistinctMergeScratch, wp *colWorkerPool, workers int) error {
 	W := len(active)
 	P := colMergePartitionCount(W)
 	mask := uint32(P - 1)
@@ -1119,7 +1160,7 @@ func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker, ds
 			}
 			continue
 		}
-		if err := g.mergeOneDistinctAggParallel(run, active, i, W, P, mask, ds, cb); err != nil {
+		if err := g.mergeOneDistinctAggParallel(run, active, i, W, P, mask, ds, wp, workers); err != nil {
 			return err
 		}
 	}
@@ -1129,23 +1170,23 @@ func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker, ds
 // mergeOneDistinctAggParallel merges one global DISTINCT aggregate across W
 // workers using P hash-partitioned sets on the already-running worker goroutines.
 func (g *colGrouping) mergeOneDistinctAggParallel(
-	run *colRun, active []*colWorker, ai, W, P int, mask uint32, ds *colDistinctMergeScratch, cb *colBarrier,
+	run *colRun, active []*colWorker, ai, W, P int, mask uint32, ds *colDistinctMergeScratch, wp *colWorkerPool, workers int,
 ) error {
 	a := &g.aggs[ai]
 	isText := a.arg.typ.kind == colText
 	ds.prepare(W, P)
-	cb.group, cb.run, cb.active = g, run, active
-	cb.W, cb.P, cb.mask = W, P, mask
-	cb.aggIdx, cb.isText, cb.aggKind = ai, isText, a.kind
-	cb.release(colMergeDistScatter)
+	wp.group, wp.run, wp.active, wp.distScratch = g, run, active, ds
+	wp.W, wp.P, wp.mask = W, P, mask
+	wp.aggIdx, wp.isText, wp.aggKind = ai, isText, a.kind
+	wp.launch(colMergeDistScatter, workers)
 	scatterDistinctWorker(ds, active[0].block.group, 0, ai, isText, mask)
-	cb.waitWorkers()
+	wp.wait()
 
-	cb.release(colMergeDistMerge)
-	for p := 0; p < P; p += cb.workers {
+	wp.launch(colMergeDistMerge, workers)
+	for p := 0; p < P; p += workers {
 		mergeDistinctPartition(ds, active, p, W, a.kind, isText, run)
 	}
-	cb.waitWorkers()
+	wp.wait()
 	for _, err := range ds.partErrs[:P] {
 		if err != nil {
 			return err

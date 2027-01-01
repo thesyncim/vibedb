@@ -126,6 +126,11 @@ type Exec struct {
 	// columns is the reusable state of StreamColumns.
 	columns columnStream
 
+	// colScratch retains high-cardinality document column-plan scratch buffers
+	// on this Exec so sharedPlanCache keeps <= colPlanKeepBytes per statement
+	// while warmed executions reuse capacity at 0 allocs/op.
+	colScratch *colExecScratch
+
 	// pointOverlay is the transaction overlay a point source's ==> slots
 	// parse against beside the snapshot, for one execution only.
 	pointOverlay FileOverlay
@@ -151,6 +156,10 @@ func (e *Exec) Release() {
 	e.Workspace.Release()
 	e.file.release()
 	e.columns = columnStream{}
+	if e.colScratch != nil {
+		e.colScratch.release()
+		e.colScratch = nil
+	}
 	e.Stats = ExecStats{}
 }
 

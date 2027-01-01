@@ -473,6 +473,7 @@ type colOutput struct {
 	views   []colVec
 	idx     []int32
 	sorter  colSort
+	topK    colTopK
 	sel     []int32
 	keep    int // OFFSET plus LIMIT, or negative
 	skip    int
@@ -491,12 +492,23 @@ func (o *colOutput) reset(run *colRun) {
 	}
 	o.rows.reset(o.types, &run.texts)
 	o.charged, o.bounded, o.dropped = 0, false, o.passed
+	if o.useTopK() {
+		o.topK.reset(o.types, o.order, o.keep)
+	} else {
+		o.topK.active = false
+	}
 }
 
 func (o *colOutput) add(run *colRun, b *colBatch) error {
 	n := b.n
 	if o.keep == 0 {
 		return errColumnDone
+	}
+	if o.topK.active {
+		if err := o.topK.addBatch(run, o, b); err != nil {
+			return err
+		}
+		return run.charge(&o.charged, o.topK.bytes()+o.rows.bytes())
 	}
 	if o.unsorted() && o.keep > 0 {
 		n = min(n, o.keep-o.dropped-o.rows.n)
@@ -626,6 +638,14 @@ func (o *colOutput) sort() {
 
 // result returns the numbers of the block's rows in o.rows.
 func (o *colOutput) result() []int32 {
+	if o.topK.active {
+		m := o.topK.flush(&o.rows)
+		o.idx = colGrow(o.idx, m)
+		for i := range o.idx {
+			o.idx[i] = int32(i)
+		}
+		return o.idx[min(o.skip-o.dropped, len(o.idx)):]
+	}
 	o.sort()
 	return o.idx[min(o.skip-o.dropped, len(o.idx)):]
 }
