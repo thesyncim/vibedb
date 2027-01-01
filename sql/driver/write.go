@@ -462,6 +462,15 @@ func operandValueWithValidation(
 					"vibedb: a flat INSERT string must be valid UTF-8")
 			}
 			return arg, nil
+		case *[]byte:
+			if value == nil {
+				return nil, nil
+			}
+			if validateUTF8 && !utf8.Valid(*value) {
+				return nil, errors.New(
+					"vibedb: a flat INSERT string must be valid UTF-8")
+			}
+			return *value, nil
 		case *query.Number:
 			if value == nil {
 				return nil, nil

@@ -98,10 +98,22 @@ func ServeRemote(ctx context.Context, conn net.Conn, db DB) (err error) {
 					break
 				}
 			}
-			out = append(out.start(code), 0)
+			var sqlstate string
+			var stateErr interface{ SQLState() string }
+			if errors.As(e, &stateErr) {
+				if s := stateErr.SQLState(); validRemoteSQLState(s) {
+					sqlstate = s
+				}
+			}
 			msg := e.Error()
 			if len(msg) > 65536 {
 				msg = msg[:65536]
+			}
+			if sqlstate != "" {
+				out = append(out.start(remoteSQLStateStatus), 0, code)
+				out = append(out, sqlstate...)
+			} else {
+				out = append(out.start(code), 0)
 			}
 			out = append(out, msg...)
 		}

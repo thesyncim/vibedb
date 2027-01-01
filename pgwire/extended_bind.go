@@ -582,6 +582,17 @@ func bindValue(
 			slot.text = value.Text // NaN and the infinities
 			return &slot.text, nil
 		}
+		if !vibejson.ValidNumber(byteview.Bytes(value.Text)) {
+			start := len(*decodeStore)
+			normalized, ok := appendNormalizedPGNumeric(*decodeStore, raw)
+			if !ok {
+				return nil, newError(sqlstateInvalidTextRepresentation,
+					"invalid input syntax for type numeric")
+			}
+			*decodeStore = normalized
+			slot.number = query.Number(byteview.String(normalized[start:len(normalized):len(normalized)]))
+			return &slot.number, nil
+		}
 		slot.number = query.Number(value.Text)
 		return &slot.number, nil
 	case oidBool:
