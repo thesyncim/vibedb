@@ -66,7 +66,7 @@ func TestRawStreamPassthroughStructuralTemplate(t *testing.T) {
 	wantURL := make([][]byte, rows)
 	wantIP := make([][]byte, rows)
 	for i := range rows {
-		url := fmt.Sprintf("https://%s%s?req=%08x&ts=%d", hosts[i%len(hosts)], endpoints[(i*3)%len(endpoints)], uint32(i*2654435761), 1700000000+i)
+		url := fmt.Sprintf("https://%s%s?req=%08x&ts=%d", hosts[i%len(hosts)], endpoints[(i*3)%len(endpoints)], uint32(i)*2654435761, 1700000000+i)
 		ip := fmt.Sprintf("10.%d.%d.%d:%d", 10+(i%200), (i*7)%256, (i*13)%256, 8000+(i%16))
 		doc := fmt.Appendf(nil, `{"id":%d,"ip":"%s","url":"%s"}`, i, ip, url)
 		records[i] = CommonPrimaryLeafRecord{
