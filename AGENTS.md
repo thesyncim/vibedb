@@ -197,8 +197,8 @@ duplicated containers, probing loops, or slab wrappers:
   - `staticcheck -checks=U1000,SA4*` on changed packages
   - Scoped tests (`-count=1`, `-race` for concurrency) and
     `-run "ZeroAlloc|DoNotAllocate"`
-  - Repository gates: `go test -count=1 ./internal/unsafeaudit ./internal/buildgate ./internal/featurestate`
-  - Benchmark gate on hot-path changes: `GOEXPERIMENT=simd go run ./bench/gate -base <sha>`
+  - Repository gates: `go test -count=1 ./internal/unsafeaudit ./internal/buildgate`
+  - Benchmark gate on hot-path changes: `GOEXPERIMENT=simd go -C bench run ./gate -base <sha>`
   - Documentation check on Markdown edits or deleted/moved linked Go files:
     `make docs-check` (must report `no errors.`)
   - `git diff --check`

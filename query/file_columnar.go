@@ -381,6 +381,22 @@ func (p *plan) tryRunFileColumnar(
 		}
 	}
 
+	// Route filtered row queries declined by the fast plan (e.g. unbounded
+	// filtered ORDER BY or complex predicates) through the compressed-domain
+	// executor so skip pruning and zero-decompress WHERE run before any fallback
+	// materialization.
+	if p.where != nil {
+		sc.singleSnap[0] = snapshot
+		sc.singleSnapWide = isWide
+		err := p.runMultiFileColumnarSnapshots(e, sc.singleSnap[:], colNames, schema, sc, stats)
+		sc.singleSnap[0] = nil
+		sc.singleSnapWide = false
+		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+			return false, nil
+		}
+		return true, err
+	}
+
 	err := p.runFileColumnarFallback(e, snapshot, sc, stats)
 	if errors.Is(err, durable.ErrColumnarLeafMismatch) {
 		return false, nil

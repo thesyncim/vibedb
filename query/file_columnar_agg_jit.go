@@ -1917,6 +1917,9 @@ func resolveVCSDPhysCols(slots []int, projCols []int, phys []int) bool {
 }
 
 func evalVCSDCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, rowCount int) (int, bool) {
+	if matched, ok := tryEvalVCSDCachedStrEqIndices(p, snapshot, projCols, sc, -1); ok {
+		return matched, true
+	}
 	s := vcsdJITPool.Get()
 	defer vcsdJITPool.Put(s)
 	var fPhys [exprjit.MaxCols]int
@@ -1953,6 +1956,9 @@ func evalVCSDCachedWhereIndices(p *plan, snapshot *durable.Snapshot, projCols []
 func evalVCSDCachedWhereIndicesLimited(
 	p *plan, snapshot *durable.Snapshot, projCols []int, sc *fileColumnarScratch, rowCount, limit int,
 ) (int, bool) {
+	if matched, ok := tryEvalVCSDCachedStrEqIndices(p, snapshot, projCols, sc, limit); ok {
+		return matched, true
+	}
 	if limit < 0 || rowCount <= 2048 {
 		return evalVCSDCachedWhereIndices(p, snapshot, projCols, sc, rowCount)
 	}
@@ -2098,14 +2104,6 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 	if !ok {
 		return false, nil
 	}
-	if p.where.kind == predCmp && p.where.lit.kind == kindString && !p.where.insensitive {
-		if _, _, okTS := parseVCSDTemporalBytes(target); okTS {
-			return false, nil
-		}
-		if _, _, okUUID := parseVCSDCanonicalUUID(target); okUUID {
-			return false, nil
-		}
-	}
 	wCol := p.where.col
 	if p.where.kind == predNot && len(p.where.kids) == 1 {
 		wCol = p.where.kids[0].col
@@ -2118,6 +2116,18 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 		return false, nil
 	}
 	fPhys, vPhys := projCols[fSlot], -1
+	if p.where.kind == predCmp && p.where.lit.kind == kindString && !p.where.insensitive {
+		if sc.sidecarAt(fPhys) == ColumnarSidecarDate || sc.sidecarAt(fPhys) == ColumnarSidecarTimestamp {
+			if _, _, okTS := parseVCSDTemporalBytes(target); okTS {
+				return false, nil
+			}
+		}
+		if sc.sidecarAt(fPhys) == ColumnarSidecarUUID {
+			if _, _, okUUID := parseVCSDCanonicalUUID(target); okUUID {
+				return false, nil
+			}
+		}
+	}
 	if hasVal {
 		if vSlot := sc.numToBatch[valNumPath]; vSlot < 0 || vSlot >= len(projCols) {
 			return false, nil
@@ -2141,26 +2151,38 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 			(hasCountStar && vCol.hasNulls))) {
 		return false, nil
 	}
-	cp := getVCSDStrView16(op, hasVal)
-	if cp == nil {
-		return false, nil
-	}
 	n := len(fCol.strViews)
-	in := exprjit.StrView16Input{RowCount: n, Col: fCol.strViews, Arena: fCol.strArena, Target: target, ColNoNull: !fCol.hasNulls}
-	if fCol.hasNulls {
-		in.Nulls = fCol.nulls
-	}
-	if hasVal {
-		sc.strSelIdx = growKeepCap(sc.strSelIdx, n)
-		in.OutIndices = sc.strSelIdx[:n]
-	}
 	var res exprjit.EvalResult
-	if err := cp.Eval(&in, &res); err != nil {
-		return false, nil
-	}
-	if hasVal {
-		if res, ok = gatherVCSDStrAgg(vCol, sc.strSelIdx[:res.Count]); !ok {
+	if op == exprjit.StrOpEq && len(fCol.strPrints) == n {
+		if hasVal {
+			sc.strSelIdx = growKeepCap(sc.strSelIdx, n)
+			cnt := evalVCSDStrEqIndices(fCol, target, sc.strSelIdx[:n], -1)
+			if res, ok = gatherVCSDStrAgg(vCol, sc.strSelIdx[:cnt]); !ok {
+				return false, nil
+			}
+		} else {
+			res.Count = evalVCSDStrEqCount(fCol, target)
+		}
+	} else {
+		cp := getVCSDStrView16(op, hasVal)
+		if cp == nil {
 			return false, nil
+		}
+		in := exprjit.StrView16Input{RowCount: n, Col: fCol.strViews, Arena: fCol.strArena, Target: target, ColNoNull: !fCol.hasNulls}
+		if fCol.hasNulls {
+			in.Nulls = fCol.nulls
+		}
+		if hasVal {
+			sc.strSelIdx = growKeepCap(sc.strSelIdx, n)
+			in.OutIndices = sc.strSelIdx[:n]
+		}
+		if err := cp.Eval(&in, &res); err != nil {
+			return false, nil
+		}
+		if hasVal {
+			if res, ok = gatherVCSDStrAgg(vCol, sc.strSelIdx[:res.Count]); !ok {
+				return false, nil
+			}
 		}
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)

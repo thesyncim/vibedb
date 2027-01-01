@@ -37,6 +37,7 @@ type vcsdCachedCol struct {
 	vals         []int64
 	f64          []float64
 	strViews     []exprjit.StringView16
+	strPrints    []uint32
 	strArena     []byte
 	nulls        []uint64
 	hasNulls     bool
@@ -99,6 +100,7 @@ func (c *vcsdCachedCol) release() {
 			c.uuidLoOff.Release()
 			c.uuidLoOff = nil
 		}
+		c.strPrints = nil
 		c.dictCodes = nil
 		c.dictViews = nil
 		c.dictOK = false
@@ -455,6 +457,8 @@ var (
 // parseVCSDCanonicalUUID strictly parses a canonical 36-byte hyphenated UUID
 // (8-4-4-4-12 hex, case-insensitive) into big-endian uint64 halves bias-XORed
 // with 1<<63 so signed int64 order matches exact RFC 4122 unsigned order.
+// Callers must gate UUID sidecar binding on ColumnarSidecarUUID so plain TEXT
+// columns retain exact case-sensitive byte comparison semantics.
 func parseVCSDCanonicalUUID(raw []byte) (hi, lo int64, ok bool) {
 	if len(raw) != 36 || raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
 		return 0, 0, false
@@ -723,6 +727,7 @@ func (c *vcsdCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 			}
 		case columnbatch.TypeBytes:
 			c.strViews = make([]exprjit.StringView16, totalRows)
+			c.strPrints = make([]uint32, totalRows)
 			c.allASCII = true
 		default:
 			return false
@@ -781,6 +786,7 @@ func (c *vcsdCachedCol) appendChunk(col *columnbatch.Column, arena *exprjit.Stri
 				c.allASCII = false
 			}
 			c.strViews[off+r] = arena.Append(raw)
+			c.strPrints[off+r] = vcsdStrPrint(raw)
 		}
 	}
 	return true

@@ -612,8 +612,8 @@ func TestSQLScalarFuncReviewEdgeCases(t *testing.T) {
 		docs := []string{`{"id":1,"s":"foo-12 bar-34"}`}
 		res := mustRunScalarSQL(t, docs, `
 			SELECT GEN_RANDOM_UUID(),
-			       REGEXP_REPLACE(s, '([a-z]+)-([0-9]+)', '$2:$1'),
-			       REGEXP_REPLACE(s, '([a-z]+)-([0-9]+)', '$2:$1', 'g')
+			       REGEXP_REPLACE(s, '([a-z]+)-([0-9]+)', '\2:\1'),
+			       REGEXP_REPLACE(s, '([a-z]+)-([0-9]+)', '\2:\1', 'g')
 			FROM docs
 		`)
 		uuid, _ := res.Columns[0].Cells[0].Text()
