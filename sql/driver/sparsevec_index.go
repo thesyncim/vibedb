@@ -456,6 +456,44 @@ func (d *database) sparseOnDropTableLocked(tableName string) {
 	)
 }
 
+func (d *database) sparseOnRenameTableLocked(oldName, newName string) {
+	if d.sparseIdx == nil {
+		return
+	}
+	sidecarRenameTableEntries(&d.sparseIdx.sidecarRegistry, oldName, newName,
+		func(e *sparseIndexEntry) string {
+			e.mu.Lock()
+			e.meta.Table = newName
+			e.mu.Unlock()
+			return ""
+		},
+		d.persistSparseCatalogLocked,
+	)
+}
+
+func (d *database) sparseOnDropColumnLocked(tableName, colPath string) {
+	if d.sparseIdx == nil {
+		return
+	}
+	sidecarDropColumnEntries(&d.sparseIdx.sidecarRegistry, tableName,
+		func(e *sparseIndexEntry) bool { return e.meta.ColumnPath == colPath },
+		func(e *sparseIndexEntry) string { return e.meta.Name },
+		func(e *sparseIndexEntry) { _ = os.Remove(e.vspvPath); _ = os.Remove(e.mapPath) },
+		d.persistSparseCatalogLocked,
+	)
+}
+
+func (d *database) sparseRebuildColumnLocked(tableName string, t *table, colPath string) {
+	if d.sparseIdx == nil || t == nil || t.collection == nil {
+		return
+	}
+	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
+		if e.meta.ColumnPath == colPath {
+			_ = d.rebuildSparseEntryLocked(e, t)
+		}
+	})
+}
+
 func (d *database) flushSparseIndexesLocked() error {
 	if d.sparseIdx == nil {
 		return nil

@@ -53,5 +53,8 @@ func (d *database) sparseOnDeleteKeysLocked(_ string, _ *table, _ []string)     
 func (d *database) sparseOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
 func (d *database) sparseOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
-func (d *database) sparseOnTruncateTableLocked(_ string, _ *table) {}
-func (d *database) sparseOnDropTableLocked(_ string)               {}
+func (d *database) sparseOnTruncateTableLocked(_ string, _ *table)         {}
+func (d *database) sparseOnDropTableLocked(_ string)                       {}
+func (d *database) sparseOnRenameTableLocked(_, _ string)                  {}
+func (d *database) sparseOnDropColumnLocked(_, _ string)                   {}
+func (d *database) sparseRebuildColumnLocked(_ string, _ *table, _ string) {}

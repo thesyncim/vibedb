@@ -138,6 +138,15 @@ func (p *fkMutationPlan) txPending(tableName string) *txWriteSet {
 	return &p.commitTables[i].writes
 }
 
+func (p *fkMutationPlan) effectiveTableMeta(name string, fallback *tableMeta) *tableMeta {
+	for _, st := range p.commitTables {
+		if st != nil && st.name == name && st.incarnation != nil && st.incarnation.meta != nil {
+			return st.incarnation.meta
+		}
+	}
+	return fallback
+}
+
 func (p *fkMutationPlan) txPendingCount(tableName string) int {
 	if pending := p.txPending(tableName); pending != nil {
 		return pending.count()
@@ -251,7 +260,8 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	if err != nil {
 		return false, err
 	}
-	isPK, indexName, perm, ok := parentTable.meta.matchUniqueBacking(refCols)
+	parentMeta := p.effectiveTableMeta(parentName, parentTable.meta)
+	isPK, indexName, perm, ok := parentMeta.matchUniqueBacking(refCols)
 	if !ok {
 		return false, fmt.Errorf("%w: referenced table %q has no matching unique constraint", ErrForeignKeyViolation, parentName)
 	}
@@ -348,6 +358,27 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	snap, err := p.getSnapshot(parentName)
 	if err != nil || snap == nil {
 		return false, err
+	}
+	if parentTable.isColumnar() {
+		found := false
+		scanErr := parentTable.rangeSnapshotRaw(snap, parentTable.collection.MaxKeyBytes(), func(key, doc []byte) error {
+			if p.isKeyShadowed(parentName, byteview.String(key)) {
+				return nil
+			}
+			matched, mErr := fkDocMatchesTuple(doc, refPtrs, perm, targetTuple, docValsBuf[:0], tupleBuf[:0])
+			if mErr != nil {
+				return mErr
+			}
+			if matched {
+				found = true
+				return errFKMatch
+			}
+			return nil
+		})
+		if scanErr != nil && !errors.Is(scanErr, errFKMatch) {
+			return false, scanErr
+		}
+		return found, nil
 	}
 	var workspace durable.IndexWorkspace
 	defer workspace.Release()

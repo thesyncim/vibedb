@@ -233,6 +233,12 @@ func (c *conn) alterTempDropColumn(next *tempTable, bare string, def query.Alter
 		}
 		return false, fmt.Errorf("vibedb: column %q does not exist", def.Field.Path)
 	}
+	nextIndexes, nextChecks, nextCheckNames, checksChanged, err := prepareDropColumnMetadata(
+		bare, def.Field.Path, next.meta, nil,
+	)
+	if err != nil {
+		return false, err
+	}
 	var schema *store.Schema
 	if len(fields) > 0 {
 		var err error
@@ -241,9 +247,12 @@ func (c *conn) alterTempDropColumn(next *tempTable, bare string, def query.Alter
 		}
 	}
 	next.installCompiledSchema(schema, "", -1, schemaFieldMeta{})
-	next.meta.Indexes = slices.DeleteFunc(next.meta.Indexes, func(idx indexMeta) bool {
-		return slices.Contains(idx.Paths, def.Field.Path)
-	})
+	next.meta.Indexes = nextIndexes
+	if checksChanged {
+		next.meta.Checks = nextChecks
+		next.meta.CheckNames = nextCheckNames
+		next.meta.invalidateCompiledConstraints()
+	}
 	next.rows.unique = nil
 	colName, ok := unescapeTopLevelPointerKey(def.Field.Path)
 	if !ok {
@@ -263,6 +272,24 @@ func (c *conn) alterTempDropColumn(next *tempTable, bare string, def query.Alter
 }
 
 func (c *conn) alterTempSetType(next *tempTable, def query.AlterTableDefinition, alt *sqlast.AlterTableStmt, limits durable.Options) error {
+	usingSQL := ""
+	if alt != nil {
+		usingSQL = strings.TrimSpace(alt.UsingSQL)
+	}
+	var conv *AlterTypeConverter
+	if usingSQL != "" {
+		colName, ok := unescapeTopLevelPointerKey(def.Field.Path)
+		if !ok {
+			return fmt.Errorf("vibedb: ALTER COLUMN TYPE USING requires a top-level field")
+		}
+		oldField, _ := next.meta.Schema.findField(def.Field.Path)
+		var convErr error
+		conv, convErr = NewAlterTypeConverter(colName, jsonTypeFromStore(def.Field.Types), oldField.Required, usingSQL, next.meta)
+		if convErr != nil {
+			return convErr
+		}
+		defer conv.Close()
+	}
 	if err := next.mutateColumnField(def.Field.Path, func(f *store.SchemaField) error {
 		newTypes := def.Field.Types
 		if !f.Required {
@@ -282,8 +309,24 @@ func (c *conn) alterTempSetType(next *tempTable, def query.AlterTableDefinition,
 			}
 		}
 	}
+	if conv != nil {
+		for k, doc := range next.rows.all {
+			updated, err := conv.ConvertDocument(doc, limits.MaxDocumentBytes)
+			if err != nil {
+				return err
+			}
+			next.rows.put(k, updated)
+		}
+	}
 	if err := c.revalidateTempTableRows(next, limits); err != nil {
 		return err
+	}
+	if conv != nil {
+		for _, doc := range next.rows.all {
+			if err := next.meta.validateCheckConstraints(doc, c.sqlClock()); err != nil {
+				return err
+			}
+		}
 	}
 	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
 		var rekeyed memoryRows

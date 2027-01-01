@@ -30,6 +30,7 @@ type txShadowTableMeta struct {
 	altered     bool
 	truncated   bool
 	renamedFrom string
+	droppedCols []string
 }
 
 // ddlRecordMap stores per-object DDL state in a lazy pointer-free byte-keyed

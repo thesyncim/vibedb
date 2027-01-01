@@ -178,6 +178,27 @@ func (d *database) sidecarsOnDropTableLocked(tableName string) {
 	d.pgftsOnDropTableLocked(tableName)
 }
 
+func (d *database) sidecarsOnRenameTableLocked(oldName, newName string) {
+	d.rangeOnRenameTableLocked(oldName, newName)
+	d.trgmOnRenameTableLocked(oldName, newName)
+	d.sparseOnRenameTableLocked(oldName, newName)
+	d.pgftsOnRenameTableLocked(oldName, newName)
+}
+
+func (d *database) sidecarsOnDropColumnLocked(tableName, colPath string) {
+	d.rangeOnDropColumnLocked(tableName, colPath)
+	d.trgmOnDropColumnLocked(tableName, colPath)
+	d.sparseOnDropColumnLocked(tableName, colPath)
+	d.pgftsOnDropColumnLocked(tableName, colPath)
+}
+
+func (d *database) sidecarsRebuildColumnLocked(tableName string, t *table, colPath string) {
+	d.rangeRebuildColumnLocked(tableName, t, colPath)
+	d.trgmRebuildColumnLocked(tableName, t, colPath)
+	d.sparseRebuildColumnLocked(tableName, t, colPath)
+	d.pgftsRebuildColumnLocked(tableName, t, colPath)
+}
+
 func (d *database) sidecarsOnTruncateTableLocked(tableName string, t *table) {
 	d.rangeOnTruncateTableLocked(tableName, t)
 	d.trgmOnTruncateTableLocked(tableName, t)

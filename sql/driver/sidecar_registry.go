@@ -392,6 +392,58 @@ func sidecarDropTableEntries[E any](r *sidecarRegistry[E], tableName string, key
 	_ = persist()
 }
 
+func (r *sidecarRegistry[E]) renameTable(oldName, newName string, update func(*E) string) bool {
+	if r == nil || oldName == "" || newName == "" || oldName == newName {
+		return false
+	}
+	r.mu.Lock()
+	changed := false
+	for i := range r.entries {
+		if r.entries[i].table == oldName {
+			r.entries[i].table = newName
+			if update != nil {
+				if newKey := update(r.entries[i].entry); newKey != "" {
+					r.entries[i].key = newKey
+				}
+			}
+			changed = true
+		}
+	}
+	if changed {
+		r.publishLocked()
+	}
+	r.mu.Unlock()
+	return changed
+}
+
+func sidecarRenameTableEntries[E any](r *sidecarRegistry[E], oldName, newName string, update func(*E) string, persist func() error) {
+	if r.renameTable(oldName, newName, update) {
+		_ = persist()
+	}
+}
+
+func sidecarDropColumnEntries[E any](r *sidecarRegistry[E], tableName string, match func(*E) bool, keyOf func(*E) string, removeFiles func(*E), persist func() error) {
+	if r == nil || !r.hasTableEntries(tableName) {
+		return
+	}
+	entries := r.tableEntries(tableName)
+	var toDrop []*E
+	for i := range entries.len() {
+		e := entries.at(i)
+		if match(e) {
+			toDrop = append(toDrop, e)
+		}
+	}
+	if len(toDrop) == 0 {
+		return
+	}
+	for _, e := range toDrop {
+		r.removeEntry(keyOf(e))
+		removeFiles(e)
+	}
+	_ = persist()
+}
+
 func sidecarFindByColumn[E any](r *sidecarRegistry[E], tableName string, match func(*E) bool) *E {
 	if r == nil {
 		return nil

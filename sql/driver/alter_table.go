@@ -329,7 +329,7 @@ func (d *database) alterTableLockedContext(
 		}
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
 	case sqlast.AlterSetType:
-		return d.alterSetColumnTypeLocked(ctx, statement, t, definition)
+		return d.alterSetColumnTypeLocked(ctx, statement, t, definition, env)
 	case sqlast.AlterRenameColumn:
 		return d.alterRenameColumnLocked(ctx, t, definition)
 	case sqlast.AlterSetDefault, sqlast.AlterDropDefault:
@@ -379,6 +379,71 @@ func (d *database) alterAddColumnLocked(
 	return d.addColumnLocked(ctx, definition.Table, t, schema, added)
 }
 
+func prepareDropColumnMetadata(
+	tableName, colPath string,
+	meta *tableMeta,
+	checkExclude func(tableName, colPath string) (string, bool),
+) (nextIndexes []indexMeta, nextChecks, nextCheckNames []string, checksChanged bool, err error) {
+	colName := strings.TrimPrefix(colPath, "/")
+	if checkExclude != nil {
+		if excName, hasExc := checkExclude(tableName, colPath); hasExc {
+			return nil, nil, nil, false, fmt.Errorf(
+				"%w: cannot drop column %q of table %q because exclude constraint %q depends on it",
+				ErrDependentObjects, colName, tableName, excName,
+			)
+		}
+	}
+	if meta != nil && len(meta.Checks) > 0 {
+		var allCols []string
+		if meta.Schema != nil {
+			allCols = make([]string, 0, len(meta.Schema.Fields))
+			for i := range meta.Schema.Fields {
+				if k, ok := unescapeTopLevelPointerKey(meta.Schema.Fields[i].Path); ok {
+					allCols = append(allCols, k)
+				}
+			}
+		}
+		for i, checkSQL := range meta.Checks {
+			refsDrop, refsOther := ClassifyCheckColumnDependencies(checkSQL, colName, allCols)
+			if refsDrop && refsOther {
+				cName := fmt.Sprintf("check_%d", i+1)
+				if i < len(meta.CheckNames) && meta.CheckNames[i] != "" {
+					cName = meta.CheckNames[i]
+				}
+				return nil, nil, nil, false, fmt.Errorf(
+					"%w: cannot drop column %q of table %q because check constraint %q depends on it",
+					ErrDependentObjects, colName, tableName, cName,
+				)
+			}
+			if refsDrop {
+				checksChanged = true
+				continue
+			}
+			nextChecks = append(nextChecks, checkSQL)
+			if i < len(meta.CheckNames) {
+				nextCheckNames = append(nextCheckNames, meta.CheckNames[i])
+			} else {
+				nextCheckNames = append(nextCheckNames, "")
+			}
+		}
+	}
+	if meta != nil {
+		for _, idx := range meta.Indexes {
+			if slices.Contains(idx.Paths, colPath) {
+				if len(idx.Paths) > 1 {
+					return nil, nil, nil, false, fmt.Errorf(
+						"%w: cannot drop column %q of table %q because index %q depends on it",
+						ErrDependentObjects, colName, tableName, idx.Name,
+					)
+				}
+				continue
+			}
+			nextIndexes = append(nextIndexes, idx)
+		}
+	}
+	return nextIndexes, nextChecks, nextCheckNames, checksChanged, nil
+}
+
 func (d *database) alterDropColumnLocked(
 	ctx context.Context, t *table, definition query.AlterTableDefinition,
 ) error {
@@ -402,23 +467,48 @@ func (d *database) alterDropColumnLocked(
 	if !ok {
 		return fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
 	}
+	nextIndexes, nextChecks, nextCheckNames, checksChanged, err := prepareDropColumnMetadata(
+		definition.Table, definition.Field.Path, t.meta, d.excludeConstraintReferencesColumnLocked,
+	)
+	if err != nil {
+		return err
+	}
 	prospective := t.meta.clone()
 	prospective.Schema = schemaMetaFrom(schema)
 	if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterDropColumn, definition.Field.Path, prospective); err != nil {
 		return err
 	}
-	if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true, nil,
+	var mutateMeta func(*tableMeta)
+	if checksChanged {
+		mutateMeta = func(meta *tableMeta) {
+			meta.Checks = nextChecks
+			meta.CheckNames = nextCheckNames
+			meta.invalidateCompiledConstraints()
+		}
+	}
+	if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, nextIndexes, schema, true, mutateMeta,
 		&schemaDDLTransform{dropKey: key}, nil); err != nil {
 		return err
 	}
+	d.hnswOnDropColumnLocked(definition.Table, definition.Field.Path)
+	d.sidecarsOnDropColumnLocked(definition.Table, definition.Field.Path)
 	return d.dropOwnedColumnSequencesLocked(definition.Table, key)
 }
 
 func (d *database) alterSetColumnTypeLocked(
-	ctx context.Context, statement *query.DMLStatement, t *table, definition query.AlterTableDefinition,
+	ctx context.Context, statement *query.DMLStatement, t *table, definition query.AlterTableDefinition, env ExprEnv,
 ) error {
+	alt := statement.Tree().AlterTable
+	usingSQL := ""
+	exactNumeric := false
+	sqlType := ""
+	if alt != nil {
+		usingSQL = strings.TrimSpace(alt.UsingSQL)
+		exactNumeric = alt.Column.ExactNumeric
+		sqlType = alt.Column.SQLType
+	}
 	schema, noOp, err := t.meta.compileSetTypeSchema(definition.Field.Path, definition.Field.Types)
-	if err != nil || noOp {
+	if err != nil || (noOp && usingSQL == "") {
 		return err
 	}
 	prospective := t.meta.clone()
@@ -426,17 +516,178 @@ func (d *database) alterSetColumnTypeLocked(
 	if err := d.checkPropertyGraphsAlterLocked(definition.Table, sqlast.AlterSetType, definition.Field.Path, prospective); err != nil {
 		return err
 	}
-	exactNumeric := false
-	sqlType := ""
-	if alt := statement.Tree().AlterTable; alt != nil {
-		exactNumeric = alt.Column.ExactNumeric
-		sqlType = alt.Column.SQLType
-	}
 	targetPtr := definition.Field.Path
-	return d.replaceTableStorageWithGeneratedLockedContext(
+	var transform *schemaDDLTransform
+	if usingSQL != "" {
+		colName, ok := unescapeTopLevelPointerKey(targetPtr)
+		if !ok {
+			return fmt.Errorf("vibedb: ALTER COLUMN TYPE USING requires a top-level field")
+		}
+		oldField, _ := t.meta.Schema.findField(targetPtr)
+		conv, convErr := NewAlterTypeConverter(colName, jsonTypeFromStore(definition.Field.Types), oldField.Required, usingSQL, t.meta)
+		if convErr != nil {
+			return convErr
+		}
+		defer conv.Close()
+		transform = &schemaDDLTransform{typeConv: conv}
+	}
+	var beforePublish func(*table) error
+	if transform != nil {
+		beforePublish = func(candidate *table) error {
+			if len(candidate.meta.Checks) > 0 {
+				if err := validateStoredRowChecks(ctx, candidate, candidate.meta, env.Clock); err != nil {
+					return err
+				}
+			}
+			var relevantIdx []indexMeta
+			for _, idx := range candidate.meta.Indexes {
+				if idx.Unique && slices.Contains(idx.Paths, targetPtr) {
+					relevantIdx = append(relevantIdx, idx)
+				}
+			}
+			if len(relevantIdx) > 0 && candidate.collection != nil {
+				compiled, cErr := compileUniqueIndexes(relevantIdx)
+				if cErr != nil {
+					return cErr
+				}
+				seen := make([]bytemap.Set, len(compiled))
+				var tupleBuf []byte
+				snap, sErr := candidate.collection.Snapshot()
+				if sErr != nil {
+					return sErr
+				}
+				uErr := candidate.rangeSnapshotRaw(snap, candidate.collection.MaxKeyBytes(), func(_, doc []byte) error {
+					if err := contextCheckpoint(ctx); err != nil {
+						return err
+					}
+					for i := range compiled {
+						var found bool
+						var kErr error
+						tupleBuf, found, kErr = appendUniqueTupleKey(tupleBuf[:0], doc, compiled[i])
+						if kErr != nil {
+							return kErr
+						}
+						if found && !seen[i].Add(tupleBuf) {
+							return fmt.Errorf("%w: index %q found duplicate existing values", ErrUniqueConstraint, compiled[i].name)
+						}
+					}
+					return nil
+				})
+				_ = snap.Close()
+				if uErr != nil {
+					return uErr
+				}
+			}
+			for _, fk := range candidate.meta.ForeignKeys {
+				if slices.Contains(fk.Columns, targetPtr) {
+					if err := d.validateExistingRowsForForeignKeyLocked(ctx, definition.Table, candidate, fk); err != nil {
+						return err
+					}
+				}
+			}
+			return d.validateIncomingFKsForCandidateLocked(ctx, definition.Table, targetPtr, candidate)
+		}
+	}
+	if err := d.replaceTableStorageWithGeneratedLockedContext(
 		ctx, definition.Table, t.meta.Indexes, schema, true,
-		func(meta *tableMeta) { meta.Schema.setColumnTypeMeta(targetPtr, exactNumeric, sqlType) }, nil, nil,
-	)
+		func(meta *tableMeta) { meta.Schema.setColumnTypeMeta(targetPtr, exactNumeric, sqlType) }, transform, beforePublish,
+	); err != nil {
+		return err
+	}
+	if transform != nil {
+		updated := d.tables.get(definition.Table)
+		d.hnswRebuildColumnLocked(definition.Table, updated, targetPtr)
+		d.sidecarsRebuildColumnLocked(definition.Table, updated, targetPtr)
+	}
+	return nil
+}
+
+func (d *database) validateIncomingFKsForCandidateLocked(
+	ctx context.Context, parentName, colPath string, candidate *table,
+) error {
+	if candidate == nil || candidate.collection == nil {
+		return nil
+	}
+	refs := d.referencingForeignKeysLocked(parentName)
+	if len(refs) == 0 {
+		return nil
+	}
+	var relevant []referencingFK
+	for _, ref := range refs {
+		if slices.Contains(ref.fk.RefColumns, colPath) {
+			relevant = append(relevant, ref)
+		}
+	}
+	if len(relevant) == 0 {
+		return nil
+	}
+	snap, err := candidate.collection.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+	for _, ref := range relevant {
+		childTbl, ok := d.tables.find(ref.childTable)
+		if !ok || childTbl == nil || childTbl.collection == nil {
+			continue
+		}
+		if ref.childTable == parentName {
+			childTbl = candidate
+		}
+		refPtrs, err := compileFKPointers(ref.fk.RefColumns)
+		if err != nil {
+			return err
+		}
+		colPtrs, err := compileFKPointers(ref.fk.Columns)
+		if err != nil {
+			return err
+		}
+		var present bytemap.Set
+		var rawBuf [store.MaxIndexColumns][]byte
+		var keyBuf [128]byte
+		if err := candidate.rangeSnapshotRaw(snap, candidate.collection.MaxKeyBytes(), func(_, doc []byte) error {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			vals, hasNull, err := extractFKRawValues(doc, refPtrs, rawBuf[:0])
+			if err != nil || hasNull {
+				return err
+			}
+			if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); ok {
+				present.Add(tk)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		childSnap := snap
+		if ref.childTable != parentName {
+			childSnap, err = childTbl.collection.Snapshot()
+			if err != nil {
+				return err
+			}
+		}
+		checkErr := childTbl.rangeSnapshotRaw(childSnap, childTbl.collection.MaxKeyBytes(), func(_, doc []byte) error {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			vals, hasNull, err := extractFKRawValues(doc, colPtrs, rawBuf[:0])
+			if err != nil || hasNull {
+				return err
+			}
+			if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); !ok || !present.Has(tk) {
+				return fkReferencingError(parentName, ref.fk.Name, ref.childTable)
+			}
+			return nil
+		})
+		if ref.childTable != parentName {
+			_ = childSnap.Close()
+		}
+		if checkErr != nil {
+			return checkErr
+		}
+	}
+	return nil
 }
 
 func (d *database) alterRenameColumnLocked(
@@ -629,10 +880,18 @@ func (d *database) alterRenameTableLocked(t *table, definition query.AlterTableD
 	}
 	d.tables.set(definition.NewName, t)
 	d.tables.remove(definition.Table)
-	if d.catalog.Tables != nil {
-		d.catalog.Tables.set(definition.NewName, d.catalog.Tables.get(definition.Table))
+	var oldCatMeta *tableMeta
+	hadCatalogTables := d.catalog.Tables != nil
+	if hadCatalogTables {
+		oldCatMeta = d.catalog.Tables.get(definition.Table)
+		d.catalog.Tables.set(definition.NewName, oldCatMeta)
 		d.catalog.Tables.remove(definition.Table)
 	}
+	type renamedFKRef struct {
+		table *table
+		idx   int
+	}
+	var renamedFKs []renamedFKRef
 	for _, otherTable := range d.tables.all {
 		if otherTable == nil || otherTable.meta == nil {
 			continue
@@ -640,6 +899,7 @@ func (d *database) alterRenameTableLocked(t *table, definition query.AlterTableD
 		for i := range otherTable.meta.ForeignKeys {
 			if otherTable.meta.ForeignKeys[i].RefTable == definition.Table {
 				otherTable.meta.ForeignKeys[i].RefTable = definition.NewName
+				renamedFKs = append(renamedFKs, renamedFKRef{table: otherTable, idx: i})
 			}
 		}
 	}
@@ -648,10 +908,21 @@ func (d *database) alterRenameTableLocked(t *table, definition query.AlterTableD
 	published, err := d.persistCatalogLocked()
 	if err != nil {
 		if !published {
+			d.tables.remove(definition.NewName)
+			d.tables.set(definition.Table, t)
+			if hadCatalogTables {
+				d.catalog.Tables.remove(definition.NewName)
+				d.catalog.Tables.set(definition.Table, oldCatMeta)
+			}
+			for _, ref := range renamedFKs {
+				ref.table.meta.ForeignKeys[ref.idx].RefTable = definition.Table
+			}
 			if grantsChanged {
 				d.catalog.Grants = savedGrants
 			}
 		} else {
+			d.hnswOnRenameTableLocked(definition.Table, definition.NewName)
+			d.sidecarsOnRenameTableLocked(definition.Table, definition.NewName)
 			if grantsChanged {
 				d.publishRBACSnapshotLocked()
 			}
@@ -659,6 +930,8 @@ func (d *database) alterRenameTableLocked(t *table, definition query.AlterTableD
 		}
 		return err
 	}
+	d.hnswOnRenameTableLocked(definition.Table, definition.NewName)
+	d.sidecarsOnRenameTableLocked(definition.Table, definition.NewName)
 	if grantsChanged {
 		d.publishRBACSnapshotLocked()
 	}

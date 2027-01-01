@@ -65,8 +65,11 @@ func (d *database) hnswOnDeleteKeysLocked(_ string, _ *table, _ []string)     {}
 func (d *database) hnswOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
 func (d *database) hnswOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
-func (d *database) hnswOnTruncateTableLocked(_ string, _ *table) {}
-func (d *database) hnswOnDropTableLocked(_ string)               {}
+func (d *database) hnswOnTruncateTableLocked(_ string, _ *table)         {}
+func (d *database) hnswOnDropTableLocked(_ string)                       {}
+func (d *database) hnswOnRenameTableLocked(_, _ string)                  {}
+func (d *database) hnswOnDropColumnLocked(_, _ string)                   {}
+func (d *database) hnswRebuildColumnLocked(_ string, _ *table, _ string) {}
 
 func populatePGHNSWIndexes(_ *store.Table, _ *pgCatalogSnapshot, seq int, buf []byte) (int, []byte, error) {
 	return seq, buf, nil
