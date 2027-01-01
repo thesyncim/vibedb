@@ -390,8 +390,11 @@ func TestSerializablePointClassifierRejectsNestedSameTableExecution(t *testing.T
 		t.Fatal(err)
 	}
 	defer prepared.Close()
-	if !prepared.pointCandidate {
-		t.Fatal("nested same-table query did not retain its point-shaped outer predicate")
+	if prepared.pointCandidate || prepared.pointPredicate != nil || prepared.primaryRange != nil {
+		t.Fatal("nested same-table derived query must not attach a driving point or range plan")
+	}
+	if prepared.query.DrivingPredicate() != nil {
+		t.Fatal("nested same-table derived query must not expose a driving predicate")
 	}
 	if prepared.query.RequiresCatalog() {
 		t.Fatal("nested same-table query unexpectedly required a multi-table catalog")
