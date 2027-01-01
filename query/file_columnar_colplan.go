@@ -276,6 +276,45 @@ func (te *colPlanTextExtreme) updateMax(v []byte) {
 	}
 }
 
+type columnarFullOrderCtx struct {
+	p               *plan
+	e               *Exec
+	sc              *fileColumnarScratch
+	cp              *colPlanScratch
+	cSc             *CompressedExecScratch
+	projCols        []int
+	hasUnhandled    bool
+	rowsScanned     uint64
+	batches         uint64
+	peakRows        int
+	fullColsDecoded uint64
+}
+
+type columnarTextAggCtx struct {
+	p               *plan
+	e               *Exec
+	sc              *fileColumnarScratch
+	cp              *colPlanScratch
+	cSc             *CompressedExecScratch
+	projCols        []int
+	hasUnhandled    bool
+	rowsScanned     uint64
+	batches         uint64
+	peakRows        int
+	fullColsDecoded uint64
+}
+
+type columnarCountDistinctCtx struct {
+	e      *Exec
+	sc     *fileColumnarScratch
+	set    *columnarBytesDistinctSet
+	cSc    *CompressedExecScratch
+	col    int
+	cols   [1]int
+	count  int64
+	okType bool
+}
+
 // colPlanScratch owns reusable buffers for zero-JSON full ORDER BY, text
 // MIN/MAX, and COUNT(DISTINCT text).
 type colPlanScratch struct {
@@ -288,6 +327,9 @@ type colPlanScratch struct {
 	textExtremes []colPlanTextExtreme
 	distinct     columnarBytesDistinctSet
 	bytesJoin    colBytesJoinScratch
+	fullOrderCtx columnarFullOrderCtx
+	textAggCtx   columnarTextAggCtx
+	distinctCtx  columnarCountDistinctCtx
 }
 
 func (cs *colPlanScratch) release() {
@@ -303,6 +345,9 @@ func (cs *colPlanScratch) release() {
 	cs.textExtremes = nil
 	cs.distinct.release()
 	cs.bytesJoin.release()
+	cs.fullOrderCtx = columnarFullOrderCtx{}
+	cs.textAggCtx = columnarTextAggCtx{}
+	cs.distinctCtx = columnarCountDistinctCtx{}
 }
 
 func (cs *colPlanScratch) resetTable(nCols int) {
@@ -718,6 +763,27 @@ func (p *plan) canRunColumnarFullOrder() bool {
 	return p.canEvalColumnarPathsAndWhere()
 }
 
+func evalColumnarFullOrderBlock(ctx *columnarFullOrderCtx, _ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	if err := ctx.e.Workspace.cancel.err(); err != nil {
+		return err
+	}
+	dst := ctx.cSc.ensureDecodeBatch()
+	where := ctx.p.columnarResidual(ctx.hasUnhandled, residual)
+	var err error
+	ctx.sc.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.projCols, sel, hasSel, where, ctx.sc.sel16Buf, &ctx.cSc.opScratch, &ctx.rowsScanned, &ctx.batches, &ctx.peakRows, &ctx.fullColsDecoded,
+		func(b *columnbatch.Batch, sel16 []uint16) error {
+			sel16, active, ferr := where.filterColumnar(b, ctx.sc.valToBatch, sel16, &ctx.sc.pred)
+			if ferr != nil || active == 0 {
+				return ferr
+			}
+			if !ctx.cp.appendBatch(b, sel16) {
+				return errColumnarNeedFallback
+			}
+			return nil
+		})
+	return err
+}
+
 func (p *plan) runColumnarFullOrder(
 	e *Exec,
 	snaps []*durable.Snapshot,
@@ -735,37 +801,28 @@ func (p *plan) runColumnarFullOrder(
 	cp.resetTable(len(projCols))
 
 	var (
-		cs              CompressedExecStats
-		scanErr         error
-		rowsScanned     uint64
-		batches         uint64
-		peakRows        int
-		fullColsDecoded uint64
+		cs          CompressedExecStats
+		scanErr     error
+		rowsScanned uint64
+		batches     uint64
+		peakRows    int
 	)
 	if isWide || len(snaps) > 1 {
 		cScs := sc.ensureCompressedWorkers(1)
-		cs, scanErr = scanWideSnapshotsParallel(snaps, 1, preds, cScs,
-			func(_ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-				if err := e.Workspace.cancel.err(); err != nil {
-					return err
-				}
-				dst := cScs[0].ensureDecodeBatch()
-				where := p.columnarResidual(hasUnhandled, residual)
-				var err error
-				sc.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), projCols, sel, hasSel, where, sc.sel16Buf, &cScs[0].opScratch, &rowsScanned, &batches, &peakRows, &fullColsDecoded,
-					func(b *columnbatch.Batch, sel16 []uint16) error {
-						sel16, active, ferr := where.filterColumnar(b, sc.valToBatch, sel16, &sc.pred)
-						if ferr != nil || active == 0 {
-							return ferr
-						}
-						if !cp.appendBatch(b, sel16) {
-							return errColumnarNeedFallback
-						}
-						return nil
-					})
-				return err
-			})
-		cs.FullColumnsDecoded += fullColsDecoded
+		ctx := &cp.fullOrderCtx
+		*ctx = columnarFullOrderCtx{
+			p:            p,
+			e:            e,
+			sc:           sc,
+			cp:           cp,
+			cSc:          cScs[0],
+			projCols:     projCols,
+			hasUnhandled: hasUnhandled,
+		}
+		cs, scanErr = scanWideSnapshotsParallelCtx(snaps, 1, preds, cScs, ctx, evalColumnarFullOrderBlock)
+		rowsScanned, batches, peakRows = ctx.rowsScanned, ctx.batches, ctx.peakRows
+		cs.FullColumnsDecoded += ctx.fullColsDecoded
+		*ctx = columnarFullOrderCtx{}
 	} else {
 		scanErr = snaps[0].ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
 			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
@@ -949,6 +1006,20 @@ func (p *plan) accumulateColumnarSingleRowTextBatch(
 	return nil
 }
 
+func evalColumnarTextAggBlock(ctx *columnarTextAggCtx, _ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	if err := ctx.e.Workspace.cancel.err(); err != nil {
+		return err
+	}
+	dst := ctx.cSc.ensureDecodeBatch()
+	where := ctx.p.columnarResidual(ctx.hasUnhandled, residual)
+	var err error
+	ctx.sc.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.projCols, sel, hasSel, where, ctx.sc.sel16Buf, &ctx.cSc.opScratch, &ctx.rowsScanned, &ctx.batches, &ctx.peakRows, &ctx.fullColsDecoded,
+		func(b *columnbatch.Batch, sel16 []uint16) error {
+			return ctx.p.accumulateColumnarSingleRowTextBatch(ctx.sc, b, ctx.sc.aggs, ctx.cp.textExtremes, where, &ctx.sc.pred, sel16)
+		})
+	return err
+}
+
 func (p *plan) runColumnarSingleRowTextAgg(
 	e *Exec,
 	snaps []*durable.Snapshot,
@@ -978,30 +1049,28 @@ func (p *plan) runColumnarSingleRowTextAgg(
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
 
 	var (
-		cs              CompressedExecStats
-		scanErr         error
-		rowsScanned     uint64
-		batches         uint64
-		peakRows        int
-		fullColsDecoded uint64
+		cs          CompressedExecStats
+		scanErr     error
+		rowsScanned uint64
+		batches     uint64
+		peakRows    int
 	)
 	if isWide || len(snaps) > 1 {
 		cScs := sc.ensureCompressedWorkers(1)
-		cs, scanErr = scanWideSnapshotsParallel(snaps, 1, preds, cScs,
-			func(_ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-				if err := e.Workspace.cancel.err(); err != nil {
-					return err
-				}
-				dst := cScs[0].ensureDecodeBatch()
-				where := p.columnarResidual(hasUnhandled, residual)
-				var err error
-				sc.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), projCols, sel, hasSel, where, sc.sel16Buf, &cScs[0].opScratch, &rowsScanned, &batches, &peakRows, &fullColsDecoded,
-					func(b *columnbatch.Batch, sel16 []uint16) error {
-						return p.accumulateColumnarSingleRowTextBatch(sc, b, sc.aggs, cp.textExtremes, where, &sc.pred, sel16)
-					})
-				return err
-			})
-		cs.FullColumnsDecoded += fullColsDecoded
+		ctx := &cp.textAggCtx
+		*ctx = columnarTextAggCtx{
+			p:            p,
+			e:            e,
+			sc:           sc,
+			cp:           cp,
+			cSc:          cScs[0],
+			projCols:     projCols,
+			hasUnhandled: hasUnhandled,
+		}
+		cs, scanErr = scanWideSnapshotsParallelCtx(snaps, 1, preds, cScs, ctx, evalColumnarTextAggBlock)
+		rowsScanned, batches, peakRows = ctx.rowsScanned, ctx.batches, ctx.peakRows
+		cs.FullColumnsDecoded += ctx.fullColsDecoded
+		*ctx = columnarTextAggCtx{}
 	} else {
 		scanErr = snaps[0].ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
 			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
@@ -1090,7 +1159,7 @@ func (s *columnarBytesDistinctSet) grow(newBuckets int) {
 	}
 }
 
-func (s *columnarBytesDistinctSet) add(v []byte) bool {
+func (s *columnarBytesDistinctSet) add(v []byte) (added bool, ok bool) {
 	if len(s.buckets) == 0 {
 		s.grow(64)
 	} else if (len(s.hashes)+1)*2 > len(s.buckets) {
@@ -1108,21 +1177,78 @@ func (s *columnarBytesDistinctSet) add(v []byte) bool {
 		if s.hashes[ei] == h && int(s.lens[ei]) == len(v) {
 			off := uint64(s.offs[ei])
 			if bytes.Equal(s.arena[off:off+uint64(len(v))], v) {
-				return false
+				return false, true
 			}
 		}
 		slot = (slot + 1) & mask
 	}
 	off := len(s.arena)
 	if uint64(off)+uint64(len(v)) > math.MaxUint32 {
-		return false
+		return false, false
 	}
 	s.arena = append(s.arena, v...)
 	s.hashes = append(s.hashes, h)
 	s.offs = append(s.offs, uint32(off))
 	s.lens = append(s.lens, uint32(len(v)))
 	s.buckets[slot] = int32(len(s.hashes))
-	return true
+	return true, true
+}
+
+func evalColumnarCountDistinctBlock(ctx *columnarCountDistinctCtx, _ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	if err := ctx.e.Workspace.cancel.err(); err != nil {
+		return err
+	}
+	if len(residual) != 0 {
+		// Residual predicates require additional columns; caller falls back.
+		ctx.okType = false
+		return errColumnarNeedFallback
+	}
+	if vs.ColType(ctx.col) != columnbatch.TypeBytes {
+		ctx.okType = false
+		return errColumnarNeedFallback
+	}
+	dst := ctx.cSc.ensureDecodeBatch()
+	var err error
+	ctx.sc.sel16Buf, err = decodeWideOrSparse(ctx.e, dst, vs, v.Rows(), ctx.cols[:], sel, hasSel, nil, ctx.sc.sel16Buf, &ctx.cSc.opScratch, nil, nil, nil, nil,
+		func(b *columnbatch.Batch, sel16 []uint16) error {
+			c := &b.Cols[0]
+			if c.Type != columnbatch.TypeBytes {
+				ctx.okType = false
+				return errColumnarNeedFallback
+			}
+			if sel16 == nil {
+				for row := 0; row < c.Rows; row++ {
+					if c.IsNull(row) {
+						continue
+					}
+					added, ok := ctx.set.add(c.Bytes(row))
+					if !ok {
+						ctx.okType = false
+						return errColumnarNeedFallback
+					}
+					if added {
+						ctx.count++
+					}
+				}
+			} else {
+				for _, rIdx := range sel16 {
+					row := int(rIdx)
+					if c.IsNull(row) {
+						continue
+					}
+					added, ok := ctx.set.add(c.Bytes(row))
+					if !ok {
+						ctx.okType = false
+						return errColumnarNeedFallback
+					}
+					if added {
+						ctx.count++
+					}
+				}
+			}
+			return nil
+		})
+	return err
 }
 
 // ColumnarCountDistinctBytes counts distinct non-NULL byte/text values in col
@@ -1141,57 +1267,20 @@ func ColumnarCountDistinctBytes(
 	sc := e.file.ensureColumnar()
 	set := &sc.colPlan.distinct
 	set.reset()
-	cols := [1]int{col}
-	var count int64
-	okType := true
 	cScs := sc.ensureCompressedWorkers(1)
-	_, scanErr := scanWideSnapshotsParallel(snaps, 1, preds, cScs,
-		func(_ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-			if err := e.Workspace.cancel.err(); err != nil {
-				return err
-			}
-			if vs.ColType(col) != columnbatch.TypeBytes {
-				okType = false
-				return errColumnarNeedFallback
-			}
-			dst := cScs[0].ensureDecodeBatch()
-			var err error
-			sc.sel16Buf, err = decodeWideOrSparse(e, dst, vs, v.Rows(), cols[:], sel, hasSel, nil, sc.sel16Buf, &cScs[0].opScratch, nil, nil, nil, nil,
-				func(b *columnbatch.Batch, sel16 []uint16) error {
-					c := &b.Cols[0]
-					if c.Type != columnbatch.TypeBytes {
-						okType = false
-						return errColumnarNeedFallback
-					}
-					if len(residual) != 0 {
-						// Residual predicates require additional columns; caller falls back.
-						okType = false
-						return errColumnarNeedFallback
-					}
-					if sel16 == nil {
-						for row := 0; row < c.Rows; row++ {
-							if c.IsNull(row) {
-								continue
-							}
-							if set.add(c.Bytes(row)) {
-								count++
-							}
-						}
-					} else {
-						for _, rIdx := range sel16 {
-							row := int(rIdx)
-							if c.IsNull(row) {
-								continue
-							}
-							if set.add(c.Bytes(row)) {
-								count++
-							}
-						}
-					}
-					return nil
-				})
-			return err
-		})
+	ctx := &sc.colPlan.distinctCtx
+	*ctx = columnarCountDistinctCtx{
+		e:      e,
+		sc:     sc,
+		set:    set,
+		cSc:    cScs[0],
+		col:    col,
+		cols:   [1]int{col},
+		okType: true,
+	}
+	_, scanErr := scanWideSnapshotsParallelCtx(snaps, 1, preds, cScs, ctx, evalColumnarCountDistinctBlock)
+	count, okType := ctx.count, ctx.okType
+	*ctx = columnarCountDistinctCtx{}
 	if errors.Is(scanErr, errColumnarNeedFallback) || !okType {
 		return 0, false, nil
 	}
@@ -1199,6 +1288,35 @@ func ColumnarCountDistinctBytes(
 		return 0, true, scanErr
 	}
 	return count, true, nil
+}
+
+// ColumnarCountDistinctBytesCursor executes SELECT COUNT(DISTINCT col) over
+// snaps and populates e.Result with a single-row, single-column integer result
+// named header, reusing sc.colPlan.distinct with zero warm allocations.
+// The returned Cursor borrows e.Result until closed or overwritten by the next
+// query on e.
+func ColumnarCountDistinctBytesCursor(
+	e *Exec,
+	snaps []*durable.Snapshot,
+	col int,
+	preds []CompressedPredicate,
+	header string,
+) (Cursor, bool, error) {
+	cnt, ok, err := ColumnarCountDistinctBytes(e, snaps, col, preds)
+	if err != nil || !ok {
+		return Cursor{}, ok, err
+	}
+	r := &e.Result
+	var hdr [1]string
+	hdr[0] = header
+	r.prepareNamedColumns(hdr[:], 1)
+	r.Columns[0].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
+	r.RowCount = 1
+	cur, cerr := NewResultCursor(r)
+	if cerr != nil {
+		return Cursor{}, true, cerr
+	}
+	return cur, true, nil
 }
 
 // --- 4. Zero-JSON Text Hash JOIN over columnbatch.Batch ---

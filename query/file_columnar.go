@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"math"
+	"runtime"
 	"strconv"
 	"sync"
 
@@ -136,53 +137,55 @@ func (w *fileColumnarWorker) release() {
 // fileColumnarScratch owns reusable buffers for direct "VCSD" columnar scans,
 // keeping warm executions at 0 allocs/op.
 type fileColumnarScratch struct {
-	batch           columnbatch.Batch
-	projectionIndex []projectionSlot
-	projCols        []int
-	valToBatch      []int
-	numToBatch      []int
-	pred            columnarPredScratch
-	hashes          []uint64
-	aggs            []columnarAggState
-	aggOps          []columnarAggOp
-	groups          columnarGroupTable
-	mergeParts      []columnarGroupTable
-	groupOrder      []int
-	partOrder       []uint64
-	topN            columnarTopNHeap
-	workers         []fileColumnarWorker
-	cSc             CompressedExecScratch
-	cPreds          []CompressedPredicate
-	cPredBytesIn    [][]byte
-	cPredI64In      []int64
-	cWorkerScs      []*CompressedExecScratch
-	singleRowCtx    singleRowAggScanCtx
-	groupedCtx      groupedAggScanCtx
-	topNCtx         topNScanCtx
-	singleParCtx    singleRowAggParallelCtx
-	groupParCtx     groupParallelScanCtx
-	topNParCtx      topNParallelScanCtx
-	colParScan      durable.ColumnarParallelScanScratch
-	colPlan         colPlanScratch
-	slotBuf         [48]int
-	extraSlots      []int
-	projCtx         projectionScanCtx
-	singleSnap      [1]*durable.Snapshot
-	singleSnapWide  bool
-	sel16Buf        []uint16
-	strSelIdx       []uint32
-	topKIdx         []int32
-	topKI64         []int64
-	topKF64         []float64
-	gatherKeys      []int64
-	gatherVals      []int64
-	compressedStats CompressedExecStats
-	mergeWG         sync.WaitGroup
-	mergeOKs        [64]bool
-	cachedNames     []string
-	physSidecars    []ColumnarSidecarKind
-	fallbackSeg     store.Segment
-	rowJSON         []byte
+	batch               columnbatch.Batch
+	projectionIndex     []projectionSlot
+	projCols            []int
+	valToBatch          []int
+	numToBatch          []int
+	pred                columnarPredScratch
+	hashes              []uint64
+	aggs                []columnarAggState
+	aggOps              []columnarAggOp
+	groups              columnarGroupTable
+	mergeParts          []columnarGroupTable
+	groupOrder          []int
+	partOrder           []uint64
+	topN                columnarTopNHeap
+	workers             []fileColumnarWorker
+	cSc                 CompressedExecScratch
+	cPreds              []CompressedPredicate
+	cPredBytesIn        [][]byte
+	cPredI64In          []int64
+	cWorkerScs          []*CompressedExecScratch
+	singleRowCtx        singleRowAggScanCtx
+	groupedCtx          groupedAggScanCtx
+	topNCtx             topNScanCtx
+	singleParCtx        singleRowAggParallelCtx
+	groupParCtx         groupParallelScanCtx
+	topNParCtx          topNParallelScanCtx
+	colParScan          durable.ColumnarParallelScanScratch
+	colPlan             colPlanScratch
+	slotBuf             [48]int
+	extraSlots          []int
+	projCtx             projectionScanCtx
+	singleSnap          [1]*durable.Snapshot
+	singleSnapWide      bool
+	sel16Buf            []uint16
+	strSelIdx           []uint32
+	topKIdx             []int32
+	topKI64             []int64
+	topKF64             []float64
+	gatherKeys          []int64
+	gatherVals          []int64
+	compressedStats     CompressedExecStats
+	mergePool           *groupMergePool
+	mergePoolCleanup    runtime.Cleanup
+	mergePoolHasCleanup bool
+	mergeOKs            [64]bool
+	cachedNames         []string
+	physSidecars        []ColumnarSidecarKind
+	fallbackSeg         store.Segment
+	rowJSON             []byte
 }
 
 func (s *fileColumnarScratch) setSchemaSidecars(schema *ColumnarSchema) {
@@ -203,6 +206,14 @@ func (s *fileColumnarScratch) sidecarAt(phys int) ColumnarSidecarKind {
 func (s *fileColumnarScratch) release() {
 	if s == nil {
 		return
+	}
+	if s.mergePoolHasCleanup {
+		s.mergePoolCleanup.Stop()
+		s.mergePoolHasCleanup = false
+	}
+	if s.mergePool != nil {
+		s.mergePool.stop()
+		s.mergePool = nil
 	}
 	s.batch = columnbatch.Batch{}
 	s.projectionIndex = nil
@@ -729,6 +740,83 @@ func nextPow2AtMost(n, maxVal int) int {
 func (s *fileColumnarScratch) ensureMergeParts(n int) []columnarGroupTable {
 	s.mergeParts = growKeepCap(s.mergeParts, n)
 	return s.mergeParts
+}
+
+type groupMergeDispatch struct {
+	parts        []columnarGroupTable
+	ws           []fileColumnarWorker
+	workers      int
+	numGroupCols int
+	cols         []planColumn
+	partShift    uint
+	oks          *[64]bool
+}
+
+func (d *groupMergeDispatch) clearRefs() {
+	d.parts = nil
+	d.ws = nil
+	d.cols = nil
+	d.oks = nil
+	d.workers = 0
+	d.numGroupCols = 0
+	d.partShift = 0
+}
+
+func (d *groupMergeDispatch) runPart(pi int) bool {
+	dst := &d.parts[pi]
+	for w := 0; w < d.workers; w++ {
+		if len(d.ws[w].groups.entries) == 0 {
+			continue
+		}
+		if !dst.mergeFromPartition(&d.ws[w].groups, d.numGroupCols, d.cols, pi, d.partShift) {
+			return false
+		}
+	}
+	return true
+}
+
+type groupMergePool struct {
+	d      groupMergeDispatch
+	wake   []chan struct{}
+	runWG  sync.WaitGroup
+	exitWG sync.WaitGroup
+}
+
+func (p *groupMergePool) ensureWorkers(n int) {
+	for len(p.wake) < n {
+		idx := len(p.wake) + 1
+		wake := make(chan struct{}, 1)
+		p.wake = append(p.wake, wake)
+		p.exitWG.Add(1)
+		go p.serve(idx, wake)
+	}
+}
+
+func (p *groupMergePool) serve(pi int, wake chan struct{}) {
+	defer p.exitWG.Done()
+	for range wake {
+		p.d.oks[pi] = p.d.runPart(pi)
+		p.runWG.Done()
+	}
+}
+
+func (p *groupMergePool) stop() {
+	for _, ch := range p.wake {
+		close(ch)
+	}
+	p.exitWG.Wait()
+	p.wake = nil
+	p.d.clearRefs()
+}
+
+func (s *fileColumnarScratch) ensureGroupMergePool() *groupMergePool {
+	if s.mergePool == nil {
+		p := new(groupMergePool)
+		s.mergePool = p
+		s.mergePoolCleanup = runtime.AddCleanup(s, (*groupMergePool).stop, p)
+		s.mergePoolHasCleanup = true
+	}
+	return s.mergePool
 }
 
 // --- General Fallback for "VCSD" Snapshots ---

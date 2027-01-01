@@ -2,14 +2,15 @@ package query
 
 import (
 	"cmp"
+	"math"
+	"math/bits"
+	"slices"
+
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/memlife"
-	"math"
-	"math/bits"
-	"slices"
 )
 
 type columnarDenseGroupScratch struct {
@@ -703,29 +704,29 @@ func (p *plan) mergeAndMaterializeColumnarGroups(
 			for pi := 0; pi < numParts; pi++ {
 				parts[pi].reset()
 			}
-			wg := &sc.mergeWG
 			oks := &sc.mergeOKs
-			mergePart := func(pi int) bool {
-				dst := &parts[pi]
-				for w := 0; w < workers; w++ {
-					if len(ws[w].groups.entries) == 0 {
-						continue
-					}
-					if !dst.mergeFromPartition(&ws[w].groups, numGroupCols, p.columns, pi, partShift) {
-						return false
-					}
+			mp := sc.ensureGroupMergePool()
+			mp.d = groupMergeDispatch{
+				parts:        parts,
+				ws:           ws,
+				workers:      workers,
+				numGroupCols: numGroupCols,
+				cols:         p.columns,
+				partShift:    partShift,
+				oks:          oks,
+			}
+			if numParts > 1 {
+				mp.ensureWorkers(numParts - 1)
+				mp.runWG.Add(numParts - 1)
+				for pi := 1; pi < numParts; pi++ {
+					mp.wake[pi-1] <- struct{}{}
 				}
-				return true
 			}
-			for pi := 1; pi < numParts; pi++ {
-				wg.Add(1)
-				go func(idx int) {
-					defer wg.Done()
-					oks[idx] = mergePart(idx)
-				}(pi)
+			oks[0] = mp.d.runPart(0)
+			if numParts > 1 {
+				mp.runWG.Wait()
 			}
-			oks[0] = mergePart(0)
-			wg.Wait()
+			mp.d.clearRefs()
 			for pi := 0; pi < numParts; pi++ {
 				if !oks[pi] {
 					return false, nil

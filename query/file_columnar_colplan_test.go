@@ -188,6 +188,62 @@ func TestColPlanAvoidsJSONFallback(t *testing.T) {
 	_ = cur
 }
 
+func TestColPlanWarmZeroAllocs(t *testing.T) {
+	fs, _, fSchema, _, cleanup := buildColPlanBenchTables(t, 4096)
+	defer cleanup()
+
+	var ex Exec
+	defer ex.Release()
+	snaps := []*durable.Snapshot{fs}
+	src := FromFileColumnar(fs, fSchema)
+
+	allocs := testing.AllocsPerRun(20, func() {
+		cnt, ok, err := ColumnarCountDistinctBytes(&ex, snaps, 1, nil)
+		if err != nil || !ok || cnt == 0 {
+			t.Fatalf("ColumnarCountDistinctBytes: cnt=%d ok=%v err=%v", cnt, ok, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ColumnarCountDistinctBytes warm allocs=%v, want 0", allocs)
+	}
+
+	allocs = testing.AllocsPerRun(20, func() {
+		cur, ok, err := ColumnarCountDistinctBytesCursor(&ex, snaps, 1, nil, "n")
+		if err != nil || !ok || !cur.Next() {
+			t.Fatalf("ColumnarCountDistinctBytesCursor: ok=%v err=%v", ok, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ColumnarCountDistinctBytesCursor warm allocs=%v, want 0", allocs)
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"FullOrderURL", `SELECT id, url FROM fact ORDER BY url ASC, id ASC`},
+		{"MinMaxURL", `SELECT MIN(url), MAX(url) FROM fact`},
+	} {
+		stmt, err := PrepareStatement(tc.sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%s): %v", tc.name, err)
+		}
+		if _, err := stmt.RunInto(&ex, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("warmup %s: %v", tc.name, err)
+		}
+		allocs = testing.AllocsPerRun(20, func() {
+			if _, err := stmt.RunInto(&ex, src, nil); err != nil {
+				t.Fatalf("RunInto %s: %v", tc.name, err)
+			}
+		})
+		stmt.Release()
+		if allocs != 0 {
+			t.Fatalf("%s warm allocs=%v, want 0", tc.name, allocs)
+		}
+	}
+}
+
 func BenchmarkColPlanVsFallback(b *testing.B) {
 	const rows = 200000
 	fs, ds, fSchema, _, cleanup := buildColPlanBenchTables(b, rows)
