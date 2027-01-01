@@ -80,7 +80,12 @@ func (s *stmt) tryExecColumnarCountDistinctLocked(ctx context.Context, t *table,
 	}
 	snaps := append(sc.factSnaps[:0], &s.conn.columnarSnap)
 	sc.factSnaps = snaps
+	prevWorkers := s.conn.exec.Options.Workers
+	if w := driverDynamicWorkers(prevWorkers, s.conn.columnarSnap.Len(), false); w != prevWorkers {
+		s.conn.exec.Options.Workers = w
+	}
 	cur, okRun, err := query.ColumnarCountDistinctBytesCursor(&s.conn.exec, snaps, colIdx, preds, headers[0])
+	s.conn.exec.Options.Workers = prevWorkers
 	snaps[0] = nil
 	if preds != nil {
 		clear(preds)
