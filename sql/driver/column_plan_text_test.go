@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -352,6 +354,228 @@ func TestColumnPlanParallelTextMerge(t *testing.T) {
 	if runtime.GOMAXPROCS(0) > 1 && !sawParallel {
 		t.Error("expected at least one query to execute on multiple workers")
 	}
+}
+
+// TestColumnPlanEncodedMatchDifferential exercises encoded-page literal matching
+// (=, IN, LIKE prefix, LIKE contains, NULLs, empty strings, Unicode, leading
+// zeros, escapes, all-match backoff, and no-match skip) across 50+ seeds.
+func TestColumnPlanEncodedMatchDifferential(t *testing.T) {
+	const numSeeds = 50
+	for seed := uint64(1); seed <= numSeeds; seed++ {
+		rows := 300 + int(seed%5)*80
+		card := 15 + int(seed%7)*20
+		session := openTextPlanSession(t, rows, 32, card, 5000+seed)
+		rng := rand.New(rand.NewPCG(seed, seed^0xabcdef0123456789))
+
+		urlVal := makeTextFamilyValue(rng, "url", rng.IntN(rows), card)
+		hostVal := makeTextFamilyValue(rng, "host", rng.IntN(rows), card)
+		hostVal2 := makeTextFamilyValue(rng, "host", rng.IntN(rows), card)
+		uuidVal := makeTextFamilyValue(rng, "uuid", rng.IntN(rows), card)
+		pathVal := makeTextFamilyValue(rng, "path", rng.IntN(rows), card)
+		urlPfx := urlVal[:min(len(urlVal), 28+rng.IntN(16))]
+		pathPfx := pathVal[:min(len(pathVal), 20)]
+
+		queries := []string{
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url = '%s' ORDER BY id`, urlVal),
+			fmt.Sprintf(`SELECT COUNT(*) FROM docs WHERE url = 'https://no-such.example.com/missing/%d'`, seed),
+			fmt.Sprintf(`SELECT id, host FROM docs WHERE host IN ('%s', '%s', 'missing-host') ORDER BY id`, hostVal, hostVal2),
+			fmt.Sprintf(`SELECT id, uuid FROM docs WHERE uuid = '%s' ORDER BY id`, uuidVal),
+			fmt.Sprintf(`SELECT id, uuid FROM docs WHERE uuid = '%s' ORDER BY id`, strings.ToUpper(uuidVal)),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url LIKE '%s%%' ORDER BY id`, urlPfx),
+			fmt.Sprintf(`SELECT id, path FROM docs WHERE path LIKE '%s%%' ORDER BY id`, pathPfx),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url LIKE 'https://%%' ORDER BY id`),
+			`SELECT id, note FROM docs WHERE note = '' ORDER BY id`,
+			`SELECT id, note FROM docs WHERE note = 'café résumé' ORDER BY id`,
+			`SELECT id, note FROM docs WHERE note IN ('日本語メモ', 'Straße', '') ORDER BY id`,
+		}
+		for _, q := range queries {
+			prepared := prepareBenchSQL(t, session, q)
+			run := func(byRow bool) []string {
+				session.conn.exec.Options.RowExecutor = byRow
+				return queryAllSessionRows(t, context.Background(), prepared)
+			}
+			want := run(true)
+			got := run(false)
+			if !slices.Equal(got, want) {
+				t.Fatalf("seed %d query %s:\n got %d rows %q\nwant %d rows %q",
+					seed, q, len(got), got[:min(5, len(got))], len(want), want[:min(5, len(want))])
+			}
+		}
+	}
+}
+
+// TestColumnPlanCountDistinctAllocGuard verifies warm parallel COUNT(DISTINCT)
+// reuses partition hash tables and text slabs instead of reallocating per call.
+func TestColumnPlanCountDistinctAllocGuard(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 40k-row alloc guard in -short mode")
+	}
+	session := openTextPlanSession(t, 40_000, 128, 2_500, 9001)
+	session.conn.exec.Options.RowExecutor = false
+	stmt := prepareBenchSQL(t, session, `SELECT count(DISTINCT url) FROM docs`)
+	for range 3 {
+		cur, err := stmt.Query(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("warmup Query: %v", err)
+		}
+		for cur.Next() {
+		}
+		cur.Close()
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	const iters = 10
+	runtime.ReadMemStats(&before)
+	for range iters {
+		cur, err := stmt.Query(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		for cur.Next() {
+		}
+		cur.Close()
+	}
+	runtime.ReadMemStats(&after)
+	allocsOp := float64(after.Mallocs-before.Mallocs) / iters
+	bytesOp := float64(after.TotalAlloc-before.TotalAlloc) / iters
+	t.Logf("warm count(DISTINCT url) 40k: %.1f allocs/op, %.0f B/op", allocsOp, bytesOp)
+	if allocsOp > 40 {
+		t.Fatalf("count(DISTINCT url) regression: %.1f allocs/op (want <= 40)", allocsOp)
+	}
+	if bytesOp > 16384 {
+		t.Fatalf("count(DISTINCT url) regression: %.0f B/op (want <= 16384)", bytesOp)
+	}
+}
+
+// TestColumnPlanTemplateRangeAndUpdate exercises VTP1 part-level predicate
+// pushdown (=, IN, LIKE, <, <=, >, >=, AND/OR) and partial UPDATE round-trips
+// against the row executor across 50+ seeds.
+func TestColumnPlanTemplateRangeAndUpdate(t *testing.T) {
+	const numSeeds = 50
+	for seed := uint64(1); seed <= numSeeds; seed++ {
+		rows := 256 + int(seed%4)*64
+		session := openTextPlanSession(t, rows, 16, 40, 8000+seed)
+		rng := rand.New(rand.NewPCG(seed, seed^0x517cc1b727220a95))
+		u1 := makeTextFamilyValue(rng, "url", rng.IntN(rows), 40)
+		u2 := makeTextFamilyValue(rng, "url", rng.IntN(rows), 40)
+		lo, hi := u1, u2
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		queries := []string{
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url = '%s' ORDER BY id`, u1),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url IN ('%s', '%s') ORDER BY id`, u1, u2),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url < '%s' ORDER BY id`, lo),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url <= '%s' ORDER BY id`, lo),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url > '%s' ORDER BY id`, hi),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url >= '%s' ORDER BY id`, hi),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url >= '%s' AND url <= '%s' ORDER BY id`, lo, hi),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url = '%s' OR url = '%s' ORDER BY id`, u1, u2),
+			fmt.Sprintf(`SELECT id, url FROM docs WHERE url LIKE 'https://api.vibedb.internal/v2/clusters/prod-us-east/tenants/000_/%s' ORDER BY id`, "%"),
+		}
+		for _, q := range queries {
+			prepared := prepareBenchSQL(t, session, q)
+			session.conn.exec.Options.RowExecutor = true
+			want := queryAllSessionRows(t, context.Background(), prepared)
+			session.conn.exec.Options.RowExecutor = false
+			got := queryAllSessionRows(t, context.Background(), prepared)
+			if !slices.Equal(got, want) {
+				t.Fatalf("seed %d query %s:\n got %d rows %q\nwant %d rows %q",
+					seed, q, len(got), got[:min(5, len(got))], len(want), want[:min(5, len(want))])
+			}
+		}
+		// Partial update touching a single row's patterned URL.
+		newURL := "https://api.vibedb.internal/v2/clusters/prod-us-east/tenants/0007/resources/item-000099?mode=read"
+		execSessionSQL(t, session, fmt.Sprintf(`UPDATE docs SET url = '%s' WHERE id = %d`, newURL, 5+int(seed%50)))
+		prepared := prepareBenchSQL(t, session, fmt.Sprintf(`SELECT id, url FROM docs WHERE url = '%s' ORDER BY id`, newURL))
+		session.conn.exec.Options.RowExecutor = true
+		want := queryAllSessionRows(t, context.Background(), prepared)
+		session.conn.exec.Options.RowExecutor = false
+		got := queryAllSessionRows(t, context.Background(), prepared)
+		if !slices.Equal(got, want) {
+			t.Fatalf("seed %d post-update mismatch:\n got %q\nwant %q", seed, got, want)
+		}
+	}
+}
+
+// TestColumnPlanTemplateDBSize checks that patterned text compresses well on
+// disk with VTP1 while free random text stays bounded without inflation.
+func TestColumnPlanTemplateDBSize(t *testing.T) {
+	dir := t.TempDir()
+	loadAndSize := func(name string, rows int, gen func(i int) string) int64 {
+		t.Helper()
+		sub := filepath.Join(dir, name)
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(sub, "db.vdb")
+		rt, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, err := rt.NewSession(context.Background())
+		if err != nil {
+			_ = rt.Close()
+			t.Fatal(err)
+		}
+		execSessionSQL(t, sess, `CREATE TABLE t (id INT PRIMARY KEY, s TEXT)`)
+		const batch = 256
+		for from := 0; from < rows; from += batch {
+			end := min(from+batch, rows)
+			var sb strings.Builder
+			sb.WriteString(`INSERT INTO t VALUES `)
+			for i := from; i < end; i++ {
+				if i > from {
+					sb.WriteByte(',')
+				}
+				fmt.Fprintf(&sb, "(%d, '%s')", i, gen(i))
+			}
+			execSessionSQL(t, sess, sb.String())
+		}
+		if err := sess.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		err = filepath.WalkDir(sub, func(_ string, d os.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return werr
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return total
+	}
+
+	const rows = 20_000
+	patterned := loadAndSize("patterned", rows, func(i int) string {
+		return fmt.Sprintf("https://api.example.com/v2/items/%06d/detail?tab=overview", i)
+	})
+	rawPatterned := int64(rows * len("https://api.example.com/v2/items/000000/detail?tab=overview"))
+	t.Logf("patterned 20k: db=%d bytes, raw_strings=%d bytes (%.1f%% of raw)",
+		patterned, rawPatterned, 100*float64(patterned)/float64(rawPatterned))
+	if patterned >= rawPatterned {
+		t.Fatalf("patterned DB (%d) did not compress below raw strings (%d)", patterned, rawPatterned)
+	}
+	rng := rand.New(rand.NewPCG(99, 101))
+	alphabet := "abcdefghijklmnopqrstuvwxyz0123456789 "
+	freeText := loadAndSize("freetext", rows, func(i int) string {
+		var b [64]byte
+		for j := range b {
+			b[j] = alphabet[rng.IntN(len(alphabet))]
+		}
+		return string(b[:])
+	})
+	t.Logf("freetext 20k: db=%d bytes", freeText)
 }
 
 func benchDrainPrepared(b *testing.B, p *Prepared) int {

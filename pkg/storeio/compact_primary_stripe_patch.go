@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibecodec/compactstream"
 	"github.com/thesyncim/vibecodec/primaryleaf"
+	"github.com/thesyncim/vibecodec/templatepage"
 )
 
 // PatchStableCanonicalReplacementScalarPatch consumes the scalar spans already
@@ -533,6 +535,44 @@ func (v *CompactPrimaryStripeView) replanPatchGroups(
 		}
 		if !oldStream.matchesShapeRows(entry.rows, v.rows) {
 			return false, false, compactPatchCorrupt("group row coordinates")
+		}
+		if !hasVCC1Source && oldStream.isTemplateStream() {
+			patch.templateUpdates = patch.templateUpdates[:0]
+			allQuoted := true
+			for _, modification := range patch.patchMods {
+				if modification.shape != group.shape || modification.hole != group.hole {
+					continue
+				}
+				if int(modification.ordinal) >= entry.rows {
+					return false, false, compactPatchCorrupt("group ordinal")
+				}
+				val := modification.value
+				if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+					allQuoted = false
+					break
+				}
+				patch.templateUpdates = append(patch.templateUpdates, templatepage.RowUpdate{
+					Row:   int(modification.ordinal),
+					Value: val[1 : len(val)-1],
+				})
+			}
+			if allQuoted {
+				if patch.templateUpdate == nil {
+					patch.templateUpdate = new(templatepage.UpdateScratch)
+				}
+				res, updErr := UpdateTemplateColumnInto(patch.templateBuf[:0], oldStream.data, patch.templateUpdates, patch.templateUpdate)
+				if updErr == nil && !res.NeedsReencode && len(res.Page) <= math.MaxUint16 {
+					patch.templateBuf = res.Page
+					encoded := compactStreamEncoding{kind: compactStreamStructural, count: entry.rows, data: res.Page}
+					patchHasStructural = true
+					group.newStart = len(patch.patchStreams)
+					if patch.patchStreams, err = encoded.appendBinary(patch.patchStreams); err != nil {
+						return false, false, err
+					}
+					group.newEnd = len(patch.patchStreams)
+					continue
+				}
+			}
 		}
 		var rankContext compactRankContext
 		var ranks []uint16

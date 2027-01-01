@@ -86,8 +86,8 @@ func TestCompactPrimaryStructuralRoundTripAndFlags(t *testing.T) {
 		"uuid_mixed_case": StructuralUUID,
 		"ipv4":            StructuralIP,
 		"ipv6":            StructuralIP,
-		"urls":            StructuralFSST,
-		"user_agents":     StructuralFSST,
+		"urls":            StructuralTemplate,
+		"user_agents":     StructuralTemplate,
 	}
 
 	for name, records := range corpora {

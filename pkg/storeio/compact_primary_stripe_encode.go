@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/templatepage"
 )
 
 type compactPrimaryBuildScratch struct {
@@ -23,6 +24,9 @@ type compactPrimaryBuildScratch struct {
 	patchMods          []compactPrimaryReplacementPatch
 	patchGroups        []compactPrimaryStreamPatch
 	patchStreams       []byte
+	templateUpdate     *templatepage.UpdateScratch
+	templateUpdates    []templatepage.RowUpdate
+	templateBuf        []byte
 	shapeDeltas        []int
 	stamp              compactPrimaryStampScratch
 	shapeRemap         []int32

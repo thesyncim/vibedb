@@ -88,10 +88,16 @@ func (r *colRun) snapshot(table string) (*durable.Snapshot, bool) {
 
 // colPlan is a statement's column plan and its execution state.
 type colPlan struct {
-	tree  *sqlast.SelectStmt
-	block *colBlock // nil until the next execution compiles it again
-	run   colRun
-	crew  []*colWorker
+	tree        *sqlast.SelectStmt
+	block       *colBlock // nil until the next execution compiles it again
+	run         colRun
+	crew        []*colWorker
+	spans       colSpans
+	wg          sync.WaitGroup
+	barrier     colBarrier
+	active      []*colWorker
+	distScratch colDistinctMergeScratch
+	grpScratch  colGroupMergeScratch
 }
 
 // colPlanKeepBytes is the most memory a plan holds on to between executions.
@@ -101,8 +107,11 @@ const colPlanKeepBytes = 4 << 20
 func (p *colPlan) finish() {
 	r := &p.run
 	r.exec, r.src, r.args = nil, Source{}, nil
-	if r.used+r.texts.bytes() > colPlanKeepBytes {
+	if r.used+r.texts.bytes()+p.distScratch.bytes() > colPlanKeepBytes {
 		p.block, p.crew, r.texts = nil, nil, colInterner{}
+		p.active = nil
+		p.distScratch = colDistinctMergeScratch{}
+		p.grpScratch = colGroupMergeScratch{}
 	}
 }
 

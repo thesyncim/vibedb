@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"math/bits"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
@@ -457,13 +458,24 @@ type colFilter struct {
 
 // apply returns b when no row fails, and otherwise the rest of it.
 func (f *colFilter) apply(run *colRun, b *colBatch) (*colBatch, error) {
-	if len(f.preds) == 0 && len(f.semis) == 0 || b.n == 0 {
+	return f.applyKeep(run, b, nil)
+}
+
+// applyKeep is apply initialized from an optional surviving-row bitset.
+func (f *colFilter) applyKeep(run *colRun, b *colBatch, initKeep []uint64) (*colBatch, error) {
+	if len(f.preds) == 0 && len(f.semis) == 0 && initKeep == nil || b.n == 0 {
 		return b, nil
 	}
 	f.keep = colGrow(f.keep, b.n)
 	keep := f.keep
-	for r := range keep {
-		keep[r] = 1
+	if initKeep != nil {
+		for r := range keep {
+			keep[r] = int64((initKeep[r>>6] >> (uint(r) & 63)) & 1)
+		}
+	} else {
+		for r := range keep {
+			keep[r] = 1
+		}
 	}
 	for _, pred := range f.preds {
 		v, err := pred.eval(b)
@@ -510,23 +522,52 @@ func (f *colFilter) gather(b *colBatch, sel []int32) *colBatch {
 	return &f.out
 }
 
+func (f *colFilter) gatherKeep(b *colBatch, keep []uint64) *colBatch {
+	f.sel = f.sel[:0]
+	n := b.n
+	for wi, word := range keep {
+		base := wi << 6
+		if base >= n {
+			break
+		}
+		for word != 0 {
+			r := base + bits.TrailingZeros64(word)
+			if r >= n {
+				break
+			}
+			f.sel = append(f.sel, int32(r))
+			word &= word - 1
+		}
+	}
+	if len(f.sel) == n {
+		return b
+	}
+	return f.gather(b, f.sel)
+}
+
 // colScan reads the needed columns of a table a leaf at a time.
 type colScan struct {
-	offset   int // rows to pass over
-	limit    int // rows to read, or negative
-	chunk    int // rows to read at a time, or zero for whole leaves
-	filter   *durable.ProjectionFilter
-	pointers []vibejson.CompiledPointer
-	scratch  durable.ColumnBlockScratch
-	readers  []colReader
-	slots    []int
-	place    int     // the slot of the rows' places, or negative
-	places   []int64 // of a block
-	placed   int64   // bytes kept for places
-	batch    colBatch
-	single   []storeio.ColumnBlock // of a row stored without columns
-	visit    func(rows int, blocks []storeio.ColumnBlock) error
-	row      func(raw []byte) error
+	offset     int // rows to pass over
+	limit      int // rows to read, or negative
+	chunk      int // rows to read at a time, or zero for whole leaves
+	filter     *durable.ProjectionFilter
+	pointers   []vibejson.CompiledPointer
+	scratch    durable.ColumnBlockScratch
+	readers    []colReader
+	slots      []int
+	place      int     // the slot of the rows' places, or negative
+	places     []int64 // of a block
+	placed     int64   // bytes kept for places
+	batch      colBatch
+	single     []storeio.ColumnBlock // of a row stored without columns
+	visit      func(rows int, blocks []storeio.ColumnBlock) error
+	row        func(raw []byte) error
+	wants      []storeio.ColumnWant
+	wantValues [][]byte
+	wantBinds  []colWantBinding
+	wantsAll   bool
+	lastExact  bool
+	lastKeep   []uint64
 
 	run     *colRun
 	charged int64
@@ -541,7 +582,10 @@ func (s *colScan) each(run *colRun, snap *durable.Snapshot, lower, upper []byte,
 	}
 	s.scratch.Offset = s.offset
 	s.scratch.NullInts(true)
+	s.scratch.SetWants(s.bindWants())
 	_, err := snap.VisitColumnBlocks(s.filter, lower, upper, false, s.limit, s.chunk, nil, &s.scratch, s.visit, s.row)
+	s.scratch.SetWants(nil)
+	s.lastExact, s.lastKeep = false, nil
 	clear(s.batch.cols)
 	s.run, s.emit = nil, nil
 	return err
@@ -551,6 +595,8 @@ func (s *colScan) visitBlocks(rows int, blocks []storeio.ColumnBlock) error {
 	if err := s.run.canceled(); err != nil {
 		return err
 	}
+	s.lastExact = s.scratch.LastExact()
+	s.lastKeep = s.scratch.LastKeep()
 	s.batch.n = rows
 	stats := &s.run.stats
 	stats.Batches++
@@ -568,8 +614,14 @@ func (s *colScan) visitBlocks(rows int, blocks []storeio.ColumnBlock) error {
 			return errColumnPlan
 		}
 		s.places = colGrow(s.places, rows)
-		for r := range s.places {
-			s.places[r] = int64(block)<<colPlaceBits | int64(r)
+		if offsets := s.scratch.LastOffsets(); offsets != nil {
+			for r, off := range offsets {
+				s.places[r] = int64(block)<<colPlaceBits | int64(off)
+			}
+		} else {
+			for r := range s.places {
+				s.places[r] = int64(block)<<colPlaceBits | int64(r)
+			}
 		}
 		s.batch.cols[s.place] = colVec{ints: s.places}
 		s.placed += 64

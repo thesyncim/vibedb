@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/structural"
 	"github.com/thesyncim/vibecodec/structuralfsst"
+	"github.com/thesyncim/vibecodec/templatepage"
 )
 
 // StructuralKind identifies the lossless binary representation chosen for a
@@ -19,6 +20,7 @@ const (
 	StructuralFSST      = structural.StructuralFSST
 	StructuralALP       = structural.StructuralALP
 	StructuralVRT1      = structural.StructuralVRT1
+	StructuralTemplate  = structural.StructuralTemplate
 )
 
 const (
@@ -181,13 +183,23 @@ func (c *StructuralColumn) open(src []byte, validate bool) error {
 			c.resetMetadata()
 			return ErrStructuralCorrupt
 		}
-	case StructuralVRT1:
+	case StructuralVRT1, StructuralTemplate:
 		// Decoded directly via c.inner.
 	default:
 		c.resetMetadata()
 		return ErrStructuralCorrupt
 	}
 	return nil
+}
+
+// TemplatePage returns the validated VTP1 page when Kind() == StructuralTemplate.
+func (c *StructuralColumn) TemplatePage() (*templatepage.Page, bool) {
+	return c.inner.TemplatePage()
+}
+
+// UpdateTemplateColumnInto applies row updates to a VS v1 StructuralTemplate column.
+func UpdateTemplateColumnInto(dst, src []byte, updates []templatepage.RowUpdate, sc *templatepage.UpdateScratch) (templatepage.UpdateResult, error) {
+	return structural.UpdateTemplateColumnInto(dst, src, updates, sc)
 }
 
 func (c *StructuralColumn) resetMetadata() {

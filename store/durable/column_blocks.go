@@ -37,6 +37,22 @@ func (s *ColumnBlockScratch) SplitShapes(split bool) { s.storage.SplitShapes = s
 // [storeio.ColumnBlockNullInts].
 func (s *ColumnBlockScratch) NullInts(ints bool) { s.storage.NullInts = ints }
 
+// SetWants configures sound encoded-page literal predicates evaluated before
+// decoding projected columns; see [storeio.ColumnWant].
+func (s *ColumnBlockScratch) SetWants(wants []storeio.ColumnWant) { s.storage.SetWants(wants) }
+
+// LastExact reports whether the current VisitColumnBlocks callback received
+// only rows guaranteed to satisfy every configured ColumnWant.
+func (s *ColumnBlockScratch) LastExact() bool { return s.storage.LastExact() }
+
+// LastKeep returns the surviving-row bitset for the current VisitColumnBlocks
+// callback when encoded matching eliminated rows from a dense block.
+func (s *ColumnBlockScratch) LastKeep() []uint64 { return s.storage.LastKeep() }
+
+// LastOffsets returns the leaf-relative row offsets of the current
+// VisitColumnBlocks callback when sparse picked rows were delivered.
+func (s *ColumnBlockScratch) LastOffsets() []int { return s.storage.LastOffsets() }
+
 // AppendKey appends the primary key of row i of the block being delivered, or
 // of the single row when i is 0 and a row is. It reports false outside
 // VisitColumnBlocks' callbacks.
