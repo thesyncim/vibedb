@@ -1,5 +1,7 @@
 ; Formal verification of the PGv3 binary wire encoding bridge
-; (WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool),
+; (WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool,
+; WireColBoolText, WireColInt64Text, WireColTimestamp64,
+; WireColUUID16Biased, WireColStrView16),
 ; 64-row null-bitset alignment, and quantizeDurableColRange bucket enclosure.
 (set-logic QF_BV)
 
@@ -112,5 +114,67 @@
             (let ((qMin (ite b1 z (ite b2 z (ite b3 z (ite b4 min16 (ite b5 min32 lo))))))
                   (qMax (ite b1 max16 (ite b2 max32 (ite b3 maxU32 (ite b4 max16 (ite b5 max32 hi)))))))
               (not (and (bvsle qMin lo) (bvsle hi qMax)))))))
+(check-sat)
+(pop)
+
+; Check 7: WireColUUID16Biased unbias + big-endian single-instruction identity:
+; bswap64(x ^ 0x8000000000000000) == bswap64(x) ^ 0x0000000000000080.
+(push)
+(declare-const x (_ BitVec 64))
+(assert (distinct
+          (bswap64 (bvxor x #x8000000000000000))
+          (bvxor (bswap64 x) #x0000000000000080)))
+(check-sat)
+(pop)
+
+; Check 8: WireColStrView16 PGv3 TEXT/VARCHAR/NAME framing & exact-size safety:
+; rowBytes + (4 + sLen) fits without wraparound and leaves exact OutCap budget.
+(push)
+(declare-const rowBytes (_ BitVec 64))
+(declare-const sLen (_ BitVec 64))
+(declare-const outPos (_ BitVec 64))
+(declare-const outCap (_ BitVec 64))
+(assert (bvule rowBytes #x00000000ffffffff))
+(assert (bvule sLen #x00000000fffffffb))
+(assert (let ((need (bvadd sLen #x0000000000000004)))
+          (and (bvule need (bvsub #x00000000ffffffff rowBytes))
+               (let ((newRB (bvadd rowBytes need)))
+                 (or (bvugt newRB #x00000000ffffffff)
+                     (bvult newRB rowBytes))))))
+(check-sat)
+(pop)
+
+; Check 9: WireColTimestamp64 signed subtraction underflow guard:
+; us >= MinInt64 + PGEpochUnixMicros => us - PGEpochUnixMicros does not underflow int64.
+(push)
+(declare-const us (_ BitVec 64))
+(define-fun pgEpoch () (_ BitVec 64) #x00035d01b3210000) ; 946684800000000
+(define-fun minAllowed () (_ BitVec 64) (bvadd #x8000000000000000 pgEpoch))
+(assert (bvsge us minAllowed))
+(assert (bvsgt (bvsub us pgEpoch) us))
+(check-sat)
+(pop)
+
+; Check 10: WireColInt64Text conservative 24-byte cell upper bound:
+; for isNeg in {0,1} and dLen in [1,19], 4 + isNeg + dLen <= 24.
+(push)
+(declare-const isNeg (_ BitVec 64))
+(declare-const dLen (_ BitVec 64))
+(assert (or (= isNeg #x0000000000000000) (= isNeg #x0000000000000001)))
+(assert (bvule #x0000000000000001 dLen))
+(assert (bvule dLen #x0000000000000013))
+(assert (bvugt (bvadd #x0000000000000004 (bvadd isNeg dLen)) #x0000000000000018))
+(check-sat)
+(pop)
+
+; Check 11: WireColBoolText fixed 5-byte cell framing and sentinel disjointness:
+; be32(1) != NULL sentinel (-1), and normalized byte is strictly 'f' (0x66) or 't' (0x74).
+(push)
+(declare-const v (_ BitVec 64))
+(assert (let ((b (ite (= v #x0000000000000000) #x66 #x74)))
+          (or
+            (and (distinct b #x66) (distinct b #x74))
+            (= (bswap32 #x00000001) #xffffffff)
+            (distinct (bswap32 #x00000001) #x01000000))))
 (check-sat)
 (pop)

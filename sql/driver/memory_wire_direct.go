@@ -1025,23 +1025,34 @@ func tryWriteMemoryDirectScanBinaryWire(
 	}
 	var specs [memoryWireBinaryMaxCols]exprjit.WireColSpec
 	hasNarrow := false
+	hasText := false
+	maxRow := 7
 	for i, s := range slots {
-		if pgDirectFormatFor(formats, i) != 1 {
+		fmtCode := pgDirectFormatFor(formats, i)
+		if fmtCode != 0 && fmtCode != 1 {
 			return dst[:baseLen], 0, false
 		}
 		isF64 := f64Mask&(uint32(1)<<uint(i)) != 0
 		if isF64 {
-			if colOIDs[i] != pgDirectOIDFloat8 {
+			if fmtCode != 1 || colOIDs[i] != pgDirectOIDFloat8 {
 				return dst[:baseLen], 0, false
 			}
 			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
+			maxRow += 12
 			continue
 		}
 		if colOIDs[i] == pgDirectOIDInt8 {
 			if s >= 0 && (!d.isIntCol(s) || d.fields[s].text != nil) {
 				return dst[:baseLen], 0, false
 			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+			if fmtCode == 1 {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+				maxRow += 12
+			} else {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				hasText = true
+				maxRow += 24
+			}
 			continue
 		}
 		if s < 0 || !d.isIntCol(s) || d.fields[s].text != nil {
@@ -1056,20 +1067,34 @@ func tryWriteMemoryDirectScanBinaryWire(
 			if lo < math.MinInt32 || hi > math.MaxInt32 {
 				return dst[:baseLen], 0, false
 			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
-			hasNarrow = true
+			if fmtCode == 1 {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+				hasNarrow = true
+				maxRow += 8
+			} else {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				hasText = true
+				maxRow += 24
+			}
 		case pgDirectOIDInt2:
 			if lo < math.MinInt16 || hi > math.MaxInt16 {
 				return dst[:baseLen], 0, false
 			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
-			hasNarrow = true
+			if fmtCode == 1 {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+				hasNarrow = true
+				maxRow += 6
+			} else {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				hasText = true
+				maxRow += 24
+			}
 		default:
 			return dst[:baseLen], 0, false
 		}
 	}
 	var cw *exprjit.CompiledWireBinary
-	if f64Mask == 0 && !hasNarrow {
+	if f64Mask == 0 && !hasNarrow && !hasText {
 		cw = getMemoryWireBinaryInt64(len(slots))
 	} else {
 		var err error
@@ -1081,7 +1106,7 @@ func tryWriteMemoryDirectScanBinaryWire(
 	if cw == nil {
 		return dst[:baseLen], 0, false
 	}
-	maxBytes := total * int(cw.Plan().MaxRowBytes())
+	maxBytes := total * maxRow
 	if flush != nil && maxBytes >= pgDirectFlushThreshold {
 		return dst[:baseLen], 0, false
 	}

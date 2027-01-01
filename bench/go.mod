@@ -9,7 +9,7 @@ require (
 	github.com/thesyncim/vibecodec v0.15.5
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibedb-ext v0.12.15
-	github.com/thesyncim/vibeexpr v0.9.2
+	github.com/thesyncim/vibeexpr v0.11.0
 	github.com/thesyncim/vibekit v0.11.0
 )
 

@@ -1091,10 +1091,21 @@ func appendPGDirectColumnarBytes(dst, raw []byte, oid int32, fmtCode int16) ([]b
 		}
 		return pgv3enc.AppendBytes(dst, raw), true
 	case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+		withTZ := oid == pgDirectOIDTimestamptz
+		if fmtCode == 1 {
+			tKind := typedTimestamp
+			if withTZ {
+				tKind = typedTimestampTZ
+			}
+			us, ok := parseTemporalValue(tKind, byteview.String(raw))
+			if !ok {
+				return dst, false
+			}
+			return appendPGDirectTemporalMicros(dst, us, oid, fmtCode)
+		}
 		if fmtCode != 0 {
 			return dst, false
 		}
-		withTZ := oid == pgDirectOIDTimestamptz
 		if sqldatetime.IsCanonicalTimestamptzASCII(raw) {
 			return appendPGDirectTimestampText(dst, raw, withTZ), true
 		}
@@ -1177,62 +1188,223 @@ func getCompiledWireBinary(width int, f64Mask uint32) *exprjit.CompiledWireBinar
 	return wb
 }
 
-func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb *exprjit.CompiledWireBinary, anyNulls bool, ok bool) {
+func (c *directColumnarCache) wireBinaryMeta(oids []int32, formats []int16) (wb *exprjit.CompiledWireBinary, specs [exprjit.MaxCols]exprjit.WireColSpec, anyNulls bool, ok bool) {
 	width := len(oids)
 	if width == 0 || width > exprjit.MaxCols {
-		return nil, false, false
+		return nil, specs, false, false
 	}
-	var specs [exprjit.MaxCols]exprjit.WireColSpec
 	for i := range width {
-		if pgDirectFormatFor(formats, i) != 1 {
-			return nil, false, false
-		}
+		fmtCode := pgDirectFormatFor(formats, i)
 		col := c.outCol(i)
 		anyNulls = anyNulls || col.hasNulls
 		switch col.typ {
 		case columnbatch.TypeInt64:
+			if fmtCode != 0 && fmtCode != 1 {
+				return nil, specs, false, false
+			}
 			switch oids[i] {
 			case pgDirectOIDInt8:
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+				if fmtCode == 1 {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64, ColIdx: i}
+				} else {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				}
 			case pgDirectOIDInt4:
 				if !col.hasMinMax || col.loI64 < math.MinInt32 || col.hiI64 > math.MaxInt32 {
-					return nil, false, false
+					return nil, specs, false, false
 				}
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+				if fmtCode == 1 {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt4, ColIdx: i}
+				} else {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				}
 			case pgDirectOIDInt2:
 				if !col.hasMinMax || col.loI64 < math.MinInt16 || col.hiI64 > math.MaxInt16 {
-					return nil, false, false
+					return nil, specs, false, false
 				}
-				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+				if fmtCode == 1 {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt2, ColIdx: i}
+				} else {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColInt64Text, ColIdx: i}
+				}
 			default:
-				return nil, false, false
+				return nil, specs, false, false
 			}
 		case columnbatch.TypeFloat64:
-			if oids[i] != pgDirectOIDFloat8 {
-				return nil, false, false
+			if fmtCode != 1 || oids[i] != pgDirectOIDFloat8 {
+				return nil, specs, false, false
 			}
 			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColFloat64, ColIdx: i}
 		case columnbatch.TypeBool:
-			if oids[i] != pgDirectOIDBool {
-				return nil, false, false
+			if (fmtCode != 0 && fmtCode != 1) || oids[i] != pgDirectOIDBool {
+				return nil, specs, false, false
 			}
-			specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
+			if fmtCode == 1 {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBool, ColIdx: i}
+			} else {
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColBoolText, ColIdx: i}
+			}
+		case columnbatch.TypeBytes:
+			switch oids[i] {
+			case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName:
+				if (fmtCode != 0 && fmtCode != 1) || !col.ensureStrViews(c.rows) {
+					return nil, specs, false, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColStrView16, ColIdx: i}
+			case pgDirectOIDDate:
+				if fmtCode != 0 || !col.ensureStrViews(c.rows) {
+					return nil, specs, false, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColStrView16, ColIdx: i}
+			case pgDirectOIDTimestamp, pgDirectOIDTimestamptz:
+				if fmtCode != 1 {
+					return nil, specs, false, false
+				}
+				tKind := typedTimestamp
+				if oids[i] == pgDirectOIDTimestamptz {
+					tKind = typedTimestampTZ
+				}
+				if !col.ensureTemporal(tKind, c.rows) || (col.hasMinMaxTS && col.loTS < math.MinInt64+exprjit.PGEpochUnixMicros) {
+					return nil, specs, false, false
+				}
+				specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColTimestamp64, ColIdx: i}
+			case pgDirectOIDUUID:
+				if fmtCode == 1 {
+					if !col.ensureUUID(c.rows) {
+						return nil, specs, false, false
+					}
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColUUID16Biased, ColIdx: i}
+				} else if fmtCode == 0 && col.ensureStrViews(c.rows) {
+					specs[i] = exprjit.WireColSpec{Kind: exprjit.WireColStrView16, ColIdx: i}
+				} else {
+					return nil, specs, false, false
+				}
+			default:
+				return nil, specs, false, false
+			}
 		default:
-			return nil, false, false
+			return nil, specs, false, false
 		}
 	}
 	var err error
 	wb, err = query.SharedExprJIT().CompileWire(specs[:width])
-	return wb, anyNulls, err == nil && wb != nil
+	return wb, specs, anyNulls, err == nil && wb != nil
+}
+
+func (c *directColumnarCache) wireBinaryNeedBytes(
+	wb *exprjit.CompiledWireBinary, specs []exprjit.WireColSpec, lo, hi int, selIdx []uint32,
+) (needBytes int, maxRowBytes int, ok bool) {
+	useSel := len(selIdx) > 0
+	nRows := hi - lo
+	if useSel {
+		nRows = len(selIdx)
+	}
+	if nRows <= 0 {
+		return 0, 0, true
+	}
+	if wb.Plan().FixedWidthOnly() {
+		maxRow := int(wb.Plan().MaxRowBytes())
+		if nRows > math.MaxInt/maxRow {
+			return 0, 0, false
+		}
+		return nRows * maxRow, maxRow, true
+	}
+	hasStrView := false
+	staticMax := uint64(7)
+	for _, sp := range specs {
+		switch sp.Kind {
+		case exprjit.WireColInt64, exprjit.WireColFloat64, exprjit.WireColTimestamp64:
+			staticMax += 12
+		case exprjit.WireColInt4:
+			staticMax += 8
+		case exprjit.WireColInt2:
+			staticMax += 6
+		case exprjit.WireColBool, exprjit.WireColBoolText:
+			staticMax += 5
+		case exprjit.WireColUUID16, exprjit.WireColUUID16Biased:
+			staticMax += 20
+		case exprjit.WireColInt64Text:
+			staticMax += 24
+		case exprjit.WireColStrView16:
+			hasStrView = true
+		}
+	}
+	if !hasStrView {
+		if staticMax > uint64(pgDirectMaxDataRowBytes) || nRows > math.MaxInt/int(staticMax) {
+			return 0, 0, false
+		}
+		return nRows * int(staticMax), int(staticMax), true
+	}
+	total := uint64(0)
+	maxRow := uint64(0)
+	for k := range nRows {
+		r := lo + k
+		if useSel {
+			r = int(selIdx[k])
+			if r < 0 || r >= c.rows {
+				return 0, 0, false
+			}
+		}
+		rowBytes := uint64(7)
+		for i := range specs {
+			col := c.outCol(i)
+			if col.isNull(r) {
+				rowBytes += 4
+				continue
+			}
+			switch specs[i].Kind {
+			case exprjit.WireColInt64, exprjit.WireColFloat64, exprjit.WireColTimestamp64:
+				rowBytes += 12
+			case exprjit.WireColInt4:
+				rowBytes += 8
+			case exprjit.WireColInt2:
+				rowBytes += 6
+			case exprjit.WireColBool, exprjit.WireColBoolText:
+				rowBytes += 5
+			case exprjit.WireColInt64Text:
+				rowBytes += 24
+			case exprjit.WireColUUID16, exprjit.WireColUUID16Biased:
+				rowBytes += 20
+			case exprjit.WireColStrView16:
+				sLen := uint64(col.strViews[r].Len)
+				if sLen > math.MaxUint32-4 || rowBytes > uint64(math.MaxUint32)-(4+sLen) {
+					return 0, 0, false
+				}
+				rowBytes += 4 + sLen
+			}
+		}
+		if rowBytes > maxRow {
+			maxRow = rowBytes
+		}
+		if rowBytes > uint64(math.MaxInt)-total {
+			return 0, 0, false
+		}
+		total += rowBytes
+	}
+	return int(total), int(maxRow), true
 }
 
 func (c *directColumnarCache) tryEncodeWireBinary(
 	dst []byte, start, lo, hi int, selIdx []uint32, oids []int32, formats []int16, maxBytes int,
 ) ([]byte, int64, bool) {
-	wb, anyNulls, ok := c.wireBinaryMeta(oids, formats)
+	wb, specs, anyNulls, ok := c.wireBinaryMeta(oids, formats)
 	if !ok {
 		return dst[:start], 0, false
 	}
+	if len(selIdx) == 0 && anyNulls && (lo&63) != 0 {
+		return dst[:start], 0, false
+	}
+	needBytes, maxSingle, okSz := c.wireBinaryNeedBytes(wb, specs[:len(oids)], lo, hi, selIdx)
+	if !okSz || maxSingle > pgDirectMaxDataRowBytes {
+		return dst[:start], 0, false
+	}
+	return c.encodeWireBinaryWithMeta(dst, start, lo, hi, selIdx, wb, specs[:len(oids)], anyNulls, needBytes, maxBytes)
+}
+
+func (c *directColumnarCache) encodeWireBinaryWithMeta(
+	dst []byte, start, lo, hi int, selIdx []uint32,
+	wb *exprjit.CompiledWireBinary, specs []exprjit.WireColSpec, anyNulls bool, needBytes, maxBytes int,
+) ([]byte, int64, bool) {
 	useSel := len(selIdx) > 0
 	var nRows int
 	if useSel {
@@ -1243,7 +1415,6 @@ func (c *directColumnarCache) tryEncodeWireBinary(
 		}
 		nRows = hi - lo
 	}
-	needBytes := nRows * int(wb.Plan().MaxRowBytes())
 	if maxBytes > 0 && needBytes > maxBytes {
 		return dst[:start], 0, false
 	}
@@ -1263,16 +1434,24 @@ func (c *directColumnarCache) tryEncodeWireBinary(
 	} else {
 		in.RowCount = nRows
 	}
-	for i := range oids {
+	for i := range specs {
 		col := c.outCol(i)
-		switch col.typ {
-		case columnbatch.TypeFloat64:
+		switch specs[i].Kind {
+		case exprjit.WireColFloat64:
 			in.F64Cols[i] = col.floats[rowLo:rowHi]
-		case columnbatch.TypeBool:
+		case exprjit.WireColBool, exprjit.WireColBoolText:
 			if !col.ensureBoolInts(c.rows) {
 				return dst[:start], 0, false
 			}
 			in.Cols[i] = col.boolInts[rowLo:rowHi]
+		case exprjit.WireColTimestamp64:
+			in.Cols[i] = col.tsMicros[rowLo:rowHi]
+		case exprjit.WireColUUID16, exprjit.WireColUUID16Biased:
+			in.Cols[i] = col.uuidHi[rowLo:rowHi]
+			in.UUIDLoCols[i] = col.uuidLo[rowLo:rowHi]
+		case exprjit.WireColStrView16:
+			in.StrCols[i] = col.strViews[rowLo:rowHi]
+			in.StrArenas[i] = col.strArena.Bytes()
 		default:
 			in.Cols[i] = col.ints[rowLo:rowHi]
 		}
