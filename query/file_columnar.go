@@ -5,6 +5,7 @@ import (
 	"math"
 	"runtime"
 	"strconv"
+	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store"
@@ -739,6 +740,83 @@ func nextPow2AtMost(n, maxVal int) int {
 func (s *fileColumnarScratch) ensureMergeParts(n int) []columnarGroupTable {
 	s.mergeParts = growKeepCap(s.mergeParts, n)
 	return s.mergeParts
+}
+
+type groupMergeDispatch struct {
+	parts        []columnarGroupTable
+	ws           []fileColumnarWorker
+	workers      int
+	numGroupCols int
+	cols         []planColumn
+	partShift    uint
+	oks          *[64]bool
+}
+
+func (d *groupMergeDispatch) clearRefs() {
+	d.parts = nil
+	d.ws = nil
+	d.cols = nil
+	d.oks = nil
+	d.workers = 0
+	d.numGroupCols = 0
+	d.partShift = 0
+}
+
+func (d *groupMergeDispatch) runPart(pi int) bool {
+	dst := &d.parts[pi]
+	for w := 0; w < d.workers; w++ {
+		if len(d.ws[w].groups.entries) == 0 {
+			continue
+		}
+		if !dst.mergeFromPartition(&d.ws[w].groups, d.numGroupCols, d.cols, pi, d.partShift) {
+			return false
+		}
+	}
+	return true
+}
+
+type groupMergePool struct {
+	d      groupMergeDispatch
+	wake   []chan struct{}
+	runWG  sync.WaitGroup
+	exitWG sync.WaitGroup
+}
+
+func (p *groupMergePool) ensureWorkers(n int) {
+	for len(p.wake) < n {
+		idx := len(p.wake) + 1
+		wake := make(chan struct{}, 1)
+		p.wake = append(p.wake, wake)
+		p.exitWG.Add(1)
+		go p.serve(idx, wake)
+	}
+}
+
+func (p *groupMergePool) serve(pi int, wake chan struct{}) {
+	defer p.exitWG.Done()
+	for range wake {
+		p.d.oks[pi] = p.d.runPart(pi)
+		p.runWG.Done()
+	}
+}
+
+func (p *groupMergePool) stop() {
+	for _, ch := range p.wake {
+		close(ch)
+	}
+	p.exitWG.Wait()
+	p.wake = nil
+	p.d.clearRefs()
+}
+
+func (s *fileColumnarScratch) ensureGroupMergePool() *groupMergePool {
+	if s.mergePool == nil {
+		p := new(groupMergePool)
+		s.mergePool = p
+		s.mergePoolCleanup = runtime.AddCleanup(s, (*groupMergePool).stop, p)
+		s.mergePoolHasCleanup = true
+	}
+	return s.mergePool
 }
 
 // --- General Fallback for "VCSD" Snapshots ---
