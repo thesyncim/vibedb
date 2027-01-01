@@ -548,6 +548,7 @@ func buildColumnarTextDictInto(
 		}
 	}
 	slots = resizeFileProjection(slots, tableSize)
+	clear(slots)
 	mask := uint64(tableSize - 1)
 	hasNulls := len(nulls) > 0
 
@@ -585,6 +586,7 @@ func buildColumnarTextDictInto(
 				return dict[:0], codes[:0], slots, false
 			}
 			slots = resizeFileProjection(slots, tableSize)
+			clear(slots)
 			mask = uint64(tableSize - 1)
 			for i, existing := range dict {
 				p := columnbatch.CanonicalHash64(existing) & mask
