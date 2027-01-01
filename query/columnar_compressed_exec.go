@@ -1134,12 +1134,8 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		case p.grouped:
 			handled, err = p.runMultiColumnarGroupedAgg(e, snaps, projCols, preds, hasUnhandled, sc, stats)
 		case len(p.order) != 0:
-			if len(snaps) == 1 && !hasUnhandled {
-				if p.where == nil && len(preds) == 0 {
-					handled, err = p.tryRunFileColumnarVCSDTextTopN(e, snaps[0], projCols, sc, stats)
-				} else if p.where != nil {
-					handled, err = p.tryRunFileColumnarVCSDFilteredOrder(e, snaps[0], projCols, sc, stats)
-				}
+			if len(snaps) == 1 && !hasUnhandled && p.where == nil && len(preds) == 0 {
+				handled, err = p.tryRunFileColumnarVCSDTextTopN(e, snaps[0], projCols, sc, stats)
 			}
 			if !handled && err == nil {
 				handled, err = p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
