@@ -75,6 +75,7 @@ type joinExecScratch struct {
 	i64DimMax     int64
 	i64DimUnique  bool
 	i64DimNonNull int
+	vcsdDimTab    vcsdBytesDimTable
 	freq          joinFreqTable
 	freqView      columnbatch.DictFreqView
 	freqKeyBatch  *columnbatch.Batch
@@ -324,6 +325,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	var err error
 	var buildValidations, buildValidationBytes uint64
 	usedFreq := false
+	if cur, handled, verr := join.tryRunBytesHashJoinVCSDPreFreq(e, sc); handled || verr != nil {
+		return cur, handled, verr
+	}
 	if spec.JoinMode == columnbatch.JoinInner && join.freqEligible {
 		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
 		if ferr != nil {
@@ -388,6 +392,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		}
 		if spec.JoinMode != columnbatch.JoinInner {
 			if join.canRunBytesHashJoin() {
+				if cur, handled, err := join.tryRunBytesHashJoinVCSD(e, sc); handled || err != nil {
+					return cur, handled, err
+				}
 				return join.runBytesHashJoin(e, sc)
 			}
 			return Cursor{}, false, nil
@@ -397,6 +404,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		join.prepareWorkers(sc)
 		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFn)
 		if errors.Is(err, errColumnarNeedFallback) && join.canRunBytesHashJoin() {
+			if cur, handled, err := join.tryRunBytesHashJoinVCSD(e, sc); handled || err != nil {
+				return cur, handled, err
+			}
 			return join.runBytesHashJoin(e, sc)
 		}
 		if err != nil {
