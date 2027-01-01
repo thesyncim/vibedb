@@ -306,6 +306,9 @@ func (t *tx) insertRows(ctx context.Context, m *txStatement, args []any, returni
 		w.updated = updatedParents{t: t, owner: m.prepared, table: m.tableName}
 		w.after = append(w.after, &w.updated)
 	}
+	if tree.OnConflictUpdate != nil && meta.Partitioning != nil && meta.Partitioning.isChild() && t.partConflict == nil {
+		w.after = append(w.after, &partitionChildUpdateGuard{db: c.db, table: state.incarnation})
+	}
 	if len(meta.ForeignKeys) != 0 {
 		w.keys = insertedForeignKeys{t: t, state: state, mark: len(t.savepoints)}
 		w.after = append(w.after, &w.keys)

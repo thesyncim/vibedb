@@ -249,6 +249,8 @@ type tx struct {
 	distributedTarget     *distributedTargetCommit
 	primaryMutationGuard  *primaryMutationGuard
 	rowLocks              []rowLockKey
+	rowLockUpgrades       []rowLockUpgrade
+	partConflict          *partitionConflictState
 	ddl                   *txDDLState
 	local                 localSettings
 	canonicalInsertActive bool
@@ -621,7 +623,7 @@ func (t *tx) finish() {
 		connection := t.conn
 		connection.portals.RollbackTo(0)
 		connection.syncTriggerFuncRefs()
-		if len(t.rowLocks) > 0 && connection.db != nil {
+		if (len(t.rowLocks) > 0 || len(t.rowLockUpgrades) > 0) && connection.db != nil {
 			connection.db.rowLocks.releaseOwner(t)
 		}
 		if !t.readOnly && t.tables.len() > 0 {

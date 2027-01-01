@@ -212,6 +212,9 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 		w.keys = changedForeignKeys{conn: c, t: t, table: m.tableName, owner: m.prepared, incoming: incoming, deferCascade: hasTriggers && incoming}
 		w.after = append(w.after, &w.keys)
 	}
+	if statement.Kind() == query.DMLUpdate && meta.Partitioning != nil && meta.Partitioning.isChild() {
+		w.after = append(w.after, &partitionChildUpdateGuard{db: c.db, table: state.incarnation})
+	}
 	last := &w.after
 	if hasTriggers {
 		// Trigger statements reuse the connection's scratch, so they and

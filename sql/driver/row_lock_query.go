@@ -69,6 +69,18 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 
 	lockMark := len(owner.rowLocks)
 
+	if len(sel.From) > 1 {
+		targets, terr := resolveRowLockTargets(sel)
+		if terr != nil {
+			return nil, terr
+		}
+		if len(targets) > 0 {
+			return s.queryLockedJoinRows(ctx, args, sel, mode, drivingTable, targets, owner, autocommit, lockMark, hasLimit, limitVal, offsetVal)
+		}
+	} else if pm, isPart := s.isPartitionedParentTable(tableName); isPart {
+		return s.queryLockedPartitionedRows(ctx, args, sel, mode, tableName, pm, owner, autocommit, lockMark, hasLimit, limitVal, offsetVal)
+	}
+
 	for attempt := 0; attempt < maxRowLockReadCommittedRetries; attempt++ {
 		if err := contextCheckpoint(ctx); err != nil {
 			s.conn.db.rowLocks.releaseFrom(owner, lockMark)

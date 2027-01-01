@@ -336,13 +336,114 @@ func (c *conn) execPartitionedUpdateWithMovement(
 	for i, ch := range matched {
 		matchedDeps[i] = physicalDependency{name: ch}
 	}
-	if err := t.refreshStatementCutMode(ctx, matched[0], matchedDeps, nil, false, false); err != nil {
-		return rollback(err)
+	lockRows := t.distributedTarget == nil && c.db != nil
+	lockMark := len(t.rowLocks)
+	var plan *partitionMovePlan
+	epqDone := false
+	snapRevs := make([]uint64, len(matched))
+	for attempt := 0; attempt < maxRowLockReadCommittedRetries; attempt++ {
+		if lockRows && t.isolation == IsolationReadCommitted {
+			for i, ch := range matched {
+				snapRevs[i] = c.db.observeTableConflict(ch)
+			}
+		}
+		if err := t.refreshStatementCutMode(ctx, matched[0], matchedDeps, nil, false, false); err != nil {
+			return rollback(err)
+		}
+		plan, err = c.planPartitionedMovement(ctx, t, origTree, parentName, pm, matched, args, hasLimit, remaining, returning != nil)
+		if err != nil {
+			return rollback(err)
+		}
+		if !lockRows {
+			epqDone = true
+			break
+		}
+		var lockPairs []rowLockKey
+		for _, srcName := range plan.srcOrder {
+			for _, rec := range plan.inPlace[srcName] {
+				lockPairs = append(lockPairs, rowLockKey{table: srcName, pk: string(rec.oldKey)})
+			}
+			for _, rec := range plan.movedOut[srcName] {
+				lockPairs = append(lockPairs, rowLockKey{table: srcName, pk: string(rec.oldKey)})
+			}
+		}
+		slices.SortFunc(lockPairs, func(a, b rowLockKey) int {
+			if a.table < b.table {
+				return -1
+			}
+			if a.table > b.table {
+				return 1
+			}
+			if a.pk < b.pk {
+				return -1
+			}
+			if a.pk > b.pk {
+				return 1
+			}
+			return 0
+		})
+		if len(t.rowLocks) > lockMark {
+			var keep bytemap.Set
+			var keyBuf [128]byte
+			keep.Reserve(len(lockPairs))
+			for _, kp := range lockPairs {
+				keep.Add(appendRowLockKey(keyBuf[:0], kp.table, kp.pk))
+			}
+			c.db.rowLocks.releaseExceptKeys(t, lockMark, &keep)
+		}
+		anyWaited := false
+		anyTransitioned := false
+		for _, kp := range lockPairs {
+			_, waited, transitioned, acqErr := c.db.rowLocks.acquire(ctx, t, kp.table, kp.pk, rowLockUpdate, false, false)
+			if acqErr != nil {
+				return rollback(acqErr)
+			}
+			if waited {
+				anyWaited = true
+			}
+			if transitioned {
+				anyTransitioned = true
+			}
+		}
+		if t.isolation == IsolationReadCommitted {
+			changed := anyWaited
+			if !changed && (attempt == 0 || anyTransitioned) && len(lockPairs) > 0 {
+				c.db.mu.Lock()
+				c.db.drainPendingConflictsLocked()
+				for i, ch := range matched {
+					if st := t.tables.get(ch); st != nil && st.incarnation != nil && st.incarnation.conflicts.changedSince(snapRevs[i]) {
+						changed = true
+						break
+					}
+				}
+				c.db.mu.Unlock()
+			}
+			if changed {
+				continue
+			}
+		} else if len(lockPairs) > 0 {
+			var byTable map[string][]string
+			byTable = make(map[string][]string, len(plan.srcOrder))
+			for _, kp := range lockPairs {
+				byTable[kp.table] = append(byTable[kp.table], kp.pk)
+			}
+			c.db.mu.Lock()
+			c.db.drainPendingConflictsLocked()
+			for tblName, pks := range byTable {
+				if st := t.tables.get(tblName); st != nil && st.conflicts != nil {
+					if _, _, conflict := st.conflicts.conflict(st.conflictRevision, pks); conflict {
+						c.db.mu.Unlock()
+						return rollback(fmt.Errorf("%w: could not serialize access due to concurrent update on %q", ErrTransactionConflict, tblName))
+					}
+				}
+			}
+			c.db.mu.Unlock()
+		}
+		epqDone = true
+		break
 	}
-
-	plan, err := c.planPartitionedMovement(ctx, t, origTree, parentName, pm, matched, args, hasLimit, remaining, returning != nil)
-	if err != nil {
-		return rollback(err)
+	if !epqDone {
+		return rollback(fmt.Errorf("vibedb: partitioned UPDATE exceeded Read Committed re-evaluation limit"))
 	}
 	if plan.totalAffected == 0 {
 		if err := t.releaseSavepoint(spName); err != nil {

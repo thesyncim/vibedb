@@ -98,13 +98,93 @@ func buildPartitionQuerySource(pinned []partitionOverlayPart, hasColumnar bool) 
 	return query.FromMultiFileColumnar(snaps, pinned[0].tbl.columnarSchema)
 }
 
-func (s *stmt) prunePartitionMeta(pm *tablePartitionMeta, args []any) (matched []string, pruned, total int) {
-	var where *sqlast.Expr
-	if s.tree != nil && s.tree.Select != nil {
-		where = s.tree.Select.Where
+func collectSetExprPartitionMatches(expr *sqlast.SetExpr, tableName string, pm *tablePartitionMeta, args []any, seen *bytemap.Set, matched *[]string) bool {
+	if expr == nil {
+		return true
 	}
-	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
-	return pm.prune(rng)
+	switch expr.Kind {
+	case sqlast.SetSelectExpr:
+		return collectSelectPartitionMatches(expr.Select, tableName, pm, args, seen, matched)
+	case sqlast.SetBinaryExpr:
+		if collectSetExprPartitionMatches(expr.Left, tableName, pm, args, seen, matched) {
+			return true
+		}
+		return collectSetExprPartitionMatches(expr.Right, tableName, pm, args, seen, matched)
+	case sqlast.SetGroupExpr:
+		return collectSetExprPartitionMatches(expr.Child, tableName, pm, args, seen, matched)
+	case sqlast.SetTableExpr:
+		if expr.Table != nil && expr.Table.Ref.Name == tableName {
+			return true
+		}
+		return false
+	case sqlast.SetValuesExpr:
+		return false
+	default:
+		return true
+	}
+}
+
+func collectSelectPartitionMatches(sel *sqlast.SelectStmt, tableName string, pm *tablePartitionMeta, args []any, seen *bytemap.Set, matched *[]string) bool {
+	if sel == nil {
+		return true
+	}
+	if sel.Set != nil {
+		return collectSetExprPartitionMatches(sel.Set.Root, tableName, pm, args, seen, matched)
+	}
+	if len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable || sel.From[0].Name != tableName {
+		// Branch references a different relation or join/subquery: if it
+		// mentions tableName at all, conservatively scan all partitions.
+		for _, ref := range sel.From {
+			if ref.Name == tableName {
+				return true
+			}
+		}
+		return false
+	}
+	rng := extractPartitionRange(sel.Where, pm.KeyColumn, pm.KeyType, args)
+	partMatched, _, _ := pm.prune(rng)
+	for _, name := range partMatched {
+		if seen.AddString(name) {
+			*matched = append(*matched, name)
+		}
+	}
+	return false
+}
+
+func prunePartitionSelect(sel *sqlast.SelectStmt, tableName string, pm *tablePartitionMeta, args []any) (matched []string, pruned, total int) {
+	if pm == nil {
+		return nil, 0, 0
+	}
+	total = len(pm.Children)
+	if pm.DefaultChild != "" {
+		total++
+	}
+	if sel == nil || sel.Set == nil {
+		var where *sqlast.Expr
+		if sel != nil {
+			where = sel.Where
+		}
+		rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
+		return pm.prune(rng)
+	}
+	var seen bytemap.Set
+	if collectSetExprPartitionMatches(sel.Set.Root, tableName, pm, args, &seen, &matched) {
+		all := allPartitionChildren(pm)
+		return all, 0, total
+	}
+	return matched, total - len(matched), total
+}
+
+func (s *stmt) prunePartitionMeta(pm *tablePartitionMeta, args []any) (matched []string, pruned, total int) {
+	var sel *sqlast.SelectStmt
+	if s.tree != nil {
+		sel = s.tree.Select
+	}
+	tableName := ""
+	if s.query != nil {
+		tableName = s.query.Table()
+	}
+	return prunePartitionSelect(sel, tableName, pm, args)
 }
 
 func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []any) (*rows, error) {
@@ -157,11 +237,11 @@ func (s *stmt) tryQueryPartitionedInTx(ctx context.Context, args []any) (bool, *
 	if s.views != nil {
 		views = s.views.dependencies
 	}
-	var where *sqlast.Expr
-	if s.tree != nil && s.tree.Select != nil {
-		where = s.tree.Select.Where
+	var sel *sqlast.SelectStmt
+	if s.tree != nil {
+		sel = s.tree.Select
 	}
-	handled, source, err := s.conn.buildPartitionedTxSource(ctx, tableName, where, args, views)
+	handled, source, err := s.conn.buildPartitionedTxSourceSelect(ctx, tableName, sel, nil, args, views)
 	if !handled {
 		return false, nil, nil
 	}
@@ -178,6 +258,17 @@ func (s *stmt) tryQueryPartitionedInTx(ctx context.Context, args []any) (bool, *
 func (c *conn) buildPartitionedTxSource(
 	ctx context.Context,
 	tableName string,
+	where *sqlast.Expr,
+	args []any,
+	views []viewDependency,
+) (bool, query.Source, error) {
+	return c.buildPartitionedTxSourceSelect(ctx, tableName, nil, where, args, views)
+}
+
+func (c *conn) buildPartitionedTxSourceSelect(
+	ctx context.Context,
+	tableName string,
+	sel *sqlast.SelectStmt,
 	where *sqlast.Expr,
 	args []any,
 	views []viewDependency,
@@ -201,8 +292,13 @@ func (c *conn) buildPartitionedTxSource(
 	pm := parent.meta.Partitioning.clone()
 	c.db.mu.RUnlock()
 
-	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
-	matched, _, _ := pm.prune(rng)
+	var matched []string
+	if sel != nil {
+		matched, _, _ = prunePartitionSelect(sel, tableName, pm, args)
+	} else {
+		rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
+		matched, _, _ = pm.prune(rng)
+	}
 	if len(matched) == 0 {
 		return true, query.FromSnapshot(store.Snapshot{}), nil
 	}

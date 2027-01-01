@@ -411,6 +411,9 @@ func (c *conn) tryExecPartitionedInTx(
 			copy(childArgs[len(args):], extraArgs)
 		}
 
+		if ins := statement.Tree().Insert; ins != nil && ins.OnConflictUpdate != nil && conflictAssignsPartitionKey(ins.OnConflictUpdate, parentMeta) {
+			return c.execPartitionedUpsertWithMovement(ctx, t, statement, cols, groups, parentMeta, targetName, childArgs, returning, returned)
+		}
 		return c.execPartitionedSavepointLoop(ctx, t, len(groups),
 			func(int) ([]any, error) { return childArgs, nil },
 			func(i int) (*query.DMLStatement, error) {

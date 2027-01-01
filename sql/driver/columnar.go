@@ -218,7 +218,7 @@ func (t *table) rangeSnapshotRaw(
 	buf := columnarJournalBuffers.Get()
 	defer columnarJournalBuffers.Put(buf)
 	rowBuf := buf[:0]
-	return snapshot.ScanColumnarKeysInto(nil, batch, &keys, func(b *columnbatch.Batch) error {
+	err := snapshot.ScanColumnarKeysInto(nil, batch, &keys, func(b *columnbatch.Batch) error {
 		for row := range b.Rows {
 			rowBuf = appendColumnarBatchRowJSON(rowBuf[:0], b, row)
 			if err := fn(keys.Keys[row], rowBuf); err != nil {
@@ -227,6 +227,10 @@ func (t *table) rangeSnapshotRaw(
 		}
 		return nil
 	})
+	if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+		return snapshot.RangeDocuments(fn)
+	}
+	return err
 }
 
 func (t *table) snapshotAppendRaw(snapshot *durable.Snapshot, dst []byte, key []byte) ([]byte, bool, error) {

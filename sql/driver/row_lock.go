@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
@@ -18,6 +19,11 @@ import (
 type rowLockKey struct {
 	table string
 	pk    string
+}
+
+type rowLockUpgrade struct {
+	key      rowLockKey
+	prevMode rowLockMode
 }
 
 // rowLockMode is a PostgreSQL row-level lock strength, ordered so that a
@@ -92,12 +98,17 @@ type rowLockWaiter struct {
 // never held while waiting on a conflicting lock, and every transaction
 // releases its held locks in tx.finish() (both COMMIT and ROLLBACK).
 type rowLockTable struct {
-	mu        sync.Mutex
-	index     *bytemap.Table[uint32]
-	slots     []rowLockEntry
-	free      []uint32
-	waiters   []rowLockWaiter // lazily populated only when a transaction blocks
-	waiterPos map[*tx]int     // lazily initialized under mu; maps waiting tx -> index in waiters
+	mu          sync.Mutex
+	activeCount atomic.Int64
+	index       *bytemap.Table[uint32]
+	slots       []rowLockEntry
+	free        []uint32
+	waiters     []rowLockWaiter // lazily populated only when a transaction blocks
+	waiterPos   map[*tx]int     // lazily initialized under mu; maps waiting tx -> index in waiters
+}
+
+func (rl *rowLockTable) hasActive() bool {
+	return rl.activeCount.Load() > 0
 }
 
 func (rl *rowLockTable) setWaiterLocked(owner *tx, blockers []*tx) {
@@ -237,10 +248,18 @@ func (rl *rowLockTable) acquire(
 		}
 		if !conflict {
 			if own >= 0 {
+				prevMode := entry.holders[own].mode
 				entry.holders[own].mode = mode
+				if len(owner.savepoints) > 0 {
+					owner.rowLockUpgrades = append(owner.rowLockUpgrades, rowLockUpgrade{
+						key:      key,
+						prevMode: prevMode,
+					})
+				}
 			} else {
 				entry.holders = append(entry.holders, rowLockHolder{owner: owner, mode: mode})
 				owner.rowLocks = append(owner.rowLocks, key)
+				rl.activeCount.Add(1)
 			}
 			rl.mu.Unlock()
 			return true, waited, true, nil
@@ -309,6 +328,7 @@ func (rl *rowLockTable) releaseHolderLocked(owner *tx, keyBuf []byte, key rowLoc
 	}
 	entry := &rl.slots[slot]
 	if entry.removeHolder(owner) {
+		rl.activeCount.Add(-1)
 		if entry.waitCh != nil {
 			close(entry.waitCh)
 			entry.waitCh = nil
@@ -320,7 +340,14 @@ func (rl *rowLockTable) releaseHolderLocked(owner *tx, keyBuf []byte, key rowLoc
 }
 
 func (rl *rowLockTable) releaseFrom(owner *tx, startIdx int) {
-	if owner == nil || startIdx >= len(owner.rowLocks) {
+	if owner == nil {
+		return
+	}
+	if startIdx == 0 && len(owner.rowLockUpgrades) > 0 {
+		clear(owner.rowLockUpgrades)
+		owner.rowLockUpgrades = owner.rowLockUpgrades[:0]
+	}
+	if startIdx >= len(owner.rowLocks) {
 		return
 	}
 	var keyBuf [128]byte
@@ -333,6 +360,67 @@ func (rl *rowLockTable) releaseFrom(owner *tx, startIdx int) {
 	}
 	clear(owner.rowLocks[startIdx:])
 	owner.rowLocks = owner.rowLocks[:startIdx]
+	rl.mu.Unlock()
+}
+
+// downgradeUpgradesFrom reverts lock-mode upgrades recorded from startIdx
+// onward in LIFO order and wakes any waiters blocked by the stronger mode.
+func (rl *rowLockTable) downgradeUpgradesFrom(owner *tx, startIdx int) {
+	if owner == nil || startIdx >= len(owner.rowLockUpgrades) {
+		return
+	}
+	var keyBuf [128]byte
+	rl.mu.Lock()
+	for i := len(owner.rowLockUpgrades) - 1; i >= startIdx; i-- {
+		up := owner.rowLockUpgrades[i]
+		if rl.index == nil {
+			continue
+		}
+		keyBytes := appendRowLockKey(keyBuf[:0], up.key.table, up.key.pk)
+		slot, ok := rl.index.Get(keyBytes)
+		if !ok {
+			continue
+		}
+		entry := &rl.slots[slot]
+		own := entry.holderIndex(owner)
+		if own >= 0 && entry.holders[own].mode > up.prevMode {
+			entry.holders[own].mode = up.prevMode
+			if entry.waitCh != nil {
+				close(entry.waitCh)
+				entry.waitCh = nil
+			}
+		}
+	}
+	clear(owner.rowLockUpgrades[startIdx:])
+	owner.rowLockUpgrades = owner.rowLockUpgrades[:startIdx]
+	rl.mu.Unlock()
+}
+
+// releaseExceptKeys releases every lock in owner.rowLocks[startIdx:] whose
+// encoded (table, pk) key is not present in keep.
+func (rl *rowLockTable) releaseExceptKeys(
+	owner *tx,
+	startIdx int,
+	keep *bytemap.Set,
+) {
+	if owner == nil || startIdx >= len(owner.rowLocks) {
+		return
+	}
+	var keyBuf [128]byte
+	rl.mu.Lock()
+	writeIdx := startIdx
+	for i := startIdx; i < len(owner.rowLocks); i++ {
+		key := owner.rowLocks[i]
+		keyBytes := appendRowLockKey(keyBuf[:0], key.table, key.pk)
+		if keep != nil && keep.Has(keyBytes) {
+			owner.rowLocks[writeIdx] = key
+			writeIdx++
+			continue
+		}
+		rl.releaseHolderLocked(owner, keyBuf[:], key)
+	}
+	clear(owner.rowLocks[writeIdx:])
+	owner.rowLocks = owner.rowLocks[:writeIdx]
 	rl.mu.Unlock()
 }
 

@@ -105,7 +105,7 @@ func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
 		return false
 	}
 	t := s.tree
-	if t.With != nil || t.Set != nil || t.Distinct || t.GroupBy != nil || t.Having != nil ||
+	if t.With != nil || t.Set != nil || t.Distinct || t.LockMode != sqlast.RowLockNone || t.GroupBy != nil || t.Having != nil ||
 		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Limit != nil || t.Offset != nil {
 		return false
 	}
@@ -336,7 +336,7 @@ func (s *Statement) DirectInPointSpec() (whereKey string, projKeys []string, ok 
 		return "", nil, false
 	}
 	t := s.tree
-	if t.With != nil || t.Set != nil || t.Distinct || t.GroupBy != nil || t.Having != nil ||
+	if t.With != nil || t.Set != nil || t.Distinct || t.LockMode != sqlast.RowLockNone || t.GroupBy != nil || t.Having != nil ||
 		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Limit != nil || t.Offset != nil {
 		return "", nil, false
 	}

@@ -106,13 +106,14 @@ func (f *savepointFrame) markTable(name string, orderLen, stagedBytes int) *save
 }
 
 type savepointFrame struct {
-	portalMark uint64
-	scratch    *txMarkScratch
-	name       string
-	tables     []savepointTableEntry
-	tableIdx   *bytemap.Table[uint32]
-	rowLockLen int
-	ddlBackup  *txSavepointDDLBackup
+	portalMark        uint64
+	scratch           *txMarkScratch
+	name              string
+	tables            []savepointTableEntry
+	tableIdx          *bytemap.Table[uint32]
+	rowLockLen        int
+	rowLockUpgradeLen int
+	ddlBackup         *txSavepointDDLBackup
 }
 
 func (t *tx) savepoint(name string) error {
@@ -164,8 +165,9 @@ func (t *tx) savepoint(name string) error {
 // marks reuse one of the transaction's spare frames.
 func (t *tx) pushMark(name string) {
 	frame := savepointFrame{
-		name:       name,
-		rowLockLen: len(t.rowLocks),
+		name:              name,
+		rowLockLen:        len(t.rowLocks),
+		rowLockUpgradeLen: len(t.rowLockUpgrades),
 	}
 	if t.conn != nil {
 		frame.portalMark = t.conn.portals.Mark()
@@ -271,6 +273,9 @@ func (t *tx) releaseSince(frame *savepointFrame) {
 	t.conn.portals.RollbackTo(frame.portalMark)
 	if t.conn.db != nil && frame.rowLockLen < len(t.rowLocks) {
 		t.conn.db.rowLocks.releaseFrom(t, frame.rowLockLen)
+	}
+	if t.conn.db != nil && frame.rowLockUpgradeLen < len(t.rowLockUpgrades) {
+		t.conn.db.rowLocks.downgradeUpgradesFrom(t, frame.rowLockUpgradeLen)
 	}
 }
 

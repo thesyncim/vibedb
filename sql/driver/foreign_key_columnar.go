@@ -360,7 +360,8 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 	var tmpNum [32]byte
 	var tmpKey [128]byte
 
-	return snap.ScanColumnarKeysInto(spec.projBuf[:spec.projLen], batch, keys, func(b *columnbatch.Batch) error {
+	startMatched := len(*matched)
+	err := snap.ScanColumnarKeysInto(spec.projBuf[:spec.projLen], batch, keys, func(b *columnbatch.Batch) error {
 		if b.Rows == 0 || !spec.prepareBatchDicts(b, &dictUse, &dictWant) {
 			return nil
 		}
@@ -400,6 +401,11 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 		}
 		return nil
 	})
+	if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+		*matched = (*matched)[:startMatched]
+		return p.scanColumnarFKChildrenFallback(ctx, childName, snap, childPtrs, targetTuple, existsOnly, needKey, matched)
+	}
+	return err
 }
 
 func (p *fkMutationPlan) scanColumnarFKChildrenFallback(
@@ -407,6 +413,7 @@ func (p *fkMutationPlan) scanColumnarFKChildrenFallback(
 	childPtrs []vibejson.CompiledPointer, targetTuple []byte,
 	existsOnly, needKey bool, matched *[]fkMatchedRow,
 ) error {
+	startMatched := len(*matched)
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
 	var keys *durable.ColumnarKeys
@@ -420,7 +427,7 @@ func (p *fkMutationPlan) scanColumnarFKChildrenFallback(
 	doc := buf[:0]
 	var rawBuf [store.MaxIndexColumns][]byte
 	var tupleBuf [128]byte
-	return snap.ScanColumnarKeysInto(nil, batch, keys, func(b *columnbatch.Batch) error {
+	err := snap.ScanColumnarKeysInto(nil, batch, keys, func(b *columnbatch.Batch) error {
 		for row := range b.Rows {
 			if row&63 == 0 {
 				if err := contextCheckpoint(ctx); err != nil {
@@ -447,6 +454,30 @@ func (p *fkMutationPlan) scanColumnarFKChildrenFallback(
 			}
 			*matched = p.appendMatchRow(*matched, key, bytes.Clone(doc))
 		}
+		return nil
+	})
+	if !errors.Is(err, durable.ErrColumnarLeafMismatch) {
+		return err
+	}
+	*matched = (*matched)[:startMatched]
+	return snap.RangeDocuments(func(key, rowDoc []byte) error {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		ok, mErr := fkDocMatchesTuple(rowDoc, childPtrs, nil, targetTuple, rawBuf[:0], tupleBuf[:0])
+		if mErr != nil || !ok {
+			return mErr
+		}
+		if !needKey {
+			return errFKMatch
+		}
+		if p.isKeyShadowed(childName, byteview.String(key)) {
+			return nil
+		}
+		if existsOnly {
+			return errFKMatch
+		}
+		*matched = p.appendMatchRow(*matched, key, bytes.Clone(rowDoc))
 		return nil
 	})
 }
@@ -507,6 +538,9 @@ func columnarTupleExistsInSnapshot(
 		return nil
 	})
 	if scanErr != nil && !errors.Is(scanErr, errFKMatch) {
+		if errors.Is(scanErr, durable.ErrColumnarLeafMismatch) {
+			return false, false, nil
+		}
 		return false, true, scanErr
 	}
 	return found, true, nil
