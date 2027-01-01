@@ -220,28 +220,45 @@ func TestTxSpillCommitConflicts(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name  string
-		other string
-		own   string
+		name       string
+		other      string
+		own        string
+		otherFirst bool
 	}{
-		{"concurrent insert of a written key", "INSERT INTO t VALUES (500000, 'x')", "INSERT INTO t VALUES (500000, 'y')"},
-		{"concurrent delete of an updated key", "DELETE FROM t WHERE id = -1", "UPDATE t SET v = 'z' WHERE id = -1"},
-		{"concurrent insert of an unrelated key", "INSERT INTO t VALUES (600000, 'x')", ""},
+		{"concurrent insert of a written key", "INSERT INTO t VALUES (500000, 'x')", "INSERT INTO t VALUES (500000, 'y')", false},
+		{"concurrent delete of an updated key", "DELETE FROM t WHERE id = -1", "UPDATE t SET v = 'z' WHERE id = -1", true},
+		{"concurrent insert of an unrelated key", "INSERT INTO t VALUES (600000, 'x')", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx, err := db.Begin()
+			txOpts := &stdsql.TxOptions{}
+			if tc.otherFirst {
+				txOpts.Isolation = stdsql.LevelRepeatableRead
+			}
+			tx, err := db.BeginTx(t.Context(), txOpts)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer tx.Rollback()
 			fill(tx, 1_000_000)
-			if tc.own != "" {
-				if _, err := tx.Exec(tc.own); err != nil {
+			if tc.otherFirst {
+				if _, err := db.Exec(tc.other); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if _, err := db.Exec(tc.other); err != nil {
-				t.Fatal(err)
+				if _, err := tx.Exec(tc.own); err != nil {
+					if !errors.Is(err, ErrTransactionConflict) {
+						t.Fatalf("exec error = %v, want ErrTransactionConflict", err)
+					}
+					return
+				}
+			} else {
+				if tc.own != "" {
+					if _, err := tx.Exec(tc.own); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := db.Exec(tc.other); err != nil {
+					t.Fatal(err)
+				}
 			}
 			err = tx.Commit()
 			if tc.own == "" {

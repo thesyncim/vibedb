@@ -456,24 +456,25 @@ func assertDatabaseSQLRollback(
 		}
 
 		// A real COMMIT rejection is the second rollback proof. A competing
-		// autocommit changes the same key after BEGIN; first-committer-wins must
+		// autocommit inserts the same key after BEGIN; first-committer-wins must
 		// reject the staged transaction and leave exactly the competing cut on
-		// every participant.
+		// every participant. (An in-tx UPDATE holds a row lock that blocks a
+		// competing autocommit UPDATE on the same key.)
 		conflicted, err := db.Begin()
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, table := range sqlCapabilityTables(multi) {
 			if _, err := conflicted.Exec(
-				fmt.Sprintf(`UPDATE %s SET "$doc" = ? WHERE id = ?`, table),
-				sqlCapabilityDoc("a", "rejected-commit", 93), "a",
+				fmt.Sprintf(`INSERT INTO %s VALUES (?)`, table),
+				sqlCapabilityDoc("conflict", "rejected-commit", 93),
 			); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if _, err := db.Exec(
-			`UPDATE docs SET "$doc" = ? WHERE id = ?`,
-			sqlCapabilityDoc("a", "conflict-winner", 94), "a",
+			`INSERT INTO docs VALUES (?)`,
+			sqlCapabilityDoc("conflict", "conflict-winner", 94),
 		); err != nil {
 			t.Fatal(err)
 		}

@@ -239,9 +239,9 @@ func (g *partitionChildUpdateGuard) Changed(ctx context.Context, changes *tablea
 			g.db.mu.RLock()
 			parent = g.db.tables.get(pm.Parent)
 			if parent != nil && parent.meta != nil && parent.meta.Partitioning != nil {
-				cloned := *parent.meta
+				cloned := parent.meta.clone()
 				cloned.Partitioning = parent.meta.Partitioning.clone()
-				parent = &table{meta: &cloned}
+				parent = &table{meta: cloned}
 			}
 			g.db.mu.RUnlock()
 		}

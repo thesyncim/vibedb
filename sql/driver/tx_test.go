@@ -347,15 +347,13 @@ func TestTransactionConcurrentConflictPublishesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(`UPDATE docs SET "$doc" = ? WHERE id = ?`,
-		`{"id":"base","writer":"tx"}`, "base"); err != nil {
+	if _, err := tx.Exec(`INSERT INTO docs VALUES (?)`, `{"id":"conflict","writer":"tx"}`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tx.Exec(`INSERT INTO docs VALUES (?)`, `{"id":"atomic"}`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE docs SET "$doc" = ? WHERE id = ?`,
-		`{"id":"base","writer":"winner"}`, "base"); err != nil {
+	if _, err := db.Exec(`INSERT INTO docs VALUES (?)`, `{"id":"conflict","writer":"winner"}`); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); !errors.Is(err, ErrTransactionConflict) {
