@@ -2135,7 +2135,7 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 			vPhys = projCols[vSlot]
 		}
 	}
-	fCol, vCol, batches, peakRows, hit := lookupVCSDCachedCols(snapshot, fPhys, vPhys)
+	fCol, vCol, batches, peakRows, hit := lookupVCSDStrCols(snapshot, fPhys, vPhys)
 	if !hit {
 		return false, nil
 	}
@@ -2153,36 +2153,43 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 	}
 	n := len(fCol.strViews)
 	var res exprjit.EvalResult
+	usedWorkers := vcsdStrWorkerCount(n, stats.Workers)
 	if op == exprjit.StrOpEq && len(fCol.strPrints) == n {
 		if hasVal {
 			sc.strSelIdx = growKeepCap(sc.strSelIdx, n)
-			cnt := evalVCSDStrEqIndices(fCol, target, sc.strSelIdx[:n], -1)
+			cnt := evalVCSDStrEqIndicesPar(sc, fCol, target, sc.strSelIdx[:n], -1, stats.Workers)
 			if res, ok = gatherVCSDStrAgg(vCol, sc.strSelIdx[:cnt]); !ok {
 				return false, nil
 			}
 		} else {
-			res.Count = evalVCSDStrEqCount(fCol, target)
+			res.Count = evalVCSDStrEqCountPar(sc, fCol, target, stats.Workers)
+		}
+	} else if !hasVal {
+		if cnt, handled := tryEvalVCSDStrFastCountPar(sc, op, fCol, target, stats.Workers); handled {
+			res.Count = cnt
+		} else {
+			cp := getVCSDStrView16(op, false)
+			if cp == nil {
+				return false, nil
+			}
+			cnt, err := evalVCSDStrView16CountPar(sc, cp, fCol, target, stats.Workers)
+			if err != nil {
+				return false, nil
+			}
+			res.Count = cnt
 		}
 	} else {
-		cp := getVCSDStrView16(op, hasVal)
+		cp := getVCSDStrView16(op, true)
 		if cp == nil {
 			return false, nil
 		}
-		in := exprjit.StrView16Input{RowCount: n, Col: fCol.strViews, Arena: fCol.strArena, Target: target, ColNoNull: !fCol.hasNulls}
-		if fCol.hasNulls {
-			in.Nulls = fCol.nulls
-		}
-		if hasVal {
-			sc.strSelIdx = growKeepCap(sc.strSelIdx, n)
-			in.OutIndices = sc.strSelIdx[:n]
-		}
-		if err := cp.Eval(&in, &res); err != nil {
+		sc.strSelIdx = growKeepCap(sc.strSelIdx, n)
+		cnt, err := evalVCSDStrView16IndicesPar(sc, cp, fCol, target, sc.strSelIdx[:n], -1, stats.Workers)
+		if err != nil {
 			return false, nil
 		}
-		if hasVal {
-			if res, ok = gatherVCSDStrAgg(vCol, sc.strSelIdx[:res.Count]); !ok {
-				return false, nil
-			}
+		if res, ok = gatherVCSDStrAgg(vCol, sc.strSelIdx[:cnt]); !ok {
+			return false, nil
 		}
 	}
 	sc.aggs = p.resetColumnarAggs(sc.aggs)
@@ -2197,7 +2204,7 @@ func (p *plan) tryRunFileColumnarStrView16Agg(
 	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}
-	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(n), batches, peakRows)
+	e.finishFileColumnarStats(stats, usedWorkers, len(projCols), uint64(n), batches, peakRows)
 	return true, nil
 }
 
