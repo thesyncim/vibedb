@@ -550,16 +550,22 @@ func (cs *txDDLCommitState) publishDDLLifecycleHooksLocked() {
 	for i := range cs.ddlPlans {
 		plan := &cs.ddlPlans[i]
 		if plan.originName != "" && plan.originName != plan.finalName {
-			d.hnswOnDropTableLocked(plan.originName)
-			d.sidecarsOnDropTableLocked(plan.originName)
+			d.hnswOnRenameTableLocked(plan.originName, plan.finalName)
+			d.sidecarsOnRenameTableLocked(plan.originName, plan.finalName)
 		}
 	}
 	for i := range cs.ddlPlans {
 		plan := &cs.ddlPlans[i]
 		info, hasInfo := cs.ddl.tableInfo(plan.finalName)
-		if hasInfo && info.truncated && plan.originName != "" && plan.originName == plan.finalName {
-			d.hnswOnTruncateTableLocked(plan.originName, plan.candidate)
-			d.sidecarsOnTruncateTableLocked(plan.originName, plan.candidate)
+		if hasInfo && len(info.droppedCols) > 0 {
+			for _, colPath := range info.droppedCols {
+				d.hnswOnDropColumnLocked(plan.finalName, colPath)
+				d.sidecarsOnDropColumnLocked(plan.finalName, colPath)
+			}
+		}
+		if hasInfo && info.truncated && plan.originName != "" {
+			d.hnswOnTruncateTableLocked(plan.finalName, plan.candidate)
+			d.sidecarsOnTruncateTableLocked(plan.finalName, plan.candidate)
 		}
 		if plan.state != nil && plan.state.hasDirtyOverlay() && plan.candidate != nil && plan.candidate.collection != nil {
 			d.runTxTableCommitHooksLocked(plan.finalName, plan.candidate, plan.state)

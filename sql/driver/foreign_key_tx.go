@@ -189,8 +189,11 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 	db := t.conn.db
 	needsCheck := false
 	for i := range dirty {
-		tbl := dirty[i].table
-		if (tbl.meta != nil && len(tbl.meta.ForeignKeys) > 0) || db.hasReferencingForeignKeysLocked(dirty[i].name) {
+		meta := dirty[i].table.meta
+		if dirty[i].state != nil && dirty[i].state.incarnation != nil && dirty[i].state.incarnation.meta != nil {
+			meta = dirty[i].state.incarnation.meta
+		}
+		if (meta != nil && len(meta.ForeignKeys) > 0) || db.hasReferencingForeignKeysLocked(dirty[i].name) {
 			needsCheck = true
 			break
 		}
@@ -210,8 +213,12 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 	ctx := context.Background()
 	// 1. Validate all outgoing FKs on every dirty table's non-removed rows.
 	for i := range dirty {
+		meta := dirty[i].table.meta
+		if dirty[i].state != nil && dirty[i].state.incarnation != nil && dirty[i].state.incarnation.meta != nil {
+			meta = dirty[i].state.incarnation.meta
+		}
 		if err := validateForeignKeyRun(
-			ctx, plan, dirty[i].name, dirty[i].table.meta, &dirty[i].state.writes, nil,
+			ctx, plan, dirty[i].name, meta, &dirty[i].state.writes, nil,
 			&t.conn.ingestSort, t.conn.exec.Options.SpillBytes,
 		); err != nil {
 			return err
@@ -227,7 +234,29 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 
 	for i := range dirty {
 		parentName := dirty[i].name
-		refs := db.referencingForeignKeysLocked(parentName)
+		var refs []referencingFK
+		for _, ref := range db.referencingForeignKeysLocked(parentName) {
+			shadowed := false
+			for j := range dirty {
+				if dirty[j].name == ref.childTable && dirty[j].state != nil && dirty[j].state.incarnation != nil && dirty[j].state.incarnation.meta != nil {
+					shadowed = true
+					break
+				}
+			}
+			if !shadowed {
+				refs = append(refs, ref)
+			}
+		}
+		for j := range dirty {
+			if dirty[j].state == nil || dirty[j].state.incarnation == nil || dirty[j].state.incarnation.meta == nil {
+				continue
+			}
+			for _, fk := range dirty[j].state.incarnation.meta.ForeignKeys {
+				if fk.RefTable == parentName {
+					refs = append(refs, referencingFK{childTable: dirty[j].name, fk: fk})
+				}
+			}
+		}
 		if len(refs) == 0 {
 			continue
 		}
@@ -304,11 +333,11 @@ func (t *tx) parentShadowMetaLocked(name string) (*tableMeta, bool) {
 }
 
 func (t *tx) buildShadowForeignKeysMetaLocked(tableName string, selfMeta *tableMeta, fkDefs []sqlast.ForeignKeyDef) ([]foreignKeyMeta, error) {
-	return buildForeignKeysMeta(tableName, selfMeta, fkDefs, t.parentShadowMetaLocked, false)
+	return buildForeignKeysMeta(tableName, selfMeta, fkDefs, t.parentShadowMetaLocked, true)
 }
 
 func (t *tx) buildShadowForeignKeyMetaLocked(tableName string, selfMeta *tableMeta, fkDef sqlast.ForeignKeyDef, existing []foreignKeyMeta) (foreignKeyMeta, error) {
-	return buildForeignKeyMeta(tableName, selfMeta, fkDef, existing, t.parentShadowMetaLocked, false)
+	return buildForeignKeyMeta(tableName, selfMeta, fkDef, existing, t.parentShadowMetaLocked, true)
 }
 
 // validateVisibleRowsForForeignKeyLocked checks every row the transaction

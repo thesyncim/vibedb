@@ -373,6 +373,44 @@ func (d *database) trgmOnDropTableLocked(tableName string) {
 	)
 }
 
+func (d *database) trgmOnRenameTableLocked(oldName, newName string) {
+	if d.trgmIdx == nil {
+		return
+	}
+	sidecarRenameTableEntries(&d.trgmIdx.sidecarRegistry, oldName, newName,
+		func(e *trgmIndexEntry) string {
+			e.mu.Lock()
+			e.meta.Table = newName
+			e.mu.Unlock()
+			return ""
+		},
+		d.persistTrgmCatalogLocked,
+	)
+}
+
+func (d *database) trgmOnDropColumnLocked(tableName, colPath string) {
+	if d.trgmIdx == nil {
+		return
+	}
+	sidecarDropColumnEntries(&d.trgmIdx.sidecarRegistry, tableName,
+		func(e *trgmIndexEntry) bool { return e.meta.ColumnPath == colPath },
+		func(e *trgmIndexEntry) string { return e.meta.Name },
+		func(e *trgmIndexEntry) { _ = os.Remove(e.vtrgmPath); _ = os.Remove(e.mapPath) },
+		d.persistTrgmCatalogLocked,
+	)
+}
+
+func (d *database) trgmRebuildColumnLocked(tableName string, t *table, colPath string) {
+	if d.trgmIdx == nil || t == nil || t.collection == nil {
+		return
+	}
+	sidecarVisitTableEntries(&d.trgmIdx.sidecarRegistry, tableName, func(e *trgmIndexEntry) {
+		if e.meta.ColumnPath == colPath {
+			_ = d.rebuildTrgmEntryLocked(e, t)
+		}
+	})
+}
+
 func (d *database) flushTrgmIndexesLocked() error {
 	if d.trgmIdx == nil {
 		return nil

@@ -52,5 +52,8 @@ func (d *database) trgmOnDeleteKeysLocked(_ string, _ *table, _ []string)     {}
 func (d *database) trgmOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
 func (d *database) trgmOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
-func (d *database) trgmOnTruncateTableLocked(_ string, _ *table) {}
-func (d *database) trgmOnDropTableLocked(_ string)               {}
+func (d *database) trgmOnTruncateTableLocked(_ string, _ *table)         {}
+func (d *database) trgmOnDropTableLocked(_ string)                       {}
+func (d *database) trgmOnRenameTableLocked(_, _ string)                  {}
+func (d *database) trgmOnDropColumnLocked(_, _ string)                   {}
+func (d *database) trgmRebuildColumnLocked(_ string, _ *table, _ string) {}

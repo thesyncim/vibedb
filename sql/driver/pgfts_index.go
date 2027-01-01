@@ -763,6 +763,48 @@ func (d *database) pgftsOnDropTableLocked(tableName string) {
 	)
 }
 
+func (d *database) pgftsOnRenameTableLocked(oldName, newName string) {
+	if d.pgftsIdx == nil {
+		return
+	}
+	sidecarRenameTableEntries(&d.pgftsIdx.sidecarRegistry, oldName, newName,
+		func(e *pgftsIndexEntry) string {
+			e.mu.Lock()
+			e.meta.Table = newName
+			e.mu.Unlock()
+			return ""
+		},
+		d.persistPGFTSCatalogLocked,
+	)
+}
+
+func (d *database) pgftsOnDropColumnLocked(tableName, colPath string) {
+	if d.pgftsIdx == nil {
+		return
+	}
+	sidecarDropColumnEntries(&d.pgftsIdx.sidecarRegistry, tableName,
+		func(e *pgftsIndexEntry) bool { return e.meta.ColumnPath == colPath },
+		func(e *pgftsIndexEntry) string { return e.meta.Name },
+		func(e *pgftsIndexEntry) {
+			_ = os.Remove(e.vftsPath)
+			_ = os.Remove(e.vbp1Path)
+			_ = os.Remove(e.mapPath)
+		},
+		d.persistPGFTSCatalogLocked,
+	)
+}
+
+func (d *database) pgftsRebuildColumnLocked(tableName string, t *table, colPath string) {
+	if d.pgftsIdx == nil || t == nil || t.collection == nil {
+		return
+	}
+	sidecarVisitTableEntries(&d.pgftsIdx.sidecarRegistry, tableName, func(e *pgftsIndexEntry) {
+		if e.meta.ColumnPath == colPath {
+			_ = d.rebuildPGFTSEntryLocked(e, t)
+		}
+	})
+}
+
 func (d *database) flushPGFTSIndexesLocked() error {
 	if d.pgftsIdx == nil {
 		return nil

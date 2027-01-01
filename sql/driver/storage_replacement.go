@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -414,6 +415,11 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 			return err
 		}
 	}
+	hasTypeConv := transform != nil && transform.typeConv != nil
+	recomputeGenerated = recomputeGenerated || hasTypeConv
+	var seenKeys bytemap.Set
+	var tape []vibejson.IndexEntry
+	recomputePK := hasTypeConv && !isSyntheticRowID(candidate.meta.PrimaryKey)
 	return d.buildReplacementStorageCoreLocked(
 		ctx, old, candidate, copyDocuments, false, "replacement SQL storage",
 		func(collection *durable.Table, key, document []byte) (string, []byte, error) {
@@ -433,7 +439,21 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 					return "", nil, rewriteErr
 				}
 			}
-			return string(key), docCopy, nil
+			newKey := string(key)
+			if recomputePK {
+				if err := validateDocument(candidate.schema, docCopy, collection.MaxDocumentBytes(), &tape); err != nil {
+					return "", nil, err
+				}
+				var keyErr error
+				newKey, keyErr = candidate.documentKey(docCopy, collection.MaxKeyBytes())
+				if keyErr != nil {
+					return "", nil, keyErr
+				}
+				if !seenKeys.AddString(newKey) {
+					return "", nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
+				}
+			}
+			return newKey, docCopy, nil
 		},
 		nil,
 	)

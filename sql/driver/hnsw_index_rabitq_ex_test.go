@@ -804,20 +804,33 @@ func TestTxDDLTruncateAndRenameDropsStaleHNSW(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stale *hnswIndexEntry
+	var stale, renamed *hnswIndexEntry
+	var renamedCount uint64
 	if err := rawConn2.Raw(func(driverConn any) error {
 		c := driverConn.(*conn)
 		stale = c.db.hnsw.lookupForQuery("items", "/embedding", hnsw.MetricCosine)
+		renamed = c.db.hnsw.lookupForQuery("items_old", "/embedding", hnsw.MetricCosine)
+		if renamed != nil {
+			renamed.mu.RLock()
+			renamedCount = renamed.nextDocID
+			renamed.mu.RUnlock()
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	_ = rawConn2.Close()
 	if stale != nil {
-		t.Fatalf("expected stale HNSW entry for renamed origin table items to be dropped, got %+v", stale.meta)
+		t.Fatalf("expected stale HNSW entry for renamed origin table items to be moved, got %+v", stale.meta)
 	}
-	if _, err := os.Stat(vhnswPath); !os.IsNotExist(err) {
-		t.Fatalf("expected stale .vhnsw file removed after truncate+rename, stat err=%v", err)
+	if renamed == nil {
+		t.Fatalf("expected HNSW entry preserved under renamed table items_old")
+	}
+	if renamedCount != 0 {
+		t.Fatalf("expected truncated HNSW entry on items_old (nextDocID=0), got %d", renamedCount)
+	}
+	if _, err := os.Stat(vhnswPath); err != nil {
+		t.Fatalf("expected .vhnsw file retained for renamed table items_old, stat err=%v", err)
 	}
 }
 

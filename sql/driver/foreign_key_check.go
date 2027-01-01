@@ -91,11 +91,13 @@ func (p *fkMutationPlan) propagateDelete(
 			}
 		case fkActionSetNull, fkActionSetDefault:
 			var nullBuf [store.MaxIndexColumns][]byte
-			targetVals, err := p.fkActionTargetValues(ref, ref.fk.OnDelete, &nullBuf)
-			if err != nil {
-				return err
+			g := fkChildUpdateGroup{children: children}
+			if ref.fk.OnDelete == fkActionSetNull {
+				g.newRawVals = fkNullValues(&nullBuf, len(ref.fk.Columns))
+			} else {
+				g.evalDefault = true
 			}
-			if err := p.applyChildColumnUpdatesBatch(ctx, ref.childTable, ref.fk.Columns, []fkChildUpdateGroup{{children: children, newRawVals: targetVals}}, depth+1); err != nil {
+			if err := p.applyChildColumnUpdatesBatch(ctx, ref.childTable, ref.fk.Columns, []fkChildUpdateGroup{g}, depth+1); err != nil {
 				return err
 			}
 		}
@@ -109,8 +111,9 @@ type fkRowUpdate struct {
 }
 
 type fkChildUpdateGroup struct {
-	children   []fkMatchedRow
-	newRawVals [][]byte
+	children    []fkMatchedRow
+	newRawVals  [][]byte
+	evalDefault bool
 }
 
 // propagateUpdateBatch enforces all incoming FKs referencing a batch of updated
@@ -198,11 +201,13 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: targetVals})
 			case fkActionSetNull, fkActionSetDefault:
 				var nullBuf [store.MaxIndexColumns][]byte
-				targetVals, err := p.fkActionTargetValues(ref, ref.fk.OnUpdate, &nullBuf)
-				if err != nil {
-					return err
+				g := fkChildUpdateGroup{children: children}
+				if ref.fk.OnUpdate == fkActionSetNull {
+					g.newRawVals = fkNullValues(&nullBuf, len(ref.fk.Columns))
+				} else {
+					g.evalDefault = true
 				}
-				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: targetVals})
+				groups = append(groups, g)
 			}
 		}
 		if len(groups) > 0 {
@@ -269,7 +274,14 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 				oldBuf, patchBuf, rewriteBuf = d.old[:0], d.patch[:0], d.rewrite[:0]
 			}
 			curDocClone := append(oldBuf, curDoc...)
-			patched, err := patchJSONDocumentFieldsInto(patchBuf, curDocClone, cols, g.newRawVals, limits.MaxDocumentBytes)
+			vals := g.newRawVals
+			if g.evalDefault {
+				vals, err = childTable.meta.evaluateForeignKeyColumnDefaults(cols, limits.MaxDocumentBytes, p.env)
+				if err != nil {
+					return err
+				}
+			}
+			patched, err := patchJSONDocumentFieldsInto(patchBuf, curDocClone, cols, vals, limits.MaxDocumentBytes)
 			if err != nil {
 				return err
 			}

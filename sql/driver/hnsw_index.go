@@ -585,6 +585,50 @@ func (d *database) hnswOnDropTableLocked(tableName string) {
 	_ = d.directorySync(d.dataDir)
 }
 
+func (d *database) hnswOnRenameTableLocked(oldName, newName string) {
+	if d.hnsw == nil {
+		return
+	}
+	sidecarRenameTableEntries(&d.hnsw.sidecarRegistry, oldName, newName,
+		func(e *hnswIndexEntry) string {
+			e.mu.Lock()
+			e.meta.Table = newName
+			e.mu.Unlock()
+			return ""
+		},
+		d.persistHNSWCatalogLocked,
+	)
+}
+
+func (d *database) hnswOnDropColumnLocked(tableName, colPath string) {
+	if d.hnsw == nil {
+		return
+	}
+	sidecarDropColumnEntries(&d.hnsw.sidecarRegistry, tableName,
+		func(e *hnswIndexEntry) bool { return e.meta.ColumnPath == colPath },
+		func(e *hnswIndexEntry) string { return e.meta.Name },
+		func(e *hnswIndexEntry) {
+			_ = os.Remove(e.vhnswPath)
+			_ = os.Remove(e.mapPath)
+			_ = os.Remove(e.rbqPath)
+			_ = os.Remove(e.vvr1Path)
+			_ = os.Remove(e.vvr1MapPath)
+		},
+		d.persistHNSWCatalogLocked,
+	)
+}
+
+func (d *database) hnswRebuildColumnLocked(tableName string, t *table, colPath string) {
+	if d.hnsw == nil || t == nil || t.collection == nil {
+		return
+	}
+	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
+		if e.meta.ColumnPath == colPath {
+			_ = d.rebuildHNSWEntryLocked(e, t)
+		}
+	})
+}
+
 func (d *database) flushHNSWIndexesLocked() error {
 	if d.hnsw == nil {
 		return nil

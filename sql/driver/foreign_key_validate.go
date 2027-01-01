@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/bits"
 
@@ -262,9 +263,36 @@ func checkParentSnapshotTupleExists(
 	}
 	var matched bool
 	var err error
-	matched, masks, err = probeUniqueIndexExists(parentSnap, workspace, masks, indexName, rawVals, perm)
-	if err != nil {
-		return masks, err
+	if parentTable.isColumnar() {
+		refPtrs, pErr := compileFKPointers(fk.RefColumns)
+		if pErr != nil {
+			return masks, pErr
+		}
+		targetTuple, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
+		if !ok {
+			return masks, fkViolationError(childName, fk.Name, fk.RefTable)
+		}
+		var docValsBuf [store.MaxIndexColumns][]byte
+		var tupleBuf [128]byte
+		scanErr := parentTable.rangeSnapshotRaw(parentSnap, parentTable.collection.MaxKeyBytes(), func(_, doc []byte) error {
+			okMatch, mErr := fkDocMatchesTuple(doc, refPtrs, perm, targetTuple, docValsBuf[:0], tupleBuf[:0])
+			if mErr != nil {
+				return mErr
+			}
+			if okMatch {
+				matched = true
+				return errFKMatch
+			}
+			return nil
+		})
+		if scanErr != nil && !errors.Is(scanErr, errFKMatch) {
+			return masks, scanErr
+		}
+	} else {
+		matched, masks, err = probeUniqueIndexExists(parentSnap, workspace, masks, indexName, rawVals, perm)
+		if err != nil {
+			return masks, err
+		}
 	}
 	if !matched {
 		return masks, fkViolationError(childName, fk.Name, fk.RefTable)

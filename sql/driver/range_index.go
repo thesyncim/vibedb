@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -562,6 +563,66 @@ func (d *database) rangeOnDropTableLocked(tableName string) {
 		func(e *rangeIndexEntry) { _ = os.Remove(e.vrngPath); _ = os.Remove(e.mapPath) },
 		d.persistRangeCatalogLocked,
 	)
+}
+
+func (d *database) rangeOnRenameTableLocked(oldName, newName string) {
+	if d.rangeIdx == nil {
+		return
+	}
+	sidecarRenameTableEntries(&d.rangeIdx.sidecarRegistry, oldName, newName,
+		func(e *rangeIndexEntry) string {
+			e.mu.Lock()
+			e.meta.Table = newName
+			key := rangeRegistryKey(e.meta)
+			e.mu.Unlock()
+			return key
+		},
+		d.persistRangeCatalogLocked,
+	)
+}
+
+func (d *database) excludeConstraintReferencesColumnLocked(tableName, colPath string) (string, bool) {
+	if d.rangeIdx == nil || !d.rangeIdx.hasExcludes(tableName) {
+		return "", false
+	}
+	colName := strings.TrimPrefix(colPath, "/")
+	excludes := d.rangeIdx.tableExcludes(tableName)
+	for i := range excludes.len() {
+		e := excludes.at(i)
+		e.mu.RLock()
+		meta := e.meta
+		e.mu.RUnlock()
+		if meta.RangeColumn == colPath || slices.Contains(meta.PartitionColumns, colPath) ||
+			(meta.WhereSQL != "" && CheckReferencesColumn(meta.WhereSQL, colName)) {
+			return meta.Name, true
+		}
+	}
+	return "", false
+}
+
+func (d *database) rangeOnDropColumnLocked(tableName, colPath string) {
+	if d.rangeIdx == nil {
+		return
+	}
+	sidecarDropColumnEntries(&d.rangeIdx.sidecarRegistry, tableName,
+		func(e *rangeIndexEntry) bool { return e.meta.Kind != "exclude" && e.meta.RangeColumn == colPath },
+		func(e *rangeIndexEntry) string { return rangeRegistryKey(e.meta) },
+		func(e *rangeIndexEntry) { _ = os.Remove(e.vrngPath); _ = os.Remove(e.mapPath) },
+		d.persistRangeCatalogLocked,
+	)
+}
+
+func (d *database) rangeRebuildColumnLocked(tableName string, t *table, colPath string) {
+	if d.rangeIdx == nil || t == nil || t.collection == nil {
+		return
+	}
+	colName := strings.TrimPrefix(colPath, "/")
+	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
+		if e.meta.RangeColumn == colPath || slices.Contains(e.meta.PartitionColumns, colPath) ||
+			(e.meta.WhereSQL != "" && CheckReferencesColumn(e.meta.WhereSQL, colName)) {
+			_ = d.rebuildRangeEntryLocked(e, t)
+		}
+	})
 }
 
 func (d *database) flushRangeIndexesLocked() error {

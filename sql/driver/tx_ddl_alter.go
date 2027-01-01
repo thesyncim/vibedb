@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type alterTableOp struct {
@@ -28,6 +29,7 @@ type alterTableOp struct {
 	run          *rewriteRun
 	fkDone       func()
 	dropOwnedCol string
+	dropColPath  string
 	renameColOld string
 	renameColNew string
 }
@@ -204,8 +206,17 @@ func (op *alterTableOp) addColumn() (bool, error) {
 }
 
 func (op *alterTableOp) dropColumn() (bool, error) {
-	if op.def.Field.Path == op.nextMeta.PrimaryKey {
+	if slices.Contains(op.nextMeta.primaryKeyPaths(), op.def.Field.Path) {
 		return false, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, op.def.Field.Path)
+	}
+	for i := range op.nextMeta.ForeignKeys {
+		fk := &op.nextMeta.ForeignKeys[i]
+		if slices.Contains(fk.Columns, op.def.Field.Path) {
+			return false, fmt.Errorf(
+				"%w: cannot drop column %q of table %q because foreign key constraint %q on table %q depends on it",
+				ErrDependentObjects, strings.TrimPrefix(op.def.Field.Path, "/"), op.def.Table, fk.Name, op.def.Table,
+			)
+		}
 	}
 	var depErr error
 	op.tx.forEachReferencingFKLocked(op.def.Table, false, func(otherName string, fk foreignKeyMeta) bool {
@@ -228,12 +239,32 @@ func (op *alterTableOp) dropColumn() (bool, error) {
 	if err != nil || noOp {
 		return false, err
 	}
-	op.applySchema(schema)
-	var ok bool
-	op.dropOwnedCol, ok = unescapeTopLevelPointerKey(op.def.Field.Path)
+	colKey, ok := unescapeTopLevelPointerKey(op.def.Field.Path)
 	if !ok {
 		return false, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
 	}
+	excludeTable := op.def.Table
+	if info, hasInfo := op.tx.ddl.tableInfo(op.def.Table); hasInfo && info.originName != "" {
+		excludeTable = info.originName
+	}
+	nextIndexes, nextChecks, nextCheckNames, checksChanged, err := prepareDropColumnMetadata(
+		op.def.Table, op.def.Field.Path, op.nextMeta,
+		func(_, colPath string) (string, bool) {
+			return op.db.excludeConstraintReferencesColumnLocked(excludeTable, colPath)
+		},
+	)
+	if err != nil {
+		return false, err
+	}
+	op.applySchema(schema)
+	op.nextMeta.Indexes = nextIndexes
+	if checksChanged {
+		op.nextMeta.Checks = nextChecks
+		op.nextMeta.CheckNames = nextCheckNames
+		op.nextMeta.invalidateCompiledConstraints()
+	}
+	op.dropOwnedCol = colKey
+	op.dropColPath = op.def.Field.Path
 	return true, nil
 }
 
@@ -265,18 +296,42 @@ func (op *alterTableOp) dropNotNull() (bool, error) {
 }
 
 func (op *alterTableOp) setType() (bool, error) {
+	usingSQL := ""
+	if op.alt != nil {
+		usingSQL = strings.TrimSpace(op.alt.UsingSQL)
+	}
 	schema, noOp, err := op.nextMeta.compileSetTypeSchema(op.def.Field.Path, op.def.Field.Types)
-	if err != nil || noOp {
+	if err != nil || (noOp && usingSQL == "") {
 		return false, err
 	}
-	before := &tableMeta{Schema: op.nextMeta.Schema}
-	op.nextMeta.Schema = op.nextMeta.Schema.prepareAltered(schema)
+	var conv *AlterTypeConverter
+	if usingSQL != "" {
+		colName, ok := unescapeTopLevelPointerKey(op.def.Field.Path)
+		if !ok {
+			return false, fmt.Errorf("vibedb: ALTER COLUMN TYPE USING requires a top-level field")
+		}
+		oldField, _ := op.nextMeta.Schema.findField(op.def.Field.Path)
+		conv, err = NewAlterTypeConverter(colName, jsonTypeFromStore(op.def.Field.Types), oldField.Required, usingSQL, op.nextMeta)
+		if err != nil {
+			return false, err
+		}
+		defer conv.Close()
+	}
+	prevSchemaMeta := op.nextMeta.Schema
+	prevTableSchema := op.nextTable.schema
+	before := &tableMeta{Schema: prevSchemaMeta}
+	op.nextMeta.Schema = prevSchemaMeta.prepareAltered(schema)
 	if op.alt != nil {
 		op.nextMeta.Schema.setColumnTypeMeta(op.def.Field.Path, op.alt.Column.ExactNumeric, op.alt.Column.SQLType)
 	}
-	// A new typed input function (an integer width, a date/time type)
-	// assigns every visible row again, exactly as an INSERT would.
-	reassign := before.typedAssignmentChangesTo(op.nextMeta)
+	restoreMeta := func() {
+		op.nextMeta.Schema = prevSchemaMeta
+		op.nextTable.schema = prevTableSchema
+		op.nextMeta.compiledConstraints.Store(nil)
+	}
+	// A new typed input function (an integer width, a date/time type) or USING
+	// expression assigns every visible row again, exactly as an INSERT would.
+	reassign := conv != nil || before.typedAssignmentChangesTo(op.nextMeta)
 	isPK := op.def.Field.Path == op.nextMeta.PrimaryKey || slices.Contains(op.nextMeta.PrimaryKeys, op.def.Field.Path)
 	op.nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
 	var (
@@ -288,17 +343,122 @@ func (op *alterTableOp) setType() (bool, error) {
 	if isPK {
 		seenKeys = make(map[string]struct{})
 	}
+	var uniqueChecks []compiledUniqueIndex
+	var uniqueSeen []bytemap.Set
+	var uniqueBuf []byte
+	var fkChecks []func([]byte) error
+	var fkDones []func()
+	defer func() {
+		for _, done := range fkDones {
+			done()
+		}
+	}()
+	type incomingRefState struct {
+		ref     referencingFK
+		refPtrs []vibejson.CompiledPointer
+		present bytemap.Set
+	}
+	var incomingRefs []incomingRefState
+	if conv != nil {
+		var relevantIdx []indexMeta
+		for _, idx := range op.nextMeta.Indexes {
+			if idx.Unique && slices.Contains(idx.Paths, op.def.Field.Path) {
+				relevantIdx = append(relevantIdx, idx)
+			}
+		}
+		if len(relevantIdx) > 0 {
+			uniqueChecks, err = compileUniqueIndexes(relevantIdx)
+			if err != nil {
+				restoreMeta()
+				return false, err
+			}
+			uniqueSeen = make([]bytemap.Set, len(uniqueChecks))
+		}
+		for _, fk := range op.nextMeta.ForeignKeys {
+			if slices.Contains(fk.Columns, op.def.Field.Path) {
+				chk, done, fkErr := op.tx.foreignKeyRowCheck(op.def.Table, fk)
+				if fkErr != nil {
+					restoreMeta()
+					return false, fkErr
+				}
+				fkChecks = append(fkChecks, chk)
+				fkDones = append(fkDones, done)
+			}
+		}
+		var inErr error
+		op.tx.forEachReferencingFKLocked(op.def.Table, false, func(childName string, fk foreignKeyMeta) bool {
+			if !slices.Contains(fk.RefColumns, op.def.Field.Path) {
+				return true
+			}
+			ptrs, pErr := compileFKPointers(fk.RefColumns)
+			if pErr != nil {
+				inErr = pErr
+				return false
+			}
+			incomingRefs = append(incomingRefs, incomingRefState{ref: referencingFK{childTable: childName, fk: fk}, refPtrs: ptrs})
+			return true
+		})
+		if inErr != nil {
+			restoreMeta()
+			return false, inErr
+		}
+	}
+	var rawBuf [store.MaxIndexColumns][]byte
+	var keyBuf [128]byte
+	var selfDocs [][]byte
 	if err := op.state.visitVisibleRows(func(key string, doc []byte) error {
 		assigned := doc
+		if conv != nil {
+			var cErr error
+			assigned, cErr = conv.ConvertDocument(doc, op.state.limits.MaxDocumentBytes)
+			if cErr != nil {
+				return cErr
+			}
+		}
 		if reassign {
-			var err error
-			assigned, err = applyGeneratedColumns(append([]byte(nil), doc...), op.nextMeta, op.state.limits.MaxDocumentBytes, false)
-			if err != nil {
-				return err
+			var gErr error
+			assigned, gErr = applyGeneratedColumns(append([]byte(nil), assigned...), op.nextMeta, op.state.limits.MaxDocumentBytes, false)
+			if gErr != nil {
+				return gErr
 			}
 		}
 		if err := validateDocument(schema, assigned, op.state.limits.MaxDocumentBytes, &tape); err != nil {
 			return err
+		}
+		if conv != nil && len(op.nextMeta.Checks) > 0 {
+			if err := op.nextMeta.validateCheckConstraints(assigned, op.tx.conn.sqlClock()); err != nil {
+				return err
+			}
+		}
+		for i := range uniqueChecks {
+			var found bool
+			var kErr error
+			uniqueBuf, found, kErr = appendUniqueTupleKey(uniqueBuf[:0], assigned, uniqueChecks[i])
+			if kErr != nil {
+				return kErr
+			}
+			if found && !uniqueSeen[i].Add(uniqueBuf) {
+				return fmt.Errorf("%w: index %q found duplicate existing values", ErrUniqueConstraint, uniqueChecks[i].name)
+			}
+		}
+		for _, chk := range fkChecks {
+			if err := chk(assigned); err != nil {
+				return err
+			}
+		}
+		for i := range incomingRefs {
+			vals, hasNull, eErr := extractFKRawValues(assigned, incomingRefs[i].refPtrs, rawBuf[:0])
+			if eErr != nil {
+				return eErr
+			}
+			if !hasNull {
+				if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); ok {
+					incomingRefs[i].present.Add(tk)
+				}
+			}
+			if incomingRefs[i].ref.childTable == op.def.Table {
+				selfDocs = append(selfDocs, assigned)
+			}
 		}
 		if isPK {
 			newKey, err := op.nextTable.documentKey(assigned, op.state.limits.MaxKeyBytes)
@@ -320,7 +480,50 @@ func (op *alterTableOp) setType() (bool, error) {
 		}
 		return nil
 	}); err != nil {
+		restoreMeta()
 		return false, err
+	}
+	for i := range incomingRefs {
+		ir := &incomingRefs[i]
+		colPtrs, cErr := compileFKPointers(ir.ref.fk.Columns)
+		if cErr != nil {
+			restoreMeta()
+			return false, cErr
+		}
+		if ir.ref.childTable == op.def.Table {
+			for _, doc := range selfDocs {
+				vals, hasNull, eErr := extractFKRawValues(doc, colPtrs, rawBuf[:0])
+				if eErr != nil {
+					restoreMeta()
+					return false, eErr
+				}
+				if !hasNull {
+					if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); !ok || !ir.present.Has(tk) {
+						restoreMeta()
+						return false, fkReferencingError(op.def.Table, ir.ref.fk.Name, ir.ref.childTable)
+					}
+				}
+			}
+			continue
+		}
+		childState, sErr := op.tx.ensureShadowTableMaterializedLocked(op.ctx, ir.ref.childTable)
+		if sErr != nil {
+			restoreMeta()
+			return false, sErr
+		}
+		if vErr := childState.visitVisibleRows(func(_ string, doc []byte) error {
+			vals, hasNull, eErr := extractFKRawValues(doc, colPtrs, rawBuf[:0])
+			if eErr != nil || hasNull {
+				return eErr
+			}
+			if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); !ok || !ir.present.Has(tk) {
+				return fkReferencingError(op.def.Table, ir.ref.fk.Name, ir.ref.childTable)
+			}
+			return nil
+		}); vErr != nil {
+			restoreMeta()
+			return false, vErr
+		}
 	}
 	if len(pkDeletes) > 0 {
 		op.rowRewrites = append(op.rowRewrites, pkDeletes...)
@@ -353,6 +556,21 @@ func (op *alterTableOp) renameColumn() (bool, error) {
 	op.renameColNew = op.def.NewName
 	replaceIndexPaths(op.nextMeta.Indexes, op.def.Field.Path, newPtr)
 	replaceFKColumnPaths(op.nextMeta.ForeignKeys, op.def.Field.Path, newPtr)
+	for i := range op.nextMeta.ForeignKeys {
+		if op.nextMeta.ForeignKeys[i].RefTable == op.def.Table {
+			replaceStringValue(op.nextMeta.ForeignKeys[i].RefColumns, op.def.Field.Path, newPtr)
+		}
+	}
+	if err := op.tx.rewriteReferencingShadowFKsLocked(op.ctx, op.tx.ensureDDLState(), op.def.Table, func(fks []foreignKeyMeta) []foreignKeyMeta {
+		for i := range fks {
+			if fks[i].RefTable == op.def.Table {
+				replaceStringValue(fks[i].RefColumns, op.def.Field.Path, newPtr)
+			}
+		}
+		return fks
+	}); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -518,6 +736,11 @@ func (op *alterTableOp) finalize() error {
 		for _, seqName := range op.tx.ownedSequencesLocked(op.def.Table, op.dropOwnedCol) {
 			op.tx.dropSequenceLocked(seqName)
 		}
+	}
+	if op.dropColPath != "" {
+		info := ddl.tableInfoOrOrigin(op.def.Table)
+		info.droppedCols = append(slices.Clone(info.droppedCols), op.dropColPath)
+		ddl.setTableInfo(op.def.Table, info)
 	}
 	if op.renameColOld != "" && op.renameColNew != "" {
 		for _, seqName := range op.tx.ownedSequencesLocked(op.def.Table, op.renameColOld) {

@@ -62,7 +62,7 @@ func defaultDriverTxnLimits() durable.TxnLimits {
 }
 
 func (t *table) syncIndexMeta() (bool, error) {
-	if t == nil || t.collection == nil {
+	if t == nil || t.collection == nil || t.isColumnar() {
 		return false, nil
 	}
 	snapshot, err := t.collection.Snapshot()

@@ -65,5 +65,11 @@ func (d *database) rangeOnDeleteKeysLocked(_ string, _ *table, _ []string)     {
 func (d *database) rangeOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
 func (d *database) rangeOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
-func (d *database) rangeOnTruncateTableLocked(_ string, _ *table) {}
-func (d *database) rangeOnDropTableLocked(_ string)               {}
+func (d *database) excludeConstraintReferencesColumnLocked(_, _ string) (string, bool) {
+	return "", false
+}
+func (d *database) rangeOnTruncateTableLocked(_ string, _ *table)         {}
+func (d *database) rangeOnDropTableLocked(_ string)                       {}
+func (d *database) rangeOnRenameTableLocked(_, _ string)                  {}
+func (d *database) rangeOnDropColumnLocked(_, _ string)                   {}
+func (d *database) rangeRebuildColumnLocked(_ string, _ *table, _ string) {}
