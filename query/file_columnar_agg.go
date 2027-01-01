@@ -208,6 +208,22 @@ func (p *plan) accumulateColumnarSingleRowBatch(
 // SUM, AVG, MIN, MAX) directly over ScanColumnarInto / ScanColumnarParallel
 // with SIMD filter & agg kernels, plus an O(1) metadata fast path for
 // unfiltered COUNT(*).
+type singleRowAggParallelCtx struct {
+	p  *plan
+	e  *Exec
+	sc *fileColumnarScratch
+	ws []fileColumnarWorker
+}
+
+func runSingleRowAggParallelBatch(rawCtx any, w int, b *columnbatch.Batch) error {
+	ctx := rawCtx.(*singleRowAggParallelCtx)
+	ww := &ctx.ws[w]
+	if ok, err := ctx.e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+		return err
+	}
+	return ctx.p.accumulateColumnarSingleRowBatch(ctx.sc, b, ww.aggs, ctx.p.where, &ww.pred, nil)
+}
+
 func (p *plan) runFileColumnarSingleRowAgg(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -251,13 +267,10 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		for w := 0; w < workers; w++ {
 			ws[w].aggs = p.resetColumnarAggs(ws[w].aggs)
 		}
-		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
-			ww := &ws[w]
-			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
-				return err
-			}
-			return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, p.where, &ww.pred, nil)
-		})
+		ctx := &sc.singleParCtx
+		*ctx = singleRowAggParallelCtx{p: p, e: e, sc: sc, ws: ws}
+		scanErr = snapshot.ScanColumnarParallelCtxInto(&sc.colParScan, workers, projCols, ctx, runSingleRowAggParallelBatch)
+		*ctx = singleRowAggParallelCtx{}
 		if scanErr == nil {
 			rowsScanned, batches, peakRows = sumColumnarWorkerStats(ws)
 			if !p.mergeColumnarWorkerAggs(sc, ws, workers) {

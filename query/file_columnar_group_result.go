@@ -759,6 +759,22 @@ func (e *Exec) finishFileColumnarStats(stats ExecStats, workers, projCols int, r
 	e.Stats = stats
 }
 
+type groupParallelScanCtx struct {
+	p  *plan
+	e  *Exec
+	sc *fileColumnarScratch
+	ws []fileColumnarWorker
+}
+
+func runGroupParallelBatch(rawCtx any, w int, b *columnbatch.Batch) error {
+	ctx := rawCtx.(*groupParallelScanCtx)
+	ww := &ctx.ws[w]
+	if ok, err := ctx.e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+		return err
+	}
+	return ctx.p.processColumnarGroupBatch(ctx.sc, b, &ww.groups, ctx.p.where, &ww.pred, nil, &ww.hashes, &ww.aggOps)
+}
+
 func (p *plan) runFileColumnarGroupedAgg(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -802,13 +818,10 @@ func (p *plan) runFileColumnarGroupedAgg(
 		for w := 0; w < workers; w++ {
 			ws[w].groups.reset()
 		}
-		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
-			ww := &ws[w]
-			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
-				return err
-			}
-			return p.processColumnarGroupBatch(sc, b, &ww.groups, p.where, &ww.pred, nil, &ww.hashes, &ww.aggOps)
-		})
+		ctx := &sc.groupParCtx
+		*ctx = groupParallelScanCtx{p: p, e: e, sc: sc, ws: ws}
+		scanErr = snapshot.ScanColumnarParallelCtxInto(&sc.colParScan, workers, projCols, ctx, runGroupParallelBatch)
+		*ctx = groupParallelScanCtx{}
 		if scanErr != nil {
 			return columnarScanErr(scanErr)
 		}

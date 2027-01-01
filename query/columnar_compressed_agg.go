@@ -307,7 +307,8 @@ func evalSingleRowMultiAggJITBlock(ctx *singleRowAggScanCtx, wIdx int, blockRows
 	return evalSingleRowAggFallback(ctx, ww, vs, blockRows, sel, hasSel, residual)
 }
 
-func evalSingleRowGeneralBlock(ctx *singleRowAggScanCtx, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func evalSingleRowGeneralBlock(rawCtx any, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := rawCtx.(*singleRowAggScanCtx)
 	ww := &ctx.ws[wIdx]
 	if err := ctx.e.Workspace.cancel.err(); err != nil {
 		return err
@@ -432,7 +433,8 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	return true, nil
 }
 
-func evalGroupedAggBlock(ctx *groupedAggScanCtx, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func evalGroupedAggBlock(rawCtx any, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := rawCtx.(*groupedAggScanCtx)
 	ww := &ctx.ws[wIdx]
 	if err := ctx.e.Workspace.cancel.err(); err != nil {
 		return err
@@ -548,7 +550,8 @@ func hasDynamicTopNCol(b *columnbatch.Batch, orderSlots, projSlots []int) bool {
 	return hasDynamicCol(b, orderSlots) || hasDynamicCol(b, projSlots)
 }
 
-func evalTopNBlock(ctx *topNScanCtx, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+func evalTopNBlock(rawCtx any, wIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := rawCtx.(*topNScanCtx)
 	ww := &ctx.ws[wIdx]
 	if err := ctx.e.Workspace.cancel.err(); err != nil {
 		return err

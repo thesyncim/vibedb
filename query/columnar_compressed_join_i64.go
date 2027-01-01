@@ -2050,65 +2050,81 @@ func (j *compressedJoin) needsDimPayload() bool {
 	return false
 }
 
+func (j *compressedJoin) probeInt64FastDispatch(worker, rows int, vs *columnbatch.VerifiedStripe) (bool, error) {
+	if err := j.cancel.err(); err != nil {
+		return false, err
+	}
+	if j.coord.i64AggPtr != nil {
+		return j.tryProbeFORAgg(j.workers[worker], vs, rows, j.coord.i64AggPtr)
+	}
+	cnt, ok := j.tryProbeFORCountWithPreds(j.workers[worker], vs, rows, j.spec.FactPreds)
+	if !ok {
+		return false, nil
+	}
+	w := &j.workers[worker].join
+	w.pairs += cnt
+	for k := range w.single {
+		w.single[k].count += int64(cnt)
+	}
+	return true, nil
+}
+
+func (j *compressedJoin) probeInt64Dispatch(worker, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	if j.coord.i64AggPtr != nil && !hasSel && len(residual) == 0 {
+		if err := j.cancel.err(); err != nil {
+			return err
+		}
+		if ok, jerr := j.tryProbeFORAgg(j.workers[worker], vs, rows, j.coord.i64AggPtr); jerr != nil || ok {
+			return jerr
+		}
+	}
+	return j.probeInt64Stripe(worker, rows, vs, sel, hasSel, residual)
+}
+
 func (j *compressedJoin) runInt64HashJoin(e *Exec, sc *fileColumnarScratch) (Cursor, bool, error) {
-	ap, hasAggPlan := j.matchI64HashAggPlan()
+	coord := j.coord
+	var hasAggPlan bool
+	coord.i64AggPlan, hasAggPlan = j.matchI64HashAggPlan()
 	hasCountPredPlan := !hasAggPlan && j.countOnly && !j.needsDimPayload() &&
 		j.spec.JoinMode != columnbatch.JoinAnti && len(j.spec.FactPreds) > 0 &&
 		exprjit.NativeJITSupported() && canPushFactPredsToJIT(j.spec.FactPreds)
 	if !j.buildInt64DimIndex(&sc.cSc, !hasAggPlan && !hasCountPredPlan && !j.needsDimPayload()) {
+		coord.i64AggPlan = i64HashAggPlan{}
 		return Cursor{}, false, nil
 	}
-	if j.coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
+	if coord.i64DimNonNull == 0 && j.spec.JoinMode != columnbatch.JoinAnti {
+		coord.i64AggPlan = i64HashAggPlan{}
 		return e.finalizeEmptyJoinResult(sc, *j.spec, j.aggregate)
 	}
 	if hasAggPlan {
-		hasAggPlan = j.initI64HashAggPlan(&ap)
-		defer ap.release()
+		hasAggPlan = j.initI64HashAggPlan(&coord.i64AggPlan)
+		defer func() {
+			coord.i64AggPlan.release()
+			coord.i64AggPlan = i64HashAggPlan{}
+			coord.i64AggPtr = nil
+		}()
+	} else {
+		defer func() {
+			coord.i64AggPlan = i64HashAggPlan{}
+			coord.i64AggPtr = nil
+		}()
 	}
 	buildValidations := sc.cSc.stripeValidations
 	buildValidationBytes := sc.cSc.stripeValidationBytes
 	j.prepareWorkers(sc)
-	var aggPtr *i64HashAggPlan
+	coord.i64AggPtr = nil
 	if hasAggPlan {
-		aggPtr = &ap
+		coord.i64AggPtr = &coord.i64AggPlan
 	}
 	var stats CompressedExecStats
 	var err error
-	if len(j.spec.FactPreds) > 0 && ((aggPtr != nil && aggPtr.factPredsOK) || (hasCountPredPlan && !j.coord.i64UseBitset)) {
+	if len(j.spec.FactPreds) > 0 && ((coord.i64AggPtr != nil && coord.i64AggPtr.factPredsOK) || (hasCountPredPlan && !coord.i64UseBitset)) {
 		stats, err = scanJoinI64BlocksParallel(j.spec.FactSnaps, len(j.workers), j.spec.FactPreds, j.workers,
-			func(worker, rows int, vs *columnbatch.VerifiedStripe) (bool, error) {
-				if err := j.cancel.err(); err != nil {
-					return false, err
-				}
-				if aggPtr != nil {
-					return j.tryProbeFORAgg(j.workers[worker], vs, rows, aggPtr)
-				}
-				cnt, ok := j.tryProbeFORCountWithPreds(j.workers[worker], vs, rows, j.spec.FactPreds)
-				if !ok {
-					return false, nil
-				}
-				w := &j.workers[worker].join
-				w.pairs += cnt
-				for k := range w.single {
-					w.single[k].count += int64(cnt)
-				}
-				return true, nil
-			},
-			j.probeInt64Stripe,
+			coord.probeI64FastFn,
+			coord.probeI64StripeFn,
 		)
 	} else {
-		stats, err = scanWideBlocksParallel(j.spec.FactSnaps, len(j.workers), j.spec.FactPreds, j.workers,
-			func(worker, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-				if aggPtr != nil && !hasSel && len(residual) == 0 {
-					if err := j.cancel.err(); err != nil {
-						return err
-					}
-					if ok, jerr := j.tryProbeFORAgg(j.workers[worker], vs, rows, aggPtr); jerr != nil || ok {
-						return jerr
-					}
-				}
-				return j.probeInt64Stripe(worker, rows, vs, sel, hasSel, residual)
-			})
+		stats, err = scanWideBlocksParallel(j.spec.FactSnaps, len(j.workers), j.spec.FactPreds, j.workers, coord.probeI64Fn)
 	}
 	if err != nil {
 		return joinFailure(err)

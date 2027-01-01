@@ -94,7 +94,7 @@ func (p *plan) appendColumnarBatch(
 
 	for ci, pc := range p.columns {
 		slot := sc.valToBatch[pc.value]
-		dst := r.Columns[ci].Cells
+		dst := slices.Grow(r.Columns[ci].Cells, addCount)
 		if slot < 0 {
 			for k := 0; k < addCount; k++ {
 				dst = append(dst, nullCell())
@@ -1058,6 +1058,111 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 	return true, nil
 }
 
+type topNParallelScanCtx struct {
+	p          *plan
+	e          *Exec
+	sc         *fileColumnarScratch
+	ws         []fileColumnarWorker
+	orderSlots []int
+	projSlots  []int
+	dir0       Direction
+	os0        int
+	numOrder   int
+	k          int
+}
+
+func (tc *topNParallelScanCtx) processBatch(b *columnbatch.Batch, h *columnarTopNHeap, pred *columnarPredScratch) error {
+	p, sc, orderSlots, projSlots, dir0, os0, numOrder, k := tc.p, tc.sc, tc.orderSlots, tc.projSlots, tc.dir0, tc.os0, tc.numOrder, tc.k
+	if hasDynamicTopNCol(b, orderSlots, projSlots) {
+		return errColumnarNeedFallback
+	}
+	sel, active, err := p.where.filterColumnar(b, sc.valToBatch, nil, pred)
+	if err != nil || active == 0 {
+		return err
+	}
+	filtered := sel != nil
+	var col0 *columnbatch.Column
+	if os0 >= 0 {
+		col0 = &b.Cols[os0]
+	}
+	// Specialized inner loop for non-null float64 or int64 primary sort key
+	// once the heap is full (rejects >99.9% of rows in 1 compare).
+	if col0 != nil && !col0.HasNulls() {
+		desc := dir0.descending()
+		switch col0.Type {
+		case columnbatch.TypeFloat64:
+			f64 := col0.F64
+			for idx := 0; idx < active; idx++ {
+				row := idx
+				if filtered {
+					row = int(sel[idx])
+				}
+				if h.count == k {
+					w0 := &h.orderVals[h.slots[0]*numOrder]
+					if !w0.isNull {
+						v := f64[row]
+						if (desc && v < w0.f64) || (!desc && v > w0.f64) {
+							continue
+						}
+						if ((desc && !(v > w0.f64)) || (!desc && !(v < w0.f64))) && !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+							continue
+						}
+					} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+						continue
+					}
+				}
+				h.pushFromBatch(b, row, orderSlots, projSlots)
+			}
+			return nil
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			i64 := col0.I64
+			for idx := 0; idx < active; idx++ {
+				row := idx
+				if filtered {
+					row = int(sel[idx])
+				}
+				if h.count == k {
+					w0 := &h.orderVals[h.slots[0]*numOrder]
+					if !w0.isNull {
+						v := i64[row]
+						if (desc && v < w0.i64) || (!desc && v > w0.i64) {
+							continue
+						}
+						if v == w0.i64 && !rowBeatsHeapRoot(b, row, h, orderSlots, 1) {
+							continue
+						}
+					} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+						continue
+					}
+				}
+				h.pushFromBatch(b, row, orderSlots, projSlots)
+			}
+			return nil
+		}
+	}
+	// General typed loop (nullable columns, bytes, bool).
+	for idx := 0; idx < active; idx++ {
+		row := idx
+		if filtered {
+			row = int(sel[idx])
+		}
+		if h.count == k && !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+			continue
+		}
+		h.pushFromBatch(b, row, orderSlots, projSlots)
+	}
+	return nil
+}
+
+func runTopNParallelBatch(rawCtx any, w int, b *columnbatch.Batch) error {
+	tc := rawCtx.(*topNParallelScanCtx)
+	ww := &tc.ws[w]
+	if ok, err := tc.e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+		return err
+	}
+	return tc.processBatch(b, &ww.topN, &ww.pred)
+}
+
 func (p *plan) runFileColumnarTopN(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -1081,95 +1186,11 @@ func (p *plan) runFileColumnarTopN(
 	}
 
 	orderSlots, projSlots := p.fillTopNSlots(sc)
-
-	dir0 := p.order[0].dir
-	os0 := orderSlots[0]
-	numOrder := len(p.order)
-
-	processBatch := func(b *columnbatch.Batch, h *columnarTopNHeap, pred *columnarPredScratch) error {
-		if hasDynamicTopNCol(b, orderSlots, projSlots) {
-			return errColumnarNeedFallback
-		}
-
-		sel, active, err := p.where.filterColumnar(b, sc.valToBatch, nil, pred)
-		if err != nil || active == 0 {
-			return err
-		}
-		filtered := sel != nil
-
-		var col0 *columnbatch.Column
-		if os0 >= 0 {
-			col0 = &b.Cols[os0]
-		}
-
-		// Specialized inner loop for non-null float64 or int64 primary sort key
-		// once the heap is full (rejects >99.9% of rows in 1 compare).
-		if col0 != nil && !col0.HasNulls() {
-			desc := dir0.descending()
-			switch col0.Type {
-			case columnbatch.TypeFloat64:
-				f64 := col0.F64
-				for idx := 0; idx < active; idx++ {
-					row := idx
-					if filtered {
-						row = int(sel[idx])
-					}
-					if h.count == k {
-						w0 := &h.orderVals[h.slots[0]*numOrder]
-						if !w0.isNull {
-							v := f64[row]
-							if (desc && v < w0.f64) || (!desc && v > w0.f64) {
-								continue
-							}
-							if ((desc && !(v > w0.f64)) || (!desc && !(v < w0.f64))) && !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
-								continue
-							}
-						} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
-							continue
-						}
-					}
-					h.pushFromBatch(b, row, orderSlots, projSlots)
-				}
-				return nil
-			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-				i64 := col0.I64
-				for idx := 0; idx < active; idx++ {
-					row := idx
-					if filtered {
-						row = int(sel[idx])
-					}
-					if h.count == k {
-						w0 := &h.orderVals[h.slots[0]*numOrder]
-						if !w0.isNull {
-							v := i64[row]
-							if (desc && v < w0.i64) || (!desc && v > w0.i64) {
-								continue
-							}
-							if v == w0.i64 && !rowBeatsHeapRoot(b, row, h, orderSlots, 1) {
-								continue
-							}
-						} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
-							continue
-						}
-					}
-					h.pushFromBatch(b, row, orderSlots, projSlots)
-				}
-				return nil
-			}
-		}
-
-		// General typed loop (nullable columns, bytes, bool).
-		for idx := 0; idx < active; idx++ {
-			row := idx
-			if filtered {
-				row = int(sel[idx])
-			}
-			if h.count == k && !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
-				continue
-			}
-			h.pushFromBatch(b, row, orderSlots, projSlots)
-		}
-		return nil
+	tc := &sc.topNParCtx
+	*tc = topNParallelScanCtx{
+		p: p, e: e, sc: sc,
+		orderSlots: orderSlots, projSlots: projSlots,
+		dir0: p.order[0].dir, os0: orderSlots[0], numOrder: len(p.order), k: k,
 	}
 
 	var rowsScanned uint64
@@ -1184,7 +1205,7 @@ func (p *plan) runFileColumnarTopN(
 			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 				return err
 			}
-			return processBatch(b, &sc.topN, &sc.pred)
+			return tc.processBatch(b, &sc.topN, &sc.pred)
 		})
 	} else {
 		ws := sc.ensureWorkers(workers)
@@ -1192,18 +1213,15 @@ func (p *plan) runFileColumnarTopN(
 		for w := 0; w < workers; w++ {
 			ws[w].topN.reset(k, p.order, len(p.columns))
 		}
-		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
-			ww := &ws[w]
-			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
-				return err
-			}
-			return processBatch(b, &ww.topN, &ww.pred)
-		})
+		tc.ws = ws
+		scanErr = snapshot.ScanColumnarParallelCtxInto(&sc.colParScan, workers, projCols, tc, runTopNParallelBatch)
+		tc.ws = nil
 		if scanErr == nil {
 			rowsScanned, _, _ = sumColumnarWorkerStats(ws)
 			batches, peakRows, _ = mergeTopNWorkers(&sc.topN, ws, false)
 		}
 	}
+	*tc = topNParallelScanCtx{}
 	if scanErr != nil {
 		return columnarScanErr(scanErr)
 	}
