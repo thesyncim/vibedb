@@ -165,7 +165,7 @@ func TestOverflowLeaseConcurrentEviction(t *testing.T) {
 func TestOverflowLeaseBoundsAndFailures(t *testing.T) {
 	tbl, _, a := overflowLeaseFixture(t, columnbatch.MaxBatchRows)
 	m := tbl.overflowStorage()
-	var owners [10]*overflowChainReader
+	var owners [34]*overflowChainReader
 	for i := range owners {
 		r := m.reader()
 		owners[i] = r
@@ -180,7 +180,7 @@ func TestOverflowLeaseBoundsAndFailures(t *testing.T) {
 	for _, r := range owners {
 		r.release()
 	}
-	if s := a.Stats(); s.LiveObjects != 10 || s.LiveBytes != 9*2048+(1<<20) {
+	if s := a.Stats(); s.LiveObjects != 34 || s.LiveBytes != 33*2048+(1<<20) {
 		t.Fatalf("retention bounds: %+v", s)
 	}
 	r := m.reader()
@@ -191,7 +191,7 @@ func TestOverflowLeaseBoundsAndFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.release()
-	if s := a.Stats(); s.LiveObjects != 8 || s.LiveBytes != 8*2048 {
+	if s := a.Stats(); s.LiveObjects != 32 || s.LiveBytes != 32*2048 {
 		t.Fatalf("unbounded gather retained: %+v", s)
 	}
 	// Keep a valid output after a callback fails. No column data or names

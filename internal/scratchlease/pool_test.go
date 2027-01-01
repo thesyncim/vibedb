@@ -32,13 +32,13 @@ func TestLeaseOverlap(t *testing.T) {
 
 func TestBounded(t *testing.T) {
 	var p Pool[int]
-	var xs [9]int
+	var xs [33]int
 	for i := range xs {
-		if p.Put(&xs[i]) != (i < 8) {
+		if p.Put(&xs[i]) != (i < 32) {
 			t.Fatal(i)
 		}
 	}
-	for i := range xs[:8] {
+	for i := range xs[:32] {
 		if p.Get() != &xs[i] {
 			t.Fatal(i)
 		}
