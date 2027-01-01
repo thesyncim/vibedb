@@ -24,6 +24,7 @@ import (
 // caller.
 func prepareFileExec(e *Exec, snapshot *durable.Snapshot, source string) (normalizedFileOptions, error) {
 	e.Result.fileData.reset()
+	e.Result.unpinVCSDCols()
 	e.Stats = ExecStats{}
 	e.Workspace.tinTopKPlan = nil
 	if err := e.Workspace.cancel.err(); err != nil {

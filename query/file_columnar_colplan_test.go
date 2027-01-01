@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 func TestColPlanParallelDifferentialAndZeroAlloc(t *testing.T) {
@@ -570,4 +572,461 @@ func BenchmarkColPlanVsFallback(b *testing.B) {
 			}
 		}
 	})
+}
+
+func buildVCSDNullAndInlineTable(t *testing.T, rows int) (*durable.Snapshot, *ColumnarSchema, func()) {
+	t.Helper()
+	dir := t.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "nulls.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("create: %v", err)
+	}
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "url", Type: columnbatch.TypeBytes},
+		{Name: "host", Type: columnbatch.TypeBytes},
+		{Name: "amount", Type: columnbatch.TypeInt64},
+	}
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	rng := rand.New(rand.NewSource(99))
+	const chunk = 4096
+	hosts := []string{
+		"a", "exact12bytes", "host-over-12-bytes-01.example.com", "z-short",
+		"samepref/000", "samepref/001", "samepref/0000", "samepref/0001",
+	}
+	for start := 0; start < rows; start += chunk {
+		n := min(chunk, rows-start)
+		b.ResetSchema(specs...)
+		keys := make([][]byte, n)
+		for i := range n {
+			id := int64(start + i)
+			k := make([]byte, 8)
+			binary.BigEndian.PutUint64(k, uint64(id))
+			keys[i] = k
+			b.Cols[0].AppendInt64(id)
+			if i%17 == 0 {
+				b.Cols[1].AppendNull()
+			} else if i%7 == 0 {
+				// Mix inline (<=12B) and exact boundary lengths.
+				b.Cols[1].AppendString(fmt.Sprintf("k%07d", rng.Intn(rows/4)))
+			} else if i%11 == 0 {
+				b.Cols[1].AppendString(fmt.Sprintf("12345678%04d", rng.Intn(64)))
+			} else {
+				b.Cols[1].AppendString(fmt.Sprintf("https://example.org/p/%06d/detail?q=%d", rng.Intn(rows/2), i%5))
+			}
+			if i%13 == 0 {
+				b.Cols[2].AppendNull()
+			} else {
+				b.Cols[2].AppendString(hosts[rng.Intn(len(hosts))])
+			}
+			if i%19 == 0 {
+				b.Cols[3].AppendNull()
+			} else {
+				b.Cols[3].AppendInt64(int64(rng.Intn(1000)) - 200)
+			}
+		}
+		b.Rows = n
+		if err := tbl.PutColumnarBatch(keys, b); err != nil {
+			_ = tbl.Close()
+			_ = f.Close()
+			t.Fatalf("PutColumnarBatch: %v", err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		t.Fatalf("Snapshot: %v", err)
+	}
+	schema := &ColumnarSchema{
+		Columns: []string{"id", "url", "host", "amount"},
+		Types: []columnbatch.ColType{
+			columnbatch.TypeInt64,
+			columnbatch.TypeBytes,
+			columnbatch.TypeBytes,
+			columnbatch.TypeInt64,
+		},
+	}
+	return snap, schema, func() {
+		_ = snap.Close()
+		_ = tbl.Close()
+		_ = f.Close()
+	}
+}
+
+func prepareTypedColPlanStmt(t *testing.T, sql string) *Statement {
+	t.Helper()
+	tree, err := sqlast.Parse(sql)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", sql, err)
+	}
+	if err := sqlast.BindColumnTypes(tree, func(_, pointer string) sqlast.SQLType {
+		switch pointer {
+		case "/url", "/host", "/sku":
+			return sqlast.SQLTypeText
+		case "/id", "/amount":
+			return sqlast.SQLTypeInt8
+		}
+		return sqlast.SQLTypeUnknown
+	}); err != nil {
+		t.Fatalf("BindColumnTypes(%q): %v", sql, err)
+	}
+	stmt, err := PrepareParsedStatement(sql, tree)
+	if err != nil {
+		t.Fatalf("PrepareParsedStatement(%q): %v", sql, err)
+	}
+	return stmt
+}
+
+func TestVCSDPinnedRefcountCleanup(t *testing.T) {
+	const rows = 70_000
+	fs, _, fSchema, _, cleanup := buildColPlanBenchTables(t, rows)
+	defer cleanup()
+
+	cURL, _, _, _, hit := lookupVCSDStrCols(fs, 1, -1)
+	if !hit {
+		t.Fatal("expected cache hit for url column")
+	}
+	defer cURL.release()
+	cHost, _, _, _, hitH := lookupVCSDStrCols(fs, 2, -1)
+	if !hitH {
+		t.Fatal("expected cache hit for host column")
+	}
+	defer cHost.release()
+	baseURLRef := cURL.ref.Load()
+	baseHostRef := cHost.ref.Load()
+
+	src := FromFileColumnar(fs, fSchema)
+	queries := []string{
+		`SELECT MIN(url), MAX(url) FROM fact`,
+		`SELECT host, COUNT(*), SUM(amount) FROM fact GROUP BY host`,
+		`SELECT url, COUNT(*) FROM fact GROUP BY url`,
+		`SELECT id, url FROM fact ORDER BY url ASC, id ASC`,
+	}
+	var ex Exec
+	defer ex.Release()
+	for _, sql := range queries {
+		stmt := prepareTypedColPlanStmt(t, sql)
+		if _, err := stmt.RunInto(&ex, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("RunInto(%q): %v", sql, err)
+		}
+		pinnedCol := ex.Result.pinnedVCSD[0]
+		var pinnedBefore int64
+		if sql == `SELECT host, COUNT(*), SUM(amount) FROM fact GROUP BY host` {
+			var totalCnt, totalSum int64
+			for r := range ex.Result.RowCount {
+				if ex.Result.Columns[1].Cells[r].IsNull() || ex.Result.Columns[2].Cells[r].IsNull() {
+					stmt.Release()
+					t.Fatalf("%q row %d unexpectedly NULL", sql, r)
+				}
+				c, _ := ex.Result.Columns[1].Cells[r].Int64()
+				s, _ := ex.Result.Columns[2].Cells[r].Int64()
+				totalCnt += c
+				totalSum += s
+			}
+			if totalCnt != rows || totalSum == 0 {
+				stmt.Release()
+				t.Fatalf("%q bad totals cnt=%d sum=%d", sql, totalCnt, totalSum)
+			}
+			if ex.Result.pinnedVCSDN == 0 {
+				stmt.Release()
+				t.Fatalf("%q did not pin any vcsdCachedCol", sql)
+			}
+			pinnedBefore = pinnedCol.ref.Load()
+		} else {
+			if ex.Result.pinnedVCSDN == 0 {
+				stmt.Release()
+				t.Fatalf("%q did not pin any vcsdCachedCol", sql)
+			}
+			pinnedBefore = pinnedCol.ref.Load()
+		}
+		ex.Result.ResetForReuse(0)
+		if ex.Result.pinnedVCSDN != 0 {
+			stmt.Release()
+			t.Fatalf("%q ResetForReuse left %d pinned cols", sql, ex.Result.pinnedVCSDN)
+		}
+		if got := pinnedCol.ref.Load(); got != pinnedBefore-1 {
+			stmt.Release()
+			t.Fatalf("%q pinned ref after ResetForReuse=%d, want %d", sql, got, pinnedBefore-1)
+		}
+		if got := cURL.ref.Load(); got != baseURLRef {
+			stmt.Release()
+			t.Fatalf("%q url ref after ResetForReuse=%d, want %d", sql, got, baseURLRef)
+		}
+		if got := cHost.ref.Load(); got != baseHostRef {
+			stmt.Release()
+			t.Fatalf("%q host ref after ResetForReuse=%d, want %d", sql, got, baseHostRef)
+		}
+		stmt.Release()
+	}
+}
+
+func TestVCSDNullableGroupDictAndBailout(t *testing.T) {
+	fs, schema, cleanup := buildVCSDNullAndInlineTable(t, 4096)
+	defer cleanup()
+
+	cHost, _, _, _, hit := lookupVCSDStrCols(fs, 2, -1)
+	if !hit {
+		t.Fatal("expected cache hit for host")
+	}
+	defer cHost.release()
+	codes, views, hasNulls, ok := cHost.ensureNullableGroupDict()
+	if !ok || !hasNulls || len(codes) != 4096 || len(views) != 8 {
+		t.Fatalf("ensureNullableGroupDict: ok=%v hasNulls=%v codes=%d views=%d", ok, hasNulls, len(codes), len(views))
+	}
+	// Verify second call returns cached dict.
+	codes2, views2, hasNulls2, ok2 := cHost.ensureNullableGroupDict()
+	if !ok2 || !hasNulls2 || len(codes2) != len(codes) || len(views2) != len(views) {
+		t.Fatalf("cached ensureNullableGroupDict mismatch")
+	}
+
+	// Verify > vcsdGroupDictMaxDistinct bails out cleanly.
+	const overCap = vcsdGroupDictMaxDistinct + 10
+	big := &vcsdCachedCol{colType: columnbatch.TypeBytes}
+	big.strViews = make([]exprjit.StringView16, overCap)
+	big.strPrints = make([]uint32, overCap)
+	var buf [12]byte
+	for i := range overCap {
+		binary.BigEndian.PutUint64(buf[0:8], uint64(i))
+		big.strViews[i] = exprjit.MakeInlineStringView16(buf[:8])
+		big.strPrints[i] = uint32(i)
+	}
+	big.ref.Store(1)
+	defer big.release()
+	if _, _, _, ok := big.ensureNullableGroupDict(); ok || !big.nullDictTooHigh {
+		t.Fatalf("expected >65536 distinct bailout: ok=%v tooHigh=%v", ok, big.nullDictTooHigh)
+	}
+
+	// Force hash collisions on nullable group dict.
+	cHostColl := &vcsdCachedCol{
+		colType:   columnbatch.TypeBytes,
+		strViews:  cHost.strViews,
+		strArena:  cHost.strArena,
+		strPrints: make([]uint32, len(cHost.strPrints)),
+		nulls:     cHost.nulls,
+		hasNulls:  cHost.hasNulls,
+	}
+	for i := range cHostColl.strPrints {
+		cHostColl.strPrints[i] = 0x12345678
+	}
+	cHostColl.ref.Store(1)
+	defer cHostColl.release()
+	cc, cv, chn, cok := cHostColl.ensureNullableGroupDict()
+	if !cok || !chn || len(cv) != len(views) || len(cc) != len(codes) {
+		t.Fatalf("collision ensureNullableGroupDict: ok=%v hasNulls=%v views=%d want %d", cok, chn, len(cv), len(views))
+	}
+
+	// Verify NULLs + inline/OOL parity across all VCSD ops (parallel vs single worker vs reference).
+	var exPar, exRef Exec
+	defer exPar.Release()
+	defer exRef.Release()
+	exPar.Options.Workers = max(2, runtime.GOMAXPROCS(0))
+	exRef.Options.Workers = 1
+	src := FromFileColumnar(fs, schema)
+
+	snaps := []*durable.Snapshot{fs}
+	for _, col := range []int{1, 2} {
+		cntPar, okP, errP := ColumnarCountDistinctBytes(&exPar, snaps, col, nil)
+		cntRef, okR, errR := ColumnarCountDistinctBytes(&exRef, snaps, col, nil)
+		if errP != nil || errR != nil || !okP || !okR || cntPar != cntRef {
+			t.Fatalf("col %d count distinct par=(%d,%v,%v) ref=(%d,%v,%v)", col, cntPar, okP, errP, cntRef, okR, errR)
+		}
+	}
+
+	for _, sql := range []string{
+		`SELECT MIN(url), MAX(url), COUNT(*), COUNT(url) FROM fact`,
+		`SELECT id, url, host FROM fact ORDER BY url ASC, id ASC`,
+		`SELECT id, url, host FROM fact ORDER BY url DESC, id ASC`,
+		`SELECT id, url FROM fact ORDER BY url ASC NULLS FIRST, id ASC`,
+		`SELECT id, url FROM fact ORDER BY url DESC NULLS LAST, id ASC`,
+		`SELECT id, url FROM fact ORDER BY url ASC, id ASC LIMIT 50`,
+	} {
+		stmt := prepareTypedColPlanStmt(t, sql)
+		if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("par RunInto(%q): %v", sql, err)
+		}
+		if _, err := stmt.RunInto(&exRef, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("ref RunInto(%q): %v", sql, err)
+		}
+		if exPar.Result.RowCount != exRef.Result.RowCount {
+			stmt.Release()
+			t.Fatalf("%q rows par=%d ref=%d", sql, exPar.Result.RowCount, exRef.Result.RowCount)
+		}
+		for ci := range exPar.Result.Columns {
+			for r := range exPar.Result.RowCount {
+				cp, cr := exPar.Result.Columns[ci].Cells[r], exRef.Result.Columns[ci].Cells[r]
+				if cp.IsNull() != cr.IsNull() {
+					stmt.Release()
+					t.Fatalf("%q col %d row %d null par=%v ref=%v", sql, ci, r, cp.IsNull(), cr.IsNull())
+				}
+				if cp.IsNull() {
+					continue
+				}
+				if ip, ok := cp.Int64(); ok {
+					ir, _ := cr.Int64()
+					if ip != ir {
+						stmt.Release()
+						t.Fatalf("%q col %d row %d i64 par=%d ref=%d", sql, ci, r, ip, ir)
+					}
+				} else if cp.text != cr.text {
+					stmt.Release()
+					t.Fatalf("%q col %d row %d str par=%q ref=%q", sql, ci, r, cp.text, cr.text)
+				}
+			}
+		}
+		stmt.Release()
+	}
+
+	// GROUP BY host & url with NULLs and multi-agg parity.
+	for _, sql := range []string{
+		`SELECT host, COUNT(*), SUM(amount), MIN(amount), MAX(amount), COUNT(amount) FROM fact GROUP BY host`,
+		`SELECT url, COUNT(*), SUM(amount) FROM fact GROUP BY url`,
+		`SELECT url, COUNT(*) FROM fact GROUP BY url`,
+	} {
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%q): %v", sql, err)
+		}
+		if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("par RunInto(%q): %v", sql, err)
+		}
+		if _, err := stmt.RunInto(&exRef, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("ref RunInto(%q): %v", sql, err)
+		}
+		if exPar.Result.RowCount != exRef.Result.RowCount {
+			stmt.Release()
+			t.Fatalf("%q rows par=%d ref=%d", sql, exPar.Result.RowCount, exRef.Result.RowCount)
+		}
+		keyStr := func(c Cell) string {
+			if c.IsNull() {
+				return "<NULL>"
+			}
+			return "V:" + c.text
+		}
+		rowKey := func(res *Result, r int) string {
+			s := ""
+			for ci := 1; ci < len(res.Columns); ci++ {
+				c := res.Columns[ci].Cells[r]
+				if c.IsNull() {
+					s += "|NULL"
+				} else if iv, ok := c.Int64(); ok {
+					s += fmt.Sprintf("|%d", iv)
+				}
+			}
+			return s
+		}
+		want := make(map[string]string, exRef.Result.RowCount)
+		for r := range exRef.Result.RowCount {
+			want[keyStr(exRef.Result.Columns[0].Cells[r])] = rowKey(&exRef.Result, r)
+		}
+		for r := range exPar.Result.RowCount {
+			k := keyStr(exPar.Result.Columns[0].Cells[r])
+			got := rowKey(&exPar.Result, r)
+			if w, ok := want[k]; !ok || w != got {
+				stmt.Release()
+				t.Fatalf("%q key %q par=%s want=(%s,%v)", sql, k, got, w, ok)
+			}
+			delete(want, k)
+		}
+		if len(want) != 0 {
+			stmt.Release()
+			t.Fatalf("%q missing %d groups", sql, len(want))
+		}
+		stmt.Release()
+	}
+
+	// Warm zero-alloc check for MIN/MAX, GROUP BY host, GROUP BY url, ORDER BY url.
+	for _, sql := range []string{
+		`SELECT MIN(url), MAX(url), COUNT(*) FROM fact`,
+		`SELECT host, COUNT(*), SUM(amount) FROM fact GROUP BY host`,
+		`SELECT url, COUNT(*) FROM fact GROUP BY url`,
+		`SELECT id, url FROM fact ORDER BY url ASC, id ASC`,
+	} {
+		stmt := prepareTypedColPlanStmt(t, sql)
+		for range 2 {
+			if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+				stmt.Release()
+				t.Fatal(err)
+			}
+		}
+		allocs := testing.AllocsPerRun(10, func() {
+			if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+				stmt.Release()
+				t.Fatal(err)
+			}
+		})
+		stmt.Release()
+		if allocs != 0 {
+			t.Errorf("%q warm allocs=%v, want 0", sql, allocs)
+		}
+	}
+}
+
+func TestVCSDAllNullTextMinMax(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "allnull.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = tbl.Close(); _ = f.Close() }()
+	const rows = 2048
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	b.ResetSchema(
+		columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64},
+		columnbatch.ColSpec{Name: "url", Type: columnbatch.TypeBytes},
+	)
+	keys := make([][]byte, rows)
+	for i := range rows {
+		k := make([]byte, 8)
+		binary.BigEndian.PutUint64(k, uint64(i))
+		keys[i] = k
+		b.Cols[0].AppendInt64(int64(i))
+		b.Cols[1].AppendNull()
+	}
+	b.Rows = rows
+	if err := tbl.PutColumnarBatch(keys, b); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = snap.Close() }()
+	schema := &ColumnarSchema{
+		Columns: []string{"id", "url"},
+		Types:   []columnbatch.ColType{columnbatch.TypeInt64, columnbatch.TypeBytes},
+	}
+	stmt := prepareTypedColPlanStmt(t, `SELECT MIN(url), MAX(url), COUNT(*), COUNT(url) FROM fact`)
+	defer stmt.Release()
+	var ex Exec
+	defer ex.Release()
+	if _, err := stmt.RunInto(&ex, FromFileColumnar(snap, schema), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !ex.Result.Columns[0].Cells[0].IsNull() || !ex.Result.Columns[1].Cells[0].IsNull() {
+		t.Fatalf("expected SQL NULL for MIN/MAX over all-NULL column")
+	}
+	if cAll, _ := ex.Result.Columns[2].Cells[0].Int64(); cAll != rows {
+		t.Fatalf("COUNT(*)=%d, want %d", cAll, rows)
+	}
+	if cCol, _ := ex.Result.Columns[3].Cells[0].Int64(); cCol != 0 {
+		t.Fatalf("COUNT(url)=%d, want 0", cCol)
+	}
 }

@@ -29,42 +29,47 @@ const (
 )
 
 type vcsdCachedCol struct {
-	ref          atomic.Int64
-	physCol      int
-	colType      columnbatch.ColType
-	scale        int8
-	bytes        uint64
-	valsOff      *exprjit.OffHeapInt64Slice
-	f64Off       *exprjit.OffHeapFloat64Slice
-	nullsOff     *exprjit.OffHeapUint64Slice
-	vals         []int64
-	f64          []float64
-	strViews     []exprjit.StringView16
-	strPrints    []uint32
-	strArena     []byte
-	nulls        []uint64
-	hasNulls     bool
-	allASCII     bool
-	safeSum      bool
-	hasNaN       bool
-	hasInf       bool
-	dictOnce     sync.Once
-	dictCodesOff *exprjit.OffHeapInt64Slice
-	dictCodes    []int64
-	dictViews    []exprjit.StringView16
-	dictOK       bool
-	dictTooHigh  bool
-	tsOnce       sync.Once
-	tsOK         bool
-	tsIsDate     bool
-	tsMicrosOff  *exprjit.OffHeapInt64Slice
-	tsMicros     []int64
-	uuidOnce     sync.Once
-	uuidOK       bool
-	uuidHiOff    *exprjit.OffHeapInt64Slice
-	uuidLoOff    *exprjit.OffHeapInt64Slice
-	uuidHi       []int64
-	uuidLo       []int64
+	ref             atomic.Int64
+	physCol         int
+	colType         columnbatch.ColType
+	scale           int8
+	bytes           uint64
+	valsOff         *exprjit.OffHeapInt64Slice
+	f64Off          *exprjit.OffHeapFloat64Slice
+	nullsOff        *exprjit.OffHeapUint64Slice
+	vals            []int64
+	f64             []float64
+	strViews        []exprjit.StringView16
+	strPrints       []uint32
+	strArena        []byte
+	nulls           []uint64
+	hasNulls        bool
+	allASCII        bool
+	safeSum         bool
+	hasNaN          bool
+	hasInf          bool
+	dictOnce        sync.Once
+	dictCodesOff    *exprjit.OffHeapInt64Slice
+	dictCodes       []int64
+	dictViews       []exprjit.StringView16
+	dictOK          bool
+	dictTooHigh     bool
+	nullDictOnce    sync.Once
+	nullDictCodes   []int32
+	nullDictViews   []exprjit.StringView16
+	nullDictOK      bool
+	nullDictTooHigh bool
+	tsOnce          sync.Once
+	tsOK            bool
+	tsIsDate        bool
+	tsMicrosOff     *exprjit.OffHeapInt64Slice
+	tsMicros        []int64
+	uuidOnce        sync.Once
+	uuidOK          bool
+	uuidHiOff       *exprjit.OffHeapInt64Slice
+	uuidLoOff       *exprjit.OffHeapInt64Slice
+	uuidHi          []int64
+	uuidLo          []int64
 }
 
 func (c *vcsdCachedCol) retain() {
@@ -107,6 +112,9 @@ func (c *vcsdCachedCol) release() {
 		c.dictCodes = nil
 		c.dictViews = nil
 		c.dictOK = false
+		c.nullDictCodes = nil
+		c.nullDictViews = nil
+		c.nullDictOK = false
 		c.tsMicros = nil
 		c.tsOK = false
 		c.tsIsDate = false
@@ -238,6 +246,135 @@ func (c *vcsdCachedCol) buildGroupDict() {
 	c.dictCodes = codes
 	c.dictViews = views
 	c.dictOK = true
+}
+
+func vcsdStrViewEqualViews(a, b exprjit.StringView16, arena []byte) bool {
+	if a.Len != b.Len || a.Prefix != b.Prefix {
+		return false
+	}
+	n := int(a.Len)
+	if n <= exprjit.StringView16MaxInline {
+		return a.Tail == b.Tail
+	}
+	if a.Tail == b.Tail {
+		return true
+	}
+	oa, ob := int(a.Tail), int(b.Tail)
+	return bytes.Equal(arena[oa:oa+n], arena[ob:ob+n])
+}
+
+type vcsdDictSlot struct {
+	print     uint32
+	codePlus1 int32
+}
+
+// ensureNullableGroupDict returns a cached int32 dictionary code per row
+// (-1 for NULL, 0..len(views)-1 for distinct non-null values) capped at
+// vcsdGroupDictMaxDistinct. Built via an open-addressed table keyed by
+// strPrints with zero string-header allocations.
+func (c *vcsdCachedCol) ensureNullableGroupDict() (codes []int32, views []exprjit.StringView16, hasNulls bool, ok bool) {
+	if c == nil || c.colType != columnbatch.TypeBytes || len(c.strViews) == 0 || len(c.strPrints) != len(c.strViews) {
+		return nil, nil, false, false
+	}
+	c.nullDictOnce.Do(func() {
+		c.buildNullableGroupDict()
+	})
+	if !c.nullDictOK || c.nullDictTooHigh {
+		return nil, nil, false, false
+	}
+	return c.nullDictCodes, c.nullDictViews, c.hasNulls, true
+}
+
+func (c *vcsdCachedCol) buildNullableGroupDict() {
+	n := len(c.strViews)
+	if n == 0 || len(c.strPrints) != n {
+		return
+	}
+	codes := make([]int32, n)
+	capSlots := 256
+	slots := make([]vcsdDictSlot, capSlots)
+	mask := capSlots - 1
+	views := make([]exprjit.StringView16, 0, 64)
+	arena := c.strArena
+	prints := c.strPrints
+	strViews := c.strViews
+	hasNulls := c.hasNulls
+	nulls := c.nulls
+	for r := range n {
+		if hasNulls && (nulls[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+			codes[r] = -1
+			continue
+		}
+		h := prints[r]
+		sv := strViews[r]
+		if sv.Len > exprjit.StringView16MaxInline && uint64(sv.Tail)+uint64(sv.Len) > uint64(len(arena)) {
+			return
+		}
+		idx := int(h) & mask
+		for {
+			sl := slots[idx]
+			if sl.codePlus1 == 0 {
+				if len(views) >= vcsdGroupDictMaxDistinct {
+					c.nullDictTooHigh = true
+					return
+				}
+				code := int32(len(views))
+				views = append(views, sv)
+				slots[idx] = vcsdDictSlot{print: h, codePlus1: code + 1}
+				codes[r] = code
+				if (len(views)+1)*2 > len(slots) {
+					newCap := len(slots) << 1
+					newMask := newCap - 1
+					newSlots := make([]vcsdDictSlot, newCap)
+					for _, old := range slots {
+						if old.codePlus1 == 0 {
+							continue
+						}
+						ni := int(old.print) & newMask
+						for newSlots[ni].codePlus1 != 0 {
+							ni = (ni + 1) & newMask
+						}
+						newSlots[ni] = old
+					}
+					slots = newSlots
+					mask = newMask
+				}
+				break
+			}
+			if sl.print == h {
+				code := sl.codePlus1 - 1
+				if vcsdStrViewEqualViews(sv, views[code], arena) {
+					codes[r] = code
+					break
+				}
+			}
+			idx = (idx + 1) & mask
+		}
+	}
+	c.nullDictCodes = codes
+	c.nullDictViews = views
+	c.nullDictOK = true
+}
+
+func vcsdPeekCachedColType(snap *durable.Snapshot, physCol int, maxRows uint64) (typ columnbatch.ColType, known, bad bool) {
+	router, gen, rows, eligible := vcsdSnapshotCacheKeyWithLimit(snap, maxRows)
+	if !eligible {
+		return 0, false, false
+	}
+	vcsdColCache.mu.RLock()
+	if i := findVCSDCacheEntryLocked(router, gen, rows); i >= 0 {
+		ent := vcsdColCache.entries[i]
+		if c, hit, isBad := ent.findCol(physCol); isBad {
+			vcsdColCache.mu.RUnlock()
+			return 0, false, true
+		} else if hit {
+			typ = c.colType
+			vcsdColCache.mu.RUnlock()
+			return typ, true, false
+		}
+	}
+	vcsdColCache.mu.RUnlock()
+	return 0, false, false
 }
 
 func vcsdIsNullAt(c *vcsdCachedCol, r int) bool {

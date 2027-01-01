@@ -604,6 +604,7 @@ func columnarScanErr(err error) (bool, error) {
 
 func beginFileColumnarExec(e *Exec) (normalizedFileOptions, error) {
 	e.Result.fileData.reset()
+	e.Result.unpinVCSDCols()
 	e.Stats = ExecStats{}
 	e.Workspace.clearColumnarGroupOrdered()
 	if err := e.Workspace.cancel.err(); err != nil {
