@@ -83,22 +83,16 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	} else {
 		colKinds = make([]copyBinaryKind, len(colNames))
 	}
-	srcTable := cmd.table
-	srcSchema := cmd.schema
-	if srcTable == "" && cmd.query != "" {
-		if sel, pErr := sqlast.Parse(cmd.query); pErr == nil && len(sel.From) == 1 && sel.From[0].Kind == sqlast.RelationTable {
-			srcTable = sel.From[0].Name
-		}
+	var stackCols [32]column
+	var cols []column
+	if len(colNames) <= len(stackCols) {
+		cols = stackCols[:0]
 	}
-	if srcTable != "" {
-		tmpCmd := &copyCommand{schema: srcSchema, table: srcTable}
-		if _, colMap, rErr := s.resolveCopyColumns(tmpCmd); rErr == nil {
-			for i, name := range colNames {
-				if info, ok := colMap.lookup(name); ok {
-					colKinds[i] = resolveCopyBinaryKind(info)
-				}
-			}
-		}
+	var stackSchema [32]query.OutputColumn
+	cols = columnsFor(cols, colNames, stmt.AppendSchema(stackSchema[:0]))
+	s.enrichResultColumns(cols, selectSQL, true)
+	for i := range cols {
+		colKinds[i] = copyBinaryKindForOID(cols[i].typ.oid)
 	}
 	s.w.copyResponse(msgCopyOutResponse, cmd.wireFormat(), len(colNames))
 

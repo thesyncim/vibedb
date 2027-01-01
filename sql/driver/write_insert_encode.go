@@ -86,6 +86,11 @@ func classifyFlatScalar(value any) flatScalar {
 		return flatScalar{kind: flatScalarString, str: *v}
 	case []byte:
 		return flatScalar{kind: flatScalarString, str: byteview.String(v)}
+	case *[]byte:
+		if v == nil {
+			return flatScalar{kind: flatScalarNull}
+		}
+		return flatScalar{kind: flatScalarString, str: byteview.String(*v)}
 	case query.Number:
 		return flatScalar{kind: flatScalarNumber, str: string(v)}
 	case *query.Number:

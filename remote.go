@@ -181,6 +181,19 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 		r.recv = nil
 	}
 	if status != 0 {
+		if status == remoteSQLStateStatus && len(body) >= 6 && validRemoteSQLState(string(body[1:6])) {
+			causeCode := body[0]
+			sqlstate := string(body[1:6])
+			msg := string(body[6:])
+			var cause error
+			if int(causeCode) < len(remoteErrors) {
+				cause = remoteErrors[causeCode]
+				if op == queryOp && cause == ErrRemoteLimit {
+					cause = errors.Join(cause, ErrRemoteOutcomeUnknown)
+				}
+			}
+			return nil, &remoteError{msg: msg, cause: cause, sqlstate: sqlstate}
+		}
 		msg := string(body)
 		if int(status) < len(remoteErrors) {
 			cause := remoteErrors[status]
@@ -188,7 +201,7 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 				// RETURNING may already have published before encoding failed.
 				cause = errors.Join(cause, ErrRemoteOutcomeUnknown)
 			}
-			return nil, &remoteError{msg, cause}
+			return nil, &remoteError{msg: msg, cause: cause}
 		}
 		return nil, errors.New(msg)
 	}
@@ -196,12 +209,14 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 }
 
 type remoteError struct {
-	msg   string
-	cause error
+	msg      string
+	cause    error
+	sqlstate string
 }
 
-func (e *remoteError) Error() string { return e.msg }
-func (e *remoteError) Unwrap() error { return e.cause }
+func (e *remoteError) Error() string    { return e.msg }
+func (e *remoteError) Unwrap() error    { return e.cause }
+func (e *remoteError) SQLState() string { return e.sqlstate }
 
 func (r *Remote) Close() error {
 	if r == nil {

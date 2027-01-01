@@ -73,6 +73,39 @@ func isCopyTimeType(col sqldriver.ColumnInfo) bool {
 	}
 }
 
+func copyBinaryKindForOID(oid int32) copyBinaryKind {
+	switch oid {
+	case oidInt2:
+		return copyBinInt2
+	case oidInt4:
+		return copyBinInt4
+	case oidInt8:
+		return copyBinInt8
+	case oidFloat4:
+		return copyBinFloat4
+	case oidFloat8, oidNumeric:
+		return copyBinFloatAny
+	case oidBool:
+		return copyBinBool
+	case oidBytea:
+		return copyBinBytea
+	case oidUUID:
+		return copyBinUUID
+	case oidDate:
+		return copyBinDate
+	case oidTimestamp:
+		return copyBinTimestamp
+	case oidTimestamptz:
+		return copyBinTimestamptz
+	case oidJSON:
+		return copyBinJSON
+	case oidJSONB:
+		return copyBinJSONB
+	default:
+		return copyBinText
+	}
+}
+
 func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
 	rawSQL := strings.TrimSpace(col.SQLType)
 	if rawSQL == "" {

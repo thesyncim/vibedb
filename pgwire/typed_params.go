@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibeexpr/pginput"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/pgv3enc"
 )
@@ -46,6 +48,13 @@ func paramDecodeNeed(raw []byte, format int16, oid int32, kind sqldriver.ParamKi
 	case oidNumeric:
 		if format == formatBinary {
 			return pgv3enc.BinaryNumericMaxLen(raw)
+		}
+		if bytes.IndexByte(raw, '.') >= 0 {
+			if len(raw) >= maxPortalBytes {
+				return maxPortalBytes + 1
+			}
+			// Normalizing ".01" or "-.01" inserts a leading '0' before '.'.
+			return len(raw) + 1
 		}
 	case oidDate:
 		return 10 // "YYYY-MM-DD"
@@ -130,6 +139,83 @@ func storeDecodedText(slot *boundValueSlot, decodeStore *[]byte, decoded []byte,
 	*decodeStore = decoded
 	slot.text = byteview.String(decoded[start:len(decoded):len(decoded)])
 	return &slot.text
+}
+
+// appendNormalizedPGNumeric normalizes a validated PostgreSQL text decimal
+// spelling (trimming ASCII whitespace, stripping '_' and leading '+', adding
+// a leading '0' before '.', dropping trailing '.', and collapsing zero to "0")
+// into a strictly valid RFC 8259 JSON number appended to dst. Output length is
+// guaranteed to be at most len(raw)+1.
+func appendNormalizedPGNumeric(dst, raw []byte) ([]byte, bool) {
+	s := pgv3enc.TrimASCIIBytes(raw)
+	if len(s) == 0 {
+		return dst, false
+	}
+	neg := false
+	switch s[0] {
+	case '-':
+		neg = true
+		s = s[1:]
+	case '+':
+		s = s[1:]
+	}
+	if len(s) == 0 || (s[0] != '.' && (s[0] < '0' || s[0] > '9')) {
+		return dst, false
+	}
+	mantissa, exp := s, []byte(nil)
+	if idx := bytes.IndexAny(s, "eE"); idx >= 0 {
+		mantissa, exp = s[:idx], s[idx:]
+	}
+	whole, frac := mantissa, []byte(nil)
+	if dot := bytes.IndexByte(mantissa, '.'); dot >= 0 {
+		whole, frac = mantissa[:dot], mantissa[dot+1:]
+	}
+	start := len(dst)
+	if neg {
+		dst = append(dst, '-')
+	}
+	wroteWhole := false
+	for _, c := range whole {
+		if c == '_' {
+			continue
+		}
+		if !wroteWhole && c == '0' {
+			continue
+		}
+		dst = append(dst, c)
+		wroteWhole = true
+	}
+	hasNonZero := wroteWhole
+	if !wroteWhole {
+		dst = append(dst, '0')
+	}
+	fracDot := -1
+	for _, c := range frac {
+		if c == '_' {
+			continue
+		}
+		if fracDot < 0 {
+			fracDot = len(dst)
+			dst = append(dst, '.')
+		}
+		if c != '0' {
+			hasNonZero = true
+		}
+		dst = append(dst, c)
+	}
+	if !hasNonZero {
+		return append(dst[:start], '0'), true
+	}
+	for _, c := range exp {
+		if c == '_' {
+			continue
+		}
+		dst = append(dst, c)
+	}
+	if !vibejson.ValidNumber(dst[start:]) {
+		return dst[:start], false
+	}
+	return dst, true
 }
 
 // bindBinaryDate decodes PostgreSQL's 4-byte big-endian int32 days since

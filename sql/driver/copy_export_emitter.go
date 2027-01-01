@@ -653,6 +653,7 @@ func appendCopyTextDirect(dst, src []byte, delim byte) []byte {
 }
 
 func appendCopyCSVDirect(dst, src []byte, opts CopyExportOptions) []byte {
+	sameEsc := opts.Escape == opts.Quote
 	needQuote := len(src) == 0 || (len(src) == len(opts.NullStr) && byteview.String(src) == opts.NullStr)
 	if !needQuote {
 		n := len(src)
@@ -660,6 +661,9 @@ func appendCopyCSVDirect(dst, src []byte, opts CopyExportOptions) []byte {
 		for n-i >= 8 {
 			w := binary.LittleEndian.Uint64(src[i : i+8])
 			mask := fastconv.SWARMatchByte(w, opts.Delim) | fastconv.SWARMatchByte(w, opts.Quote) | fastconv.SWARMatchByte(w, '\n') | fastconv.SWARMatchByte(w, '\r')
+			if !sameEsc {
+				mask |= fastconv.SWARMatchByte(w, opts.Escape)
+			}
 			if mask != 0 {
 				needQuote = true
 				break
@@ -669,7 +673,7 @@ func appendCopyCSVDirect(dst, src []byte, opts CopyExportOptions) []byte {
 		if !needQuote {
 			for ; i < n; i++ {
 				c := src[i]
-				if c == opts.Delim || c == opts.Quote || c == '\n' || c == '\r' {
+				if c == opts.Delim || c == opts.Quote || (!sameEsc && c == opts.Escape) || c == '\n' || c == '\r' {
 					needQuote = true
 					break
 				}
@@ -681,8 +685,8 @@ func appendCopyCSVDirect(dst, src []byte, opts CopyExportOptions) []byte {
 	}
 	dst = append(dst, opts.Quote)
 	for _, c := range src {
-		if c == opts.Quote {
-			dst = append(dst, opts.Escape, opts.Quote)
+		if c == opts.Quote || (!sameEsc && c == opts.Escape) {
+			dst = append(dst, opts.Escape, c)
 		} else {
 			dst = append(dst, c)
 		}

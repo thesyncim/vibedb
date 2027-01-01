@@ -6,6 +6,7 @@ import (
 	"math"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson"
@@ -28,6 +29,7 @@ type copyValueSlot struct {
 	f64     float64
 	boolean bool
 	str     string
+	num     query.Number
 	buf     []byte
 }
 
@@ -219,6 +221,21 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 		if v, ok := parseInt64SWAR(raw); ok {
 			slot.i64 = v
 			return &slot.i64, nil
+		}
+		if isCopyExactDecimalType(col) {
+			ok, err := pginput.Numeric(byteview.String(raw), 0, 0, nil)
+			if err != nil || !ok {
+				return nil, newError(sqlstateInvalidTextRepresentation,
+					fmt.Sprintf("invalid input syntax for type numeric: %q", raw))
+			}
+			normalized, normOK := appendNormalizedPGNumeric(slot.buf[:0], raw)
+			if !normOK {
+				return nil, newError(sqlstateInvalidTextRepresentation,
+					fmt.Sprintf("invalid input syntax for type numeric: %q", raw))
+			}
+			slot.buf = normalized
+			slot.num = query.Number(byteview.String(slot.buf))
+			return &slot.num, nil
 		}
 		v, ok := parseFloat64Fast(raw)
 		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {

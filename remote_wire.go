@@ -60,8 +60,28 @@ var (
 		driver.ErrSavepointNotFound, driver.ErrUnsupportedIsolation, driver.ErrTransactionTooLarge,
 		driver.ErrDDLInTransaction, driver.ErrTransactionUnsupportedLane, ErrRemoteOutcomeUnknown,
 		driver.ErrGraphLimit, driver.ErrGraphVertex,
+		query.ErrScalarDivisionByZero, query.ErrScalarInvalidText, query.ErrScalarNumericRange,
+		query.ErrScalarType, driver.ErrCheckViolation, driver.ErrPermissionDenied,
+		driver.ErrDeadlockDetected, driver.ErrLockNotAvailable,
 	}
 )
+
+// remoteSQLStateStatus carries a sentinel error code and a 5-byte ASCII
+// SQLSTATE prefix before the message text while remaining v1 wire-compatible.
+const remoteSQLStateStatus byte = 254
+
+func validRemoteSQLState(code string) bool {
+	if len(code) != 5 {
+		return false
+	}
+	for i := range code {
+		c := code[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
 
 type packet []byte
 
@@ -263,9 +283,11 @@ func (p packet) argument(a any) (packet, error) {
 			return p.argumentText(argString, *v)
 		}
 	case []byte:
-		return p.argumentBytes(argBytes, v)
-	case *[]byte:
 		if v != nil {
+			return p.argumentBytes(argBytes, v)
+		}
+	case *[]byte:
+		if v != nil && *v != nil {
 			return p.argumentBytes(argBytes, *v)
 		}
 	case query.Number:

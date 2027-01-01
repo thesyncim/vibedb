@@ -91,6 +91,7 @@ func nextArrayElement(raw []byte, from int) (element []byte, next int, ok bool) 
 // value encodes one element and returns its bytes, nil for NULL. They are
 // valid until the next call.
 func (a *arrayEncoder) value(element []byte) ([]byte, error) {
+	element = pgv3enc.TrimASCIIBytes(element)
 	if string(element) == "null" {
 		return nil, nil
 	}
@@ -98,6 +99,9 @@ func (a *arrayEncoder) value(element []byte) ([]byte, error) {
 	cell, err := query.ParseJSONCellInto(element, &a.scratch)
 	if err != nil {
 		return nil, err
+	}
+	if cell.IsNull() {
+		return nil, nil
 	}
 	dst := a.field[:0]
 	switch a.op {

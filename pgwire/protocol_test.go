@@ -628,8 +628,8 @@ func TestExtendedQueryPortalSuspension(t *testing.T) {
 			t.Fatalf("row %d = %q, want %d", i, rows[i][0], i+1)
 		}
 	}
-	if tag := commandTagOf(t, msgs); tag != "SELECT 7" {
-		t.Fatalf("CommandComplete tag is %q, want portal total SELECT 7", tag)
+	if tag := commandTagOf(t, msgs); tag != "SELECT 2" {
+		t.Fatalf("CommandComplete tag is %q, want final Execute row count SELECT 2", tag)
 	}
 
 	// Sync commits the implicit transaction and closes its non-holdable portal.

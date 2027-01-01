@@ -447,7 +447,7 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 		return true, s.queryCanceledError()
 	}
 	keyVal, hasKey := resolveDirectPipelineKey(stmt.pipelineSpec, p.args)
-	if s.directPipelineConflicts(stmt.pipelineSpec, keyVal, hasKey) {
+	if s.hasUnsyncedDirectExec() || s.directPipelineConflicts(stmt.pipelineSpec, keyVal, hasKey) {
 		if err := s.drainDirectPendingIfAny(); err != nil {
 			return true, err
 		}
@@ -504,6 +504,22 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 		conflictHasKey: hasKey,
 	})
 	return true, nil
+}
+
+// hasUnsyncedDirectExec reports whether directPending contains an in-flight
+// write that has not yet been closed by a Sync boundary (ReadyForQuery).
+// Same-Sync writes must verify the prior write before executing so a failure
+// suppresses subsequent commands in the batch without committing them.
+func (s *session) hasUnsyncedDirectExec() bool {
+	for i := len(s.directPending) - 1; i >= 0; i-- {
+		switch s.directPending[i].kind {
+		case pendingDirectReadyForQuery:
+			return false
+		case pendingDirectExecResult:
+			return true
+		}
+	}
+	return false
 }
 
 // drainDirectPendingIfAny is drainDirectPending guarded by a length check,

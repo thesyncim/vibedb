@@ -591,6 +591,7 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 	if limit > 0 {
 		want = int(limit)
 	}
+	sentRows := 0
 	for want != 0 && !e.last {
 		n, err := p.runtime.nextRun(want, e)
 		if err != nil {
@@ -606,7 +607,9 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 			}
 			from := at
 			w.out, at, err = e.appendRows(w.out, from, n, retainedBuffer)
-			p.row += at - from
+			delta := at - from
+			p.row += delta
+			sentRows += delta
 			if err != nil {
 				return fail(err)
 			}
@@ -659,9 +662,9 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 		s.server.recordStatementStatForPrepared(p.stmt, s.database, s.user, time.Since(p.execStart), int64(p.row))
 	}
 	if kind == sqlast.KindSelect {
-		s.w.commandCompleteSelect(p.row)
+		s.w.commandCompleteSelect(sentRows)
 	} else {
-		s.w.commandCompleteRuntime(kind, int64(p.row), "")
+		s.w.commandCompleteRuntime(kind, int64(sentRows), "")
 	}
 	return nil
 }
