@@ -664,22 +664,34 @@ func (c *conn) classifyQueryCatalogFacts(ctx context.Context, src string, tree *
 		t = c.db.tables.get(s.query.Table())
 	}
 	if t != nil {
+		allowPrimaryPlan := true
+		if tree.Kind == sqlast.KindSelect && tree.Select != nil && len(tree.Select.From) > 0 {
+			from0 := &tree.Select.From[0]
+			if from0.Kind != sqlast.RelationTable || from0.Query != nil || from0.Lateral != nil {
+				allowPrimaryPlan = from0.Kind == sqlast.RelationCTE && s.query.CanFuseCTE()
+			}
+		}
 		drivingPredicate := s.query.DrivingPredicate()
+		if !allowPrimaryPlan {
+			drivingPredicate = nil
+		}
 		s.rowQuery = !aggregates(tree.Select) && !s.query.UsesFullText() &&
 			serializableDirectRelationSelect(tree.Select, s.query.Table())
-		s.indexLookup = s.rowQuery && readsIndexKey(drivingPredicate, t.meta)
-		if len(t.primaries) <= 1 {
-			s.primaryRange = compilePrimaryRangeProgram(drivingPredicate, t.meta.PrimaryKey)
-			s.pointPredicate = compilePrimaryPointPredicate(drivingPredicate, t.meta.PrimaryKey)
-			if s.pointPredicate != nil {
-				s.pointPath, s.pointCandidate = t.meta.PrimaryKey, true
-			}
-			s.serialPointSafe = s.pointCandidate && serializableDirectRelationSelect(tree.Select, s.query.Table())
-			s.primaryPoint = s.pointCandidate && s.pointPath == t.meta.PrimaryKey
-		} else {
-			s.primaryRange = compileCompositePrimaryRangeProgram(drivingPredicate, t.meta.primaryKeyPaths())
-			if s.primaryRange != nil && s.primaryRange.exactPoint {
-				s.compositePointCandidate = true
+		s.indexLookup = allowPrimaryPlan && s.rowQuery && readsIndexKey(drivingPredicate, t.meta)
+		if allowPrimaryPlan {
+			if len(t.primaries) <= 1 {
+				s.primaryRange = compilePrimaryRangeProgram(drivingPredicate, t.meta.PrimaryKey)
+				s.pointPredicate = compilePrimaryPointPredicate(drivingPredicate, t.meta.PrimaryKey)
+				if s.pointPredicate != nil {
+					s.pointPath, s.pointCandidate = t.meta.PrimaryKey, true
+				}
+				s.serialPointSafe = s.pointCandidate && serializableDirectRelationSelect(tree.Select, s.query.Table())
+				s.primaryPoint = s.pointCandidate && s.pointPath == t.meta.PrimaryKey
+			} else {
+				s.primaryRange = compileCompositePrimaryRangeProgram(drivingPredicate, t.meta.primaryKeyPaths())
+				if s.primaryRange != nil && s.primaryRange.exactPoint {
+					s.compositePointCandidate = true
+				}
 			}
 		}
 	}

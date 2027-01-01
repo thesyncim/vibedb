@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
+	"errors"
 	"io"
 	"reflect"
 	"time"
@@ -28,7 +29,8 @@ type rows struct {
 	schemaOK       bool
 	closed         bool
 	// more yields the cursors after cursor, for a streamed RETURNING.
-	more *insertReturning
+	more       *insertReturning
+	mutCTEGate *mutationCTEGate
 }
 
 var (
@@ -88,6 +90,10 @@ func (r *rows) Close() error {
 		r.ownedStmt = nil
 		_ = owned.Close()
 	}
+	if gate := r.mutCTEGate; gate != nil {
+		r.mutCTEGate = nil
+		err = errors.Join(err, gate.commitOrRelease())
+	}
 	// Output headers borrow the compiled statement's immutable plan storage.
 	// ColumnTypes may have populated this connection-owned cache, so merely
 	// dropping stmt would still retain the plan through these strings. Clear
@@ -106,17 +112,33 @@ func (r *rows) Next(dest []sqldriver.Value) error {
 	}
 	for !r.cursor.Next() {
 		if r.more == nil {
+			if gate := r.mutCTEGate; gate != nil {
+				r.mutCTEGate = nil
+				if err := gate.commitOrRelease(); err != nil {
+					return err
+				}
+			}
 			return io.EOF
 		}
 		ok, err := r.more.next(&r.cursor)
 		if err != nil {
 			r.more.close()
 			r.more = nil
+			if gate := r.mutCTEGate; gate != nil {
+				r.mutCTEGate = nil
+				err = errors.Join(err, gate.rollback())
+			}
 			return err
 		}
 		if !ok {
 			r.more.close()
 			r.more = nil
+			if gate := r.mutCTEGate; gate != nil {
+				r.mutCTEGate = nil
+				if err := gate.commitOrRelease(); err != nil {
+					return err
+				}
+			}
 			return io.EOF
 		}
 	}
@@ -261,6 +283,7 @@ func (c *conn) resetRows(
 		r.more.close()
 	}
 	r.more, c.returningStream = c.returningStream, nil
+	r.mutCTEGate = nil
 	return r
 }
 

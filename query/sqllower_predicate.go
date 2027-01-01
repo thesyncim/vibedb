@@ -257,6 +257,29 @@ func (s *Statement) leafForm(e *sqlast.Expr, args []any) (leafForm, error) {
 	spec := s.spec(e.Path)
 	switch e.Kind {
 	case sqlast.ExprConstant:
+		if e.Value.Kind == sqlast.OperandParam {
+			value, known, err := s.operand(e.Value, args)
+			if err != nil {
+				return leafForm{}, err
+			}
+			if !known {
+				return leafForm{noTrue: true, noFalse: true}, nil
+			}
+			b, ok := value.(bool)
+			if !ok {
+				if s.prepareMode {
+					if n, isInt := value.(int64); isInt && n == 0 {
+						return leafForm{pred: alwaysTruePred(), total: true}, nil
+					}
+				}
+				return leafForm{}, fmt.Errorf("query: a constant predicate must be Boolean")
+			}
+			predicate := neverTrue()
+			if b {
+				predicate = alwaysTruePred()
+			}
+			return leafForm{pred: predicate, total: true}, nil
+		}
 		if e.Value.Kind != sqlast.OperandBool {
 			return leafForm{}, fmt.Errorf("query: a constant predicate must be Boolean")
 		}

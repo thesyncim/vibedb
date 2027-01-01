@@ -3,8 +3,10 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +16,67 @@ import (
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/query"
 )
+
+// mutationCTEGate owns the implicit durable transaction or internal savepoint
+// wrapping one data-modifying CTE statement until its result stream completes
+// cleanly, fails, or closes.
+type mutationCTEGate struct {
+	conn      *conn
+	tx        sqldriver.Tx
+	spName    string
+	startedTx bool
+	done      bool
+}
+
+func (g *mutationCTEGate) rollback() error {
+	if g == nil || g.done {
+		return nil
+	}
+	g.done = true
+	c, tx, spName, startedTx := g.conn, g.tx, g.spName, g.startedTx
+	g.conn, g.tx = nil, nil
+	if startedTx {
+		if tx != nil {
+			return tx.Rollback()
+		}
+		return nil
+	}
+	if c != nil && spName != "" {
+		return errors.Join(
+			c.execSavepointTree(&sqlast.Statement{
+				Kind:                sqlast.KindRollbackToSavepoint,
+				RollbackToSavepoint: &sqlast.SavepointStmt{Name: spName},
+			}),
+			c.execSavepointTree(&sqlast.Statement{
+				Kind:             sqlast.KindReleaseSavepoint,
+				ReleaseSavepoint: &sqlast.SavepointStmt{Name: spName},
+			}),
+		)
+	}
+	return nil
+}
+
+func (g *mutationCTEGate) commitOrRelease() error {
+	if g == nil || g.done {
+		return nil
+	}
+	g.done = true
+	c, tx, spName, startedTx := g.conn, g.tx, g.spName, g.startedTx
+	g.conn, g.tx = nil, nil
+	if startedTx {
+		if tx != nil {
+			return tx.Commit()
+		}
+		return nil
+	}
+	if c != nil && spName != "" {
+		return c.execSavepointTree(&sqlast.Statement{
+			Kind:             sqlast.KindReleaseSavepoint,
+			ReleaseSavepoint: &sqlast.SavepointStmt{Name: spName},
+		})
+	}
+	return nil
+}
 
 func hasMutationCTE(sel *sqlast.SelectStmt) bool {
 	if sel == nil || sel.With == nil {
@@ -116,6 +179,10 @@ func (c *conn) populateMutationCTEPreparedSchema(ctx context.Context, s *stmt) e
 				canProbe = false
 				break
 			}
+			var subSchema []query.OutputColumn
+			if subStmt.query != nil {
+				subSchema = subStmt.query.AppendSchema(nil)
+			}
 			stub.WriteString("SELECT ")
 			for ci, col := range cols {
 				if ci > 0 {
@@ -125,7 +192,11 @@ func (c *conn) populateMutationCTEPreparedSchema(ctx context.Context, s *stmt) e
 				if ci < len(subStmt.timestampCols) {
 					tsKind = subStmt.timestampCols[ci]
 				}
-				stub.WriteString(sqlNullLiteralForCTEColumn(tsKind))
+				var colMeta query.OutputColumn
+				if ci < len(subSchema) {
+					colMeta = subSchema[ci]
+				}
+				stub.WriteString(sqlNullLiteralForCTEColumn(tsKind, colMeta))
 				stub.WriteString(" AS ")
 				stub.WriteString(quoteSQLIdent(col))
 			}
@@ -286,6 +357,28 @@ func (s *stmt) queryMutationCTEArgs(ctx context.Context, args []any) (*rows, err
 	return s.conn.queryMutationCTE(ctx, s.text, s.tree.Select, named)
 }
 
+func (c *conn) beginMutationCTEDurableGate(ctx context.Context) (*mutationCTEGate, error) {
+	const internalSP = "__vibedb_mutation_cte_internal_sp"
+	gate := &mutationCTEGate{conn: c}
+	if !c.inActiveTx() {
+		tx, err := c.BeginTx(ctx, sqldriver.TxOptions{})
+		if err != nil {
+			return nil, err
+		}
+		gate.tx = tx
+		gate.startedTx = true
+		return gate, nil
+	}
+	if err := c.execSavepointTree(&sqlast.Statement{
+		Kind:      sqlast.KindSavepoint,
+		Savepoint: &sqlast.SavepointStmt{Name: internalSP},
+	}); err != nil {
+		return nil, err
+	}
+	gate.spName = internalSP
+	return gate, nil
+}
+
 // queryMutationCTE executes a WITH statement containing one or more
 // data-modifying CTEs. originalSQL is always the '?' placeholder form produced
 // by rewriteDriverNumberedParameters (or pgwire's rewriteNumberedParameters),
@@ -381,6 +474,7 @@ func (c *conn) queryMutationCTE(
 	// only the targeted table maps and share their immutable row bytes.
 	// Keep sequence advances, as for an ordinary transaction rollback.
 	published := false
+	var durableGate *mutationCTEGate
 	if c.memory != nil {
 		tc := c.temps
 		if tc.txReadOnly {
@@ -412,6 +506,17 @@ func (c *conn) queryMutationCTE(
 				tc.applyOnCommit()
 			}
 		}()
+	} else {
+		gate, err := c.beginMutationCTEDurableGate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		durableGate = gate
+		defer func() {
+			if !published && durableGate != nil {
+				_ = durableGate.rollback()
+			}
+		}()
 	}
 	var reps []replacement
 	for pi := range prepared {
@@ -427,14 +532,31 @@ func (c *conn) queryMutationCTE(
 		}
 		var cols []string
 		var colTSKinds []sqlast.TimestampTypeKind
-		var matRows [][]sqldriver.Value
+		var colSchema []query.OutputColumn
+		var matRowLiterals [][]string
 		if subStmt.tree.ReturnsRows() {
 			colTSKinds = append([]sqlast.TimestampTypeKind(nil), subStmt.timestampCols...)
+			if subStmt.query != nil {
+				colSchema = subStmt.query.AppendSchema(nil)
+			}
 			r, qErr := subStmt.QueryContext(ctx, subValues)
 			if qErr != nil {
 				return nil, qErr
 			}
 			cols = append([]string(nil), r.Columns()...)
+			nativeRows, isNative := r.(*rows)
+			colTSKindAt := func(ci int) sqlast.TimestampTypeKind {
+				if ci >= 0 && ci < len(colTSKinds) {
+					return colTSKinds[ci]
+				}
+				return sqlast.TimestampTypeNone
+			}
+			colMetaAt := func(ci int) query.OutputColumn {
+				if ci >= 0 && ci < len(colSchema) {
+					return colSchema[ci]
+				}
+				return query.OutputColumn{}
+			}
 			for {
 				row := make([]sqldriver.Value, len(cols))
 				nErr := r.Next(row)
@@ -445,7 +567,15 @@ func (c *conn) queryMutationCTE(
 					_ = r.Close()
 					return nil, nErr
 				}
-				matRows = append(matRows, row)
+				literals := make([]string, len(cols))
+				for ci, v := range row {
+					var cellKind query.ValueType
+					if isNative {
+						cellKind = nativeRows.cursor.Cell(ci).Kind()
+					}
+					literals[ci] = sqlLiteralForCTEValueWithMeta(v, cellKind, colTSKindAt(ci), colMetaAt(ci))
+				}
+				matRowLiterals = append(matRowLiterals, literals)
 			}
 			_ = r.Close()
 		} else {
@@ -462,34 +592,40 @@ func (c *conn) queryMutationCTE(
 			}
 			return sqlast.TimestampTypeNone
 		}
+		colMetaAt := func(ci int) query.OutputColumn {
+			if ci >= 0 && ci < len(colSchema) {
+				return colSchema[ci]
+			}
+			return query.OutputColumn{}
+		}
 
 		// Build a pure SELECT replacement for this CTE body, preserving
-		// TIMESTAMP vs TIMESTAMPTZ types for both materialized rows and empty sets.
+		// column types for both materialized rows and empty sets.
 		var b strings.Builder
 		if len(cols) == 0 {
 			b.WriteString("SELECT 1 WHERE FALSE")
-		} else if len(matRows) == 0 {
+		} else if len(matRowLiterals) == 0 {
 			b.WriteString("SELECT ")
 			for ci, col := range cols {
 				if ci > 0 {
 					b.WriteString(", ")
 				}
-				b.WriteString(sqlNullLiteralForCTEColumn(colTSKindAt(ci)))
+				b.WriteString(sqlNullLiteralForCTEColumn(colTSKindAt(ci), colMetaAt(ci)))
 				b.WriteString(" AS ")
 				b.WriteString(quoteSQLIdent(col))
 			}
 			b.WriteString(" WHERE FALSE")
 		} else {
-			for ri, row := range matRows {
+			for ri, row := range matRowLiterals {
 				if ri > 0 {
 					b.WriteString(" UNION ALL ")
 				}
 				b.WriteString("SELECT ")
-				for ci, v := range row {
+				for ci, lit := range row {
 					if ci > 0 {
 						b.WriteString(", ")
 					}
-					b.WriteString(sqlLiteralForCTEValueTyped(v, colTSKindAt(ci)))
+					b.WriteString(lit)
 					if ri == 0 {
 						b.WriteString(" AS ")
 						b.WriteString(quoteSQLIdent(cols[ci]))
@@ -522,24 +658,106 @@ func (c *conn) queryMutationCTE(
 		return nil, fmt.Errorf("vibedb: unexpected rows implementation %T from mutation CTE", res)
 	}
 	rs.ownedStmt = finalStmt
+	rs.mutCTEGate = durableGate
 	published = true
 	return rs, nil
 }
 
-func sqlNullLiteralForCTEColumn(tsKind sqlast.TimestampTypeKind) string {
+func sqlNullLiteralForCTEColumn(tsKind sqlast.TimestampTypeKind, col query.OutputColumn) string {
 	switch tsKind {
 	case sqlast.TimestampTypeWithTZ:
 		return "CAST(NULL AS TIMESTAMPTZ)"
 	case sqlast.TimestampTypeNoTZ:
 		return "CAST(NULL AS TIMESTAMP)"
+	}
+	switch col.Representation {
+	case query.OutputSQLFloat8:
+		return "CAST(NULL AS DOUBLE PRECISION)"
+	case query.OutputSQLNumeric:
+		return "CAST(NULL AS NUMERIC)"
+	case query.OutputSQLInt8:
+		return "CAST(NULL AS BIGINT)"
+	case query.OutputSQLInt4:
+		return "CAST(NULL AS INTEGER)"
+	case query.OutputSQLInt2:
+		return "CAST(NULL AS SMALLINT)"
+	case query.OutputSQLBool:
+		return "CAST(NULL AS BOOLEAN)"
+	}
+	if col.Type == query.TypeJSON {
+		return "CAST(NULL AS JSONB)"
+	}
+	return "NULL"
+}
+
+func isCTENumericToken(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[i] == '-' || s[i] == '+' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		digits++
+		i++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			digits++
+			i++
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '-' || s[i] == '+') {
+			i++
+		}
+		expDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			expDigits++
+			i++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
+func sqlNonFiniteFloatLiteral(s string) (string, bool) {
+	switch strings.ToLower(s) {
+	case "nan", "+nan", "-nan":
+		return "CAST('NaN' AS DOUBLE PRECISION)", true
+	case "inf", "+inf", "infinity", "+infinity":
+		return "CAST('Infinity' AS DOUBLE PRECISION)", true
+	case "-inf", "-infinity":
+		return "CAST('-Infinity' AS DOUBLE PRECISION)", true
 	default:
-		return "NULL"
+		return "", false
 	}
 }
 
 func sqlLiteralForCTEValueTyped(v sqldriver.Value, tsKind sqlast.TimestampTypeKind) string {
-	if v == nil {
-		return sqlNullLiteralForCTEColumn(tsKind)
+	return sqlLiteralForCTEValueWithMeta(v, query.TypeAny, tsKind, query.OutputColumn{})
+}
+
+func sqlLiteralForCTEValueWithMeta(
+	v sqldriver.Value,
+	cellKind query.ValueType,
+	tsKind sqlast.TimestampTypeKind,
+	col query.OutputColumn,
+) string {
+	if v == nil || cellKind == query.TypeNull {
+		return sqlNullLiteralForCTEColumn(tsKind, col)
 	}
 	switch x := v.(type) {
 	case bool:
@@ -550,11 +768,43 @@ func sqlLiteralForCTEValueTyped(v sqldriver.Value, tsKind sqlast.TimestampTypeKi
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case float64:
+		if math.IsNaN(x) {
+			return "CAST('NaN' AS DOUBLE PRECISION)"
+		}
+		if math.IsInf(x, 1) {
+			return "CAST('Infinity' AS DOUBLE PRECISION)"
+		}
+		if math.IsInf(x, -1) {
+			return "CAST('-Infinity' AS DOUBLE PRECISION)"
+		}
 		return strconv.FormatFloat(x, 'g', -1, 64)
 	case string:
+		if cellKind == query.TypeNumber || col.Type == query.TypeNumber {
+			if nf, ok := sqlNonFiniteFloatLiteral(x); ok {
+				return nf
+			}
+			if isCTENumericToken(x) {
+				return x
+			}
+		}
+		if cellKind == query.TypeJSON || col.Type == query.TypeJSON {
+			return "CAST('" + strings.ReplaceAll(x, "'", "''") + "' AS JSONB)"
+		}
 		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
 	case []byte:
-		return "'" + strings.ReplaceAll(string(x), "'", "''") + "'"
+		s := string(x)
+		if cellKind == query.TypeNumber || col.Type == query.TypeNumber {
+			if nf, ok := sqlNonFiniteFloatLiteral(s); ok {
+				return nf
+			}
+			if isCTENumericToken(s) {
+				return s
+			}
+		}
+		if cellKind == query.TypeJSON || col.Type == query.TypeJSON {
+			return "CAST('" + strings.ReplaceAll(s, "'", "''") + "' AS JSONB)"
+		}
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 	case time.Time:
 		if tsKind == sqlast.TimestampTypeNoTZ {
 			return "TIMESTAMP '" + formatCanonicalTimestampUTC(x) + "'"

@@ -52,6 +52,7 @@ type statementLateral struct {
 	schema       []OutputColumn
 	localOutputs int
 	gates        []lateralGateExpr
+	gateParam    int
 	group        lateralGroupProgram
 
 	rights        []relationSpool
@@ -337,9 +338,12 @@ func (l *statementLateral) materializeRights(
 			l.releaseBinding(frame)
 			return err
 		}
-		if !passes {
+		if !passes && l.gateParam < 0 {
 			l.releaseBinding(frame)
 			continue
+		}
+		if l.gateParam >= 0 {
+			l.args[l.gateParam] = passes
 		}
 		nestedSource, err := src.subquerySource(owner.Table(), op.stmt.Table())
 		if err != nil {

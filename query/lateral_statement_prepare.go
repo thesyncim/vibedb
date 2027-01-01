@@ -8,18 +8,20 @@ import (
 )
 
 type lateralClone struct {
-	text        string
-	spec        *sqlast.LateralSpec
-	seen        []bool
-	bindingUse  []bool
-	argUse      []bool
-	argParamIdx []int
-	nextParam   int
-	projection  []lateralProjection
-	gates       []lateralGateExpr
-	hidden      int
-	group       lateralGroupPlan
-	correlation []statementCorrelationReference
+	text         string
+	spec         *sqlast.LateralSpec
+	seen         []bool
+	bindingUse   []bool
+	argUse       []bool
+	argParamIdx  []int
+	nextParam    int
+	projection   []lateralProjection
+	gates        []lateralGateExpr
+	ungroupedAgg bool
+	gateParam    int
+	hidden       int
+	group        lateralGroupPlan
+	correlation  []statementCorrelationReference
 }
 
 type lateralProjection struct {
@@ -58,6 +60,7 @@ func (owner *Statement) prepareLateral(
 		argUse:      make([]bool, len(spec.Bindings)),
 		argParamIdx: make([]int, len(spec.Bindings)),
 		nextParam:   ref.Query.Params,
+		gateParam:   -1,
 	}
 	for i := range cloner.argParamIdx {
 		cloner.argParamIdx[i] = -1
@@ -74,9 +77,11 @@ func (owner *Statement) prepareLateral(
 	if clone.GroupBy, err = cloner.cloneGroupBy(ref.Query.GroupBy); err != nil {
 		return nil, nil, err
 	}
+	cloner.ungroupedAgg = cloner.hasUngroupedAggregate(ref.Query)
 	if clone.Where, err = cloner.cloneWhere(ref.Query.Where); err != nil {
 		return nil, nil, err
 	}
+	clone.Where = cloner.applyUngroupedGatePredicate(clone.Where)
 	if clone.Having, err = cloner.cloneHaving(ref.Query.Having, &clone.Columns); err != nil {
 		return nil, nil, err
 	}
@@ -109,6 +114,7 @@ func (owner *Statement) prepareLateral(
 		bindingUse:   cloner.bindingUse,
 		inherited:    make([]lateralInheritedBinding, len(spec.Bindings)),
 		gates:        cloner.gates,
+		gateParam:    cloner.gateParam,
 		group:        cloner.group.program,
 		correlation:  statementCorrelationPlan{references: cloner.correlation, slots: len(spec.Bindings)},
 	}
@@ -466,6 +472,49 @@ func (c *lateralClone) mark(reference, binding int, argument bool) {
 	if argument {
 		c.argUse[binding] = true
 	}
+}
+
+func (c *lateralClone) hasUngroupedAggregate(q *sqlast.SelectStmt) bool {
+	if q == nil || len(q.GroupBy) != 0 || c.group.grouped {
+		return false
+	}
+	if c.group.synthetic {
+		return true
+	}
+	for i := range q.Columns {
+		col := &q.Columns[i]
+		if col.Agg != sqlast.AggNone {
+			return true
+		}
+		if col.Scalar != nil && scalarHasAggregate(col.Scalar) {
+			return true
+		}
+	}
+	return q.Having != nil
+}
+
+func (c *lateralClone) applyUngroupedGatePredicate(where *sqlast.Expr) *sqlast.Expr {
+	if !c.ungroupedAgg || len(c.gates) == 0 {
+		return where
+	}
+	if c.gateParam < 0 {
+		c.gateParam = c.nextParam
+		c.nextParam++
+	}
+	gateExpr := &sqlast.Expr{
+		Kind:  sqlast.ExprConstant,
+		Value: sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: c.gateParam},
+	}
+	if where == nil {
+		return gateExpr
+	}
+	if where.Kind == sqlast.ExprAnd {
+		kids := make([]*sqlast.Expr, len(where.Kids)+1)
+		copy(kids, where.Kids)
+		kids[len(where.Kids)] = gateExpr
+		return &sqlast.Expr{Kind: sqlast.ExprAnd, Kids: kids, Pos: where.Pos}
+	}
+	return &sqlast.Expr{Kind: sqlast.ExprAnd, Kids: []*sqlast.Expr{where, gateExpr}, Pos: where.Pos}
 }
 
 func (c *lateralClone) cloneWhere(expr *sqlast.Expr) (*sqlast.Expr, error) {
