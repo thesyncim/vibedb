@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibecodec/primaryleaf"
+	"github.com/thesyncim/vibecodec/templatepage"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -33,16 +34,19 @@ type compactPrimaryMergeScratch struct {
 	rawDocs []byte
 	rawEnds []uint32
 
-	keep       bool               // see SetKeepCodecs
-	replaces   bool               // the changes only replace rows
-	allChanged bool               // no surviving stored value needs decoding
-	keptKey    *compactStreamView // unchanged key stream until append, even on a value codec search
-	stored     []byte
-	columns    []compactStreamView // the stored columns, while a merge takes them over
-	from       *CompactPrimaryStripeView
-	integers   []int64
-	cpSpans    []compactprimary.TokenSpan
-	rowShapes  []int32
+	keep            bool               // see SetKeepCodecs
+	replaces        bool               // the changes only replace rows
+	allChanged      bool               // no surviving stored value needs decoding
+	keptKey         *compactStreamView // unchanged key stream until append, even on a value codec search
+	stored          []byte
+	columns         []compactStreamView // the stored columns, while a merge takes them over
+	from            *CompactPrimaryStripeView
+	integers        []int64
+	cpSpans         []compactprimary.TokenSpan
+	rowShapes       []int32
+	templateUpdate  *templatepage.UpdateScratch
+	templateUpdates []templatepage.RowUpdate
+	templateBuf     []byte
 
 	// Bounded first use of a small schema and a scalar comparison. Each
 	// buffer belongs to this builder until the corresponding slice grows.

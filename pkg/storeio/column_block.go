@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
+	"github.com/thesyncim/vibecodec/templatepage"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -108,6 +109,25 @@ type ColumnBlockWorkspace struct {
 	leaf           *CompactPrimaryStripeView
 	first, visited int
 	symbols        fsstCachedDecoder // of the text column being expanded
+
+	// Encoded-page literal matching state (PR 8).
+	wants       []ColumnWant
+	wantBackoff int
+	wantKeep    []uint64
+	wantShape   []uint64
+	wantTmpBits []uint64
+	wantDict    []bool
+	wantRows    []int
+	wantTmp     []byte
+	wantTplBits []uint64
+	tplPage     *templatepage.Page
+	tplFilter   *templatepage.FilterScratch
+	tplArena    []byte
+	tplRows     [][]byte
+	tplPreds    []templatepage.Predicate
+	lastExact   bool
+	lastKeep    []uint64
+	lastOffsets []int
 }
 
 type columnBlockScratch struct {
@@ -173,6 +193,7 @@ func (w *ColumnBlockWorkspace) Bytes() int64 {
 	}
 	n += int64(cap(w.pieces.spans))*8 + int64(cap(w.pieces.data)) + int64(cap(w.bounds))*40
 	n += int64(cap(w.holes))*4 + int64(cap(w.holeCols))*288
+	n += int64(cap(w.wantKeep)+cap(w.wantShape)+cap(w.wantTmpBits)+cap(w.wantTplBits)+cap(w.wantRows))*8 + int64(cap(w.wantDict)+cap(w.wantTmp)+cap(w.tplArena))
 	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
 		for i := range columns {
 			c := &columns[i]
@@ -195,6 +216,7 @@ func (w *ColumnBlockWorkspace) AppendKey(dst []byte, i int) ([]byte, bool) {
 // Release drops every page reference the workspace holds.
 func (w *ColumnBlockWorkspace) Release() {
 	w.leaf, w.visited = nil, 0
+	w.clearMatchState()
 	clear(w.sources[:cap(w.sources)])
 	clear(w.views[:cap(w.views)])
 	clear(w.blocks[:cap(w.blocks)])
@@ -215,6 +237,11 @@ func (w *ColumnBlockWorkspace) Scrub() {
 	clear(w.unpacked[:cap(w.unpacked)])
 	clear(w.codes[:cap(w.codes)])
 	clear(w.dictInts[:cap(w.dictInts)])
+	clear(w.tplArena[:cap(w.tplArena)])
+	clear(w.tplRows[:cap(w.tplRows)])
+	if w.tplPage != nil {
+		*w.tplPage = templatepage.Page{}
+	}
 	w.pieces.scrub()
 	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
 		for i := range columns {
@@ -312,17 +339,55 @@ func (c *PrimaryGraphCursor) VisitColumnBlocks(
 			if chunk > 0 {
 				stop = min(stop, c.row+chunk)
 			}
-			if n := stop - c.row; n > 0 && w.load(&c.leaf, f.resolvers, c.row, stop) {
-				w.leaf, w.first, w.visited = &c.leaf, c.row, n
-				if err = visit(n, w.blocks); err != nil {
-					w.leaf, w.visited = nil, 0
-					return scanned, native, err
+			if n := stop - c.row; n > 0 {
+				if len(w.wants) != 0 && offset == 0 && limit < 0 && !c.leaf.hasUnion && c.leaf.shapeCount > 0 {
+					if kept, exact, matched := w.matchLeafWants(&c.leaf, f.resolvers, c.row, stop); matched {
+						if kept == 0 {
+							scanned += n
+							c.row = stop
+							continue
+						}
+						if kept < n && kept*columnPickShare <= n && w.pickMatched(&c.leaf, f.resolvers, c.row, exact) {
+							w.leaf, w.first, w.visited = &c.leaf, c.row, n
+							err = visit(kept, w.blocks)
+							w.leaf, w.visited = nil, 0
+							w.clearMatchState()
+							if err != nil {
+								return scanned, native, err
+							}
+							native += kept
+							scanned += n
+							c.row = stop
+							continue
+						}
+						if w.loadMatched(&c.leaf, f.resolvers, c.row, stop, kept, exact) {
+							w.leaf, w.first, w.visited = &c.leaf, c.row, n
+							err = visit(n, w.blocks)
+							w.leaf, w.visited = nil, 0
+							w.clearMatchState()
+							if err != nil {
+								return scanned, native, err
+							}
+							native += n
+							scanned += n
+							c.row = stop
+							continue
+						}
+						w.clearMatchState()
+					}
 				}
-				w.leaf, w.visited = nil, 0
-				native += n
-				scanned += n
-				c.row = stop
-				continue
+				if w.load(&c.leaf, f.resolvers, c.row, stop) {
+					w.leaf, w.first, w.visited = &c.leaf, c.row, n
+					if err = visit(n, w.blocks); err != nil {
+						w.leaf, w.visited = nil, 0
+						return scanned, native, err
+					}
+					w.leaf, w.visited = nil, 0
+					native += n
+					scanned += n
+					c.row = stop
+					continue
+				}
 			}
 			for stop = max(stop, c.row+1); c.row < stop; c.row++ {
 				w.leaf, w.first, w.visited = &c.leaf, c.row, 1

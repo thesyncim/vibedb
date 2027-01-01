@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibecodec/compactstream"
+	"github.com/thesyncim/vibecodec/templatepage"
 )
 
 // SetKeepCodecs lets MergeCompactPrimaryStripe keep the codecs of the stored
@@ -178,10 +179,14 @@ func (b *UnifiedPrimaryLeafBuilder) keepColumn(
 	case compactStreamDate:
 		stream, ok = b.keepDates(stored, hole)
 	case compactStreamStructural:
-		if StructuralKind(stored.data[3]) != StructuralFSST {
+		switch StructuralKind(stored.data[3]) {
+		case StructuralFSST:
+			stream, ok = b.keepFSST(stored, hole)
+		case StructuralTemplate:
+			stream, ok = b.keepTemplate(stored, hole)
+		default:
 			return stream, false, nil
 		}
-		stream, ok = b.keepFSST(stored, hole)
 	case compactStreamDictionary:
 		if stream, ok = b.keepDictionary(stored, hole); ok {
 			break
@@ -325,4 +330,44 @@ func (b *UnifiedPrimaryLeafBuilder) keepFSST(stored *compactStreamView, hole int
 		func(at int) []byte { return b.columnValue(at, hole) },
 	)
 	return compactStreamEncodingFromCodec(enc), ok
+}
+
+// keepTemplate applies changed rows to a StructuralTemplate column via
+// UpdateTemplateColumnInto, preserving unchanged part streams verbatim and
+// falling back to a full re-encode when NeedsReencode or layout changes trigger.
+func (b *UnifiedPrimaryLeafBuilder) keepTemplate(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
+	m := &b.merge
+	if !m.replaces || len(m.source) != int(stored.count) {
+		return compactStreamEncoding{}, false
+	}
+	m.templateUpdates = m.templateUpdates[:0]
+	for row, src := range m.source {
+		if src >= 0 {
+			continue
+		}
+		val := b.columnValue(row, hole)
+		if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+			return compactStreamEncoding{}, false
+		}
+		m.templateUpdates = append(m.templateUpdates, templatepage.RowUpdate{
+			Row:   row,
+			Value: val[1 : len(val)-1],
+		})
+	}
+	if len(m.templateUpdates) == 0 {
+		return stored.encoding(), true
+	}
+	if m.templateUpdate == nil {
+		m.templateUpdate = new(templatepage.UpdateScratch)
+	}
+	res, err := UpdateTemplateColumnInto(m.templateBuf[:0], stored.data, m.templateUpdates, m.templateUpdate)
+	if err != nil || res.NeedsReencode || len(res.Page) > math.MaxUint16 {
+		return compactStreamEncoding{}, false
+	}
+	m.templateBuf = res.Page
+	return compactStreamEncoding{
+		kind:  compactStreamStructural,
+		count: int(stored.count),
+		data:  res.Page,
+	}, true
 }

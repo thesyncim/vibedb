@@ -16,6 +16,23 @@ func (b *colBlock) attach(run *colRun) {
 	for _, s := range b.sources {
 		s.run, s.block = run, b
 		s.filtered = func(batch *colBatch) error {
+			if s.scan.lastExact && s.scan.wantsAll && len(s.filter.semis) == 0 {
+				if keep := s.scan.lastKeep; keep != nil {
+					out := s.filter.gatherKeep(batch, keep)
+					if out.n == 0 {
+						return nil
+					}
+					return s.emit(out)
+				}
+				return s.emit(batch)
+			}
+			if keep := s.scan.lastKeep; keep != nil {
+				out, err := s.filter.applyKeep(run, batch, keep)
+				if err != nil || out.n == 0 {
+					return err
+				}
+				return s.emit(out)
+			}
 			out, err := s.filter.apply(run, batch)
 			if err != nil || out.n == 0 {
 				return err
@@ -353,6 +370,7 @@ func (s *colSource) each(emit func(*colBatch) error) error {
 			return errColumnPlan
 		}
 		s.scan.filter = filter
+		s.buildWants()
 	}
 	if len(s.slots) == 0 { // only the number of rows matters
 		s.derived.n = int(snap.Len())

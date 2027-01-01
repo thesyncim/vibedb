@@ -3,6 +3,8 @@ package storeio
 import (
 	"encoding/binary"
 	"unsafe"
+
+	"github.com/thesyncim/vibecodec/templatepage"
 )
 
 // structuralSpans expands consecutive rows of a structural column, whose header
@@ -24,6 +26,32 @@ func (w *ColumnBlockWorkspace) structuralSpans(scratch *columnBlockScratch, v *c
 		if handled {
 			return scratch.symbolSpans(&decoder.syms, &decoder.lens, offsets, data, first, spans)
 		}
+	}
+	if StructuralKind(src[3]) == StructuralTemplate {
+		rows := binary.LittleEndian.Uint32(src[4:8])
+		if rows > structuralMaxRows || first < 0 || first > int(rows)-len(spans) {
+			return false
+		}
+		if w.tplPage == nil {
+			w.tplPage = new(templatepage.Page)
+		}
+		if err := templatepage.OpenInto(w.tplPage, src[structuralHdrLen:]); err != nil || w.tplPage.RowCount() != int(rows) {
+			return false
+		}
+		var err error
+		if w.tplArena, w.tplRows, err = w.tplPage.DecodeAllInto(w.tplArena, w.tplRows); err != nil {
+			return false
+		}
+		text := scratch.data
+		for i := range spans {
+			begin := len(text)
+			text = append(text, '"')
+			text = append(text, w.tplRows[first+i]...)
+			text = append(text, '"')
+			spans[i] = ColumnSpan{uint32(begin), uint32(len(text))}
+		}
+		scratch.data = text
+		return true
 	}
 	var column StructuralColumn
 	if column.open(src, false) != nil {

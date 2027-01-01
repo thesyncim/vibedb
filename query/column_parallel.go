@@ -23,23 +23,102 @@ const (
 	colParallelMergeGroups = 4_096
 )
 
+// colBarrier coordinates one scan wave plus optional hash-partitioned merge
+// phases across the same W spawned worker goroutines (zero extra spawns).
+type colBarrier struct {
+	mu      sync.Mutex
+	cond    sync.Cond
+	waiting int
+	gen     uint64
+	workers int
+
+	phase       colMergePhase
+	group       *colGrouping
+	run         *colRun
+	active      []*colWorker
+	W, P        int
+	mask        uint32
+	aggIdx      int
+	isText      bool
+	hasDistinct bool
+	aggKind     sqlast.AggKind
+}
+
+type colMergePhase uint8
+
+const (
+	colMergeDone colMergePhase = iota
+	colMergeGroupScatter
+	colMergeGroupMerge
+	colMergeDistScatter
+	colMergeDistMerge
+)
+
+func (cb *colBarrier) init(workers int) {
+	if cb.cond.L == nil {
+		cb.cond.L = &cb.mu
+	}
+	cb.waiting = 0
+	cb.workers = workers
+	cb.phase = colMergeDone
+}
+
+// waitWorkers blocks worker 0 until workers 1..W-1 have arrived at the barrier.
+func (cb *colBarrier) waitWorkers() {
+	cb.mu.Lock()
+	for cb.waiting < cb.workers-1 {
+		cb.cond.Wait()
+	}
+	cb.mu.Unlock()
+}
+
+// release sets the next phase and wakes workers 1..W-1.
+func (cb *colBarrier) release(phase colMergePhase) {
+	cb.mu.Lock()
+	cb.phase = phase
+	cb.waiting = 0
+	cb.gen++
+	cb.cond.Broadcast()
+	cb.mu.Unlock()
+}
+
+// workerWait blocks a helper worker until worker 0 publishes the next phase.
+func (cb *colBarrier) workerWait() colMergePhase {
+	cb.mu.Lock()
+	myGen := cb.gen
+	cb.waiting++
+	if cb.waiting == cb.workers-1 {
+		cb.cond.Broadcast()
+	}
+	for cb.gen == myGen {
+		cb.cond.Wait()
+	}
+	p := cb.phase
+	cb.mu.Unlock()
+	return p
+}
+
 // colWorker runs a copy of a plan's pipeline over some key ranges of the
 // driving table. It shares the plan's finished hash tables.
 type colWorker struct {
-	block *colBlock
-	run   colRun
-	err   error
+	block   *colBlock
+	run     colRun
+	err     error
+	idx     int
+	plan    *colPlan
+	usePool bool
 }
 
 // colSpans deals out key ranges.
 type colSpans struct {
-	mu     sync.Mutex
-	cursor durable.SpanCursor
-	lower  []byte // of the next range
-	first  []byte // the end of the first range, until a worker takes it
-	upper  []byte // of all ranges
-	done   bool
-	stop   atomic.Bool // no more rows are needed, or a worker failed
+	mu       sync.Mutex
+	cursor   durable.SpanCursor
+	lower    []byte // of the next range
+	first    []byte // the end of the first range, until a worker takes it
+	hasFirst bool
+	upper    []byte // of all ranges
+	done     bool
+	stop     atomic.Bool // no more rows are needed, or a worker failed
 }
 
 // next copies the next range to the worker, or reports false.
@@ -51,9 +130,9 @@ func (s *colSpans) next(w *colWorker) (bool, error) {
 	}
 	d := w.block.driver
 	d.lower = append(d.lower[:0], s.lower...)
-	if len(s.first) != 0 {
+	if s.hasFirst {
 		d.upper = append(d.upper[:0], s.first...)
-		s.first = nil
+		s.hasFirst = false
 	} else {
 		upper, more, err := s.cursor.Next(d.upper[:0])
 		if err != nil {
@@ -66,6 +145,40 @@ func (s *colSpans) next(w *colWorker) (bool, error) {
 	}
 	s.lower = append(s.lower[:0], d.upper...)
 	return true, nil
+}
+
+func runColWorker(w *colWorker) {
+	p := w.plan
+	defer p.wg.Done()
+	if w.err = w.work(&p.spans); w.err != nil {
+		p.spans.stop.Store(true)
+	}
+	if !w.usePool {
+		return
+	}
+	cb := &p.barrier
+	for {
+		switch cb.workerWait() {
+		case colMergeDone:
+			return
+		case colMergeGroupScatter:
+			if w.idx < cb.W {
+				scatterGroupWorker(cb.group, &p.grpScratch, cb.active[w.idx].block.group, w.idx, cb.mask, cb.hasDistinct)
+			}
+		case colMergeGroupMerge:
+			for part := w.idx; part < cb.P; part += cb.workers {
+				mergeGroupPartition(&p.grpScratch, cb.active, part, cb.W, cb.hasDistinct)
+			}
+		case colMergeDistScatter:
+			if w.idx < cb.W {
+				scatterDistinctWorker(&p.distScratch, cb.active[w.idx].block.group, w.idx, cb.aggIdx, cb.isText, cb.mask)
+			}
+		case colMergeDistMerge:
+			for part := w.idx; part < cb.P; part += cb.workers {
+				mergeDistinctPartition(&p.distScratch, cb.active, part, cb.W, cb.aggKind, cb.isText, cb.run)
+			}
+		}
+	}
 }
 
 // scanDriver runs the pipeline over the driving table, on several cores when it
@@ -82,55 +195,82 @@ func (b *colBlock) scanDriver() error {
 	if !ok {
 		return errColumnPlan
 	}
-	spans := &colSpans{lower: slices.Clone(b.driver.lower), upper: b.driver.upper}
+	p := b.plan
+	spans := &p.spans
+	spans.lower = append(spans.lower[:0], b.driver.lower...)
+	spans.upper = b.driver.upper
+	spans.hasFirst = false
+	spans.done = false
+	spans.stop.Store(false)
 	if err := snap.Spans(&spans.cursor, spans.lower, spans.upper, colSpanRows, colSpanBytes); err != nil {
 		return err
 	}
 	defer spans.cursor.Close()
-	first, more, err := spans.cursor.Next(nil)
+	first, more, err := spans.cursor.Next(spans.first[:0])
 	if err != nil {
 		return err
 	}
+	spans.first = first
 	if !more { // a short range of a large table
 		return b.driver.each(b.drive)
 	}
-	spans.first = first
-	p := b.plan
+	spans.hasFirst = true
 	for len(p.crew) < workers {
 		block := compileColumnPlan(p.tree)
 		if block == nil {
 			return b.driver.each(b.drive)
 		}
-		w := &colWorker{block: block}
+		w := &colWorker{block: block, idx: len(p.crew), plan: p}
 		block.attach(&w.run)
 		p.crew = append(p.crew, w)
 	}
 	// Share one hash seed across all workers so merge phases reuse hashes.
 	b.run.texts.texts.ensureSeed()
-	var wg sync.WaitGroup
-	for _, w := range p.crew[:workers] {
+	crew := p.crew[:workers]
+	usePool := b.group != nil
+	if usePool {
+		p.barrier.init(workers)
+	}
+	for i, w := range crew {
+		w.idx, w.plan, w.usePool = i, p, usePool
 		if !w.join(b) {
 			return errColumnPlan
 		}
 	}
-	for _, w := range p.crew[:workers] {
-		wg.Go(func() {
-			if w.err = w.work(spans); w.err != nil {
-				spans.stop.Store(true)
-			}
-		})
+	for _, w := range crew[1:] {
+		p.wg.Add(1)
+		go runColWorker(w)
 	}
-	wg.Wait()
+	if crew[0].err = crew[0].work(spans); crew[0].err != nil {
+		spans.stop.Store(true)
+	}
 	b.run.stats.Workers = workers
-	for _, w := range p.crew[:workers] {
+	if usePool {
+		p.barrier.waitWorkers()
+		var scanErr error
+		for _, w := range crew {
+			if w.err != nil && !errors.Is(w.err, errColumnDone) {
+				scanErr = w.err
+				break
+			}
+		}
+		if scanErr != nil {
+			p.barrier.release(colMergeDone)
+			p.wg.Wait()
+			return scanErr
+		}
+		err = b.absorbGroups(crew)
+		p.barrier.release(colMergeDone)
+		p.wg.Wait()
+		return err
+	}
+	p.wg.Wait()
+	for _, w := range crew {
 		if w.err != nil && !errors.Is(w.err, errColumnDone) {
 			return w.err
 		}
 	}
-	if b.group != nil {
-		return b.absorbGroups(p.crew[:workers])
-	}
-	for _, w := range p.crew[:workers] {
+	for _, w := range crew {
 		if err := b.absorb(w); err != nil {
 			return err
 		}
@@ -252,13 +392,14 @@ func (b *colBlock) absorb(w *colWorker) error {
 // groups without copying when merging sequentially, or using hash-partitioned
 // parallel merge when worker count and cardinality justify it.
 func (b *colBlock) absorbGroups(crew []*colWorker) error {
-	active := make([]*colWorker, 0, len(crew))
+	active := b.plan.active[:0]
 	for _, w := range crew {
 		b.absorbStats(w)
 		if w.block.group.n > 0 {
 			active = append(active, w)
 		}
 	}
+	b.plan.active = active
 	if len(active) == 0 {
 		return nil
 	}
@@ -267,10 +408,10 @@ func (b *colBlock) absorbGroups(crew []*colWorker) error {
 		return nil
 	}
 	if b.group.canParallelGroupMerge(active) {
-		return b.group.mergeParallel(b.run, active)
+		return b.group.mergeParallel(b.run, active, &b.plan.grpScratch, &b.plan.barrier)
 	}
 	if b.group.canParallelDistinctMerge(active) {
-		return b.group.mergeDistinctParallel(b.run, active)
+		return b.group.mergeDistinctParallel(b.run, active, &b.plan.distScratch, &b.plan.barrier)
 	}
 	// Take over the first active worker's groups and interner without copying.
 	b.group.takeOver(b.run, active[0].block.group, &active[0].run)
@@ -406,10 +547,167 @@ func (g *colGrouping) initPartitionGrouping(partRun *colRun) *colGrouping {
 	return pg
 }
 
+type colGroupMergeScratch struct {
+	parts      [][][]int32
+	distParts  [][][][]colDistinctItem
+	gParts     [][]uint32
+	gPos       [][]int32
+	partRuns   []colRun
+	partGroups []*colGrouping
+	partErrs   []error
+	gathers    [][]colGather
+	keyIDs     [][][2][]int64
+	vecs       []colVec
+	gatherIDs  [][2][]int64
+}
+
+func (gs *colGroupMergeScratch) prepare(W, P, nAggs int, hasDistinct bool) {
+	if cap(gs.parts) < W {
+		gs.parts = make([][][]int32, W)
+	} else {
+		gs.parts = gs.parts[:W]
+	}
+	for wi := range W {
+		if cap(gs.parts[wi]) < P {
+			gs.parts[wi] = make([][]int32, P)
+		} else {
+			gs.parts[wi] = gs.parts[wi][:P]
+		}
+		for p := range P {
+			gs.parts[wi][p] = gs.parts[wi][p][:0]
+		}
+	}
+	if hasDistinct {
+		if cap(gs.distParts) < W {
+			gs.distParts = make([][][][]colDistinctItem, W)
+		} else {
+			gs.distParts = gs.distParts[:W]
+		}
+		if cap(gs.gParts) < W {
+			gs.gParts = make([][]uint32, W)
+		} else {
+			gs.gParts = gs.gParts[:W]
+		}
+		if cap(gs.gPos) < W {
+			gs.gPos = make([][]int32, W)
+		} else {
+			gs.gPos = gs.gPos[:W]
+		}
+		for wi := range W {
+			if cap(gs.distParts[wi]) < P {
+				gs.distParts[wi] = make([][][]colDistinctItem, P)
+			} else {
+				gs.distParts[wi] = gs.distParts[wi][:P]
+			}
+			for p := range P {
+				if cap(gs.distParts[wi][p]) < nAggs {
+					gs.distParts[wi][p] = make([][]colDistinctItem, nAggs)
+				} else {
+					gs.distParts[wi][p] = gs.distParts[wi][p][:nAggs]
+				}
+				for ai := range nAggs {
+					gs.distParts[wi][p][ai] = gs.distParts[wi][p][ai][:0]
+				}
+			}
+		}
+	}
+	if cap(gs.partRuns) < P {
+		gs.partRuns = make([]colRun, P)
+	} else {
+		gs.partRuns = gs.partRuns[:P]
+	}
+	if cap(gs.partGroups) < P {
+		gs.partGroups = make([]*colGrouping, P)
+	} else {
+		gs.partGroups = gs.partGroups[:P]
+	}
+	if cap(gs.partErrs) < P {
+		gs.partErrs = make([]error, P)
+	} else {
+		gs.partErrs = gs.partErrs[:P]
+	}
+	clear(gs.partErrs)
+	if cap(gs.gathers) < P {
+		gs.gathers = make([][]colGather, P)
+	} else {
+		gs.gathers = gs.gathers[:P]
+	}
+	if cap(gs.keyIDs) < P {
+		gs.keyIDs = make([][][2][]int64, P)
+	} else {
+		gs.keyIDs = gs.keyIDs[:P]
+	}
+}
+
+func scatterGroupWorker(g *colGrouping, gs *colGroupMergeScratch, from *colGrouping, wi int, mask uint32, hasDistinct bool) {
+	parts := gs.parts[wi]
+	if !hasDistinct {
+		for r := range from.n {
+			p := g.hashGroupRow(from, r) & mask
+			parts[p] = append(parts[p], int32(r))
+		}
+		return
+	}
+	gPart := colGrow(gs.gParts[wi], from.n)
+	gPos := colGrow(gs.gPos[wi], from.n)
+	gs.gParts[wi] = gPart
+	gs.gPos[wi] = gPos
+	for r := range from.n {
+		p := g.hashGroupRow(from, r) & mask
+		gPart[r] = p
+		gPos[r] = int32(len(parts[p]))
+		parts[p] = append(parts[p], int32(r))
+	}
+	distP := gs.distParts[wi]
+	for ai := range from.aggs {
+		if !from.aggs[ai].distinct {
+			continue
+		}
+		seen := &from.aggs[ai].seen
+		for key, id := range seen.window {
+			if id != 0 {
+				p := gPart[0]
+				distP[p][ai] = append(distP[p][ai], colDistinctItem{pos: gPos[0], key: int64(key)})
+			}
+		}
+		if seen.used != 0 {
+			for i := range seen.slots {
+				if s := &seen.slots[i]; s.id != 0 && s.prev&1 == 0 {
+					prev := int32(s.prev >> 1)
+					p := gPart[prev]
+					distP[p][ai] = append(distP[p][ai], colDistinctItem{pos: gPos[prev], key: s.key})
+				}
+			}
+		}
+	}
+}
+
+func mergeGroupPartition(gs *colGroupMergeScratch, active []*colWorker, p, W int, hasDistinct bool) {
+	pr := &gs.partRuns[p]
+	pg := gs.partGroups[p]
+	gathers := &gs.gathers[p]
+	keyIDs := &gs.keyIDs[p]
+	for wi := range W {
+		rows := gs.parts[wi][p]
+		if len(rows) == 0 {
+			continue
+		}
+		from := active[wi].block.group
+		var distSlice [][]colDistinctItem
+		if hasDistinct {
+			distSlice = gs.distParts[wi][p]
+		}
+		if err := pg.mergeWorkerSlice(pr, from, rows, distSlice, gathers, keyIDs); err != nil {
+			gs.partErrs[p] = err
+			return
+		}
+	}
+}
+
 // mergeParallel partitions worker groups by hash into P independent buckets,
 // merges each bucket concurrently without locks, and concatenates the merged
 // partitions in deterministic order 0..P-1.
-func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker) error {
+func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker, gs *colGroupMergeScratch, cb *colBarrier) error {
 	W := len(active)
 	P := colMergePartitionCount(W)
 	mask := uint32(P - 1)
@@ -422,92 +720,36 @@ func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker) error {
 		}
 	}
 
-	parts := make([][][]int32, W)
-	var distParts [][][][]colDistinctItem
-	if hasDistinct {
-		distParts = make([][][][]colDistinctItem, W)
-	}
-	var scatterWG sync.WaitGroup
-	for wi := range W {
-		parts[wi] = make([][]int32, P)
-		if hasDistinct {
-			distParts[wi] = make([][][]colDistinctItem, P)
-			for p := range P {
-				distParts[wi][p] = make([][]colDistinctItem, len(g.aggs))
-			}
-		}
-		from := active[wi].block.group
-		scatterWG.Go(func() {
-			var gPart []uint32
-			var gPos []int32
-			if hasDistinct {
-				gPart = make([]uint32, from.n)
-				gPos = make([]int32, from.n)
-			}
-			for r := range from.n {
-				p := g.hashGroupRow(from, r) & mask
-				if hasDistinct {
-					gPart[r] = p
-					gPos[r] = int32(len(parts[wi][p]))
-				}
-				parts[wi][p] = append(parts[wi][p], int32(r))
-			}
-			if !hasDistinct {
-				return
-			}
-			for ai := range from.aggs {
-				if !from.aggs[ai].distinct {
-					continue
-				}
-				_ = from.aggs[ai].seen.each(func(prev int32, key int64) error {
-					p := gPart[prev]
-					distParts[wi][p][ai] = append(distParts[wi][p][ai], colDistinctItem{
-						pos: gPos[prev],
-						key: key,
-					})
-					return nil
-				})
-			}
-		})
-	}
-	scatterWG.Wait()
+	gs.prepare(W, P, len(g.aggs), hasDistinct)
+	cb.group, cb.run, cb.active = g, run, active
+	cb.W, cb.P, cb.mask, cb.hasDistinct = W, P, mask, hasDistinct
+	cb.release(colMergeGroupScatter)
+	scatterGroupWorker(g, gs, active[0].block.group, 0, mask, hasDistinct)
+	cb.waitWorkers()
 
-	partRuns := make([]colRun, P)
-	partGroups := make([]*colGrouping, P)
-	partErrs := make([]error, P)
-	var mergeWG sync.WaitGroup
 	for p := range P {
-		pr := &partRuns[p]
+		pr := &gs.partRuns[p]
+		pr.texts.reset()
 		pr.texts.texts.setSeed(seed)
-		pg := g.initPartitionGrouping(pr)
-		partGroups[p] = pg
-		mergeWG.Go(func() {
-			var gathers []colGather
-			var keyIDs [][2][]int64
-			for wi := range W {
-				rows := parts[wi][p]
-				if len(rows) == 0 {
-					continue
-				}
-				from := active[wi].block.group
-				var distSlice [][]colDistinctItem
-				if hasDistinct {
-					distSlice = distParts[wi][p]
-				}
-				if err := pg.mergeWorkerSlice(pr, from, rows, distSlice, &gathers, &keyIDs); err != nil {
-					partErrs[p] = err
-					return
-				}
-			}
-		})
+		pg := gs.partGroups[p]
+		if pg == nil || len(pg.types) != len(g.types) || len(pg.aggs) != len(g.aggs) {
+			pg = g.initPartitionGrouping(pr)
+			gs.partGroups[p] = pg
+		} else {
+			pg.reset(pr)
+		}
 	}
-	mergeWG.Wait()
-	for _, err := range partErrs {
+	cb.release(colMergeGroupMerge)
+	for p := 0; p < P; p += cb.workers {
+		mergeGroupPartition(gs, active, p, W, hasDistinct)
+	}
+	cb.waitWorkers()
+	for _, err := range gs.partErrs[:P] {
 		if err != nil {
 			return err
 		}
 	}
-	return g.gatherPartitions(run, partGroups, partRuns)
+	return g.gatherPartitions(run, gs.partGroups[:P], gs.partRuns[:P], gs)
 }
 
 func (g *colGrouping) mergeWorkerSlice(
@@ -579,7 +821,7 @@ func (g *colGrouping) mergeWorkerSlice(
 	return nil
 }
 
-func (g *colGrouping) gatherPartitions(run *colRun, partGroups []*colGrouping, partRuns []colRun) error {
+func (g *colGrouping) gatherPartitions(run *colRun, partGroups []*colGrouping, partRuns []colRun, gs *colGroupMergeScratch) error {
 	seed := run.texts.texts.seed
 	run.texts.reset()
 	run.texts.texts.setSeed(seed)
@@ -592,8 +834,10 @@ func (g *colGrouping) gatherPartitions(run *colRun, partGroups []*colGrouping, p
 		a.acc, a.count, a.best, a.bestGS = a.acc[:0], a.count[:0], a.best[:0], a.bestGS[:0]
 		a.seen.reset()
 	}
-	vecs := make([]colVec, len(g.types))
-	keyIDs := make([][2][]int64, len(g.types))
+	vecs := colGrow(gs.vecs, len(g.types))
+	keyIDs := colGrow(gs.gatherIDs, len(g.types))
+	gs.vecs = vecs
+	gs.gatherIDs = keyIDs
 	for p, pg := range partGroups {
 		if pg.n == 0 {
 			continue
@@ -632,9 +876,179 @@ func (g *colGrouping) gatherPartitions(run *colRun, partGroups []*colGrouping, p
 	return run.charge(&g.charged, size)
 }
 
+type colDistinctMergeScratch struct {
+	parts      [][][]int64
+	partCounts []int64
+	partAccs   []int64
+	partErrs   []error
+	texts      []colTexts
+	ids        []colIDs
+}
+
+func (ds *colDistinctMergeScratch) bytes() int64 {
+	var n int64
+	for wi := range ds.parts {
+		for p := range ds.parts[wi] {
+			n += int64(cap(ds.parts[wi][p])) * 8
+		}
+	}
+	for p := range ds.texts {
+		n += ds.texts[p].bytes()
+	}
+	for p := range ds.ids {
+		n += ds.ids[p].bytes()
+	}
+	return n
+}
+
+func (ds *colDistinctMergeScratch) prepare(W, P int) {
+	if cap(ds.parts) < W {
+		ds.parts = make([][][]int64, W)
+	} else {
+		ds.parts = ds.parts[:W]
+	}
+	for wi := range W {
+		if cap(ds.parts[wi]) < P {
+			ds.parts[wi] = make([][]int64, P)
+		} else {
+			ds.parts[wi] = ds.parts[wi][:P]
+		}
+		for p := range P {
+			ds.parts[wi][p] = ds.parts[wi][p][:0]
+		}
+	}
+	if cap(ds.partCounts) < P {
+		ds.partCounts = make([]int64, P)
+	} else {
+		ds.partCounts = ds.partCounts[:P]
+	}
+	if cap(ds.partAccs) < P {
+		ds.partAccs = make([]int64, P)
+	} else {
+		ds.partAccs = ds.partAccs[:P]
+	}
+	if cap(ds.partErrs) < P {
+		ds.partErrs = make([]error, P)
+	} else {
+		ds.partErrs = ds.partErrs[:P]
+	}
+	clear(ds.partCounts)
+	clear(ds.partAccs)
+	clear(ds.partErrs)
+	if cap(ds.texts) < P {
+		grown := make([]colTexts, P)
+		copy(grown, ds.texts)
+		ds.texts = grown
+	} else {
+		ds.texts = ds.texts[:P]
+	}
+	if cap(ds.ids) < P {
+		grown := make([]colIDs, P)
+		copy(grown, ds.ids)
+		ds.ids = grown
+	} else {
+		ds.ids = ds.ids[:P]
+	}
+}
+
+func scatterDistinctWorker(ds *colDistinctMergeScratch, from *colGrouping, wi, ai int, isText bool, mask uint32) {
+	parts := ds.parts[wi]
+	seen := &from.aggs[ai].seen
+	texts := &from.groups.texts.texts
+	for key, id := range seen.window {
+		if id == 0 {
+			continue
+		}
+		var p uint32
+		if isText {
+			p = texts.hashAt(int64(key)) & mask
+		} else {
+			p = colHashUint64(uint64(key)) & mask
+		}
+		parts[p] = append(parts[p], int64(key))
+	}
+	if seen.used == 0 {
+		return
+	}
+	for i := range seen.slots {
+		s := &seen.slots[i]
+		if s.id == 0 || s.prev&1 != 0 {
+			continue
+		}
+		var p uint32
+		if isText {
+			p = texts.hashAt(s.key) & mask
+		} else {
+			p = colHashUint64(uint64(s.key)) & mask
+		}
+		parts[p] = append(parts[p], s.key)
+	}
+}
+
+func mergeDistinctPartition(ds *colDistinctMergeScratch, active []*colWorker, p, W int, kind sqlast.AggKind, isText bool, run *colRun) {
+	localTexts := &ds.texts[p]
+	localIDs := &ds.ids[p]
+	var count, acc int64
+	if isText {
+		localTexts.reset()
+		localTexts.setSeed(run.texts.texts.seed)
+		for wi := range W {
+			keys := ds.parts[wi][p]
+			if len(keys) == 0 {
+				continue
+			}
+			srcTexts := &active[wi].block.group.groups.texts.texts
+			for _, key := range keys {
+				h := srcTexts.hashAt(key)
+				s := srcTexts.get(key)
+				before := localTexts.len()
+				localTexts.idWithHash(s, h)
+				if localTexts.len() != before {
+					count++
+				}
+			}
+		}
+	} else {
+		localIDs.reset()
+		for wi := range W {
+			keys := ds.parts[wi][p]
+			if len(keys) == 0 {
+				continue
+			}
+			for _, key := range keys {
+				before := localIDs.n
+				localIDs.id(0, key, false)
+				if localIDs.n == before {
+					continue
+				}
+				count++
+				switch kind {
+				case sqlast.AggSum, sqlast.AggAvg:
+					next := acc + key
+					if (acc^next)&(key^next) < 0 {
+						ds.partErrs[p] = errColumnPlan
+						return
+					}
+					acc = next
+				case sqlast.AggMin:
+					if count == 1 || key < acc {
+						acc = key
+					}
+				case sqlast.AggMax:
+					if count == 1 || key > acc {
+						acc = key
+					}
+				}
+			}
+		}
+	}
+	ds.partCounts[p] = count
+	ds.partAccs[p] = acc
+}
+
 // mergeDistinctParallel merges global (0-GROUP-BY) COUNT/SUM/AVG/MIN/MAX(DISTINCT)
 // aggregates across workers by partitioning distinct keys by hash into P buckets.
-func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker) error {
+func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker, ds *colDistinctMergeScratch, cb *colBarrier) error {
 	W := len(active)
 	P := colMergePartitionCount(W)
 	mask := uint32(P - 1)
@@ -670,7 +1084,7 @@ func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker) er
 			}
 			continue
 		}
-		if err := g.mergeOneDistinctAggParallel(run, active, i, W, P, mask); err != nil {
+		if err := g.mergeOneDistinctAggParallel(run, active, i, W, P, mask, ds, cb); err != nil {
 			return err
 		}
 	}
@@ -678,105 +1092,39 @@ func (g *colGrouping) mergeDistinctParallel(run *colRun, active []*colWorker) er
 }
 
 // mergeOneDistinctAggParallel merges one global DISTINCT aggregate across W
-// workers using P hash-partitioned sets.
+// workers using P hash-partitioned sets on the already-running worker goroutines.
 func (g *colGrouping) mergeOneDistinctAggParallel(
-	run *colRun, active []*colWorker, ai, W, P int, mask uint32,
+	run *colRun, active []*colWorker, ai, W, P int, mask uint32, ds *colDistinctMergeScratch, cb *colBarrier,
 ) error {
 	a := &g.aggs[ai]
 	isText := a.arg.typ.kind == colText
-	parts := make([][][]int64, W)
-	var scatterWG sync.WaitGroup
-	for wi := range W {
-		parts[wi] = make([][]int64, P)
-		from := active[wi].block.group
-		texts := &from.groups.texts.texts
-		scatterWG.Go(func() {
-			_ = from.aggs[ai].seen.each(func(_ int32, key int64) error {
-				var p uint32
-				if isText {
-					p = texts.hashAt(key) & mask
-				} else {
-					p = colHashUint64(uint64(key)) & mask
-				}
-				parts[wi][p] = append(parts[wi][p], key)
-				return nil
-			})
-		})
-	}
-	scatterWG.Wait()
+	ds.prepare(W, P)
+	cb.group, cb.run, cb.active = g, run, active
+	cb.W, cb.P, cb.mask = W, P, mask
+	cb.aggIdx, cb.isText, cb.aggKind = ai, isText, a.kind
+	cb.release(colMergeDistScatter)
+	scatterDistinctWorker(ds, active[0].block.group, 0, ai, isText, mask)
+	cb.waitWorkers()
 
-	partCounts := make([]int64, P)
-	partAccs := make([]int64, P)
-	partErrs := make([]error, P)
-	var mergeWG sync.WaitGroup
-	for p := range P {
-		mergeWG.Go(func() {
-			var localTexts colTexts
-			localTexts.setSeed(run.texts.texts.seed)
-			var localIDs colIDs
-			var count, acc int64
-			for wi := range W {
-				keys := parts[wi][p]
-				if len(keys) == 0 {
-					continue
-				}
-				srcTexts := &active[wi].block.group.groups.texts.texts
-				for _, key := range keys {
-					if isText {
-						h := srcTexts.hashAt(key)
-						s := srcTexts.get(key)
-						before := localTexts.len()
-						localTexts.idWithHash(s, h)
-						if localTexts.len() == before {
-							continue
-						}
-						count++
-						continue
-					}
-					before := localIDs.n
-					localIDs.id(0, key, false)
-					if localIDs.n == before {
-						continue
-					}
-					count++
-					switch a.kind {
-					case sqlast.AggSum, sqlast.AggAvg:
-						next := acc + key
-						if (acc^next)&(key^next) < 0 {
-							partErrs[p] = errColumnPlan
-							return
-						}
-						acc = next
-					case sqlast.AggMin:
-						if count == 1 || key < acc {
-							acc = key
-						}
-					case sqlast.AggMax:
-						if count == 1 || key > acc {
-							acc = key
-						}
-					}
-				}
-			}
-			partCounts[p] = count
-			partAccs[p] = acc
-		})
+	cb.release(colMergeDistMerge)
+	for p := 0; p < P; p += cb.workers {
+		mergeDistinctPartition(ds, active, p, W, a.kind, isText, run)
 	}
-	mergeWG.Wait()
-	for _, err := range partErrs {
+	cb.waitWorkers()
+	for _, err := range ds.partErrs[:P] {
 		if err != nil {
 			return err
 		}
 	}
 	for p := range P {
-		if partCounts[p] == 0 {
+		if ds.partCounts[p] == 0 {
 			continue
 		}
-		a.count[0] += partCounts[p]
+		a.count[0] += ds.partCounts[p]
 		if a.kind == sqlast.AggCount {
 			continue
 		}
-		if err := a.fold(g, 0, partAccs[p], partCounts[p], colString{}); err != nil {
+		if err := a.fold(g, 0, ds.partAccs[p], ds.partCounts[p], colString{}); err != nil {
 			return err
 		}
 	}
