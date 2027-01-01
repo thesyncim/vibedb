@@ -288,18 +288,14 @@ func (s *colSort) prepareTextHeaders(items []colKeyed, from, to int) {
 
 func (s *colSort) rank(key *colSortKey, n int) bool {
 	v := &key.vec
-	dictLen := len(v.dict)
-	if key.texts != nil {
-		dictLen = key.texts.len()
+	texts := key.texts
+	dict := v.dict
+	dictLen := len(dict)
+	if texts != nil {
+		dictLen = texts.len()
 	}
 	s.ranks, s.gs = colGrow(s.ranks, dictLen), colGrow(s.gs, dictLen)
 	clear(s.ranks)
-	dictText := func(code int64) []byte {
-		if key.texts != nil {
-			return key.texts.textAt(code)
-		}
-		return v.dict[code].text
-	}
 	used := s.codes[:0]
 	for r, code := range v.ints[:n] {
 		if v.nulls != nil && v.nulls[r] {
@@ -307,8 +303,14 @@ func (s *colSort) rank(key *colSortKey, n int) bool {
 		}
 		if s.ranks[code] == 0 {
 			s.ranks[code] = 1
+			var raw []byte
+			if texts != nil {
+				raw = texts.textAt(code)
+			} else {
+				raw = dict[code].text
+			}
 			var ok bool
-			if s.gs[code], ok = newGermanStringHeader(dictText(code)); !ok {
+			if s.gs[code], ok = newGermanStringHeader(raw); !ok {
 				s.codes = used
 				return false
 			}
@@ -319,15 +321,58 @@ func (s *colSort) rank(key *colSortKey, n int) bool {
 		}
 	}
 	gs := s.gs
-	slices.SortFunc(used, func(a, b int64) int {
-		return compareGermanHeader(gs[a], gs[b], dictText(a), dictText(b))
-	})
-	rank := int64(0)
-	for i, code := range used {
-		if i > 0 && !equalGermanHeader(gs[code], gs[used[i-1]], dictText(code), dictText(used[i-1])) {
-			rank++
+	if texts != nil {
+		slices.SortFunc(used, func(a, b int64) int {
+			ga, gb := gs[a], gs[b]
+			if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
+				return compareGermanHeader(ga, gb, nil, nil)
+			}
+			if c := cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c != 0 {
+				return c
+			}
+			return compareGermanHeader(ga, gb, texts.textAt(a), texts.textAt(b))
+		})
+		rank := int64(0)
+		for i, code := range used {
+			if i > 0 {
+				ga, gb := gs[code], gs[used[i-1]]
+				if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
+					if !equalGermanHeader(ga, gb, nil, nil) {
+						rank++
+					}
+				} else if ga.PrefixUint32BE() != gb.PrefixUint32BE() ||
+					!equalGermanHeader(ga, gb, texts.textAt(code), texts.textAt(used[i-1])) {
+					rank++
+				}
+			}
+			s.ranks[code] = rank
 		}
-		s.ranks[code] = rank
+	} else {
+		slices.SortFunc(used, func(a, b int64) int {
+			ga, gb := gs[a], gs[b]
+			if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
+				return compareGermanHeader(ga, gb, nil, nil)
+			}
+			if c := cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c != 0 {
+				return c
+			}
+			return compareGermanHeader(ga, gb, dict[a].text, dict[b].text)
+		})
+		rank := int64(0)
+		for i, code := range used {
+			if i > 0 {
+				ga, gb := gs[code], gs[used[i-1]]
+				if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
+					if !equalGermanHeader(ga, gb, nil, nil) {
+						rank++
+					}
+				} else if ga.PrefixUint32BE() != gb.PrefixUint32BE() ||
+					!equalGermanHeader(ga, gb, dict[code].text, dict[used[i-1]].text) {
+					rank++
+				}
+			}
+			s.ranks[code] = rank
+		}
 	}
 	s.codes = colGrow(used, n)
 	for r, code := range v.ints[:n] {
