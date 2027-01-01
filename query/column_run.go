@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"math"
+	"runtime"
 	"strconv"
 	"sync"
 
@@ -93,11 +94,47 @@ type colPlan struct {
 	run         colRun
 	crew        []*colWorker
 	spans       colSpans
-	wg          sync.WaitGroup
 	barrier     colBarrier
+	pool        *colWorkerPool
+	poolCleanup runtime.Cleanup
+	hasCleanup  bool
 	active      []*colWorker
 	distScratch colDistinctMergeScratch
 	grpScratch  colGroupMergeScratch
+}
+
+func (p *colPlan) ensurePool() *colWorkerPool {
+	if p.pool == nil {
+		wp := new(colWorkerPool)
+		p.pool = wp
+		p.poolCleanup = runtime.AddCleanup(p, (*colWorkerPool).stop, wp)
+		p.hasCleanup = true
+	}
+	return p.pool
+}
+
+func (p *colPlan) stopPool() {
+	if p == nil || p.pool == nil {
+		return
+	}
+	if p.hasCleanup {
+		p.poolCleanup.Stop()
+		p.hasCleanup = false
+	}
+	p.pool.stop()
+	p.pool = nil
+}
+
+func (p *colPlan) release() {
+	if p == nil {
+		return
+	}
+	p.stopPool()
+	p.block, p.crew, p.active = nil, nil, nil
+	p.barrier.active = nil
+	p.run = colRun{}
+	p.distScratch = colDistinctMergeScratch{}
+	p.grpScratch = colGroupMergeScratch{}
 }
 
 // colPlanKeepBytes is the most memory a plan holds on to between executions.
@@ -108,6 +145,7 @@ func (p *colPlan) finish() {
 	r := &p.run
 	r.exec, r.src, r.args = nil, Source{}, nil
 	if r.used+r.texts.bytes() > colPlanKeepBytes {
+		p.stopPool()
 		p.block, p.crew, r.texts = nil, nil, colInterner{}
 		p.active = nil
 		p.barrier.active = nil
@@ -172,12 +210,17 @@ func (s *Statement) runColumnPlan(e *Exec, src Source, args []any) (Cursor, bool
 		return Cursor{}, false, nil
 	}
 	p, run := s.columns, &s.columns.run
+	cs := e.ensureColScratch()
+	p.borrowFromScratch(cs)
 	run.exec, run.src, run.args, run.limit, run.used = e, src, args, limit, 0
 	run.node.bind(e.Options.Memory)
 	run.texts.reset()
 	run.rows.places.reset()
 	run.stats = ExecStats{Workers: 1}
-	defer p.finish()
+	defer func() {
+		p.returnToScratch(cs)
+		p.finish()
+	}()
 	if err := run.canceled(); err != nil {
 		return Cursor{}, false, err
 	}

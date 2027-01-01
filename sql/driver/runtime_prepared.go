@@ -583,6 +583,9 @@ func (p *Prepared) Close() error {
 	}
 	err := p.CloseCursor()
 	if s := p.statement; s != nil {
+		if s.query != nil {
+			s.query.StopColumnPool()
+		}
 		pooled := false
 		if !s.closed && p.layout != nil && p.session != nil && p.session.conn != nil &&
 			p.session.conn.db != nil && !p.session.conn.db.closedAtomic.Load() &&

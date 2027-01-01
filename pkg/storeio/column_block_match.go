@@ -703,6 +703,9 @@ func (w *ColumnBlockWorkspace) matchStructuralStream(
 }
 
 func templateMayHaveEscape(p *templatepage.Page) bool {
+	if bytes.IndexByte(p.Bytes(), '\\') < 0 {
+		return false
+	}
 	for t := range p.TemplateCount() {
 		tpl := p.TemplateAt(t)
 		for _, lit := range tpl.Literals {

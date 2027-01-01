@@ -28,6 +28,10 @@ func (s *Statement) Release() {
 		s.pagePlan.Release()
 		s.pagePlan = nil
 	}
+	if s.columns != nil {
+		s.columns.release()
+		s.columns = nil
+	}
 	s.c.release()
 	if s.nested != nil {
 		if s.nested.set != nil {
@@ -66,6 +70,14 @@ func (s *Statement) Release() {
 		}
 	}
 	*s = Statement{}
+}
+
+// StopColumnPool stops any parked document column-plan worker goroutines
+// retained by s while keeping its compiled plan intact for reuse.
+func (s *Statement) StopColumnPool() {
+	if s != nil && s.columns != nil {
+		s.columns.stopPool()
+	}
 }
 
 // RunInto binds args and executes s into e's caller-owned storage, returning a
