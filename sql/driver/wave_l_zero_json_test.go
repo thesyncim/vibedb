@@ -122,8 +122,6 @@ func TestWaveLAnalyzeColumnarParityAndSelective(t *testing.T) {
 		}
 
 		// Legacy reference using scanColumnarSnapshotDocs.
-		refMeta := *meta
-		refMeta.Columnar = false
 		refStats, refVCS1, err := func() (*TableStats, []byte, error) {
 			// Run legacy JSON path directly against snapshot docs.
 			var cols []colStatsAccumulator
@@ -228,7 +226,6 @@ func TestWaveLAnalyzeColumnarParityAndSelective(t *testing.T) {
 			}
 			return stats, enc, nil
 		}()
-		_ = refMeta
 		if err != nil {
 			t.Fatal(err)
 		}
