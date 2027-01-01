@@ -181,6 +181,9 @@ type fileColumnarScratch struct {
 	mergePool           *groupMergePool
 	mergePoolCleanup    runtime.Cleanup
 	mergePoolHasCleanup bool
+	strScanPool         *vcsdStrScanPool
+	strScanCleanup      runtime.Cleanup
+	strScanHasCleanup   bool
 	mergeOKs            [64]bool
 	cachedNames         []string
 	physSidecars        []ColumnarSidecarKind
@@ -214,6 +217,14 @@ func (s *fileColumnarScratch) release() {
 	if s.mergePool != nil {
 		s.mergePool.stop()
 		s.mergePool = nil
+	}
+	if s.strScanHasCleanup {
+		s.strScanCleanup.Stop()
+		s.strScanHasCleanup = false
+	}
+	if s.strScanPool != nil {
+		s.strScanPool.stop()
+		s.strScanPool = nil
 	}
 	s.batch = columnbatch.Batch{}
 	s.projectionIndex = nil
@@ -383,6 +394,19 @@ func (p *plan) tryRunFileColumnar(
 			return false, nil
 		}
 		colNames = names
+	}
+
+	// Route single-predicate text-filter projections on <= vcsdStrViewCacheMaxRows
+	// through the bounded cached StringView16/strPrints parallel scan path.
+	if p.where != nil && !p.singleRow && !p.grouped && len(p.order) == 0 &&
+		snapshot.Len() >= 1024 && snapshot.Len() <= vcsdStrViewCacheMaxRows && p.canRunColumnarFastPlan() {
+		projCols := p.buildColumnarProjection(colNames, sc)
+		if handled, err := p.tryRunFileColumnarStrView16Projection(e, snapshot, projCols, sc, stats); handled {
+			if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+				return false, nil
+			}
+			return true, err
+		}
 	}
 
 	// Route wide VCSD blocks and all aggregate/group-by plans through the unified

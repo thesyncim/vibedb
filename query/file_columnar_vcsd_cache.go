@@ -15,15 +15,17 @@ import (
 )
 
 const (
-	vcsdCacheSlots                 = 8
-	vcsdCacheMaxRows               = 262144
-	vcsdDenseGroupCap              = 1024
-	vcsdMaxStrArenaSize            = 16 << 20
-	vcsdGroupDictMaxDistinct       = 65536
-	vcsdMinDateUnixSec       int64 = -62135596800 // 0001-01-01T00:00:00Z
-	vcsdMaxDateUnixSec       int64 = 253402300799 // 9999-12-31T23:59:59Z
-	vcsdMaxTZOffsetSec             = 15*3600 + 59*60 + 59
-	vcsdUUIDBias                   = uint64(1) << 63
+	vcsdCacheSlots                  = 8
+	vcsdCacheMaxRows                = 262144
+	vcsdStrViewCacheMaxRows         = 2_097_152
+	vcsdDenseGroupCap               = 1024
+	vcsdMaxStrArenaSize             = 128 << 20
+	vcsdMaxCacheBytes        uint64 = 384 << 20
+	vcsdGroupDictMaxDistinct        = 65536
+	vcsdMinDateUnixSec       int64  = -62135596800 // 0001-01-01T00:00:00Z
+	vcsdMaxDateUnixSec       int64  = 253402300799 // 9999-12-31T23:59:59Z
+	vcsdMaxTZOffsetSec              = 15*3600 + 59*60 + 59
+	vcsdUUIDBias                    = uint64(1) << 63
 )
 
 type vcsdCachedCol struct {
@@ -31,6 +33,7 @@ type vcsdCachedCol struct {
 	physCol      int
 	colType      columnbatch.ColType
 	scale        int8
+	bytes        uint64
 	valsOff      *exprjit.OffHeapInt64Slice
 	f64Off       *exprjit.OffHeapFloat64Slice
 	nullsOff     *exprjit.OffHeapUint64Slice
@@ -622,14 +625,21 @@ type vcsdSnapCacheEntry struct {
 	rows     uint64
 	batches  uint64
 	peakRows int
+	bytes    uint64
+	lastUse  atomic.Uint64
 	cols     []*vcsdCachedCol
 	badCols  uint64
 }
 
 var vcsdColCache struct {
-	mu      sync.RWMutex
-	nextIdx int
-	entries [vcsdCacheSlots]*vcsdSnapCacheEntry
+	mu         sync.RWMutex
+	clock      atomic.Uint64
+	totalBytes uint64
+	entries    [vcsdCacheSlots]*vcsdSnapCacheEntry
+}
+
+func (e *vcsdSnapCacheEntry) touch() {
+	e.lastUse.Store(vcsdColCache.clock.Add(1))
 }
 
 func (e *vcsdSnapCacheEntry) findCol(physCol int) (*vcsdCachedCol, bool, bool) {
@@ -653,9 +663,48 @@ func findVCSDCacheEntryLocked(router *storeio.ResidentPrimaryRouter, gen, rows u
 	return -1
 }
 
+func findVCSDEvictSlotLocked(exclude int) int {
+	best := -1
+	var bestUse uint64
+	for i, e := range vcsdColCache.entries {
+		if i == exclude {
+			continue
+		}
+		if e == nil {
+			return i
+		}
+		u := e.lastUse.Load()
+		if best < 0 || u < bestUse {
+			best, bestUse = i, u
+		}
+	}
+	return best
+}
+
+func findVCSDLRUOcupiedSlotLocked(exclude int) int {
+	best := -1
+	var bestUse uint64
+	for i, e := range vcsdColCache.entries {
+		if i == exclude || e == nil {
+			continue
+		}
+		u := e.lastUse.Load()
+		if best < 0 || u < bestUse {
+			best, bestUse = i, u
+		}
+	}
+	return best
+}
+
 func swapVCSDCacheEntryLocked(slot int, next *vcsdSnapCacheEntry) []*vcsdCachedCol {
 	old := vcsdColCache.entries[slot]
 	vcsdColCache.entries[slot] = next
+	if old != nil {
+		vcsdColCache.totalBytes -= old.bytes
+	}
+	if next != nil {
+		vcsdColCache.totalBytes += next.bytes
+	}
 	if old == nil {
 		return nil
 	}
@@ -670,14 +719,26 @@ func markVCSDBadCol(router *storeio.ResidentPrimaryRouter, gen, rows uint64, bad
 	var evicted []*vcsdCachedCol
 	vcsdColCache.mu.Lock()
 	if i := findVCSDCacheEntryLocked(router, gen, rows); i >= 0 {
-		next := *vcsdColCache.entries[i]
-		next.badCols |= mask
-		vcsdColCache.entries[i] = &next
+		cur := vcsdColCache.entries[i]
+		next := &vcsdSnapCacheEntry{
+			router:   cur.router,
+			gen:      cur.gen,
+			rows:     cur.rows,
+			batches:  cur.batches,
+			peakRows: cur.peakRows,
+			bytes:    cur.bytes,
+			cols:     cur.cols,
+			badCols:  cur.badCols | mask,
+		}
+		next.touch()
+		vcsdColCache.entries[i] = next
 		vcsdColCache.mu.Unlock()
 		return
 	}
-	evicted = swapVCSDCacheEntryLocked(vcsdColCache.nextIdx, &vcsdSnapCacheEntry{router: router, gen: gen, rows: rows, badCols: mask})
-	vcsdColCache.nextIdx = (vcsdColCache.nextIdx + 1) % vcsdCacheSlots
+	ent := &vcsdSnapCacheEntry{router: router, gen: gen, rows: rows, badCols: mask}
+	ent.touch()
+	slot := findVCSDEvictSlotLocked(-1)
+	evicted = swapVCSDCacheEntryLocked(slot, ent)
 	vcsdColCache.mu.Unlock()
 	releaseVCSDCols(evicted)
 }
@@ -810,9 +871,18 @@ func vcsdBytesAllASCII(b []byte) bool {
 
 func (c *vcsdCachedCol) finalize(arena *exprjit.StringArena) *vcsdCachedCol {
 	c.strArena = arena.Bytes()
-	if c.colType == columnbatch.TypeInt64 || c.colType == columnbatch.TypeDecimal {
-		c.safeSum = vcsdInt64SliceSafeSum(c.vals)
+	switch c.colType {
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeBool:
+		c.bytes = uint64(len(c.vals)) * 8
+		if c.colType == columnbatch.TypeInt64 || c.colType == columnbatch.TypeDecimal {
+			c.safeSum = vcsdInt64SliceSafeSum(c.vals)
+		}
+	case columnbatch.TypeFloat64:
+		c.bytes = uint64(len(c.f64)) * 8
+	case columnbatch.TypeBytes:
+		c.bytes = uint64(len(c.strViews))*16 + uint64(len(c.strPrints))*4 + uint64(len(c.strArena))
 	}
+	c.bytes += uint64(len(c.nulls)) * 8
 	c.ref.Store(1)
 	return c
 }
@@ -831,12 +901,12 @@ func vcsdInt64SliceSafeSum(vals []int64) bool {
 	return true
 }
 
-func vcsdSnapshotCacheKey(snap *durable.Snapshot) (*storeio.ResidentPrimaryRouter, uint64, uint64, bool) {
+func vcsdSnapshotCacheKeyWithLimit(snap *durable.Snapshot, maxRows uint64) (*storeio.ResidentPrimaryRouter, uint64, uint64, bool) {
 	if snap == nil {
 		return nil, 0, 0, false
 	}
 	rows := snap.Len()
-	if rows == 0 || rows > vcsdCacheMaxRows {
+	if rows == 0 || rows > maxRows {
 		return nil, 0, 0, false
 	}
 	router := snap.PrimaryRouter()
@@ -848,7 +918,15 @@ func vcsdSnapshotCacheKey(snap *durable.Snapshot) (*storeio.ResidentPrimaryRoute
 }
 
 func lookupVCSDCachedCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsdCachedCol, batches uint64, peakRows int, ok bool) {
-	router, gen, rows, eligible := vcsdSnapshotCacheKey(snap)
+	return lookupVCSDCachedColsWithLimit(snap, colA, colB, vcsdCacheMaxRows)
+}
+
+func lookupVCSDStrCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsdCachedCol, batches uint64, peakRows int, ok bool) {
+	return lookupVCSDCachedColsWithLimit(snap, colA, colB, vcsdStrViewCacheMaxRows)
+}
+
+func lookupVCSDCachedColsWithLimit(snap *durable.Snapshot, colA, colB int, maxRows uint64) (a, b *vcsdCachedCol, batches uint64, peakRows int, ok bool) {
+	router, gen, rows, eligible := vcsdSnapshotCacheKeyWithLimit(snap, maxRows)
 	if !eligible {
 		return nil, nil, 0, 0, false
 	}
@@ -871,6 +949,7 @@ func lookupVCSDCachedCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsdCac
 			if b != a {
 				b.retain()
 			}
+			ent.touch()
 			vcsdColCache.mu.RUnlock()
 			return a, b, batches, peakRows, true
 		}
@@ -887,6 +966,14 @@ func lookupVCSDCachedCols(snap *durable.Snapshot, colA, colB int) (a, b *vcsdCac
 }
 
 func lookupVCSDCachedColsN(snap *durable.Snapshot, physCols []int, out []*vcsdCachedCol) (batches uint64, peakRows int, ok bool) {
+	return lookupVCSDCachedColsNWithLimit(snap, physCols, out, vcsdCacheMaxRows)
+}
+
+func lookupVCSDStrColsN(snap *durable.Snapshot, physCols []int, out []*vcsdCachedCol) (batches uint64, peakRows int, ok bool) {
+	return lookupVCSDCachedColsNWithLimit(snap, physCols, out, vcsdStrViewCacheMaxRows)
+}
+
+func lookupVCSDCachedColsNWithLimit(snap *durable.Snapshot, physCols []int, out []*vcsdCachedCol, maxRows uint64) (batches uint64, peakRows int, ok bool) {
 	if len(physCols) == 0 || len(physCols) > len(out) {
 		return 0, 0, false
 	}
@@ -895,7 +982,7 @@ func lookupVCSDCachedColsN(snap *durable.Snapshot, physCols []int, out []*vcsdCa
 		if i+1 < len(physCols) {
 			colB = physCols[i+1]
 		}
-		a, b, bt, pr, hit := lookupVCSDCachedCols(snap, physCols[i], colB)
+		a, b, bt, pr, hit := lookupVCSDCachedColsWithLimit(snap, physCols[i], colB, maxRows)
 		if !hit {
 			releaseVCSDCols(out[:i])
 			clear(out[:i])
@@ -968,16 +1055,31 @@ func buildVCSDCachedCols(
 		b = a
 	}
 
-	var evicted []*vcsdCachedCol
+	newPairBytes := a.bytes
+	if needB {
+		newPairBytes += b.bytes
+	}
+	if newPairBytes > vcsdMaxCacheBytes {
+		return a, b, batches, peakRows, true
+	}
+
+	var evicted [vcsdCacheSlots + 1][]*vcsdCachedCol
+	evictCount := 0
 	vcsdColCache.mu.Lock()
 	targetIdx := findVCSDCacheEntryLocked(router, gen, rows)
 	nextCols := make([]*vcsdCachedCol, 0, 2)
+	var nextBytes uint64
+	var oldTargetBytes uint64
+	var badCols uint64
 	if targetIdx >= 0 {
 		cur := vcsdColCache.entries[targetIdx]
+		oldTargetBytes = cur.bytes
+		badCols = cur.badCols
 		nextCols = make([]*vcsdCachedCol, len(cur.cols), len(cur.cols)+2)
 		for i, c := range cur.cols {
 			c.retain()
 			nextCols[i] = c
+			nextBytes += c.bytes
 		}
 	}
 	addCol := func(c *vcsdCachedCol) {
@@ -988,20 +1090,46 @@ func buildVCSDCachedCols(
 		}
 		c.retain()
 		nextCols = append(nextCols, c)
+		nextBytes += c.bytes
 	}
 	addCol(a)
 	if needB {
 		addCol(b)
 	}
-	next := &vcsdSnapCacheEntry{router: router, gen: gen, rows: rows, batches: batches, peakRows: peakRows, cols: nextCols}
-	if targetIdx >= 0 {
-		next.badCols = vcsdColCache.entries[targetIdx].badCols
-		evicted = swapVCSDCacheEntryLocked(targetIdx, next)
-	} else {
-		evicted = swapVCSDCacheEntryLocked(vcsdColCache.nextIdx, next)
-		vcsdColCache.nextIdx = (vcsdColCache.nextIdx + 1) % vcsdCacheSlots
+	// If appending to an existing entry pushes it alone over the global byte
+	// budget, keep only the newly built column(s) in this slot.
+	if nextBytes > vcsdMaxCacheBytes && targetIdx >= 0 {
+		releaseVCSDCols(nextCols)
+		nextCols = make([]*vcsdCachedCol, 0, 2)
+		nextBytes = 0
+		addCol(a)
+		if needB {
+			addCol(b)
+		}
 	}
+	// Evict least-recently-used other entries until the global byte budget holds.
+	for vcsdColCache.totalBytes-oldTargetBytes+nextBytes > vcsdMaxCacheBytes {
+		victim := findVCSDLRUOcupiedSlotLocked(targetIdx)
+		if victim < 0 {
+			break
+		}
+		evicted[evictCount] = swapVCSDCacheEntryLocked(victim, nil)
+		evictCount++
+	}
+	next := &vcsdSnapCacheEntry{
+		router: router, gen: gen, rows: rows, batches: batches, peakRows: peakRows,
+		bytes: nextBytes, cols: nextCols, badCols: badCols,
+	}
+	next.touch()
+	slot := targetIdx
+	if slot < 0 {
+		slot = findVCSDEvictSlotLocked(-1)
+	}
+	evicted[evictCount] = swapVCSDCacheEntryLocked(slot, next)
+	evictCount++
 	vcsdColCache.mu.Unlock()
-	releaseVCSDCols(evicted)
+	for i := range evictCount {
+		releaseVCSDCols(evicted[i])
+	}
 	return a, b, batches, peakRows, true
 }
