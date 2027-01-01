@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/pierrec/lz4/v4 v4.1.35
-	github.com/thesyncim/vibecodec v0.16.3
+	github.com/thesyncim/vibecodec v0.16.4
 	github.com/thesyncim/vibedb-corpus v0.3.4
 	github.com/thesyncim/vibedb-ext v0.12.18
 	github.com/thesyncim/vibeexpr v0.11.1
