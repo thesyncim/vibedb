@@ -415,11 +415,24 @@ func openRecoveryJournal(
 	return rj, nil
 }
 
+// The single writer owns this buffer from open through Close. A packed
+// journal shares one 4 KiB reservation between headers and direct writes,
+// enough for two compression thresholds. Other journals start header-sized.
+// Larger records grow privately. Buffered writes and compression input
+// must remain disjoint because they can be live during a header rewrite.
+func newRecoveryScratch(sector uint32) []byte {
+	size := RecoveryJournalHeaderSize
+	if sector == RecoveryJournalPackedAlignment {
+		size = max(size, 2*vjwBatchMinCompressBytes)
+	}
+	return make([]byte, size)
+}
+
 func newRecoveryJournalManager(file *os.File, h RecoveryJournalHeader) *RecoveryJournal {
 	rj := &RecoveryJournal{
 		file:              file,
 		header:            h,
-		scratch:           make([]byte, RecoveryJournalHeaderSize),
+		scratch:           newRecoveryScratch(h.SectorSize),
 		journalSync:       filesystemSync,
 		journalDataSync:   dataSync,
 		journalBarrier:    dataBarrier,
@@ -559,5 +572,6 @@ func (rj *RecoveryJournal) Close() error {
 	flushErr := rj.Flush()
 	rj.replayScratch.close()
 	rj.vjwCompressor = nil
+	rj.scratch, rj.vjwRaw = nil, nil
 	return errors.Join(flushErr, rj.file.Close())
 }

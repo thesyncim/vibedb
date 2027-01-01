@@ -300,7 +300,7 @@ func (r *structuralRouting) install(edits *columnarStage, value fileStoreState, 
 		nextState = c.nextFileState(root, value.fileEnd, value.freeHead)
 	} else if edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
 		c.visibilityMu.Lock()
-		nextState = c.columnarStateLocked(value, retiring)
+		nextState = c.publicationLocked(value, retiring)
 		c.visibilityMu.Unlock()
 	} else {
 		nextState = c.nextFileState(value.root, value.fileEnd, value.freeHead)
@@ -391,7 +391,7 @@ func (c *Table) finishStructuralCommit(nextState *fileStoreState, kind primarySt
 func (c *Table) trimColumnarFrames(keepPrevious bool) {
 	durable := c.committer.DurableGeneration()
 	var keep []storeio.PageRef
-	if pub := c.columnarCuts.Load(); pub != nil && keepPrevious {
+	if pub := c.publications; pub != nil && keepPrevious {
 		for i, ref := range pub.retained {
 			if ref.Generation == 0 {
 				break

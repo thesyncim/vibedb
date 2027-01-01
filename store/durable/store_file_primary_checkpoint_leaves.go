@@ -141,12 +141,21 @@ func (cut *primaryCheckpointCut) foldSerial(lane *primaryFoldLane, pending *file
 	header := lease.Header()
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) ==
 		storeio.CommonPrimaryLeafCompact {
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+		// The serial fold and point mutation share the writer's builder and
+		// stripe slot. Drop the builder's FSST hint and the view before the
+		// lease returns on every path, including a failed admission or stage.
+		stripe := &c.primaryStripeScratch
+		defer func() {
+			lane.builder.ClearBorrowed()
+			*stripe = storeio.CompactPrimaryStripeView{}
+			lease.Release()
+		}()
+		var ok bool
+		*stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
 			header, lease.Page(), c.storeID, pending.leafRoute.Bucket,
 		)
 		if !ok {
 			pageBytes := len(lease.Page())
-			lease.Release()
 			return fmt.Errorf(
 				"%w: checkpoint compact bucket=%d ref=%+v header=%+v bytes=%d",
 				storeio.ErrCommonPrimaryLeafCorrupt,
@@ -155,7 +164,7 @@ func (cut *primaryCheckpointCut) foldSerial(lane *primaryFoldLane, pending *file
 			)
 		}
 		leaf, encodeErr := c.encodeFoldedPrimaryLeaf(
-			lane, tx, base, visible, pending.volatileRef, lease.Page(), &stripe,
+			lane, tx, base, visible, pending.volatileRef, lease.Page(), stripe,
 			pending.leafRoute.Bucket, generation,
 		)
 		if encodeErr == nil {
@@ -169,9 +178,6 @@ func (cut *primaryCheckpointCut) foldSerial(lane *primaryFoldLane, pending *file
 				c.primaryEmptyCount++
 			}
 		}
-		// Staging has consumed the key and image even on a failed write.
-		lane.builder.ClearBorrowed()
-		lease.Release()
 		return encodeErr
 	}
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafColumnar {

@@ -300,6 +300,10 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	conditional bool,
 ) (staged stagedPrimaryBatch, handled bool, pressure bool, err error) {
 	base := c.state.Load()
+	if base == nil {
+		return stagedPrimaryBatch{}, false, false, nil
+	}
+	baseGeneration := base.root.Generation
 	state := base
 	grouped := conditional && c.checkpointGroup.Load() != nil
 	syncOverlay := !grouped && c.useSyncPointCut()
@@ -312,7 +316,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		current = view.planningState()
 		state = &current
 	}
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+	if state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return stagedPrimaryBatch{}, false, false, nil
 	}
 	if state.root.Generation == 0 || state.root.Generation >= uint64(1)<<48 {
@@ -422,7 +426,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			return stagedPrimaryBatch{}, true, false, err
 		}
 	}
-	if c.state.Load() != base {
+	if c.state.Load() != base || base.root.Generation != baseGeneration {
 		return stagedPrimaryBatch{}, false, false, nil
 	}
 	if grouped {

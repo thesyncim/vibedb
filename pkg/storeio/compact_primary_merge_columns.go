@@ -107,6 +107,9 @@ func (b *UnifiedPrimaryLeafBuilder) loadColumns(base *CompactPrimaryStripeView, 
 // codecs that work on spellings.
 func (b *UnifiedPrimaryLeafBuilder) spellColumn(base *CompactPrimaryStripeView, hole int) error {
 	m := &b.merge
+	if m.allChanged {
+		return nil
+	}
 	return b.decodeMergeColumn(base, nil, &m.columns[hole], 0, hole, base.rows)
 }
 
@@ -114,8 +117,8 @@ func (b *UnifiedPrimaryLeafBuilder) spellColumn(base *CompactPrimaryStripeView, 
 // other paths materialize the key descriptors only when a codec needs them.
 func (b *UnifiedPrimaryLeafBuilder) encodeKeys(rowCount int) compactStreamEncoding {
 	from := b.merge.from
-	if from != nil && b.merge.replaces {
-		return from.key.encoding()
+	if b.merge.keptKey != nil {
+		return b.merge.keptKey.encoding()
 	}
 	c := &b.compact
 	c.streamValues = slices.Grow(c.streamValues[:0], rowCount)[:rowCount]
@@ -183,7 +186,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepColumn(
 		if stream, ok = b.keepDictionary(stored, hole); ok {
 			break
 		}
-		if ok = b.spellDictionary(stored); !ok {
+		if !b.merge.allChanged && !b.spellDictionary(stored) {
 			return stream, false, nil
 		}
 		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.planner.Rows))

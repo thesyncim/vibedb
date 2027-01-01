@@ -481,7 +481,7 @@ func (cut *primaryCheckpointCut) commit(tailFold []primaryTailSplitFoldLeaf) (er
 			err,
 		)
 	}
-	nextState, nextInline, err := c.stagePrimaryState(
+	value, err := c.primaryStateValue(
 		tx, base, generation, cut.root,
 		freeLog.head, freeLog.inline,
 		cut.visible.root.DocumentCount,
@@ -489,12 +489,13 @@ func (cut *primaryCheckpointCut) commit(tailFold []primaryTailSplitFoldLeaf) (er
 	if err != nil {
 		return err
 	}
-	storedRoot := nextState.root
-	if err := cut.prepareRoot(nextState, &storedRoot); err != nil {
+	nextInline := *freeLog.inline
+	storedRoot := value.root
+	if err := cut.prepareRoot(&value, &storedRoot); err != nil {
 		return err
 	}
 	if exactActive {
-		nextState.root.ExactIndexRoot = exactRoot
+		value.root.ExactIndexRoot = exactRoot
 		storedRoot.ExactIndexRoot = exactRoot
 	}
 	extra := 0
@@ -523,6 +524,17 @@ func (cut *primaryCheckpointCut) commit(tailFold []primaryTailSplitFoldLeaf) (er
 		return err
 	}
 	cut.published = true
+	// Reserve a publication only after the last fallible step. A full
+	// synchronous fold holds the same gate and reader fence as a columnar
+	// publication. Partial folds and grouped commits retain immutable roots.
+	var nextState *fileStoreState
+	if !cut.part && c.takesSyncPointCuts() && c.checkpointGroup.Load() == nil {
+		c.visibilityMu.Lock()
+		nextState = c.publicationLocked(value, retiring)
+		c.visibilityMu.Unlock()
+	} else {
+		nextState = c.nextFileState(value.root, value.fileEnd, value.freeHead)
+	}
 	cut.install(nextState, tailFold, exactPrepared, quietExact, retiring, absorbedStart)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()

@@ -33,14 +33,16 @@ type compactPrimaryMergeScratch struct {
 	rawDocs []byte
 	rawEnds []uint32
 
-	keep      bool // see SetKeepCodecs
-	replaces  bool // the changes only replace rows
-	stored    []byte
-	columns   []compactStreamView // the stored columns, while a merge takes them over
-	from      *CompactPrimaryStripeView
-	integers  []int64
-	cpSpans   []compactprimary.TokenSpan
-	rowShapes []int32
+	keep       bool               // see SetKeepCodecs
+	replaces   bool               // the changes only replace rows
+	allChanged bool               // no surviving stored value needs decoding
+	keptKey    *compactStreamView // unchanged key stream until append, even on a value codec search
+	stored     []byte
+	columns    []compactStreamView // the stored columns, while a merge takes them over
+	from       *CompactPrimaryStripeView
+	integers   []int64
+	cpSpans    []compactprimary.TokenSpan
+	rowShapes  []int32
 
 	// Bounded first use of a small schema and a scalar comparison. Each
 	// buffer belongs to this builder until the corresponding slice grows.
@@ -118,7 +120,7 @@ func mergeCompactPrimaryStripe(
 		// Columns borrow the base page only for encoding. A fallback can
 		// shorten the batch before we get here, so also clear the tail.
 		m := &builder.merge
-		m.from = nil
+		m.from, m.keptKey = nil, nil
 		m.columns = memlife.ResetSlice(m.columns[:cap(m.columns)], -1)
 		// KeepDictionary lends whole entries from the base until the
 		// encoding has been appended, including failed candidates.
@@ -186,6 +188,10 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 	if len(m.source) > min(maxRows, CompactPrimaryStripeMaxRows) {
 		return ErrCommonPrimaryLeafFull
 	}
+	m.allChanged = changed == len(m.source)
+	if m.keep && m.replaces {
+		m.keptKey = &base.key
+	}
 	p.Records = b.plannerRecords
 	p.GraphRecords, p.GraphPlaced, p.Unplaced = nil, false, true
 	p.Heap = p.Heap[:0]
@@ -211,12 +217,12 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(
 			return ErrCommonPrimaryLeafCorrupt
 		}
 		stored := 0
-		if changed != len(m.source) {
+		if !m.allChanged {
 			stored = entry.rows * entry.template.holes
 		}
 		b.reserveChangedRows(entry, changed, typedBytes, stored)
 	}
-	if changed == len(m.source) {
+	if m.allChanged {
 		// order has checked the base keys and selected only incoming rows.
 		// Validate and plan those rows exactly as a fresh encode does.
 		return mapPrimaryLeafErr(p.ExtractRows(changed))
@@ -451,6 +457,14 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
 ) error {
 	m := &b.merge
 	m.cpSpans = slices.Grow(m.cpSpans[:0], rows)[:rows]
+	// Integer and date renderers append directly to this heap. Reserve
+	// enough for a signed decimal int64 or a canonical date per stored row.
+	switch stream.kind {
+	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack:
+		b.planner.Heap = slices.Grow(b.planner.Heap, 20*rows)
+	case compactStreamDate:
+		b.planner.Heap = slices.Grow(b.planner.Heap, 12*rows)
+	}
 	geom := base.cpShapeGeometry()
 	cs := stream.toCodec()
 	var err error

@@ -75,7 +75,7 @@ func TestCompactMergeClearBorrowed(t *testing.T) {
 	})
 	checkReleased := func() {
 		t.Helper()
-		if builder.records != nil || builder.planner.Records != nil || builder.planner.GraphRecords != nil || builder.merge.from != nil || builder.MergedKey(0) != nil {
+		if builder.records != nil || builder.planner.Records != nil || builder.planner.GraphRecords != nil || builder.merge.from != nil || builder.merge.keptKey != nil || builder.MergedKey(0) != nil {
 			t.Fatal("builder retained input records")
 		}
 		for _, r := range builder.plannerRecords[:cap(builder.plannerRecords)] {
@@ -328,4 +328,33 @@ func TestCompactMergeFullReplacement(t *testing.T) {
 		t.Fatal("empty replacement value accepted")
 	}
 	builder.ClearBorrowed()
+}
+
+func TestCompactMergeReplacementSearch(t *testing.T) {
+	base, changes, h, dst := compactMergeFixture(t)
+	builder := NewUnifiedPrimaryLeafBuilder()
+	builder.SetKeepCodecs(true)
+	// Cross the periodic search boundary repeatedly with all stored
+	// values replaced. Only the original key stream remains live.
+	for generation := uint64(2); generation < 66; generation++ {
+		h.Generation = generation
+		out, n, err := MergeCompactPrimaryStripe(dst, h, &base, changes, CompactPrimaryStripeMaxRows, builder)
+		if err != nil || n != len(changes) {
+			t.Fatal(generation, n, err)
+		}
+		builder.ClearBorrowed()
+		if cap(builder.merge.cpSpans) != 0 || builder.merge.keptKey != nil {
+			t.Fatal("materialized discarded rows or retained the key stream")
+		}
+		v, ok := AdmittedCompactPrimaryStripe(out, h.StoreID, h.Bucket)
+		if !ok || !bytes.Equal(base.key.data, v.key.data) {
+			t.Fatal("changed key stream", generation)
+		}
+		for _, row := range [...]int{0, 127, len(changes) - 1} {
+			value, ok := v.AppendValue(nil, row)
+			if !ok || !bytes.Equal(value, changes[row].Value.Inline) {
+				t.Fatal("wrong value", generation, row)
+			}
+		}
+	}
 }

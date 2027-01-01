@@ -97,9 +97,8 @@ func (c *Table) canonicalFramePathEligible() bool {
 		(!c.anyActiveReaders() || c.syncJournalLane())
 }
 
-// On 64-bit Go, 58 pointer-free 280-byte states (16,240 B) pack tightly into
-// the 16 KiB allocation class (99.1% fill), cutting slab allocations by 3.4x
-// vs 17-entry slabs. Never recycle a slot while a reader may hold it.
+// Immutable fallback for lanes without a reuse fence and for pinned slots.
+// On 64-bit Go, 58 pointer-free 336-byte states share a 20 KiB slab.
 const fileStateSlabEntries = 58
 
 // nextFileState carves an immutable publication from a small pointer-free
@@ -393,23 +392,23 @@ func (c *Table) readerFileStateNoError() *fileStoreState {
 }
 
 // Two rotating records plus one for a retained snapshot or durable base.
-type columnarPublications struct {
+type filePublications struct {
 	roots [3]fileStoreState
 	// Writer-only eviction hints. These references never pin a cache frame.
 	retained [8]storeio.PageRef
 }
 
-// A direct columnar batch can be the first columnar operation on an
-// otherwise ordinary table. Load the slot registry AFTER sampling the state
-// pointer, before reading any field. Registration precedes first publication.
-func (c *Table) reusableColumnarState(state *fileStoreState) bool {
-	slots := c.columnarCuts.Load()
+// Unregistered readers must check slot identity before accessing fields.
+// Slot addresses belong to the table from setup through the last observation,
+// even for Stats and Generation after Close. No slot changes after close.
+func (c *Table) reusableFileState(state *fileStoreState) bool {
+	slots := c.publications
 	return slots != nil && (state == &slots.roots[0] || state == &slots.roots[1] || state == &slots.roots[2])
 }
 
 // A durability callback owns every record still in the publication ring.
 // The caller holds visibilityMu. Only the live interval is authoritative.
-func (c *Table) pendingColumnarState(candidate *fileStoreState) bool {
+func (c *Table) pendingFileState(candidate *fileStoreState) bool {
 	for i := range c.pendingCount {
 		if c.pendingVisible[(c.pendingHead+i)&(len(c.pendingVisible)-1)] == candidate {
 			return true
@@ -419,22 +418,23 @@ func (c *Table) pendingColumnarState(candidate *fileStoreState) bool {
 }
 
 // The writer holds the snapshot gate, reader fence and visibility mutex.
-// Leases name the checkpoint whose pages a state reads. Direct readers may be validating a
-// generation hint, so any active epoch still excludes all reusable records.
+// Leases and direct readers pin the physical generation. A reader still
+// sampling that generation excludes every slot until it finishes entry.
 // drained is the result of the structural writer's fenced registry scan.
-func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileStoreState {
-	if drained || !c.anyActiveReadEpochs() {
-		slots := c.columnarCuts.Load()
-		if slots == nil {
-			slots = new(columnarPublications)
-			c.columnarCuts.Store(slots)
-		}
+func (c *Table) publicationLocked(value fileStoreState, drained bool) *fileStoreState {
+	// Online compaction reads physical state off the writer during staging.
+	slots := c.publications
+	if slots != nil && !c.onlineCompactionFlight.Load() && !c.onlineIndexBuild.Load() &&
+		(drained || !c.readEpochs.AnyActive()) {
+		current, visible, durable := c.state.Load(), c.visibleState.Load(), c.durableState.Load()
 		for i := range slots.roots {
 			next := &slots.roots[i]
-			if next == c.state.Load() || next == c.visibleState.Load() || next == c.durableState.Load() || next == c.primaryCheckpointBase || c.pendingColumnarState(next) {
+			if next == current || next == visible || next == durable ||
+				next == c.primaryCheckpointBase || c.pendingFileState(next) {
 				continue
 			}
-			if !drained && c.leases.Pins(next.retentionGeneration()) {
+			gen := next.retentionGeneration()
+			if !drained && (c.leases.Pins(gen) || c.rcuEpochs.pinsPublication(gen)) {
 				continue
 			}
 			*next = value
@@ -450,7 +450,7 @@ func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileSto
 // packed row overlay. The writer holds snapshotGate and the epoch fence.
 func (c *Table) publishColumnarCut(value fileStoreState) {
 	c.visibilityMu.Lock()
-	next := c.columnarStateLocked(value, false)
+	next := c.publicationLocked(value, false)
 	c.pageValidator.update(next)
 	c.state.Store(next)
 	if c.committer.Failure() == nil {

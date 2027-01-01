@@ -335,6 +335,11 @@ func newTableResources(
 }
 
 func finalizeTableResources(collection *Table, options normalizedFileStoreOptions, committer *storeio.Committer) error {
+	// Even a schema-free synchronous table supports direct columnar writes.
+	// Register its fixed slots before any reader can sample the first root.
+	if collection.synchronous() {
+		collection.publications = new(filePublications)
+	}
 	if options.pageCatalog != nil && !collection.isColumnar() {
 		if layout, ok := typedTupleSchemaFromCatalog(options.pageCatalog.Definition().Schema); ok {
 			collection.typedTuples.Store(layout)

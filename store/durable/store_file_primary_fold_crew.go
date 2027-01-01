@@ -26,9 +26,6 @@ type ingestAppendDocSpan struct {
 // primaryFoldLane is what encoding one checkpoint leaf needs. The writer's lane
 // is the table's own scratch.
 type primaryFoldLane struct {
-	// Bound to the crew and lane index only. Growing the lane slice must
-	// never leave a worker using the previous backing array.
-	start        func()
 	page         []byte
 	rows         *storeio.PrimaryLeafMutationScratch
 	builder      *storeio.UnifiedPrimaryLeafBuilder
@@ -80,7 +77,8 @@ type primaryFoldCrew struct {
 	lanes   []primaryFoldLane
 	workers int
 	leaves  []primaryFoldSlot
-	work    chan bool // true to encode a wave, false to leave
+	start   func()
+	work    chan int // positive lane index, zero to stop
 	wave    sync.WaitGroup
 	next    atomic.Int32
 	count   int
@@ -166,19 +164,16 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 	crew := primaryFoldCrews.get(workers)
 	if crew == nil {
 		crew = &primaryFoldCrew{}
+		crew.start = crew.run
 	}
 	if old := len(crew.lanes); old < workers {
 		crew.lanes = slices.Grow(crew.lanes, workers-old)[:workers]
 		for i := old; i < workers; i++ {
 			crew.lanes[i].builder = storeio.NewUnifiedPrimaryLeafBuilder()
-			if i != 0 { // The writer runs lane zero synchronously.
-				owner := crew
-				crew.lanes[i].start = func() { owner.run(&owner.lanes[i]) }
-			}
 		}
 	}
 	if cap(crew.work) < workers {
-		crew.work = make(chan bool, workers)
+		crew.work = make(chan int, workers)
 	}
 	for i := range crew.lanes[:workers] {
 		if err := crew.lanes[i].configure(c); err != nil {
@@ -191,7 +186,7 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 	}
 	crew.workers = workers
 	for i := 1; i < workers; i++ {
-		go crew.lanes[i].start()
+		go crew.start()
 	}
 	return crew, nil
 }
@@ -199,7 +194,6 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 func (lane *primaryFoldLane) configure(c *Table) error {
 	b := lane.builder
 	b.SetTypedDocument(c.renderTypedDocument)
-	b.SetKeepCodecs(true)
 	if err := b.SetOpaqueValues(c.options.OpaqueValues); err != nil {
 		return err
 	}
@@ -271,38 +265,44 @@ func (crew *primaryFoldCrew) releaseWriterPages() {
 	}
 }
 
-// each runs task for count leaves and returns when all are done.
+// Assign the first leaf of each active lane by position. Short waves must
+// use only the configured prefix. Stable assignments also keep a recurring
+// leaf shape on the same builder, even when different helpers wake first.
+// Any lane that finishes can claim another leaf from the remaining tail.
 func (crew *primaryFoldCrew) each(count int, task func(lane *primaryFoldLane, leaf int)) {
-	crew.count, crew.task = count, task
-	crew.next.Store(0)
-	helpers := min(crew.workers, count) - 1
-	crew.wave.Add(helpers)
-	for range helpers {
-		crew.work <- true
+	if count == 0 {
+		return
 	}
-	crew.encodeWave(&crew.lanes[0])
+	crew.count, crew.task = count, task
+	active := min(crew.workers, count)
+	crew.next.Store(int32(active))
+	crew.wave.Add(active - 1)
+	for i := 1; i < active; i++ {
+		crew.work <- i
+	}
+	crew.encodeWave(0)
 	crew.wave.Wait()
 	crew.task = nil
 }
 
-func (crew *primaryFoldCrew) run(lane *primaryFoldLane) {
-	for <-crew.work {
+func (crew *primaryFoldCrew) run() {
+	for lane := <-crew.work; lane != 0; lane = <-crew.work {
 		crew.encodeWave(lane)
 		crew.wave.Done()
 	}
 	crew.wave.Done()
 }
 
-func (crew *primaryFoldCrew) encodeWave(lane *primaryFoldLane) {
-	for {
-		i := int(crew.next.Add(1)) - 1
-		if i >= crew.count {
-			return
-		}
+func (crew *primaryFoldCrew) encodeWave(first int) {
+	lane := &crew.lanes[first]
+	for i := first; i < crew.count; i = int(crew.next.Add(1)) - 1 {
 		if crew.task != nil {
 			crew.task(lane, i)
 		} else {
 			crew.leaves[i].ok = crew.encodeLeaf(lane, &crew.pending[i], &crew.leaves[i].primaryFoldedLeaf)
+		}
+		if crew.count <= crew.workers {
+			return
 		}
 	}
 }
@@ -345,6 +345,12 @@ func (crew *primaryFoldCrew) encodeLeaf(
 		pending.leafRoute.Bucket, crew.generation,
 	)
 	lane.page = origPage
+	// A new lane plans its first actual leaf in full. Subsequent folds
+	// may retain codecs, including across crew restarts. Periodic searches
+	// still run so a changing distribution can choose a smaller encoding.
+	if err == nil && leaf.rows > 0 && c.overlay().pendingBucket(pending.leafRoute.Bucket) {
+		lane.builder.SetKeepCodecs(true)
+	}
 	if err != nil || leaf.rows == 0 && leaf.was > 0 {
 		// The writer notes the keys of emptied leaves from their pages.
 		return false
@@ -370,7 +376,7 @@ func sameBackingArray(a, b []byte) bool {
 func (crew *primaryFoldCrew) finish() {
 	crew.wave.Add(crew.workers - 1)
 	for range crew.workers - 1 {
-		crew.work <- false
+		crew.work <- 0
 	}
 	crew.wave.Wait()
 	for i := range crew.lanes[:crew.workers] {
