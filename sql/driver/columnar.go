@@ -208,12 +208,24 @@ func (t *table) rangeSnapshotRaw(
 			return fn(key, doc)
 		})
 	}
-	return scanColumnarSnapshotDocs(snapshot, func(doc []byte) error {
-		key, err := t.documentKey(doc, maxKeyBytes)
-		if err != nil {
-			return err
+	if snapshot == nil || snapshot.Len() == 0 {
+		return nil
+	}
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	var keys durable.ColumnarKeys
+	defer keys.Reset()
+	buf := columnarJournalBuffers.Get()
+	defer columnarJournalBuffers.Put(buf)
+	rowBuf := buf[:0]
+	return snapshot.ScanColumnarKeysInto(nil, batch, &keys, func(b *columnbatch.Batch) error {
+		for row := range b.Rows {
+			rowBuf = appendColumnarBatchRowJSON(rowBuf[:0], b, row)
+			if err := fn(keys.Keys[row], rowBuf); err != nil {
+				return err
+			}
 		}
-		return fn(byteview.Bytes(key), doc)
+		return nil
 	})
 }
 
@@ -447,7 +459,7 @@ func (p *columnarPointPlan) bind(schema *query.ColumnarSchema, whereKey string, 
 			return false
 		}
 	}
-	var stackFetch [16]int
+	var stackFetch [33]int
 	var fetch []int
 	if len(projKeys)+1 <= len(stackFetch) {
 		fetch = stackFetch[:0]
@@ -500,6 +512,23 @@ func (p *columnarPointPlan) lookup(col *durable.Table, key []byte) (durable.Poin
 		return durable.PointAbsent, nil
 	}
 	return col.GetColumnarStatusInto(key, p.fetchCols, &p.batch)
+}
+
+func (p *columnarPointPlan) lookupSnapshot(snap *durable.Snapshot, key []byte) (durable.PointStatus, error) {
+	if snap == nil {
+		return durable.PointAbsent, nil
+	}
+	found, err := snap.GetColumnarInto(key, p.fetchCols, &p.batch)
+	if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+		return durable.PointUnsupported, nil
+	}
+	if err != nil {
+		return durable.PointError, err
+	}
+	if !found || p.batch.Rows == 0 {
+		return durable.PointAbsent, nil
+	}
+	return durable.PointHit, nil
 }
 
 func appendOrderedPrimaryScalarKey(dst []byte, pkType columnbatch.ColType, arg any, maxKeyBytes int) ([]byte, bool, bool) {
