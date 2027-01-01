@@ -150,6 +150,11 @@ type fileColumnarScratch struct {
 	singleRowCtx    singleRowAggScanCtx
 	groupedCtx      groupedAggScanCtx
 	topNCtx         topNScanCtx
+	singleParCtx    singleRowAggParallelCtx
+	groupParCtx     groupParallelScanCtx
+	topNParCtx      topNParallelScanCtx
+	colParScan      durable.ColumnarParallelScanScratch
+	colPlan         colPlanScratch
 	slotBuf         [48]int
 	extraSlots      []int
 	projCtx         projectionScanCtx
@@ -222,6 +227,11 @@ func (s *fileColumnarScratch) release() {
 	s.singleRowCtx = singleRowAggScanCtx{}
 	s.groupedCtx = groupedAggScanCtx{}
 	s.topNCtx = topNScanCtx{}
+	s.singleParCtx = singleRowAggParallelCtx{}
+	s.groupParCtx = groupParallelScanCtx{}
+	s.topNParCtx = topNParallelScanCtx{}
+	s.colParScan.Release()
+	s.colPlan.release()
 	s.extraSlots = nil
 	s.projCtx = projectionScanCtx{}
 	s.singleSnap[0] = nil
@@ -385,7 +395,7 @@ func (p *plan) tryRunFileColumnar(
 	// filtered ORDER BY or complex predicates) through the compressed-domain
 	// executor so skip pruning and zero-decompress WHERE run before any fallback
 	// materialization.
-	if p.where != nil {
+	if p.where != nil || p.canRunColumnarFullOrder() || p.hasColumnarTextExtreme() {
 		sc.singleSnap[0] = snapshot
 		sc.singleSnapWide = isWide
 		err := p.runMultiFileColumnarSnapshots(e, sc.singleSnap[:], colNames, schema, sc, stats)

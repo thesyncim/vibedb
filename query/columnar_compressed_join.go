@@ -42,11 +42,18 @@ type joinExecScratch struct {
 	probeFreqGroupedFn   func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
 	probeFreqWeightedFn  func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
 	probeFreqSemiAntiFn  func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	probeI64Fn           func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	probeI64StripeFn     func(worker int, rows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+	probeI64FastFn       func(worker, rows int, vs *columnbatch.VerifiedStripe) (bool, error)
+	i64AggPlan           i64HashAggPlan
+	i64AggPtr            *i64HashAggPlan
 	buildFullColsDecoded uint64
 	active               compressedJoin
 	dimBlocks            []joinDimBlock
 	dimDecoded           []*columnbatch.Batch
+	dimDecodedSpare      []*columnbatch.Batch
 	dimJoinCols          []*columnbatch.Batch // lazily populated only for small non-dict dim blocks
+	dimJoinColsSpare     []*columnbatch.Batch
 	singleColIdx         [1]int
 	mergedGroups         []joinGroupEntry
 	mergedAggs           []columnarAggState
@@ -297,6 +304,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		coord.probeFreqGroupedFn = join.probeFreqGrouped
 		coord.probeFreqWeightedFn = join.probeFreqWeighted
 		coord.probeFreqSemiAntiFn = join.probeFreqSemiAnti
+		coord.probeI64Fn = join.probeInt64Dispatch
+		coord.probeI64StripeFn = join.probeInt64Stripe
+		coord.probeI64FastFn = join.probeInt64FastDispatch
 	}
 	defer join.coord.releaseDimensions()
 	join.planColumns()
@@ -376,12 +386,18 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			return join.runInt64HashJoin(e, sc)
 		}
 		if spec.JoinMode != columnbatch.JoinInner {
+			if join.canRunBytesHashJoin() {
+				return join.runBytesHashJoin(e, sc)
+			}
 			return Cursor{}, false, nil
 		}
 		buildValidations = sc.cSc.stripeValidations
 		buildValidationBytes = sc.cSc.stripeValidationBytes
 		join.prepareWorkers(sc)
 		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFn)
+		if errors.Is(err, errColumnarNeedFallback) && join.canRunBytesHashJoin() {
+			return join.runBytesHashJoin(e, sc)
+		}
 		if err != nil {
 			return joinFailure(err)
 		}
@@ -592,8 +608,10 @@ func (sc *joinExecScratch) releaseDimensions() {
 	sc.active = compressedJoin{}
 	clear(sc.rowCells)
 	clear(sc.rowSlices)
-	releaseJoinBatches(sc.dimDecoded)
-	releaseJoinBatches(sc.dimJoinCols)
+	sc.dimDecodedSpare = append(sc.dimDecodedSpare, sc.dimDecoded...)
+	clear(sc.dimDecoded)
+	sc.dimJoinColsSpare = append(sc.dimJoinColsSpare, sc.dimJoinCols...)
+	clear(sc.dimJoinCols)
 	sc.dimDecoded = sc.dimDecoded[:0]
 	sc.dimJoinCols = sc.dimJoinCols[:0]
 	sc.dimBlocks = sc.dimBlocks[:0]
@@ -659,7 +677,7 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	}
 	dim.dimArena = append(dim.dimArena, stripe...)
 	if len(dim.dimCols) > 0 {
-		if err := sc.decodeDimension(&dim.dimDecoded, vs, db.rows, dim.dimCols); err != nil {
+		if err := sc.decodeDimension(&dim.dimDecoded, &dim.dimDecodedSpare, vs, db.rows, dim.dimCols); err != nil {
 			return err
 		}
 		dim.buildFullColsDecoded += uint64(len(dim.dimCols))
@@ -667,7 +685,8 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if hasSel || len(residual) > 0 {
 		db.selOff = len(dim.dimSelMap)
 		if !dim.selectDimension(db, sel, hasSel, residual) {
-			releaseJoinBatches(dim.dimDecoded[db.decodedOff:])
+			dim.dimDecodedSpare = append(dim.dimDecodedSpare, dim.dimDecoded[db.decodedOff:]...)
+			clear(dim.dimDecoded[db.decodedOff:])
 			dim.dimDecoded = dim.dimDecoded[:db.decodedOff]
 			dim.dimArena = dim.dimArena[:db.stripeOff]
 			dim.dimSelMap = dim.dimSelMap[:db.selOff]
@@ -678,7 +697,7 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 	if j.dimJoinSlot < 0 && db.rows <= smallJoinDimensionRows {
 		db.joinOff = len(dim.dimJoinCols)
 		dim.singleColIdx[0] = j.spec.DimCol
-		if err := sc.decodeDimension(&dim.dimJoinCols, vs, db.rows, dim.singleColIdx[:]); err != nil {
+		if err := sc.decodeDimension(&dim.dimJoinCols, &dim.dimJoinColsSpare, vs, db.rows, dim.singleColIdx[:]); err != nil {
 			return err
 		}
 		dim.buildFullColsDecoded++
@@ -689,12 +708,18 @@ func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.Column
 
 const smallJoinDimensionRows = 256
 
-func (sc *CompressedExecScratch) decodeDimension(dst *[]*columnbatch.Batch, vs *columnbatch.VerifiedStripe, rows int, cols []int) error {
+func (sc *CompressedExecScratch) decodeDimension(dst, spare *[]*columnbatch.Batch, vs *columnbatch.VerifiedStripe, rows int, cols []int) error {
 	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
 		n := min(columnbatch.MaxBatchRows, rows-start)
-		b := columnbatch.GetBatch()
+		var b *columnbatch.Batch
+		if sp := *spare; len(sp) > 0 {
+			b = sp[len(sp)-1]
+			*spare = sp[:len(sp)-1]
+		} else {
+			b = columnbatch.GetBatch()
+		}
 		if err := vs.DecodeWideChunkWithScratchInto(b, start, n, cols, &sc.opScratch); err != nil {
-			columnbatch.PutBatch(b)
+			*spare = append(*spare, b)
 			return err
 		}
 		*dst = append(*dst, b)

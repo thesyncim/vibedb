@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -216,6 +217,150 @@ func (s *Snapshot) ScanColumnarKeysInto(
 	return s.collection.scanColumnarAtState(s.state, cols, dst, keys, fn)
 }
 
+type columnarScanJob struct {
+	c              *Table
+	state          *fileStoreState
+	router         *storeio.ResidentPrimaryRouter
+	useRouter      bool
+	residentRoutes []storeio.ResidentPrimaryRoute
+	catalogRoutes  []storeio.SegmentedTabletRouterRoute
+	totalRoutes    int
+	cols           []int
+	ctx            any
+	fn             func(ctx any, worker int, batch *columnbatch.Batch) error
+	nextIdx        atomic.Int64
+	stopFlag       atomic.Bool
+	errs           []error
+}
+
+type columnarScanPool struct {
+	job     *columnarScanJob
+	batches []*columnbatch.Batch
+	wake    []chan struct{}
+	runWG   sync.WaitGroup
+	exitWG  sync.WaitGroup
+}
+
+func (p *columnarScanPool) ensureWorkers(n int) {
+	for len(p.wake) < n {
+		id := len(p.wake) + 1
+		wake := make(chan struct{}, 1)
+		p.wake = append(p.wake, wake)
+		p.batches = append(p.batches, columnbatch.GetBatch())
+		p.exitWG.Add(1)
+		go p.serve(id, wake)
+	}
+}
+
+func (p *columnarScanPool) serve(workerID int, wake chan struct{}) {
+	defer p.exitWG.Done()
+	for range wake {
+		job := p.job
+		dst := p.batches[workerID-1]
+		runColumnarScanWorker(job, workerID, dst)
+		p.runWG.Done()
+	}
+}
+
+func (p *columnarScanPool) stop() {
+	for _, ch := range p.wake {
+		close(ch)
+	}
+	p.exitWG.Wait()
+	for i, b := range p.batches {
+		if b != nil {
+			columnbatch.PutBatch(b)
+			p.batches[i] = nil
+		}
+	}
+	p.wake = nil
+	p.batches = nil
+	p.job = nil
+}
+
+func runColumnarScanWorker(job *columnarScanJob, workerID int, dst *columnbatch.Batch) {
+	const chunkLeaves = 4
+	c := job.c
+	state := job.state
+	router := job.router
+	useRouter := job.useRouter
+	cols := job.cols
+	ctx := job.ctx
+	fn := job.fn
+	totalRoutes := job.totalRoutes
+	cb := func(b *columnbatch.Batch) error {
+		return fn(ctx, workerID, b)
+	}
+	for !job.stopFlag.Load() {
+		start := int(job.nextIdx.Add(chunkLeaves) - chunkLeaves)
+		if start >= totalRoutes {
+			return
+		}
+		end := min(start+chunkLeaves, totalRoutes)
+		for i := start; i < end; i++ {
+			if job.stopFlag.Load() {
+				return
+			}
+			var err error
+			if useRouter {
+				_, err = c.decodeColumnarResidentRoute(state, router, job.residentRoutes[i], cols, dst, nil, cb)
+			} else {
+				_, err = c.decodeColumnarLeafRoute(state, job.catalogRoutes[i], cols, dst, nil, cb)
+			}
+			if err != nil {
+				job.errs[workerID] = err
+				job.stopFlag.Store(true)
+				return
+			}
+		}
+	}
+}
+
+// ColumnarParallelScanScratch owns reusable route slices, worker state, and a
+// parked worker pool for ScanColumnarParallelCtxInto so warm parallel scans
+// allocate 0 B/op. Not safe for concurrent use by multiple goroutines.
+type ColumnarParallelScanScratch struct {
+	residentRoutes []storeio.ResidentPrimaryRoute
+	catalogRoutes  []storeio.SegmentedTabletRouterRoute
+	batch0         *columnbatch.Batch
+	job            columnarScanJob
+	pool           *columnarScanPool
+	cleanup        runtime.Cleanup
+	hasCleanup     bool
+}
+
+// Release stops parked workers and returns pooled batches.
+func (s *ColumnarParallelScanScratch) Release() {
+	if s == nil {
+		return
+	}
+	if s.hasCleanup {
+		s.cleanup.Stop()
+		s.hasCleanup = false
+	}
+	if s.pool != nil {
+		s.pool.stop()
+		s.pool = nil
+	}
+	if s.batch0 != nil {
+		columnbatch.PutBatch(s.batch0)
+		s.batch0 = nil
+	}
+	s.residentRoutes = nil
+	s.catalogRoutes = nil
+	s.job = columnarScanJob{}
+}
+
+func (s *ColumnarParallelScanScratch) ensurePool() *columnarScanPool {
+	if s.pool == nil {
+		p := new(columnarScanPool)
+		s.pool = p
+		s.cleanup = runtime.AddCleanup(s, (*columnarScanPool).stop, p)
+		s.hasCleanup = true
+	}
+	return s.pool
+}
+
 // ScanColumnarParallel streams every non-empty "VCLF" columnar primary leaf in
 // this Snapshot's pinned generation across up to workers concurrent goroutines,
 // decoding ONLY the requested column indices into per-worker pooled batches and
@@ -227,6 +372,26 @@ func (s *Snapshot) ScanColumnarParallel(
 	workers int,
 	cols []int,
 	fn func(worker int, batch *columnbatch.Batch) error,
+) error {
+	if fn == nil {
+		return nil
+	}
+	return s.ScanColumnarParallelCtxInto(nil, workers, cols, fn, callParallelScanFn)
+}
+
+func callParallelScanFn(ctx any, worker int, batch *columnbatch.Batch) error {
+	return ctx.(func(int, *columnbatch.Batch) error)(worker, batch)
+}
+
+// ScanColumnarParallelCtxInto executes a parallel columnar leaf scan reusing
+// scratch (and its parked workers when scratch != nil) for 0-alloc warm scans.
+// ctx is passed through verbatim to fn without closure allocation.
+func (s *Snapshot) ScanColumnarParallelCtxInto(
+	scratch *ColumnarParallelScanScratch,
+	workers int,
+	cols []int,
+	ctx any,
+	fn func(ctx any, worker int, batch *columnbatch.Batch) error,
 ) error {
 	if s == nil || s.collection == nil || s.state == nil {
 		return ErrClosed
@@ -240,25 +405,31 @@ func (s *Snapshot) ScanColumnarParallel(
 	if gen := s.state.root.Generation; gen != 0 && s.collection.nonColumnarGen.Load() == gen {
 		return ErrColumnarLeafMismatch
 	}
+	ownScratch := scratch == nil
+	if ownScratch {
+		scratch = &ColumnarParallelScanScratch{}
+		defer scratch.Release()
+	}
 	if workers <= 1 {
-		dst := columnbatch.GetBatch()
-		defer columnbatch.PutBatch(dst)
-		return s.collection.scanColumnarAtState(s.state, cols, dst, nil, func(b *columnbatch.Batch) error {
-			return fn(0, b)
+		if scratch.batch0 == nil {
+			scratch.batch0 = columnbatch.GetBatch()
+		}
+		return s.collection.scanColumnarAtState(s.state, cols, scratch.batch0, nil, func(b *columnbatch.Batch) error {
+			return fn(ctx, 0, b)
 		})
 	}
 	c := s.collection
 	state := s.state
 	catBounds := c.primaryCatalogBounds(state)
-	var (
-		residentRoutes []storeio.ResidentPrimaryRoute
-		catalogRoutes  []storeio.SegmentedTabletRouterRoute
-		router         = c.primaryRouter.Load()
-		useRouter      bool
-	)
+	router := c.primaryRouter.Load()
+	useRouter := false
+	scratch.residentRoutes = scratch.residentRoutes[:0]
+	scratch.catalogRoutes = scratch.catalogRoutes[:0]
 	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
 		n := router.Len()
-		candidate := make([]storeio.ResidentPrimaryRoute, 0, n)
+		if cap(scratch.residentRoutes) < n {
+			scratch.residentRoutes = make([]storeio.ResidentPrimaryRoute, 0, n)
+		}
 		allCurrent := true
 		for rank := 0; rank < n; rank++ {
 			route, ok := router.RouteAtRank(rank)
@@ -269,94 +440,92 @@ func (s *Snapshot) ScanColumnarParallel(
 				allCurrent = false
 				break
 			}
-			candidate = append(candidate, route)
+			scratch.residentRoutes = append(scratch.residentRoutes, route)
 		}
 		if allCurrent && router.Generation() == state.root.Generation {
-			residentRoutes = candidate
 			useRouter = true
+		} else {
+			scratch.residentRoutes = scratch.residentRoutes[:0]
 		}
 	}
 	if !useRouter {
 		if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-			catalogRoutes = append(catalogRoutes, route)
+			scratch.catalogRoutes = append(scratch.catalogRoutes, route)
 			return nil
 		}); err != nil {
 			return err
 		}
 	}
-	totalRoutes := len(catalogRoutes)
+	totalRoutes := len(scratch.catalogRoutes)
 	if useRouter {
-		totalRoutes = len(residentRoutes)
+		totalRoutes = len(scratch.residentRoutes)
 	}
 	if totalRoutes == 0 {
 		return nil
 	}
-	decodeAt := func(idx int, dst *columnbatch.Batch, cb func(*columnbatch.Batch) error) error {
-		if useRouter {
-			_, err := c.decodeColumnarResidentRoute(state, router, residentRoutes[idx], cols, dst, nil, cb)
-			return err
-		}
-		_, err := c.decodeColumnarLeafRoute(state, catalogRoutes[idx], cols, dst, nil, cb)
-		return err
+	if scratch.batch0 == nil {
+		scratch.batch0 = columnbatch.GetBatch()
 	}
 	if totalRoutes == 1 {
-		dst := columnbatch.GetBatch()
-		defer columnbatch.PutBatch(dst)
-		return decodeAt(0, dst, func(b *columnbatch.Batch) error {
-			return fn(0, b)
-		})
+		cb := func(b *columnbatch.Batch) error {
+			return fn(ctx, 0, b)
+		}
+		if useRouter {
+			_, err := c.decodeColumnarResidentRoute(state, router, scratch.residentRoutes[0], cols, scratch.batch0, nil, cb)
+			return err
+		}
+		_, err := c.decodeColumnarLeafRoute(state, scratch.catalogRoutes[0], cols, scratch.batch0, nil, cb)
+		return err
 	}
 	if workers > totalRoutes {
 		workers = totalRoutes
 	}
-	const chunkLeaves = 4
-	var (
-		nextIdx  atomic.Int64
-		stopFlag atomic.Bool
-		errMu    sync.Mutex
-		firstErr error
-		wg       sync.WaitGroup
-	)
-	recordErr := func(err error) {
-		if err == nil {
-			return
-		}
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-		}
-		errMu.Unlock()
-		stopFlag.Store(true)
+	job := &scratch.job
+	if cap(job.errs) < workers {
+		job.errs = make([]error, workers)
 	}
-	wg.Add(workers)
+	errs := job.errs[:workers]
+	clear(errs)
+	job.c = c
+	job.state = state
+	job.router = router
+	job.useRouter = useRouter
+	job.residentRoutes = scratch.residentRoutes
+	job.catalogRoutes = scratch.catalogRoutes
+	job.totalRoutes = totalRoutes
+	job.cols = cols
+	job.ctx = ctx
+	job.fn = fn
+	job.nextIdx.Store(0)
+	job.stopFlag.Store(false)
+	job.errs = errs
+
+	pool := scratch.ensurePool()
+	pool.ensureWorkers(workers - 1)
+	pool.job = job
+	pool.runWG.Add(workers - 1)
+	for w := 1; w < workers; w++ {
+		pool.wake[w-1] <- struct{}{}
+	}
+	runColumnarScanWorker(job, 0, scratch.batch0)
+	pool.runWG.Wait()
+	pool.job = nil
+
+	var firstErr error
 	for w := 0; w < workers; w++ {
-		workerID := w
-		go func() {
-			defer wg.Done()
-			dst := columnbatch.GetBatch()
-			defer columnbatch.PutBatch(dst)
-			for !stopFlag.Load() {
-				start := int(nextIdx.Add(chunkLeaves) - chunkLeaves)
-				if start >= totalRoutes {
-					return
-				}
-				end := min(start+chunkLeaves, totalRoutes)
-				for i := start; i < end; i++ {
-					if stopFlag.Load() {
-						return
-					}
-					err := decodeAt(i, dst, func(b *columnbatch.Batch) error {
-						return fn(workerID, b)
-					})
-					if err != nil {
-						recordErr(err)
-						return
-					}
-				}
-			}
-		}()
+		if firstErr == nil && errs[w] != nil {
+			firstErr = errs[w]
+		}
 	}
-	wg.Wait()
+	clear(errs)
+	job.c = nil
+	job.state = nil
+	job.router = nil
+	job.residentRoutes = nil
+	job.catalogRoutes = nil
+	job.cols = nil
+	job.ctx = nil
+	job.fn = nil
 	return firstErr
 }
 

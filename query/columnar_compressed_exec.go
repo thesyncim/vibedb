@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"runtime"
 	"slices"
 	"sync"
 
@@ -147,6 +148,9 @@ type CompressedExecScratch struct {
 	parMatched            []uint64
 	parWG                 sync.WaitGroup
 	parDispatch           wideBlockDispatch
+	parPool               *wideBlockPool
+	parPoolCleanup        runtime.Cleanup
+	parPoolHasCleanup     bool
 	topKCache             *columnarTopKCache
 	stripeValidations     uint64
 	stripeValidationBytes uint64
@@ -154,8 +158,10 @@ type CompressedExecScratch struct {
 
 type wideBlockFn func(workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
 
+type wideBlockCtxFn func(ctx any, workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
+
 type wideBlockDispatch struct {
-	wg              sync.WaitGroup
+	runner          func(d *wideBlockDispatch, workerIdx int)
 	workers         int
 	nBlocks         int
 	workerScratches []*CompressedExecScratch
@@ -166,10 +172,12 @@ type wideBlockDispatch struct {
 	matched         []uint64
 	errs            []error
 	fn              wideBlockFn
+	ctxFn           wideBlockCtxFn
 	ctx             any
 }
 
 func (d *wideBlockDispatch) clearRefs() {
+	d.runner = nil
 	d.workerScratches = nil
 	d.preds = nil
 	d.parArena = nil
@@ -178,9 +186,55 @@ func (d *wideBlockDispatch) clearRefs() {
 	d.matched = nil
 	d.errs = nil
 	d.fn = nil
+	d.ctxFn = nil
 	d.ctx = nil
 	d.workers = 0
 	d.nBlocks = 0
+}
+
+type wideBlockPool struct {
+	d      *wideBlockDispatch
+	wake   []chan struct{}
+	runWG  sync.WaitGroup
+	exitWG sync.WaitGroup
+}
+
+func (p *wideBlockPool) ensureWorkers(n int) {
+	for len(p.wake) < n {
+		id := len(p.wake) + 1
+		wake := make(chan struct{}, 1)
+		p.wake = append(p.wake, wake)
+		p.exitWG.Add(1)
+		go p.serve(id, wake)
+	}
+}
+
+func (p *wideBlockPool) serve(workerIdx int, wake chan struct{}) {
+	defer p.exitWG.Done()
+	for range wake {
+		d := p.d
+		d.runner(d, workerIdx)
+		p.runWG.Done()
+	}
+}
+
+func (p *wideBlockPool) stop() {
+	for _, ch := range p.wake {
+		close(ch)
+	}
+	p.exitWG.Wait()
+	p.wake = nil
+	p.d = nil
+}
+
+func (sc *CompressedExecScratch) ensureWideBlockPool() *wideBlockPool {
+	if sc.parPool == nil {
+		p := new(wideBlockPool)
+		sc.parPool = p
+		sc.parPoolCleanup = runtime.AddCleanup(sc, (*wideBlockPool).stop, p)
+		sc.parPoolHasCleanup = true
+	}
+	return sc.parPool
 }
 
 func openStripeOnce(sc *CompressedExecScratch, stripe []byte) error {
@@ -223,12 +277,21 @@ func (sc *CompressedExecScratch) Release() {
 	if sc == nil {
 		return
 	}
+	if sc.parPoolHasCleanup {
+		sc.parPoolCleanup.Stop()
+		sc.parPoolHasCleanup = false
+	}
+	if sc.parPool != nil {
+		sc.parPool.stop()
+	}
 	if sc.decodeBatch != nil {
 		columnbatch.PutBatch(sc.decodeBatch)
 	}
 	if sc.i64FactKeys != nil {
 		columnbatch.PutBatch(sc.i64FactKeys)
 	}
+	releaseJoinBatches(sc.join.dimDecodedSpare)
+	releaseJoinBatches(sc.join.dimJoinColsSpare)
 	*sc = CompressedExecScratch{}
 }
 
@@ -748,15 +811,9 @@ var parallelStageBudgetBytes = defaultParallelStageBytes
 // bounded byte-budgeted windows and fans each window across per-query workers.
 // A single stripe exceeding the budget runs synchronously on worker 0 without
 // growing parArena past the budget.
-func runWideBlockWorkerCtx[C any](
-	d *wideBlockDispatch,
-	workerIdx int,
-	fn func(ctx *C, workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
-) {
-	if workerIdx != 0 {
-		defer d.wg.Done()
-	}
-	ctx := d.ctx.(*C)
+func runWideBlockWorkerCtx(d *wideBlockDispatch, workerIdx int) {
+	ctx := d.ctx
+	fn := d.ctxFn
 	wSc := d.workerScratches[workerIdx]
 	preds := d.preds
 	parArena := d.parArena
@@ -792,14 +849,16 @@ func runWideBlockWorkerCtx[C any](
 	d.matched[workerIdx] = matchedSum
 }
 
-func flushWideBlocksCtx[C any](
+func runWideBlockDispatch(
 	coord *CompressedExecScratch,
 	totalStats *CompressedExecStats,
 	maxWorkers int,
 	workerScratches []*CompressedExecScratch,
 	preds []CompressedPredicate,
-	ctx *C,
-	fn func(ctx *C, workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
+	runner func(d *wideBlockDispatch, workerIdx int),
+	fn wideBlockFn,
+	ctx any,
+	ctxFn wideBlockCtxFn,
 ) error {
 	nBlocks := len(coord.parRows)
 	if nBlocks == 0 {
@@ -818,6 +877,7 @@ func flushWideBlocksCtx[C any](
 	clear(errs)
 
 	d := &coord.parDispatch
+	d.runner = runner
 	d.workers = effWorkers
 	d.nBlocks = nBlocks
 	d.workerScratches = workerScratches
@@ -827,14 +887,24 @@ func flushWideBlocksCtx[C any](
 	d.parRows = coord.parRows
 	d.matched = matched
 	d.errs = errs
+	d.fn = fn
 	d.ctx = ctx
+	d.ctxFn = ctxFn
 
-	for w := 1; w < effWorkers; w++ {
-		d.wg.Add(1)
-		go runWideBlockWorkerCtx(d, w, fn)
+	if effWorkers > 1 {
+		pool := coord.ensureWideBlockPool()
+		pool.ensureWorkers(effWorkers - 1)
+		pool.d = d
+		pool.runWG.Add(effWorkers - 1)
+		for w := 1; w < effWorkers; w++ {
+			pool.wake[w-1] <- struct{}{}
+		}
+		runner(d, 0)
+		pool.runWG.Wait()
+		pool.d = nil
+	} else {
+		runner(d, 0)
 	}
-	runWideBlockWorkerCtx(d, 0, fn)
-	d.wg.Wait()
 
 	var firstErr error
 	for w := 0; w < effWorkers; w++ {
@@ -851,13 +921,25 @@ func flushWideBlocksCtx[C any](
 	return firstErr
 }
 
-func scanWideBlocksParallelCtx[C any](
+func flushWideBlocksCtx(
+	coord *CompressedExecScratch,
+	totalStats *CompressedExecStats,
+	maxWorkers int,
+	workerScratches []*CompressedExecScratch,
+	preds []CompressedPredicate,
+	ctx any,
+	fn wideBlockCtxFn,
+) error {
+	return runWideBlockDispatch(coord, totalStats, maxWorkers, workerScratches, preds, runWideBlockWorkerCtx, nil, ctx, fn)
+}
+
+func scanWideBlocksParallelCtx(
 	snaps []*durable.Snapshot,
 	workers int,
 	preds []CompressedPredicate,
 	workerScratches []*CompressedExecScratch,
-	ctx *C,
-	fn func(ctx *C, workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
+	ctx any,
+	fn wideBlockCtxFn,
 ) (CompressedExecStats, error) {
 	if len(snaps) == 0 {
 		return CompressedExecStats{}, nil
@@ -978,9 +1060,6 @@ func scanWideBlocksParallelCtx[C any](
 }
 
 func runWideBlockWorker(d *wideBlockDispatch, workerIdx int) {
-	if workerIdx != 0 {
-		defer d.wg.Done()
-	}
 	wSc := d.workerScratches[workerIdx]
 	preds := d.preds
 	parArena := d.parArena
@@ -1025,54 +1104,7 @@ func flushWideBlocks(
 	preds []CompressedPredicate,
 	fn wideBlockFn,
 ) error {
-	nBlocks := len(coord.parRows)
-	if nBlocks == 0 {
-		return nil
-	}
-	effWorkers := min(maxWorkers, nBlocks)
-	if cap(coord.parMatched) < effWorkers {
-		coord.parMatched = make([]uint64, effWorkers)
-	}
-	matched := coord.parMatched[:effWorkers]
-	clear(matched)
-	if cap(coord.parErrs) < effWorkers {
-		coord.parErrs = make([]error, effWorkers)
-	}
-	errs := coord.parErrs[:effWorkers]
-	clear(errs)
-
-	d := &coord.parDispatch
-	d.workers = effWorkers
-	d.nBlocks = nBlocks
-	d.workerScratches = workerScratches
-	d.preds = preds
-	d.parArena = coord.parArena
-	d.parOffs = coord.parOffs
-	d.parRows = coord.parRows
-	d.matched = matched
-	d.errs = errs
-	d.fn = fn
-
-	for w := 1; w < effWorkers; w++ {
-		d.wg.Add(1)
-		go runWideBlockWorker(d, w)
-	}
-	runWideBlockWorker(d, 0)
-	d.wg.Wait()
-
-	var firstErr error
-	for w := 0; w < effWorkers; w++ {
-		totalStats.RowsMatched += matched[w]
-		if firstErr == nil && errs[w] != nil {
-			firstErr = errs[w]
-		}
-	}
-	clear(errs)
-	d.clearRefs()
-	coord.parArena = coord.parArena[:0]
-	coord.parOffs = append(coord.parOffs[:0], 0)
-	coord.parRows = coord.parRows[:0]
-	return firstErr
+	return runWideBlockDispatch(coord, totalStats, maxWorkers, workerScratches, preds, runWideBlockWorker, fn, nil, nil)
 }
 
 func scanWideBlocksParallel(
@@ -1311,6 +1343,17 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		return p.runEmptyColumnarResult(e, stats.RowsTotal)
 	}
 
+	if p.hasColumnarTextExtreme() && p.canEvalColumnarPathsAndWhere() {
+		projCols := p.buildColumnarProjection(colNames, sc)
+		handled, err := p.runColumnarSingleRowTextAgg(e, snaps, sc.singleSnapWide || len(snaps) > 1, projCols, preds, hasUnhandled, sc, stats)
+		if handled {
+			return err
+		}
+		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+			return err
+		}
+	}
+
 	if p.canRunColumnarFastPlan() {
 		projCols := p.buildColumnarProjection(colNames, sc)
 		var (
@@ -1336,6 +1379,22 @@ func (p *plan) runMultiFileColumnarSnapshots(
 	} else if p.canRunColumnarUnboundedOrder() {
 		projCols := p.buildColumnarProjection(colNames, sc)
 		handled, err := p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
+		if handled {
+			return err
+		}
+		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+			return err
+		}
+		handled, err = p.runColumnarFullOrder(e, snaps, sc.singleSnapWide || len(snaps) > 1, projCols, preds, hasUnhandled, sc, stats)
+		if handled {
+			return err
+		}
+		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+			return err
+		}
+	} else if p.canRunColumnarFullOrder() {
+		projCols := p.buildColumnarProjection(colNames, sc)
+		handled, err := p.runColumnarFullOrder(e, snaps, sc.singleSnapWide || len(snaps) > 1, projCols, preds, hasUnhandled, sc, stats)
 		if handled {
 			return err
 		}

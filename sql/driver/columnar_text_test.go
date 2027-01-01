@@ -454,3 +454,141 @@ func TestColumnarTextDifferential(t *testing.T) {
 	}
 	t.Logf("verified %d differential text queries across %d seeds", queryCount, numSeeds)
 }
+
+func TestColumnarFullOrderMinMaxDistinctJoin(t *testing.T) {
+	docDB, colDB := openPairedTextDBs(t, `
+		CREATE TABLE items_colplan (
+			id BIGINT PRIMARY KEY,
+			url TEXT,
+			host TEXT,
+			sku TEXT,
+			amt BIGINT
+		)
+	`)
+	for _, pair := range []struct {
+		db   *sql.DB
+		opts string
+	}{{docDB, ""}, {colDB, " USING columnar"}} {
+		if _, err := pair.db.Exec(`CREATE TABLE host_dim (id BIGINT PRIMARY KEY, host TEXT, label TEXT)` + pair.opts); err != nil {
+			t.Fatalf("create host_dim: %v", err)
+		}
+		if _, err := pair.db.Exec(`CREATE TABLE all_null_txt (id BIGINT PRIMARY KEY, txt TEXT)` + pair.opts); err != nil {
+			t.Fatalf("create all_null_txt: %v", err)
+		}
+	}
+
+	hosts := []string{
+		"alpha.example.com",
+		"beta.example.net",
+		"gamma.example.org",
+		"ALPHA.EXAMPLE.COM",
+		"delta.edge.io",
+		"",
+	}
+	var dimSB strings.Builder
+	dimSB.WriteString(`INSERT INTO host_dim (id, host, label) VALUES `)
+	for i := 0; i < 12; i++ {
+		if i > 0 {
+			dimSB.WriteByte(',')
+		}
+		var h string
+		switch i {
+		case 0:
+			h = "NULL"
+		case 1:
+			h = "'alpha.example.com'"
+		case 2:
+			h = "'alpha.example.com'" // duplicate key for multi-match
+		case 3:
+			h = "'unmatched.example.invalid'"
+		default:
+			h = `'` + hosts[i%len(hosts)] + `'`
+		}
+		fmt.Fprintf(&dimSB, "(%d, %s, 'lbl-%d')", i, h, i)
+	}
+	for _, db := range []*sql.DB{docDB, colDB} {
+		if _, err := db.Exec(dimSB.String()); err != nil {
+			t.Fatalf("insert host_dim: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO all_null_txt (id, txt) VALUES (1, NULL), (2, NULL), (3, NULL)`); err != nil {
+			t.Fatalf("insert all_null_txt: %v", err)
+		}
+	}
+
+	const totalRows = 3000
+	const chunk = 300
+	for start := 1; start <= totalRows; start += chunk {
+		end := min(start+chunk-1, totalRows)
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO items_colplan (id, url, host, sku, amt) VALUES `)
+		for id := start; id <= end; id++ {
+			if id > start {
+				sb.WriteByte(',')
+			}
+			var urlSQL, hostSQL, skuSQL string
+			switch {
+			case id%17 == 0:
+				urlSQL = "NULL"
+			case id%13 == 0:
+				urlSQL = "''"
+			default:
+				urlSQL = fmt.Sprintf(`'https://%s/v%d/item/%04d'`, hosts[id%len(hosts)], id%3, id%150)
+			}
+			switch {
+			case id%19 == 0:
+				hostSQL = "NULL"
+			case id%23 == 0:
+				hostSQL = "'only-fact.example.invalid'"
+			default:
+				hostSQL = `'` + hosts[id%len(hosts)] + `'`
+			}
+			switch {
+			case id%11 == 0:
+				skuSQL = "NULL"
+			case id%7 == 0:
+				skuSQL = "''"
+			default:
+				skuSQL = fmt.Sprintf(`'SKU-%04d'`, id%200)
+			}
+			fmt.Fprintf(&sb, "(%d, %s, %s, %s, %d)", id, urlSQL, hostSQL, skuSQL, int64(id%100)*5)
+		}
+		stmt := sb.String()
+		if _, err := docDB.Exec(stmt); err != nil {
+			t.Fatalf("doc insert: %v", err)
+		}
+		if _, err := colDB.Exec(stmt); err != nil {
+			t.Fatalf("col insert: %v", err)
+		}
+	}
+
+	queries := []struct {
+		q       string
+		ordered bool
+	}{
+		// Full ORDER BY (unbounded, ASC/DESC, NULLS FIRST/LAST, multi-key, filtered, with LIMIT).
+		{`SELECT id, url FROM items_colplan ORDER BY url ASC, id ASC`, true},
+		{`SELECT id, url FROM items_colplan ORDER BY url DESC, id ASC`, true},
+		{`SELECT id, url FROM items_colplan ORDER BY url ASC NULLS FIRST, id ASC`, true},
+		{`SELECT id, url FROM items_colplan ORDER BY url DESC NULLS LAST, id ASC`, true},
+		{`SELECT id, host, sku FROM items_colplan ORDER BY host ASC, sku DESC, id ASC`, true},
+		{`SELECT id, url, amt FROM items_colplan WHERE amt >= 250 ORDER BY url ASC, id DESC`, true},
+		{`SELECT id, url FROM items_colplan WHERE host = 'alpha.example.com' ORDER BY url DESC, id ASC`, true},
+		{`SELECT id, url FROM items_colplan ORDER BY url ASC, id ASC LIMIT 25`, true},
+		// MIN / MAX / COUNT(DISTINCT) text.
+		{`SELECT MIN(url), MAX(url), COUNT(DISTINCT url) FROM items_colplan`, false},
+		{`SELECT MIN(sku), MAX(sku), COUNT(DISTINCT sku), COUNT(*) FROM items_colplan`, false},
+		{`SELECT MIN(url), MAX(url), SUM(amt), COUNT(*) FROM items_colplan WHERE host = 'beta.example.net'`, false},
+		{`SELECT MIN(url), MAX(url), COUNT(DISTINCT url) FROM items_colplan WHERE id < 0`, false},
+		{`SELECT MIN(txt), MAX(txt), COUNT(DISTINCT txt) FROM all_null_txt`, false},
+		{`SELECT MIN(host), MAX(host), COUNT(DISTINCT host) FROM items_colplan WHERE host IS NOT NULL`, false},
+		// Text JOIN (with NULLs, unmatched rows, multi-match).
+		{`SELECT COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host`, false},
+		{`SELECT d.host, COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host GROUP BY d.host ORDER BY d.host`, true},
+		{`SELECT COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host WHERE d.host = 'alpha.example.com'`, false},
+		{`SELECT COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host WHERE d.host = ''`, false},
+		{`SELECT COUNT(*) FROM items_colplan i JOIN host_dim d ON i.host = d.host WHERE d.host = 'no-match'`, false},
+	}
+	for _, tc := range queries {
+		assertQueriesEqual(t, docDB, colDB, tc.q, tc.ordered)
+	}
+}
