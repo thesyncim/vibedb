@@ -160,7 +160,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				}
 				if state.snapshot != nil {
 					if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
-						if state.writes.has(string(key)) || !state.Keep(key) {
+						if state.readWriteHas(string(key)) || !state.Keep(key) {
 							return nil
 						}
 						return copyRow(col, key, doc)
@@ -169,8 +169,8 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					}
 				}
 				var keyBuf [256]byte
-				for wi := range state.writes.count() {
-					key, m := state.writes.at(wi)
+				for wi := range state.readWriteCount() {
+					key, m := state.readWriteAt(wi)
 					if !m.Remove {
 						if err := copyRow(col, append(keyBuf[:0], key...), m.Document()); err != nil {
 							return nil, err

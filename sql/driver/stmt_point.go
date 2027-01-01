@@ -537,7 +537,7 @@ func (s *stmt) tryFastTxColumnarPointQuery(ctx context.Context, args []any, stat
 		}
 		return nil, false, nil
 	}
-	if mut, shadowed := state.writes.get(byteview.String(keyBytes)); shadowed {
+	if mut, shadowed := state.readWriteGet(byteview.String(keyBytes)); shadowed {
 		if mut.Remove {
 			if cur, filled, fillErr := s.query.FillDirectPointEmpty(&c.exec, args); filled {
 				if fillErr != nil {
@@ -998,7 +998,7 @@ func (c *conn) pointSourceInto(
 		var found bool
 		switch {
 		case state != nil:
-			document, found, err = state.appendRaw(document[:0], key)
+			document, found, err = state.appendRawRead(document[:0], key)
 		case columnar:
 			document, found, err = getColumnarRowJSONFromTable(document[:0], collection, byteview.Bytes(key))
 		default:

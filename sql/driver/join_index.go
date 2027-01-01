@@ -307,7 +307,7 @@ func (p *driverDurableJoinProber) visitDoc(_, value []byte) error {
 }
 
 func (p *driverDurableJoinProber) visitTxDoc(key, value []byte) error {
-	if shadowed := p.txState.writes.has(byteview.String(key)); shadowed {
+	if shadowed := p.txState.readWriteHas(byteview.String(key)); shadowed {
 		return nil
 	}
 	if !p.txState.Keep(key) {
@@ -327,8 +327,8 @@ func (p *driverDurableJoinProber) RowCount() uint64 {
 	if p.txState != nil {
 		if p.txState.truncated {
 			var live uint64
-			for wi := range p.txState.writes.count() {
-				if _, m := p.txState.writes.at(wi); !m.Remove {
+			for wi := range p.txState.readWriteCount() {
+				if _, m := p.txState.readWriteAt(wi); !m.Remove {
 					live++
 				}
 			}
@@ -614,7 +614,7 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 		if !p.txState.Keep(p.keyBuf) {
 			return false, nil
 		}
-		if mut, shadowed := p.txState.writes.get(byteview.String(p.keyBuf)); shadowed {
+		if mut, shadowed := p.txState.readWriteGet(byteview.String(p.keyBuf)); shadowed {
 			if mut.Remove {
 				return false, nil
 			}
@@ -707,8 +707,8 @@ func (p *driverDurableJoinProber) ProbeIndexInto(
 				return err
 			}
 		}
-		for wi := range p.txState.writes.count() {
-			_, mut := p.txState.writes.at(wi)
+		for wi := range p.txState.readWriteCount() {
+			_, mut := p.txState.readWriteAt(wi)
 			if mut.Remove {
 				continue
 			}

@@ -135,6 +135,9 @@ func (c *conn) readTables(ctx context.Context, deps []physicalDependency) ([]que
 		return nil, nil
 	}
 	tc := c.ensureTemps()
+	if tc.mutCTEReadTables != nil {
+		return c.snapshotTables(ctx, deps, "")
+	}
 	if tc.readSetCurrent(deps, c.memory != nil) {
 		return tc.readSet, nil
 	}
@@ -151,6 +154,9 @@ func (c *conn) readTables(ctx context.Context, deps []physicalDependency) ([]que
 }
 
 func (tc *tempCatalog) readSetCurrent(deps []physicalDependency, memory bool) bool {
+	if tc.mutCTEReadTables != nil {
+		return false
+	}
 	for _, dep := range deps {
 		i := slices.IndexFunc(tc.readSet, func(t query.NamedSnapshot) bool { return t.Name == dep.name })
 		if i < 0 {
@@ -215,7 +221,7 @@ func (c *conn) snapshotTables(ctx context.Context, deps []physicalDependency, in
 		if dep.name == "" || !seen.add(dep.name) {
 			continue
 		}
-		tbl, _, explicitTemp := c.temps.lookup(dep.name)
+		tbl, _, explicitTemp := c.temps.readLookup(dep.name)
 		if tbl != nil {
 			if tbl.meta.isUnpopulatedMatView() {
 				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotPopulated, dep.name)
@@ -303,14 +309,14 @@ func (c *conn) snapshotTables(ctx context.Context, deps []physicalDependency, in
 			if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
 				return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
 			}
-			size := state.writes.count()
+			size := state.readWriteCount()
 			if state.snapshot != nil {
 				size += int(state.snapshot.Len())
 			}
 			ns, err := buildHeapSnapshot(dep.name, size, func(rows heapWriter) error {
 				if state.snapshot != nil && !state.truncated {
 					if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
-						if state.writes.has(string(key)) || !state.Keep(key) {
+						if state.readWriteHas(string(key)) || !state.Keep(key) {
 							return nil
 						}
 						if err := checkRow(len(key), len(doc)); err != nil {
@@ -321,8 +327,8 @@ func (c *conn) snapshotTables(ctx context.Context, deps []physicalDependency, in
 						return err
 					}
 				}
-				for wi := range state.writes.count() {
-					key, mut := state.writes.at(wi)
+				for wi := range state.readWriteCount() {
+					key, mut := state.readWriteAt(wi)
 					if mut.Remove {
 						continue
 					}

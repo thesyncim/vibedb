@@ -80,6 +80,60 @@ func TestRound7ExtSQLFixes(t *testing.T) {
 		}
 	})
 
+	t.Run("jsonb_null_vs_sql_null_conditionals", func(t *testing.T) {
+		var s sql.NullString
+		if err := db.QueryRow(`SELECT COALESCE('null'::jsonb, '1'::jsonb)::text`).Scan(&s); err != nil || !s.Valid || s.String != "null" {
+			t.Errorf("COALESCE('null'::jsonb, '1'::jsonb) = (%+v, %v), want \"null\"", s, err)
+		}
+		if err := db.QueryRow(`SELECT COALESCE(NULL::jsonb, '1'::jsonb)::text`).Scan(&s); err != nil || !s.Valid || s.String != "1" {
+			t.Errorf("COALESCE(NULL::jsonb, '1'::jsonb) = (%+v, %v), want \"1\"", s, err)
+		}
+		if err := db.QueryRow(`SELECT COALESCE(NULL::jsonb, 'null'::jsonb)::text`).Scan(&s); err != nil || !s.Valid || s.String != "null" {
+			t.Errorf("COALESCE(NULL::jsonb, 'null'::jsonb) = (%+v, %v), want \"null\"", s, err)
+		}
+		if err := db.QueryRow(`SELECT NULLIF('null'::jsonb, 'null'::jsonb)::text`).Scan(&s); err != nil || s.Valid {
+			t.Errorf("NULLIF('null'::jsonb, 'null'::jsonb) = (%+v, %v), want SQL NULL", s, err)
+		}
+		if err := db.QueryRow(`SELECT NULLIF('null'::jsonb, NULL::jsonb)::text`).Scan(&s); err != nil || !s.Valid || s.String != "null" {
+			t.Errorf("NULLIF('null'::jsonb, NULL::jsonb) = (%+v, %v), want \"null\"", s, err)
+		}
+		if err := db.QueryRow(`SELECT NULLIF(NULL::jsonb, 'null'::jsonb)::text`).Scan(&s); err != nil || s.Valid {
+			t.Errorf("NULLIF(NULL::jsonb, 'null'::jsonb) = (%+v, %v), want SQL NULL", s, err)
+		}
+		if err := db.QueryRow(`SELECT NULLIF('null'::jsonb, '1'::jsonb)::text`).Scan(&s); err != nil || !s.Valid || s.String != "null" {
+			t.Errorf("NULLIF('null'::jsonb, '1'::jsonb) = (%+v, %v), want \"null\"", s, err)
+		}
+
+		boolCases := []struct {
+			query string
+			want  bool
+		}{
+			{`SELECT 'null'::jsonb IS DISTINCT FROM NULL::jsonb`, true},
+			{`SELECT 'null'::jsonb IS NOT DISTINCT FROM NULL::jsonb`, false},
+			{`SELECT NULL::jsonb IS DISTINCT FROM 'null'::jsonb`, true},
+			{`SELECT NULL::jsonb IS NOT DISTINCT FROM 'null'::jsonb`, false},
+			{`SELECT 'null'::jsonb IS DISTINCT FROM 'null'::jsonb`, false},
+			{`SELECT 'null'::jsonb IS NOT DISTINCT FROM 'null'::jsonb`, true},
+			{`SELECT NULL::jsonb IS DISTINCT FROM NULL::jsonb`, false},
+			{`SELECT NULL::jsonb IS NOT DISTINCT FROM NULL::jsonb`, true},
+			{`SELECT 'null'::jsonb IS DISTINCT FROM '1'::jsonb`, true},
+			{`SELECT 'null'::jsonb IS NOT DISTINCT FROM '1'::jsonb`, false},
+		}
+		for _, tc := range boolCases {
+			var got bool
+			if err := db.QueryRow(tc.query).Scan(&got); err != nil || got != tc.want {
+				t.Errorf("%s = (%v, %v), want %v", tc.query, got, err, tc.want)
+			}
+		}
+
+		if err := db.QueryRow(`SELECT GREATEST('null'::jsonb, '[]'::jsonb)::text`).Scan(&s); err != nil || !s.Valid || s.String != "null" {
+			t.Errorf("GREATEST('null'::jsonb, '[]'::jsonb) = (%+v, %v), want \"null\"", s, err)
+		}
+		if err := db.QueryRow(`SELECT LEAST('null'::jsonb, '1'::jsonb)::text`).Scan(&s); err != nil || !s.Valid || s.String != "null" {
+			t.Errorf("LEAST('null'::jsonb, '1'::jsonb) = (%+v, %v), want \"null\"", s, err)
+		}
+	})
+
 	t.Run("regexp_replace_pg_syntax", func(t *testing.T) {
 		cases := []struct {
 			query string

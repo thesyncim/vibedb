@@ -79,6 +79,9 @@ func (a *txAccess) Release(_ context.Context, mark tableaccess.Mark) error {
 	if mark.At == 0 || mark.At > uint64(len(a.savepoints)) {
 		return tableaccess.ErrMarkGone
 	}
+	if a.mutCTECutActive && int(mark.At-1) <= a.mutCTEMarkIdx {
+		(*tx)(a).clearMutCTECut()
+	}
 	clear(a.savepoints[mark.At-1:])
 	a.savepoints = a.savepoints[:mark.At-1]
 	return nil
@@ -367,14 +370,17 @@ func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *t
 	}
 	hasBase := state.snapshot != nil && !state.truncated
 	columnar := hasBase && state.incarnation != nil && state.incarnation.isColumnar()
+	cutMark := state.mutCTEMark()
 	hasWrites := state.writes.count() > 0
-	if hasBase && !columnar && !hasWrites && state.readCut == nil {
+	if cutMark == nil && hasBase && !columnar && !hasWrites && state.readCut == nil {
 		base := w.durableReader(state.snapshot)
 		defer base.Reset(nil)
 		return base.Scan(ctx, span, push, batchRows, sink)
 	}
 	var mark *savepointTableMark
-	if hasWrites {
+	if cutMark != nil {
+		mark = cutMark
+	} else if hasWrites {
 		depth := len(w.t.savepoints)
 		w.t.pushMark("")
 		mark = w.t.savepoints[depth].tableMark(state.name)

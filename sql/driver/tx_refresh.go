@@ -66,6 +66,9 @@ func (t *tx) refreshStatementCutMode(
 	if t.isolation != IsolationReadCommitted {
 		return nil
 	}
+	if t.mutCTECutActive {
+		pointOnly = false
+	}
 	if t.done || t.conn == nil || t.conn.db == nil {
 		return errors.New("vibedb: transaction is finished")
 	}
@@ -168,6 +171,9 @@ func (t *tx) refreshStatementCutMode(
 			t.refreshStaged.put(name, state)
 		}
 		if state.refreshCaptured {
+			return nil
+		}
+		if t.mutCTECutActive && t.tables.get(name) != nil && !state.livePointCut {
 			return nil
 		}
 		current := db.tables.get(name)

@@ -22,7 +22,8 @@ func (c *conn) execUpdateTemp(ctx context.Context, s *stmt, args []any, returnin
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
 	actions := tbl.meta.hasTriggerActions()
-	if !actions && tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
+	inMutCTE := c.temps.mutCTEReadTables != nil
+	if !inMutCTE && !actions && tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
 		if n, ok, err := s.updateColumns(ctx, tbl, args); err != nil {
 			return nil, err
 		} else if ok {
@@ -32,7 +33,7 @@ func (c *conn) execUpdateTemp(ctx context.Context, s *stmt, args []any, returnin
 			return result{affected: n}, nil
 		}
 	}
-	if !actions && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 &&
+	if !inMutCTE && !actions && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 &&
 		tree.Filter != nil && tree.Filter.Where != nil && len(tree.Assignments) > 0 && s.mutation.JoinFilter() == nil {
 		point := s.memoryMutationPoint(tbl, tree.Filter.Where)
 		if point != nil {

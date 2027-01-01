@@ -425,7 +425,17 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 	if c.memory != nil {
 		var v, e *tempTable
 		var indexes graphIndexes
-		if g.cachedGraph == p && g.cachedMemEpoch == c.temps.epoch && g.cachedV != nil && g.cachedE != nil {
+		if c.temps.mutCTEReadTables != nil {
+			v, e = c.temps.mutCTEReadTables.get(p.Vertices), c.temps.mutCTEReadTables.get(p.Edges)
+			if v == nil || e == nil {
+				return ErrTableNotFound
+			}
+			var err error
+			indexes, err = p.check(v.meta, e.meta)
+			if err != nil {
+				return err
+			}
+		} else if g.cachedGraph == p && g.cachedMemEpoch == c.temps.epoch && g.cachedV != nil && g.cachedE != nil {
 			v, e, indexes = g.cachedV, g.cachedE, g.cachedIndexes
 		} else {
 			v, e = c.temps.tables.get(p.Vertices), c.temps.tables.get(p.Edges)

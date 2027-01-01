@@ -17,15 +17,35 @@ import (
 	"github.com/thesyncim/vibedb/query"
 )
 
-// mutationCTEGate owns the implicit durable transaction or internal savepoint
-// wrapping one data-modifying CTE statement until its result stream completes
-// cleanly, fails, or closes.
+// mutationCTEGate owns the implicit durable transaction, internal savepoint,
+// or memory CoW staging window wrapping one data-modifying CTE statement until
+// its result stream completes cleanly, fails, or closes.
 type mutationCTEGate struct {
-	conn      *conn
-	tx        sqldriver.Tx
-	spName    string
-	startedTx bool
-	done      bool
+	conn          *conn
+	tx            sqldriver.Tx
+	spName        string
+	startedTx     bool
+	memory        bool
+	memoryOuterTx bool
+	memoryBefore  *nameTable[*tempTable]
+	done          bool
+}
+
+func (g *mutationCTEGate) clearCut() {
+	if g == nil || g.conn == nil {
+		return
+	}
+	if g.memory {
+		if tc := g.conn.temps; tc != nil {
+			tc.mutCTEReadTables = nil
+			tc.mutCTEModified = nil
+			tc.inTx = g.memoryOuterTx
+		}
+		return
+	}
+	if g.conn.tx != nil {
+		g.conn.tx.clearMutCTECut()
+	}
 }
 
 func (g *mutationCTEGate) rollback() error {
@@ -33,8 +53,18 @@ func (g *mutationCTEGate) rollback() error {
 		return nil
 	}
 	g.done = true
-	c, tx, spName, startedTx := g.conn, g.tx, g.spName, g.startedTx
-	g.conn, g.tx = nil, nil
+	g.clearCut()
+	c, tx, spName, startedTx, isMem, memBefore := g.conn, g.tx, g.spName, g.startedTx, g.memory, g.memoryBefore
+	g.conn, g.tx, g.memoryBefore = nil, nil, nil
+	if isMem {
+		if c != nil && c.temps != nil {
+			if memBefore != nil {
+				c.temps.tables = memBefore
+			}
+			c.temps.readSet = nil
+		}
+		return nil
+	}
 	if startedTx {
 		if tx != nil {
 			return tx.Rollback()
@@ -61,8 +91,18 @@ func (g *mutationCTEGate) commitOrRelease() error {
 		return nil
 	}
 	g.done = true
-	c, tx, spName, startedTx := g.conn, g.tx, g.spName, g.startedTx
-	g.conn, g.tx = nil, nil
+	g.clearCut()
+	c, tx, spName, startedTx, isMem, outerTx := g.conn, g.tx, g.spName, g.startedTx, g.memory, g.memoryOuterTx
+	g.conn, g.tx, g.memoryBefore = nil, nil, nil
+	if isMem {
+		if c != nil && c.temps != nil {
+			c.temps.readSet = nil
+			if !outerTx {
+				c.temps.applyOnCommit()
+			}
+		}
+		return nil
+	}
 	if startedTx {
 		if tx != nil {
 			return tx.Commit()
@@ -357,7 +397,7 @@ func (s *stmt) queryMutationCTEArgs(ctx context.Context, args []any) (*rows, err
 	return s.conn.queryMutationCTE(ctx, s.text, s.tree.Select, named)
 }
 
-func (c *conn) beginMutationCTEDurableGate(ctx context.Context) (*mutationCTEGate, error) {
+func (c *conn) beginMutationCTEDurableGate(ctx context.Context, deps []physicalDependency) (*mutationCTEGate, error) {
 	const internalSP = "__vibedb_mutation_cte_internal_sp"
 	gate := &mutationCTEGate{conn: c}
 	if !c.inActiveTx() {
@@ -367,16 +407,69 @@ func (c *conn) beginMutationCTEDurableGate(ctx context.Context) (*mutationCTEGat
 		}
 		gate.tx = tx
 		gate.startedTx = true
-		return gate, nil
+	}
+	if c.tx != nil && c.tx.isolation == IsolationReadCommitted && len(deps) > 0 {
+		filtered := make([]physicalDependency, 0, len(deps))
+		for _, dep := range deps {
+			if dep.name == "" || c.isTempName(dep.name) || isVirtualCatalogTable(dep.name) {
+				continue
+			}
+			if _, ok := c.tx.tableLayoutAtBegin(dep.name); !ok {
+				continue
+			}
+			filtered = append(filtered, dep)
+		}
+		if len(filtered) > 0 {
+			if err := c.tx.refreshStatementCut(ctx, filtered[0].name, filtered, nil); err != nil {
+				if gate.startedTx && gate.tx != nil {
+					_ = gate.tx.Rollback()
+				}
+				return nil, err
+			}
+		}
 	}
 	if err := c.execSavepointTree(&sqlast.Statement{
 		Kind:      sqlast.KindSavepoint,
 		Savepoint: &sqlast.SavepointStmt{Name: internalSP},
 	}); err != nil {
+		if gate.startedTx && gate.tx != nil {
+			_ = gate.tx.Rollback()
+		}
 		return nil, err
 	}
-	gate.spName = internalSP
+	if !gate.startedTx {
+		gate.spName = internalSP
+	}
+	if c.tx != nil && len(c.tx.savepoints) > 0 {
+		c.tx.mutCTECutActive = true
+		c.tx.mutCTEMarkIdx = len(c.tx.savepoints) - 1
+	}
 	return gate, nil
+}
+
+func collectMutationCTEDependencies(sel *sqlast.SelectStmt, subStmts []*stmt) []physicalDependency {
+	var seen inlineSeenStrings
+	var deps []physicalDependency
+	add := func(dep physicalDependency) {
+		if dep.name != "" && seen.add(dep.name) {
+			deps = append(deps, dep)
+		}
+	}
+	for _, s := range subStmts {
+		if s == nil {
+			continue
+		}
+		for _, dep := range s.dependencies {
+			add(dep)
+		}
+		if s.mutation != nil && s.mutation.Table() != "" {
+			add(physicalDependency{name: s.mutation.Table()})
+		}
+	}
+	for _, dep := range selectExecutablePhysicalDependencies(sel) {
+		add(dep)
+	}
+	return deps
 }
 
 // queryMutationCTE executes a WITH statement containing one or more
@@ -474,7 +567,7 @@ func (c *conn) queryMutationCTE(
 	// only the targeted table maps and share their immutable row bytes.
 	// Keep sequence advances, as for an ordinary transaction rollback.
 	published := false
-	var durableGate *mutationCTEGate
+	var cteGate *mutationCTEGate
 	if c.memory != nil {
 		tc := c.temps
 		if tc.txReadOnly {
@@ -482,6 +575,9 @@ func (c *conn) queryMutationCTE(
 		}
 		before := tc.tables
 		staged := before.clone()
+		for name, tbl := range before.all {
+			staged.set(name, tbl.clone())
+		}
 		for _, sub := range prepared {
 			target, ok := tableTargetRequiringBaseRelation(sub.stmt.tree)
 			if !ok {
@@ -491,30 +587,35 @@ func (c *conn) queryMutationCTE(
 			if before.get(name) == nil {
 				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 			}
-			if staged.get(name) == before.get(name) {
-				staged.set(name, before.get(name).clone())
-			}
 		}
 		outerTx := tc.inTx
+		cteGate = &mutationCTEGate{
+			conn:          c,
+			memory:        true,
+			memoryOuterTx: outerTx,
+			memoryBefore:  before,
+		}
+		tc.mutCTEReadTables = before
+		tc.mutCTEModified = nil
 		tc.tables, tc.inTx = staged, true
 		defer func() {
-			tc.inTx = outerTx
-			if !published {
-				tc.tables = before
-				tc.readSet = nil
-			} else if !outerTx {
-				tc.applyOnCommit()
+			if !published && cteGate != nil {
+				_ = cteGate.rollback()
 			}
 		}()
 	} else {
-		gate, err := c.beginMutationCTEDurableGate(ctx)
+		subStmts := make([]*stmt, len(prepared))
+		for i := range prepared {
+			subStmts[i] = prepared[i].stmt
+		}
+		gate, err := c.beginMutationCTEDurableGate(ctx, collectMutationCTEDependencies(sel, subStmts))
 		if err != nil {
 			return nil, err
 		}
-		durableGate = gate
+		cteGate = gate
 		defer func() {
-			if !published && durableGate != nil {
-				_ = durableGate.rollback()
+			if !published && cteGate != nil {
+				_ = cteGate.rollback()
 			}
 		}()
 	}
@@ -658,7 +759,7 @@ func (c *conn) queryMutationCTE(
 		return nil, fmt.Errorf("vibedb: unexpected rows implementation %T from mutation CTE", res)
 	}
 	rs.ownedStmt = finalStmt
-	rs.mutCTEGate = durableGate
+	rs.mutCTEGate = cteGate
 	published = true
 	return rs, nil
 }

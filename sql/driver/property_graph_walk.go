@@ -78,7 +78,7 @@ func (w *graphWalk) contains(id uint32) (bool, error) {
 		return w.vertices.rows.contains(byteview.String(key)), nil
 	}
 	if w.vtx != nil {
-		return w.vtx.contains(byteview.String(key))
+		return w.vtx.containsRead(byteview.String(key))
 	}
 	if w.vsnap == nil {
 		return false, nil
@@ -199,7 +199,7 @@ func (w *graphWalk) visitEdge(key, doc []byte) error {
 	if err := w.step(); err != nil {
 		return err
 	}
-	if w.etx != nil && w.etx.writes.hasBytes(key) {
+	if w.etx != nil && w.etx.readWriteHasBytes(key) {
 		return nil
 	}
 	if durable.IsTypedTuple(doc) {
@@ -258,7 +258,7 @@ func (w *graphWalk) expand(id uint32) error {
 			}
 		}
 	}
-	if w.etx != nil && w.etx.writes.count() != 0 {
+	if w.etx != nil && w.etx.readWriteCount() != 0 {
 		if err := w.ensureTxAdj(source); err != nil {
 			return err
 		}
@@ -267,7 +267,7 @@ func (w *graphWalk) expand(id uint32) error {
 				return err
 			}
 			e := w.txAdjEntries[i-1]
-			_, m := w.etx.writes.at(e.writeIdx)
+			_, m := w.etx.readWriteAt(e.writeIdx)
 			if err := w.accept(m.Document()); err != nil {
 				return err
 			}
@@ -292,11 +292,11 @@ func (w *graphWalk) ensureTxAdj(source *vibejson.CompiledPointer) error {
 	}
 	var used int64
 	// Walk in reverse so prepended linked-list chains preserve ascending write order.
-	for wi := w.etx.writes.count() - 1; wi >= 0; wi-- {
+	for wi := w.etx.readWriteCount() - 1; wi >= 0; wi-- {
 		if err := w.step(); err != nil {
 			return err
 		}
-		_, m := w.etx.writes.at(wi)
+		_, m := w.etx.readWriteAt(wi)
 		if m.Remove {
 			continue
 		}

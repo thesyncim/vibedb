@@ -298,7 +298,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open pagedReader) 
 	// Revalidate the primary key against the current table. A prepared
 	// statement can outlive DROP/CREATE or transaction rollback.
 	if s.pointCandidate && s.conn.memory != nil {
-		if tbl, _, _ := s.conn.temps.lookup(s.query.Table()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
+		if tbl, _, _ := s.conn.temps.readLookup(s.query.Table()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
 			if tbl.rows.columns != nil {
 				if cur, used, err := s.queryColumns(tbl, args); used {
 					if err != nil {
@@ -366,7 +366,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open pagedReader) 
 		return nil, open.openPaged(ctx, s, args, nil, nil)
 	}
 	if open != nil && s.pageCursorEligible() {
-		if tbl, _, _ := s.conn.temps.lookup(driving); tbl != nil && !tbl.meta.isUnpopulatedMatView() {
+		if tbl, _, _ := s.conn.temps.readLookup(driving); tbl != nil && !tbl.meta.isUnpopulatedMatView() {
 			if call, ok := open.(*procedureCall); ok {
 				if used, err := s.openColumns(ctx, call, &tbl.rows); used {
 					return nil, err
@@ -414,7 +414,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open pagedReader) 
 
 func (s *stmt) validateTempSelectDependencies(ctx context.Context, deps []physicalDependency) error {
 	for _, dep := range deps {
-		tbl, _, explicitTemp := s.conn.temps.lookup(dep.name)
+		tbl, _, explicitTemp := s.conn.temps.readLookup(dep.name)
 		if tbl != nil {
 			continue
 		}

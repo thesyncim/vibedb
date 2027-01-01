@@ -414,7 +414,7 @@ func (t *tx) borrowSnapshots(driving string, dependencies []physicalDependency) 
 	for _, dependency := range dependencies {
 		state := t.tables.get(dependency.name)
 		if state == nil || state.ensureMaterializedSnapshot() != nil || state.snapshot == nil || state.truncated ||
-			state.writes.count() != 0 || state.copySlab != nil || state.bulkStream != nil || state.incarnation.isColumnar() ||
+			state.readWriteCount() != 0 || state.copySlab != nil || state.bulkStream != nil || state.incarnation.isColumnar() ||
 			state.readCut != nil && !state.readCut.FullOwnership() {
 			return query.Source{}, false
 		}
@@ -475,7 +475,7 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 				if keyErr != nil {
 					return keyErr
 				}
-				if shadowed := state.writes.has(key); shadowed {
+				if shadowed := state.readWriteHas(key); shadowed {
 					return nil
 				}
 				keyBytes := byteview.Bytes(key)
@@ -493,7 +493,7 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if shadowed := state.writes.hasBytes(key); shadowed {
+				if shadowed := state.readWriteHasBytes(key); shadowed {
 					return nil
 				}
 				if !state.Keep(key) {
@@ -513,8 +513,8 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 			}
 		}
 	}
-	for wi := range state.writes.count() {
-		key, mutation := state.writes.at(wi)
+	for wi := range state.readWriteCount() {
+		key, mutation := state.readWriteAt(wi)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -646,7 +646,7 @@ func (s *stmt) txCleanDurableCatalogEligible() bool {
 	if s == nil || s.conn == nil || s.conn.tx == nil || s.conn.db == nil || s.query == nil {
 		return false
 	}
-	if len(s.dependencies) == 0 || !s.usesDirectDurableCatalog() || s.conn.tx.ddl != nil {
+	if len(s.dependencies) == 0 || !s.usesDirectDurableCatalog() || s.conn.tx.ddl != nil || s.conn.tx.mutCTECutActive {
 		return false
 	}
 	if driving := s.query.Table(); driving != "" && !hasPhysicalDependency(s.dependencies, driving) {
@@ -657,7 +657,7 @@ func (s *stmt) txCleanDurableCatalogEligible() bool {
 		if !ok || st == nil || st.incarnation == nil || st.incarnation.isColumnar() {
 			return false
 		}
-		if st.snapshot == nil || st.truncated || st.pointBacked || st.writes.count() != 0 {
+		if st.snapshot == nil || st.truncated || st.pointBacked || st.readWriteCount() != 0 {
 			return false
 		}
 		if st.readCut != nil && !st.readCut.FullOwnership() {

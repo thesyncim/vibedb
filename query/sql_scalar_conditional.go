@@ -3,9 +3,19 @@ package query
 import (
 	"fmt"
 
+	"github.com/thesyncim/vibedb-ext/qcell"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
 )
+
+var condJSONNullBytes = []byte("null")
+
+func isSQLNullValue(v statementScalarValue) bool {
+	if v.Direct {
+		return v.Cell.Kind == qcell.KindNull && !v.Exact
+	}
+	return v.Value.Kind == kindNull && !v.Exact
+}
 
 type statementScalarConditional struct {
 	left, right statementScalarRange
@@ -85,7 +95,7 @@ func (r *statementScalar) evalConditional(ctx scalarEvalCtx, node *statementScal
 		return statementScalarValue{}, err
 	}
 	left := r.state.Values[program.left.Root]
-	if node.Op == sqlast.ScalarCoalesce && (left.Value.Kind != kindNull || left.Exact) {
+	if node.Op == sqlast.ScalarCoalesce && !isSQLNullValue(left) {
 		return r.validateConditionalOperand(node, program, left, program.left.Root)
 	}
 	if err := r.evalNodes(ctx.result, ctx.row, int(program.right.Start), int(program.right.End), ctx.arena,
@@ -102,27 +112,37 @@ func (r *statementScalar) evalConditional(ctx scalarEvalCtx, node *statementScal
 	if node.Op == sqlast.ScalarCoalesce {
 		return right, nil
 	}
-	if node.Op.NullSafeComparison() && (left.Value.Kind == kindNull || right.Value.Kind == kindNull) {
-		equal := left.Value.Kind == kindNull && right.Value.Kind == kindNull
+	leftNull := isSQLNullValue(left)
+	rightNull := isSQLNullValue(right)
+	if node.Op.NullSafeComparison() && (leftNull || rightNull) {
+		equal := leftNull && rightNull
 		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: equal == (node.Op == sqlast.ScalarNotDistinct)}}, nil
 	}
-	if left.Value.Kind == kindNull {
+	if leftNull {
 		if node.Op == sqlast.ScalarNullIf {
 			return left, nil
 		}
 		return right, nil
 	}
-	if right.Value.Kind == kindNull {
+	if rightNull {
 		return left, nil
 	}
+	leftCmp := left.Value
+	rightCmp := right.Value
+	if leftCmp.Kind == kindNull && left.Exact && len(leftCmp.Raw) == 0 {
+		leftCmp.Raw = condJSONNullBytes
+	}
+	if rightCmp.Kind == kindNull && right.Exact && len(rightCmp.Raw) == 0 {
+		rightCmp.Raw = condJSONNullBytes
+	}
 	if program.sem != semanticJSONB {
-		if left.Value.Kind != right.Value.Kind ||
-			(left.Value.Kind != kindNumber && left.Value.Kind != kindString && left.Value.Kind != kindBool) {
+		if leftCmp.Kind != rightCmp.Kind ||
+			(leftCmp.Kind != kindNumber && leftCmp.Kind != kindString && leftCmp.Kind != kindBool) {
 			return statementScalarValue{}, &ScalarTypeError{Pos: node.Pos,
-				Operation: conditionalOperationName(node.Op), Left: valueTypeOfScalar(fromSScalar(left.Value)), Right: valueTypeOfScalar(fromSScalar(right.Value))}
+				Operation: conditionalOperationName(node.Op), Left: valueTypeOfScalar(fromSScalar(leftCmp)), Right: valueTypeOfScalar(fromSScalar(rightCmp))}
 		}
 	}
-	cmp := sqlscalar.CompareSemantic(program.sem, left.Value, right.Value)
+	cmp := sqlscalar.CompareSemantic(program.sem, leftCmp, rightCmp)
 	switch node.Op {
 	case sqlast.ScalarDistinct, sqlast.ScalarNotDistinct:
 		return statementScalarValue{Value: sqlscalar.Scalar{Kind: kindBool, BVal: (cmp == 0) == (node.Op == sqlast.ScalarNotDistinct)}}, nil

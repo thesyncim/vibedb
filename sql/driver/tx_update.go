@@ -81,7 +81,7 @@ func (c *conn) matchingKeysTransaction(
 				}
 			}
 			var found bool
-			scratch, found, err = state.appendRaw(scratch[:0], key)
+			scratch, found, err = state.appendRawRead(scratch[:0], key)
 			if err != nil {
 				c.pointRaw = scratch
 				return nil, err
@@ -140,7 +140,7 @@ func (c *conn) matchingKeysTransaction(
 	}
 	if state.snapshot != nil && !state.truncated {
 		if err := c.rangeMutationRows(state.incarnation, state.snapshot, where, args, state.limits.MaxKeyBytes, filter, func(key, document []byte) error {
-			if state.writes.has(byteview.String(key)) {
+			if state.readWriteHas(byteview.String(key)) {
 				return nil // below, as an index names rows by their old values
 			}
 			return filter.Add(key, document)
@@ -148,8 +148,8 @@ func (c *conn) matchingKeysTransaction(
 			return nil, err
 		}
 	}
-	for wi := range state.writes.count() {
-		key, mutation := state.writes.at(wi)
+	for wi := range state.readWriteCount() {
+		key, mutation := state.readWriteAt(wi)
 		if mutation.Remove {
 			continue
 		}

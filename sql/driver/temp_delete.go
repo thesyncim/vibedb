@@ -24,7 +24,7 @@ func (c *conn) execDeleteTemp(ctx context.Context, s *stmt, args []any, returnin
 	actions := tbl.meta.hasDeleteTriggers()
 	// Unconditional deletes have no key selection, predicates or row effects.
 	// Keep at most one private page for the next small batch.
-	if tree.All && !actions && returning == nil && tree.Limit == nil && len(tree.OrderBy) == 0 && s.mutation.JoinFilter() == nil && tbl.incoming == 0 && len(tbl.fks) == 0 && c.memory != nil && tbl.rows.columns == nil && !c.inActiveTx() && !c.exec.Options.Cancel.Canceled() {
+	if tree.All && c.temps.mutCTEReadTables == nil && !actions && returning == nil && tree.Limit == nil && len(tree.OrderBy) == 0 && s.mutation.JoinFilter() == nil && tbl.incoming == 0 && len(tbl.fks) == 0 && c.memory != nil && tbl.rows.columns == nil && !c.inActiveTx() && !c.exec.Options.Cancel.Canceled() {
 		n := tbl.rows.count
 		tbl.rows.clearPrivate()
 		c.temps.applyOnCommit()

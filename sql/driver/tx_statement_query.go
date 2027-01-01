@@ -151,7 +151,7 @@ func (t *tx) canUseLivePointCut(
 	dependencies []physicalDependency,
 	views []viewDependency,
 ) bool {
-	if t.isolation != IsolationReadCommitted || statement == nil || root == "" || len(views) != 0 {
+	if t.isolation != IsolationReadCommitted || t.mutCTECutActive || statement == nil || root == "" || len(views) != 0 {
 		return false
 	}
 	if statement.JoinFilter() != nil {
@@ -406,7 +406,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	}
 	if state.snapshot != nil && !state.truncated {
 		if state.readCut != nil && !state.readCut.FullOwnership() {
-			if state.writes.count() == 0 {
+			if state.readWriteCount() == 0 {
 				return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
 			}
 			if err := materializeFilteredOverlayInto(&state.emptyDocs, state, primaryRangeBinding{}); err != nil {
@@ -415,7 +415,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			return query.FromSegment(&state.emptyDocs), nil
 		}
 		if state.incarnation.isColumnar() {
-			if state.writes.count() == 0 {
+			if state.readWriteCount() == 0 {
 				return query.FromFileColumnar(state.snapshot, state.incarnation.columnarSchema), nil
 			}
 			if err := materializeColumnarOverlayInto(&state.emptyDocs, state); err != nil {
@@ -423,7 +423,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			}
 			return query.FromSegment(&state.emptyDocs), nil
 		}
-		if state.writes.count() == 0 {
+		if state.readWriteCount() == 0 {
 			return query.FromFile(state.snapshot), nil
 		}
 		return query.FromFileOverlay(state.snapshot, &state.overlaySource), nil
@@ -447,8 +447,8 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	// Refill one retained Segment rather than allocate a heap Table on
 	// every read.
 	state.emptyDocs.Reset()
-	for wi := range state.writes.count() {
-		_, mutation := state.writes.at(wi)
+	for wi := range state.readWriteCount() {
+		_, mutation := state.readWriteAt(wi)
 		if mutation.Remove {
 			continue
 		}
@@ -457,6 +457,100 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 		}
 	}
 	return query.FromSegment(&state.emptyDocs), nil
+}
+
+func (s *txTable) mutCTEMark() *savepointTableMark {
+	if s == nil || s.owner == nil || !s.owner.mutCTECutActive {
+		return nil
+	}
+	t := s.owner
+	if t.mutCTEMarkIdx < 0 || t.mutCTEMarkIdx >= len(t.savepoints) {
+		return nil
+	}
+	return t.savepoints[t.mutCTEMarkIdx].tableMark(s.name)
+}
+
+func (s *txTable) readWriteGet(key string) (txMutation, bool) {
+	mark := s.mutCTEMark()
+	if mark == nil {
+		return s.writes.get(key)
+	}
+	at, m, ok := s.writes.getAt(key)
+	if !ok || at >= mark.orderLen {
+		return txMutation{}, false
+	}
+	if mark.undo != nil {
+		if prev, overwritten := mark.undo.GetString(key); overwritten {
+			return prev, true
+		}
+	}
+	return m, true
+}
+
+func (s *txTable) readWriteHas(key string) bool {
+	mark := s.mutCTEMark()
+	if mark == nil {
+		return s.writes.has(key)
+	}
+	at, ok := s.writes.position(key)
+	return ok && at < mark.orderLen
+}
+
+func (s *txTable) readWriteHasBytes(key []byte) bool {
+	return s.readWriteHas(byteview.String(key))
+}
+
+func (s *txTable) readWriteCount() int {
+	if mark := s.mutCTEMark(); mark != nil {
+		return mark.orderLen
+	}
+	return s.writes.count()
+}
+
+func (s *txTable) readWriteAt(i int) (string, txMutation) {
+	key, m := s.writes.at(i)
+	if mark := s.mutCTEMark(); mark != nil && mark.undo != nil {
+		if prev, overwritten := mark.undo.GetString(key); overwritten {
+			return key, prev
+		}
+	}
+	return key, m
+}
+
+func (s *txTable) readLenDelta() int64 {
+	if mark := s.mutCTEMark(); mark != nil {
+		return mark.lenDelta
+	}
+	return s.writes.lenDelta()
+}
+
+func (s *txTable) keyModifiedSinceMark(key string) bool {
+	mark := s.mutCTEMark()
+	if mark == nil {
+		return false
+	}
+	at, ok := s.writes.position(key)
+	if !ok {
+		return false
+	}
+	if at >= mark.orderLen {
+		return true
+	}
+	return mark.undo != nil && mark.undo.HasString(key)
+}
+
+func (s *txTable) filterUnmodifiedSinceMark(keys []string) []string {
+	if len(keys) == 0 || s.mutCTEMark() == nil {
+		return keys
+	}
+	kept := keys[:0]
+	for _, key := range keys {
+		if !s.keyModifiedSinceMark(key) {
+			kept = append(kept, key)
+		}
+	}
+	clear(keys[len(kept):])
+	return kept
 }
 
 // Lookup, RangePresent, and LenDelta implement query.FileOverlay
@@ -470,7 +564,7 @@ func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
 	if s.copySlab != nil {
 		_ = s.materializeCopyBulkSlab()
 	}
-	mutation, ok := s.writes.get(string(key))
+	mutation, ok := s.readWriteGet(string(key))
 	if !ok {
 		return nil, false, false
 	}
@@ -491,8 +585,8 @@ func (s *txTable) RangeInserts(visit func(value []byte) error) error {
 			return err
 		}
 	}
-	for wi := range s.writes.count() {
-		_, mutation := s.writes.at(wi)
+	for wi := range s.readWriteCount() {
+		_, mutation := s.readWriteAt(wi)
 		if mutation.Existed || mutation.Remove {
 			continue
 		}
@@ -514,8 +608,8 @@ func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
 			return err
 		}
 	}
-	for wi := range s.writes.count() {
-		key, mutation := s.writes.at(wi)
+	for wi := range s.readWriteCount() {
+		key, mutation := s.readWriteAt(wi)
 		if mutation.Remove {
 			continue
 		}
@@ -528,16 +622,26 @@ func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
 
 func (s *txTable) LenDelta() int64 {
 	if s.bulkStream != nil {
-		return s.writes.lenDelta() + int64(s.bulkStream.rows)
+		return s.readLenDelta() + int64(s.bulkStream.rows)
 	}
 	if s.copySlab != nil {
-		return s.writes.lenDelta() + int64(s.copySlab.rows)
+		return s.readLenDelta() + int64(s.copySlab.rows)
 	}
-	return s.writes.lenDelta()
+	return s.readLenDelta()
 }
 
-// appendRaw appends the transaction-visible document for key into dst.
+// appendRawRead appends the read-view document for key into dst, honoring any
+// active mutation-CTE pre-statement snapshot cut.
+func (s *txTable) appendRawRead(dst []byte, key string) ([]byte, bool, error) {
+	return s.appendRawWith(dst, key, true)
+}
+
+// appendRaw appends the live transaction-visible document for key into dst.
 func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
+	return s.appendRawWith(dst, key, false)
+}
+
+func (s *txTable) appendRawWith(dst []byte, key string, readView bool) ([]byte, bool, error) {
 	if !s.Keep(byteview.Bytes(key)) {
 		return dst, false, nil
 	}
@@ -560,7 +664,14 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 			return dst, false, err
 		}
 	}
-	if mutation, ok := s.writes.get(key); ok {
+	var mutation txMutation
+	var ok bool
+	if readView {
+		mutation, ok = s.readWriteGet(key)
+	} else {
+		mutation, ok = s.writes.get(key)
+	}
+	if ok {
 		if mutation.Remove {
 			return dst, false, nil
 		}
@@ -581,7 +692,17 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 	return s.snapshot.AppendDocument(dst, byteview.Bytes(key))
 }
 
+// containsRead reports whether key exists in the read view, honoring any
+// active mutation-CTE pre-statement snapshot cut.
+func (s *txTable) containsRead(key string) (bool, error) {
+	return s.containsWith(key, true)
+}
+
 func (s *txTable) contains(key string) (bool, error) {
+	return s.containsWith(key, false)
+}
+
+func (s *txTable) containsWith(key string, readView bool) (bool, error) {
 	if s.pointBacked {
 		return s.pointFound && key == s.pointKey, nil
 	}
@@ -598,7 +719,14 @@ func (s *txTable) contains(key string) (bool, error) {
 			return false, err
 		}
 	}
-	if mutation, ok := s.writes.get(key); ok {
+	var mutation txMutation
+	var ok bool
+	if readView {
+		mutation, ok = s.readWriteGet(key)
+	} else {
+		mutation, ok = s.writes.get(key)
+	}
+	if ok {
 		return !mutation.Remove, nil
 	}
 	if s.truncated {
