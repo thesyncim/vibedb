@@ -270,6 +270,9 @@ func (s *Statement) runDistinctOnIntoFrame(
 		out.tinScores, out.tinScoresActive, out.tinSkipOffset = out.tinScores[:0], false, 0
 	} else {
 		out.beginResultBudget(resRows, resBytes)
+		// The input runs in its own Exec. Detached winners can use the
+		// caller's projection arena until its next execution.
+		e.Workspace.lateText = resetOrDropSlice(e.Workspace.lateText, 1)
 		if rootIntermediate {
 			out.beginRootIntermediate(budget, 0)
 			defer out.endRootIntermediate()
@@ -277,7 +280,7 @@ func (s *Statement) runDistinctOnIntoFrame(
 		out.prepareNamedColumns(s.names, 0)
 	}
 
-	rows, err := d.reduce(out, cursor, window, budget, &charged, cancel)
+	rows, err := d.reduce(e, cursor, window, budget, &charged, cancel)
 	if err != nil {
 		return Cursor{}, 0, err
 	}
@@ -306,9 +309,10 @@ func (s *Statement) runDistinctOnIntoFrame(
 // reduce writes only at or behind the current input position. When the input
 // belongs to a child executor, detach each winner before releasing the child.
 func (d *statementDistinctOn) reduce(
-	out *Result, cursor Cursor, window PageWindow,
+	e *Exec, cursor Cursor, window PageWindow,
 	budget *intermediateBudget, charged *int64, cancel *CancelFlag,
 ) (int, error) {
+	out := &e.Result
 	ordered := false
 	if d.ordered && cursor.res != nil && cursor.skip == 0 && cursor.left < 0 && !d.input.having.active {
 		var err error
@@ -350,7 +354,9 @@ func (d *statementDistinctOn) reduce(
 		if cursor.res != out {
 			for i := range d.visibleCount {
 				col := &out.Columns[i]
-				col.Cells = append(col.Cells, out.ownFileCell(cursor.Cell(i)))
+				cell, arena := ownResultCellInto(e.Workspace.lateText, cursor.Cell(i))
+				e.Workspace.lateText = arena
+				col.Cells = append(col.Cells, cell)
 			}
 		} else if rows != cursor.Row() {
 			for i := range d.visibleCount {

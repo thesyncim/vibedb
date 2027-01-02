@@ -72,8 +72,9 @@ func TestDistinctRunPrefixHandoff(t *testing.T) {
 	defer st.Release()
 	d := st.distinctOn
 	const n = 6
-	var r Result
-	defer r.Release()
+	var e Exec
+	defer e.Release()
+	r := &e.Result
 	var budget intermediateBudget
 	budget.limit = -1
 	// Exhaust every six-row sequence over four keys, including duplicates
@@ -98,7 +99,7 @@ func TestDistinctRunPrefixHandoff(t *testing.T) {
 			}
 			expected := want[min(num, w.skip):w.PageSize(num)]
 			var charged int64
-			got, err := d.reduce(&r, d.input.cursor(&r), w, &budget, &charged, nil)
+			got, err := d.reduce(&e, d.input.cursor(r), w, &budget, &charged, nil)
 			if err != nil || got != len(expected) {
 				t.Fatalf("case %x window %+v got %d rows, want %v, err %v", sequence, w, got, expected, err)
 			}
