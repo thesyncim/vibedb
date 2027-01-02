@@ -42,15 +42,21 @@ func (c *Table) structuralSplitColumnarMacroTablet(
 	// on 4096-leaf tablets or tight BufferCount/ResidentBytes configurations.
 	macroMetadataPages := 2*(storeio.SegmentedTabletRouterMaxPages+2) + 12 +
 		c.freeFoldLimit + storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages
-	maxSpill := min(
+	txBudget := min(
 		c.options.maxTransactionPages-macroMetadataPages,
 		c.options.MaxRetiredExtents-macroMetadataPages,
 	)
-	if maxSpill < 2 && len(current) >= 3 {
-		maxSpill = 2
+	if txBudget < 2 && len(current) >= 3 {
+		txBudget = 2
 	}
-	if maxSpill < 1 {
-		maxSpill = 1
+	if txBudget < 1 {
+		txBudget = 1
+	}
+	maxSpill := txBudget
+	if zoneBudget, limited, err := c.macroSplitZoneBudget(min(len(current)/2, maxSpill)); err != nil {
+		return err
+	} else if limited && zoneBudget < maxSpill {
+		maxSpill = zoneBudget
 	}
 	spillCount := min(len(current)/2, maxSpill)
 	if spillCount < 1 {
