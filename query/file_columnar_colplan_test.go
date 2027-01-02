@@ -1349,3 +1349,206 @@ func TestColPlanAppendOrderWorkerColsMixedNulls(t *testing.T) {
 		}
 	}
 }
+
+func TestColPlanHashBucketsAndMergePresizing(t *testing.T) {
+	// 1. Verify colPlanHashBucketsFor keeps load factor <= 0.75 and power of 2.
+	for _, n := range []int{0, 1, 48, 49, 64, 1000, 100_000, 10_000_000} {
+		b := colPlanHashBucketsFor(n)
+		if b < 64 || (b&(b-1)) != 0 {
+			t.Fatalf("colPlanHashBucketsFor(%d)=%d is not power-of-two >= 64", n, b)
+		}
+		if n*4 > b*3 {
+			t.Fatalf("colPlanHashBucketsFor(%d)=%d exceeds 0.75 load factor", n, b)
+		}
+	}
+
+	// 2. Verify colPlanDistinctMergeSet sizes buckets once from summed shards
+	// and handles forced hash collisions + duplicates across probe batches.
+	var cp colPlanScratch
+	defer cp.release()
+	const nWorkers = 4
+	dws := cp.ensureDistinctWorkers(nWorkers)
+	for w := range nWorkers {
+		dws[w].reset(1)
+	}
+	const perWorker = 40
+	totalInput := nWorkers * perWorker
+	for w := range nWorkers {
+		for i := range perWorker {
+			// Half shared across workers, half unique per worker; force identical
+			// hash to exercise tag/hash collision & dirty-batch re-read path.
+			id := i
+			if i >= perWorker/2 {
+				id = w*1000 + i
+			}
+			val := fmt.Appendf(nil, "k-%06d", id)
+			h := uint64(0xdeadbeef12340000)
+			if i%5 == 0 {
+				h = uint64(i)
+			}
+			if !dws[w].shards[0].add(h, val, &dws[w].arena) {
+				t.Fatalf("shard add failed")
+			}
+		}
+	}
+	cp.distinctN = nWorkers
+	cp.distinctP = 1
+	colPlanDistinctMergeFn(&cp, 0)
+	if !cp.distinctOK[0] {
+		t.Fatal("distinct merge failed")
+	}
+	wantDistinct := int64(perWorker/2 + nWorkers*(perWorker/2))
+	if cp.distinctCnt[0] != wantDistinct {
+		t.Fatalf("distinctCnt=%d want=%d", cp.distinctCnt[0], wantDistinct)
+	}
+	wantBuckets := colPlanHashBucketsFor(totalInput)
+	if cap(cp.distinctMerge[0].buckets) != wantBuckets {
+		t.Fatalf("distinctMerge buckets cap=%d want=%d (exact presize)", cap(cp.distinctMerge[0].buckets), wantBuckets)
+	}
+
+	// 3. Verify colPlanGroupMergeSet exact presizing & collision correctness.
+	var ws [nWorkers]fileColumnarWorker
+	for w := range nWorkers {
+		g := &ws[w].groups
+		g.entries = make([]columnarGroupEntry, 0, perWorker)
+		g.keys = make([]columnarGroupKeyVal, 0, perWorker)
+		g.keyStrs = make([]germanString, 0, perWorker)
+		g.aggs = make([]columnarAggState, 0, perWorker)
+		for i := range perWorker {
+			id := i
+			if i >= perWorker/2 {
+				id = w*1000 + i
+			}
+			val := fmt.Appendf(nil, "g-%06d", id)
+			gs, ok := makeGermanString(val, &g.arena, 0)
+			if !ok {
+				t.Fatalf("makeGermanString failed")
+			}
+			h := uint64(0xabcdef0123450000)
+			g.entries = append(g.entries, columnarGroupEntry{
+				hash:     h,
+				keyStart: len(g.keys),
+				aggStart: len(g.aggs),
+			})
+			g.keys = append(g.keys, columnarGroupKeyVal{typ: columnbatch.TypeBytes, strLen: len(val)})
+			g.keyStrs = append(g.keyStrs, gs)
+			g.aggs = append(g.aggs, columnarAggState{count: int64(w + 1)})
+		}
+	}
+	st := &cp.grpMerge
+	st.ws = ws[:]
+	st.workers = nWorkers
+	st.numParts = 1
+	st.partShift = 64
+	st.countAggCI = 0
+	st.partIdx = make([][colPlanMaxParts][]uint32, nWorkers)
+	st.partOK = make([]bool, nWorkers)
+	for w := range nWorkers {
+		colPlanGroupScatterFn(&cp, w)
+		if !st.partOK[w] {
+			t.Fatalf("group scatter worker %d failed", w)
+		}
+	}
+	colPlanGroupMergePartFn(&cp, 0)
+	if !st.sets[0].ok {
+		t.Fatal("group merge failed")
+	}
+	if len(st.sets[0].hashes) != int(wantDistinct) {
+		t.Fatalf("group merge distinct=%d want=%d", len(st.sets[0].hashes), wantDistinct)
+	}
+	if cap(st.sets[0].buckets) != wantBuckets {
+		t.Fatalf("group merge buckets cap=%d want=%d (exact presize)", cap(st.sets[0].buckets), wantBuckets)
+	}
+	var sumCounts int64
+	for _, c := range st.sets[0].counts {
+		sumCounts += c
+	}
+	wantSum := int64(perWorker) * int64(nWorkers*(nWorkers+1)/2)
+	if sumCounts != wantSum {
+		t.Fatalf("group merge count sum=%d want=%d", sumCounts, wantSum)
+	}
+}
+
+func TestColPlanNonBytesOrderPackedParityAndZeroAlloc(t *testing.T) {
+	const rows = 40_000
+	fs, _, fSchema, _, cleanup := buildColPlanBenchTables(t, rows)
+	defer cleanup()
+
+	var exPar, exRef Exec
+	defer exPar.Release()
+	defer exRef.Release()
+	exPar.Options.Workers = max(2, runtime.GOMAXPROCS(0))
+	exRef.Options.Workers = 1
+	src := FromFileColumnar(fs, fSchema)
+
+	queries := []string{
+		`SELECT id, url FROM fact WHERE amount >= 5000 ORDER BY id ASC`,
+		`SELECT id, url FROM fact WHERE amount >= 5000 ORDER BY id DESC`,
+		`SELECT id, url FROM fact WHERE amount >= 5000 ORDER BY id ASC LIMIT 250`,
+		`SELECT id, url, amount FROM fact ORDER BY amount DESC, id ASC`,
+	}
+	for _, sql := range queries {
+		stmt, err := PrepareStatement(sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%q): %v", sql, err)
+		}
+		if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("par RunInto(%q): %v", sql, err)
+		}
+		if _, err := stmt.RunInto(&exRef, src, nil); err != nil {
+			stmt.Release()
+			t.Fatalf("ref RunInto(%q): %v", sql, err)
+		}
+		if exPar.Result.RowCount != exRef.Result.RowCount {
+			stmt.Release()
+			t.Fatalf("%q rowCount par=%d ref=%d", sql, exPar.Result.RowCount, exRef.Result.RowCount)
+		}
+		for r := range exPar.Result.RowCount {
+			for ci := range exPar.Result.Columns {
+				cp, cr := exPar.Result.Columns[ci].Cells[r], exRef.Result.Columns[ci].Cells[r]
+				if cp.IsNull() != cr.IsNull() {
+					stmt.Release()
+					t.Fatalf("%q col %d row %d null mismatch", sql, ci, r)
+				}
+				if cp.IsNull() {
+					continue
+				}
+				if ip, ok := cp.Int64(); ok {
+					ir, _ := cr.Int64()
+					if ip != ir {
+						stmt.Release()
+						t.Fatalf("%q col %d row %d i64 par=%d ref=%d", sql, ci, r, ip, ir)
+					}
+				} else if string(cp.text) != string(cr.text) {
+					stmt.Release()
+					t.Fatalf("%q col %d row %d str par=%q ref=%q", sql, ci, r, cp.text, cr.text)
+				}
+			}
+		}
+		if sc := exPar.file.columnar; sc != nil && sc.fallbackSeg.Len() != 0 {
+			stmt.Release()
+			t.Fatalf("%q unexpectedly fell back to JSON", sql)
+		}
+		stmt.Release()
+	}
+
+	// Verify warm 0-alloc on parallel filtered ORDER BY id.
+	stmt, err := PrepareStatement(`SELECT id, url FROM fact WHERE amount >= 5000 ORDER BY id ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+	for range 3 {
+		if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(10, func() {
+		if _, err := stmt.RunInto(&exPar, src, nil); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("parallel filtered ORDER BY id warm allocs=%v, want 0", allocs)
+	}
+}
