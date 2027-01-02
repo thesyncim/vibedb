@@ -280,53 +280,14 @@ func (s *session) prepareProtocolCommand(
 				"CREATE INDEX, transactions, savepoints, SET, RESET, SHOW, and DISCARD")
 
 	case kindSet, kindReset:
-		var cmd setCommand
-		var err error
-		if kind == kindSet {
-			cmd, err = parseSetCancelable(text, s.cancelCheck)
-		} else {
-			cmd, err = parseResetCancelable(text, s.cancelCheck)
-		}
-		if err != nil {
-			return false, s.backendError(err, text)
-		}
-		if converted, ok, err := transactionParameterSet(cmd); err != nil {
-			return false, s.backendError(err, text)
-		} else if ok {
-			cmd = converted
-		}
-		if !cmd.all && cmd.transaction == nil {
-			if _, err := resolveSettable(cmd.name); err != nil {
-				return false, err
-			}
-		}
-		p.set, p.tag = cmd, "SET"
-		if kind == kindReset {
-			p.tag = "RESET"
+		if err := s.prepareSetResetCommand(p, kind, text); err != nil {
+			return false, err
 		}
 		return true, nil
 
 	case kindShow:
-		name, err := parseShowCancelable(text, s.cancelCheck)
-		if err != nil {
-			return false, s.backendError(err, text)
-		}
-		if setting, err := resolveSetting(name); err == nil && setting.class == settingCustom {
-			// A placeholder's value, and whether it exists at all, is read
-			// when the statement executes: a SET earlier in the same batch
-			// or before Execute may define it.
-			p.showTransaction = setting.name
-			p.fixed = &fixedResult{cols: textCols(setting.name), tag: "SHOW"}
-			p.cols, p.tag = p.fixed.cols, p.fixed.tag
-			return true, nil
-		}
-		fixed, err := s.showResult(name)
-		if err != nil {
+		if err := s.prepareShowCommand(p, text); err != nil {
 			return false, err
-		}
-		p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
-		if isTransactionShowParameter(name) {
-			p.showTransaction = asciiLowerIfUpper(name)
 		}
 		return true, nil
 
@@ -359,85 +320,17 @@ func (s *session) prepareProtocolCommand(
 		if err != nil {
 			return false, s.backendError(err, text)
 		}
-		p.deallocateName = name
-		p.deallocateAll = all
+		p.deallocateName, p.deallocateAll = name, all
+		p.tag = "DEALLOCATE"
 		if all {
 			p.tag = "DEALLOCATE ALL"
-		} else {
-			p.tag = "DEALLOCATE"
 		}
 		return true, nil
 
-	case kindDeclare:
-		cmd, err := parseDeclareCancelable(text, s.cancelCheck)
-		if err != nil {
-			return false, s.backendError(err, text)
-		}
-		inner, err := s.prepare("", cmd.query, declaredOIDs)
-		if err != nil {
+	case kindDeclare, kindFetch, kindMove, kindClose:
+		if err := s.prepareCursorCommand(p, kind, text, declaredOIDs); err != nil {
 			return false, err
 		}
-		if inner.fixed == nil && (inner.runtime == nil || !inner.runtime.ReturnsRows()) {
-			inner.release()
-			return false, newError(sqlstateSyntaxError, "DECLARE CURSOR query must return rows")
-		}
-		cmd.inner = inner
-		p.cursor = cmd
-		p.tag = "DECLARE CURSOR"
-		p.paramOrder = inner.paramOrder
-		p.wireParams = inner.wireParams
-		p.paramKinds = inner.paramKinds
-		p.paramTypes = inner.paramTypes
-		p.paramTypePositions = inner.paramTypePositions
-		p.paramPositions = inner.paramPositions
-		p.colParamOIDs = inner.colParamOIDs
-		p.dmlValueParams = inner.dmlValueParams
-		return true, nil
-
-	case kindFetch:
-		cmd, err := parseFetchOrMoveCancelable(text, false, s.cancelCheck)
-		if err != nil {
-			return false, s.backendError(err, text)
-		}
-		if cur := s.getHoldCursor(cmd.name); cur != nil {
-			cmd.binary = cur.binary
-			p.cursor = cmd
-			p.cols = cur.cols
-			return true, nil
-		}
-		if s.sql != nil && s.sql.State() == sqldriver.SessionInTransaction {
-			if rt, rtErr := s.sql.Prepare(s.operationContext(), text); rtErr == nil {
-				p.runtime = rt
-				if rt.ReturnsRows() {
-					p.cols = columnsFor(nil, rt.Columns(), rt.AppendSchema(nil))
-				}
-				return true, nil
-			} else if pg := s.backendError(rtErr, text); pg != nil {
-				if pg.code == sqlstateInvalidCursorName {
-					return false, newError(sqlstateInvalidCursorName,
-						fmt.Sprintf("cursor %q does not exist", cmd.name))
-				}
-				return false, pg
-			}
-		}
-		p.cursor = cmd
-		return true, nil
-
-	case kindMove:
-		cmd, err := parseFetchOrMoveCancelable(text, true, s.cancelCheck)
-		if err != nil {
-			return false, s.backendError(err, text)
-		}
-		p.cursor = cmd
-		return true, nil
-
-	case kindClose:
-		cmd, err := parseCloseCancelable(text, s.cancelCheck)
-		if err != nil {
-			return false, s.backendError(err, text)
-		}
-		p.cursor = cmd
-		p.tag = "CLOSE CURSOR"
 		return true, nil
 
 	case kindCopy:
@@ -449,28 +342,170 @@ func (s *session) prepareProtocolCommand(
 		return true, nil
 
 	case kindListen, kindUnlisten, kindNotify:
-		var (
-			cmd *notifyCommand
-			err error
-		)
-		switch kind {
-		case kindListen:
-			cmd, err = parseListenCancelable(text, s.cancelCheck)
-			p.tag = "LISTEN"
-		case kindUnlisten:
-			cmd, err = parseUnlistenCancelable(text, s.cancelCheck)
-			p.tag = "UNLISTEN"
-		default:
-			cmd, err = parseNotifyCancelable(text, s.cancelCheck)
-			p.tag = "NOTIFY"
+		if err := s.prepareNotifyCommand(p, kind, text); err != nil {
+			return false, err
 		}
-		if err != nil {
-			return false, s.backendError(err, text)
-		}
-		p.notify = cmd
 		return true, nil
 	}
 	return false, nil
+}
+
+func (s *session) prepareSetResetCommand(p *prepared, kind statementKind, text string) error {
+	var (
+		cmd setCommand
+		err error
+	)
+	if kind == kindSet {
+		cmd, err = parseSetCancelable(text, s.cancelCheck)
+	} else {
+		cmd, err = parseResetCancelable(text, s.cancelCheck)
+	}
+	if err != nil {
+		return s.backendError(err, text)
+	}
+	if converted, ok, err := transactionParameterSet(cmd); err != nil {
+		return s.backendError(err, text)
+	} else if ok {
+		cmd = converted
+	}
+	if !cmd.all && cmd.transaction == nil {
+		if _, err := resolveSettable(cmd.name); err != nil {
+			return err
+		}
+	}
+	p.set, p.tag = cmd, "SET"
+	if kind == kindReset {
+		p.tag = "RESET"
+	}
+	return nil
+}
+
+func (s *session) prepareShowCommand(p *prepared, text string) error {
+	name, err := parseShowCancelable(text, s.cancelCheck)
+	if err != nil {
+		return s.backendError(err, text)
+	}
+	if setting, err := resolveSetting(name); err == nil && setting.class == settingCustom {
+		// A placeholder's value, and whether it exists at all, is read
+		// when the statement executes: a SET earlier in the same batch
+		// or before Execute may define it.
+		p.showTransaction = setting.name
+		p.fixed = &fixedResult{cols: textCols(setting.name), tag: "SHOW"}
+		p.cols, p.tag = p.fixed.cols, p.fixed.tag
+		return nil
+	}
+	fixed, err := s.showResult(name)
+	if err != nil {
+		return err
+	}
+	p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
+	if isTransactionShowParameter(name) {
+		p.showTransaction = asciiLowerIfUpper(name)
+	}
+	return nil
+}
+
+func (s *session) prepareCursorCommand(p *prepared, kind statementKind, text string, declaredOIDs []int32) error {
+	switch kind {
+	case kindDeclare:
+		return s.prepareDeclareCommand(p, text, declaredOIDs)
+	case kindFetch:
+		return s.prepareFetchCommand(p, text)
+	case kindMove:
+		cmd, err := parseFetchOrMoveCancelable(text, true, s.cancelCheck)
+		if err != nil {
+			return s.backendError(err, text)
+		}
+		p.cursor = cmd
+		return nil
+	default:
+		cmd, err := parseCloseCancelable(text, s.cancelCheck)
+		if err != nil {
+			return s.backendError(err, text)
+		}
+		p.cursor, p.tag = cmd, "CLOSE CURSOR"
+		return nil
+	}
+}
+
+func (s *session) prepareDeclareCommand(p *prepared, text string, declaredOIDs []int32) error {
+	cmd, err := parseDeclareCancelable(text, s.cancelCheck)
+	if err != nil {
+		return s.backendError(err, text)
+	}
+	inner, err := s.prepare("", cmd.query, declaredOIDs)
+	if err != nil {
+		return err
+	}
+	if inner.fixed == nil && (inner.runtime == nil || !inner.runtime.ReturnsRows()) {
+		inner.release()
+		return newError(sqlstateSyntaxError, "DECLARE CURSOR query must return rows")
+	}
+	cmd.inner = inner
+	p.cursor = cmd
+	p.tag = "DECLARE CURSOR"
+	p.paramOrder = inner.paramOrder
+	p.wireParams = inner.wireParams
+	p.paramKinds = inner.paramKinds
+	p.paramTypes = inner.paramTypes
+	p.paramTypePositions = inner.paramTypePositions
+	p.paramPositions = inner.paramPositions
+	p.colParamOIDs = inner.colParamOIDs
+	p.dmlValueParams = inner.dmlValueParams
+	return nil
+}
+
+func (s *session) prepareFetchCommand(p *prepared, text string) error {
+	cmd, err := parseFetchOrMoveCancelable(text, false, s.cancelCheck)
+	if err != nil {
+		return s.backendError(err, text)
+	}
+	if cur := s.getHoldCursor(cmd.name); cur != nil {
+		cmd.binary = cur.binary
+		p.cursor = cmd
+		p.cols = cur.cols
+		return nil
+	}
+	if s.sql != nil && s.sql.State() == sqldriver.SessionInTransaction {
+		if rt, rtErr := s.sql.Prepare(s.operationContext(), text); rtErr == nil {
+			p.runtime = rt
+			if rt.ReturnsRows() {
+				p.cols = columnsFor(nil, rt.Columns(), rt.AppendSchema(nil))
+			}
+			return nil
+		} else if pg := s.backendError(rtErr, text); pg != nil {
+			if pg.code == sqlstateInvalidCursorName {
+				return newError(sqlstateInvalidCursorName,
+					fmt.Sprintf("cursor %q does not exist", cmd.name))
+			}
+			return pg
+		}
+	}
+	p.cursor = cmd
+	return nil
+}
+
+func (s *session) prepareNotifyCommand(p *prepared, kind statementKind, text string) error {
+	var (
+		cmd *notifyCommand
+		err error
+	)
+	switch kind {
+	case kindListen:
+		cmd, err = parseListenCancelable(text, s.cancelCheck)
+		p.tag = "LISTEN"
+	case kindUnlisten:
+		cmd, err = parseUnlistenCancelable(text, s.cancelCheck)
+		p.tag = "UNLISTEN"
+	default:
+		cmd, err = parseNotifyCancelable(text, s.cancelCheck)
+		p.tag = "NOTIFY"
+	}
+	if err != nil {
+		return s.backendError(err, text)
+	}
+	p.notify = cmd
+	return nil
 }
 
 func (s *session) prepareSelectShim(p *prepared, text string) (bool, error) {
