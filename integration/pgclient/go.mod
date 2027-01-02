@@ -20,7 +20,7 @@ require (
 	github.com/puzpuzpuz/xsync/v3 v3.5.1 // indirect
 	github.com/thesyncim/vibecodec v0.18.0 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.6 // indirect
-	github.com/thesyncim/vibedb-ext v0.13.0 // indirect
+	github.com/thesyncim/vibedb-ext v0.13.1 // indirect
 	github.com/thesyncim/vibeexpr v0.11.1 // indirect
 	github.com/thesyncim/vibegraph v0.4.2 // indirect
 	github.com/thesyncim/vibejson v0.12.1 // indirect
