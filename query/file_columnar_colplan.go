@@ -40,53 +40,6 @@ const (
 	colPlanDistinctMaxIdx = (1 << 24) - 1
 )
 
-// colPlanFastBytesHash64 computes a fast, pure-Go 64-bit hash (wyhash-style
-// mixing with bits.Mul64, zero unsafe) for single-query in-memory hash tables.
-func colPlanFastBytesHash64(b []byte) uint64 {
-	const (
-		s0 = 0xa0761d6478bd642f
-		s1 = 0xe7037ed1a0b428db
-		s2 = 0x8ebc6af09c88c6e3
-		s3 = 0x589965cc75374cc3
-	)
-	n := len(b)
-	seed := uint64(n) ^ s0
-	var a, c uint64
-	if n <= 16 {
-		if n >= 4 {
-			a = (uint64(binary.LittleEndian.Uint32(b)) << 32) | uint64(binary.LittleEndian.Uint32(b[(n>>3)<<2:]))
-			c = (uint64(binary.LittleEndian.Uint32(b[n-4:])) << 32) | uint64(binary.LittleEndian.Uint32(b[n-4-((n>>3)<<2):]))
-		} else if n > 0 {
-			a = (uint64(b[0]) << 16) | (uint64(b[n>>1]) << 8) | uint64(b[n-1])
-		}
-	} else {
-		p := b
-		if len(p) > 48 {
-			see1, see2 := seed, seed
-			for len(p) > 48 {
-				hi0, lo0 := bits.Mul64(binary.LittleEndian.Uint64(p)^s1, binary.LittleEndian.Uint64(p[8:])^seed)
-				seed = hi0 ^ lo0
-				hi1, lo1 := bits.Mul64(binary.LittleEndian.Uint64(p[16:])^s2, binary.LittleEndian.Uint64(p[24:])^see1)
-				see1 = hi1 ^ lo1
-				hi2, lo2 := bits.Mul64(binary.LittleEndian.Uint64(p[32:])^s3, binary.LittleEndian.Uint64(p[40:])^see2)
-				see2 = hi2 ^ lo2
-				p = p[48:]
-			}
-			seed ^= see1 ^ see2
-		}
-		for len(p) > 16 {
-			hi, lo := bits.Mul64(binary.LittleEndian.Uint64(p)^s1, binary.LittleEndian.Uint64(p[8:])^seed)
-			seed = hi ^ lo
-			p = p[16:]
-		}
-		a = binary.LittleEndian.Uint64(b[n-16:])
-		c = binary.LittleEndian.Uint64(b[n-8:])
-	}
-	hi, lo := bits.Mul64(a^s1, c^seed)
-	hi, lo = bits.Mul64(lo^s0^uint64(n), hi^s1)
-	return hi ^ lo
-}
-
 const colPlanPoolSpinIters = 4096
 
 type colPlanWorkerState struct {
@@ -827,7 +780,7 @@ func (dw *colPlanDistinctWorker) release() {
 }
 
 func (dw *colPlanDistinctWorker) addBytes(v []byte, partMask uint64) bool {
-	h := colPlanFastBytesHash64(v)
+	h := colFastBytesHash64(v)
 	p := int((h >> 48) & partMask)
 	return dw.shards[p].add(h, v, &dw.arena)
 }
@@ -1419,37 +1372,6 @@ func colPlanCommonPrefixLen(a, b []byte, from int) int {
 	return i
 }
 
-func colPlanLoadBE64(b []byte, off int) uint64 {
-	if off >= len(b) {
-		return 0
-	}
-	rem := b[off:]
-	if len(rem) >= 8 {
-		return binary.BigEndian.Uint64(rem)
-	}
-	var word uint64
-	switch len(rem) {
-	case 7:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40 | uint64(rem[3])<<32 |
-			uint64(rem[4])<<24 | uint64(rem[5])<<16 | uint64(rem[6])<<8
-	case 6:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40 | uint64(rem[3])<<32 |
-			uint64(rem[4])<<24 | uint64(rem[5])<<16
-	case 5:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40 | uint64(rem[3])<<32 |
-			uint64(rem[4])<<24
-	case 4:
-		word = uint64(binary.BigEndian.Uint32(rem)) << 32
-	case 3:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40
-	case 2:
-		word = uint64(binary.BigEndian.Uint16(rem)) << 48
-	case 1:
-		word = uint64(rem[0]) << 56
-	}
-	return word
-}
-
 func (cs *colPlanScratch) compareOrderRows(rowA, rowB int, orderCols []int, orderDirs []Direction, startKey int) int {
 	for i := startKey; i < len(orderCols); i++ {
 		slot := orderCols[i]
@@ -1592,13 +1514,13 @@ func (cs *colPlanScratch) sortTextRun(items []colPlanKeyedRow, col *colPlanCol, 
 				}
 				lcp = cand
 			}
-			firstWord := colPlanLoadBE64(ref, lcp) ^ descMask
+			firstWord := colLoadBE64(ref, lcp) ^ descMask
 			items[lo].key = firstWord
 			var orDiff uint64
 			hasShort := len(ref) <= lcp+8
 			for i := lo + 1; i < hi; i++ {
 				t := col.bytesAt(int(items[i].row))
-				w := colPlanLoadBE64(t, lcp) ^ descMask
+				w := colLoadBE64(t, lcp) ^ descMask
 				items[i].key = w
 				orDiff |= w ^ firstWord
 				if len(t) <= lcp+8 {
@@ -1887,13 +1809,13 @@ func (cp *colPlanScratch) sortTextRunPacked(
 				}
 				lcp = cand
 			}
-			firstWord := colPlanLoadBE64(ref, lcp) ^ descMask
+			firstWord := colLoadBE64(ref, lcp) ^ descMask
 			items[lo].key = firstWord
 			var orDiff uint64
 			hasShort := len(ref) <= lcp+8
 			for i := lo + 1; i < hi; i++ {
 				t := cp.orderBytesAt(items[i].row, slot)
-				w := colPlanLoadBE64(t, lcp) ^ descMask
+				w := colLoadBE64(t, lcp) ^ descMask
 				items[i].key = w
 				orDiff |= w ^ firstWord
 				if len(t) <= lcp+8 {
@@ -2125,10 +2047,10 @@ func colPlanOrderSplitLoadFn(cp *colPlanScratch, wIdx int) {
 	slot := st.primCol
 	lcp := st.splitLcp
 	descMask := st.primDescMask
-	first := colPlanLoadBE64(cp.orderBytesAt(items[lo].row, slot), lcp) ^ descMask
+	first := colLoadBE64(cp.orderBytesAt(items[lo].row, slot), lcp) ^ descMask
 	var localDiff uint64
 	for i := a; i < b; i++ {
-		w := colPlanLoadBE64(cp.orderBytesAt(items[i].row, slot), lcp) ^ descMask
+		w := colLoadBE64(cp.orderBytesAt(items[i].row, slot), lcp) ^ descMask
 		items[i].key = w
 		localDiff |= w ^ first
 	}

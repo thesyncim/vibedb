@@ -43,39 +43,6 @@ func colCommonPrefixLen(a, b []byte, from int) int {
 	return i
 }
 
-// colLoadBE64 loads up to 8 bytes starting at off packed into a big-endian uint64,
-// zero-padded past the end of b.
-func colLoadBE64(b []byte, off int) uint64 {
-	if off >= len(b) {
-		return 0
-	}
-	rem := b[off:]
-	if len(rem) >= 8 {
-		return binary.BigEndian.Uint64(rem)
-	}
-	var word uint64
-	switch len(rem) {
-	case 7:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40 | uint64(rem[3])<<32 |
-			uint64(rem[4])<<24 | uint64(rem[5])<<16 | uint64(rem[6])<<8
-	case 6:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40 | uint64(rem[3])<<32 |
-			uint64(rem[4])<<24 | uint64(rem[5])<<16
-	case 5:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40 | uint64(rem[3])<<32 |
-			uint64(rem[4])<<24
-	case 4:
-		word = uint64(binary.BigEndian.Uint32(rem)) << 32
-	case 3:
-		word = uint64(rem[0])<<56 | uint64(rem[1])<<48 | uint64(rem[2])<<40
-	case 2:
-		word = uint64(binary.BigEndian.Uint16(rem)) << 48
-	case 1:
-		word = uint64(rem[0]) << 56
-	}
-	return word
-}
-
 // sortTextKey sorts items by key k (which must be a non-constant colText key),
 // resolves ties using keys k+1..len(s.keys) and row number, and guarantees
 // items[:min(len(items), keep)] are in exact final order while restoring the
