@@ -2,6 +2,7 @@ package query
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"slices"
 
@@ -12,8 +13,8 @@ func (ext *statementExtAgg) resetWorkingSlabs() {
 	ext.groupTable.reset()
 	ext.distinctTable.reset()
 	ext.keyScratch = resetOrDropSlice(ext.keyScratch, 1)
-	ext.groupKeys = clearOrDropSlice(ext.groupKeys, resultCellBytes)
-	ext.states = clearOrDropSlice(ext.states, extAggStateBytes)
+	ext.numbers = clearOrDropSlice(ext.numbers, int64(noscanAggSlotBytes))
+	ext.overflow = clearOrDropSlice(ext.overflow, wordBytes)
 	ext.strArena = resetOrDropSlice(ext.strArena, 1)
 	ext.strNodes = resetOrDropSlice(ext.strNodes, extAggStrNodeBytes)
 	ext.elemNodes = clearOrDropSlice(ext.elemNodes, extAggElemNodeBytes)
@@ -21,16 +22,6 @@ func (ext *statementExtAgg) resetWorkingSlabs() {
 	ext.sortScratch = resetOrDropSlice(ext.sortScratch, 4)
 	ext.finalCells = clearOrDropSlice(ext.finalCells, resultCellBytes)
 	ext.surviving = resetOrDropSlice(ext.surviving, int32Bytes)
-}
-
-func (ext *statementExtAgg) resetExecution() {
-	ext.resetWorkingSlabs()
-	for i := range ext.result.Columns {
-		ext.result.Columns[i].Cells = clearOrDropSlice(ext.result.Columns[i].Cells, resultCellBytes)
-	}
-	ext.result.RowCount = 0
-	ext.result.resultBytesUsed = 0
-	ext.valArena = resetOrDropSlice(ext.valArena, 1)
 }
 
 func ownCellPayloadBytes(cell Cell) int64 {
@@ -48,39 +39,10 @@ func ownCellPayloadBytes(cell Cell) int64 {
 	return n
 }
 
-func (ext *statementExtAgg) appendZeroStates(
-	n int,
-	budget *intermediateBudget,
-	charged *int64,
-) error {
-	if err := budget.reserveExt(charged, "extended aggregate state",
-		saturatedProduct(int64(n), extAggStateBytes),
-	); err != nil {
-		return err
-	}
-	need := len(ext.states) + n
-	if cap(ext.states) >= need {
-		prev := len(ext.states)
-		ext.states = ext.states[:need]
-		clear(ext.states[prev:need])
-		return nil
-	}
-	// Grow geometrically so repeated group insertions stay amortized O(1).
-	newCap := cap(ext.states) * 2
-	if newCap < need {
-		newCap = need
-	}
-	grown := make([]extAggState, need, newCap)
-	copy(grown, ext.states)
-	ext.states = grown
-	return nil
-}
-
 func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, error) {
 	ext := s.extAgg
 	ext.input.discardRelations()
 	if err := ext.frame.begin(e.Options); err != nil {
-		ext.resetExecution()
 		return Cursor{}, err
 	}
 	ext.frame.args = args
@@ -98,32 +60,16 @@ func (ext *statementExtAgg) releaseInput(frame *statementFrame, budget *intermed
 	}
 }
 
-func (ext *statementExtAgg) releaseFrame(
-	frame *statementFrame,
-	budget *intermediateBudget,
-	inputCharged *int64,
-	charged *int64,
-) {
-	ext.releaseInput(frame, budget, inputCharged)
-	if *charged > 0 {
-		budget.release(*charged)
-		*charged = 0
-	}
-	ext.resetExecution()
-}
-
 func (ext *statementExtAgg) resolveGroup(
 	cursor Cursor,
 	budget *intermediateBudget,
 	charged *int64,
 	numGroups int,
-	numSpecs int,
-	numGroupCols int,
 	singleGroupCol bool,
 ) (gIdx int, nextNumGroups int, err error) {
 	if !ext.grouped {
 		if numGroups == 0 {
-			if err := ext.appendZeroStates(numSpecs, budget, charged); err != nil {
+			if err := ext.appendGroup(cursor, budget, charged); err != nil {
 				return 0, numGroups, err
 			}
 			numGroups = 1
@@ -161,20 +107,8 @@ func (ext *statementExtAgg) resolveGroup(
 		return 0, numGroups, err
 	}
 	if inserted {
-		keyBytes := saturatedProduct(int64(numGroupCols), resultCellBytes)
-		for _, colIdx := range ext.groupCols {
-			keyBytes = saturatedBytes(keyBytes, ownCellPayloadBytes(cursor.Cell(colIdx)))
-		}
-		if err := budget.reserveExt(charged, "extended aggregate group keys", keyBytes); err != nil {
+		if err := ext.appendGroup(cursor, budget, charged); err != nil {
 			return 0, numGroups, err
-		}
-		if err := ext.appendZeroStates(numSpecs, budget, charged); err != nil {
-			return 0, numGroups, err
-		}
-		for _, colIdx := range ext.groupCols {
-			var detached Cell
-			detached, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(colIdx))
-			ext.groupKeys = append(ext.groupKeys, detached)
 		}
 		numGroups++
 	}
@@ -197,42 +131,51 @@ func (ext *statementExtAgg) appendWholeRowJSON(cursor Cursor, sp *extAggColumnSp
 	return Cell{kind: TypeJSON, raw: ext.valArena[objStart:len(ext.valArena):len(ext.valArena)]}
 }
 
-func (ext *statementExtAgg) appendOrderKeys(cursor Cursor, sp *extAggColumnSpec) uint32 {
+func (ext *statementExtAgg) appendOrderKeys(cursor Cursor, sp *extAggColumnSpec, budget *intermediateBudget, charged *int64) (uint32, error) {
+	if len(sp.orderCols) == 0 {
+		return 0, nil
+	}
+	if uint64(len(ext.orderKeys))+uint64(len(sp.orderCols)) > math.MaxUint32 {
+		return 0, fmt.Errorf("query: aggregate order keys exceed uint32 address limit")
+	}
 	order := uint32(len(ext.orderKeys))
-	for o := range sp.orderCols {
+	// Each ordered value also needs a uint32 position during the list sort.
+	need := uint32Bytes
+	for _, col := range sp.orderCols {
+		need = saturatedBytes(need, saturatedBytes(resultCellBytes, ownCellPayloadBytes(cursor.Cell(col.colIdx))))
+	}
+	if err := budget.reserveExt(charged, "extended aggregate order keys", need); err != nil {
+		return 0, err
+	}
+	for _, col := range sp.orderCols {
 		var key Cell
-		key, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(sp.orderCols[o].colIdx))
+		key, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(col.colIdx))
 		ext.orderKeys = append(ext.orderKeys, key)
 	}
-	return order
+	return order, nil
 }
 
-func (ext *statementExtAgg) updateExtreme(
-	sp *extAggColumnSpec,
-	st *extAggState,
-	cell Cell,
-	budget *intermediateBudget,
-	charged *int64,
-) error {
-	dst, has := &st.maxCell, &st.hasMax
-	if sp.agg == sqlast.AggMin {
-		dst, has = &st.minCell, &st.hasMin
+// Validate the input in projection order before any group is mutated.
+// A copied cursor preserves WHERE, source visibility and cancellation.
+func (ext *statementExtAgg) validateFilters(cursor Cursor, cancel *CancelFlag) error {
+	for {
+		ok, err := cursor.NextWithCancel(cancel)
+		if err != nil || !ok {
+			return err
+		}
+		for _, f := range ext.filters {
+			typ := cursor.Cell(f.col).Type()
+			if typ != TypeBool && typ != TypeNull {
+				return &ScalarTypeError{Pos: f.pos, Operation: "CASE comparison", Left: typ, Right: TypeBool}
+			}
+		}
 	}
-	if *has && !extExtremeReplaces(sp.agg, ExtremeOrderOf(sp.argType), cell, *dst) {
-		return nil
-	}
-	if err := budget.reserveExt(charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
-		return err
-	}
-	*dst, ext.valArena = ownResultCellInto(ext.valArena, cell)
-	*has = true
-	return nil
 }
 
 func (ext *statementExtAgg) accumulateSpec(
 	cursor Cursor,
 	sp *extAggColumnSpec,
-	st *extAggState,
+	st *Cell,
 	gIdx int,
 	specIdx int,
 	budget *intermediateBudget,
@@ -240,12 +183,12 @@ func (ext *statementExtAgg) accumulateSpec(
 ) error {
 	if sp.filterCol >= 0 {
 		b, ok := cursor.Cell(sp.filterCol).Bool()
-		if !ok || !b {
+		if !ok || b != sp.filterValue {
 			return nil
 		}
 	}
 	if sp.agg == sqlast.AggCount && sp.inputCol < 0 {
-		st.count++
+		st.word++
 		return nil
 	}
 	var cell Cell
@@ -269,17 +212,32 @@ func (ext *statementExtAgg) accumulateSpec(
 	}
 	switch sp.agg {
 	case sqlast.AggCount:
-		st.count++
+		st.word++
 	case sqlast.AggSum, sqlast.AggAvg:
+		sl := &ext.numbers[gIdx*ext.numStride+sp.slot]
+		num := sl.load(ext.overflow)
 		if sp.argType.IsFloat() {
-			if f, ok := cell.Float64(); ok {
-				return st.num.addFloat(f, 1)
+			f, ok := cell.Float64()
+			if !ok {
+				return nil
 			}
-			return nil
+			if err := num.addFloat(f, 1); err != nil {
+				return err
+			}
+		} else if err := ext.accumulateNumber(&num, cell); err != nil {
+			return err
 		}
-		return ext.accumulateNumber(st, cell)
+		if num.num != nil && sl.overflowIdx() == 0 {
+			if err := budget.reserveExt(charged, "extended aggregate overflow", wordBytes); err != nil {
+				return err
+			}
+		}
+		return sl.store(&num, &ext.overflow)
 	case sqlast.AggMin, sqlast.AggMax:
-		return ext.updateExtreme(sp, st, cell, budget, charged)
+		// The zero Cell has TypeAny. NULL inputs were skipped above.
+		if st.kind == TypeAny || extExtremeReplaces(sp.agg, ExtremeOrderOf(sp.argType), cell, *st) {
+			*st = cell
+		}
 	case sqlast.AggStringAgg:
 		var segBytes int64
 		tb, isText := cell.TextBytes()
@@ -287,6 +245,9 @@ func (ext *statementExtAgg) accumulateSpec(
 			segBytes = int64(len(tb))
 		} else {
 			segBytes = resultCellPayloadBytes(cell)
+		}
+		if uint64(len(ext.strNodes)) >= math.MaxUint32 || int64(len(ext.strArena))+segBytes > math.MaxUint32 {
+			return fmt.Errorf("query: string_agg exceeds uint32 address limit")
 		}
 		if err := budget.reserveExt(charged, "extended aggregate string_agg",
 			saturatedBytes(extAggStrNodeBytes, segBytes),
@@ -301,15 +262,18 @@ func (ext *statementExtAgg) accumulateSpec(
 		}
 		ln := uint32(len(ext.strArena)) - off
 		nodeID := uint32(len(ext.strNodes)) + 1
-		order := ext.appendOrderKeys(cursor, sp)
-		ext.strNodes = append(ext.strNodes, extAggStrNode{off: off, length: ln, order: order})
-		if st.strHead == 0 {
-			st.strHead = nodeID
-		} else {
-			ext.strNodes[st.strTail-1].next = nodeID
+		order, err := ext.appendOrderKeys(cursor, sp, budget, charged)
+		if err != nil {
+			return err
 		}
-		st.strTail = nodeID
+		ext.strNodes = append(ext.strNodes, extAggStrNode{off: off, length: ln, order: order})
+		if prev := linkAggNode(st, nodeID); prev != 0 {
+			ext.strNodes[prev-1].next = nodeID
+		}
 	case sqlast.AggArrayAgg, sqlast.AggJsonAgg:
+		if uint64(len(ext.elemNodes)) >= math.MaxUint32 {
+			return fmt.Errorf("query: aggregate collection exceeds uint32 node limit")
+		}
 		if err := budget.reserveExt(charged, "extended aggregate table",
 			saturatedBytes(extAggElemNodeBytes, ownCellPayloadBytes(cell)),
 		); err != nil {
@@ -320,23 +284,19 @@ func (ext *statementExtAgg) accumulateSpec(
 			detached, ext.valArena = ownResultCellInto(ext.valArena, cell)
 		}
 		nodeID := uint32(len(ext.elemNodes)) + 1
-		order := ext.appendOrderKeys(cursor, sp)
-		ext.elemNodes = append(ext.elemNodes, extAggElemNode{cell: detached, order: order})
-		if st.elemHead == 0 {
-			st.elemHead = nodeID
-		} else {
-			ext.elemNodes[st.elemTail-1].next = nodeID
+		order, err := ext.appendOrderKeys(cursor, sp, budget, charged)
+		if err != nil {
+			return err
 		}
-		st.elemTail = nodeID
+		ext.elemNodes = append(ext.elemNodes, extAggElemNode{cell: detached, order: order})
+		if prev := linkAggNode(st, nodeID); prev != 0 {
+			ext.elemNodes[prev-1].next = nodeID
+		}
 	case sqlast.AggBoolAnd, sqlast.AggBoolOr:
-		if b, ok := cell.Bool(); ok {
-			if !st.hasBool {
-				st.boolVal, st.hasBool = b, true
-			} else if sp.agg == sqlast.AggBoolAnd {
-				st.boolVal = st.boolVal && b
-			} else {
-				st.boolVal = st.boolVal || b
-			}
+		// Every first value establishes the result. After that only false
+		// changes BOOL_AND and only true changes BOOL_OR.
+		if b, ok := cell.Bool(); ok && (st.kind != TypeBool || b == (sp.agg == sqlast.AggBoolOr)) {
+			*st = extAggBoolCell(b)
 		}
 	}
 	return nil
@@ -345,21 +305,15 @@ func (ext *statementExtAgg) accumulateSpec(
 func (ext *statementExtAgg) finalizeGroups(
 	numGroups int,
 	numSpecs int,
-	numGroupCols int,
 	args []any,
 	budget *intermediateBudget,
 	charged *int64,
 	cancel *CancelFlag,
 ) error {
-	totalFinal := numGroups * numSpecs
-	finalBytes := saturatedBytes(
-		saturatedProduct(int64(totalFinal), resultCellBytes),
-		saturatedProduct(int64(numGroups), int32Bytes),
-	)
+	finalBytes := saturatedProduct(int64(numGroups), int32Bytes)
 	if err := budget.reserveExt(charged, "extended aggregate output staging", finalBytes); err != nil {
 		return err
 	}
-	ext.finalCells = resize(ext.finalCells, totalFinal)
 
 	for g := range numGroups {
 		if err := cancel.checkpoint(g); err != nil {
@@ -367,19 +321,13 @@ func (ext *statementExtAgg) finalizeGroups(
 		}
 		base := g * numSpecs
 		row := ext.finalCells[base : base+numSpecs]
-		keyBase := g * numGroupCols
-		for i := range numSpecs {
+		for i := range row {
 			sp := &ext.specs[i]
 			if sp.isGroupKey {
-				if sp.groupKeyIdx >= 0 && sp.groupKeyIdx < numGroupCols {
-					row[i] = ext.groupKeys[keyBase+sp.groupKeyIdx]
-				} else {
-					row[i] = NullCell()
-				}
 				continue
 			}
 			beforeArena := len(ext.valArena)
-			cell, err := ext.finalizeCell(sp, &ext.states[base+i])
+			cell, err := ext.finalizeCell(sp, &row[i], g)
 			if err != nil {
 				return err
 			}
@@ -408,7 +356,6 @@ func (s *Statement) runExtAggIntoFrame(
 	bindPlan bool,
 ) (Cursor, int64, error) {
 	ext := s.extAgg
-	ext.resetExecution()
 	resRows, resBytes, err := normalizeResultBudget(e.Options)
 	if err != nil {
 		return Cursor{}, 0, err
@@ -417,30 +364,74 @@ func (s *Statement) runExtAggIntoFrame(
 	if err := cancel.err(); err != nil {
 		return Cursor{}, 0, err
 	}
-	if cur, handled, retained, herr := s.tryRunMultiColumnarTimeBucketInto(e, src, args, frame, rootIntermediate, resRows, resBytes); handled {
-		return cur, retained, herr
+	// The input has its own Exec. Borrow the destination's output arena
+	// through publication, then return its backing storage even on failure.
+	// Reusing this statement with another Exec cannot overwrite a live result.
+	ext.valArena, e.Workspace.lateText = resetOrDropSlice(e.Workspace.lateText, 1), nil
+	defer func() {
+		e.Workspace.lateText, ext.valArena = ext.valArena, nil
+		ext.resetWorkingSlabs()
+	}()
+	handled, err := s.tryRunMultiColumnarTimeBucketInto(e, src, args, frame, rootIntermediate, resRows, resBytes)
+	if !handled && err == nil {
+		err = ext.runGroups(e, src, args, frame, rootIntermediate, correlations, bindPlan, resRows, resBytes)
 	}
+	if err != nil {
+		e.Result.abortResult()
+		return Cursor{}, 0, err
+	}
+	cur, err := NewResultCursor(&e.Result)
+	if err != nil {
+		e.Result.abortResult()
+		return Cursor{}, 0, err
+	}
+	cur.st = s
+	var retained int64
+	if rootIntermediate {
+		retained = saturatedBytes(frame.intermediate.used, e.Result.resultBytesUsed)
+	}
+	return cur, retained, nil
+}
 
+func (ext *statementExtAgg) runGroups(
+	e *Exec,
+	src Source,
+	args []any,
+	frame *statementFrame,
+	rootIntermediate bool,
+	correlations []scalar,
+	bindPlan bool,
+	resRows int,
+	resBytes int64,
+) error {
+	cancel := e.Options.Cancel
 	budget := &frame.intermediate
 	var charged, inputCharged int64
-	done := false
+	inputLive := false
 	defer func() {
-		if !done {
-			ext.releaseFrame(frame, budget, &inputCharged, &charged)
+		if inputLive {
+			// Discard borrowed extrema before releasing a failed input.
+			clear(ext.finalCells)
+			ext.finalCells = ext.finalCells[:0]
+			ext.releaseInput(frame, budget, &inputCharged)
+		}
+		if charged > 0 {
+			budget.release(charged)
 		}
 	}()
 
 	aggregateBytes, err := normalizeAggregateBytes(e.Options)
 	if err != nil {
-		return Cursor{}, 0, err
+		return err
 	}
+	ext.numBudget.node.bind(e.Options.Memory)
 	ext.numBudget.begin(aggregateBytes)
 	ext.numLease = aggregateLease{}
 	ext.inExec.Options = e.Options
 	ext.inExec.Options.ResultRows = -1
 	inByteLimit := budget.remaining()
 	if inByteLimit == 0 {
-		return Cursor{}, 0, &IntermediateBudgetError{
+		return &IntermediateBudgetError{
 			Resource: "extended aggregate input",
 			Bytes:    saturatedBytes(budget.used, 1),
 			Limit:    budget.limit,
@@ -452,6 +443,7 @@ func (s *Statement) runExtAggIntoFrame(
 		ext.inExec.Options.ResultBytes = -1
 	}
 
+	inputLive = true
 	cursor, err := ext.input.runIntoFrameMode(
 		&ext.inExec, src, args, frame, "extended aggregate input",
 		correlations, bindPlan,
@@ -466,32 +458,36 @@ func (s *Statement) runExtAggIntoFrame(
 				Limit:    budget.limit,
 			}
 		}
-		return Cursor{}, 0, err
+		return err
+	}
+	if len(ext.filters) > 0 {
+		if err := ext.validateFilters(cursor, cancel); err != nil {
+			return err
+		}
 	}
 	if ext.inExec.Result.resultBytesUsed > 0 {
 		if err := budget.reserve("extended aggregate input", ext.inExec.Result.resultBytesUsed); err != nil {
-			return Cursor{}, 0, err
+			return err
 		}
 		inputCharged = ext.inExec.Result.resultBytesUsed
 	}
 
 	numSpecs := len(ext.specs)
-	numGroupCols := len(ext.groupCols)
-	singleGroupCol := numGroupCols == 1
+	singleGroupCol := len(ext.groupCols) == 1
 	numGroups := 0
 
 	for {
 		ok, err := cursor.NextWithCancel(cancel)
 		if err != nil {
-			return Cursor{}, 0, err
+			return err
 		}
 		if !ok {
 			break
 		}
 		var gIdx int
-		gIdx, numGroups, err = ext.resolveGroup(cursor, budget, &charged, numGroups, numSpecs, numGroupCols, singleGroupCol)
+		gIdx, numGroups, err = ext.resolveGroup(cursor, budget, &charged, numGroups, singleGroupCol)
 		if err != nil {
-			return Cursor{}, 0, err
+			return err
 		}
 		stateBase := gIdx * numSpecs
 		for i := range numSpecs {
@@ -499,49 +495,34 @@ func (s *Statement) runExtAggIntoFrame(
 			if sp.isGroupKey {
 				continue
 			}
-			if err := ext.accumulateSpec(cursor, sp, &ext.states[stateBase+i], gIdx, i, budget, &charged); err != nil {
-				return Cursor{}, 0, err
+			if err := ext.accumulateSpec(cursor, sp, &ext.finalCells[stateBase+i], gIdx, i, budget, &charged); err != nil {
+				return err
 			}
 		}
 	}
 
+	if err := ext.detachExtrema(budget, &charged, cancel); err != nil {
+		return err
+	}
 	// Input cursor is fully consumed; release input buffers and intermediate charge
 	// before materializing finalized group rows.
 	ext.releaseInput(frame, budget, &inputCharged)
+	inputLive = false
 
 	if !ext.grouped && numGroups == 0 {
-		if err := ext.appendZeroStates(numSpecs, budget, &charged); err != nil {
-			return Cursor{}, 0, err
+		if err := ext.appendGroup(cursor, budget, &charged); err != nil {
+			return err
 		}
 		numGroups = 1
 	}
 
 	// Finalize all groups into a flat matrix so HAVING and ORDER BY operate
 	// without per-row slice allocations.
-	if err := ext.finalizeGroups(numGroups, numSpecs, numGroupCols, args, budget, &charged, cancel); err != nil {
-		return Cursor{}, 0, err
+	if err := ext.finalizeGroups(numGroups, numSpecs, args, budget, &charged, cancel); err != nil {
+		return err
 	}
 
-	out, retained, err := ext.finalizeSurvivingGroups(e, budget, args, cancel, rootIntermediate, resRows, resBytes, numSpecs)
-	if err != nil {
-		return Cursor{}, 0, err
-	}
-
-	// All returned Cells reference only ext.valArena; drop any oversized working
-	// hash/staging slabs immediately and release their intermediate charge.
-	ext.resetWorkingSlabs()
-	if charged > 0 {
-		budget.release(charged)
-		charged = 0
-	}
-
-	cur, err := NewResultCursor(out)
-	if err != nil {
-		return Cursor{}, 0, err
-	}
-	done = true
-	cur.st = s
-	return cur, retained, nil
+	return ext.finalizeSurvivingGroups(e, budget, args, cancel, rootIntermediate, resRows, resBytes, numSpecs)
 }
 
 func (ext *statementExtAgg) finalizeSurvivingGroups(
@@ -553,13 +534,13 @@ func (ext *statementExtAgg) finalizeSurvivingGroups(
 	resRows int,
 	resBytes int64,
 	numSpecs int,
-) (*Result, int64, error) {
+) error {
 	off := 0
 	var err error
 	if ext.offset != nil {
 		off, err = rowCount(ext.offset, args, "OFFSET")
 		if err != nil {
-			return nil, 0, err
+			return err
 		}
 	}
 	hasLim := ext.limit != nil
@@ -567,7 +548,7 @@ func (ext *statementExtAgg) finalizeSurvivingGroups(
 	if hasLim {
 		lim, err = rowCount(ext.limit, args, "LIMIT")
 		if err != nil {
-			return nil, 0, err
+			return err
 		}
 	}
 
@@ -597,15 +578,15 @@ func (ext *statementExtAgg) finalizeSurvivingGroups(
 		} else if topK > 0 && topK < len(surviving) {
 			surviving, err = topNFuncCancelable(surviving, topK, cancel, cmpGroup)
 			if err != nil {
-				return nil, 0, err
+				return err
 			}
 		} else {
 			if err := cancel.err(); err != nil {
-				return nil, 0, err
+				return err
 			}
 			slices.SortStableFunc(surviving, cmpGroup)
 			if err := cancel.err(); err != nil {
-				return nil, 0, err
+				return err
 			}
 		}
 	}
@@ -625,7 +606,7 @@ func (ext *statementExtAgg) finalizeSurvivingGroups(
 	if vis == 0 {
 		vis = numSpecs
 	}
-	out := &ext.result
+	out := &e.Result
 	out.node.bind(e.Options.Memory)
 	out.beginResultBudget(resRows, resBytes)
 	if rootIntermediate {
@@ -642,26 +623,17 @@ func (ext *statementExtAgg) finalizeSurvivingGroups(
 	}
 	required, err := out.checkResultBudget(vis, len(surviving), resultPayload)
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 	out.resultBytesUsed = required
 
 	out.RowCount = len(surviving)
-	if len(out.Columns) != vis {
-		out.Columns = make([]ResultColumn, vis)
-	}
+	out.prepareNamedColumns(ext.names[:vis], len(surviving))
 	for i := range vis {
-		out.Columns[i].Header = ext.specs[i].header
-		cells := resize(out.Columns[i].Cells, len(surviving))
+		cells := out.Columns[i].Cells
 		for r, g := range surviving {
 			cells[r] = ext.finalCells[int(g)*numSpecs+i]
 		}
-		out.Columns[i].Cells = cells
 	}
-
-	retained := int64(0)
-	if rootIntermediate {
-		retained = saturatedBytes(budget.used, out.resultBytesUsed)
-	}
-	return out, retained, nil
+	return nil
 }

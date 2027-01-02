@@ -487,64 +487,75 @@ func (s *noscanGroupSlab) resetWith(pool bool) {
 func (s *noscanGroupSlab) reset()        { s.resetWith(false) }
 func (s *noscanGroupSlab) resetForPool() { s.resetWith(true) }
 
+// load and store keep the common accumulator pointer-free. Only promoted
+// exact numbers need a reference in the owner's overflow table.
+func (sl *noscanAggSlot) load(overflow []*numberAcc) aggAcc {
+	var num *numberAcc
+	if idx := sl.overflowIdx(); idx != 0 {
+		num = overflow[idx-1]
+	}
+	return aggAcc{
+		count:      int(sl.count),
+		numN:       int(sl.numN),
+		smallCoeff: sl.smallCoeff,
+		smallScale: sl.smallScale,
+		dscale:     sl.dscale,
+		flags:      sl.flags(),
+		num:        num,
+		lease:      aggregateLease{epoch: sl.leaseEpoch, reserved: sl.leaseReserved},
+	}
+}
+
+func (sl *noscanAggSlot) store(a *aggAcc, overflow *[]*numberAcc) error {
+	idx := sl.overflowIdx()
+	if a.num != nil {
+		if idx == 0 {
+			if uint32(len(*overflow)) >= noscanOverflowMask {
+				return fmt.Errorf("query: aggregate overflow table full")
+			}
+			*overflow = append(*overflow, a.num)
+			idx = uint32(len(*overflow))
+		} else {
+			(*overflow)[idx-1] = a.num
+		}
+	} else if idx != 0 {
+		(*overflow)[idx-1] = nil
+		idx = 0
+	}
+	*sl = noscanAggSlot{
+		count:            int64(a.count),
+		numN:             int64(a.numN),
+		smallCoeff:       a.smallCoeff,
+		smallScale:       a.smallScale,
+		leaseEpoch:       a.lease.epoch,
+		leaseReserved:    a.lease.reserved,
+		dscale:           a.dscale,
+		flagsAndOverflow: packFlagsAndOverflow(a.flags, idx),
+	}
+	return nil
+}
+
 func (s *noscanGroupSlab) loadAccs(id int, dst []aggAcc) {
 	base := id * s.accStride
 	for c := range s.accStride {
-		sl := s.accs[base+c]
-		var num *numberAcc
-		if idx := sl.overflowIdx(); idx != 0 {
-			num = s.overflow[idx-1]
-		}
-		dst[c] = aggAcc{
-			count:      int(sl.count),
-			numN:       int(sl.numN),
-			smallCoeff: sl.smallCoeff,
-			smallScale: sl.smallScale,
-			dscale:     sl.dscale,
-			flags:      sl.flags(),
-			num:        num,
-			lease: aggregateLease{
-				epoch:    sl.leaseEpoch,
-				reserved: sl.leaseReserved,
-			},
-		}
+		dst[c] = s.accs[base+c].load(s.overflow)
 	}
 }
 
 func (s *noscanGroupSlab) storeAccs(id int, src []aggAcc) error {
 	base := id * s.accStride
 	for c := range s.accStride {
-		a := src[c]
-		ovIdx := s.accs[base+c].overflowIdx()
-		if a.num != nil {
-			if a.num.n == 0 && ovIdx == 0 && a.flags&aggFlagOverflow == 0 {
-				// Unused warmed overflow struct; return directly to free list.
-				a.num.reset()
-				s.overflowFree = append(s.overflowFree, a.num)
-			} else if ovIdx == 0 {
-				if uint32(len(s.overflow)) >= noscanOverflowMask {
-					return fmt.Errorf("query: aggregate overflow table full")
-				}
-				s.overflow = append(s.overflow, a.num)
-				ovIdx = uint32(len(s.overflow))
-			} else {
-				s.overflow[ovIdx-1] = a.num
-			}
-		} else if ovIdx != 0 {
-			s.overflow[ovIdx-1] = nil
-			ovIdx = 0
+		sl, a := &s.accs[base+c], &src[c]
+		if a.num != nil && a.num.n == 0 && sl.overflowIdx() == 0 && a.flags&aggFlagOverflow == 0 {
+			// Unused warmed overflow struct; return directly to free list.
+			a.num.reset()
+			s.overflowFree = append(s.overflowFree, a.num)
+			a.num = nil
 		}
-		s.accs[base+c] = noscanAggSlot{
-			count:            int64(a.count),
-			numN:             int64(a.numN),
-			smallCoeff:       a.smallCoeff,
-			smallScale:       a.smallScale,
-			leaseEpoch:       a.lease.epoch,
-			leaseReserved:    a.lease.reserved,
-			dscale:           a.dscale,
-			flagsAndOverflow: packFlagsAndOverflow(a.flags, ovIdx),
+		if err := sl.store(a, &s.overflow); err != nil {
+			return err
 		}
-		src[c].num = nil
+		a.num = nil
 	}
 	return nil
 }

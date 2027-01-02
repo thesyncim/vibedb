@@ -570,8 +570,11 @@ func TestOversizedRetainedSlabsDroppedOnReset(t *testing.T) {
 		t.Fatalf("extAgg spike rows = %d, want 10", n)
 	}
 	// Working slabs exceeding 256 KiB (states, finalCells, keyArena, etc.) must be dropped already.
-	if int64(cap(extStmt.extAgg.states))*extAggStateBytes > maxRetainedOperatorSlabBytes {
-		t.Fatalf("extAgg retained oversized states cap=%d", cap(extStmt.extAgg.states))
+	if int64(cap(extStmt.extAgg.numbers))*int64(noscanAggSlotBytes) > maxRetainedOperatorSlabBytes {
+		t.Fatalf("extAgg retained oversized numbers cap=%d", cap(extStmt.extAgg.numbers))
+	}
+	if int64(cap(extStmt.extAgg.finalCells))*resultCellBytes > maxRetainedOperatorSlabBytes {
+		t.Fatalf("extAgg retained oversized finalCells cap=%d", cap(extStmt.extAgg.finalCells))
 	}
 	if int64(cap(extStmt.extAgg.groupTable.keyArena)) > maxRetainedOperatorSlabBytes {
 		t.Fatalf("extAgg retained oversized groupTable.keyArena cap=%d", cap(extStmt.extAgg.groupTable.keyArena))
@@ -584,8 +587,8 @@ func TestOversizedRetainedSlabsDroppedOnReset(t *testing.T) {
 	if n := cur.countRows(); n != 1 {
 		t.Fatalf("extAgg tiny rows = %d, want 1", n)
 	}
-	if int64(cap(extStmt.extAgg.valArena)) > maxRetainedOperatorSlabBytes {
-		t.Fatalf("extAgg retained oversized valArena cap=%d after reset", cap(extStmt.extAgg.valArena))
+	if int64(cap(exec.Workspace.lateText)) > maxRetainedOperatorSlabBytes {
+		t.Fatalf("extAgg retained oversized output arena cap=%d after reset", cap(exec.Workspace.lateText))
 	}
 
 	// 2. statementDistinctOn

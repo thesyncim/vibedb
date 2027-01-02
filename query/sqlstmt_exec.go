@@ -197,7 +197,6 @@ func (s *Statement) RunIntermediateInto(
 		ext := s.extAgg
 		ext.input.discardRelations()
 		if err = ext.frame.begin(e.Options); err != nil {
-			ext.resetExecution()
 			return Cursor{}, 0, err
 		}
 		ext.frame.args = args
