@@ -1093,18 +1093,27 @@ func TestScanColumnarRawStripesParallelCtxInto(t *testing.T) {
 		ctx.(*[4]atomic.Int64)[w].Add(int64(v.Rows()))
 		return nil
 	}
-	for range 2 {
-		if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &counts, fn); err != nil {
+	checkScan := func(workers int, expectAll bool) {
+		t.Helper()
+		if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, workers, &counts, fn); err != nil {
 			t.Fatalf("parallel scan: %v", err)
 		}
+		var total int64
+		for w := range workers {
+			rows := counts[w].Swap(0)
+			if expectAll && rows == 0 {
+				t.Fatalf("worker %d/%d received no warmup routes", w, workers)
+			}
+			total += rows
+		}
+		if total != wantRows {
+			t.Fatalf("parallel rows=%d want %d", total, wantRows)
+		}
 	}
-	var gotTotal int64
-	for w := range 4 {
-		gotTotal += counts[w].Load()
-	}
-	if gotTotal != 2*wantRows {
-		t.Fatalf("parallel rows=%d want %d", gotTotal, 2*wantRows)
-	}
+	checkScan(4, true)
+	checkScan(4, false)
+	checkScan(2, true)
+	checkScan(4, true)
 	allocs := testing.AllocsPerRun(20, func() {
 		if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &counts, fn); err != nil {
 			t.Fatal(err)
@@ -1130,6 +1139,9 @@ func TestScanColumnarRawStripesParallelCtxInto(t *testing.T) {
 	}
 
 	// Error propagation across workers.
+	for w := range counts {
+		counts[w].Store(0)
+	}
 	sentinel := errors.New("stop raw scan")
 	var tripped atomic.Bool
 	err = snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &tripped, func(ctx any, _ int, _ *ColumnarRawBlockView) error {
@@ -1145,6 +1157,8 @@ func TestScanColumnarRawStripesParallelCtxInto(t *testing.T) {
 	// Catalog fallback path (primaryRouter == nil).
 	savedRouter := tbl.primaryRouter.Swap(nil)
 	defer tbl.primaryRouter.Store(savedRouter)
+	// The failed scan must not suppress warmup on retry.
+	checkScan(4, true)
 	var catRows atomic.Int64
 	if err := snap2.ScanColumnarRawStripesParallelCtxInto(&sc, 4, &catRows, func(ctx any, _ int, v *ColumnarRawBlockView) error {
 		ctx.(*atomic.Int64).Add(int64(v.Rows()))

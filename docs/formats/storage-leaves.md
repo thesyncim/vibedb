@@ -419,6 +419,11 @@ descriptors and 8 MiB of arenas.
 
 During a raw scan, inline stripes, keys and skip views borrow the pinned leaf for
 the callback. `AppendStripeInto` copies data into caller-owned storage.
+A parallel scan divides consecutive routes among workers on the first use of
+its scratch, after a change in worker or route count, or after a worker error.
+This gives every worker a chance to size its buffers. Repeated scans claim
+individual routes from a shared counter to balance uneven work. All workers
+finish before the scan returns and releases the pinned read window.
 
 After page-cache admission, `PeekAdmittedCachedOverflowPage` checks
 framing and snapshot bounds. Readers check the declared chain length
