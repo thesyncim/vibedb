@@ -927,15 +927,53 @@ func (c *Table) containsAnyColumnarKeyAtState(
 ) ([]byte, bool, error) {
 	catBounds := c.primaryCatalogBounds(state)
 	router := c.primaryRouter.Load()
-	// Fast path: find min(keys) and compare against the table's rightmost
-	// leaf's maximum key. For append-only bulk loads this rejects all keys in
-	// O(1) via the resident router (or O(log N) rooted walk) + single leaf probe.
 	minKey := keys[0]
 	for i := 1; i < len(keys); i++ {
 		if bytes.Compare(keys[i], minKey) < 0 {
 			minKey = keys[i]
 		}
 	}
+	if allAfterTail, err := c.columnarTailBeforeKey(state, router, catBounds, minKey); err != nil {
+		return nil, false, err
+	} else if allAfterTail {
+		return nil, false, nil
+	}
+
+	var stackOrder [64]int
+	keyOrder := columnarKeySearchOrder(keys, &stackOrder)
+
+	var cursor columnarKeyProbeCursor
+	defer cursor.release()
+
+	for idx := range len(keys) {
+		keyIdx := idx
+		if keyOrder != nil {
+			keyIdx = keyOrder[idx]
+		}
+		key := keys[keyIdx]
+		if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
+			continue
+		}
+		found, err := cursor.probe(c, state, router, catBounds, key)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			return key, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// columnarTailBeforeKey probes the rightmost leaf's maximum key so append-only
+// batches exceeding the table tail return in O(1) via the resident router (or
+// O(log N) via the catalog root).
+func (c *Table) columnarTailBeforeKey(
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	catBounds storeio.GlobalTabletCatalogBounds,
+	minKey []byte,
+) (bool, error) {
 	var (
 		tailLease  storeio.PageLease
 		tailBucket storeio.BucketID
@@ -945,12 +983,12 @@ func (c *Table) containsAnyColumnarKeyAtState(
 	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
 		resTail, ok := router.RouteAtRank(router.Len() - 1)
 		if !ok {
-			return nil, false, fmt.Errorf("%w: resident primary tail route", storeio.ErrSegmentedTabletRouterCorrupt)
+			return false, fmt.Errorf("%w: resident primary tail route", storeio.ErrSegmentedTabletRouterCorrupt)
 		}
 		if router.Generation() == state.root.Generation && resTail.Ref.Generation <= state.root.Generation {
 			tailLease, err = router.AcquireLeaf(c.cache, resTail)
 			if err != nil {
-				return nil, false, err
+				return false, err
 			}
 			tailBucket = resTail.Bucket
 			tailRouted = true
@@ -963,211 +1001,217 @@ func (c *Table) containsAnyColumnarKeyAtState(
 		}
 		tailRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, maxProbe[:])
 		if err != nil {
-			return nil, false, err
+			return false, err
 		}
 		tailLease, err = c.cache.Acquire(tailRoute.Ref)
 		if err != nil {
-			return nil, false, err
+			return false, err
 		}
 		tailBucket = tailRoute.Bucket
 	}
+	defer tailLease.Release()
+
 	tailPayload := tailLease.Payload()
-	if storeio.PrimaryLeafClassPayload(tailPayload) == storeio.CommonPrimaryLeafColumnar {
-		tailView, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-			tailLease.Header(), tailPayload, c.storeID, tailBucket,
-		)
-		if !ok {
-			tailLease.Release()
-			return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if tailView.Len() > 0 {
-			var lastBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-			lastKey, kOK := columnarLeafLastKey(&tailView, lastBuf[:0])
-			if kOK && bytes.Compare(lastKey, minKey) < 0 {
-				tailLease.Release()
-				return nil, false, nil
-			}
-		}
+	if storeio.PrimaryLeafClassPayload(tailPayload) != storeio.CommonPrimaryLeafColumnar {
+		return false, nil
 	}
-	tailLease.Release()
-
-	// General path: check keys leaf-by-leaf, sorting an index permutation when
-	// unsorted so each leaf and overflow keyBlock is acquired at most once.
-	var keyOrder []int
-	iterKeys := len(keys)
-	if iterKeys > 1 {
-		sorted := true
-		for i := 1; i < iterKeys; i++ {
-			if bytes.Compare(keys[i-1], keys[i]) > 0 {
-				sorted = false
-				break
-			}
-		}
-		if !sorted {
-			var stackOrder [64]int
-			if iterKeys <= len(stackOrder) {
-				keyOrder = stackOrder[:iterKeys]
-			} else {
-				keyOrder = make([]int, iterKeys)
-			}
-			for i := range iterKeys {
-				keyOrder[i] = i
-			}
-			slices.SortFunc(keyOrder, func(i, j int) int {
-				return bytes.Compare(keys[i], keys[j])
-			})
-		}
-	}
-
-	var (
-		curRef     storeio.PageRef
-		hasRoute   bool
-		hasLease   bool
-		lease      storeio.PageLease
-		view       storeio.ColumnarPrimaryLeafView
-		keyOv      columnarOverflowBuf
-		keyOvReady bool
-		keyOvRows  int
-		keyOvFirst []byte
-		keyOvLast  []byte
-		firstBuf   [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-		lastBuf    [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+	tailView, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+		tailLease.Header(), tailPayload, c.storeID, tailBucket,
 	)
-	releaseCur := func() {
-		if keyOvReady {
-			keyOv.release()
-			keyOv = columnarOverflowBuf{}
-			keyOvReady = false
-		}
-		if hasLease {
-			lease.Release()
-			lease = storeio.PageLease{}
-			hasLease = false
-		}
-		keyOvRows = 0
-		keyOvFirst = nil
-		keyOvLast = nil
-		hasRoute = false
+	if !ok {
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	defer releaseCur()
+	if tailView.Len() == 0 {
+		return false, nil
+	}
+	var lastBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+	lastKey, kOK := columnarLeafLastKey(&tailView, lastBuf[:0])
+	return kOK && bytes.Compare(lastKey, minKey) < 0, nil
+}
 
-	for idx := range iterKeys {
-		keyIdx := idx
-		if keyOrder != nil {
-			keyIdx = keyOrder[idx]
-		}
-		key := keys[keyIdx]
-		if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
-			continue
-		}
-		var (
-			nextRef    storeio.PageRef
-			nextBucket storeio.BucketID
-			resRoute   storeio.ResidentPrimaryRoute
-			fromRouter bool
-		)
-		if router != nil && router.Generation() == state.root.Generation {
-			r, ok := router.Route(key)
-			if !ok {
-				return nil, false, fmt.Errorf("%w: resident primary route", storeio.ErrSegmentedTabletRouterCorrupt)
-			}
-			if router.Generation() == state.root.Generation && r.Ref.Generation <= state.root.Generation {
-				resRoute = r
-				nextRef = r.Ref
-				nextBucket = r.Bucket
-				fromRouter = true
-			}
-		}
-		if !fromRouter {
-			route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
-			if err != nil {
-				return nil, false, err
-			}
-			nextRef = route.Ref
-			nextBucket = route.Bucket
-		}
-		if !hasRoute || nextRef != curRef {
-			releaseCur()
-			var l storeio.PageLease
-			if fromRouter {
-				l, err = router.AcquireLeaf(c.cache, resRoute)
-			} else {
-				l, err = c.cache.Acquire(nextRef)
-			}
-			if err != nil {
-				return nil, false, err
-			}
-			v, empty, admitErr := admitColumnarPrimaryLeaf(l.Header(), l.Payload(), c.storeID, nextBucket)
-			if admitErr != nil {
-				l.Release()
-				return nil, false, admitErr
-			}
-			if empty {
-				l.Release()
-				continue
-			}
-			curRef = nextRef
-			hasRoute = true
-			if v.HasKeysOverflow() {
-				// Copy bounds and overflow metadata and release the leaf PageLease
-				// BEFORE acquiring overflow pages (prevents pin exhaustion/deadlock).
-				kHead := v.KeyOverflowHead()
-				kTotal := v.KeyBlockTotalBytes()
-				rows := v.Len()
-				var hasFirst, hasLast bool
-				if fk, ok := v.FirstKey(); ok {
-					keyOvFirst = append(firstBuf[:0], fk...)
-					hasFirst = true
-				}
-				if lk, ok := v.ExtLastKey(); ok {
-					keyOvLast = append(lastBuf[:0], lk...)
-					hasLast = true
-				}
-				l.Release()
-				if hasFirst && bytes.Compare(key, keyOvFirst) < 0 {
-					releaseCur()
-					continue
-				}
-				if hasLast && bytes.Compare(key, keyOvLast) > 0 {
-					releaseCur()
-					continue
-				}
-				ov, ovErr := c.readColumnarOverflowKeys(kHead, kTotal, rows, state)
-				if ovErr != nil {
-					return nil, false, ovErr
-				}
-				if columnbatch.ValidateKeyBlock(ov.data, rows) != nil {
-					ov.release()
-					return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
-				}
-				keyOv = ov
-				keyOvReady = true
-				keyOvRows = rows
-			} else {
-				lease = l
-				hasLease = true
-				view = v
-			}
-		}
-		if keyOvReady {
-			if len(keyOvFirst) > 0 && bytes.Compare(key, keyOvFirst) < 0 {
-				continue
-			}
-			if len(keyOvLast) > 0 && bytes.Compare(key, keyOvLast) > 0 {
-				continue
-			}
-			_, found, ok := columnbatch.SeekKeyBlock(keyOv.data, keyOvRows, key)
-			if !ok {
-				return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if found {
-				return key, true, nil
-			}
-			continue
-		}
-		if _, found := view.FindKey(key); found {
-			return key, true, nil
+// columnarKeySearchOrder returns an index permutation sorted by key when keys
+// is unsorted so each leaf and overflow keyBlock is acquired at most once.
+func columnarKeySearchOrder(keys [][]byte, stackOrder *[64]int) []int {
+	iterKeys := len(keys)
+	if iterKeys <= 1 {
+		return nil
+	}
+	sorted := true
+	for i := 1; i < iterKeys; i++ {
+		if bytes.Compare(keys[i-1], keys[i]) > 0 {
+			sorted = false
+			break
 		}
 	}
-	return nil, false, nil
+	if sorted {
+		return nil
+	}
+	var keyOrder []int
+	if iterKeys <= len(stackOrder) {
+		keyOrder = stackOrder[:iterKeys]
+	} else {
+		keyOrder = make([]int, iterKeys)
+	}
+	for i := range iterKeys {
+		keyOrder[i] = i
+	}
+	slices.SortFunc(keyOrder, func(i, j int) int {
+		return bytes.Compare(keys[i], keys[j])
+	})
+	return keyOrder
+}
+
+type columnarKeyProbeCursor struct {
+	curRef     storeio.PageRef
+	hasRoute   bool
+	hasLease   bool
+	lease      storeio.PageLease
+	view       storeio.ColumnarPrimaryLeafView
+	keyOv      columnarOverflowBuf
+	keyOvReady bool
+	keyOvRows  int
+	keyOvFirst []byte
+	keyOvLast  []byte
+	firstBuf   [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+	lastBuf    [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+}
+
+func (cur *columnarKeyProbeCursor) release() {
+	if cur.keyOvReady {
+		cur.keyOv.release()
+		cur.keyOv = columnarOverflowBuf{}
+		cur.keyOvReady = false
+	}
+	if cur.hasLease {
+		cur.lease.Release()
+		cur.lease = storeio.PageLease{}
+		cur.hasLease = false
+	}
+	cur.keyOvRows = 0
+	cur.keyOvFirst = nil
+	cur.keyOvLast = nil
+	cur.hasRoute = false
+}
+
+func (cur *columnarKeyProbeCursor) loadLeaf(
+	c *Table,
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	catBounds storeio.GlobalTabletCatalogBounds,
+	key []byte,
+) (skip bool, err error) {
+	var (
+		nextRef    storeio.PageRef
+		nextBucket storeio.BucketID
+		resRoute   storeio.ResidentPrimaryRoute
+		fromRouter bool
+	)
+	if router != nil && router.Generation() == state.root.Generation {
+		r, ok := router.Route(key)
+		if !ok {
+			return false, fmt.Errorf("%w: resident primary route", storeio.ErrSegmentedTabletRouterCorrupt)
+		}
+		if router.Generation() == state.root.Generation && r.Ref.Generation <= state.root.Generation {
+			resRoute = r
+			nextRef = r.Ref
+			nextBucket = r.Bucket
+			fromRouter = true
+		}
+	}
+	if !fromRouter {
+		route, rErr := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
+		if rErr != nil {
+			return false, rErr
+		}
+		nextRef = route.Ref
+		nextBucket = route.Bucket
+	}
+	if cur.hasRoute && nextRef == cur.curRef {
+		return false, nil
+	}
+	cur.release()
+	var l storeio.PageLease
+	if fromRouter {
+		l, err = router.AcquireLeaf(c.cache, resRoute)
+	} else {
+		l, err = c.cache.Acquire(nextRef)
+	}
+	if err != nil {
+		return false, err
+	}
+	v, empty, admitErr := admitColumnarPrimaryLeaf(l.Header(), l.Payload(), c.storeID, nextBucket)
+	if admitErr != nil {
+		l.Release()
+		return false, admitErr
+	}
+	if empty {
+		l.Release()
+		return true, nil
+	}
+	cur.curRef = nextRef
+	cur.hasRoute = true
+	if !v.HasKeysOverflow() {
+		cur.lease = l
+		cur.hasLease = true
+		cur.view = v
+		return false, nil
+	}
+	// Copy bounds and overflow metadata and release the leaf PageLease BEFORE
+	// acquiring overflow pages (prevents pin exhaustion/deadlock).
+	kHead := v.KeyOverflowHead()
+	kTotal := v.KeyBlockTotalBytes()
+	rows := v.Len()
+	var hasFirst, hasLast bool
+	if fk, ok := v.FirstKey(); ok {
+		cur.keyOvFirst = append(cur.firstBuf[:0], fk...)
+		hasFirst = true
+	}
+	if lk, ok := v.ExtLastKey(); ok {
+		cur.keyOvLast = append(cur.lastBuf[:0], lk...)
+		hasLast = true
+	}
+	l.Release()
+	if (hasFirst && bytes.Compare(key, cur.keyOvFirst) < 0) ||
+		(hasLast && bytes.Compare(key, cur.keyOvLast) > 0) {
+		cur.release()
+		return true, nil
+	}
+	ov, ovErr := c.readColumnarOverflowKeys(kHead, kTotal, rows, state)
+	if ovErr != nil {
+		return false, ovErr
+	}
+	if columnbatch.ValidateKeyBlock(ov.data, rows) != nil {
+		ov.release()
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	cur.keyOv = ov
+	cur.keyOvReady = true
+	cur.keyOvRows = rows
+	return false, nil
+}
+
+func (cur *columnarKeyProbeCursor) probe(
+	c *Table,
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	catBounds storeio.GlobalTabletCatalogBounds,
+	key []byte,
+) (bool, error) {
+	skip, err := cur.loadLeaf(c, state, router, catBounds, key)
+	if err != nil || skip {
+		return false, err
+	}
+	if cur.keyOvReady {
+		if (len(cur.keyOvFirst) > 0 && bytes.Compare(key, cur.keyOvFirst) < 0) ||
+			(len(cur.keyOvLast) > 0 && bytes.Compare(key, cur.keyOvLast) > 0) {
+			return false, nil
+		}
+		_, found, ok := columnbatch.SeekKeyBlock(cur.keyOv.data, cur.keyOvRows, key)
+		if !ok {
+			return false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		return found, nil
+	}
+	_, found := cur.view.FindKey(key)
+	return found, nil
 }

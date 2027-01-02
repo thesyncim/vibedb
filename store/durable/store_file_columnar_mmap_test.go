@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
@@ -326,5 +328,127 @@ func TestColumnarMmapDetectsCorruptionFailClosed(t *testing.T) {
 	})
 	if !errors.Is(err, storeio.ErrPageCorrupt) {
 		t.Fatalf("corrupted leaf mmap scan error = %v, want ErrPageCorrupt", err)
+	}
+}
+
+func TestColumnarRawParallelChunkSizeAndPoolNoLeak(t *testing.T) {
+	// 16 blocks with 2 workers triggers chunkSize=4 (16 >= 2*8);
+	// 16 blocks with 4 workers triggers chunkSize=1 (16 < 4*8).
+	const blocks = 16
+	const rowsPerBlock = 256
+	tbl, _, _ := createWideMmapTestTable(t, blocks, rowsPerBlock, 32<<20)
+	defer func() {
+		if err := tbl.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	var snap Snapshot
+	if err := tbl.SnapshotInto(&snap); err != nil {
+		t.Fatalf("SnapshotInto: %v", err)
+	}
+	defer snap.Close()
+
+	baseGoroutines := runtime.NumGoroutine()
+	var psc ColumnarRawParallelScanScratch
+	for _, workers := range []int{2, 8, 3, 4, 2} {
+		var rows atomic.Int64
+		var seenBlocks atomic.Int64
+		visit := func(_ any, _ int, v *ColumnarRawBlockView) error {
+			rows.Add(int64(v.Rows()))
+			seenBlocks.Add(1)
+			return nil
+		}
+		if err := snap.ScanColumnarRawStripesParallelCtxInto(&psc, workers, nil, visit); err != nil {
+			psc.Release()
+			t.Fatalf("workers=%d scan: %v", workers, err)
+		}
+		if gotRows, gotBlocks := rows.Load(), seenBlocks.Load(); gotRows != blocks*rowsPerBlock || gotBlocks != blocks {
+			psc.Release()
+			t.Fatalf("workers=%d got (%d rows, %d blocks), want (%d, %d)", workers, gotRows, gotBlocks, blocks*rowsPerBlock, blocks)
+		}
+		wantChunk := 1
+		if blocks >= workers*8 {
+			wantChunk = 4
+		}
+		if gotChunk := columnarRawScanChunkSize(blocks, workers); gotChunk != wantChunk {
+			psc.Release()
+			t.Fatalf("workers=%d chunkSize=%d, want %d", workers, gotChunk, wantChunk)
+		}
+	}
+
+	// Verify warm 0-allocs for chunkSize=4 (workers=2, 16 blocks).
+	var count atomic.Int64
+	zeroVisit := func(_ any, _ int, v *ColumnarRawBlockView) error {
+		count.Add(int64(v.Rows()))
+		return nil
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if err := snap.ScanColumnarRawStripesParallelCtxInto(&psc, 2, nil, zeroVisit); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		psc.Release()
+		t.Fatalf("warm parallel chunk=4 allocs=%.1f, want 0", allocs)
+	}
+
+	// Verify Release stops all pool goroutines cleanly and is idempotent.
+	psc.Release()
+	psc.Release()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseGoroutines {
+			return
+		}
+		runtime.Gosched()
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after Release(): got %d, baseline %d", runtime.NumGoroutine(), baseGoroutines)
+}
+
+func TestColumnarRawSingleLeafZeroAllocs(t *testing.T) {
+	tbl, _, _ := createWideMmapTestTable(t, 1, 256, 32<<20)
+	defer func() {
+		if err := tbl.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	var snap Snapshot
+	if err := tbl.SnapshotInto(&snap); err != nil {
+		t.Fatalf("SnapshotInto: %v", err)
+	}
+	defer snap.Close()
+
+	var sc ColumnarRawScanScratch
+	seqVisit := func(v *ColumnarRawBlockView) error {
+		if v.Rows() != 256 {
+			t.Fatalf("rows=%d, want 256", v.Rows())
+		}
+		return nil
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if err := snap.ScanColumnarRawStripesInto(&sc, seqVisit); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("single-leaf ScanColumnarRawStripesInto allocs=%.1f, want 0", allocs)
+	}
+
+	var psc ColumnarRawParallelScanScratch
+	defer psc.Release()
+	parVisit := func(_ any, _ int, v *ColumnarRawBlockView) error {
+		if v.Rows() != 256 {
+			t.Fatalf("rows=%d, want 256", v.Rows())
+		}
+		return nil
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if err := snap.ScanColumnarRawStripesParallelCtxInto(&psc, 4, nil, parVisit); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("single-leaf ScanColumnarRawStripesParallelCtxInto allocs=%.1f, want 0", allocs)
 	}
 }
