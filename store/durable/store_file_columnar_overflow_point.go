@@ -15,7 +15,10 @@ import (
 )
 
 const (
-	columnarOverflowDirSlots      = 256
+	// Partition overflowDir into equal key-chain (width == 0) and stripe-chain
+	// (width > 0) halves so a block's key chain and stripe chain can never evict
+	// each other during point lookups.
+	columnarOverflowDirSlots      = 512
 	columnarOverflowKeyRestartInt = columnbatch.KeyRestartInterval
 	columnarOverflowMaxKeyBytes   = columnbatch.MaxLeafKeyBytes
 	columnarOverflowMaxRunBytes   = columnarOverflowKeyRestartInt * (16 + columnarOverflowMaxKeyBytes)
@@ -114,12 +117,17 @@ type overflowChainReader struct {
 	cachedSpanIdx int
 }
 
-func overflowDirSlot(head storeio.PageRef) int {
+func overflowDirSlot(head storeio.PageRef, isKey bool) int {
 	h := head.Offset*0x9e3779b97f4a7c15 ^ head.LogicalID*0xbf58476d1ce4e5b9 ^ head.Generation*0x94d049bb133111eb
 	h ^= h >> 30
 	h *= 0xbf58476d1ce4e5b9
 	h ^= h >> 27
-	return int(h & (columnarOverflowDirSlots - 1))
+	const half = columnarOverflowDirSlots / 2
+	slot := int(h & (half - 1))
+	if !isKey {
+		slot += half
+	}
+	return slot
 }
 
 func (c *Table) getOrBuildOverflowDir(
@@ -144,7 +152,7 @@ func (c *Table) getOrBuildOverflowDir(
 			return nil, columnbatch.ErrCorruptStream
 		}
 	}
-	slot := overflowDirSlot(head)
+	slot := overflowDirSlot(head, width == 0)
 	if cur := c.overflowDir[slot].Load(); cur != nil && cur.retain() {
 		if c.overflowDir[slot].Load() == cur && cur.storeID == c.storeID && cur.head == head && cur.total == expectTotal {
 			if len(cur.prefix) != prefixBytes {

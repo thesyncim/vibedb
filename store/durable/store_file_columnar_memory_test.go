@@ -134,7 +134,7 @@ func TestOverflowLeaseConcurrentEviction(t *testing.T) {
 	func() {
 		defer pinned.release()
 		kb := pinned.cachedKeyBlock.Load()
-		slot := overflowDirSlot(pinned.head)
+		slot := overflowDirSlot(pinned.head, true)
 		var wg sync.WaitGroup
 		for worker := range 10 {
 			wg.Go(func() {
