@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"math/bits"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -316,101 +317,21 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	sc.cSc.stripeValidations = 0
 	sc.cSc.stripeValidationBytes = 0
 
-	// Eligible inner equi-JOINs (ungrouped COUNT(*), single-column COUNT(col),
-	// grouped on the join key, or weighted fact-side GROUP BY + measures) build
-	// selected key frequencies once and emit zero pairs. If probing declines
-	// (e.g. non-dict EncDeltaFOR fact keys or overflow), reset and fall through
-	// to buildDimensions / runInt64HashJoin / probe.
+	defer sc.clearAllVerifyCols()
 	var stats CompressedExecStats
-	var err error
 	var buildValidations, buildValidationBytes uint64
-	usedFreq := false
+	var usedFreq bool
 	if cur, handled, verr := join.tryRunBytesHashJoinVCSDPreFreq(e, sc); handled || verr != nil {
 		return cur, handled, verr
 	}
-	if spec.JoinMode == columnbatch.JoinInner && join.freqEligible {
-		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
-		if ferr != nil {
-			return joinFailure(ferr)
-		}
-		if okFreq {
-			if join.coord.freq.keyCount() == 0 {
-				return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
-			}
-			buildValidations = sc.cSc.stripeValidations
-			buildValidationBytes = sc.cSc.stripeValidationBytes
-			join.prepareWorkers(sc)
-			switch {
-			case join.freqWeighted:
-				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqWeightedFn)
-			case join.freqGrouped:
-				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqGroupedFn)
-			default:
-				stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqFn)
-			}
-			if err == nil {
-				usedFreq = true
-			} else if errors.Is(err, errColumnarNeedFallback) {
-				join.coord.freq.reset()
-				err = nil
-			} else {
-				return joinFailure(err)
-			}
-		}
-	} else if (spec.JoinMode == columnbatch.JoinSemi || spec.JoinMode == columnbatch.JoinAnti) && join.semiAntiFreqEligible {
-		okFreq, ferr := join.buildFreqDimensions(&sc.cSc)
-		if ferr != nil {
-			return joinFailure(ferr)
-		}
-		if okFreq {
-			if join.coord.freq.keyCount() == 0 && spec.JoinMode == columnbatch.JoinSemi {
-				return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
-			}
-			buildValidations = sc.cSc.stripeValidations
-			buildValidationBytes = sc.cSc.stripeValidationBytes
-			join.prepareWorkers(sc)
-			stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFreqSemiAntiFn)
-			if err == nil {
-				usedFreq = true
-			} else if errors.Is(err, errColumnarNeedFallback) {
-				join.coord.freq.reset()
-				err = nil
-			} else {
-				return joinFailure(err)
-			}
-		}
+	usedFreq, stats, buildValidations, buildValidationBytes, cur, handled, done, err := join.tryRunFreqJoin(e, sc)
+	if done || err != nil {
+		return cur, handled, err
 	}
 	if !usedFreq {
-		if err := join.buildDimensions(&sc.cSc); err != nil {
-			return joinFailure(err)
-		}
-		if len(join.coord.dimBlocks) == 0 && spec.JoinMode != columnbatch.JoinAnti {
-			return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
-		}
-		if join.canRunInt64HashJoin(&sc.cSc) {
-			return join.runInt64HashJoin(e, sc)
-		}
-		if spec.JoinMode != columnbatch.JoinInner {
-			if join.canRunBytesHashJoin() {
-				if cur, handled, err := join.tryRunBytesHashJoinVCSD(e, sc); handled || err != nil {
-					return cur, handled, err
-				}
-				return join.runBytesHashJoin(e, sc)
-			}
-			return Cursor{}, false, nil
-		}
-		buildValidations = sc.cSc.stripeValidations
-		buildValidationBytes = sc.cSc.stripeValidationBytes
-		join.prepareWorkers(sc)
-		stats, err = scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, coord.probeFn)
-		if errors.Is(err, errColumnarNeedFallback) && join.canRunBytesHashJoin() {
-			if cur, handled, err := join.tryRunBytesHashJoinVCSD(e, sc); handled || err != nil {
-				return cur, handled, err
-			}
-			return join.runBytesHashJoin(e, sc)
-		}
-		if err != nil {
-			return joinFailure(err)
+		stats, buildValidations, buildValidationBytes, cur, handled, done, err = join.runBuildAndProbeJoin(e, sc)
+		if done || err != nil {
+			return cur, handled, err
 		}
 	}
 	if err := join.merge(e); err != nil {
@@ -456,7 +377,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		JoinProbes:         stats.RowsScanned,
 		JoinPairs:          totalPairs,
 	}
-	cur, err := NewResultCursor(&e.Result)
+	cur, err = NewResultCursor(&e.Result)
 	return cur, true, err
 }
 
@@ -465,6 +386,214 @@ func joinFailure(err error) (Cursor, bool, error) {
 		return Cursor{}, false, nil
 	}
 	return Cursor{}, true, err
+}
+
+var errStopFactPeek = errors.New("stop fact peek")
+
+func addVerifyCol(sc *CompressedExecScratch, col int) {
+	if !sc.verifyProjected {
+		return
+	}
+	if col < 0 {
+		sc.clearVerifyCols()
+		return
+	}
+	if col < 64 {
+		bit := uint64(1) << uint(col)
+		sc.verifyMask |= bit
+		if !sc.verifyUseMask {
+			addJoinCol(&sc.verifyCols, col)
+		}
+		return
+	}
+	if sc.verifyUseMask {
+		if sc.verifyCols == nil {
+			sc.verifyCols = []int{}
+		} else {
+			sc.verifyCols = sc.verifyCols[:0]
+		}
+		for m := sc.verifyMask; m != 0; m &= m - 1 {
+			sc.verifyCols = append(sc.verifyCols, bits.TrailingZeros64(m))
+		}
+		sc.verifyUseMask = false
+	}
+	addJoinCol(&sc.verifyCols, col)
+}
+
+func (j *compressedJoin) setDimVerifyCols(sc *CompressedExecScratch) {
+	sc.setVerifyCols(j.spec.DimPreds, j.coord.dimCols)
+	addVerifyCol(sc, j.spec.DimCol)
+}
+
+func (j *compressedJoin) setFactVerifyCols(sc *CompressedExecScratch) {
+	sc.setVerifyCols(j.spec.FactPreds, j.coord.factCols)
+	addVerifyCol(sc, j.spec.FactCol)
+}
+
+func openJoinDimVerified(sc *CompressedExecScratch, stripe []byte, dst *columnbatch.VerifiedStripe) error {
+	if sc.verifyProjected {
+		if sc.verifyUseMask {
+			err := columnbatch.OpenProjectedStripeMask(stripe, sc.verifyMask, dst)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, columnbatch.ErrBoundsExceeded) {
+				return err
+			}
+			var buf [64]int
+			n := 0
+			for m := sc.verifyMask; m != 0; m &= m - 1 {
+				buf[n] = bits.TrailingZeros64(m)
+				n++
+			}
+			err = columnbatch.OpenProjectedStripe(stripe, buf[:n], dst)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, columnbatch.ErrBoundsExceeded) {
+				return err
+			}
+		} else if sc.verifyCols != nil {
+			err := columnbatch.OpenProjectedStripe(stripe, sc.verifyCols, dst)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, columnbatch.ErrBoundsExceeded) {
+				return err
+			}
+		}
+	}
+	return columnbatch.OpenVerifiedStripe(stripe, dst)
+}
+
+func (j *compressedJoin) firstFactStripeDictLike(sc *CompressedExecScratch) bool {
+	if len(j.spec.FactSnaps) == 0 {
+		return false
+	}
+	sc.setVerifyCols(nil, nil)
+	addVerifyCol(sc, j.spec.FactCol)
+	defer sc.clearVerifyCols()
+	isDictLike := false
+	seenBlock := false
+	for _, snap := range j.spec.FactSnaps {
+		if snap == nil || snap.Len() == 0 {
+			continue
+		}
+		err := snap.ScanColumnarRawStripesInto(&j.coord.dimRawScan, func(v *durable.ColumnarRawBlockView) error {
+			if skip, _ := canSkipBlock(v.SkipMeta(), j.spec.FactPreds); skip {
+				return nil
+			}
+			seenBlock = true
+			stripe, merr := v.MaterializeStripeInto(j.coord.dimStripeBuf)
+			if merr != nil {
+				return merr
+			}
+			if v.HasStripeOverflow() {
+				j.coord.dimStripeBuf = stripe
+			}
+			if verr := openStripeOnce(sc, stripe); verr != nil {
+				return verr
+			}
+			defer sc.releaseStripe()
+			ok, oerr := sc.verified.OpenDictLikeView(j.spec.FactCol, &j.coord.probeDict, &sc.opScratch)
+			if oerr == nil && ok {
+				isDictLike = true
+			}
+			return errStopFactPeek
+		})
+		if seenBlock || (err != nil && !errors.Is(err, errStopFactPeek)) {
+			break
+		}
+	}
+	return isDictLike
+}
+
+func (j *compressedJoin) tryRunFreqJoin(e *Exec, sc *fileColumnarScratch) (usedFreq bool, stats CompressedExecStats, buildValidations, buildValidationBytes uint64, cur Cursor, handled, done bool, err error) {
+	spec := *j.spec
+	isInner := spec.JoinMode == columnbatch.JoinInner && j.freqEligible
+	isSemiAnti := (spec.JoinMode == columnbatch.JoinSemi || spec.JoinMode == columnbatch.JoinAnti) && j.semiAntiFreqEligible
+	if !isInner && !isSemiAnti {
+		return false, stats, 0, 0, Cursor{}, false, false, nil
+	}
+	if !j.firstFactStripeDictLike(&sc.cSc) {
+		return false, stats, 0, 0, Cursor{}, false, false, nil
+	}
+	okFreq, ferr := j.buildFreqDimensions(&sc.cSc)
+	if ferr != nil {
+		cur, handled, err = joinFailure(ferr)
+		return false, stats, 0, 0, cur, handled, true, err
+	}
+	if !okFreq {
+		return false, stats, 0, 0, Cursor{}, false, false, nil
+	}
+	if j.coord.freq.keyCount() == 0 && (isInner || spec.JoinMode == columnbatch.JoinSemi) {
+		cur, handled, err = e.finalizeEmptyJoinResult(sc, spec, j.aggregate)
+		return false, stats, 0, 0, cur, handled, true, err
+	}
+	buildValidations = sc.cSc.stripeValidations
+	buildValidationBytes = sc.cSc.stripeValidationBytes
+	j.prepareWorkers(sc)
+	probeFn := j.coord.probeFreqFn
+	switch {
+	case isSemiAnti:
+		probeFn = j.coord.probeFreqSemiAntiFn
+	case j.freqWeighted:
+		probeFn = j.coord.probeFreqWeightedFn
+	case j.freqGrouped:
+		probeFn = j.coord.probeFreqGroupedFn
+	}
+	stats, err = scanWideBlocksParallel(spec.FactSnaps, len(j.workers), spec.FactPreds, j.workers, probeFn)
+	if err == nil {
+		return true, stats, buildValidations, buildValidationBytes, Cursor{}, false, false, nil
+	}
+	if errors.Is(err, errColumnarNeedFallback) {
+		j.coord.freq.reset()
+		return false, CompressedExecStats{}, 0, 0, Cursor{}, false, false, nil
+	}
+	cur, handled, err = joinFailure(err)
+	return false, stats, buildValidations, buildValidationBytes, cur, handled, true, err
+}
+
+func (j *compressedJoin) runBuildAndProbeJoin(e *Exec, sc *fileColumnarScratch) (stats CompressedExecStats, buildValidations, buildValidationBytes uint64, cur Cursor, handled, done bool, err error) {
+	spec := *j.spec
+	if err := j.buildDimensions(&sc.cSc); err != nil {
+		cur, handled, err = joinFailure(err)
+		return stats, 0, 0, cur, handled, true, err
+	}
+	if len(j.coord.dimBlocks) == 0 && spec.JoinMode != columnbatch.JoinAnti {
+		cur, handled, err = e.finalizeEmptyJoinResult(sc, spec, j.aggregate)
+		return stats, 0, 0, cur, handled, true, err
+	}
+	if j.canRunInt64HashJoin(&sc.cSc) {
+		cur, handled, err = j.runInt64HashJoin(e, sc)
+		return stats, 0, 0, cur, handled, true, err
+	}
+	if spec.JoinMode != columnbatch.JoinInner {
+		if j.canRunBytesHashJoin() {
+			if cur, handled, err = j.tryRunBytesHashJoinVCSD(e, sc); handled || err != nil {
+				return stats, 0, 0, cur, handled, true, err
+			}
+			cur, handled, err = j.runBytesHashJoin(e, sc)
+			return stats, 0, 0, cur, handled, true, err
+		}
+		return stats, 0, 0, Cursor{}, false, true, nil
+	}
+	buildValidations = sc.cSc.stripeValidations
+	buildValidationBytes = sc.cSc.stripeValidationBytes
+	j.prepareWorkers(sc)
+	stats, err = scanWideBlocksParallel(spec.FactSnaps, len(j.workers), spec.FactPreds, j.workers, j.coord.probeFn)
+	if errors.Is(err, errColumnarNeedFallback) && j.canRunBytesHashJoin() {
+		if cur, handled, err = j.tryRunBytesHashJoinVCSD(e, sc); handled || err != nil {
+			return stats, buildValidations, buildValidationBytes, cur, handled, true, err
+		}
+		cur, handled, err = j.runBytesHashJoin(e, sc)
+		return stats, buildValidations, buildValidationBytes, cur, handled, true, err
+	}
+	if err != nil {
+		cur, handled, err = joinFailure(err)
+		return stats, buildValidations, buildValidationBytes, cur, handled, true, err
+	}
+	return stats, buildValidations, buildValidationBytes, Cursor{}, false, false, nil
 }
 
 // The coordinator owns the dimension batches until every worker has stopped.
@@ -641,6 +770,8 @@ func (sc *joinExecScratch) releaseDimensions() {
 }
 
 func (j *compressedJoin) buildDimensions(sc *CompressedExecScratch) error {
+	j.setDimVerifyCols(sc)
+	defer sc.clearVerifyCols()
 	for _, snap := range j.spec.DimSnaps {
 		if snap == nil || snap.Len() == 0 {
 			continue
@@ -661,7 +792,7 @@ func (j *compressedJoin) buildDimensions(sc *CompressedExecScratch) error {
 	for i := range dim.dimBlocks {
 		db := &dim.dimBlocks[i]
 		end := db.stripeOff + db.stripeLen
-		if err := columnbatch.OpenVerifiedStripe(dim.dimArena[db.stripeOff:end:end], &dim.dimVerified[i]); err != nil {
+		if err := openJoinDimVerified(sc, dim.dimArena[db.stripeOff:end:end], &dim.dimVerified[i]); err != nil {
 			return err
 		}
 	}

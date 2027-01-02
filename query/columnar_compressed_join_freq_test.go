@@ -497,3 +497,124 @@ func BenchmarkEncodedJoin(b *testing.B) {
 		}
 	})
 }
+
+func TestCompressedJoinDoDSingleKeyAndProjectedCRCCleanup(t *testing.T) {
+	dir := t.TempDir()
+	dimSpec := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "host", Type: columnbatch.TypeBytes},
+		{Name: "label", Type: columnbatch.TypeBytes},
+	}
+	dimTbl, dimF := openExecTestTable(t, filepath.Join(dir, "d.vjc"), dimSpec)
+	defer func() { _ = dimTbl.Close(); _ = dimF.Close() }()
+	const nDim = 64
+	var dwb columnbatch.WideBatch
+	dwb.ResetSchema(dimSpec...)
+	dnw := columnbatch.NullWords(nDim)
+	dwb.Cols[0].Nulls, dwb.Cols[0].I64 = make([]uint64, dnw), make([]int64, nDim)
+	dwb.Cols[1].Nulls, dwb.Cols[1].Refs = make([]uint64, dnw), make([]uint64, nDim)
+	dwb.Cols[2].Nulls, dwb.Cols[2].Refs = make([]uint64, dnw), make([]uint64, nDim)
+	dKeys := make([][]byte, nDim)
+	for i := range nDim {
+		k := make([]byte, 8)
+		binary.BigEndian.PutUint64(k, uint64(i+1))
+		dKeys[i] = k
+		dwb.Cols[0].I64[i] = int64(i)
+		h := "h" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+		o1 := len(dwb.Cols[1].Arena)
+		dwb.Cols[1].Arena = append(dwb.Cols[1].Arena, h...)
+		dwb.Cols[1].Refs[i] = columnbatch.PackRef(o1, len(h))
+		l := "lbl"
+		o2 := len(dwb.Cols[2].Arena)
+		dwb.Cols[2].Arena = append(dwb.Cols[2].Arena, l...)
+		dwb.Cols[2].Refs[i] = columnbatch.PackRef(o2, len(l))
+	}
+	dwb.Cols[0].Rows, dwb.Cols[1].Rows, dwb.Cols[2].Rows, dwb.Rows = nDim, nDim, nDim, nDim
+	if err := dimTbl.PutColumnarWideBatch(dKeys, &dwb, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var dimSnap durable.Snapshot
+	if err := dimTbl.SnapshotInto(&dimSnap); err != nil {
+		t.Fatal(err)
+	}
+	defer dimSnap.Close()
+
+	factSpec := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "other_id", Type: columnbatch.TypeInt64},
+	}
+	factTbl, factF := openExecTestTable(t, filepath.Join(dir, "f.vjc"), factSpec)
+	defer func() { _ = factTbl.Close(); _ = factF.Close() }()
+	const nFact = 4096
+	var fwb columnbatch.WideBatch
+	fwb.ResetSchema(factSpec...)
+	fnw := columnbatch.NullWords(nFact)
+	fwb.Cols[0].Nulls, fwb.Cols[0].I64 = make([]uint64, fnw), make([]int64, nFact)
+	fwb.Cols[1].Nulls, fwb.Cols[1].I64 = make([]uint64, fnw), make([]int64, nFact)
+	fKeys := make([][]byte, nFact)
+	wantMatch := int64(0)
+	for i := range nFact {
+		k := make([]byte, 8)
+		binary.BigEndian.PutUint64(k, uint64(i+1))
+		fKeys[i] = k
+		fwb.Cols[0].I64[i] = int64(i + 1)
+		if i%31 == 0 {
+			fwb.Cols[1].SetNull(i)
+			continue
+		}
+		v := int64(i % nDim)
+		fwb.Cols[1].I64[i] = v
+		if v == 3 {
+			wantMatch++
+		}
+	}
+	fwb.Cols[0].Rows, fwb.Cols[1].Rows, fwb.Rows = nFact, nFact, nFact
+	if err := factTbl.PutColumnarWideBatch(fKeys, &fwb, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var factSnap durable.Snapshot
+	if err := factTbl.SnapshotInto(&factSnap); err != nil {
+		t.Fatal(err)
+	}
+	defer factSnap.Close()
+
+	targetHost := []byte("h" + string(rune('a'+3)) + "0")
+	var ex Exec
+	for _, tc := range []struct {
+		name string
+		mode columnbatch.JoinMode
+		want int64
+	}{
+		{"inner", columnbatch.JoinInner, wantMatch},
+		{"semi", columnbatch.JoinSemi, wantMatch},
+		{"anti", columnbatch.JoinAnti, int64(nFact) - wantMatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cur, handled, err := CompressedDictEquiJoinInto(&ex, CompressedJoinSpec{
+				JoinMode:  tc.mode,
+				FactSnaps: []*durable.Snapshot{&factSnap},
+				FactCol:   1,
+				DimSnaps:  []*durable.Snapshot{&dimSnap},
+				DimCol:    0,
+				DimPreds:  []CompressedPredicate{{Kind: PredBytesEq, Col: 1, BytesVal: targetHost}},
+				Outputs:   []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}},
+			})
+			if err != nil || !handled || !cur.Next() {
+				t.Fatalf("%s: handled=%v err=%v", tc.name, handled, err)
+			}
+			got, _ := cur.Cell(0).Int64()
+			if got != tc.want {
+				t.Fatalf("%s: got=%d want=%d", tc.name, got, tc.want)
+			}
+			sc := ex.file.ensureColumnar()
+			if sc.cSc.verifyProjected {
+				t.Fatalf("%s: verifyProjected leaked after join exit", tc.name)
+			}
+			for wi := range sc.workers {
+				if sc.workers[wi].cSc.verifyProjected {
+					t.Fatalf("%s: worker %d verifyProjected leaked", tc.name, wi)
+				}
+			}
+		})
+	}
+}

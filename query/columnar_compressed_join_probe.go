@@ -14,6 +14,7 @@ func (j *compressedJoin) prepareWorkers(sc *fileColumnarScratch) {
 	} else if len(j.spec.FactSnaps) > 1 {
 		n = min(n, len(j.spec.FactSnaps))
 	}
+	j.setFactVerifyCols(&sc.cSc)
 	j.workers = sc.ensureCompressedWorkers(n)
 	for _, worker := range j.workers {
 		w := &worker.join
