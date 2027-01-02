@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -31,6 +32,10 @@ const (
 	// maxLargeFuncs300 caps non-test root-module functions whose AST body span
 	// (fset.Position(End).Line - fset.Position(Pos).Line + 1) is >= 300 lines.
 	maxLargeFuncs300 = 0
+
+	// maxRawSyncPool caps raw sync.Pool references in non-test root-module Go
+	// files (including aliased and dot-imported sync).
+	maxRawSyncPool = 0
 )
 
 type ratchetFunc struct {
@@ -40,10 +45,73 @@ type ratchetFunc struct {
 }
 
 type ratchetMetrics struct {
-	prodLibLOC  int
-	prodAllLOC  int
-	unsafeFiles []string
-	largeFuncs  []ratchetFunc
+	prodLibLOC      int
+	prodAllLOC      int
+	unsafeFiles     []string
+	largeFuncs      []ratchetFunc
+	rawSyncPoolRefs []string
+}
+
+func collectRawSyncPoolRefs(fset *token.FileSet, rel string, parsed *ast.File) []string {
+	var aliases []string
+	var dotImport bool
+	for _, spec := range parsed.Imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || importPath != "sync" {
+			continue
+		}
+		if spec.Name == nil {
+			aliases = append(aliases, "sync")
+			continue
+		}
+		switch spec.Name.Name {
+		case "_":
+		case ".":
+			dotImport = true
+		default:
+			aliases = append(aliases, spec.Name.Name)
+		}
+	}
+	if len(aliases) == 0 && !dotImport {
+		return nil
+	}
+
+	var refs []string
+	var visit func(ast.Node) bool
+	visit = func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			if x, ok := node.X.(*ast.Ident); ok && node.Sel.Name == "Pool" && slices.Contains(aliases, x.Name) {
+				refs = append(refs, fmt.Sprintf("%s:%d", rel, fset.Position(node.Pos()).Line))
+			}
+			// Always recurse into X (e.g. (&sync.Pool{}).Get()), never into Sel
+			// so unrelated foo.Pool selectors do not match a dot-imported Pool.
+			ast.Inspect(node.X, visit)
+			return false
+		case *ast.Field:
+			if dotImport {
+				if node.Type != nil {
+					ast.Inspect(node.Type, visit)
+				}
+				return false
+			}
+		case *ast.KeyValueExpr:
+			if dotImport {
+				ast.Inspect(node.Value, visit)
+				return false
+			}
+		case *ast.Ident:
+			if dotImport && node.Name == "Pool" {
+				refs = append(refs, fmt.Sprintf("%s:%d", rel, fset.Position(node.Pos()).Line))
+			}
+		}
+		return true
+	}
+	ast.Inspect(parsed, visit)
+	return refs
 }
 
 func collectRatchetMetrics(t *testing.T, root string) ratchetMetrics {
@@ -115,6 +183,7 @@ func collectRatchetMetrics(t *testing.T, root string) ratchetMetrics {
 				break
 			}
 		}
+		m.rawSyncPoolRefs = append(m.rawSyncPoolRefs, collectRawSyncPoolRefs(fset, rel, parsed)...)
 		for _, decl := range parsed.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
@@ -137,6 +206,7 @@ func collectRatchetMetrics(t *testing.T, root string) ratchetMetrics {
 		t.Fatalf("scan root module: %v", err)
 	}
 	slices.Sort(m.unsafeFiles)
+	slices.Sort(m.rawSyncPoolRefs)
 	slices.SortFunc(m.largeFuncs, func(a, b ratchetFunc) int {
 		if a.lines != b.lines {
 			return b.lines - a.lines
@@ -156,12 +226,12 @@ func formatTopFuncs(funcs []ratchetFunc, n int) string {
 }
 
 // TestRepoRatchetCeilings enforces downward-only structural ceilings for root
-// production library LOC, production "unsafe" file count, and functions >= 300
-// LOC.
+// production library LOC, production "unsafe" file count, functions >= 300
+// LOC, and raw sync.Pool references.
 func TestRepoRatchetCeilings(t *testing.T) {
 	m := collectRatchetMetrics(t, repositoryRoot(t))
-	t.Logf("ratchet metrics: prodLibLOC=%d (max %d), prodAllLOC=%d, unsafeProdFiles=%d (max %d), largeFuncs300=%d (max %d)",
-		m.prodLibLOC, maxProdLibLOC, m.prodAllLOC, len(m.unsafeFiles), maxUnsafeProdFiles, len(m.largeFuncs), maxLargeFuncs300)
+	t.Logf("ratchet metrics: prodLibLOC=%d (max %d), prodAllLOC=%d, unsafeProdFiles=%d (max %d), largeFuncs300=%d (max %d), rawSyncPool=%d/%d",
+		m.prodLibLOC, maxProdLibLOC, m.prodAllLOC, len(m.unsafeFiles), maxUnsafeProdFiles, len(m.largeFuncs), maxLargeFuncs300, len(m.rawSyncPoolRefs), maxRawSyncPool)
 
 	if m.prodLibLOC > maxProdLibLOC {
 		t.Logf("signal: root prod lib LOC %d exceeds baseline %d (+%d LOC)",
@@ -178,5 +248,78 @@ func TestRepoRatchetCeilings(t *testing.T) {
 	if len(m.largeFuncs) > maxLargeFuncs300 {
 		t.Errorf("prod functions >= 300 LOC count %d exceeds ceiling %d (+%d funcs); split oversized functions (top-5:%s)",
 			len(m.largeFuncs), maxLargeFuncs300, len(m.largeFuncs)-maxLargeFuncs300, formatTopFuncs(m.largeFuncs, 5))
+	}
+	if len(m.rawSyncPoolRefs) > maxRawSyncPool {
+		sample := m.rawSyncPoolRefs
+		if len(sample) > 10 {
+			sample = sample[:10]
+		}
+		t.Errorf("raw sync.Pool reference count %d exceeds ceiling %d (+%d refs); use caller-owned scratch or vibemem scratchlease/memlife (first-10: %v)",
+			len(m.rawSyncPoolRefs), maxRawSyncPool, len(m.rawSyncPoolRefs)-maxRawSyncPool, sample)
+	}
+}
+
+func TestRawSyncPoolDetection(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"default.go": `package p
+
+import "sync"
+
+var defaultPool = &sync.Pool{}
+`,
+		"aliased.go": `package p
+
+import s "sync"
+
+func makeAliased() any { return (&s.Pool{}).Get() }
+`,
+		"dotimport.go": `package p
+
+import . "sync"
+
+var dotPool Pool
+`,
+		"clean.go": `package p
+
+import (
+	"sync"
+	"example.com/foo"
+)
+
+// sync.Pool in a comment must not be flagged.
+var (
+	_ = sync.Mutex{}
+	_ = foo.Pool{}
+)
+`,
+		"dotclean.go": `package p
+
+import (
+	. "sync"
+	"example.com/foo"
+)
+
+var (
+	_ = Mutex{}
+	_ = foo.Pool{}
+	_ = struct{ Pool int }{Pool: 1}
+)
+`,
+	}
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	m := collectRatchetMetrics(t, dir)
+	want := []string{
+		"aliased.go:5",
+		"default.go:5",
+		"dotimport.go:5",
+	}
+	if !slices.Equal(m.rawSyncPoolRefs, want) {
+		t.Fatalf("rawSyncPoolRefs = %v, want %v", m.rawSyncPoolRefs, want)
 	}
 }
