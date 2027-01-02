@@ -20,7 +20,6 @@ func (r *statementScalar) execute(
 	defer func() {
 		if err != nil {
 			result.abortResult()
-			r.resultArena.reset()
 		}
 	}()
 	if !r.hasAggregate {
@@ -210,8 +209,6 @@ func (r *statementScalar) materializeOutputs(s *Statement, exec *Exec, frame *st
 			return batchErr
 		}
 	}
-	r.resultArena.enableOffHeap()
-	r.resultArena.reset()
 	for outRow := 0; outRow < rows; outRow++ {
 		row := startRow + outRow
 		if hasPredicate {
@@ -227,6 +224,12 @@ func (r *statementScalar) materializeOutputs(s *Statement, exec *Exec, frame *st
 			result.Columns[column].Cells[outRow] = fromQCell(r.state.OutputValues[column].Cell)
 		}
 	}
+	r.finishScalarOutputs(s, result, rows)
+	return nil
+}
+
+// Both execution paths must release discarded input cells after compaction.
+func (r *statementScalar) finishScalarOutputs(s *Statement, result *Result, rows int) {
 	for column := range r.outputs {
 		cells := result.Columns[column].Cells
 		if rows < len(cells) {
@@ -242,7 +245,6 @@ func (r *statementScalar) materializeOutputs(s *Statement, exec *Exec, frame *st
 	}
 	result.Columns = result.Columns[:len(r.outputs)]
 	result.RowCount = rows
-	return nil
 }
 
 func (r *statementScalar) evalOutputRow(
@@ -258,7 +260,9 @@ func (r *statementScalar) evalOutputRow(
 	}
 	r.state.OutputValues = resize(r.state.OutputValues, len(r.outputs))
 	for i, root := range r.outputs {
-		cell := r.resultCell(r.state.Values[root], &r.resultArena)
+		// Published values live until this Result is reused. The same prepared
+		// statement may already be executing into a different Result by then.
+		cell := r.resultCell(r.state.Values[root], &result.fileData)
 		if err := result.admitResultCell(cell); err != nil {
 			intermediate.release(outputCharge)
 			return err
@@ -460,8 +464,6 @@ func (r *statementScalar) executeOrdered(
 		return Cursor{}, err
 	}
 
-	r.resultArena.enableOffHeap()
-	r.resultArena.reset()
 	for outRow := range selected {
 		if err := options.Cancel.checkpoint(outRow); err != nil {
 			return Cursor{}, err
@@ -483,7 +485,11 @@ func (r *statementScalar) executeOrdered(
 	}
 	operations := 0
 	for column := range r.outputs {
-		cells := resize(result.Columns[column].Cells, rows)
+		cells := result.Columns[column].Cells
+		if rows < len(cells) {
+			clear(cells[rows:])
+		}
+		cells = resize(cells, rows)
 		for row := 0; row < rows; row++ {
 			if err := options.Cancel.checkpoint(operations); err != nil {
 				return Cursor{}, err

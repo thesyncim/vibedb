@@ -3,7 +3,6 @@ package query
 import (
 	"fmt"
 	"math"
-	"strconv"
 
 	ext "github.com/thesyncim/vibedb-ext"
 	extplan "github.com/thesyncim/vibedb-ext/plan"
@@ -11,9 +10,11 @@ import (
 )
 
 type batchColPlan struct {
-	dep  int32
-	args []int32
-	fn   ext.Kernel
+	dep   int32
+	reuse uint32
+	stage int // one-based scratch slot, zero writes the result in place
+	args  []int32
+	fn    ext.Kernel
 }
 
 // Match scalar lookup precedence. A live graph needs the statement binding
@@ -39,47 +40,76 @@ func (r *statementScalar) batchFunction(name string) ext.Kernel {
 	return nil
 }
 
-func (r *statementScalar) planBatchCustomCols(plans []batchColPlan) bool {
+// Plan in projection order. Each argument slot owns a typed input buffer.
+// Reuse that buffer until its dependency or type changes. The first use of
+// each slot always packs it again, including at the next chunk boundary.
+func (r *statementScalar) planBatchCustomCols(plans []batchColPlan) (stages, arity int, ok bool) {
+	type input struct {
+		dep  int32
+		kind ext.Kind
+	}
+	var slots [32]input // one bit per reusable slot in batchColPlan.reuse
+	// An output can go straight to its destination unless a later projection
+	// still needs the original cells there. A packed input is already a copy.
+	read := func(dep int32, column int) {
+		if int(dep) < column && plans[dep].stage == 0 {
+			stages++
+			plans[dep].stage = stages
+		}
+	}
 	hasBatch := false
 	for i, root := range r.outputs {
 		if root < 0 || int(root) >= len(r.state.Nodes) {
-			return false
+			return 0, 0, false
 		}
 		node := &r.state.Nodes[root]
 		switch node.Kind {
 		case statementScalarDependency:
 			plans[i] = batchColPlan{dep: node.Dependency}
+			read(node.Dependency, i)
 		case statementScalarFunc:
 			fn := r.batchFunction(node.FuncName)
 			if fn == nil || fn.Arity() != len(node.FuncArgs) {
-				return false
-			}
-			for j, id := range node.FuncArgs {
-				if r.state.Nodes[id].Kind != statementScalarDependency {
-					return false
-				}
-				switch fn.InputKind(j) {
-				case ext.KindInt64, ext.KindFloat64, ext.KindBool, ext.KindText:
-				default:
-					return false
-				}
+				return 0, 0, false
 			}
 			switch fn.ReturnKind() {
 			case ext.KindInt64, ext.KindFloat64, ext.KindBool, ext.KindText:
 			default:
-				return false
+				return 0, 0, false
 			}
-			plans[i] = batchColPlan{args: node.FuncArgs, fn: fn}
+			var reuse uint32
+			for j, id := range node.FuncArgs {
+				arg := &r.state.Nodes[id]
+				if arg.Kind != statementScalarDependency {
+					return 0, 0, false
+				}
+				key := input{arg.Dependency, fn.InputKind(j)}
+				switch key.kind {
+				case ext.KindInt64, ext.KindFloat64, ext.KindBool, ext.KindText:
+				default:
+					return 0, 0, false
+				}
+				if j < len(slots) {
+					if slots[j] == key {
+						reuse |= 1 << j
+						continue
+					}
+					slots[j] = key
+				}
+				read(key.dep, i)
+			}
+			plans[i] = batchColPlan{args: node.FuncArgs, fn: fn, reuse: reuse}
+			arity = max(arity, len(node.FuncArgs))
 			hasBatch = true
 		default:
-			return false
+			return 0, 0, false
 		}
 	}
-	return hasBatch
+	return stages, arity, hasBatch
 }
 
-// Stage output before publishing it. A later projection may read any of
-// the original inputs, including one overwritten by an earlier projection.
+const batchStageBytes = 1 << 20
+
 func (r *statementScalar) tryExecuteBatchCustomFuncs(
 	s *Statement,
 	result *Result,
@@ -89,147 +119,105 @@ func (r *statementScalar) tryExecuteBatchCustomFuncs(
 	options ExecOptions,
 	budget *intermediateBudget,
 ) (bool, error) {
-	if len(r.outputs) == 0 {
+	if len(r.outputs) == 0 || rows == 0 {
 		return false, nil
 	}
-	var planStack [16]batchColPlan
+	var stack [16]batchColPlan
 	var plans []batchColPlan
-	if len(r.outputs) <= len(planStack) {
-		plans = planStack[:len(r.outputs)]
+	if len(r.outputs) <= len(stack) {
+		plans = stack[:len(r.outputs)]
 	} else {
-		plans = make([]batchColPlan, len(r.outputs))
+		// Prepared statements own the storage, never the resolved callbacks.
+		st := r.ensureExtState()
+		st.widePlans = resizeSlice(st.widePlans, len(r.outputs))
+		plans = st.widePlans
+		defer clear(plans)
 	}
-	if !r.planBatchCustomCols(plans) {
+	stages, arity, ok := r.planBatchCustomCols(plans)
+	if !ok {
 		return false, nil
 	}
-
-	// selectPredicateRows returns strictly increasing source indexes.
-	// Publishing a completed chunk cannot overwrite a later input row.
-	const chunk = 1024
-	width := min(rows, chunk)
-	totalCells := len(r.outputs) * width
-	charge := saturatedProduct(int64(totalCells), scalarCellBytes)
-	if err := budget.reserve("extension output staging", charge); err != nil {
-		return true, err
-	}
-	defer budget.release(charge)
 	st := r.ensureExtState()
-	if cap(st.staged) < totalCells {
-		st.staged = make([]Cell, totalCells)
-	} else {
-		st.staged = st.staged[:totalCells]
+	width := min(rows, 1024)
+	if stages != 0 {
+		// Fit overlapping projections in the retained workspace. Wide statements
+		// process smaller chunks instead of allocating a new slab on every run.
+		width = min(width, max(1, int(batchStageBytes/scalarCellBytes)/stages))
+		charge := saturatedProduct(int64(stages)*int64(width), scalarCellBytes)
+		if err := budget.reserve("extension output staging", charge); err != nil {
+			return true, err
+		}
+		defer budget.release(charge)
+		st.staged = resizeSlice(st.staged, stages*width)
 	}
-	r.resultArena.enableOffHeap()
-	r.resultArena.reset()
+	st.batchInputs = resizeSlice(st.batchInputs, arity)
 
-	for base := 0; base < rows; base += chunk {
+	// Selected source indexes are strictly increasing. Writing an output
+	// chunk cannot clobber any source row needed by a subsequent chunk.
+	for base := 0; base < rows; base += width {
 		if err := options.Cancel.err(); err != nil {
 			return true, err
 		}
-		n := min(chunk, rows-base)
-		rowOf := func(i int) int {
-			if hasPredicate {
-				return sel[base+i]
-			}
-			return startRow + base + i
+		n := min(width, rows-base)
+		var selected []int
+		if hasPredicate {
+			selected = sel[base : base+n]
 		}
-		for j, p := range plans {
-			dst := st.staged[j*width:][:n]
+		for j := range plans {
+			p := &plans[j]
+			dst := result.Columns[j].Cells[base : base+n]
+			if p.stage != 0 {
+				dst = st.staged[(p.stage-1)*width:][:n]
+			}
 			if p.fn == nil {
 				src := result.Columns[p.dep].Cells
-				for i := range n {
-					dst[i] = src[rowOf(i)]
+				if selected == nil {
+					copy(dst, src[startRow+base:startRow+base+n])
+				} else {
+					for i, row := range selected {
+						dst[i] = src[row]
+					}
 				}
-			} else {
-				st.batchInputs = resize(st.batchInputs, len(p.args))
-				for k, id := range p.args {
-					src := result.Columns[r.state.Nodes[id].Dependency].Cells
-					if err := packInput(&st.batchInputs[k], p.fn.InputKind(k), src, n, rowOf); err != nil {
+				for _, cell := range dst {
+					if err := result.admitResultCell(cell); err != nil {
 						return true, err
 					}
 				}
-				if err := p.fn.EvalBatch(n, st.batchInputs, &st.batchOutput); err != nil {
+			} else {
+				inputs := st.batchInputs[:len(p.args):len(p.args)]
+				for k, id := range p.args {
+					if p.reuse&(1<<k) != 0 {
+						continue
+					}
+					src := result.Columns[r.state.Nodes[id].Dependency].Cells
+					if err := packBatchInput(&inputs[k], p.fn.InputKind(k), src, startRow+base, n, selected); err != nil {
+						return true, err
+					}
+				}
+				if err := p.fn.EvalBatch(n, inputs, &st.batchOutput); err != nil {
 					return true, err
 				}
-				if err := r.unpackOutput(dst, p.fn.ReturnKind(), &st.batchOutput); err != nil {
+				if err := options.Cancel.err(); err != nil {
 					return true, err
 				}
-			}
-			for _, cell := range dst {
-				if err := result.admitResultCell(cell); err != nil {
+				if err := result.unpackBatchOutput(dst, p.fn.ReturnKind(), &st.batchOutput); err != nil {
 					return true, err
 				}
 			}
 		}
-		for j := range r.outputs {
-			copy(result.Columns[j].Cells[base:base+n], st.staged[j*width:][:n])
+		if stages != 0 {
+			for j := range plans {
+				if slot := plans[j].stage; slot != 0 {
+					copy(result.Columns[j].Cells[base:base+n], st.staged[(slot-1)*width:][:n])
+				}
+			}
 		}
 	}
-	for outIdx := range r.outputs {
-		result.Columns[outIdx].Cells = result.Columns[outIdx].Cells[:rows]
-		result.Columns[outIdx].Header = s.names[outIdx]
-	}
-	for column := len(r.outputs); column < len(result.Columns); column++ {
-		cells := result.Columns[column].Cells
-		clear(cells)
-		result.Columns[column] = ResultColumn{Cells: cells[:0]}
-	}
-	result.Columns = result.Columns[:len(r.outputs)]
-	result.RowCount = rows
+	r.finishScalarOutputs(s, result, rows)
 	return true, nil
 }
 
-func packInput(c *ext.BatchColumn, kind ext.Kind, src []Cell, n int, rowOf func(int) int) error {
-	c.Kind = kind
-	c.Nulls = c.Nulls[:0]
-	switch kind {
-	case ext.KindInt64:
-		c.Int64 = resize(c.Int64, n)
-	case ext.KindFloat64:
-		c.Float64 = resize(c.Float64, n)
-	case ext.KindBool:
-		c.Bool = resize(c.Bool, n)
-	case ext.KindText:
-		c.Bytes = c.Bytes[:0]
-		c.Offsets = resize(c.Offsets, n+1)
-		c.Offsets[0] = 0
-	}
-	for i := range n {
-		cell := src[rowOf(i)]
-		if cell.IsNull() {
-			if len(c.Nulls) == 0 {
-				c.Nulls = resize(c.Nulls, n)
-				clear(c.Nulls)
-			}
-			c.Nulls[i] = true
-			if kind == ext.KindText {
-				c.Offsets[i+1] = int32(len(c.Bytes))
-			}
-			continue
-		}
-		var ok bool
-		switch kind {
-		case ext.KindInt64:
-			c.Int64[i], ok = cellExtractInt64(cell)
-		case ext.KindFloat64:
-			c.Float64[i], ok = cell.Float64()
-		case ext.KindBool:
-			c.Bool[i], ok = CellBool(&cell)
-		case ext.KindText:
-			ok = cell.kind == TypeString && len(cell.text) <= math.MaxInt32-len(c.Bytes)
-			if ok {
-				c.Bytes = append(c.Bytes, cell.text...)
-				c.Offsets[i+1] = int32(len(c.Bytes))
-			}
-		}
-		if !ok {
-			return fmt.Errorf("%w: expected %s input", ErrScalarType, kind)
-		}
-	}
-	return nil
-}
-
-func (r *statementScalar) unpackOutput(dst []Cell, kind ext.Kind, out *ext.BatchOutput) error {
+func (r *Result) unpackBatchOutput(dst []Cell, kind ext.Kind, out *ext.BatchOutput) error {
 	n := len(dst)
 	if out.Kind != kind || len(out.Nulls) != 0 && len(out.Nulls) < n ||
 		kind == ext.KindInt64 && len(out.Int64) < n || kind == ext.KindFloat64 && len(out.Float64) < n ||
@@ -237,48 +225,48 @@ func (r *statementScalar) unpackOutput(dst []Cell, kind ext.Kind, out *ext.Batch
 		return fmt.Errorf("%w: invalid extension batch shape", ErrScalarType)
 	}
 	for i := range dst {
-		if len(out.Nulls) > 0 && out.Nulls[i] {
+		switch {
+		case len(out.Nulls) > 0 && out.Nulls[i]:
 			dst[i] = nullCell()
-			continue
-		}
-		switch kind {
-		case ext.KindInt64:
+		case kind == ext.KindInt64:
 			dst[i] = Int64Cell(out.Int64[i])
-		case ext.KindFloat64:
+		case kind == ext.KindFloat64:
 			f := out.Float64[i]
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				dst[i] = nullCell()
-				continue
+			} else {
+				if f == 0 {
+					f = 0
+				}
+				dst[i] = Cell{kind: TypeNumber, word: math.Float64bits(f)}
 			}
-			if f == 0 {
-				f = 0
-			}
-			dst[i] = Cell{kind: TypeNumber, word: math.Float64bits(f)}
-		case ext.KindBool:
+		case kind == ext.KindBool:
 			dst[i] = BoolCell(out.Bool[i])
-		case ext.KindText:
+		case kind == ext.KindText:
 			lo, hi := out.Offsets[i], out.Offsets[i+1]
 			if lo < 0 || lo > hi || int(hi) > len(out.Bytes) {
 				return fmt.Errorf("%w: invalid text offsets", ErrScalarType)
 			}
-			v := byteview.String(out.Bytes[lo:hi])
-			dst[i] = Cell{kind: TypeString, text: r.resultArena.appendString(v), raw: r.resultArena.appendJSONString(v)}
+			// A different Exec may use this statement while these bytes remain live.
+			data := out.Bytes[lo:hi]
+			v := byteview.String(data)
+			if isSimpleJSONText(data) {
+				if err := r.admitResultBytes(int64(len(data)) + 2); err != nil {
+					return err
+				}
+				dst[i] = QuotedStringCell(r.fileData.appendQuotedSimple(v))
+				continue
+			}
+			raw := r.fileData.appendJSONString(v)
+			if err := r.admitResultBytes(int64(len(v)) + int64(len(raw))); err != nil {
+				return err
+			}
+			dst[i] = Cell{kind: TypeString, text: r.fileData.appendString(v), raw: raw}
+			continue
+		}
+		if err := r.admitResultCell(dst[i]); err != nil {
+			return err
 		}
 	}
 	return nil
-}
-
-func cellExtractInt64(c Cell) (int64, bool) {
-	if c.kind != TypeNumber {
-		return 0, false
-	}
-	if v, ok := c.Int64(); ok {
-		return v, true
-	}
-	if len(c.raw) > 0 {
-		if v, err := strconv.ParseInt(byteview.String(c.raw), 10, 64); err == nil {
-			return v, true
-		}
-	}
-	return 0, false
 }

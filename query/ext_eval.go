@@ -45,6 +45,7 @@ type extEvalState struct {
 	scratch          []byte
 	batchInputs      []ext.BatchColumn
 	batchOutput      ext.BatchOutput
+	widePlans        []batchColPlan
 	staged           []Cell
 	vecBufA          []float32
 	vecCacheRaw      []byte

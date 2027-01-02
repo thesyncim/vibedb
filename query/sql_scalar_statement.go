@@ -100,7 +100,6 @@ type statementScalar struct {
 	types          []ValueType
 	ordered        *statementScalarOrdered
 
-	resultArena        byteSlabArena
 	cardinality        bool
 	groupedCardinality bool
 	hasAggregate       bool
