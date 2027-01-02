@@ -14,38 +14,43 @@ import (
 )
 
 type prefixExecState struct {
-	ctx         context.Context
-	pr          *durableColumnarPrefixPlan
-	colOIDs     []int32
-	formats     []int16
-	dst         []byte
-	out         []byte
-	baseLen     int
-	lim         int64
-	off         int64
-	skipped     int64
-	emitted     int64
-	anyFallible bool
-	flushedAny  bool
-	encFailed   bool
-	ctxErr      error
-	flushErr    error
-	flush       func([]byte) error
+	lim        int64
+	off        int64
+	skipped    int64
+	emitted    int64
+	out        []byte
+	flushedAny bool
+	encFailed  bool
+	ctxErr     error
+	flushErr   error
 }
 
-func (st *prefixExecState) emitScalarRows(batch *columnbatch.Batch, row, endRow int, checkLimit bool) error {
+func emitPrefixScalarRows(
+	ctx context.Context,
+	st *prefixExecState,
+	pr *durableColumnarPrefixPlan,
+	batch *columnbatch.Batch,
+	row, endRow int,
+	colOIDs []int32,
+	formats []int16,
+	dst []byte,
+	baseLen int,
+	anyFallible bool,
+	flush func([]byte) error,
+	checkLimit bool,
+) error {
 	for ; row < endRow; row++ {
 		if st.emitted&1023 == 0 && st.emitted > 0 {
-			if cErr := contextCheckpoint(st.ctx); cErr != nil {
+			if cErr := contextCheckpoint(ctx); cErr != nil {
 				st.ctxErr = cErr
 				return cErr
 			}
 		}
 		rowStart := len(st.out)
-		nextOut, okRow := appendColumnarBatchRowAtPGv3(st.out, batch, row, st.pr.projPos, st.colOIDs, st.formats)
+		nextOut, okRow := appendColumnarBatchRowAtPGv3(st.out, batch, row, pr.projPos, colOIDs, formats)
 		if !okRow {
 			if !st.flushedAny {
-				st.out = st.dst[:st.baseLen]
+				st.out = dst[:baseLen]
 			} else {
 				st.out = nextOut[:rowStart]
 			}
@@ -56,7 +61,7 @@ func (st *prefixExecState) emitScalarRows(batch *columnbatch.Batch, row, endRow 
 		st.emitted++
 		var stop bool
 		var fErr error
-		if st.out, _, _, stop, fErr = maybeFlushPGDirect(st.out, st.baseLen, int(st.emitted), st.anyFallible, &st.flushedAny, st.flush); stop {
+		if st.out, _, _, stop, fErr = maybeFlushPGDirect(st.out, baseLen, int(st.emitted), anyFallible, &st.flushedAny, flush); stop {
 			if fErr != nil {
 				st.flushErr = fErr
 				return fErr
@@ -71,7 +76,19 @@ func (st *prefixExecState) emitScalarRows(batch *columnbatch.Batch, row, endRow 
 	return nil
 }
 
-func (st *prefixExecState) handleBatch(batch *columnbatch.Batch, startRow, endRow int) error {
+func handlePrefixBatch(
+	ctx context.Context,
+	st *prefixExecState,
+	pr *durableColumnarPrefixPlan,
+	batch *columnbatch.Batch,
+	startRow, endRow int,
+	colOIDs []int32,
+	formats []int16,
+	dst []byte,
+	baseLen int,
+	anyFallible bool,
+	flush func([]byte) error,
+) error {
 	row := startRow
 	if st.skipped < st.off {
 		skip := min(int64(endRow-row), st.off-st.skipped)
@@ -86,9 +103,9 @@ func (st *prefixExecState) handleBatch(batch *columnbatch.Batch, startRow, endRo
 		chunkEnd = row + int(st.lim-st.emitted)
 	}
 	if chunkEnd-row >= 8 {
-		if (row&63) != 0 && prefixBatchHasNulls(batch, st.pr.projPos) {
+		if (row&63) != 0 && prefixBatchHasNulls(batch, pr.projPos) {
 			alignEnd := min(chunkEnd, (row+63)&^63)
-			if err := st.emitScalarRows(batch, row, alignEnd, false); err != nil {
+			if err := emitPrefixScalarRows(ctx, st, pr, batch, row, alignEnd, colOIDs, formats, dst, baseLen, anyFallible, flush, false); err != nil {
 				return err
 			}
 			row = alignEnd
@@ -100,7 +117,7 @@ func (st *prefixExecState) handleBatch(batch *columnbatch.Batch, startRow, endRo
 			var cErr, fErr error
 			var used bool
 			st.out, row, st.emitted, used, cErr, fErr = tryEncodePrefixBatchWireBinary(
-				st.ctx, st.pr, batch, row, chunkEnd, st.colOIDs, st.formats, st.dst, st.out, st.baseLen, st.emitted, st.anyFallible, &st.flushedAny, st.flush,
+				ctx, pr, batch, row, chunkEnd, colOIDs, formats, dst, st.out, baseLen, st.emitted, anyFallible, &st.flushedAny, flush,
 			)
 			if cErr != nil {
 				st.ctxErr = cErr
@@ -115,7 +132,7 @@ func (st *prefixExecState) handleBatch(batch *columnbatch.Batch, startRow, endRo
 			}
 		}
 	}
-	return st.emitScalarRows(batch, row, chunkEnd, true)
+	return emitPrefixScalarRows(ctx, st, pr, batch, row, chunkEnd, colOIDs, formats, dst, baseLen, anyFallible, flush, true)
 }
 
 func (sc *directColumnarScan) execPrefixRange(
@@ -184,19 +201,13 @@ func (sc *directColumnarScan) execPrefixRangeCommon(
 	}
 	baseLen := len(dst)
 	st := prefixExecState{
-		ctx:         ctx,
-		pr:          pr,
-		colOIDs:     colOIDs,
-		formats:     formats,
-		dst:         dst,
-		out:         dst[:baseLen],
-		baseLen:     baseLen,
-		lim:         lim,
-		off:         off,
-		anyFallible: anyFallible,
-		flush:       flush,
+		lim: lim,
+		off: off,
+		out: dst[:baseLen],
 	}
-	err := sc.table.ScanColumnarRangeInto(lower, upper, lowerExclusive, pr.fetchCols, &pr.batch, nil, st.handleBatch)
+	err := sc.table.ScanColumnarRangeInto(lower, upper, lowerExclusive, pr.fetchCols, &pr.batch, nil, func(batch *columnbatch.Batch, startRow, endRow int) error {
+		return handlePrefixBatch(ctx, &st, pr, batch, startRow, endRow, colOIDs, formats, dst, baseLen, anyFallible, flush)
+	})
 	if errors.Is(err, errPrefixLimitStop) {
 		return st.out, st.emitted, true, nil
 	}
