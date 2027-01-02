@@ -109,3 +109,27 @@ func scalarOrderInputBytes(t *testing.T, e *Exec, src Source) int64 {
 	}
 	return e.Result.RetainedBytes()
 }
+
+func TestSQLScalarOrderModuloZeroAlloc(t *testing.T) {
+	stmt, src := newScalarOrderBench(t, "random", 512,
+		"WHERE n % 2 = 1 ORDER BY n * 2 DESC OFFSET 7 LIMIT 20")
+	exec := Exec{Options: ExecOptions{Workers: 1}}
+	defer exec.Release()
+	run := func() {
+		if _, err := stmt.RunInto(&exec, src, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	if got := alloctest.PerRun(10, run); got != 0 {
+		t.Fatalf("warm modulo predicate allocated %v times per run", got)
+	}
+	if exec.Result.RowCount != 20 {
+		t.Fatalf("got %d rows, want 20", exec.Result.RowCount)
+	}
+	for i, cell := range exec.Result.Columns[0].Cells {
+		if got, ok := cell.Int64(); !ok || got != int64(497-2*i) {
+			t.Fatalf("row %d: got %d, want %d", i, got, 497-2*i)
+		}
+	}
+}
