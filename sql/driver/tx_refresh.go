@@ -56,189 +56,169 @@ func (t *tx) refreshStatementCut(
 // writes in memory, when rowReads says that it reads root by row, range or
 // index but not by leaf.
 
-func (t *tx) refreshStatementCutMode(
-	ctx context.Context,
-	root string,
-	dependencies []physicalDependency,
-	viewDependencies []viewDependency,
-	pointOnly, rowReads bool,
-) error {
-	if t.isolation != IsolationReadCommitted {
+func physicalDependencyPos(dependencies []physicalDependency, name string) int {
+	for i := range dependencies {
+		if dependencies[i].name == name {
+			return dependencies[i].pos
+		}
+	}
+	return 0
+}
+
+func (t *tx) checkRefreshViewDepsLocked(db *database, viewDependencies []viewDependency) error {
+	if db.layoutEpoch.Load() == t.layoutEpoch {
 		return nil
 	}
-	if t.mutCTECutActive {
-		pointOnly = false
-	}
-	if t.done || t.conn == nil || t.conn.db == nil {
-		return errors.New("vibedb: transaction is finished")
-	}
-	// The statement may read rows that wait for their sync, since it waits for
-	// them too once it has given up the lock.
-	if err := lockWriterContext(ctx, &t.conn.db.mu); err != nil {
-		return err
-	}
-	db := t.conn.db
-	db.drainPendingConflictsLocked()
-	if db.closed {
-		db.mu.Unlock()
-		return sqldriver.ErrBadConn
-	}
-	if err := db.settleCatalogLocked(); err != nil {
-		db.mu.Unlock()
-		return err
-	}
-	fail := func(primary error) error {
-		cleanupErr := t.closeRefreshSnapshots()
-		db.mu.Unlock()
-		return joinRefreshError(primary, cleanupErr)
-	}
-	if db.layoutEpoch.Load() != t.layoutEpoch {
-		for i := range viewDependencies {
-			dependency := &viewDependencies[i]
-			changed := t.ddl != nil && t.ddl.viewChanged(dependency.name)
-			if t.views.get(dependency.name) != dependency.meta ||
-				(!changed && db.catalog.Views.get(dependency.name) != dependency.meta) {
-				return fail(&viewDependencyError{
-					name: dependency.name, pos: dependency.pos,
-					transaction: true,
-				})
+	for i := range viewDependencies {
+		dependency := &viewDependencies[i]
+		changed := t.ddl != nil && t.ddl.viewChanged(dependency.name)
+		if t.views.get(dependency.name) != dependency.meta ||
+			(!changed && db.catalog.Views.get(dependency.name) != dependency.meta) {
+			return &viewDependencyError{
+				name: dependency.name, pos: dependency.pos,
+				transaction: true,
 			}
 		}
 	}
+	return nil
+}
 
-	position := func(name string) int {
-		for i := range dependencies {
-			if dependencies[i].name == name {
-				return dependencies[i].pos
-			}
-		}
-		return 0
+func (t *tx) captureShadowRefreshTableLocked(db *database, name string, pos int) error {
+	state := t.tables.get(name)
+	if state == nil {
+		return missingTableDependency(name, pos, true)
 	}
-	capture := func(name string, pos int) error {
-		if name == "" {
-			return nil
-		}
-		if t.isDroppedTable(name) {
+	info, _ := t.ddl.tableInfo(name)
+	if info.originName == "" {
+		return nil
+	}
+	var base txDDLBaseTable
+	if rec, ok := t.ddl.tables.get(info.originName); ok {
+		base = rec.base
+	}
+	current := db.tables.get(info.originName)
+	if current == nil || current != base.incarnation || current.schemaRev != base.schemaRev {
+		return fmt.Errorf(
+			"%w: table %q was dropped or replaced during a READ COMMITTED transaction",
+			ErrTransactionConflict, info.originName,
+		)
+	}
+	return nil
+}
+
+func (t *tx) captureRefreshTableLocked(
+	ctx context.Context,
+	db *database,
+	root, name string,
+	pos int,
+	pointOnly, rowReads bool,
+) error {
+	if name == "" {
+		return nil
+	}
+	if t.isDroppedTable(name) {
+		return missingTableDependency(name, pos, true)
+	}
+	if t.isShadowManagedTable(name) {
+		return t.captureShadowRefreshTableLocked(db, name, pos)
+	}
+	state := t.tables.get(name)
+	if state == nil {
+		state = t.refreshStaged.get(name)
+	}
+	if state == nil {
+		layout, exists := t.tableLayoutAtBegin(name)
+		if !exists {
 			return missingTableDependency(name, pos, true)
 		}
-		if t.isShadowManagedTable(name) {
-			state := t.tables.get(name)
-			if state == nil {
-				return missingTableDependency(name, pos, true)
-			}
-			info, _ := t.ddl.tableInfo(name)
-			if info.originName != "" {
-				var base txDDLBaseTable
-				if rec, ok := t.ddl.tables.get(info.originName); ok {
-					base = rec.base
-				}
-				current := db.tables.get(info.originName)
-				if current == nil || current != base.incarnation || current.schemaRev != base.schemaRev {
-					return fmt.Errorf(
-						"%w: table %q was dropped or replaced during a READ COMMITTED transaction",
-						ErrTransactionConflict, info.originName,
-					)
-				}
-			}
-			return nil
+		if layout.limitsErr != nil {
+			return layout.limitsErr
 		}
-		state := t.tables.get(name)
-		if state == nil {
-			state = t.refreshStaged.get(name)
+		// The statement parser can recycle its identifier arena on the
+		// next Exec. Retain the immutable catalog key for this transaction.
+		name = layout.name
+		state = t.acquireTableShell(name, layout, !t.readOnly)
+		// Closed snapshot shells carry no logical read cut. Install only
+		// the lease obtained for this statement.
+		if state.refreshSnapshot == nil {
+			state.refreshSnapshot, state.snapshot = state.snapshot, nil
 		}
-		if state == nil {
-			layout, exists := t.tableLayoutAtBegin(name)
-			if !exists {
-				return missingTableDependency(name, pos, true)
-			}
-			if layout.limitsErr != nil {
-				return layout.limitsErr
-			}
-			// The statement parser can recycle its identifier arena on the
-			// next Exec. Retain the immutable catalog key for this transaction.
-			name = layout.name
-			state = t.acquireTableShell(name, layout, !t.readOnly)
-			// Closed snapshot shells carry no logical read cut. Install only
-			// the lease obtained for this statement.
-			if state.refreshSnapshot == nil {
-				state.refreshSnapshot, state.snapshot = state.snapshot, nil
-			}
-			if layout.incarnation.collection == nil {
-				state.snapshot = nil
-				state.refreshSnapshot = nil
-				state.idleSnapshot = nil
-			}
-			t.refreshStaged.put(name, state)
+		if layout.incarnation.collection == nil {
+			state.snapshot = nil
+			state.refreshSnapshot = nil
+			state.idleSnapshot = nil
 		}
-		if state.refreshCaptured {
-			return nil
-		}
-		if t.mutCTECutActive && t.tables.get(name) != nil && !state.livePointCut {
-			return nil
-		}
-		current := db.tables.get(name)
-		if current == nil || current != state.incarnation {
+		t.refreshStaged.put(name, state)
+	}
+	if state.refreshCaptured {
+		return nil
+	}
+	if t.mutCTECutActive && t.tables.get(name) != nil && !state.livePointCut {
+		return nil
+	}
+	current := db.tables.get(name)
+	if current == nil || current != state.incarnation {
+		return fmt.Errorf(
+			"%w: table %q was dropped or replaced during a READ COMMITTED transaction",
+			ErrTransactionConflict, name,
+		)
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	collection := current.collection
+	if collection == nil {
+		if state.snapshot != nil {
 			return fmt.Errorf(
-				"%w: table %q was dropped or replaced during a READ COMMITTED transaction",
+				"%w: table %q lost its storage incarnation during a READ COMMITTED transaction",
 				ErrTransactionConflict, name,
 			)
 		}
-		if err := contextCheckpoint(ctx); err != nil {
+	} else if t.eligibleForLivePointCutLocked(db, name, state, collection, pointOnly) {
+		state.refreshLivePoint = true
+	} else {
+		if state.refreshSnapshot == nil {
+			state.refreshSnapshot = state.takeIdleSnapshot()
+		}
+		snapshot := collection.SnapshotInto
+		if rowReads && name == root {
+			snapshot = collection.SnapshotLatestInto
+		}
+		if err := snapshot(state.refreshSnapshot); err != nil {
 			return err
 		}
-		collection := current.collection
-		if collection == nil {
-			if state.snapshot != nil {
-				return fmt.Errorf(
-					"%w: table %q lost its storage incarnation during a READ COMMITTED transaction",
-					ErrTransactionConflict, name,
-				)
-			}
-		} else if pointOnly &&
-			(t.tables.get(name) == nil || state.snapshot == nil) &&
-			!state.truncated &&
-			state.writes.count() == 0 &&
-			state.copySlab == nil &&
-			state.bulkStream == nil &&
-			state.readCut == nil &&
-			state.incarnation.meta != nil &&
-			!state.incarnation.isColumnar() &&
-			len(state.uniqueIndexes) == 0 &&
-			len(state.incarnation.meta.ForeignKeys) == 0 &&
-			!state.incarnation.meta.hasTriggerActions() &&
-			!db.hasReferencingForeignKeysLocked(name) &&
-			(db.rangeIdx == nil || !db.rangeIdx.hasExcludes(name)) &&
-			!collection.SnapshotLagExceeded() {
-			state.refreshLivePoint = true
-		} else {
-			if state.refreshSnapshot == nil {
-				state.refreshSnapshot = state.takeIdleSnapshot()
-			}
-			snapshot := collection.SnapshotInto
-			if rowReads && name == root {
-				snapshot = collection.SnapshotLatestInto
-			}
-			if err := snapshot(state.refreshSnapshot); err != nil {
-				return err
-			}
-			state.refreshLivePoint = false
-		}
-		state.refreshCaptured = true
-		t.refreshStates = append(t.refreshStates, state)
-		return nil
+		state.refreshLivePoint = false
 	}
-	if err := capture(root, position(root)); err != nil {
-		return fail(err)
-	}
-	for i := range dependencies {
-		dependency := &dependencies[i]
-		if err := capture(dependency.name, dependency.pos); err != nil {
-			return fail(err)
-		}
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return fail(err)
-	}
+	state.refreshCaptured = true
+	t.refreshStates = append(t.refreshStates, state)
+	return nil
+}
+
+func (t *tx) eligibleForLivePointCutLocked(
+	db *database,
+	name string,
+	state *txTable,
+	collection *durable.Table,
+	pointOnly bool,
+) bool {
+	return pointOnly &&
+		(t.tables.get(name) == nil || state.snapshot == nil) &&
+		!state.truncated &&
+		state.writes.count() == 0 &&
+		state.copySlab == nil &&
+		state.bulkStream == nil &&
+		state.readCut == nil &&
+		state.incarnation.meta != nil &&
+		!state.incarnation.isColumnar() &&
+		len(state.uniqueIndexes) == 0 &&
+		len(state.incarnation.meta.ForeignKeys) == 0 &&
+		!state.incarnation.meta.hasTriggerActions() &&
+		!db.hasReferencingForeignKeysLocked(name) &&
+		(db.rangeIdx == nil || !db.rangeIdx.hasExcludes(name)) &&
+		!collection.SnapshotLagExceeded()
+}
+
+func (t *tx) installRefreshCutLocked() {
 	for _, state := range t.refreshStates {
 		if state.refreshLivePoint {
 			if state.refreshSnapshot == nil {
@@ -276,6 +256,60 @@ func (t *tx) refreshStatementCutMode(
 		}
 	}
 	t.refreshStaged.reset()
+}
+
+func (t *tx) refreshStatementCutMode(
+	ctx context.Context,
+	root string,
+	dependencies []physicalDependency,
+	viewDependencies []viewDependency,
+	pointOnly, rowReads bool,
+) error {
+	if t.isolation != IsolationReadCommitted {
+		return nil
+	}
+	if t.mutCTECutActive {
+		pointOnly = false
+	}
+	if t.done || t.conn == nil || t.conn.db == nil {
+		return errors.New("vibedb: transaction is finished")
+	}
+	// The statement may read rows that wait for their sync, since it waits for
+	// them too once it has given up the lock.
+	if err := lockWriterContext(ctx, &t.conn.db.mu); err != nil {
+		return err
+	}
+	db := t.conn.db
+	db.drainPendingConflictsLocked()
+	if db.closed {
+		db.mu.Unlock()
+		return sqldriver.ErrBadConn
+	}
+	if err := db.settleCatalogLocked(); err != nil {
+		db.mu.Unlock()
+		return err
+	}
+	fail := func(primary error) error {
+		cleanupErr := t.closeRefreshSnapshots()
+		db.mu.Unlock()
+		return joinRefreshError(primary, cleanupErr)
+	}
+	if err := t.checkRefreshViewDepsLocked(db, viewDependencies); err != nil {
+		return fail(err)
+	}
+	if err := t.captureRefreshTableLocked(ctx, db, root, root, physicalDependencyPos(dependencies, root), pointOnly, rowReads); err != nil {
+		return fail(err)
+	}
+	for i := range dependencies {
+		dependency := &dependencies[i]
+		if err := t.captureRefreshTableLocked(ctx, db, root, dependency.name, dependency.pos, pointOnly, rowReads); err != nil {
+			return fail(err)
+		}
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return fail(err)
+	}
+	t.installRefreshCutLocked()
 	db.mu.Unlock()
 	var closeErr error
 	for i, state := range t.refreshStates {

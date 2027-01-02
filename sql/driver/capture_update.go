@@ -348,6 +348,185 @@ func (s *stmt) captureMutationInto(
 	return nil
 }
 
+type captureImagesPlan struct {
+	assignments        []sqlast.UpdateAssignment
+	document           []byte
+	keys               []string
+	joinUpdateSeeds    []seedDocument
+	hasJoinUpdateSeeds bool
+}
+
+func loadSnapshotDocChecked(
+	ctx context.Context,
+	snapshot *durable.Snapshot,
+	dst []byte,
+	key string,
+) ([]byte, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return dst, err
+	}
+	return appendSnapshotDocOrConflict(snapshot, dst, key)
+}
+
+func (s *stmt) prepareCaptureImagesPlanLocked(
+	ctx context.Context,
+	t *table,
+	limits durable.Options,
+	args []any,
+) (captureImagesPlan, error) {
+	var plan captureImagesPlan
+	var err error
+	switch s.mutation.Kind() {
+	case query.DMLUpdate:
+		plan.assignments = s.mutation.Tree().Update.Assignments
+		if len(plan.assignments) != 0 {
+			// A column UPDATE first proves that its predicate addresses one
+			// physical shard. Per-row postimages below then prove that no row
+			// moves out of that shard.
+			if err = s.validateAndRouteColumnUpdate(t, plan.assignments, args, true); err != nil {
+				return plan, err
+			}
+			if jf := s.mutation.JoinFilter(); jf != nil {
+				plan.keys, plan.joinUpdateSeeds, err = s.conn.materializeUpdateFromJoinLocked(
+					ctx, s.mutation, jf, args, t, plan.assignments, limits, true, nil,
+				)
+				plan.hasJoinUpdateSeeds = true
+			} else {
+				plan.keys, err = s.conn.matchingKeysLocked(ctx, s.mutation, args, t, limits, 0)
+			}
+		} else {
+			plan.document, err = operandDocument(s.mutation, s.mutation.Tree().Update.Doc, args)
+			if err == nil {
+				plan.document, err = applyGeneratedColumns(plan.document, t.meta, limits.MaxDocumentBytes, false)
+			}
+			if err == nil {
+				plan.document, err = canonicalMutationCapturePostimage(plan.document, limits.MaxDocumentBytes)
+			}
+			if err == nil {
+				err = s.conn.routeUpdate(s.mutation, args, plan.document)
+			}
+			if err == nil {
+				plan.keys, err = s.conn.matchingKeysLocked(ctx, s.mutation, args, t, limits, len(plan.document))
+			}
+		}
+	case query.DMLDelete:
+		if err = s.conn.routeDelete(s.mutation, args); err == nil {
+			if jf := s.mutation.JoinFilter(); jf != nil {
+				plan.keys, err = s.conn.matchingJoinKeysLocked(
+					ctx, s.mutation.Tree().Delete.Filter, jf, s.mutation.JoinKey(), args, t, limits,
+				)
+			} else {
+				plan.keys, err = s.conn.matchingKeysLocked(ctx, s.mutation, args, t, limits, 0)
+			}
+		}
+	default:
+		return plan, errors.New("vibedb: internal mutation image capture requires UPDATE or DELETE")
+	}
+	if err != nil {
+		return plan, err
+	}
+	if s.mutation.Kind() == query.DMLUpdate && len(plan.assignments) == 0 && !isSyntheticRowID(t.meta.PrimaryKey) {
+		if err := checkUpdateReplacementKeys(t, plan.document, plan.keys, limits.MaxKeyBytes); err != nil {
+			return plan, err
+		}
+	}
+	return plan, nil
+}
+
+func (s *stmt) materializeCaptureColumnPostimage(
+	t *table,
+	limits durable.Options,
+	key string,
+	oldDoc []byte,
+	assignments []sqlast.UpdateAssignment,
+	args []any,
+	routeScratch *[]byte,
+	stagedBytes *int,
+) ([]byte, error) {
+	replacement, err := materializeColumnAssignmentsWithMeta(
+		s.mutation, &s.conn.exec, oldDoc, assignments, args,
+		limits.MaxDocumentBytes, t.meta, s.conn.exprEnv(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	replacement, err = applyGeneratedColumns(replacement, t.meta, limits.MaxDocumentBytes, false)
+	if err != nil {
+		return nil, err
+	}
+	replacement, err = canonicalMutationCapturePostimage(replacement, limits.MaxDocumentBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateDocument(t.schema, replacement, limits.MaxDocumentBytes, &s.conn.insertTape); err != nil {
+		return nil, err
+	}
+	if err := t.meta.validateCheckConstraints(replacement, s.conn.sqlClock()); err != nil {
+		return nil, err
+	}
+	*routeScratch, err = s.conn.routeUpdateInto(s.mutation, args, replacement, (*routeScratch)[:0])
+	if err != nil {
+		return nil, err
+	}
+	if err := checkUpdateReplacementKey(t, key, replacement, limits.MaxKeyBytes); err != nil {
+		return nil, err
+	}
+	*stagedBytes, err = admitUpdateCaptureBytes(*stagedBytes, len(key), len(replacement), limits.MaxBatchBytes, s.mutation.Table())
+	if err != nil {
+		return nil, err
+	}
+	return replacement, nil
+}
+
+func (s *stmt) buildCaptureUpdatePostimagesLocked(
+	ctx context.Context,
+	t *table,
+	limits durable.Options,
+	snapshot *durable.Snapshot,
+	args []any,
+	plan *captureImagesPlan,
+	scratch *[]byte,
+) ([]seedDocument, error) {
+	if plan.hasJoinUpdateSeeds {
+		return plan.joinUpdateSeeds, nil
+	}
+	postimages := make([]seedDocument, 0, len(plan.keys))
+	if len(plan.assignments) == 0 {
+		if err := validateDocument(t.schema, plan.document, limits.MaxDocumentBytes, &s.conn.insertTape); err != nil {
+			return nil, err
+		}
+		for _, key := range plan.keys {
+			var err error
+			*scratch, err = loadSnapshotDocChecked(ctx, snapshot, (*scratch)[:0], key)
+			if err != nil {
+				return nil, err
+			}
+			postimages = append(postimages, seedDocument{key: key, document: plan.document})
+		}
+	} else {
+		stagedBytes := 0
+		var routeScratch []byte
+		for _, key := range plan.keys {
+			var err error
+			*scratch, err = loadSnapshotDocChecked(ctx, snapshot, (*scratch)[:0], key)
+			if err != nil {
+				return nil, err
+			}
+			replacement, err := s.materializeCaptureColumnPostimage(
+				t, limits, key, *scratch, plan.assignments, args, &routeScratch, &stagedBytes,
+			)
+			if err != nil {
+				return nil, err
+			}
+			postimages = append(postimages, seedDocument{key: key, document: replacement})
+		}
+	}
+	if err := t.checkUnique(ctx, postimages); err != nil {
+		return nil, err
+	}
+	return postimages, nil
+}
+
 func (s *stmt) captureMutationImagesInto(
 	ctx context.Context,
 	args []any,
@@ -368,90 +547,18 @@ func (s *stmt) captureMutationImagesInto(
 	if err != nil {
 		return err
 	}
-
 	if s.mutation.Kind() == query.DMLInsert {
 		return s.captureInsertConflictImagesLocked(ctx, args, t, limits, visit)
 	}
-	var (
-		assignments        []sqlast.UpdateAssignment
-		document           []byte
-		keys               []string
-		joinUpdateSeeds    []seedDocument
-		hasJoinUpdateSeeds bool
-	)
-	switch s.mutation.Kind() {
-	case query.DMLUpdate:
-		assignments = s.mutation.Tree().Update.Assignments
-		if len(assignments) != 0 {
-			// A column UPDATE first proves that its predicate addresses one
-			// physical shard. Per-row postimages below then prove that no row
-			// moves out of that shard.
-			if err := s.validateAndRouteColumnUpdate(t, assignments, args, true); err != nil {
-				return err
-			}
-			if jf := s.mutation.JoinFilter(); jf != nil {
-				keys, joinUpdateSeeds, err = s.conn.materializeUpdateFromJoinLocked(
-					ctx, s.mutation, jf, args, t, assignments, limits, true, nil,
-				)
-				hasJoinUpdateSeeds = true
-			} else {
-				keys, err = s.conn.matchingKeysLocked(
-					ctx, s.mutation, args, t, limits, 0,
-				)
-			}
-		} else {
-			document, err = operandDocument(
-				s.mutation, s.mutation.Tree().Update.Doc, args,
-			)
-			if err == nil {
-				document, err = applyGeneratedColumns(document, t.meta, limits.MaxDocumentBytes, false)
-			}
-			if err == nil {
-				document, err = canonicalMutationCapturePostimage(
-					document, limits.MaxDocumentBytes,
-				)
-			}
-			if err == nil {
-				err = s.conn.routeUpdate(s.mutation, args, document)
-			}
-			if err == nil {
-				keys, err = s.conn.matchingKeysLocked(
-					ctx, s.mutation, args, t, limits, len(document),
-				)
-			}
-		}
-	case query.DMLDelete:
-		if err = s.conn.routeDelete(s.mutation, args); err == nil {
-			if jf := s.mutation.JoinFilter(); jf != nil {
-				keys, err = s.conn.matchingJoinKeysLocked(
-					ctx, s.mutation.Tree().Delete.Filter, jf, s.mutation.JoinKey(), args, t, limits,
-				)
-			} else {
-				keys, err = s.conn.matchingKeysLocked(
-					ctx, s.mutation, args, t, limits, 0,
-				)
-			}
-		}
-	default:
-		return errors.New(
-			"vibedb: internal mutation image capture requires UPDATE or DELETE",
-		)
-	}
+	plan, err := s.prepareCaptureImagesPlanLocked(ctx, t, limits, args)
 	if err != nil {
 		return err
 	}
-	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 && !isSyntheticRowID(t.meta.PrimaryKey) {
-		if err := checkUpdateReplacementKeys(t, document, keys, limits.MaxKeyBytes); err != nil {
-			return err
-		}
-	}
-	if len(keys) == 0 {
+	if len(plan.keys) == 0 {
 		return contextCheckpoint(ctx)
 	}
 	if t.collection == nil {
-		return errors.New(
-			"vibedb: selected mutation capture keys have no materialized table",
-		)
+		return errors.New("vibedb: selected mutation capture keys have no materialized table")
 	}
 	snapshot, err := t.collection.Snapshot()
 	if err != nil {
@@ -461,113 +568,28 @@ func (s *stmt) captureMutationImagesInto(
 
 	scratch := s.conn.pointRaw[:0]
 	defer func() { s.conn.pointRaw = scratch[:0] }()
-	postimages := make([]seedDocument, 0, len(keys))
-	loadSnapDoc := func(key string) error {
-		if err := contextCheckpoint(ctx); err != nil {
-			return err
-		}
-		var found bool
-		var lErr error
-		scratch, found, lErr = snapshot.AppendDocument(scratch[:0], byteview.Bytes(key))
-		if lErr != nil {
-			return lErr
-		}
-		if !found {
-			return ErrTransactionConflict
-		}
-		return nil
-	}
+	var postimages []seedDocument
 	if s.mutation.Kind() == query.DMLUpdate {
-		if hasJoinUpdateSeeds {
-			postimages = joinUpdateSeeds
-		} else if len(assignments) == 0 {
-			if err := validateDocument(
-				t.schema, document, limits.MaxDocumentBytes,
-				&s.conn.insertTape,
-			); err != nil {
-				return err
-			}
-			for _, key := range keys {
-				if err := loadSnapDoc(key); err != nil {
-					return err
-				}
-				postimages = append(postimages, seedDocument{
-					key: key, document: document,
-				})
-			}
-		} else {
-			stagedBytes := 0
-			var routeScratch []byte
-			for _, key := range keys {
-				if err := loadSnapDoc(key); err != nil {
-					return err
-				}
-				replacement, materializeErr := materializeColumnAssignmentsWithMeta(
-					s.mutation, &s.conn.exec, scratch, assignments, args,
-					limits.MaxDocumentBytes, t.meta, s.conn.exprEnv(),
-				)
-				if materializeErr != nil {
-					return materializeErr
-				}
-				replacement, materializeErr = applyGeneratedColumns(
-					replacement, t.meta, limits.MaxDocumentBytes, false,
-				)
-				if materializeErr != nil {
-					return materializeErr
-				}
-				replacement, materializeErr = canonicalMutationCapturePostimage(
-					replacement, limits.MaxDocumentBytes,
-				)
-				if materializeErr != nil {
-					return materializeErr
-				}
-				if err := validateDocument(
-					t.schema, replacement, limits.MaxDocumentBytes,
-					&s.conn.insertTape,
-				); err != nil {
-					return err
-				}
-				if err := t.meta.validateCheckConstraints(replacement, s.conn.sqlClock()); err != nil {
-					return err
-				}
-				routeScratch, err = s.conn.routeUpdateInto(
-					s.mutation, args, replacement, routeScratch[:0],
-				)
-				if err != nil {
-					return err
-				}
-				if err := checkUpdateReplacementKey(t, key, replacement, limits.MaxKeyBytes); err != nil {
-					return err
-				}
-				stagedBytes, err = admitUpdateCaptureBytes(stagedBytes, len(key), len(replacement), limits.MaxBatchBytes, s.mutation.Table())
-				if err != nil {
-					return err
-				}
-				postimages = append(postimages, seedDocument{
-					key: key, document: replacement,
-				})
-			}
-		}
-		if !hasJoinUpdateSeeds {
-			if err := t.checkUnique(ctx, postimages); err != nil {
-				return err
-			}
+		postimages, err = s.buildCaptureUpdatePostimagesLocked(ctx, t, limits, snapshot, args, &plan, &scratch)
+		if err != nil {
+			return err
 		}
 	} else {
 		// DELETE has no postimage to stage, but every old row must still be
 		// readable before a callback can observe the first one.
-		for _, key := range keys {
-			if err := loadSnapDoc(key); err != nil {
+		for _, key := range plan.keys {
+			scratch, err = loadSnapshotDocChecked(ctx, snapshot, scratch[:0], key)
+			if err != nil {
 				return err
 			}
 		}
 	}
-
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
-	for i, key := range keys {
-		if err := loadSnapDoc(key); err != nil {
+	for i, key := range plan.keys {
+		scratch, err = loadSnapshotDocChecked(ctx, snapshot, scratch[:0], key)
+		if err != nil {
 			return err
 		}
 		var after []byte

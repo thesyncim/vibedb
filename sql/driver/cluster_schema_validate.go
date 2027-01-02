@@ -26,19 +26,7 @@ const (
 	ClusterSchemaProvisioning
 )
 
-// ValidateClusterSchemaStatement refuses, by name, every schema statement the
-// cluster cannot carry out and then enforce on the given path. A replicated
-// table is a placement keyed by one primary-key column whose rows the shard
-// validates only against column types and NOT NULL; a constraint accepted in
-// the declaration but never checked on a write would silently admit violating
-// rows. ALTER TABLE accepts only ADD COLUMN of a nullable column with no
-// constraints: every other action would need a coordinated rewrite of
-// existing rows that does not exist, and a NOT NULL column cannot be added to
-// rows that lack it.
-func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, path ClusterSchemaPath) error {
-	if statement == nil {
-		return nil
-	}
+func validateClusterTriggerOrFunc(text string, statement *vibesql.Statement, path ClusterSchemaPath) error {
 	refuse := func(pos int, reason string) error {
 		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
 	}
@@ -62,210 +50,265 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		if path != ClusterSchemaOnline || statement.DropFunction == nil || statement.DropFunction.Cascade {
 			return refuse(0, "distributed DROP FUNCTION requires RESTRICT")
 		}
-	case vibesql.KindCreateTable:
-		create := statement.CreateTable
-		if create == nil {
-			return nil
-		}
-		if create.AsQuery != nil {
-			if path == ClusterSchemaProvisioning {
-				return refuse(create.Pos, "CREATE TABLE ... AS cannot provision a cluster table: provisioning runs no query")
+	}
+	return nil
+}
+
+func validateClusterCreateTableAccessAndPartition(text string, create *vibesql.CreateTableStmt) error {
+	refuse := func(pos int, reason string) error {
+		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
+	}
+	if create.AccessMethod != "" {
+		switch {
+		case eqFoldASCII(create.AccessMethod, "columnar"):
+			if len(create.Columns) == 0 {
+				return refuse(create.Pos, "CREATE TABLE ... USING columnar requires declared typed columns")
 			}
-			return nil
-		}
-		if create.AccessMethod != "" {
-			switch {
-			case eqFoldASCII(create.AccessMethod, "columnar"):
-				if len(create.Columns) == 0 {
-					return refuse(create.Pos, "CREATE TABLE ... USING columnar requires declared typed columns")
-				}
-				for i := range create.Columns {
-					col := &create.Columns[i]
-					if col.Path == nil || len(col.Path.Segments) != 1 || col.Path.Segments[0].IsIndex {
-						return refuse(col.Pos, "CREATE TABLE ... USING columnar requires top-level columns")
-					}
-				}
-			case eqFoldASCII(create.AccessMethod, "row") ||
-				eqFoldASCII(create.AccessMethod, "heap") ||
-				eqFoldASCII(create.AccessMethod, "document"):
-			default:
-				return refuse(create.Pos, "CREATE TABLE ... USING "+create.AccessMethod+" is not supported on the cluster endpoint")
-			}
-		}
-		if len(create.StorageOptions) > 0 {
-			if _, _, _, _, err := parsePartitionOptions(create.StorageOptions); err != nil {
-				return refuse(create.Pos, err.Error())
-			}
-		}
-		if create.PartitionBy != nil {
-			if create.PartitionBy.Strategy != "RANGE" {
-				return refuse(create.PartitionBy.Pos, "only PARTITION BY RANGE is supported on the cluster endpoint")
-			}
-			if create.PartitionBy.Column == nil || len(create.PartitionBy.Column.Segments) == 0 {
-				return refuse(create.PartitionBy.Pos, "PARTITION BY RANGE requires a column name")
-			}
-		}
-		if create.PartitionOf != nil {
-			if create.PartitionOf.Parent == "" {
-				return refuse(create.PartitionOf.Pos, "PARTITION OF requires a parent table name")
-			}
-			return nil
-		}
-		const maxClusterPrimaryKeyColumns = 4
-		if len(create.PrimaryKey) < 1 || len(create.PrimaryKey) > maxClusterPrimaryKeyColumns {
-			return refuse(create.Pos, "a cluster table requires a PRIMARY KEY of 1 to 4 columns, which is its placement key")
-		}
-		var pkPtrs [maxClusterPrimaryKeyColumns]string
-		for i, pkPath := range create.PrimaryKey {
-			if pkPath == nil || len(pkPath.Segments) == 0 {
-				return refuse(create.Pos, "PRIMARY KEY column path on the cluster endpoint must be non-empty")
-			}
-			ptr := string(pkPath.AppendPointer(nil))
-			for j := 0; j < i; j++ {
-				if pkPtrs[j] == ptr {
-					return refuse(create.Pos, "PRIMARY KEY on the cluster endpoint cannot repeat column "+strings.TrimPrefix(ptr, "/"))
+			for i := range create.Columns {
+				col := &create.Columns[i]
+				if col.Path == nil || len(col.Path.Segments) != 1 || col.Path.Segments[0].IsIndex {
+					return refuse(col.Pos, "CREATE TABLE ... USING columnar requires top-level columns")
 				}
 			}
-			pkPtrs[i] = ptr
-			for ci := range create.Columns {
-				col := &create.Columns[ci]
-				if col.Path != nil && string(col.Path.AppendPointer(nil)) == ptr {
-					nonNull := col.Type &^ vibesql.TypeNull
-					if nonNull != 0 && (nonNull&(vibesql.TypeString|vibesql.TypeNumber|vibesql.TypeInteger)) == 0 {
-						return refuse(col.Pos, "PRIMARY KEY column "+strings.TrimPrefix(ptr, "/")+" on the cluster endpoint must be a string or numeric type")
-					}
-					break
-				}
-			}
+		case eqFoldASCII(create.AccessMethod, "row") ||
+			eqFoldASCII(create.AccessMethod, "heap") ||
+			eqFoldASCII(create.AccessMethod, "document"):
+		default:
+			return refuse(create.Pos, "CREATE TABLE ... USING "+create.AccessMethod+" is not supported on the cluster endpoint")
 		}
-		if len(create.Excludes) != 0 {
-			return refuse(create.Pos, "EXCLUDE constraints are not supported on the cluster endpoint")
-		}
-		if len(create.UniqueConstraints) != 0 {
-			for _, uq := range create.UniqueConstraints {
-				if len(uq) < 1 || len(uq) > 4 {
-					return refuse(create.Pos, "UNIQUE constraints on the cluster endpoint support between 1 and 4 columns")
-				}
-			}
-		}
-		if len(create.CheckConstraints) != 0 {
-			for i := range create.CheckSQLs {
-				if err := validateClusterCheckExpression(text, create.Pos, create.CheckSQLs[i]); err != nil {
-					return err
-				}
-			}
-			if len(create.CheckSQLs) != len(create.CheckConstraints) {
-				return refuse(create.Pos, "CHECK constraints without raw SQL text are not supported on the cluster endpoint")
-			}
-		}
-		for i := range create.ForeignKeys {
-			if err := validateClusterForeignKeyDef(text, &create.ForeignKeys[i]); err != nil {
-				return err
-			}
-		}
-		if err := validateGeneratedColumnDefs(create.Columns); errors.Is(err, ErrNotImmutable) {
-			return err
-		} else if err != nil {
+	}
+	if len(create.StorageOptions) > 0 {
+		if _, _, _, _, err := parsePartitionOptions(create.StorageOptions); err != nil {
 			return refuse(create.Pos, err.Error())
 		}
-		for i := range create.Columns {
-			if err := clusterColumnRefusal(text, &create.Columns[i], false); err != nil {
-				return err
+	}
+	if create.PartitionBy != nil {
+		if create.PartitionBy.Strategy != "RANGE" {
+			return refuse(create.PartitionBy.Pos, "only PARTITION BY RANGE is supported on the cluster endpoint")
+		}
+		if create.PartitionBy.Column == nil || len(create.PartitionBy.Column.Segments) == 0 {
+			return refuse(create.PartitionBy.Pos, "PARTITION BY RANGE requires a column name")
+		}
+	}
+	return nil
+}
+
+func validateClusterCreateTablePK(text string, create *vibesql.CreateTableStmt) error {
+	refuse := func(pos int, reason string) error {
+		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
+	}
+	const maxClusterPrimaryKeyColumns = 4
+	if len(create.PrimaryKey) < 1 || len(create.PrimaryKey) > maxClusterPrimaryKeyColumns {
+		return refuse(create.Pos, "a cluster table requires a PRIMARY KEY of 1 to 4 columns, which is its placement key")
+	}
+	var pkPtrs [maxClusterPrimaryKeyColumns]string
+	for i, pkPath := range create.PrimaryKey {
+		if pkPath == nil || len(pkPath.Segments) == 0 {
+			return refuse(create.Pos, "PRIMARY KEY column path on the cluster endpoint must be non-empty")
+		}
+		ptr := string(pkPath.AppendPointer(nil))
+		for j := 0; j < i; j++ {
+			if pkPtrs[j] == ptr {
+				return refuse(create.Pos, "PRIMARY KEY on the cluster endpoint cannot repeat column "+strings.TrimPrefix(ptr, "/"))
 			}
 		}
-		if create.AsQuery == nil {
-			compiled, err := CompileClusterTableConstraints(text)
-			if err != nil {
-				return err
-			}
-			if compiled != nil {
-				return compiled.meta.validateRules()
+		pkPtrs[i] = ptr
+		for ci := range create.Columns {
+			col := &create.Columns[ci]
+			if col.Path != nil && string(col.Path.AppendPointer(nil)) == ptr {
+				nonNull := col.Type &^ vibesql.TypeNull
+				if nonNull != 0 && (nonNull&(vibesql.TypeString|vibesql.TypeNumber|vibesql.TypeInteger)) == 0 {
+					return refuse(col.Pos, "PRIMARY KEY column "+strings.TrimPrefix(ptr, "/")+" on the cluster endpoint must be a string or numeric type")
+				}
+				break
 			}
 		}
-	case vibesql.KindAlterTable:
-		alter := statement.AlterTable
-		if alter == nil {
-			return nil
-		}
+	}
+	return nil
+}
+
+func validateClusterCreateTable(text string, create *vibesql.CreateTableStmt, path ClusterSchemaPath) error {
+	if create == nil {
+		return nil
+	}
+	refuse := func(pos int, reason string) error {
+		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
+	}
+	if create.AsQuery != nil {
 		if path == ClusterSchemaProvisioning {
-			return refuse(alter.Pos, "ALTER TABLE cannot be part of a provisioned table declaration")
+			return refuse(create.Pos, "CREATE TABLE ... AS cannot provision a cluster table: provisioning runs no query")
 		}
-		switch alter.Action {
-		case vibesql.AlterAddColumn:
-			return clusterColumnRefusal(text, &alter.Column, true)
-		case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint, vibesql.AlterRenameConstraint:
-			return nil
-		case vibesql.AlterAttachPartition, vibesql.AlterDetachPartition:
-			return refuse(alter.Pos, "ALTER TABLE ATTACH/DETACH PARTITION is not supported on the cluster endpoint")
-		case vibesql.AlterExpirePartitions, vibesql.AlterSeal:
-			return nil
-		case vibesql.AlterRenameTable:
-			if alter.NewName == "" {
-				return refuse(alter.Pos, "ALTER TABLE RENAME TO requires a valid table name")
-			}
-			return nil
-		case vibesql.AlterRenameColumn:
-			if alter.Column.Path == nil || len(alter.Column.Path.Segments) != 1 || alter.Column.Path.Segments[0].IsIndex || alter.NewName == "" {
-				return refuse(alter.Pos, "ALTER TABLE RENAME COLUMN on the cluster endpoint supports only top-level columns")
-			}
-			return nil
-		case vibesql.AlterSetType:
-			if alter.Column.Path == nil || len(alter.Column.Path.Segments) != 1 || alter.Column.Path.Segments[0].IsIndex {
-				return refuse(alter.Pos, "ALTER TABLE ALTER COLUMN TYPE on the cluster endpoint supports only top-level columns")
-			}
-			if alter.UsingSQL != "" {
-				if err := validateAlterTypeUsingExpr(text, alter.Pos, alter.UsingExpr, alter.UsingSQL); err != nil {
-					return err
-				}
-			}
-			return nil
-		case vibesql.AlterSetDefault:
-			return validateClusterDefaultExpression(text, alter.Pos, &alter.Column)
-		case vibesql.AlterAddConstraint:
-			if alter.ForeignKey != nil {
-				return refuse(alter.Pos, "ALTER TABLE ADD CONSTRAINT FOREIGN KEY is not supported on the cluster endpoint: declare FOREIGN KEY on CREATE TABLE")
-			}
-			if alter.Column.CheckExpr == nil || strings.TrimSpace(alter.Column.CheckSQL) == "" {
-				return refuse(alter.Pos, "ALTER TABLE ADD CONSTRAINT on the cluster endpoint supports only CHECK constraints")
-			}
-			return validateClusterCheckExpression(text, alter.Pos, alter.Column.CheckSQL)
-		default:
-			return refuse(alter.Pos, "ALTER TABLE action is not supported on the cluster endpoint")
+		return nil
+	}
+	if err := validateClusterCreateTableAccessAndPartition(text, create); err != nil {
+		return err
+	}
+	if create.PartitionOf != nil {
+		if create.PartitionOf.Parent == "" {
+			return refuse(create.PartitionOf.Pos, "PARTITION OF requires a parent table name")
 		}
-	case vibesql.KindCreateIndex:
-		index := statement.CreateIndex
-		if ClusterCoveringIndex(index) {
-			if path == ClusterSchemaProvisioning {
-				return refuse(0, "CREATE INDEX ... INCLUDE requires the online schema coordinator")
-			}
-			if len(index.Paths) < 1 || len(index.Paths) > 4 {
-				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint supports between 1 and 4 key columns")
-			}
-			if index.Method != "" || index.Where != nil {
-				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint supports only exact scalar indexes over all rows: no access method or WHERE")
-			}
-			if len(index.Include) >= clusterKeyspaceWidth {
-				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint stores at most 8 columns with the primary key")
-			}
-			for i, include := range index.Include {
-				for _, prior := range index.Include[:i] {
-					if include.Spec() == prior.Spec() {
-						return refuse(0, "CREATE INDEX ... INCLUDE cannot repeat column "+include.Spec())
-					}
-				}
-			}
-			return nil
+		return nil
+	}
+	if err := validateClusterCreateTablePK(text, create); err != nil {
+		return err
+	}
+	if len(create.Excludes) != 0 {
+		return refuse(create.Pos, "EXCLUDE constraints are not supported on the cluster endpoint")
+	}
+	for _, uq := range create.UniqueConstraints {
+		if len(uq) < 1 || len(uq) > 4 {
+			return refuse(create.Pos, "UNIQUE constraints on the cluster endpoint support between 1 and 4 columns")
 		}
-		if index == nil || !index.Unique {
-			return nil
+	}
+	if len(create.CheckConstraints) != 0 {
+		for i := range create.CheckSQLs {
+			if err := validateClusterCheckExpression(text, create.Pos, create.CheckSQLs[i]); err != nil {
+				return err
+			}
+		}
+		if len(create.CheckSQLs) != len(create.CheckConstraints) {
+			return refuse(create.Pos, "CHECK constraints without raw SQL text are not supported on the cluster endpoint")
+		}
+	}
+	for i := range create.ForeignKeys {
+		if err := validateClusterForeignKeyDef(text, &create.ForeignKeys[i]); err != nil {
+			return err
+		}
+	}
+	if err := validateGeneratedColumnDefs(create.Columns); errors.Is(err, ErrNotImmutable) {
+		return err
+	} else if err != nil {
+		return refuse(create.Pos, err.Error())
+	}
+	for i := range create.Columns {
+		if err := clusterColumnRefusal(text, &create.Columns[i], false); err != nil {
+			return err
+		}
+	}
+	compiled, err := CompileClusterTableConstraints(text)
+	if err != nil {
+		return err
+	}
+	if compiled != nil {
+		return compiled.meta.validateRules()
+	}
+	return nil
+}
+
+func validateClusterAlterTable(text string, alter *vibesql.AlterTableStmt, path ClusterSchemaPath) error {
+	if alter == nil {
+		return nil
+	}
+	refuse := func(pos int, reason string) error {
+		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
+	}
+	if path == ClusterSchemaProvisioning {
+		return refuse(alter.Pos, "ALTER TABLE cannot be part of a provisioned table declaration")
+	}
+	switch alter.Action {
+	case vibesql.AlterAddColumn:
+		return clusterColumnRefusal(text, &alter.Column, true)
+	case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint, vibesql.AlterRenameConstraint:
+		return nil
+	case vibesql.AlterAttachPartition, vibesql.AlterDetachPartition:
+		return refuse(alter.Pos, "ALTER TABLE ATTACH/DETACH PARTITION is not supported on the cluster endpoint")
+	case vibesql.AlterExpirePartitions, vibesql.AlterSeal:
+		return nil
+	case vibesql.AlterRenameTable:
+		if alter.NewName == "" {
+			return refuse(alter.Pos, "ALTER TABLE RENAME TO requires a valid table name")
+		}
+		return nil
+	case vibesql.AlterRenameColumn:
+		if alter.Column.Path == nil || len(alter.Column.Path.Segments) != 1 || alter.Column.Path.Segments[0].IsIndex || alter.NewName == "" {
+			return refuse(alter.Pos, "ALTER TABLE RENAME COLUMN on the cluster endpoint supports only top-level columns")
+		}
+		return nil
+	case vibesql.AlterSetType:
+		if alter.Column.Path == nil || len(alter.Column.Path.Segments) != 1 || alter.Column.Path.Segments[0].IsIndex {
+			return refuse(alter.Pos, "ALTER TABLE ALTER COLUMN TYPE on the cluster endpoint supports only top-level columns")
+		}
+		if alter.UsingSQL != "" {
+			if err := validateAlterTypeUsingExpr(text, alter.Pos, alter.UsingExpr, alter.UsingSQL); err != nil {
+				return err
+			}
+		}
+		return nil
+	case vibesql.AlterSetDefault:
+		return validateClusterDefaultExpression(text, alter.Pos, &alter.Column)
+	case vibesql.AlterAddConstraint:
+		if alter.ForeignKey != nil {
+			return refuse(alter.Pos, "ALTER TABLE ADD CONSTRAINT FOREIGN KEY is not supported on the cluster endpoint: declare FOREIGN KEY on CREATE TABLE")
+		}
+		if alter.Column.CheckExpr == nil || strings.TrimSpace(alter.Column.CheckSQL) == "" {
+			return refuse(alter.Pos, "ALTER TABLE ADD CONSTRAINT on the cluster endpoint supports only CHECK constraints")
+		}
+		return validateClusterCheckExpression(text, alter.Pos, alter.Column.CheckSQL)
+	default:
+		return refuse(alter.Pos, "ALTER TABLE action is not supported on the cluster endpoint")
+	}
+}
+
+func validateClusterCreateIndex(text string, index *vibesql.CreateIndexStmt, path ClusterSchemaPath) error {
+	refuse := func(pos int, reason string) error {
+		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
+	}
+	if ClusterCoveringIndex(index) {
+		if path == ClusterSchemaProvisioning {
+			return refuse(0, "CREATE INDEX ... INCLUDE requires the online schema coordinator")
 		}
 		if len(index.Paths) < 1 || len(index.Paths) > 4 {
-			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports between 1 and 4 columns")
+			return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint supports between 1 and 4 key columns")
 		}
-		if index.Method != "" || index.Where != nil || len(index.Include) != 0 {
-			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports only exact scalar indexes over all rows: no access method, WHERE, or INCLUDE")
+		if index.Method != "" || index.Where != nil {
+			return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint supports only exact scalar indexes over all rows: no access method or WHERE")
 		}
-		return index.CheckUnique(text)
+		if len(index.Include) >= clusterKeyspaceWidth {
+			return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint stores at most 8 columns with the primary key")
+		}
+		for i, include := range index.Include {
+			for _, prior := range index.Include[:i] {
+				if include.Spec() == prior.Spec() {
+					return refuse(0, "CREATE INDEX ... INCLUDE cannot repeat column "+include.Spec())
+				}
+			}
+		}
+		return nil
+	}
+	if index == nil || !index.Unique {
+		return nil
+	}
+	if len(index.Paths) < 1 || len(index.Paths) > 4 {
+		return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports between 1 and 4 columns")
+	}
+	if index.Method != "" || index.Where != nil || len(index.Include) != 0 {
+		return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports only exact scalar indexes over all rows: no access method, WHERE, or INCLUDE")
+	}
+	return index.CheckUnique(text)
+}
+
+// ValidateClusterSchemaStatement refuses, by name, every schema statement the
+// cluster cannot carry out and then enforce on the given path. A replicated
+// table is a placement keyed by one primary-key column whose rows the shard
+// validates only against column types and NOT NULL; a constraint accepted in
+// the declaration but never checked on a write would silently admit violating
+// rows. ALTER TABLE accepts only ADD COLUMN of a nullable column with no
+// constraints: every other action would need a coordinated rewrite of
+// existing rows that does not exist, and a NOT NULL column cannot be added to
+// rows that lack it.
+func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, path ClusterSchemaPath) error {
+	if statement == nil {
+		return nil
+	}
+	switch statement.Kind {
+	case vibesql.KindCreateTrigger, vibesql.KindDropTrigger, vibesql.KindCreateFunction, vibesql.KindDropFunction:
+		return validateClusterTriggerOrFunc(text, statement, path)
+	case vibesql.KindCreateTable:
+		return validateClusterCreateTable(text, statement.CreateTable, path)
+	case vibesql.KindAlterTable:
+		return validateClusterAlterTable(text, statement.AlterTable, path)
+	case vibesql.KindCreateIndex:
+		return validateClusterCreateIndex(text, statement.CreateIndex, path)
 	case vibesql.KindCreatePropertyGraph:
 		_, err := DescribePropertyGraph(statement.CreatePropertyGraph, text)
 		return err
