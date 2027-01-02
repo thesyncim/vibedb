@@ -47,6 +47,7 @@ const (
 type CaseResult struct {
 	ID        string
 	Target    string
+	Layer     string
 	Category  string
 	Isolation string
 	Status    Status
@@ -79,6 +80,9 @@ func (r *SuiteReport) FormatMarkdown() string {
 		if rows[i].Target != rows[j].Target {
 			return rows[i].Target < rows[j].Target
 		}
+		if rows[i].Layer != rows[j].Layer {
+			return rows[i].Layer < rows[j].Layer
+		}
 		if rows[i].Category != rows[j].Category {
 			return rows[i].Category < rows[j].Category
 		}
@@ -89,11 +93,16 @@ func (r *SuiteReport) FormatMarkdown() string {
 	})
 
 	var b strings.Builder
-	b.WriteString("| Target | Category | Case | Isolation | Status | Expected | Actual | Detail |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("| Target | Layer | Category | Case | Isolation | Status | Expected | Actual | Detail |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, cr := range rows {
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s |\n",
+		layer := cr.Layer
+		if layer == "" {
+			layer = "document"
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
 			mdCell(cr.Target),
+			mdCell(layer),
 			mdCell(cr.Category),
 			mdCell(cr.ID),
 			mdCell(cr.Isolation),
