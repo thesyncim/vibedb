@@ -144,12 +144,19 @@ func (s *durableGroupScratch) ensureDense(capN int, aggs []exprjit.AggSpec) {
 }
 
 func (s *durableGroupScratch) clearTouched(touched []uint32, capN, nAggs int, is2Col bool) {
-	for _, slot := range touched {
-		s.keys[slot] = 0
-		if is2Col {
-			s.keys2[slot] = 0
+	if is2Col {
+		keys, keys2, counts := s.keys, s.keys2, s.counts
+		for _, slot := range touched {
+			keys[slot] = 0
+			keys2[slot] = 0
+			counts[slot] = 0
 		}
-		s.counts[slot] = 0
+	} else {
+		keys, counts := s.keys, s.counts
+		for _, slot := range touched {
+			keys[slot] = 0
+			counts[slot] = 0
+		}
 	}
 	for ai := range nAggs {
 		cnt := s.aggCounts[ai]
@@ -160,13 +167,26 @@ func (s *durableGroupScratch) clearTouched(touched []uint32, capN, nAggs int, is
 		arg := s.argRows[ai]
 		hasVal := len(val) >= capN
 		hasArg := len(arg) >= capN
-		for _, slot := range touched {
-			cnt[slot] = 0
-			if hasVal {
+		switch {
+		case hasVal && hasArg:
+			for _, slot := range touched {
+				cnt[slot] = 0
+				val[slot] = 0
+				arg[slot] = 0
+			}
+		case hasVal:
+			for _, slot := range touched {
+				cnt[slot] = 0
 				val[slot] = 0
 			}
-			if hasArg {
+		case hasArg:
+			for _, slot := range touched {
+				cnt[slot] = 0
 				arg[slot] = 0
+			}
+		default:
+			for _, slot := range touched {
+				cnt[slot] = 0
 			}
 		}
 	}

@@ -175,46 +175,189 @@ func topKWinnerBetterF64(ai int32, as float64, aNull bool, bi int32, bs float64,
 }
 
 func sortTopKI64Full(idxs []int32, scores []int64, nulls []bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) {
-	for i := 1; i < len(idxs); i++ {
-		iv, sv, nv, j := idxs[i], scores[i], nulls[i], i-1
-		for j >= 0 && topKWinnerBetterI64(iv, sv, nv, idxs[j], scores[j], nulls[j], desc, nullsFirst, tieBreak) {
-			idxs[j+1], scores[j+1], nulls[j+1] = idxs[j], scores[j], nulls[j]
-			j--
+	n := len(idxs)
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			iv, sv, nv, j := idxs[i], scores[i], nulls[i], i-1
+			for j >= 0 && topKWinnerBetterI64(iv, sv, nv, idxs[j], scores[j], nulls[j], desc, nullsFirst, tieBreak) {
+				idxs[j+1], scores[j+1], nulls[j+1] = idxs[j], scores[j], nulls[j]
+				j--
+			}
+			idxs[j+1], scores[j+1], nulls[j+1] = iv, sv, nv
 		}
-		idxs[j+1], scores[j+1], nulls[j+1] = iv, sv, nv
+		return
+	}
+	// Max-heap by winner order (worst element at root) -> descending sort places best first.
+	siftDown := func(lo, hi int) {
+		iv, sv, nv := idxs[lo], scores[lo], nulls[lo]
+		root := lo
+		for {
+			child := root*2 + 1
+			if child >= hi {
+				break
+			}
+			ci, cs, cn := idxs[child], scores[child], nulls[child]
+			if child+1 < hi {
+				ri, rs, rn := idxs[child+1], scores[child+1], nulls[child+1]
+				if topKWinnerBetterI64(ci, cs, cn, ri, rs, rn, desc, nullsFirst, tieBreak) {
+					child, ci, cs, cn = child+1, ri, rs, rn
+				}
+			}
+			if !topKWinnerBetterI64(iv, sv, nv, ci, cs, cn, desc, nullsFirst, tieBreak) {
+				break
+			}
+			idxs[root], scores[root], nulls[root] = ci, cs, cn
+			root = child
+		}
+		idxs[root], scores[root], nulls[root] = iv, sv, nv
+	}
+	for i := (n - 2) / 2; i >= 0; i-- {
+		siftDown(i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		idxs[0], idxs[end] = idxs[end], idxs[0]
+		scores[0], scores[end] = scores[end], scores[0]
+		nulls[0], nulls[end] = nulls[end], nulls[0]
+		siftDown(0, end)
 	}
 }
 
 func sortTopKF64Full(idxs []int32, scores []float64, nulls []bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) {
-	for i := 1; i < len(idxs); i++ {
-		iv, sv, nv, j := idxs[i], scores[i], nulls[i], i-1
-		for j >= 0 && topKWinnerBetterF64(iv, sv, nv, idxs[j], scores[j], nulls[j], desc, nullsFirst, tieBreak) {
-			idxs[j+1], scores[j+1], nulls[j+1] = idxs[j], scores[j], nulls[j]
-			j--
+	n := len(idxs)
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			iv, sv, nv, j := idxs[i], scores[i], nulls[i], i-1
+			for j >= 0 && topKWinnerBetterF64(iv, sv, nv, idxs[j], scores[j], nulls[j], desc, nullsFirst, tieBreak) {
+				idxs[j+1], scores[j+1], nulls[j+1] = idxs[j], scores[j], nulls[j]
+				j--
+			}
+			idxs[j+1], scores[j+1], nulls[j+1] = iv, sv, nv
 		}
-		idxs[j+1], scores[j+1], nulls[j+1] = iv, sv, nv
+		return
+	}
+	siftDown := func(lo, hi int) {
+		iv, sv, nv := idxs[lo], scores[lo], nulls[lo]
+		root := lo
+		for {
+			child := root*2 + 1
+			if child >= hi {
+				break
+			}
+			ci, cs, cn := idxs[child], scores[child], nulls[child]
+			if child+1 < hi {
+				ri, rs, rn := idxs[child+1], scores[child+1], nulls[child+1]
+				if topKWinnerBetterF64(ci, cs, cn, ri, rs, rn, desc, nullsFirst, tieBreak) {
+					child, ci, cs, cn = child+1, ri, rs, rn
+				}
+			}
+			if !topKWinnerBetterF64(iv, sv, nv, ci, cs, cn, desc, nullsFirst, tieBreak) {
+				break
+			}
+			idxs[root], scores[root], nulls[root] = ci, cs, cn
+			root = child
+		}
+		idxs[root], scores[root], nulls[root] = iv, sv, nv
+	}
+	for i := (n - 2) / 2; i >= 0; i-- {
+		siftDown(i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		idxs[0], idxs[end] = idxs[end], idxs[0]
+		scores[0], scores[end] = scores[end], scores[0]
+		nulls[0], nulls[end] = nulls[end], nulls[0]
+		siftDown(0, end)
 	}
 }
 
 func sortTopKI64InPlace(idxs []int32, scores []int64, desc bool) {
-	for i := 1; i < len(idxs); i++ {
-		iv, sv, j := idxs[i], scores[i], i-1
-		for j >= 0 && ((desc && sv > scores[j]) || (!desc && sv < scores[j]) || (sv == scores[j] && iv < idxs[j])) {
-			idxs[j+1], scores[j+1] = idxs[j], scores[j]
-			j--
+	n := len(idxs)
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			iv, sv, j := idxs[i], scores[i], i-1
+			for j >= 0 && ((desc && sv > scores[j]) || (!desc && sv < scores[j]) || (sv == scores[j] && iv < idxs[j])) {
+				idxs[j+1], scores[j+1] = idxs[j], scores[j]
+				j--
+			}
+			idxs[j+1], scores[j+1] = iv, sv
 		}
-		idxs[j+1], scores[j+1] = iv, sv
+		return
+	}
+	siftDown := func(lo, hi int) {
+		iv, sv := idxs[lo], scores[lo]
+		root := lo
+		for {
+			child := root*2 + 1
+			if child >= hi {
+				break
+			}
+			ci, cs := idxs[child], scores[child]
+			if child+1 < hi {
+				ri, rs := idxs[child+1], scores[child+1]
+				if (desc && (rs < cs || (rs == cs && ri > ci))) || (!desc && (rs > cs || (rs == cs && ri > ci))) {
+					child, ci, cs = child+1, ri, rs
+				}
+			}
+			if (desc && (cs > sv || (cs == sv && ci <= iv))) || (!desc && (cs < sv || (cs == sv && ci <= iv))) {
+				break
+			}
+			idxs[root], scores[root] = ci, cs
+			root = child
+		}
+		idxs[root], scores[root] = iv, sv
+	}
+	for i := (n - 2) / 2; i >= 0; i-- {
+		siftDown(i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		idxs[0], idxs[end] = idxs[end], idxs[0]
+		scores[0], scores[end] = scores[end], scores[0]
+		siftDown(0, end)
 	}
 }
 
 func sortTopKF64InPlace(idxs []int32, scores []float64, desc bool) {
-	for i := 1; i < len(idxs); i++ {
-		iv, sv, j := idxs[i], scores[i], i-1
-		for j >= 0 && ((desc && sv > scores[j]) || (!desc && sv < scores[j]) || (sv == scores[j] && iv < idxs[j])) {
-			idxs[j+1], scores[j+1] = idxs[j], scores[j]
-			j--
+	n := len(idxs)
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			iv, sv, j := idxs[i], scores[i], i-1
+			for j >= 0 && ((desc && sv > scores[j]) || (!desc && sv < scores[j]) || (sv == scores[j] && iv < idxs[j])) {
+				idxs[j+1], scores[j+1] = idxs[j], scores[j]
+				j--
+			}
+			idxs[j+1], scores[j+1] = iv, sv
 		}
-		idxs[j+1], scores[j+1] = iv, sv
+		return
+	}
+	siftDown := func(lo, hi int) {
+		iv, sv := idxs[lo], scores[lo]
+		root := lo
+		for {
+			child := root*2 + 1
+			if child >= hi {
+				break
+			}
+			ci, cs := idxs[child], scores[child]
+			if child+1 < hi {
+				ri, rs := idxs[child+1], scores[child+1]
+				if (desc && (rs < cs || (rs == cs && ri > ci))) || (!desc && (rs > cs || (rs == cs && ri > ci))) {
+					child, ci, cs = child+1, ri, rs
+				}
+			}
+			if (desc && (cs > sv || (cs == sv && ci <= iv))) || (!desc && (cs < sv || (cs == sv && ci <= iv))) {
+				break
+			}
+			idxs[root], scores[root] = ci, cs
+			root = child
+		}
+		idxs[root], scores[root] = iv, sv
+	}
+	for i := (n - 2) / 2; i >= 0; i-- {
+		siftDown(i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		idxs[0], idxs[end] = idxs[end], idxs[0]
+		scores[0], scores[end] = scores[end], scores[0]
+		siftDown(0, end)
 	}
 }
 
@@ -255,99 +398,267 @@ func topKSelectI64Sel(sel []uint32, scores []int64, k int, desc bool, heapIdx []
 	if k <= 0 || len(sel) == 0 {
 		return outRows[:0]
 	}
-	n := 0
-	if desc {
-		for _, r := range sel {
-			s := scores[r]
-			idx := int32(r)
-			if n < k {
-				heapIdx[n], heapScore[n] = idx, s
-				i := n
-				n++
-				for i > 0 {
-					p := (i - 1) >> 1
-					ps, pi := heapScore[p], heapIdx[p]
-					if s > ps || (s == ps && idx < pi) {
-						break
-					}
-					heapIdx[i], heapScore[i] = pi, ps
-					heapIdx[p], heapScore[p] = idx, s
-					i = p
+	heapIdx = heapIdx[:k]
+	heapScore = heapScore[:k]
+	if k == 1 {
+		bestI := int32(sel[0])
+		bestS := scores[bestI]
+		if desc {
+			for _, r := range sel[1:] {
+				s := scores[r]
+				if s > bestS || (s == bestS && int32(r) < bestI) {
+					bestI, bestS = int32(r), s
 				}
-				continue
 			}
-			if s < heapScore[0] || (s == heapScore[0] && idx >= heapIdx[0]) {
-				continue
-			}
-			heapIdx[0], heapScore[0] = idx, s
-			i := 0
-			for {
-				l := (i << 1) + 1
-				if l >= k {
-					break
-				}
-				w, ws, wi := l, heapScore[l], heapIdx[l]
-				if rc := l + 1; rc < k {
-					if cs, ci := heapScore[rc], heapIdx[rc]; cs < ws || (cs == ws && ci > wi) {
-						w, ws, wi = rc, cs, ci
-					}
-				}
-				if ws < s || (ws == s && wi > idx) {
-					heapIdx[i], heapScore[i] = wi, ws
-					heapIdx[w], heapScore[w] = idx, s
-					i = w
-				} else {
-					break
+		} else {
+			for _, r := range sel[1:] {
+				s := scores[r]
+				if s < bestS || (s == bestS && int32(r) < bestI) {
+					bestI, bestS = int32(r), s
 				}
 			}
 		}
-	} else {
-		for _, r := range sel {
+		outRows = growSlice(outRows, 1)
+		outRows[0] = uint32(bestI)
+		return outRows[:1]
+	}
+	if desc {
+		n := topKSelectI64Desc(sel, scores, k, heapIdx, heapScore)
+		return finishTopKI64(heapIdx[:n], heapScore[:n], 0, true, outRows)
+	}
+	n := topKSelectI64Asc(sel, scores, k, heapIdx, heapScore)
+	return finishTopKI64(heapIdx[:n], heapScore[:n], 0, false, outRows)
+}
+
+func siftDownTopKI64Min(heapIdx []int32, heapScore []int64, k int, idx int32, s int64) {
+	i := 0
+	for {
+		l := (i << 1) + 1
+		if l >= k {
+			break
+		}
+		w, ws, wi := l, heapScore[l], heapIdx[l]
+		if rc := l + 1; rc < k {
+			if cs, ci := heapScore[rc], heapIdx[rc]; cs < ws || (cs == ws && ci > wi) {
+				w, ws, wi = rc, cs, ci
+			}
+		}
+		if ws > s || (ws == s && wi <= idx) {
+			break
+		}
+		heapIdx[i], heapScore[i] = wi, ws
+		i = w
+	}
+	heapIdx[i], heapScore[i] = idx, s
+}
+
+func siftDownTopKI64Max(heapIdx []int32, heapScore []int64, k int, idx int32, s int64) {
+	i := 0
+	for {
+		l := (i << 1) + 1
+		if l >= k {
+			break
+		}
+		w, ws, wi := l, heapScore[l], heapIdx[l]
+		if rc := l + 1; rc < k {
+			if cs, ci := heapScore[rc], heapIdx[rc]; cs > ws || (cs == ws && ci > wi) {
+				w, ws, wi = rc, cs, ci
+			}
+		}
+		if ws < s || (ws == s && wi <= idx) {
+			break
+		}
+		heapIdx[i], heapScore[i] = wi, ws
+		i = w
+	}
+	heapIdx[i], heapScore[i] = idx, s
+}
+
+func siftUpTopKI64Min(heapIdx []int32, heapScore []int64, n int, idx int32, s int64) {
+	i := n
+	for i > 0 {
+		p := (i - 1) >> 1
+		ps, pi := heapScore[p], heapIdx[p]
+		if s > ps || (s == ps && idx < pi) {
+			break
+		}
+		heapIdx[i], heapScore[i] = pi, ps
+		i = p
+	}
+	heapIdx[i], heapScore[i] = idx, s
+}
+
+func siftUpTopKI64Max(heapIdx []int32, heapScore []int64, n int, idx int32, s int64) {
+	i := n
+	for i > 0 {
+		p := (i - 1) >> 1
+		ps, pi := heapScore[p], heapIdx[p]
+		if s < ps || (s == ps && idx < pi) {
+			break
+		}
+		heapIdx[i], heapScore[i] = pi, ps
+		i = p
+	}
+	heapIdx[i], heapScore[i] = idx, s
+}
+
+func topKSelectI64Desc(sel []uint32, scores []int64, k int, heapIdx []int32, heapScore []int64) int {
+	if len(sel) <= k {
+		for n, r := range sel {
+			siftUpTopKI64Min(heapIdx, heapScore, n, int32(r), scores[r])
+		}
+		return len(sel)
+	}
+	// When scores trend upward across sel (common on PK / append-only timestamp
+	// scans), walking backward places the top-k winners in the heap immediately
+	// and avoids O(n log k) sift-downs. Row indices still break ties identically.
+	if scores[sel[len(sel)-1]] > scores[sel[0]] {
+		end := len(sel) - k
+		for n := range k {
+			r := sel[len(sel)-1-n]
+			siftUpTopKI64Min(heapIdx, heapScore, n, int32(r), scores[r])
+		}
+		rootS, rootI := heapScore[0], heapIdx[0]
+		pos := end - 1
+		for ; pos >= 3; pos -= 4 {
+			r0, r1, r2, r3 := sel[pos], sel[pos-1], sel[pos-2], sel[pos-3]
+			s0, s1, s2, s3 := scores[r0], scores[r1], scores[r2], scores[r3]
+			if s0 < rootS && s1 < rootS && s2 < rootS && s3 < rootS {
+				continue
+			}
+			for _, p := range [4]struct {
+				r uint32
+				s int64
+			}{{r0, s0}, {r1, s1}, {r2, s2}, {r3, s3}} {
+				if p.s < rootS || (p.s == rootS && int32(p.r) >= rootI) {
+					continue
+				}
+				siftDownTopKI64Min(heapIdx, heapScore, k, int32(p.r), p.s)
+				rootS, rootI = heapScore[0], heapIdx[0]
+			}
+		}
+		for ; pos >= 0; pos-- {
+			r := sel[pos]
 			s := scores[r]
-			idx := int32(r)
-			if n < k {
-				heapIdx[n], heapScore[n] = idx, s
-				i := n
-				n++
-				for i > 0 {
-					p := (i - 1) >> 1
-					ps, pi := heapScore[p], heapIdx[p]
-					if s < ps || (s == ps && idx < pi) {
-						break
-					}
-					heapIdx[i], heapScore[i] = pi, ps
-					heapIdx[p], heapScore[p] = idx, s
-					i = p
-				}
+			if s < rootS || (s == rootS && int32(r) >= rootI) {
 				continue
 			}
-			if s > heapScore[0] || (s == heapScore[0] && idx >= heapIdx[0]) {
+			siftDownTopKI64Min(heapIdx, heapScore, k, int32(r), s)
+			rootS, rootI = heapScore[0], heapIdx[0]
+		}
+		return k
+	}
+	for n, r := range sel[:k] {
+		siftUpTopKI64Min(heapIdx, heapScore, n, int32(r), scores[r])
+	}
+	rootS, rootI := heapScore[0], heapIdx[0]
+	rest := sel[k:]
+	pos := 0
+	for ; pos+4 <= len(rest); pos += 4 {
+		c := rest[pos : pos+4 : pos+4]
+		r0, r1, r2, r3 := c[0], c[1], c[2], c[3]
+		s0, s1, s2, s3 := scores[r0], scores[r1], scores[r2], scores[r3]
+		if s0 < rootS && s1 < rootS && s2 < rootS && s3 < rootS {
+			continue
+		}
+		for _, p := range [4]struct {
+			r uint32
+			s int64
+		}{{r0, s0}, {r1, s1}, {r2, s2}, {r3, s3}} {
+			if p.s < rootS || (p.s == rootS && int32(p.r) >= rootI) {
 				continue
 			}
-			heapIdx[0], heapScore[0] = idx, s
-			i := 0
-			for {
-				l := (i << 1) + 1
-				if l >= k {
-					break
-				}
-				w, ws, wi := l, heapScore[l], heapIdx[l]
-				if rc := l + 1; rc < k {
-					if cs, ci := heapScore[rc], heapIdx[rc]; cs > ws || (cs == ws && ci > wi) {
-						w, ws, wi = rc, cs, ci
-					}
-				}
-				if ws > s || (ws == s && wi > idx) {
-					heapIdx[i], heapScore[i] = wi, ws
-					heapIdx[w], heapScore[w] = idx, s
-					i = w
-				} else {
-					break
-				}
-			}
+			siftDownTopKI64Min(heapIdx, heapScore, k, int32(p.r), p.s)
+			rootS, rootI = heapScore[0], heapIdx[0]
 		}
 	}
-	return finishTopKI64(heapIdx[:n], heapScore[:n], 0, desc, outRows)
+	for _, r := range rest[pos:] {
+		s := scores[r]
+		if s < rootS || (s == rootS && int32(r) >= rootI) {
+			continue
+		}
+		siftDownTopKI64Min(heapIdx, heapScore, k, int32(r), s)
+		rootS, rootI = heapScore[0], heapIdx[0]
+	}
+	return k
+}
+
+func topKSelectI64Asc(sel []uint32, scores []int64, k int, heapIdx []int32, heapScore []int64) int {
+	if len(sel) <= k {
+		for n, r := range sel {
+			siftUpTopKI64Max(heapIdx, heapScore, n, int32(r), scores[r])
+		}
+		return len(sel)
+	}
+	if scores[sel[len(sel)-1]] < scores[sel[0]] {
+		end := len(sel) - k
+		for n := range k {
+			r := sel[len(sel)-1-n]
+			siftUpTopKI64Max(heapIdx, heapScore, n, int32(r), scores[r])
+		}
+		rootS, rootI := heapScore[0], heapIdx[0]
+		pos := end - 1
+		for ; pos >= 3; pos -= 4 {
+			r0, r1, r2, r3 := sel[pos], sel[pos-1], sel[pos-2], sel[pos-3]
+			s0, s1, s2, s3 := scores[r0], scores[r1], scores[r2], scores[r3]
+			if s0 > rootS && s1 > rootS && s2 > rootS && s3 > rootS {
+				continue
+			}
+			for _, p := range [4]struct {
+				r uint32
+				s int64
+			}{{r0, s0}, {r1, s1}, {r2, s2}, {r3, s3}} {
+				if p.s > rootS || (p.s == rootS && int32(p.r) >= rootI) {
+					continue
+				}
+				siftDownTopKI64Max(heapIdx, heapScore, k, int32(p.r), p.s)
+				rootS, rootI = heapScore[0], heapIdx[0]
+			}
+		}
+		for ; pos >= 0; pos-- {
+			r := sel[pos]
+			s := scores[r]
+			if s > rootS || (s == rootS && int32(r) >= rootI) {
+				continue
+			}
+			siftDownTopKI64Max(heapIdx, heapScore, k, int32(r), s)
+			rootS, rootI = heapScore[0], heapIdx[0]
+		}
+		return k
+	}
+	for n, r := range sel[:k] {
+		siftUpTopKI64Max(heapIdx, heapScore, n, int32(r), scores[r])
+	}
+	rootS, rootI := heapScore[0], heapIdx[0]
+	rest := sel[k:]
+	pos := 0
+	for ; pos+4 <= len(rest); pos += 4 {
+		c := rest[pos : pos+4 : pos+4]
+		r0, r1, r2, r3 := c[0], c[1], c[2], c[3]
+		s0, s1, s2, s3 := scores[r0], scores[r1], scores[r2], scores[r3]
+		if s0 > rootS && s1 > rootS && s2 > rootS && s3 > rootS {
+			continue
+		}
+		for _, p := range [4]struct {
+			r uint32
+			s int64
+		}{{r0, s0}, {r1, s1}, {r2, s2}, {r3, s3}} {
+			if p.s > rootS || (p.s == rootS && int32(p.r) >= rootI) {
+				continue
+			}
+			siftDownTopKI64Max(heapIdx, heapScore, k, int32(p.r), p.s)
+			rootS, rootI = heapScore[0], heapIdx[0]
+		}
+	}
+	for _, r := range rest[pos:] {
+		s := scores[r]
+		if s > rootS || (s == rootS && int32(r) >= rootI) {
+			continue
+		}
+		siftDownTopKI64Max(heapIdx, heapScore, k, int32(r), s)
+		rootS, rootI = heapScore[0], heapIdx[0]
+	}
+	return k
 }
 
 // topKSelectF64Sel is the float64 counterpart to topKSelectI64Sel (ignoring NaN).
@@ -355,62 +666,175 @@ func topKSelectF64Sel(sel []uint32, scores []float64, k int, desc bool, heapIdx 
 	if k <= 0 || len(sel) == 0 {
 		return outRows[:0]
 	}
+	heapIdx = heapIdx[:k]
+	heapScore = heapScore[:k]
+	if desc {
+		n := topKSelectF64Desc(sel, scores, k, heapIdx, heapScore)
+		return finishTopKF64(heapIdx[:n], heapScore[:n], 0, true, outRows)
+	}
+	n := topKSelectF64Asc(sel, scores, k, heapIdx, heapScore)
+	return finishTopKF64(heapIdx[:n], heapScore[:n], 0, false, outRows)
+}
+
+func siftDownTopKF64Min(heapIdx []int32, heapScore []float64, k int, idx int32, s float64) {
+	i := 0
+	for {
+		l := (i << 1) + 1
+		if l >= k {
+			break
+		}
+		w, ws, wi := l, heapScore[l], heapIdx[l]
+		if rc := l + 1; rc < k {
+			if cs, ci := heapScore[rc], heapIdx[rc]; cs < ws || (cs == ws && ci > wi) {
+				w, ws, wi = rc, cs, ci
+			}
+		}
+		if !(ws < s || (ws == s && wi > idx)) {
+			break
+		}
+		heapIdx[i], heapScore[i] = wi, ws
+		i = w
+	}
+	heapIdx[i], heapScore[i] = idx, s
+}
+
+func siftDownTopKF64Max(heapIdx []int32, heapScore []float64, k int, idx int32, s float64) {
+	i := 0
+	for {
+		l := (i << 1) + 1
+		if l >= k {
+			break
+		}
+		w, ws, wi := l, heapScore[l], heapIdx[l]
+		if rc := l + 1; rc < k {
+			if cs, ci := heapScore[rc], heapIdx[rc]; cs > ws || (cs == ws && ci > wi) {
+				w, ws, wi = rc, cs, ci
+			}
+		}
+		if !(ws > s || (ws == s && wi > idx)) {
+			break
+		}
+		heapIdx[i], heapScore[i] = wi, ws
+		i = w
+	}
+	heapIdx[i], heapScore[i] = idx, s
+}
+
+func topKSelectF64Desc(sel []uint32, scores []float64, k int, heapIdx []int32, heapScore []float64) int {
 	n := 0
-	for _, r := range sel {
+	pos := 0
+	for ; pos < len(sel) && n < k; pos++ {
+		r := sel[pos]
 		s := scores[r]
 		if math.IsNaN(s) {
 			continue
 		}
 		idx := int32(r)
-		if n < k {
-			heapIdx[n], heapScore[n] = idx, s
-			i := n
-			n++
-			for i > 0 {
-				p := (i - 1) >> 1
-				ps, pi := heapScore[p], heapIdx[p]
-				if !((desc && (s < ps || (s == ps && idx > pi))) || (!desc && (s > ps || (s == ps && idx > pi)))) {
-					break
-				}
-				heapIdx[i], heapScore[i] = pi, ps
-				heapIdx[p], heapScore[p] = idx, s
-				i = p
+		i := n
+		n++
+		for i > 0 {
+			p := (i - 1) >> 1
+			ps, pi := heapScore[p], heapIdx[p]
+			if !(s < ps || (s == ps && idx > pi)) {
+				break
 			}
+			heapIdx[i], heapScore[i] = pi, ps
+			i = p
+		}
+		heapIdx[i], heapScore[i] = idx, s
+	}
+	if n < k {
+		return n
+	}
+	rootS, rootI := heapScore[0], heapIdx[0]
+	rest := sel[pos:]
+	j := 0
+	for ; j+4 <= len(rest); j += 4 {
+		c := rest[j : j+4 : j+4]
+		r0, r1, r2, r3 := c[0], c[1], c[2], c[3]
+		s0, s1, s2, s3 := scores[r0], scores[r1], scores[r2], scores[r3]
+		// Strict < returns false for NaN, ==, and >, leaving all non-trivial cases to the scalar loop.
+		if s0 < rootS && s1 < rootS && s2 < rootS && s3 < rootS {
 			continue
 		}
-		rs, ri := heapScore[0], heapIdx[0]
-		if desc {
-			if s < rs || (s == rs && idx >= ri) {
+		for _, p := range [4]struct {
+			r uint32
+			s float64
+		}{{r0, s0}, {r1, s1}, {r2, s2}, {r3, s3}} {
+			if !(p.s > rootS) && (p.s != rootS || int32(p.r) >= rootI) {
 				continue
 			}
-		} else if s > rs || (s == rs && idx >= ri) {
-			continue
-		}
-		heapIdx[0], heapScore[0] = idx, s
-		i := 0
-		for {
-			l := (i << 1) + 1
-			if l >= k {
-				break
-			}
-			w := l
-			ws, wi := heapScore[l], heapIdx[l]
-			if rc := l + 1; rc < k {
-				cs, ci := heapScore[rc], heapIdx[rc]
-				if (desc && (cs < ws || (cs == ws && ci > wi))) || (!desc && (cs > ws || (cs == ws && ci > wi))) {
-					w, ws, wi = rc, cs, ci
-				}
-			}
-			if (desc && (ws < s || (ws == s && wi > idx))) || (!desc && (ws > s || (ws == s && wi > idx))) {
-				heapIdx[i], heapScore[i] = wi, ws
-				heapIdx[w], heapScore[w] = idx, s
-				i = w
-			} else {
-				break
-			}
+			siftDownTopKF64Min(heapIdx, heapScore, k, int32(p.r), p.s)
+			rootS, rootI = heapScore[0], heapIdx[0]
 		}
 	}
-	return finishTopKF64(heapIdx[:n], heapScore[:n], 0, desc, outRows)
+	for _, r := range rest[j:] {
+		s := scores[r]
+		if !(s > rootS) && (s != rootS || int32(r) >= rootI) {
+			continue
+		}
+		siftDownTopKF64Min(heapIdx, heapScore, k, int32(r), s)
+		rootS, rootI = heapScore[0], heapIdx[0]
+	}
+	return k
+}
+
+func topKSelectF64Asc(sel []uint32, scores []float64, k int, heapIdx []int32, heapScore []float64) int {
+	n := 0
+	pos := 0
+	for ; pos < len(sel) && n < k; pos++ {
+		r := sel[pos]
+		s := scores[r]
+		if math.IsNaN(s) {
+			continue
+		}
+		idx := int32(r)
+		i := n
+		n++
+		for i > 0 {
+			p := (i - 1) >> 1
+			ps, pi := heapScore[p], heapIdx[p]
+			if !(s > ps || (s == ps && idx > pi)) {
+				break
+			}
+			heapIdx[i], heapScore[i] = pi, ps
+			i = p
+		}
+		heapIdx[i], heapScore[i] = idx, s
+	}
+	if n < k {
+		return n
+	}
+	rootS, rootI := heapScore[0], heapIdx[0]
+	rest := sel[pos:]
+	j := 0
+	for ; j+4 <= len(rest); j += 4 {
+		c := rest[j : j+4 : j+4]
+		r0, r1, r2, r3 := c[0], c[1], c[2], c[3]
+		s0, s1, s2, s3 := scores[r0], scores[r1], scores[r2], scores[r3]
+		if s0 > rootS && s1 > rootS && s2 > rootS && s3 > rootS {
+			continue
+		}
+		for _, p := range [4]struct {
+			r uint32
+			s float64
+		}{{r0, s0}, {r1, s1}, {r2, s2}, {r3, s3}} {
+			if !(p.s < rootS) && (p.s != rootS || int32(p.r) >= rootI) {
+				continue
+			}
+			siftDownTopKF64Max(heapIdx, heapScore, k, int32(p.r), p.s)
+			rootS, rootI = heapScore[0], heapIdx[0]
+		}
+	}
+	for _, r := range rest[j:] {
+		s := scores[r]
+		if !(s < rootS) && (s != rootS || int32(r) >= rootI) {
+			continue
+		}
+		siftDownTopKF64Max(heapIdx, heapScore, k, int32(r), s)
+		rootS, rootI = heapScore[0], heapIdx[0]
+	}
+	return k
 }
 
 func topKSelectI64SelFull(
@@ -421,53 +845,60 @@ func topKSelectI64SelFull(
 	if k <= 0 || len(sel) == 0 {
 		return outRows[:0]
 	}
-	n := 0
-	for _, r := range sel {
+	heapIdx, heapScore, heapNull = heapIdx[:k], heapScore[:k], heapNull[:k]
+	fillEnd := min(k, len(sel))
+	for n, r := range sel[:fillEnd] {
 		idx := int32(r)
 		isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
 		var s int64
 		if !isN {
 			s = scores[r]
 		}
-		if n < k {
-			heapIdx[n], heapScore[n], heapNull[n] = idx, s, isN
-			i := n
-			n++
-			for i > 0 {
-				p := (i - 1) >> 1
-				if topKWinnerBetterI64(idx, s, isN, heapIdx[p], heapScore[p], heapNull[p], desc, nullsFirst, tieBreak) {
+		i := n
+		for i > 0 {
+			p := (i - 1) >> 1
+			if topKWinnerBetterI64(idx, s, isN, heapIdx[p], heapScore[p], heapNull[p], desc, nullsFirst, tieBreak) {
+				break
+			}
+			heapIdx[i], heapScore[i], heapNull[i] = heapIdx[p], heapScore[p], heapNull[p]
+			i = p
+		}
+		heapIdx[i], heapScore[i], heapNull[i] = idx, s, isN
+	}
+	if fillEnd == k {
+		rootI, rootS, rootN := heapIdx[0], heapScore[0], heapNull[0]
+		for _, r := range sel[fillEnd:] {
+			idx := int32(r)
+			isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+			var s int64
+			if !isN {
+				s = scores[r]
+			}
+			if !topKWinnerBetterI64(idx, s, isN, rootI, rootS, rootN, desc, nullsFirst, tieBreak) {
+				continue
+			}
+			i := 0
+			for {
+				l := (i << 1) + 1
+				if l >= k {
 					break
 				}
-				heapIdx[i], heapScore[i], heapNull[i] = heapIdx[p], heapScore[p], heapNull[p]
-				heapIdx[p], heapScore[p], heapNull[p] = idx, s, isN
-				i = p
+				w := l
+				if rc := l + 1; rc < k && !topKWinnerBetterI64(heapIdx[rc], heapScore[rc], heapNull[rc], heapIdx[l], heapScore[l], heapNull[l], desc, nullsFirst, tieBreak) {
+					w = rc
+				}
+				if topKWinnerBetterI64(heapIdx[w], heapScore[w], heapNull[w], idx, s, isN, desc, nullsFirst, tieBreak) {
+					break
+				}
+				heapIdx[i], heapScore[i], heapNull[i] = heapIdx[w], heapScore[w], heapNull[w]
+				i = w
 			}
-			continue
-		}
-		if !topKWinnerBetterI64(idx, s, isN, heapIdx[0], heapScore[0], heapNull[0], desc, nullsFirst, tieBreak) {
-			continue
-		}
-		heapIdx[0], heapScore[0], heapNull[0] = idx, s, isN
-		i := 0
-		for {
-			l := (i << 1) + 1
-			if l >= k {
-				break
-			}
-			w := l
-			if rc := l + 1; rc < k && !topKWinnerBetterI64(heapIdx[rc], heapScore[rc], heapNull[rc], heapIdx[l], heapScore[l], heapNull[l], desc, nullsFirst, tieBreak) {
-				w = rc
-			}
-			if topKWinnerBetterI64(heapIdx[w], heapScore[w], heapNull[w], idx, s, isN, desc, nullsFirst, tieBreak) {
-				break
-			}
-			heapIdx[i], heapScore[i], heapNull[i] = heapIdx[w], heapScore[w], heapNull[w]
-			heapIdx[w], heapScore[w], heapNull[w] = idx, s, isN
-			i = w
+			heapIdx[i], heapScore[i], heapNull[i] = idx, s, isN
+			rootI, rootS, rootN = heapIdx[0], heapScore[0], heapNull[0]
 		}
 	}
-	sortTopKI64Full(heapIdx[:n], heapScore[:n], heapNull[:n], desc, nullsFirst, tieBreak)
-	return copyTopKIndices(heapIdx[:n], 0, outRows)
+	sortTopKI64Full(heapIdx[:fillEnd], heapScore[:fillEnd], heapNull[:fillEnd], desc, nullsFirst, tieBreak)
+	return copyTopKIndices(heapIdx[:fillEnd], 0, outRows)
 }
 
 func topKSelectF64SelFull(
@@ -478,8 +909,11 @@ func topKSelectF64SelFull(
 	if k <= 0 || len(sel) == 0 {
 		return outRows[:0]
 	}
+	heapIdx, heapScore, heapNull = heapIdx[:k], heapScore[:k], heapNull[:k]
 	n := 0
-	for _, r := range sel {
+	pos := 0
+	for ; pos < len(sel) && n < k; pos++ {
+		r := sel[pos]
 		idx := int32(r)
 		isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
 		var s float64
@@ -489,41 +923,51 @@ func topKSelectF64SelFull(
 				continue
 			}
 		}
-		if n < k {
-			heapIdx[n], heapScore[n], heapNull[n] = idx, s, isN
-			i := n
-			n++
-			for i > 0 {
-				p := (i - 1) >> 1
-				if topKWinnerBetterF64(idx, s, isN, heapIdx[p], heapScore[p], heapNull[p], desc, nullsFirst, tieBreak) {
+		i := n
+		n++
+		for i > 0 {
+			p := (i - 1) >> 1
+			if topKWinnerBetterF64(idx, s, isN, heapIdx[p], heapScore[p], heapNull[p], desc, nullsFirst, tieBreak) {
+				break
+			}
+			heapIdx[i], heapScore[i], heapNull[i] = heapIdx[p], heapScore[p], heapNull[p]
+			i = p
+		}
+		heapIdx[i], heapScore[i], heapNull[i] = idx, s, isN
+	}
+	if n == k {
+		rootI, rootS, rootN := heapIdx[0], heapScore[0], heapNull[0]
+		for _, r := range sel[pos:] {
+			idx := int32(r)
+			isN := hasNulls && (colNulls[r>>6]&(uint64(1)<<uint(r&63))) != 0
+			var s float64
+			if !isN {
+				s = scores[r]
+				if math.IsNaN(s) {
+					continue
+				}
+			}
+			if !topKWinnerBetterF64(idx, s, isN, rootI, rootS, rootN, desc, nullsFirst, tieBreak) {
+				continue
+			}
+			i := 0
+			for {
+				l := (i << 1) + 1
+				if l >= k {
 					break
 				}
-				heapIdx[i], heapScore[i], heapNull[i] = heapIdx[p], heapScore[p], heapNull[p]
-				heapIdx[p], heapScore[p], heapNull[p] = idx, s, isN
-				i = p
+				w := l
+				if rc := l + 1; rc < k && !topKWinnerBetterF64(heapIdx[rc], heapScore[rc], heapNull[rc], heapIdx[l], heapScore[l], heapNull[l], desc, nullsFirst, tieBreak) {
+					w = rc
+				}
+				if topKWinnerBetterF64(heapIdx[w], heapScore[w], heapNull[w], idx, s, isN, desc, nullsFirst, tieBreak) {
+					break
+				}
+				heapIdx[i], heapScore[i], heapNull[i] = heapIdx[w], heapScore[w], heapNull[w]
+				i = w
 			}
-			continue
-		}
-		if !topKWinnerBetterF64(idx, s, isN, heapIdx[0], heapScore[0], heapNull[0], desc, nullsFirst, tieBreak) {
-			continue
-		}
-		heapIdx[0], heapScore[0], heapNull[0] = idx, s, isN
-		i := 0
-		for {
-			l := (i << 1) + 1
-			if l >= k {
-				break
-			}
-			w := l
-			if rc := l + 1; rc < k && !topKWinnerBetterF64(heapIdx[rc], heapScore[rc], heapNull[rc], heapIdx[l], heapScore[l], heapNull[l], desc, nullsFirst, tieBreak) {
-				w = rc
-			}
-			if topKWinnerBetterF64(heapIdx[w], heapScore[w], heapNull[w], idx, s, isN, desc, nullsFirst, tieBreak) {
-				break
-			}
-			heapIdx[i], heapScore[i], heapNull[i] = heapIdx[w], heapScore[w], heapNull[w]
-			heapIdx[w], heapScore[w], heapNull[w] = idx, s, isN
-			i = w
+			heapIdx[i], heapScore[i], heapNull[i] = idx, s, isN
+			rootI, rootS, rootN = heapIdx[0], heapScore[0], heapNull[0]
 		}
 	}
 	sortTopKF64Full(heapIdx[:n], heapScore[:n], heapNull[:n], desc, nullsFirst, tieBreak)

@@ -70,7 +70,7 @@ func (gp *durableGroupByPlan) ensureDenseProg(hi int64) bool {
 	return true
 }
 
-func (gp *durableGroupByPlan) runDense(cc *directColumnarCache, in *exprjit.EvalInput, gs *durableGroupScratch) (capN int, res exprjit.EvalResult, ok bool) {
+func (gp *durableGroupByPlan) runDense(cc *directColumnarCache, in *exprjit.EvalInput, gs *durableGroupScratch) (capN int, order []uint32, res exprjit.EvalResult, ok bool) {
 	capN = gp.denseMaxGrp
 	gs.ensureDense(capN, gp.jitAggs)
 	gs.dirtyCap, gs.dirtyAggs = capN, len(gp.jitAggs)
@@ -83,19 +83,26 @@ func (gp *durableGroupByPlan) runDense(cc *directColumnarCache, in *exprjit.Eval
 	gp.denseProg.applyColRanges(cc, gp.cols)
 	if err := gp.denseProg.eval(in, &res); err != nil {
 		gs.clearFull(capN, len(gp.jitAggs), false, false)
-		return 0, res, false
+		return 0, nil, res, false
 	}
-	gs.order = gs.order[:0]
+	if cap(gs.order) < capN {
+		gs.order = make([]uint32, capN)
+	}
+	order = gs.order[:capN]
 	pCnt := gs.aggCounts[gp.presenceAgg][:capN]
-	for g := range capN {
-		if pCnt[g] > 0 {
-			gs.order = append(gs.order, uint32(g))
+	n := 0
+	for g, c := range pCnt {
+		if c > 0 {
+			order[n] = uint32(g)
+			n++
 		}
 	}
-	return capN, res, true
+	order = order[:n]
+	gs.order = order
+	return capN, order, res, true
 }
 
-func (gp *durableGroupByPlan) runHash(cc *directColumnarCache, in *exprjit.EvalInput, gs *durableGroupScratch) (capN int, res exprjit.EvalResult, ok bool) {
+func (gp *durableGroupByPlan) runHash(cc *directColumnarCache, in *exprjit.EvalInput, gs *durableGroupScratch) (capN int, order []uint32, res exprjit.EvalResult, ok bool) {
 	for capN = durableHashInitCap; capN <= durableHashMaxCap; capN <<= 1 {
 		gs.ensureHash(capN, gp.jitAggs, gp.is2Col)
 		gs.dirtyCap, gs.dirtyAggs = capN, len(gp.jitAggs)
@@ -115,24 +122,34 @@ func (gp *durableGroupByPlan) runHash(cc *directColumnarCache, in *exprjit.EvalI
 		gp.hashProg.applyColRanges(cc, gp.cols)
 		if err := gp.hashProg.eval(in, &res); err != nil {
 			gs.clearFull(capN, len(gp.jitAggs), true, gp.is2Col)
-			return 0, res, false
+			return 0, nil, res, false
 		}
 		if !res.HashOverflow {
-			gs.order = gs.order[:0]
 			if res.HashTouchedLen <= uint64(len(gs.touched)) {
-				gs.order = append(gs.order, gs.touched[:res.HashTouchedLen]...)
+				// Use gs.touched directly without copying; sorting permutes the
+				// same slot set that clearTouched zeroes on defer.
+				order = gs.touched[:res.HashTouchedLen]
 			} else {
-				for slot := range capN {
-					if gs.counts[slot] > 0 {
-						gs.order = append(gs.order, uint32(slot))
+				if cap(gs.order) < capN {
+					gs.order = make([]uint32, capN)
+				}
+				order = gs.order[:capN]
+				counts := gs.counts[:capN]
+				n := 0
+				for slot, c := range counts {
+					if c > 0 {
+						order[n] = uint32(slot)
+						n++
 					}
 				}
+				order = order[:n]
+				gs.order = order
 			}
-			return capN, res, true
+			return capN, order, res, true
 		}
 		gs.clearFull(capN, len(gp.jitAggs), true, gp.is2Col)
 	}
-	return 0, res, false
+	return 0, nil, res, false
 }
 
 func (sc *directColumnarScan) execGroupBy(
@@ -215,12 +232,13 @@ func (sc *directColumnarScan) execGroupBy(
 		}
 	}
 	var capN int
+	var fullOrder []uint32
 	var res exprjit.EvalResult
 	var okRun bool
 	if useDense {
-		capN, res, okRun = gp.runDense(cc, in, gs)
+		capN, fullOrder, res, okRun = gp.runDense(cc, in, gs)
 	} else {
-		capN, res, okRun = gp.runHash(cc, in, gs)
+		capN, fullOrder, res, okRun = gp.runHash(cc, in, gs)
 	}
 	if !okRun {
 		return dst, 0, false, nil
@@ -233,16 +251,16 @@ func (sc *directColumnarScan) execGroupBy(
 		}
 	}()
 
-	if !validateGroupFloatResults(gp.aggSpecs, gs, gs.order) {
+	if !validateGroupFloatResults(gp.aggSpecs, gs, fullOrder) {
 		return dst, 0, false, nil
 	}
-	if len(gp.orderBy) > 0 && len(gs.order) > 1 {
-		sortGroupOrder(gs.order, cc, gp, gs, useDense)
+	if len(gp.orderBy) > 0 && len(fullOrder) > 1 {
+		sortGroupOrder(fullOrder, cc, gp, gs, useDense)
 	}
-	if off >= int64(len(gs.order)) {
+	if off >= int64(len(fullOrder)) {
 		return dst, 0, true, nil
 	}
-	order := gs.order[int(off):]
+	order := fullOrder[int(off):]
 	if lim >= 0 && int64(len(order)) > lim {
 		order = order[:int(lim)]
 	}
@@ -363,24 +381,74 @@ func cmpGroupSlot(a, b uint32, cc *directColumnarCache, gp *durableGroupByPlan, 
 }
 
 func sortGroupOrder(order []uint32, cc *directColumnarCache, gp *durableGroupByPlan, gs *durableGroupScratch, useDense bool) {
+	if len(gp.orderBy) == 1 {
+		t := gp.orderBy[0]
+		oc := gp.outCols[t.outCol]
+		if oc.isKey {
+			if gp.grpTyps[oc.keyIdx] == columnbatch.TypeBytes && gp.grpTruncUnit[oc.keyIdx] == 0 {
+				gc := cc.cols[gp.grpCols[oc.keyIdx]]
+				var keys []int64
+				if !useDense {
+					if oc.keyIdx == 0 {
+						keys = gs.keys
+					} else {
+						keys = gs.keys2
+					}
+				}
+				sortGroupOrderDict(order, keys, gc.dictViews, gc.strArena.Bytes(), useDense, t.desc)
+				return
+			}
+			if useDense {
+				sortGroupOrderU32(order, t.desc)
+				return
+			}
+			keys := gs.keys
+			if oc.keyIdx != 0 {
+				keys = gs.keys2
+			}
+			sortGroupOrderI64(order, keys, t.desc)
+			return
+		}
+		cnts := gs.aggCounts[oc.aggIdx]
+		if oc.agg == sqlast.AggCount {
+			sortGroupOrderU64(order, cnts, t.desc)
+			return
+		}
+		if oc.agg != sqlast.AggAvg {
+			vals := gs.aggVals[oc.aggIdx]
+			if oc.isFloat {
+				sortGroupOrderAggF64(order, cnts, vals, t.desc)
+			} else {
+				sortGroupOrderAggI64(order, cnts, vals, t.desc)
+			}
+			return
+		}
+	}
 	// In-place iterative heapsort: guaranteed O(n log n) worst case and 0 allocs/op.
 	n := len(order)
 	siftDown := func(lo, hi int) {
+		v := order[lo]
 		root := lo
 		for {
 			child := root*2 + 1
 			if child >= hi {
-				return
+				break
 			}
-			if child+1 < hi && cmpGroupSlot(order[child], order[child+1], cc, gp, gs, useDense) < 0 {
-				child++
+			cv := order[child]
+			if child+1 < hi {
+				rv := order[child+1]
+				if cmpGroupSlot(cv, rv, cc, gp, gs, useDense) < 0 {
+					child++
+					cv = rv
+				}
 			}
-			if cmpGroupSlot(order[root], order[child], cc, gp, gs, useDense) >= 0 {
-				return
+			if cmpGroupSlot(v, cv, cc, gp, gs, useDense) >= 0 {
+				break
 			}
-			order[root], order[child] = order[child], order[root]
+			order[root] = cv
 			root = child
 		}
+		order[root] = v
 	}
 	for i := (n - 2) / 2; i >= 0; i-- {
 		siftDown(i, n)
@@ -388,6 +456,444 @@ func sortGroupOrder(order []uint32, cc *directColumnarCache, gp *durableGroupByP
 	for end := n - 1; end > 0; end-- {
 		order[0], order[end] = order[end], order[0]
 		siftDown(0, end)
+	}
+}
+
+func sortGroupOrderI64(order []uint32, keys []int64, desc bool) {
+	n := len(order)
+	if desc {
+		for i := (n - 2) / 2; i >= 0; i-- {
+			v := order[i]
+			kv := keys[v]
+			root := i
+			for {
+				child := root*2 + 1
+				if child >= n {
+					break
+				}
+				cv := order[child]
+				ck := keys[cv]
+				if child+1 < n {
+					rv := order[child+1]
+					if rk := keys[rv]; rk < ck {
+						child, cv, ck = child+1, rv, rk
+					}
+				}
+				if kv <= ck {
+					break
+				}
+				order[root] = cv
+				root = child
+			}
+			order[root] = v
+		}
+		for end := n - 1; end > 0; end-- {
+			v := order[end]
+			order[end] = order[0]
+			kv := keys[v]
+			root := 0
+			for {
+				child := root*2 + 1
+				if child >= end {
+					break
+				}
+				cv := order[child]
+				ck := keys[cv]
+				if child+1 < end {
+					rv := order[child+1]
+					if rk := keys[rv]; rk < ck {
+						child, cv, ck = child+1, rv, rk
+					}
+				}
+				if kv <= ck {
+					break
+				}
+				order[root] = cv
+				root = child
+			}
+			order[root] = v
+		}
+		return
+	}
+	for i := (n - 2) / 2; i >= 0; i-- {
+		v := order[i]
+		kv := keys[v]
+		root := i
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			cv := order[child]
+			ck := keys[cv]
+			if child+1 < n {
+				rv := order[child+1]
+				if rk := keys[rv]; rk > ck {
+					child, cv, ck = child+1, rv, rk
+				}
+			}
+			if kv >= ck {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+	for end := n - 1; end > 0; end-- {
+		v := order[end]
+		order[end] = order[0]
+		kv := keys[v]
+		root := 0
+		for {
+			child := root*2 + 1
+			if child >= end {
+				break
+			}
+			cv := order[child]
+			ck := keys[cv]
+			if child+1 < end {
+				rv := order[child+1]
+				if rk := keys[rv]; rk > ck {
+					child, cv, ck = child+1, rv, rk
+				}
+			}
+			if kv >= ck {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+}
+
+func sortGroupOrderU32(order []uint32, desc bool) {
+	n := len(order)
+	for i := (n - 2) / 2; i >= 0; i-- {
+		v := order[i]
+		root := i
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			cv := order[child]
+			if child+1 < n {
+				rv := order[child+1]
+				if (desc && rv < cv) || (!desc && rv > cv) {
+					child, cv = child+1, rv
+				}
+			}
+			if (desc && v <= cv) || (!desc && v >= cv) {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+	for end := n - 1; end > 0; end-- {
+		v := order[end]
+		order[end] = order[0]
+		root := 0
+		for {
+			child := root*2 + 1
+			if child >= end {
+				break
+			}
+			cv := order[child]
+			if child+1 < end {
+				rv := order[child+1]
+				if (desc && rv < cv) || (!desc && rv > cv) {
+					child, cv = child+1, rv
+				}
+			}
+			if (desc && v <= cv) || (!desc && v >= cv) {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+}
+
+func sortGroupOrderU64(order []uint32, vals []uint64, desc bool) {
+	n := len(order)
+	for i := (n - 2) / 2; i >= 0; i-- {
+		v := order[i]
+		kv := vals[v]
+		root := i
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			cv := order[child]
+			ck := vals[cv]
+			if child+1 < n {
+				rv := order[child+1]
+				rk := vals[rv]
+				if (desc && rk < ck) || (!desc && rk > ck) {
+					child, cv, ck = child+1, rv, rk
+				}
+			}
+			if (desc && kv <= ck) || (!desc && kv >= ck) {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+	for end := n - 1; end > 0; end-- {
+		v := order[end]
+		order[end] = order[0]
+		kv := vals[v]
+		root := 0
+		for {
+			child := root*2 + 1
+			if child >= end {
+				break
+			}
+			cv := order[child]
+			ck := vals[cv]
+			if child+1 < end {
+				rv := order[child+1]
+				rk := vals[rv]
+				if (desc && rk < ck) || (!desc && rk > ck) {
+					child, cv, ck = child+1, rv, rk
+				}
+			}
+			if (desc && kv <= ck) || (!desc && kv >= ck) {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+}
+
+func sortGroupOrderDict(order []uint32, keys []int64, views []exprjit.StringView16, arena []byte, useDense, desc bool) {
+	n := len(order)
+	cmp := func(a, b uint32) int {
+		var va, vb int64
+		if useDense {
+			va, vb = int64(a), int64(b)
+		} else {
+			va, vb = keys[a], keys[b]
+		}
+		c := compareStrView16(views[va], views[vb], arena)
+		if desc {
+			return -c
+		}
+		return c
+	}
+	for i := (n - 2) / 2; i >= 0; i-- {
+		v := order[i]
+		root := i
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			cv := order[child]
+			if child+1 < n {
+				if rv := order[child+1]; cmp(cv, rv) < 0 {
+					child, cv = child+1, rv
+				}
+			}
+			if cmp(v, cv) >= 0 {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+	for end := n - 1; end > 0; end-- {
+		v := order[end]
+		order[end] = order[0]
+		root := 0
+		for {
+			child := root*2 + 1
+			if child >= end {
+				break
+			}
+			cv := order[child]
+			if child+1 < end {
+				if rv := order[child+1]; cmp(cv, rv) < 0 {
+					child, cv = child+1, rv
+				}
+			}
+			if cmp(v, cv) >= 0 {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+}
+
+func cmpGroupAggI64(a, b uint32, cnts []uint64, vals []int64, desc bool) int {
+	ca, cb := cnts[a], cnts[b]
+	if ca == 0 || cb == 0 {
+		if ca == cb {
+			return 0
+		}
+		if ca == 0 {
+			if desc {
+				return -1
+			}
+			return 1
+		}
+		if desc {
+			return 1
+		}
+		return -1
+	}
+	va, vb := vals[a], vals[b]
+	var c int
+	if va < vb {
+		c = -1
+	} else if va > vb {
+		c = 1
+	}
+	if desc {
+		return -c
+	}
+	return c
+}
+
+func sortGroupOrderAggI64(order []uint32, cnts []uint64, vals []int64, desc bool) {
+	n := len(order)
+	for i := (n - 2) / 2; i >= 0; i-- {
+		v := order[i]
+		root := i
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			cv := order[child]
+			if child+1 < n {
+				if rv := order[child+1]; cmpGroupAggI64(cv, rv, cnts, vals, desc) < 0 {
+					child, cv = child+1, rv
+				}
+			}
+			if cmpGroupAggI64(v, cv, cnts, vals, desc) >= 0 {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+	for end := n - 1; end > 0; end-- {
+		v := order[end]
+		order[end] = order[0]
+		root := 0
+		for {
+			child := root*2 + 1
+			if child >= end {
+				break
+			}
+			cv := order[child]
+			if child+1 < end {
+				if rv := order[child+1]; cmpGroupAggI64(cv, rv, cnts, vals, desc) < 0 {
+					child, cv = child+1, rv
+				}
+			}
+			if cmpGroupAggI64(v, cv, cnts, vals, desc) >= 0 {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+}
+
+func cmpGroupAggF64(a, b uint32, cnts []uint64, vals []int64, desc bool) int {
+	ca, cb := cnts[a], cnts[b]
+	if ca == 0 || cb == 0 {
+		if ca == cb {
+			return 0
+		}
+		if ca == 0 {
+			if desc {
+				return -1
+			}
+			return 1
+		}
+		if desc {
+			return 1
+		}
+		return -1
+	}
+	fa := math.Float64frombits(uint64(vals[a]))
+	fb := math.Float64frombits(uint64(vals[b]))
+	var c int
+	if fa < fb {
+		c = -1
+	} else if fa > fb {
+		c = 1
+	}
+	if desc {
+		return -c
+	}
+	return c
+}
+
+func sortGroupOrderAggF64(order []uint32, cnts []uint64, vals []int64, desc bool) {
+	n := len(order)
+	for i := (n - 2) / 2; i >= 0; i-- {
+		v := order[i]
+		root := i
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			cv := order[child]
+			if child+1 < n {
+				if rv := order[child+1]; cmpGroupAggF64(cv, rv, cnts, vals, desc) < 0 {
+					child, cv = child+1, rv
+				}
+			}
+			if cmpGroupAggF64(v, cv, cnts, vals, desc) >= 0 {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
+	}
+	for end := n - 1; end > 0; end-- {
+		v := order[end]
+		order[end] = order[0]
+		root := 0
+		for {
+			child := root*2 + 1
+			if child >= end {
+				break
+			}
+			cv := order[child]
+			if child+1 < end {
+				if rv := order[child+1]; cmpGroupAggF64(cv, rv, cnts, vals, desc) < 0 {
+					child, cv = child+1, rv
+				}
+			}
+			if cmpGroupAggF64(v, cv, cnts, vals, desc) >= 0 {
+				break
+			}
+			order[root] = cv
+			root = child
+		}
+		order[root] = v
 	}
 }
 
@@ -402,6 +908,20 @@ func emitGroupRowsPGv3(
 	width := len(outCols)
 	flushedAny := false
 	var inlineBuf [exprjit.StringView16MaxInline]byte
+	uniformFmt := len(formats) <= 1
+	fmt0 := pgDirectFormatFor(formats, 0)
+	var keyCols [2]*directColumnarCol
+	var keyArenas [2][]byte
+	for g := range 2 {
+		if g == 1 && !gp.is2Col {
+			break
+		}
+		gc := cc.cols[gp.grpCols[g]]
+		keyCols[g] = gc
+		if gp.grpTyps[g] == columnbatch.TypeBytes && gp.grpTruncUnit[g] == 0 {
+			keyArenas[g] = gc.strArena.Bytes()
+		}
+	}
 	for k, slot := range order {
 		if k&1023 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
@@ -411,7 +931,11 @@ func emitGroupRowsPGv3(
 		var rowStart int
 		out, rowStart = pgv3enc.BeginDataRow(out, uint16(width))
 		for i, oc := range outCols {
-			oid, fmtCode := colOIDs[i], pgDirectFormatFor(formats, i)
+			oid := colOIDs[i]
+			fmtCode := fmt0
+			if !uniformFmt {
+				fmtCode = formats[i]
+			}
 			var ok bool
 			if oc.isKey {
 				var key int64
@@ -427,31 +951,29 @@ func emitGroupRowsPGv3(
 				} else {
 					switch gp.grpTyps[oc.keyIdx] {
 					case columnbatch.TypeBytes:
-						gc := cc.cols[gp.grpCols[oc.keyIdx]]
-						raw := strView16Bytes(gc.dictViews[key], gc.strArena.Bytes(), &inlineBuf)
+						raw := strView16Bytes(keyCols[oc.keyIdx].dictViews[key], keyArenas[oc.keyIdx], &inlineBuf)
 						out, ok = appendPGDirectText(out, raw, oid, fmtCode)
 					case columnbatch.TypeBool:
 						out, ok = appendPGDirectBool(out, key != 0, oid, fmtCode)
 					case columnbatch.TypeDecimal:
-						out, ok = appendPGDirectDecimal(out, key, cc.cols[gp.grpCols[oc.keyIdx]].scale, oid, fmtCode)
+						out, ok = appendPGDirectDecimal(out, key, keyCols[oc.keyIdx].scale, oid, fmtCode)
 					default:
 						out, ok = appendPGDirectInt64(out, key, oid, fmtCode)
 					}
 				}
 			} else {
 				cnt := gs.aggCounts[oc.aggIdx][slot]
-				var raw int64
-				if oc.agg != sqlast.AggCount {
-					raw = gs.aggVals[oc.aggIdx][slot]
-				}
-				if oc.isDecimal && oc.agg != sqlast.AggCount {
-					if cnt == 0 {
-						out, ok = pgv3enc.AppendNull(out), true
-					} else {
-						out, ok = appendPGDirectDecimal(out, raw, cc.cols[oc.colPos].scale, oid, fmtCode)
-					}
+				if oc.agg == sqlast.AggCount {
+					out, ok = appendPGDirectInt64(out, int64(cnt), oid, fmtCode)
+				} else if cnt == 0 {
+					out, ok = pgv3enc.AppendNull(out), true
 				} else {
-					out, ok = appendDurableGroupAggCell(out, oc.agg, oc.isFloat, cnt, raw, oid, fmtCode)
+					raw := gs.aggVals[oc.aggIdx][slot]
+					if oc.isDecimal {
+						out, ok = appendPGDirectDecimal(out, raw, cc.cols[oc.colPos].scale, oid, fmtCode)
+					} else {
+						out, ok = appendDurableGroupAggCell(out, oc.agg, oc.isFloat, cnt, raw, oid, fmtCode)
+					}
 				}
 			}
 			if !ok {
