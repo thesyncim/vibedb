@@ -204,11 +204,18 @@ func (c *colReader) readLines(b *storeio.ColumnBlock) bool {
 	return true
 }
 
+// isUnescapedQuotedDigitBlock reports whether b is a quoted digit block
+// without backslash escapes in its prefix or suffix.
+func isUnescapedQuotedDigitBlock(b *storeio.ColumnBlock) bool {
+	return len(b.Prefix) > 0 && b.Prefix[0] == '"' &&
+		len(b.Suffix) > 0 && b.Suffix[len(b.Suffix)-1] == '"' &&
+		bytes.IndexByte(b.Prefix, '\\') < 0 && bytes.IndexByte(b.Suffix, '\\') < 0
+}
+
 // matchDigitBlockLiteral returns the unique int64 value whose formatted
 // ColumnBlockDigits text equals target, verified by exact round-trip.
 func matchDigitBlockLiteral(b *storeio.ColumnBlock, target []byte) (int64, bool) {
-	if len(b.Prefix) == 0 || b.Prefix[0] != '"' || len(b.Suffix) == 0 || b.Suffix[len(b.Suffix)-1] != '"' ||
-		bytes.IndexByte(b.Prefix, '\\') >= 0 || bytes.IndexByte(b.Suffix, '\\') >= 0 {
+	if !isUnescapedQuotedDigitBlock(b) {
 		return 0, false
 	}
 	pfx := b.Prefix[1:]
@@ -238,8 +245,7 @@ var colDigitMismatchText = []byte{0}
 // readDigitEq compares a ColumnBlockDigits column against a single constant
 // text literal directly in integer space, filling a 2-entry dictionary.
 func (c *colReader) readDigitEq(b *storeio.ColumnBlock, target []byte) bool {
-	if len(b.Prefix) == 0 || b.Prefix[0] != '"' || len(b.Suffix) == 0 || b.Suffix[len(b.Suffix)-1] != '"' ||
-		bytes.IndexByte(b.Prefix, '\\') >= 0 || bytes.IndexByte(b.Suffix, '\\') >= 0 {
+	if !isUnescapedQuotedDigitBlock(b) {
 		return false
 	}
 	miss := colDigitMismatchText
@@ -282,9 +288,7 @@ func (c *colReader) strings(b *storeio.ColumnBlock) (codes []int64, holes bool, 
 		c.data = colGrow(c.data, 20*n)[:0]
 	case storeio.ColumnBlockDigits:
 		c.data = colGrow(c.data, n*(len(b.Prefix)+b.Width+len(b.Suffix)))[:0]
-		digitsNoEscape = len(b.Prefix) > 0 && b.Prefix[0] == '"' &&
-			len(b.Suffix) > 0 && b.Suffix[len(b.Suffix)-1] == '"' &&
-			bytes.IndexByte(b.Prefix, '\\') < 0 && bytes.IndexByte(b.Suffix, '\\') < 0
+		digitsNoEscape = isUnescapedQuotedDigitBlock(b)
 	case storeio.ColumnBlockJSON:
 		if c.typ.kind == colText && n != 0 && c.readLines(b) {
 			c.dense = colGrow(c.dense, n)
