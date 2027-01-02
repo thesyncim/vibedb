@@ -375,7 +375,7 @@ func (l *walLog) openAfter(root, id string, applied Position) error {
 	return l.openVerified(root, id, applied, nil)
 }
 
-func (l *walLog) openVerified(root, id string, applied Position, publisher *publisherState) error {
+func (l *walLog) openVerified(root, id string, applied Position, publisher *publisherState) (err error) {
 	pos, err := ParsePosition(id)
 	if err != nil || pos.End != 0 {
 		return errWAL
@@ -396,6 +396,12 @@ func (l *walLog) openVerified(root, id string, applied Position, publisher *publ
 		return e
 	}
 	l.f, l.pos, l.group = f, pos, nil
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			l.f = nil
+		}
+	}()
 	if resume {
 		// Never repair through a committed checkpoint, even if its trailer
 		// has been torn away. Only an incomplete suffix can be discarded.

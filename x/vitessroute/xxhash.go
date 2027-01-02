@@ -229,11 +229,12 @@ func integerDecimalASCIIInto(dst []byte, spelling string) ([]byte, error) {
 func saturatedExponent(digits string, neg bool) int {
 	v := 0
 	for k := 0; k < len(digits); k++ {
-		v = v*10 + int(digits[k]-'0')
-		if v > expCap {
+		d := int(digits[k] - '0')
+		if v > (expCap-d)/10 {
 			v = expCap
 			break
 		}
+		v = v*10 + d
 	}
 	if neg {
 		return -v

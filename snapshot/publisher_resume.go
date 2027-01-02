@@ -162,9 +162,6 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 	}
 	var log walLog
 	if err := log.openVerified(c.root, id, Position{}, &saved); err != nil {
-		if log.f != nil {
-			log.f.Close()
-		}
 		return false, err
 	}
 	if log.pos != saved.Position && log.pos != saved.group {

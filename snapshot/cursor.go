@@ -133,9 +133,6 @@ func (c *Cursor) rebase(ctx context.Context, applied Position) error {
 	}
 	var log walLog
 	if err = log.openAfter(c.root, id, applied); err != nil {
-		if log.f != nil {
-			log.f.Close()
-		}
 		return err
 	}
 	if c.local != nil && log.pos.End != 0 {
