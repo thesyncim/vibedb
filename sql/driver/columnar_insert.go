@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 // tryInsertColumnarValuesDirect executes a multi-row INSERT ... VALUES directly
@@ -81,13 +82,28 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	}()
 
 	var keySpansArr [64]columnarKeySpan
-	var keySpans []columnarKeySpan
+	var keysArr [64][]byte
+	var keyArenaArr [64 * 12]byte
+	var (
+		keySpans []columnarKeySpan
+		keys     [][]byte
+		keyArena []byte
+		scratch  *columnarInsertScratch
+	)
 	if numRows <= len(keySpansArr) {
 		keySpans = keySpansArr[:numRows]
+		keys = keysArr[:numRows]
+		keyArena = keyArenaArr[:0]
 	} else {
-		keySpans = make([]columnarKeySpan, numRows)
+		scratch = acquireColumnarInsertScratch(numRows)
+		defer func() {
+			scratch.keyArena = keyArena
+			scratch.release()
+		}()
+		keySpans = scratch.keySpans[:numRows]
+		keys = scratch.keys[:numRows]
+		keyArena = scratch.keyArena[:0]
 	}
-	keyArena := make([]byte, 0, numRows*12)
 	maxInsertBytes := limits.MaxBatchBytes
 	if columnarMaxInsertBytes > maxInsertBytes {
 		maxInsertBytes = columnarMaxInsertBytes
@@ -104,13 +120,6 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		return nil, handled, err
 	}
 
-	var keysArr [64][]byte
-	var keys [][]byte
-	if numRows <= len(keysArr) {
-		keys = keysArr[:numRows]
-	} else {
-		keys = make([][]byte, numRows)
-	}
 	for i, sp := range keySpans {
 		keys[i] = keyArena[sp.start:sp.end:sp.end]
 	}
@@ -158,6 +167,56 @@ func (c *conn) tryInsertColumnarValuesDirect(
 }
 
 type columnarKeySpan struct{ start, end int }
+
+const (
+	columnarInsertScratchMaxRows       = 4096
+	columnarInsertScratchMaxArenaBytes = 64 << 10
+)
+
+type columnarInsertScratch struct {
+	keySpans []columnarKeySpan
+	keys     [][]byte
+	keyArena []byte
+}
+
+var columnarInsertScratchPool scratchlease.Pool[columnarInsertScratch]
+
+func acquireColumnarInsertScratch(numRows int) *columnarInsertScratch {
+	s := columnarInsertScratchPool.Get()
+	if s == nil {
+		s = new(columnarInsertScratch)
+	}
+	if cap(s.keySpans) < numRows {
+		s.keySpans = make([]columnarKeySpan, numRows)
+	} else {
+		s.keySpans = s.keySpans[:numRows]
+	}
+	if cap(s.keys) < numRows {
+		s.keys = make([][]byte, numRows)
+	} else {
+		s.keys = s.keys[:numRows]
+	}
+	needArena := numRows * 12
+	if cap(s.keyArena) < needArena {
+		s.keyArena = make([]byte, 0, needArena)
+	} else {
+		s.keyArena = s.keyArena[:0]
+	}
+	return s
+}
+
+func (s *columnarInsertScratch) release() {
+	if cap(s.keySpans) > columnarInsertScratchMaxRows ||
+		cap(s.keys) > columnarInsertScratchMaxRows ||
+		cap(s.keyArena) > columnarInsertScratchMaxArenaBytes {
+		return
+	}
+	clear(s.keys)
+	s.keySpans = s.keySpans[:0]
+	s.keys = s.keys[:0]
+	s.keyArena = s.keyArena[:0]
+	columnarInsertScratchPool.Put(s)
+}
 
 func mapColumnarInsertColumns(
 	cols []*sqlast.PathExpr, t *table, fields []schemaFieldMeta, physToInsert []int,
