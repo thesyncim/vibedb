@@ -40,108 +40,9 @@ func (pred *compiledPredicate) evalColumnar(
 	}
 	switch pred.kind {
 	case predCmp:
-		slot := valToBatch[pred.col]
-		if slot < 0 {
-			// Absent column is NULL: all comparisons with NULL are false.
-			return sc.selA[:0], true
-		}
-		col := &b.Cols[slot]
-		cbOp, ok := columnBatchCompareOp(pred.op)
-		if !ok {
-			return nil, false
-		}
-		switch col.Type {
-		case columnbatch.TypeInt64:
-			if pred.lit.kind != kindNumber {
-				return nil, false
-			}
-			if pred.lit.isInt {
-				sc.selA = columnbatch.FilterInt64(cbOp, col, pred.lit.ival, selIn, sc.selA)
-				return sc.selA, true
-			}
-			f, ok := pred.lit.float64OfNumber()
-			if !ok {
-				return nil, false
-			}
-			out, ok := filterInt64WithFloat(pred.op, col, f, selIn, sc.selA)
-			if !ok {
-				return nil, false
-			}
-			sc.selA = out
-			return sc.selA, true
-		case columnbatch.TypeFloat64:
-			f, ok := pred.lit.float64OfNumber()
-			if !ok {
-				return nil, false
-			}
-			sc.selA = columnbatch.FilterFloat64(cbOp, col, f, selIn, sc.selA)
-			return sc.selA, true
-		case columnbatch.TypeDecimal:
-			if pred.lit.kind != kindNumber {
-				return nil, false
-			}
-			scaled, ok := scaleLiteralToInt64Exact(pred.lit, int(col.Scale))
-			if !ok {
-				return nil, false
-			}
-			sc.selA = columnbatch.FilterInt64(cbOp, col, scaled, selIn, sc.selA)
-			return sc.selA, true
-		case columnbatch.TypeBool:
-			if pred.lit.kind != kindBool || (pred.op != Eq && pred.op != Ne) {
-				return nil, false
-			}
-			want := pred.lit.bval
-			if pred.op == Ne {
-				want = !want
-			}
-			sc.selA = filterBoolCol(col, want, selIn, sc.selA)
-			return sc.selA, true
-		case columnbatch.TypeBytes:
-			if pred.lit.kind != kindString {
-				return nil, false
-			}
-			target := byteview.Bytes(pred.lit.sval)
-			if pred.op == Eq {
-				sc.selA = columnbatch.FilterBytesEQ(col, target, selIn, sc.selA)
-				return sc.selA, true
-			}
-			sc.selA = filterBytesCmp(pred.op, col, target, selIn, sc.selA)
-			return sc.selA, true
-		default:
-			return nil, false
-		}
-
+		return pred.evalColumnarCmp(b, valToBatch, selIn, sc)
 	case predLike:
-		slot := valToBatch[pred.col]
-		if slot < 0 {
-			return sc.selA[:0], true
-		}
-		col := &b.Cols[slot]
-		if col.Type != columnbatch.TypeBytes {
-			return nil, false
-		}
-		if prefix, ok := likePurePrefix(pred.pattern, pred.insensitive); ok {
-			sc.selA = columnbatch.FilterBytesPrefix(col, byteview.Bytes(prefix), selIn, sc.selA)
-			return sc.selA, true
-		}
-		out := sc.selA[:0]
-		if selIn == nil {
-			for r := 0; r < b.Rows; r++ {
-				if !col.IsNull(r) && likeMatch(pred.pattern, byteview.String(col.Bytes(r)), pred.insensitive) {
-					out = append(out, uint16(r))
-				}
-			}
-		} else {
-			for _, r := range selIn {
-				i := int(r)
-				if !col.IsNull(i) && likeMatch(pred.pattern, byteview.String(col.Bytes(i)), pred.insensitive) {
-					out = append(out, r)
-				}
-			}
-		}
-		sc.selA = out
-		return sc.selA, true
-
+		return pred.evalColumnarLike(b, valToBatch, selIn, sc)
 	case predIsNull:
 		slot := valToBatch[pred.col]
 		if slot < 0 {
@@ -150,55 +51,8 @@ func (pred *compiledPredicate) evalColumnar(
 		}
 		sc.selA = columnbatch.FilterIsNull(&b.Cols[slot], selIn, sc.selA)
 		return sc.selA, true
-
 	case predNot:
-		if len(pred.kids) != 1 {
-			return nil, false
-		}
-		kid := pred.kids[0]
-		if kid.kind == predIsNull {
-			slot := valToBatch[kid.col]
-			if slot < 0 {
-				return sc.selA[:0], true
-			}
-			sc.selA = columnbatch.FilterNotNull(&b.Cols[slot], selIn, sc.selA)
-			return sc.selA, true
-		}
-		if kid.kind == predIn && kid.sem == semanticDefault {
-			slot := valToBatch[kid.col]
-			if slot < 0 || len(kid.lits) == 0 {
-				sc.selA = allRowsSel(b.Rows, selIn, sc.selA)
-				return sc.selA, true
-			}
-			matched, ok := filterColumnarIn(&b.Cols[slot], kid.lits, selIn, sc.selNot)
-			if !ok {
-				return nil, false
-			}
-			sc.selNot = matched
-			out := sc.selA[:0]
-			mi := 0
-			if selIn == nil {
-				for r := 0; r < b.Rows; r++ {
-					if mi < len(matched) && int(matched[mi]) == r {
-						mi++
-						continue
-					}
-					out = append(out, uint16(r))
-				}
-			} else {
-				for _, r := range selIn {
-					if mi < len(matched) && matched[mi] == r {
-						mi++
-						continue
-					}
-					out = append(out, r)
-				}
-			}
-			sc.selA = out
-			return sc.selA, true
-		}
-		return nil, false
-
+		return pred.evalColumnarNot(b, valToBatch, selIn, sc)
 	case predAnd:
 		cur := selIn
 		for _, kid := range pred.kids {
@@ -212,57 +66,232 @@ func (pred *compiledPredicate) evalColumnar(
 			cur = next
 		}
 		return cur, true
-
 	case predOr:
-		if len(pred.kids) == 0 {
-			return sc.selA[:0], true
-		}
-		for len(sc.orBase) <= orDepth {
-			sc.orBase = append(sc.orBase, nil)
-			sc.orAccum = append(sc.orAccum, nil)
-			sc.orMerge = append(sc.orMerge, nil)
-		}
-		// Copy selIn into this depth's dedicated base buffer so nested ORs
-		// never clobber our input selection or accumulated union.
-		var baseIn []uint16
-		if selIn != nil {
-			sc.orBase[orDepth] = append(sc.orBase[orDepth][:0], selIn...)
-			baseIn = sc.orBase[orDepth]
-		}
-		sc.orAccum[orDepth] = sc.orAccum[orDepth][:0]
-		for _, kid := range pred.kids {
-			branch, ok := kid.evalColumnar(b, valToBatch, baseIn, sc, orDepth+1)
-			if !ok {
-				return nil, false
-			}
-			if len(branch) > 0 {
-				if len(sc.orAccum[orDepth]) == 0 {
-					sc.orAccum[orDepth] = append(sc.orAccum[orDepth][:0], branch...)
-				} else {
-					sc.orMerge[orDepth] = unionSortedUint16Into(sc.orMerge[orDepth][:0], sc.orAccum[orDepth], branch)
-					sc.orAccum[orDepth], sc.orMerge[orDepth] = sc.orMerge[orDepth], sc.orAccum[orDepth]
-				}
-			}
-		}
-		sc.selA = append(sc.selA[:0], sc.orAccum[orDepth]...)
-		return sc.selA, true
-
+		return pred.evalColumnarOr(b, valToBatch, selIn, sc, orDepth)
 	case predIn:
 		slot := valToBatch[pred.col]
 		if slot < 0 || len(pred.lits) == 0 {
 			return sc.selA[:0], true
 		}
-		col := &b.Cols[slot]
-		out, ok := filterColumnarIn(col, pred.lits, selIn, sc.selA)
+		out, ok := filterColumnarIn(&b.Cols[slot], pred.lits, selIn, sc.selA)
 		if !ok {
 			return nil, false
 		}
 		sc.selA = out
 		return sc.selA, true
-
 	default:
 		return nil, false
 	}
+}
+
+func (pred *compiledPredicate) evalColumnarCmp(
+	b *columnbatch.Batch,
+	valToBatch []int,
+	selIn []uint16,
+	sc *columnarPredScratch,
+) ([]uint16, bool) {
+	slot := valToBatch[pred.col]
+	if slot < 0 {
+		// Absent column is NULL: all comparisons with NULL are false.
+		return sc.selA[:0], true
+	}
+	col := &b.Cols[slot]
+	cbOp, ok := columnBatchCompareOp(pred.op)
+	if !ok {
+		return nil, false
+	}
+	switch col.Type {
+	case columnbatch.TypeInt64:
+		if pred.lit.kind != kindNumber {
+			return nil, false
+		}
+		if pred.lit.isInt {
+			sc.selA = columnbatch.FilterInt64(cbOp, col, pred.lit.ival, selIn, sc.selA)
+			return sc.selA, true
+		}
+		f, ok := pred.lit.float64OfNumber()
+		if !ok {
+			return nil, false
+		}
+		out, ok := filterInt64WithFloat(pred.op, col, f, selIn, sc.selA)
+		if !ok {
+			return nil, false
+		}
+		sc.selA = out
+		return sc.selA, true
+	case columnbatch.TypeFloat64:
+		f, ok := pred.lit.float64OfNumber()
+		if !ok {
+			return nil, false
+		}
+		sc.selA = columnbatch.FilterFloat64(cbOp, col, f, selIn, sc.selA)
+		return sc.selA, true
+	case columnbatch.TypeDecimal:
+		if pred.lit.kind != kindNumber {
+			return nil, false
+		}
+		scaled, ok := scaleLiteralToInt64Exact(pred.lit, int(col.Scale))
+		if !ok {
+			return nil, false
+		}
+		sc.selA = columnbatch.FilterInt64(cbOp, col, scaled, selIn, sc.selA)
+		return sc.selA, true
+	case columnbatch.TypeBool:
+		if pred.lit.kind != kindBool || (pred.op != Eq && pred.op != Ne) {
+			return nil, false
+		}
+		want := pred.lit.bval
+		if pred.op == Ne {
+			want = !want
+		}
+		sc.selA = filterBoolCol(col, want, selIn, sc.selA)
+		return sc.selA, true
+	case columnbatch.TypeBytes:
+		if pred.lit.kind != kindString {
+			return nil, false
+		}
+		target := byteview.Bytes(pred.lit.sval)
+		if pred.op == Eq {
+			sc.selA = columnbatch.FilterBytesEQ(col, target, selIn, sc.selA)
+			return sc.selA, true
+		}
+		sc.selA = filterBytesCmp(pred.op, col, target, selIn, sc.selA)
+		return sc.selA, true
+	default:
+		return nil, false
+	}
+}
+
+func (pred *compiledPredicate) evalColumnarLike(
+	b *columnbatch.Batch,
+	valToBatch []int,
+	selIn []uint16,
+	sc *columnarPredScratch,
+) ([]uint16, bool) {
+	slot := valToBatch[pred.col]
+	if slot < 0 {
+		return sc.selA[:0], true
+	}
+	col := &b.Cols[slot]
+	if col.Type != columnbatch.TypeBytes {
+		return nil, false
+	}
+	if prefix, ok := likePurePrefix(pred.pattern, pred.insensitive); ok {
+		sc.selA = columnbatch.FilterBytesPrefix(col, byteview.Bytes(prefix), selIn, sc.selA)
+		return sc.selA, true
+	}
+	out := sc.selA[:0]
+	if selIn == nil {
+		for r := 0; r < b.Rows; r++ {
+			if !col.IsNull(r) && likeMatch(pred.pattern, byteview.String(col.Bytes(r)), pred.insensitive) {
+				out = append(out, uint16(r))
+			}
+		}
+	} else {
+		for _, r := range selIn {
+			i := int(r)
+			if !col.IsNull(i) && likeMatch(pred.pattern, byteview.String(col.Bytes(i)), pred.insensitive) {
+				out = append(out, r)
+			}
+		}
+	}
+	sc.selA = out
+	return sc.selA, true
+}
+
+func (pred *compiledPredicate) evalColumnarNot(
+	b *columnbatch.Batch,
+	valToBatch []int,
+	selIn []uint16,
+	sc *columnarPredScratch,
+) ([]uint16, bool) {
+	if len(pred.kids) != 1 {
+		return nil, false
+	}
+	kid := pred.kids[0]
+	if kid.kind == predIsNull {
+		slot := valToBatch[kid.col]
+		if slot < 0 {
+			return sc.selA[:0], true
+		}
+		sc.selA = columnbatch.FilterNotNull(&b.Cols[slot], selIn, sc.selA)
+		return sc.selA, true
+	}
+	if kid.kind == predIn && kid.sem == semanticDefault {
+		slot := valToBatch[kid.col]
+		if slot < 0 || len(kid.lits) == 0 {
+			sc.selA = allRowsSel(b.Rows, selIn, sc.selA)
+			return sc.selA, true
+		}
+		matched, ok := filterColumnarIn(&b.Cols[slot], kid.lits, selIn, sc.selNot)
+		if !ok {
+			return nil, false
+		}
+		sc.selNot = matched
+		out := sc.selA[:0]
+		mi := 0
+		if selIn == nil {
+			for r := 0; r < b.Rows; r++ {
+				if mi < len(matched) && int(matched[mi]) == r {
+					mi++
+					continue
+				}
+				out = append(out, uint16(r))
+			}
+		} else {
+			for _, r := range selIn {
+				if mi < len(matched) && matched[mi] == r {
+					mi++
+					continue
+				}
+				out = append(out, r)
+			}
+		}
+		sc.selA = out
+		return sc.selA, true
+	}
+	return nil, false
+}
+
+func (pred *compiledPredicate) evalColumnarOr(
+	b *columnbatch.Batch,
+	valToBatch []int,
+	selIn []uint16,
+	sc *columnarPredScratch,
+	orDepth int,
+) ([]uint16, bool) {
+	if len(pred.kids) == 0 {
+		return sc.selA[:0], true
+	}
+	for len(sc.orBase) <= orDepth {
+		sc.orBase = append(sc.orBase, nil)
+		sc.orAccum = append(sc.orAccum, nil)
+		sc.orMerge = append(sc.orMerge, nil)
+	}
+	// Copy selIn into this depth's dedicated base buffer so nested ORs
+	// never clobber our input selection or accumulated union.
+	var baseIn []uint16
+	if selIn != nil {
+		sc.orBase[orDepth] = append(sc.orBase[orDepth][:0], selIn...)
+		baseIn = sc.orBase[orDepth]
+	}
+	sc.orAccum[orDepth] = sc.orAccum[orDepth][:0]
+	for _, kid := range pred.kids {
+		branch, ok := kid.evalColumnar(b, valToBatch, baseIn, sc, orDepth+1)
+		if !ok {
+			return nil, false
+		}
+		if len(branch) > 0 {
+			if len(sc.orAccum[orDepth]) == 0 {
+				sc.orAccum[orDepth] = append(sc.orAccum[orDepth][:0], branch...)
+			} else {
+				sc.orMerge[orDepth] = unionSortedUint16Into(sc.orMerge[orDepth][:0], sc.orAccum[orDepth], branch)
+				sc.orAccum[orDepth], sc.orMerge[orDepth] = sc.orMerge[orDepth], sc.orAccum[orDepth]
+			}
+		}
+	}
+	sc.selA = append(sc.selA[:0], sc.orAccum[orDepth]...)
+	return sc.selA, true
 }
 
 func allRowsSel(rows int, selIn, dst []uint16) []uint16 {
