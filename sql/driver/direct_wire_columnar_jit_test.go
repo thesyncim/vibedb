@@ -1891,6 +1891,16 @@ func TestDurableColumnarDictGroupByParityAndZeroAlloc(t *testing.T) {
 	defer db.Close()
 	defer sess.Close()
 
+	// AllocsPerRun counts the entire process. Finish the reference table's
+	// index build before a parity query can schedule it in the background.
+	db.connector.db.mu.RLock()
+	ref := db.connector.db.tables.get("orders9b_ref").collection
+	db.connector.db.mu.RUnlock()
+	ref.PromoteOLAP()
+	if _, err := ref.RefreshAutoSidecar(); err != nil {
+		t.Fatal(err)
+	}
+
 	cases := []struct {
 		name           string
 		sql            string
