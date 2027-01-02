@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -108,6 +109,20 @@ func probeArgs(p featureProbe) []any {
 // buildSuite returns the LexSimplex access patterns, written once in
 // PostgreSQL SQL against the real schema and run verbatim on both engines.
 func buildSuite() []querySpec {
+	return slices.Concat(
+		pointLookupSpecs(),
+		compositeIndexSpecs(),
+		joinSpecs(),
+		citationSpecs(),
+		fullTextAndTrigramSpecs(),
+		vectorSpecs(),
+		analyticsSpecs(),
+	)
+}
+
+func noSample(s *sampler) ([][]any, error) { return s.none(), nil }
+
+func pointLookupSpecs() []querySpec {
 	return []querySpec{
 		// ---- point lookups: primary and unique keys ----
 		{
@@ -183,6 +198,11 @@ func buildSuite() []querySpec {
 				return s.probe("decision_precedence_metrics", "decision_id", `SELECT process_number FROM decision_precedence_metrics WHERE decision_id >= $1 ORDER BY decision_id LIMIT 1`)
 			},
 		},
+	}
+}
+
+func compositeIndexSpecs() []querySpec {
+	return []querySpec{
 		// ---- composite / prefix index lookups ----
 		{
 			name: "diplomas_by_short_code", pattern: "non-unique btree equality",
@@ -276,8 +296,13 @@ func buildSuite() []querySpec {
 			name: "auj_latest", pattern: "partial index WHERE is_auj = true",
 			tables: []string{"court_decisions"}, indexes: []string{"idx_decisions_auj"},
 			steps:  single(`SELECT id, court, process_number, decision_date FROM court_decisions WHERE is_auj = true ORDER BY decision_date DESC, id DESC LIMIT 20`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
+	}
+}
+
+func joinSpecs() []querySpec {
+	return []querySpec{
 		// ---- joins: direct and two-step ----
 		{
 			name: "article_direct_join", pattern: "GetArticle direct join diplomas -> article_versions",
@@ -335,6 +360,11 @@ func buildSuite() []querySpec {
 				return s.pool(`SELECT DISTINCT target_canonical_ref FROM article_revocation_graph ORDER BY target_canonical_ref`)
 			},
 		},
+	}
+}
+
+func citationSpecs() []querySpec {
+	return []querySpec{
 		// ---- citation fan-out ----
 		{
 			name: "cited_by_direct_join", pattern: "citation fan-in: citations join decisions on upper(process_number)",
@@ -380,6 +410,11 @@ func buildSuite() []querySpec {
 				return s.probe("court_decisions", "id", `SELECT cited_articles[1] FROM court_decisions WHERE id >= $1 AND cardinality(cited_articles) > 0 ORDER BY id LIMIT 1`)
 			},
 		},
+	}
+}
+
+func fullTextAndTrigramSpecs() []querySpec {
+	return []querySpec{
 		// ---- full-text search (generated tsvector + GIN) ----
 		{
 			name: "fts_articles_top20", pattern: "FTS top-K: fts @@ websearch_to_tsquery, ts_rank_cd",
@@ -466,6 +501,11 @@ func buildSuite() []querySpec {
 				return s.probe("doctrine_citations", "id", `SELECT author_norm FROM doctrine_citations WHERE id >= $1 ORDER BY id LIMIT 1`)
 			},
 		},
+	}
+}
+
+func vectorSpecs() []querySpec {
+	return []querySpec{
 		// ---- vector nearest neighbour (pgvector HNSW, vector(1024)) ----
 		{
 			name: "vec_articles_cosine_top10", pattern: "HNSW cosine kNN on article_versions.embedding",
@@ -494,12 +534,17 @@ func buildSuite() []querySpec {
 				return s.probe("court_decisions", "id", `SELECT summary_vec::text, court FROM court_decisions WHERE id >= $1 AND summary_vec IS NOT NULL AND court IN (SELECT court FROM decision_analytics_facts GROUP BY court HAVING count(*) BETWEEN 300 AND 3000) ORDER BY id LIMIT 1`)
 			},
 		},
+	}
+}
+
+func analyticsSpecs() []querySpec {
+	return []querySpec{
 		// ---- analytics ----
 		{
 			name: "agg_outcome_by_court_group", pattern: "GROUP BY 2 keys, FILTER, avg over partial-index predicate",
 			tables: []string{"decision_analytics_facts"},
 			steps:  single(`SELECT court_group, outcome_bucket, count(*) AS n, count(*) FILTER (WHERE is_auj) AS auj, avg(precedence_score) AS avg_prec FROM decision_analytics_facts WHERE is_canonical GROUP BY court_group, outcome_bucket ORDER BY court_group, outcome_bucket`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "agg_court_yearly", pattern: "per-court yearly series via partial index (court, decision_year DESC)",
@@ -529,43 +574,43 @@ func buildSuite() []querySpec {
 			name: "agg_precedence_scan", pattern: "scan aggregate COUNT/SUM/AVG/MAX with range filter",
 			tables: []string{"decision_precedence_metrics"},
 			steps:  single(`SELECT count(*), sum(cited_by_count), avg(precedence_score), max(precedence_score) FROM decision_precedence_metrics WHERE court_rank >= 75`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "topn_precedence", pattern: "global top-N by precedence_score",
 			tables: []string{"decision_precedence_metrics"}, indexes: []string{"idx_dpm_precedence"},
 			steps:  single(`SELECT decision_id, process_number, precedence_score FROM decision_precedence_metrics ORDER BY precedence_score DESC, decision_id LIMIT 20`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "agg_citation_indegree_top", pattern: "GROUP BY over 569k edges, top-N by count",
 			tables: []string{"decision_citations"},
 			steps:  single(`SELECT cited_proc, count(*) AS n FROM decision_citations GROUP BY cited_proc ORDER BY n DESC, cited_proc LIMIT 20`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "agg_legal_edges_histogram", pattern: "GROUP BY 3 low-cardinality keys",
 			tables: []string{"legal_edges"},
 			steps:  single(`SELECT relation, source_type, target_type, count(*) AS n FROM legal_edges GROUP BY relation, source_type, target_type ORDER BY relation, source_type, target_type`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "agg_entity_graph_relations", pattern: "GROUP BY with avg(real)/sum(int)",
 			tables: []string{"entity_relation_graph"},
 			steps:  single(`SELECT src_type, relation, count(*) AS n, avg(weight) AS w, sum(edge_count) AS edges FROM entity_relation_graph GROUP BY src_type, relation ORDER BY src_type, relation`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "agg_temporal_state_counts", pattern: "GROUP BY on temporal-state table",
 			tables: []string{"diploma_temporal_state"},
 			steps:  single(`SELECT vigencia_status, norm_kind, count(*) AS n FROM diploma_temporal_state GROUP BY vigencia_status, norm_kind ORDER BY vigencia_status, norm_kind`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "agg_decisions_by_court", pattern: "full scan GROUP BY on 15 GB court_decisions",
 			tables: []string{"court_decisions"}, heavy: true,
 			steps:  single(`SELECT court, count(*) AS n, count(*) FILTER (WHERE is_auj) AS auj, min(decision_date) AS first, max(decision_date) AS last FROM court_decisions GROUP BY court ORDER BY n DESC, court`),
-			sample: func(s *sampler) ([][]any, error) { return s.none(), nil },
+			sample: noSample,
 		},
 		{
 			name: "agg_descriptors_unnest", pattern: "unnest(text[]) + GROUP BY within one court",

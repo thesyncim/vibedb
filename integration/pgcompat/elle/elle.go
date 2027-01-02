@@ -250,6 +250,51 @@ type graphEdge struct {
 	detail string
 }
 
+type keyVal struct {
+	key int
+	val int
+}
+
+type readObs struct {
+	txnIdx int
+	list   []int
+}
+
+type depGraph struct {
+	adj    [][]graphEdge
+	seen   map[edgeKey]struct{}
+	counts map[EdgeKind]int
+	total  int
+}
+
+func newDepGraph(n int) depGraph {
+	return depGraph{
+		adj:    make([][]graphEdge, n),
+		seen:   make(map[edgeKey]struct{}),
+		counts: make(map[EdgeKind]int),
+	}
+}
+
+func (g *depGraph) addEdge(from, to int, kind EdgeKind, key int, detail string) {
+	if from == to {
+		return
+	}
+	ek := edgeKey{from: from, to: to, kind: kind, key: key}
+	if _, dup := g.seen[ek]; dup {
+		return
+	}
+	g.seen[ek] = struct{}{}
+	g.adj[from] = append(g.adj[from], graphEdge{
+		from:   from,
+		to:     to,
+		kind:   kind,
+		key:    key,
+		detail: detail,
+	})
+	g.counts[kind]++
+	g.total++
+}
+
 // CheckListAppend validates a black-box Elle list-append history, inferring
 // version order (ww), write-read (wr), and read-write anti-dependency (rw)
 // edges directly from observed lists and extracting minimal witness cycles for
@@ -260,88 +305,93 @@ type graphEdge struct {
 // transaction so even writes never read during the concurrent phase contribute
 // their exact ww version order.
 func CheckListAppend(txns []Txn, finalStates map[int][]int) CheckResult {
-	res := CheckResult{
-		Valid:      true,
-		EdgeCounts: make(map[EdgeKind]int),
-	}
+	all := appendFinalStateTxn(txns, finalStates)
+	writers, keys, stats, dupAnomalies := indexAppends(all, len(txns))
+	observedLists, readsByKey, readAnomalies := inspectCommittedReads(all, writers)
+	graph, forkAnomalies := buildDepGraph(len(all), keys, writers, observedLists, readsByKey)
+	cycleAnomalies := detectCycleAnomalies(graph.adj, all)
 
+	anomalies := slices.Concat(dupAnomalies, readAnomalies, forkAnomalies, cycleAnomalies)
+	stats.Edges = graph.total
+	return CheckResult{
+		Valid:      len(anomalies) == 0,
+		Anomalies:  anomalies,
+		EdgeCounts: graph.counts,
+		Stats:      stats,
+	}
+}
+
+func appendFinalStateTxn(txns []Txn, finalStates map[int][]int) []Txn {
 	all := make([]Txn, len(txns), len(txns)+1)
 	copy(all, txns)
-
-	// Append final state snapshot as a synthetic read-only txn when present.
-	hasFinal := len(finalStates) > 0
+	if len(finalStates) == 0 {
+		return all
+	}
 	var maxID uint64
 	for _, tx := range all {
 		if tx.ID > maxID {
 			maxID = tx.ID
 		}
 	}
-	if hasFinal {
-		keys := make([]int, 0, len(finalStates))
-		for k := range finalStates {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		ops := make([]Op, 0, len(keys))
-		for _, k := range keys {
-			ops = append(ops, Op{
-				Kind:     OpRead,
-				Key:      k,
-				List:     slices.Clone(finalStates[k]),
-				Observed: true,
-			})
-		}
-		all = append(all, Txn{
-			ID:      maxID + 1,
-			Client:  -1,
-			Outcome: OutcomeOK,
-			Ops:     ops,
+	keys := make([]int, 0, len(finalStates))
+	for k := range finalStates {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	ops := make([]Op, 0, len(keys))
+	for _, k := range keys {
+		ops = append(ops, Op{
+			Kind:     OpRead,
+			Key:      k,
+			List:     slices.Clone(finalStates[k]),
+			Observed: true,
 		})
 	}
+	return append(all, Txn{
+		ID:      maxID + 1,
+		Client:  -1,
+		Outcome: OutcomeOK,
+		Ops:     ops,
+	})
+}
 
-	// Count stats and index every appended value: (key, value) -> writeLoc.
-	// Also detect duplicate appends within a single history.
-	type keyVal struct {
-		key int
-		val int
-	}
+func indexAppends(all []Txn, realCount int) (map[keyVal]writeLoc, []int, Stats, []CycleWitness) {
 	writers := make(map[keyVal]writeLoc)
 	keysSeen := make(map[int]struct{})
-	// Track each txn's appends per key in order.
-	txnAppends := make([]map[int][]int, len(all))
+	var stats Stats
+	var anomalies []CycleWitness
+
 	for i := range all {
 		tx := &all[i]
-		if !hasFinal || i < len(txns) {
-			res.Stats.Txns++
+		isReal := i < realCount
+		if isReal {
+			stats.Txns++
 			switch tx.Outcome {
 			case OutcomeOK:
-				res.Stats.Committed++
+				stats.Committed++
 			case OutcomeFail:
-				res.Stats.Failed++
+				stats.Failed++
 			case OutcomeUnknown:
-				res.Stats.Unknown++
+				stats.Unknown++
 			}
 		}
 		perKey := make(map[int][]int)
 		for _, op := range tx.Ops {
 			keysSeen[op.Key] = struct{}{}
 			if op.Kind == OpAppend {
-				if !hasFinal || i < len(txns) {
-					res.Stats.Appends++
+				if isReal {
+					stats.Appends++
 				}
 				perKey[op.Key] = append(perKey[op.Key], op.Value)
-			} else if op.Kind == OpRead {
-				if !hasFinal || i < len(txns) {
-					res.Stats.Reads++
-				}
+			} else if op.Kind == OpRead && isReal {
+				stats.Reads++
 			}
 		}
-		txnAppends[i] = perKey
 		for k, vals := range perKey {
 			for pos, v := range vals {
 				kv := keyVal{key: k, val: v}
 				if prev, dup := writers[kv]; dup {
-					res.Anomalies = append(res.Anomalies, CycleWitness{
+					anomalies = append(anomalies, CycleWitness{
 						Anomaly:     AnomalyDuplicateAppend,
 						Cycle:       []uint64{prev.txnID, tx.ID},
 						Description: fmt.Sprintf("key=%d value=%d appended by both T%d and T%d", k, v, prev.txnID, tx.ID),
@@ -356,17 +406,20 @@ func CheckListAppend(txns []Txn, finalStates map[int][]int) CheckResult {
 			}
 		}
 	}
-	res.Stats.Keys = len(keysSeen)
 
-	// Per-key observed lists from committed transactions, plus direct checks:
-	// G1a (aborted read), G1b (intermediate read), duplicate element,
-	// unexplained element, and internal read-your-writes consistency.
-	observedLists := make(map[int][][]int)
-	type readObs struct {
-		txnIdx int
-		list   []int
+	keys := make([]int, 0, len(keysSeen))
+	for k := range keysSeen {
+		keys = append(keys, k)
 	}
+	sort.Ints(keys)
+	stats.Keys = len(keys)
+	return writers, keys, stats, anomalies
+}
+
+func inspectCommittedReads(all []Txn, writers map[keyVal]writeLoc) (map[int][][]int, map[int][]readObs, []CycleWitness) {
+	observedLists := make(map[int][][]int)
 	readsByKey := make(map[int][]readObs)
+	var anomalies []CycleWitness
 
 	for i := range all {
 		tx := &all[i]
@@ -383,196 +436,182 @@ func CheckListAppend(txns []Txn, finalStates map[int][]int) CheckResult {
 				if !op.Observed {
 					continue
 				}
-				// Check duplicate elements within a single observed list.
-				elemSeen := make(map[int]bool, len(op.List))
-				for _, v := range op.List {
-					if elemSeen[v] {
-						res.Anomalies = append(res.Anomalies, CycleWitness{
-							Anomaly:     AnomalyDuplicateAppend,
-							Cycle:       []uint64{tx.ID},
-							Description: fmt.Sprintf("T%d read key=%d containing duplicate value %d: %v", tx.ID, op.Key, v, op.List),
-						})
-					}
-					elemSeen[v] = true
-					loc, ok := writers[keyVal{key: op.Key, val: v}]
-					if !ok {
-						res.Anomalies = append(res.Anomalies, CycleWitness{
-							Anomaly:     AnomalyUnexplainedAppend,
-							Cycle:       []uint64{tx.ID},
-							Description: fmt.Sprintf("T%d read key=%d value=%d which no txn appended", tx.ID, op.Key, v),
-						})
-						continue
-					}
-					if loc.txnIdx != i && all[loc.txnIdx].Outcome == OutcomeFail {
-						res.Anomalies = append(res.Anomalies, CycleWitness{
-							Anomaly:     AnomalyG1a,
-							Cycle:       []uint64{loc.txnID, tx.ID},
-							Description: fmt.Sprintf("committed T%d read aborted T%d's append key=%d value=%d", tx.ID, loc.txnID, op.Key, v),
-						})
-					}
-				}
-				// G1b: reading a non-final intra-txn append as the tip of the list
-				// (or seeing a prefix of another txn's appends to the same key).
-				if n := len(op.List); n > 0 {
-					last := op.List[n-1]
-					if loc, ok := writers[keyVal{key: op.Key, val: last}]; ok && loc.txnIdx != i && !loc.isLast && all[loc.txnIdx].Outcome == OutcomeOK {
-						res.Anomalies = append(res.Anomalies, CycleWitness{
-							Anomaly:     AnomalyG1b,
-							Cycle:       []uint64{loc.txnID, tx.ID},
-							Description: fmt.Sprintf("T%d read intermediate state of T%d on key=%d ending at %d (%v)", tx.ID, loc.txnID, op.Key, last, op.List),
-						})
-					}
-				}
-				// Internal read consistency: if this txn already appended values to
-				// op.Key, its subsequent read must end with those exact values in order.
-				if own := seenSoFar[op.Key]; len(own) > 0 {
-					if len(op.List) < len(own) || !slices.Equal(op.List[len(op.List)-len(own):], own) {
-						res.Anomalies = append(res.Anomalies, CycleWitness{
-							Anomaly:     AnomalyInternalRead,
-							Cycle:       []uint64{tx.ID},
-							Description: fmt.Sprintf("T%d expected own trailing appends %v on key=%d, got %v", tx.ID, own, op.Key, op.List),
-						})
-					}
-				}
+				anomalies = append(anomalies, checkObservedRead(all, i, tx.ID, op, seenSoFar[op.Key], writers)...)
 				observedLists[op.Key] = append(observedLists[op.Key], slices.Clone(op.List))
 				readsByKey[op.Key] = append(readsByKey[op.Key], readObs{txnIdx: i, list: slices.Clone(op.List)})
 			}
 		}
 	}
+	return observedLists, readsByKey, anomalies
+}
 
-	// Build direct serialization graph edges per key.
-	n := len(all)
-	edgeSet := make(map[edgeKey]struct{})
-	adj := make([][]graphEdge, n)
-	addEdge := func(from, to int, kind EdgeKind, key int, detail string) {
-		if from == to {
-			return
+func checkObservedRead(all []Txn, txnIdx int, txnID uint64, op Op, ownAppends []int, writers map[keyVal]writeLoc) []CycleWitness {
+	var anomalies []CycleWitness
+	// Check duplicate elements, unexplained elements, and G1a (aborted reads).
+	elemSeen := make(map[int]bool, len(op.List))
+	for _, v := range op.List {
+		if elemSeen[v] {
+			anomalies = append(anomalies, CycleWitness{
+				Anomaly:     AnomalyDuplicateAppend,
+				Cycle:       []uint64{txnID},
+				Description: fmt.Sprintf("T%d read key=%d containing duplicate value %d: %v", txnID, op.Key, v, op.List),
+			})
 		}
-		ek := edgeKey{from: from, to: to, kind: kind, key: key}
-		if _, dup := edgeSet[ek]; dup {
-			return
+		elemSeen[v] = true
+		loc, ok := writers[keyVal{key: op.Key, val: v}]
+		if !ok {
+			anomalies = append(anomalies, CycleWitness{
+				Anomaly:     AnomalyUnexplainedAppend,
+				Cycle:       []uint64{txnID},
+				Description: fmt.Sprintf("T%d read key=%d value=%d which no txn appended", txnID, op.Key, v),
+			})
+			continue
 		}
-		edgeSet[ek] = struct{}{}
-		adj[from] = append(adj[from], graphEdge{
-			from:   from,
-			to:     to,
-			kind:   kind,
-			key:    key,
-			detail: detail,
+		if loc.txnIdx != txnIdx && all[loc.txnIdx].Outcome == OutcomeFail {
+			anomalies = append(anomalies, CycleWitness{
+				Anomaly:     AnomalyG1a,
+				Cycle:       []uint64{loc.txnID, txnID},
+				Description: fmt.Sprintf("committed T%d read aborted T%d's append key=%d value=%d", txnID, loc.txnID, op.Key, v),
+			})
+		}
+	}
+	// G1b: reading a non-final intra-txn append as the tip of the list.
+	if n := len(op.List); n > 0 {
+		last := op.List[n-1]
+		if loc, ok := writers[keyVal{key: op.Key, val: last}]; ok && loc.txnIdx != txnIdx && !loc.isLast && all[loc.txnIdx].Outcome == OutcomeOK {
+			anomalies = append(anomalies, CycleWitness{
+				Anomaly:     AnomalyG1b,
+				Cycle:       []uint64{loc.txnID, txnID},
+				Description: fmt.Sprintf("T%d read intermediate state of T%d on key=%d ending at %d (%v)", txnID, loc.txnID, op.Key, last, op.List),
+			})
+		}
+	}
+	// Internal read consistency: if this txn already appended values to
+	// op.Key, its subsequent read must end with those exact values in order.
+	if len(ownAppends) > 0 && (len(op.List) < len(ownAppends) || !slices.Equal(op.List[len(op.List)-len(ownAppends):], ownAppends)) {
+		anomalies = append(anomalies, CycleWitness{
+			Anomaly:     AnomalyInternalRead,
+			Cycle:       []uint64{txnID},
+			Description: fmt.Sprintf("T%d expected own trailing appends %v on key=%d, got %v", txnID, ownAppends, op.Key, op.List),
 		})
-		res.EdgeCounts[kind]++
-		res.Stats.Edges++
 	}
+	return anomalies
+}
 
-	// Sort keys for deterministic output.
-	keys := make([]int, 0, len(keysSeen))
-	for k := range keysSeen {
-		keys = append(keys, k)
-	}
-	sort.Ints(keys)
-
+func buildDepGraph(n int, keys []int, writers map[keyVal]writeLoc, observedLists map[int][][]int, readsByKey map[int][]readObs) (depGraph, []CycleWitness) {
+	graph := newDepGraph(n)
+	var anomalies []CycleWitness
 	for _, k := range keys {
 		lists := observedLists[k]
 		if len(lists) == 0 {
 			continue
 		}
-		// Sort by length ascending to verify prefix total order.
-		slices.SortFunc(lists, func(a, b []int) int {
-			return len(a) - len(b)
-		})
-		// Check pairwise compatibility against the longest list (and adjacent lists).
-		longest := lists[len(lists)-1]
-		compatible := true
-		for _, l := range lists {
-			if len(l) <= len(longest) && !slices.Equal(longest[:len(l)], l) {
-				compatible = false
-				res.Anomalies = append(res.Anomalies, CycleWitness{
-					Anomaly:     AnomalyLostAppend,
-					Description: fmt.Sprintf("key=%d observed forked/divergent lists %v and %v", k, l, longest),
-				})
-				break
-			}
+		if witness := addKeyDepEdges(&graph, k, lists, readsByKey[k], writers); witness != nil {
+			anomalies = append(anomalies, *witness)
 		}
+	}
+	return graph, anomalies
+}
 
-		// Recover version order (ww) as the sequence of distinct writer txn indices
-		// along the longest observed list (or every prefix edge when forked).
-		if compatible {
-			var versionTxns []int
-			posByLen := make(map[int]int) // list length -> index into versionTxns (1-based; 0 = initial empty)
-			posByLen[0] = 0
-			lastTxn := -1
-			for idx, v := range longest {
-				loc, ok := writers[keyVal{key: k, val: v}]
-				if !ok {
-					continue
-				}
-				if loc.txnIdx != lastTxn {
-					if lastTxn >= 0 {
-						addEdge(lastTxn, loc.txnIdx, EdgeWW, k, fmt.Sprintf("v=%d", v))
-					}
-					versionTxns = append(versionTxns, loc.txnIdx)
-					lastTxn = loc.txnIdx
-				}
-				posByLen[idx+1] = len(versionTxns)
+func addKeyDepEdges(g *depGraph, k int, lists [][]int, reads []readObs, writers map[keyVal]writeLoc) *CycleWitness {
+	// Sort by length ascending to verify prefix total order.
+	slices.SortFunc(lists, func(a, b []int) int {
+		return len(a) - len(b)
+	})
+	longest := lists[len(lists)-1]
+	var forkWitness *CycleWitness
+	for _, l := range lists {
+		if len(l) <= len(longest) && !slices.Equal(longest[:len(l)], l) {
+			w := CycleWitness{
+				Anomaly:     AnomalyLostAppend,
+				Description: fmt.Sprintf("key=%d observed forked/divergent lists %v and %v", k, l, longest),
 			}
-
-			// Infer wr and rw edges for every committed read of key k.
-			for _, ro := range readsByKey[k] {
-				rlen := len(ro.list)
-				if rlen > 0 {
-					lastVal := ro.list[rlen-1]
-					if loc, ok := writers[keyVal{key: k, val: lastVal}]; ok {
-						addEdge(loc.txnIdx, ro.txnIdx, EdgeWR, k, fmt.Sprintf("read v=%d", lastVal))
-					}
-				}
-				// Find the position in versionTxns matching this read's length.
-				if p, ok := posByLen[rlen]; ok {
-					// Next distinct transaction in ww order after what ro saw.
-					nextIdx := p
-					if nextIdx < len(versionTxns) && versionTxns[nextIdx] == ro.txnIdx {
-						// Self-write happened right after; skip to the next writer after self.
-						nextIdx++
-					}
-					if nextIdx < len(versionTxns) {
-						addEdge(ro.txnIdx, versionTxns[nextIdx], EdgeRW, k, fmt.Sprintf("missed after len=%d", rlen))
-					}
-				}
-			}
-		} else {
-			// Even when forked, still recover local ww and wr edges from each list
-			// so G0 cycles surface directly!
-			for _, l := range lists {
-				lastTxn := -1
-				for _, v := range l {
-					loc, ok := writers[keyVal{key: k, val: v}]
-					if !ok {
-						continue
-					}
-					if loc.txnIdx != lastTxn {
-						if lastTxn >= 0 {
-							addEdge(lastTxn, loc.txnIdx, EdgeWW, k, fmt.Sprintf("forked v=%d", v))
-						}
-						lastTxn = loc.txnIdx
-					}
-				}
-			}
-			for _, ro := range readsByKey[k] {
-				if len(ro.list) > 0 {
-					lastVal := ro.list[len(ro.list)-1]
-					if loc, ok := writers[keyVal{key: k, val: lastVal}]; ok {
-						addEdge(loc.txnIdx, ro.txnIdx, EdgeWR, k, fmt.Sprintf("read v=%d", lastVal))
-					}
-				}
-			}
+			forkWitness = &w
+			break
 		}
 	}
 
-	// Extract minimal cycles for each Adya anomaly class so that a higher-order
-	// cycle (e.g., G2-item) never masks a stricter lower-level cycle (e.g., G0 or G1c).
-	//
+	if forkWitness != nil {
+		// Even when forked, still recover local ww and wr edges from each list
+		// so G0 cycles surface directly.
+		for _, l := range lists {
+			addWWEdges(g, k, l, writers, "forked ")
+		}
+		addWREdges(g, k, reads, writers)
+		return forkWitness
+	}
+
+	// Recover version order (ww) along the longest observed list.
+	versionTxns, posByLen := addWWEdges(g, k, longest, writers, "")
+
+	// Infer wr and rw edges for every committed read of key k.
+	addWREdges(g, k, reads, writers)
+	for _, ro := range reads {
+		rlen := len(ro.list)
+		p, ok := posByLen[rlen]
+		if !ok {
+			continue
+		}
+		// Next distinct transaction in ww order after what ro saw.
+		nextIdx := p
+		if nextIdx < len(versionTxns) && versionTxns[nextIdx] == ro.txnIdx {
+			// Self-write happened right after; skip to the next writer after self.
+			nextIdx++
+		}
+		if nextIdx < len(versionTxns) {
+			g.addEdge(ro.txnIdx, versionTxns[nextIdx], EdgeRW, k, fmt.Sprintf("missed after len=%d", rlen))
+		}
+	}
+	return nil
+}
+
+func addWWEdges(g *depGraph, k int, list []int, writers map[keyVal]writeLoc, detailPrefix string) ([]int, map[int]int) {
+	var versionTxns []int
+	posByLen := map[int]int{0: 0} // list length -> index into versionTxns (1-based; 0 = initial empty)
+	lastTxn := -1
+	for idx, v := range list {
+		loc, ok := writers[keyVal{key: k, val: v}]
+		if !ok {
+			continue
+		}
+		if loc.txnIdx != lastTxn {
+			if lastTxn >= 0 {
+				g.addEdge(lastTxn, loc.txnIdx, EdgeWW, k, fmt.Sprintf("%sv=%d", detailPrefix, v))
+			}
+			versionTxns = append(versionTxns, loc.txnIdx)
+			lastTxn = loc.txnIdx
+		}
+		posByLen[idx+1] = len(versionTxns)
+	}
+	return versionTxns, posByLen
+}
+
+func addWREdges(g *depGraph, k int, reads []readObs, writers map[keyVal]writeLoc) {
+	for _, ro := range reads {
+		if len(ro.list) == 0 {
+			continue
+		}
+		lastVal := ro.list[len(ro.list)-1]
+		if loc, ok := writers[keyVal{key: k, val: lastVal}]; ok {
+			g.addEdge(loc.txnIdx, ro.txnIdx, EdgeWR, k, fmt.Sprintf("read v=%d", lastVal))
+		}
+	}
+}
+
+func detectCycleAnomalies(adj [][]graphEdge, all []Txn) []CycleWitness {
+	var anomalies []CycleWitness
+	hasKind := func(kind AnomalyKind) bool {
+		for _, a := range anomalies {
+			if a.Anomaly == kind {
+				return true
+			}
+		}
+		return false
+	}
+
 	// 1. G0: cycle using only ww edges.
 	if c := findMinimalCycle(adj, all, func(e graphEdge) bool { return e.kind == EdgeWW }); c != nil {
-		res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyG0, all, c, "dirty write cycle (ww only)"))
+		anomalies = append(anomalies, buildCycleWitness(AnomalyG0, all, c, "dirty write cycle (ww only)"))
 	}
 
 	// 2. G1c: cycle using only ww and wr edges (containing at least one wr).
@@ -587,113 +626,117 @@ func CheckListAppend(txns []Txn, finalStates map[int][]int) CheckResult {
 			return false
 		},
 	); c != nil {
-		res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyG1c, all, c, "circular information flow (ww/wr)"))
+		anomalies = append(anomalies, buildCycleWitness(AnomalyG1c, all, c, "circular information flow (ww/wr)"))
 	}
 
 	// 3. G-single: cycle with exactly 1 rw edge (and remaining edges ww/wr).
 	if c := findMinimalSingleRWCycle(adj); c != nil {
-		desc := "single anti-dependency cycle"
-		res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSingle, all, c, desc))
-		// Check if any rw edge in this cycle also exhibits SI interference (EndNS < StartNS).
+		anomalies = append(anomalies, buildCycleWitness(AnomalyGSingle, all, c, "single anti-dependency cycle"))
 		if hasSIInterference(all, c) {
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
+			anomalies = append(anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
 		}
 	}
 
 	// 4. General cycle check via SCCs on the full dependency graph.
 	sccs := stronglyConnectedComponents(adj)
+	anomalies = append(anomalies, classifySCCCycles(adj, all, sccs)...)
+
+	// If no cycle contained G-SIb via the shortest SCC cycle above, search
+	// inside each non-trivial SCC for a mixed cycle (>=2 rw and >=1 ww/wr),
+	// since a shorter 2-txn write-skew cycle may coexist in the same SCC
+	// (as in Fekete's read-only anomaly).
+	if !hasKind(AnomalyGSIb) {
+		if w, ok := findMixedCycleInSCCs(adj, all, sccs); ok {
+			anomalies = append(anomalies, w)
+		}
+	}
+
+	// If no cycle contained G-SIa via the checks above, also look for a direct
+	// SI interference cycle (rw edge where target ended strictly before source began).
+	if !hasKind(AnomalyGSIa) {
+		if c := findMinimalCycleWithPredicate(adj, all,
+			func(graphEdge) bool { return true },
+			func(cycle []graphEdge) bool { return hasSIInterference(all, cycle) },
+		); c != nil {
+			anomalies = append(anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
+		}
+	}
+
+	return anomalies
+}
+
+func classifySCCCycles(adj [][]graphEdge, all []Txn, sccs [][]int) []CycleWitness {
+	var anomalies []CycleWitness
 	for _, scc := range sccs {
 		if len(scc) < 2 {
 			continue
 		}
-		// Extract the shortest cycle inside this SCC.
 		c := shortestCycleInSCC(adj, scc)
 		if len(c) == 0 {
 			continue
 		}
 		ww, wr, rw := countEdgeKinds(c)
 		switch {
-		case rw == 0 && wr == 0:
-			// Already covered by G0 check above; skip duplicate.
-		case rw == 0:
-			// Already covered by G1c check above; skip duplicate.
-		case rw == 1:
-			// Already covered by G-single check above; skip duplicate.
+		case rw <= 1:
+			// Already covered by G0, G1c, or G-single checks above.
 		case rw == 2 && ww == 0 && wr == 0 && len(c) == 2:
 			// Pure 2-transaction write skew (T1 -rw-> T2 -rw-> T1) is G2-item
 			// (allowed under Snapshot Isolation / REPEATABLE READ). Only also
 			// report G-SIa if an rw edge violates real-time order (EndNS < StartNS).
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyG2Item, all, c, "write skew (2-txn rw cycle)"))
+			anomalies = append(anomalies, buildCycleWitness(AnomalyG2Item, all, c, "write skew (2-txn rw cycle)"))
 			if hasSIInterference(all, c) {
-				res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
+				anomalies = append(anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
 			}
 		case rw >= 2 && (ww > 0 || wr > 0):
 			// Mixed / read-only anti-dependency cycle (e.g., Fekete's read-only anomaly).
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIb, all, c, "mixed/read-only anti-dependency cycle (rw + ww/wr)"))
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyG2Item, all, c, "anti-dependency cycle (2+ rw edges)"))
+			anomalies = append(anomalies, buildCycleWitness(AnomalyGSIb, all, c, "mixed/read-only anti-dependency cycle (rw + ww/wr)"))
+			anomalies = append(anomalies, buildCycleWitness(AnomalyG2Item, all, c, "anti-dependency cycle (2+ rw edges)"))
 		default:
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyG2Item, all, c, "anti-dependency cycle (2+ rw edges)"))
+			anomalies = append(anomalies, buildCycleWitness(AnomalyG2Item, all, c, "anti-dependency cycle (2+ rw edges)"))
 			if hasSIInterference(all, c) {
-				res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
+				anomalies = append(anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
 			}
 		}
 	}
+	return anomalies
+}
 
-	// If no cycle contained G-SIb via the shortest SCC cycle above, search
-	// inside each non-trivial SCC for a mixed cycle (>=2 rw and >=1 ww/wr),
-	// since a shorter 2-txn write-skew cycle may coexist in the same SCC
-	// (as in Fekete's read-only anomaly).
-	if !res.HasAnomaly(AnomalyGSIb) {
-		for _, scc := range sccs {
-			if len(scc) < 3 {
-				continue
-			}
-			in := make(map[int]bool, len(scc))
-			for _, v := range scc {
-				in[v] = true
-			}
-			hasRW, hasNonRW := 0, false
-			for _, v := range scc {
-				for _, e := range adj[v] {
-					if !in[e.to] {
-						continue
-					}
-					if e.kind == EdgeRW {
-						hasRW++
-					} else {
-						hasNonRW = true
-					}
+func findMixedCycleInSCCs(adj [][]graphEdge, all []Txn, sccs [][]int) (CycleWitness, bool) {
+	for _, scc := range sccs {
+		if len(scc) < 3 {
+			continue
+		}
+		in := make(map[int]bool, len(scc))
+		for _, v := range scc {
+			in[v] = true
+		}
+		hasRW, hasNonRW := 0, false
+		for _, v := range scc {
+			for _, e := range adj[v] {
+				if !in[e.to] {
+					continue
+				}
+				if e.kind == EdgeRW {
+					hasRW++
+				} else {
+					hasNonRW = true
 				}
 			}
-			if hasRW < 2 || !hasNonRW {
-				continue
-			}
-			if c := findMinimalCycleWithPredicate(adj, all,
-				func(e graphEdge) bool { return in[e.from] && in[e.to] },
-				func(cycle []graphEdge) bool {
-					ww, wr, rw := countEdgeKinds(cycle)
-					return rw >= 2 && (ww > 0 || wr > 0)
-				},
-			); c != nil {
-				res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIb, all, c, "mixed/read-only anti-dependency cycle (rw + ww/wr)"))
-				break
-			}
 		}
-	}
-
-	// If no cycle contained G-SIa via the checks above, also look for a direct
-	// SI interference cycle (rw edge where target ended strictly before source began).
-	if !res.HasAnomaly(AnomalyGSIa) {
+		if hasRW < 2 || !hasNonRW {
+			continue
+		}
 		if c := findMinimalCycleWithPredicate(adj, all,
-			func(graphEdge) bool { return true },
-			func(cycle []graphEdge) bool { return hasSIInterference(all, cycle) },
+			func(e graphEdge) bool { return in[e.from] && in[e.to] },
+			func(cycle []graphEdge) bool {
+				ww, wr, rw := countEdgeKinds(cycle)
+				return rw >= 2 && (ww > 0 || wr > 0)
+			},
 		); c != nil {
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
+			return buildCycleWitness(AnomalyGSIb, all, c, "mixed/read-only anti-dependency cycle (rw + ww/wr)"), true
 		}
 	}
-
-	res.Valid = len(res.Anomalies) == 0
-	return res
+	return CycleWitness{}, false
 }
 
 func hasSIInterference(all []Txn, cycle []graphEdge) bool {
@@ -811,7 +854,6 @@ func findMinimalCycleWithPredicate(
 	pred func([]graphEdge) bool,
 ) []graphEdge {
 	n := len(adj)
-	// First check whether any qualifying edge even exists to avoid O(n*(V+E)) work on clean graphs.
 	var best []graphEdge
 	parent := make([]graphEdge, n)
 	dist := make([]int, n)
