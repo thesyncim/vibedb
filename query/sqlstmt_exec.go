@@ -186,7 +186,6 @@ func (s *Statement) RunIntermediateInto(
 		d := s.distinctOn
 		d.input.discardRelations()
 		if err = d.frame.begin(e.Options); err != nil {
-			d.resetExecution(s.names)
 			return Cursor{}, 0, err
 		}
 		d.frame.args = args

@@ -32,6 +32,7 @@ func (s *Statement) canPageOutputDistinct() bool {
 func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Segment, args []any) error {
 	d := s.distinctOn
 	if a.reader == nil {
+		e.ClearBorrowedViews()
 		if !a.stream {
 			return fmt.Errorf("query: computed DISTINCT requires group spill")
 		}
@@ -66,7 +67,7 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 	d.inExec.Options = e.Options
 	d.inExec.Options.ResultRows = -1
 	d.inExec.Options.ResultBytes = -1
-	defer d.inExec.clearBorrowedViews()
+	defer d.inExec.ClearBorrowedViews()
 	// The merge owns global ordering. Sorting each input page would
 	// consume workspace proportional to its input and repeat the sort.
 	d.inExec.deferDistinctOrder = d.pageOrder != nil
@@ -141,8 +142,7 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 
 func (s *Statement) outputDistinctPage(e *Exec, groups []fileGroup) (Cursor, error) {
 	d := s.distinctOn
-	d.resetExecution(s.names)
-	out := &d.result
+	out := &e.Result
 	rows, bytes, err := normalizeResultBudget(e.Options)
 	if err != nil {
 		return Cursor{}, err
@@ -156,14 +156,15 @@ func (s *Statement) outputDistinctPage(e *Exec, groups []fileGroup) (Cursor, err
 			payload = saturatedBytes(payload, resultCellPayloadBytes(c))
 		}
 	}
-	out.RowCount = len(groups)
 	out.resultBytesUsed, err = out.checkResultBudget(d.visibleCount, len(groups), payload)
 	if err != nil {
 		return Cursor{}, err
 	}
-	for _, g := range groups {
+	out.prepareNamedColumns(s.names, len(groups))
+	out.RowCount = len(groups)
+	for row, g := range groups {
 		for i, v := range g.scalars {
-			out.Columns[i].Cells = append(out.Columns[i].Cells, cellFromScalar(v))
+			out.Columns[i].Cells[row] = cellFromScalar(v)
 		}
 	}
 	return NewResultCursor(out)

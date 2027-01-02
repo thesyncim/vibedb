@@ -249,8 +249,11 @@ func (a *AggregatePages) Next(s *Statement, e *Exec, seg *store.Segment, args []
 	if a.statement != s || a.exec != e {
 		return Cursor{}, false, errors.New("query: changed aggregate plan")
 	}
-	// Computed DISTINCT runs its projection on a private Exec. The
-	// parent's workspace may still refer to the previous execution.
+	// Computed DISTINCT borrows the current group page. Invalidate those
+	// views before advancing the reader, including on cancellation and EOF.
+	if s.distinctOn != nil {
+		e.Result.abortResult()
+	}
 	if err := e.Options.Cancel.err(); err != nil {
 		return Cursor{}, false, err
 	}
@@ -289,9 +292,13 @@ func (a *AggregatePages) Next(s *Statement, e *Exec, seg *store.Segment, args []
 	if s.distinctOn != nil {
 		c, err := s.outputDistinctPage(e, groups)
 		if err == nil {
-			err = r.budget.Admit(&s.distinctOn.result)
+			err = r.budget.Admit(&e.Result)
 		}
-		return c, err == nil, err
+		if err != nil {
+			e.Result.abortResult()
+			return Cursor{}, false, err
+		}
+		return c, true, nil
 	}
 	p, err := s.q.compiled()
 	if err != nil {
