@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func (ext *statementExtAgg) accumulateNumber(st *extAggState, cell Cell) error {
+func (ext *statementExtAgg) accumulateNumber(st *aggAcc, cell Cell) error {
 	if cell.Type() != TypeNumber {
 		return nil
 	}
@@ -29,57 +29,41 @@ func (ext *statementExtAgg) accumulateNumber(st *extAggState, cell Cell) error {
 		value.num = cell.AppendJSON(spelled[:0])
 		value.raw = value.num
 	}
-	return st.num.accumulateNumber(aggSum, value, &ext.numBudget)
+	return st.accumulateNumber(aggSum, value, &ext.numBudget)
 }
 
 // finalizeCell produces one group's aggregate value. SUM and AVG are
 // numeric, printed with PostgreSQL's scale like every other aggregate path.
-func (ext *statementExtAgg) finalizeCell(sp *extAggColumnSpec, st *extAggState) (Cell, error) {
-	if (sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && sp.argType.IsFloat() {
-		if st.num.flags&aggFlagFloat8 == 0 || st.num.numN == 0 {
-			return NullCell(), nil
-		}
-		sum := math.Float64frombits(uint64(st.num.smallCoeff))
-		if sp.agg == sqlast.AggAvg {
-			sum /= float64(st.num.numN)
-		}
-		return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
-	}
-	if sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg {
-		var cell Cell
-		var err error
-		ext.valArena, cell, err = ext.numeric.aggregateCell(&st.num, sp.agg == sqlast.AggAvg, ext.valArena, &ext.numLease, &ext.numBudget)
-		return cell, err
-	}
-	return ext.finalizeState(sp, st), nil
-}
-
-func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState) Cell {
+func (ext *statementExtAgg) finalizeCell(sp *extAggColumnSpec, st *Cell, group int) (Cell, error) {
 	switch sp.agg {
 	case sqlast.AggCount:
-		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.count)}
-	case sqlast.AggMin:
-		if !st.hasMin {
-			return NullCell()
+		return extAggIntCell(int64(st.word)), nil
+	case sqlast.AggSum, sqlast.AggAvg:
+		num := ext.numbers[group*ext.numStride+sp.slot].load(ext.overflow)
+		if sp.argType.IsFloat() {
+			if num.flags&aggFlagFloat8 == 0 || num.numN == 0 {
+				return NullCell(), nil
+			}
+			sum := math.Float64frombits(uint64(num.smallCoeff))
+			if sp.agg == sqlast.AggAvg {
+				sum /= float64(num.numN)
+			}
+			return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
 		}
-		return st.minCell
-	case sqlast.AggMax:
-		if !st.hasMax {
-			return NullCell()
+		var cell Cell
+		var err error
+		ext.valArena, cell, err = ext.numeric.aggregateCell(&num, sp.agg == sqlast.AggAvg, ext.valArena, &ext.numLease, &ext.numBudget)
+		return cell, err
+	case sqlast.AggMin, sqlast.AggMax, sqlast.AggBoolAnd, sqlast.AggBoolOr:
+		if st.kind != TypeAny {
+			return *st, nil
 		}
-		return st.maxCell
 	case sqlast.AggStringAgg:
-		return ext.finalizeStringAgg(sp, st)
+		return ext.finalizeStringAgg(sp, uint32(st.word)), nil
 	case sqlast.AggArrayAgg, sqlast.AggJsonAgg:
-		return ext.finalizeArrayOrJSONAgg(sp, st)
-	case sqlast.AggBoolAnd, sqlast.AggBoolOr:
-		if !st.hasBool {
-			return NullCell()
-		}
-		return extAggBoolCell(st.boolVal)
-	default:
-		return NullCell()
+		return ext.finalizeArrayOrJSONAgg(sp, uint32(st.word)), nil
 	}
+	return NullCell(), nil
 }
 
 func (ext *statementExtAgg) forEachOrderedNode(
@@ -108,8 +92,8 @@ func (ext *statementExtAgg) forEachOrderedNode(
 	}
 }
 
-func (ext *statementExtAgg) finalizeStringAgg(sp *extAggColumnSpec, st *extAggState) Cell {
-	if st.strHead == 0 {
+func (ext *statementExtAgg) finalizeStringAgg(sp *extAggColumnSpec, head uint32) Cell {
+	if head == 0 {
 		return NullCell()
 	}
 	sepBytes := byteview.Bytes(sp.separator)
@@ -117,7 +101,7 @@ func (ext *statementExtAgg) finalizeStringAgg(sp *extAggColumnSpec, st *extAggSt
 	order := func(i uint32) uint32 { return ext.strNodes[i-1].order }
 	appendPass := func(jsonEscape bool) bool {
 		escaped, first := false, true
-		ext.forEachOrderedNode(sp, st.strHead, next, order, func(idx uint32) {
+		ext.forEachOrderedNode(sp, head, next, order, func(idx uint32) {
 			nd := ext.strNodes[idx-1]
 			seg := ext.strArena[nd.off : nd.off+nd.length]
 			if !first && len(sepBytes) > 0 {
@@ -153,15 +137,15 @@ func (ext *statementExtAgg) finalizeStringAgg(sp *extAggColumnSpec, st *extAggSt
 	return Cell{kind: TypeString, raw: raw, text: byteview.String(ext.valArena[textStart:len(ext.valArena):len(ext.valArena)])}
 }
 
-func (ext *statementExtAgg) finalizeArrayOrJSONAgg(sp *extAggColumnSpec, st *extAggState) Cell {
-	if st.elemHead == 0 {
+func (ext *statementExtAgg) finalizeArrayOrJSONAgg(sp *extAggColumnSpec, head uint32) Cell {
+	if head == 0 {
 		return NullCell()
 	}
 	next := func(i uint32) uint32 { return ext.elemNodes[i-1].next }
 	order := func(i uint32) uint32 { return ext.elemNodes[i-1].order }
 	if sp.subscript > 0 {
 		target, cur, out := sp.subscript-1, 0, NullCell()
-		ext.forEachOrderedNode(sp, st.elemHead, next, order, func(idx uint32) {
+		ext.forEachOrderedNode(sp, head, next, order, func(idx uint32) {
 			if cur == target {
 				out = ext.elemNodes[idx-1].cell
 			}
@@ -171,7 +155,7 @@ func (ext *statementExtAgg) finalizeArrayOrJSONAgg(sp *extAggColumnSpec, st *ext
 	}
 	start, first := len(ext.valArena), true
 	ext.valArena = append(ext.valArena, '[')
-	ext.forEachOrderedNode(sp, st.elemHead, next, order, func(idx uint32) {
+	ext.forEachOrderedNode(sp, head, next, order, func(idx uint32) {
 		if !first {
 			ext.valArena = append(ext.valArena, ',')
 		}

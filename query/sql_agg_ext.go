@@ -15,11 +15,12 @@ type extAggColumnSpec struct {
 	agg           sqlast.AggKind
 	distinct      bool
 	separator     string
-	inputCol      int // >= 0 for group key or aggregate argument path
-	filterCol     int // >= 0 if FILTER (WHERE ...) is attached
+	inputCol      int  // >= 0 for group key or aggregate argument path
+	filterCol     int  // >= 0 if FILTER (WHERE ...) is attached
+	filterValue   bool // expected boolean for FILTER, including a lowered CASE
 	isGroupKey    bool
 	groupKeyIdx   int
-	hidden        bool // true for HAVING-only aggregate/group-key dependencies
+	slot          int // SUM/AVG accumulator offset, or first output for a repeated key
 	orderCols     []extAggOrderSpec
 	subscript     int // 1-based PostgreSQL array subscript (0 = none)
 	wholeRowCols  []int
@@ -48,25 +49,6 @@ type extAggElemNode struct {
 	order uint32 // the row's first key in orderKeys
 }
 
-// extAggState holds one aggregate accumulator for one group. The zero value is
-// a valid empty accumulator so clear(ext.states) resets all groups in bulk.
-type extAggState struct {
-	count int64
-	// num accumulates SUM and AVG exactly, with the inputs' largest display
-	// scale, exactly as the ordinary aggregate path does.
-	num      aggAcc
-	minCell  Cell
-	maxCell  Cell
-	strHead  uint32 // 1-based index into strNodes; 0 = empty
-	strTail  uint32
-	elemHead uint32 // 1-based index into elemNodes; 0 = empty
-	elemTail uint32
-	hasMin   bool
-	hasMax   bool
-	boolVal  bool
-	hasBool  bool
-}
-
 type havingColEntry struct {
 	expr *sqlast.Expr
 	col  int
@@ -80,6 +62,10 @@ type statementExtAgg struct {
 	groupSem     []semanticOrder
 	specs        []extAggColumnSpec
 	visibleCount int
+	numStride    int
+	filters      []extAggBoolFilter
+	extrema      []int // output columns whose winners borrow the input until detachment
+	groupBytes   int64
 	names        []string
 	having       *sqlast.Expr
 	havingCols   []havingColEntry
@@ -94,9 +80,9 @@ type statementExtAgg struct {
 	groupTable    extKeyTable
 	distinctTable extKeyTable
 	keyScratch    []byte
-	valArena      []byte
-	groupKeys     []Cell
-	states        []extAggState
+	valArena      []byte          // leased from the destination Workspace only during execution
+	numbers       []noscanAggSlot // SUM/AVG only; all other state lives in finalCells
+	overflow      []*numberAcc
 	strArena      []byte
 	strNodes      []extAggStrNode
 	elemNodes     []extAggElemNode
@@ -109,7 +95,6 @@ type statementExtAgg struct {
 	numeric   sqlScalarDecimal
 	numBudget aggregateBudget
 	numLease  aggregateLease
-	result    Result
 }
 
 func (ext *statementExtAgg) release() {
@@ -125,10 +110,9 @@ func (ext *statementExtAgg) release() {
 	ext.distinctTable.release()
 	ext.keyScratch = nil
 	ext.valArena = nil
-	clear(ext.groupKeys)
-	ext.groupKeys = nil
-	clear(ext.states)
-	ext.states = nil
+	ext.numbers = nil
+	clear(ext.overflow)
+	ext.overflow = nil
 	ext.strArena = nil
 	ext.strNodes = nil
 	clear(ext.elemNodes)
@@ -139,7 +123,6 @@ func (ext *statementExtAgg) release() {
 	clear(ext.finalCells)
 	ext.finalCells = nil
 	ext.surviving = nil
-	ext.result.Release()
 }
 
 func exprHasExtendedAgg(e *sqlast.Expr) bool {
@@ -273,9 +256,32 @@ func extAggNullsFirst(desc bool, nulls sqlast.WindowNullOrder) bool {
 	return desc
 }
 
-func appendExtAggInputCol(inputTree *sqlast.SelectStmt, col sqlast.ResultColumn) int {
-	idx := len(inputTree.Columns)
-	inputTree.Columns = append(inputTree.Columns, col)
+// extAggInputs builds the single projection consumed by all group keys,
+// aggregate arguments, ordering terms and HAVING dependencies.
+type extAggInputs struct {
+	sqlast.SelectStmt
+	sharePaths    bool
+	directFilters bool
+}
+
+func sameBoundPath(p, q *sqlast.PathExpr) bool {
+	return p != nil && q != nil && p.Type == q.Type && p.JSONStep == q.JSONStep && sameWindowPath(p, q)
+}
+
+func (in *extAggInputs) add(col sqlast.ResultColumn) int {
+	// Only plain bound paths are interchangeable. Correlation sidecars
+	// identify particular AST occurrences, and scalar calls can be volatile.
+	if p := col.Path; in.sharePaths && p != nil && col.Scalar == nil && len(p.Segments) > 0 {
+		for i := range in.Columns {
+			prev := &in.Columns[i]
+			q := prev.Path
+			if prev.Scalar == nil && sameBoundPath(p, q) {
+				return i
+			}
+		}
+	}
+	idx := len(in.Columns)
+	in.Columns = append(in.Columns, col)
 	return idx
 }
 
@@ -300,7 +306,7 @@ func extAggColumnHeader(col *sqlast.ResultColumn, idx int) string {
 
 func tryBuildExtAggWholeRowJSON(
 	tree *sqlast.SelectStmt,
-	inputTree *sqlast.SelectStmt,
+	inputTree *extAggInputs,
 	aggPath *sqlast.PathExpr,
 	spec *extAggColumnSpec,
 ) bool {
@@ -325,7 +331,7 @@ func tryBuildExtAggWholeRowJSON(
 	spec.wholeRowNames.Reset()
 	for k, nm := range outNames {
 		spec.wholeRowNames.Append(byteview.Bytes(nm))
-		spec.wholeRowCols[k] = appendExtAggInputCol(inputTree, sqlast.ResultColumn{
+		spec.wholeRowCols[k] = inputTree.add(sqlast.ResultColumn{
 			Path: &sqlast.PathExpr{Source: aggPath.Source, Segments: []sqlast.Segment{{Key: nm}}, Pos: aggPath.Pos},
 			Pos:  aggPath.Pos,
 		})
@@ -334,7 +340,7 @@ func tryBuildExtAggWholeRowJSON(
 }
 
 func appendExtAggOrderCols(
-	inputTree *sqlast.SelectStmt,
+	inputTree *extAggInputs,
 	aggOrder []sqlast.WindowOrderTerm,
 	spec *extAggColumnSpec,
 ) {
@@ -342,7 +348,7 @@ func appendExtAggOrderCols(
 		if oterm.Scalar == nil && oterm.Path == nil {
 			continue
 		}
-		oColIdx := appendExtAggInputCol(inputTree, sqlast.ResultColumn{Scalar: oterm.Scalar, Path: oterm.Path, Pos: oterm.Pos})
+		oColIdx := inputTree.add(sqlast.ResultColumn{Scalar: oterm.Scalar, Path: oterm.Path, Pos: oterm.Pos})
 		var sem semanticOrder
 		if oterm.Scalar != nil {
 			sem = semanticOrderOf(sqlast.ScalarType(oterm.Scalar))
@@ -355,7 +361,38 @@ func appendExtAggOrderCols(
 	}
 }
 
-func appendExtAggFilterCol(inputTree *sqlast.SelectStmt, col *sqlast.ResultColumn) int {
+type extAggBoolFilter struct {
+	col int
+	pos int
+}
+
+// A projection of plain paths with simple boolean FILTERs needs no CASE
+// result columns. Keep complex expressions together on the scalar evaluator
+// so validation, volatility and error order stay intact.
+func directAggFilters(tree *sqlast.SelectStmt) bool {
+	if len(tree.GroupByScalarExprs()) != 0 {
+		return false
+	}
+	for i := range tree.Columns {
+		col := &tree.Columns[i]
+		if col.Scalar != nil || len(col.AggOrder) != 0 {
+			return false
+		}
+		f := col.AggFilter
+		if f == nil {
+			continue
+		}
+		if f.Kind != sqlast.ExprCompare || f.Op != sqlast.OpEq && f.Op != sqlast.OpNe ||
+			f.Negated || f.RightPath != nil || f.Subquery != nil || f.Value.Kind != sqlast.OperandBool ||
+			f.Path == nil || len(f.Path.Segments) != 1 || f.Path.JSONStep ||
+			f.Path.Type != sqlast.SQLTypeUnknown && f.Path.Type != sqlast.SQLTypeBool {
+			return false
+		}
+	}
+	return true
+}
+
+func appendExtAggFilterCol(inputTree *extAggInputs, col *sqlast.ResultColumn) int {
 	caseExpr := &sqlast.ScalarExpr{
 		Kind: sqlast.ScalarCase,
 		Whens: []sqlast.ScalarWhen{{
@@ -366,12 +403,12 @@ func appendExtAggFilterCol(inputTree *sqlast.SelectStmt, col *sqlast.ResultColum
 		Else: &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: sqlast.Operand{Kind: sqlast.OperandBool}, Pos: col.Pos},
 		Pos:  col.Pos,
 	}
-	return appendExtAggInputCol(inputTree, sqlast.ResultColumn{Scalar: caseExpr, Pos: col.Pos})
+	return inputTree.add(sqlast.ResultColumn{Scalar: caseExpr, Pos: col.Pos})
 }
 
 func (ext *statementExtAgg) buildOutputSpec(
 	tree *sqlast.SelectStmt,
-	inputTree *sqlast.SelectStmt,
+	inputTree *extAggInputs,
 	col *sqlast.ResultColumn,
 	idx int,
 	groupByScalars []*sqlast.ScalarExpr,
@@ -399,11 +436,18 @@ func (ext *statementExtAgg) buildOutputSpec(
 			if spec.agg == sqlast.AggMin || spec.agg == sqlast.AggMax {
 				spec.sem = semanticOrderOf(aggPath.Type)
 			}
-			spec.inputCol = appendExtAggInputCol(inputTree, sqlast.ResultColumn{Path: aggPath, Pos: col.Pos})
+			spec.inputCol = inputTree.add(sqlast.ResultColumn{Path: aggPath, Pos: col.Pos})
 		}
 		appendExtAggOrderCols(inputTree, aggOrder, &spec)
-		if col.AggFilter != nil {
-			spec.filterCol = appendExtAggFilterCol(inputTree, col)
+		if f := col.AggFilter; f != nil {
+			if inputTree.directFilters {
+				spec.filterCol = inputTree.add(sqlast.ResultColumn{Path: f.Path, Pos: f.Pos})
+				spec.filterValue = f.Value.Bool != (f.Op == sqlast.OpNe)
+				ext.filters = append(ext.filters, extAggBoolFilter{spec.filterCol, f.Pos})
+			} else {
+				spec.filterCol = appendExtAggFilterCol(inputTree, col)
+				spec.filterValue = true
+			}
 		}
 		return spec
 	}
@@ -423,21 +467,21 @@ func (ext *statementExtAgg) buildOutputSpec(
 		}
 	case col.Path != nil:
 		for gi, gpath := range tree.GroupBy {
-			if gpath != nil && col.Path.Spec() == gpath.Spec() {
+			if sameBoundPath(col.Path, gpath) {
 				spec.groupKeyIdx, spec.inputCol = gi, ext.groupCols[gi]
 				break
 			}
 		}
 	}
 	if spec.inputCol < 0 && (col.Scalar != nil || col.Path != nil) {
-		spec.inputCol = appendExtAggInputCol(inputTree, sqlast.ResultColumn{Scalar: col.Scalar, Path: col.Path, Pos: col.Pos})
+		spec.inputCol = inputTree.add(sqlast.ResultColumn{Scalar: col.Scalar, Path: col.Path, Pos: col.Pos})
 	}
 	return spec
 }
 
 func (ext *statementExtAgg) collectHavingCols(
 	tree *sqlast.SelectStmt,
-	inputTree *sqlast.SelectStmt,
+	inputTree *extAggInputs,
 	e *sqlast.Expr,
 ) {
 	if e == nil {
@@ -458,28 +502,28 @@ func (ext *statementExtAgg) collectHavingCols(
 	if e.Agg != sqlast.AggNone {
 		inputCol := -1
 		var sem semanticOrder
+		var argType sqlast.SQLType
 		if e.Path != nil {
-			inputCol = len(inputTree.Columns)
-			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: e.Path, Pos: e.Pos})
+			argType = e.Path.Type
+			inputCol = inputTree.add(sqlast.ResultColumn{Path: e.Path, Pos: e.Pos})
 			if e.Agg == sqlast.AggMin || e.Agg == sqlast.AggMax {
 				sem = semanticOrderOf(e.Path.Type)
 			}
 		}
 		idx := len(ext.specs)
 		ext.specs = append(ext.specs, extAggColumnSpec{
-			agg: e.Agg, distinct: e.AggDistinct, inputCol: inputCol, filterCol: -1, hidden: true, sem: sem,
+			agg: e.Agg, distinct: e.AggDistinct, inputCol: inputCol, filterCol: -1, sem: sem, argType: argType,
 		})
 		ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx, sem: sem})
 		return
 	}
 	if e.Path != nil {
-		spec := e.Path.Spec()
 		for gIdx, gpath := range tree.GroupBy {
-			if gpath.Spec() == spec {
+			if sameBoundPath(e.Path, gpath) {
 				sem := semanticOrderOf(e.Path.Type)
 				idx := len(ext.specs)
 				ext.specs = append(ext.specs, extAggColumnSpec{
-					isGroupKey: true, groupKeyIdx: gIdx, inputCol: -1, filterCol: -1, hidden: true, sem: sem,
+					isGroupKey: true, groupKeyIdx: gIdx, inputCol: -1, filterCol: -1, sem: sem,
 				})
 				ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx, sem: sem})
 				return
@@ -537,7 +581,8 @@ func prepareExtendedAggregateStatement(
 	groupByScalars := tree.GroupByScalarExprs()
 	authored, visible := tree, len(tree.Columns)
 	tree = withHiddenExtAggOrderColumns(tree)
-	inputTree := *tree
+	inputTree := extAggInputs{SelectStmt: *tree, sharePaths: tree.Correlation == nil && correlation == nil}
+	inputTree.directFilters = inputTree.sharePaths && directAggFilters(tree)
 	inputTree.GroupBy = nil
 	inputTree.Extensions = nil
 	inputTree.Having = nil
@@ -555,12 +600,12 @@ func prepareExtendedAggregateStatement(
 	}
 
 	for _, gpath := range tree.GroupBy {
-		ext.groupCols = append(ext.groupCols, appendExtAggInputCol(&inputTree, sqlast.ResultColumn{Path: gpath, Pos: gpath.Pos}))
+		ext.groupCols = append(ext.groupCols, inputTree.add(sqlast.ResultColumn{Path: gpath, Pos: gpath.Pos}))
 		ext.groupSem = append(ext.groupSem, semanticOrderOf(gpath.Type))
 	}
 	scalarGroupBase := len(tree.GroupBy)
 	for _, gscalar := range groupByScalars {
-		ext.groupCols = append(ext.groupCols, appendExtAggInputCol(&inputTree, sqlast.ResultColumn{Scalar: gscalar, Pos: gscalar.Pos}))
+		ext.groupCols = append(ext.groupCols, inputTree.add(sqlast.ResultColumn{Scalar: gscalar, Pos: gscalar.Pos}))
 		ext.groupSem = append(ext.groupSem, semanticOrderOf(sqlast.ScalarType(gscalar)))
 	}
 
@@ -568,13 +613,14 @@ func prepareExtendedAggregateStatement(
 		spec := ext.buildOutputSpec(tree, &inputTree, &tree.Columns[i], i, groupByScalars, scalarGroupBase)
 		ext.specs = append(ext.specs, spec)
 	}
-	ext.visibleCount = len(ext.specs)
+	ext.visibleCount = visible
 
 	if ext.having != nil {
 		ext.havingCols = ext.havingCols[:0]
 		ext.collectHavingCols(tree, &inputTree, ext.having)
 	}
 
+	ext.planGroupState()
 	orderBy, err := resolveExtAggOrderBy(src, tree)
 	if err != nil {
 		return nil, err
@@ -582,7 +628,7 @@ func prepareExtendedAggregateStatement(
 	ext.orderBy = orderBy
 
 	inputStmt, err := prepareTreeInCorrelationContext(
-		src, &inputTree, subqueryLimit, ctes, argBase, correlation, parameterTypes,
+		src, &inputTree.SelectStmt, subqueryLimit, ctes, argBase, correlation, parameterTypes,
 		unknownOutputPrepareMode{tableColumns: tableColumns},
 	)
 	if err != nil {
@@ -616,7 +662,7 @@ func sameAggregateOutput(col *sqlast.ResultColumn, key *sqlast.ScalarExpr) bool 
 	if col.Path == nil || key.Path == nil {
 		return col.Path == nil && key.Path == nil
 	}
-	return col.Path.Spec() == key.Path.Spec() && col.Path.Source == key.Path.Source
+	return sameBoundPath(col.Path, key.Path)
 }
 
 // withHiddenExtAggOrderColumns appends a hidden output column for each ORDER
@@ -676,8 +722,7 @@ func extAggOrderColumn(columns []sqlast.ResultColumn, term *sqlast.OrderTerm) in
 		spec := term.Path.Spec()
 		for i, col := range columns {
 			if (col.Alias != "" && col.Alias == spec) ||
-				(col.Agg == sqlast.AggNone && col.Path != nil && col.Path.Spec() == spec &&
-					col.Path.Source == term.Path.Source) {
+				(col.Agg == sqlast.AggNone && sameBoundPath(col.Path, term.Path)) {
 				return i
 			}
 		}
@@ -689,8 +734,7 @@ func extAggOrderColumn(columns []sqlast.ResultColumn, term *sqlast.OrderTerm) in
 			if col.Scalar != nil && sqlast.SameScalarExpr(col.Scalar, term.Scalar) ||
 				sameAggregateOutput(col, term.Scalar) ||
 				term.Scalar.Kind == sqlast.ScalarPath && term.Scalar.Path != nil &&
-					col.Agg == sqlast.AggNone && col.Scalar == nil && col.Path != nil &&
-					col.Path.Spec() == term.Scalar.Path.Spec() && col.Path.Source == term.Scalar.Path.Source {
+					col.Agg == sqlast.AggNone && col.Scalar == nil && sameBoundPath(col.Path, term.Scalar.Path) {
 				return i
 			}
 		}

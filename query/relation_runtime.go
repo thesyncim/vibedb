@@ -28,7 +28,6 @@ const maxRetainedOperatorSlabBytes int64 = 256 << 10
 
 var (
 	extKeySlotBytes     = int64(reflect.TypeFor[extKeySlot]().Size())
-	extAggStateBytes    = int64(reflect.TypeFor[extAggState]().Size())
 	extAggStrNodeBytes  = int64(reflect.TypeFor[extAggStrNode]().Size())
 	extAggElemNodeBytes = int64(reflect.TypeFor[extAggElemNode]().Size())
 	subqueryScalarBytes = int64(reflect.TypeFor[subqueryScalar]().Size())

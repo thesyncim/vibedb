@@ -507,9 +507,9 @@ func TestColumnBatchWorkspaceReuseAcrossSingleAndParallelWorkers(t *testing.T) {
 }
 
 func TestColumnBatchAccumulateNonAscendingAndDuplicateSelection(t *testing.T) {
-	// Exercise accumulateColumnBatch directly with duplicate and non-ascending
-	// selection vectors across chunk boundaries to ensure no double-counting or
-	// false dense promotion.
+	// The same workspace sees different selections with the same bounds.
+	// Only columns within a reduction can reuse packed indexes. Duplicates
+	// and out-of-order rows must still use the scalar path.
 	const rows = 4100
 	docs := make([]string, rows)
 	for i := range docs {
@@ -540,6 +540,10 @@ func TestColumnBatchAccumulateNonAscendingAndDuplicateSelection(t *testing.T) {
 		wantMax  string
 		wantCnt  int
 	}{
+		{"first_chunk", []int{1, 3, 5}, "12", "2", "6", 3},
+		{"changed_first_chunk", []int{0, 2, 4}, "9", "1", "5", 3},
+		{"tail_only", []int{4096, 4099}, "8197", "4097", "4100", 2},
+		{"first_and_last", []int{0, 1, 4099}, "4103", "1", "4100", 3},
 		{
 			name:     "non_ascending_cross_chunk",
 			selected: []int{0, 4096, 10}, // amounts: 1 + 4097 + 11 = 4109

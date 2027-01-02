@@ -527,7 +527,7 @@ func (s *Statement) finalizeTimeBucketGroups(
 	rootIntermediate bool,
 	resRows int,
 	resBytes int64,
-) (*Result, int64, error) {
+) error {
 	ext := s.extAgg
 	aggSpecs := ms.aggSpecs
 	nAggs := len(aggSpecs)
@@ -616,16 +616,16 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	rootIntermediate bool,
 	resRows int,
 	resBytes int64,
-) (Cursor, bool, int64, error) {
+) (bool, error) {
 	if s == nil || s.extAgg == nil || s.tree == nil || e == nil {
-		return Cursor{}, false, 0, nil
+		return false, nil
 	}
 	sc := e.file.ensureColumnar()
 	ms := &sc.cSc.tbScratch
 	defer ms.releaseInputs()
 	p, ok := s.planTimeBucketAgg(src, args, ms)
 	if !ok {
-		return Cursor{}, false, 0, nil
+		return false, nil
 	}
 	aggSpecs := ms.aggSpecs
 	nAggs := len(aggSpecs)
@@ -646,7 +646,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	if !p.alwaysFalse && nonEmpty > 0 {
 		nOpt, nerr := normalizeFileOptions(e.Options)
 		if nerr != nil {
-			return Cursor{}, true, 0, nerr
+			return true, nerr
 		}
 		workers := columnarWorkerCount(nOpt.workers, len(snaps))
 		if nOpt.workers > 1 && len(snaps) == 1 {
@@ -708,14 +708,14 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 				return nil
 			})
 		if errors.Is(scanErr, errColumnarNeedFallback) {
-			return Cursor{}, false, 0, nil
+			return false, nil
 		}
 		if scanErr != nil {
-			return Cursor{}, true, 0, scanErr
+			return true, scanErr
 		}
 		for w := range workers {
 			if cScs[w].tbDeclined {
-				return Cursor{}, false, 0, nil
+				return false, nil
 			}
 			wms := &cScs[w].tbScratch
 			if wms.groupScale != 0 {
@@ -730,7 +730,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 					ms.arena = append(ms.arena, wms.arena[wk.groupOff:wk.groupOff+wk.groupLen]...)
 				}
 				if !ms.mergeGroup(mk, wms.aggs[ki*nAggs:(ki+1)*nAggs], p.isGroupBytes, aggSpecs) {
-					return Cursor{}, false, 0, nil
+					return false, nil
 				}
 			}
 		}
@@ -738,9 +738,9 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 		cs.RowsTotal = totalRows
 	}
 
-	out, retained, err := s.finalizeTimeBucketGroups(e, p, ms, groupScale, args, frame, rootIntermediate, resRows, resBytes)
+	err := s.finalizeTimeBucketGroups(e, p, ms, groupScale, args, frame, rootIntermediate, resRows, resBytes)
 	if err != nil {
-		return Cursor{}, true, 0, err
+		return true, err
 	}
 	projCount := 1
 	if p.groupCol >= 0 {
@@ -752,6 +752,5 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 		}
 	}
 	e.finishMultiColumnarStats(sc, ExecStats{Workers: usedWorkers, RowsTotal: totalRows}, cs, usedWorkers, projCount, 0, 0)
-	cur, err := NewResultCursor(out)
-	return cur, true, retained, err
+	return true, nil
 }
