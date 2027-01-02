@@ -10,10 +10,10 @@ import (
 // fusedSelect resolves the unnamed portal against the prepared statement.
 // A burst may reuse its preceding statement only for an identical name.
 func (s *session) fusedSelect(body []byte, view *pgBindView, cachedName []byte, cached *prepared) ([]byte, *prepared) {
-	if !parseBindZeroCopy(body, view) || view.portalLen != 0 {
+	if !parseBindZeroCopy(body, view) || view.PortalLen != 0 {
 		return nil, nil
 	}
-	name := view.stmtName(body)
+	name := view.StmtName(body)
 	if cached != nil && bytes.Equal(name, cachedName) {
 		return name, cached
 	}
@@ -32,11 +32,11 @@ func (s *session) resolveFusedSelectStmt(
 	if stmt == nil || stmt.directWriter == nil {
 		return nil, nil, params, 0, nil, false
 	}
-	nParams = int(view.paramCount)
+	nParams = int(view.ParamCount)
 	if nParams != stmt.wireParams || nParams > 2 {
 		return nil, nil, params, 0, nil, false
 	}
-	if !view.resultFormatsValidFor(len(stmt.cols)) {
+	if !view.ResultFormatsValidFor(len(stmt.cols)) {
 		return nil, nil, params, 0, nil, false
 	}
 	args := stmt.directArgs()
@@ -54,7 +54,7 @@ func (s *session) resolveFusedSelectStmt(
 			return nil, nil, params, 0, nil, false
 		}
 		declaredOID := stmt.parameterOID(i)
-		v, isNull, parsed := view.decodeFusedInt64Strict(body, i, declaredOID)
+		v, isNull, parsed := decodeFusedInt64Strict(view, body, i, declaredOID)
 		if !parsed || isNull {
 			return nil, nil, params, 0, nil, false
 		}
@@ -63,7 +63,7 @@ func (s *session) resolveFusedSelectStmt(
 	for i := range args {
 		params[i] = values[stmt.directParam(i)]
 	}
-	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
+	resultFormats, ok = view.CopyResultFormats(s.fusedFlusher.resultFmts[:], body)
 	if !ok || !validResultFormats(resultFormats) {
 		return nil, nil, params, 0, nil, false
 	}
@@ -78,11 +78,11 @@ func (s *session) resolveFusedParamsSelectStmt(
 	if stmt == nil || stmt.paramsWriter == nil {
 		return nil, nil, 0, nil, false
 	}
-	nParams := int(view.paramCount)
+	nParams := int(view.ParamCount)
 	if nParams == 0 || nParams != stmt.wireParams || nParams > sqldriver.DirectWireMaxParams {
 		return nil, nil, 0, nil, false
 	}
-	if !view.resultFormatsValidFor(len(stmt.cols)) {
+	if !view.ResultFormatsValidFor(len(stmt.cols)) {
 		return nil, nil, 0, nil, false
 	}
 	nArgs = stmt.directArgs()
@@ -99,9 +99,9 @@ func (s *session) resolveFusedParamsSelectStmt(
 		if pIdx < 0 || pIdx >= nParams {
 			return nil, nil, 0, nil, false
 		}
-		sp := view.params[pIdx]
+		sp := view.Params[pIdx]
 		declaredOID := stmt.parameterOID(pIdx)
-		fmtCode := view.paramFormat(body, pIdx)
+		fmtCode := view.ParamFormat(body, pIdx)
 		if fmtCode != formatText && (fmtCode != formatBinary || declaredOID == 0) {
 			return nil, nil, 0, nil, false
 		}
@@ -119,15 +119,15 @@ func (s *session) resolveFusedParamsSelectStmt(
 			Raw:    raw,
 		}
 	}
-	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
+	resultFormats, ok = view.CopyResultFormats(s.fusedFlusher.resultFmts[:], body)
 	if !ok || !validResultFormats(resultFormats) {
 		return nil, nil, 0, nil, false
 	}
 	return name, stmt, nArgs, resultFormats, true
 }
 
-func (view *pgBindView) decodeFusedInt64Strict(body []byte, i int, declaredOID int32) (int64, bool, bool) {
-	fmtCode := view.paramFormat(body, i)
+func decodeFusedInt64Strict(view *pgBindView, body []byte, i int, declaredOID int32) (int64, bool, bool) {
+	fmtCode := view.ParamFormat(body, i)
 	switch fmtCode {
 	case formatBinary:
 		if declaredOID == 0 {
@@ -142,7 +142,7 @@ func (view *pgBindView) decodeFusedInt64Strict(body []byte, i int, declaredOID i
 	default:
 		return 0, false, false
 	}
-	v, isNull, parsed := view.decodeInt64(body, i, declaredOID)
+	v, isNull, parsed := view.DecodeInt64(body, i, declaredOID)
 	if !parsed || isNull {
 		return 0, isNull, false
 	}
@@ -161,15 +161,15 @@ func (view *pgBindView) decodeFusedInt64Strict(body []byte, i int, declaredOID i
 	return v, false, true
 }
 
-func (view *pgBindView) decodeFusedInsertArg(body []byte, i int, declaredOID int32, out *sqldriver.DirectInsertArg) bool {
-	if i < 0 || i >= int(view.paramCount) {
+func decodeFusedInsertArg(view *pgBindView, body []byte, i int, declaredOID int32, out *sqldriver.DirectInsertArg) bool {
+	if i < 0 || i >= int(view.ParamCount) {
 		return false
 	}
-	sp := view.params[i]
+	sp := view.Params[i]
 	if sp.IsNull {
 		return false
 	}
-	fmtCode := view.paramFormat(body, i)
+	fmtCode := view.ParamFormat(body, i)
 	if fmtCode != formatText && (fmtCode != formatBinary || declaredOID == 0) {
 		return false
 	}

@@ -86,7 +86,10 @@ func bindArgsWithSlack(
 	if stmt.paramOrder != nil {
 		needArgs = len(stmt.paramOrder)
 	}
-	args = slices.Grow(args[:0], needArgs)
+	reuseWireAsArgs := stmt.paramOrder == nil && cap(args) < needArgs
+	if !reuseWireAsArgs {
+		args = slices.Grow(args[:0], needArgs)
+	}
 	wireArgs = slices.Grow(wireArgs[:0], nParams)
 	if cap(valueSlots) < nParams {
 		valueSlots = make([]boundValueSlot, nParams)
@@ -180,6 +183,9 @@ func bindArgsWithSlack(
 		wireArgs = append(wireArgs, value)
 	}
 	if stmt.paramOrder == nil {
+		if reuseWireAsArgs {
+			return wireArgs, wireArgs, valueSlots, store, decodeStore, nil
+		}
 		args = append(args, wireArgs...)
 		return args, wireArgs, valueSlots, store, decodeStore, nil
 	}

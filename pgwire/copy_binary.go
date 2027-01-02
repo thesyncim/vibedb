@@ -42,7 +42,7 @@ const (
 	copyBinJSONB       = pgcopy.BinJSONB
 )
 
-func copySQLTypeBaseUpper(col sqldriver.ColumnInfo, buf *[32]byte) string {
+func copySQLTypeBaseUpperBytes(col sqldriver.ColumnInfo, buf *[32]byte) []byte {
 	rawSQL := strings.TrimSpace(col.SQLType)
 	if rawSQL == "" {
 		rawSQL = sqldriver.ColumnSQLType(col).String()
@@ -50,12 +50,16 @@ func copySQLTypeBaseUpper(col sqldriver.ColumnInfo, buf *[32]byte) string {
 	if i := strings.IndexByte(rawSQL, '('); i >= 0 {
 		rawSQL = strings.TrimSpace(rawSQL[:i])
 	}
-	return string(appendASCIIUpper(buf[:0], rawSQL))
+	return appendASCIIUpper(buf[:0], rawSQL)
+}
+
+func copySQLTypeBaseUpper(col sqldriver.ColumnInfo, buf *[32]byte) string {
+	return string(copySQLTypeBaseUpperBytes(col, buf))
 }
 
 func isCopyExactDecimalType(col sqldriver.ColumnInfo) bool {
 	var buf [32]byte
-	switch copySQLTypeBaseUpper(col, &buf) {
+	switch byteview.String(copySQLTypeBaseUpperBytes(col, &buf)) {
 	case "NUMERIC", "DECIMAL", "MONEY":
 		return true
 	default:
@@ -65,7 +69,7 @@ func isCopyExactDecimalType(col sqldriver.ColumnInfo) bool {
 
 func isCopyTimeType(col sqldriver.ColumnInfo) bool {
 	var buf [32]byte
-	switch copySQLTypeBaseUpper(col, &buf) {
+	switch byteview.String(copySQLTypeBaseUpperBytes(col, &buf)) {
 	case "TIME", "TIME WITHOUT TIME ZONE", "TIMETZ", "TIME WITH TIME ZONE":
 		return true
 	default:
@@ -112,7 +116,7 @@ func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
 		rawSQL = sqldriver.ColumnSQLType(col).String()
 	}
 	var buf [32]byte
-	switch string(appendASCIIUpper(buf[:0], rawSQL)) {
+	switch byteview.String(appendASCIIUpper(buf[:0], rawSQL)) {
 	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
 		return copyBinInt2
 	case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":

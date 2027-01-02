@@ -27,7 +27,7 @@ func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]by
 		}
 	}
 	if op0 == opInt8Binary {
-		return e.tryAppendFixedWidthBinaryRows(dst, from, to, limit)
+		return e.tryAppendAllInt8BinaryRows(dst, from, to, limit)
 	}
 	count := to - from
 	wHi, wLo := byte(width>>8), byte(width)
@@ -87,6 +87,66 @@ func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]by
 	return buf[:pos], from + i, true
 }
 
+// tryAppendAllInt8BinaryRows emits a contiguous run of all-opInt8Binary rows
+// without the per-column op switch of tryAppendFixedWidthBinaryRows.
+func (e *rowEncoder) tryAppendAllInt8BinaryRows(dst []byte, from, to, limit int) ([]byte, int, bool) {
+	cols := e.cols
+	width := len(cols)
+	rowBytes := 7 + width*12
+	if rowBytes > limit && len(dst) != 0 {
+		return dst, from, true
+	}
+	avail := limit - len(dst)
+	if avail < rowBytes {
+		return dst, from, false
+	}
+	fit := min(to-from, avail/rowBytes)
+	need := len(dst) + fit*rowBytes
+	if cap(dst) < need {
+		dst = growRowBuf(dst, need, limit)
+	}
+	buf := dst[:need]
+	pos := len(dst)
+	msgLen := uint32(rowBytes - 1)
+	wHi, wLo := byte(width>>8), byte(width)
+	var i int
+	for i = 0; i < fit; i++ {
+		row := from + i
+		rowBuf := buf[pos : pos+rowBytes : pos+rowBytes]
+		rowBuf[0] = msgDataRow
+		binary.BigEndian.PutUint32(rowBuf[1:5], msgLen)
+		rowBuf[5] = wHi
+		rowBuf[6] = wLo
+		off := 7
+		ok := true
+		for ci := range width {
+			cell := &cols[ci].cells[row]
+			if query.CellKind(cell) == query.TypeNull {
+				ok = false
+				break
+			}
+			v, valid := query.CellInt64(cell)
+			if !valid {
+				ok = false
+				break
+			}
+			binary.BigEndian.PutUint32(rowBuf[off:off+4], 8)
+			binary.BigEndian.PutUint64(rowBuf[off+4:off+12], uint64(v))
+			off += 12
+		}
+		if !ok {
+			if i == 0 {
+				return dst, from, false
+			}
+			e.largest = max(e.largest, rowBytes)
+			return buf[:pos], from + i, true
+		}
+		pos += rowBytes
+	}
+	e.largest = max(e.largest, rowBytes)
+	return buf[:pos], from + i, true
+}
+
 // tryAppendFixedWidthBinaryRows emits a contiguous run of rows where every
 // column is fixed-width binary (int8/int4/int2/float8/bool) with a single
 // upfront capacity reservation and tight cursor loop. On any NULL, non-matching
@@ -132,11 +192,12 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 	for i = 0; i < fit; i++ {
 		row := from + i
 		start := pos
-		buf[pos] = msgDataRow
-		binary.BigEndian.PutUint32(buf[pos+1:pos+5], msgLen)
-		buf[pos+5] = wHi
-		buf[pos+6] = wLo
-		pos += 7
+		rowBuf := buf[pos : pos+rowBytes : pos+rowBytes]
+		rowBuf[0] = msgDataRow
+		binary.BigEndian.PutUint32(rowBuf[1:5], msgLen)
+		rowBuf[5] = wHi
+		rowBuf[6] = wLo
+		off := 7
 		ok := true
 		for ci := range width {
 			col := &cols[ci]
@@ -152,49 +213,49 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 					ok = false
 					break
 				}
-				binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
-				binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v))
-				pos += 12
+				binary.BigEndian.PutUint32(rowBuf[off:off+4], 8)
+				binary.BigEndian.PutUint64(rowBuf[off+4:off+12], uint64(v))
+				off += 12
 			case opInt4Binary:
 				v, valid := query.CellInt64(cell)
 				if !valid || v != int64(int32(v)) {
 					ok = false
 					break
 				}
-				binary.BigEndian.PutUint32(buf[pos:pos+4], 4)
-				binary.BigEndian.PutUint32(buf[pos+4:pos+8], uint32(int32(v)))
-				pos += 8
+				binary.BigEndian.PutUint32(rowBuf[off:off+4], 4)
+				binary.BigEndian.PutUint32(rowBuf[off+4:off+8], uint32(int32(v)))
+				off += 8
 			case opInt2Binary:
 				v, valid := query.CellInt64(cell)
 				if !valid || v != int64(int16(v)) {
 					ok = false
 					break
 				}
-				binary.BigEndian.PutUint32(buf[pos:pos+4], 2)
-				binary.BigEndian.PutUint16(buf[pos+4:pos+6], uint16(int16(v)))
-				pos += 6
+				binary.BigEndian.PutUint32(rowBuf[off:off+4], 2)
+				binary.BigEndian.PutUint16(rowBuf[off+4:off+6], uint16(int16(v)))
+				off += 6
 			case opFloat8Binary:
 				v, valid := query.CellFloat64(cell)
 				if !valid {
 					ok = false
 					break
 				}
-				binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
-				binary.BigEndian.PutUint64(buf[pos+4:pos+12], math.Float64bits(v))
-				pos += 12
+				binary.BigEndian.PutUint32(rowBuf[off:off+4], 8)
+				binary.BigEndian.PutUint64(rowBuf[off+4:off+12], math.Float64bits(v))
+				off += 12
 			case opBoolBinary:
 				v, valid := query.CellBool(cell)
 				if !valid {
 					ok = false
 					break
 				}
-				binary.BigEndian.PutUint32(buf[pos:pos+4], 1)
+				binary.BigEndian.PutUint32(rowBuf[off:off+4], 1)
 				if v {
-					buf[pos+4] = 1
+					rowBuf[off+4] = 1
 				} else {
-					buf[pos+4] = 0
+					rowBuf[off+4] = 0
 				}
-				pos += 5
+				off += 5
 			}
 			if !ok {
 				break
@@ -207,6 +268,7 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 			e.largest = max(e.largest, rowBytes)
 			return buf[:start], from + i, true
 		}
+		pos += rowBytes
 	}
 	e.largest = max(e.largest, rowBytes)
 	return buf[:pos], from + i, true

@@ -482,7 +482,7 @@ func TestFusedBESValidation(t *testing.T) {
 				}
 				return
 			}
-			_, _, got := view.decodeFusedInt64Strict(body, 0, tc.oid)
+			_, _, got := decodeFusedInt64Strict(&view, body, 0, tc.oid)
 			if got != tc.want {
 				t.Fatalf("decodeFusedInt64Strict = %v, want %v", got, tc.want)
 			}
@@ -515,7 +515,7 @@ func TestFusedBESValidation(t *testing.T) {
 				return
 			}
 			var out sqldriver.DirectInsertArg
-			if got := view.decodeFusedInsertArg(body, 0, tc.oid, &out); got != tc.want {
+			if got := decodeFusedInsertArg(&view, body, 0, tc.oid, &out); got != tc.want {
 				t.Fatalf("decodeFusedInsertArg = %v, want %v", got, tc.want)
 			}
 		})

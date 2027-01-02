@@ -39,7 +39,7 @@ func buildFusedBDES(stmtName string, paramFormats []int16, params [][]byte, resu
 		bind = binary.BigEndian.AppendUint16(bind, uint16(f))
 	}
 	out := appendPGMsg(nil, msgBind, bind)
-	out = append(out, fusedDescribe...)
+	out = append(out, fusedDescribe[:]...)
 	out = append(out, fusedExecuteSyncBytes[:]...)
 	return out
 }
