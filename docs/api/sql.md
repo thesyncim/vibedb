@@ -205,6 +205,13 @@ lists linked Go extensions. Register trusted Go kernels before opening the
 database and enable them with `CREATE EXTENSION`. Linked code runs with
 host privileges. Adding new Go implementations requires a rebuild.
 
+For a batch kernel, treat input columns and their backing arrays as
+read-only until the call returns. The executor can reuse a packed argument
+across projections. Write results to the supplied output buffer and release
+all references to the inputs before returning. A prepared statement resolves
+the current kernel on each execution. Reusing the statement with another
+`Exec` leaves the first result valid until its own `Exec` is reused or released.
+
 `LANGUAGE plan` accepts a verified numeric expression or a named graph
 operation. Generate numeric DDL with the
 [typed builder](https://github.com/thesyncim/vibedb-ext/blob/main/docs/plans.md).

@@ -29,7 +29,6 @@ type (
 	ParseIdentError         = sqlscalar.ParseIdentError
 	compiledPGRegexp        = sqlscalar.CompiledPGRegexp
 
-	statementScalarNodeKind  = sqlscalar.NodeKind
 	statementScalarNode      = sqlscalar.Node
 	statementScalarPredicate = sqlscalar.Predicate
 	statementScalarRange     = sqlscalar.CaseRange
@@ -151,10 +150,11 @@ func (r *statementScalar) clearValues() {
 		clear(r.extState.args[:])
 		clear(r.extState.argsSlice)
 		st := r.extState
-		if int64(cap(st.staged))*scalarCellBytes > 1<<20 {
+		if int64(cap(st.staged))*scalarCellBytes > batchStageBytes {
 			st.staged = nil
 		} else {
 			clear(st.staged)
+			st.staged = st.staged[:0]
 		}
 		for i := range st.batchInputs[:cap(st.batchInputs)] {
 			c := &st.batchInputs[:cap(st.batchInputs)][i]

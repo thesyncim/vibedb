@@ -350,44 +350,10 @@ func TestSQLWherePathComparisonKeepsAdversarialPlansSourceFree(t *testing.T) {
 func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 	switch unsafe.Sizeof(uintptr(0)) {
 	case 8:
-		// Conditional expressions add one cold program slice (24 bytes).
-		// 848 before SCORE(): the program gains the ==> slot plus the
-		// borrowed query/statistics pointers and the serial transient
-		// scratch (8 + 8 + 8 + 192 bytes), all cold per-statement storage
-		// that warms across executions instead of allocating per row.
-		// 1064 before verdict/sort skipping: the program gains the
-		// restricting plan pointer (8 bytes), matched against the
-		// executing Workspace so foreign plans never skip.
-		// 1072 before sequences: the program gains the borrowed
-		// SequenceProvider interface (16 bytes), cleared on return.
-		// 1088 before slab result arena (#630) and pg_catalog scalar funcs
-		// (#656): resultArena moves from []byte (24B) to byteSlabArena (80B,
-		// +56B) and the program gains the borrowed CatalogFuncProvider
-		// interface (+16B), cleared on return.
-		// 1160 before SELECT scalar subqueries (#679): the program gains one
-		// cold *statementScalarSubqueries pointer (+8B), allocated lazily only
-		// when a statement compiles a scalar subquery.
-		// 1168 before live extension evaluation (#675): the program gains one
-		// cold *extEvalState pointer (+8B) plus a 1-byte flag packed into
-		// existing bool padding, allocated lazily only for extension/vector ops.
-		// 1176 before PostgreSQL numeric scale: the retained decimal unit
-		// multiplies by table powers of ten and drops its exponent (-32B).
-		// 1144 before transaction-stable now() (#982): the program gains the
-		// resolved Clock (two int64 instants, +16B), cold per-statement
-		// storage set for the synchronous execution like the sequence and
-		// catalog providers and cleared on return.
-		// 1160 before replicated apply replays an entry's times: Clock gains
-		// the submission instant (+8B); the replay flag fits bool padding.
-		// 1144 after tin.TextScratch dropped unused slots []uint32 (-24B).
-		// 1128 after byteSlabArena moved cold largeSlabs + handles behind
-		// lazy *byteSlabExtra (-16B).
-		// 680 after adopting vibedb-ext v0.11.0 sqlscalar: program slices,
-		// evalArena, decimal, clock, replay, and providers moved behind the
-		// cold *sqlscalar.State pointer (-448B).
-		// 624 after removing cached qEvalCtx and unused workaround flags,
-		// keeping only subCharge int64 (-56B).
-		if got := unsafe.Sizeof(statementScalar{}); got != 624 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 624", got)
+		// Scalar, ordered and batch projections share the result's slab.
+		// A prepared statement carries only execution scratch.
+		if got := unsafe.Sizeof(statementScalar{}); got != 560 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 560", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -396,29 +362,8 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 			t.Fatalf("unsafe.Sizeof(relationJoinKey{}) = %d, want unchanged 160", got)
 		}
 	case 4:
-		// 440 before verdict/sort skipping: the program gains a 4-byte
-		// restricting plan pointer.
-		// 444 before sequences: the program gains the 8-byte borrowed
-		// SequenceProvider interface.
-		// 452 before SCORE() TextScratch, slab result arena (#630, +28B),
-		// CatalogFuncProvider (#656, +8B), cold *statementScalarSubqueries
-		// pointer (#679, +4B), and cold *extEvalState pointer (#675, +4B).
-		// 604 was derived without a 32-bit run; 588 is measured on
-		// GOARCH=386 (linux/386 under emulation).
-		// 588 before transaction-stable now() (#982): the program gains the
-		// resolved Clock, two int64 instants that are 4-byte aligned on
-		// 386 (+16B, measured with the compiler's linux/386 sizes).
-		// 604 before replicated apply replays an entry's times: the
-		// submission instant (+8B) and the replay flag (+4B with padding).
-		// 604 after tin.TextScratch dropped unused slots []uint32 (-12B).
-		// 596 after byteSlabArena moved cold largeSlabs + handles behind
-		// lazy *byteSlabExtra (-8B).
-		// 400 after adopting vibedb-ext v0.11.0 sqlscalar (measured via
-		// GOOS=linux GOARCH=386 compile-time check, -196B).
-		// 376 after removing cached qEvalCtx (-32B) and unused flags
-		// (packed with hasExtOrCustom), adding subCharge int64 (+8B).
-		if got := unsafe.Sizeof(statementScalar{}); got != 376 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 376", got)
+		if got := unsafe.Sizeof(statementScalar{}); got != 344 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 344", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)
