@@ -2,12 +2,60 @@ package query
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
+	"math/bits"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+const (
+	colPlanDistinctInlineMaxLen = 16
+	colPlanDistinctInlineInit   = 256
+	colPlanDistinctInlineMax    = 16384
+	colPlanDistinctInlineGenMax = (1 << 55) - 1
+	colPlanDistinctSeqMergeMax  = 65536
+
+	distinctHashNone  uint8 = 0
+	distinctHashFast  uint8 = 1
+	distinctHashCanon uint8 = 2
+)
+
+type colPlanDistinctInlineEntry struct {
+	lo   uint64
+	hi   uint64
+	meta uint64 // (gen << 8) | uint64(len)
+}
+
+func packInlineBytes16(v []byte) (lo, hi uint64) {
+	n := len(v)
+	if n >= 8 {
+		return binary.LittleEndian.Uint64(v[0:8]), binary.LittleEndian.Uint64(v[n-8 : n])
+	}
+	return packInlineBytesShort(v)
+}
+
+func packInlineBytesShort(v []byte) (lo, hi uint64) {
+	n := len(v)
+	if n >= 4 {
+		return uint64(binary.LittleEndian.Uint32(v[0:4])), uint64(binary.LittleEndian.Uint32(v[n-4 : n]))
+	}
+	if n > 0 {
+		return (uint64(v[0]) << 16) | (uint64(v[n>>1]) << 8) | uint64(v[n-1]), 0
+	}
+	return 0, 0
+}
+
+func inlineHash16(lo, hi uint64, n int) uint64 {
+	const (
+		s0 = 0xa0761d6478bd642f
+		s1 = 0xe7037ed1a0b428db
+	)
+	mHi, mLo := bits.Mul64(lo^s0^uint64(n), hi^s1)
+	return mHi ^ mLo
+}
 
 type colPlanDistinctShard struct {
 	buckets []uint64 // (idx<<40) | (tag<<32) | gen
@@ -245,12 +293,16 @@ func (m *colPlanDistinctMergeSet) addBorrowedAt(
 }
 
 type colPlanDistinctWorker struct {
-	shards   [colPlanMaxParts]colPlanDistinctShard
-	arena    []byte
-	dictView columnbatch.DictLikeView
-	freqView columnbatch.DictFreqView
-	sel16Buf []uint16
-	ok       bool
+	shards      [colPlanMaxParts]colPlanDistinctShard
+	arena       []byte
+	inline      []colPlanDistinctInlineEntry
+	inlineGen   uint64
+	inlineCount int
+	hashKind    uint8
+	dictView    columnbatch.DictLikeView
+	freqView    columnbatch.DictFreqView
+	sel16Buf    []uint16
+	ok          bool
 }
 
 func (dw *colPlanDistinctWorker) reset(numParts int) {
@@ -258,6 +310,13 @@ func (dw *colPlanDistinctWorker) reset(numParts int) {
 		dw.shards[p].reset()
 	}
 	dw.arena = dw.arena[:0]
+	dw.inlineCount = 0
+	dw.inlineGen++
+	if dw.inlineGen == 0 || dw.inlineGen > colPlanDistinctInlineGenMax {
+		clear(dw.inline)
+		dw.inlineGen = 1
+	}
+	dw.hashKind = distinctHashNone
 	dw.ok = true
 }
 
@@ -268,8 +327,129 @@ func (dw *colPlanDistinctWorker) release() {
 	*dw = colPlanDistinctWorker{}
 }
 
+func (dw *colPlanDistinctWorker) inlineFindFrom(lo, hi, meta, slot uint64) bool {
+	inline := dw.inline
+	mask := uint64(len(inline) - 1)
+	gen := meta &^ 0xff
+	for {
+		sl := inline[slot]
+		if (sl.meta &^ 0xff) != gen {
+			return false
+		}
+		if sl.meta == meta && sl.lo == lo && sl.hi == hi {
+			return true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+func (dw *colPlanDistinctWorker) inlineLookup(lo, hi, meta uint64) (uint64, bool) {
+	inline := dw.inline
+	if len(inline) == 0 {
+		return 0, false
+	}
+	mask := uint64(len(inline) - 1)
+	slot := inlineHash16(lo, hi, int(meta&0xff)) & mask
+	gen := meta &^ 0xff
+	for {
+		sl := inline[slot]
+		if (sl.meta &^ 0xff) != gen {
+			return slot, false
+		}
+		if sl.meta == meta && sl.lo == lo && sl.hi == hi {
+			return slot, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+func (dw *colPlanDistinctWorker) growInline(newCap int) {
+	if cap(dw.inline) < newCap {
+		dw.inline = make([]colPlanDistinctInlineEntry, newCap)
+	} else {
+		dw.inline = dw.inline[:newCap]
+		clear(dw.inline)
+	}
+	dw.inlineGen = 1
+	dw.inlineCount = 0
+}
+
+func (dw *colPlanDistinctWorker) inlineInsert(lo, hi, meta, slot uint64) {
+	if len(dw.inline) == 0 {
+		dw.growInline(colPlanDistinctInlineInit)
+		meta = (dw.inlineGen << 8) | (meta & 0xff)
+		slot, _ = dw.inlineLookup(lo, hi, meta)
+	} else if (dw.inlineCount+1)*4 > len(dw.inline)*3 {
+		if len(dw.inline) >= colPlanDistinctInlineMax {
+			return
+		}
+		dw.growInline(len(dw.inline) * 2)
+		meta = (dw.inlineGen << 8) | (meta & 0xff)
+		slot, _ = dw.inlineLookup(lo, hi, meta)
+	}
+	dw.inline[slot] = colPlanDistinctInlineEntry{lo: lo, hi: hi, meta: meta}
+	dw.inlineCount++
+}
+
+func (dw *colPlanDistinctWorker) hashBytes(v []byte) uint64 {
+	if dw.hashKind == distinctHashCanon {
+		return columnbatch.CanonicalHash64(v)
+	}
+	dw.hashKind = distinctHashFast
+	return colFastBytesHash64(v)
+}
+
 func (dw *colPlanDistinctWorker) addBytes(v []byte, partMask uint64) bool {
-	h := colFastBytesHash64(v)
+	if len(v) <= colPlanDistinctInlineMaxLen {
+		lo, hi := packInlineBytes16(v)
+		meta := (dw.inlineGen << 8) | uint64(len(v))
+		slot, hit := dw.inlineLookup(lo, hi, meta)
+		if hit {
+			return true
+		}
+		h := dw.hashBytes(v)
+		p := int((h >> 48) & partMask)
+		if !dw.shards[p].add(h, v, &dw.arena) {
+			return false
+		}
+		dw.inlineInsert(lo, hi, meta, slot)
+		return true
+	}
+	h := dw.hashBytes(v)
+	p := int((h >> 48) & partMask)
+	return dw.shards[p].add(h, v, &dw.arena)
+}
+
+func (dw *colPlanDistinctWorker) addDictEntry(dv *columnbatch.DictLikeView, d uint32, isDict bool, partMask uint64) bool {
+	v := dv.BytesAt(d)
+	if len(v) <= colPlanDistinctInlineMaxLen {
+		lo, hi := packInlineBytes16(v)
+		meta := (dw.inlineGen << 8) | uint64(len(v))
+		slot, hit := dw.inlineLookup(lo, hi, meta)
+		if hit {
+			return true
+		}
+		var h uint64
+		if isDict && dw.hashKind != distinctHashFast {
+			dw.hashKind = distinctHashCanon
+			h = dv.HashAt(d)
+		} else {
+			h = dw.hashBytes(v)
+		}
+		p := int((h >> 48) & partMask)
+		if !dw.shards[p].add(h, v, &dw.arena) {
+			return false
+		}
+		dw.inlineInsert(lo, hi, meta, slot)
+		return true
+	}
+	var h uint64
+	if isDict && dw.hashKind != distinctHashFast {
+		dw.hashKind = distinctHashCanon
+		h = dv.HashAt(d)
+	} else {
+		h = dw.hashBytes(v)
+	}
 	p := int((h >> 48) & partMask)
 	return dw.shards[p].add(h, v, &dw.arena)
 }
@@ -295,7 +475,7 @@ func evalColumnarCountDistinctBlock(rawCtx any, wIdx int, blockRows int, vs *col
 		dw.ok = false
 		return errColumnarNeedFallback
 	}
-	enc, colType, _, allNull, _, okLayout := vs.ColLayout(ctx.col)
+	enc, colType, hasNulls, allNull, _, okLayout := vs.ColLayout(ctx.col)
 	if !okLayout || colType != columnbatch.TypeBytes {
 		dw.ok = false
 		return errColumnarNeedFallback
@@ -304,11 +484,12 @@ func evalColumnarCountDistinctBlock(rawCtx any, wIdx int, blockRows int, vs *col
 		return nil
 	}
 	cSc := ctx.cScs[wIdx]
-	if !hasSel && (enc == columnbatch.EncDict || enc == columnbatch.EncConst) {
+	isDict := enc == columnbatch.EncDict
+	if !hasSel && (isDict || enc == columnbatch.EncConst || (enc == columnbatch.EncRLE && !hasNulls)) {
 		okDict, derr := vs.OpenDictLikeView(ctx.col, &dw.dictView, &cSc.opScratch)
 		if derr == nil && okDict {
 			for d := range dw.dictView.DictCount() {
-				if !dw.addBytes(dw.dictView.BytesAt(uint32(d)), ctx.partMask) {
+				if !dw.addDictEntry(&dw.dictView, uint32(d), isDict, ctx.partMask) {
 					dw.dictView = columnbatch.DictLikeView{}
 					dw.ok = false
 					return errColumnarNeedFallback
@@ -319,7 +500,7 @@ func evalColumnarCountDistinctBlock(rawCtx any, wIdx int, blockRows int, vs *col
 		}
 		dw.dictView = columnbatch.DictLikeView{}
 	}
-	if enc == columnbatch.EncConst || enc == columnbatch.EncDict || enc == columnbatch.EncRLE {
+	if enc == columnbatch.EncConst || isDict || enc == columnbatch.EncRLE {
 		var selSlice []uint32
 		if hasSel {
 			selSlice = sel
@@ -327,7 +508,7 @@ func evalColumnarCountDistinctBlock(rawCtx any, wIdx int, blockRows int, vs *col
 		okFreq, ferr := vs.AccumulateDictCodeFreq(ctx.col, selSlice, hasSel, &dw.freqView, &cSc.opScratch)
 		if ferr == nil && okFreq {
 			for _, code := range dw.freqView.Touched {
-				if !dw.addBytes(dw.freqView.BytesAt(code), ctx.partMask) {
+				if !dw.addDictEntry(&dw.freqView.DictLikeView, code, isDict, ctx.partMask) {
 					dw.freqView.DictLikeView = columnbatch.DictLikeView{}
 					dw.ok = false
 					return errColumnarNeedFallback
@@ -352,14 +533,39 @@ func addDistinctBytesBatch(dw *colPlanDistinctWorker, c *columnbatch.Column, sel
 		dw.ok = false
 		return errColumnarNeedFallback
 	}
+	inline := dw.inline
+	gen := dw.inlineGen << 8
+	var mask uint64
+	if len(inline) != 0 {
+		mask = uint64(len(inline) - 1)
+	}
 	if sel16 == nil {
 		for row := range c.Rows {
 			if c.IsNull(row) {
 				continue
 			}
-			if !dw.addBytes(c.Bytes(row), partMask) {
+			v := c.Bytes(row)
+			if len(v) >= 8 && len(v) <= colPlanDistinctInlineMaxLen && len(inline) != 0 {
+				lo := binary.LittleEndian.Uint64(v[0:8])
+				hi := binary.LittleEndian.Uint64(v[len(v)-8:])
+				meta := gen | uint64(len(v))
+				slot := inlineHash16(lo, hi, len(v)) & mask
+				sl := inline[slot]
+				if sl.meta == meta && sl.lo == lo && sl.hi == hi {
+					continue
+				}
+				if (sl.meta&^0xff) == gen && dw.inlineFindFrom(lo, hi, meta, (slot+1)&mask) {
+					continue
+				}
+			}
+			if !dw.addBytes(v, partMask) {
 				dw.ok = false
 				return errColumnarNeedFallback
+			}
+			if len(dw.inline) != len(inline) {
+				inline = dw.inline
+				gen = dw.inlineGen << 8
+				mask = uint64(len(inline) - 1)
 			}
 		}
 		return nil
@@ -369,9 +575,28 @@ func addDistinctBytesBatch(dw *colPlanDistinctWorker, c *columnbatch.Column, sel
 		if c.IsNull(row) {
 			continue
 		}
-		if !dw.addBytes(c.Bytes(row), partMask) {
+		v := c.Bytes(row)
+		if len(v) >= 8 && len(v) <= colPlanDistinctInlineMaxLen && len(inline) != 0 {
+			lo := binary.LittleEndian.Uint64(v[0:8])
+			hi := binary.LittleEndian.Uint64(v[len(v)-8:])
+			meta := gen | uint64(len(v))
+			slot := inlineHash16(lo, hi, len(v)) & mask
+			sl := inline[slot]
+			if sl.meta == meta && sl.lo == lo && sl.hi == hi {
+				continue
+			}
+			if (sl.meta&^0xff) == gen && dw.inlineFindFrom(lo, hi, meta, (slot+1)&mask) {
+				continue
+			}
+		}
+		if !dw.addBytes(v, partMask) {
 			dw.ok = false
 			return errColumnarNeedFallback
+		}
+		if len(dw.inline) != len(inline) {
+			inline = dw.inline
+			gen = dw.inlineGen << 8
+			mask = uint64(len(inline) - 1)
 		}
 	}
 	return nil
@@ -431,31 +656,48 @@ func colPlanDistinctMergeFn(cp *colPlanScratch, part int) {
 	cp.distinctOK[part] = true
 }
 
-// ColumnarCountDistinctBytes counts distinct non-NULL byte/text values in col
-// across snaps directly over columnbatch.Batch / VerifiedStripe with zero JSON.
-// Returns (count, true, nil) on success, or (0, false, nil) if col is not
-// TypeBytes or overflows the 32-bit arena.
-func ColumnarCountDistinctBytes(
+func colPlanDistinctMergeMixed(cp *colPlanScratch, total int) (int64, bool) {
+	m := &cp.distinctMerge[0]
+	m.reset()
+	if total == 0 {
+		return 0, true
+	}
+	m.reserve(total)
+	ws := cp.distinctWk[:cp.distinctN]
+	mask := uint64(len(m.buckets) - 1)
+	for w := range cp.distinctN {
+		owner := uint16(w)
+		ar := ws[w].arena
+		for p := range cp.distinctP {
+			sh := &ws[w].shards[p]
+			for i := range sh.offs {
+				off := sh.offs[i]
+				ln := sh.lens[i]
+				v := ar[uint64(off) : uint64(off)+uint64(ln)]
+				h := columnbatch.CanonicalHash64(v)
+				slot := h & mask
+				tag := (h >> 56) << colPlanDistinctTagSft
+				if _, ok := m.addBorrowedAt(h, slot, tag, 0, false, owner, off, ln, ws); !ok {
+					return 0, false
+				}
+			}
+		}
+	}
+	return int64(len(m.hashes)), true
+}
+
+func columnarCountDistinctBytesDirect(
 	e *Exec,
 	snaps []*durable.Snapshot,
 	col int,
 	preds []CompressedPredicate,
+	wantWorkers int,
 ) (int64, bool, error) {
-	if len(snaps) == 0 {
-		return 0, true, nil
-	}
 	totalRows, nonEmpty := countNonEmptySnaps(snaps)
 	if nonEmpty == 0 || totalRows == 0 {
 		return 0, true, nil
 	}
-	opts, oerr := normalizeFileOptions(e.Options)
-	if oerr != nil {
-		return 0, true, oerr
-	}
-	if cnt, ok, err := tryColumnarCountDistinctBytesVCSD(e, snaps, col, preds, opts.workers); ok || err != nil {
-		return cnt, ok, err
-	}
-	workers := columnarBlockWorkerCount(opts.workers, len(snaps), totalRows)
+	workers := columnarBlockWorkerCount(wantWorkers, len(snaps), totalRows)
 	if workers > colPlanMaxParts {
 		workers = colPlanMaxParts
 	}
@@ -504,7 +746,36 @@ func ColumnarCountDistinctBytes(
 	}
 	cp.distinctN = workers
 	cp.distinctP = numParts
-	cp.runParallel(numParts, colPlanDistinctMergeFn)
+	var hashKind uint8
+	mixedHash := false
+	totalEntries := 0
+	for w := range workers {
+		hk := dws[w].hashKind
+		if hk != distinctHashNone {
+			if hashKind == distinctHashNone {
+				hashKind = hk
+			} else if hashKind != hk {
+				mixedHash = true
+			}
+		}
+		for p := range numParts {
+			totalEntries += len(dws[w].shards[p].hashes)
+		}
+	}
+	if totalEntries == 0 {
+		return 0, true, nil
+	}
+	if mixedHash {
+		cnt, ok := colPlanDistinctMergeMixed(cp, totalEntries)
+		return cnt, ok, nil
+	}
+	if totalEntries <= colPlanDistinctSeqMergeMax {
+		for p := range numParts {
+			colPlanDistinctMergeFn(cp, p)
+		}
+	} else {
+		cp.runParallel(numParts, colPlanDistinctMergeFn)
+	}
 	var total int64
 	for p := range numParts {
 		if !cp.distinctOK[p] {
@@ -513,6 +784,33 @@ func ColumnarCountDistinctBytes(
 		total += cp.distinctCnt[p]
 	}
 	return total, true, nil
+}
+
+// ColumnarCountDistinctBytes counts distinct non-NULL byte/text values in col
+// across snaps directly over columnbatch.Batch / VerifiedStripe with zero JSON.
+// Returns (count, true, nil) on success, or (0, false, nil) if col is not
+// TypeBytes or overflows the 32-bit arena.
+func ColumnarCountDistinctBytes(
+	e *Exec,
+	snaps []*durable.Snapshot,
+	col int,
+	preds []CompressedPredicate,
+) (int64, bool, error) {
+	if len(snaps) == 0 {
+		return 0, true, nil
+	}
+	totalRows, nonEmpty := countNonEmptySnaps(snaps)
+	if nonEmpty == 0 || totalRows == 0 {
+		return 0, true, nil
+	}
+	opts, oerr := normalizeFileOptions(e.Options)
+	if oerr != nil {
+		return 0, true, oerr
+	}
+	if cnt, ok, err := tryColumnarCountDistinctBytesVCSD(e, snaps, col, preds, opts.workers); ok || err != nil {
+		return cnt, ok, err
+	}
+	return columnarCountDistinctBytesDirect(e, snaps, col, preds, opts.workers)
 }
 
 // ColumnarCountDistinctBytesCursor executes SELECT COUNT(DISTINCT col) over
