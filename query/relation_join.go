@@ -180,7 +180,9 @@ func (src *Exec) releaseJoinBuffers() {
 		b.numRaws, src.Workspace.numRaws = src.Workspace.numRaws, nil
 	}
 	src.Release()
-	relationJoinExecBufPool.Put(b)
+	if b != nil {
+		relationJoinExecBufPool.Put(b)
+	}
 }
 
 func (j *statementRelationJoin) acquireScratch() {
@@ -422,200 +424,226 @@ func (s *Statement) prepareRelationJoin(argBase int, correlation *lateralPrepare
 	if len(s.tree.From) <= 1 {
 		return nil
 	}
+	numStages := len(s.tree.From) - 1
 	j := &statementRelationJoin{owner: s}
 	s.ensureNested().relationJoin = j
 	j.operands = make([]relationJoinOperand, len(s.tree.From))
 	j.sources = make([]relationJoinSource, len(s.tree.From))
-	j.stages = make([]relationJoinStage, len(s.tree.From)-1)
-	j.lastPairs = make([]uint64, len(j.stages))
-	j.lastHash = make([]bool, len(j.stages))
-	j.lastBuildRows = make([]uint64, len(j.stages))
-	j.lastBuildRight = make([]bool, len(j.stages))
-	j.lastAlgorithm = make([]string, len(j.stages))
-	j.lastProbes = make([]uint64, len(j.stages))
+	j.stages = make([]relationJoinStage, numStages)
+	uintStats := make([]uint64, numStages*3)
+	j.lastPairs = uintStats[:numStages:numStages]
+	j.lastBuildRows = uintStats[numStages : numStages*2 : numStages*2]
+	j.lastProbes = uintStats[numStages*2 : numStages*3 : numStages*3]
+	boolStats := make([]bool, numStages*2)
+	j.lastHash = boolStats[:numStages:numStages]
+	j.lastBuildRight = boolStats[numStages : numStages*2 : numStages*2]
+	j.lastAlgorithm = make([]string, numStages)
 
 	columns := 0
 	for i := range s.tree.From {
-		ref := &s.tree.From[i]
-		op := &j.operands[i]
-		var schema []OutputColumn
-		op.ref = ref
-		op.offset = columns
-		switch ref.Kind {
-		case sqlast.RelationTable:
-			op.physical = true
-			if op.names, op.batched = s.tableColumns.lookup(ref.Name); op.batched {
-				op.columns = len(op.names)
-				break
-			}
-			op.names = []string{"*"}
-			op.columns = 1
-			op.query = Select(Path(""))
-			op.cursor.outputs = 1
-		case sqlast.RelationDerived:
-			if ref.Query == nil {
-				return fmt.Errorf("query: joined derived relation %q has no query", ref.Alias)
-			}
-			var child *Statement
-			var err error
-			if ref.Lateral != nil && !ref.Lateral.Decorrelated {
-				op.lateral, child, err = s.prepareLateral(j, ref, i, argBase, correlation)
-			} else {
-				child, err = prepareTreeInContext(
-					s.text, ref.Query, 0, s.cteCatalog(),
-					argBase+ref.Query.ParamBase,
-					s.parameterTypeHints,
-					s.childPrepareMode(s.preserveDocumentUnknown, false),
-				)
-			}
-			if err != nil {
-				return err
-			}
-			op.stmt = child
-			if op.lateral != nil {
-				op.names = append(op.names, op.lateral.names...)
-				schema = op.lateral.schema
-			} else {
-				op.names = append(op.names, child.Columns()...)
-				schema = child.AppendSchema(schema)
-			}
-			op.columns = len(op.names)
-		case sqlast.RelationCTE:
-			catalog := s.cteCatalog()
-			if catalog == nil {
-				return fmt.Errorf("query: CTE reference %q has no lexical definition", ref.Name)
-			}
-			def := catalog.find(ref.Query)
-			if def == nil {
-				return fmt.Errorf("query: CTE reference %q is not prepared", ref.Name)
-			}
-			def.references++
-			op.cte = &statementCTEReference{def: def, owner: s}
-			if def.firstReference == nil {
-				def.firstReference = op.cte
-			}
-			op.names = def.names
-			schema = def.schema
-			op.columns = len(op.names)
-		case sqlast.RelationFunction:
-			// Columns are named before the arguments are compiled so an
-			// argument may resolve earlier sources through this binding table.
-			fn, err := s.prepareTableFunction(j, ref)
-			if err != nil {
-				return err
-			}
-			op.fn = fn
-			op.names = fn.names
-			schema = fn.schema
-			op.columns = len(op.names)
-		default:
-			return fmt.Errorf("query: unknown relation kind %d", ref.Kind)
-		}
-		columns += op.columns
-		source := &j.sources[i]
-		source.physical = op.physical && !op.batched
-		source.names = op.names
-		source.schema = schema
-		source.offset = op.offset
-		source.columns = op.columns
-		source.ordinalSpec = j.appendOrdinalSpecs(op.offset, op.columns)
-
-		if i == 0 {
-			continue
-		}
-		cond := ref.On
-		if cond != nil && cond.Using {
-			for _, name := range cond.UsingColumns {
-				j.merged = append(j.merged, relationJoinMerged{
-					join: i, name: name, ordinal: columns,
-				})
-				columns++
-			}
-		}
-		j.stages[i-1] = relationJoinStage{
-			ref: ref, index: i, leftColumns: op.offset,
-			rightOffset: op.offset, outputColumns: columns,
+		var err error
+		columns, err = s.prepareRelationJoinOperand(j, i, columns, argBase, correlation)
+		if err != nil {
+			return err
 		}
 	}
-
 	for i := range j.stages {
-		stage := &j.stages[i]
-		cond := stage.ref.On
-		if stage.ref.Join == sqlast.JoinCross {
-			stage.algorithm = "nested-loop-cross"
-			if j.operands[stage.index].lateral != nil || j.operands[stage.index].fn != nil {
-				stage.algorithm = "bounded-lateral-apply"
-			}
-			continue
-		}
-		if cond == nil {
-			return fmt.Errorf("query: joined relation %q has no condition", stage.ref.Alias)
-		}
-		stage.keys = make([]relationJoinKey, len(cond.Keys))
-		stage.keyPositions = make([]int, len(cond.Keys))
-		stage.keyReversed = make([]bool, len(cond.Keys))
-		for k := range cond.Keys {
-			left, err := j.preparePath(cond.Keys[k].Left)
-			if err != nil {
-				return s.positionRelationJoinError(err, cond.Keys[k].Left)
-			}
-			right, err := j.preparePath(cond.Keys[k].Right)
-			if err != nil {
-				return s.positionRelationJoinError(err, cond.Keys[k].Right)
-			}
-			right.column -= stage.rightOffset
-			stage.keys[k] = relationJoinKey{left: left, right: right}
-			if sem := mergeSemanticOrder(semanticOrderOf(cond.Keys[k].Left.Type), semanticOrderOf(cond.Keys[k].Right.Type)); sem != semanticDefault {
-				if len(stage.keySem) == 0 {
-					stage.keySem = make([]semanticOrder, len(cond.Keys))
-				}
-				stage.keySem[k] = sem
-			}
-			stage.keyPositions[k], stage.keyReversed[k] =
-				relationJoinKeyOperatorOrigin(cond, &cond.Keys[k])
-		}
-		stage.algorithm = "bounded-nested-loop"
-		if len(stage.keys) != 0 {
-			stage.algorithm = "composite-hash"
-		}
-		if j.operands[stage.index].lateral != nil || j.operands[stage.index].fn != nil {
-			stage.algorithm = "bounded-lateral-apply"
-		}
-		if cond.Using {
-			stage.using = make([]relationJoinUsing, len(cond.Keys))
-			for k := range cond.Keys {
-				merged := j.findMerged(stage.index, cond.UsingColumns[k])
-				stage.using[k] = relationJoinUsing{
-					name: cond.UsingColumns[k], ordinal: merged,
-					left: stage.keys[k].left, right: stage.keys[k].right,
-				}
-			}
-		}
-		if cond.Expr != nil {
-			if err := j.prepareExpr(cond.Expr, stage); err != nil {
-				return err
-			}
-			if len(stage.keys) != 0 && len(stage.comparisons) != 0 && !cond.Using {
-				for at := range stage.comparisons {
-					c := &stage.comparisons[at]
-					if c.op != Eq {
-						continue
-					}
-					for k := range cond.Keys {
-						if c.pos != stage.keyPositions[k] {
-							continue
-						}
-						if (!stage.keyReversed[k] && c.left == cond.Keys[k].Left && c.right == cond.Keys[k].Right) ||
-							(stage.keyReversed[k] && c.left == cond.Keys[k].Right && c.right == cond.Keys[k].Left) {
-							c.keyCovered = true
-							break
-						}
-					}
-				}
-			}
+		if err := s.prepareRelationJoinStage(j, &j.stages[i]); err != nil {
+			return err
 		}
 	}
 	return s.validateRelationReferences()
+}
+
+func (s *Statement) prepareRelationJoinOperand(
+	j *statementRelationJoin,
+	i, columns, argBase int,
+	correlation *lateralPrepareFrame,
+) (int, error) {
+	ref := &s.tree.From[i]
+	op := &j.operands[i]
+	var schema []OutputColumn
+	op.ref = ref
+	op.offset = columns
+	switch ref.Kind {
+	case sqlast.RelationTable:
+		op.physical = true
+		if op.names, op.batched = s.tableColumns.lookup(ref.Name); op.batched {
+			op.columns = len(op.names)
+			break
+		}
+		op.names = []string{"*"}
+		op.columns = 1
+		op.query = Select(Path(""))
+		op.cursor.outputs = 1
+	case sqlast.RelationDerived:
+		if ref.Query == nil {
+			return 0, fmt.Errorf("query: joined derived relation %q has no query", ref.Alias)
+		}
+		var child *Statement
+		var err error
+		if ref.Lateral != nil && !ref.Lateral.Decorrelated {
+			op.lateral, child, err = s.prepareLateral(j, ref, i, argBase, correlation)
+		} else {
+			child, err = prepareTreeInContext(
+				s.text, ref.Query, 0, s.cteCatalog(),
+				argBase+ref.Query.ParamBase,
+				s.parameterTypeHints,
+				s.childPrepareMode(s.preserveDocumentUnknown, false),
+			)
+		}
+		if err != nil {
+			return 0, err
+		}
+		op.stmt = child
+		if op.lateral != nil {
+			op.names = append(op.names, op.lateral.names...)
+			schema = op.lateral.schema
+		} else {
+			op.names = append(op.names, child.Columns()...)
+			schema = child.AppendSchema(schema)
+		}
+		op.columns = len(op.names)
+	case sqlast.RelationCTE:
+		catalog := s.cteCatalog()
+		if catalog == nil {
+			return 0, fmt.Errorf("query: CTE reference %q has no lexical definition", ref.Name)
+		}
+		def := catalog.find(ref.Query)
+		if def == nil {
+			return 0, fmt.Errorf("query: CTE reference %q is not prepared", ref.Name)
+		}
+		def.references++
+		op.cte = &statementCTEReference{def: def, owner: s}
+		if def.firstReference == nil {
+			def.firstReference = op.cte
+		}
+		op.names = def.names
+		schema = def.schema
+		op.columns = len(op.names)
+	case sqlast.RelationFunction:
+		// Columns are named before the arguments are compiled so an
+		// argument may resolve earlier sources through this binding table.
+		fn, err := s.prepareTableFunction(j, ref)
+		if err != nil {
+			return 0, err
+		}
+		op.fn = fn
+		op.names = fn.names
+		schema = fn.schema
+		op.columns = len(op.names)
+	default:
+		return 0, fmt.Errorf("query: unknown relation kind %d", ref.Kind)
+	}
+	columns += op.columns
+	source := &j.sources[i]
+	source.physical = op.physical && !op.batched
+	source.names = op.names
+	source.schema = schema
+	source.offset = op.offset
+	source.columns = op.columns
+	source.ordinalSpec = j.appendOrdinalSpecs(op.offset, op.columns)
+
+	if i == 0 {
+		return columns, nil
+	}
+	cond := ref.On
+	if cond != nil && cond.Using {
+		for _, name := range cond.UsingColumns {
+			j.merged = append(j.merged, relationJoinMerged{
+				join: i, name: name, ordinal: columns,
+			})
+			columns++
+		}
+	}
+	j.stages[i-1] = relationJoinStage{
+		ref: ref, index: i, leftColumns: op.offset,
+		rightOffset: op.offset, outputColumns: columns,
+	}
+	return columns, nil
+}
+
+func (s *Statement) prepareRelationJoinStage(j *statementRelationJoin, stage *relationJoinStage) error {
+	cond := stage.ref.On
+	if stage.ref.Join == sqlast.JoinCross {
+		stage.algorithm = "nested-loop-cross"
+		if j.operands[stage.index].lateral != nil || j.operands[stage.index].fn != nil {
+			stage.algorithm = "bounded-lateral-apply"
+		}
+		return nil
+	}
+	if cond == nil {
+		return fmt.Errorf("query: joined relation %q has no condition", stage.ref.Alias)
+	}
+	stage.keys = make([]relationJoinKey, len(cond.Keys))
+	stage.keyPositions = make([]int, len(cond.Keys))
+	stage.keyReversed = make([]bool, len(cond.Keys))
+	for k := range cond.Keys {
+		left, err := j.preparePath(cond.Keys[k].Left)
+		if err != nil {
+			return s.positionRelationJoinError(err, cond.Keys[k].Left)
+		}
+		right, err := j.preparePath(cond.Keys[k].Right)
+		if err != nil {
+			return s.positionRelationJoinError(err, cond.Keys[k].Right)
+		}
+		right.column -= stage.rightOffset
+		stage.keys[k] = relationJoinKey{left: left, right: right}
+		if sem := mergeSemanticOrder(semanticOrderOf(cond.Keys[k].Left.Type), semanticOrderOf(cond.Keys[k].Right.Type)); sem != semanticDefault {
+			if len(stage.keySem) == 0 {
+				stage.keySem = make([]semanticOrder, len(cond.Keys))
+			}
+			stage.keySem[k] = sem
+		}
+		stage.keyPositions[k], stage.keyReversed[k] =
+			relationJoinKeyOperatorOrigin(cond, &cond.Keys[k])
+	}
+	stage.algorithm = "bounded-nested-loop"
+	if len(stage.keys) != 0 {
+		stage.algorithm = "composite-hash"
+	}
+	if j.operands[stage.index].lateral != nil || j.operands[stage.index].fn != nil {
+		stage.algorithm = "bounded-lateral-apply"
+	}
+	if cond.Using {
+		stage.using = make([]relationJoinUsing, len(cond.Keys))
+		for k := range cond.Keys {
+			merged := j.findMerged(stage.index, cond.UsingColumns[k])
+			stage.using[k] = relationJoinUsing{
+				name: cond.UsingColumns[k], ordinal: merged,
+				left: stage.keys[k].left, right: stage.keys[k].right,
+			}
+		}
+	}
+	if cond.Expr != nil {
+		if err := j.prepareExpr(cond.Expr, stage); err != nil {
+			return err
+		}
+		markCoveredJoinComparisons(stage, cond)
+	}
+	return nil
+}
+
+func markCoveredJoinComparisons(stage *relationJoinStage, cond *sqlast.JoinCond) {
+	if len(stage.keys) == 0 || len(stage.comparisons) == 0 || cond.Using {
+		return
+	}
+	for at := range stage.comparisons {
+		c := &stage.comparisons[at]
+		if c.op != Eq {
+			continue
+		}
+		for k := range cond.Keys {
+			if c.pos != stage.keyPositions[k] {
+				continue
+			}
+			if (!stage.keyReversed[k] && c.left == cond.Keys[k].Left && c.right == cond.Keys[k].Right) ||
+				(stage.keyReversed[k] && c.left == cond.Keys[k].Right && c.right == cond.Keys[k].Left) {
+				c.keyCovered = true
+				break
+			}
+		}
+	}
 }
 
 func relationJoinKeyOperatorOrigin(
@@ -632,7 +660,7 @@ func relationJoinKeyOperatorOrigin(
 		return -1, false
 	}
 	terms := []*sqlast.Expr{condition.Expr}
-	if condition.Expr != nil && condition.Expr.Kind == sqlast.ExprAnd {
+	if condition.Expr.Kind == sqlast.ExprAnd {
 		terms = condition.Expr.Kids
 	}
 	for _, term := range terms {
@@ -679,7 +707,8 @@ func (j *statementRelationJoin) appendOrdinalSpecs(offset, count int) []string {
 			j.specData[mark:len(j.specData):len(j.specData)],
 		))
 	}
-	return j.ordinalSpec[start:len(j.ordinalSpec)]
+	end := len(j.ordinalSpec)
+	return j.ordinalSpec[start:end:end]
 }
 
 func (j *statementRelationJoin) findMerged(join int, name string) int {
@@ -795,7 +824,10 @@ func (r *dimTableIDRegistry) lookup(chunk *store.Chunk) uint64 {
 		}
 	}
 	if len(kept) >= dimTableIDMaxEntries {
-		kept = kept[len(kept)-dimTableIDMaxEntries+1:]
+		drop := len(kept) - dimTableIDMaxEntries + 1
+		copy(kept, kept[drop:])
+		kept = kept[:len(kept)-drop]
+		clear(kept[len(kept):cap(kept)])
 	}
 	r.nextID++
 	id := r.nextID

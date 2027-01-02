@@ -432,8 +432,6 @@ func (r RecursiveCTEResult) Missing(row, column int) bool {
 func (r RecursiveCTEResult) Iterations() int    { return r.iterations }
 func (r RecursiveCTEResult) Evaluation() uint64 { return r.evaluation }
 
-// source is the lowering bridge used by ordinary CTE references.
-
 // execute evaluates one descriptor inside an existing statement frame. The
 // caller consumes reference-local results before the next execute and calls
 // releaseExecution when the owning statement execution ends.
@@ -474,7 +472,7 @@ func (r *RecursiveCTERuntime) execute(descriptor *RecursiveCTEDescriptor, anchor
 	if runErr != nil {
 		frameLimited, frameBaseBytes := r.program.frameLimited, r.program.frameBaseBytes
 		r.abortExecution(frame)
-		if byteErr := new(RecursiveByteBudgetError); errors.As(runErr, &byteErr) && frameLimited {
+		if byteErr, ok := errors.AsType[*RecursiveByteBudgetError](runErr); ok && frameLimited {
 			return RecursiveCTEResult{}, &RecursiveCTEIntermediateError{
 				Name: descriptor.name, Bytes: saturatedBytes(frameBaseBytes, byteErr.Bytes), Limit: frame.intermediate.limit,
 			}
@@ -586,17 +584,16 @@ func (p *recursiveCTEProgram) runTerm(term RecursiveCTETerm, exec *Exec, input R
 		p.runtime.row = p.runtime.row[:columns]
 	}
 	p.installByteLimit()
+	cols := exec.Result.Columns
+	rowBuf := p.runtime.row
 	for row := 0; row < exec.Result.RowCount; row++ {
 		if err := p.options.Cancel.checkpoint(row); err != nil {
 			return err
 		}
 		for column := 0; column < columns; column++ {
-			if row >= len(exec.Result.Columns[column].Cells) {
-				return &RecursiveCTEArityError{Name: p.descriptor.name, Term: "execution column", Expected: exec.Result.RowCount, Actual: len(exec.Result.Columns[column].Cells)}
-			}
-			p.runtime.row[column] = exec.Result.Columns[column].Cells[row]
+			rowBuf[column] = cols[column].Cells[row]
 		}
-		if err := out.AppendRow(p.runtime.row); err != nil {
+		if err := out.AppendRow(rowBuf); err != nil {
 			return err
 		}
 	}
@@ -787,17 +784,16 @@ func (r *RecursiveCTERuntime) publishSnapshot(
 	frame *statementFrame,
 	cancel *CancelFlag,
 ) error {
+	if len(names) != result.Columns() {
+		return &RecursiveCTEArityError{
+			Name: r.descriptor.name, Term: "result", Expected: len(names), Actual: result.Columns(),
+		}
+	}
 	charge, err := r.bindRecursiveView(
 		recursiveRowView{result: result, isRes: true}, &r.snapshot, frame, cancel, "recursive CTE result view",
 	)
 	if err != nil {
 		return err
-	}
-	if len(names) != result.Columns() {
-		abortSpoolReservation(&r.snapshot, frame, charge)
-		return &RecursiveCTEArityError{
-			Name: r.descriptor.name, Term: "result", Expected: len(names), Actual: result.Columns(),
-		}
 	}
 	r.snapshotBytes = charge
 	return nil
