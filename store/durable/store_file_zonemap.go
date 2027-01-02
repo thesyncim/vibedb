@@ -269,6 +269,217 @@ func (c *zoneColState) commit(table *storeio.LeafZoneTable, col, leaf int) {
 	}
 }
 
+type leafZoneIndexBuilder struct {
+	idx         *LeafZoneIndex
+	table       *storeio.LeafZoneTable
+	kinds       []storeio.LeafZoneKind
+	ptrs        []vibejson.CompiledPointer
+	scratch     *ColumnBlockScratch
+	states      []zoneColState
+	hasOpenLeaf bool
+	lastBucket  storeio.BucketID
+	curLeaf     int
+	curRows     uint32
+	keyBuf      []byte
+	digitBuf    [128]byte
+	seenDict    [8]uint64
+	seenDictBig []uint64
+}
+
+func validateLeafZoneSpecs(
+	cols []storeio.LeafZoneColSpec,
+) ([]string, []storeio.LeafZoneKind, []vibejson.CompiledPointer, error) {
+	paths := make([]string, len(cols))
+	kinds := make([]storeio.LeafZoneKind, len(cols))
+	ptrs := make([]vibejson.CompiledPointer, len(cols))
+	for i, c := range cols {
+		if c.Kind != storeio.LeafZoneInt && c.Kind != storeio.LeafZoneBytes {
+			return nil, nil, nil, storeio.ErrLeafZoneCorrupt
+		}
+		paths[i] = c.Name
+		kinds[i] = c.Kind
+		p, err := vibejson.CompilePointer(c.Name)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		ptrs[i] = p
+	}
+	return paths, kinds, ptrs, nil
+}
+
+func (b *leafZoneIndexBuilder) flushLeaf() {
+	if !b.hasOpenLeaf {
+		return
+	}
+	for c := range b.states {
+		b.states[c].commit(b.table, c, b.curLeaf)
+	}
+	b.idx.rowCounts = append(b.idx.rowCounts, b.curRows)
+	b.hasOpenLeaf = false
+	b.curRows = 0
+}
+
+func (b *leafZoneIndexBuilder) beginOrContinue(rows int) {
+	bucket, _, ok := b.scratch.cursor.CurrentUnifiedLeaf()
+	if !ok {
+		return
+	}
+	if !b.hasOpenLeaf || bucket != b.lastBucket {
+		b.flushLeaf()
+		b.lastBucket = bucket
+		b.curLeaf = b.table.AppendLeaf()
+		b.hasOpenLeaf = true
+		for c := range b.states {
+			b.states[c].reset(b.kinds[c])
+		}
+		if b.curLeaf == 0 {
+			b.idx.fenceOff = append(b.idx.fenceOff, 0)
+			b.idx.fenceLen = append(b.idx.fenceLen, 0)
+		} else {
+			var appended bool
+			b.keyBuf, appended = b.scratch.AppendKey(b.keyBuf[:0], 0)
+			if !appended {
+				for c := range b.states {
+					b.states[c].markConservative()
+				}
+				b.idx.fenceOff = append(b.idx.fenceOff, uint32(len(b.idx.fenceData)))
+				b.idx.fenceLen = append(b.idx.fenceLen, 0)
+			} else {
+				off := uint32(len(b.idx.fenceData))
+				b.idx.fenceData = append(b.idx.fenceData, b.keyBuf...)
+				b.idx.fenceOff = append(b.idx.fenceOff, off)
+				b.idx.fenceLen = append(b.idx.fenceLen, uint32(len(b.keyBuf)))
+			}
+		}
+	}
+	b.curRows += uint32(rows)
+}
+
+func (b *leafZoneIndexBuilder) addDictBlock(st *zoneColState, block *storeio.ColumnBlock) {
+	nEntries := len(block.Entries)
+	words := (nEntries + 63) >> 6
+	var seen []uint64
+	if nEntries <= 512 {
+		seen = b.seenDict[:words]
+	} else {
+		if cap(b.seenDictBig) < words {
+			b.seenDictBig = make([]uint64, words)
+		}
+		seen = b.seenDictBig[:words]
+		b.seenDictBig = seen
+	}
+	clear(seen)
+	for _, code := range block.Codes[:block.Count] {
+		if code < 0 || int(code) >= nEntries {
+			st.markConservative()
+			break
+		}
+		w, bit := uint(code)>>6, uint64(1)<<(uint(code)&63)
+		if seen[w]&bit != 0 {
+			continue
+		}
+		seen[w] |= bit
+		st.addJSONScalar(block.Entries[code])
+		if st.conservative {
+			break
+		}
+	}
+}
+
+func (b *leafZoneIndexBuilder) addDigitsBlock(st *zoneColState, block *storeio.ColumnBlock) {
+	if st.kind != storeio.LeafZoneBytes || len(block.Prefix) < 1 || len(block.Suffix) < 1 ||
+		block.Prefix[0] != '"' || block.Suffix[len(block.Suffix)-1] != '"' {
+		st.markConservative()
+		return
+	}
+	pfx := block.Prefix[1:]
+	sfx := block.Suffix[:len(block.Suffix)-1]
+	if bytes.IndexByte(pfx, '\\') >= 0 || bytes.IndexByte(sfx, '\\') >= 0 ||
+		len(pfx)+max(block.Width, 20)+len(sfx) > len(b.digitBuf) {
+		st.markConservative()
+		return
+	}
+	for _, v := range block.Ints[:block.Count] {
+		if v < 0 {
+			st.markConservative()
+			break
+		}
+		out := append(b.digitBuf[:0], pfx...)
+		var numTmp [20]byte
+		digits := strconv.AppendInt(numTmp[:0], v, 10)
+		for pad := block.Width - len(digits); pad > 0; pad-- {
+			out = append(out, '0')
+		}
+		out = append(out, digits...)
+		out = append(out, sfx...)
+		st.builder.AddBytes(out)
+	}
+}
+
+func (b *leafZoneIndexBuilder) visitBlocks(rows int, blocks []storeio.ColumnBlock) error {
+	b.beginOrContinue(rows)
+	for ci := range blocks {
+		st := &b.states[ci]
+		if st.conservative {
+			continue
+		}
+		blk := &blocks[ci]
+		if blk.Nulls != nil && hasAnyBitSet(blk.Nulls, rows) {
+			st.builder.AddNull()
+			st.hasNull = true
+		}
+		switch blk.Kind {
+		case storeio.ColumnBlockMissing:
+			st.builder.AddNull()
+			st.hasNull = true
+		case storeio.ColumnBlockInts:
+			if st.kind != storeio.LeafZoneInt {
+				st.markConservative()
+				continue
+			}
+			for _, v := range blk.Ints[:blk.Count] {
+				st.builder.AddInt(v)
+			}
+		case storeio.ColumnBlockDict:
+			b.addDictBlock(st, blk)
+		case storeio.ColumnBlockDigits:
+			b.addDigitsBlock(st, blk)
+		case storeio.ColumnBlockJSON:
+			for _, sp := range blk.Spans[:blk.Count] {
+				st.addJSONScalar(blk.Data[sp.Start:sp.End])
+				if st.conservative {
+					break
+				}
+			}
+		default:
+			st.markConservative()
+		}
+	}
+	return nil
+}
+
+func (b *leafZoneIndexBuilder) visitRow(raw []byte) error {
+	b.beginOrContinue(1)
+	for ci := range b.ptrs {
+		st := &b.states[ci]
+		if st.conservative {
+			continue
+		}
+		val, found, err := b.ptrs[ci].GetRaw(raw)
+		if err != nil {
+			st.markConservative()
+			continue
+		}
+		if !found {
+			st.builder.AddNull()
+			st.hasNull = true
+			continue
+		}
+		st.addJSONScalar(val.Bytes())
+	}
+	return nil
+}
+
 // BuildLeafZoneIndex scans snapshot s once using compact column blocks where
 // available and populates a CRC32C-serializable VZM1 LeafZoneTable plus leaf
 // navigation fences and row counts. Any unparseable, escaped, mismatched, or
@@ -284,20 +495,9 @@ func (s *Snapshot) BuildLeafZoneIndex(
 	if s.collection.isColumnar() {
 		return nil, fmt.Errorf("vibedb: a columnar table has no document leaves to zone-index")
 	}
-	paths := make([]string, len(cols))
-	kinds := make([]storeio.LeafZoneKind, len(cols))
-	ptrs := make([]vibejson.CompiledPointer, len(cols))
-	for i, c := range cols {
-		if c.Kind != storeio.LeafZoneInt && c.Kind != storeio.LeafZoneBytes {
-			return nil, storeio.ErrLeafZoneCorrupt
-		}
-		paths[i] = c.Name
-		kinds[i] = c.Kind
-		p, err := vibejson.CompilePointer(c.Name)
-		if err != nil {
-			return nil, err
-		}
-		ptrs[i] = p
+	paths, kinds, ptrs, err := validateLeafZoneSpecs(cols)
+	if err != nil {
+		return nil, err
 	}
 	filter, err := NewProjectionFilter(paths)
 	if err != nil {
@@ -332,184 +532,19 @@ func (s *Snapshot) BuildLeafZoneIndex(
 	} else {
 		states = make([]zoneColState, len(cols))
 	}
-	hasOpenLeaf := false
-	var lastBucket storeio.BucketID
-	curLeaf := -1
-	var curRows uint32
-	var keyBuf []byte
-	var digitBuf [128]byte
-	var seenDict [8]uint64
-	var seenDictBig []uint64
-
-	flushLeaf := func() {
-		if !hasOpenLeaf {
-			return
-		}
-		for c := range states {
-			states[c].commit(table, c, curLeaf)
-		}
-		idx.rowCounts = append(idx.rowCounts, curRows)
-		hasOpenLeaf = false
-		curRows = 0
+	b := leafZoneIndexBuilder{
+		idx:     idx,
+		table:   table,
+		kinds:   kinds,
+		ptrs:    ptrs,
+		scratch: scratch,
+		states:  states,
+		curLeaf: -1,
 	}
-
-	beginOrContinue := func(rows int) {
-		bucket, _, ok := scratch.cursor.CurrentUnifiedLeaf()
-		if !ok {
-			return
-		}
-		if !hasOpenLeaf || bucket != lastBucket {
-			flushLeaf()
-			lastBucket = bucket
-			curLeaf = table.AppendLeaf()
-			hasOpenLeaf = true
-			for c := range states {
-				states[c].reset(kinds[c])
-			}
-			if curLeaf == 0 {
-				idx.fenceOff = append(idx.fenceOff, 0)
-				idx.fenceLen = append(idx.fenceLen, 0)
-			} else {
-				var appended bool
-				keyBuf, appended = scratch.AppendKey(keyBuf[:0], 0)
-				if !appended {
-					for c := range states {
-						states[c].markConservative()
-					}
-					idx.fenceOff = append(idx.fenceOff, uint32(len(idx.fenceData)))
-					idx.fenceLen = append(idx.fenceLen, 0)
-				} else {
-					off := uint32(len(idx.fenceData))
-					idx.fenceData = append(idx.fenceData, keyBuf...)
-					idx.fenceOff = append(idx.fenceOff, off)
-					idx.fenceLen = append(idx.fenceLen, uint32(len(keyBuf)))
-				}
-			}
-		}
-		curRows += uint32(rows)
-	}
-
-	visitFn := func(rows int, blocks []storeio.ColumnBlock) error {
-		beginOrContinue(rows)
-		for ci := range blocks {
-			st := &states[ci]
-			if st.conservative {
-				continue
-			}
-			b := &blocks[ci]
-			if b.Nulls != nil && hasAnyBitSet(b.Nulls, rows) {
-				st.builder.AddNull()
-				st.hasNull = true
-			}
-			switch b.Kind {
-			case storeio.ColumnBlockMissing:
-				st.builder.AddNull()
-				st.hasNull = true
-			case storeio.ColumnBlockInts:
-				if st.kind != storeio.LeafZoneInt {
-					st.markConservative()
-					continue
-				}
-				for _, v := range b.Ints[:b.Count] {
-					st.builder.AddInt(v)
-				}
-			case storeio.ColumnBlockDict:
-				nEntries := len(b.Entries)
-				words := (nEntries + 63) >> 6
-				var seen []uint64
-				if nEntries <= 512 {
-					seen = seenDict[:words]
-				} else {
-					if cap(seenDictBig) < words {
-						seenDictBig = make([]uint64, words)
-					}
-					seen = seenDictBig[:words]
-					seenDictBig = seen
-				}
-				clear(seen)
-				for _, code := range b.Codes[:b.Count] {
-					if code < 0 || int(code) >= nEntries {
-						st.markConservative()
-						break
-					}
-					w, bit := uint(code)>>6, uint64(1)<<(uint(code)&63)
-					if seen[w]&bit != 0 {
-						continue
-					}
-					seen[w] |= bit
-					st.addJSONScalar(b.Entries[code])
-					if st.conservative {
-						break
-					}
-				}
-			case storeio.ColumnBlockDigits:
-				if st.kind != storeio.LeafZoneBytes || len(b.Prefix) < 1 || len(b.Suffix) < 1 ||
-					b.Prefix[0] != '"' || b.Suffix[len(b.Suffix)-1] != '"' {
-					st.markConservative()
-					continue
-				}
-				pfx := b.Prefix[1:]
-				sfx := b.Suffix[:len(b.Suffix)-1]
-				if bytes.IndexByte(pfx, '\\') >= 0 || bytes.IndexByte(sfx, '\\') >= 0 ||
-					len(pfx)+max(b.Width, 20)+len(sfx) > len(digitBuf) {
-					st.markConservative()
-					continue
-				}
-				for _, v := range b.Ints[:b.Count] {
-					if v < 0 {
-						st.markConservative()
-						break
-					}
-					out := append(digitBuf[:0], pfx...)
-					var numTmp [20]byte
-					digits := strconv.AppendInt(numTmp[:0], v, 10)
-					for pad := b.Width - len(digits); pad > 0; pad-- {
-						out = append(out, '0')
-					}
-					out = append(out, digits...)
-					out = append(out, sfx...)
-					st.builder.AddBytes(out)
-				}
-			case storeio.ColumnBlockJSON:
-				for _, sp := range b.Spans[:b.Count] {
-					st.addJSONScalar(b.Data[sp.Start:sp.End])
-					if st.conservative {
-						break
-					}
-				}
-			default:
-				st.markConservative()
-			}
-		}
-		return nil
-	}
-
-	rowFn := func(raw []byte) error {
-		beginOrContinue(1)
-		for ci := range ptrs {
-			st := &states[ci]
-			if st.conservative {
-				continue
-			}
-			val, found, err := ptrs[ci].GetRaw(raw)
-			if err != nil {
-				st.markConservative()
-				continue
-			}
-			if !found {
-				st.builder.AddNull()
-				st.hasNull = true
-				continue
-			}
-			st.addJSONScalar(val.Bytes())
-		}
-		return nil
-	}
-
-	if _, err := s.VisitColumnBlocks(filter, nil, nil, false, -1, 0, nil, scratch, visitFn, rowFn); err != nil {
+	if _, err := s.VisitColumnBlocks(filter, nil, nil, false, -1, 0, nil, scratch, b.visitBlocks, b.visitRow); err != nil {
 		return nil, err
 	}
-	flushLeaf()
+	b.flushLeaf()
 	return idx, nil
 }
 

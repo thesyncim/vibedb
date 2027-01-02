@@ -492,35 +492,10 @@ func openTinSnapshotBuildWithOptions(
 		return closeOnErr(err)
 	}
 	fileSize := fi.Size()
-	if fileSize < tinSidecarPrefix+16+8+4+tinSidecarCRCSize {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar truncated"))
-	}
-
-	var prefix [tinSidecarPrefix]byte
-	if _, err := f.ReadAt(prefix[:], 0); err != nil {
+	payload, metaLen, err := readTinSidecarMetadata(f, fileSize)
+	if err != nil {
 		return closeOnErr(err)
 	}
-	if string(prefix[0:4]) != tinSidecarMagic {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad magic"))
-	}
-	if prefix[4] != tinSidecarVersion {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar unsupported version %d", prefix[4]))
-	}
-	metaLen := uint64(binary.LittleEndian.Uint32(prefix[5:9]))
-	if metaLen < tinSidecarPrefix+16+8+4 || metaLen+tinSidecarCRCSize > uint64(fileSize) || metaLen+tinSidecarCRCSize > uint64(math.MaxInt) {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad metadata length %d", metaLen))
-	}
-
-	metaBuf := make([]byte, metaLen+tinSidecarCRCSize)
-	if _, err := f.ReadAt(metaBuf, 0); err != nil {
-		return closeOnErr(err)
-	}
-	payload := metaBuf[:metaLen]
-	wantCRC := binary.LittleEndian.Uint32(metaBuf[metaLen:])
-	if gotCRC := crc32.Checksum(payload, tinSidecarCRCTable); gotCRC != wantCRC {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar crc32c mismatch"))
-	}
-
 	r := &tinSidecarReader{b: payload[tinSidecarPrefix:]}
 	storeIDBytes := r.bytes(16)
 	if r.err != nil || string(storeIDBytes) != string(expectedStoreID[:]) {
@@ -529,162 +504,21 @@ func openTinSnapshotBuildWithOptions(
 	generation := r.u64()
 	liveRowsU32 := r.u32()
 
-	nPaths := int(r.u32())
-	if r.err != nil || nPaths != len(expectedPaths) {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar path count mismatch"))
+	paths, err := decodeTinSidecarPaths(r, expectedPaths)
+	if err != nil {
+		return closeOnErr(err)
 	}
-	paths := make([]tinDefSpec, nPaths)
-	for i := 0; i < nPaths; i++ {
-		nLen := int(r.u32())
-		if r.err != nil || nLen < 0 || nLen > len(r.b) {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad name len"))
-		}
-		name := string(r.bytes(nLen))
-		pLen := int(r.u32())
-		if r.err != nil || pLen < 0 || pLen > len(r.b) {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad path len"))
-		}
-		pStr := string(r.bytes(pLen))
-		if name != expectedPaths[i].name || pStr != expectedPaths[i].path {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar declaration mismatch"))
-		}
-		ptr, err := vibejson.CompilePointer(pStr)
-		if err != nil {
-			return closeOnErr(err)
-		}
-		paths[i] = tinDefSpec{name: name, path: pStr, pointer: ptr}
+	keys, slots, keyToOrdinal, liveRows, err := decodeTinSidecarKeys(r, liveRowsU32)
+	if err != nil {
+		return closeOnErr(err)
 	}
-
-	nKeys := int(r.u32())
-	if r.err != nil || nKeys < 0 || nKeys > len(r.b) {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad key count %d", nKeys))
+	leafRefs, bucketKeys, err := decodeTinSidecarBuckets(r, keys, liveRows)
+	if err != nil {
+		return closeOnErr(err)
 	}
-	if uint64(liveRowsU32) > uint64(nKeys) {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad liveRows %d > nKeys %d", liveRowsU32, nKeys))
-	}
-	liveRows := int(liveRowsU32)
-	// Pre-scan the key table to size one contiguous arena so opening a sidecar
-	// performs O(1) key-byte allocations instead of one heap slice per row.
-	scan := *r
-	totalKeyBytes := 0
-	for i := 0; i < nKeys; i++ {
-		present := scan.byte()
-		if scan.err != nil {
-			return closeOnErr(scan.err)
-		}
-		if present == 0 {
-			continue
-		}
-		if present != 1 {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad presence flag %d", present))
-		}
-		kLen := int(scan.u32())
-		if scan.err != nil || kLen < 0 || kLen > len(scan.b) {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad key len"))
-		}
-		scan.bytes(kLen)
-		scan.bytes(5) // chunk(4) + bit(1)
-		if scan.err != nil {
-			return closeOnErr(scan.err)
-		}
-		totalKeyBytes += kLen
-	}
-	keys := makeTinKeySlab(nKeys, totalKeyBytes)
-	slots := make([]TinSlotHit, nKeys)
-	keyToOrdinal = bytemap.NewTable[uint64](liveRows)
-	liveCount := 0
-	for i := 0; i < nKeys; i++ {
-		present := r.byte()
-		if r.err != nil {
-			return closeOnErr(r.err)
-		}
-		if present == 0 {
-			keys.appendNil()
-			continue
-		}
-		kLen := int(r.u32())
-		rawKey := r.bytes(kLen)
-		chunk := r.u32()
-		bit := r.byte()
-		if r.err != nil {
-			return closeOnErr(r.err)
-		}
-		keys.appendKey(rawKey)
-		k := keys.at(i)
-		slots[i] = TinSlotHit{Chunk: chunk, Bit: bit}
-		keyToOrdinal.Put(k, uint64(i))
-		liveCount++
-	}
-	if liveCount != liveRows {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar liveRows mismatch %d != %d", liveCount, liveRows))
-	}
-
-	nBuckets := int(r.u32())
-	if r.err != nil || nBuckets < 0 || nBuckets > len(r.b)/37 {
-		return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad bucket count %d", nBuckets))
-	}
-	leafRefs := make(map[storeio.BucketID]storeio.PageRef, nBuckets)
-	bucketKeys := make(map[storeio.BucketID][][]byte, nBuckets)
-	bucketKeyBacking := make([][]byte, 0, liveRows)
-	for i := 0; i < nBuckets; i++ {
-		b := storeio.BucketID(r.u32())
-		ref := storeio.PageRef{
-			Offset:     r.u64(),
-			LogicalID:  r.u64(),
-			Generation: r.u64(),
-			Length:     r.u32(),
-			Kind:       storeio.PageKind(r.byte()),
-		}
-		nBKeys := int(r.u32())
-		if r.err != nil || nBKeys < 0 || nBKeys > len(r.b)/8 {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad bucket key count %d", nBKeys))
-		}
-		var bKeys [][]byte
-		if nBKeys > 0 {
-			if cap(bucketKeyBacking)-len(bucketKeyBacking) >= nBKeys {
-				start := len(bucketKeyBacking)
-				bucketKeyBacking = bucketKeyBacking[:start+nBKeys]
-				bKeys = bucketKeyBacking[start : start+nBKeys : start+nBKeys]
-			} else {
-				bKeys = make([][]byte, nBKeys)
-			}
-		}
-		for j := 0; j < nBKeys; j++ {
-			ord := r.u64()
-			if r.err != nil || ord >= uint64(keys.len()) {
-				return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad bucket key ordinal %d", ord))
-			}
-			k := keys.at(int(ord))
-			if k == nil {
-				return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad bucket key ordinal %d", ord))
-			}
-			bKeys[j] = k
-		}
-		leafRefs[b] = ref
-		bucketKeys[b] = bKeys
-	}
-
-	minStreamOff := metaLen + tinSidecarCRCSize
-	pathSlots := make([]tinPathSlot, len(paths))
-	for i, p := range paths {
-		sOff := r.u64()
-		sLen := r.u64()
-		if r.err != nil {
-			return closeOnErr(r.err)
-		}
-		if sOff < minStreamOff || sOff > uint64(fileSize) || sLen > uint64(fileSize)-sOff || sLen > uint64(math.MaxInt64) {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad stream bounds for %q", p.name))
-		}
-		sec := io.NewSectionReader(f, int64(sOff), int64(sLen))
-		sr, err := tin.OpenSealedAtWithOptions(sec, int64(sLen), opts)
-		if err != nil {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar open stream %q: %w", p.name, err))
-		}
-		pathSlots[i] = tinPathSlot{
-			reader:  sr,
-			section: tinStreamSection{off: int64(sOff), length: int64(sLen)},
-			hasSec:  true,
-		}
+	pathSlots, err := openTinSidecarStreams(f, r, paths, metaLen+tinSidecarCRCSize, fileSize, opts)
+	if err != nil {
+		return closeOnErr(err)
 	}
 	if r.err != nil || len(r.b) != 0 {
 		return closeOnErr(fmt.Errorf("vibedb: tin sidecar trailing metadata bytes"))
@@ -705,6 +539,221 @@ func openTinSnapshotBuildWithOptions(
 		baseBucketKeys:   bucketKeys,
 		liveRows:         liveRows,
 	}, f, nil
+}
+
+func readTinSidecarMetadata(f *os.File, fileSize int64) ([]byte, uint64, error) {
+	if fileSize < tinSidecarPrefix+16+8+4+tinSidecarCRCSize {
+		return nil, 0, fmt.Errorf("vibedb: tin sidecar truncated")
+	}
+	var prefix [tinSidecarPrefix]byte
+	if _, err := f.ReadAt(prefix[:], 0); err != nil {
+		return nil, 0, err
+	}
+	if string(prefix[0:4]) != tinSidecarMagic {
+		return nil, 0, fmt.Errorf("vibedb: tin sidecar bad magic")
+	}
+	if prefix[4] != tinSidecarVersion {
+		return nil, 0, fmt.Errorf("vibedb: tin sidecar unsupported version %d", prefix[4])
+	}
+	metaLen := uint64(binary.LittleEndian.Uint32(prefix[5:9]))
+	if metaLen < tinSidecarPrefix+16+8+4 || metaLen+tinSidecarCRCSize > uint64(fileSize) || metaLen+tinSidecarCRCSize > uint64(math.MaxInt) {
+		return nil, 0, fmt.Errorf("vibedb: tin sidecar bad metadata length %d", metaLen)
+	}
+	metaBuf := make([]byte, metaLen+tinSidecarCRCSize)
+	if _, err := f.ReadAt(metaBuf, 0); err != nil {
+		return nil, 0, err
+	}
+	payload := metaBuf[:metaLen]
+	wantCRC := binary.LittleEndian.Uint32(metaBuf[metaLen:])
+	if gotCRC := crc32.Checksum(payload, tinSidecarCRCTable); gotCRC != wantCRC {
+		return nil, 0, fmt.Errorf("vibedb: tin sidecar crc32c mismatch")
+	}
+	return payload, metaLen, nil
+}
+
+func decodeTinSidecarPaths(r *tinSidecarReader, expectedPaths []tinDefSpec) ([]tinDefSpec, error) {
+	nPaths := int(r.u32())
+	if r.err != nil || nPaths != len(expectedPaths) {
+		return nil, fmt.Errorf("vibedb: tin sidecar path count mismatch")
+	}
+	paths := make([]tinDefSpec, nPaths)
+	for i := 0; i < nPaths; i++ {
+		nLen := int(r.u32())
+		if r.err != nil || nLen < 0 || nLen > len(r.b) {
+			return nil, fmt.Errorf("vibedb: tin sidecar bad name len")
+		}
+		name := string(r.bytes(nLen))
+		pLen := int(r.u32())
+		if r.err != nil || pLen < 0 || pLen > len(r.b) {
+			return nil, fmt.Errorf("vibedb: tin sidecar bad path len")
+		}
+		pStr := string(r.bytes(pLen))
+		if name != expectedPaths[i].name || pStr != expectedPaths[i].path {
+			return nil, fmt.Errorf("vibedb: tin sidecar declaration mismatch")
+		}
+		ptr, err := vibejson.CompilePointer(pStr)
+		if err != nil {
+			return nil, err
+		}
+		paths[i] = tinDefSpec{name: name, path: pStr, pointer: ptr}
+	}
+	return paths, nil
+}
+
+func decodeTinSidecarKeys(
+	r *tinSidecarReader,
+	liveRowsU32 uint32,
+) (tinKeySlab, []TinSlotHit, *bytemap.Table[uint64], int, error) {
+	nKeys := int(r.u32())
+	if r.err != nil || nKeys < 0 || nKeys > len(r.b) {
+		return tinKeySlab{}, nil, nil, 0, fmt.Errorf("vibedb: tin sidecar bad key count %d", nKeys)
+	}
+	if uint64(liveRowsU32) > uint64(nKeys) {
+		return tinKeySlab{}, nil, nil, 0, fmt.Errorf("vibedb: tin sidecar bad liveRows %d > nKeys %d", liveRowsU32, nKeys)
+	}
+	liveRows := int(liveRowsU32)
+	// Pre-scan the key table to size one contiguous arena so opening a sidecar
+	// performs O(1) key-byte allocations instead of one heap slice per row.
+	scan := *r
+	totalKeyBytes := 0
+	for i := 0; i < nKeys; i++ {
+		present := scan.byte()
+		if scan.err != nil {
+			return tinKeySlab{}, nil, nil, 0, scan.err
+		}
+		if present == 0 {
+			continue
+		}
+		if present != 1 {
+			return tinKeySlab{}, nil, nil, 0, fmt.Errorf("vibedb: tin sidecar bad presence flag %d", present)
+		}
+		kLen := int(scan.u32())
+		if scan.err != nil || kLen < 0 || kLen > len(scan.b) {
+			return tinKeySlab{}, nil, nil, 0, fmt.Errorf("vibedb: tin sidecar bad key len")
+		}
+		scan.bytes(kLen)
+		scan.bytes(5) // chunk(4) + bit(1)
+		if scan.err != nil {
+			return tinKeySlab{}, nil, nil, 0, scan.err
+		}
+		totalKeyBytes += kLen
+	}
+	keys := makeTinKeySlab(nKeys, totalKeyBytes)
+	slots := make([]TinSlotHit, nKeys)
+	keyToOrdinal := bytemap.NewTable[uint64](liveRows)
+	liveCount := 0
+	for i := 0; i < nKeys; i++ {
+		present := r.byte()
+		if r.err != nil {
+			_ = keyToOrdinal.Close()
+			return tinKeySlab{}, nil, nil, 0, r.err
+		}
+		if present == 0 {
+			keys.appendNil()
+			continue
+		}
+		kLen := int(r.u32())
+		rawKey := r.bytes(kLen)
+		chunk := r.u32()
+		bit := r.byte()
+		if r.err != nil {
+			_ = keyToOrdinal.Close()
+			return tinKeySlab{}, nil, nil, 0, r.err
+		}
+		keys.appendKey(rawKey)
+		slots[i] = TinSlotHit{Chunk: chunk, Bit: bit}
+		keyToOrdinal.Put(keys.at(i), uint64(i))
+		liveCount++
+	}
+	if liveCount != liveRows {
+		_ = keyToOrdinal.Close()
+		return tinKeySlab{}, nil, nil, 0, fmt.Errorf("vibedb: tin sidecar liveRows mismatch %d != %d", liveCount, liveRows)
+	}
+	return keys, slots, keyToOrdinal, liveRows, nil
+}
+
+func decodeTinSidecarBuckets(
+	r *tinSidecarReader,
+	keys tinKeySlab,
+	liveRows int,
+) (map[storeio.BucketID]storeio.PageRef, map[storeio.BucketID][][]byte, error) {
+	nBuckets := int(r.u32())
+	if r.err != nil || nBuckets < 0 || nBuckets > len(r.b)/37 {
+		return nil, nil, fmt.Errorf("vibedb: tin sidecar bad bucket count %d", nBuckets)
+	}
+	leafRefs := make(map[storeio.BucketID]storeio.PageRef, nBuckets)
+	bucketKeys := make(map[storeio.BucketID][][]byte, nBuckets)
+	bucketKeyBacking := make([][]byte, 0, liveRows)
+	for i := 0; i < nBuckets; i++ {
+		b := storeio.BucketID(r.u32())
+		ref := storeio.PageRef{
+			Offset:     r.u64(),
+			LogicalID:  r.u64(),
+			Generation: r.u64(),
+			Length:     r.u32(),
+			Kind:       storeio.PageKind(r.byte()),
+		}
+		nBKeys := int(r.u32())
+		if r.err != nil || nBKeys < 0 || nBKeys > len(r.b)/8 {
+			return nil, nil, fmt.Errorf("vibedb: tin sidecar bad bucket key count %d", nBKeys)
+		}
+		var bKeys [][]byte
+		if nBKeys > 0 {
+			if cap(bucketKeyBacking)-len(bucketKeyBacking) >= nBKeys {
+				start := len(bucketKeyBacking)
+				bucketKeyBacking = bucketKeyBacking[:start+nBKeys]
+				bKeys = bucketKeyBacking[start : start+nBKeys : start+nBKeys]
+			} else {
+				bKeys = make([][]byte, nBKeys)
+			}
+		}
+		for j := 0; j < nBKeys; j++ {
+			ord := r.u64()
+			if r.err != nil || ord >= uint64(keys.len()) {
+				return nil, nil, fmt.Errorf("vibedb: tin sidecar bad bucket key ordinal %d", ord)
+			}
+			k := keys.at(int(ord))
+			if k == nil {
+				return nil, nil, fmt.Errorf("vibedb: tin sidecar bad bucket key ordinal %d", ord)
+			}
+			bKeys[j] = k
+		}
+		leafRefs[b] = ref
+		bucketKeys[b] = bKeys
+	}
+	return leafRefs, bucketKeys, nil
+}
+
+func openTinSidecarStreams(
+	f *os.File,
+	r *tinSidecarReader,
+	paths []tinDefSpec,
+	minStreamOff uint64,
+	fileSize int64,
+	opts tin.OpenSealedOptions,
+) ([]tinPathSlot, error) {
+	pathSlots := make([]tinPathSlot, len(paths))
+	for i, p := range paths {
+		sOff := r.u64()
+		sLen := r.u64()
+		if r.err != nil {
+			return nil, r.err
+		}
+		if sOff < minStreamOff || sOff > uint64(fileSize) || sLen > uint64(fileSize)-sOff || sLen > uint64(math.MaxInt64) {
+			return nil, fmt.Errorf("vibedb: tin sidecar bad stream bounds for %q", p.name)
+		}
+		sec := io.NewSectionReader(f, int64(sOff), int64(sLen))
+		sr, err := tin.OpenSealedAtWithOptions(sec, int64(sLen), opts)
+		if err != nil {
+			return nil, fmt.Errorf("vibedb: tin sidecar open stream %q: %w", p.name, err)
+		}
+		pathSlots[i] = tinPathSlot{
+			reader:  sr,
+			section: tinStreamSection{off: int64(sOff), length: int64(sLen)},
+			hasSec:  true,
+		}
+	}
+	return pathSlots, nil
 }
 
 type tinSidecarReader struct {
