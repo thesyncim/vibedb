@@ -195,6 +195,58 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 // tablet cardinality.
 const primaryMacroSpillLeaves = 128
 
+// macroSplitZoneBudget returns the maximum number of leaves a macro-split may
+// relocate without overflowing c.cache's clean MaxPageSize zones. When free
+// zones would cap the desired spill and published cuts await flush, it flushes
+// them first so the split starts with maximum clean zones.
+func (c *Table) macroSplitZoneBudget(wantSpill int) (budget int, limited bool, err error) {
+	if c.cache == nil {
+		return 0, false, nil
+	}
+	zoneSlots := max(c.options.MaxPageSize/c.options.PageSize, 1)
+	freeLogQuanta := c.freeFoldLimit + storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages
+	freeLogZones := (freeLogQuanta + zoneSlots - 1) / zoneSlots
+	exactZones := 0
+	if c.primaryExactActive() {
+		exactZones = c.options.exactIndexPages
+	}
+	// Each relocated leaf and >1-quantum routing/catalog/exact page can hold up
+	// to one full MaxPageSize zone. The new sibling's anchors are bounded by
+	// min(SegmentedTabletRouterMaxPages, spill) and charged below so tight
+	// caches still make progress without overflowing FreeZones.
+	fixedZones := (storeio.SegmentedTabletRouterMaxPages + 2) + // left tablet routing
+		2 + // right tablet locator + root
+		12 + // catalog path + headroom
+		exactZones +
+		freeLogZones
+	const safetyMargin = 16
+	calc := func(freeZones int) int {
+		available := freeZones - fixedZones - safetyMargin
+		if available >= 2*storeio.SegmentedTabletRouterMaxPages {
+			return available - storeio.SegmentedTabletRouterMaxPages
+		}
+		if available >= 2 {
+			return available / 2
+		}
+		return 0
+	}
+	budget = calc(c.cache.DirtyPlacement().FreeZones)
+	if budget < wantSpill &&
+		c.primaryFoldReliefAvailableLocked() &&
+		c.checkpointGroup.Load() == nil &&
+		!c.deferTopologyRecycle &&
+		c.committer.PublishedGeneration() > c.committer.DurableGeneration() {
+		if err := c.flushPublishedPhysicalLocked(); err != nil {
+			return 0, true, err
+		}
+		budget = calc(c.cache.DirtyPlacement().FreeZones)
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	return budget, true, nil
+}
+
 // structuralSplitPrimaryMacroTablet creates one right sibling and moves up to
 // primaryMacroSpillLeaves trailing leaves into it.
 func (c *Table) structuralSplitPrimaryMacroTablet(
@@ -207,6 +259,11 @@ func (c *Table) structuralSplitPrimaryMacroTablet(
 		spillLeaves, spillLeaves, 2*(storeio.SegmentedTabletRouterMaxPages+2),
 	) {
 		spillLeaves /= 2
+	}
+	if zoneBudget, limited, err := c.macroSplitZoneBudget(spillLeaves); err != nil {
+		return err
+	} else if limited && zoneBudget < spillLeaves {
+		spillLeaves = zoneBudget
 	}
 	if state == nil || path == nil || len(current) < spillLeaves+1 ||
 		c.primaryNextTabletID >= storeio.TabletLocalIdentityTabletCount {
