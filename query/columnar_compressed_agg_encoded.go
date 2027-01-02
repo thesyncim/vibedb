@@ -712,61 +712,36 @@ func (p *plan) trySingleEncodedDictGroupAgg(
 	return true, nil
 }
 
-func (p *plan) tryMultiEncodedDictGroupAgg(
-	sc *fileColumnarScratch,
-	vs *columnbatch.VerifiedStripe,
-	grpPhys int,
-	blockRows int,
-	projCols []int,
-	sel []uint32,
-	hasSel bool,
-	ww *fileColumnarWorker,
-) (bool, error) {
-	rows := sel
-	if !hasSel {
-		if cap(ww.grpRows) < blockRows {
-			ww.grpRows = make([]uint32, blockRows)
-			for i := range blockRows {
-				ww.grpRows[i] = uint32(i)
-			}
-		} else {
-			prev := len(ww.grpRows)
-			ww.grpRows = ww.grpRows[:blockRows]
-			for i := prev; i < blockRows; i++ {
-				ww.grpRows[i] = uint32(i)
-			}
+func ensureGrpRows(ww *fileColumnarWorker, blockRows int, sel []uint32, hasSel bool) []uint32 {
+	if hasSel {
+		return sel
+	}
+	if cap(ww.grpRows) < blockRows {
+		ww.grpRows = make([]uint32, blockRows)
+		for i := range blockRows {
+			ww.grpRows[i] = uint32(i)
 		}
-		rows = ww.grpRows
+	} else {
+		prev := len(ww.grpRows)
+		ww.grpRows = ww.grpRows[:blockRows]
+		for i := prev; i < blockRows; i++ {
+			ww.grpRows[i] = uint32(i)
+		}
 	}
-	if len(rows) == 0 {
-		ww.directEncodedAggStripes++
-		ww.batches++
-		return true, nil
-	}
+	return ww.grpRows
+}
 
-	gView, gCodes, gNulls, gHasNull, gOK, err := vs.GatherDictLikeCodesInto(grpPhys, rows, ww.grpCodes, ww.grpNulls, &ww.cSc.opScratch)
-	ww.grpCodes = gCodes
-	ww.grpNulls = gNulls
-	if err != nil {
-		return false, err
-	}
-	if !gOK {
-		return false, nil
-	}
-	if gView.ColType != columnbatch.TypeBytes && gView.ColType != columnbatch.TypeInt64 && gView.ColType != columnbatch.TypeDecimal {
-		return false, nil
-	}
-
-	numSlots := gView.DictCount()
-	nullSlot := uint32(numSlots)
-	if gHasNull {
-		numSlots++
-	}
-	if numSlots == 0 {
-		return true, nil
-	}
-
-	nCols := len(p.columns)
+func initMultiDictGroupSlots(
+	ww *fileColumnarWorker,
+	numSlots int,
+	rows []uint32,
+	gCodes []uint32,
+	gNulls []uint8,
+	gHasNull bool,
+	nullSlot uint32,
+	cols []planColumn,
+) {
+	nCols := len(cols)
 	ww.grpLocalGen++
 	if ww.grpLocalGen == 0 {
 		clear(ww.grpLocalSeen)
@@ -779,20 +754,8 @@ func (p *plan) tryMultiEncodedDictGroupAgg(
 	localAggs := ww.grpLocalAggs
 	seen := ww.grpLocalSeen
 
-	initSlot := func(s uint32) {
-		if seen[s] == gen {
-			return
-		}
-		seen[s] = gen
-		ww.grpLocalTouched = append(ww.grpLocalTouched, s)
-		base := int(s) * nCols
-		for k, pc := range p.columns {
-			localAggs[base+k].reset(pc.agg)
-		}
-	}
-
 	needCountStar := false
-	for _, pc := range p.columns {
+	for _, pc := range cols {
 		if pc.agg == aggCount && pc.value < 0 {
 			needCountStar = true
 			break
@@ -803,131 +766,129 @@ func (p *plan) tryMultiEncodedDictGroupAgg(
 		if gHasNull && gNulls[i] != 0 {
 			slot = nullSlot
 		}
-		initSlot(slot)
+		if seen[slot] != gen {
+			seen[slot] = gen
+			ww.grpLocalTouched = append(ww.grpLocalTouched, slot)
+			base := int(slot) * nCols
+			for k, pc := range cols {
+				localAggs[base+k].reset(pc.agg)
+			}
+		}
 		if needCountStar {
 			base := int(slot) * nCols
-			for k, pc := range p.columns {
+			for k, pc := range cols {
 				if pc.agg == aggCount && pc.value < 0 {
 					localAggs[base+k].count++
 				}
 			}
 		}
 	}
+}
 
-	lastGatheredCol := -1
-	var lastGatheredType columnbatch.ColType
-	var lastHasNull bool
-	var lastNulls []uint8
-	var lastI64 []int64
-	var lastF64 []float64
-	var stripeUnpacked uint64
+type multiDictMeasure struct {
+	physCol  int
+	colType  columnbatch.ColType
+	hasNulls bool
+	nulls    []uint8
+	i64      []int64
+	f64      []float64
+}
 
-	for ci, pc := range p.columns {
-		if pc.agg == aggNone || (pc.agg == aggCount && pc.value < 0) {
+func gatherMultiDictMeasure(
+	vs *columnbatch.VerifiedStripe,
+	physCol int,
+	agg aggKind,
+	rows []uint32,
+	ww *fileColumnarWorker,
+) (m multiDictMeasure, unpacked uint64, ok bool, err error) {
+	ct := vs.ColType(physCol)
+	m.physCol = physCol
+	m.colType = ct
+	switch ct {
+	case columnbatch.TypeInt64:
+		m.i64, m.nulls, m.hasNulls, unpacked, ok, err = vs.GatherEncodedInt64Into(physCol, rows, ww.grpMeasureI64, ww.grpMeasureNulls, &ww.cSc.opScratch)
+		ww.grpMeasureI64 = m.i64
+		ww.grpMeasureNulls = m.nulls
+	case columnbatch.TypeFloat64:
+		m.f64, m.nulls, m.hasNulls, unpacked, ok, err = vs.GatherEncodedFloat64Into(physCol, rows, ww.grpMeasureF64, ww.grpMeasureNulls, &ww.cSc.opScratch)
+		ww.grpMeasureF64 = m.f64
+		ww.grpMeasureNulls = m.nulls
+	default:
+		if agg != aggCount {
+			return multiDictMeasure{}, 0, false, nil
+		}
+		var mCodes []uint32
+		_, mCodes, m.nulls, m.hasNulls, ok, err = vs.GatherDictLikeCodesInto(physCol, rows, ww.grpMeasureCodes, ww.grpMeasureNulls, &ww.cSc.opScratch)
+		ww.grpMeasureCodes = mCodes
+		ww.grpMeasureNulls = m.nulls
+	}
+	return m, unpacked, ok, err
+}
+
+func accumulateMultiDictMeasure(
+	agg aggKind,
+	localAggs []columnarAggState,
+	nCols, ci int,
+	rows []uint32,
+	gCodes []uint32,
+	gNulls []uint8,
+	gHasNull bool,
+	nullSlot uint32,
+	m *multiDictMeasure,
+) bool {
+	for i := range rows {
+		if m.hasNulls && m.nulls[i] != 0 {
 			continue
 		}
-		var physCol int
-		if pc.agg == aggCount {
-			physCol = projCols[sc.valToBatch[pc.value]]
-		} else {
-			physCol = projCols[sc.numToBatch[pc.num]]
+		slot := gCodes[i]
+		if gHasNull && gNulls[i] != 0 {
+			slot = nullSlot
 		}
-		if physCol != lastGatheredCol {
-			ct := vs.ColType(physCol)
-			switch ct {
-			case columnbatch.TypeInt64:
-				var unpacked uint64
-				var ok bool
-				lastI64, lastNulls, lastHasNull, unpacked, ok, err = vs.GatherEncodedInt64Into(physCol, rows, ww.grpMeasureI64, ww.grpMeasureNulls, &ww.cSc.opScratch)
-				ww.grpMeasureI64 = lastI64
-				ww.grpMeasureNulls = lastNulls
-				if err != nil {
-					return false, err
+		st := &localAggs[int(slot)*nCols+ci]
+		switch agg {
+		case aggCount:
+			st.count++
+		case aggSum, aggAvg:
+			if m.colType == columnbatch.TypeInt64 {
+				st.colType = columnbatch.TypeInt64
+				total, okAdd := checkedAddInt64(st.sumI64, m.i64[i])
+				if !okAdd {
+					return false
 				}
-				if !ok {
-					return false, nil
-				}
-				stripeUnpacked += unpacked
-				lastGatheredCol = physCol
-				lastGatheredType = ct
-			case columnbatch.TypeFloat64:
-				var unpacked uint64
-				var ok bool
-				lastF64, lastNulls, lastHasNull, unpacked, ok, err = vs.GatherEncodedFloat64Into(physCol, rows, ww.grpMeasureF64, ww.grpMeasureNulls, &ww.cSc.opScratch)
-				ww.grpMeasureF64 = lastF64
-				ww.grpMeasureNulls = lastNulls
-				if err != nil {
-					return false, err
-				}
-				if !ok {
-					return false, nil
-				}
-				stripeUnpacked += unpacked
-				lastGatheredCol = physCol
-				lastGatheredType = ct
-			default:
-				if pc.agg != aggCount {
-					return false, nil
-				}
-				var mCodes []uint32
-				var ok bool
-				_, mCodes, lastNulls, lastHasNull, ok, err = vs.GatherDictLikeCodesInto(physCol, rows, ww.grpMeasureCodes, ww.grpMeasureNulls, &ww.cSc.opScratch)
-				ww.grpMeasureCodes = mCodes
-				ww.grpMeasureNulls = lastNulls
-				if err != nil {
-					return false, err
-				}
-				if !ok {
-					return false, nil
-				}
-				lastGatheredCol = physCol
-				lastGatheredType = ct
-			}
-		}
-
-		for i := range rows {
-			if lastHasNull && lastNulls[i] != 0 {
-				continue
-			}
-			slot := gCodes[i]
-			if gHasNull && gNulls[i] != 0 {
-				slot = nullSlot
-			}
-			st := &localAggs[int(slot)*nCols+ci]
-			switch pc.agg {
-			case aggCount:
+				st.sumI64 = total
 				st.count++
-			case aggSum, aggAvg:
-				if lastGatheredType == columnbatch.TypeInt64 {
-					st.colType = columnbatch.TypeInt64
-					total, okAdd := checkedAddInt64(st.sumI64, lastI64[i])
-					if !okAdd {
-						return false, nil
-					}
-					st.sumI64 = total
-					st.count++
-				} else {
-					st.colType = columnbatch.TypeFloat64
-					sum, okAdd := checkedAddFloat64(st.sumF64, lastF64[i])
-					if !okAdd {
-						return false, nil
-					}
-					st.sumF64 = sum
-					st.count++
+			} else {
+				st.colType = columnbatch.TypeFloat64
+				sum, okAdd := checkedAddFloat64(st.sumF64, m.f64[i])
+				if !okAdd {
+					return false
 				}
-			case aggMin, aggMax:
-				if lastGatheredType == columnbatch.TypeInt64 {
-					st.colType = columnbatch.TypeInt64
-					mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, lastI64[i], lastI64[i])
-				} else {
-					st.colType = columnbatch.TypeFloat64
-					mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, lastF64[i], lastF64[i])
-				}
+				st.sumF64 = sum
 				st.count++
 			}
+		case aggMin, aggMax:
+			if m.colType == columnbatch.TypeInt64 {
+				st.colType = columnbatch.TypeInt64
+				mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, m.i64[i], m.i64[i])
+			} else {
+				st.colType = columnbatch.TypeFloat64
+				mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, m.f64[i], m.f64[i])
+			}
+			st.count++
 		}
 	}
+	return true
+}
 
+func mergeMultiDictLocalGroups(
+	ww *fileColumnarWorker,
+	gView columnbatch.DictLikeView,
+	gHasNull bool,
+	nullSlot uint32,
+	cols []planColumn,
+) error {
+	localAggs := ww.grpLocalAggs
+	nCols := len(cols)
 	isBytes := gView.ColType == columnbatch.TypeBytes
 	for _, slot := range ww.grpLocalTouched {
 		var kv columnarGroupKeyVal
@@ -941,20 +902,95 @@ func (p *plan) tryMultiEncodedDictGroupAgg(
 		} else {
 			kv.i64 = gView.Int64At(slot)
 		}
-		gIdx, ok := ww.groups.findOrInsertEncodedKey(kv, raw, p.columns)
+		gIdx, ok := ww.groups.findOrInsertEncodedKey(kv, raw, cols)
 		if !ok {
-			return false, errColumnarNeedFallback
+			return errColumnarNeedFallback
 		}
 		dst := ww.groups.aggs[ww.groups.entries[gIdx].aggStart:]
 		src := localAggs[int(slot)*nCols : (int(slot)+1)*nCols]
-		for ci, pc := range p.columns {
+		for ci, pc := range cols {
 			if pc.agg == aggNone {
 				continue
 			}
 			if !dst[ci].merge(&src[ci]) {
-				return false, errColumnarNeedFallback
+				return errColumnarNeedFallback
 			}
 		}
+	}
+	return nil
+}
+
+func (p *plan) tryMultiEncodedDictGroupAgg(
+	sc *fileColumnarScratch,
+	vs *columnbatch.VerifiedStripe,
+	grpPhys int,
+	blockRows int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	ww *fileColumnarWorker,
+) (bool, error) {
+	rows := ensureGrpRows(ww, blockRows, sel, hasSel)
+	if len(rows) == 0 {
+		ww.directEncodedAggStripes++
+		ww.batches++
+		return true, nil
+	}
+
+	gView, gCodes, gNulls, gHasNull, gOK, err := vs.GatherDictLikeCodesInto(grpPhys, rows, ww.grpCodes, ww.grpNulls, &ww.cSc.opScratch)
+	ww.grpCodes = gCodes
+	ww.grpNulls = gNulls
+	if err != nil {
+		return false, err
+	}
+	if !gOK || (gView.ColType != columnbatch.TypeBytes && gView.ColType != columnbatch.TypeInt64 && gView.ColType != columnbatch.TypeDecimal) {
+		return false, nil
+	}
+
+	numSlots := gView.DictCount()
+	nullSlot := uint32(numSlots)
+	if gHasNull {
+		numSlots++
+	}
+	if numSlots == 0 {
+		return true, nil
+	}
+
+	initMultiDictGroupSlots(ww, numSlots, rows, gCodes, gNulls, gHasNull, nullSlot, p.columns)
+	localAggs := ww.grpLocalAggs
+	nCols := len(p.columns)
+	last := multiDictMeasure{physCol: -1}
+	var stripeUnpacked uint64
+
+	for ci, pc := range p.columns {
+		if pc.agg == aggNone || (pc.agg == aggCount && pc.value < 0) {
+			continue
+		}
+		var physCol int
+		if pc.agg == aggCount {
+			physCol = projCols[sc.valToBatch[pc.value]]
+		} else {
+			physCol = projCols[sc.numToBatch[pc.num]]
+		}
+		if physCol != last.physCol {
+			var unpacked uint64
+			var ok bool
+			last, unpacked, ok, err = gatherMultiDictMeasure(vs, physCol, pc.agg, rows, ww)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, nil
+			}
+			stripeUnpacked += unpacked
+		}
+		if !accumulateMultiDictMeasure(pc.agg, localAggs, nCols, ci, rows, gCodes, gNulls, gHasNull, nullSlot, &last) {
+			return false, nil
+		}
+	}
+
+	if merr := mergeMultiDictLocalGroups(ww, gView, gHasNull, nullSlot, p.columns); merr != nil {
+		return false, merr
 	}
 	ww.dictEntriesEval += uint64(gView.DictCount())
 	ww.numericUnpacked += stripeUnpacked
