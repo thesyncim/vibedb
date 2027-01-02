@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/benchcorpus"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -12,28 +13,10 @@ import (
 const (
 	filePackedCountBenchRows = 16 << 10
 	filePackedCountTestRows  = 4 << 10
-	filePackedCountLabelSalt = uint64(0x9e3779b97f4a7c15)
 )
-
-// filePackedCountLabel is the 128-value dictionary lane used by both the
-// query benchmark and its integration test. Multiplication by 73 permutes
-// the low seven bits, so every label is spread evenly through every stripe.
-func filePackedCountLabel(row int) string {
-	id := uint64((row * 73) & 127)
-	return fmt.Sprintf("c%016x", (id+1)*filePackedCountLabelSalt)
-}
 
 func filePackedCountNumber(row int) int {
 	return ((row * 73) & 1023) - 512
-}
-
-// The wide fixture has an independent 256-value dictionary lane and a signed
-// 16-bit FOR lane. Keep it separate from filePackedCountSnapshot so the
-// established dictionary7/FOR10 benchmark remains unchanged for checkpoint
-// comparisons.
-func filePackedCountWideLabel(row int) string {
-	id := uint64((row * 73) & 255)
-	return fmt.Sprintf("c%016x", (id+1)*filePackedCountLabelSalt)
 }
 
 func filePackedCountWideNumber(row int) int64 {
@@ -57,8 +40,8 @@ func filePackedCountSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 	}
 	for row := range rows {
 		doc := fmt.Appendf(nil,
-			`{"label":"c%016x","n":%d}`,
-			(uint64((row*73)&127)+1)*filePackedCountLabelSalt,
+			`{"label":"%s","n":%d}`,
+			benchcorpus.PackedLabel(row, 7),
 			filePackedCountNumber(row),
 		)
 		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), doc); err != nil {
@@ -100,7 +83,7 @@ func filePackedCountWideSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 	for row := range rows {
 		doc := fmt.Appendf(nil,
 			`{"label":"%s","n":%d}`,
-			filePackedCountWideLabel(row),
+			benchcorpus.PackedLabel(row, 8),
 			filePackedCountWideNumber(row),
 		)
 		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), doc); err != nil {
@@ -137,7 +120,7 @@ func filePackedCountCases(rows int) []filePackedCountCase {
 	return []filePackedCountCase{
 		{
 			name:  "label/dictionary7",
-			query: Select(Count()).Where(Cmp("label", Eq, filePackedCountLabel(17))),
+			query: Select(Count()).Where(Cmp("label", Eq, benchcorpus.PackedLabel(17, 7))),
 			want:  int64(rows / 128),
 		},
 		{
@@ -164,7 +147,7 @@ func filePackedCountWideCases(rows int) []filePackedCountCase {
 	return []filePackedCountCase{
 		{
 			name:  "label/dictionary8",
-			query: Select(Count()).Where(Cmp("label", Eq, filePackedCountWideLabel(needleRow))),
+			query: Select(Count()).Where(Cmp("label", Eq, benchcorpus.PackedLabel(needleRow, 8))),
 			want:  int64(labelWant),
 		},
 		{
