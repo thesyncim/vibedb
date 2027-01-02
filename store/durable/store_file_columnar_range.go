@@ -124,6 +124,29 @@ func (s *Snapshot) ScanColumnarRangeInto(
 	return s.collection.scanColumnarRangeAtState(s.state, lower, upper, lowerExclusive, cols, dst, keys, fn)
 }
 
+func (c *Table) openColumnarRangeRef(
+	ref storeio.PageRef,
+	bucket storeio.BucketID,
+	router *storeio.ResidentPrimaryRouter,
+	residentRoute storeio.ResidentPrimaryRoute,
+	useRouter bool,
+) (view storeio.ColumnarPrimaryLeafView, lease storeio.PageLease, empty bool, err error) {
+	if useRouter {
+		lease, err = router.AcquireLeaf(c.cache, residentRoute)
+	} else {
+		lease, err = c.cache.Acquire(ref)
+	}
+	if err != nil {
+		return storeio.ColumnarPrimaryLeafView{}, storeio.PageLease{}, false, err
+	}
+	view, empty, err = admitColumnarPrimaryLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
+	if err != nil || empty {
+		lease.Release()
+		return storeio.ColumnarPrimaryLeafView{}, storeio.PageLease{}, empty, err
+	}
+	return view, lease, false, nil
+}
+
 func (c *Table) scanColumnarRangeAtState(
 	state *fileStoreState,
 	lower, upper []byte,
@@ -154,21 +177,32 @@ func (c *Table) scanColumnarRangeAtState(
 			if !ok {
 				return storeio.ErrSegmentedTabletRouterCorrupt
 			}
+			var (
+				floor         []byte
+				floorOK       bool
+				floorResolved bool
+			)
 			if len(upper) != 0 {
-				if _, floor, floorOK := router.ResolveBucketFloor(route.Bucket); floorOK && len(floor) > 0 && bytes.Compare(floor, upper) >= 0 {
+				_, floor, floorOK = router.ResolveBucketFloor(route.Bucket)
+				floorResolved = true
+				if floorOK && len(floor) > 0 && bytes.Compare(floor, upper) >= 0 {
 					break
 				}
 			}
 			var (
-				lease  storeio.PageLease
-				bucket storeio.BucketID
-				err    error
+				view  storeio.ColumnarPrimaryLeafView
+				lease storeio.PageLease
+				empty bool
+				err   error
 			)
 			if route.Ref.Generation <= state.root.Generation {
-				lease, err = router.AcquireLeaf(c.cache, route)
-				bucket = route.Bucket
+				view, lease, empty, err = c.openColumnarRangeRef(
+					route.Ref, route.Bucket, router, route, true,
+				)
 			} else {
-				_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
+				if !floorResolved {
+					_, floor, floorOK = router.ResolveBucketFloor(route.Bucket)
+				}
 				if !floorOK {
 					return storeio.ErrSegmentedTabletRouterCorrupt
 				}
@@ -176,13 +210,17 @@ func (c *Table) scanColumnarRangeAtState(
 				if rErr != nil {
 					return rErr
 				}
-				lease, err = c.cache.Acquire(rootedRoute.Ref)
-				bucket = rootedRoute.Bucket
+				view, lease, empty, err = c.openColumnarRangeRef(
+					rootedRoute.Ref, rootedRoute.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+				)
 			}
 			if err != nil {
 				return err
 			}
-			emitted, done, callErr := c.decodeColumnarRangeLease(state, &lease, bucket, lower, upper, lowerExclusive, cols, dst, keys, fn)
+			if empty {
+				continue
+			}
+			emitted, done, callErr := c.decodeColumnarRangeView(state, &lease, &view, lower, upper, lowerExclusive, cols, dst, keys, fn)
 			if emitted {
 				sawColumnar = true
 			}
@@ -205,11 +243,13 @@ func (c *Table) scanColumnarRangeAtState(
 		if err != nil {
 			return err
 		}
-		lease, err := c.cache.Acquire(route.Ref)
-		if err != nil {
+		view, lease, empty, err := c.openColumnarRangeRef(
+			route.Ref, route.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+		)
+		if err != nil || empty {
 			return err
 		}
-		emitted, _, callErr := c.decodeColumnarRangeLease(state, &lease, route.Bucket, lower, upper, lowerExclusive, cols, dst, keys, fn)
+		emitted, _, callErr := c.decodeColumnarRangeView(state, &lease, &view, lower, upper, lowerExclusive, cols, dst, keys, fn)
 		if emitted {
 			sawColumnar = true
 		}
@@ -220,11 +260,13 @@ func (c *Table) scanColumnarRangeAtState(
 	}
 
 	err := c.walkPrimaryCatalogLeavesFrom(state.root.PrimaryRoot, catBounds, lower, 0, false, 0, 0, func(route storeio.SegmentedTabletRouterRoute) error {
-		lease, err := c.cache.Acquire(route.Ref)
-		if err != nil {
+		view, lease, empty, err := c.openColumnarRangeRef(
+			route.Ref, route.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+		)
+		if err != nil || empty {
 			return err
 		}
-		emitted, done, callErr := c.decodeColumnarRangeLease(state, &lease, route.Bucket, lower, upper, lowerExclusive, cols, dst, keys, fn)
+		emitted, done, callErr := c.decodeColumnarRangeView(state, &lease, &view, lower, upper, lowerExclusive, cols, dst, keys, fn)
 		if emitted {
 			sawColumnar = true
 		}
@@ -465,10 +507,10 @@ func columnarRangeBounds(keys [][]byte, lower, upper []byte, lowerExclusive bool
 	return startRow, endRow, done
 }
 
-func (c *Table) decodeColumnarRangeLease(
+func (c *Table) decodeColumnarRangeView(
 	state *fileStoreState,
 	lease *storeio.PageLease,
-	bucket storeio.BucketID,
+	view *storeio.ColumnarPrimaryLeafView,
 	lower, upper []byte,
 	lowerExclusive bool,
 	cols []int,
@@ -476,15 +518,6 @@ func (c *Table) decodeColumnarRangeLease(
 	keys *ColumnarKeys,
 	fn func(batch *columnbatch.Batch, startRow, endRow int) error,
 ) (emitted bool, done bool, err error) {
-	view, empty, err := admitColumnarPrimaryLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
-	if err != nil {
-		lease.Release()
-		return false, false, err
-	}
-	if empty {
-		lease.Release()
-		return false, false, nil
-	}
 	total := view.Len()
 	firstKey, ok := view.FirstKey()
 	if !ok {
@@ -496,7 +529,7 @@ func (c *Table) decodeColumnarRangeLease(
 		return true, true, nil
 	}
 	var lastKeyBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-	lastKey, ok := columnarLeafLastKey(&view, lastKeyBuf[:0])
+	lastKey, ok := columnarLeafLastKey(view, lastKeyBuf[:0])
 	if !ok {
 		lease.Release()
 		return true, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -511,11 +544,11 @@ func (c *Table) decodeColumnarRangeLease(
 
 	_, ordinal := view.OrdinalBase()
 	if ordinal || view.HasStripeOverflow() || view.HasKeysOverflow() || total > columnbatch.MaxBatchRows {
-		done, err := c.streamWideColumnarRangeLease(state, lease, &view, lower, upper, lowerExclusive, cols, dst, keys, fn)
+		done, err := c.streamWideColumnarRangeLease(state, lease, view, lower, upper, lowerExclusive, cols, dst, keys, fn)
 		return true, done, err
 	}
 
-	// Standard leaf. check whether the whole leaf fits strictly inside [lower, upper).
+	// Standard leaf: check whether the whole leaf fits strictly inside [lower, upper).
 	allInside := true
 	if len(lower) != 0 {
 		cmp := bytes.Compare(firstKey, lower)
@@ -625,12 +658,14 @@ func (c *Table) streamWideColumnarRangeLease(
 			}
 		} else {
 			var (
-				kbData []byte
-				keyOv  columnarOverflowBuf
+				kbData   []byte
+				keyOv    columnarOverflowBuf
+				dirEntry *columnarOverflowDirEntry
 			)
 			if entry, eErr := c.getOrBuildOverflowDir(kHead, kTotal, state, 0); eErr == nil {
-				defer entry.release()
+				dirEntry = entry
 				if kb, kbErr := c.getOrCacheOverflowKeyBlock(state, entry, total); kbErr != nil {
+					dirEntry.release()
 					return false, kbErr
 				} else if kb != nil {
 					kbData = kb.data
@@ -640,6 +675,9 @@ func (c *Table) streamWideColumnarRangeLease(
 				var kErr error
 				keyOv, kErr = c.readColumnarOverflowKeys(kHead, kTotal, total, state)
 				if kErr != nil {
+					if dirEntry != nil {
+						dirEntry.release()
+					}
 					return false, kErr
 				}
 				kbData = keyOv.data
@@ -647,6 +685,9 @@ func (c *Table) streamWideColumnarRangeLease(
 			var ok bool
 			kbuf.Keys, kbuf.arena, ok = columnbatch.DecodeKeyBlockInto(kbData, total, kbuf.Keys[:0], kbuf.arena[:0])
 			keyOv.release()
+			if dirEntry != nil {
+				dirEntry.release()
+			}
 			if !ok {
 				return false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
@@ -713,7 +754,7 @@ func (c *Table) streamWideOverflowRangeChunks(
 		if cErr != nil {
 			return cErr
 		}
-		if !handled && cols != nil && len(cols) > 0 {
+		if !handled && len(cols) > 0 {
 			handled, cErr = c.decodeOverflowProjection(state, stripe, off, chunkRows, cols, dst)
 			if cErr != nil {
 				return cErr
@@ -885,6 +926,8 @@ func (r *overflowChainReader) boundRowInOverflowKeyChain(
 		return anchorBuf[:klen], nil
 	}
 	lo, hi := 0, numRestarts
+	var blockOff, hiOff uint64
+	hasBlockOff, hasHiOff := false, false
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		rOff, err := readRestartOff(mid)
@@ -898,23 +941,34 @@ func (r *overflowChainReader) boundRowInOverflowKeyChain(
 		cmp := bytes.Compare(anchor, target)
 		if cmp > 0 || (!exclusive && cmp == 0) {
 			hi = mid
+			hiOff, hasHiOff = rOff, true
 		} else {
 			lo = mid + 1
+			blockOff, hasBlockOff = rOff, true
 		}
 	}
 	if lo == 0 {
 		return 0, nil
 	}
 	block := lo - 1
-	startOff, err := readRestartOff(block)
-	if err != nil {
-		return 0, err
+	startOff := blockOff
+	if !hasBlockOff {
+		var err error
+		startOff, err = readRestartOff(block)
+		if err != nil {
+			return 0, err
+		}
 	}
 	endOff := total
 	if block+1 < numRestarts {
-		endOff, err = readRestartOff(block + 1)
-		if err != nil {
-			return 0, err
+		if hasHiOff {
+			endOff = hiOff
+		} else {
+			var err error
+			endOff, err = readRestartOff(block + 1)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
 	if endOff <= startOff || endOff-startOff > columnarOverflowMaxRunBytes {
