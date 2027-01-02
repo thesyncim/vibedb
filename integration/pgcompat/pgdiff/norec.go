@@ -37,15 +37,15 @@ func AllStorageModes() []TableStorageMode {
 //   - body: high-diversity multi-word text (+ NULL) -> EncFSST
 //   - active: nullable BOOLEAN
 type StressRow struct {
-	ID         int64
-	Grp        *int64
-	IVal       *int64
-	FVal       *float64
-	Active     *bool
-	Host       *string
-	URL        *string
-	ReqUUID    *string
-	Body       *string
+	ID      int64
+	Grp     *int64
+	IVal    *int64
+	FVal    *float64
+	Active  *bool
+	Host    *string
+	URL     *string
+	ReqUUID *string
+	Body    *string
 }
 
 func ptrI64(v int64) *int64     { return &v }
@@ -361,15 +361,15 @@ type NoRECReport struct {
 
 // NoRECConfig configures a NoREC run.
 type NoRECConfig struct {
-	Seed           uint64
-	Table          string
-	PGTable        string // defaults to Table when PGClient != nil
-	Mode           TableStorageMode
-	Predicates     []string
-	PGClient       *Client
-	Timeout        time.Duration
-	MaxViolations  int // 0 means default 20
-	Minimize       bool
+	Seed          uint64
+	Table         string
+	PGTable       string // defaults to Table when PGClient != nil
+	Mode          TableStorageMode
+	Predicates    []string
+	PGClient      *Client
+	Timeout       time.Duration
+	MaxViolations int // 0 means default 20
+	Minimize      bool
 }
 
 // RunNoREC executes for each predicate P:
