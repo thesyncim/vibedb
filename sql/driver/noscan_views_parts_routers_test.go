@@ -5,35 +5,30 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb-ext/plan"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
-func TestNoscanWASMFuncSnapshotUnified(t *testing.T) {
-	empty := buildWASMFuncSnapshot(nil, nil)
-	if empty != emptyWASMFuncSnapshot {
-		t.Fatal("expected emptyWASMFuncSnapshot singleton")
+func TestNoscanFunctionSnapshotUnified(t *testing.T) {
+	empty := buildFunctionSnapshot(nil, nil)
+	if empty != emptyFunctionSnapshot {
+		t.Fatal("expected emptyFunctionSnapshot singleton")
 	}
 
-	sqlFn := compiledSQLFunc{name: "shared_fn"}
 	sqlOnly := compiledSQLFunc{name: "only_sql"}
 	longName := strings.Repeat("a", 70)
 	longSQL := compiledSQLFunc{name: longName}
-	wasmFn := compiledWASMFunc{meta: persistedWASMFunc{Name: "shared_fn"}}
-	wasmOnly := compiledWASMFunc{meta: persistedWASMFunc{Name: "only_wasm"}}
-
-	reg := newWASMFuncRegistry()
-	reg.snap.Store(buildWASMFuncSnapshot(
-		[]compiledWASMFunc{wasmFn, wasmOnly},
-		[]compiledSQLFunc{sqlFn, sqlOnly, longSQL},
-	))
-
-	if got := reg.Count(); got != 5 {
-		t.Fatalf("Count()=%d, want 5", got)
+	fn, err := plan.CommonFollowers("follows")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, ok := reg.LookupCustomFunc("SHARED_FN"); !ok {
-		t.Fatalf("WASM must win on collision: got (%v, %v)", got, ok)
-	} else if wf, isWASM := got.(*compiledWASMFunc); !isWASM || wf.meta.Name != wasmFn.meta.Name {
-		t.Fatalf("WASM must win on collision: got %T (%v)", got, got)
+	reg := newFunctionRegistry()
+	reg.snap.Store(buildFunctionSnapshot([]compiledPlan{{name: "only_plan", fn: fn}}, []compiledSQLFunc{sqlOnly, longSQL}))
+	if reg.Count() != 3 || !reg.hasGraph() {
+		t.Fatal("missing functions")
+	}
+	if got, ok := reg.LookupCustomFunc("ONLY_PLAN"); !ok || got != fn {
+		t.Fatal(got, ok)
 	}
 	if got, ok := reg.LookupCustomFunc("Only_SQL"); !ok {
 		t.Fatalf("SQL lookup mismatch: got (%v, %v)", got, ok)
@@ -50,14 +45,14 @@ func TestNoscanWASMFuncSnapshotUnified(t *testing.T) {
 	}
 
 	if a := testing.AllocsPerRun(100, func() {
-		if !reg.HasFunc("only_wasm") || !reg.HasFunc("ONLY_SQL") {
+		if !reg.HasFunc("only_plan") || !reg.HasFunc("ONLY_SQL") {
 			t.Fatal("unexpected miss")
 		}
 		if _, ok := reg.LookupCustomFunc("only_sql"); !ok {
 			t.Fatal("unexpected miss")
 		}
 	}); a != 0 {
-		t.Fatalf("warm wasmFuncSnapshot lookups allocated %.2f times, want 0", a)
+		t.Fatalf("warm functionSnapshot lookups allocated %.2f times, want 0", a)
 	}
 }
 

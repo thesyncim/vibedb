@@ -522,7 +522,7 @@ func (d *database) finalizeOpenDatabaseLocked(
 	if _, err := d.extensionManagerLocked(); err != nil {
 		return err
 	}
-	if _, err := d.wasmFuncRegistryLocked(); err != nil {
+	if _, err := d.functionRegistryLocked(); err != nil {
 		return err
 	}
 	if _, err := d.hnswRegistryLocked(); err != nil {

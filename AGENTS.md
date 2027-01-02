@@ -23,7 +23,7 @@ command.
 - **Fix and improve upstream in the dependency repo, never work around it in VibeDB:**
   When a bug, missing primitive, allocation, SIMD opportunity, or API gap lives
   in a companion `github.com/thesyncim/*` dependency (`vibejson`, `vibemem`,
-  `vibekit`, `vibetin`, `vibegraph`, `vibedb-wasm`, or any future extracted
+  `vibekit`, `vibetin`, `vibegraph`, `vibedb-ext`, or any future extracted
   module), implement, test, document, and release the improvement directly in
   that dependency repository first, then bump `go.mod` in VibeDB.
 - **No local forks, vendored copies, or wrapper shims:** Do not copy-paste

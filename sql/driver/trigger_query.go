@@ -62,7 +62,7 @@ func (r *transitionQueryRows) reset() {
 	r.batch.bytes = 0
 }
 
-var errTransitionQueryBudget = &wasmFuncError{"54000", "transition query exceeds intermediate memory limit"}
+var errTransitionQueryBudget = &routineError{"54000", "transition query exceeds intermediate memory limit"}
 
 func (r *transitionQueryRows) observe(doc, old []byte) error {
 	if r.batch == nil {

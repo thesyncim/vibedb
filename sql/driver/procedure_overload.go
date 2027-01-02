@@ -79,7 +79,7 @@ func resolveProcedureOverloadIdx(name string, count int, paramsAt func(int) []sq
 		if args == nil && anyDeferred {
 			return -1, true, nil
 		}
-		return -1, false, &wasmFuncError{"42725", "procedure " + name + " is not unique"}
+		return -1, false, &routineError{"42725", "procedure " + name + " is not unique"}
 	}
 	return bestIdx, false, nil
 }
@@ -230,7 +230,7 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 			return nil, missingProcedure("with these arguments")
 		}
 		if typ == "INTEGER" && (n > math.MaxInt32 || n < math.MinInt32) {
-			return nil, &wasmFuncError{"22003", "integer out of range"}
+			return nil, &routineError{"22003", "integer out of range"}
 		}
 		return n, nil
 	case "DOUBLE", "REAL":
@@ -245,5 +245,5 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 			return strconv.ParseFloat(x, 64)
 		}
 	}
-	return nil, &wasmFuncError{"42883", fmt.Sprintf("invalid %s procedure argument", typ)}
+	return nil, &routineError{"42883", fmt.Sprintf("invalid %s procedure argument", typ)}
 }

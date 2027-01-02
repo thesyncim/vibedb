@@ -11,6 +11,8 @@ import (
 
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb-ext/extops"
+	"github.com/thesyncim/vibedb-ext/graphfn"
+	extplan "github.com/thesyncim/vibedb-ext/plan"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibeexpr/pginput"
@@ -23,18 +25,14 @@ import (
 type UndefinedFunctionError = extops.UndefinedFunctionError
 
 // CustomFuncProvider resolves dynamically registered SQL scalar functions
-// (such as runtime TinyGo WASM UDFs created via CREATE FUNCTION ... LANGUAGE wasm).
+// (such as native functions created via CREATE FUNCTION ... LANGUAGE plan).
 type CustomFuncProvider = extops.CustomFuncProvider
 
 // CustomFunc evaluates one dynamically registered scalar function invocation
 // directly into dst with zero allocations on the warm path.
 type CustomFunc = extops.CustomFunc
 
-// BatchCustomFunc is optionally implemented by a CustomFunc backed by a
-// vectorized columnar batch kernel (such as wasmext.BatchRunner).
-type BatchCustomFunc = extops.BatchCustomFunc
-
-// extEvalState owns reusable per-statement scratch storage for ext/ and WASM
+// extEvalState owns reusable per-statement scratch storage for extension and custom
 // function evaluation so warm executions achieve 0 B/op, 0 allocs/op.
 type extEvalState struct {
 	graphEdges       bool
@@ -45,18 +43,8 @@ type extEvalState struct {
 	args             [8]ext.Arg
 	argsSlice        []ext.Arg
 	scratch          []byte
-	inI64            []int64
-	inI64B           []int64
-	outI64           []int64
-	inF64            []float64
-	outF64           []float64
-	inF32            []float32
-	outF32           []float32
-	inBytes          []byte
-	inOffsets        []uint32
-	dstBytes         []byte
-	dstOffsets       []uint32
-	nulls            []bool
+	batchInputs      []ext.BatchColumn
+	batchOutput      ext.BatchOutput
 	staged           []Cell
 	vecBufA          []float32
 	vecCacheRaw      []byte
@@ -83,7 +71,7 @@ func (r *statementScalar) customFuncProvider() CustomFuncProvider {
 }
 
 // maybeExtOrCustomFuncName reports whether funcName may invoke an ext/ built-in
-// or dynamic runtime UDF (such as TinyGo WASM), allowing ordinary core SQL
+// or dynamic runtime UDF, allowing ordinary core SQL
 // statements to keep r.extState == nil with zero cold allocations.
 func maybeExtOrCustomFuncName(name string) bool {
 	if builtinExtensionProvider(name) != "" || name == "gen_random_uuid" || name == "current_setting" || name == "set_config" {
@@ -225,12 +213,25 @@ func (r *statementScalar) callExtScalarDef(
 		return nullScalarValue(), nil
 	}
 	args := r.buildExtArgs(argIdx)
+	if k, ok := def.Func.(ext.Kernel); ok {
+		promoteKernelArgs(k, args)
+	}
 	if len(args) == 2 {
 		if v, ok := r.tryFastVectorBinary(def.Name, args[0], args[1], arena); ok {
 			return v, nil
 		}
 	}
 	return r.invokeExtResult(def.ReturnKind, args, arena, def.Func.EvalInto)
+}
+
+// SQL admits integer literals in DOUBLE PRECISION positions. Column packing
+// already performs this widening via Cell.Float64.
+func promoteKernelArgs(k ext.Kernel, args []ext.Arg) {
+	for i := range args {
+		if args[i].Kind == ext.KindInt64 && k.InputKind(i) == ext.KindFloat64 {
+			args[i] = ext.Float64Arg(float64(args[i].Int64))
+		}
+	}
 }
 
 func (r *statementScalar) anyArgNull(argIdx []int32) bool {
@@ -244,7 +245,7 @@ func (r *statementScalar) anyArgNull(argIdx []int32) bool {
 
 // evalExtOrCustomFunc dispatches a scalar function call to:
 //  1. An enabled built-in ext.Manager scalar function (0 B/op, 0 allocs/op)
-//  2. A runtime-registered CustomFunc (e.g. TinyGo WASM UDF, 0 B/op, 0 allocs/op)
+//  2. A runtime-registered CustomFunc
 //  3. PostgreSQL core built-ins hosted in ext/ (to_char, daterange*)
 //  4. A clear 42883 UndefinedFunctionError naming the providing extension when disabled.
 func (r *statementScalar) evalExtOrCustomFunc(
@@ -273,14 +274,35 @@ func (r *statementScalar) evalExtOrCustomFunc(
 		}
 	}
 
-	// 2. Runtime custom function (TinyGo WASM UDF).
+	// 2. Runtime custom function.
 	if cf := r.customFuncProvider(); cf != nil {
 		if fn, ok := cf.LookupCustomFunc(name); ok {
+			p, isPlan := fn.(*extplan.Program)
+			if isPlan && len(argIdx) != p.Arity() {
+				return statementScalarValue{}, fmt.Errorf("%w: %s expects %d arguments", ErrScalarType, name, p.Arity())
+			}
 			if fn.Strict() && r.anyArgNull(argIdx) {
 				return nullScalarValue(), nil
 			}
 			args := r.buildExtArgs(argIdx)
-			return r.invokeExtResult(fn.ReturnKind(), args, arena, fn.EvalScalarInto)
+			if isPlan {
+				promoteKernelArgs(p, args)
+				if p.GraphName() != "" {
+					st := r.extState
+					g := st.graph
+					if g == nil {
+						return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
+					}
+					b := graphfn.Binding{Reader: g.Reader, Catalog: g.Catalog, Context: g.Context}
+					out, k, null, err := p.EvalGraph(&b, name, st.scratch[:0], args)
+					st.scratch = out
+					if err != nil {
+						return statementScalarValue{}, mapGraphErr(err)
+					}
+					return decodeExtResult(out, k, null, arena)
+				}
+			}
+			return r.invokeExtResult(fn.ReturnKind(), args, arena, fn.EvalInto)
 		}
 	}
 

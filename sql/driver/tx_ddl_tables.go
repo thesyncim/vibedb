@@ -125,10 +125,7 @@ func (t *tx) stageCreateTable(
 	var checkNames []string
 	var createdSeqs []shadowPendingSeq
 	if ct := statement.Tree().CreateTable; ct != nil {
-		var funcResolver func(string) bool
-		if d.wasmFuncs != nil && d.wasmFuncs.Count() > 0 {
-			funcResolver = d.wasmFuncs.HasFunc
-		}
+		funcResolver := visibleFunctions(d.routines, d.extensions).resolver()
 		if err := validateGeneratedColumnDefsWithResolver(ct.Columns, funcResolver); err != nil {
 			return nil, err
 		}

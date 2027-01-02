@@ -1,31 +1,12 @@
 package driver
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	ext "github.com/thesyncim/vibedb-ext"
-	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
-
-type sumStackWASMRunner struct{}
-
-func (sumStackWASMRunner) CallI64(context.Context, int64) (int64, error)     { return 0, nil }
-func (sumStackWASMRunner) CallF64(context.Context, float64) (float64, error) { return 0, nil }
-func (sumStackWASMRunner) CallI32(context.Context, int32) (int32, error)     { return 0, nil }
-func (sumStackWASMRunner) Close()                                            {}
-func (sumStackWASMRunner) CallWithStack(_ context.Context, stack []uint64) error {
-	var sum uint64
-	for _, v := range stack {
-		sum += v
-	}
-	stack[0] = sum
-	return nil
-}
 
 func TestCreateFunction100ParamsAndWideArray(t *testing.T) {
 	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "funcs.vdb"))
@@ -74,30 +55,5 @@ func TestCreateFunction100ParamsAndWideArray(t *testing.T) {
 	}
 	if got != 1+50+100 {
 		t.Fatalf("fn100 = %d, want 151", got)
-	}
-}
-
-func TestWASMFuncEvalScalarStackFallback(t *testing.T) {
-	kinds := make([]wasmScalarKind, 12)
-	args := make([]ext.Arg, 12)
-	var want int64
-	for i := range 12 {
-		kinds[i] = wasmScalarI64
-		args[i] = ext.Int64Arg(int64(i + 1))
-		want += int64(i + 1)
-	}
-	fn := &compiledWASMFunc{
-		meta:       persistedWASMFunc{Name: "sum12", ReturnType: "BIGINT", Params: make([]sqlast.FunctionParam, 12)},
-		scalar:     sumStackWASMRunner{},
-		paramKinds: kinds,
-		retScalar:  wasmScalarI64,
-		retExtKind: ext.KindInt64,
-	}
-	out, kind, isNull, err := fn.EvalScalarInto(nil, args)
-	if err != nil || isNull || kind != ext.KindInt64 {
-		t.Fatalf("EvalScalarInto: kind=%v null=%v err=%v", kind, isNull, err)
-	}
-	if got := ext.DecodeInt64(out); got != want {
-		t.Fatalf("got %d, want %d", got, want)
 	}
 }

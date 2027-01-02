@@ -213,7 +213,7 @@ func parseSQLPrepare(src string, pos int) (*sqlPrepareCommand, error) {
 	if w, after := readSQLBareWord(src, pos); eqFoldASCII(w, "transaction") {
 		j := skipSQLWSAndComments(src, after)
 		if j < len(src) && src[j] == '\'' {
-			return nil, &wasmFuncError{"0A000", "prepared transactions are not supported"}
+			return nil, &routineError{"0A000", "prepared transactions are not supported"}
 		}
 	}
 	var declaredTypes []ParamType
@@ -224,7 +224,7 @@ func parseSQLPrepare(src string, pos int) (*sqlPrepareCommand, error) {
 			return nil, err
 		}
 		if len(items) == 1 && items[0] == "" {
-			return nil, &wasmFuncError{"42601", "PREPARE parameter type list cannot be empty"}
+			return nil, &routineError{"42601", "PREPARE parameter type list cannot be empty"}
 		}
 		declaredTypes = make([]ParamType, len(items))
 		for idx, item := range items {
@@ -239,21 +239,21 @@ func parseSQLPrepare(src string, pos int) (*sqlPrepareCommand, error) {
 	}
 	asWord, afterAs := readSQLBareWord(src, i)
 	if !eqFoldASCII(asWord, "as") {
-		return nil, &wasmFuncError{"42601", "PREPARE requires AS <statement>"}
+		return nil, &routineError{"42601", "PREPARE requires AS <statement>"}
 	}
 	body, err := trimTrailingSemicolon(src[afterAs:])
 	if err != nil {
 		return nil, err
 	}
 	if body == "" {
-		return nil, &wasmFuncError{"42601", "PREPARE requires a statement after AS"}
+		return nil, &routineError{"42601", "PREPARE requires a statement after AS"}
 	}
 	// Disallow nested PREPARE / EXECUTE / DEALLOCATE / DECLARE / FETCH / MOVE / CLOSE.
 	if k, _ := matchSQLPrepareLead(body); k != 0 {
-		return nil, &wasmFuncError{"42601", "utility statements cannot be prepared with PREPARE"}
+		return nil, &routineError{"42601", "utility statements cannot be prepared with PREPARE"}
 	}
 	if matchSQLDeclareLead(body) != 0 {
-		return nil, &wasmFuncError{"42601", "DECLARE CURSOR cannot be prepared with PREPARE"}
+		return nil, &routineError{"42601", "DECLARE CURSOR cannot be prepared with PREPARE"}
 	}
 	return &sqlPrepareCommand{
 		kind:             sqlPrepareCmdPrepare,
@@ -270,7 +270,7 @@ func parseSQLDeallocate(src string, pos int) (*sqlPrepareCommand, error) {
 		i = skipSQLWSAndComments(src, after)
 	}
 	if i >= len(src) {
-		return nil, &wasmFuncError{"42601", "DEALLOCATE requires a prepared statement name or ALL"}
+		return nil, &routineError{"42601", "DEALLOCATE requires a prepared statement name or ALL"}
 	}
 	if src[i] != '"' {
 		if w, after := readSQLBareWord(src, i); eqFoldASCII(w, "all") {
@@ -297,7 +297,7 @@ func (c *conn) parseSQLExecute(src string, pos int) (*sqlPrepareCommand, error) 
 	}
 	entry := c.sqlPrepares.find(name)
 	if entry == nil {
-		return nil, &wasmFuncError{"26000", fmt.Sprintf("prepared statement %q does not exist", name)}
+		return nil, &routineError{"26000", fmt.Sprintf("prepared statement %q does not exist", name)}
 	}
 	i := skipSQLWSAndComments(src, next)
 	var rawArgs []string
@@ -307,7 +307,7 @@ func (c *conn) parseSQLExecute(src string, pos int) (*sqlPrepareCommand, error) 
 			return nil, err
 		}
 		if len(items) == 1 && items[0] == "" {
-			return nil, &wasmFuncError{"42601", "EXECUTE argument list cannot be empty"}
+			return nil, &routineError{"42601", "EXECUTE argument list cannot be empty"}
 		}
 		rawArgs = items
 		i = closePos
@@ -320,7 +320,7 @@ func (c *conn) parseSQLExecute(src string, pos int) (*sqlPrepareCommand, error) 
 		expected = len(entry.declaredTypes)
 	}
 	if len(rawArgs) != expected {
-		return nil, &wasmFuncError{"42601", fmt.Sprintf(
+		return nil, &routineError{"42601", fmt.Sprintf(
 			"wrong number of parameters for prepared statement %q: expected %d, got %d",
 			name, expected, len(rawArgs))}
 	}
@@ -440,7 +440,7 @@ func (c *conn) currentPrepareEpochs() (*catalogLayoutEpoch, uint64) {
 func (c *conn) prepareSQLPrepareExecute(ctx context.Context, cmd *sqlPrepareCommand) ([]any, error) {
 	entry := c.sqlPrepares.findGen(cmd.name, cmd.targetGen)
 	if entry == nil {
-		return nil, &wasmFuncError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
+		return nil, &routineError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
 	}
 	layoutEpoch, tempEpoch := c.currentPrepareEpochs()
 	if entry.layoutEpoch != layoutEpoch || entry.tempEpoch != tempEpoch {
@@ -467,10 +467,10 @@ func (c *conn) execSQLPrepare(ctx context.Context, cmd *sqlPrepareCommand) (sqld
 	switch cmd.kind {
 	case sqlPrepareCmdPrepare:
 		if c.sqlPrepares.find(cmd.name) != nil {
-			return nil, &wasmFuncError{"42P05", fmt.Sprintf("prepared statement %q already exists", cmd.name)}
+			return nil, &routineError{"42P05", fmt.Sprintf("prepared statement %q already exists", cmd.name)}
 		}
 		if len(c.sqlPrepares.entries) >= maxSQLPrepares {
-			return nil, &wasmFuncError{"54000", "too many prepared statements"}
+			return nil, &routineError{"54000", "too many prepared statements"}
 		}
 		paramHints := prepareParamHintsForBody(cmd.bodySQL, cmd.declaredTypes)
 		prevRetain := c.retainReadPreparation
@@ -500,7 +500,7 @@ func (c *conn) execSQLPrepare(ctx context.Context, cmd *sqlPrepareCommand) (sqld
 			return nil, err
 		}
 		if !cmd.all && !found {
-			return nil, &wasmFuncError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
+			return nil, &routineError{"26000", fmt.Sprintf("prepared statement %q does not exist", cmd.name)}
 		}
 		return sqldriver.RowsAffected(0), nil
 

@@ -649,8 +649,14 @@ func (s *Session) Close() error {
 		}
 	}
 	if s.conn != nil {
+		memory := s.conn.memory
 		if err := s.conn.Close(); err != nil {
 			errs = append(errs, err)
+		}
+		if memory != nil {
+			if err := memory.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	s.conn = nil
@@ -737,7 +743,7 @@ func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, e
 		if err := s.ready(ctx); err != nil {
 			return Result{}, s.fail(err)
 		}
-		if c := s.conn; c.db == nil || c.db.wasmFuncs == nil || c.db.wasmFuncs.Count() == 0 {
+		if c := s.conn; c.db == nil || c.db.routines == nil || c.db.routines.Count() == 0 {
 			return s.execMutation(ctx, text, args)
 		}
 	}

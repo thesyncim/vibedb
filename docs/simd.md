@@ -108,7 +108,7 @@ headers, and segment records use them to reject nonzero reserved bytes.
 | Dense bitmaps (`internal/bitmap`) | Word-wise `AND`, `ANDNOT`, and `OR` |
 | Transaction visibility (`internal/delta`) | Sum of visible `int64` values, 8 rows per iteration |
 | Graph traversal (`graph`, `vibegraph/graphwalk`) | [Target extraction, membership, and weight pruning](#graph-adjacency) |
-| WebAssembly host calls (`internal/wasmext`) | Vector distance over guest memory |
+| Linked vector kernels (`vibedb-ext`) | Shared SIMD distance and dot products over borrowed float32 vectors |
 
 ## Tails and alignment
 

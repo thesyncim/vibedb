@@ -62,6 +62,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 
 | Magic (ASCII) | Hex (LE u32 / bytes) | Role | Endian / integrity | Status | Authoritative source |
 | --- | --- | --- | --- | --- | --- |
+| `VFP1` | `0x31504656` | [Verified SQL plan catalog](#verified-sql-plan-catalog) | LE, trailing CRC32C | Live | [plan_catalog.go](../../sql/driver/plan_catalog.go) |
 | `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal block | LE; optional trailing 4 B CRC32C | Live | [`internal/storeio/alp_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go) |
 | `BWV1` | `0x31565742` | MSB-first ByteSlice bank column (32 B hdr) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/bwv1_byteslice.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/bwv1/bwv1_byteslice.go) |
 | `VS` | `0x5356` (2 B) | Structural string / FSST / timestamp / ALP column header | LE; enclosing container | Live | [`internal/storeio/structural_column.go`](../../pkg/storeio/structural_column.go) |
@@ -234,3 +235,30 @@ plus retired `VPK1`, `VPTD`, `VPT2`, `VPC2` cascade framing, `PAR1` Parquet
 interchange, `VBPW`, `VZW1`, `latemat_direct`, `uct1_frame`, `VWF1`, `VDS1`,
 `VDSQ`, `VCSW`, `VZM2`, `DBL1` (unified onto `DBLM1`), and `JID2` (unified
 onto `JID1`).
+
+
+## Verified SQL plan catalog
+
+File databases store `plan_functions.vdb` under the database's `.tables`
+directory. The maximum file size is 9 MiB. All lengths are in bytes.
+
+| Offset | Size | Meaning |
+| --- | ---: | --- |
+| 0 | 4 | ASCII `VFP1` |
+| 4 | 4 | Total file length including checksum |
+| 8 | 4 | Number of functions, at most 1,024 |
+| 12 | Variable | Records sorted by strictly increasing lowercase name |
+| Length minus 4 | 4 | CRC32C of all preceding bytes |
+
+A record begins with two little-endian uint16 lengths for the name and
+source, followed by those bytes in order. Names are ASCII identifiers of
+1–63 bytes. Each source is at most 8,192 bytes and contains an unpadded
+standard Base64 `EJI1` expression frame, `in.count:<graph>` or
+`in.any:<graph>`. The loader checks every record and rejects trailing
+bytes before binding. The type signature comes from the verified source.
+Executables and graph snapshots remain in memory.
+
+DDL writes a temporary file in the same directory, syncs its contents,
+renames it and syncs the directory. A failed directory sync after rename
+publishes the visible generation, reports an unknown commit outcome and
+leaves the table-directory fence pending for retry.

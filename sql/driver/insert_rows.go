@@ -25,7 +25,7 @@ type InsertRows struct {
 	overriding sqlast.InsertOverriding
 	env        ExprEnv
 	extensions *ext.Manager
-	functions  *wasmFuncRegistry
+	functions  *functionRegistry
 	completes  bool // defaults, type input or generated columns apply
 	triggers   bool
 	refused    bool // see Refused
@@ -73,10 +73,10 @@ func (r *InsertRows) begin(rows int, meta *tableMeta, schema *store.Schema, over
 }
 
 // runtime returns the extensions and SQL functions expressions may call.
-func (env ExprEnv) runtime() (*ext.Manager, *wasmFuncRegistry) {
+func (env ExprEnv) runtime() (*ext.Manager, *functionRegistry) {
 	if session, ok := env.Sequences.(*sequence.Session); ok {
 		if source, ok := session.Source.(connSequences); ok && source.db != nil {
-			return source.db.extensions, source.db.wasmFuncs
+			return source.db.extensions, source.db.routines
 		}
 	}
 	return nil, nil

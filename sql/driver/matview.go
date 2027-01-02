@@ -483,7 +483,7 @@ func checkRefreshMatViewConcurrent(refresh *sqlast.RefreshMaterializedViewStmt, 
 			}
 		}
 	}
-	return &wasmFuncError{
+	return &routineError{
 		code: "55000",
 		msg:  fmt.Sprintf("vibedb: cannot refresh materialized view %q concurrently: create a unique index with no WHERE clause on one or more columns of the materialized view", refresh.Name),
 	}

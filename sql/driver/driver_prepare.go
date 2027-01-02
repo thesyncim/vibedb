@@ -92,7 +92,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	var poolEpoch *catalogLayoutEpoch
 	poolEligible := reusable == nil && c.db != nil && !c.db.closedAtomic.Load() &&
 		c.memory == nil && c.tempEpoch() == 0 &&
-		(c.db.wasmFuncs == nil || c.db.wasmFuncs.Count() == 0) &&
+		(c.db.routines == nil || c.db.routines.Count() == 0) &&
 		len(origSrc) > 0 && len(origSrc) <= sharedPlanMaxSQLBytes
 	if poolEligible {
 		if curEpoch := c.db.layoutEpoch.Load(); curEpoch != nil && (c.tx == nil || c.pinnedLayoutToken() == curEpoch.identity) {
@@ -135,7 +135,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if len(paramOrder) > 0 {
 		origText = strings.Clone(origSrc)
 	}
-	hasCustomFuncs := c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() > 0
+	hasCustomFuncs := c.functionRegistry().Count() > 0 || c.exec.Options.Extensions.Generation() != 0
 	tree, parser, ownedText, err := c.parsePrepareStatement(ctx, src, hasCustomFuncs, reusable)
 	if err != nil {
 		return nil, err
@@ -348,6 +348,10 @@ func (c *conn) parsePrepareStatement(
 	cancel := c.exec.Options.Cancel
 	if reusable != nil {
 		parser = reusable.parser
+		if hasCustomFuncs {
+			parser.SetFuncResolver(c.customFunction)
+			defer parser.SetFuncResolver(nil)
+		}
 		ownedText = src
 		if hook := reusable.hook; hook != nil {
 			hook.ctx, hook.flag = ctx, cancel
@@ -365,7 +369,7 @@ func (c *conn) parsePrepareStatement(
 		ownedText = src
 		parser = new(sqlast.Parser)
 		if hasCustomFuncs {
-			parser.SetFuncResolver(c.db.wasmFuncs.HasFunc)
+			parser.SetFuncResolver(c.customFunction)
 		}
 		setReadPreparationCancellation(parser, ctx, cancel)
 		tree = new(sqlast.Statement)
@@ -377,7 +381,7 @@ func (c *conn) parsePrepareStatement(
 		// is not for a second statement.
 		var transient sqlast.Parser
 		if hasCustomFuncs {
-			transient.SetFuncResolver(c.db.wasmFuncs.HasFunc)
+			transient.SetFuncResolver(c.customFunction)
 		}
 		setReadPreparationCancellation(&transient, ctx, cancel)
 		tree = new(sqlast.Statement)
@@ -414,7 +418,7 @@ func (c *conn) parseMutationCTESubTrees(
 		}
 		var subParser sqlast.Parser
 		if hasCustomFuncs {
-			subParser.SetFuncResolver(c.db.wasmFuncs.HasFunc)
+			subParser.SetFuncResolver(c.customFunction)
 		}
 		setReadPreparationCancellation(&subParser, ctx, cancel)
 		subTree := new(sqlast.Statement)
@@ -465,7 +469,7 @@ func (c *conn) prepareUtilityStmt(ctx context.Context, src string, tree *sqlast.
 		s.rbacAction = tree.Kind.String()
 		return true, nil
 	case sqlast.KindCreateTrigger, sqlast.KindDropTrigger:
-		s.funcDDL = &preparedWASMFuncDDL{}
+		s.funcDDL = &preparedFunctionDDL{}
 		s.rbacSuperuser = true
 		s.rbacAction = tree.Kind.String()
 		return true, nil
@@ -474,10 +478,10 @@ func (c *conn) prepareUtilityStmt(ctx context.Context, src string, tree *sqlast.
 		if err != nil {
 			return true, err
 		}
-		s.funcDDL = &preparedWASMFuncDDL{doBlock: block}
+		s.funcDDL = &preparedFunctionDDL{doBlock: block}
 		return true, nil
 	case sqlast.KindCreateProcedure, sqlast.KindDropProcedure, sqlast.KindCall:
-		s.funcDDL = &preparedWASMFuncDDL{}
+		s.funcDDL = &preparedFunctionDDL{}
 		if tree.Kind == sqlast.KindCall {
 			return true, s.prepareCall(ctx)
 		}
@@ -485,7 +489,7 @@ func (c *conn) prepareUtilityStmt(ctx context.Context, src string, tree *sqlast.
 		s.rbacAction = tree.Kind.String()
 		return true, nil
 	case sqlast.KindCreateFunction, sqlast.KindDropFunction:
-		ddl, err := c.prepareWASMFuncDDL(src, tree)
+		ddl, err := c.prepareFunctionDDL(src, tree)
 		if err != nil {
 			return true, err
 		}

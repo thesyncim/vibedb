@@ -446,7 +446,7 @@ func applyGeneratedColumnsWithRuntime(
 	maxDocumentBytes int,
 	rejectExplicit bool,
 	extMgr *ext.Manager,
-	customFuncs *wasmFuncRegistry,
+	customFuncs *functionRegistry,
 ) ([]byte, error) {
 	return applyGeneratedColumnsWithRuntimeAt(document, meta, maxDocumentBytes, rejectExplicit, extMgr, customFuncs, time.Time{})
 }
@@ -457,7 +457,7 @@ func applyGeneratedColumnsWithRuntimeAt(
 	maxDocumentBytes int,
 	rejectExplicit bool,
 	extMgr *ext.Manager,
-	customFuncs *wasmFuncRegistry,
+	customFuncs *functionRegistry,
 	now time.Time,
 ) ([]byte, error) {
 	document, err := coerceDeclaredColumnsAt(document, meta, maxDocumentBytes, now)
@@ -490,13 +490,8 @@ func applyGeneratedColumnsWithRuntimeAt(
 	// Evaluate all generated expressions in a single SELECT against document,
 	// reusing the compiled query.Statement and warm query.Exec cached on
 	// meta.compiledConstraintsFor() across rows.
-	funcCount := 0
-	var funcResolver func(string) bool
-	if customFuncs != nil && customFuncs.Count() > 0 {
-		funcCount = customFuncs.Count()
-		funcResolver = customFuncs.HasFunc
-	}
-	runner, genCache, err := meta.acquireGeneratedEvalRunner(slots, funcCount, funcResolver)
+	scope := visibleFunctions(customFuncs, extMgr)
+	runner, genCache, err := meta.acquireGeneratedEvalRunner(slots, scope)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile generated column expressions: %w", err)
 	}
@@ -506,7 +501,7 @@ func applyGeneratedColumnsWithRuntimeAt(
 	src := query.FromValidatedRaw(&runner.rawSrc)
 	runner.exec.Options.Extensions = extMgr
 	if customFuncs != nil {
-		runner.exec.Options.CustomFuncs = customFuncs
+		runner.exec.Options.CustomFuncs = scope.snapshot
 	} else {
 		runner.exec.Options.CustomFuncs = nil
 	}
@@ -582,13 +577,12 @@ func applyGeneratedColumnsWithRuntimeAt(
 
 func (meta *tableMeta) acquireGeneratedEvalRunner(
 	slots []genColSlot,
-	funcCount int,
-	funcResolver func(string) bool,
+	scope functionScope,
 ) (*compiledStmtRunner, *compiledGenEvalCache, error) {
 	cc := meta.compiledConstraintsFor()
 	if cc != nil {
-		if cached := cc.genCache.Load(); cached != nil && cached.funcCount == funcCount && len(cached.keys) == len(slots) {
-			r, err := cached.runner.acquireGenRunner(funcResolver, meta)
+		if cached := cc.genCache.Load(); cached != nil && cached.generations == scope.generations() && len(cached.keys) == len(slots) {
+			r, err := cached.runner.acquireGenRunner(scope, meta)
 			if err == nil {
 				return r, cached, nil
 			}
@@ -608,16 +602,16 @@ func (meta *tableMeta) acquireGeneratedEvalRunner(
 	}
 	sb.WriteString(" FROM _gen")
 	sqlText := sb.String()
-	stmt, err := prepareGeneratedEvalStmt(sqlText, funcResolver, meta)
+	stmt, err := prepareGeneratedEvalStmt(sqlText, scope.resolver(), meta)
 	if err != nil {
 		return nil, nil, err
 	}
 	runner := &compiledStmtRunner{stmt: stmt}
 	if cc != nil {
 		cache := &compiledGenEvalCache{
-			sql:       sqlText,
-			funcCount: funcCount,
-			keys:      keys,
+			sql:         sqlText,
+			generations: scope.generations(),
+			keys:        keys,
 		}
 		cache.runner.sql = sqlText
 		cc.genCache.Store(cache)
@@ -626,13 +620,13 @@ func (meta *tableMeta) acquireGeneratedEvalRunner(
 	return runner, nil, nil
 }
 
-func (p *compiledStmtPool) acquireGenRunner(funcResolver func(string) bool, meta *tableMeta) (*compiledStmtRunner, error) {
+func (p *compiledStmtPool) acquireGenRunner(scope functionScope, meta *tableMeta) (*compiledStmtRunner, error) {
 	if r := p.hot.Swap(nil); r != nil {
 		return r, nil
 	}
 	r := p.pool.Get()
 	if r.stmt == nil {
-		stmt, err := prepareGeneratedEvalStmt(p.sql, funcResolver, meta)
+		stmt, err := prepareGeneratedEvalStmt(p.sql, scope.resolver(), meta)
 		if err != nil {
 			return nil, err
 		}

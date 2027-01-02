@@ -172,14 +172,14 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 	}()
 	for i := range s.slots {
 		if s.slots[i].id == id {
-			return &wasmFuncError{"42P03", "cursor already open"}
+			return &routineError{"42P03", "cursor already open"}
 		}
 		if p == nil && s.slots[i].id == 0 {
 			p = &s.slots[i]
 		}
 	}
 	if len(columns) == 0 {
-		return &wasmFuncError{"42804", "cursor requires a projection"}
+		return &routineError{"42804", "cursor requires a projection"}
 	}
 	if p == nil {
 		if cap(s.slots) == 0 && s.Registry != nil && s.Registry.buffers != nil {
@@ -448,5 +448,5 @@ func (s *ProcedureCursors) ExecCursor(ctx context.Context, id int, t sqlfunc.Int
 		}
 		return found, assignProcedureRow(t, locals, p.columns, p, found)
 	}
-	return false, &wasmFuncError{"34000", "cursor is not open"}
+	return false, &routineError{"34000", "cursor is not open"}
 }

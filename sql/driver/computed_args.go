@@ -46,7 +46,7 @@ func (s *stmt) bindComputedOperands(src string, tree *sqlast.Statement, declared
 }
 
 func (c *conn) customFunction(name string) bool {
-	return c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.HasFunc(name)
+	return visibleFunctions(c.functionRegistry(), c.exec.Options.Extensions).has(name)
 }
 
 // completeArgs coerces the caller's arguments and appends the computed ones.

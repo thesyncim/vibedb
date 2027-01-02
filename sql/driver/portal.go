@@ -232,7 +232,7 @@ func (p *Procedure) exportPortals(s *ProcedureCursors, inputs []sqlfunc.Value) e
 			}
 			name := byteview.String(slot.namebuf)
 			if r.find(name) != nil {
-				return &wasmFuncError{"42P03", "cursor already exists"}
+				return &routineError{"42P03", "cursor already exists"}
 			}
 
 			s.bytes -= slot.bytes
@@ -268,13 +268,13 @@ func (r *PortalRegistry) openSQLPortal(
 		}
 	}()
 	if len(columns) == 0 {
-		return &wasmFuncError{"42804", "cursor requires a projection"}
+		return &routineError{"42804", "cursor requires a projection"}
 	}
 	if r.find(name) != nil {
-		return &wasmFuncError{"42P03", fmt.Sprintf("cursor %q already exists", name)}
+		return &routineError{"42P03", fmt.Sprintf("cursor %q already exists", name)}
 	}
 	if len(r.entries) >= maxSQLCursors {
-		return &wasmFuncError{"54000", "too many open cursors"}
+		return &routineError{"54000", "too many open cursors"}
 	}
 	p.bytes = 128 + int64(len(columns))*16 + int64(len(schema))*128
 	for _, col := range columns {
@@ -368,7 +368,7 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 	c.IsClose = isClose
 	c.IsMove = isMove
 	t := strings.TrimSpace(strings.TrimSuffix(text[headLen:], ";"))
-	bad := func() (PortalCommand, bool, error) { return c, true, &wasmFuncError{"42601", "invalid cursor command"} }
+	bad := func() (PortalCommand, bool, error) { return c, true, &routineError{"42601", "invalid cursor command"} }
 	var prefix string
 	if i := strings.IndexByte(t, '"'); i >= 0 {
 		prefix = t[:i]
@@ -432,7 +432,7 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 				c.count, err = strconv.Atoi(parts[0])
 				if err != nil {
 					if errors.Is(err, strconv.ErrRange) {
-						return c, true, &wasmFuncError{"54000", "cursor fetch count out of range"}
+						return c, true, &routineError{"54000", "cursor fetch count out of range"}
 					}
 					return bad()
 				}
@@ -456,7 +456,7 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 			n, err := strconv.Atoi(parts[0])
 			if err != nil {
 				if errors.Is(err, strconv.ErrRange) {
-					return c, true, &wasmFuncError{"54000", "cursor fetch count out of range"}
+					return c, true, &routineError{"54000", "cursor fetch count out of range"}
 				}
 				return bad()
 			}
@@ -471,7 +471,7 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 	}
 	return c, true, nil
 }
-func missingPortal() error { return &wasmFuncError{"34000", "cursor is not open"} }
+func missingPortal() error { return &routineError{"34000", "cursor is not open"} }
 func (c PortalCommand) isBackward(pos int) bool {
 	switch c.direction {
 	case "prior", "first", "last":
@@ -492,7 +492,7 @@ func (c PortalCommand) isBackward(pos int) bool {
 }
 func (c PortalCommand) planMove(p *exportedPortal) (at, step, count, size int, err error) {
 	if p.noScroll && c.isBackward(p.position) {
-		return 0, 0, 0, 0, &wasmFuncError{"55000", "cursor can only scan forward"}
+		return 0, 0, 0, 0, &routineError{"55000", "cursor can only scan forward"}
 	}
 	n := p.rowCount
 	at, step, count = p.position, 1, c.count

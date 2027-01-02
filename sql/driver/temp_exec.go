@@ -200,7 +200,9 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 	}
 	switch s.tree.Kind {
 	case sqlast.KindCreateExtension, sqlast.KindDropExtension:
-		return s.conn.temps.execMemoryExtension(s.extDDL)
+		res, err := s.conn.temps.execMemoryExtension(s.extDDL)
+		s.conn.exec.Options.Extensions = s.conn.temps.extensions
+		return res, err
 	case sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView, sqlast.KindAnalyze:
 		return s.conn.execMemoryView(ctx, s.views.ddl)
 	case sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:

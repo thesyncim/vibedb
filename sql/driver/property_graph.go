@@ -379,6 +379,9 @@ func (g *sessionGraphs) finish() {
 	w.vertices, w.edges = nil, nil
 	w.indexes = graphIndexes{}
 	w.export, w.exporting = nil, false
+	if cap(w.common) > maxRetainedFlatInsertBuf/4 {
+		w.common = nil
+	}
 	w.incoming = false
 	if cap(w.row) > maxRetainedFlatInsertBuf {
 		w.row = nil

@@ -90,14 +90,18 @@ func (r *statementScalar) bindRuntimeOptions(options ExecOptions) {
 	r.state.Clock, r.state.Replay = toSClock(options.Clock), options.Replay
 	r.state.Sequences, r.state.CatalogFuncs, r.state.Settings = options.Sequences, options.CatalogFuncs, options.Settings
 	r.state.Host = r
-	if r.extState != nil {
-		r.extState.graph = options.Graph
-	}
 	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil || options.TrgmSimilarityThresholdSet || options.Settings != nil) {
 		st := r.ensureExtState()
 		st.extensions, st.customFuncs, st.settings = options.Extensions, options.CustomFuncs, options.Settings
+		if provider, ok := options.CustomFuncs.(interface{ SnapshotFunctions() CustomFuncProvider }); ok {
+			st.customFuncs = provider.SnapshotFunctions()
+		}
 		st.trgmThreshold, st.trgmThresholdSet = options.TrgmSimilarityThreshold, options.TrgmSimilarityThresholdSet
 	}
+	if r.extState != nil {
+		r.extState.graph = options.Graph
+	}
+
 }
 
 func (r *statementScalar) unbindRuntimeOptions() {
@@ -201,8 +205,8 @@ func (r *statementScalar) materializeOutputs(s *Statement, exec *Exec, frame *st
 	for column := r.resultDependencyColumns(); column < len(r.outputs); column++ {
 		result.Columns[column].Cells = resize(result.Columns[column].Cells, rows)
 	}
-	if r.customFuncProvider() != nil && rows > 0 {
-		if handled, batchErr := r.tryExecuteBatchCustomFuncs(s, result, rows, startRow, hasPredicate, sel, options); handled {
+	if rows > 0 && (r.customFuncProvider() != nil || r.extManager() != nil) {
+		if handled, batchErr := r.tryExecuteBatchCustomFuncs(s, result, rows, startRow, hasPredicate, sel, options, &frame.intermediate); handled {
 			return batchErr
 		}
 	}

@@ -150,7 +150,21 @@ func (r *statementScalar) clearValues() {
 	if r.extState != nil {
 		clear(r.extState.args[:])
 		clear(r.extState.argsSlice)
-		clear(r.extState.staged)
+		st := r.extState
+		if int64(cap(st.staged))*scalarCellBytes > 1<<20 {
+			st.staged = nil
+		} else {
+			clear(st.staged)
+		}
+		for i := range st.batchInputs[:cap(st.batchInputs)] {
+			c := &st.batchInputs[:cap(st.batchInputs)][i]
+			if cap(c.Bytes) > maxRetainedScalarEvalArenaBytes {
+				c.Bytes = nil
+			}
+		}
+		if cap(st.batchOutput.Bytes) > maxRetainedScalarEvalArenaBytes {
+			st.batchOutput.Bytes = nil
+		}
 	}
 }
 

@@ -119,10 +119,10 @@ type compiledCheckConstraint struct {
 }
 
 type compiledGenEvalCache struct {
-	sql       string
-	funcCount int
-	keys      []string
-	runner    compiledStmtPool
+	sql         string
+	generations functionGenerations
+	keys        []string
+	runner      compiledStmtPool
 }
 
 type compiledTableConstraints struct {
@@ -791,7 +791,7 @@ func (meta *tableMeta) validateRowChecks(document []byte, fireTriggers bool, env
 		}
 		if violated {
 			if i < len(meta.Triggers) {
-				return &wasmFuncError{"P0001", meta.Triggers[i].Message}
+				return &routineError{"P0001", meta.Triggers[i].Message}
 			}
 			return fmt.Errorf("%w: (%s)", ErrCheckViolation, check.sql)
 		}

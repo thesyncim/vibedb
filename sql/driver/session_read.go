@@ -44,7 +44,7 @@ type readScratch struct {
 // arenas only after the previous cursor and statement are both closed.
 func (s *Session) readForCall(ctx context.Context, text string) (*Prepared, error) {
 	c := s.conn
-	if s.state != SessionIdle || len(text) > 2048 || (c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+	if s.state != SessionIdle || len(text) > 2048 || (c.db != nil && c.db.routines != nil && c.db.routines.Count() != 0) {
 		return s.Prepare(ctx, text)
 	}
 	var reuse readScratch

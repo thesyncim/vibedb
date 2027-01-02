@@ -253,7 +253,7 @@ func (c *dbConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	cn.sequences.Source = connSequences{cn}
 	cn.exec.Options.Sequences = &cn.sequences
 	cn.exec.Options.Extensions = c.db.extensions
-	cn.exec.Options.CustomFuncs = c.db.wasmFuncs
+	cn.exec.Options.CustomFuncs = c.db.routines
 	cn.applySettingDefaults()
 	return cn, nil
 }

@@ -305,10 +305,7 @@ func (d *database) createTableLockedContextJob(
 	var createdSequences *nameTable[*sequenceMeta]
 	columnar := false
 	if ct != nil {
-		var funcResolver func(string) bool
-		if d.wasmFuncs != nil && d.wasmFuncs.Count() > 0 {
-			funcResolver = d.wasmFuncs.HasFunc
-		}
+		funcResolver := visibleFunctions(d.routines, d.extensions).resolver()
 		if err := validateGeneratedColumnDefsWithResolver(ct.Columns, funcResolver); err != nil {
 			return nil, err
 		}

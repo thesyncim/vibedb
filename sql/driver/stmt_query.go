@@ -40,7 +40,7 @@ func (s *stmt) queryRowsCandidates(
 		s.outputProcedure() == nil && s.views == nil && s.conn.exec.Options.Graph == nil &&
 		(s.tree == nil || s.tree.Select == nil || s.tree.Select.LockMode == sqlast.RowLockNone) &&
 		(s.pointCandidate || s.compositePointCandidate) && len(s.dependencies) <= 1 && s.conn.db != nil &&
-		(s.conn.db.wasmFuncs == nil || s.conn.db.wasmFuncs.Count() == 0) {
+		(s.conn.db.routines == nil || s.conn.db.routines.Count() == 0) {
 		if s.query.IsDirectPoint() {
 			if r, ok, err := s.tryFastDirectPointQuery(ctx, args); ok {
 				return r, err
@@ -56,7 +56,7 @@ func (s *stmt) queryRowsCandidates(
 	defer s.conn.leaveStatement()
 	s.conn.applyTrgmExecOptions()
 	isScalarGraphCandidate := s.query != nil && s.query.Table() == "" && len(s.dependencies) == 0 && !s.mutationCTE && !s.explain
-	if s.referencesGraph && isScalarGraphCandidate && (s.conn.exec.Options.Graph == nil || s.conn.exec.Options.Graph.Catalog == nil) &&
+	if isScalarGraphCandidate && (s.referencesGraph || s.conn.functionRegistry().hasGraph()) && (s.conn.exec.Options.Graph == nil || s.conn.exec.Options.Graph.Catalog == nil) &&
 		s.conn.hasPersistentPropertyGraphs() {
 		s.conn.attachSessionGraphsIfNeeded()
 	}

@@ -97,7 +97,7 @@ func (b *compiledTriggerBlock) run(dst, doc, old []byte, maxBytes int, emit trig
 			pc = op.Jump
 			continue
 		default:
-			return nil, &wasmFuncError{"P0001", op.Message}
+			return nil, &routineError{"P0001", op.Message}
 		}
 		pc++
 	}
