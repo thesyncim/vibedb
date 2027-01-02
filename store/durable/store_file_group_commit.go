@@ -244,9 +244,7 @@ func (c *primaryMutationCombiner) resetGroupCommitPresence() {
 		c.seenTable[c.seenKeys[i]] = -1
 	}
 	c.seenUsed = 0
-	for i := range c.seen {
-		c.seen[i].key = nil
-	}
+	clear(c.seen)
 	c.seen = c.seen[:0]
 }
 
@@ -731,10 +729,6 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 		return needsDirect
 	}
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
-		c.failGroupCommitStaged(group, err)
-		return needsDirect
-	}
-	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
 		c.failGroupCommitStaged(group, err)
 		return needsDirect
 	}

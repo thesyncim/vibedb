@@ -316,8 +316,12 @@ func (c *Table) SubmitTypedInsert(
 	slot := ring.acquireSlot()
 	slot.key = slot.keyBuf[:copy(slot.keyBuf[:], key)]
 	slot.doc = slot.docBuf[:copy(slot.docBuf[:], doc)]
-	nTyped := copy(slot.typedBuf[:], typedCols)
-	slot.typedCols = slot.typedBuf[:nTyped]
+	if len(typedCols) > 0 {
+		nTyped := copy(slot.typedBuf[:], typedCols)
+		slot.typedCols = slot.typedBuf[:nTyped]
+	} else {
+		slot.typedCols = nil
+	}
 	slot.before = before
 	slot.published = false
 	slot.err = nil
@@ -328,8 +332,15 @@ func (c *Table) SubmitTypedInsert(
 	if !ring.running {
 		ring.running = true
 		ring.leaderState.Store(-1)
-		ring.mu.Unlock()
-		c.runWALRingLeader(ring, slot)
+		if ring.lastBatchSize.Load() < 2 {
+			ring.group[0] = slot
+			ring.sortOrder[0] = 0
+			ring.mu.Unlock()
+			c.runWALRingLeaderPreloaded(ring, 1)
+		} else {
+			ring.mu.Unlock()
+			c.runWALRingLeader(ring, slot)
+		}
 	} else {
 		ring.pushSlot(slot)
 		ring.queueLen.Store(int32(ring.ringLen))
@@ -457,8 +468,12 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 		slot := slots[i]
 		slot.key = slot.keyBuf[:copy(slot.keyBuf[:], e.Key)]
 		slot.doc = slot.docBuf[:copy(slot.docBuf[:], e.Doc)]
-		nTyped := copy(slot.typedBuf[:], e.TypedCols)
-		slot.typedCols = slot.typedBuf[:nTyped]
+		if len(e.TypedCols) > 0 {
+			nTyped := copy(slot.typedBuf[:], e.TypedCols)
+			slot.typedCols = slot.typedBuf[:nTyped]
+		} else {
+			slot.typedCols = nil
+		}
 		slot.before = e.Before
 		slot.published = false
 		slot.err = nil
@@ -472,10 +487,19 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 	if !ring.running {
 		ring.running = true
 		ring.leaderState.Store(-1)
-		ring.pushSlots(slots[1:])
-		ring.queueLen.Store(int32(ring.ringLen))
-		ring.mu.Unlock()
-		c.runWALRingLeader(ring, slots[0])
+		if ring.lastBatchSize.Load() < 2 {
+			for i := range n {
+				ring.group[i] = slots[i]
+				ring.sortOrder[i] = i
+			}
+			ring.mu.Unlock()
+			c.runWALRingLeaderPreloaded(ring, n)
+		} else {
+			ring.pushSlots(slots[1:])
+			ring.queueLen.Store(int32(ring.ringLen))
+			ring.mu.Unlock()
+			c.runWALRingLeader(ring, slots[0])
+		}
 	} else {
 		ring.pushSlots(slots)
 		ring.queueLen.Store(int32(ring.ringLen))
@@ -612,6 +636,12 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 // and waking its batch.
 var walRingBeforeWakeHook func()
 
+func (c *Table) runWALRingLeaderPreloaded(ring *walRing, n int) {
+	if nextSlot := c.finishWALRingWave(ring, n); nextSlot != nil {
+		c.runWALRingLeader(ring, nextSlot)
+	}
+}
+
 func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 	for {
 		if prev := int(ring.lastBatchSize.Load()); prev >= 2 {
@@ -631,90 +661,95 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 		ring.queueLen.Store(int32(ring.ringLen))
 		ring.mu.Unlock()
 
-		syncStart := time.Now()
-		if n == 1 && !c.primaryPendingParentsNonEmpty.Load() {
-			_, putErr := c.PutWithTypedColumns(self.key, self.doc, self.typedCols)
-			self.published = putErr == nil || c.Generation() != self.before
-			self.err = putErr
-			if putErr == nil {
-				ring.syncEWMA.record(time.Since(syncStart))
-			}
-		} else {
-			if c.flushWALRingBatch(ring.group[:n], ring.sortOrder[:n]) {
-				ring.syncEWMA.record(time.Since(syncStart))
-			}
-		}
-
-		// Collect wake targets under ring.mu, then signal outside the lock
-		// so goready never holds ring.mu. The lists are linked through their
-		// members, not stored on ring: once running is false, another leader
-		// can finish a whole batch before this one has signalled its own.
-		var wakeWaiters *walRingBatchWaiter
-		var wakeSlots *walRingSlot
-		var nextSlot *walRingSlot
-		var promotedSlot *walRingSlot
-		ring.mu.Lock()
-		for i := range n {
-			s := ring.group[i]
-			ring.group[i] = nil
-			if bw := s.batchWaiter; bw != nil {
-				if bw.rem.Add(-1) == 0 {
-					bw.nextWake, wakeWaiters = wakeWaiters, bw
-				}
-			} else if i >= 1 {
-				s.nextWake, wakeSlots = wakeSlots, s
-			}
-		}
-		if ring.ringLen > 0 {
-			if n >= 2 {
-				ring.lastBatchSize.Store(int32(n))
-			} else {
-				ring.lastBatchSize.Store(0)
-			}
-			nextSlot = ring.popSlot()
-			ring.queueLen.Store(int32(ring.ringLen))
-			if nextSlot.batchWaiter == nil {
-				nextSlot.promoted = true
-				promotedSlot = nextSlot
-			}
-		} else {
-			ring.running = false
-			if n >= 2 {
-				hold := adaptiveFastSyncHold(ring.syncEWMA.load(), false)
-				ring.lastBatchSize.Store(int32(n))
-				ring.leaderState.Store(time.Now().Add(hold).UnixNano())
-			} else {
-				ring.lastBatchSize.Store(0)
-				ring.leaderState.Store(0)
-			}
-		}
-		ring.mu.Unlock()
-		if hook := walRingBeforeWakeHook; hook != nil {
-			hook()
-		}
-		// A woken member can be reused at once, so unlink it before signalling.
-		for bw := wakeWaiters; bw != nil; {
-			next := bw.nextWake
-			bw.nextWake = nil
-			bw.done <- struct{}{}
-			bw = next
-		}
-		for s := wakeSlots; s != nil; {
-			next := s.nextWake
-			s.nextWake = nil
-			s.done <- struct{}{}
-			s = next
-		}
-		if promotedSlot != nil {
-			promotedSlot.done <- struct{}{}
+		nextSlot := c.finishWALRingWave(ring, n)
+		if nextSlot == nil {
 			return
 		}
-		if nextSlot != nil {
-			self = nextSlot
-			continue
-		}
-		return
+		self = nextSlot
 	}
+}
+
+func (c *Table) finishWALRingWave(ring *walRing, n int) *walRingSlot {
+	syncStart := time.Now()
+	if n == 1 && !c.primaryPendingParentsNonEmpty.Load() {
+		self := ring.group[0]
+		_, putErr := c.PutWithTypedColumns(self.key, self.doc, self.typedCols)
+		self.published = putErr == nil || c.Generation() != self.before
+		self.err = putErr
+		if putErr == nil {
+			ring.syncEWMA.record(time.Since(syncStart))
+		}
+	} else {
+		if c.flushWALRingBatch(ring.group[:n], ring.sortOrder[:n]) {
+			ring.syncEWMA.record(time.Since(syncStart))
+		}
+	}
+
+	// Collect wake targets under ring.mu, then signal outside the lock
+	// so goready never holds ring.mu. The lists are linked through their
+	// members, not stored on ring: once running is false, another leader
+	// can finish a whole batch before this one has signalled its own.
+	var wakeWaiters *walRingBatchWaiter
+	var wakeSlots *walRingSlot
+	var nextSlot *walRingSlot
+	var promotedSlot *walRingSlot
+	ring.mu.Lock()
+	for i := range n {
+		s := ring.group[i]
+		ring.group[i] = nil
+		if bw := s.batchWaiter; bw != nil {
+			if bw.rem.Add(-1) == 0 {
+				bw.nextWake, wakeWaiters = wakeWaiters, bw
+			}
+		} else if i >= 1 {
+			s.nextWake, wakeSlots = wakeSlots, s
+		}
+	}
+	if ring.ringLen > 0 {
+		if n >= 2 {
+			ring.lastBatchSize.Store(int32(n))
+		} else {
+			ring.lastBatchSize.Store(0)
+		}
+		nextSlot = ring.popSlot()
+		ring.queueLen.Store(int32(ring.ringLen))
+		if nextSlot.batchWaiter == nil {
+			nextSlot.promoted = true
+			promotedSlot = nextSlot
+		}
+	} else {
+		ring.running = false
+		if n >= 2 {
+			hold := adaptiveFastSyncHold(ring.syncEWMA.load(), false)
+			ring.lastBatchSize.Store(int32(n))
+			ring.leaderState.Store(time.Now().Add(hold).UnixNano())
+		} else {
+			ring.lastBatchSize.Store(0)
+			ring.leaderState.Store(0)
+		}
+	}
+	ring.mu.Unlock()
+	if hook := walRingBeforeWakeHook; hook != nil {
+		hook()
+	}
+	// A woken member can be reused at once, so unlink it before signalling.
+	for bw := wakeWaiters; bw != nil; {
+		next := bw.nextWake
+		bw.nextWake = nil
+		bw.done <- struct{}{}
+		bw = next
+	}
+	for s := wakeSlots; s != nil; {
+		next := s.nextWake
+		s.nextWake = nil
+		s.done <- struct{}{}
+		s = next
+	}
+	if promotedSlot != nil {
+		promotedSlot.done <- struct{}{}
+		return nil
+	}
+	return nextSlot
 }
 
 func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) (syncedOK bool) {

@@ -304,7 +304,8 @@ func TestOrdinaryBufferedDeltaFullBatchFallsBackWithoutGrowth(t *testing.T) {
 		coll.writer.Unlock()
 		t.Fatal("ordinary buffered suffix is not eligible for journal planning")
 	}
-	_, _, complete, err := coll.prepareBufferedJournalDeltaLocked(after, target)
+	var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
+	_, _, complete, err := coll.prepareBufferedJournalDeltaLocked(after, target, stackEntries[:])
 	coll.writer.Unlock()
 	if err != nil {
 		t.Fatalf("prepare buffered journal delta: %v", err)
