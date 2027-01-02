@@ -355,28 +355,7 @@ func (s *Statement) runIntoFrameMode(
 		return cur, err
 	}
 	if set := s.setSQL(); set != nil {
-		if s.nested.ownsCTEs && s.nested.ctes != nil {
-			defer s.nested.ctes.releaseExecution(frame)
-		}
-		limit := e.Options.ResultBytes
-		if intermediateResource != "" {
-			limit = frame.intermediate.remaining()
-			if limit == 0 {
-				return Cursor{}, &IntermediateBudgetError{
-					Resource: intermediateResource,
-					Bytes:    saturatedBytes(frame.intermediate.used, 1),
-					Limit:    frame.intermediate.limit,
-				}
-			}
-			e.Options.ResultBytes = limit
-		}
-		cursor, err := set.runIntoFrame(e, src, args, frame, intermediateResource)
-		if err != nil && intermediateResource != "" {
-			err = translateSetIntermediateError(
-				err, frame, limit, intermediateResource,
-			)
-		}
-		return cursor, err
+		return s.runSetIntoFrame(e, src, args, frame, intermediateResource, set)
 	}
 	runSource := src
 	if s.sourceIndependent() {
@@ -434,67 +413,128 @@ func (s *Statement) runIntoFrameMode(
 		e.Options.ResultBytes = remaining
 	}
 	if scalar := s.scalarStatement(); scalar != nil {
-		options := e.Options
-		remaining := frame.intermediate.remaining()
-		if remaining == 0 {
-			s.releaseRelations(frame)
+		return s.runScalarIntoFrame(
+			scalar, e, src, runSource, args, frame,
+			intermediateResource, correlations,
+		)
+	}
+	return s.runFinalQueryIntoFrame(e, runSource, frame, intermediateResource, correlations)
+}
+
+func (s *Statement) runSetIntoFrame(
+	e *Exec,
+	src Source,
+	args []any,
+	frame *statementFrame,
+	intermediateResource string,
+	set *statementSetSQL,
+) (Cursor, error) {
+	if s.nested.ownsCTEs && s.nested.ctes != nil {
+		defer s.nested.ctes.releaseExecution(frame)
+	}
+	limit := e.Options.ResultBytes
+	if intermediateResource != "" {
+		limit = frame.intermediate.remaining()
+		if limit == 0 {
 			return Cursor{}, &IntermediateBudgetError{
-				Resource: "scalar dependency result",
+				Resource: intermediateResource,
 				Bytes:    saturatedBytes(frame.intermediate.used, 1),
 				Limit:    frame.intermediate.limit,
 			}
 		}
-		e.Options.ResultRows = -1
-		e.Options.ResultBytes = remaining
-		var err error
-		if tb := s.nested.tableBatch; tb != nil {
-			err = tb.fill(e, runSource, options.Cancel)
-		} else if s.tablePlan != nil && runSource.kind == sourceTableBatches {
-			err = s.q.runIntoTableBatches(e, runSource, s.tablePlan, correlations)
-		} else {
-			err = s.q.runIntoCorrelations(e, runSource, correlations)
-		}
-		e.Options = options
-		if err != nil {
-			used := frame.intermediate.used
-			e.clearBorrowedViews()
-			s.releaseRelations(frame)
-			var resultErr *ResultBudgetError
-			if errors.As(err, &resultErr) && resultErr.ByteLimit == remaining {
-				return Cursor{}, &IntermediateBudgetError{
-					Resource: "scalar dependency result",
-					Bytes:    saturatedBytes(used, resultErr.Bytes),
-					Limit:    frame.intermediate.limit,
-				}
-			}
-			return Cursor{}, err
-		}
-		cursor, err := scalar.execute(s, e, src, args, frame, options, intermediateResource)
-		if err != nil {
-			s.releaseRelations(frame)
-		}
-		return cursor, err
+		e.Options.ResultBytes = limit
 	}
-	var runErr error
+	cursor, err := set.runIntoFrame(e, src, args, frame, intermediateResource)
+	if err != nil && intermediateResource != "" {
+		err = translateSetIntermediateError(
+			err, frame, limit, intermediateResource,
+		)
+	}
+	return cursor, err
+}
+
+func (s *Statement) runQueryIntoCorrelations(
+	e *Exec,
+	runSource Source,
+	correlations []scalar,
+) error {
 	if s.tablePlan != nil && runSource.kind == sourceTableBatches {
-		runErr = s.q.runIntoTableBatches(e, runSource, s.tablePlan, correlations)
-	} else {
-		runErr = s.q.runIntoCorrelations(e, runSource, correlations)
+		return s.q.runIntoTableBatches(e, runSource, s.tablePlan, correlations)
 	}
-	if runErr != nil {
+	return s.q.runIntoCorrelations(e, runSource, correlations)
+}
+
+func (s *Statement) runScalarIntoFrame(
+	scalar *statementScalar,
+	e *Exec,
+	src Source,
+	runSource Source,
+	args []any,
+	frame *statementFrame,
+	intermediateResource string,
+	correlations []scalar,
+) (Cursor, error) {
+	options := e.Options
+	remaining := frame.intermediate.remaining()
+	if remaining == 0 {
+		s.releaseRelations(frame)
+		return Cursor{}, &IntermediateBudgetError{
+			Resource: "scalar dependency result",
+			Bytes:    saturatedBytes(frame.intermediate.used, 1),
+			Limit:    frame.intermediate.limit,
+		}
+	}
+	e.Options.ResultRows = -1
+	e.Options.ResultBytes = remaining
+	var err error
+	if tb := s.nested.tableBatch; tb != nil {
+		err = tb.fill(e, runSource, options.Cancel)
+	} else {
+		err = s.runQueryIntoCorrelations(e, runSource, correlations)
+	}
+	e.Options = options
+	if err != nil {
+		used := frame.intermediate.used
+		e.clearBorrowedViews()
+		s.releaseRelations(frame)
+		if resultErr, ok := errors.AsType[*ResultBudgetError](err); ok && resultErr.ByteLimit == remaining {
+			return Cursor{}, &IntermediateBudgetError{
+				Resource: "scalar dependency result",
+				Bytes:    saturatedBytes(used, resultErr.Bytes),
+				Limit:    frame.intermediate.limit,
+			}
+		}
+		return Cursor{}, err
+	}
+	cursor, err := scalar.execute(s, e, src, args, frame, options, intermediateResource)
+	if err != nil {
+		s.releaseRelations(frame)
+	}
+	return cursor, err
+}
+
+func (s *Statement) runFinalQueryIntoFrame(
+	e *Exec,
+	runSource Source,
+	frame *statementFrame,
+	intermediateResource string,
+	correlations []scalar,
+) (Cursor, error) {
+	if runErr := s.runQueryIntoCorrelations(e, runSource, correlations); runErr != nil {
 		// A relation execution may have parked grouped/order state that borrows
 		// its spool before a later result-budget or cancellation error. Sever
 		// every parent view before resetting the statement-owned spool.
 		used := frame.intermediate.used
 		e.clearBorrowedViews()
 		s.releaseRelations(frame)
-		var resultErr *ResultBudgetError
-		if intermediateResource != "" && errors.As(runErr, &resultErr) &&
-			resultErr.ByteLimit == e.Options.ResultBytes {
-			return Cursor{}, &IntermediateBudgetError{
-				Resource: intermediateResource,
-				Bytes:    saturatedBytes(used, resultErr.Bytes),
-				Limit:    frame.intermediate.limit,
+		if intermediateResource != "" {
+			if resultErr, ok := errors.AsType[*ResultBudgetError](runErr); ok &&
+				resultErr.ByteLimit == e.Options.ResultBytes {
+				return Cursor{}, &IntermediateBudgetError{
+					Resource: intermediateResource,
+					Bytes:    saturatedBytes(used, resultErr.Bytes),
+					Limit:    frame.intermediate.limit,
+				}
 			}
 		}
 		return Cursor{}, runErr
@@ -700,12 +740,18 @@ func (cursor *Cursor) measureSubqueryValues(
 			known++
 			text, _ := cell.Text()
 			payload = saturatedBytes(payload, int64(len(text)))
-		default:
-			if allowJSONB && cell.Kind() == TypeJSON {
+		case TypeJSON:
+			if allowJSONB {
 				known++
 				payload = saturatedBytes(payload, int64(encodedCellJSONBytes(cell)))
 				continue
 			}
+			err = fmt.Errorf(
+				"query: a subquery predicate requires scalar values, got %v",
+				cell.Kind(),
+			)
+			return
+		default:
 			err = fmt.Errorf(
 				"query: a subquery predicate requires scalar values, got %v",
 				cell.Kind(),
@@ -728,10 +774,11 @@ func (sub *statementSubquery) materializeValues(
 		if !next {
 			return nil
 		}
-		if cursor.Cell(0).Kind() == TypeNull {
+		cell := cursor.Cell(0)
+		if cell.Kind() == TypeNull {
 			continue
 		}
-		value, known, err := sub.slots[slot].fromCellSemantic(cursor.Cell(0), sub.allowJSONB)
+		value, known, err := sub.slots[slot].fromCellSemantic(cell, sub.allowJSONB)
 		if err != nil {
 			return err
 		}

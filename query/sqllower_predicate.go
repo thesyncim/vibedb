@@ -82,7 +82,7 @@ func (s *Statement) lowerNode(e *sqlast.Expr, wantTrue bool, args []any) (Predic
 			// predArrayQuant evaluates exact PostgreSQL 3VL directly: slot=0
 			// matches TRUE and slot=1 matches FALSE, so NULL arrays and NULL
 			// elements stay UNKNOWN under NOT instead of becoming TRUE.
-			if !(wantTrue != e.Negated) {
+			if wantTrue == e.Negated {
 				form.pred.slot = 1
 			}
 			return form.pred, nil
@@ -129,36 +129,50 @@ func (s *Statement) combine(kind predKind, kids []*sqlast.Expr, wantTrue bool, a
 			s.stack = append(s.stack, p)
 			continue
 		}
-		if kind == predAnd {
-			if alwaysTrue(p) {
-				continue
-			}
-			if alwaysFalse(p) {
-				return neverTrue(), nil
-			}
-		} else {
-			if alwaysFalse(p) {
-				continue
-			}
-			if alwaysTrue(p) {
-				return alwaysTruePred(), nil
-			}
+		skip, shortCircuit, folded := foldCombineOperand(kind, p)
+		if shortCircuit {
+			return folded, nil
+		}
+		if skip {
+			continue
 		}
 		s.stack = append(s.stack, p)
 	}
-	operands := s.stack[base:]
+	return s.finishCombine(kind, s.stack[base:]), nil
+}
+
+func foldCombineOperand(kind predKind, p Predicate) (skip, shortCircuit bool, folded Predicate) {
+	if kind == predAnd {
+		if alwaysTrue(p) {
+			return true, false, Predicate{}
+		}
+		if alwaysFalse(p) {
+			return false, true, neverTrue()
+		}
+		return false, false, Predicate{}
+	}
+	if alwaysFalse(p) {
+		return true, false, Predicate{}
+	}
+	if alwaysTrue(p) {
+		return false, true, alwaysTruePred()
+	}
+	return false, false, Predicate{}
+}
+
+func (s *Statement) finishCombine(kind predKind, operands []Predicate) Predicate {
 	switch len(operands) {
 	case 0:
 		if kind == predAnd {
-			return alwaysTruePred(), nil
+			return alwaysTruePred()
 		}
-		return neverTrue(), nil
+		return neverTrue()
 	case 1:
-		return operands[0], nil
+		return operands[0]
 	default:
 		nodes := s.c.operands(len(operands))
 		nodes = append(nodes, operands...)
-		return Predicate{kind: kind, kids: nodes}, nil
+		return Predicate{kind: kind, kids: nodes}
 	}
 }
 
@@ -373,16 +387,11 @@ func (s *Statement) stringPatternForm(e *sqlast.Expr, args []any, what string, b
 	if !known {
 		return leafForm{noTrue: true, noFalse: true}, nil
 	}
-	var pattern string
-	switch v := value.(type) {
-	case *string:
-		pattern = *v
-	case string:
-		pattern = v
-	default:
+	pattern, ok := value.(*string)
+	if !ok {
 		return leafForm{}, fmt.Errorf("%w: %s must be a string, got %T", ErrParameterType, what, value)
 	}
-	return leafForm{pred: build(spec, pattern), guard: isString(spec)}, nil
+	return leafForm{pred: build(spec, *pattern), guard: isString(spec)}, nil
 }
 
 func (s *Statement) likeForm(e *sqlast.Expr, args []any) (leafForm, error) {
@@ -427,21 +436,14 @@ func (s *Statement) containsForm(e *sqlast.Expr, args []any) (leafForm, error) {
 		if !known {
 			return leafForm{noTrue: true, noFalse: true}, nil
 		}
-		var needle string
-		switch x := v.(type) {
-		case string:
-			needle = x
-		case *string:
-			needle = *x
-		case []byte:
-			needle = string(x)
-		default:
+		needle, ok := v.(*string)
+		if !ok {
 			return leafForm{}, fmt.Errorf(
 				"%w: '@>' operand must be a JSON string or bytes, got %T",
 				ErrParameterType, v,
 			)
 		}
-		return s.containsNeedleForm(spec, needle), nil
+		return s.containsNeedleForm(spec, *needle), nil
 	}
 	return s.containsNeedleForm(spec, e.Value.Text), nil
 }
@@ -461,7 +463,7 @@ func (s *Statement) jsonExistsForm(e *sqlast.Expr, args []any) (leafForm, error)
 	spec := s.spec(e.Path)
 	guard := s.c.not(IsNull(spec))
 	if len(e.List) > 0 {
-		keys := make([]any, 0, len(e.List))
+		keys := s.c.boxes.alloc(len(e.List))[:0]
 		for _, op := range e.List {
 			if s.prepareMode && op.Kind == sqlast.OperandParam {
 				keys = append(keys, "")
@@ -488,7 +490,9 @@ func (s *Statement) jsonExistsForm(e *sqlast.Expr, args []any) (leafForm, error)
 	if !known {
 		return leafForm{noTrue: true, noFalse: true}, nil
 	}
-	return leafForm{pred: JSONExists(spec, false, v), guard: guard}, nil
+	keys := s.c.boxes.alloc(1)
+	keys[0] = v
+	return leafForm{pred: JSONExists(spec, false, keys...), guard: guard}, nil
 }
 
 func (s *Statement) lowerArrayQuantParam(e *sqlast.Expr, wantTrue bool, args []any) (Predicate, error) {
@@ -563,37 +567,16 @@ func (s *Statement) lowerArrayQuantParam(e *sqlast.Expr, wantTrue bool, args []a
 		cmpPred.sem = sem
 		form := leafForm{pred: cmpPred, guard: guard}
 		p := s.resolve(form, want)
-		if combineKind == predAnd {
-			if alwaysTrue(p) {
-				continue
-			}
-			if alwaysFalse(p) {
-				return neverTrue(), nil
-			}
-		} else {
-			if alwaysFalse(p) {
-				continue
-			}
-			if alwaysTrue(p) {
-				return alwaysTruePred(), nil
-			}
+		skip, shortCircuit, folded := foldCombineOperand(combineKind, p)
+		if shortCircuit {
+			return folded, nil
+		}
+		if skip {
+			continue
 		}
 		s.stack = append(s.stack, p)
 	}
-	operands := s.stack[base:]
-	switch len(operands) {
-	case 0:
-		if combineKind == predAnd {
-			return alwaysTruePred(), nil
-		}
-		return neverTrue(), nil
-	case 1:
-		return operands[0], nil
-	default:
-		nodes := s.c.operands(len(operands))
-		nodes = append(nodes, operands...)
-		return Predicate{kind: combineKind, kids: nodes}, nil
-	}
+	return s.finishCombine(combineKind, s.stack[base:]), nil
 }
 
 func (s *Statement) arrayQuantForm(e *sqlast.Expr, args []any) (leafForm, error) {
