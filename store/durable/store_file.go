@@ -753,6 +753,9 @@ type tableResources struct {
 	file          *os.File
 	readFile      *os.File
 	writeFile     *os.File
+	readMapMu     sync.RWMutex
+	readMap       atomic.Pointer[storeio.MmapReadWindow]
+	readMapClosed bool
 	committer     *storeio.Committer
 	reclaimer     *storeio.ExtentReclaimer
 	pageValidator *fileStorePageValidator
