@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/pkg/tableaccess"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -120,11 +121,24 @@ func (p *plan) runFileInto(
 		// correctness workaround: they are unsafe here, not merely unprofitable.
 		return p.runFileJoinedBatched(e, snapshot, catalog, n, stats)
 	}
+	if handled, directErr := p.tryRunFileDirect(e, snapshot, n.memoryBytes/2, &stats); handled {
+		return directErr
+	}
+	result, stats, err := p.runFileSnapshotBatched(e, snapshot, nil, nil, n, stats)
+	e.Result, e.Stats = result, stats
+	return err
+}
+
+func (p *plan) tryRunFileDirect(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	plannerMemory int64,
+	stats *ExecStats,
+) (bool, error) {
 	// At most half of work memory is offered to an index plan. The admitted
 	// worst-case capacity is debited from the batched executor if the direct
 	// lane declines, while the other half guarantees a scan fallback remains
 	// available without turning an optional index into a resource error.
-	plannerMemory := n.memoryBytes / 2
 	directIndex, handled, directErr := p.runDirectFileIndexedCount(
 		snapshot, e, plannerMemory,
 	)
@@ -136,31 +150,29 @@ func (p *plan) runFileInto(
 		stats.IndexRecheckRows = directIndex.rechecks
 		stats.CandidateRows = directIndex.rows
 		stats.CandidateChunks = directIndex.chunks
-		e.Stats = stats
+		e.Stats = *stats
 		if directErr == nil {
 			directErr = e.Workspace.cancel.err()
 		}
-		return directErr
+		return true, directErr
 	}
 	coveringColumns, handled, directErr := p.runDirectFileAggregate(snapshot, e)
 	if handled {
 		stats.CoveringColumns = coveringColumns
-		e.Stats = stats
+		e.Stats = *stats
 		if directErr == nil {
 			directErr = e.Workspace.cancel.err()
 		}
-		return directErr
+		return true, directErr
 	}
-	if packedStats, handled, directErr := p.tryRunFastColumnFilterPacked(snapshot, e, stats); handled {
+	if packedStats, handled, directErr := p.tryRunFastColumnFilterPacked(snapshot, e, *stats); handled {
 		e.Stats = packedStats
 		if directErr == nil {
 			directErr = e.Workspace.cancel.err()
 		}
-		return directErr
+		return true, directErr
 	}
-	result, stats, err := p.runFileSnapshotBatched(e, snapshot, nil, nil, n, stats)
-	e.Result, e.Stats = result, stats
-	return err
+	return false, nil
 }
 
 // runFileOverlayInto executes the exact merged view of one durable snapshot
@@ -213,6 +225,205 @@ func (p *plan) primaryOrdered(source *FileRangeSource) bool {
 // runFileSnapshotBatched is kept outside the direct covering dispatcher so
 // goroutine captures in the general executor cannot force the fast path's
 // stats and fallback workspace onto the heap.
+func (p *plan) planFileBatchFilters(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	overlay FileOverlay,
+	rangeSource *FileRangeSource,
+	work *heapWorkBudget,
+	stats *ExecStats,
+) (candidateMasks []store.Mask, skipFilter *durable.DataSkippingFilter, err error) {
+	candidateMasks, plannerBytes, err := p.fileCandidateMasksBoundedWithStats(
+		snapshot, &e.file.index, &e.Workspace, work.remaining()/2,
+		e.Options.GrowWorkBudgetOnIndexDecline, e.Options.TableStats,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := e.Workspace.cancel.err(); err != nil {
+		return nil, nil, err
+	}
+	if plannerBytes != 0 {
+		if err := work.admit("durable candidate-planner workspace", plannerBytes); err != nil {
+			return nil, nil, err
+		}
+	}
+	if candidateMasks == nil && overlay == nil && rangeSource == nil &&
+		!p.requiresSQLDomainScan() &&
+		work.remaining() >= durable.DataSkippingFilterMemoryBytes {
+		var enabled bool
+		enabled, err = p.fileDataSkippingFilter(
+			snapshot, &e.file.skipFilter, e.file.skipPredicates[:],
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		if enabled {
+			if err := work.admit(
+				"durable data-skipping workspace",
+				durable.DataSkippingFilterMemoryBytes,
+			); err != nil {
+				return nil, nil, err
+			}
+			skipFilter = &e.file.skipFilter
+		}
+	}
+	stats.IndexLookups = e.Workspace.storeIndexProbes
+	stats.IndexBounded = candidateMasks != nil
+	indexMetrics := e.file.index.Metrics()
+	stats.IndexPostingPages = int(min(indexMetrics.PostingPages, uint64(^uint(0)>>1)))
+	stats.IndexCertificateRows = indexMetrics.CertificateRows
+	stats.IndexRecheckRows = indexMetrics.DocumentRecheckRows
+	if stats.IndexBounded {
+		for _, mask := range candidateMasks {
+			rows := bits.OnesCount64(mask.Bits)
+			if rows == 0 {
+				continue
+			}
+			stats.CandidateRows += uint64(rows)
+			stats.CandidateChunks++
+		}
+	}
+	return candidateMasks, skipFilter, nil
+}
+
+func (p *plan) tryRunFileSmallPlans(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	rangeSource *FileRangeSource,
+	candidateMasks []store.Mask,
+	n normalizedFileOptions,
+	stats *ExecStats,
+	orderedLimit bool,
+) (bool, error) {
+	if len(p.joins) != 0 || len(p.marks) != 0 || p.requiresSQLDomainScan() {
+		return false, nil
+	}
+	// Stream a fully covered bounded range in physical order when SQL
+	// requires no other. The projected reader enforces result budgets.
+	streamRange := rangeSource != nil && len(rangeSource.lower) > 0 && len(rangeSource.upper) > 0 &&
+		rangeSource.predicatePath != "" && rangeSource.predicatePath == rangeSource.orderedPath &&
+		!p.hasLimit && (len(p.order) == 0 || p.primaryOrdered(rangeSource)) && candidateMasks == nil
+	if candidateMasks != nil && stats.CandidateRows <= fileSmallAggMaxRows {
+		if handled, runErr := p.tryRunFileMasksProjected(e, snapshot, rangeSource, candidateMasks, n, stats); handled {
+			return true, runErr
+		}
+	}
+	if !p.grouped && !p.hasAggregate &&
+		(streamRange || orderedLimit && p.limit <= fileSmallMaxRows || candidateMasks != nil && stats.CandidateRows <= fileSmallMaxRows) {
+		if handled, runErr := p.runFileSmall(e, snapshot, rangeSource, candidateMasks, n, stats, orderedLimit || streamRange); handled {
+			return true, runErr
+		}
+	}
+	if (p.grouped || p.singleRow) && candidateMasks != nil && stats.CandidateRows <= fileSmallAggMaxRows {
+		if handled, runErr := p.runFileSmallAgg(e, snapshot, rangeSource, candidateMasks, n, stats); handled {
+			return true, runErr
+		}
+	}
+	return false, nil
+}
+
+func (p *plan) tryRunFileColumnFastPaths(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	columns *tableaccess.Pushdown,
+	rangeSource *FileRangeSource,
+	skipFilter *durable.DataSkippingFilter,
+	n normalizedFileOptions,
+	stats ExecStats,
+	inline bool,
+) (Result, ExecStats, bool, error) {
+	if p.grouped && rangeSource == nil && skipFilter == nil &&
+		((inline && (e.Options.Workers <= 1 || n.memoryBytes <= 0)) ||
+			(p.where == nil && len(p.groupCols) == 1 && e.Options.MemoryBytes == 0 && snapshot.Len() <= hyperDefaultRadixThreshold)) {
+		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+			return res, fastStats, true, fastErr
+		}
+	}
+	if p.singleRow && rangeSource == nil && n.workers == 1 {
+		if res, fastStats, handled, fastErr := p.tryRunFastColumnFilter(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+			return res, fastStats, true, fastErr
+		}
+	}
+	if inline && !p.grouped && !p.hasAggregate &&
+		len(p.order) == 1 && p.hasLimit && p.limit > 0 && p.limit <= 4096 &&
+		rangeSource == nil && skipFilter == nil &&
+		!p.requiresSQLDomainScan() && len(p.joins) == 0 && len(p.marks) == 0 && p.matchCount == 0 {
+		if res, fastStats, handled, fastErr := p.tryRunFileVecTopK(e, snapshot, columns, &e.file.columns, n, stats); handled {
+			return res, fastStats, true, fastErr
+		}
+	}
+	return Result{}, ExecStats{}, false, nil
+}
+
+func (p *plan) configureFileScanMode(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	overlay FileOverlay,
+	rangeSource *FileRangeSource,
+	candidateMasks []store.Mask,
+	n *normalizedFileOptions,
+	stats *ExecStats,
+	oneBatch uint64,
+) (columns *tableaccess.Pushdown, inline bool) {
+	inline = stats.RowsTotal <= oneBatch ||
+		overlay == nil && candidateMasks != nil && stats.CandidateRows <= oneBatch
+	if overlay == nil && candidateMasks == nil && (rangeSource == nil || rangeSource.keep.filter == nil) &&
+		snapshot.HasDocumentLeaves() {
+		columns = p.columnScan(&e.file.columns)
+	}
+	if columns != nil {
+		// Small full-table scans (<16k rows) run faster inline on the caller
+		// than paying 16-worker pool wake/park and madvise overhead.
+		if e.Options.Workers == 0 && stats.RowsTotal <= 16_384 {
+			inline = true
+		}
+		inline = inline || n.workers == 1
+		n.workers = int(min(uint64(n.workers), stats.RowsTotal/oneBatch+1))
+		stats.Workers = n.workers
+	}
+	if inline {
+		n.workers, stats.Workers = 1, 1
+	}
+	return columns, inline
+}
+
+func (p *plan) collectFilePoolOutcome(
+	e *Exec,
+	m *fileMerge,
+	scan fileScanResult,
+	skipFilter *durable.DataSkippingFilter,
+	stats *ExecStats,
+) error {
+	stats.BufferedBytes = m.buffered
+	// Hand frontier backing arrays back to Exec before any error return so warm
+	// executions retain capacity without pinning previous-run arena entries.
+	e.file.rows, e.file.rowRuns, e.file.groupRuns = m.rows, m.rowRuns, m.groupRuns
+	e.file.groupSet = m.groups
+	stats.RowsScanned = scan.rows + m.scanned
+	if skipFilter != nil {
+		skipped := skipFilter.Metrics()
+		stats.DataSkippedRows = skipped.Rows
+		stats.DataSkippedStripes = skipped.Stripes
+		e.Options.EngineStats.AddZonemap(skipped.Stripes, 0)
+	}
+	stats.Batches = scan.batches + m.extra
+	stats.PeakBatchRows = max(scan.peakRows, m.peakRows)
+	stats.PeakBatchBytes = max(scan.peakBytes, m.peakBytes)
+	firstErr := fileExecutionError(m.err, scan.err)
+	if firstErr == nil {
+		firstErr = e.Options.Cancel.err()
+	}
+	if firstErr != nil {
+		clear(m.rows)
+		e.file.rows = m.rows[:0]
+		e.file.groupIndex.reset()
+		clear(m.groups)
+		e.file.groupSet = m.groups[:0]
+	}
+	return firstErr
+}
+
 func (p *plan) runFileSnapshotBatched(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -245,44 +456,9 @@ func (p *plan) runFileSnapshotBatched(
 			return res, fastStats, fastErr
 		}
 	}
-	candidateMasks, plannerBytes, err := p.fileCandidateMasksBoundedWithStats(
-		snapshot, &e.file.index, &e.Workspace, work.remaining()/2,
-		e.Options.GrowWorkBudgetOnIndexDecline, e.Options.TableStats,
-	)
+	candidateMasks, skipFilter, err := p.planFileBatchFilters(e, snapshot, overlay, rangeSource, work, &stats)
 	if err != nil {
 		return result, stats, err
-	}
-	if err := e.Workspace.cancel.err(); err != nil {
-		return result, stats, err
-	}
-	if plannerBytes != 0 {
-		if err := work.admit(
-			"durable candidate-planner workspace",
-			plannerBytes,
-		); err != nil {
-			return result, stats, err
-		}
-	}
-	var skipFilter *durable.DataSkippingFilter
-	if candidateMasks == nil && overlay == nil && rangeSource == nil &&
-		!p.requiresSQLDomainScan() &&
-		work.remaining() >= durable.DataSkippingFilterMemoryBytes {
-		var enabled bool
-		enabled, err = p.fileDataSkippingFilter(
-			snapshot, &e.file.skipFilter, e.file.skipPredicates[:],
-		)
-		if err != nil {
-			return result, stats, err
-		}
-		if enabled {
-			if err := work.admit(
-				"durable data-skipping workspace",
-				durable.DataSkippingFilterMemoryBytes,
-			); err != nil {
-				return result, stats, err
-			}
-			skipFilter = &e.file.skipFilter
-		}
 	}
 	n.memoryBytes = work.remaining()
 	// A fileArena's controlled growth retains earlier generations while the
@@ -291,44 +467,8 @@ func (p *plan) runFileSnapshotBatched(
 	// quarter of the unreserved account leaves room for that real backing
 	// storage rather than treating logical row bytes as allocated capacity.
 	n.mergeBytes = max(int64(1), n.memoryBytes/4)
-	stats.IndexLookups = e.Workspace.storeIndexProbes
-	stats.IndexBounded = candidateMasks != nil
-	indexMetrics := e.file.index.Metrics()
-	stats.IndexPostingPages = int(min(
-		indexMetrics.PostingPages, uint64(^uint(0)>>1),
-	))
-	stats.IndexCertificateRows = indexMetrics.CertificateRows
-	stats.IndexRecheckRows = indexMetrics.DocumentRecheckRows
-	if stats.IndexBounded {
-		for _, mask := range candidateMasks {
-			rows := bits.OnesCount64(mask.Bits)
-			if rows == 0 {
-				continue
-			}
-			stats.CandidateRows += uint64(rows)
-			stats.CandidateChunks++
-		}
-	}
-	// Stream a fully covered bounded range in physical order when SQL
-	// requires no other. The projected reader enforces result budgets.
-	streamRange := rangeSource != nil && len(rangeSource.lower) > 0 && len(rangeSource.upper) > 0 &&
-		rangeSource.predicatePath != "" && rangeSource.predicatePath == rangeSource.orderedPath &&
-		!p.hasLimit && (len(p.order) == 0 || p.primaryOrdered(rangeSource)) && candidateMasks == nil
-	if overlay == nil && candidateMasks != nil && len(p.joins) == 0 && len(p.marks) == 0 &&
-		!p.requiresSQLDomainScan() && stats.CandidateRows <= fileSmallAggMaxRows {
-		if handled, runErr := p.tryRunFileMasksProjected(e, snapshot, rangeSource, candidateMasks, n, &stats); handled {
-			return e.Result, stats, runErr
-		}
-	}
-	if overlay == nil && !p.grouped && !p.hasAggregate && len(p.joins) == 0 && len(p.marks) == 0 && !p.requiresSQLDomainScan() &&
-		(streamRange || orderedLimit && p.limit <= fileSmallMaxRows || candidateMasks != nil && stats.CandidateRows <= fileSmallMaxRows) {
-		if handled, runErr := p.runFileSmall(e, snapshot, rangeSource, candidateMasks, n, &stats, orderedLimit || streamRange); handled {
-			return e.Result, stats, runErr
-		}
-	}
-	if overlay == nil && (p.grouped || p.singleRow) && len(p.joins) == 0 && len(p.marks) == 0 &&
-		!p.requiresSQLDomainScan() && candidateMasks != nil && stats.CandidateRows <= fileSmallAggMaxRows {
-		if handled, runErr := p.runFileSmallAgg(e, snapshot, rangeSource, candidateMasks, n, &stats); handled {
+	if overlay == nil {
+		if handled, runErr := p.tryRunFileSmallPlans(e, snapshot, rangeSource, candidateMasks, n, &stats, orderedLimit); handled {
 			return e.Result, stats, runErr
 		}
 	}
@@ -353,32 +493,7 @@ func (p *plan) runFileSnapshotBatched(
 		}
 	}()
 
-	// Rows that fit in one batch leave nothing to overlap, and waking the
-	// pool for them costs more than reducing them. If they reach the byte
-	// bound first, they run as several batches.
-	inline := stats.RowsTotal <= oneBatch ||
-		overlay == nil && candidateMasks != nil && stats.CandidateRows <= oneBatch
-	// A plan that needs only some paths reads them as columns. Every worker
-	// then reads a span of the table's pages itself, so one worker needs no
-	// goroutine beside the caller, and a small table no more than it has spans.
-	var columns *tableaccess.Pushdown
-	if overlay == nil && candidateMasks == nil && (rangeSource == nil || rangeSource.keep.filter == nil) &&
-		snapshot.HasDocumentLeaves() {
-		columns = p.columnScan(&e.file.columns)
-	}
-	if columns != nil {
-		// Small full-table scans (<16k rows) run faster inline on the caller
-		// than paying 16-worker pool wake/park and madvise overhead.
-		if e.Options.Workers == 0 && stats.RowsTotal <= 16_384 {
-			inline = true
-		}
-		inline = inline || n.workers == 1
-		n.workers = int(min(uint64(n.workers), stats.RowsTotal/oneBatch+1))
-		stats.Workers = n.workers
-	}
-	if inline {
-		n.workers, stats.Workers = 1, 1
-	}
+	columns, inline := p.configureFileScanMode(e, snapshot, overlay, rangeSource, candidateMasks, &n, &stats, oneBatch)
 	pool := e.file.poolFor(n.workers, inline, columns != nil)
 	m.pool = pool
 	slotCount := 1
@@ -386,23 +501,8 @@ func (p *plan) runFileSnapshotBatched(
 		slotCount = fileSlotCount(cap(pool.credits))
 	}
 	slots := e.prepareFilePoolState(m, n.workers, slotCount, columns != nil, work)
-	if columns != nil && p.grouped && rangeSource == nil && skipFilter == nil &&
-		((inline && (e.Options.Workers <= 1 || n.memoryBytes <= 0)) ||
-			(p.where == nil && len(p.groupCols) == 1 && e.Options.MemoryBytes == 0 && snapshot.Len() <= hyperDefaultRadixThreshold)) {
-		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
-			return res, fastStats, fastErr
-		}
-	}
-	if overlay == nil && columns != nil && p.singleRow && rangeSource == nil && n.workers == 1 {
-		if res, fastStats, handled, fastErr := p.tryRunFastColumnFilter(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
-			return res, fastStats, fastErr
-		}
-	}
-	if inline && overlay == nil && columns != nil && !p.grouped && !p.hasAggregate &&
-		len(p.order) == 1 && p.hasLimit && p.limit > 0 && p.limit <= 4096 &&
-		rangeSource == nil && candidateMasks == nil && skipFilter == nil &&
-		!p.requiresSQLDomainScan() && len(p.joins) == 0 && len(p.marks) == 0 && p.matchCount == 0 {
-		if res, fastStats, handled, fastErr := p.tryRunFileVecTopK(e, snapshot, columns, &e.file.columns, n, stats); handled {
+	if columns != nil {
+		if res, fastStats, handled, fastErr := p.tryRunFileColumnFastPaths(e, snapshot, columns, rangeSource, skipFilter, n, stats, inline); handled {
 			return res, fastStats, fastErr
 		}
 	}
@@ -427,36 +527,10 @@ func (p *plan) runFileSnapshotBatched(
 	pool.stopped.Store(false)
 	pool.dropped.Store(0)
 	scan := runFilePool(pool, m, slots, inline, columns != nil)
-	firstErr, rows, groups, accs, resultRows := m.err, m.rows, m.groups, m.accs, m.resultRows
-	rowRuns, groupRuns := m.rowRuns, m.groupRuns
-	stats.BufferedBytes = m.buffered
-	// Hand frontier backing arrays back to Exec before any error return so warm
-	// executions retain capacity without pinning previous-run arena entries.
-	e.file.rows, e.file.rowRuns, e.file.groupRuns = rows, rowRuns, groupRuns
-	e.file.groupSet = groups
-	stats.RowsScanned = scan.rows + m.scanned
-	if skipFilter != nil {
-		skipped := skipFilter.Metrics()
-		stats.DataSkippedRows = skipped.Rows
-		stats.DataSkippedStripes = skipped.Stripes
-		e.Options.EngineStats.AddZonemap(skipped.Stripes, 0)
-	}
-	stats.Batches = scan.batches + m.extra
-	stats.PeakBatchRows = max(scan.peakRows, m.peakRows)
-	stats.PeakBatchBytes = max(scan.peakBytes, m.peakBytes)
-	firstErr = fileExecutionError(firstErr, scan.err)
-	if firstErr == nil {
-		firstErr = e.Options.Cancel.err()
-	}
-	if firstErr != nil {
-		clear(rows)
-		e.file.rows = rows[:0]
-		e.file.groupIndex.reset()
-		clear(groups)
-		e.file.groupSet = groups[:0]
+	if firstErr := p.collectFilePoolOutcome(e, m, scan, skipFilter, &stats); firstErr != nil {
 		return result, stats, firstErr
 	}
-	result, err = p.finalizeFileBatchedResult(e, result, spills, rows, groups, accs, rowRuns, groupRuns, resultRows, n.memoryBytes)
+	result, err = p.finalizeFileBatchedResult(e, result, spills, m.rows, m.groups, m.accs, m.rowRuns, m.groupRuns, m.resultRows, n.memoryBytes)
 	return result, stats, err
 }
 

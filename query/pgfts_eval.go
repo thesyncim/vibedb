@@ -100,270 +100,315 @@ func (r *statementScalar) evalPGFTSFunc(
 		}
 	}
 	sc := r.ensurePGFTSScratch()
-	argc := len(argIdx)
 
 	switch name {
 	case "to_tsvector":
-		cfg := pgfts.ConfigEnglish
-		var docBytes []byte
-		switch argc {
-		case 1:
-			a := scalarValueToExtArg(r.state.Values[argIdx[0]])
-			docBytes = a.Bytes
-		case 2:
-			cfgArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
-			var err error
-			cfg, err = pgfts.ParseConfig(byteview.String(cfgArg.Bytes))
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			docBytes = scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
-		default:
-			return statementScalarValue{}, fmt.Errorf("%w: to_tsvector expects 1 or 2 arguments, got %d", ErrScalarType, argc)
-		}
-		pgfts.ToTSVectorBytesInto(&sc.tsvOut, cfg, docBytes)
-		start := len(*arena)
-		*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
-		return arenaStringValue(arena, start), nil
-
+		return r.evalPGFTSToTSVector(sc, argIdx, arena)
 	case "setweight":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: setweight expects 2 arguments, got %d", ErrScalarType, argc)
-		}
-		tsvArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
-		wArg := scalarValueToExtArg(r.state.Values[argIdx[1]])
-		if len(wArg.Bytes) != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: setweight label must be 'A', 'B', 'C', or 'D'", ErrScalarType)
-		}
-		w, err := pgfts.ParseWeight(wArg.Bytes[0])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if err := parseTSVectorOrTextInto(&sc.tsvA, tsvArg.Bytes); err != nil {
-			return statementScalarValue{}, err
-		}
-		pgfts.SetWeightInto(&sc.tsvOut, &sc.tsvA, w)
-		start := len(*arena)
-		*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
-		return arenaStringValue(arena, start), nil
-
+		return r.evalPGFTSSetWeight(sc, argIdx, arena)
 	case "strip":
-		if argc != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: strip expects 1 argument, got %d", ErrScalarType, argc)
-		}
-		tsvArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
-		if err := parseTSVectorOrTextInto(&sc.tsvA, tsvArg.Bytes); err != nil {
-			return statementScalarValue{}, err
-		}
-		pgfts.StripInto(&sc.tsvOut, &sc.tsvA)
-		start := len(*arena)
-		*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
-		return arenaStringValue(arena, start), nil
-
+		return r.evalPGFTSStrip(sc, argIdx, arena)
 	case "tsvector_to_array":
-		// The lexemes in the tsvector's sorted order, without positions or
-		// weights.
-		if argc != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: tsvector_to_array expects 1 argument, got %d", ErrScalarType, argc)
-		}
-		if err := parseTSVectorOrTextInto(&sc.tsvA, scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes); err != nil {
-			return statementScalarValue{}, err
-		}
-		start := len(*arena)
-		*arena = append(*arena, '[')
-		for i := 0; i < sc.tsvA.Len(); i++ {
-			if i > 0 {
-				*arena = append(*arena, ',')
-			}
-			*arena = appendJSONString(*arena, byteview.String(sc.tsvA.LexemeBytes(i)))
-		}
-		*arena = append(*arena, ']')
-		return arenaJSONValue(arena, start), nil
-
+		return r.evalPGFTSTSVectorToArray(sc, argIdx, arena)
 	case "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery":
-		var cfgBytes, qBytes []byte
-		switch argc {
-		case 1:
-			qBytes = scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes
-		case 2:
-			cfgBytes = scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes
-			qBytes = scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
-		default:
-			return statementScalarValue{}, fmt.Errorf("%w: %s expects 1 or 2 arguments, got %d", ErrScalarType, name, argc)
-		}
-		if sc.fnValid && sc.fnName == name && sc.fnArgc == argc &&
-			bytes.Equal(sc.fnCfgRaw, cfgBytes) && bytes.Equal(sc.fnInRaw, qBytes) {
-			start := len(*arena)
-			*arena = append(*arena, sc.fnOutRaw...)
-			return arenaStringValue(arena, start), nil
-		}
-		cfg := pgfts.ConfigEnglish
-		if argc == 2 {
-			var err error
-			cfg, err = pgfts.ParseConfig(byteview.String(cfgBytes))
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-		}
-		qStr := byteview.String(qBytes)
-		sc.tsqValid = false
-		sc.fnValid = false
-		switch name {
-		case "to_tsquery":
-			if err := pgfts.ToTSQueryInto(&sc.tsq, cfg, qStr); err != nil {
-				return statementScalarValue{}, err
-			}
-		case "plainto_tsquery":
-			pgfts.PlainToTSQueryInto(&sc.tsq, cfg, qStr)
-		case "phraseto_tsquery":
-			pgfts.PhraseToTSQueryInto(&sc.tsq, cfg, qStr)
-		case "websearch_to_tsquery":
-			pgfts.WebsearchToTSQueryInto(&sc.tsq, cfg, qStr)
-		}
-		start := len(*arena)
-		*arena = pgfts.FormatTSQueryAppend(*arena, &sc.tsq)
-		out := (*arena)[start:]
-		sc.tsqRaw = append(sc.tsqRaw[:0], out...)
-		sc.tsqValid = true
-		sc.fnName = name
-		sc.fnArgc = argc
-		sc.fnCfgRaw = append(sc.fnCfgRaw[:0], cfgBytes...)
-		sc.fnInRaw = append(sc.fnInRaw[:0], qBytes...)
-		sc.fnOutRaw = append(sc.fnOutRaw[:0], out...)
-		sc.fnValid = true
-		return arenaStringValue(arena, start), nil
-
+		return r.evalPGFTSQueryFunc(sc, name, argIdx, arena)
 	case "ts_rank", "ts_rank_cd":
-		if argc < 2 || argc > 4 {
-			return statementScalarValue{}, fmt.Errorf("%w: %s expects 2..4 arguments, got %d", ErrScalarType, name, argc)
-		}
-		weights := pgfts.DefaultWeights
-		norm := uint32(pgfts.RankNormNone)
-		tsvPos := 0
-		if argc == 4 {
-			w, ok := tryParseTSRankWeights(r.state.Values[argIdx[0]])
-			if !ok {
-				return statementScalarValue{}, fmt.Errorf("%w: %s invalid weights array", ErrScalarType, name)
-			}
-			weights = w
-			tsvPos = 1
-		} else if argc == 3 {
-			// Check if arg 0 is a weights array (e.g. '{0.1,0.2,0.4,1.0}' or [0.1,0.2,0.4,1.0]).
-			if w, ok := tryParseTSRankWeights(r.state.Values[argIdx[0]]); ok {
-				weights = w
-				tsvPos = 1
-			}
-		}
-		tsqPos := tsvPos + 1
-		if tsqPos >= argc {
-			return statementScalarValue{}, fmt.Errorf("%w: %s missing tsquery argument", ErrScalarType, name)
-		}
-		if tsqPos+1 < argc {
-			nArg := scalarValueToExtArg(r.state.Values[argIdx[tsqPos+1]])
-			switch nArg.Kind {
-			case ext.KindInt64:
-				if nArg.Int64 >= 0 {
-					norm = uint32(nArg.Int64)
-				}
-			case ext.KindFloat64:
-				if nArg.Float >= 0 {
-					norm = uint32(nArg.Float)
-				}
-			default:
-				return statementScalarValue{}, fmt.Errorf("%w: %s normalization argument must be an integer", ErrScalarType, name)
-			}
-		}
-		tsvArg := scalarValueToExtArg(r.state.Values[argIdx[tsvPos]])
-		tsqArg := scalarValueToExtArg(r.state.Values[argIdx[tsqPos]])
-		if err := parseTSVectorOrTextInto(&sc.tsvA, tsvArg.Bytes); err != nil {
-			return statementScalarValue{}, err
-		}
-		if err := sc.parseCachedTSQuery(tsqArg.Bytes); err != nil {
-			return statementScalarValue{}, err
-		}
-		var score float32
-		if name == "ts_rank_cd" {
-			score = pgfts.RankCD(&sc.tsvA, &sc.tsq, weights, norm)
-		} else {
-			score = pgfts.Rank(&sc.tsvA, &sc.tsq, weights, norm)
-		}
-		f := float64(score)
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			f = 0
-		}
-		return statementScalarValue{Value: arenaFloatScalar(arena, f)}, nil
-
+		return r.evalPGFTSRank(sc, name, argIdx, arena)
 	case "ts_headline":
-		if argc < 2 || argc > 4 {
-			return statementScalarValue{}, fmt.Errorf("%w: ts_headline expects 2..4 arguments, got %d", ErrScalarType, argc)
-		}
-		cfg := pgfts.ConfigEnglish
-		opts := pgfts.DefaultHeadlineOptions()
-		docPos := 0
-		if argc == 4 {
-			var err error
-			cfg, err = pgfts.ParseConfig(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes))
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			docPos = 1
-			opts, err = pgfts.ParseHeadlineOptions(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[3]]).Bytes))
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-		} else if argc == 3 {
-			// Disambiguate ts_headline(config, doc, tsq) vs ts_headline(doc, tsq, opts).
-			first := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes)
-			third := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[2]]).Bytes)
-			if parsedCfg, err := pgfts.ParseConfig(first); err == nil {
-				// Treat as (doc, tsq, opts) when arg2 is a non-empty option string
-				// and arg1 is a valid tsquery (e.g. document text equals "english").
-				isDocOpts := false
-				if len(sqlscalar.TrimSQLSpace(third)) > 0 {
-					if parsedOpts, oErr := pgfts.ParseHeadlineOptions(third); oErr == nil {
-						second := scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
-						if sc.parseCachedTSQuery(second) == nil {
-							opts = parsedOpts
-							isDocOpts = true
-						}
-					}
-				}
-				if !isDocOpts {
-					cfg = parsedCfg
-					docPos = 1
-				}
-			} else {
-				parsedOpts, oErr := pgfts.ParseHeadlineOptions(third)
-				if oErr != nil {
-					return statementScalarValue{}, oErr
-				}
-				opts = parsedOpts
-			}
-		}
-		docStr := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[docPos]]).Bytes)
-		tsqBytes := scalarValueToExtArg(r.state.Values[argIdx[docPos+1]]).Bytes
-		if err := sc.parseCachedTSQuery(tsqBytes); err != nil {
-			return statementScalarValue{}, err
-		}
-		start := len(*arena)
-		*arena = pgfts.HeadlineAppend(*arena, cfg, docStr, &sc.tsq, opts)
-		return arenaStringValue(arena, start), nil
+		return r.evalPGFTSHeadline(sc, argIdx, arena)
 	}
 
 	return statementScalarValue{}, fmt.Errorf("query: unsupported PG FTS function %q", name)
 }
 
-func parseTSVectorOrTextInto(dst *pgfts.TSVector, b []byte) error {
+func (r *statementScalar) evalPGFTSToTSVector(
+	sc *pgftsEvalScratch,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	cfg := pgfts.ConfigEnglish
+	var docBytes []byte
+	switch len(argIdx) {
+	case 1:
+		docBytes = scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes
+	case 2:
+		cfgArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
+		var err error
+		cfg, err = pgfts.ParseConfig(byteview.String(cfgArg.Bytes))
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		docBytes = scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
+	default:
+		return statementScalarValue{}, fmt.Errorf("%w: to_tsvector expects 1 or 2 arguments, got %d", ErrScalarType, len(argIdx))
+	}
+	pgfts.ToTSVectorBytesInto(&sc.tsvOut, cfg, docBytes)
+	start := len(*arena)
+	*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
+	return arenaStringValue(arena, start), nil
+}
+
+func (r *statementScalar) evalPGFTSSetWeight(
+	sc *pgftsEvalScratch,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	if len(argIdx) != 2 {
+		return statementScalarValue{}, fmt.Errorf("%w: setweight expects 2 arguments, got %d", ErrScalarType, len(argIdx))
+	}
+	tsvArg := scalarValueToExtArg(r.state.Values[argIdx[0]])
+	wArg := scalarValueToExtArg(r.state.Values[argIdx[1]])
+	if len(wArg.Bytes) != 1 {
+		return statementScalarValue{}, fmt.Errorf("%w: setweight label must be 'A', 'B', 'C', or 'D'", ErrScalarType)
+	}
+	w, err := pgfts.ParseWeight(wArg.Bytes[0])
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	parseTSVectorOrTextInto(&sc.tsvA, tsvArg.Bytes)
+	pgfts.SetWeightInto(&sc.tsvOut, &sc.tsvA, w)
+	start := len(*arena)
+	*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
+	return arenaStringValue(arena, start), nil
+}
+
+func (r *statementScalar) evalPGFTSStrip(
+	sc *pgftsEvalScratch,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	if len(argIdx) != 1 {
+		return statementScalarValue{}, fmt.Errorf("%w: strip expects 1 argument, got %d", ErrScalarType, len(argIdx))
+	}
+	parseTSVectorOrTextInto(&sc.tsvA, scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes)
+	pgfts.StripInto(&sc.tsvOut, &sc.tsvA)
+	start := len(*arena)
+	*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
+	return arenaStringValue(arena, start), nil
+}
+
+func (r *statementScalar) evalPGFTSTSVectorToArray(
+	sc *pgftsEvalScratch,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	// The lexemes in the tsvector's sorted order, without positions or
+	// weights.
+	if len(argIdx) != 1 {
+		return statementScalarValue{}, fmt.Errorf("%w: tsvector_to_array expects 1 argument, got %d", ErrScalarType, len(argIdx))
+	}
+	parseTSVectorOrTextInto(&sc.tsvA, scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes)
+	start := len(*arena)
+	*arena = append(*arena, '[')
+	for i := 0; i < sc.tsvA.Len(); i++ {
+		if i > 0 {
+			*arena = append(*arena, ',')
+		}
+		*arena = appendJSONString(*arena, byteview.String(sc.tsvA.LexemeBytes(i)))
+	}
+	*arena = append(*arena, ']')
+	return arenaJSONValue(arena, start), nil
+}
+
+func (r *statementScalar) evalPGFTSQueryFunc(
+	sc *pgftsEvalScratch,
+	name string,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	argc := len(argIdx)
+	var cfgBytes, qBytes []byte
+	switch argc {
+	case 1:
+		qBytes = scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes
+	case 2:
+		cfgBytes = scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes
+		qBytes = scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
+	default:
+		return statementScalarValue{}, fmt.Errorf("%w: %s expects 1 or 2 arguments, got %d", ErrScalarType, name, argc)
+	}
+	if sc.fnValid && sc.fnName == name && sc.fnArgc == argc &&
+		bytes.Equal(sc.fnCfgRaw, cfgBytes) && bytes.Equal(sc.fnInRaw, qBytes) {
+		start := len(*arena)
+		*arena = append(*arena, sc.fnOutRaw...)
+		return arenaStringValue(arena, start), nil
+	}
+	cfg := pgfts.ConfigEnglish
+	if argc == 2 {
+		var err error
+		cfg, err = pgfts.ParseConfig(byteview.String(cfgBytes))
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+	}
+	qStr := byteview.String(qBytes)
+	sc.tsqValid = false
+	sc.fnValid = false
+	switch name {
+	case "to_tsquery":
+		if err := pgfts.ToTSQueryInto(&sc.tsq, cfg, qStr); err != nil {
+			return statementScalarValue{}, err
+		}
+	case "plainto_tsquery":
+		pgfts.PlainToTSQueryInto(&sc.tsq, cfg, qStr)
+	case "phraseto_tsquery":
+		pgfts.PhraseToTSQueryInto(&sc.tsq, cfg, qStr)
+	case "websearch_to_tsquery":
+		pgfts.WebsearchToTSQueryInto(&sc.tsq, cfg, qStr)
+	}
+	start := len(*arena)
+	*arena = pgfts.FormatTSQueryAppend(*arena, &sc.tsq)
+	out := (*arena)[start:]
+	sc.tsqRaw = append(sc.tsqRaw[:0], out...)
+	sc.tsqValid = true
+	sc.fnName = name
+	sc.fnArgc = argc
+	sc.fnCfgRaw = append(sc.fnCfgRaw[:0], cfgBytes...)
+	sc.fnInRaw = append(sc.fnInRaw[:0], qBytes...)
+	sc.fnOutRaw = append(sc.fnOutRaw[:0], out...)
+	sc.fnValid = true
+	return arenaStringValue(arena, start), nil
+}
+
+func (r *statementScalar) evalPGFTSRank(
+	sc *pgftsEvalScratch,
+	name string,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	argc := len(argIdx)
+	if argc < 2 || argc > 4 {
+		return statementScalarValue{}, fmt.Errorf("%w: %s expects 2..4 arguments, got %d", ErrScalarType, name, argc)
+	}
+	weights := pgfts.DefaultWeights
+	norm := uint32(pgfts.RankNormNone)
+	tsvPos := 0
+	if argc == 4 {
+		w, ok := tryParseTSRankWeights(r.state.Values[argIdx[0]])
+		if !ok {
+			return statementScalarValue{}, fmt.Errorf("%w: %s invalid weights array", ErrScalarType, name)
+		}
+		weights = w
+		tsvPos = 1
+	} else if argc == 3 {
+		// Check if arg 0 is a weights array (e.g. '{0.1,0.2,0.4,1.0}' or [0.1,0.2,0.4,1.0]).
+		if w, ok := tryParseTSRankWeights(r.state.Values[argIdx[0]]); ok {
+			weights = w
+			tsvPos = 1
+		}
+	}
+	tsqPos := tsvPos + 1
+	if tsqPos >= argc {
+		return statementScalarValue{}, fmt.Errorf("%w: %s missing tsquery argument", ErrScalarType, name)
+	}
+	if tsqPos+1 < argc {
+		nArg := scalarValueToExtArg(r.state.Values[argIdx[tsqPos+1]])
+		switch nArg.Kind {
+		case ext.KindInt64:
+			if nArg.Int64 >= 0 {
+				norm = uint32(nArg.Int64)
+			}
+		case ext.KindFloat64:
+			if nArg.Float >= 0 {
+				if nArg.Float > math.MaxUint32 {
+					norm = math.MaxUint32
+				} else {
+					norm = uint32(nArg.Float)
+				}
+			}
+		default:
+			return statementScalarValue{}, fmt.Errorf("%w: %s normalization argument must be an integer", ErrScalarType, name)
+		}
+	}
+	parseTSVectorOrTextInto(&sc.tsvA, scalarValueToExtArg(r.state.Values[argIdx[tsvPos]]).Bytes)
+	if err := sc.parseCachedTSQuery(scalarValueToExtArg(r.state.Values[argIdx[tsqPos]]).Bytes); err != nil {
+		return statementScalarValue{}, err
+	}
+	var score float32
+	if name == "ts_rank_cd" {
+		score = pgfts.RankCD(&sc.tsvA, &sc.tsq, weights, norm)
+	} else {
+		score = pgfts.Rank(&sc.tsvA, &sc.tsq, weights, norm)
+	}
+	f := float64(score)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		f = 0
+	}
+	return statementScalarValue{Value: arenaFloatScalar(arena, f)}, nil
+}
+
+func (r *statementScalar) evalPGFTSHeadline(
+	sc *pgftsEvalScratch,
+	argIdx []int32,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	argc := len(argIdx)
+	if argc < 2 || argc > 4 {
+		return statementScalarValue{}, fmt.Errorf("%w: ts_headline expects 2..4 arguments, got %d", ErrScalarType, argc)
+	}
+	cfg := pgfts.ConfigEnglish
+	opts := pgfts.DefaultHeadlineOptions()
+	docPos := 0
+	if argc == 4 {
+		var err error
+		cfg, err = pgfts.ParseConfig(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes))
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		docPos = 1
+		opts, err = pgfts.ParseHeadlineOptions(byteview.String(scalarValueToExtArg(r.state.Values[argIdx[3]]).Bytes))
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+	} else if argc == 3 {
+		// Disambiguate ts_headline(config, doc, tsq) vs ts_headline(doc, tsq, opts).
+		first := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[0]]).Bytes)
+		third := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[2]]).Bytes)
+		if parsedCfg, err := pgfts.ParseConfig(first); err == nil {
+			// Treat as (doc, tsq, opts) when arg2 is a non-empty option string
+			// and arg1 is a valid tsquery (e.g. document text equals "english").
+			isDocOpts := false
+			if len(sqlscalar.TrimSQLSpace(third)) > 0 {
+				if parsedOpts, oErr := pgfts.ParseHeadlineOptions(third); oErr == nil {
+					second := scalarValueToExtArg(r.state.Values[argIdx[1]]).Bytes
+					if sc.parseCachedTSQuery(second) == nil {
+						opts = parsedOpts
+						isDocOpts = true
+					}
+				}
+			}
+			if !isDocOpts {
+				cfg = parsedCfg
+				docPos = 1
+			}
+		} else {
+			parsedOpts, oErr := pgfts.ParseHeadlineOptions(third)
+			if oErr != nil {
+				return statementScalarValue{}, oErr
+			}
+			opts = parsedOpts
+		}
+	}
+	docStr := byteview.String(scalarValueToExtArg(r.state.Values[argIdx[docPos]]).Bytes)
+	tsqBytes := scalarValueToExtArg(r.state.Values[argIdx[docPos+1]]).Bytes
+	if err := sc.parseCachedTSQuery(tsqBytes); err != nil {
+		return statementScalarValue{}, err
+	}
+	start := len(*arena)
+	*arena = pgfts.HeadlineAppend(*arena, cfg, docStr, &sc.tsq, opts)
+	return arenaStringValue(arena, start), nil
+}
+
+func parseTSVectorOrTextInto(dst *pgfts.TSVector, b []byte) {
 	if len(b) == 0 {
 		dst.Reset()
-		return nil
+		return
 	}
 	if err := pgfts.ParseTSVectorInto(dst, byteview.String(b)); err == nil {
-		return nil
+		return
 	}
 	// Fallback: PostgreSQL allows implicit text -> tsvector conversion for raw text.
 	pgfts.ToTSVectorBytesInto(dst, pgfts.ConfigSimple, b)
-	return nil
 }
 
 func (sc *pgftsEvalScratch) parseCachedTSQuery(raw []byte) error {
@@ -426,9 +471,7 @@ func (r *statementScalar) evalTSMatch(left, right statementScalarValue) (stateme
 	sc := r.ensurePGFTSScratch()
 	lArg := scalarValueToExtArg(left)
 	rArg := scalarValueToExtArg(right)
-	if err := parseTSVectorOrTextInto(&sc.tsvA, lArg.Bytes); err != nil {
-		return statementScalarValue{}, err
-	}
+	parseTSVectorOrTextInto(&sc.tsvA, lArg.Bytes)
 	if err := sc.parseCachedTSQuery(rArg.Bytes); err != nil {
 		return statementScalarValue{}, err
 	}
@@ -447,12 +490,8 @@ func (r *statementScalar) evalTSVectorConcat(
 	sc := r.ensurePGFTSScratch()
 	lArg := scalarValueToExtArg(left)
 	rArg := scalarValueToExtArg(right)
-	if err := parseTSVectorOrTextInto(&sc.tsvA, lArg.Bytes); err != nil {
-		return statementScalarValue{}, err
-	}
-	if err := parseTSVectorOrTextInto(&sc.tsvB, rArg.Bytes); err != nil {
-		return statementScalarValue{}, err
-	}
+	parseTSVectorOrTextInto(&sc.tsvA, lArg.Bytes)
+	parseTSVectorOrTextInto(&sc.tsvB, rArg.Bytes)
 	pgfts.ConcatInto(&sc.tsvOut, &sc.tsvA, &sc.tsvB)
 	start := len(*arena)
 	*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
