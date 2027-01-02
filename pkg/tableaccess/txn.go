@@ -337,7 +337,8 @@ func (r *overlayReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, f
 	if ws.Len() == 0 {
 		return r.base.Get(ctx, keys, dst, found)
 	}
-	_, lending := r.base.(interface{ lends() bool })
+	l, ok := r.base.(interface{ lends() bool })
+	lending := ok && l.lends()
 	i := 0
 	for i < len(keys) {
 		if e, ok := ws.lookup(keys[i]); ok {
@@ -383,6 +384,7 @@ type mergeState struct {
 	push      *Pushdown
 	one       RowBatch // a staged row on its way through push
 	eval      PushEval
+	stopped   bool
 }
 
 func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, batchRows int, sink Sink) error {
@@ -408,7 +410,7 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 	if push != nil && push.blocks != nil {
 		push = nil
 	}
-	m.next, m.batchRows, m.sink, m.ordered, m.push = 0, batchRows, sink, r.base.Ordered(), push
+	m.next, m.batchRows, m.sink, m.ordered, m.push, m.stopped = 0, batchRows, sink, r.base.Ordered(), push, false
 	m.out.Reset()
 	if m.merge == nil {
 		m.merge = r.mergeBatch
@@ -417,17 +419,17 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 	// emit. A base row a staged write shadows is skipped whether or not the
 	// base kept it.
 	err := r.base.Scan(ctx, span, push, batchRows, m.merge)
-	if err == nil {
+	if err == nil && !m.stopped {
 		// Staged puts after the last base row (or every staged put when the
 		// base is unordered).
 		for ; m.next < len(m.staged) && err == nil; m.next++ {
 			err = r.emit(ws, ws.order.Get(int(m.staged[m.next])), nil, true)
 		}
 	}
-	if err == nil && m.out.Len() > 0 {
+	if err == nil && !m.stopped && m.out.Len() > 0 {
 		err = sink(&m.out)
 	}
-	m.sink, m.push = nil, nil
+	m.sink, m.push, m.stopped = nil, nil, false
 	m.out.Reset()
 	m.staged = m.staged[:0]
 	if err == ErrStop {
@@ -493,6 +495,7 @@ func (r *overlayReader) emit(ws *WriteSet, key, doc []byte, fromWrites bool) err
 		return nil
 	}
 	if err := m.sink(&m.out); err != nil {
+		m.stopped = err == ErrStop
 		return err
 	}
 	m.out.Reset()

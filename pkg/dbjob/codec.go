@@ -81,9 +81,6 @@ func decode(raw []byte, d *directory) error {
 	return decodeInto(raw, d, nil)
 }
 func decodeInto(raw []byte, d *directory, records []Record) error {
-	return parseImage(raw, d, records, nil)
-}
-func parseImage(raw []byte, d *directory, records []Record, remaining *int) error {
 	if len(raw) < 13 || len(raw) > MaxBytes || (raw[0] != 1 && raw[0] != 2 && raw[0] != 3) {
 		return ErrJobDirectory
 	}
@@ -148,10 +145,6 @@ func parseImage(raw []byte, d *directory, records []Record, remaining *int) erro
 				return ErrJobDirectory
 			}
 		}
-	}
-	if remaining != nil {
-		*remaining = len(raw)
-		return nil
 	}
 	if len(raw) != 0 {
 		return ErrJobDirectory
