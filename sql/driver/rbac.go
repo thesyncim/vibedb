@@ -2,13 +2,13 @@ package driver
 
 import (
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb-ext/rbac"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/settings"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 // roleMeta is the durable catalog definition of one SQL role.
@@ -180,7 +180,7 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 	return append(reqs, rbacRequirement{table: table, priv: mask})
 }
 
-var rbacPlanPool = sync.Pool{New: func() any { return new(rbac.StatementRBACPlan) }}
+var rbacPlanPool scratchlease.Pool[rbac.StatementRBACPlan]
 
 // populateRBAC computes the statement's privilege requirements from the
 // authored AST (before view expansion so GRANT SELECT ON view works).
@@ -188,7 +188,10 @@ func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 	if tree == nil {
 		return
 	}
-	plan := rbacPlanPool.Get().(*rbac.StatementRBACPlan)
+	plan := rbacPlanPool.Get()
+	if plan == nil {
+		plan = new(rbac.StatementRBACPlan)
+	}
 	rbac.PopulateStatementRBACInto(plan, tree, isVirtualRBACTable)
 	for _, c := range plan.Checks {
 		s.rbacChecks = addRBACRequirement(s.rbacChecks, c.Table, sqlast.TablePrivilege(c.Priv))
@@ -198,7 +201,17 @@ func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 		s.rbacAction = plan.Action
 	}
 	clear(plan.Checks)
-	plan.Checks = plan.Checks[:0]
+	if cap(plan.Checks) > 64 {
+		plan.Checks = nil
+	} else {
+		plan.Checks = plan.Checks[:0]
+	}
+	plan.Superuser = false
+	plan.RoleAdmin = false
+	plan.TouchSuper = false
+	plan.Action = ""
+	plan.IsRBACControl = false
+	plan.WritesInWith = false
 	rbacPlanPool.Put(plan)
 }
 
