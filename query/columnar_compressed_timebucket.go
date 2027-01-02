@@ -25,6 +25,15 @@ type tbGroupKey struct {
 	hash       uint64
 }
 
+type tbScanCtx struct {
+	e      *Exec
+	ms     *tbMergeScratch
+	cScs   []*CompressedExecScratch
+	p      tbAggPlan
+	nAggs  int
+	direct bool
+}
+
 type tbMergeScratch struct {
 	keys       []tbGroupKey
 	aggs       []columnbatch.TimeBucketAggState
@@ -35,6 +44,7 @@ type tbMergeScratch struct {
 	aggSpecs   []columnbatch.TimeBucketAggSpec
 	outSlot    []int
 	singleSnap [1]*durable.Snapshot
+	scanCtx    tbScanCtx
 	groupScale int8
 }
 
@@ -212,7 +222,7 @@ func matchTimeBucketExpr(expr *sqlast.ScalarExpr) (colName string, width int64, 
 	return "", 0, false, false
 }
 
-func (k *tbGroupKey) computeHash(arena []byte, isBytes bool) uint64 {
+func (k *tbGroupKey) computeHash(groupBytes []byte, isBytes bool) uint64 {
 	var h uint64
 	if k.bucketNull {
 		h = 0x9e3779b97f4a7c15
@@ -223,7 +233,7 @@ func (k *tbGroupKey) computeHash(arena []byte, isBytes bool) uint64 {
 	if k.groupNull {
 		g = 0xbf58476d1ce4e5b9
 	} else if isBytes {
-		g = columnbatch.CanonicalHash64(arena[k.groupOff : k.groupOff+k.groupLen])
+		g = columnbatch.CanonicalHash64(groupBytes)
 	} else {
 		g = uint64(k.groupI64) * 0x517cc1b727220a95
 	}
@@ -234,7 +244,7 @@ func (k *tbGroupKey) computeHash(arena []byte, isBytes bool) uint64 {
 	return h
 }
 
-func (a *tbGroupKey) equal(b *tbGroupKey, arena []byte, isBytes bool) bool {
+func (a *tbGroupKey) equalBytes(b *tbGroupKey, arena, groupBytes []byte, isBytes bool) bool {
 	if a.bucketNull != b.bucketNull || a.groupNull != b.groupNull {
 		return false
 	}
@@ -245,7 +255,7 @@ func (a *tbGroupKey) equal(b *tbGroupKey, arena []byte, isBytes bool) bool {
 		return true
 	}
 	if isBytes {
-		return bytes.Equal(arena[a.groupOff:a.groupOff+a.groupLen], arena[b.groupOff:b.groupOff+b.groupLen])
+		return bytes.Equal(arena[a.groupOff:a.groupOff+a.groupLen], groupBytes)
 	}
 	return a.groupI64 == b.groupI64
 }
@@ -312,21 +322,25 @@ func (ms *tbMergeScratch) reset() {
 	}
 }
 
-func (ms *tbMergeScratch) findOrInsert(k tbGroupKey, isBytes bool, nSpecs int) (idx int, inserted bool) {
+func (ms *tbMergeScratch) findOrInsert(k tbGroupKey, groupBytes []byte, isBytes bool, nSpecs int) (idx int, inserted bool) {
 	keys := ms.keys
 	slot, existing := probeOpenTable(&ms.tab, len(keys), 64, k.hash,
 		func(i int) uint64 { return keys[i].hash },
-		func(i int) bool { return keys[i].hash == k.hash && keys[i].equal(&k, ms.arena, isBytes) },
+		func(i int) bool {
+			return keys[i].hash == k.hash && keys[i].equalBytes(&k, ms.arena, groupBytes, isBytes)
+		},
 	)
 	if existing >= 0 {
 		return existing, false
 	}
+	if isBytes && !k.groupNull {
+		k.groupOff = uint32(len(ms.arena))
+		k.groupLen = uint32(len(groupBytes))
+		ms.arena = append(ms.arena, groupBytes...)
+	}
 	idx = len(keys)
 	ms.keys = append(keys, k)
-	base := len(ms.aggs)
-	need := base + nSpecs
-	ms.aggs = resize(ms.aggs, need)
-	clear(ms.aggs[base:need])
+	ms.aggs = resize(ms.aggs, len(ms.aggs)+nSpecs)
 	ms.tab[slot] = uint32(idx + 1)
 	return idx, true
 }
@@ -481,18 +495,14 @@ func (s *Statement) planTimeBucketAgg(src Source, args []any, ms *tbMergeScratch
 	return p, true
 }
 
-func (ms *tbMergeScratch) mergeGroup(mk tbGroupKey, srcAggs []columnbatch.TimeBucketAggState, isGroupBytes bool, aggSpecs []columnbatch.TimeBucketAggSpec) bool {
+func (ms *tbMergeScratch) mergeGroup(mk tbGroupKey, groupBytes []byte, srcAggs []columnbatch.TimeBucketAggState, isGroupBytes bool, aggSpecs []columnbatch.TimeBucketAggSpec) bool {
 	nAggs := len(aggSpecs)
-	mk.hash = mk.computeHash(ms.arena, isGroupBytes)
-	gi, inserted := ms.findOrInsert(mk, isGroupBytes, nAggs)
+	mk.hash = mk.computeHash(groupBytes, isGroupBytes)
+	gi, inserted := ms.findOrInsert(mk, groupBytes, isGroupBytes, nAggs)
 	dstAggs := ms.aggs[gi*nAggs : (gi+1)*nAggs]
 	if inserted {
 		copy(dstAggs, srcAggs)
 		return true
-	}
-	if isGroupBytes && !mk.groupNull {
-		// Rewind speculative append when group already existed.
-		ms.arena = ms.arena[:mk.groupOff]
 	}
 	for ai := range nAggs {
 		if !mergeTBAggState(&dstAggs[ai], &srcAggs[ai], aggSpecs[ai].Op) {
@@ -601,11 +611,66 @@ func (s *Statement) finalizeTimeBucketGroups(
 // including when planning or evaluation declines the compressed path.
 func (ms *tbMergeScratch) releaseInputs() {
 	ms.singleSnap[0] = nil
+	ms.scanCtx = tbScanCtx{}
 	clear(ms.preds)
 	ms.preds = ms.preds[:0]
 	clear(ms.predArenas.bytesIn)
 	ms.predArenas.bytesIn = ms.predArenas.bytesIn[:0]
 	ms.predArenas.i64In = ms.predArenas.i64In[:0]
+}
+
+func evalTimeBucketBlock(ctxAny any, wIdx int, _ int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	ctx := ctxAny.(*tbScanCtx)
+	wSc := ctx.cScs[wIdx]
+	if len(residual) > 0 {
+		wSc.tbDeclined = true
+		return errColumnarNeedFallback
+	}
+	if err := ctx.e.Workspace.cancel.err(); err != nil {
+		return err
+	}
+	aggSpecs := ctx.ms.aggSpecs
+	handled, err := columnbatch.AggregateEncodedTimeBucketDict(
+		vs.SourceBytes(), ctx.p.tsCol, ctx.p.bucketWidth, ctx.p.multiplyBack, ctx.p.groupCol, aggSpecs,
+		sel, hasSel, &wSc.tbResult, &wSc.opScratch,
+	)
+	if err != nil {
+		return err
+	}
+	if !handled {
+		wSc.tbDeclined = true
+		return errColumnarNeedFallback
+	}
+	res := &wSc.tbResult
+	wms := &wSc.tbScratch
+	if ctx.direct {
+		wms = ctx.ms
+	}
+	if res.HasGroupCol && res.GroupScale != 0 {
+		wms.groupScale = res.GroupScale
+	}
+	nAggs := ctx.nAggs
+	isGroupBytes := ctx.p.isGroupBytes
+	hasGroup := ctx.p.groupCol >= 0
+	for ki := range res.Keys {
+		rk := &res.Keys[ki]
+		mk := tbGroupKey{bucket: rk.Bucket, bucketNull: rk.BucketNull, groupNull: rk.GroupNull}
+		var groupBytes []byte
+		if hasGroup && !rk.GroupNull {
+			if isGroupBytes {
+				c := rk.GroupCode
+				bo, bl := res.GroupBytesOff[c], res.GroupBytesLen[c]
+				groupBytes = res.GroupArena[bo : bo+bl]
+			} else {
+				mk.groupI64 = res.GroupI64[rk.GroupCode]
+			}
+		}
+		if !wms.mergeGroup(mk, groupBytes, res.Aggs[ki*nAggs:(ki+1)*nAggs], isGroupBytes, aggSpecs) {
+			wSc.tbDeclined = true
+			return errColumnarNeedFallback
+		}
+	}
+	return nil
 }
 
 func (s *Statement) tryRunMultiColumnarTimeBucketInto(
@@ -641,6 +706,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 
 	var cs CompressedExecStats
 	ms.reset()
+	ms.groupScale = 0
 	groupScale := int8(0)
 	usedWorkers := 1
 	if !p.alwaysFalse && nonEmpty > 0 {
@@ -654,83 +720,55 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 		}
 		usedWorkers = workers
 		cScs := sc.ensureCompressedWorkers(workers)
+		direct := workers == 1 && &cScs[0].tbScratch != ms
 		for w := range workers {
 			cScs[w].tbDeclined = false
-			cScs[w].tbScratch.groupScale = 0
-			cScs[w].tbScratch.reset()
+			if !direct {
+				cScs[w].tbScratch.groupScale = 0
+				cScs[w].tbScratch.reset()
+			}
 		}
 
+		ctx := &ms.scanCtx
+		ctx.e = e
+		ctx.ms = ms
+		ctx.cScs = cScs
+		ctx.p = p
+		ctx.nAggs = nAggs
+		ctx.direct = direct
 		var scanErr error
-		cs, scanErr = scanWideBlocksParallel(snaps, workers, ms.preds, cScs,
-			func(wIdx int, _ int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-				if len(residual) > 0 {
-					cScs[wIdx].tbDeclined = true
-					return errColumnarNeedFallback
-				}
-				wSc := cScs[wIdx]
-				if err := e.Workspace.cancel.err(); err != nil {
-					return err
-				}
-				handled, err := columnbatch.AggregateEncodedTimeBucketDict(
-					vs.SourceBytes(), p.tsCol, p.bucketWidth, p.multiplyBack, p.groupCol, aggSpecs,
-					sel, hasSel, &wSc.tbResult, &wSc.opScratch,
-				)
-				if err != nil {
-					return err
-				}
-				if !handled {
-					wSc.tbDeclined = true
-					return errColumnarNeedFallback
-				}
-				res, wms := &wSc.tbResult, &wSc.tbScratch
-				if res.HasGroupCol && res.GroupScale != 0 {
-					wms.groupScale = res.GroupScale
-				}
-				for ki := range res.Keys {
-					rk := &res.Keys[ki]
-					mk := tbGroupKey{bucket: rk.Bucket, bucketNull: rk.BucketNull, groupNull: rk.GroupNull}
-					if p.groupCol >= 0 && !rk.GroupNull {
-						if p.isGroupBytes {
-							c := rk.GroupCode
-							bo, bl := res.GroupBytesOff[c], res.GroupBytesLen[c]
-							mk.groupOff = uint32(len(wms.arena))
-							mk.groupLen = bl
-							wms.arena = append(wms.arena, res.GroupArena[bo:bo+bl]...)
-						} else {
-							mk.groupI64 = res.GroupI64[rk.GroupCode]
-						}
-					}
-					if !wms.mergeGroup(mk, res.Aggs[ki*nAggs:(ki+1)*nAggs], p.isGroupBytes, aggSpecs) {
-						wSc.tbDeclined = true
-						return errColumnarNeedFallback
-					}
-				}
-				return nil
-			})
+		cs, scanErr = scanWideBlocksParallelCtx(snaps, workers, ms.preds, cScs, ctx, evalTimeBucketBlock)
+		ms.scanCtx = tbScanCtx{}
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return false, nil
 		}
 		if scanErr != nil {
 			return true, scanErr
 		}
-		for w := range workers {
-			if cScs[w].tbDeclined {
+		if direct {
+			if cScs[0].tbDeclined {
 				return false, nil
 			}
-			wms := &cScs[w].tbScratch
-			if wms.groupScale != 0 {
-				groupScale = wms.groupScale
-			}
-			for ki := range wms.keys {
-				wk := &wms.keys[ki]
-				mk := tbGroupKey{bucket: wk.bucket, bucketNull: wk.bucketNull, groupNull: wk.groupNull, groupI64: wk.groupI64}
-				if p.isGroupBytes && !wk.groupNull {
-					mk.groupOff = uint32(len(ms.arena))
-					mk.groupLen = wk.groupLen
-					ms.arena = append(ms.arena, wms.arena[wk.groupOff:wk.groupOff+wk.groupLen]...)
-				}
-				if !ms.mergeGroup(mk, wms.aggs[ki*nAggs:(ki+1)*nAggs], p.isGroupBytes, aggSpecs) {
+			groupScale = ms.groupScale
+		} else {
+			for w := range workers {
+				if cScs[w].tbDeclined {
 					return false, nil
+				}
+				wms := &cScs[w].tbScratch
+				if wms.groupScale != 0 {
+					groupScale = wms.groupScale
+				}
+				for ki := range wms.keys {
+					wk := &wms.keys[ki]
+					mk := tbGroupKey{bucket: wk.bucket, bucketNull: wk.bucketNull, groupNull: wk.groupNull, groupI64: wk.groupI64}
+					var groupBytes []byte
+					if p.isGroupBytes && !wk.groupNull {
+						groupBytes = wms.arena[wk.groupOff : wk.groupOff+wk.groupLen]
+					}
+					if !ms.mergeGroup(mk, groupBytes, wms.aggs[ki*nAggs:(ki+1)*nAggs], p.isGroupBytes, aggSpecs) {
+						return false, nil
+					}
 				}
 			}
 		}
