@@ -328,8 +328,7 @@ type noscanAggSlot struct {
 	numN             int64
 	smallCoeff       int64
 	smallScale       int64
-	leaseEpoch       uint64
-	leaseReserved    int64
+	lease            aggregateLease
 	dscale           int32
 	flagsAndOverflow uint32
 }
@@ -502,7 +501,7 @@ func (sl *noscanAggSlot) load(overflow []*numberAcc) aggAcc {
 		dscale:     sl.dscale,
 		flags:      sl.flags(),
 		num:        num,
-		lease:      aggregateLease{epoch: sl.leaseEpoch, reserved: sl.leaseReserved},
+		lease:      sl.lease,
 	}
 }
 
@@ -527,8 +526,7 @@ func (sl *noscanAggSlot) store(a *aggAcc, overflow *[]*numberAcc) error {
 		numN:             int64(a.numN),
 		smallCoeff:       a.smallCoeff,
 		smallScale:       a.smallScale,
-		leaseEpoch:       a.lease.epoch,
-		leaseReserved:    a.lease.reserved,
+		lease:            a.lease,
 		dscale:           a.dscale,
 		flagsAndOverflow: packFlagsAndOverflow(a.flags, idx),
 	}

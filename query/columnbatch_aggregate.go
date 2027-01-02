@@ -77,13 +77,13 @@ func (p *plan) accumulateColumnBatch(
 		return nil
 	}
 	cancel := w.cancel
-	var cbSel *[]uint16
+	var selection aggregateSelection
 	if !dense && strictlyAscending {
 		cb := ctx.ensureCB()
 		if cap(cb.sel) < columnbatch.MaxBatchRows {
 			cb.sel = make([]uint16, 0, columnbatch.MaxBatchRows)
 		}
-		cbSel = &cb.sel
+		selection.rows = cb.sel[:0]
 	}
 	denseCols := ctx.denseColsSlice()
 
@@ -96,7 +96,7 @@ func (p *plan) accumulateColumnBatch(
 			}
 			hasDense := col.value < len(denseCols) && denseCols[col.value].valid
 			if hasDense && (dense || strictlyAscending) {
-				count, ok, err := denseCols[col.value].countNonNull(selected, dense, cbSel, cancel)
+				count, ok, err := denseCols[col.value].countNonNull(selected, dense, &selection, cancel)
 				if err != nil {
 					return err
 				}
@@ -146,9 +146,9 @@ func (p *plan) accumulateColumnBatch(
 				var ok bool
 				var err error
 				if extreme {
-					ok, err = accs[c].minMaxInt64ColumnBatch(col.agg, nc, selected, dense, budget, cbSel, cancel)
+					ok, err = accs[c].minMaxInt64ColumnBatch(col.agg, nc, selected, dense, budget, &selection, cancel)
 				} else {
-					ok, err = accs[c].sumInt64ColumnBatch(nc, selected, dense, budget, cbSel, cancel)
+					ok, err = accs[c].sumInt64ColumnBatch(nc, selected, dense, budget, &selection, cancel)
 				}
 				if err != nil {
 					return err
@@ -198,20 +198,31 @@ func (acc *aggAcc) foldTextExtremes(
 	})
 }
 
-// takeBatchRows consumes the selected rows of [lo, hi). Callers skip empty
-// chunks first. A full chunk uses the kernels' nil (dense) selection.
-func takeBatchRows(selected []int, lo, hi int, scratch *[]uint16) (rows []uint16, rest []int, ok bool) {
-	rows = (*scratch)[:0]
-	for _, row := range selected {
-		if row >= hi {
-			break
+// aggregateSelection borrows the workspace buffer for one reduction. Every
+// column sees the same strictly ascending row IDs. Reuse the last packed
+// chunk across aggregates, but never across pages or separate selections.
+type aggregateSelection struct {
+	rows   []uint16
+	lo, hi int
+}
+
+// Callers skip empty chunks. A full chunk uses the kernels' nil selection.
+func (s *aggregateSelection) take(selected []int, lo, hi int) (rows []uint16, rest []int, ok bool) {
+	if s.lo == lo && s.hi == hi {
+		rows = s.rows
+	} else {
+		rows = s.rows[:0]
+		for _, row := range selected {
+			if row >= hi {
+				break
+			}
+			if row < lo {
+				return nil, nil, false
+			}
+			rows = append(rows, uint16(row-lo))
 		}
-		if row < lo {
-			return nil, nil, false
-		}
-		rows = append(rows, uint16(row-lo))
+		s.rows, s.lo, s.hi = rows, lo, hi
 	}
-	*scratch = rows
 	rest = selected[len(rows):]
 	if len(rows) == hi-lo {
 		rows = nil
@@ -222,7 +233,7 @@ func takeBatchRows(selected []int, lo, hi int, scratch *[]uint16) (rows []uint16
 func (d *denseIntColumn) countNonNull(
 	selected []int,
 	dense bool,
-	cbSel *[]uint16,
+	cbSel *aggregateSelection,
 	cancel *CancelFlag,
 ) (int, bool, error) {
 	var total int
@@ -238,7 +249,7 @@ func (d *denseIntColumn) countNonNull(
 				continue
 			}
 			var ok bool
-			sel, selected, ok = takeBatchRows(selected, lo, hi, cbSel)
+			sel, selected, ok = cbSel.take(selected, lo, hi)
 			if !ok {
 				return 0, false, nil
 			}
@@ -266,14 +277,14 @@ func nextNumColumnBatch(
 	selected []int,
 	dense bool,
 	cbCol *columnbatch.Column,
-	cbSel *[]uint16,
+	cbSel *aggregateSelection,
 ) (sel []uint16, rest []int, skip, ok bool) {
 	hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
 	if !dense {
 		if selected[0] >= hi {
 			return nil, selected, true, true
 		}
-		sel, rest, ok = takeBatchRows(selected, lo, hi, cbSel)
+		sel, rest, ok = cbSel.take(selected, lo, hi)
 		if !ok {
 			return nil, selected, false, false
 		}
@@ -287,7 +298,7 @@ func (acc *aggAcc) sumInt64ColumnBatch(
 	selected []int,
 	dense bool,
 	budget *aggregateBudget,
-	cbSel *[]uint16,
+	cbSel *aggregateSelection,
 	cancel *CancelFlag,
 ) (bool, error) {
 	var cbCol columnbatch.Column
@@ -319,7 +330,7 @@ func (acc *aggAcc) sumInt64ColumnBatch(
 
 func (a *aggAcc) addInt64Chunk(chunkSum int64, chunkCount int, b *aggregateBudget) error {
 	if a.flags&aggFlagOverflow == 0 {
-		if err := a.lease.reserve(b, aggregateAccBaseBytes+8*32); err != nil {
+		if err := a.lease.reserveSum(b, 0); err != nil {
 			return err
 		}
 		if a.flags&aggFlagInlineSum == 0 {
@@ -410,7 +421,7 @@ func (acc *aggAcc) minMaxInt64ColumnBatch(
 	selected []int,
 	dense bool,
 	budget *aggregateBudget,
-	cbSel *[]uint16,
+	cbSel *aggregateSelection,
 	cancel *CancelFlag,
 ) (bool, error) {
 	var cbCol columnbatch.Column

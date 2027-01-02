@@ -115,3 +115,28 @@ func linkAggNode(dst *Cell, node uint32) (prev uint32) {
 	dst.word = uint64(node)<<32 | uint64(head)
 	return prev
 }
+
+// addInteger updates an exact, scale-zero SUM or AVG without unpacking an
+// aggAcc. Leave the slot unchanged for promotion or a non-integer spelling
+// so the full decimal path can preserve the input's display scale.
+func (sl *noscanAggSlot) addInteger(cell *Cell, budget *aggregateBudget) (bool, error) {
+	if cell.kind != TypeNumber || cell.flag&cellInteger == 0 || sl.smallScale != 0 ||
+		sl.flags()&aggFlagOverflow != 0 {
+		return false, nil
+	}
+	v := int64(cell.word)
+	if !isCanonicalInlineInt64(scalar{isInt: true, ival: v, num: cell.raw}) {
+		return false, nil
+	}
+	sum, ok := checkedAddInt64(sl.smallCoeff, v)
+	if !ok {
+		return false, nil
+	}
+	if err := sl.lease.reserveSum(budget, len(cell.raw)); err != nil {
+		return true, err
+	}
+	sl.smallCoeff = sum
+	sl.numN++
+	sl.flagsAndOverflow |= uint32(aggFlagInlineSum) << noscanFlagsShift
+	return true, nil
+}

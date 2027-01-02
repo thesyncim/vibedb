@@ -145,3 +145,38 @@ func TestExtAggNumericPromotion(t *testing.T) {
 		}
 	}
 }
+
+func TestExtAggIntegerSumBudgetAndScale(t *testing.T) {
+	st, err := PrepareStatement("SELECT SUM(DISTINCT amount) FROM docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Release()
+	src := FromSegment(mustSegment(t, `{"amount":3}`, `{"amount":-12345}`))
+	var e Exec
+	defer e.Release()
+	// Admit the first integer, then fail when the wider spelling raises the
+	// lease. A retry must start with an empty sum and a fresh budget epoch.
+	e.Options.AggregateBytes = aggregateAccBaseBytes + 8*(32+5)
+	if _, err := st.RunInto(&e, src, nil); !errors.Is(err, ErrAggregateBudget) || e.Result.RowCount != 0 {
+		t.Fatalf("rejected sum has %d rows, err %v", e.Result.RowCount, err)
+	}
+	e.Options.AggregateBytes = 0
+	for _, tc := range []struct {
+		src  Source
+		want string
+	}{
+		{src, "-12342"},
+		{FromSegment(mustSegment(t, `{"amount":3}`, `{"amount":2.00}`, `{"amount":-1}`)), "4.00"},
+		{FromSegment(mustSegment(t, `{"amount":-9223372036854775808}`, `{"amount":-1}`, `{"amount":3}`)), "-9223372036854775806"},
+		{src, "-12342"},
+	} {
+		cur, err := st.RunInto(&e, tc.src, nil)
+		if err != nil || !cur.Next() {
+			t.Fatalf("missing sum, err %v", err)
+		}
+		if got := string(cur.Cell(0).JSON()); got != tc.want {
+			t.Fatalf("got %s, want %s", got, tc.want)
+		}
+	}
+}

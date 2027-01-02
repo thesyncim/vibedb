@@ -215,8 +215,14 @@ func (ext *statementExtAgg) accumulateSpec(
 		st.word++
 	case sqlast.AggSum, sqlast.AggAvg:
 		sl := &ext.numbers[gIdx*ext.numStride+sp.slot]
+		isFloat := sp.argType.IsFloat()
+		if !isFloat {
+			if handled, err := sl.addInteger(&cell, &ext.numBudget); handled {
+				return err
+			}
+		}
 		num := sl.load(ext.overflow)
-		if sp.argType.IsFloat() {
+		if isFloat {
 			f, ok := cell.Float64()
 			if !ok {
 				return nil

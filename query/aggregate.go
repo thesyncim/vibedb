@@ -87,6 +87,12 @@ type aggregateLease struct {
 	reserved int64
 }
 
+// reserveSum charges the same inline numeric storage whether the input
+// arrives as a projected cell, a scalar or an already reduced integer batch.
+func (l *aggregateLease) reserveSum(b *aggregateBudget, digits int) error {
+	return l.reserve(b, aggregateAccBaseBytes+8*int64(digits+32))
+}
+
 func (l *aggregateLease) reserve(b *aggregateBudget, need int64) error {
 	if need < 0 {
 		// A negative need is an upstream size overflow. Do not turn a
@@ -371,7 +377,7 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 			a.noteScale(numericDisplayScale(value.num))
 		}
 		if a.flags&aggFlagOverflow == 0 {
-			if err := a.lease.reserve(b, aggregateAccBaseBytes+8*int64(len(value.num)+32)); err != nil {
+			if err := a.lease.reserveSum(b, len(value.num)); err != nil {
 				return err
 			}
 			if a.tryInlineSum(value) {
