@@ -28,8 +28,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-github.com/thesyncim/vibecodec v0.17.0 h1:U4bA58nARvymYmSzuJmjnQSsQ6iNIBrLyrPxeH8c55U=
-github.com/thesyncim/vibecodec v0.17.0/go.mod h1:K1Gn5zAaLLko9oDEknDyUYhNTVH17BtJAehWvHJkXcA=
+github.com/thesyncim/vibecodec v0.18.0 h1:ulPJtjuzbYa13eIKhB0IkK5v0lGjMMtttTl6EAz3VFE=
+github.com/thesyncim/vibecodec v0.18.0/go.mod h1:K1Gn5zAaLLko9oDEknDyUYhNTVH17BtJAehWvHJkXcA=
 github.com/thesyncim/vibedb-corpus v0.3.6 h1:UGkuthiLzPzmgvCzJw52HmreUt5aqmGCJ973Qh4f9yE=
 github.com/thesyncim/vibedb-corpus v0.3.6/go.mod h1:AYpsg670T3WstOnUPZJ5LqcAJ3k+4IfowRuHttAQK5w=
 github.com/thesyncim/vibedb-ext v0.13.0 h1:GVG7v0K5Cm0zdQsytfSIcI0de3sBv9+v5IVEdsnU6Pc=
