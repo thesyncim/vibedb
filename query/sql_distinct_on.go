@@ -5,13 +5,12 @@ import (
 )
 
 type statementDistinctOn struct {
-	pageOrder     *plan
-	input         *Statement
-	visibleCount  int
-	onColIndices  []int
-	onColSem      []semanticOrder
-	limitOperand  *sqlast.Operand
-	offsetOperand *sqlast.Operand
+	pageOrder    *plan
+	input        *Statement
+	ordered      bool
+	visibleCount int
+	onColIndices []int
+	onColSem     []semanticOrder
 
 	// Reusable per-statement execution workspaces, cleared between runs and
 	// released by Statement.Release.
@@ -20,7 +19,6 @@ type statementDistinctOn struct {
 	seen       extKeyTable
 	keyScratch []byte
 	valArena   []byte
-	result     Result
 }
 
 func (d *statementDistinctOn) release() {
@@ -35,7 +33,6 @@ func (d *statementDistinctOn) release() {
 	d.seen.release()
 	d.keyScratch = nil
 	d.valArena = nil
-	d.result.Release()
 }
 
 func prepareDistinctOnStatement(
@@ -129,14 +126,17 @@ func prepareDistinctOnStatement(
 			onColSem[i] = colSem(&inputTree.Columns[ci])
 		}
 	}
+	ordered := len(distinctOn) != 0 && len(tree.OrderBy) != 0
+	for _, sem := range onColSem {
+		ordered = ordered && sem == semanticDefault
+	}
 	visNames := append([]string(nil), inputStmt.Columns()[:visibleCount]...)
 	d := &statementDistinctOn{
-		input:         inputStmt,
-		visibleCount:  visibleCount,
-		onColIndices:  onIndices,
-		onColSem:      onColSem,
-		limitOperand:  tree.Limit,
-		offsetOperand: tree.Offset,
+		input:        inputStmt,
+		ordered:      ordered,
+		visibleCount: visibleCount,
+		onColIndices: onIndices,
+		onColSem:     onColSem,
 	}
 	if tree.Distinct && len(tree.OrderBy) != 0 {
 		d.pageOrder = new(plan)
@@ -168,24 +168,6 @@ func prepareDistinctOnStatement(
 func (d *statementDistinctOn) resetWorkingSlabs() {
 	d.seen.reset()
 	d.keyScratch = resetOrDropSlice(d.keyScratch, 1)
-}
-
-func (d *statementDistinctOn) resetExecution(names []string) {
-	d.resetWorkingSlabs()
-	out := &d.result
-	if len(out.Columns) != d.visibleCount {
-		out.Columns = make([]ResultColumn, d.visibleCount)
-		for i := range d.visibleCount {
-			out.Columns[i].Header = names[i]
-		}
-	} else {
-		for i := range out.Columns {
-			out.Columns[i].Cells = clearOrDropSlice(out.Columns[i].Cells, resultCellBytes)
-			out.Columns[i].Header = names[i]
-		}
-	}
-	out.RowCount = 0
-	out.resultBytesUsed = 0
 	d.valArena = resetOrDropSlice(d.valArena, 1)
 }
 
@@ -193,7 +175,6 @@ func (s *Statement) runDistinctOnInto(e *Exec, src Source, args []any) (Cursor, 
 	d := s.distinctOn
 	d.input.discardRelations()
 	if err := d.frame.begin(e.Options); err != nil {
-		d.resetExecution(s.names)
 		return Cursor{}, err
 	}
 	d.frame.args = args
@@ -210,9 +191,8 @@ func (s *Statement) runDistinctOnIntoFrame(
 	rootIntermediate bool,
 	correlations []scalar,
 	bindPlan bool,
-) (Cursor, int64, error) {
+) (result Cursor, retained int64, err error) {
 	d := s.distinctOn
-	d.resetExecution(s.names)
 	resRows, resBytes, err := normalizeResultBudget(e.Options)
 	if err != nil {
 		return Cursor{}, 0, err
@@ -222,38 +202,12 @@ func (s *Statement) runDistinctOnIntoFrame(
 		return Cursor{}, 0, err
 	}
 
+	window, err := s.BindPageWindow(args)
+	if err != nil {
+		return Cursor{}, 0, err
+	}
+
 	budget := &frame.intermediate
-	var charged int64
-	var inputCharged int64
-	releaseAll := func() {
-		d.inExec.clearBorrowedViews()
-		d.input.releaseRelations(frame)
-		if inputCharged > 0 {
-			budget.release(inputCharged)
-			inputCharged = 0
-		}
-		if charged > 0 {
-			budget.release(charged)
-			charged = 0
-		}
-		d.resetExecution(s.names)
-	}
-
-	hasLimit := d.limitOperand != nil
-	offset, limit := 0, 0
-	if d.offsetOperand != nil {
-		if offset, err = rowCount(d.offsetOperand, args, "OFFSET"); err != nil {
-			return Cursor{}, 0, err
-		}
-	}
-	if hasLimit {
-		if limit, err = rowCount(d.limitOperand, args, "LIMIT"); err != nil {
-			return Cursor{}, 0, err
-		}
-	}
-
-	d.inExec.Options = e.Options
-	d.inExec.Options.ResultRows = -1
 	inByteLimit := budget.remaining()
 	if inByteLimit == 0 {
 		return Cursor{}, 0, &IntermediateBudgetError{
@@ -262,17 +216,38 @@ func (s *Statement) runDistinctOnIntoFrame(
 			Limit:    budget.limit,
 		}
 	}
-	if inByteLimit > 0 {
-		d.inExec.Options.ResultBytes = inByteLimit
-	} else {
-		d.inExec.Options.ResultBytes = -1
-	}
 
+	// A direct projection already owns its materialized columns for the
+	// lifetime of e. A nested input can borrow statement-owned relations
+	// which we must release before returning the outer cursor.
+	in := e
+	if d.input.nested != nil || d.input.extAgg != nil || d.input.distinctOn != nil || len(correlations) != 0 {
+		in = &d.inExec
+		in.Options = e.Options
+	}
+	out := &e.Result
+	var charged int64
+	defer func() {
+		if in != e {
+			in.ClearBorrowedViews()
+			in.Options = ExecOptions{}
+		}
+		d.input.releaseRelations(frame)
+		budget.release(charged)
+		d.resetWorkingSlabs()
+		if err != nil {
+			e.clearBorrowedViews()
+		} else if rootIntermediate {
+			retained = saturatedBytes(budget.used, out.resultBytesUsed)
+		}
+	}()
+
+	opts := e.Options
 	cursor, err := d.input.runIntoFrameMode(
-		&d.inExec, src, args, frame, "DISTINCT ON input",
-		correlations, bindPlan,
+		in, src, args, frame, "DISTINCT ON input", correlations, bindPlan,
 	)
-	e.Stats = d.inExec.Stats
+	e.Options = opts
+	e.Stats = in.Stats
 	if err != nil {
 		var resErr *ResultBudgetError
 		if inByteLimit > 0 && errorsAsResultBudget(err, &resErr, inByteLimit) {
@@ -282,123 +257,135 @@ func (s *Statement) runDistinctOnIntoFrame(
 				Limit:    budget.limit,
 			}
 		}
-		releaseAll()
 		return Cursor{}, 0, err
 	}
-	if d.inExec.Result.resultBytesUsed > 0 {
-		if err := budget.reserve("DISTINCT ON input", d.inExec.Result.resultBytesUsed); err != nil {
-			releaseAll()
-			return Cursor{}, 0, err
+	if err := budget.reserveExt(&charged, "DISTINCT ON input", cursor.res.RetainedBytes()); err != nil {
+		return Cursor{}, 0, err
+	}
+
+	if in == e {
+		// Input and output occupy the same storage. Keep file data and
+		// column pins alive, and charge the full input only once.
+		out.resultRowsLimit, out.resultBytesLimit = resRows, resBytes
+		out.tinScores, out.tinScoresActive, out.tinSkipOffset = out.tinScores[:0], false, 0
+	} else {
+		out.beginResultBudget(resRows, resBytes)
+		// The input runs in its own Exec. Detached winners can use the
+		// caller's projection arena until its next execution.
+		e.Workspace.lateText = resetOrDropSlice(e.Workspace.lateText, 1)
+		if rootIntermediate {
+			out.beginRootIntermediate(budget, 0)
+			defer out.endRootIntermediate()
 		}
-		inputCharged = d.inExec.Result.resultBytesUsed
+		out.prepareNamedColumns(s.names, 0)
 	}
 
-	out := &d.result
-	out.node.bind(e.Options.Memory)
-	out.beginResultBudget(resRows, resBytes)
-	if rootIntermediate {
-		out.beginRootIntermediate(budget, 0)
-		defer out.endRootIntermediate()
+	rows, err := d.reduce(e, cursor, window, budget, &charged, cancel)
+	if err != nil {
+		return Cursor{}, 0, err
 	}
+	if in == e {
+		out.truncateRows(rows)
+		for i := d.visibleCount; i < len(out.Columns); i++ {
+			// Keep the capacity for the next projection, never the hidden values.
+			cells := out.Columns[i].Cells
+			clear(cells)
+			out.Columns[i] = ResultColumn{Cells: cells[:0]}
+		}
+		out.Columns = out.Columns[:d.visibleCount]
+		for i := range out.Columns {
+			out.Columns[i].Header = s.names[i]
+		}
+	}
+	out.RowCount = rows
+	result, err = NewResultCursor(out)
+	if err != nil {
+		return Cursor{}, 0, err
+	}
+	result.st = s
+	return result, 0, nil
+}
 
-	singleKey := len(d.onColIndices) == 1
-	skipped := 0
-	rowCount := 0
-	var resultPayload int64
-	for {
+// reduce writes only at or behind the current input position. When the input
+// belongs to a child executor, detach each winner before releasing the child.
+func (d *statementDistinctOn) reduce(
+	e *Exec, cursor Cursor, window PageWindow,
+	budget *intermediateBudget, charged *int64, cancel *CancelFlag,
+) (int, error) {
+	out := &e.Result
+	ordered := false
+	if d.ordered && cursor.res != nil && cursor.skip == 0 && cursor.left < 0 && !d.input.having.active {
+		var err error
+		ordered, err = d.compactRuns(cursor.res, cancel, window.PageSize(cursor.res.RowCount))
+		if err != nil {
+			return 0, err
+		}
+	}
+	rows := 0
+	var payload int64
+	for !window.bounded || rows < window.left {
 		ok, err := cursor.NextWithCancel(cancel)
 		if err != nil {
-			releaseAll()
-			return Cursor{}, 0, err
+			return 0, err
 		}
 		if !ok {
 			break
 		}
-		var inserted bool
-		if singleKey {
-			if sem := d.onColSem[0]; sem != semanticDefault {
-				kb := appendExtKeyCellSemantic(d.keyScratch[:0], sem, cursor.Cell(d.onColIndices[0]), &d.valArena)
-				d.keyScratch = kb
-				_, inserted, err = d.seen.findOrInsert(
-					kb, budget, &charged, "DISTINCT ON key table",
-				)
-			} else {
-				_, inserted, err = d.seen.findOrInsertSingleCell(
-					cursor.Cell(d.onColIndices[0]), &d.keyScratch,
-					budget, &charged, "DISTINCT ON key table",
-				)
+		if !ordered {
+			inserted, err := d.insertKey(&cursor, budget, charged)
+			if err != nil {
+				return 0, err
 			}
-		} else {
-			kb := d.keyScratch[:0]
-			for i, idx := range d.onColIndices {
-				if sem := d.onColSem[i]; sem != semanticDefault {
-					kb = appendExtKeyCellSemantic(kb, sem, cursor.Cell(idx), &d.valArena)
-				} else {
-					kb = appendExtKeyCell(kb, cursor.Cell(idx))
-				}
+			if !inserted {
+				continue
 			}
-			d.keyScratch = kb
-			_, inserted, err = d.seen.findOrInsert(
-				kb, budget, &charged, "DISTINCT ON key table",
-			)
 		}
-		if err != nil {
-			releaseAll()
-			return Cursor{}, 0, err
-		}
-		if !inserted {
+		if window.skip > 0 {
+			window.skip--
 			continue
 		}
-		if skipped < offset {
-			skipped++
-			continue
-		}
-		if hasLimit && rowCount >= limit {
-			break
-		}
-		nextPayload := resultPayload
 		for i := range d.visibleCount {
-			nextPayload = saturatedBytes(nextPayload, resultCellPayloadBytes(cursor.Cell(i)))
+			payload = saturatedBytes(payload, resultCellPayloadBytes(cursor.Cell(i)))
 		}
-		required, err := out.checkResultBudget(d.visibleCount, rowCount+1, nextPayload)
+		out.resultBytesUsed, err = out.checkResultBudget(d.visibleCount, rows+1, payload)
 		if err != nil {
-			releaseAll()
-			return Cursor{}, 0, err
+			return 0, err
 		}
-		out.resultBytesUsed = required
-		resultPayload = nextPayload
-		for i := range d.visibleCount {
-			var detached Cell
-			detached, d.valArena = ownResultCellInto(d.valArena, cursor.Cell(i))
-			out.Columns[i].Cells = append(out.Columns[i].Cells, detached)
+		if cursor.res != out {
+			for i := range d.visibleCount {
+				col := &out.Columns[i]
+				cell, arena := ownResultCellInto(e.Workspace.lateText, cursor.Cell(i))
+				e.Workspace.lateText = arena
+				col.Cells = append(col.Cells, cell)
+			}
+		} else if rows != cursor.Row() {
+			for i := range d.visibleCount {
+				out.Columns[i].Cells[rows] = cursor.Cell(i)
+			}
 		}
-		rowCount++
+		rows++
 	}
+	if rows == 0 {
+		if err := out.admitResultShape(d.visibleCount, 0); err != nil {
+			return 0, err
+		}
+	}
+	return rows, nil
+}
 
-	d.inExec.clearBorrowedViews()
-	d.input.releaseRelations(frame)
-	if inputCharged > 0 {
-		budget.release(inputCharged)
-		inputCharged = 0
+func (d *statementDistinctOn) insertKey(cursor *Cursor, budget *intermediateBudget, charged *int64) (bool, error) {
+	const resource = "DISTINCT ON key table"
+	if len(d.onColIndices) == 1 && d.onColSem[0] == semanticDefault {
+		_, inserted, err := d.seen.findOrInsertSingleCell(cursor.Cell(d.onColIndices[0]), &d.keyScratch, budget, charged, resource)
+		return inserted, err
 	}
-	d.resetWorkingSlabs()
-	if charged > 0 {
-		budget.release(charged)
-		charged = 0
+	kb := d.keyScratch[:0]
+	for i, idx := range d.onColIndices {
+		kb = appendExtKeyCellSemantic(kb, d.onColSem[i], cursor.Cell(idx), &d.valArena)
 	}
-
-	out.RowCount = rowCount
-	cur, err := NewResultCursor(out)
-	if err != nil {
-		d.resetExecution(s.names)
-		return Cursor{}, 0, err
-	}
-	cur.st = s
-	retained := int64(0)
-	if rootIntermediate {
-		retained = saturatedBytes(budget.used, out.resultBytesUsed)
-	}
-	return cur, retained, nil
+	d.keyScratch = kb
+	_, inserted, err := d.seen.findOrInsert(kb, budget, charged, resource)
+	return inserted, err
 }
 
 // selectNeedsOutputDistinct reports a SELECT DISTINCT that the parser did not

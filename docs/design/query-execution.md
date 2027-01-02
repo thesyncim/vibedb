@@ -151,6 +151,12 @@ measured counts; compare `rows_scanned` against `rows` (as in
   while `STRING_AGG`, `ARRAY_AGG`, JSON and boolean aggregates, `DISTINCT`,
   `FILTER`, and `DISTINCT ON` reuse execution storage (covered by
   [allocation tests](../../query/sql_agg_ext_test.go) for warmed queries).
+- Ordered `DISTINCT ON` compacts adjacent equal keys in the materialized
+  input. Monotone integer, boolean and text keys need constant extra space
+  for deduplication. If key order reverses or a key needs semantic comparison,
+  the [reducer](../../query/sql_distinct_runs.go) passes the compacted prefix
+  and remaining input to the hash table. The input scan and sort still count
+  toward execution budgets. The cursor borrows the caller's `Exec.Result`.
 - Materializing CTEs consumes intermediate space; view expansion is capped at
   32 levels and 1,024 references, and recursive evaluation stops at 1 GiB of
   rows.

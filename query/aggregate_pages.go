@@ -76,7 +76,8 @@ func (a *AggregatePages) Reset() { _ = a.Close() }
 // cleanup failure. Call on early termination as well as after the final page.
 func (a *AggregatePages) Close() error {
 	if a.statement != nil && a.statement.distinctOn != nil {
-		a.statement.distinctOn.resetExecution(a.statement.names)
+		a.exec.Result.abortResult()
+		a.statement.distinctOn.resetWorkingSlabs()
 	}
 	if r := a.reader; r != nil {
 		if r.heap != nil {

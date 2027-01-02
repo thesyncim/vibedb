@@ -268,13 +268,16 @@ func cellExactInt64(c Cell) (int64, bool) {
 	}
 	if c.flag&cellNumberRaw == 0 {
 		f := math.Float64frombits(c.word)
-		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f &&
-			f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-			return int64(f), true
+		if math.Trunc(f) != f {
+			return 0, false
 		}
-		return 0, false
-	}
-	if len(c.raw) == 0 {
+		if len(c.raw) == 0 {
+			return int64(f), f >= math.MinInt64 && f < -float64(math.MinInt64)
+		}
+		// Integral float64 values can be rounded decimals. Only the original
+		// digits can distinguish adjacent integers beyond 2^53 or 1 from
+		// 1.00000000000000001.
+	} else if len(c.raw) == 0 {
 		return 0, false
 	}
 	if iv, ok := parseExactInt64JSON(c.raw); ok {
@@ -424,8 +427,13 @@ func (t *extKeyTable) findOrInsertDistinctCell(
 }
 
 func appendExtKeyPayload(dst []byte, c Cell) []byte {
-	if c.kind == TypeNumber {
+	switch c.kind {
+	case TypeNumber:
 		return appendCellNumberKey(dst, c)
+	case TypeString:
+		// The outer length delimits this component. Key the decoded value,
+		// independent of its original JSON escape spelling.
+		return append(append(dst, gkString), c.text...)
 	}
 	return c.AppendJSON(dst)
 }
