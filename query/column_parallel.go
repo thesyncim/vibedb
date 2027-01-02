@@ -107,7 +107,7 @@ func (wp *colWorkerPool) serve(idx int, wake chan struct{}) {
 			}
 		case colMergeGroupMerge:
 			for part := idx; part < wp.P; part += wp.workers {
-				mergeGroupPartition(wp.grpScratch, wp.active, part, wp.W, wp.hasDistinct)
+				mergeGroupPartition(wp.grpScratch, wp.active, part, wp.W, wp.hasDistinct, wp.run)
 			}
 		case colMergeDistScatter:
 			if idx < wp.W {
@@ -598,6 +598,7 @@ type colGroupMergeScratch struct {
 	partErrs   []error
 	gathers    [][]colGather
 	keyIDs     [][][2][]int64
+	blkMap     []uint32
 	vecs       []colVec
 	gatherIDs  [][2][]int64
 }
@@ -758,9 +759,12 @@ func scatterGroupWorker(g *colGrouping, gs *colGroupMergeScratch, from *colGroup
 	}
 }
 
-func mergeGroupPartition(gs *colGroupMergeScratch, active []*colWorker, p, W int, hasDistinct bool) {
+func mergeGroupPartition(gs *colGroupMergeScratch, active []*colWorker, p, W int, hasDistinct bool, run *colRun) {
 	pr := &gs.partRuns[p]
+	pr.texts.reset()
+	pr.texts.texts.setSeed(run.texts.texts.seed)
 	pg := gs.partGroups[p]
+	pg.reset(pr)
 	gathers := &gs.gathers[p]
 	keyIDs := &gs.keyIDs[p]
 	for wi := range W {
@@ -787,7 +791,6 @@ func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker, gs *colGro
 	W := len(active)
 	P := colMergePartitionCount(W)
 	mask := uint32(P - 1)
-	seed := run.texts.texts.seed
 	hasDistinct := false
 	for i := range g.aggs {
 		if g.aggs[i].distinct {
@@ -797,27 +800,21 @@ func (g *colGrouping) mergeParallel(run *colRun, active []*colWorker, gs *colGro
 	}
 
 	gs.prepare(W, P, len(g.aggs), hasDistinct)
+	for p := range P {
+		pg := gs.partGroups[p]
+		if pg == nil || len(pg.types) != len(g.types) || len(pg.aggs) != len(g.aggs) {
+			gs.partGroups[p] = g.initPartitionGrouping(&gs.partRuns[p])
+		}
+	}
 	wp.group, wp.run, wp.active, wp.grpScratch = g, run, active, gs
 	wp.W, wp.P, wp.mask, wp.hasDistinct = W, P, mask, hasDistinct
 	wp.launch(colMergeGroupScatter, workers)
 	scatterGroupWorker(g, gs, active[0].block.group, 0, mask, hasDistinct)
 	wp.wait()
 
-	for p := range P {
-		pr := &gs.partRuns[p]
-		pr.texts.reset()
-		pr.texts.texts.setSeed(seed)
-		pg := gs.partGroups[p]
-		if pg == nil || len(pg.types) != len(g.types) || len(pg.aggs) != len(g.aggs) {
-			pg = g.initPartitionGrouping(pr)
-			gs.partGroups[p] = pg
-		} else {
-			pg.reset(pr)
-		}
-	}
 	wp.launch(colMergeGroupMerge, workers)
 	for p := 0; p < P; p += workers {
-		mergeGroupPartition(gs, active, p, W, hasDistinct)
+		mergeGroupPartition(gs, active, p, W, hasDistinct, run)
 	}
 	wp.wait()
 	for _, err := range gs.partErrs[:P] {
@@ -897,6 +894,91 @@ func (g *colGrouping) mergeWorkerSlice(
 	return nil
 }
 
+// appendDisjointTextPartitions concatenates the mathematically disjoint
+// colTexts tables of hash-partitioned single-column text groups without
+// per-string hash lookups, memequal checks, or storeString allocation loops.
+func appendDisjointTextPartitions(dst *colTexts, partRuns []colRun, blkMap *[]uint32) int64 {
+	totalEntries := 0
+	for p := range partRuns {
+		totalEntries += partRuns[p].texts.texts.len()
+	}
+	if cap(dst.entries) < totalEntries {
+		dst.entries = make([]colTextEntry, 0, totalEntries)
+	} else {
+		dst.entries = dst.entries[:0]
+	}
+	if cap(dst.hashes) < totalEntries {
+		dst.hashes = make([]uint32, 0, totalEntries)
+	} else {
+		dst.hashes = dst.hashes[:0]
+	}
+	dstBlk := 0
+	for p := range partRuns {
+		src := &partRuns[p].texts.texts
+		if src.len() == 0 {
+			continue
+		}
+		entryBase := len(dst.entries)
+		bm := colGrow(*blkMap, len(src.blocks))
+		*blkMap = bm
+		for bi, srcBlk := range src.blocks {
+			if len(srcBlk) == 0 {
+				continue
+			}
+			bm[bi] = uint32(dstBlk)
+			if dstBlk == len(dst.blocks) {
+				buf := make([]byte, len(srcBlk), max(colTextBlockInit, cap(srcBlk)))
+				copy(buf, srcBlk)
+				dst.blocks = append(dst.blocks, buf)
+				dst.capB += int64(cap(buf))
+			} else {
+				cur := dst.blocks[dstBlk]
+				if cap(cur) < len(srcBlk) {
+					oldCap := cap(cur)
+					cur = make([]byte, len(srcBlk), max(colTextBlockInit, cap(srcBlk)))
+					dst.capB += int64(cap(cur) - oldCap)
+				} else {
+					cur = cur[:len(srcBlk)]
+				}
+				copy(cur, srcBlk)
+				dst.blocks[dstBlk] = cur
+			}
+			dstBlk++
+		}
+		dst.entries = append(dst.entries, src.entries...)
+		for i := entryBase; i < len(dst.entries); i++ {
+			dst.entries[i].block = bm[dst.entries[i].block]
+		}
+		dst.hashes = append(dst.hashes, src.hashes...)
+	}
+	for i := dstBlk; i < len(dst.blocks); i++ {
+		dst.blocks[i] = dst.blocks[i][:0]
+	}
+	if dstBlk > 0 {
+		dst.used = dstBlk - 1
+	} else {
+		dst.used = 0
+	}
+	wantSlots := colNextPow2(max(2*totalEntries, 256))
+	if len(dst.slots) < wantSlots {
+		dst.slots = make([]colTextSlot, wantSlots)
+	} else if totalEntries > 0 {
+		clear(dst.slots)
+	}
+	if totalEntries > 0 {
+		mask := uint32(len(dst.slots) - 1)
+		slots := dst.slots
+		for i, h := range dst.hashes {
+			at := h & mask
+			for slots[at].id != 0 {
+				at = (at + 1) & mask
+			}
+			slots[at] = colTextSlot{hash: h, id: uint32(i + 1)}
+		}
+	}
+	return int64(totalEntries)
+}
+
 func (g *colGrouping) gatherPartitions(run *colRun, partGroups []*colGrouping, partRuns []colRun, gs *colGroupMergeScratch) error {
 	seed := run.texts.texts.seed
 	run.texts.reset()
@@ -914,8 +996,16 @@ func (g *colGrouping) gatherPartitions(run *colRun, partGroups []*colGrouping, p
 	keyIDs := colGrow(gs.gatherIDs, len(g.types))
 	gs.vecs = vecs
 	gs.gatherIDs = keyIDs
+	disjointSingleText := len(g.types) == 1 && g.types[0].kind == colText
+	var entryBase int64
+	if disjointSingleText {
+		appendDisjointTextPartitions(&run.texts.texts, partRuns, &gs.blkMap)
+	}
 	for p, pg := range partGroups {
 		if pg.n == 0 {
+			if disjointSingleText {
+				entryBase += int64(partRuns[p].texts.texts.len())
+			}
 			continue
 		}
 		srcTexts := &partRuns[p].texts.texts
@@ -924,12 +1014,31 @@ func (g *colGrouping) gatherPartitions(run *colRun, partGroups []*colGrouping, p
 			if g.types[i].kind == colText {
 				out := colGrow(keyIDs[i][1], pg.n)
 				keyIDs[i][1] = out
-				run.texts.internBatchFromTexts(srcTexts, v.ints[:pg.n], v.nulls, false, out, &keyIDs[i][0])
+				if disjointSingleText {
+					if v.nulls == nil {
+						for r, code := range v.ints[:pg.n] {
+							out[r] = entryBase + code
+						}
+					} else {
+						for r, code := range v.ints[:pg.n] {
+							if v.nulls[r] {
+								out[r] = 0
+							} else {
+								out[r] = entryBase + code
+							}
+						}
+					}
+				} else {
+					run.texts.internBatchFromTexts(srcTexts, v.ints[:pg.n], v.nulls, false, out, &keyIDs[i][0])
+				}
 				v.ints, v.interned, v.dict = out, true, nil
 			} else {
 				v.interned = false
 			}
 			vecs[i] = v
+		}
+		if disjointSingleText {
+			entryBase += int64(srcTexts.len())
 		}
 		g.groups.add(func(i int) *colVec { return &vecs[i] }, pg.n)
 		for i := range g.aggs {

@@ -23,17 +23,19 @@ type colKeyed struct {
 // colSort orders rows by several keys, and rows with equal keys by number,
 // packing as many leading keys as fit into a single uint64.
 type colSort struct {
-	keys     []colSortKey
-	items    []colKeyed
-	spare    []colKeyed
-	packed   int     // how many keys the integers hold
-	low      []uint8 // low[k] is the number of bits below key k-1; low[0] is unused
-	ranks    []int64
-	codes    []int64
-	gs       []germanString
-	rowGS    [][]germanString
-	rowOK    []bool
-	txtStack []colTextTask
+	keys       []colSortKey
+	items      []colKeyed
+	spare      []colKeyed
+	packed     int     // how many keys the integers hold
+	low        []uint8 // low[k] is the number of bits below key k-1; low[0] is unused
+	ranks      []int64
+	codes      []int64
+	gs         []germanString
+	rowGS      [][]germanString
+	rowOK      []bool
+	txtStack   []colTextTask
+	txtCounts  []int32
+	txtOffsets []int32
 }
 
 const (
@@ -314,65 +316,43 @@ func (s *colSort) rank(key *colSortKey, n int) bool {
 				s.codes = used
 				return false
 			}
-			if used = append(used, code); len(used) > 64 && len(used) > n/2 {
+			if used = append(used, code); len(used) > 64 && (len(used) > n/2 || (r >= 512 && len(used)*4 > (r+1)*3)) {
 				s.codes = used
 				return false
 			}
 		}
 	}
 	gs := s.gs
-	if texts != nil {
-		slices.SortFunc(used, func(a, b int64) int {
-			ga, gb := gs[a], gs[b]
+	textAt := func(code int64) []byte {
+		if texts != nil {
+			return texts.textAt(code)
+		}
+		return dict[code].text
+	}
+	slices.SortFunc(used, func(a, b int64) int {
+		ga, gb := gs[a], gs[b]
+		if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
+			return compareGermanHeader(ga, gb, nil, nil)
+		}
+		if c := cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c != 0 {
+			return c
+		}
+		return compareGermanHeader(ga, gb, textAt(a), textAt(b))
+	})
+	rank := int64(0)
+	for i, code := range used {
+		if i > 0 {
+			ga, gb := gs[code], gs[used[i-1]]
 			if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
-				return compareGermanHeader(ga, gb, nil, nil)
-			}
-			if c := cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c != 0 {
-				return c
-			}
-			return compareGermanHeader(ga, gb, texts.textAt(a), texts.textAt(b))
-		})
-		rank := int64(0)
-		for i, code := range used {
-			if i > 0 {
-				ga, gb := gs[code], gs[used[i-1]]
-				if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
-					if !equalGermanHeader(ga, gb, nil, nil) {
-						rank++
-					}
-				} else if ga.PrefixUint32BE() != gb.PrefixUint32BE() ||
-					!equalGermanHeader(ga, gb, texts.textAt(code), texts.textAt(used[i-1])) {
+				if !equalGermanHeader(ga, gb, nil, nil) {
 					rank++
 				}
+			} else if ga.PrefixUint32BE() != gb.PrefixUint32BE() ||
+				!equalGermanHeader(ga, gb, textAt(code), textAt(used[i-1])) {
+				rank++
 			}
-			s.ranks[code] = rank
 		}
-	} else {
-		slices.SortFunc(used, func(a, b int64) int {
-			ga, gb := gs[a], gs[b]
-			if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
-				return compareGermanHeader(ga, gb, nil, nil)
-			}
-			if c := cmp.Compare(ga.PrefixUint32BE(), gb.PrefixUint32BE()); c != 0 {
-				return c
-			}
-			return compareGermanHeader(ga, gb, dict[a].text, dict[b].text)
-		})
-		rank := int64(0)
-		for i, code := range used {
-			if i > 0 {
-				ga, gb := gs[code], gs[used[i-1]]
-				if ga.Len() <= germanInlineLimit && gb.Len() <= germanInlineLimit {
-					if !equalGermanHeader(ga, gb, nil, nil) {
-						rank++
-					}
-				} else if ga.PrefixUint32BE() != gb.PrefixUint32BE() ||
-					!equalGermanHeader(ga, gb, dict[code].text, dict[used[i-1]].text) {
-					rank++
-				}
-			}
-			s.ranks[code] = rank
-		}
+		s.ranks[code] = rank
 	}
 	s.codes = colGrow(used, n)
 	for r, code := range v.ints[:n] {
@@ -439,7 +419,7 @@ func (s *colSort) same(i, j, n int) bool {
 }
 
 func (s *colSort) bytes() int64 {
-	total := int64(16*(cap(s.items)+cap(s.spare)+cap(s.gs)) + 8*(cap(s.ranks)+cap(s.codes)) + 32*cap(s.txtStack))
+	total := int64(16*(cap(s.items)+cap(s.spare)+cap(s.gs)) + 8*(cap(s.ranks)+cap(s.codes)) + 32*cap(s.txtStack) + 4*(cap(s.txtCounts)+cap(s.txtOffsets)))
 	for i := range s.rowGS {
 		total += int64(16 * cap(s.rowGS[i]))
 	}
