@@ -1196,3 +1196,156 @@ func TestCH8PoolTextAggOrderEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestColPlanAppendFromBatchTrailingNonNullWords(t *testing.T) {
+	colTypes := []columnbatch.ColType{
+		columnbatch.TypeInt64,
+		columnbatch.TypeFloat64,
+		columnbatch.TypeBool,
+		columnbatch.TypeBytes,
+	}
+	const batchRows = 130 // > 2 x 64-row bitmap words
+
+	buildBatch := func(typ columnbatch.ColType, withNulls bool, tag int) (*columnbatch.Batch, []bool) {
+		b := columnbatch.GetBatch()
+		b.ResetSchema(columnbatch.ColSpec{Name: "c", Type: typ})
+		wantNull := make([]bool, batchRows)
+		for i := range batchRows {
+			if withNulls && (i == 0 || i == 63 || i == 64 || i == batchRows-1) {
+				b.Cols[0].AppendNull()
+				wantNull[i] = true
+				continue
+			}
+			switch typ {
+			case columnbatch.TypeInt64:
+				b.Cols[0].AppendInt64(int64(tag*1000 + i))
+			case columnbatch.TypeFloat64:
+				b.Cols[0].AppendFloat64(float64(tag*1000 + i))
+			case columnbatch.TypeBool:
+				// Tag 1 emits all-false to cover bool bitmap growth on non-null all-false batches.
+				b.Cols[0].AppendBool(tag != 1 && i%3 == 0)
+			case columnbatch.TypeBytes:
+				b.Cols[0].AppendBytes(fmt.Appendf(nil, "t%d-%03d", tag, i))
+			}
+		}
+		b.Rows = batchRows
+		return b, wantNull
+	}
+
+	for _, typ := range colTypes {
+		var dst colPlanCol
+		dst.reset(typ, 0)
+		// Null batch -> non-null batch -> non-null batch (past multiple 64-row word boundaries)
+		// -> null batch to ensure trailing bitmap words are zeroed and indexed cleanly.
+		var wantNull []bool
+		baseRow := 0
+		for tag, withNulls := range []bool{true, false, false, true} {
+			b, bn := buildBatch(typ, withNulls, tag)
+			if !dst.appendFromBatch(&b.Cols[0], nil, baseRow) {
+				columnbatch.PutBatch(b)
+				t.Fatalf("type %v tag %d: appendFromBatch returned false", typ, tag)
+			}
+			columnbatch.PutBatch(b)
+			wantNull = append(wantNull, bn...)
+			baseRow += batchRows
+		}
+		for r, wn := range wantNull {
+			if got := dst.isNull(r); got != wn {
+				t.Fatalf("type %v row %d: isNull=%v want=%v", typ, r, got, wn)
+			}
+		}
+	}
+}
+
+func TestColPlanAppendOrderWorkerColsMixedNulls(t *testing.T) {
+	colTypes := []columnbatch.ColType{
+		columnbatch.TypeInt64,
+		columnbatch.TypeFloat64,
+		columnbatch.TypeBool,
+		columnbatch.TypeBytes,
+	}
+	const workerRows = 130 // > 2 x 64-row bitmap words
+
+	buildWorker := func(withNulls bool, tag int) (colPlanOrderWorker, [][]bool) {
+		var ow colPlanOrderWorker
+		ow.resetTable(len(colTypes))
+		wantNull := make([][]bool, len(colTypes))
+		b := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(b)
+		specs := make([]columnbatch.ColSpec, len(colTypes))
+		for ci, typ := range colTypes {
+			specs[ci] = columnbatch.ColSpec{Name: fmt.Sprintf("c%d", ci), Type: typ}
+			ow.cols[ci].reset(typ, 0)
+			wantNull[ci] = make([]bool, workerRows)
+		}
+		b.ResetSchema(specs...)
+		for i := range workerRows {
+			isNullRow := withNulls && (i == 0 || i == 63 || i == 64 || i == workerRows-1)
+			for ci, typ := range colTypes {
+				if isNullRow {
+					b.Cols[ci].AppendNull()
+					wantNull[ci][i] = true
+					continue
+				}
+				switch typ {
+				case columnbatch.TypeInt64:
+					b.Cols[ci].AppendInt64(int64(tag*1000 + i))
+				case columnbatch.TypeFloat64:
+					b.Cols[ci].AppendFloat64(float64(tag*1000 + i))
+				case columnbatch.TypeBool:
+					b.Cols[ci].AppendBool(tag != 1 && i%2 == 0)
+				case columnbatch.TypeBytes:
+					b.Cols[ci].AppendBytes(fmt.Appendf(nil, "w%d-%03d", tag, i))
+				}
+			}
+		}
+		b.Rows = workerRows
+		for ci := range colTypes {
+			if !ow.cols[ci].appendFromBatch(&b.Cols[ci], nil, 0) {
+				t.Fatalf("worker tag %d col %d: appendFromBatch returned false", tag, ci)
+			}
+		}
+		ow.rows = workerRows
+		ow.initialized = true
+		return ow, wantNull
+	}
+
+	cases := []struct {
+		name     string
+		patterns []bool
+	}{
+		{name: "null_then_nonnull", patterns: []bool{true, false}},
+		{name: "nonnull_then_null", patterns: []bool{false, true}},
+		{name: "nonnull_null_nonnull", patterns: []bool{false, true, false}},
+		{name: "null_nonnull_nonnull", patterns: []bool{true, false, false}},
+		// Reuse cp with all-non-null workers to verify reset clears stale null words.
+		{name: "reuse_all_nonnull", patterns: []bool{false, false}},
+	}
+
+	var cp colPlanScratch
+	for _, tc := range cases {
+		cp.resetTable(len(colTypes))
+		for ci, typ := range colTypes {
+			cp.cols[ci].reset(typ, 0)
+		}
+		wantNull := make([][]bool, len(colTypes))
+		for wi, withNulls := range tc.patterns {
+			ow, wn := buildWorker(withNulls, wi)
+			cp.appendOrderWorkerCols(&ow)
+			for ci := range colTypes {
+				wantNull[ci] = append(wantNull[ci], wn[ci]...)
+			}
+		}
+		wantTotal := len(tc.patterns) * workerRows
+		if cp.rows != wantTotal {
+			t.Fatalf("%s: cp.rows=%d want=%d", tc.name, cp.rows, wantTotal)
+		}
+		for ci, typ := range colTypes {
+			for r := range wantTotal {
+				if got, want := cp.cols[ci].isNull(r), wantNull[ci][r]; got != want {
+					t.Fatalf("%s col %v row %d: isNull=%v want=%v", tc.name, typ, r, got, want)
+				}
+			}
+		}
+	}
+}
