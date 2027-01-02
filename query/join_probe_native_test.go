@@ -377,6 +377,18 @@ func TestJoinProbeNativeAntiInt64ParityAndZeroAlloc(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("warm int64 anti probe allocs=%.2f, want 0", allocs)
 	}
+	// Warm 0 allocs/op check for unaligned start with non-nil nulls (catches chunkNulls escape).
+	dst, _ = b.probeInt64RowsNative(dst[:0], probeKeys, nulls, 137, nProbe, joinProbeAnti, &sc)
+	if allocs := testing.AllocsPerRun(50, func() {
+		sc.stats = joinProbeStats{}
+		var ok bool
+		dst, ok = b.probeInt64RowsNative(dst[:0], probeKeys, nulls, 137, nProbe, joinProbeAnti, &sc)
+		if !ok {
+			t.Fatal("expected native anti probe")
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm unaligned-null int64 anti probe allocs=%.2f, want 0", allocs)
+	}
 	_ = scGo
 }
 
