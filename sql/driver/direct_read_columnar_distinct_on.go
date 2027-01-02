@@ -101,9 +101,7 @@ func resolveDistinctOnOrder(
 		return
 	}
 	keyDesc = sel.OrderBy[0].Desc
-	if sel.OrderBy[0].Nulls != 0 {
-		// Key NULLs always bail in execDistinctOn, so NULLS FIRST/LAST on key is safe.
-	}
+	// Key NULLs always bail in execDistinctOn, so NULLS FIRST/LAST on key is safe.
 	if nOrd == 1 {
 		ok = true
 		return
@@ -163,6 +161,67 @@ func resolveDistinctOnOrder(
 	requireSortedPK = true
 	ok = true
 	return
+}
+
+func appendDistinctOnAggs(
+	wb *durableWhereBuilder,
+	cSchema *query.ColumnarSchema,
+	sel *sqlast.SelectStmt,
+	hasScore bool,
+	scorePhys int,
+	scorePath *sqlast.PathExpr,
+	scoreIsTemporal, scoreDesc, scoreNullsFirst bool,
+) (jitAggs []exprjit.AggSpec, nullTieAgg int, hasNullTieAgg, ok bool) {
+	jitAggs = make([]exprjit.AggSpec, 0, 3)
+	nullTieAgg = -1
+	if !hasScore {
+		z, okZ := wb.push(exprjit.ConstI64(0))
+		if !okZ {
+			return nil, -1, false, false
+		}
+		jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggArgMinI64, ValueNode: z})
+		jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1})
+		return jitAggs, -1, false, true
+	}
+	var scoreNode int32
+	var okS bool
+	if scoreIsTemporal {
+		scoreNode, okS = wb.temporalColNode(scorePhys)
+	} else {
+		scoreNode, _, _, _, okS = wb.colNodeWithPhys(scorePath)
+	}
+	if !okS {
+		return nil, -1, false, false
+	}
+	op := exprjit.AggArgMinI64
+	if scoreDesc {
+		op = exprjit.AggArgMaxI64
+	}
+	jitAggs = append(jitAggs, exprjit.AggSpec{Op: op, ValueNode: scoreNode})
+	jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1})
+	if whereGuaranteesNotNull(sel.Where, cSchema.Columns[scorePhys]) {
+		return jitAggs, -1, false, true
+	}
+	if scoreNullsFirst {
+		if len(wb.nodes) <= exprjit.MaxOps-4 {
+			isN, ok1 := wb.push(exprjit.Unary(exprjit.OpIsNull, scoreNode))
+			z, ok2 := wb.push(exprjit.ConstI64(0))
+			o, ok3 := wb.push(exprjit.ConstI64(1))
+			selN, ok4 := wb.push(exprjit.Ternary(exprjit.OpSelect, isN, z, o))
+			if ok1 && ok2 && ok3 && ok4 {
+				nullTieAgg = len(jitAggs)
+				hasNullTieAgg = true
+				jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggArgMinI64, ValueNode: selN})
+			}
+		}
+	} else if len(wb.nodes) <= exprjit.MaxOps-1 {
+		if z, okZ := wb.push(exprjit.ConstI64(0)); okZ {
+			nullTieAgg = len(jitAggs)
+			hasNullTieAgg = true
+			jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggArgMinI64, ValueNode: z})
+		}
+	}
+	return jitAggs, nullTieAgg, hasNullTieAgg, true
 }
 
 func (sc *directColumnarScan) planDistinctOn(
@@ -231,56 +290,11 @@ func (sc *directColumnarScan) planDistinctOn(
 		}
 		filtNode = int(fn)
 	}
-	jitAggs := make([]exprjit.AggSpec, 0, 3)
-	scoreAgg := 0
-	presenceAgg := 1
-	nullTieAgg := -1
-	hasNullTieAgg := false
-	if hasScore {
-		var scoreNode int32
-		var okS bool
-		if scoreIsTemporal {
-			scoreNode, okS = wb.temporalColNode(scorePhys)
-		} else {
-			scoreNode, _, _, _, okS = wb.colNodeWithPhys(scorePath)
-		}
-		if !okS {
-			return nil, nil, 0, 0, false
-		}
-		op := exprjit.AggArgMinI64
-		if scoreDesc {
-			op = exprjit.AggArgMaxI64
-		}
-		jitAggs = append(jitAggs, exprjit.AggSpec{Op: op, ValueNode: scoreNode})
-		jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1})
-		if !whereGuaranteesNotNull(sel.Where, cSchema.Columns[scorePhys]) {
-			if scoreNullsFirst {
-				if len(wb.nodes) <= exprjit.MaxOps-4 {
-					isN, ok1 := wb.push(exprjit.Unary(exprjit.OpIsNull, scoreNode))
-					z, ok2 := wb.push(exprjit.ConstI64(0))
-					o, ok3 := wb.push(exprjit.ConstI64(1))
-					selN, ok4 := wb.push(exprjit.Ternary(exprjit.OpSelect, isN, z, o))
-					if ok1 && ok2 && ok3 && ok4 {
-						nullTieAgg = len(jitAggs)
-						hasNullTieAgg = true
-						jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggArgMinI64, ValueNode: selN})
-					}
-				}
-			} else if len(wb.nodes) <= exprjit.MaxOps-1 {
-				if z, okZ := wb.push(exprjit.ConstI64(0)); okZ {
-					nullTieAgg = len(jitAggs)
-					hasNullTieAgg = true
-					jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggArgMinI64, ValueNode: z})
-				}
-			}
-		}
-	} else {
-		z, okZ := wb.push(exprjit.ConstI64(0))
-		if !okZ {
-			return nil, nil, 0, 0, false
-		}
-		jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggArgMinI64, ValueNode: z})
-		jitAggs = append(jitAggs, exprjit.AggSpec{Op: exprjit.AggCount, ValueNode: -1})
+	jitAggs, nullTieAgg, hasNullTieAgg, okA := appendDistinctOnAggs(
+		&wb, cSchema, sel, hasScore, scorePhys, scorePath, scoreIsTemporal, scoreDesc, scoreNullsFirst,
+	)
+	if !okA {
+		return nil, nil, 0, 0, false
 	}
 	var hashProg durableExprProg
 	if !hashProg.init(exprjit.Program{
@@ -301,7 +315,22 @@ func (sc *directColumnarScan) planDistinctOn(
 	for i, phys := range projPhys {
 		projPos[i] = slices.Index(scanCols, phys)
 	}
-	sc.distinctOn = &durableDistinctOnPlan{
+	sc.distinctOn = newDurableDistinctOnPlan(
+		s, &wb, scanCols, keyPhys, keyTyp, keyIsTemporal, keyDesc,
+		hasScore, scoreDesc, scoreNullsFirst, hasNullTieAgg, nullTieAgg,
+		requireSortedPK, jitAggs, filtNode, grpExprCol, hashProg,
+	)
+	return scanCols, projPos, pkIdx, pkPos, true
+}
+
+func newDurableDistinctOnPlan(
+	s *stmt, wb *durableWhereBuilder, scanCols []int,
+	keyPhys int, keyTyp columnbatch.ColType, keyIsTemporal, keyDesc bool,
+	hasScore, scoreDesc, scoreNullsFirst, hasNullTieAgg bool, nullTieAgg int,
+	requireSortedPK bool, jitAggs []exprjit.AggSpec, filtNode, grpExprCol int,
+	hashProg durableExprProg,
+) *durableDistinctOnPlan {
+	return &durableDistinctOnPlan{
 		s:               s,
 		keyPos:          slices.Index(scanCols, keyPhys),
 		keyTyp:          keyTyp,
@@ -312,8 +341,8 @@ func (sc *directColumnarScan) planDistinctOn(
 		scoreNullsFirst: scoreNullsFirst,
 		hasNullTieAgg:   hasNullTieAgg,
 		nullTieAgg:      nullTieAgg,
-		scoreAgg:        scoreAgg,
-		presenceAgg:     presenceAgg,
+		scoreAgg:        0,
+		presenceAgg:     1,
 		requireSortedPK: requireSortedPK,
 		cols:            remapIndices(wb.exprPhys, scanCols),
 		colKinds:        wb.exprKinds,
@@ -338,7 +367,6 @@ func (sc *directColumnarScan) planDistinctOn(
 		grpExprCol:      grpExprCol,
 		hashProg:        hashProg,
 	}
-	return scanCols, projPos, pkIdx, pkPos, true
 }
 
 func (dp *durableDistinctOnPlan) ensureDenseProg(hi int64) bool {
@@ -439,6 +467,67 @@ func sortDistinctOnOrder(order []uint32, cc *directColumnarCache, dp *durableDis
 	}
 }
 
+func evalDistinctOnDense(
+	cc *directColumnarCache, dp *durableDistinctOnPlan, in *exprjit.EvalInput, gs *durableGroupScratch,
+) (capN int, res exprjit.EvalResult, ok bool) {
+	capN = dp.denseMaxGrp
+	gs.ensureDense(capN, dp.jitAggs)
+	gs.dirtyCap, gs.dirtyAggs = capN, len(dp.jitAggs)
+	bindDistinctOnAggSlices(in, gs, dp.jitAggs, capN)
+	dp.denseProg.applyColRanges(cc, dp.cols)
+	if err := dp.denseProg.eval(in, &res); err != nil {
+		gs.clearFull(capN, len(dp.jitAggs), false, false)
+		return 0, res, false
+	}
+	gs.order = gs.order[:0]
+	pCnt := gs.aggCounts[dp.presenceAgg][:capN]
+	for g := range capN {
+		if pCnt[g] > 0 {
+			gs.order = append(gs.order, uint32(g))
+		}
+	}
+	return capN, res, true
+}
+
+func evalDistinctOnHash(
+	cc *directColumnarCache, dp *durableDistinctOnPlan, in *exprjit.EvalInput, gs *durableGroupScratch,
+) (capN int, res exprjit.EvalResult, ok bool) {
+	okH := false
+	for capN = durableHashInitCap; capN <= durableHashMaxCap; capN <<= 1 {
+		gs.ensureHash(capN, dp.jitAggs, false)
+		gs.dirtyCap, gs.dirtyAggs = capN, len(dp.jitAggs)
+		in.HashKeys = gs.keys[:capN]
+		in.HashCounts = gs.counts[:capN]
+		in.HashTouched = gs.touched[:capN]
+		bindDistinctOnAggSlices(in, gs, dp.jitAggs, capN)
+		res = exprjit.EvalResult{}
+		dp.hashProg.applyColRanges(cc, dp.cols)
+		if err := dp.hashProg.eval(in, &res); err != nil {
+			gs.clearFull(capN, len(dp.jitAggs), true, false)
+			return 0, res, false
+		}
+		if !res.HashOverflow {
+			okH = true
+			break
+		}
+		gs.clearFull(capN, len(dp.jitAggs), true, false)
+	}
+	if !okH {
+		return 0, res, false
+	}
+	gs.order = gs.order[:0]
+	if res.HashTouchedLen <= uint64(len(gs.touched)) {
+		gs.order = append(gs.order, gs.touched[:res.HashTouchedLen]...)
+	} else {
+		for slot := range capN {
+			if gs.counts[slot] > 0 {
+				gs.order = append(gs.order, uint32(slot))
+			}
+		}
+	}
+	return capN, res, true
+}
+
 func (sc *directColumnarScan) execDistinctOn(
 	ctx context.Context, dst []byte, colOIDs []int32, formats []int16, args []any,
 	anyFallible bool, flush func([]byte) error,
@@ -503,57 +592,14 @@ func (sc *directColumnarScan) execDistinctOn(
 	}
 	var capN int
 	var res exprjit.EvalResult
+	var okEval bool
 	if useDense {
-		capN = dp.denseMaxGrp
-		gs.ensureDense(capN, dp.jitAggs)
-		gs.dirtyCap, gs.dirtyAggs = capN, len(dp.jitAggs)
-		bindDistinctOnAggSlices(in, gs, dp.jitAggs, capN)
-		dp.denseProg.applyColRanges(cc, dp.cols)
-		if err := dp.denseProg.eval(in, &res); err != nil {
-			gs.clearFull(capN, len(dp.jitAggs), false, false)
-			return dst, 0, false, nil
-		}
-		gs.order = gs.order[:0]
-		pCnt := gs.aggCounts[dp.presenceAgg][:capN]
-		for g := range capN {
-			if pCnt[g] > 0 {
-				gs.order = append(gs.order, uint32(g))
-			}
-		}
+		capN, res, okEval = evalDistinctOnDense(cc, dp, in, gs)
 	} else {
-		okH := false
-		for capN = durableHashInitCap; capN <= durableHashMaxCap; capN <<= 1 {
-			gs.ensureHash(capN, dp.jitAggs, false)
-			gs.dirtyCap, gs.dirtyAggs = capN, len(dp.jitAggs)
-			in.HashKeys = gs.keys[:capN]
-			in.HashCounts = gs.counts[:capN]
-			in.HashTouched = gs.touched[:capN]
-			bindDistinctOnAggSlices(in, gs, dp.jitAggs, capN)
-			res = exprjit.EvalResult{}
-			dp.hashProg.applyColRanges(cc, dp.cols)
-			if err := dp.hashProg.eval(in, &res); err != nil {
-				gs.clearFull(capN, len(dp.jitAggs), true, false)
-				return dst, 0, false, nil
-			}
-			if !res.HashOverflow {
-				okH = true
-				break
-			}
-			gs.clearFull(capN, len(dp.jitAggs), true, false)
-		}
-		if !okH {
-			return dst, 0, false, nil
-		}
-		gs.order = gs.order[:0]
-		if res.HashTouchedLen <= uint64(len(gs.touched)) {
-			gs.order = append(gs.order, gs.touched[:res.HashTouchedLen]...)
-		} else {
-			for slot := range capN {
-				if gs.counts[slot] > 0 {
-					gs.order = append(gs.order, uint32(slot))
-				}
-			}
-		}
+		capN, res, okEval = evalDistinctOnHash(cc, dp, in, gs)
+	}
+	if !okEval {
+		return dst, 0, false, nil
 	}
 	defer func() {
 		if !useDense && res.HashTouchedLen <= uint64(len(gs.touched)) {
