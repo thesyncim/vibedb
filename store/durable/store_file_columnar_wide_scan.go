@@ -3,6 +3,7 @@ package durable
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -66,6 +67,44 @@ func (v *ColumnarRawBlockView) MaterializeStripeInto(dst []byte) ([]byte, error)
 	return v.table.appendColumnarOverflowChainWithWindow(
 		dst[:0], v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), v.state, v.readWin, v.durableGen,
 	)
+}
+
+// MaterializeProjectedStripeInto gathers the VCSD stripe bytes needed to open
+// and read only the columns selected by colMask via
+// columnbatch.OpenProjectedStripeMask. For inline blocks it returns the
+// zero-copy page slice directly (0 copies, 0 allocs). For overflow blocks it
+// validates framing, page CRC32C/identity, next links, and total byte length
+// across the entire overflow chain, but skips LZ4 decompression and payload
+// memcpy for overflow pages that do not overlap the directory header or any
+// selected column. Skipped byte ranges retain unspecified contents and must
+// only be passed to columnbatch.OpenProjectedStripeMask(stripe, colMask, ...),
+// which fails closed with columnbatch.ErrColUnverified on any unprojected
+// column access.
+//
+// When colMask is 0, covers all columns, selects a column out of range, or the
+// stripe has >64 columns or an invalid header/directory, this falls back cleanly
+// to full decompression into dst (matching MaterializeStripeInto).
+func (v *ColumnarRawBlockView) MaterializeProjectedStripeInto(dst []byte, colMask uint64) ([]byte, error) {
+	if !v.wide.HasStripeOverflow() {
+		return v.wide.InlineStripe(), nil
+	}
+	numCols := v.wide.Cols()
+	if colMask == 0 || numCols <= 0 || numCols > 64 {
+		return v.MaterializeStripeInto(dst)
+	}
+	var allMask uint64
+	if numCols == 64 {
+		allMask = ^uint64(0)
+	} else {
+		allMask = (uint64(1) << uint(numCols)) - 1
+	}
+	if colMask&^allMask != 0 || colMask == allMask {
+		return v.MaterializeStripeInto(dst)
+	}
+	out, _, _, err := v.table.appendColumnarProjectedOverflowChainWithWindow(
+		dst, v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), colMask, v.state, v.readWin, v.durableGen,
+	)
+	return out, err
 }
 
 // AppendStripeInto appends the raw VCSD stripe bytes onto dst without an
@@ -883,6 +922,187 @@ func (c *Table) appendColumnarOverflowChainWithWindow(
 		return dst[:base], ErrOverflowChainCorrupt
 	}
 	return dst, nil
+}
+
+type projectedByteSpan struct {
+	lo uint64
+	hi uint64
+}
+
+func parseProjectedStripeIntervals(
+	prefix []byte,
+	total uint64,
+	colMask uint64,
+	intervals *[65]projectedByteSpan,
+) (n int, ok bool) {
+	dir, err := columnbatch.OpenStripeDirectory(prefix, int(total))
+	if err != nil {
+		return 0, false
+	}
+	cols := dir.NumCols()
+	if cols <= 0 || cols > 64 {
+		return 0, false
+	}
+	var allMask uint64
+	if cols == 64 {
+		allMask = ^uint64(0)
+	} else {
+		allMask = (uint64(1) << uint(cols)) - 1
+	}
+	if colMask == 0 || colMask&^allMask != 0 || colMask == allMask {
+		return 0, false
+	}
+	dirSize := uint64(len(prefix))
+	intervals[0] = projectedByteSpan{lo: 0, hi: dirSize}
+	n = 1
+	for m := colMask; m != 0; m &= m - 1 {
+		col := bits.TrailingZeros64(m)
+		pos := columnbatch.StripeHeaderSize + col*columnbatch.StripeEntrySize
+		var start uint64
+		if col == 0 {
+			start = dirSize
+		} else {
+			start = uint64(binary.LittleEndian.Uint32(prefix[pos-columnbatch.StripeEntrySize : pos-columnbatch.StripeEntrySize+4]))
+		}
+		end := uint64(binary.LittleEndian.Uint32(prefix[pos : pos+4]))
+		if start == end {
+			continue
+		}
+		if start <= intervals[n-1].hi {
+			if end > intervals[n-1].hi {
+				intervals[n-1].hi = end
+			}
+		} else {
+			intervals[n] = projectedByteSpan{lo: start, hi: end}
+			n++
+		}
+	}
+	return n, true
+}
+
+func (c *Table) appendColumnarProjectedOverflowChainWithWindow(
+	dst []byte,
+	head storeio.PageRef,
+	expectTotal uint32,
+	colMask uint64,
+	state *fileStoreState,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
+) ([]byte, int, int, error) {
+	if head == (storeio.PageRef{}) || head.Kind != storeio.PageOverflow || expectTotal == 0 {
+		return dst[:0], 0, 0, ErrOverflowChainCorrupt
+	}
+	dst = dst[:0]
+	if uint64(expectTotal) > uint64(math.MaxInt) {
+		return dst, 0, 0, ErrOverflowChainCorrupt
+	}
+	if cap(dst) < int(expectTotal) {
+		newCap := max(cap(dst)*2, int(expectTotal))
+		dst = make([]byte, 0, newCap)
+	}
+	quantum := uint32(c.options.PageSize)
+	fileEnd := state.fileEnd
+	nextLogicalID := state.root.NextLogicalID
+	ref := head
+	want := uint64(expectTotal)
+	var (
+		have        uint64
+		ivIdx       int
+		nIntervals  int
+		intervals   [65]projectedByteSpan
+		dirSized    bool
+		hdrReady    bool
+		hdrFallback        = colMask == 0
+		wantPrefix  uint64 = columnbatch.StripeHeaderSize
+		pages       int
+		skipped     int
+	)
+	for ref != (storeio.PageRef{}) {
+		if pages > 0 && uint64(pages) > want {
+			return dst[:0], pages, skipped, ErrOverflowChainCorrupt
+		}
+		pages++
+		var (
+			piece storeio.OverflowPageView
+			lease storeio.PageLease
+			err   error
+		)
+		if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, ref); ok {
+			header, payload, openErr := c.openMmapPageHeader(rawPage, ref)
+			if openErr != nil {
+				return dst[:0], pages, skipped, openErr
+			}
+			piece, err = storeio.PeekAdmittedCachedOverflowPage(header, payload, fileEnd, nextLogicalID, quantum)
+			if err != nil {
+				return dst[:0], pages, skipped, err
+			}
+		} else {
+			lease, err = c.cache.Acquire(ref)
+			if err != nil {
+				return dst[:0], pages, skipped, err
+			}
+			piece, err = storeio.PeekAdmittedCachedOverflowPage(lease.Header(), lease.Payload(), fileEnd, nextLogicalID, quantum)
+			if err != nil {
+				lease.Release()
+				return dst[:0], pages, skipped, err
+			}
+		}
+		hdr := piece.Header()
+		uncompLen := uint64(piece.UncompressedLen())
+		if hdr.Total != want || hdr.Offset != have || uncompLen == 0 || uncompLen > want-have {
+			lease.Release()
+			return dst[:0], pages, skipped, ErrOverflowChainCorrupt
+		}
+		pageLo := have
+		pageHi := have + uncompLen
+		needed := true
+		if hdrReady {
+			for ivIdx < nIntervals && intervals[ivIdx].hi <= pageLo {
+				ivIdx++
+			}
+			needed = ivIdx < nIntervals && intervals[ivIdx].lo < pageHi
+		}
+		if needed {
+			nextDst, err := piece.AppendData(dst[:have])
+			lease.Release()
+			if err != nil {
+				return dst[:0], pages, skipped, err
+			}
+			if uint64(len(nextDst)) != pageHi {
+				return dst[:0], pages, skipped, ErrOverflowChainCorrupt
+			}
+			dst = nextDst
+		} else {
+			lease.Release()
+			skipped++
+		}
+		have = pageHi
+		if !hdrReady && !hdrFallback {
+			if !dirSized && have >= columnbatch.StripeHeaderSize {
+				dirSize, dErr := columnbatch.StripeDirectorySize(dst[:columnbatch.StripeHeaderSize])
+				if dErr != nil || dirSize < columnbatch.StripeHeaderSize || uint64(dirSize) > want {
+					hdrFallback = true
+				} else {
+					wantPrefix = uint64(dirSize)
+					dirSized = true
+				}
+			}
+			if !hdrFallback && dirSized && have >= wantPrefix {
+				var ok bool
+				nIntervals, ok = parseProjectedStripeIntervals(dst[:wantPrefix], want, colMask, &intervals)
+				if ok {
+					hdrReady = true
+				} else {
+					hdrFallback = true
+				}
+			}
+		}
+		ref = hdr.Next
+	}
+	if have != want {
+		return dst[:0], pages, skipped, ErrOverflowChainCorrupt
+	}
+	return dst[:want], pages, skipped, nil
 }
 
 func (c *Table) streamWideColumnarLeafChunks(

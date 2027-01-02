@@ -593,7 +593,11 @@ func recordAndMaterializeBlock(
 	if recordBlockMeta(st, v, preds) {
 		return nil, true, nil
 	}
-	stripe, err = v.MaterializeStripeInto(sc.stripeBuf)
+	if sc.verifyProjected && sc.verifyUseMask && sc.verifyMask != 0 {
+		stripe, err = v.MaterializeProjectedStripeInto(sc.stripeBuf, sc.verifyMask)
+	} else {
+		stripe, err = v.MaterializeStripeInto(sc.stripeBuf)
+	}
 	if err != nil {
 		return nil, false, err
 	}
