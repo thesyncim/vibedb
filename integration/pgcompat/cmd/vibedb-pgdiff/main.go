@@ -31,6 +31,7 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 	vibedbDSN := fs.String("vibedb-dsn", os.Getenv("VIBEDB_PGDIFF_VIBEDB_DSN"), "VibeDB PostgreSQL-wire DSN (or VIBEDB_PGDIFF_VIBEDB_DSN)")
 	postgresDSN := fs.String("postgres-dsn", os.Getenv("VIBEDB_PGDIFF_PG_DSN"), "PostgreSQL 18.6 DSN (or VIBEDB_PGDIFF_PG_DSN)")
 	profile := fs.String("profile", pgdiff.ProfileCore, "SQL generator profile: core or extended")
+	storageMode := fs.String("storage-mode", pgdiff.StorageDocument, "VibeDB storage mode: document, columnar, wide, or all")
 	seeds := fs.Int("seeds", 5, "number of deterministic sessions to execute")
 	queries := fs.Int("queries", 40, "number of mixed DML/SELECT statements per session")
 	seedFlag := fs.String("seed", "", "single explicit seed (0x... hex or decimal) for instant 1-line replay")
@@ -49,6 +50,10 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 
 	if *profile != pgdiff.ProfileCore && *profile != pgdiff.ProfileExtended {
 		fmt.Fprintf(os.Stderr, "vibedb-pgdiff: invalid --profile %q (want core or extended)\n", *profile)
+		return 2
+	}
+	if err := pgdiff.ValidateStorageMode(*storageMode); err != nil {
+		fmt.Fprintf(os.Stderr, "vibedb-pgdiff: invalid --storage-mode %q (want document, columnar, wide, or all)\n", *storageMode)
 		return 2
 	}
 
@@ -78,6 +83,7 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 		VibeDBDSN:           *vibedbDSN,
 		PostgresDSN:         *postgresDSN,
 		Profile:             *profile,
+		StorageMode:         *storageMode,
 		Seeds:               *seeds,
 		QueriesPerSeed:      *queries,
 		ExplicitSeed:        explicitSeed,
@@ -106,8 +112,9 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 	}
 
 	fmt.Printf(
-		"pgdiff: profile=%s seeds=%d statements=%d (ok=%d both_err=%d ddl=%d dml=%d queries=%d) mismatches=%d duration=%dms\n",
+		"pgdiff: profile=%s storage=%s seeds=%d statements=%d (ok=%d both_err=%d ddl=%d dml=%d queries=%d seals=%d) mismatches=%d duration=%dms\n",
 		report.Profile,
+		report.StorageMode,
 		report.SeedsRun,
 		report.StatementsExecuted,
 		report.StatementsSucceeded,
@@ -115,9 +122,28 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 		report.DDLCount,
 		report.DMLCount,
 		report.QueryCount,
+		report.SealCount,
 		report.MismatchCount,
 		report.DurationMS,
 	)
+	for _, mr := range report.ModeReports {
+		fmt.Printf(
+			"pgdiff-layer: storage=%s seeds=%d statements=%d (ok=%d both_err=%d seals=%d) mismatches=%d duration=%dms",
+			mr.StorageMode,
+			mr.SeedsRun,
+			mr.StatementsExecuted,
+			mr.StatementsSucceeded,
+			mr.StatementsBothErrored,
+			mr.SealCount,
+			mr.MismatchCount,
+			mr.DurationMS,
+		)
+		if mr.TLP != nil {
+			fmt.Printf(" tlp(checks=%d passed=%d both_err=%d violations=%d)",
+				mr.TLP.ChecksRun, mr.TLP.ChecksPassed, mr.TLP.ChecksErrored, mr.TLP.ViolationCount)
+		}
+		fmt.Println()
+	}
 	if report.TLP != nil {
 		fmt.Printf(
 			"pgdiff-tlp: checks=%d passed=%d both_err=%d violations=%d\n",
