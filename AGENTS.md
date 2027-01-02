@@ -96,6 +96,12 @@ dependencies upstream. Account for costs inside external APIs explicitly.
   across calls) from `ResetBounded(maxBytes)` (drop only individual oversized
   buffers on pool return); never call an unconditional full-struct `Reset()`
   inside a hot per-scan or per-page defer.
+- **Zero raw `sync.Pool` in production code (`maxRawSyncPool = 0`, enforced by
+  `internal/buildgate/ratchet_test.go`).** Prefer caller-owned scratch (`*Into`,
+  `conn`/`Exec`/owner scratch) first; when pooling across goroutines is
+  genuinely needed, use `github.com/thesyncim/vibemem/scratchlease.Pool[T]` or
+  `github.com/thesyncim/vibemem/memlife` with explicit reset and capacity
+  bounds. Never introduce `sync.Pool` in non-test code.
 
 ## Canonical zero-cost abstractions and complexity rules
 
