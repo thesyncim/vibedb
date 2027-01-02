@@ -2,7 +2,6 @@ package driver
 
 import (
 	"math"
-	"strconv"
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -11,46 +10,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func parseInt64TextNoAlloc(s string) (int64, bool) {
-	if len(s) == 0 || s == "-0" {
-		return 0, false
-	}
-	neg := false
-	i := 0
-	if s[0] == '-' {
-		neg = true
-		i = 1
-	} else if s[0] == '+' {
-		i = 1
-	}
-	if i >= len(s) {
-		return 0, false
-	}
-	maxMag := uint64(math.MaxInt64)
-	if neg {
-		maxMag = uint64(1) << 63
-	}
-	var acc uint64
-	for ; i < len(s); i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		d := uint64(c - '0')
-		if acc > (maxMag-d)/10 {
-			return 0, false
-		}
-		acc = acc*10 + d
-	}
-	if neg {
-		if acc == uint64(1)<<63 {
-			return math.MinInt64, true
-		}
-		return -int64(acc), true
-	}
-	return int64(acc), true
-}
-
 func (b *memoryExprBuilder) memoryIntOperand(op *sqlast.Operand) (int64, bool) {
 	if op.Kind == sqlast.OperandNumber {
 		return parseInt64TextNoAlloc(op.Text)
@@ -58,46 +17,9 @@ func (b *memoryExprBuilder) memoryIntOperand(op *sqlast.Operand) (int64, bool) {
 	return columnInt(op, b.args)
 }
 
-func (b *memoryExprBuilder) memoryScalarIsFloatHint(se *sqlast.ScalarExpr) bool {
-	if se == nil {
-		return false
-	}
-	switch se.Kind {
-	case sqlast.ScalarLiteral:
-		if se.Value.Kind == sqlast.OperandNumber {
-			_, ok := parseInt64TextNoAlloc(se.Value.Text)
-			return !ok
-		}
-	case sqlast.ScalarUnary:
-		return b.memoryScalarIsFloatHint(se.Left)
-	case sqlast.ScalarBinary:
-		return b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
-	case sqlast.ScalarCase:
-		if b.memoryScalarIsFloatHint(se.Else) {
-			return true
-		}
-		for i := range se.Whens {
-			if b.memoryScalarIsFloatHint(se.Whens[i].Result) {
-				return true
-			}
-		}
-	case sqlast.ScalarFunc:
-		if se.Value.Kind != sqlast.OperandString {
-			return false
-		}
-		if strings.EqualFold(se.Value.Text, "sqrt") {
-			return true
-		}
-		if strings.EqualFold(se.Value.Text, "abs") && len(se.Whens) == 1 {
-			return b.memoryScalarIsFloatHint(se.Whens[0].Result)
-		}
-	}
-	return false
-}
-
 func (b *memoryExprBuilder) operandFloat(op *sqlast.Operand) (float64, bool) {
 	if op.Kind == sqlast.OperandNumber {
-		return coerceMemoryFloatText(op.Text)
+		return parseFiniteFloat64(op.Text)
 	}
 	if op.Kind == sqlast.OperandParam && op.Ordinal >= 0 && op.Ordinal < len(b.args) {
 		f, ok := coerceDurableFloatArg(b.args[op.Ordinal])
@@ -174,7 +96,7 @@ func (b *memoryExprBuilder) lowerScalarVal(se *sqlast.ScalarExpr, hintFloat bool
 
 func (b *memoryExprBuilder) lowerScalarUnary(se *sqlast.ScalarExpr, hintFloat bool) (memoryExprVal, bool) {
 	if se.Op == sqlast.ScalarBitNot {
-		if b.memoryScalarIsFloatHint(se.Left) {
+		if scalarIsFloatHint(se.Left, nil) {
 			return memoryExprVal{}, false
 		}
 		sub, ok := b.lowerScalarVal(se.Left, false)
@@ -236,7 +158,7 @@ func (b *memoryExprBuilder) emitScalarModConst(lhs, rhs memoryExprVal) (memoryEx
 }
 
 func (b *memoryExprBuilder) lowerScalarShift(se *sqlast.ScalarExpr) (memoryExprVal, bool) {
-	if b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right) {
+	if scalarIsFloatHint(se.Left, nil) || scalarIsFloatHint(se.Right, nil) {
 		return memoryExprVal{}, false
 	}
 	widthBits, okW := b.resolveShiftWidth(se.Left)
@@ -284,7 +206,7 @@ func (b *memoryExprBuilder) lowerScalarShift(se *sqlast.ScalarExpr) (memoryExprV
 }
 
 func (b *memoryExprBuilder) lowerScalarBitOrMod(se *sqlast.ScalarExpr) (memoryExprVal, bool) {
-	if b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right) {
+	if scalarIsFloatHint(se.Left, nil) || scalarIsFloatHint(se.Right, nil) {
 		return memoryExprVal{}, false
 	}
 	lhs, ok1 := b.lowerScalarVal(se.Left, false)
@@ -322,7 +244,7 @@ func (b *memoryExprBuilder) lowerScalarBinary(se *sqlast.ScalarExpr, hintFloat b
 	case sqlast.ScalarModulo, sqlast.ScalarBitAnd, sqlast.ScalarBitOr, sqlast.ScalarBitXor:
 		return b.lowerScalarBitOrMod(se)
 	}
-	wantFloat := hintFloat || b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
+	wantFloat := hintFloat || scalarIsFloatHint(se.Left, nil) || scalarIsFloatHint(se.Right, nil)
 	lhs, ok1 := b.lowerScalarVal(se.Left, wantFloat)
 	rhs, ok2 := b.lowerScalarVal(se.Right, wantFloat)
 	if !ok1 || !ok2 {
@@ -368,7 +290,7 @@ func (b *memoryExprBuilder) lowerScalarAbs(se *sqlast.ScalarExpr) (memoryExprVal
 	if len(se.Whens) != 1 || se.Whens[0].Result == nil {
 		return memoryExprVal{}, false
 	}
-	sub, ok := b.lowerScalarVal(se.Whens[0].Result, b.memoryScalarIsFloatHint(se.Whens[0].Result))
+	sub, ok := b.lowerScalarVal(se.Whens[0].Result, scalarIsFloatHint(se.Whens[0].Result, nil))
 	if !ok {
 		return memoryExprVal{}, false
 	}
@@ -385,17 +307,9 @@ func (b *memoryExprBuilder) lowerScalarAbs(se *sqlast.ScalarExpr) (memoryExprVal
 		ni, okN := b.push(exprjit.Unary(exprjit.OpF64Abs, sub.node))
 		return memoryExprVal{node: ni, isFloat: true}, okN
 	}
-	if sub.loI == math.MinInt64 {
+	lo, hi, okB := absIntervalBounds(sub.loI, sub.hiI)
+	if !okB {
 		return memoryExprVal{}, false
-	}
-	var lo, hi int64
-	switch {
-	case sub.loI >= 0:
-		lo, hi = sub.loI, sub.hiI
-	case sub.hiI <= 0:
-		lo, hi = -sub.hiI, -sub.loI
-	default:
-		lo, hi = 0, max(-sub.loI, sub.hiI)
 	}
 	if sub.isConst {
 		v := sub.constI
@@ -413,7 +327,7 @@ func (b *memoryExprBuilder) lowerScalarSqrt(se *sqlast.ScalarExpr) (memoryExprVa
 	if len(se.Whens) != 1 || se.Whens[0].Result == nil {
 		return memoryExprVal{}, false
 	}
-	sub, ok := b.lowerScalarVal(se.Whens[0].Result, b.memoryScalarIsFloatHint(se.Whens[0].Result))
+	sub, ok := b.lowerScalarVal(se.Whens[0].Result, scalarIsFloatHint(se.Whens[0].Result, nil))
 	if !ok {
 		return memoryExprVal{}, false
 	}
@@ -453,7 +367,7 @@ func (b *memoryExprBuilder) lowerScalarMod(se *sqlast.ScalarExpr) (memoryExprVal
 	if len(se.Whens) != 2 || se.Whens[0].Result == nil || se.Whens[1].Result == nil {
 		return memoryExprVal{}, false
 	}
-	if b.memoryScalarIsFloatHint(se.Whens[0].Result) || b.memoryScalarIsFloatHint(se.Whens[1].Result) {
+	if scalarIsFloatHint(se.Whens[0].Result, nil) || scalarIsFloatHint(se.Whens[1].Result, nil) {
 		return memoryExprVal{}, false
 	}
 	lhs, ok1 := b.lowerScalarVal(se.Whens[0].Result, false)
@@ -520,7 +434,7 @@ func (b *memoryExprBuilder) foldNullOperand(lhs, rhs memoryExprVal) (memoryExprV
 }
 
 func (b *memoryExprBuilder) lowerScalarCoalesce(se *sqlast.ScalarExpr, hintFloat bool) (memoryExprVal, bool) {
-	wantFloat := hintFloat || b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
+	wantFloat := hintFloat || scalarIsFloatHint(se.Left, nil) || scalarIsFloatHint(se.Right, nil)
 	lhs, ok1 := b.lowerScalarVal(se.Left, wantFloat)
 	rhs, ok2 := b.lowerScalarVal(se.Right, wantFloat)
 	if !ok1 || !ok2 {
@@ -542,7 +456,7 @@ func (b *memoryExprBuilder) lowerScalarCoalesce(se *sqlast.ScalarExpr, hintFloat
 }
 
 func (b *memoryExprBuilder) lowerScalarNullIf(se *sqlast.ScalarExpr, hintFloat bool) (memoryExprVal, bool) {
-	wantFloat := hintFloat || b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
+	wantFloat := hintFloat || scalarIsFloatHint(se.Left, nil) || scalarIsFloatHint(se.Right, nil)
 	lhs, ok1 := b.lowerScalarVal(se.Left, wantFloat)
 	rhs, ok2 := b.lowerScalarVal(se.Right, wantFloat)
 	if !ok1 || !ok2 {
@@ -572,7 +486,7 @@ func (b *memoryExprBuilder) lowerScalarNullIf(se *sqlast.ScalarExpr, hintFloat b
 }
 
 func (b *memoryExprBuilder) lowerScalarMinMax(se *sqlast.ScalarExpr, hintFloat, isMax bool) (memoryExprVal, bool) {
-	wantFloat := hintFloat || b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
+	wantFloat := hintFloat || scalarIsFloatHint(se.Left, nil) || scalarIsFloatHint(se.Right, nil)
 	lhs, ok1 := b.lowerScalarVal(se.Left, wantFloat)
 	rhs, ok2 := b.lowerScalarVal(se.Right, wantFloat)
 	if !ok1 || !ok2 {
@@ -611,7 +525,7 @@ func (b *memoryExprBuilder) lowerScalarMinMax(se *sqlast.ScalarExpr, hintFloat, 
 }
 
 func (b *memoryExprBuilder) lowerScalarDistinct(se *sqlast.ScalarExpr, notDistinct bool) (memoryExprVal, bool) {
-	wantFloat := b.memoryScalarIsFloatHint(se.Left) || b.memoryScalarIsFloatHint(se.Right)
+	wantFloat := scalarIsFloatHint(se.Left, nil) || scalarIsFloatHint(se.Right, nil)
 	lhs, ok1 := b.lowerScalarVal(se.Left, wantFloat)
 	rhs, ok2 := b.lowerScalarVal(se.Right, wantFloat)
 	if !ok1 || !ok2 {
@@ -648,9 +562,9 @@ func (b *memoryExprBuilder) lowerScalarCase(se *sqlast.ScalarExpr, hintFloat boo
 	if len(se.Whens) == 0 {
 		return memoryExprVal{}, false
 	}
-	wantFloat := hintFloat || b.memoryScalarIsFloatHint(se.Else)
+	wantFloat := hintFloat || scalarIsFloatHint(se.Else, nil)
 	for i := range se.Whens {
-		if b.memoryScalarIsFloatHint(se.Whens[i].Result) {
+		if scalarIsFloatHint(se.Whens[i].Result, nil) {
 			wantFloat = true
 			break
 		}
@@ -731,14 +645,6 @@ func (b *memoryExprBuilder) lowerScalarCase(se *sqlast.ScalarExpr, hintFloat boo
 	return acc, true
 }
 
-func coerceMemoryFloatText(s string) (float64, bool) {
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
-	}
-	return f, true
-}
-
 func (b *memoryExprBuilder) resolveShiftWidth(se *sqlast.ScalarExpr) (uint8, bool) {
 	if b.d == nil || b.d.schema == nil {
 		return 0, false
@@ -759,37 +665,4 @@ func (b *memoryExprBuilder) resolveShiftWidth(se *sqlast.ScalarExpr) (uint8, boo
 		return 0, false
 	}
 	return intSQLTypeWidthBits(t)
-}
-
-func scalarBinaryOpBounds(sop sqlast.ScalarOp, aLo, aHi, bLo, bHi int64) (exprjit.Op, int64, int64, bool) {
-	switch sop {
-	case sqlast.ScalarAdd:
-		lo, ok := addI64Exact(aLo, bLo)
-		hi, ok2 := addI64Exact(aHi, bHi)
-		return exprjit.OpAdd, lo, hi, ok && ok2
-	case sqlast.ScalarSubtract:
-		lo, ok := subI64Exact(aLo, bHi)
-		hi, ok2 := subI64Exact(aHi, bLo)
-		return exprjit.OpSub, lo, hi, ok && ok2
-	case sqlast.ScalarMultiply:
-		lo, hi, ok := mulIntervalExact(aLo, aHi, bLo, bHi)
-		return exprjit.OpMul, lo, hi, ok
-	case sqlast.ScalarBitAnd:
-		switch {
-		case aLo >= 0 && bLo >= 0:
-			return exprjit.OpBitAnd, 0, min(aHi, bHi), true
-		case aLo >= 0:
-			return exprjit.OpBitAnd, 0, aHi, true
-		case bLo >= 0:
-			return exprjit.OpBitAnd, 0, bHi, true
-		default:
-			return exprjit.OpBitAnd, math.MinInt64, math.MaxInt64, true
-		}
-	case sqlast.ScalarBitOr:
-		return exprjit.OpBitOr, math.MinInt64, math.MaxInt64, true
-	case sqlast.ScalarBitXor:
-		return exprjit.OpBitXor, math.MinInt64, math.MaxInt64, true
-	default:
-		return 0, 0, 0, false
-	}
 }

@@ -9,84 +9,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func isASCIIBytes(s []byte) bool {
-	var acc byte
-	for _, ch := range s {
-		acc |= ch
-	}
-	return acc < 0x80
-}
-
-func isASCIIString(s string) bool {
-	var acc byte
-	for i := range len(s) {
-		acc |= s[i]
-	}
-	return acc < 0x80
-}
-
-func hasASCIIUpperBytes(s []byte) bool {
-	for _, ch := range s {
-		if ch >= 'A' && ch <= 'Z' {
-			return true
-		}
-	}
-	return false
-}
-
-type memoryLikeKind uint8
-
-const (
-	memLikeInvalid memoryLikeKind = iota
-	memLikeAny
-	memLikeExact
-	memLikePrefix
-	memLikeContains
-)
-
-// parseLikePatternSpan classifies escape-free, '_'-free LIKE/ILIKE patterns
-// into exact, prefix ('pre%'), contains ('%sub%'), or wildcard-all ('%').
-// Returns the byte span [start:end] of the literal needle within pat.
-// Suffix-only ('%suf') and multi-wildcard ('a%b', '%a%b%') patterns return invalid.
-func parseLikePatternSpan(pat string) (start, end int, kind memoryLikeKind) {
-	for i := range len(pat) {
-		if pat[i] == '\\' || pat[i] == '_' {
-			return 0, 0, memLikeInvalid
-		}
-	}
-	leadEnd := 0
-	for leadEnd < len(pat) && pat[leadEnd] == '%' {
-		leadEnd++
-	}
-	if leadEnd == len(pat) {
-		if len(pat) == 0 {
-			return 0, 0, memLikeExact
-		}
-		return 0, 0, memLikeAny
-	}
-	trailStart := len(pat)
-	for trailStart > leadEnd && pat[trailStart-1] == '%' {
-		trailStart--
-	}
-	for i := leadEnd; i < trailStart; i++ {
-		if pat[i] == '%' {
-			return 0, 0, memLikeInvalid
-		}
-	}
-	hasLead := leadEnd > 0
-	hasTrail := trailStart < len(pat)
-	switch {
-	case hasLead && hasTrail:
-		return leadEnd, trailStart, memLikeContains
-	case hasTrail:
-		return leadEnd, trailStart, memLikePrefix
-	case !hasLead:
-		return leadEnd, trailStart, memLikeExact
-	default:
-		return 0, 0, memLikeInvalid
-	}
-}
-
 func (b *memoryExprBuilder) bindStrTgt(lit string, argIdx int, likeMode uint8) (uint8, bool) {
 	for i := range b.nStrTgts {
 		tb := &b.strTgts[i]
@@ -165,10 +87,11 @@ func (b *memoryExprBuilder) populateStrKeys(ms *memoryF64Scratch, in *exprjit.Ev
 			}
 			switch tb.likeMode {
 			case strTgtLikePrefix, strTgtLowerPrefix:
-				pfx, isExact, okP := parsePurePrefixLikeBytes(val)
-				if !okP || isExact {
+				start, end, kind := parseLikePatternSpan(val)
+				if kind != dLikePrefix && kind != dLikeAny {
 					return false
 				}
+				pfx := val[start:end]
 				if tb.likeMode == strTgtLowerPrefix && hasASCIIUpperBytes(pfx) {
 					return false
 				}
@@ -209,28 +132,6 @@ func (b *memoryExprBuilder) populateStrKeys(ms *memoryF64Scratch, in *exprjit.Ev
 	return true
 }
 
-func strViewLikeOp(kind memoryLikeKind, insensitive bool) (exprjit.StrView16Op, bool) {
-	switch kind {
-	case memLikeExact:
-		if insensitive {
-			return exprjit.StrOpIEq, true
-		}
-		return exprjit.StrOpEq, true
-	case memLikePrefix:
-		if insensitive {
-			return exprjit.StrOpIPrefix, true
-		}
-		return exprjit.StrOpPrefix, true
-	case memLikeContains:
-		if insensitive {
-			return exprjit.StrOpIContains, true
-		}
-		return exprjit.StrOpContains, true
-	default:
-		return exprjit.StrOpNone, false
-	}
-}
-
 func (b *memoryExprBuilder) emitStrKeyCmp(sop exprjit.StrView16Op, lit string, argIdx int, likeMode uint8, ci, negated bool) (int32, bool) {
 	tgtSlot, ok := b.bindStrTgt(lit, argIdx, likeMode)
 	if !ok {
@@ -268,14 +169,14 @@ func (b *memoryExprBuilder) lowerTextKeyPred(ex *sqlast.Expr, isLike bool) (int3
 			return -1, false
 		}
 		start, end, kind := parseLikePatternSpan(ex.Value.Text)
-		if kind == memLikeInvalid {
+		if kind == dLikeInvalid {
 			return -1, false
 		}
-		if kind == memLikeAny {
+		if kind == dLikeAny {
 			return b.boolConst(!ex.Negated)
 		}
-		sop, ok := strViewLikeOp(kind, ci)
-		if !ok {
+		sop := strOpForLike(kind, ci)
+		if sop == exprjit.StrOpNone {
 			return -1, false
 		}
 		return b.emitStrKeyCmp(sop, ex.Value.Text[start:end], -1, strTgtExact, ci, ex.Negated)
@@ -288,17 +189,6 @@ func (b *memoryExprBuilder) lowerTextKeyPred(ex *sqlast.Expr, isLike bool) (int3
 		return b.emitStrKeyCmp(sop, "", ex.Value.Ordinal, strTgtLikePrefix, ci, ex.Negated)
 	}
 	return -1, false
-}
-
-func unwrapLowerCol(se *sqlast.ScalarExpr) (*sqlast.PathExpr, bool) {
-	if se == nil || se.Kind != sqlast.ScalarFunc || !strings.EqualFold(se.Value.Text, "lower") || len(se.Whens) != 1 {
-		return nil, false
-	}
-	arg := se.Whens[0].Result
-	if arg == nil || arg.Kind != sqlast.ScalarPath || arg.Path == nil {
-		return nil, false
-	}
-	return arg.Path, true
 }
 
 func (b *memoryExprBuilder) lowerLowerTextPred(path *sqlast.PathExpr, val *sqlast.Operand, isLike, negated bool) (int32, bool) {
@@ -319,18 +209,18 @@ func (b *memoryExprBuilder) lowerLowerTextPred(path *sqlast.PathExpr, val *sqlas
 				return b.emitStrKeyCmp(exprjit.StrOpIEq, val.Text, -1, strTgtExact, true, negated)
 			}
 			start, end, kind := parseLikePatternSpan(val.Text)
-			if kind == memLikeInvalid {
+			if kind == dLikeInvalid {
 				return -1, false
 			}
-			if kind == memLikeAny {
+			if kind == dLikeAny {
 				return b.boolConst(!negated)
 			}
 			needle := val.Text[start:end]
 			if hasASCIIUpperBytes(byteview.Bytes(needle)) {
 				return b.boolConst(negated)
 			}
-			sop, ok := strViewLikeOp(kind, true)
-			if !ok {
+			sop := strOpForLike(kind, true)
+			if sop == exprjit.StrOpNone {
 				return -1, false
 			}
 			return b.emitStrKeyCmp(sop, needle, -1, strTgtExact, true, negated)
@@ -668,7 +558,7 @@ func (b *memoryExprBuilder) lowerScalarComparePred(ex *sqlast.Expr) (int32, bool
 	if !opOK {
 		return -1, false
 	}
-	wantFloat := b.memoryScalarIsFloatHint(ex.ScalarLeft) || b.memoryScalarIsFloatHint(ex.ScalarRight)
+	wantFloat := scalarIsFloatHint(ex.ScalarLeft, nil) || scalarIsFloatHint(ex.ScalarRight, nil)
 	lhs, ok1 := b.lowerScalarVal(ex.ScalarLeft, wantFloat)
 	rhs, ok2 := b.lowerScalarVal(ex.ScalarRight, wantFloat)
 	if !ok1 || !ok2 {

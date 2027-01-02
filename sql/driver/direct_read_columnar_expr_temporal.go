@@ -2,7 +2,6 @@ package driver
 
 import (
 	"math"
-	"strings"
 	"time"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -601,48 +600,9 @@ func (b *durableWhereBuilder) lowerTemporalArrayQuantParam(ex *sqlast.Expr, phys
 }
 
 func parseTemporalArrayString(s string, kind typedColumnKind, dst *[]int64) bool {
-	if len(s) < 2 {
-		return false
-	}
-	openB, closeB := s[0], s[len(s)-1]
-	if !((openB == '[' && closeB == ']') || (openB == '{' && closeB == '}')) {
-		return false
-	}
-	body := s[1 : len(s)-1]
-	out := (*dst)[:0]
-	for len(body) > 0 {
-		for len(body) > 0 && (body[0] == ' ' || body[0] == '\t') {
-			body = body[1:]
-		}
-		if len(body) == 0 {
-			return false
-		}
-		comma := len(body)
-		for i := range len(body) {
-			if body[i] == ',' {
-				comma = i
-				break
-			}
-		}
-		tok := strings.TrimSpace(body[:comma])
-		if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
-			tok = tok[1 : len(tok)-1]
-		}
-		v, ok := parseTemporalValue(kind, tok)
-		if !ok {
-			return false
-		}
-		out = append(out, v)
-		if comma == len(body) {
-			break
-		}
-		body = body[comma+1:]
-	}
-	if len(out) == 0 {
-		return false
-	}
-	*dst = out
-	return true
+	return parseBracketArrayString(s, true, func(tok string) (int64, bool) {
+		return parseTemporalValue(kind, tok)
+	}, dst)
 }
 
 func coerceDurableTemporalSliceArg(raw any, kind typedColumnKind, dst *[]int64) bool {

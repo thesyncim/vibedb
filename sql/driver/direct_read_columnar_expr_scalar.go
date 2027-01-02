@@ -7,7 +7,6 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
-	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 
@@ -592,136 +591,6 @@ func (b *durableWhereBuilder) lowerScalar(se *sqlast.ScalarExpr, hintFloat bool)
 	}
 }
 
-func scalarIsFloatHint(se *sqlast.ScalarExpr, cSchema *query.ColumnarSchema) bool {
-	if se == nil {
-		return false
-	}
-	switch se.Kind {
-	case sqlast.ScalarPath:
-		if name, ok := directColumn(se.Path); ok {
-			if idx := cSchema.IndexOf(name); idx >= 0 && idx < len(cSchema.Types) {
-				return cSchema.Types[idx] == columnbatch.TypeFloat64
-			}
-		}
-	case sqlast.ScalarLiteral:
-		if se.Value.Kind == sqlast.OperandNumber {
-			_, err := strconv.ParseInt(se.Value.Text, 10, 64)
-			return err != nil
-		}
-	case sqlast.ScalarUnary:
-		return scalarIsFloatHint(se.Left, cSchema)
-	case sqlast.ScalarBinary:
-		return scalarIsFloatHint(se.Left, cSchema) || scalarIsFloatHint(se.Right, cSchema)
-	case sqlast.ScalarCase:
-		if scalarIsFloatHint(se.Else, cSchema) {
-			return true
-		}
-		for i := range se.Whens {
-			if scalarIsFloatHint(se.Whens[i].Result, cSchema) {
-				return true
-			}
-		}
-	case sqlast.ScalarFunc:
-		if se.Value.Kind != sqlast.OperandString {
-			return false
-		}
-		if strings.EqualFold(se.Value.Text, "sqrt") {
-			return true
-		}
-		if strings.EqualFold(se.Value.Text, "abs") && len(se.Whens) == 1 {
-			return scalarIsFloatHint(se.Whens[0].Result, cSchema)
-		}
-	}
-	return false
-}
-
-func scalarFloatOp(op sqlast.ScalarOp) (exprjit.Op, bool) {
-	switch op {
-	case sqlast.ScalarAdd:
-		return exprjit.OpF64Add, true
-	case sqlast.ScalarSubtract:
-		return exprjit.OpF64Sub, true
-	case sqlast.ScalarMultiply:
-		return exprjit.OpF64Mul, true
-	case sqlast.ScalarDivide:
-		return exprjit.OpF64Div, true
-	default:
-		return 0, false
-	}
-}
-
-func intSQLTypeWidthBits(t sqlast.SQLType) (uint8, bool) {
-	switch t {
-	case sqlast.SQLTypeInt2:
-		return 16, true
-	case sqlast.SQLTypeInt4:
-		return 32, true
-	case sqlast.SQLTypeInt8:
-		return 64, true
-	default:
-		return 0, false
-	}
-}
-
-func resolveScalarIntSQLType(se *sqlast.ScalarExpr, lookup func(segments []sqlast.Segment) sqlast.SQLType) (sqlast.SQLType, bool) {
-	if se == nil {
-		return sqlast.SQLTypeUnknown, false
-	}
-	switch se.Kind {
-	case sqlast.ScalarPath:
-		if se.Path == nil || lookup == nil {
-			return sqlast.SQLTypeUnknown, false
-		}
-		t := lookup(se.Path.Segments)
-		if !t.IsInteger() {
-			return sqlast.SQLTypeUnknown, false
-		}
-		return t, true
-	case sqlast.ScalarLiteral:
-		t := sqlast.OperandType(se.Value)
-		if !t.IsInteger() {
-			return sqlast.SQLTypeUnknown, false
-		}
-		return t, true
-	case sqlast.ScalarUnary:
-		t, ok := resolveScalarIntSQLType(se.Left, lookup)
-		if !ok {
-			return sqlast.SQLTypeUnknown, false
-		}
-		if se.Op == sqlast.ScalarBitNot {
-			return t, true
-		}
-		if se.Op == sqlast.ScalarPositive || se.Op == sqlast.ScalarNegative {
-			nt := sqlast.NegateType(t)
-			return nt, nt.IsInteger()
-		}
-		return sqlast.SQLTypeUnknown, false
-	case sqlast.ScalarBinary:
-		if se.Op.BitShift() {
-			return resolveScalarIntSQLType(se.Left, lookup)
-		}
-		switch se.Op {
-		case sqlast.ScalarAdd, sqlast.ScalarSubtract, sqlast.ScalarMultiply, sqlast.ScalarDivide,
-			sqlast.ScalarModulo, sqlast.ScalarBitAnd, sqlast.ScalarBitOr, sqlast.ScalarBitXor:
-			l, okL := resolveScalarIntSQLType(se.Left, lookup)
-			r, okR := resolveScalarIntSQLType(se.Right, lookup)
-			if !okL || !okR {
-				return sqlast.SQLTypeUnknown, false
-			}
-			at := sqlast.ArithmeticType(l, r)
-			return at, at.IsInteger()
-		}
-		return sqlast.SQLTypeUnknown, false
-	case sqlast.ScalarFunc:
-		if se.Value.Kind == sqlast.OperandString && strings.EqualFold(se.Value.Text, "abs") && len(se.Whens) == 1 {
-			return resolveScalarIntSQLType(se.Whens[0].Result, lookup)
-		}
-		return sqlast.SQLTypeUnknown, false
-	default:
-		return sqlast.SQLTypeUnknown, false
-	}
-}
-
 func (b *durableWhereBuilder) resolveShiftWidth(se *sqlast.ScalarExpr) (uint8, bool) {
 	if b.s == nil || b.s.conn == nil || b.s.tree == nil || b.s.tree.Select == nil || len(b.s.tree.Select.From) != 1 {
 		return 0, false
@@ -737,19 +606,6 @@ func (b *durableWhereBuilder) resolveShiftWidth(se *sqlast.ScalarExpr) (uint8, b
 		return 0, false
 	}
 	return intSQLTypeWidthBits(t)
-}
-
-func scalarIntOp(op sqlast.ScalarOp) (exprjit.Op, bool) {
-	switch op {
-	case sqlast.ScalarAdd:
-		return exprjit.OpAdd, true
-	case sqlast.ScalarSubtract:
-		return exprjit.OpSub, true
-	case sqlast.ScalarMultiply:
-		return exprjit.OpMul, true
-	default:
-		return 0, false
-	}
 }
 
 func (b *durableWhereBuilder) lowerScalarShift(se *sqlast.ScalarExpr) (durableExprVal, bool) {
@@ -815,14 +671,9 @@ func (b *durableWhereBuilder) lowerScalarBitwiseOrMod(se *sqlast.ScalarExpr) (du
 		bi, ok := b.pushBound(durableBoundNode{kind: dBoundModI64, a: lhs.bound, constI: rhs.constI})
 		return durableExprVal{node: ni, bound: bi}, ok
 	}
-	var op exprjit.Op
-	switch se.Op {
-	case sqlast.ScalarBitAnd:
-		op = exprjit.OpBitAnd
-	case sqlast.ScalarBitOr:
-		op = exprjit.OpBitOr
-	case sqlast.ScalarBitXor:
-		op = exprjit.OpBitXor
+	op, okOp := scalarIntOp(se.Op)
+	if !okOp {
+		return durableExprVal{}, false
 	}
 	ni, ok := b.push(exprjit.Binary(op, lhs.node, rhs.node))
 	if !ok {

@@ -8,47 +8,6 @@ import (
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 
-func shiftLeftIntervalBounds(aLo, aHi, k int64, widthBits uint8) (lo, hi int64, ok bool) {
-	if k < 0 || k >= int64(widthBits) {
-		return 0, 0, false
-	}
-	if k == 0 {
-		switch widthBits {
-		case 16:
-			if aLo < math.MinInt16 || aHi > math.MaxInt16 {
-				return 0, 0, false
-			}
-		case 32:
-			if aLo < math.MinInt32 || aHi > math.MaxInt32 {
-				return 0, 0, false
-			}
-		case 64:
-		default:
-			return 0, 0, false
-		}
-		return aLo, aHi, true
-	}
-	switch widthBits {
-	case 16:
-		if aLo < (math.MinInt16>>uint(k)) || aHi > (math.MaxInt16>>uint(k)) {
-			return 0, 0, false
-		}
-		return aLo << uint(k), aHi << uint(k), true
-	case 32:
-		if aLo < (math.MinInt32>>uint(k)) || aHi > (math.MaxInt32>>uint(k)) {
-			return 0, 0, false
-		}
-		return aLo << uint(k), aHi << uint(k), true
-	case 64:
-		if aLo >= (math.MinInt64>>uint(k)) && aHi <= (math.MaxInt64>>uint(k)) {
-			return aLo << uint(k), aHi << uint(k), true
-		}
-		return math.MinInt64, math.MaxInt64, true
-	default:
-		return 0, 0, false
-	}
-}
-
 func evalBoundUnionI64(a, b, iv *durableBoundInterval) {
 	switch {
 	case a.isNull && b.isNull:
@@ -75,31 +34,6 @@ func evalBoundUnionF64(a, b, iv *durableBoundInterval) {
 	}
 }
 
-func modIntervalBounds(aLo, aHi, d int64) (int64, int64, bool) {
-	if d == 0 {
-		return 0, 0, false
-	}
-	if d == 1 || d == -1 {
-		return 0, 0, true
-	}
-	if d == math.MinInt64 {
-		return math.MinInt64 + 1, math.MaxInt64, true
-	}
-	ad := d
-	if ad < 0 {
-		ad = -ad
-	}
-	lim := ad - 1
-	switch {
-	case aLo >= 0:
-		return 0, min(aHi, lim), true
-	case aHi <= 0:
-		return max(aLo, -lim), 0, true
-	default:
-		return -lim, lim, true
-	}
-}
-
 func evalBoundBitwiseI64(bn *durableBoundNode, ivs []durableBoundInterval, iv *durableBoundInterval) {
 	a := &ivs[bn.a]
 	if bn.op == sqlast.ScalarBitNot {
@@ -115,20 +49,11 @@ func evalBoundBitwiseI64(bn *durableBoundNode, ivs []durableBoundInterval, iv *d
 		iv.loI, iv.hiI, iv.isNull = 0, 0, true
 		return
 	}
-	if bn.op == sqlast.ScalarBitAnd {
-		switch {
-		case a.loI >= 0 && b.loI >= 0:
-			iv.loI, iv.hiI = 0, min(a.hiI, b.hiI)
-		case a.loI >= 0:
-			iv.loI, iv.hiI = 0, a.hiI
-		case b.loI >= 0:
-			iv.loI, iv.hiI = 0, b.hiI
-		default:
-			iv.loI, iv.hiI = math.MinInt64, math.MaxInt64
-		}
-	} else {
-		iv.loI, iv.hiI = math.MinInt64, math.MaxInt64
+	if _, lo, hi, ok := scalarBinaryOpBounds(bn.op, a.loI, a.hiI, b.loI, b.hiI); ok {
+		iv.loI, iv.hiI = lo, hi
+		return
 	}
+	iv.loI, iv.hiI = math.MinInt64, math.MaxInt64
 }
 
 func evalBoundBinI64(bn *durableBoundNode, ivs []durableBoundInterval, iv *durableBoundInterval) bool {
@@ -137,37 +62,20 @@ func evalBoundBinI64(bn *durableBoundNode, ivs []durableBoundInterval, iv *durab
 		iv.loI, iv.hiI, iv.isNull = 0, 0, true
 		return true
 	}
-	switch bn.op {
-	case sqlast.ScalarAdd:
-		lo, ok1 := addI64Exact(a.loI, b.loI)
-		hi, ok2 := addI64Exact(a.hiI, b.hiI)
-		if !ok1 || !ok2 {
-			return false
-		}
-		iv.loI, iv.hiI = lo, hi
-	case sqlast.ScalarSubtract:
-		lo, ok1 := subI64Exact(a.loI, b.hiI)
-		hi, ok2 := subI64Exact(a.hiI, b.loI)
-		if !ok1 || !ok2 {
-			return false
-		}
-		iv.loI, iv.hiI = lo, hi
-	case sqlast.ScalarMultiply:
-		lo, hi, ok := mulIntervalExact(a.loI, a.hiI, b.loI, b.hiI)
-		if !ok {
-			return false
-		}
-		iv.loI, iv.hiI = lo, hi
-	case sqlast.ScalarDivide:
+	if bn.op == sqlast.ScalarDivide {
 		d := bn.constI
 		if d == 0 || (d == -1 && a.loI == math.MinInt64) {
 			return false
 		}
 		q0, q1 := a.loI/d, a.hiI/d
 		iv.loI, iv.hiI = min(q0, q1), max(q0, q1)
-	default:
+		return true
+	}
+	_, lo, hi, ok := scalarBinaryOpBounds(bn.op, a.loI, a.hiI, b.loI, b.hiI)
+	if !ok {
 		return false
 	}
+	iv.loI, iv.hiI = lo, hi
 	return true
 }
 
@@ -225,17 +133,11 @@ func evalBoundUnary(bn *durableBoundNode, ivs []durableBoundInterval, iv *durabl
 			iv.loI, iv.hiI, iv.isNull = 0, 0, true
 			return true
 		}
-		if a.loI == math.MinInt64 {
+		lo, hi, ok := absIntervalBounds(a.loI, a.hiI)
+		if !ok {
 			return false
 		}
-		switch {
-		case a.loI >= 0:
-			iv.loI, iv.hiI = a.loI, a.hiI
-		case a.hiI <= 0:
-			iv.loI, iv.hiI = -a.hiI, -a.loI
-		default:
-			iv.loI, iv.hiI = 0, max(-a.loI, a.hiI)
-		}
+		iv.loI, iv.hiI = lo, hi
 	case dBoundAbsF64:
 		if a.isNull {
 			iv.loF, iv.hiF, iv.isNull = 0, 0, true

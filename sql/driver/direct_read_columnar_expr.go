@@ -102,16 +102,9 @@ type durableDecimalBind struct {
 	litText string
 }
 
-const (
-	dStrExact uint8 = iota
-	dStrPrefix
-	dStrContains
-)
-
 type durableStrTargetBind struct {
 	argIdx      int // -1 for literal
 	slot        uint8
-	likeKind    uint8
 	isLikeParam bool
 	insensitive bool
 	lowerOnly   bool
@@ -529,8 +522,8 @@ func (b *durableWhereBuilder) operandNode(op *sqlast.Operand, isFloat bool) (int
 func (b *durableWhereBuilder) operandVal(op *sqlast.Operand, isFloat bool) (durableExprVal, bool) {
 	if op.Kind == sqlast.OperandNumber {
 		if isFloat {
-			f, err := strconv.ParseFloat(op.Text, 64)
-			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			f, ok := parseFiniteFloat64(op.Text)
+			if !ok {
 				return durableExprVal{}, false
 			}
 			ni, ok := b.push(exprjit.F64Const(f))
