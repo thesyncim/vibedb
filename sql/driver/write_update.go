@@ -117,6 +117,11 @@ func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStateme
 		if res, handled, derr := c.tryExecCompositePKUpdateLocked(statement, args, t, limits, returning); handled {
 			return res, derr
 		}
+		if returning == nil && t.isColumnar() {
+			if res, handled, cerr := c.tryExecColumnarUpdateLocked(ctx, statement, args, t, limits); handled {
+				return res, cerr
+			}
+		}
 	} else {
 		if res, handled, derr := c.tryExecCompositePKDeleteLocked(statement, args, t, limits, returning); handled {
 			return res, derr
