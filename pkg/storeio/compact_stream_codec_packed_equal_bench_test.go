@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/compactstream"
+	"github.com/thesyncim/vibedb/internal/benchcorpus"
 )
 
 // Use the production FOR counter with a zero base so packed lanes of every
@@ -58,60 +59,92 @@ func benchmarkPackedLanes(b *testing.B, width int) {
 	}
 }
 
-// Build and admit one real stripe. Fail if the encoder selects a different
-// representation so a codec change cannot silently invalidate the comparison.
-func benchmarkPackedColumn(b *testing.B, width int, stripe bool) {
+type packedEqualityColumn struct {
+	view     CompactPrimaryStripeView
+	resolver UnifiedHoleResolver
+	stream   compactStreamView
+	spelling []byte
+	number   int64
+	want     int
+}
+
+// Use the production encoder and check its choice even in ordinary test runs.
+func newPackedEqualityColumn(tb testing.TB, width int) *packedEqualityColumn {
+	tb.Helper()
 	const rows = 4096
-	const salt = uint64(0x9e3779b97f4a7c15)
-	values := func(row int) (uint64, int64) {
+	values := func(row int) (string, int64) {
 		if width == 7 || width == 10 {
-			return uint64((row*73)&127+1) * salt, int64((row*73)&1023) - 512
+			return benchcorpus.PackedLabel(row, 7), int64((row*73)&1023) - 512
 		}
-		return uint64((row*73)&255+1) * salt, int64((row*32749)&65535) - 32768
+		return benchcorpus.PackedLabel(row, 8), int64((row*32749)&65535) - 32768
 	}
 	label, number := values(17)
-	spelling := fmt.Appendf(nil, `"c%016x"`, label)
-	want := 0
+	c := &packedEqualityColumn{spelling: fmt.Appendf(nil, `"%s"`, label), number: number}
 	records := make([]CommonPrimaryLeafRecord, rows)
 	for row := range records {
 		id, n := values(row)
 		if (width <= 8 && id == label) || (width > 8 && n == number) {
-			want++
+			c.want++
 		}
 		records[row] = CommonPrimaryLeafRecord{
 			Key:   fmt.Appendf(nil, "row-%07d", row),
-			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"label":"c%016x","n":%d}`, id, n)},
+			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"label":"%s","n":%d}`, id, n)},
 		}
 	}
-	view := compactProjectionTestView(b, records)
+	c.view = compactProjectionTestView(tb, records)
 	path, kind := "/n", uint8(compactStreamFOR)
 	if width <= 8 {
 		path, kind = "/label", compactStreamDictionary
 	}
-	var resolver UnifiedHoleResolver
-	if err := resolver.SetPath([]byte(path)); err != nil {
-		b.Fatal(err)
+	if err := c.resolver.SetPath([]byte(path)); err != nil {
+		tb.Fatal(err)
 	}
-	_, s, absent, ok := view.resolveShapeHoleStream(0, &resolver)
+	_, s, absent, ok := c.view.resolveShapeHoleStream(0, &c.resolver)
 	if !ok || absent || s.kind != kind || int(s.width) != width || s.count != rows {
-		b.Fatalf("%s got kind=%d width=%d rows=%d, want %d/%d/%d", path, s.kind, s.width, s.count, kind, width, rows)
+		tb.Fatalf("%s got kind=%d width=%d rows=%d, want %d/%d/%d", path, s.kind, s.width, s.count, kind, width, rows)
 	}
-	scratch := make([]byte, 0, len(spelling))
+	if kind == compactStreamDictionary && s.dictCount != 1<<width {
+		tb.Fatalf("%s got %d dictionary entries, want %d", path, s.dictCount, 1<<width)
+	}
+	c.stream = s
+	return c
+}
+
+func TestCompactPackedEqualityColumns(t *testing.T) {
+	for _, width := range []int{7, 8, 10, 16} {
+		c := newPackedEqualityColumn(t, width)
+		var got int
+		var ok bool
+		if width <= 8 {
+			got, _, ok = c.view.CountResolvedSpellingEqual(&c.resolver, c.spelling, nil)
+		} else {
+			got, ok = c.view.CountResolvedIntegerEqual(&c.resolver, c.number)
+		}
+		if !ok || got != c.want {
+			t.Fatalf("width=%d got (%d,%t), want %d", width, got, ok, c.want)
+		}
+	}
+}
+
+func benchmarkPackedColumn(b *testing.B, width int, stripe bool) {
+	c := newPackedEqualityColumn(b, width)
+	scratch := make([]byte, 0, len(c.spelling))
 	b.ReportAllocs()
 	for b.Loop() {
 		var got int
+		var ok bool
 		switch {
 		case stripe && width <= 8:
-			got, scratch, ok = view.CountResolvedSpellingEqual(&resolver, spelling, scratch)
+			got, scratch, ok = c.view.CountResolvedSpellingEqual(&c.resolver, c.spelling, scratch)
 		case stripe:
-			got, ok = view.CountResolvedIntegerEqual(&resolver, number)
+			got, ok = c.view.CountResolvedIntegerEqual(&c.resolver, c.number)
 		case width <= 8:
-			got, scratch, ok = s.countSpellingEqual(spelling, scratch)
+			got, scratch, ok = c.stream.countSpellingEqual(c.spelling, scratch)
 		default:
-			got, ok = s.countIntegerEqual(number)
+			got, ok = c.stream.countIntegerEqual(c.number)
 		}
-		if !ok || got != want {
-			b.Fatalf("got (%d,%t), want %d", got, ok, want)
+		if !ok || got != c.want {
+			b.Fatalf("got (%d,%t), want %d", got, ok, c.want)
 		}
 	}
 }

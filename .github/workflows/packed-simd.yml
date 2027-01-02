@@ -3,6 +3,7 @@ name: packed-simd
 on:
   pull_request:
     paths:
+      - 'internal/benchcorpus/packed.go'
       - 'pkg/storeio/compact_stream_codec*'
       - 'pkg/storeio/compact_primary_stripe.go'
       - 'pkg/storeio/primary_graph_integer_extrema_test.go'
@@ -125,25 +126,21 @@ jobs:
             cp "${metadata}/lscpu.txt" "${metadata}/cpu-features.txt"
           fi
 
+          fixtures=(
+            internal/benchcorpus/packed.go
+            pkg/storeio/compact_stream_codec_packed_equal_bench_test.go
+            query/file_packed_count_bench_test.go
+            query/file_packed_order_bench_test.go
+            query/file_packed_interval_bench_test.go
+            query/file_packed_extrema_bench_test.go
+          )
           {
             printf 'git rev-parse --verify HEAD^{commit}\n'
             printf 'git rev-parse --verify %q^{commit}\n' "${base_selector}"
             printf 'git worktree add --detach %q %q\n' "${base_worktree}" "${base_sha}"
-            printf 'cp %q %q\n' \
-              "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go" \
-              "${base_worktree}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
-            printf 'cp %q %q\n' \
-              "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go" \
-              "${base_worktree}/query/file_packed_count_bench_test.go"
-            printf 'cp %q %q\n' \
-              "${GITHUB_WORKSPACE}/query/file_packed_order_bench_test.go" \
-              "${base_worktree}/query/file_packed_order_bench_test.go"
-            printf 'cp %q %q\n' \
-              "${GITHUB_WORKSPACE}/query/file_packed_interval_bench_test.go" \
-              "${base_worktree}/query/file_packed_interval_bench_test.go"
-            printf 'cp %q %q\n' \
-              "${GITHUB_WORKSPACE}/query/file_packed_extrema_bench_test.go" \
-              "${base_worktree}/query/file_packed_extrema_bench_test.go"
+            for fixture in "${fixtures[@]}"; do
+              printf 'cp %q %q\n' "${GITHUB_WORKSPACE}/${fixture}" "${base_worktree}/${fixture}"
+            done
             printf 'go test -run %q -c -o %q ./pkg/storeio\n' '^$' "${binaries}/base-storeio.test"
             printf 'go test -run %q -c -o %q ./query\n' '^$' "${binaries}/base-query.test"
             printf 'go test -run %q -c -o %q ./pkg/storeio\n' '^$' "${binaries}/head-storeio.test"
@@ -152,32 +149,11 @@ jobs:
 
           git worktree add --detach "${base_worktree}" "${base_sha}"
           trap 'git worktree remove --force "${base_worktree}" >/dev/null 2>&1 || true' EXIT
-          test -f "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
-          test -f "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go"
-          test -f "${GITHUB_WORKSPACE}/query/file_packed_order_bench_test.go"
-          test -f "${GITHUB_WORKSPACE}/query/file_packed_interval_bench_test.go"
-          test -f "${GITHUB_WORKSPACE}/query/file_packed_extrema_bench_test.go"
-          mkdir -p "${base_worktree}/pkg/storeio" "${base_worktree}/query"
-          cp -- "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go" \
-            "${base_worktree}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
-          cp -- "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go" \
-            "${base_worktree}/query/file_packed_count_bench_test.go"
-          cmp -- "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go" \
-            "${base_worktree}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
-          cmp -- "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go" \
-            "${base_worktree}/query/file_packed_count_bench_test.go"
-          cp -- "${GITHUB_WORKSPACE}/query/file_packed_order_bench_test.go" \
-            "${base_worktree}/query/file_packed_order_bench_test.go"
-          cmp -- "${GITHUB_WORKSPACE}/query/file_packed_order_bench_test.go" \
-            "${base_worktree}/query/file_packed_order_bench_test.go"
-          cp -- "${GITHUB_WORKSPACE}/query/file_packed_interval_bench_test.go" \
-            "${base_worktree}/query/file_packed_interval_bench_test.go"
-          cmp -- "${GITHUB_WORKSPACE}/query/file_packed_interval_bench_test.go" \
-            "${base_worktree}/query/file_packed_interval_bench_test.go"
-          cp -- "${GITHUB_WORKSPACE}/query/file_packed_extrema_bench_test.go" \
-            "${base_worktree}/query/file_packed_extrema_bench_test.go"
-          cmp -- "${GITHUB_WORKSPACE}/query/file_packed_extrema_bench_test.go" \
-            "${base_worktree}/query/file_packed_extrema_bench_test.go"
+          for fixture in "${fixtures[@]}"; do
+            mkdir -p "${base_worktree}/${fixture%/*}"
+            cp -- "${GITHUB_WORKSPACE}/${fixture}" "${base_worktree}/${fixture}"
+            cmp -- "${GITHUB_WORKSPACE}/${fixture}" "${base_worktree}/${fixture}"
+          done
           git -C "${base_worktree}" status --short > "${metadata}/base-worktree-status.txt"
 
           cd "${GITHUB_WORKSPACE}"
