@@ -45,6 +45,216 @@ type ClusterTableConstraints struct {
 	autoPaths     bytemap.Set // JSON pointers with DEFAULT or SERIAL/IDENTITY
 }
 
+type clusterConstraintBuilder struct {
+	tableName     string
+	fields        []schemaFieldMeta
+	checks        []string
+	checkNames    []string
+	fks           []ClusterForeignKey
+	seenFKs       bytemap.Set
+	fkSigBuf      []byte
+	autoPaths     bytemap.Set
+	identitySeqs  bytemap.Set
+	hasGenerated  bool
+	hasIdentity   bool
+	hasSeqDefault bool
+	hasJSONCols   bool
+	hasArrayCols  bool
+	hasTypedCols  bool
+}
+
+func (b *clusterConstraintBuilder) addFK(fk ClusterForeignKey) {
+	buf := b.fkSigBuf[:0]
+	buf = append(buf, fk.Name...)
+	buf = append(buf, 0)
+	for i, p := range fk.Pointers {
+		if i > 0 {
+			buf = append(buf, 1)
+		}
+		buf = append(buf, p...)
+	}
+	buf = append(buf, 0)
+	buf = append(buf, fk.RefTable...)
+	buf = append(buf, 0)
+	for i, rc := range fk.RefColumns {
+		if i > 0 {
+			buf = append(buf, 1)
+		}
+		buf = append(buf, rc...)
+	}
+	buf = append(buf, 0)
+	buf = append(buf, fk.OnDelete.String()...)
+	buf = append(buf, 0)
+	buf = append(buf, fk.OnUpdate.String()...)
+	b.fkSigBuf = buf
+	if !b.seenFKs.Add(buf) {
+		return
+	}
+	b.fks = append(b.fks, fk)
+}
+
+func (b *clusterConstraintBuilder) addColumn(col *vibesql.ColumnDef) {
+	if col.Path != nil {
+		ptr := string(col.Path.AppendPointer(nil))
+		colName := strings.TrimPrefix(ptr, "/")
+		f := schemaFieldMeta{Path: ptr}
+		include := b.applyColumnFieldMeta(col, colName, ptr, &f)
+		if include {
+			b.fields = append(b.fields, f)
+		}
+		if col.ForeignKey != nil {
+			b.addFK(clusterFKFromDef(b.tableName, []string{colName}, []string{ptr}, col.ForeignKey))
+		} else if col.References != "" {
+			b.addFK(ClusterForeignKey{
+				Name:     b.tableName + "_" + colName + "_fkey",
+				Columns:  []string{colName},
+				Pointers: []string{ptr},
+				RefTable: col.References,
+			})
+		}
+	}
+	if strings.TrimSpace(col.CheckSQL) != "" {
+		b.checks = append(b.checks, col.CheckSQL)
+		b.checkNames = append(b.checkNames, col.CheckName)
+	}
+}
+
+func (b *clusterConstraintBuilder) applyColumnFieldMeta(
+	col *vibesql.ColumnDef, colName, ptr string, f *schemaFieldMeta,
+) bool {
+	include := false
+	if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" {
+		f.DefaultSQL = col.DefaultSQL
+		if containsSQLFuncCallFold(col.DefaultSQL, "nextval") {
+			b.hasSeqDefault = true
+		}
+		b.autoPaths.AddString(ptr)
+		include = true
+	}
+	if col.Serial != vibesql.SerialNone {
+		seqName := b.tableName + "_" + colName + "_seq"
+		f.IdentitySequence = seqName
+		f.DefaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+		b.identitySeqs.Add(byteview.Bytes(seqName))
+		b.hasIdentity = true
+		b.autoPaths.AddString(ptr)
+		include = true
+	} else if col.Identity != vibesql.IdentityNone {
+		seqName := b.tableName + "_" + colName + "_seq"
+		f.IdentitySequence = seqName
+		b.identitySeqs.Add(byteview.Bytes(seqName))
+		if col.Identity == vibesql.IdentityAlways {
+			f.Identity = "always"
+		} else {
+			f.Identity = "by_default"
+		}
+		b.hasIdentity = true
+		b.autoPaths.AddString(ptr)
+		include = true
+	}
+	if col.HasGenerated && strings.TrimSpace(col.GeneratedSQL) != "" {
+		f.GeneratedExpr = col.GeneratedSQL
+		b.hasGenerated = true
+		include = true
+	}
+	trimmedSQLType := strings.TrimSpace(col.SQLType)
+	if eqFoldASCII(trimmedSQLType, "JSON") {
+		f.SQLType, b.hasJSONCols, include = "JSON", true, true
+	} else if eqFoldASCII(trimmedSQLType, "JSONB") {
+		f.SQLType, b.hasJSONCols, include = "JSONB", true, true
+	}
+	if kind, _ := classifyTypedSQLType(trimmedSQLType); kind != typedNone {
+		f.SQLType = upperASCIIOwned(strings.TrimSpace(vibesql.ClusterColumnSQLType(col)))
+		b.hasTypedCols, include = true, true
+	} else if trimmedSQLType == "" {
+		// TEXT and BOOLEAN are declared by their JSON type alone.
+		switch col.Type &^ vibesql.TypeNull {
+		case vibesql.TypeString:
+			f.Types = uint16(store.SchemaString | store.SchemaNull)
+			b.hasTypedCols, include = true, true
+		case vibesql.TypeBool:
+			f.Types = uint16(store.SchemaBool | store.SchemaNull)
+			b.hasTypedCols, include = true, true
+		}
+	}
+	if (col.Type&^vibesql.TypeNull) == vibesql.TypeArray &&
+		!eqFoldASCII(trimmedSQLType, "JSON") && !eqFoldASCII(trimmedSQLType, "JSONB") &&
+		!isVectorSQLType(trimmedSQLType) {
+		f.Types = uint16(store.SchemaArray | store.SchemaNull)
+		if trimmedSQLType != "" && f.SQLType == "" {
+			f.SQLType = upperASCIIOwned(trimmedSQLType)
+		}
+		b.hasArrayCols, include = true, true
+	}
+	return include
+}
+
+func (b *clusterConstraintBuilder) addTableFKs(fkDefs []vibesql.ForeignKeyDef) {
+	for _, fkDef := range fkDefs {
+		if len(fkDef.Columns) < 1 || len(fkDef.Columns) > 4 {
+			continue
+		}
+		cols := make([]string, 0, len(fkDef.Columns))
+		ptrs := make([]string, 0, len(fkDef.Columns))
+		valid := true
+		for _, colPath := range fkDef.Columns {
+			if colPath == nil {
+				valid = false
+				break
+			}
+			ptr := string(colPath.AppendPointer(nil))
+			ptrs = append(ptrs, ptr)
+			cols = append(cols, strings.TrimPrefix(ptr, "/"))
+		}
+		if valid {
+			b.addFK(clusterFKFromDef(b.tableName, cols, ptrs, &fkDef))
+		}
+	}
+}
+
+func (b *clusterConstraintBuilder) addTableChecks(ct *vibesql.CreateTableStmt) {
+	for i, chkSQL := range ct.CheckSQLs {
+		if i < len(ct.CheckNames) && strings.HasPrefix(ct.CheckNames[i], ReplicatedTriggerPrefix) {
+			continue
+		}
+		if strings.TrimSpace(chkSQL) == "" {
+			continue
+		}
+		name := ""
+		if i < len(ct.CheckNames) {
+			name = ct.CheckNames[i]
+		}
+		b.checks = append(b.checks, chkSQL)
+		b.checkNames = append(b.checkNames, name)
+	}
+}
+
+func precompileClusterConstraints(meta *tableMeta) (*compiledTableConstraints, error, error) {
+	// Pre-compile once at catalog snapshot load so steady-state writes are warm.
+	cc := meta.compiledConstraintsFor()
+	var writeRefusal error
+	for i := range cc.defaults {
+		if cc.defaults[i].runner.compileErr != nil {
+			return nil, nil, fmt.Errorf("vibedb: compile DEFAULT (%s): %w", cc.defaults[i].defaultSQL, cc.defaults[i].runner.compileErr)
+		}
+	}
+	for i := range cc.checks {
+		// A stored rule with a relative literal must not stop the catalog
+		// from loading. It refuses writes instead; see errRelativeLiteral.
+		if cc.checks[i].runner.compileErr == nil {
+			continue
+		}
+		err := meta.checkCompileError(i, &cc.checks[i])
+		if !errors.Is(err, errRelativeLiteral) {
+			return nil, nil, err
+		}
+		if writeRefusal == nil {
+			writeRefusal = err
+		}
+	}
+	return cc, writeRefusal, nil
+}
+
 // CompileClusterTableConstraints compiles all column DEFAULT, SERIAL/IDENTITY,
 // GENERATED ALWAYS AS (...) STORED, column/table CHECK, and FOREIGN KEY
 // constraints declared in createTableSQL. Tables without these clauses return
@@ -65,181 +275,16 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		return nil, fmt.Errorf("%w: PRIMARY KEY on the cluster endpoint supports at most %d columns",
 			ErrInvalidTableDefinition, maxClusterPrimaryKeyColumns)
 	}
-	var fields []schemaFieldMeta
-	var checks, checkNames []string
-	var fks []ClusterForeignKey
-	var seenFKs bytemap.Set
-	var fkSigBuf []byte
-	addFK := func(fk ClusterForeignKey) {
-		fkSigBuf = fkSigBuf[:0]
-		fkSigBuf = append(fkSigBuf, fk.Name...)
-		fkSigBuf = append(fkSigBuf, 0)
-		for i, p := range fk.Pointers {
-			if i > 0 {
-				fkSigBuf = append(fkSigBuf, 1)
-			}
-			fkSigBuf = append(fkSigBuf, p...)
-		}
-		fkSigBuf = append(fkSigBuf, 0)
-		fkSigBuf = append(fkSigBuf, fk.RefTable...)
-		fkSigBuf = append(fkSigBuf, 0)
-		for i, rc := range fk.RefColumns {
-			if i > 0 {
-				fkSigBuf = append(fkSigBuf, 1)
-			}
-			fkSigBuf = append(fkSigBuf, rc...)
-		}
-		fkSigBuf = append(fkSigBuf, 0)
-		fkSigBuf = append(fkSigBuf, fk.OnDelete.String()...)
-		fkSigBuf = append(fkSigBuf, 0)
-		fkSigBuf = append(fkSigBuf, fk.OnUpdate.String()...)
-		if !seenFKs.Add(fkSigBuf) {
-			return
-		}
-		fks = append(fks, fk)
+	b := clusterConstraintBuilder{tableName: ct.Table}
+	for i := range ct.Columns {
+		b.addColumn(&ct.Columns[i])
 	}
-	var autoPaths bytemap.Set
-	var identitySeqs bytemap.Set
-	hasGenerated := false
-	hasIdentity := false
-	hasSeqDefault := false
-	hasJSONCols := false
-	hasArrayCols := false
-	hasTypedCols := false
-	markAuto := func(ptr string) {
-		autoPaths.AddString(ptr)
-	}
-	markIdentitySeq := func(seqName string) {
-		identitySeqs.Add(byteview.Bytes(seqName))
-	}
-	for _, col := range ct.Columns {
-		if col.Path != nil {
-			ptr := string(col.Path.AppendPointer(nil))
-			colName := strings.TrimPrefix(ptr, "/")
-			var f schemaFieldMeta
-			f.Path = ptr
-			include := false
-			if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" {
-				f.DefaultSQL = col.DefaultSQL
-				if containsSQLFuncCallFold(col.DefaultSQL, "nextval") {
-					hasSeqDefault = true
-				}
-				markAuto(ptr)
-				include = true
-			}
-			if col.Serial != vibesql.SerialNone {
-				seqName := ct.Table + "_" + colName + "_seq"
-				f.IdentitySequence = seqName
-				f.DefaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
-				markIdentitySeq(seqName)
-				hasIdentity = true
-				markAuto(ptr)
-				include = true
-			} else if col.Identity != vibesql.IdentityNone {
-				seqName := ct.Table + "_" + colName + "_seq"
-				f.IdentitySequence = seqName
-				markIdentitySeq(seqName)
-				if col.Identity == vibesql.IdentityAlways {
-					f.Identity = "always"
-				} else {
-					f.Identity = "by_default"
-				}
-				hasIdentity = true
-				markAuto(ptr)
-				include = true
-			}
-			if col.HasGenerated && strings.TrimSpace(col.GeneratedSQL) != "" {
-				f.GeneratedExpr = col.GeneratedSQL
-				hasGenerated = true
-				include = true
-			}
-			trimmedSQLType := strings.TrimSpace(col.SQLType)
-			if eqFoldASCII(trimmedSQLType, "JSON") {
-				f.SQLType = "JSON"
-				hasJSONCols = true
-				include = true
-			} else if eqFoldASCII(trimmedSQLType, "JSONB") {
-				f.SQLType = "JSONB"
-				hasJSONCols = true
-				include = true
-			}
-			if kind, _ := classifyTypedSQLType(trimmedSQLType); kind != typedNone {
-				f.SQLType = upperASCIIOwned(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
-				hasTypedCols = true
-				include = true
-			} else if trimmedSQLType == "" {
-				// TEXT and BOOLEAN are declared by their JSON type alone.
-				switch col.Type &^ vibesql.TypeNull {
-				case vibesql.TypeString:
-					f.Types = uint16(store.SchemaString | store.SchemaNull)
-					hasTypedCols, include = true, true
-				case vibesql.TypeBool:
-					f.Types = uint16(store.SchemaBool | store.SchemaNull)
-					hasTypedCols, include = true, true
-				}
-			}
-			if (col.Type&^vibesql.TypeNull) == vibesql.TypeArray &&
-				!eqFoldASCII(trimmedSQLType, "JSON") && !eqFoldASCII(trimmedSQLType, "JSONB") &&
-				!isVectorSQLType(trimmedSQLType) {
-				f.Types = uint16(store.SchemaArray | store.SchemaNull)
-				if trimmedSQLType != "" && f.SQLType == "" {
-					f.SQLType = upperASCIIOwned(trimmedSQLType)
-				}
-				hasArrayCols, include = true, true
-			}
-			if include {
-				fields = append(fields, f)
-			}
-			if col.ForeignKey != nil {
-				addFK(clusterFKFromDef(ct.Table, []string{colName}, []string{ptr}, col.ForeignKey))
-			} else if col.References != "" {
-				addFK(ClusterForeignKey{
-					Name:     ct.Table + "_" + colName + "_fkey",
-					Columns:  []string{colName},
-					Pointers: []string{ptr},
-					RefTable: col.References,
-				})
-			}
-		}
-		if strings.TrimSpace(col.CheckSQL) != "" {
-			checks, checkNames = append(checks, col.CheckSQL), append(checkNames, col.CheckName)
-		}
-	}
-	for _, fkDef := range ct.ForeignKeys {
-		if len(fkDef.Columns) >= 1 && len(fkDef.Columns) <= 4 {
-			cols := make([]string, 0, len(fkDef.Columns))
-			ptrs := make([]string, 0, len(fkDef.Columns))
-			valid := true
-			for _, colPath := range fkDef.Columns {
-				if colPath == nil {
-					valid = false
-					break
-				}
-				ptr := string(colPath.AppendPointer(nil))
-				ptrs = append(ptrs, ptr)
-				cols = append(cols, strings.TrimPrefix(ptr, "/"))
-			}
-			if valid {
-				addFK(clusterFKFromDef(ct.Table, cols, ptrs, &fkDef))
-			}
-		}
-	}
+	b.addTableFKs(ct.ForeignKeys)
 	triggers, err := ReplicatedDeclaredTriggers(ct)
 	if err != nil {
 		return nil, err
 	}
-	for i, chkSQL := range ct.CheckSQLs {
-		if i < len(ct.CheckNames) && strings.HasPrefix(ct.CheckNames[i], ReplicatedTriggerPrefix) {
-			continue
-		}
-		if strings.TrimSpace(chkSQL) != "" {
-			name := ""
-			if i < len(ct.CheckNames) {
-				name = ct.CheckNames[i]
-			}
-			checks, checkNames = append(checks, chkSQL), append(checkNames, name)
-		}
-	}
+	b.addTableChecks(ct)
 	var compiledSchema *store.Schema
 	if ct.AsQuery == nil && len(ct.Columns) > 0 && len(ct.PrimaryKey) > 0 {
 		if prepared, prepErr := query.PrepareParsedDML(createTableSQL, stmt); prepErr == nil {
@@ -254,55 +299,37 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			return nil, err
 		}
 	}
-	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 && compiledSchema == nil {
+	if len(b.fields) == 0 && len(b.checks) == 0 && len(b.fks) == 0 && compiledSchema == nil {
 		return nil, nil
 	}
-	meta := &tableMeta{Checks: checks, CheckNames: checkNames, Triggers: triggers, Columnar: eqFoldASCII(ct.AccessMethod, "columnar")}
+	meta := &tableMeta{Checks: b.checks, CheckNames: b.checkNames, Triggers: triggers, Columnar: eqFoldASCII(ct.AccessMethod, "columnar")}
 	// The catalog describes user keys. Physical shard descriptors instead
 	// use an encoded storage key, which cannot validate a transition join.
 	if len(triggers) > 0 && len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
 		meta.PrimaryKey = string(ct.PrimaryKey[0].AppendPointer(nil))
 	}
-	if len(fields) != 0 {
-		meta.Schema = &schemaMeta{Fields: fields}
+	if len(b.fields) != 0 {
+		meta.Schema = &schemaMeta{Fields: b.fields}
 	}
-	// Pre-compile once at catalog snapshot load so steady-state writes are warm.
-	cc := meta.compiledConstraintsFor()
-	var writeRefusal error
-	for i := range cc.defaults {
-		if cc.defaults[i].runner.compileErr != nil {
-			return nil, fmt.Errorf("vibedb: compile DEFAULT (%s): %w", cc.defaults[i].defaultSQL, cc.defaults[i].runner.compileErr)
-		}
-	}
-	for i := range cc.checks {
-		// A stored rule with a relative literal must not stop the catalog
-		// from loading. It refuses writes instead; see errRelativeLiteral.
-		if cc.checks[i].runner.compileErr == nil {
-			continue
-		}
-		err := meta.checkCompileError(i, &cc.checks[i])
-		if !errors.Is(err, errRelativeLiteral) {
-			return nil, err
-		}
-		if writeRefusal == nil {
-			writeRefusal = err
-		}
+	cc, writeRefusal, err := precompileClusterConstraints(meta)
+	if err != nil {
+		return nil, err
 	}
 	return &ClusterTableConstraints{
 		meta:          meta,
 		schema:        compiledSchema,
 		hasDefault:    len(cc.defaults) != 0,
-		hasIdentity:   hasIdentity,
-		hasGenerated:  hasGenerated,
+		hasIdentity:   b.hasIdentity,
+		hasGenerated:  b.hasGenerated,
 		hasCheck:      len(cc.checks) != 0,
-		hasJSONCols:   hasJSONCols,
-		hasArrayCols:  hasArrayCols,
-		hasTypedCols:  hasTypedCols,
-		hasSeqDefault: hasSeqDefault,
-		identitySeqs:  identitySeqs,
-		fks:           fks,
+		hasJSONCols:   b.hasJSONCols,
+		hasArrayCols:  b.hasArrayCols,
+		hasTypedCols:  b.hasTypedCols,
+		hasSeqDefault: b.hasSeqDefault,
+		identitySeqs:  b.identitySeqs,
+		fks:           b.fks,
 		writeRefusal:  writeRefusal,
-		autoPaths:     autoPaths,
+		autoPaths:     b.autoPaths,
 	}, nil
 }
 

@@ -298,6 +298,173 @@ func (op *alterTableOp) dropNotNull() (bool, error) {
 	return true, nil
 }
 
+type alterIncomingRefState struct {
+	ref     referencingFK
+	refPtrs []vibejson.CompiledPointer
+	present bytemap.Set
+}
+
+type alterSetTypeValidators struct {
+	uniqueChecks []compiledUniqueIndex
+	uniqueSeen   []bytemap.Set
+	uniqueBuf    []byte
+	fkChecks     []func([]byte) error
+	fkDones      []func()
+	incomingRefs []alterIncomingRefState
+	selfDocs     [][]byte
+}
+
+func (v *alterSetTypeValidators) close() {
+	for _, done := range v.fkDones {
+		done()
+	}
+	v.fkDones = nil
+}
+
+func (op *alterTableOp) prepareSetTypeValidators(colPath string) (alterSetTypeValidators, error) {
+	var v alterSetTypeValidators
+	var relevantIdx []indexMeta
+	for _, idx := range op.nextMeta.Indexes {
+		if idx.Unique && slices.Contains(idx.Paths, colPath) {
+			relevantIdx = append(relevantIdx, idx)
+		}
+	}
+	if len(relevantIdx) > 0 {
+		checks, err := compileUniqueIndexes(relevantIdx)
+		if err != nil {
+			return v, err
+		}
+		v.uniqueChecks = checks
+		v.uniqueSeen = make([]bytemap.Set, len(checks))
+	}
+	for _, fk := range op.nextMeta.ForeignKeys {
+		if !slices.Contains(fk.Columns, colPath) {
+			continue
+		}
+		chk, done, fkErr := op.tx.foreignKeyRowCheck(op.def.Table, fk)
+		if fkErr != nil {
+			v.close()
+			return v, fkErr
+		}
+		v.fkChecks = append(v.fkChecks, chk)
+		v.fkDones = append(v.fkDones, done)
+	}
+	var inErr error
+	op.tx.forEachReferencingFKLocked(op.def.Table, false, func(childName string, fk foreignKeyMeta) bool {
+		if !slices.Contains(fk.RefColumns, colPath) {
+			return true
+		}
+		ptrs, pErr := compileFKPointers(fk.RefColumns)
+		if pErr != nil {
+			inErr = pErr
+			return false
+		}
+		v.incomingRefs = append(v.incomingRefs, alterIncomingRefState{
+			ref:     referencingFK{childTable: childName, fk: fk},
+			refPtrs: ptrs,
+		})
+		return true
+	})
+	if inErr != nil {
+		v.close()
+		return v, inErr
+	}
+	return v, nil
+}
+
+func (v *alterSetTypeValidators) checkRow(
+	tableName string,
+	assigned []byte,
+	rawBuf [][]byte,
+	keyBuf []byte,
+) error {
+	for i := range v.uniqueChecks {
+		var found bool
+		var kErr error
+		v.uniqueBuf, found, kErr = appendUniqueTupleKey(v.uniqueBuf[:0], assigned, v.uniqueChecks[i])
+		if kErr != nil {
+			return kErr
+		}
+		if found && !v.uniqueSeen[i].Add(v.uniqueBuf) {
+			return fmt.Errorf("%w: index %q found duplicate existing values", ErrUniqueConstraint, v.uniqueChecks[i].name)
+		}
+	}
+	for _, chk := range v.fkChecks {
+		if err := chk(assigned); err != nil {
+			return err
+		}
+	}
+	for i := range v.incomingRefs {
+		vals, hasNull, eErr := extractFKRawValues(assigned, v.incomingRefs[i].refPtrs, rawBuf)
+		if eErr != nil {
+			return eErr
+		}
+		if !hasNull {
+			if tk, ok := appendOrderedTupleFromRaw(keyBuf, vals, nil); ok {
+				v.incomingRefs[i].present.Add(tk)
+			}
+		}
+		if v.incomingRefs[i].ref.childTable == tableName {
+			v.selfDocs = append(v.selfDocs, assigned)
+		}
+	}
+	return nil
+}
+
+func (v *alterSetTypeValidators) verifyIncomingRefs(
+	op *alterTableOp,
+	rawBuf [][]byte,
+	keyBuf []byte,
+) error {
+	for i := range v.incomingRefs {
+		ir := &v.incomingRefs[i]
+		colPtrs, cErr := compileFKPointers(ir.ref.fk.Columns)
+		if cErr != nil {
+			return cErr
+		}
+		if ir.ref.childTable == op.def.Table {
+			for _, doc := range v.selfDocs {
+				vals, hasNull, eErr := extractFKRawValues(doc, colPtrs, rawBuf)
+				if eErr != nil {
+					return eErr
+				}
+				if !hasNull {
+					if tk, ok := appendOrderedTupleFromRaw(keyBuf, vals, nil); !ok || !ir.present.Has(tk) {
+						return fkReferencingError(op.def.Table, ir.ref.fk.Name, ir.ref.childTable)
+					}
+				}
+			}
+			continue
+		}
+		childState, sErr := op.tx.ensureShadowTableMaterializedLocked(op.ctx, ir.ref.childTable)
+		if sErr != nil {
+			return sErr
+		}
+		if vErr := childState.visitVisibleRows(func(_ string, doc []byte) error {
+			vals, hasNull, eErr := extractFKRawValues(doc, colPtrs, rawBuf)
+			if eErr != nil || hasNull {
+				return eErr
+			}
+			if tk, ok := appendOrderedTupleFromRaw(keyBuf, vals, nil); !ok || !ir.present.Has(tk) {
+				return fkReferencingError(op.def.Table, ir.ref.fk.Name, ir.ref.childTable)
+			}
+			return nil
+		}); vErr != nil {
+			return vErr
+		}
+	}
+	return nil
+}
+
+func (op *alterTableOp) initSetTypeConverter(usingSQL string) (*AlterTypeConverter, error) {
+	colName, ok := unescapeTopLevelPointerKey(op.def.Field.Path)
+	if !ok {
+		return nil, fmt.Errorf("vibedb: ALTER COLUMN TYPE USING requires a top-level field")
+	}
+	oldField, _ := op.nextMeta.Schema.findField(op.def.Field.Path)
+	return NewAlterTypeConverter(colName, jsonTypeFromStore(op.def.Field.Types), oldField.Required, usingSQL, op.nextMeta)
+}
+
 func (op *alterTableOp) setType() (bool, error) {
 	usingSQL := ""
 	if op.alt != nil {
@@ -309,19 +476,13 @@ func (op *alterTableOp) setType() (bool, error) {
 	}
 	var conv *AlterTypeConverter
 	if usingSQL != "" {
-		colName, ok := unescapeTopLevelPointerKey(op.def.Field.Path)
-		if !ok {
-			return false, fmt.Errorf("vibedb: ALTER COLUMN TYPE USING requires a top-level field")
-		}
-		oldField, _ := op.nextMeta.Schema.findField(op.def.Field.Path)
-		conv, err = NewAlterTypeConverter(colName, jsonTypeFromStore(op.def.Field.Types), oldField.Required, usingSQL, op.nextMeta)
+		conv, err = op.initSetTypeConverter(usingSQL)
 		if err != nil {
 			return false, err
 		}
 		defer conv.Close()
 	}
-	prevSchemaMeta := op.nextMeta.Schema
-	prevTableSchema := op.nextTable.schema
+	prevSchemaMeta, prevTableSchema := op.nextMeta.Schema, op.nextTable.schema
 	before := &tableMeta{Schema: prevSchemaMeta}
 	op.nextMeta.Schema = prevSchemaMeta.prepareAltered(schema)
 	if op.alt != nil {
@@ -337,91 +498,38 @@ func (op *alterTableOp) setType() (bool, error) {
 	reassign := conv != nil || before.typedAssignmentChangesTo(op.nextMeta)
 	isPK := op.def.Field.Path == op.nextMeta.PrimaryKey || slices.Contains(op.nextMeta.PrimaryKeys, op.def.Field.Path)
 	op.nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
+
+	var validators alterSetTypeValidators
+	if conv != nil {
+		validators, err = op.prepareSetTypeValidators(op.def.Field.Path)
+		if err != nil {
+			restoreMeta()
+			return false, err
+		}
+		defer validators.close()
+	}
 	var (
 		tape      []vibejson.IndexEntry
 		seenKeys  map[string]struct{}
 		pkDeletes []stagedTxMutation
 		pkPuts    []stagedTxMutation
+		rawBuf    [store.MaxIndexColumns][]byte
+		keyBuf    [128]byte
 	)
 	if isPK {
 		seenKeys = make(map[string]struct{})
 	}
-	var uniqueChecks []compiledUniqueIndex
-	var uniqueSeen []bytemap.Set
-	var uniqueBuf []byte
-	var fkChecks []func([]byte) error
-	var fkDones []func()
-	defer func() {
-		for _, done := range fkDones {
-			done()
-		}
-	}()
-	type incomingRefState struct {
-		ref     referencingFK
-		refPtrs []vibejson.CompiledPointer
-		present bytemap.Set
-	}
-	var incomingRefs []incomingRefState
-	if conv != nil {
-		var relevantIdx []indexMeta
-		for _, idx := range op.nextMeta.Indexes {
-			if idx.Unique && slices.Contains(idx.Paths, op.def.Field.Path) {
-				relevantIdx = append(relevantIdx, idx)
-			}
-		}
-		if len(relevantIdx) > 0 {
-			uniqueChecks, err = compileUniqueIndexes(relevantIdx)
-			if err != nil {
-				restoreMeta()
-				return false, err
-			}
-			uniqueSeen = make([]bytemap.Set, len(uniqueChecks))
-		}
-		for _, fk := range op.nextMeta.ForeignKeys {
-			if slices.Contains(fk.Columns, op.def.Field.Path) {
-				chk, done, fkErr := op.tx.foreignKeyRowCheck(op.def.Table, fk)
-				if fkErr != nil {
-					restoreMeta()
-					return false, fkErr
-				}
-				fkChecks = append(fkChecks, chk)
-				fkDones = append(fkDones, done)
-			}
-		}
-		var inErr error
-		op.tx.forEachReferencingFKLocked(op.def.Table, false, func(childName string, fk foreignKeyMeta) bool {
-			if !slices.Contains(fk.RefColumns, op.def.Field.Path) {
-				return true
-			}
-			ptrs, pErr := compileFKPointers(fk.RefColumns)
-			if pErr != nil {
-				inErr = pErr
-				return false
-			}
-			incomingRefs = append(incomingRefs, incomingRefState{ref: referencingFK{childTable: childName, fk: fk}, refPtrs: ptrs})
-			return true
-		})
-		if inErr != nil {
-			restoreMeta()
-			return false, inErr
-		}
-	}
-	var rawBuf [store.MaxIndexColumns][]byte
-	var keyBuf [128]byte
-	var selfDocs [][]byte
 	if err := op.state.visitVisibleRows(func(key string, doc []byte) error {
 		assigned := doc
 		if conv != nil {
 			var cErr error
-			assigned, cErr = conv.ConvertDocument(doc, op.state.limits.MaxDocumentBytes)
-			if cErr != nil {
+			if assigned, cErr = conv.ConvertDocument(doc, op.state.limits.MaxDocumentBytes); cErr != nil {
 				return cErr
 			}
 		}
 		if reassign {
 			var gErr error
-			assigned, gErr = applyGeneratedColumns(append([]byte(nil), assigned...), op.nextMeta, op.state.limits.MaxDocumentBytes, false)
-			if gErr != nil {
+			if assigned, gErr = applyGeneratedColumns(append([]byte(nil), assigned...), op.nextMeta, op.state.limits.MaxDocumentBytes, false); gErr != nil {
 				return gErr
 			}
 		}
@@ -433,35 +541,8 @@ func (op *alterTableOp) setType() (bool, error) {
 				return err
 			}
 		}
-		for i := range uniqueChecks {
-			var found bool
-			var kErr error
-			uniqueBuf, found, kErr = appendUniqueTupleKey(uniqueBuf[:0], assigned, uniqueChecks[i])
-			if kErr != nil {
-				return kErr
-			}
-			if found && !uniqueSeen[i].Add(uniqueBuf) {
-				return fmt.Errorf("%w: index %q found duplicate existing values", ErrUniqueConstraint, uniqueChecks[i].name)
-			}
-		}
-		for _, chk := range fkChecks {
-			if err := chk(assigned); err != nil {
-				return err
-			}
-		}
-		for i := range incomingRefs {
-			vals, hasNull, eErr := extractFKRawValues(assigned, incomingRefs[i].refPtrs, rawBuf[:0])
-			if eErr != nil {
-				return eErr
-			}
-			if !hasNull {
-				if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); ok {
-					incomingRefs[i].present.Add(tk)
-				}
-			}
-			if incomingRefs[i].ref.childTable == op.def.Table {
-				selfDocs = append(selfDocs, assigned)
-			}
+		if err := validators.checkRow(op.def.Table, assigned, rawBuf[:0], keyBuf[:0]); err != nil {
+			return err
 		}
 		if isPK {
 			newKey, err := op.nextTable.documentKey(assigned, op.state.limits.MaxKeyBytes)
@@ -486,47 +567,9 @@ func (op *alterTableOp) setType() (bool, error) {
 		restoreMeta()
 		return false, err
 	}
-	for i := range incomingRefs {
-		ir := &incomingRefs[i]
-		colPtrs, cErr := compileFKPointers(ir.ref.fk.Columns)
-		if cErr != nil {
-			restoreMeta()
-			return false, cErr
-		}
-		if ir.ref.childTable == op.def.Table {
-			for _, doc := range selfDocs {
-				vals, hasNull, eErr := extractFKRawValues(doc, colPtrs, rawBuf[:0])
-				if eErr != nil {
-					restoreMeta()
-					return false, eErr
-				}
-				if !hasNull {
-					if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); !ok || !ir.present.Has(tk) {
-						restoreMeta()
-						return false, fkReferencingError(op.def.Table, ir.ref.fk.Name, ir.ref.childTable)
-					}
-				}
-			}
-			continue
-		}
-		childState, sErr := op.tx.ensureShadowTableMaterializedLocked(op.ctx, ir.ref.childTable)
-		if sErr != nil {
-			restoreMeta()
-			return false, sErr
-		}
-		if vErr := childState.visitVisibleRows(func(_ string, doc []byte) error {
-			vals, hasNull, eErr := extractFKRawValues(doc, colPtrs, rawBuf[:0])
-			if eErr != nil || hasNull {
-				return eErr
-			}
-			if tk, ok := appendOrderedTupleFromRaw(keyBuf[:0], vals, nil); !ok || !ir.present.Has(tk) {
-				return fkReferencingError(op.def.Table, ir.ref.fk.Name, ir.ref.childTable)
-			}
-			return nil
-		}); vErr != nil {
-			restoreMeta()
-			return false, vErr
-		}
+	if err := validators.verifyIncomingRefs(op, rawBuf[:0], keyBuf[:0]); err != nil {
+		restoreMeta()
+		return false, err
 	}
 	if len(pkDeletes) > 0 {
 		op.rowRewrites = append(op.rowRewrites, pkDeletes...)

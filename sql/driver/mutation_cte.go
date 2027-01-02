@@ -472,43 +472,51 @@ func collectMutationCTEDependencies(sel *sqlast.SelectStmt, subStmts []*stmt) []
 	return deps
 }
 
-// queryMutationCTE executes a WITH statement containing one or more
-// data-modifying CTEs. originalSQL is always the '?' placeholder form produced
-// by rewriteDriverNumberedParameters (or pgwire's rewriteNumberedParameters),
-// and values is already expanded into exact lexical '?' order across all CTEs
-// and the outer SELECT.
-func (c *conn) queryMutationCTE(
-	ctx context.Context,
-	originalSQL string,
-	sel *sqlast.SelectStmt,
-	values []sqldriver.NamedValue,
-) (*rows, error) {
-	if sel == nil || sel.With == nil {
-		return nil, fmt.Errorf("vibedb: missing WITH clause for mutation CTE")
-	}
-	type replacement struct {
-		start int
-		end   int
-		sql   string
-	}
-	type preparedMutation struct {
-		cte     *sqlast.CommonTableExpr
-		stmt    *stmt
-		argFrom int
-		argTo   int
-	}
-	var prepared []preparedMutation
-	closePrepared := func() {
-		for _, pm := range prepared {
-			if pm.stmt != nil {
-				_ = pm.stmt.Close()
-			}
+type cteReplacement struct {
+	start int
+	end   int
+	sql   string
+}
+
+type preparedMutationCTE struct {
+	cte     *sqlast.CommonTableExpr
+	stmt    *stmt
+	argFrom int
+	argTo   int
+}
+
+func closePreparedMutationCTEs(prepared []preparedMutationCTE) {
+	for _, pm := range prepared {
+		if pm.stmt != nil {
+			_ = pm.stmt.Close()
 		}
 	}
-	// Prepare, check RBAC, and validate exact argument counts for ALL mutation
-	// CTEs, non-mutation CTEs, and the outer SELECT BEFORE executing the first
-	// mutation so an unauthorized or wrong-arity call never commits any CTE.
-	// Track each CTE's positional slice within values in lexical source order.
+}
+
+func cteColTSKind(kinds []sqlast.TimestampTypeKind, ci int) sqlast.TimestampTypeKind {
+	if ci >= 0 && ci < len(kinds) {
+		return kinds[ci]
+	}
+	return sqlast.TimestampTypeNone
+}
+
+func cteColMeta(schema []query.OutputColumn, ci int) query.OutputColumn {
+	if ci >= 0 && ci < len(schema) {
+		return schema[ci]
+	}
+	return query.OutputColumn{}
+}
+
+// prepareMutationCTEs prepares, checks RBAC, and validates exact argument
+// counts for ALL mutation CTEs, non-mutation CTEs, and the outer SELECT BEFORE
+// executing the first mutation so an unauthorized or wrong-arity call never
+// commits any CTE.
+func (c *conn) prepareMutationCTEs(
+	ctx context.Context,
+	sel *sqlast.SelectStmt,
+	values []sqldriver.NamedValue,
+) ([]preparedMutationCTE, []sqldriver.NamedValue, error) {
+	var prepared []preparedMutationCTE
 	argCursor := 0
 	totalMutParams := 0
 	var outerValues []sqldriver.NamedValue
@@ -518,8 +526,8 @@ func (c *conn) queryMutationCTE(
 			if cte.Query != nil && cte.Query.Params > 0 {
 				end := argCursor + cte.Query.Params
 				if end > len(values) {
-					closePrepared()
-					return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", sel.Params+totalMutParams, len(values))
+					closePreparedMutationCTEs(prepared)
+					return nil, nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", sel.Params+totalMutParams, len(values))
 				}
 				outerValues = append(outerValues, values[argCursor:end]...)
 				argCursor = end
@@ -528,22 +536,22 @@ func (c *conn) queryMutationCTE(
 		}
 		subStmt, err := c.prepareContext(ctx, cte.MutationSQL)
 		if err != nil {
-			closePrepared()
-			return nil, err
+			closePreparedMutationCTEs(prepared)
+			return nil, nil, err
 		}
 		if err := subStmt.checkRBAC(); err != nil {
 			_ = subStmt.Close()
-			closePrepared()
-			return nil, err
+			closePreparedMutationCTEs(prepared)
+			return nil, nil, err
 		}
 		subN := subStmt.NumInput()
 		totalMutParams += subN
 		if argCursor+subN > len(values) {
 			_ = subStmt.Close()
-			closePrepared()
-			return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", sel.Params+totalMutParams, len(values))
+			closePreparedMutationCTEs(prepared)
+			return nil, nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", sel.Params+totalMutParams, len(values))
 		}
-		prepared = append(prepared, preparedMutation{
+		prepared = append(prepared, preparedMutationCTE{
 			cte:     cte,
 			stmt:    subStmt,
 			argFrom: argCursor,
@@ -551,23 +559,28 @@ func (c *conn) queryMutationCTE(
 		})
 		argCursor += subN
 	}
-	defer closePrepared()
 	if argCursor < len(values) {
 		outerValues = append(outerValues, values[argCursor:]...)
 	}
 	expectedTotal := sel.Params + totalMutParams
 	if len(values) != expectedTotal || len(outerValues) != sel.Params {
-		return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", expectedTotal, len(values))
+		closePreparedMutationCTEs(prepared)
+		return nil, nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", expectedTotal, len(values))
 	}
 	for i := range outerValues {
 		outerValues[i].Ordinal = i + 1
 	}
+	return prepared, outerValues, nil
+}
 
-	// A memory statement must publish every sub-mutation or none. Copy
-	// only the targeted table maps and share their immutable row bytes.
-	// Keep sequence advances, as for an ordinary transaction rollback.
-	published := false
-	var cteGate *mutationCTEGate
+// beginMutationCTEGate opens either a memory CoW staging window (copying only
+// targeted table maps while sharing immutable row bytes, keeping sequence
+// advances) or a durable transaction/savepoint gate covering all dependencies.
+func (c *conn) beginMutationCTEGate(
+	ctx context.Context,
+	sel *sqlast.SelectStmt,
+	prepared []preparedMutationCTE,
+) (*mutationCTEGate, error) {
 	if c.memory != nil {
 		tc := c.temps
 		if tc.txReadOnly {
@@ -588,153 +601,167 @@ func (c *conn) queryMutationCTE(
 				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 			}
 		}
-		outerTx := tc.inTx
-		cteGate = &mutationCTEGate{
+		gate := &mutationCTEGate{
 			conn:          c,
 			memory:        true,
-			memoryOuterTx: outerTx,
+			memoryOuterTx: tc.inTx,
 			memoryBefore:  before,
 		}
 		tc.mutCTEReadTables = before
 		tc.mutCTEModified = nil
 		tc.tables, tc.inTx = staged, true
-		defer func() {
-			if !published && cteGate != nil {
-				_ = cteGate.rollback()
+		return gate, nil
+	}
+	subStmts := make([]*stmt, len(prepared))
+	for i := range prepared {
+		subStmts[i] = prepared[i].stmt
+	}
+	return c.beginMutationCTEDurableGate(ctx, collectMutationCTEDependencies(sel, subStmts))
+}
+
+func buildMutationCTEReplacementSQL(
+	cols []string,
+	colTSKinds []sqlast.TimestampTypeKind,
+	colSchema []query.OutputColumn,
+	matRowLiterals [][]string,
+) string {
+	var b strings.Builder
+	if len(cols) == 0 {
+		b.WriteString("SELECT 1 WHERE FALSE")
+		return b.String()
+	}
+	if len(matRowLiterals) == 0 {
+		b.WriteString("SELECT ")
+		for ci, col := range cols {
+			if ci > 0 {
+				b.WriteString(", ")
 			}
-		}()
-	} else {
-		subStmts := make([]*stmt, len(prepared))
-		for i := range prepared {
-			subStmts[i] = prepared[i].stmt
+			b.WriteString(sqlNullLiteralForCTEColumn(cteColTSKind(colTSKinds, ci), cteColMeta(colSchema, ci)))
+			b.WriteString(" AS ")
+			b.WriteString(quoteSQLIdent(col))
 		}
-		gate, err := c.beginMutationCTEDurableGate(ctx, collectMutationCTEDependencies(sel, subStmts))
+		b.WriteString(" WHERE FALSE")
+		return b.String()
+	}
+	for ri, row := range matRowLiterals {
+		if ri > 0 {
+			b.WriteString(" UNION ALL ")
+		}
+		b.WriteString("SELECT ")
+		for ci, lit := range row {
+			if ci > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(lit)
+			if ri == 0 {
+				b.WriteString(" AS ")
+				b.WriteString(quoteSQLIdent(cols[ci]))
+			}
+		}
+	}
+	return b.String()
+}
+
+func execMutationCTESubStmt(
+	ctx context.Context,
+	pm *preparedMutationCTE,
+	values []sqldriver.NamedValue,
+) (cteReplacement, error) {
+	subStmt := pm.stmt
+	var subValues []sqldriver.NamedValue
+	if pm.argTo > pm.argFrom {
+		subValues = make([]sqldriver.NamedValue, pm.argTo-pm.argFrom)
+		copy(subValues, values[pm.argFrom:pm.argTo])
+		for i := range subValues {
+			subValues[i].Ordinal = i + 1
+		}
+	}
+	var cols []string
+	var colTSKinds []sqlast.TimestampTypeKind
+	var colSchema []query.OutputColumn
+	var matRowLiterals [][]string
+	if subStmt.tree.ReturnsRows() {
+		colTSKinds = append([]sqlast.TimestampTypeKind(nil), subStmt.timestampCols...)
+		if subStmt.query != nil {
+			colSchema = subStmt.query.AppendSchema(nil)
+		}
+		r, qErr := subStmt.QueryContext(ctx, subValues)
+		if qErr != nil {
+			return cteReplacement{}, qErr
+		}
+		cols = append([]string(nil), r.Columns()...)
+		nativeRows, isNative := r.(*rows)
+		for {
+			row := make([]sqldriver.Value, len(cols))
+			nErr := r.Next(row)
+			if nErr == io.EOF {
+				break
+			}
+			if nErr != nil {
+				_ = r.Close()
+				return cteReplacement{}, nErr
+			}
+			literals := make([]string, len(cols))
+			for ci, v := range row {
+				var cellKind query.ValueType
+				if isNative {
+					cellKind = nativeRows.cursor.Cell(ci).Kind()
+				}
+				literals[ci] = sqlLiteralForCTEValueWithMeta(v, cellKind, cteColTSKind(colTSKinds, ci), cteColMeta(colSchema, ci))
+			}
+			matRowLiterals = append(matRowLiterals, literals)
+		}
+		_ = r.Close()
+	} else if _, eErr := subStmt.ExecContext(ctx, subValues); eErr != nil {
+		return cteReplacement{}, eErr
+	}
+	_ = subStmt.Close()
+	pm.stmt = nil
+	return cteReplacement{
+		start: pm.cte.MutationStart,
+		end:   pm.cte.MutationEnd,
+		sql:   buildMutationCTEReplacementSQL(cols, colTSKinds, colSchema, matRowLiterals),
+	}, nil
+}
+
+// queryMutationCTE executes a WITH statement containing one or more
+// data-modifying CTEs. originalSQL is always the '?' placeholder form produced
+// by rewriteDriverNumberedParameters (or pgwire's rewriteNumberedParameters),
+// and values is already expanded into exact lexical '?' order across all CTEs
+// and the outer SELECT.
+func (c *conn) queryMutationCTE(
+	ctx context.Context,
+	originalSQL string,
+	sel *sqlast.SelectStmt,
+	values []sqldriver.NamedValue,
+) (*rows, error) {
+	if sel == nil || sel.With == nil {
+		return nil, fmt.Errorf("vibedb: missing WITH clause for mutation CTE")
+	}
+	prepared, outerValues, err := c.prepareMutationCTEs(ctx, sel, values)
+	if err != nil {
+		return nil, err
+	}
+	defer closePreparedMutationCTEs(prepared)
+
+	cteGate, err := c.beginMutationCTEGate(ctx, sel, prepared)
+	if err != nil {
+		return nil, err
+	}
+	published := false
+	defer func() {
+		if !published && cteGate != nil {
+			_ = cteGate.rollback()
+		}
+	}()
+
+	reps := make([]cteReplacement, len(prepared))
+	for pi := range prepared {
+		rep, err := execMutationCTESubStmt(ctx, &prepared[pi], values)
 		if err != nil {
 			return nil, err
 		}
-		cteGate = gate
-		defer func() {
-			if !published && cteGate != nil {
-				_ = cteGate.rollback()
-			}
-		}()
-	}
-	var reps []replacement
-	for pi := range prepared {
-		cte := prepared[pi].cte
-		subStmt := prepared[pi].stmt
-		var subValues []sqldriver.NamedValue
-		if prepared[pi].argTo > prepared[pi].argFrom {
-			subValues = make([]sqldriver.NamedValue, prepared[pi].argTo-prepared[pi].argFrom)
-			copy(subValues, values[prepared[pi].argFrom:prepared[pi].argTo])
-			for i := range subValues {
-				subValues[i].Ordinal = i + 1
-			}
-		}
-		var cols []string
-		var colTSKinds []sqlast.TimestampTypeKind
-		var colSchema []query.OutputColumn
-		var matRowLiterals [][]string
-		if subStmt.tree.ReturnsRows() {
-			colTSKinds = append([]sqlast.TimestampTypeKind(nil), subStmt.timestampCols...)
-			if subStmt.query != nil {
-				colSchema = subStmt.query.AppendSchema(nil)
-			}
-			r, qErr := subStmt.QueryContext(ctx, subValues)
-			if qErr != nil {
-				return nil, qErr
-			}
-			cols = append([]string(nil), r.Columns()...)
-			nativeRows, isNative := r.(*rows)
-			colTSKindAt := func(ci int) sqlast.TimestampTypeKind {
-				if ci >= 0 && ci < len(colTSKinds) {
-					return colTSKinds[ci]
-				}
-				return sqlast.TimestampTypeNone
-			}
-			colMetaAt := func(ci int) query.OutputColumn {
-				if ci >= 0 && ci < len(colSchema) {
-					return colSchema[ci]
-				}
-				return query.OutputColumn{}
-			}
-			for {
-				row := make([]sqldriver.Value, len(cols))
-				nErr := r.Next(row)
-				if nErr == io.EOF {
-					break
-				}
-				if nErr != nil {
-					_ = r.Close()
-					return nil, nErr
-				}
-				literals := make([]string, len(cols))
-				for ci, v := range row {
-					var cellKind query.ValueType
-					if isNative {
-						cellKind = nativeRows.cursor.Cell(ci).Kind()
-					}
-					literals[ci] = sqlLiteralForCTEValueWithMeta(v, cellKind, colTSKindAt(ci), colMetaAt(ci))
-				}
-				matRowLiterals = append(matRowLiterals, literals)
-			}
-			_ = r.Close()
-		} else {
-			if _, eErr := subStmt.ExecContext(ctx, subValues); eErr != nil {
-				return nil, eErr
-			}
-		}
-		_ = subStmt.Close()
-		prepared[pi].stmt = nil
-
-		colTSKindAt := func(ci int) sqlast.TimestampTypeKind {
-			if ci >= 0 && ci < len(colTSKinds) {
-				return colTSKinds[ci]
-			}
-			return sqlast.TimestampTypeNone
-		}
-		colMetaAt := func(ci int) query.OutputColumn {
-			if ci >= 0 && ci < len(colSchema) {
-				return colSchema[ci]
-			}
-			return query.OutputColumn{}
-		}
-
-		// Build a pure SELECT replacement for this CTE body, preserving
-		// column types for both materialized rows and empty sets.
-		var b strings.Builder
-		if len(cols) == 0 {
-			b.WriteString("SELECT 1 WHERE FALSE")
-		} else if len(matRowLiterals) == 0 {
-			b.WriteString("SELECT ")
-			for ci, col := range cols {
-				if ci > 0 {
-					b.WriteString(", ")
-				}
-				b.WriteString(sqlNullLiteralForCTEColumn(colTSKindAt(ci), colMetaAt(ci)))
-				b.WriteString(" AS ")
-				b.WriteString(quoteSQLIdent(col))
-			}
-			b.WriteString(" WHERE FALSE")
-		} else {
-			for ri, row := range matRowLiterals {
-				if ri > 0 {
-					b.WriteString(" UNION ALL ")
-				}
-				b.WriteString("SELECT ")
-				for ci, lit := range row {
-					if ci > 0 {
-						b.WriteString(", ")
-					}
-					b.WriteString(lit)
-					if ri == 0 {
-						b.WriteString(" AS ")
-						b.WriteString(quoteSQLIdent(cols[ci]))
-					}
-				}
-			}
-		}
-		reps = append(reps, replacement{start: cte.MutationStart, end: cte.MutationEnd, sql: b.String()})
+		reps[pi] = rep
 	}
 
 	// Substitute replacements from right to left so earlier offsets remain valid.
