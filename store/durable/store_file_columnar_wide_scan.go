@@ -98,51 +98,53 @@ func (s *Snapshot) ScanColumnarRawStripesInto(
 	if s.state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return nil
 	}
-	c := s.collection
-	state := s.state
-	catBounds := c.primaryCatalogBounds(state)
 	if sc == nil {
 		var tmp ColumnarRawScanScratch
 		return s.ScanColumnarRawStripesInto(&tmp, fn)
 	}
+	c := s.collection
+	state := s.state
+	catBounds := c.primaryCatalogBounds(state)
 	readWin, durableGen := c.pinDurableReadWindow()
 	defer readWin.Release()
 	blockView := &sc.blockView
-	blockView.table = c
-	blockView.state = state
-	blockView.readWin = readWin
-	blockView.durableGen = durableGen
+	blockView.setScanContext(c, state, readWin, durableGen)
 	defer func() { *blockView = ColumnarRawBlockView{} }()
 
-	// Direct single-leaf fast path (0 closures, 0 allocs warm).
 	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
 		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
 		if !ok {
 			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
-		bucket := storeio.BucketID(bucketU)
-		if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, state.root.PrimaryRoot); ok {
-			return c.visitColumnarRawMmap(rawPage, state.root.PrimaryRoot, bucket, blockView, fn)
-		}
-		lease, err := c.cache.Acquire(state.root.PrimaryRoot)
-		if err != nil {
-			return err
-		}
-		return c.visitColumnarRawLease(&lease, bucket, blockView, fn)
+		return c.visitColumnarRawRef(
+			state.root.PrimaryRoot, storeio.BucketID(bucketU),
+			nil, storeio.ResidentPrimaryRoute{}, false,
+			readWin, durableGen, blockView, fn,
+		)
 	}
+	router := c.primaryRouter.Load()
+	return c.scanColumnarRawSequential(state, router, catBounds, readWin, durableGen, blockView, fn)
+}
 
-	visitRoute := func(route storeio.SegmentedTabletRouterRoute) error {
-		if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, route.Ref); ok {
-			return c.visitColumnarRawMmap(rawPage, route.Ref, route.Bucket, blockView, fn)
-		}
-		lease, err := c.cache.Acquire(route.Ref)
-		if err != nil {
-			return err
-		}
-		return c.visitColumnarRawLease(&lease, route.Bucket, blockView, fn)
-	}
+func (v *ColumnarRawBlockView) setScanContext(
+	c *Table, state *fileStoreState, readWin *storeio.MmapReadWindow, durableGen uint64,
+) {
+	v.table = c
+	v.state = state
+	v.readWin = readWin
+	v.durableGen = durableGen
+}
 
-	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
+func (c *Table) scanColumnarRawSequential(
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	catBounds storeio.GlobalTabletCatalogBounds,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
+	blockView *ColumnarRawBlockView,
+	fn func(*ColumnarRawBlockView) error,
+) error {
+	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
 		n := router.Len()
 		for rank := 0; rank < n; rank++ {
 			route, ok := router.RouteAtRank(rank)
@@ -150,17 +152,10 @@ func (s *Snapshot) ScanColumnarRawStripesInto(
 				return storeio.ErrSegmentedTabletRouterCorrupt
 			}
 			if route.Ref.Generation <= state.root.Generation {
-				if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, route.Ref); ok {
-					if err := c.visitColumnarRawMmap(rawPage, route.Ref, route.Bucket, blockView, fn); err != nil {
-						return err
-					}
-					continue
-				}
-				lease, err := router.AcquireLeaf(c.cache, route)
-				if err != nil {
-					return err
-				}
-				if err := c.visitColumnarRawLease(&lease, route.Bucket, blockView, fn); err != nil {
+				if err := c.visitColumnarRawRef(
+					route.Ref, route.Bucket, router, route, true,
+					readWin, durableGen, blockView, fn,
+				); err != nil {
 					return err
 				}
 				continue
@@ -173,81 +168,171 @@ func (s *Snapshot) ScanColumnarRawStripesInto(
 			if err != nil {
 				return err
 			}
-			if err := visitRoute(rootedRoute); err != nil {
+			if err := c.visitColumnarRawRef(
+				rootedRoute.Ref, rootedRoute.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+				readWin, durableGen, blockView, fn,
+			); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, visitRoute)
+	return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		return c.visitColumnarRawRef(
+			route.Ref, route.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+			readWin, durableGen, blockView, fn,
+		)
+	})
 }
 
-func (c *Table) visitColumnarRawMmap(
-	rawPage []byte, ref storeio.PageRef, bucket storeio.BucketID,
-	blockView *ColumnarRawBlockView, fn func(*ColumnarRawBlockView) error,
-) error {
-	header, payload, err := c.openMmapPageHeader(rawPage, ref)
-	if err != nil {
-		return err
-	}
-	wv, empty, err := admitColumnarWideLeaf(header, payload, c.storeID, bucket)
-	if err != nil || empty {
-		return err
-	}
-	blockView.wide = wv
-	defer func() { blockView.wide = storeio.ColumnarWideLeafView{} }()
-	return fn(blockView)
-}
-
-func (c *Table) visitColumnarRawMmapCtx(
-	rawPage []byte, ref storeio.PageRef, bucket storeio.BucketID,
+func (c *Table) scanColumnarRawSequentialCtx(
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	catBounds storeio.GlobalTabletCatalogBounds,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
 	blockView *ColumnarRawBlockView,
-	ctx any, worker int,
+	ctx any,
 	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
 ) error {
-	header, payload, err := c.openMmapPageHeader(rawPage, ref)
+	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
+		n := router.Len()
+		for rank := 0; rank < n; rank++ {
+			route, ok := router.RouteAtRank(rank)
+			if !ok {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			if route.Ref.Generation <= state.root.Generation {
+				if err := c.visitColumnarRawRefCtx(
+					route.Ref, route.Bucket, router, route, true,
+					readWin, durableGen, blockView, ctx, 0, fn,
+				); err != nil {
+					return err
+				}
+				continue
+			}
+			_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
+			if !floorOK {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			rootedRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
+			if err != nil {
+				return err
+			}
+			if err := c.visitColumnarRawRefCtx(
+				rootedRoute.Ref, rootedRoute.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+				readWin, durableGen, blockView, ctx, 0, fn,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		return c.visitColumnarRawRefCtx(
+			route.Ref, route.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+			readWin, durableGen, blockView, ctx, 0, fn,
+		)
+	})
+}
+
+// openColumnarRawRef validates and admits a primary leaf via the durable mmap
+// window when immutable and in-bounds, otherwise via PageCache. When hasLease
+// is true, the caller owns lease and must call lease.Release().
+func (c *Table) openColumnarRawRef(
+	ref storeio.PageRef,
+	bucket storeio.BucketID,
+	router *storeio.ResidentPrimaryRouter,
+	residentRoute storeio.ResidentPrimaryRoute,
+	useRouter bool,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
+) (wv storeio.ColumnarWideLeafView, lease storeio.PageLease, hasLease bool, empty bool, err error) {
+	if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, ref); ok {
+		header, payload, openErr := c.openMmapPageHeader(rawPage, ref)
+		if openErr != nil {
+			return storeio.ColumnarWideLeafView{}, storeio.PageLease{}, false, false, openErr
+		}
+		wv, empty, err = admitColumnarWideLeaf(header, payload, c.storeID, bucket)
+		return wv, storeio.PageLease{}, false, empty, err
+	}
+	if useRouter {
+		lease, err = router.AcquireLeaf(c.cache, residentRoute)
+	} else {
+		lease, err = c.cache.Acquire(ref)
+	}
 	if err != nil {
-		return err
+		return storeio.ColumnarWideLeafView{}, storeio.PageLease{}, false, false, err
 	}
-	wv, empty, err := admitColumnarWideLeaf(header, payload, c.storeID, bucket)
+	wv, empty, err = admitColumnarWideLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
 	if err != nil || empty {
-		return err
+		lease.Release()
+		return storeio.ColumnarWideLeafView{}, storeio.PageLease{}, false, empty, err
 	}
-	blockView.wide = wv
-	defer func() { blockView.wide = storeio.ColumnarWideLeafView{} }()
-	return fn(ctx, worker, blockView)
+	return wv, lease, true, false, nil
 }
 
-// visitColumnarRawLease owns the lease through the callback. A compact
-// leaf is valid here only when it represents the empty primary graph.
-func (c *Table) visitColumnarRawLease(
-	lease *storeio.PageLease, bucket storeio.BucketID,
-	blockView *ColumnarRawBlockView, fn func(*ColumnarRawBlockView) error,
-) error {
-	defer lease.Release()
-	wv, empty, err := admitColumnarWideLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
-	if err != nil || empty {
-		return err
-	}
-	blockView.wide = wv
-	defer func() { blockView.wide = storeio.ColumnarWideLeafView{} }()
-	return fn(blockView)
-}
-
-func (c *Table) visitColumnarRawLeaseCtx(
-	lease *storeio.PageLease, bucket storeio.BucketID,
+func (c *Table) visitColumnarRawRef(
+	ref storeio.PageRef,
+	bucket storeio.BucketID,
+	router *storeio.ResidentPrimaryRouter,
+	residentRoute storeio.ResidentPrimaryRoute,
+	useRouter bool,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
 	blockView *ColumnarRawBlockView,
-	ctx any, worker int,
+	fn func(*ColumnarRawBlockView) error,
+) error {
+	wv, lease, hasLease, empty, err := c.openColumnarRawRef(
+		ref, bucket, router, residentRoute, useRouter, readWin, durableGen,
+	)
+	if err != nil || empty {
+		return err
+	}
+	if hasLease {
+		defer lease.Release()
+	}
+	blockView.wide = wv
+	err = fn(blockView)
+	blockView.wide = storeio.ColumnarWideLeafView{}
+	return err
+}
+
+func (c *Table) visitColumnarRawRefCtx(
+	ref storeio.PageRef,
+	bucket storeio.BucketID,
+	router *storeio.ResidentPrimaryRouter,
+	residentRoute storeio.ResidentPrimaryRoute,
+	useRouter bool,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
+	blockView *ColumnarRawBlockView,
+	ctx any,
+	worker int,
 	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
 ) error {
-	defer lease.Release()
-	wv, empty, err := admitColumnarWideLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
+	wv, lease, hasLease, empty, err := c.openColumnarRawRef(
+		ref, bucket, router, residentRoute, useRouter, readWin, durableGen,
+	)
 	if err != nil || empty {
 		return err
 	}
+	if hasLease {
+		defer lease.Release()
+	}
 	blockView.wide = wv
-	defer func() { blockView.wide = storeio.ColumnarWideLeafView{} }()
-	return fn(ctx, worker, blockView)
+	err = fn(ctx, worker, blockView)
+	blockView.wide = storeio.ColumnarWideLeafView{}
+	return err
+}
+
+const columnarRawScanPoolSpinIters = 4096
+
+type columnarRawScanWorkerState struct {
+	epoch  atomic.Uint64
+	parked atomic.Bool
+	wake   chan struct{}
+	_      [40]byte
 }
 
 type columnarRawScanJob struct {
@@ -260,6 +345,7 @@ type columnarRawScanJob struct {
 	residentRoutes []storeio.ResidentPrimaryRoute
 	catalogRoutes  []storeio.SegmentedTabletRouterRoute
 	totalRoutes    int
+	chunkSize      int
 	ctx            any
 	fn             func(ctx any, worker int, v *ColumnarRawBlockView) error
 	nextIdx        atomic.Int64
@@ -267,98 +353,129 @@ type columnarRawScanJob struct {
 	errs           []error
 }
 
+// columnarRawScanPool is a scratch-owned parked worker pool with bounded-spin
+// epoch dispatch, stopped on Release() and via runtime.AddCleanup. p.job is
+// cleared after each run so parked goroutines never pin scan state.
 type columnarRawScanPool struct {
-	job    *columnarRawScanJob
-	views  []ColumnarRawBlockView
-	wake   []chan struct{}
-	runWG  sync.WaitGroup
-	exitWG sync.WaitGroup
+	closed      atomic.Bool
+	done        atomic.Int32
+	coordParked atomic.Bool
+	doneCh      chan struct{}
+	job         *columnarRawScanJob
+	views       []ColumnarRawBlockView
+	states      []*columnarRawScanWorkerState
+	exitWG      sync.WaitGroup
 }
 
 func (p *columnarRawScanPool) ensureWorkers(n int) {
-	for len(p.wake) < n {
-		id := len(p.wake) + 1
-		wake := make(chan struct{}, 1)
-		p.wake = append(p.wake, wake)
+	for len(p.states) < n {
+		id := len(p.states) + 1
+		st := &columnarRawScanWorkerState{wake: make(chan struct{}, 1)}
+		p.states = append(p.states, st)
 		p.views = append(p.views, ColumnarRawBlockView{})
 		p.exitWG.Add(1)
-		go p.serve(id, wake)
+		go p.serve(id, st)
 	}
 }
 
-func (p *columnarRawScanPool) serve(workerID int, wake chan struct{}) {
+func (p *columnarRawScanPool) serve(workerID int, st *columnarRawScanWorkerState) {
 	defer p.exitWG.Done()
-	for range wake {
-		job := p.job
-		runColumnarRawScanWorker(job, workerID, &p.views[workerID-1])
-		p.runWG.Done()
+	var seen uint64
+	for {
+		cur := st.epoch.Load()
+		if cur == seen {
+			for range columnarRawScanPoolSpinIters {
+				cur = st.epoch.Load()
+				if cur != seen {
+					break
+				}
+			}
+		}
+		if cur == seen {
+			st.parked.Store(true)
+			cur = st.epoch.Load()
+			if cur != seen {
+				if !st.parked.Swap(false) {
+					if _, ok := <-st.wake; !ok {
+						return
+					}
+				}
+			} else {
+				if _, ok := <-st.wake; !ok {
+					return
+				}
+				cur = st.epoch.Load()
+			}
+		}
+		if p.closed.Load() {
+			return
+		}
+		if cur == seen {
+			continue
+		}
+		seen = cur
+		runColumnarRawScanWorker(p.job, workerID, &p.views[workerID-1])
+		if p.done.Add(-1) == 0 && p.coordParked.Swap(false) {
+			p.doneCh <- struct{}{}
+		}
 	}
 }
 
 func (p *columnarRawScanPool) stop() {
-	for _, ch := range p.wake {
-		close(ch)
+	p.closed.Store(true)
+	for _, st := range p.states {
+		st.epoch.Add(1)
+		close(st.wake)
 	}
 	p.exitWG.Wait()
-	p.wake = nil
+	p.states = nil
 	p.views = nil
 	p.job = nil
 }
 
 func runColumnarRawScanWorker(job *columnarRawScanJob, workerID int, blockView *ColumnarRawBlockView) {
-	const chunkLeaves = 4
 	c := job.c
-	state := job.state
 	readWin := job.readWin
 	durableGen := job.durableGen
 	router := job.router
 	useRouter := job.useRouter
+	totalRoutes := job.totalRoutes
+	chunkSize := int64(job.chunkSize)
+	if chunkSize <= 0 {
+		chunkSize = 1
+	}
 	ctx := job.ctx
 	fn := job.fn
-	totalRoutes := job.totalRoutes
-	blockView.table = c
-	blockView.state = state
-	blockView.readWin = readWin
-	blockView.durableGen = durableGen
+	blockView.setScanContext(c, job.state, readWin, durableGen)
 	defer func() { *blockView = ColumnarRawBlockView{} }()
 	for !job.stopFlag.Load() {
-		start := int(job.nextIdx.Add(chunkLeaves) - chunkLeaves)
+		start := int(job.nextIdx.Add(chunkSize) - chunkSize)
 		if start >= totalRoutes {
 			return
 		}
-		end := min(start+chunkLeaves, totalRoutes)
+		end := min(start+int(chunkSize), totalRoutes)
 		for i := start; i < end; i++ {
 			if job.stopFlag.Load() {
 				return
 			}
 			var (
-				ref    storeio.PageRef
-				bucket storeio.BucketID
+				ref           storeio.PageRef
+				bucket        storeio.BucketID
+				residentRoute storeio.ResidentPrimaryRoute
 			)
 			if useRouter {
-				route := job.residentRoutes[i]
-				ref = route.Ref
-				bucket = route.Bucket
+				residentRoute = job.residentRoutes[i]
+				ref = residentRoute.Ref
+				bucket = residentRoute.Bucket
 			} else {
 				route := job.catalogRoutes[i]
 				ref = route.Ref
 				bucket = route.Bucket
 			}
-			var err error
-			if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, ref); ok {
-				err = c.visitColumnarRawMmapCtx(rawPage, ref, bucket, blockView, ctx, workerID, fn)
-			} else {
-				var lease storeio.PageLease
-				if useRouter {
-					lease, err = router.AcquireLeaf(c.cache, job.residentRoutes[i])
-				} else {
-					lease, err = c.cache.Acquire(ref)
-				}
-				if err == nil {
-					err = c.visitColumnarRawLeaseCtx(&lease, bucket, blockView, ctx, workerID, fn)
-				}
-			}
-			if err != nil {
+			if err := c.visitColumnarRawRefCtx(
+				ref, bucket, router, residentRoute, useRouter,
+				readWin, durableGen, blockView, ctx, workerID, fn,
+			); err != nil {
 				job.errs[workerID] = err
 				job.stopFlag.Store(true)
 				return
@@ -402,7 +519,7 @@ func (s *ColumnarRawParallelScanScratch) Release() {
 
 func (s *ColumnarRawParallelScanScratch) ensurePool() *columnarRawScanPool {
 	if s.pool == nil {
-		p := new(columnarRawScanPool)
+		p := &columnarRawScanPool{doneCh: make(chan struct{}, 1)}
 		s.pool = p
 		s.cleanup = runtime.AddCleanup(s, (*columnarRawScanPool).stop, p)
 		s.hasCleanup = true
@@ -451,91 +568,46 @@ func (s *Snapshot) ScanColumnarRawStripesParallelCtxInto(
 		if !ok {
 			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
-		bucket := storeio.BucketID(bucketU)
 		blockView := &scratch.blockView0
-		blockView.table = c
-		blockView.state = state
-		blockView.readWin = readWin
-		blockView.durableGen = durableGen
+		blockView.setScanContext(c, state, readWin, durableGen)
 		defer func() { *blockView = ColumnarRawBlockView{} }()
-		if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, state.root.PrimaryRoot); ok {
-			return c.visitColumnarRawMmapCtx(rawPage, state.root.PrimaryRoot, bucket, blockView, ctx, 0, fn)
-		}
-		lease, err := c.cache.Acquire(state.root.PrimaryRoot)
-		if err != nil {
-			return err
-		}
-		return c.visitColumnarRawLeaseCtx(&lease, bucket, blockView, ctx, 0, fn)
+		return c.visitColumnarRawRefCtx(
+			state.root.PrimaryRoot, storeio.BucketID(bucketU),
+			nil, storeio.ResidentPrimaryRoute{}, false,
+			readWin, durableGen, blockView, ctx, 0, fn,
+		)
 	}
 
 	router := c.primaryRouter.Load()
 	if workers <= 1 {
 		blockView := &scratch.blockView0
-		blockView.table = c
-		blockView.state = state
-		blockView.readWin = readWin
-		blockView.durableGen = durableGen
+		blockView.setScanContext(c, state, readWin, durableGen)
 		defer func() { *blockView = ColumnarRawBlockView{} }()
-		if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
-			n := router.Len()
-			for rank := 0; rank < n; rank++ {
-				route, ok := router.RouteAtRank(rank)
-				if !ok {
-					return storeio.ErrSegmentedTabletRouterCorrupt
-				}
-				if route.Ref.Generation <= state.root.Generation {
-					if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, route.Ref); ok {
-						if err := c.visitColumnarRawMmapCtx(rawPage, route.Ref, route.Bucket, blockView, ctx, 0, fn); err != nil {
-							return err
-						}
-						continue
-					}
-					lease, err := router.AcquireLeaf(c.cache, route)
-					if err != nil {
-						return err
-					}
-					if err := c.visitColumnarRawLeaseCtx(&lease, route.Bucket, blockView, ctx, 0, fn); err != nil {
-						return err
-					}
-					continue
-				}
-				_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
-				if !floorOK {
-					return storeio.ErrSegmentedTabletRouterCorrupt
-				}
-				rootedRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
-				if err != nil {
-					return err
-				}
-				if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, rootedRoute.Ref); ok {
-					if err := c.visitColumnarRawMmapCtx(rawPage, rootedRoute.Ref, rootedRoute.Bucket, blockView, ctx, 0, fn); err != nil {
-						return err
-					}
-					continue
-				}
-				lease, err := c.cache.Acquire(rootedRoute.Ref)
-				if err != nil {
-					return err
-				}
-				if err := c.visitColumnarRawLeaseCtx(&lease, rootedRoute.Bucket, blockView, ctx, 0, fn); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-			if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, route.Ref); ok {
-				return c.visitColumnarRawMmapCtx(rawPage, route.Ref, route.Bucket, blockView, ctx, 0, fn)
-			}
-			lease, err := c.cache.Acquire(route.Ref)
-			if err != nil {
-				return err
-			}
-			return c.visitColumnarRawLeaseCtx(&lease, route.Bucket, blockView, ctx, 0, fn)
-		})
+		return c.scanColumnarRawSequentialCtx(state, router, catBounds, readWin, durableGen, blockView, ctx, fn)
 	}
 
-	useRouter := false
+	useRouter, totalRoutes, err := c.collectColumnarRawRoutes(scratch, state, router, catBounds)
+	if err != nil || totalRoutes == 0 {
+		return err
+	}
+	if totalRoutes == 1 {
+		blockView := &scratch.blockView0
+		blockView.setScanContext(c, state, readWin, durableGen)
+		defer func() { *blockView = ColumnarRawBlockView{} }()
+		return c.visitColumnarRawSingleRoute(scratch, router, useRouter, readWin, durableGen, blockView, ctx, fn)
+	}
+	if workers > totalRoutes {
+		workers = totalRoutes
+	}
+	return c.dispatchColumnarRawWorkers(scratch, state, router, useRouter, totalRoutes, workers, readWin, durableGen, ctx, fn)
+}
+
+func (c *Table) collectColumnarRawRoutes(
+	scratch *ColumnarRawParallelScanScratch,
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	catBounds storeio.GlobalTabletCatalogBounds,
+) (useRouter bool, totalRoutes int, err error) {
 	scratch.residentRoutes = scratch.residentRoutes[:0]
 	scratch.catalogRoutes = scratch.catalogRoutes[:0]
 	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
@@ -547,7 +619,7 @@ func (s *Snapshot) ScanColumnarRawStripesParallelCtxInto(
 		for rank := 0; rank < n; rank++ {
 			route, ok := router.RouteAtRank(rank)
 			if !ok {
-				return storeio.ErrSegmentedTabletRouterCorrupt
+				return false, 0, storeio.ErrSegmentedTabletRouterCorrupt
 			}
 			if route.Ref.Generation > state.root.Generation {
 				allCurrent = false
@@ -556,66 +628,63 @@ func (s *Snapshot) ScanColumnarRawStripesParallelCtxInto(
 			scratch.residentRoutes = append(scratch.residentRoutes, route)
 		}
 		if allCurrent && router.Generation() == state.root.Generation {
-			useRouter = true
-		} else {
-			scratch.residentRoutes = scratch.residentRoutes[:0]
+			return true, len(scratch.residentRoutes), nil
 		}
+		scratch.residentRoutes = scratch.residentRoutes[:0]
 	}
-	if !useRouter {
-		if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-			scratch.catalogRoutes = append(scratch.catalogRoutes, route)
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	totalRoutes := len(scratch.catalogRoutes)
-	if useRouter {
-		totalRoutes = len(scratch.residentRoutes)
-	}
-	if totalRoutes == 0 {
+	if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		scratch.catalogRoutes = append(scratch.catalogRoutes, route)
 		return nil
+	}); err != nil {
+		return false, 0, err
 	}
-	if totalRoutes == 1 {
-		blockView := &scratch.blockView0
-		blockView.table = c
-		blockView.state = state
-		blockView.readWin = readWin
-		blockView.durableGen = durableGen
-		defer func() { *blockView = ColumnarRawBlockView{} }()
-		var (
-			ref    storeio.PageRef
-			bucket storeio.BucketID
+	return false, len(scratch.catalogRoutes), nil
+}
+
+func (c *Table) visitColumnarRawSingleRoute(
+	scratch *ColumnarRawParallelScanScratch,
+	router *storeio.ResidentPrimaryRouter,
+	useRouter bool,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
+	blockView *ColumnarRawBlockView,
+	ctx any,
+	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
+) error {
+	if useRouter {
+		route := scratch.residentRoutes[0]
+		return c.visitColumnarRawRefCtx(
+			route.Ref, route.Bucket, router, route, true,
+			readWin, durableGen, blockView, ctx, 0, fn,
 		)
-		if useRouter {
-			route := scratch.residentRoutes[0]
-			ref = route.Ref
-			bucket = route.Bucket
-		} else {
-			route := scratch.catalogRoutes[0]
-			ref = route.Ref
-			bucket = route.Bucket
-		}
-		if rawPage, ok := c.sliceDurableMmapPage(readWin, durableGen, ref); ok {
-			return c.visitColumnarRawMmapCtx(rawPage, ref, bucket, blockView, ctx, 0, fn)
-		}
-		var (
-			lease storeio.PageLease
-			err   error
-		)
-		if useRouter {
-			lease, err = router.AcquireLeaf(c.cache, scratch.residentRoutes[0])
-		} else {
-			lease, err = c.cache.Acquire(ref)
-		}
-		if err != nil {
-			return err
-		}
-		return c.visitColumnarRawLeaseCtx(&lease, bucket, blockView, ctx, 0, fn)
 	}
-	if workers > totalRoutes {
-		workers = totalRoutes
+	route := scratch.catalogRoutes[0]
+	return c.visitColumnarRawRefCtx(
+		route.Ref, route.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+		readWin, durableGen, blockView, ctx, 0, fn,
+	)
+}
+
+func columnarRawScanChunkSize(totalRoutes, workers int) int {
+	if totalRoutes >= workers*8 {
+		return 4
 	}
+	return 1
+}
+
+func (c *Table) dispatchColumnarRawWorkers(
+	scratch *ColumnarRawParallelScanScratch,
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	useRouter bool,
+	totalRoutes int,
+	workers int,
+	readWin *storeio.MmapReadWindow,
+	durableGen uint64,
+	ctx any,
+	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
+) error {
+	chunkSize := columnarRawScanChunkSize(totalRoutes, workers)
 	job := &scratch.job
 	if cap(job.errs) < workers {
 		job.errs = make([]error, workers)
@@ -631,6 +700,7 @@ func (s *Snapshot) ScanColumnarRawStripesParallelCtxInto(
 	job.residentRoutes = scratch.residentRoutes
 	job.catalogRoutes = scratch.catalogRoutes
 	job.totalRoutes = totalRoutes
+	job.chunkSize = chunkSize
 	job.ctx = ctx
 	job.fn = fn
 	job.nextIdx.Store(0)
@@ -640,12 +710,17 @@ func (s *Snapshot) ScanColumnarRawStripesParallelCtxInto(
 	pool := scratch.ensurePool()
 	pool.ensureWorkers(workers - 1)
 	pool.job = job
-	pool.runWG.Add(workers - 1)
+	pool.done.Store(int32(workers - 1))
+	pool.coordParked.Store(false)
 	for w := 1; w < workers; w++ {
-		pool.wake[w-1] <- struct{}{}
+		st := pool.states[w-1]
+		st.epoch.Add(1)
+		if st.parked.Swap(false) {
+			st.wake <- struct{}{}
+		}
 	}
 	runColumnarRawScanWorker(job, 0, &scratch.blockView0)
-	pool.runWG.Wait()
+	waitColumnarRawScanPool(pool)
 	pool.job = nil
 
 	var firstErr error
@@ -662,9 +737,26 @@ func (s *Snapshot) ScanColumnarRawStripesParallelCtxInto(
 	job.router = nil
 	job.residentRoutes = nil
 	job.catalogRoutes = nil
+	job.chunkSize = 0
 	job.ctx = nil
 	job.fn = nil
 	return firstErr
+}
+
+func waitColumnarRawScanPool(p *columnarRawScanPool) {
+	for range columnarRawScanPoolSpinIters {
+		if p.done.Load() == 0 {
+			return
+		}
+	}
+	p.coordParked.Store(true)
+	if p.done.Load() == 0 {
+		if !p.coordParked.Swap(false) {
+			<-p.doneCh
+		}
+		return
+	}
+	<-p.doneCh
 }
 
 type columnarOverflowBuf struct {
