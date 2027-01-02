@@ -384,6 +384,8 @@ func (c *colPlanCol) appendFromBatch(src *columnbatch.Column, sel []uint16, base
 	newRows := baseRow + add
 	if src.HasNulls() {
 		c.hasNulls = true
+	}
+	if c.hasNulls {
 		c.ensureNullWords(newRows)
 	}
 	switch src.Type {
@@ -2792,6 +2794,8 @@ func (cp *colPlanScratch) appendOrderWorkerCols(ow *colPlanOrderWorker) {
 					dst.nulls[(baseRow+r)>>6] |= uint64(1) << uint((baseRow+r)&63)
 				}
 			}
+		} else if dst.hasNulls {
+			dst.ensureNullWords(baseRow + add)
 		}
 		switch src.typ {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
