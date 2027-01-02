@@ -525,6 +525,7 @@ func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 			}
 		}
 		c.releaseResidentShare()
+		c.closeReadWindow()
 		c.closePhase = closePhasePageCache
 	}
 	if c.closePhase < closePhaseFiles {
