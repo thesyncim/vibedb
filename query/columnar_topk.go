@@ -46,33 +46,6 @@ func (c *columnarTopKCol) reset(typ columnbatch.ColType) {
 	c.byteLen = c.byteLen[:0]
 }
 
-func (c *columnarTopKCol) isNull(row int) bool {
-	if !c.hasNulls {
-		return false
-	}
-	return colview.IsNullBit(c.nulls, row)
-}
-
-func (c *columnarTopKCol) cell(row int, arena []byte, r *Result) Cell {
-	if c.isNull(row) {
-		return nullCell()
-	}
-	switch c.typ {
-	case columnbatch.TypeInt64:
-		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.ints[row])}
-	case columnbatch.TypeFloat64:
-		return Cell{kind: TypeNumber, word: math.Float64bits(c.floats[row])}
-	case columnbatch.TypeBool:
-		return columnarBoolCell((c.bools[row>>6]>>uint(row&63))&1 != 0)
-	case columnbatch.TypeBytes:
-		off, ln := c.byteOff[row], c.byteLen[row]
-		copied := r.fileData.appendBytes(arena[off : off+ln])
-		return Cell{kind: TypeString, text: byteview.String(copied)}
-	default:
-		return nullCell()
-	}
-}
-
 type topKFastItem[T cmp.Ordered] struct {
 	key T
 	row uint32
@@ -274,6 +247,7 @@ func scanFastNoNullDesc[T cmp.Ordered](
 		r++
 	}
 	if r < end {
+		_ = vals[end-1]
 		rootKey, rootRow := h[0].key, h[0].row
 		for ; r < end; r++ {
 			v := vals[r]
@@ -300,6 +274,7 @@ func scanFastNoNullAsc[T cmp.Ordered](
 		r++
 	}
 	if r < end {
+		_ = vals[end-1]
 		rootKey, rootRow := h[0].key, h[0].row
 		for ; r < end; r++ {
 			v := vals[r]
@@ -340,7 +315,7 @@ func scanFastNoNullTyped[T int64 | float64](
 	winners []uint32,
 	rowCount, k int,
 	desc bool,
-	bound func(BlockZoneMap) T,
+	bound func(*BlockZoneMap) T,
 ) ([]topKFastItem[T], []uint32, TopKStats) {
 	var stats TopKStats
 	stats.TotalBlocks = len(blocks)
@@ -350,20 +325,10 @@ func scanFastNoNullTyped[T int64 | float64](
 	} else {
 		heap = heap[:0]
 	}
-	for _, bi := range order {
-		z := blocks[bi]
-		if len(heap) == k {
-			zb := bound(z)
-			if (desc && zb < heap[0].key) || (!desc && zb > heap[0].key) {
-				stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
-				stats.EarlyStopped = true
-				break
-			}
-			if zb == heap[0].key && z.Start >= heap[0].row {
-				stats.BlocksSkipped++
-				continue
-			}
-		}
+	biIdx := 0
+	for biIdx < len(order) && len(heap) < k {
+		z := &blocks[order[biIdx]]
+		biIdx++
 		stats.BlocksVisited++
 		start, end := int(z.Start), int(z.End)
 		stats.RowsScanned += end - start
@@ -373,23 +338,53 @@ func scanFastNoNullTyped[T int64 | float64](
 			heap = scanFastNoNullAsc(heap, vals, start, end, k)
 		}
 	}
+	if len(heap) == k {
+		rootKey, rootRow := heap[0].key, heap[0].row
+		for ; biIdx < len(order); biIdx++ {
+			z := &blocks[order[biIdx]]
+			zb := bound(z)
+			if (desc && zb < rootKey) || (!desc && zb > rootKey) {
+				stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
+				stats.EarlyStopped = true
+				break
+			}
+			if zb == rootKey && z.Start >= rootRow {
+				stats.BlocksSkipped++
+				continue
+			}
+			stats.BlocksVisited++
+			start, end := int(z.Start), int(z.End)
+			stats.RowsScanned += end - start
+			if desc {
+				heap = scanFastNoNullDesc(heap, vals, start, end, k)
+			} else {
+				heap = scanFastNoNullAsc(heap, vals, start, end, k)
+			}
+			rootKey, rootRow = heap[0].key, heap[0].row
+		}
+	}
 	heap, winners = drainFastTopK(heap, winners, desc)
 	return heap, winners, stats
 }
 
+func blockMinInt(z *BlockZoneMap) int64   { return z.MinInt }
+func blockMaxInt(z *BlockZoneMap) int64   { return z.MaxInt }
+func blockMinFlt(z *BlockZoneMap) float64 { return z.MinFlt }
+func blockMaxFlt(z *BlockZoneMap) float64 { return z.MaxFlt }
+
 func (tc *columnarTopKCache) scanFastInt64NoNull(k int, desc bool) (winners []uint32, stats TopKStats) {
-	order, bound := tc.blockOrderAsc, func(z BlockZoneMap) int64 { return z.MinInt }
+	order, bound := tc.blockOrderAsc, blockMinInt
 	if desc {
-		order, bound = tc.blockOrderDesc, func(z BlockZoneMap) int64 { return z.MaxInt }
+		order, bound = tc.blockOrderDesc, blockMaxInt
 	}
 	tc.fastIntHeap, tc.winners, stats = scanFastNoNullTyped(tc.zm.Blocks, order, tc.colView.Ints, tc.fastIntHeap, tc.winners, tc.colView.RowCount, k, desc, bound)
 	return tc.winners, stats
 }
 
 func (tc *columnarTopKCache) scanFastFloat64NoNullNoNaN(k int, desc bool) (winners []uint32, stats TopKStats) {
-	order, bound := tc.blockOrderAsc, func(z BlockZoneMap) float64 { return z.MinFlt }
+	order, bound := tc.blockOrderAsc, blockMinFlt
 	if desc {
-		order, bound = tc.blockOrderDesc, func(z BlockZoneMap) float64 { return z.MaxFlt }
+		order, bound = tc.blockOrderDesc, blockMaxFlt
 	}
 	tc.fastFltHeap, tc.winners, stats = scanFastNoNullTyped(tc.zm.Blocks, order, tc.colView.Floats, tc.fastFltHeap, tc.winners, tc.colView.RowCount, k, desc, bound)
 	return tc.winners, stats
@@ -608,6 +603,85 @@ func buildColumnarTextDictInto(
 	return dict, codes, slots, true
 }
 
+func materializeColumnarTopKCol(dst []Cell, col *columnarTopKCol, winners []uint32, arena []byte, r *Result) {
+	if !col.hasNulls {
+		switch col.typ {
+		case columnbatch.TypeInt64:
+			ints := col.ints
+			for rowOut, rid := range winners {
+				dst[rowOut] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(ints[rid])}
+			}
+		case columnbatch.TypeFloat64:
+			floats := col.floats
+			for rowOut, rid := range winners {
+				dst[rowOut] = Cell{kind: TypeNumber, word: math.Float64bits(floats[rid])}
+			}
+		case columnbatch.TypeBool:
+			bools := col.bools
+			for rowOut, rid := range winners {
+				dst[rowOut] = columnarBoolCell((bools[rid>>6]>>uint(rid&63))&1 != 0)
+			}
+		case columnbatch.TypeBytes:
+			byteOff, byteLen := col.byteOff, col.byteLen
+			for rowOut, rid := range winners {
+				off, ln := byteOff[rid], byteLen[rid]
+				copied := r.fileData.appendBytes(arena[off : off+ln])
+				dst[rowOut] = Cell{kind: TypeString, text: byteview.String(copied)}
+			}
+		default:
+			for rowOut := range winners {
+				dst[rowOut] = nullCell()
+			}
+		}
+		return
+	}
+	nulls := col.nulls
+	switch col.typ {
+	case columnbatch.TypeInt64:
+		ints := col.ints
+		for rowOut, rid := range winners {
+			if colview.IsNullBit(nulls, int(rid)) {
+				dst[rowOut] = nullCell()
+			} else {
+				dst[rowOut] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(ints[rid])}
+			}
+		}
+	case columnbatch.TypeFloat64:
+		floats := col.floats
+		for rowOut, rid := range winners {
+			if colview.IsNullBit(nulls, int(rid)) {
+				dst[rowOut] = nullCell()
+			} else {
+				dst[rowOut] = Cell{kind: TypeNumber, word: math.Float64bits(floats[rid])}
+			}
+		}
+	case columnbatch.TypeBool:
+		bools := col.bools
+		for rowOut, rid := range winners {
+			if colview.IsNullBit(nulls, int(rid)) {
+				dst[rowOut] = nullCell()
+			} else {
+				dst[rowOut] = columnarBoolCell((bools[rid>>6]>>uint(rid&63))&1 != 0)
+			}
+		}
+	case columnbatch.TypeBytes:
+		byteOff, byteLen := col.byteOff, col.byteLen
+		for rowOut, rid := range winners {
+			if colview.IsNullBit(nulls, int(rid)) {
+				dst[rowOut] = nullCell()
+			} else {
+				off, ln := byteOff[rid], byteLen[rid]
+				copied := r.fileData.appendBytes(arena[off : off+ln])
+				dst[rowOut] = Cell{kind: TypeString, text: byteview.String(copied)}
+			}
+		}
+	default:
+		for rowOut := range winners {
+			dst[rowOut] = nullCell()
+		}
+	}
+}
+
 func (p *plan) tryRunColumnarDynamicTopK(
 	e *Exec,
 	snap *durable.Snapshot,
@@ -664,16 +738,16 @@ func (p *plan) tryRunColumnarDynamicTopK(
 	if err := r.prepare(p, outRows); err != nil {
 		return true, err
 	}
-	for rowOut, rid := range winners {
-		rowIdx := int(rid)
-		for ci, pc := range p.columns {
-			slot := sc.valToBatch[pc.value]
-			if slot < 0 {
-				r.Columns[ci].Cells[rowOut] = nullCell()
-				continue
+	for ci, pc := range p.columns {
+		dst := r.Columns[ci].Cells
+		slot := sc.valToBatch[pc.value]
+		if slot < 0 {
+			for rowOut := range winners {
+				dst[rowOut] = nullCell()
 			}
-			r.Columns[ci].Cells[rowOut] = tc.cols[slot].cell(rowIdx, tc.arena, r)
+			continue
 		}
+		materializeColumnarTopKCol(dst, &tc.cols[slot], winners, tc.arena, r)
 	}
 	r.RowCount = outRows
 	stats.ProjectedRows = uint64(outRows)

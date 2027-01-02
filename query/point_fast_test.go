@@ -174,6 +174,14 @@ func TestDirectPoint32ColsAndMultiInZeroAlloc(t *testing.T) {
 	if !ok || whereKey != "id" || len(projKeys) != 3 {
 		t.Fatalf("DirectInPointSpec = (%q, %v, %v)", whereKey, projKeys, ok)
 	}
+	if allocs := alloctest.PerRun(100, func() {
+		wk, pk, ok := inStmt.DirectInPointSpec()
+		if !ok || wk != "id" || len(pk) != 3 {
+			t.Fatalf("DirectInPointSpec = (%q, %v, %v)", wk, pk, ok)
+		}
+	}); allocs != 0 {
+		t.Fatalf("DirectInPointSpec allocated %.2f allocs/run", allocs)
+	}
 	var batch columnbatch.Batch
 	batch.Cols = make([]columnbatch.Column, 3)
 	batch.Cols[0].Init(columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64})
@@ -290,5 +298,60 @@ func BenchmarkDirectPointRaw(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkDirectInPointSpec(b *testing.B) {
+	st, err := PrepareStatement("SELECT id, c1, c2, c3, c4, c5, c6, c7 FROM wide WHERE id IN (?, ?, ?, ?)")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Release()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_, proj, ok := st.DirectInPointSpec()
+		if !ok || len(proj) != 8 {
+			b.Fatalf("ok=%v len=%d", ok, len(proj))
+		}
+	}
+}
+
+func BenchmarkFillDirectMultiPointColumnar(b *testing.B) {
+	st, err := PrepareStatement("SELECT id, c1, c2, c3, c4, c5 FROM wide WHERE id IN (?, ?, ?, ?)")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Release()
+	const rows = 64
+	var batch columnbatch.Batch
+	batch.Cols = make([]columnbatch.Column, 6)
+	batch.Cols[0].Init(columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64})
+	batch.Cols[1].Init(columnbatch.ColSpec{Name: "c1", Type: columnbatch.TypeInt64})
+	batch.Cols[2].Init(columnbatch.ColSpec{Name: "c2", Type: columnbatch.TypeFloat64})
+	batch.Cols[3].Init(columnbatch.ColSpec{Name: "c3", Type: columnbatch.TypeBool})
+	batch.Cols[4].Init(columnbatch.ColSpec{Name: "c4", Type: columnbatch.TypeBytes})
+	batch.Cols[5].Init(columnbatch.ColSpec{Name: "c5", Type: columnbatch.TypeInt64})
+	for r := range rows {
+		batch.Cols[0].AppendInt64(int64(r))
+		batch.Cols[1].AppendInt64(int64(r * 10))
+		batch.Cols[2].AppendFloat64(float64(r) * 0.5)
+		batch.Cols[3].AppendBool(r%2 == 0)
+		batch.Cols[4].AppendString("service-alpha")
+		batch.Cols[5].AppendInt64(int64(r + 100))
+	}
+	batch.Rows = rows
+	args := []any{int64(1), int64(2), int64(3), int64(4)}
+	projPos := []int{0, 1, 2, 3, 4, 5}
+	var e Exec
+	if _, filled, err := st.FillDirectMultiPointColumnar(&e, &batch, projPos, args); !filled || err != nil {
+		b.Fatalf("warmup filled=%v err=%v", filled, err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, filled, err := st.FillDirectMultiPointColumnar(&e, &batch, projPos, args); !filled || err != nil {
+			b.Fatalf("filled=%v err=%v", filled, err)
+		}
 	}
 }

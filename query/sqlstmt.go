@@ -157,6 +157,7 @@ type Statement struct {
 	usesTableBatches        bool
 	requiresCatalog         bool
 	hasDirectPoint          bool
+	hasDirectInPoint        bool
 	joinFilter              bool
 	hasLimit                bool
 	driverLimit             bool
@@ -688,6 +689,9 @@ func prepareTreeInCorrelationContext(
 	}
 	s.prepareMode = false
 	s.hasDirectPoint = s.compileDirectPointProgram(&s.directPoint)
+	if !s.hasDirectPoint {
+		s.hasDirectInPoint = s.compileDirectInPointProgram(&s.directPoint)
+	}
 	return s, nil
 }
 

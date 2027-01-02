@@ -146,7 +146,7 @@ func collectDirectPointWhere(s *Statement, expr *sqlast.Expr, dst *directPointPr
 	return true
 }
 
-func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
+func (s *Statement) canCompileDirectPointBase() bool {
 	if s == nil || s.tree == nil || s.nested != nil || s.distinctOn != nil || s.extAgg != nil || s.tablePlan != nil {
 		return false
 	}
@@ -161,28 +161,38 @@ func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
 		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Limit != nil || t.Offset != nil {
 		return false
 	}
-	if len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Name == "" {
-		return false
-	}
-	w := t.Where
-	if w == nil {
+	if len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Name == "" || t.Where == nil {
 		return false
 	}
 	n := len(t.Columns)
-	if n == 0 || n > maxDirectPointColumns || s.outputs != n || len(s.names) != n {
-		return false
-	}
-	for i := 0; i < n; i++ {
+	return n > 0 && n <= maxDirectPointColumns && s.outputs == n && len(s.names) == n
+}
+
+func collectDirectPointProjKeys(t *sqlast.SelectStmt, n int, dst *[maxDirectPointColumns]string) bool {
+	for i := range n {
 		c := &t.Columns[i]
 		if c.Agg != sqlast.AggNone || c.AggDistinct || c.AggFilter != nil || len(c.AggOrder) != 0 ||
 			c.Window != nil || c.Scalar != nil || c.Path == nil ||
 			len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex || c.Path.JSONStep {
 			return false
 		}
+		dst[i] = c.Path.Segments[0].Key
 	}
+	return true
+}
+
+func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
+	if !s.canCompileDirectPointBase() {
+		return false
+	}
+	t := s.tree
+	n := len(t.Columns)
 	var prog directPointProgram
 	prog.colCount = n
-	if !collectDirectPointWhere(s, w, &prog) || prog.whereCount == 0 {
+	if !collectDirectPointProjKeys(t, n, &prog.projKeys) {
+		return false
+	}
+	if !collectDirectPointWhere(s, t.Where, &prog) || prog.whereCount == 0 {
 		return false
 	}
 	// Preserve single-PK param requirement for existing single-PK callers.
@@ -192,13 +202,30 @@ func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
 	prog.whereKey = prog.whereKeys[0]
 	prog.whereParam = prog.whereParams[0]
 	prog.paramType = prog.whereTypes[0]
-	for i := 0; i < n; i++ {
-		c := &t.Columns[i]
-		prog.projKeys[i] = c.Path.Segments[0].Key
+	for i := range n {
 		prog.projHeaders[i] = s.names[i]
 	}
 	prog.buildProjIndex()
 	*dst = prog
+	return true
+}
+
+func (s *Statement) compileDirectInPointProgram(dst *directPointProgram) bool {
+	if !s.canCompileDirectPointBase() {
+		return false
+	}
+	t := s.tree
+	w := t.Where
+	if w.Kind != sqlast.ExprIn || w.Negated || w.RightPath != nil || w.Subquery != nil ||
+		w.Path == nil || len(w.Path.Segments) != 1 || w.Path.Segments[0].IsIndex || w.Path.JSONStep || w.Agg != sqlast.AggNone {
+		return false
+	}
+	n := len(t.Columns)
+	if !collectDirectPointProjKeys(t, n, &dst.projKeys) {
+		return false
+	}
+	dst.whereKey = w.Path.Segments[0].Key
+	dst.colCount = n
 	return true
 }
 
@@ -377,45 +404,14 @@ func directPointColumnarWhereMatch(pt ParameterType, whereCol *columnbatch.Colum
 
 // DirectInPointSpec reports whether s is a single-table primary-key IN query
 // with no GROUP BY/ORDER BY/LIMIT/DISTINCT/aggregates projecting 1..32 simple
-// top-level columns.
+// top-level columns. The returned slice is backed by immutable prepare-time
+// metadata on s and must not be mutated.
 func (s *Statement) DirectInPointSpec() (whereKey string, projKeys []string, ok bool) {
-	if s == nil || s.tree == nil || s.nested != nil || s.distinctOn != nil || s.extAgg != nil || s.tablePlan != nil {
+	if s == nil || !s.hasDirectInPoint {
 		return "", nil, false
 	}
-	if s.hasLimit || s.driverLimit || s.offset != 0 || s.subqueryLimit != 0 || s.requiresCatalog || s.correlation != nil {
-		return "", nil, false
-	}
-	if len(s.having.nodes) != 0 || s.UsesFullText() {
-		return "", nil, false
-	}
-	t := s.tree
-	if t.With != nil || t.Set != nil || t.Distinct || t.LockMode != sqlast.RowLockNone || t.GroupBy != nil || t.Having != nil ||
-		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Limit != nil || t.Offset != nil {
-		return "", nil, false
-	}
-	if len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Name == "" {
-		return "", nil, false
-	}
-	w := t.Where
-	if w == nil || w.Kind != sqlast.ExprIn || w.Negated || w.RightPath != nil || w.Subquery != nil ||
-		w.Path == nil || len(w.Path.Segments) != 1 || w.Path.Segments[0].IsIndex || w.Path.JSONStep || w.Agg != sqlast.AggNone {
-		return "", nil, false
-	}
-	n := len(t.Columns)
-	if n == 0 || n > maxDirectPointColumns || s.outputs != n || len(s.names) != n {
-		return "", nil, false
-	}
-	keys := make([]string, n)
-	for i := range n {
-		c := &t.Columns[i]
-		if c.Agg != sqlast.AggNone || c.AggDistinct || c.AggFilter != nil || len(c.AggOrder) != 0 ||
-			c.Window != nil || c.Scalar != nil || c.Path == nil ||
-			len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex || c.Path.JSONStep {
-			return "", nil, false
-		}
-		keys[i] = c.Path.Segments[0].Key
-	}
-	return w.Path.Segments[0].Key, keys, true
+	p := &s.directPoint
+	return p.whereKey, p.projKeys[:p.colCount], true
 }
 
 // FillDirectMultiPointColumnar populates Exec.Result directly from a multi-row
@@ -494,8 +490,82 @@ func (s *Statement) FillDirectMultiPointColumnar(
 	for i := range nCols {
 		srcCol := &batch.Cols[projPos[i]]
 		dstCells := res.Columns[i].Cells
-		for r := range rows {
-			dstCells[r] = columnarCellAt(srcCol, r, res)
+		hasNulls := srcCol.HasNulls()
+		switch srcCol.Type {
+		case columnbatch.TypeInt64:
+			vals := srcCol.I64
+			if !hasNulls {
+				for r := range rows {
+					dstCells[r] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(vals[r])}
+				}
+			} else {
+				for r := range rows {
+					if srcCol.IsNull(r) {
+						dstCells[r] = nullCell()
+					} else {
+						dstCells[r] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(vals[r])}
+					}
+				}
+			}
+		case columnbatch.TypeFloat64:
+			vals := srcCol.F64
+			if !hasNulls {
+				for r := range rows {
+					dstCells[r] = Cell{kind: TypeNumber, word: math.Float64bits(vals[r])}
+				}
+			} else {
+				for r := range rows {
+					if srcCol.IsNull(r) {
+						dstCells[r] = nullCell()
+					} else {
+						dstCells[r] = Cell{kind: TypeNumber, word: math.Float64bits(vals[r])}
+					}
+				}
+			}
+		case columnbatch.TypeBool:
+			if !hasNulls {
+				for r := range rows {
+					dstCells[r] = columnarBoolCell(srcCol.Bool(r))
+				}
+			} else {
+				for r := range rows {
+					if srcCol.IsNull(r) {
+						dstCells[r] = nullCell()
+					} else {
+						dstCells[r] = columnarBoolCell(srcCol.Bool(r))
+					}
+				}
+			}
+		case columnbatch.TypeDecimal:
+			vals := srcCol.I64
+			scale := srcCol.Scale
+			for r := range rows {
+				if hasNulls && srcCol.IsNull(r) {
+					dstCells[r] = nullCell()
+				} else {
+					dstCells[r] = columnarDecimalCell(vals[r], scale, res)
+				}
+			}
+		case columnbatch.TypeBytes:
+			if !hasNulls {
+				for r := range rows {
+					copied := res.fileData.appendBytes(srcCol.Bytes(r))
+					dstCells[r] = Cell{kind: TypeString, text: byteview.String(copied)}
+				}
+			} else {
+				for r := range rows {
+					if srcCol.IsNull(r) {
+						dstCells[r] = nullCell()
+					} else {
+						copied := res.fileData.appendBytes(srcCol.Bytes(r))
+						dstCells[r] = Cell{kind: TypeString, text: byteview.String(copied)}
+					}
+				}
+			}
+		default:
+			for r := range rows {
+				dstCells[r] = nullCell()
+			}
 		}
 	}
 	res.RowCount = rows
