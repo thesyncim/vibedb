@@ -296,14 +296,32 @@ var (
 	frameReadyFailed     = [...]byte{msgReadyForQuery, 0, 0, 0, 5, statusFailedT}
 )
 
+func (w *writer) writeFixed5(frame *[5]byte) {
+	if w.err == nil && w.out != nil && len(w.out)+5 <= w.flushAt {
+		w.sent += 5
+		w.out = append(w.out, frame[0], frame[1], frame[2], frame[3], frame[4])
+		return
+	}
+	w.write(frame[:])
+}
+
+func (w *writer) writeFixed6(frame *[6]byte) {
+	if w.err == nil && w.out != nil && len(w.out)+6 <= w.flushAt {
+		w.sent += 6
+		w.out = append(w.out, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5])
+		return
+	}
+	w.write(frame[:])
+}
+
 func (w *writer) readyForQuery(status byte) {
 	switch status {
 	case statusIdle:
-		w.write(frameReadyIdle[:])
+		w.writeFixed6(&frameReadyIdle)
 	case statusInTx:
-		w.write(frameReadyInTx[:])
+		w.writeFixed6(&frameReadyInTx)
 	case statusFailedT:
-		w.write(frameReadyFailed[:])
+		w.writeFixed6(&frameReadyFailed)
 	default:
 		w.begin(msgReadyForQuery)
 		w.byte(status)
@@ -329,6 +347,26 @@ func (w *writer) commandCompleteCount(prefix string, count int64) {
 }
 
 func (w *writer) commandCompleteSelect(rows int) {
+	if w.err == nil && w.out != nil && len(w.out)+34 <= w.flushAt {
+		if uint(rows) < 100 {
+			if rows < 10 {
+				w.out = append(w.out, msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', byte('0'+rows), 0)
+				w.sent += 14
+			} else {
+				w.out = append(w.out, msgCommandComplete, 0, 0, 0, 14, 'S', 'E', 'L', 'E', 'C', 'T', ' ', byte('0'+rows/10), byte('0'+rows%10), 0)
+				w.sent += 15
+			}
+			return
+		}
+		start := len(w.out)
+		w.out = append(w.out, msgCommandComplete, 0, 0, 0, 0, 'S', 'E', 'L', 'E', 'C', 'T', ' ')
+		w.out = strconv.AppendInt(w.out, int64(rows), 10)
+		w.out = append(w.out, 0)
+		n := len(w.out) - start
+		binary.BigEndian.PutUint32(w.out[start+1:start+5], uint32(n-1))
+		w.sent += int64(n)
+		return
+	}
 	w.commandCompleteCount("SELECT ", int64(rows))
 }
 
@@ -379,13 +417,13 @@ func (w *writer) copyResponse(tag, overallFormat byte, colCount int) {
 	w.end()
 }
 
-func (w *writer) copyDone()           { w.write(frameCopyDone[:]) }
-func (w *writer) emptyQueryResponse() { w.write(frameEmptyQuery[:]) }
-func (w *writer) noData()             { w.write(frameNoData[:]) }
-func (w *writer) parseComplete()      { w.write(frameParseComplete[:]) }
-func (w *writer) bindComplete()       { w.write(pipelineBindComplete[:]) }
-func (w *writer) closeComplete()      { w.write(pipelineCloseComplete[:]) }
-func (w *writer) portalSuspended()    { w.write(framePortalSuspended[:]) }
+func (w *writer) copyDone()           { w.writeFixed5(&frameCopyDone) }
+func (w *writer) emptyQueryResponse() { w.writeFixed5(&frameEmptyQuery) }
+func (w *writer) noData()             { w.writeFixed5(&frameNoData) }
+func (w *writer) parseComplete()      { w.writeFixed5(&frameParseComplete) }
+func (w *writer) bindComplete()       { w.writeFixed5(&pipelineBindComplete) }
+func (w *writer) closeComplete()      { w.writeFixed5(&pipelineCloseComplete) }
+func (w *writer) portalSuspended()    { w.writeFixed5(&framePortalSuspended) }
 
 // Pre-encoded fixed backend messages shared by writer and fused paths.
 var (

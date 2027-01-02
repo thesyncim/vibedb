@@ -24,25 +24,25 @@ func TestParseBindZeroCopyParityAndFailClosed(t *testing.T) {
 	if !parseBindZeroCopy(body, &view) {
 		t.Fatal("expected valid Bind frame to parse")
 	}
-	if string(view.portal(body)) != "p1" || string(view.stmtName(body)) != "s1" {
-		t.Fatalf("unexpected names: portal=%q stmt=%q", view.portal(body), view.stmtName(body))
+	if string(view.Portal(body)) != "p1" || string(view.StmtName(body)) != "s1" {
+		t.Fatalf("unexpected names: portal=%q stmt=%q", view.Portal(body), view.StmtName(body))
 	}
-	if view.paramCount != 5 || view.resultFmtCount != 2 {
-		t.Fatalf("unexpected counts: params=%d resultFmts=%d", view.paramCount, view.resultFmtCount)
+	if view.ParamCount != 5 || view.ResultFmtCount != 2 {
+		t.Fatalf("unexpected counts: params=%d resultFmts=%d", view.ParamCount, view.ResultFmtCount)
 	}
-	if v, isNull, ok := view.decodeInt64(body, 0, 0); !ok || isNull || v != 123456789012345678 {
+	if v, isNull, ok := view.DecodeInt64(body, 0, 0); !ok || isNull || v != 123456789012345678 {
 		t.Fatalf("param 0 = (%d, %v, %v)", v, isNull, ok)
 	}
-	if v, isNull, ok := view.decodeInt64(body, 1, oidInt8); !ok || isNull || v != math.MinInt64 {
+	if v, isNull, ok := view.DecodeInt64(body, 1, oidInt8); !ok || isNull || v != math.MinInt64 {
 		t.Fatalf("param 1 = (%d, %v, %v)", v, isNull, ok)
 	}
-	if v, isNull, ok := view.decodeInt64(body, 2, oidInt4); !ok || isNull || v != -42 {
+	if v, isNull, ok := view.DecodeInt64(body, 2, oidInt4); !ok || isNull || v != -42 {
 		t.Fatalf("param 2 = (%d, %v, %v)", v, isNull, ok)
 	}
-	if v, isNull, ok := view.decodeInt64(body, 3, oidInt2); !ok || isNull || v != -7 {
+	if v, isNull, ok := view.DecodeInt64(body, 3, oidInt2); !ok || isNull || v != -7 {
 		t.Fatalf("param 3 = (%d, %v, %v)", v, isNull, ok)
 	}
-	if _, isNull, ok := view.decodeInt64(body, 4, 0); !ok || !isNull {
+	if _, isNull, ok := view.DecodeInt64(body, 4, 0); !ok || !isNull {
 		t.Fatalf("param 4 NULL = (isNull=%v, ok=%v), want (true, true)", isNull, ok)
 	}
 	// Verify leading zeros and exact int64 boundaries.
@@ -75,7 +75,7 @@ func TestParseBindZeroCopyParityAndFailClosed(t *testing.T) {
 	if !parseBindZeroCopy(shared, &view) {
 		t.Fatal("expected shared param format Bind to parse")
 	}
-	if v, isNull, ok := view.decodeInt64(shared, 1, oidInt8); !ok || isNull || v != 9 {
+	if v, isNull, ok := view.DecodeInt64(shared, 1, oidInt8); !ok || isNull || v != 9 {
 		t.Fatalf("shared param 1 = (%d, %v, %v)", v, isNull, ok)
 	}
 
@@ -120,13 +120,13 @@ func TestParseBindZeroCopyParityAndFailClosed(t *testing.T) {
 		if !parseBindZeroCopy(body, &view) {
 			t.Fatal("parse failed")
 		}
-		if _, _, ok := view.decodeInt64(body, 0, 0); !ok {
+		if _, _, ok := view.DecodeInt64(body, 0, 0); !ok {
 			t.Fatal("decode 0 failed")
 		}
-		if _, _, ok := view.decodeInt64(body, 1, oidInt8); !ok {
+		if _, _, ok := view.DecodeInt64(body, 1, oidInt8); !ok {
 			t.Fatal("decode 1 failed")
 		}
-		if _, _, ok := view.decodeInt64(body, 2, oidInt4); !ok {
+		if _, _, ok := view.DecodeInt64(body, 2, oidInt4); !ok {
 			t.Fatal("decode 2 failed")
 		}
 	})
@@ -183,7 +183,7 @@ func BenchmarkParseBindZeroCopy(b *testing.B) {
 			if !parseBindZeroCopy(body, &view) {
 				b.Fatal("parse failed")
 			}
-			v, isNull, ok := view.decodeInt64(body, 0, 0)
+			v, isNull, ok := view.DecodeInt64(body, 0, 0)
 			if !ok || isNull || v != 12345678 {
 				b.Fatal("decode failed")
 			}

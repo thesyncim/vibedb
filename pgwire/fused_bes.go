@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"bytes"
 	"encoding/binary"
 	"strconv"
 	"time"
@@ -76,12 +75,17 @@ func fusedTailMatches(tail []byte) bool {
 
 // fusedDescribe is the Describe of the unnamed portal that libpq sends between
 // Bind and Execute.
-var fusedDescribe = []byte{msgDescribe, 0, 0, 0, 6, targetPortal, 0}
+var fusedDescribe = [7]byte{msgDescribe, 0, 0, 0, 6, targetPortal, 0}
 
 // fusedSelectTail is the length of what follows a Bind when it executes the
 // portal to its end, or 0, and whether it asks for the description of the rows.
 func fusedSelectTail(tail []byte) (n int, describe bool) {
-	if describe = bytes.HasPrefix(tail, fusedDescribe); describe {
+	if len(tail) >= len(fusedDescribe) &&
+		tail[0] == msgDescribe &&
+		binary.BigEndian.Uint32(tail[1:5]) == 6 &&
+		tail[5] == targetPortal &&
+		tail[6] == 0 {
+		describe = true
 		n = len(fusedDescribe)
 	}
 	if !fusedTailMatches(tail[n:]) {

@@ -146,12 +146,12 @@ func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok boo
 	}
 	tail, describe := fusedSelectTail(rest)
 	var view pgBindView
-	if tail == 0 || !parseBindZeroCopy(body, &view) || view.portalLen != 0 {
+	if tail == 0 || !parseBindZeroCopy(body, &view) || view.PortalLen != 0 {
 		return run, false
 	}
-	name := view.stmtName(body)
+	name := view.StmtName(body)
 	stmt, _ := s.statements.getBytes(name)
-	if stmt == nil || !stmt.writesDirectly(int(view.paramCount)) || !s.bindWrite(stmt, &view, body, 0) {
+	if stmt == nil || !stmt.writesDirectly(int(view.ParamCount)) || !s.bindWrite(stmt, &view, body, 0) {
 		return run, false
 	}
 	run = writeRun{stmt: stmt, kind: stmt.runtime.Kind(), n: 1, used: tail, parsed: len(parse) != 0, describe: describe}
@@ -167,8 +167,8 @@ func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok boo
 		if n, d := fusedSelectTail(nextRest); n == 0 || d != describe {
 			break
 		}
-		if !parseBindZeroCopy(nextBody, &view) || view.portalLen != 0 || int(view.paramCount) != stmt.wireParams ||
-			!bytes.Equal(view.stmtName(nextBody), name) || !s.bindWrite(stmt, &view, nextBody, run.n) {
+		if !parseBindZeroCopy(nextBody, &view) || view.PortalLen != 0 || int(view.ParamCount) != stmt.wireParams ||
+			!bytes.Equal(view.StmtName(nextBody), name) || !s.bindWrite(stmt, &view, nextBody, run.n) {
 			break
 		}
 		run.n++
@@ -207,7 +207,7 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 	if stmt.runtime.Kind() == sqlast.KindInsert {
 		for arg := range stmt.directArgs() {
 			p := stmt.directParam(arg)
-			if !view.decodeFusedInsertArg(body, p, stmt.parameterOID(p), &f.insRows[i].Args[arg]) {
+			if !decodeFusedInsertArg(view, body, p, stmt.parameterOID(p), &f.insRows[i].Args[arg]) {
 				f.insRows[i] = sqldriver.DirectInsertRow{}
 				return false
 			}
@@ -216,7 +216,7 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 	}
 	for arg := range stmt.directArgs() {
 		p := stmt.directParam(arg)
-		v, null, ok := view.decodeFusedInt64Strict(body, p, stmt.parameterOID(p))
+		v, null, ok := decodeFusedInt64Strict(view, body, p, stmt.parameterOID(p))
 		if null || !ok {
 			return false
 		}

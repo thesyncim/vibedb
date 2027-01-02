@@ -62,17 +62,17 @@ func (s *session) tryInlineSharedParseBindExec(data, dst []byte) ([]byte, int, b
 		return dst, 0, false
 	}
 	var view pgBindView
-	if !parseBindZeroCopy(bindBody, &view) || view.stmtLen != 0 || view.portalLen != 0 {
+	if !parseBindZeroCopy(bindBody, &view) || view.StmtLen != 0 || view.PortalLen != 0 {
 		return dst, 0, false
 	}
-	nParams := int(view.paramCount)
+	nParams := int(view.ParamCount)
 	if nParams != meta.wireParams || nParams > sqldriver.DirectWireMaxParams {
 		return dst, 0, false
 	}
-	if !view.resultFormatsValidFor(len(meta.cols)) {
+	if !view.ResultFormatsValidFor(len(meta.cols)) {
 		return dst, 0, false
 	}
-	resultFormats, ok := view.copyResultFormats(s.fusedFlusher.resultFmts[:], bindBody)
+	resultFormats, ok := view.CopyResultFormats(s.fusedFlusher.resultFmts[:], bindBody)
 	if !ok {
 		return dst, 0, false
 	}
@@ -113,7 +113,7 @@ func (s *session) tryInlineSharedParseBindExec(data, dst []byte) ([]byte, int, b
 			if i < len(meta.paramOIDs) {
 				declaredOID = meta.paramOIDs[i]
 			}
-			v, isNull, parsed := view.decodeFusedInt64Strict(bindBody, i, declaredOID)
+			v, isNull, parsed := decodeFusedInt64Strict(&view, bindBody, i, declaredOID)
 			if !parsed || isNull {
 				allInt = false
 				break
@@ -168,14 +168,14 @@ func (s *session) tryInlineSharedParseBindExec(data, dst []byte) ([]byte, int, b
 				_ = s.takeCancel()
 				return dst, 0, false
 			}
-			sp := view.params[wi]
+			sp := view.Params[wi]
 			var declaredOID int32
 			if wi < len(meta.paramOIDs) {
 				declaredOID = meta.paramOIDs[wi]
 			} else if wi < len(meta.colParamOIDs) {
 				declaredOID = meta.colParamOIDs[wi]
 			}
-			fmtCode := view.paramFormat(bindBody, wi)
+			fmtCode := view.ParamFormat(bindBody, wi)
 			var raw []byte
 			if !sp.IsNull {
 				raw = bindBody[sp.Off : sp.Off+sp.Len]
