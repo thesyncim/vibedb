@@ -1552,3 +1552,363 @@ func TestColPlanNonBytesOrderPackedParityAndZeroAlloc(t *testing.T) {
 		t.Fatalf("parallel filtered ORDER BY id warm allocs=%v, want 0", allocs)
 	}
 }
+
+func TestColPlanDistinctFastPathParityAndEdges(t *testing.T) {
+	// 1. Edge-length inline bijection (0..17, 32 bytes), inlineGen wrap-around,
+	// and saturation above colPlanDistinctInlineMax (16384).
+	t.Run("inline_edges_and_saturation", func(t *testing.T) {
+		var dw colPlanDistinctWorker
+		defer dw.release()
+		dw.reset(1)
+		want := make(map[string]struct{})
+		// Distinct values at every length 0..17 and 32, including pairs differing
+		// only in the middle byte or last byte or length.
+		for ln := 0; ln <= 18; ln++ {
+			for variant := range 4 {
+				buf := make([]byte, ln)
+				for i := range ln {
+					buf[i] = byte('a' + (i % 26))
+				}
+				if ln > 0 {
+					switch variant {
+					case 1:
+						buf[0] ^= 1
+					case 2:
+						buf[ln/2] ^= 1
+					case 3:
+						buf[ln-1] ^= 1
+					}
+				}
+				want[string(buf)] = struct{}{}
+				// Insert twice to hit the inline fast path.
+				if !dw.addBytes(buf, 0) || !dw.addBytes(buf, 0) {
+					t.Fatalf("addBytes failed for len=%d variant=%d", ln, variant)
+				}
+			}
+		}
+		long := bytes.Repeat([]byte("z"), 32)
+		want[string(long)] = struct{}{}
+		if !dw.addBytes(long, 0) || !dw.addBytes(long, 0) {
+			t.Fatal("addBytes failed for len=32")
+		}
+		if got := len(dw.shards[0].hashes); got != len(want) {
+			t.Fatalf("edge lengths distinct=%d, want %d", got, len(want))
+		}
+
+		// Wrap inlineGen across colPlanDistinctInlineGenMax and confirm zero stale hits.
+		dw.inlineGen = colPlanDistinctInlineGenMax
+		dw.reset(1)
+		if dw.inlineGen != 1 {
+			t.Fatalf("inlineGen wrap=%d, want 1", dw.inlineGen)
+		}
+		if !dw.addBytes([]byte("SKU-000001"), 0) {
+			t.Fatal("addBytes failed after wrap")
+		}
+		if got := len(dw.shards[0].hashes); got != 1 {
+			t.Fatalf("after wrap distinct=%d, want 1", got)
+		}
+
+		// Saturate past colPlanDistinctInlineMax (16384) and verify exact count.
+		dw.reset(1)
+		const over = colPlanDistinctInlineMax + 2048
+		for i := range over {
+			v := fmt.Appendf(nil, "K-%08d", i)
+			if !dw.addBytes(v, 0) {
+				t.Fatalf("addBytes failed at %d", i)
+			}
+		}
+		for i := 0; i < over; i += 7 {
+			v := fmt.Appendf(nil, "K-%08d", i)
+			if !dw.addBytes(v, 0) {
+				t.Fatalf("duplicate addBytes failed at %d", i)
+			}
+		}
+		if got := len(dw.shards[0].hashes); got != over {
+			t.Fatalf("saturated inline distinct=%d, want %d", got, over)
+		}
+	})
+
+	// 2. Mixed-encoding snapshot (EncDict + EncConst + EncRLE + EncLZ4 + all-NULL stripes)
+	// exercising both per-worker hashKind consistency and cross-worker mixedHash merge.
+	t.Run("mixed_encodings_and_nulls", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := os.OpenFile(filepath.Join(dir, "mixed.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		tbl, err := durable.Create(f, durable.Options{})
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("create: %v", err)
+		}
+		defer func() { _ = tbl.Close(); _ = f.Close() }()
+
+		specs := []columnbatch.ColSpec{
+			{Name: "id", Type: columnbatch.TypeInt64},
+			{Name: "sku", Type: columnbatch.TypeBytes},
+		}
+		want := make(map[string]struct{})
+		b := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(b)
+		id := 0
+		appendStripe := func(n int, fn func(i int) (string, bool)) {
+			b.ResetSchema(specs...)
+			keys := make([][]byte, n)
+			for i := range n {
+				k := make([]byte, 8)
+				binary.BigEndian.PutUint64(k, uint64(id))
+				keys[i] = k
+				b.Cols[0].AppendInt64(int64(id))
+				if s, isNull := fn(i); isNull {
+					b.Cols[1].AppendNull()
+				} else {
+					b.Cols[1].AppendString(s)
+					want[s] = struct{}{}
+				}
+				id++
+			}
+			b.Rows = n
+			if err := tbl.PutColumnarBatch(keys, b); err != nil {
+				t.Fatalf("PutColumnarBatch: %v", err)
+			}
+		}
+		// Repeat blocks so total rows > 65536 and multiple workers run across mixed encodings.
+		for rep := range 5 {
+			_ = rep
+			// EncDict (low cardinality, shared overlap with LZ4 and Const stripes).
+			appendStripe(4096, func(i int) (string, bool) {
+				if i%17 == 0 {
+					return "", true
+				}
+				return fmt.Sprintf("SKU-%06d", i%50), false
+			})
+			// EncConst (all same value, overlapping SKU-000000).
+			appendStripe(4096, func(i int) (string, bool) {
+				return "SKU-000000", false
+			})
+			// EncRLE without NULLs (repeated runs, overlapping 0..249).
+			appendStripe(4096, func(i int) (string, bool) {
+				return fmt.Sprintf("SKU-%06d", (i/16)%250), false
+			})
+			// EncLZ4 (high cardinality in one stripe, overlapping 0..2499).
+			appendStripe(4096, func(i int) (string, bool) {
+				if i%19 == 0 {
+					return "", true
+				}
+				return fmt.Sprintf("SKU-%06d", i%2500), false
+			})
+			// All-NULL stripe.
+			appendStripe(2048, func(int) (string, bool) {
+				return "", true
+			})
+		}
+		snap, err := tbl.Snapshot()
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		defer snap.Close()
+		snaps := []*durable.Snapshot{snap}
+
+		var ex1, exPar Exec
+		defer ex1.Release()
+		defer exPar.Release()
+		ex1.Options.Workers = 1
+		exPar.Options.Workers = max(4, runtime.GOMAXPROCS(0))
+
+		// Directly exercise the non-VCSD path across EncDict/EncConst/EncRLE/EncLZ4.
+		got1, ok1, err1 := columnarCountDistinctBytesDirect(&ex1, snaps, 1, nil, 1)
+		gotP, okP, errP := columnarCountDistinctBytesDirect(&exPar, snaps, 1, nil, exPar.Options.Workers)
+		if err1 != nil || !ok1 || got1 != int64(len(want)) {
+			t.Fatalf("workers=1 got=(%d,%v,%v) want=%d", got1, ok1, err1, len(want))
+		}
+		if errP != nil || !okP || gotP != int64(len(want)) {
+			t.Fatalf("workers=%d got=(%d,%v,%v) want=%d", exPar.Options.Workers, gotP, okP, errP, len(want))
+		}
+
+		// Warm zero-alloc check on mixed-encoding parallel path (use 4 workers
+		// so every worker deterministically warms across all ~25 stripes).
+		const warmWorkers = 4
+		for range 8 {
+			if _, ok, err := columnarCountDistinctBytesDirect(&exPar, snaps, 1, nil, warmWorkers); err != nil || !ok {
+				t.Fatalf("warmup mixed ok=%v err=%v", ok, err)
+			}
+		}
+		if allocs := testing.AllocsPerRun(20, func() {
+			g, ok, err := columnarCountDistinctBytesDirect(&exPar, snaps, 1, nil, warmWorkers)
+			if err != nil || !ok || g != int64(len(want)) {
+				t.Fatalf("warm mixed got=(%d,%v,%v) want=%d", g, ok, err, len(want))
+			}
+		}); allocs != 0 {
+			t.Fatalf("mixed-encoding warm allocs=%v, want 0", allocs)
+		}
+
+		// Verify colPlanDistinctMergeMixed directly on synthetic workers with opposite hashKinds.
+		var cp colPlanScratch
+		defer cp.release()
+		dws := cp.ensureDistinctWorkers(2)
+		for w := range 2 {
+			dws[w].reset(4)
+		}
+		dws[0].hashKind = distinctHashCanon
+		dws[1].hashKind = distinctHashFast
+		for i := range 200 {
+			v := fmt.Appendf(nil, "SKU-%06d", i)
+			hc := columnbatch.CanonicalHash64(v)
+			if !dws[0].shards[(hc>>48)&3].add(hc, v, &dws[0].arena) {
+				t.Fatal("dws[0].add failed")
+			}
+		}
+		for i := 100; i < 300; i++ {
+			v := fmt.Appendf(nil, "SKU-%06d", i)
+			hf := colFastBytesHash64(v)
+			if !dws[1].shards[(hf>>48)&3].add(hf, v, &dws[1].arena) {
+				t.Fatal("dws[1].add failed")
+			}
+		}
+		cp.distinctN = 2
+		cp.distinctP = 4
+		mixedCnt, ok := colPlanDistinctMergeMixed(&cp, 400)
+		if !ok || mixedCnt != 300 {
+			t.Fatalf("colPlanDistinctMergeMixed=(%d,%v), want (300,true)", mixedCnt, ok)
+		}
+	})
+
+	// 3. Parity + warm zero-alloc for EncDict (card=1000, card=64), EncRLE (card=1500),
+	// and EncLZ4 (card=2500) directly through the non-VCSD evalColumnarCountDistinctBlock path.
+	t.Run("encodings_parity_and_zero_alloc", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			card int
+		}{
+			{"dict_card64", 64},
+			{"dict_card1000", 1000},
+			{"rle_card1500", 1500},
+			{"lz4_card2500", 2500},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const rows = 80_000
+				snap, cleanup := buildSKUOnlyTable(t, rows, 4096, tc.card)
+				defer cleanup()
+				snaps := []*durable.Snapshot{snap}
+				var ex1, exPar Exec
+				defer ex1.Release()
+				defer exPar.Release()
+				workers := max(4, runtime.GOMAXPROCS(0))
+
+				got1, ok1, err1 := columnarCountDistinctBytesDirect(&ex1, snaps, 1, nil, 1)
+				gotP, okP, errP := columnarCountDistinctBytesDirect(&exPar, snaps, 1, nil, workers)
+				if err1 != nil || !ok1 || errP != nil || !okP || got1 != gotP {
+					t.Fatalf("parity w1=(%d,%v,%v) wP=(%d,%v,%v)", got1, ok1, err1, gotP, okP, errP)
+				}
+				if got1 != int64(tc.card) {
+					t.Fatalf("got=%d want=%d", got1, tc.card)
+				}
+				const warmWorkers = 4
+				for range 8 {
+					if _, ok, err := columnarCountDistinctBytesDirect(&exPar, snaps, 1, nil, warmWorkers); err != nil || !ok {
+						t.Fatalf("warmup ok=%v err=%v", ok, err)
+					}
+				}
+				if allocs := testing.AllocsPerRun(20, func() {
+					g, ok, err := columnarCountDistinctBytesDirect(&exPar, snaps, 1, nil, warmWorkers)
+					if err != nil || !ok || g != got1 {
+						t.Fatalf("warm got=(%d,%v,%v) want=%d", g, ok, err, got1)
+					}
+				}); allocs != 0 {
+					t.Fatalf("%s warm allocs=%v, want 0", tc.name, allocs)
+				}
+			})
+		}
+	})
+}
+
+func buildSKUOnlyTable(tb testing.TB, rows, chunk, card int) (*durable.Snapshot, func()) {
+	tb.Helper()
+	dir := tb.TempDir()
+	f, err := os.OpenFile(filepath.Join(dir, "sku.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	tbl, err := durable.Create(f, durable.Options{})
+	if err != nil {
+		_ = f.Close()
+		tb.Fatalf("create: %v", err)
+	}
+	specs := []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeInt64},
+		{Name: "sku", Type: columnbatch.TypeBytes},
+	}
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	for start := 0; start < rows; start += chunk {
+		n := min(chunk, rows-start)
+		b.ResetSchema(specs...)
+		keys := make([][]byte, n)
+		for i := range n {
+			id := start + i
+			k := make([]byte, 8)
+			binary.BigEndian.PutUint64(k, uint64(id))
+			keys[i] = k
+			b.Cols[0].AppendInt64(int64(id))
+			if id%19 == 0 {
+				b.Cols[1].AppendNull()
+			} else {
+				b.Cols[1].AppendString(fmt.Sprintf("SKU-%06d", id%card))
+			}
+		}
+		b.Rows = n
+		if err := tbl.PutColumnarBatch(keys, b); err != nil {
+			_ = tbl.Close()
+			_ = f.Close()
+			tb.Fatalf("PutColumnarBatch %d: %v", start, err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		tb.Fatalf("snapshot: %v", err)
+	}
+	return snap, func() {
+		snap.Close()
+		_ = tbl.Close()
+		_ = f.Close()
+	}
+}
+
+func BenchmarkColPlanCountDistinctSKU(b *testing.B) {
+	// > vcsdStrViewCacheMaxRows (2,097,152) to exercise evalColumnarCountDistinctBlock directly.
+	const bigRows = 3_000_000
+	cases := []struct {
+		name  string
+		rows  int
+		chunk int
+		card  int
+	}{
+		{"dict_3m_chunk4096_card1500", bigRows, 4096, 1500},
+		{"dict_3m_chunk4096_card1000", bigRows, 4096, 1000},
+		{"dict_3m_chunk4096_card64", bigRows, 4096, 64},
+		{"lz4_3m_chunk4096_card2500", bigRows, 4096, 2500},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			snap, cleanup := buildSKUOnlyTable(b, tc.rows, tc.chunk, tc.card)
+			defer cleanup()
+			var ex Exec
+			defer ex.Release()
+			snaps := []*durable.Snapshot{snap}
+			cnt, ok, err := ColumnarCountDistinctBytes(&ex, snaps, 1, nil)
+			if err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				got, ok, err := ColumnarCountDistinctBytes(&ex, snaps, 1, nil)
+				if err != nil || !ok || got != cnt {
+					b.Fatalf("got=%d want=%d ok=%v err=%v", got, cnt, ok, err)
+				}
+			}
+		})
+	}
+}
