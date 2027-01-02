@@ -2,6 +2,7 @@ package driver
 
 import (
 	"cmp"
+	"encoding/binary"
 	"math"
 	"slices"
 	"sync"
@@ -106,7 +107,7 @@ type jsonbContainsCacheEntry struct {
 }
 
 type directJSONBCol struct {
-	mu            sync.Mutex
+	mu            sync.RWMutex
 	ok            bool
 	allObjects    bool
 	rows          int
@@ -158,12 +159,32 @@ func getBit(bits []uint64, row int) bool {
 }
 
 func bytesAllASCIIFast(b []byte) bool {
-	for _, ch := range b {
-		if ch >= 0x80 {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:])&0x8080808080808080 != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] >= 0x80 {
 			return false
 		}
 	}
 	return true
+}
+
+func compareJSONBKey(a, b string) int {
+	if len(a) != len(b) {
+		return cmp.Compare(len(a), len(b))
+	}
+	return cmp.Compare(a, b)
+}
+
+func compareJSONBKeyBytes(a []byte, b string) int {
+	if len(a) != len(b) {
+		return cmp.Compare(len(a), len(b))
+	}
+	return cmp.Compare(byteview.String(a), b)
 }
 
 func jsonbNumberExactFloat64(v jsonb.Value) (f float64, exactI64 int64, isInt, exactF64 bool) {
@@ -252,7 +273,7 @@ func (c *directColumnarCol) ensureJSONB(rows int) (*directJSONBCol, bool) {
 			return
 		}
 		j.col.Offsets = make([]uint32, rows+1)
-		j.rowIDs = growI64Slice(j.rowIDs, rows)
+		j.rowIDs = getSharedArrayRowIdx(rows)
 		if c.hasNulls {
 			nw := columnbatch.NullWords(rows)
 			j.rowNulls = make([]uint64, nw)
@@ -261,8 +282,13 @@ func (c *directColumnarCol) ensureJSONB(rows int) (*directJSONBCol, bool) {
 		var freq map[string]int
 		arena := c.arena
 		arenaLen := uint64(len(arena))
+		// Pre-size and grow j.col.Data geometrically: jsonb.Encoder.Encode
+		// reallocates exact-fit (len+total), which is O(N^2) across rows.
+		if arenaLen > 0 {
+			initCap := min(arenaLen+arenaLen/4+64, uint64(math.MaxUint32))
+			j.col.Data = make([]byte, 0, initCap)
+		}
 		for r := range rows {
-			j.rowIDs[r] = int64(r)
 			j.col.Offsets[r] = uint32(len(j.col.Data))
 			if c.hasNulls && c.isNull(r) {
 				continue
@@ -271,6 +297,18 @@ func (c *directColumnarCol) ensureJSONB(rows int) (*directJSONBCol, bool) {
 			ln := uint64(c.byteLen[r])
 			if off > arenaLen || ln > arenaLen-off {
 				return
+			}
+			if rem := uint64(cap(j.col.Data) - len(j.col.Data)); rem < ln+64 {
+				need := uint64(len(j.col.Data)) + ln + 64
+				newCap := max(need, uint64(cap(j.col.Data))*2)
+				if need <= math.MaxUint32 && newCap > math.MaxUint32 {
+					newCap = math.MaxUint32
+				}
+				if newCap <= math.MaxUint32 {
+					grown := make([]byte, len(j.col.Data), newCap)
+					copy(grown, j.col.Data)
+					j.col.Data = grown
+				}
 			}
 			prevLen := len(j.col.Data)
 			var err error
@@ -336,35 +374,59 @@ func (j *directJSONBCol) shredHotKeys(freq map[string]int, rows int) {
 	if len(items) > maxJSONBShredKeys {
 		items = items[:maxJSONBShredKeys]
 	}
-	j.shredIdx = make(map[string]int, len(items))
-	j.shred = make([]jsonbKeyData, len(items))
+	// Sort hot keys in PostgreSQL jsonb storage order (length, then bytes) so
+	// shredRow can merge-walk object pairs in O(nPairs + nKeys) instead of
+	// calling binary search for every shredded key on every row.
+	slices.SortFunc(items, func(a, b kv) int {
+		return compareJSONBKey(a.key, b.key)
+	})
+	nKeys := len(items)
+	j.shredIdx = make(map[string]int, nKeys)
+	j.shred = make([]jsonbKeyData, nKeys)
 	nw := columnbatch.NullWords(rows)
+	// Allocate backing arrays as 4 slabs instead of 9*nKeys heap objects.
+	keyLen := 0
+	for _, it := range items {
+		keyLen += len(it.key)
+	}
+	keySlab := make([]byte, 0, keyLen)
+	i64Slab := make([]int64, nKeys*rows*4)
+	f64Slab := make([]float64, nKeys*rows)
+	nullSlab := make([]uint64, nKeys*nw*3)
+	iOff, fOff, nOff := 0, 0, 0
 	for i, it := range items {
-		initShreddedKey(&j.shred[i], it.key, rows, nw)
+		sk := &j.shred[i]
+		sk.key = it.key
+		kStart := len(keySlab)
+		keySlab = append(keySlab, it.key...)
+		sk.keyBytes = keySlab[kStart:len(keySlab):len(keySlab)]
+		sk.tags = i64Slab[iOff : iOff+rows : iOff+rows]
+		iOff += rows
+		sk.present = i64Slab[iOff : iOff+rows : iOff+rows]
+		iOff += rows
+		sk.i64s = i64Slab[iOff : iOff+rows : iOff+rows]
+		iOff += rows
+		sk.bools = i64Slab[iOff : iOff+rows : iOff+rows]
+		iOff += rows
+		sk.f64s = f64Slab[fOff : fOff+rows : fOff+rows]
+		fOff += rows
+		sk.i64Nulls = nullSlab[nOff : nOff+nw : nOff+nw]
+		nOff += nw
+		sk.f64Nulls = nullSlab[nOff : nOff+nw : nOff+nw]
+		nOff += nw
+		sk.boolNulls = nullSlab[nOff : nOff+nw : nOff+nw]
+		nOff += nw
+		sk.tagsBuilt = true
+		sk.presentBuilt = true
+		sk.i64Built = true
+		sk.f64Built = true
+		sk.boolBuilt = true
 		j.shredIdx[it.key] = i
 	}
 	hasNulls := len(j.rowNulls) > 0
 	for r := range rows {
 		j.shredRow(r, hasNulls)
 	}
-}
-
-func initShreddedKey(sk *jsonbKeyData, key string, rows, nw int) {
-	sk.key = key
-	sk.keyBytes = []byte(key)
-	sk.tags = make([]int64, rows)
-	sk.present = make([]int64, rows)
-	sk.i64s = make([]int64, rows)
-	sk.i64Nulls = make([]uint64, nw)
-	sk.f64s = make([]float64, rows)
-	sk.f64Nulls = make([]uint64, nw)
-	sk.bools = make([]int64, rows)
-	sk.boolNulls = make([]uint64, nw)
-	sk.tagsBuilt = true
-	sk.presentBuilt = true
-	sk.i64Built = true
-	sk.f64Built = true
-	sk.boolBuilt = true
 }
 
 func markShreddedKeyMissing(sk *jsonbKeyData, r int, present int64) {
@@ -379,16 +441,17 @@ func markShreddedKeyMissing(sk *jsonbKeyData, r int, present int64) {
 }
 
 func (j *directJSONBCol) shredRow(r int, hasNulls bool) {
+	shred := j.shred
 	if hasNulls && getBit(j.rowNulls, r) {
-		for i := range j.shred {
-			markShreddedKeyMissing(&j.shred[i], r, 0)
+		for i := range shred {
+			markShreddedKeyMissing(&shred[i], r, 0)
 		}
 		return
 	}
 	doc, ok := jsonbDocValueAt(j.col, r)
 	if !ok || doc.Kind() != jsonb.Object {
-		for i := range j.shred {
-			sk := &j.shred[i]
+		for i := range shred {
+			sk := &shred[i]
 			var pres int64
 			if ok && doc.Exists(sk.keyBytes) {
 				pres = 1
@@ -397,14 +460,40 @@ func (j *directJSONBCol) shredRow(r int, hasNulls bool) {
 		}
 		return
 	}
-	for i := range j.shred {
-		sk := &j.shred[i]
-		sub, found := doc.Get(sk.keyBytes)
-		if !found {
-			markShreddedKeyMissing(sk, r, 0)
-			continue
+	nPairs := doc.Len()
+	if nPairs > len(shred)*4 {
+		for i := range shred {
+			sk := &shred[i]
+			sub, found := doc.GetString(sk.key)
+			if !found {
+				markShreddedKeyMissing(sk, r, 0)
+				continue
+			}
+			shredKeyValue(sk, r, sub)
 		}
-		shredKeyValue(sk, r, sub)
+		return
+	}
+	pi, si := 0, 0
+	for pi < nPairs && si < len(shred) {
+		kb, sub, okP := doc.Pair(pi)
+		if !okP {
+			break
+		}
+		sk := &shred[si]
+		c := compareJSONBKeyBytes(kb, sk.key)
+		if c == 0 {
+			shredKeyValue(sk, r, sub)
+			pi++
+			si++
+		} else if c < 0 {
+			pi++
+		} else {
+			markShreddedKeyMissing(sk, r, 0)
+			si++
+		}
+	}
+	for ; si < len(shred); si++ {
+		markShreddedKeyMissing(&shred[si], r, 0)
 	}
 }
 
@@ -454,6 +543,19 @@ func shredKeyValue(sk *jsonbKeyData, r int, sub jsonb.Value) {
 }
 
 func (j *directJSONBCol) getKeyData(key string) *jsonbKeyData {
+	j.mu.RLock()
+	if idx, ok := j.shredIdx[key]; ok {
+		kd := &j.shred[idx]
+		j.mu.RUnlock()
+		return kd
+	}
+	if idx, ok := j.fbIdx[key]; ok {
+		kd := j.fbKeys[idx]
+		j.mu.RUnlock()
+		return kd
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if idx, ok := j.shredIdx[key]; ok {

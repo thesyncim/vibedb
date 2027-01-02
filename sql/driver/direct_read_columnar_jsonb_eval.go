@@ -13,6 +13,14 @@ import (
 )
 
 func (j *directJSONBCol) ensureTags(kd *jsonbKeyData) ([]int64, bool) {
+	j.mu.RLock()
+	if kd.tagsBuilt {
+		out := kd.tags[:j.rows]
+		j.mu.RUnlock()
+		return out, true
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if kd.tagsBuilt {
@@ -30,6 +38,14 @@ func (j *directJSONBCol) ensureTags(kd *jsonbKeyData) ([]int64, bool) {
 }
 
 func (j *directJSONBCol) ensurePresent(kd *jsonbKeyData) ([]int64, bool) {
+	j.mu.RLock()
+	if kd.presentBuilt {
+		out := kd.present[:j.rows]
+		j.mu.RUnlock()
+		return out, true
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if kd.presentBuilt {
@@ -44,25 +60,35 @@ func (j *directJSONBCol) ensurePresent(kd *jsonbKeyData) ([]int64, bool) {
 		if _, err := exprjit.EvalJSONBHasKeyBatch(j.col, kd.keyBytes, j.rowNulls, kd.fbMask, kd.fbNulls); err != nil {
 			return nil, false
 		}
-		for r := range rows {
-			if getBit(kd.fbMask, r) {
-				kd.present[r] = 1
-			} else {
-				kd.present[r] = 0
+		present := kd.present[:rows]
+		fbMask := kd.fbMask
+		for w := range nw {
+			word := fbMask[w]
+			base := w << 6
+			limit := min(64, rows-base)
+			if word == 0 {
+				clear(present[base : base+limit])
+				continue
+			}
+			dst := present[base : base+limit]
+			for b := range dst {
+				dst[b] = int64((word >> uint(b)) & 1)
 			}
 		}
 	} else {
 		hasNulls := len(j.rowNulls) > 0
+		present := kd.present[:rows]
+		keyBytes := kd.keyBytes
 		for r := range rows {
 			if hasNulls && getBit(j.rowNulls, r) {
-				kd.present[r] = 0
+				present[r] = 0
 				continue
 			}
 			doc, ok := jsonbDocValueAt(j.col, r)
-			if ok && doc.Exists(kd.keyBytes) {
-				kd.present[r] = 1
+			if ok && doc.Exists(keyBytes) {
+				present[r] = 1
 			} else {
-				kd.present[r] = 0
+				present[r] = 0
 			}
 		}
 	}
@@ -71,6 +97,14 @@ func (j *directJSONBCol) ensurePresent(kd *jsonbKeyData) ([]int64, bool) {
 }
 
 func (j *directJSONBCol) ensureI64(kd *jsonbKeyData) ([]int64, []uint64, bool) {
+	j.mu.RLock()
+	if kd.i64Built {
+		vals, nulls := kd.i64s[:j.rows], kd.i64Nulls
+		j.mu.RUnlock()
+		return vals, nulls, true
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if kd.i64Built {
@@ -88,6 +122,14 @@ func (j *directJSONBCol) ensureI64(kd *jsonbKeyData) ([]int64, []uint64, bool) {
 }
 
 func (j *directJSONBCol) ensureF64(kd *jsonbKeyData) ([]float64, []uint64, bool) {
+	j.mu.RLock()
+	if kd.f64Built {
+		vals, nulls, ok := kd.f64s[:j.rows], kd.f64Nulls, !kd.hasBigNum
+		j.mu.RUnlock()
+		return vals, nulls, ok
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if kd.f64Built {
@@ -101,33 +143,59 @@ func (j *directJSONBCol) ensureF64(kd *jsonbKeyData) ([]float64, []uint64, bool)
 		return nil, nil, false
 	}
 	hasNulls := len(j.rowNulls) > 0
-	for r := range rows {
-		if getBit(kd.f64Nulls, r) || (hasNulls && getBit(j.rowNulls, r)) {
+	f64s := kd.f64s[:rows]
+	f64Nulls := kd.f64Nulls
+	rowNulls := j.rowNulls
+	keyBytes := kd.keyBytes
+	col := j.col
+	for w := range nw {
+		skip := f64Nulls[w]
+		if hasNulls && w < len(rowNulls) {
+			skip |= rowNulls[w]
+		}
+		if skip == ^uint64(0) {
 			continue
 		}
-		f := kd.f64s[r]
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			kd.hasBigNum = true
-			setBit(kd.f64Nulls, r)
-			continue
-		}
-		doc, ok := jsonbDocValueAt(j.col, r)
-		if !ok || doc.Kind() != jsonb.Object {
-			continue
-		}
-		sub, found := doc.Get(kd.keyBytes)
-		if found && sub.Kind() == jsonb.Number {
-			if _, _, _, exact := jsonbNumberExactFloat64(sub); !exact {
+		base := w << 6
+		limit := min(64, rows-base)
+		for b := range limit {
+			if (skip & (uint64(1) << uint(b))) != 0 {
+				continue
+			}
+			r := base + b
+			f := f64s[r]
+			if math.IsNaN(f) || math.IsInf(f, 0) {
 				kd.hasBigNum = true
-				break
+				setBit(f64Nulls, r)
+				continue
+			}
+			doc, ok := jsonbDocValueAt(col, r)
+			if !ok || doc.Kind() != jsonb.Object {
+				continue
+			}
+			sub, found := doc.Get(keyBytes)
+			if found && sub.Kind() == jsonb.Number {
+				if _, _, _, exact := jsonbNumberExactFloat64(sub); !exact {
+					kd.hasBigNum = true
+					goto done
+				}
 			}
 		}
 	}
+done:
 	kd.f64Built = true
 	return kd.f64s[:rows], kd.f64Nulls, !kd.hasBigNum
 }
 
 func (j *directJSONBCol) ensureBool(kd *jsonbKeyData) ([]int64, []uint64, bool) {
+	j.mu.RLock()
+	if kd.boolBuilt {
+		vals, nulls := kd.bools[:j.rows], kd.boolNulls
+		j.mu.RUnlock()
+		return vals, nulls, true
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if kd.boolBuilt {
@@ -145,6 +213,19 @@ func (j *directJSONBCol) ensureBool(kd *jsonbKeyData) ([]int64, []uint64, bool) 
 }
 
 func (j *directJSONBCol) ensureStrViews(kd *jsonbKeyData, rawOnly bool) ([]exprjit.StringView16, []byte, []uint64, bool, bool) {
+	j.mu.RLock()
+	if rawOnly && kd.rawStrBuilt {
+		v, a, n, asc := kd.rawStrViews[:j.rows], kd.rawStrArena.Bytes(), kd.rawStrNulls, kd.rawStrAllASCII
+		j.mu.RUnlock()
+		return v, a, n, asc, true
+	}
+	if !rawOnly && kd.strBuilt {
+		v, a, n, asc := kd.strViews[:j.rows], kd.strArena.Bytes(), kd.strNulls, kd.allASCII
+		j.mu.RUnlock()
+		return v, a, n, asc, true
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.ensureStrViewsLocked(kd, rawOnly)
@@ -273,12 +354,23 @@ func (j *directJSONBCol) evalUnshreddedStrPred(kd *jsonbKeyData, target []byte, 
 }
 
 func encodeStrPrefixBEBiased(raw []byte) int64 {
+	if len(raw) >= 8 {
+		return int64(binary.BigEndian.Uint64(raw) ^ (uint64(1) << 63))
+	}
 	var buf [8]byte
 	copy(buf[:], raw)
 	return int64(binary.BigEndian.Uint64(buf[:]) ^ (uint64(1) << 63))
 }
 
 func (j *directJSONBCol) ensureStrPrefixBE(kd *jsonbKeyData) ([]int64, []exprjit.StringView16, []byte, []uint64, bool) {
+	j.mu.RLock()
+	if kd.prefixBuilt && kd.strBuilt {
+		p, v, a, n := kd.strPrefixBE[:j.rows], kd.strViews[:j.rows], kd.strArena.Bytes(), kd.strNulls
+		j.mu.RUnlock()
+		return p, v, a, n, true
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	views, arena, nulls, _, ok := j.ensureStrViewsLocked(kd, false)
@@ -303,6 +395,14 @@ func (j *directJSONBCol) ensureStrPrefixBE(kd *jsonbKeyData) ([]int64, []exprjit
 }
 
 func (j *directJSONBCol) ensureNumericCast(kd *jsonbKeyData) ([]int64, []float64, []uint64, bool, bool) {
+	j.mu.RLock()
+	if kd.numParseBuilt {
+		i64s, f64s, nulls, allInt, ok := kd.numParseI64, kd.numParseF64, kd.numParseNulls, kd.numParseAllInt, kd.numParseOK
+		j.mu.RUnlock()
+		return i64s, f64s, nulls, allInt, ok
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if kd.numParseBuilt {
@@ -381,6 +481,16 @@ func (j *directJSONBCol) evalContainsBitmap(needle jsonb.Value, dst []uint64) []
 }
 
 func (j *directJSONBCol) ensureContainsCached(needleRaw []byte) []uint64 {
+	j.mu.RLock()
+	for i := range j.contains {
+		if bytes.Equal(j.contains[i].needle, needleRaw) {
+			bits := j.contains[i].bits
+			j.mu.RUnlock()
+			return bits
+		}
+	}
+	j.mu.RUnlock()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	for i := range j.contains {

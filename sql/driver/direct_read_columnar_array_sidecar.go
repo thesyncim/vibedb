@@ -2,11 +2,15 @@ package driver
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type arrayRowCollector struct {
@@ -67,7 +71,7 @@ func (c *arrayRowCollector) markNullElem(row int) {
 }
 
 func (c *arrayRowCollector) internStr(b []byte) (uint32, bool) {
-	if code, ok := c.dictStr[string(b)]; ok {
+	if code, ok := c.dictStr[byteview.String(b)]; ok {
 		return code, true
 	}
 	code := uint32(c.numDistinct)
@@ -100,14 +104,27 @@ func (c *arrayRowCollector) internUUID(hi, lo int64) (uint32, bool) {
 	return code, c.dictBytes <= arrayMaxSidecarBytes/2
 }
 
+const (
+	swarLoMask    = 0x0101010101010101
+	swarHiMask    = 0x8080808080808080
+	swarQuoteMask = 0x2222222222222222
+	swarSlashMask = 0x5c5c5c5c5c5c5c5c
+)
+
+func swarHasZeroByte(x uint64) uint64 {
+	return (x - swarLoMask) &^ x & swarHiMask
+}
+
 func skipJSONWS[S ~string | ~[]byte](s S, i int) int {
 	for i < len(s) {
-		switch s[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
+		ch := s[i]
+		if ch > ' ' {
 			return i
 		}
+		if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+			return i
+		}
+		i++
 	}
 	return i
 }
@@ -119,6 +136,17 @@ func scanJSONStringRaw(b []byte, i int) (raw []byte, next int, ok bool) {
 	start := i + 1
 	i = start
 	for i < len(b) {
+		for i+8 <= len(b) {
+			w := binary.LittleEndian.Uint64(b[i:])
+			if m := swarHasZeroByte(w^swarQuoteMask) | swarHasZeroByte(w^swarSlashMask); m != 0 {
+				i += bits.TrailingZeros64(m) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= len(b) {
+			break
+		}
 		ch := b[i]
 		if ch == '"' {
 			return b[start:i], i + 1, true
@@ -132,46 +160,64 @@ func scanJSONStringRaw(b []byte, i int) (raw []byte, next int, ok bool) {
 	return nil, 0, false
 }
 
-func decodeJSONStrRaw(quoted []byte, dst []byte) ([]byte, bool) {
+func decodeJSONStrRaw(quoted []byte, dst []byte) (out []byte, escaped, ok bool) {
 	raw := quoted[1 : len(quoted)-1]
 	if bytes.IndexByte(raw, '\\') < 0 {
-		return raw, true
+		return raw, false, true
 	}
-	out, ok := unescapeJSONStringBytes(dst[:0], quoted)
-	return out, ok
+	out, ok = unescapeJSONStringBytes(dst[:0], quoted)
+	return out, true, ok
 }
 
 func parseJSONIntToken(b []byte, i int) (val int64, next int, ok bool) {
-	start := i
+	neg := false
 	if i < len(b) && b[i] == '-' {
+		neg = true
 		i++
 	}
-	if i >= len(b) || b[i] < '0' || b[i] > '9' {
+	if i >= len(b) {
 		return 0, 0, false
 	}
-	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+	d := b[i] - '0'
+	if d > 9 {
+		return 0, 0, false
+	}
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit++
+	}
+	acc := uint64(d)
+	i++
+	for i < len(b) {
+		d = b[i] - '0'
+		if d > 9 {
+			break
+		}
+		if acc > (limit-uint64(d))/10 {
+			return 0, 0, false
+		}
+		acc = acc*10 + uint64(d)
 		i++
 	}
 	if i < len(b) && (b[i] == '.' || b[i] == 'e' || b[i] == 'E') {
 		return 0, 0, false
 	}
-	v, err := strconv.ParseInt(string(b[start:i]), 10, 64)
-	if err != nil {
-		return 0, 0, false
+	if neg {
+		return -int64(acc), i, true
 	}
-	return v, i, true
+	return int64(acc), i, true
 }
 
 func (c *arrayRowCollector) decodeRowString(raw []byte, i int) (decoded []byte, next int, ok bool) {
-	sRaw, nx, okS := scanJSONStringRaw(raw, i)
+	_, nx, okS := scanJSONStringRaw(raw, i)
 	if !okS {
 		return nil, 0, false
 	}
-	decoded, okD := decodeJSONStrRaw(raw[i:nx], c.strBuf)
+	decoded, escaped, okD := decodeJSONStrRaw(raw[i:nx], c.strBuf)
 	if !okD {
 		return nil, 0, false
 	}
-	if bytes.IndexByte(sRaw, '\\') >= 0 {
+	if escaped {
 		c.strBuf = decoded
 	}
 	return decoded, nx, true
@@ -198,7 +244,7 @@ func (c *arrayRowCollector) parseRowElem(raw []byte, i int) (code uint32, next i
 			return 0, 0, false
 		}
 		if c.allUUID {
-			if _, _, okU := parseUUIDAnyBiased(string(decoded)); !okU {
+			if _, _, okU := parseUUIDAnyBiased(byteview.String(decoded)); !okU {
 				c.allUUID = false
 			}
 		}
@@ -216,7 +262,7 @@ func (c *arrayRowCollector) parseRowElem(raw []byte, i int) (code uint32, next i
 		if !okS {
 			return 0, 0, false
 		}
-		hi, lo, okU := parseUUIDAnyBiased(string(decoded))
+		hi, lo, okU := parseUUIDAnyBiased(byteview.String(decoded))
 		if !okU {
 			return 0, 0, false
 		}
@@ -229,8 +275,11 @@ func (c *arrayRowCollector) parseRowElem(raw []byte, i int) (code uint32, next i
 
 func (c *arrayRowCollector) parseRow(row int, raw []byte) bool {
 	i := skipJSONWS(raw, 0)
-	if i >= len(raw) || bytes.HasPrefix(raw[i:], []byte("null")) {
-		if i < len(raw) && skipJSONWS(raw, i+4) == len(raw) {
+	if i >= len(raw) {
+		return false
+	}
+	if len(raw)-i >= 4 && string(raw[i:i+4]) == "null" {
+		if skipJSONWS(raw, i+4) == len(raw) {
 			c.markRowNull(row)
 			c.rowOffs = append(c.rowOffs, uint32(len(c.rowCodes)))
 			return true
@@ -252,7 +301,7 @@ func (c *arrayRowCollector) parseRow(row int, raw []byte) bool {
 		if i >= len(raw) {
 			return false
 		}
-		if bytes.HasPrefix(raw[i:], []byte("null")) {
+		if len(raw)-i >= 4 && string(raw[i:i+4]) == "null" {
 			c.markNullElem(row)
 			i += 4
 		} else {
@@ -351,15 +400,18 @@ func (c *arrayRowCollector) finish(gen uint64) *arrayColSidecar {
 	}
 	arena := make([]uint64, totalWords)
 	bitmaps := make([][]uint64, c.numDistinct)
+	words := c.words
 	for code := range c.numDistinct {
-		base := code * c.words
-		bitmaps[code] = arena[base : base+c.words]
+		base := code * words
+		bitmaps[code] = arena[base : base+words : base+words]
 	}
+	rowOffs := c.rowOffs
+	rowCodes := c.rowCodes
 	for r := range c.rows {
-		s, e := c.rowOffs[r], c.rowOffs[r+1]
+		s, e := rowOffs[r], rowOffs[r+1]
 		w := r >> 6
 		bit := uint64(1) << uint(r&63)
-		for _, code := range c.rowCodes[s:e] {
+		for _, code := range rowCodes[s:e] {
 			bitmaps[code][w] |= bit
 		}
 	}
@@ -452,12 +504,13 @@ func parseJSONArrayTextItems(s string, dst *[]string, hasNull *bool) bool {
 		*dst = out
 		return skipJSONWS(s, i+1) == len(s)
 	}
+	sb := byteview.Bytes(s)
 	var tmp []byte
 	for {
 		if i >= len(s) {
 			return false
 		}
-		if strings.HasPrefix(s[i:], "null") {
+		if len(s)-i >= 4 && s[i:i+4] == "null" {
 			*hasNull = true
 			i += 4
 		} else if s[i] == '"' {
@@ -466,6 +519,17 @@ func parseJSONArrayTextItems(s string, dst *[]string, hasNull *bool) bool {
 			hasEsc := false
 			closed := false
 			for i < len(s) {
+				for i+8 <= len(sb) {
+					w := binary.LittleEndian.Uint64(sb[i:])
+					if m := swarHasZeroByte(w^swarQuoteMask) | swarHasZeroByte(w^swarSlashMask); m != 0 {
+						i += bits.TrailingZeros64(m) >> 3
+						break
+					}
+					i += 8
+				}
+				if i >= len(s) {
+					break
+				}
 				ch := s[i]
 				if ch == '"' {
 					closed = true
@@ -484,7 +548,7 @@ func parseJSONArrayTextItems(s string, dst *[]string, hasNull *bool) bool {
 			if !hasEsc {
 				out = append(out, s[start:i])
 			} else {
-				dec, okD := unescapeJSONStringBytes(tmp[:0], []byte(s[start-1:i+1]))
+				dec, okD := unescapeJSONStringBytes(tmp[:0], sb[start-1:i+1])
 				if !okD {
 					return false
 				}
@@ -601,7 +665,7 @@ func coerceArrayTextArg(raw any, dst *[]string, hasNull *bool) bool {
 	case string:
 		return parsePGOrJSONArrayItems(xs, dst, hasNull)
 	case []byte:
-		return parsePGOrJSONArrayItems(string(xs), dst, hasNull)
+		return parsePGOrJSONArrayItems(byteview.String(xs), dst, hasNull)
 	case []string:
 		*dst = append((*dst)[:0], xs...)
 		return true
@@ -653,7 +717,7 @@ func coerceArrayIntArg(raw any, dst *[]int64, hasNull *bool) bool {
 		}
 		return true
 	case []byte:
-		return coerceArrayIntArg(string(xs), dst, hasNull)
+		return coerceArrayIntArg(byteview.String(xs), dst, hasNull)
 	case []int64:
 		*dst = append((*dst)[:0], xs...)
 		return true
@@ -717,8 +781,8 @@ func parsePGOrJSONArrayIntItems(raw string, dst *[]int64, hasNull *bool) bool {
 			*hasNull = true
 			continue
 		}
-		v, err := strconv.ParseInt(tok, 10, 64)
-		if err != nil {
+		v, nx, okI := parseJSONIntToken(byteview.Bytes(tok), 0)
+		if !okI || nx != len(tok) {
 			return false
 		}
 		out = append(out, v)

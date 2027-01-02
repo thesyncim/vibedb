@@ -1069,3 +1069,140 @@ func BenchmarkColumnarArrayOverlapFilterCountMaskJIT(b *testing.B) {
 func BenchmarkColumnarArrayOverlapFilterCountMaskQueryScan(b *testing.B) {
 	benchArrayAggDirectVsOracle(b, 8192, 32, `SELECT COUNT(*) FILTER (WHERE tags && ARRAY['t003','t011']) FROM events`, false)
 }
+
+func TestArrayParserFastPaths(t *testing.T) {
+	// skipJSONWS
+	if got := skipJSONWS([]byte("   \t\r\n  [\"a\"]"), 0); got != 8 {
+		t.Fatalf("skipJSONWS bytes = %d, want 8", got)
+	}
+	if got := skipJSONWS("{\"a\":1}", 0); got != 0 {
+		t.Fatalf("skipJSONWS tight = %d, want 0", got)
+	}
+	if got := skipJSONWS(" \t\r\n", 0); got != 4 {
+		t.Fatalf("skipJSONWS all ws = %d, want 4", got)
+	}
+	// scanJSONStringRaw
+	strCases := []struct {
+		in   string
+		want string
+		next int
+		ok   bool
+	}{
+		{`""`, "", 2, true},
+		{`"abc"`, "abc", 5, true},
+		{`"0123456789abcdef"`, "0123456789abcdef", 18, true},
+		{`"a\"b\\c"`, `a\"b\\c`, 9, true},
+		{`"unterminated`, "", 0, false},
+		{`"trailing\`, "", 0, false},
+		{`notquoted`, "", 0, false},
+	}
+	for _, tc := range strCases {
+		got, nx, ok := scanJSONStringRaw([]byte(tc.in), 0)
+		if ok != tc.ok || (ok && (string(got) != tc.want || nx != tc.next)) {
+			t.Errorf("scanJSONStringRaw(%q) = (%q, %d, %v), want (%q, %d, %v)", tc.in, got, nx, ok, tc.want, tc.next, tc.ok)
+		}
+	}
+	// parseJSONIntToken
+	intCases := []struct {
+		in   string
+		want int64
+		next int
+		ok   bool
+	}{
+		{"0", 0, 1, true},
+		{"-0", 0, 2, true},
+		{"42,", 42, 2, true},
+		{"-1234567890]", -1234567890, 11, true},
+		{"9223372036854775807", 9223372036854775807, 19, true},
+		{"-9223372036854775808", -9223372036854775808, 20, true},
+		{"9223372036854775808", 0, 0, false},
+		{"-9223372036854775809", 0, 0, false},
+		{"1.5", 0, 0, false},
+		{"1e3", 0, 0, false},
+		{"-", 0, 0, false},
+		{"abc", 0, 0, false},
+	}
+	for _, tc := range intCases {
+		got, nx, ok := parseJSONIntToken([]byte(tc.in), 0)
+		if ok != tc.ok || (ok && (got != tc.want || nx != tc.next)) {
+			t.Errorf("parseJSONIntToken(%q) = (%d, %d, %v), want (%d, %d, %v)", tc.in, got, nx, ok, tc.want, tc.next, tc.ok)
+		}
+	}
+}
+
+func BenchmarkArraySidecarAndParsers(b *testing.B) {
+	// Text & int row collector parsing (cold sidecar build core loop).
+	textRows := make([][]byte, 2048)
+	intRows := make([][]byte, 2048)
+	for i := range textRows {
+		textRows[i] = []byte(fmt.Sprintf(`["tag_%02d", "common_shared_label", "dept_%02d"]`, i%64, i%16))
+		intRows[i] = []byte(fmt.Sprintf(`[%d, %d, %d, %d]`, i%100, -i%50, 100000+i%200, 42))
+	}
+	b.Run("CollectorParse_Text_2048", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			c := newArrayRowCollector(arrElemText, len(textRows))
+			for r, raw := range textRows {
+				if !c.parseRow(r, raw) {
+					b.Fatal("parseRow failed")
+				}
+			}
+			_ = c.finish(1)
+		}
+	})
+	b.Run("CollectorParse_Int_2048", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			c := newArrayRowCollector(arrElemInt, len(intRows))
+			for r, raw := range intRows {
+				if !c.parseRow(r, raw) {
+					b.Fatal("parseRow failed")
+				}
+			}
+			_ = c.finish(1)
+		}
+	})
+	b.Run("CollectorParse_Text_Bitmap_2048", func(b *testing.B) {
+		rows := make([][]byte, 2048)
+		for i := range rows {
+			rows[i] = []byte(fmt.Sprintf(`["tag_%03d", "common_shared_label", "dept_%03d"]`, i%128, i%96))
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			c := newArrayRowCollector(arrElemText, len(rows))
+			for r, raw := range rows {
+				if !c.parseRow(r, raw) {
+					b.Fatal("parseRow failed")
+				}
+			}
+			_ = c.finish(1)
+		}
+	})
+	b.Run("CoerceArrayTextArg_Bytes", func(b *testing.B) {
+		arg := []byte(`  [ "alpha_long_tag_01" , "beta_long_tag_02" , "gamma_long_tag_03" ] `)
+		var dst []string
+		var hasNull bool
+		b.ReportAllocs()
+		for range b.N {
+			if !coerceArrayTextArg(arg, &dst, &hasNull) {
+				b.Fatal("coerce failed")
+			}
+		}
+	})
+	b.Run("CoerceArrayIntArg_Bytes", func(b *testing.B) {
+		arg := []byte(`[123, -456, 7890123, 42]`)
+		var dst []int64
+		var hasNull bool
+		b.ReportAllocs()
+		for range b.N {
+			if !coerceArrayIntArg(arg, &dst, &hasNull) {
+				b.Fatal("coerce failed")
+			}
+		}
+	})
+}
+
+func BenchmarkColumnarArraySingleCodeBitmapJIT(b *testing.B) {
+	benchArrayAggDirectVsOracle(b, 8192, 128, `SELECT COUNT(*) FROM events WHERE tags && ARRAY['t003']`, true)
+}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
@@ -596,5 +597,127 @@ func TestWave17PlainScanJSONBParityAndAllocs(t *testing.T) {
 				t.Fatalf("warm allocs(%s) = %.2f, want 0", tc.name, allocs)
 			}
 		})
+	}
+}
+
+func TestJSONBBytesAllASCIIFast(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"", true},
+		{"a", true},
+		{"hello", true},
+		{"1234567", true},
+		{"12345678", true},
+		{"1234567890abcdef", true},
+		{"1234567890abcdefX", true},
+		{"\x7f", true},
+		{"\x80", false},
+		{"1234567\x80", false},
+		{"\x801234567", false},
+		{"12345678\xff90abcdef", false},
+		{"ascii prefix café", false},
+		{"0123456789abcdef\x80", false},
+	}
+	for _, tc := range cases {
+		if got := bytesAllASCIIFast([]byte(tc.in)); got != tc.want {
+			t.Errorf("bytesAllASCIIFast(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func BenchmarkJSONBShredAndContainsShapes(b *testing.B) {
+	ctx := b.Context()
+	dbJ, sessJ := setupWave16JSONBItemsDB(b, 20_000)
+	defer dbJ.Close()
+	defer sessJ.Close()
+
+	// Shred / ensureJSONB benchmark (rebuilding fresh directJSONBCol each iter).
+	b.Run("EnsureJSONB_And_Shred_20k", func(b *testing.B) {
+		p, err := sessJ.Prepare(ctx, `SELECT COUNT(*) FROM items WHERE attrs ? 'cat'`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer p.Close()
+		work := make([]byte, 0, 128)
+		if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], []int32{pgDirectOIDInt8}, []int16{1}, nil, nil); err != nil || !h {
+			b.Fatalf("warmup: h=%v err=%v", h, err)
+		}
+		sc := p.statement.directColScan
+		var srcCol *directColumnarCol
+		for _, c := range sc.cache.cols {
+			if c != nil && c.jsonb != nil {
+				srcCol = c
+				break
+			}
+		}
+		if srcCol == nil {
+			b.Fatal("JSONB column not found in cache")
+		}
+		rows := sc.cache.rows
+		col := &directColumnarCol{
+			typ:      srcCol.typ,
+			arena:    srcCol.arena,
+			byteOff:  srcCol.byteOff,
+			byteLen:  srcCol.byteLen,
+			hasNulls: srcCol.hasNulls,
+			nulls:    srcCol.nulls,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			col.jsonb = nil
+			col.jsonbOnce = sync.Once{}
+			if _, ok := col.ensureJSONB(rows); !ok {
+				b.Fatal("ensureJSONB failed")
+			}
+		}
+	})
+
+	b.Run("BytesAllASCIIFast_32B", func(b *testing.B) {
+		src := []byte("delta_long_prefix_01_extra_bytes")
+		b.ReportAllocs()
+		for range b.N {
+			if !bytesAllASCIIFast(src) {
+				b.Fatal("unexpected non-ascii")
+			}
+		}
+	})
+
+	// Compare @> shapes: single bool, single num, single str, flat multi-key.
+	i8 := pgDirectOIDInt8
+	binFmt := []int16{1}
+	shapes := []struct {
+		name string
+		sql  string
+	}{
+		{"Contains_SingleBool", `SELECT COUNT(*) FROM items WHERE attrs @> '{"flag": true}'`},
+		{"Contains_SingleNum", `SELECT COUNT(*) FROM items WHERE attrs @> '{"num": 1}'`},
+		{"Contains_SingleStr", `SELECT COUNT(*) FROM items WHERE attrs @> '{"cat": "alpha"}'`},
+		{"Contains_Flat2Key", `SELECT COUNT(*) FROM items WHERE attrs @> '{"cat": "alpha", "flag": true}'`},
+	}
+	for _, sc := range shapes {
+		p, err := sessJ.Prepare(ctx, sc.sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		work := make([]byte, 0, 128)
+		b.Run(sc.name, func(b *testing.B) {
+			if _, _, h, err := p.WriteDirectPGv3(ctx, work[:0], []int32{i8}, binFmt, nil, nil); err != nil || !h {
+				b.Fatalf("warmup: h=%v err=%v", h, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var h bool
+				var werr error
+				work, _, h, werr = p.WriteDirectPGv3(ctx, work[:0], []int32{i8}, binFmt, nil, nil)
+				if werr != nil || !h {
+					b.Fatalf("exec: h=%v err=%v", h, werr)
+				}
+			}
+		})
+		p.Close()
 	}
 }

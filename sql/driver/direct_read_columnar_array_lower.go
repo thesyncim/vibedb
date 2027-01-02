@@ -459,13 +459,13 @@ func lowerStrInHashProbe(b *durableWhereBuilder, ext *durableScanWhereExt, ex *s
 		}
 	}
 	hasNullLit := false
-	strs := make([][]byte, 0, len(ex.List))
+	strs := make([]string, 0, len(ex.List))
 	for i := range ex.List {
 		switch ex.List[i].Kind {
 		case sqlast.OperandNull:
 			hasNullLit = true
 		case sqlast.OperandString:
-			strs = append(strs, []byte(ex.List[i].Text))
+			strs = append(strs, ex.List[i].Text)
 		default:
 			return -1, false
 		}
@@ -485,10 +485,12 @@ func lowerStrInHashProbe(b *durableWhereBuilder, ext *durableScanWhereExt, ex *s
 		return -1, false
 	}
 	slot := uint8(len(ext.strProbes))
+	var tbl exprjit.StrProbeTable
+	exprjit.BuildStrProbeTableStringsInto(&tbl, strs)
 	ext.strProbes = append(ext.strProbes, durableStrProbeSet{
 		slot:   slot,
 		argIdx: -1,
-		tbl:    exprjit.BuildStrProbeTable(strs),
+		tbl:    tbl,
 	})
 	ext.usesStrView = true
 	node, ok := b.push(exprjit.StrViewHashProbe(colSlot, int(slot)))
