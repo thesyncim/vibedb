@@ -405,6 +405,7 @@ type columnarRawScanJob struct {
 	durableGen     uint64
 	router         *storeio.ResidentPrimaryRouter
 	useRouter      bool
+	prime          bool
 	residentRoutes []storeio.ResidentPrimaryRoute
 	catalogRoutes  []storeio.SegmentedTabletRouterRoute
 	totalRoutes    int
@@ -506,9 +507,24 @@ func runColumnarRawScanWorker(job *columnarRawScanJob, workerID int, blockView *
 	fn := job.fn
 	blockView.setScanContext(c, job.state, readWin, durableGen)
 	defer func() { *blockView = ColumnarRawBlockView{} }()
-	for !job.stopFlag.Load() {
-		idx := int(job.nextIdx.Add(1) - 1)
-		if idx >= totalRoutes {
+	// Warm each worker with consecutive routes. A fixed stride can give
+	// a worker the same subset of a repeating dictionary on every stripe.
+	// Subsequent scans claim individual routes to balance uneven work.
+	idx, end := 0, totalRoutes
+	if job.prime {
+		workers := len(job.errs)
+		size, extra := totalRoutes/workers, totalRoutes%workers
+		idx = workerID*size + min(workerID, extra)
+		end = idx + size
+		if workerID < extra {
+			end++
+		}
+	}
+	for ; !job.stopFlag.Load(); idx++ {
+		if !job.prime {
+			idx = int(job.nextIdx.Add(1) - 1)
+		}
+		if idx >= end {
 			return
 		}
 		var (
@@ -730,6 +746,7 @@ func (c *Table) dispatchColumnarRawWorkers(
 	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
 ) error {
 	job := &scratch.job
+	job.prime = len(job.errs) != workers || job.totalRoutes != totalRoutes
 	if cap(job.errs) < workers {
 		job.errs = make([]error, workers)
 	}
@@ -773,6 +790,10 @@ func (c *Table) dispatchColumnarRawWorkers(
 		}
 	}
 	clear(errs)
+	if firstErr != nil {
+		// A stopped scan may have skipped some workers.
+		job.totalRoutes = 0
+	}
 	job.c = nil
 	job.state = nil
 	job.readWin = nil
