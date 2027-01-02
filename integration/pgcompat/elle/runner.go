@@ -14,11 +14,20 @@ import (
 	"github.com/thesyncim/vibedb/integration/pgcompat/pgdiff"
 )
 
+// TableSpec describes a physical table backing a subset of logical keys.
+type TableSpec struct {
+	Name  string
+	Using string // Empty for default document/heap table, or e.g. "columnar".
+	Keys  []int
+}
+
 // WorkloadConfig controls a concurrent black-box Elle list-append run over pgwire.
 type WorkloadConfig struct {
 	Target          isolation.Target
 	Table           string
-	Isolation       string // "READ COMMITTED", "REPEATABLE READ", or "SERIALIZABLE"
+	TableUsing      string      // Optional storage access method for Table (e.g. "columnar").
+	Tables          []TableSpec // Optional multi-table layout (e.g. mixed document + columnar).
+	Isolation       string      // "READ COMMITTED", "REPEATABLE READ", or "SERIALIZABLE"
 	Keys            []int
 	Clients         int
 	TxnsPerClient   int
@@ -27,11 +36,38 @@ type WorkloadConfig struct {
 	MaxRetries      int
 	Seed            int64
 	ReadOnlyRatio   float64
-	CrossKeyForce   bool // When true and len(Keys)>=2, every read-write txn touches at least Keys[0] and Keys[len-1].
-	SkipCreateTable bool // When true, assumes cfg.Table already exists (e.g., pre-created RF3 shard table).
+	CrossKeyForce   bool // When true and len(Keys)>=2, every read-write txn touches at least Keys[0] and Keys[len-1] (or first and last table).
+	SkipCreateTable bool // When true, assumes table(s) already exist (e.g., pre-created RF3 shard table).
 	Timeout         time.Duration
 	FaultInjectHook func(ctx context.Context, committedSoFar *atomic.Int64) error
 	AllowUnknown    bool // When true (e.g., during leader failover), transport errors record OutcomeUnknown.
+}
+
+func resolveTables(table, using string, keys []int, tables []TableSpec) ([]TableSpec, []int, map[int]string, error) {
+	if len(tables) == 0 {
+		if len(keys) == 0 {
+			keys = []int{1, 2, 3, 4}
+		}
+		tables = []TableSpec{{Name: table, Using: using, Keys: keys}}
+	}
+	keyTable := make(map[int]string)
+	var allKeys []int
+	for _, ts := range tables {
+		if ts.Name == "" {
+			return nil, nil, nil, fmt.Errorf("table spec has empty name")
+		}
+		if len(ts.Keys) == 0 {
+			return nil, nil, nil, fmt.Errorf("table %s has no keys", ts.Name)
+		}
+		for _, k := range ts.Keys {
+			if prev, dup := keyTable[k]; dup {
+				return nil, nil, nil, fmt.Errorf("key %d assigned to both %s and %s", k, prev, ts.Name)
+			}
+			keyTable[k] = ts.Name
+			allKeys = append(allKeys, k)
+		}
+	}
+	return tables, allKeys, keyTable, nil
 }
 
 // RunStats records exact retry and abort accounting for a workload run.
@@ -83,25 +119,39 @@ func RunListAppend(ctx context.Context, cfg WorkloadConfig) (WorkloadReport, err
 		cfg.Keys = []int{1, 2, 3, 4}
 	}
 
+	tables, allKeys, keyTable, err := resolveTables(cfg.Table, cfg.TableUsing, cfg.Keys, cfg.Tables)
+	if err != nil {
+		return WorkloadReport{}, err
+	}
+	cfg.Keys = allKeys
+
 	admin, err := dialWithRetry(ctx, cfg.Target.DSN, cfg.Timeout)
 	if err != nil {
 		return WorkloadReport{}, fmt.Errorf("dial admin (%s): %w", cfg.Target.Name, err)
 	}
 	defer admin.Close()
 
-	// Create and seed the list-append table using TEXT comma-separated encoding,
-	// which executes identically on VibeDB (standalone and RF3) and PostgreSQL 18.6.
+	// Create and seed the list-append table(s) using TEXT comma-separated encoding,
+	// which executes identically on VibeDB (document, columnar, RF3) and PostgreSQL 18.6.
 	if !cfg.SkipCreateTable {
-		if err := execMustOK(ctx, admin, cfg.Timeout, fmt.Sprintf("CREATE TABLE %s (id INTEGER PRIMARY KEY, vals TEXT NOT NULL)", cfg.Table)); err != nil {
-			return WorkloadReport{}, fmt.Errorf("create table %s: %w", cfg.Table, err)
+		for _, ts := range tables {
+			ddl := fmt.Sprintf("CREATE TABLE %s (id INTEGER PRIMARY KEY, vals TEXT NOT NULL)", ts.Name)
+			if ts.Using != "" {
+				ddl += " USING " + ts.Using
+			}
+			if err := execMustOK(ctx, admin, cfg.Timeout, ddl); err != nil {
+				return WorkloadReport{}, fmt.Errorf("create table %s: %w", ts.Name, err)
+			}
 		}
 	}
-	for _, k := range cfg.Keys {
-		if cfg.SkipCreateTable {
-			_, _ = execTimeout(ctx, admin, cfg.Timeout, fmt.Sprintf("DELETE FROM %s WHERE id = %d", cfg.Table, k))
-		}
-		if err := execMustOK(ctx, admin, cfg.Timeout, fmt.Sprintf("INSERT INTO %s (id, vals) VALUES (%d, '')", cfg.Table, k)); err != nil {
-			return WorkloadReport{}, fmt.Errorf("seed key %d: %w", k, err)
+	for _, ts := range tables {
+		for _, k := range ts.Keys {
+			if cfg.SkipCreateTable {
+				_, _ = execTimeout(ctx, admin, cfg.Timeout, fmt.Sprintf("DELETE FROM %s WHERE id = %d", ts.Name, k))
+			}
+			if err := execMustOK(ctx, admin, cfg.Timeout, fmt.Sprintf("INSERT INTO %s (id, vals) VALUES (%d, '')", ts.Name, k)); err != nil {
+				return WorkloadReport{}, fmt.Errorf("seed key %d in %s: %w", k, ts.Name, err)
+			}
 		}
 	}
 
@@ -156,7 +206,7 @@ func RunListAppend(ctx context.Context, cfg WorkloadConfig) (WorkloadReport, err
 				}
 				nOps := cfg.MinOps + rng.Intn(cfg.MaxOps-cfg.MinOps+1)
 				readOnly := rng.Float64() < cfg.ReadOnlyRatio
-				plan := makeOpPlan(rng, cfg.Keys, nOps, readOnly, cfg.CrossKeyForce)
+				plan := makeOpPlanTables(rng, tables, cfg.Keys, nOps, readOnly, cfg.CrossKeyForce)
 
 				committed := false
 				for attempt := 0; attempt <= cfg.MaxRetries; attempt++ {
@@ -184,7 +234,7 @@ func RunListAppend(ctx context.Context, cfg WorkloadConfig) (WorkloadReport, err
 						Ops:       attemptOps,
 					}
 
-					errCode, transportErr := runOneListTxn(ctx, conn, cfg.Table, cfg.Isolation, &tx, cfg.Timeout)
+					errCode, transportErr := runOneListTxn(ctx, conn, keyTable, cfg.Isolation, &tx, cfg.Timeout)
 					tx.EndNS = time.Now().UnixNano()
 					tx.ErrCode = errCode
 
@@ -267,7 +317,7 @@ func RunListAppend(ctx context.Context, cfg WorkloadConfig) (WorkloadReport, err
 		return WorkloadReport{Target: cfg.Target.Name, Isolation: cfg.Isolation, Stats: stats}, fmt.Errorf("fault hook: %w", faultErr)
 	}
 
-	finalStates, err := readFinalStates(ctx, admin, cfg.Table, cfg.Keys, cfg.Timeout)
+	finalStates, err := readFinalStatesTables(ctx, admin, tables, cfg.Keys, cfg.Timeout)
 	if err != nil {
 		return WorkloadReport{Target: cfg.Target.Name, Isolation: cfg.Isolation, Stats: stats}, fmt.Errorf("read final states: %w", err)
 	}
@@ -283,18 +333,30 @@ func RunListAppend(ctx context.Context, cfg WorkloadConfig) (WorkloadReport, err
 	}, nil
 }
 
-func makeOpPlan(rng *rand.Rand, keys []int, nOps int, readOnly bool, crossKeyForce bool) []Op {
+func makeOpPlanTables(rng *rand.Rand, tables []TableSpec, keys []int, nOps int, readOnly bool, crossKeyForce bool) []Op {
 	plan := make([]Op, 0, nOps)
-	if crossKeyForce && len(keys) >= 2 && !readOnly {
-		// Force touching both shard endpoints (e.g. left key and right key).
-		k1, k2 := keys[0], keys[len(keys)-1]
-		if rng.Intn(2) == 0 {
-			k1, k2 = k2, k1
+	if crossKeyForce && !readOnly {
+		var k1, k2 int
+		hasPair := false
+		if len(tables) >= 2 {
+			t1 := tables[0]
+			t2 := tables[len(tables)-1]
+			k1 = t1.Keys[rng.Intn(len(t1.Keys))]
+			k2 = t2.Keys[rng.Intn(len(t2.Keys))]
+			hasPair = true
+		} else if len(keys) >= 2 {
+			k1, k2 = keys[0], keys[len(keys)-1]
+			hasPair = true
 		}
-		if rng.Intn(2) == 0 {
-			plan = append(plan, Op{Kind: OpRead, Key: k1}, Op{Kind: OpAppend, Key: k2})
-		} else {
-			plan = append(plan, Op{Kind: OpAppend, Key: k1}, Op{Kind: OpAppend, Key: k2})
+		if hasPair {
+			if rng.Intn(2) == 0 {
+				k1, k2 = k2, k1
+			}
+			if rng.Intn(2) == 0 {
+				plan = append(plan, Op{Kind: OpRead, Key: k1}, Op{Kind: OpAppend, Key: k2})
+			} else {
+				plan = append(plan, Op{Kind: OpAppend, Key: k1}, Op{Kind: OpAppend, Key: k2})
+			}
 		}
 	}
 	for len(plan) < nOps {
@@ -311,7 +373,7 @@ func makeOpPlan(rng *rand.Rand, keys []int, nOps int, readOnly bool, crossKeyFor
 func runOneListTxn(
 	ctx context.Context,
 	conn *pgdiff.Client,
-	table string,
+	keyTable map[int]string,
 	iso string,
 	tx *Txn,
 	timeout time.Duration,
@@ -330,6 +392,7 @@ func runOneListTxn(
 
 	for i := range tx.Ops {
 		op := &tx.Ops[i]
+		table := keyTable[op.Key]
 		switch op.Kind {
 		case OpRead:
 			q := fmt.Sprintf("SELECT vals FROM %s WHERE id = %d", table, op.Key)
@@ -396,6 +459,20 @@ func runOneListTxn(
 		return codeOrMsg(cres.Err), nil
 	}
 	return "", nil
+}
+
+func readFinalStatesTables(ctx context.Context, admin *pgdiff.Client, tables []TableSpec, keys []int, timeout time.Duration) (map[int][]int, error) {
+	out := make(map[int][]int, len(keys))
+	for _, ts := range tables {
+		part, err := readFinalStates(ctx, admin, ts.Name, ts.Keys, timeout)
+		if err != nil {
+			return nil, fmt.Errorf("table %s: %w", ts.Name, err)
+		}
+		for k, v := range part {
+			out[k] = v
+		}
+	}
+	return out, nil
 }
 
 func readFinalStates(ctx context.Context, admin *pgdiff.Client, table string, keys []int, timeout time.Duration) (map[int][]int, error) {
