@@ -76,10 +76,14 @@ func (v *ColumnarRawBlockView) MaterializeStripeInto(dst []byte) ([]byte, error)
 // validates framing, page CRC32C/identity, next links, and total byte length
 // across the entire overflow chain, but skips LZ4 decompression and payload
 // memcpy for overflow pages that do not overlap the directory header or any
-// selected column. Skipped byte ranges retain unspecified contents and must
-// only be passed to columnbatch.OpenProjectedStripeMask(stripe, colMask, ...),
-// which fails closed with columnbatch.ErrColUnverified on any unprojected
-// column access.
+// selected column. When the durable file fits comfortably within the active
+// PageCache budget, overflow pages are served through PageCache so CRC32C is
+// verified once on admission into private RAM instead of re-hashed over mmap
+// pages on every scan; larger out-of-RAM tables stay on MmapReadWindow with
+// per-read CRC32C validation to avoid cache thrashing. Skipped byte ranges
+// retain unspecified contents and must only be passed to
+// columnbatch.OpenProjectedStripeMask(stripe, colMask, ...), which fails closed
+// with columnbatch.ErrColUnverified on any unprojected column access.
 //
 // When colMask is 0, covers all columns, selects a column out of range, or the
 // stripe has >64 columns or an invalid header/directory, this falls back cleanly
@@ -101,10 +105,30 @@ func (v *ColumnarRawBlockView) MaterializeProjectedStripeInto(dst []byte, colMas
 	if colMask&^allMask != 0 || colMask == allMask {
 		return v.MaterializeStripeInto(dst)
 	}
+	readWin := v.readWin
+	if v.table.preferPageCacheForProjectedOverflow(v.state) {
+		readWin = nil
+	}
 	out, _, _, err := v.table.appendColumnarProjectedOverflowChainWithWindow(
-		dst, v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), colMask, v.state, v.readWin, v.durableGen,
+		dst, v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), colMask, v.state, readWin, v.durableGen,
 	)
 	return out, err
+}
+
+// preferPageCacheForProjectedOverflow reports whether projected overflow chain
+// reads should serve CRC-verified frames from PageCache instead of re-hashing
+// immutable MmapReadWindow pages on every scan. Only enabled when the durable
+// prefix fits inside half the active PageCache budget so out-of-RAM tables
+// keep using zero-copy MmapReadWindow without thrashing the cache.
+func (c *Table) preferPageCacheForProjectedOverflow(state *fileStoreState) bool {
+	if c == nil || c.cache == nil || state == nil || state.fileEnd == 0 {
+		return false
+	}
+	budget := c.cache.ActiveBudgetBytes()
+	if budget <= 0 {
+		budget = c.options.ResidentBytes
+	}
+	return budget > 0 && state.fileEnd <= uint64(budget)/2
 }
 
 // AppendStripeInto appends the raw VCSD stripe bytes onto dst without an
