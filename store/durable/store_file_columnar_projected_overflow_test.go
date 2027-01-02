@@ -549,11 +549,26 @@ func TestMaterializeProjectedStripeIntoCorruptionFailsClosed(t *testing.T) {
 		_, mErr := v.MaterializeProjectedStripeInto(nil, 1<<0)
 		return mErr
 	})
+	if err == nil {
+		snap2.Close()
+		reopened.Close()
+		rf.Close()
+		t.Fatal("expected corruption in skipped overflow page to fail closed (PageCache path)")
+	}
+	mmapErr := snap2.ScanColumnarRawStripesInto(nil, func(v *ColumnarRawBlockView) error {
+		if v.readWin == nil {
+			return errors.New("expected active MmapReadWindow on reopened table")
+		}
+		_, _, _, mErr := v.table.appendColumnarProjectedOverflowChainWithWindow(
+			nil, v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), 1<<0, v.state, v.readWin, v.durableGen,
+		)
+		return mErr
+	})
 	snap2.Close()
 	reopened.Close()
 	rf.Close()
-	if err == nil {
-		t.Fatal("expected corruption in skipped overflow page to fail closed")
+	if !errors.Is(mmapErr, storeio.ErrPageCorrupt) {
+		t.Fatalf("expected ErrPageCorrupt on skipped overflow page (mmap path), got %v", mmapErr)
 	}
 
 	// Truncate the last overflow page from the file -> must fail closed.
@@ -687,6 +702,38 @@ func BenchmarkMaterializeProjectedOverflow7Col(b *testing.B) {
 			if err := snap.ScanColumnarRawStripesInto(&sc, func(v *ColumnarRawBlockView) error {
 				var err error
 				buf, err = v.MaterializeProjectedStripeInto(buf, 1<<3)
+				return err
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Projected_Col0_Mmap", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ReportMetric(float64(pagesTotal), "pages")
+		b.ReportMetric(float64(skippedCol0), "skipped")
+		for i := 0; i < b.N; i++ {
+			if err := snap.ScanColumnarRawStripesInto(&sc, func(v *ColumnarRawBlockView) error {
+				var err error
+				buf, _, _, err = v.table.appendColumnarProjectedOverflowChainWithWindow(
+					buf, v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), 1<<0, v.state, v.readWin, v.durableGen,
+				)
+				return err
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Full_PageCache", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ReportMetric(float64(pagesTotal), "pages")
+		b.ReportMetric(0, "skipped")
+		for i := 0; i < b.N; i++ {
+			if err := snap.ScanColumnarRawStripesInto(&sc, func(v *ColumnarRawBlockView) error {
+				var err error
+				buf, err = v.table.appendColumnarOverflowChainWithWindow(
+					buf[:0], v.wide.StripeOverflowHead(), v.wide.StripeTotalBytes(), v.state, nil, 0,
+				)
 				return err
 			}); err != nil {
 				b.Fatal(err)
