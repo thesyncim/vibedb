@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -151,6 +152,10 @@ type CompressedExecScratch struct {
 	topKCache             *columnarTopKCache
 	stripeValidations     uint64
 	stripeValidationBytes uint64
+	verifyProjected       bool
+	verifyUseMask         bool
+	verifyMask            uint64
+	verifyCols            []int
 }
 
 type wideBlockFn func(workerIdx int, blockRows int, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error
@@ -176,7 +181,104 @@ func (d *rawBlockDispatch) clearRefs() {
 	*d = rawBlockDispatch{}
 }
 
+func (sc *CompressedExecScratch) setVerifyCols(preds []CompressedPredicate, cols []int) {
+	sc.verifyProjected = true
+	sc.verifyUseMask = true
+	sc.verifyMask = 0
+	for i := range preds {
+		c := preds[i].Col
+		if c < 0 {
+			sc.clearVerifyCols()
+			return
+		}
+		if c < 64 {
+			sc.verifyMask |= uint64(1) << uint(c)
+		} else {
+			sc.verifyUseMask = false
+		}
+	}
+	for _, c := range cols {
+		if c < 0 {
+			sc.clearVerifyCols()
+			return
+		}
+		if c < 64 {
+			sc.verifyMask |= uint64(1) << uint(c)
+		} else {
+			sc.verifyUseMask = false
+		}
+	}
+	if sc.verifyUseMask {
+		sc.verifyCols = sc.verifyCols[:0]
+		return
+	}
+	if sc.verifyCols == nil {
+		sc.verifyCols = []int{}
+	} else {
+		sc.verifyCols = sc.verifyCols[:0]
+	}
+	for m := sc.verifyMask; m != 0; m &= m - 1 {
+		sc.verifyCols = append(sc.verifyCols, bits.TrailingZeros64(m))
+	}
+	for i := range preds {
+		if c := preds[i].Col; c >= 64 {
+			addJoinCol(&sc.verifyCols, c)
+		}
+	}
+	for _, c := range cols {
+		if c >= 64 {
+			addJoinCol(&sc.verifyCols, c)
+		}
+	}
+}
+
+func (sc *CompressedExecScratch) clearVerifyCols() {
+	sc.verifyProjected = false
+	sc.verifyUseMask = false
+	sc.verifyMask = 0
+	sc.verifyCols = sc.verifyCols[:0]
+}
+
 func openStripeOnce(sc *CompressedExecScratch, stripe []byte) error {
+	if sc.verifyProjected {
+		if sc.verifyUseMask {
+			err := columnbatch.OpenProjectedStripeMask(stripe, sc.verifyMask, &sc.verified)
+			if err == nil {
+				sc.stripeValidations++
+				sc.stripeValidationBytes += uint64(len(stripe))
+				return nil
+			}
+			if !errors.Is(err, columnbatch.ErrBoundsExceeded) {
+				return err
+			}
+			// Fallback for >64-column stripes where all projected cols are < 64.
+			var buf [64]int
+			n := 0
+			for m := sc.verifyMask; m != 0; m &= m - 1 {
+				buf[n] = bits.TrailingZeros64(m)
+				n++
+			}
+			err = columnbatch.OpenProjectedStripe(stripe, buf[:n], &sc.verified)
+			if err == nil {
+				sc.stripeValidations++
+				sc.stripeValidationBytes += uint64(len(stripe))
+				return nil
+			}
+			if !errors.Is(err, columnbatch.ErrBoundsExceeded) {
+				return err
+			}
+		} else if sc.verifyCols != nil {
+			err := columnbatch.OpenProjectedStripe(stripe, sc.verifyCols, &sc.verified)
+			if err == nil {
+				sc.stripeValidations++
+				sc.stripeValidationBytes += uint64(len(stripe))
+				return nil
+			}
+			if !errors.Is(err, columnbatch.ErrBoundsExceeded) {
+				return err
+			}
+		}
+	}
 	if err := columnbatch.OpenVerifiedStripe(stripe, &sc.verified); err != nil {
 		return err
 	}
@@ -356,6 +458,10 @@ func ScanCompressedFiltered(
 	}
 	sc.stripeValidations = 0
 	sc.stripeValidationBytes = 0
+	if projCols != nil {
+		sc.setVerifyCols(preds, projCols)
+		defer sc.clearVerifyCols()
+	}
 
 	err := snap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		stripe, skip, err := recordAndMaterializeBlock(&stats, sc, v, preds)
@@ -1064,9 +1170,34 @@ func (s *fileColumnarScratch) ensureCompressedWorkers(n int) []*CompressedExecSc
 	ws := s.ensureWorkers(n)
 	s.cWorkerScs = resetSliceCap(s.cWorkerScs, n)
 	for i := 0; i < n; i++ {
-		s.cWorkerScs[i] = &ws[i].cSc
+		wSc := &ws[i].cSc
+		if s.cSc.verifyProjected {
+			wSc.verifyProjected = true
+			wSc.verifyUseMask = s.cSc.verifyUseMask
+			wSc.verifyMask = s.cSc.verifyMask
+			if s.cSc.verifyUseMask {
+				wSc.verifyCols = wSc.verifyCols[:0]
+			} else {
+				if wSc.verifyCols == nil {
+					wSc.verifyCols = make([]int, len(s.cSc.verifyCols))
+					copy(wSc.verifyCols, s.cSc.verifyCols)
+				} else {
+					wSc.verifyCols = append(wSc.verifyCols[:0], s.cSc.verifyCols...)
+				}
+			}
+		} else {
+			wSc.clearVerifyCols()
+		}
+		s.cWorkerScs[i] = wSc
 	}
 	return s.cWorkerScs
+}
+
+func (s *fileColumnarScratch) clearAllVerifyCols() {
+	s.cSc.clearVerifyCols()
+	for i := range s.workers {
+		s.workers[i].cSc.clearVerifyCols()
+	}
 }
 
 func (p *plan) canRunColumnarUnboundedOrder() bool {
@@ -1110,9 +1241,11 @@ func (p *plan) runMultiFileColumnarSnapshots(
 	if alwaysFalse {
 		return p.runEmptyColumnarResult(e, stats.RowsTotal)
 	}
+	defer sc.clearAllVerifyCols()
 
 	if p.hasColumnarTextExtreme() && p.canEvalColumnarPathsAndWhere() {
 		projCols := p.buildColumnarProjection(colNames, sc)
+		sc.cSc.setVerifyCols(preds, projCols)
 		handled, err := p.runColumnarSingleRowTextAgg(e, snaps, sc.singleSnapWide || len(snaps) > 1, projCols, preds, hasUnhandled, sc, stats)
 		if handled {
 			return err
@@ -1124,6 +1257,7 @@ func (p *plan) runMultiFileColumnarSnapshots(
 
 	if p.canRunColumnarFastPlan() {
 		projCols := p.buildColumnarProjection(colNames, sc)
+		sc.cSc.setVerifyCols(preds, projCols)
 		var (
 			handled bool
 			err     error
@@ -1151,6 +1285,7 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		}
 	} else if p.canRunColumnarUnboundedOrder() {
 		projCols := p.buildColumnarProjection(colNames, sc)
+		sc.cSc.setVerifyCols(preds, projCols)
 		if p.hasLimit || len(preds) > 0 || hasUnhandled || stats.RowsTotal <= maxUnboundedOrderRows {
 			var handled bool
 			var err error
@@ -1176,6 +1311,7 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		}
 	} else if p.canRunColumnarFullOrder() {
 		projCols := p.buildColumnarProjection(colNames, sc)
+		sc.cSc.setVerifyCols(preds, projCols)
 		handled, err := p.runColumnarFullOrder(e, snaps, sc.singleSnapWide || len(snaps) > 1, projCols, preds, hasUnhandled, sc, stats)
 		if handled {
 			return err
@@ -1185,6 +1321,7 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		}
 	}
 
+	sc.clearAllVerifyCols()
 	return p.runMultiColumnarFallback(e, snaps, colNames, preds, hasUnhandled, sc, stats)
 }
 

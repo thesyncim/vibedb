@@ -578,6 +578,8 @@ type colPlanTextAggWorker struct {
 	sel16Buf        []uint16
 	pred            columnarPredScratch
 	freqView        columnbatch.DictFreqView
+	mmMinBuf        []byte
+	mmMaxBuf        []byte
 	rowsScanned     uint64
 	batches         uint64
 	peakRows        int
@@ -801,6 +803,7 @@ func (m *colPlanDistinctMergeSet) addBorrowed(h uint64, owner uint16, off, ln ui
 type colPlanDistinctWorker struct {
 	shards   [colPlanMaxParts]colPlanDistinctShard
 	arena    []byte
+	dictView columnbatch.DictLikeView
 	freqView columnbatch.DictFreqView
 	sel16Buf []uint16
 	ok       bool
@@ -2945,9 +2948,54 @@ func (p *plan) tryEvalTextMinMaxStripeFast(
 		if allNull {
 			continue
 		}
-		if enc != columnbatch.EncDict && enc != columnbatch.EncRLE && enc != columnbatch.EncConst {
+		if hasSel && enc != columnbatch.EncDict && enc != columnbatch.EncRLE && enc != columnbatch.EncConst {
 			return false
 		}
+		if !hasSel && enc != columnbatch.EncDict && enc != columnbatch.EncRLE && enc != columnbatch.EncConst &&
+			enc != columnbatch.EncRaw && enc != columnbatch.EncUUID && enc != columnbatch.EncTemplate {
+			return false
+		}
+	}
+	if !hasSel {
+		lastCol := -1
+		lastFound := false
+		for ci, pc := range p.columns {
+			slot := sc.valToBatch[pc.value]
+			physCol := projCols[slot]
+			_, _, _, allNull, _, _ := vs.ColLayout(physCol)
+			if allNull {
+				continue
+			}
+			var found bool
+			if physCol == lastCol {
+				found = lastFound
+			} else {
+				var (
+					minOut []byte
+					maxOut []byte
+					okMM   bool
+					merr   error
+				)
+				minOut, maxOut, found, okMM, merr = vs.MinMaxEncodedBytes(physCol, tw.mmMinBuf, tw.mmMaxBuf, &cSc.opScratch)
+				tw.mmMinBuf = minOut
+				tw.mmMaxBuf = maxOut
+				if merr != nil || !okMM {
+					return false
+				}
+				lastCol = physCol
+				lastFound = found
+			}
+			if !found {
+				continue
+			}
+			te := &tw.extremes[ci]
+			if pc.agg == aggMin {
+				te.updateMin(tw.mmMinBuf)
+			} else {
+				te.updateMax(tw.mmMaxBuf)
+			}
+		}
+		return true
 	}
 	for ci, pc := range p.columns {
 		slot := sc.valToBatch[pc.value]
@@ -2956,11 +3004,7 @@ func (p *plan) tryEvalTextMinMaxStripeFast(
 		if allNull {
 			continue
 		}
-		var selSlice []uint32
-		if hasSel {
-			selSlice = sel
-		}
-		okFreq, ferr := vs.AccumulateDictCodeFreq(physCol, selSlice, hasSel, &tw.freqView, &cSc.opScratch)
+		okFreq, ferr := vs.AccumulateDictCodeFreq(physCol, sel, true, &tw.freqView, &cSc.opScratch)
 		if ferr != nil || !okFreq {
 			tw.freqView.DictLikeView = columnbatch.DictLikeView{}
 			return false
@@ -3227,6 +3271,25 @@ func evalColumnarCountDistinctBlock(rawCtx any, wIdx int, blockRows int, vs *col
 		return nil
 	}
 	cSc := ctx.cScs[wIdx]
+	// EncDict produced by vibecodec only emits entries referenced by non-null rows,
+	// so without a selection vector we can deduplicate the dictionary directly without
+	// unpacking or scanning row codes.
+	if !hasSel && (enc == columnbatch.EncDict || enc == columnbatch.EncConst) {
+		okDict, derr := vs.OpenDictLikeView(ctx.col, &dw.dictView, &cSc.opScratch)
+		if derr == nil && okDict {
+			dc := dw.dictView.DictCount()
+			for d := range dc {
+				if !dw.addBytes(dw.dictView.BytesAt(uint32(d)), ctx.partMask) {
+					dw.dictView = columnbatch.DictLikeView{}
+					dw.ok = false
+					return errColumnarNeedFallback
+				}
+			}
+			dw.dictView = columnbatch.DictLikeView{}
+			return nil
+		}
+		dw.dictView = columnbatch.DictLikeView{}
+	}
 	if enc == columnbatch.EncConst || enc == columnbatch.EncDict || enc == columnbatch.EncRLE {
 		var selSlice []uint32
 		if hasSel {
@@ -3345,6 +3408,11 @@ func ColumnarCountDistinctBytes(
 		dws[w].reset(numParts)
 	}
 	cScs := sc.ensureCompressedWorkers(workers)
+	colArr := [1]int{col}
+	for w := range workers {
+		cScs[w].setVerifyCols(preds, colArr[:])
+	}
+	defer sc.clearAllVerifyCols()
 	ctx := &cp.distinctCtx
 	*ctx = columnarCountDistinctCtx{
 		e:        e,
@@ -3354,7 +3422,7 @@ func ColumnarCountDistinctBytes(
 		numParts: numParts,
 		partMask: uint64(numParts - 1),
 		col:      col,
-		cols:     [1]int{col},
+		cols:     colArr,
 	}
 	_, scanErr := scanWideBlocksParallelCtx(snaps, workers, preds, cScs, ctx, evalColumnarCountDistinctBlock)
 	*ctx = columnarCountDistinctCtx{}
@@ -3581,9 +3649,25 @@ func (j *compressedJoin) runBytesHashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 
 	buildValidations := sc.cSc.stripeValidations
 	buildValidationBytes := sc.cSc.stripeValidationBytes
+	wantWorkers := j.spec.Workers
+	if wantWorkers < 1 {
+		if opts, oerr := normalizeFileOptions(e.Options); oerr == nil {
+			wantWorkers = opts.workers
+		}
+	}
+	totalFactRows, _ := countNonEmptySnaps(j.spec.FactSnaps)
+	workers := columnarBlockWorkerCount(wantWorkers, len(j.spec.FactSnaps), totalFactRows)
+	if workers > 16 {
+		workers = 16
+	}
+	origWorkers := j.spec.Workers
+	j.spec.Workers = workers
+	defer func() { j.spec.Workers = origWorkers }()
 	j.prepareWorkers(sc)
-	wSc := j.workers[0]
-	w := &wSc.join
+	if len(j.workers) < workers {
+		workers = len(j.workers)
+	}
+	j.workers = j.workers[:workers]
 
 	needCols := ht.cols[:0]
 	for _, c := range coord.factCols {
@@ -3591,16 +3675,26 @@ func (j *compressedJoin) runBytesHashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 	}
 	factKeySlot := addJoinCol(&needCols, j.spec.FactCol)
 	ht.cols = needCols
+	for wIdx := range workers {
+		j.workers[wIdx].setVerifyCols(j.spec.FactPreds, needCols)
+	}
+	defer func() {
+		for wIdx := range workers {
+			j.workers[wIdx].clearVerifyCols()
+		}
+	}()
 
 	mode := j.spec.JoinMode
-	cs, err := scanWideSnapshotsParallel(j.spec.FactSnaps, 1, j.spec.FactPreds, j.workers[:1],
-		func(_ int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	cs, err := scanWideSnapshotsParallel(j.spec.FactSnaps, workers, j.spec.FactPreds, j.workers,
+		func(wIdx int, v *durable.ColumnarRawBlockView, vs *columnbatch.VerifiedStripe, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			if err := j.cancel.err(); err != nil {
 				return err
 			}
 			if vs.ColType(j.spec.FactCol) != columnbatch.TypeBytes {
 				return errColumnarNeedFallback
 			}
+			wSc := j.workers[wIdx]
+			w := &wSc.join
 			dst := wSc.ensureDecodeBatch()
 			_, derr := decodeWideOrSparse(e, dst, vs, v.Rows(), needCols, sel, hasSel, nil, nil, &wSc.opScratch, nil, nil, nil, &w.fullColsDecoded,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
@@ -3687,14 +3781,19 @@ func (j *compressedJoin) runBytesHashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 	if !j.directPublished {
 		j.publish(&e.Result)
 	}
+	var totalPairs, totalFullCols uint64
+	for _, worker := range j.workers {
+		totalPairs += worker.join.pairs
+		totalFullCols += worker.join.fullColsDecoded
+	}
 	stats := cs
-	stats.JoinPairsEmitted = w.pairs
-	stats.FullColumnsDecoded += w.fullColsDecoded + coord.buildFullColsDecoded
+	stats.JoinPairsEmitted = totalPairs
+	stats.FullColumnsDecoded += totalFullCols + coord.buildFullColsDecoded
 	stats.StripeValidations += buildValidations
 	stats.StripeValidationBytes += buildValidationBytes
 	sc.compressedStats = stats
 	e.Stats = ExecStats{
-		Workers:            1,
+		Workers:            workers,
 		RowsTotal:          stats.RowsTotal,
 		RowsScanned:        stats.RowsScanned,
 		DataSkippedStripes: uint64(stats.BlocksSkippedMinMax + stats.BlocksSkippedVTT1),
@@ -3702,7 +3801,7 @@ func (j *compressedJoin) runBytesHashJoin(e *Exec, sc *fileColumnarScratch) (Cur
 		ColumnarScan:       true,
 		JoinBuilds:         len(coord.dimBlocks),
 		JoinProbes:         stats.RowsScanned,
-		JoinPairs:          w.pairs,
+		JoinPairs:          totalPairs,
 	}
 	cur, err := NewResultCursor(&e.Result)
 	return cur, true, err

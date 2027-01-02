@@ -18,7 +18,7 @@ require (
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/puzpuzpuz/xsync/v3 v3.5.1 // indirect
-	github.com/thesyncim/vibecodec v0.16.5 // indirect
+	github.com/thesyncim/vibecodec v0.17.0 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.4 // indirect
 	github.com/thesyncim/vibedb-ext v0.12.18 // indirect
 	github.com/thesyncim/vibeexpr v0.11.1 // indirect

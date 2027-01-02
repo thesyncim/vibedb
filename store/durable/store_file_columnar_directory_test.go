@@ -45,7 +45,7 @@ func TestColumnarOverflowDirectoryAdmission(t *testing.T) {
 		t.Fatal("missing stripe chain")
 	}
 	head, total := e.head, e.total
-	slot := overflowDirSlot(head)
+	slot := overflowDirSlot(head, false)
 	state := tbl.state.Load()
 	fresh := func(width int) *columnarOverflowDirEntry {
 		tbl.replaceOverflowDir(slot, nil)

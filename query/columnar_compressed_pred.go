@@ -70,11 +70,11 @@ func appendBytesCmpPred(preds []CompressedPredicate, col int, op Op, b []byte) (
 	case Ge:
 		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, LoBytes: b, HasLo: true}), false
 	case Gt:
-		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, LoBytes: b, HasLo: true, StrictLo: true}), true
+		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, LoBytes: b, HasLo: true, StrictLo: true}), false
 	case Le:
 		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, HiBytes: b, HasHi: true}), false
 	case Lt:
-		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, HiBytes: b, HasHi: true, StrictHi: true}), true
+		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, HiBytes: b, HasHi: true, StrictHi: true}), false
 	default:
 		return preds, true
 	}
@@ -270,8 +270,7 @@ func evalSingleCompressedPred(
 	case PredIsNotNull:
 		matched, handled, err = vs.FilterIsNotNull(p.Col, sc.predSel, &sc.opScratch)
 	case PredBytesRange:
-		matched, handled, err = vs.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-		keepResidual = p.StrictLo || p.StrictHi
+		matched, handled, err = columnbatch.FilterEncodedBytesRangeStrict(vs, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, p.StrictLo, p.StrictHi, sc.predSel, &sc.opScratch)
 	case PredBytesLike:
 		rowLo, rowHi := 0, rows
 		if hasSel && len(sel) > 0 {
