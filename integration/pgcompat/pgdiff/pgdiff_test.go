@@ -719,3 +719,121 @@ func TestLivePostgresDifferential(t *testing.T) {
 	t.Logf("live PG differential passed: seeds=%d stmts=%d ok=%d both_err=%d duration=%dms",
 		report.SeedsRun, report.StatementsExecuted, report.StatementsSucceeded, report.StatementsBothErrored, report.DurationMS)
 }
+
+func TestStorageModeRewriteAndValidation(t *testing.T) {
+	for _, valid := range []string{"", pgdiff.StorageDocument, pgdiff.StorageColumnar, pgdiff.StorageWide, pgdiff.StorageAll} {
+		if err := pgdiff.ValidateStorageMode(valid); err != nil {
+			t.Errorf("ValidateStorageMode(%q) unexpected error: %v", valid, err)
+		}
+	}
+	if err := pgdiff.ValidateStorageMode("bogus"); err == nil {
+		t.Error("ValidateStorageMode(bogus) expected error")
+	}
+
+	modes, err := pgdiff.ResolveStorageModes(pgdiff.StorageAll)
+	if err != nil || !slices.Equal(modes, []string{pgdiff.StorageDocument, pgdiff.StorageColumnar, pgdiff.StorageWide}) {
+		t.Fatalf("ResolveStorageModes(all) = (%v, %v)", modes, err)
+	}
+
+	cases := []struct {
+		name     string
+		sql      string
+		mode     string
+		wantSQL  string
+		wantTbl  string
+		wantFlag bool
+	}{
+		{
+			name:     "document_noop",
+			sql:      "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+			mode:     pgdiff.StorageDocument,
+			wantSQL:  "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+			wantTbl:  "t",
+			wantFlag: true,
+		},
+		{
+			name:     "columnar_append",
+			sql:      "CREATE TABLE pgx_1_p (id INTEGER PRIMARY KEY, val INTEGER)",
+			mode:     pgdiff.StorageColumnar,
+			wantSQL:  "CREATE TABLE pgx_1_p (id INTEGER PRIMARY KEY, val INTEGER) USING columnar",
+			wantTbl:  "pgx_1_p",
+			wantFlag: true,
+		},
+		{
+			name:     "wide_preserves_semicolon",
+			sql:      "CREATE TEMP TABLE IF NOT EXISTS t2(id INT); ",
+			mode:     pgdiff.StorageWide,
+			wantSQL:  "CREATE TEMP TABLE IF NOT EXISTS t2(id INT) USING columnar;",
+			wantTbl:  "t2",
+			wantFlag: true,
+		},
+		{
+			name:     "already_using_untouched",
+			sql:      "CREATE TABLE t (id INT) USING columnar",
+			mode:     pgdiff.StorageColumnar,
+			wantSQL:  "CREATE TABLE t (id INT) USING columnar",
+			wantTbl:  "t",
+			wantFlag: true,
+		},
+		{
+			name:     "ctas_untouched",
+			sql:      "CREATE TABLE t AS SELECT 1",
+			mode:     pgdiff.StorageColumnar,
+			wantSQL:  "CREATE TABLE t AS SELECT 1",
+			wantTbl:  "t",
+			wantFlag: true,
+		},
+		{
+			name:     "non_create_ignored",
+			sql:      "INSERT INTO t VALUES (1)",
+			mode:     pgdiff.StorageColumnar,
+			wantSQL:  "INSERT INTO t VALUES (1)",
+			wantTbl:  "",
+			wantFlag: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSQL, gotTbl, gotFlag := pgdiff.RewriteCreateTableForStorage(tc.sql, tc.mode)
+			if gotSQL != tc.wantSQL || gotTbl != tc.wantTbl || gotFlag != tc.wantFlag {
+				t.Fatalf("got (%q, %q, %v), want (%q, %q, %v)", gotSQL, gotTbl, gotFlag, tc.wantSQL, tc.wantTbl, tc.wantFlag)
+			}
+		})
+	}
+}
+
+func TestStorageModeAllSelfDifferential(t *testing.T) {
+	dsnA := startInProcessVibeDB(t)
+	dsnB := startInProcessVibeDB(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	dial := func(dsn string) pgdiff.EndpointDialer {
+		return func(ctx context.Context) (*pgdiff.Client, error) {
+			return pgdiff.Dial(ctx, dsn)
+		}
+	}
+	report, err := pgdiff.RunWithDialers(ctx, pgdiff.Config{
+		StorageMode:         pgdiff.StorageAll,
+		Seeds:               1,
+		QueriesPerSeed:      20,
+		BaseSeed:            0x5649424544423031,
+		QueryTimeout:        10 * time.Second,
+		StopOnFirstMismatch: false,
+	}, dial(dsnA), dial(dsnB))
+	if err != nil {
+		t.Fatalf("storage-mode all self-diff failed: %v", err)
+	}
+	if len(report.ModeReports) != 3 {
+		t.Fatalf("ModeReports len = %d, want 3", len(report.ModeReports))
+	}
+	if report.SealCount == 0 {
+		t.Fatalf("expected SealCount > 0 for wide mode, got 0")
+	}
+	t.Logf("storage-mode all self-diff: seeds=%d stmts=%d seals=%d mismatches=%d",
+		report.SeedsRun, report.StatementsExecuted, report.SealCount, report.MismatchCount)
+	for _, m := range report.Mismatches {
+		t.Logf("layer mismatch (storage=%s): %s", m.StorageMode, m.Reason)
+	}
+}

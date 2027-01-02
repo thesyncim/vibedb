@@ -13,6 +13,137 @@ import (
 // DefaultBaseSeed is the deterministic starting seed when --base-seed is not set.
 const DefaultBaseSeed uint64 = 0x5649424544423031 // "VIBEDB01"
 
+// Storage mode values control how VibeDB stores generated tables while
+// PostgreSQL always executes against standard heap tables.
+const (
+	StorageDocument = "document"
+	StorageColumnar = "columnar"
+	StorageWide     = "wide"
+	StorageAll      = "all"
+)
+
+// ValidateStorageMode verifies that mode is a recognized storage mode value.
+func ValidateStorageMode(mode string) error {
+	switch mode {
+	case "", StorageDocument, StorageColumnar, StorageWide, StorageAll:
+		return nil
+	default:
+		return fmt.Errorf("invalid storage mode %q (want document, columnar, wide, or all)", mode)
+	}
+}
+
+// ResolveStorageModes expands mode into the concrete ordered list of VibeDB
+// storage layers to run.
+func ResolveStorageModes(mode string) ([]string, error) {
+	if mode == "" {
+		mode = StorageDocument
+	}
+	if err := ValidateStorageMode(mode); err != nil {
+		return nil, err
+	}
+	if mode == StorageAll {
+		return []string{StorageDocument, StorageColumnar, StorageWide}, nil
+	}
+	return []string{mode}, nil
+}
+
+// RewriteCreateTableForStorage rewrites top-level CREATE TABLE DDL for VibeDB
+// when mode is columnar or wide, appending USING columnar. Statements that
+// already contain a USING clause or CREATE TABLE ... AS SELECT are left
+// unchanged. Returns the rewritten SQL, extracted table name, and whether the
+// statement is a CREATE TABLE DDL statement.
+func RewriteCreateTableForStorage(sql, mode string) (rewritten string, tableName string, isCreate bool) {
+	if mode != StorageColumnar && mode != StorageWide {
+		_, tbl, ok := parseCreateTableHeader(sql)
+		return sql, tbl, ok
+	}
+	rest, tbl, ok := parseCreateTableHeader(sql)
+	if !ok {
+		return sql, "", false
+	}
+	trimmed := strings.TrimSpace(sql)
+	hasSemi := strings.HasSuffix(trimmed, ";")
+	body := strings.TrimSpace(strings.TrimSuffix(trimmed, ";"))
+	if hasTopLevelKeyword(rest, " USING ") || hasTopLevelKeyword(rest, " AS ") {
+		return sql, tbl, true
+	}
+	rewritten = body + " USING columnar"
+	if hasSemi {
+		rewritten += ";"
+	}
+	return rewritten, tbl, true
+}
+
+func parseCreateTableHeader(sql string) (afterName string, tableName string, ok bool) {
+	trimmed := strings.TrimSpace(sql)
+	fields := tokenizeLeadingWords(trimmed, 7)
+	if len(fields) < 3 {
+		return "", "", false
+	}
+	if !strings.EqualFold(fields[0].text, "CREATE") {
+		return "", "", false
+	}
+	idx := 1
+	if idx < len(fields) && (strings.EqualFold(fields[idx].text, "TEMP") || strings.EqualFold(fields[idx].text, "TEMPORARY")) {
+		idx++
+	}
+	if idx >= len(fields) || !strings.EqualFold(fields[idx].text, "TABLE") {
+		return "", "", false
+	}
+	idx++
+	if idx+2 < len(fields) &&
+		strings.EqualFold(fields[idx].text, "IF") &&
+		strings.EqualFold(fields[idx+1].text, "NOT") &&
+		strings.EqualFold(fields[idx+2].text, "EXISTS") {
+		idx += 3
+	}
+	if idx >= len(fields) {
+		return "", "", false
+	}
+	nameField := fields[idx]
+	name := nameField.text
+	end := nameField.end
+	// Trim trailing '(' if attached directly to table name, e.g. t(id INT).
+	if p := strings.IndexByte(name, '('); p >= 0 {
+		end = nameField.start + p
+		name = name[:p]
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", "", false
+	}
+	return trimmed[end:], name, true
+}
+
+type wordSpan struct {
+	text  string
+	start int
+	end   int
+}
+
+func tokenizeLeadingWords(s string, maxWords int) []wordSpan {
+	var out []wordSpan
+	i := 0
+	for i < len(s) && len(out) < maxWords {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		start := i
+		for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+			i++
+		}
+		out = append(out, wordSpan{text: s[start:i], start: start, end: i})
+	}
+	return out
+}
+
+func hasTopLevelKeyword(s, upperKW string) bool {
+	return firstTopLevelKeyword(s, upperKW) >= 0
+}
+
 // EndpointDialer opens a fresh PostgreSQL v3 wire connection for one session.
 type EndpointDialer func(ctx context.Context) (*Client, error)
 
@@ -21,6 +152,7 @@ type Config struct {
 	VibeDBDSN           string
 	PostgresDSN         string
 	Profile             string
+	StorageMode         string
 	Seeds               int
 	QueriesPerSeed      int
 	ExplicitSeed        *uint64
@@ -36,6 +168,9 @@ type Config struct {
 func (c *Config) normalize() {
 	if c.Profile == "" {
 		c.Profile = ProfileCore
+	}
+	if c.StorageMode == "" {
+		c.StorageMode = StorageDocument
 	}
 	if c.Seeds <= 0 {
 		c.Seeds = 5
@@ -102,6 +237,8 @@ func summarizeResult(res QueryResult, canonRows [][]CanonicalValue) ResultSummar
 type Mismatch struct {
 	Seed           uint64        `json:"seed"`
 	SeedHex        string        `json:"seed_hex"`
+	StorageMode    string        `json:"storage_mode,omitempty"`
+	SealedTables   []string      `json:"sealed_tables,omitempty"`
 	QueriesPerSeed int           `json:"queries_per_seed"`
 	StepIndex      int           `json:"step_index"`
 	Kind           MismatchKind  `json:"kind"`
@@ -119,14 +256,30 @@ func (m Mismatch) FormatReproducer() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== PGDIFF MISMATCH DETECTED ===\n")
 	fmt.Fprintf(&b, "Seed:    %s\n", m.SeedHex)
-	fmt.Fprintf(&b, "Replay:  vibedb-pgdiff --seed %s --queries %d\n", m.SeedHex, m.QueriesPerSeed)
+	if m.StorageMode != "" {
+		fmt.Fprintf(&b, "Storage: %s\n", m.StorageMode)
+	}
+	replay := fmt.Sprintf("vibedb-pgdiff --seed %s --queries %d", m.SeedHex, m.QueriesPerSeed)
+	if m.StorageMode != "" && m.StorageMode != StorageDocument {
+		replay += " --storage-mode " + m.StorageMode
+	}
+	fmt.Fprintf(&b, "Replay:  %s\n", replay)
 	fmt.Fprintf(&b, "Step:    %d (ordered=%v, kind=%s)\n", m.StepIndex, m.Ordered, m.Kind)
 	fmt.Fprintf(&b, "Reason:  %s\n\n", m.Reason)
 
+	switch m.StorageMode {
+	case StorageColumnar:
+		b.WriteString("-- Note: VibeDB storage mode = columnar (CREATE TABLE rewritten to append USING columnar)\n")
+	case StorageWide:
+		b.WriteString("-- Note: VibeDB storage mode = wide (CREATE TABLE ... USING columnar + ALTER TABLE ... SEAL after setup)\n")
+	}
 	b.WriteString("-- Setup + prior DML/DDL history:\n")
 	for _, stmt := range m.History {
 		b.WriteString(stmt)
 		b.WriteString(";\n")
+	}
+	if len(m.SealedTables) > 0 {
+		fmt.Fprintf(&b, "-- VibeDB-only wide seal executed after setup: %s\n", strings.Join(m.SealedTables, ", "))
 	}
 	b.WriteString("\n-- Failing statement:\n")
 	b.WriteString(m.SQL)
@@ -163,6 +316,7 @@ func writeResultSummary(b *strings.Builder, s ResultSummary) {
 // Report aggregates statistics and any mismatches across a differential run.
 type Report struct {
 	Profile               string     `json:"profile,omitempty"`
+	StorageMode           string     `json:"storage_mode,omitempty"`
 	SeedsRun              int        `json:"seeds_run"`
 	StatementsExecuted    int        `json:"statements_executed"`
 	StatementsSucceeded   int        `json:"statements_succeeded"`
@@ -170,10 +324,12 @@ type Report struct {
 	DDLCount              int        `json:"ddl_count"`
 	DMLCount              int        `json:"dml_count"`
 	QueryCount            int        `json:"query_count"`
+	SealCount             int        `json:"seal_count,omitempty"`
 	MismatchCount         int        `json:"mismatch_count"`
 	Mismatches            []Mismatch `json:"mismatches,omitempty"`
 	TLP                   *TLPReport `json:"tlp,omitempty"`
 	DQP                   *DQPReport `json:"dqp,omitempty"`
+	ModeReports           []*Report  `json:"mode_reports,omitempty"`
 	DurationMS            int64      `json:"duration_ms"`
 }
 
@@ -212,8 +368,69 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 // dialers (for example, in-process pgwire.Server over net.Pipe).
 func RunWithDialers(ctx context.Context, cfg Config, pgDialer, vibeDialer EndpointDialer) (*Report, error) {
 	cfg.normalize()
+	modes, err := ResolveStorageModes(cfg.StorageMode)
+	if err != nil {
+		return nil, err
+	}
+	if len(modes) > 1 {
+		start := time.Now()
+		combined := &Report{
+			Profile:     cfg.Profile,
+			StorageMode: cfg.StorageMode,
+		}
+		if cfg.EnableTLP {
+			combined.TLP = &TLPReport{}
+		}
+		if cfg.EnableDQP {
+			combined.DQP = &DQPReport{}
+		}
+		for _, mode := range modes {
+			subCfg := cfg
+			subCfg.StorageMode = mode
+			sub, err := RunWithDialers(ctx, subCfg, pgDialer, vibeDialer)
+			if sub != nil {
+				combined.ModeReports = append(combined.ModeReports, sub)
+				combined.SeedsRun += sub.SeedsRun
+				combined.StatementsExecuted += sub.StatementsExecuted
+				combined.StatementsSucceeded += sub.StatementsSucceeded
+				combined.StatementsBothErrored += sub.StatementsBothErrored
+				combined.DDLCount += sub.DDLCount
+				combined.DMLCount += sub.DMLCount
+				combined.QueryCount += sub.QueryCount
+				combined.SealCount += sub.SealCount
+				combined.Mismatches = append(combined.Mismatches, sub.Mismatches...)
+				combined.MismatchCount = len(combined.Mismatches)
+				if combined.TLP != nil && sub.TLP != nil {
+					combined.TLP.ChecksRun += sub.TLP.ChecksRun
+					combined.TLP.ChecksPassed += sub.TLP.ChecksPassed
+					combined.TLP.ChecksErrored += sub.TLP.ChecksErrored
+					combined.TLP.Violations = append(combined.TLP.Violations, sub.TLP.Violations...)
+					combined.TLP.ViolationCount = len(combined.TLP.Violations)
+				}
+				if combined.DQP != nil && sub.DQP != nil {
+					combined.DQP.ChecksRun += sub.DQP.ChecksRun
+					combined.DQP.ChecksPassed += sub.DQP.ChecksPassed
+					if len(combined.DQP.KnobsSkipped) == 0 && len(sub.DQP.KnobsSkipped) > 0 {
+						combined.DQP.KnobsSkipped = sub.DQP.KnobsSkipped
+					}
+					combined.DQP.Violations = append(combined.DQP.Violations, sub.DQP.Violations...)
+					combined.DQP.ViolationCount = len(combined.DQP.Violations)
+				}
+			}
+			if err != nil {
+				combined.DurationMS = time.Since(start).Milliseconds()
+				return combined, fmt.Errorf("storage mode %s: %w", mode, err)
+			}
+			if cfg.StopOnFirstMismatch && combined.MismatchCount > 0 {
+				break
+			}
+		}
+		combined.DurationMS = time.Since(start).Milliseconds()
+		return combined, nil
+	}
+
 	start := time.Now()
-	report := &Report{Profile: cfg.Profile}
+	report := &Report{Profile: cfg.Profile, StorageMode: cfg.StorageMode}
 	if cfg.EnableTLP {
 		report.TLP = &TLPReport{}
 	}
@@ -313,16 +530,48 @@ func runSession(
 	// Keep only DDL and mutating DML statements in the minimal history needed
 	// to reproduce a failing statement.
 	history := make([]string, 0, len(plan.Setup))
+	var createdTables []string
+	var sealedTables []string
+	setupLen := len(plan.Setup)
 
 	for idx, stmt := range all {
+		if idx == setupLen && cfg.StorageMode == StorageWide && len(createdTables) > 0 {
+			for _, tbl := range createdTables {
+				sealSQL := fmt.Sprintf("ALTER TABLE %s SEAL", tbl)
+				sealRes, sealErr := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, sealSQL)
+				if sealErr != nil {
+					return nil, fmt.Errorf("vibedb transport error sealing %s (%s): %w", tbl, sealSQL, sealErr)
+				}
+				report.SealCount++
+				if sealRes.Err != nil {
+					return &Mismatch{
+						Seed:           plan.Seed,
+						SeedHex:        fmt.Sprintf("0x%016x", plan.Seed),
+						StorageMode:    cfg.StorageMode,
+						SealedTables:   slices.Clone(sealedTables),
+						QueriesPerSeed: cfg.QueriesPerSeed,
+						StepIndex:      idx,
+						Kind:           MismatchErrorAgreement,
+						Reason:         fmt.Sprintf("ALTER TABLE %s SEAL failed on VibeDB: %s", tbl, sealRes.Err.Error()),
+						SQL:            sealSQL,
+						History:        slices.Clone(history),
+						Postgres:       ResultSummary{CommandTag: "SKIPPED (VibeDB-only wide seal)"},
+						VibeDB:         summarizeResult(sealRes, nil),
+					}, nil
+				}
+				sealedTables = append(sealedTables, tbl)
+			}
+		}
+
 		pgRes, pgErr := execWithTimeout(ctx, cfg.QueryTimeout, pgClient, stmt.SQL)
 		if pgErr != nil {
 			return nil, fmt.Errorf("postgres transport error at step %d (%s): %w", idx, stmt.SQL, pgErr)
 		}
 
-		vibeRes, vibeErr := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, stmt.SQL)
+		vibeSQL, tbl, isCreate := RewriteCreateTableForStorage(stmt.SQL, cfg.StorageMode)
+		vibeRes, vibeErr := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, vibeSQL)
 		if vibeErr != nil {
-			return nil, fmt.Errorf("vibedb transport error at step %d (%s): %w", idx, stmt.SQL, vibeErr)
+			return nil, fmt.Errorf("vibedb transport error at step %d (%s): %w", idx, vibeSQL, vibeErr)
 		}
 
 		report.StatementsExecuted++
@@ -340,6 +589,8 @@ func runSession(
 			return &Mismatch{
 				Seed:           plan.Seed,
 				SeedHex:        fmt.Sprintf("0x%016x", plan.Seed),
+				StorageMode:    cfg.StorageMode,
+				SealedTables:   slices.Clone(sealedTables),
 				QueriesPerSeed: cfg.QueriesPerSeed,
 				StepIndex:      idx,
 				Kind:           comp.Kind,
@@ -358,6 +609,9 @@ func runSession(
 			report.StatementsSucceeded++
 			if stmt.Kind == StmtDDL || stmt.Kind == StmtDML {
 				history = append(history, stmt.SQL)
+			}
+			if idx < setupLen && isCreate && tbl != "" {
+				createdTables = append(createdTables, tbl)
 			}
 		}
 	}
@@ -437,19 +691,43 @@ func minimizeMismatch(
 		runClean()
 		defer runClean()
 
+		createdInCand := make(map[string]bool)
 		for _, sql := range history {
 			if _, err := execWithTimeout(ctx, cfg.QueryTimeout, pgClient, sql); err != nil {
 				return false
 			}
-			if _, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, sql); err != nil {
+			vibeSQL, tbl, isCreate := RewriteCreateTableForStorage(sql, cfg.StorageMode)
+			if isCreate && tbl != "" {
+				createdInCand[tbl] = true
+			}
+			if _, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, vibeSQL); err != nil {
 				return false
 			}
+		}
+		if cfg.StorageMode == StorageWide && len(m.SealedTables) > 0 {
+			for _, tbl := range m.SealedTables {
+				if !createdInCand[tbl] {
+					continue
+				}
+				if _, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, fmt.Sprintf("ALTER TABLE %s SEAL", tbl)); err != nil {
+					return false
+				}
+			}
+		}
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(m.SQL)), "ALTER TABLE ") &&
+			strings.HasSuffix(strings.ToUpper(strings.TrimSpace(m.SQL)), " SEAL") {
+			vibeRes, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, m.SQL)
+			if err != nil {
+				return false
+			}
+			return vibeRes.Err != nil
 		}
 		pgRes, err := execWithTimeout(ctx, cfg.QueryTimeout, pgClient, m.SQL)
 		if err != nil {
 			return false
 		}
-		vibeRes, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, m.SQL)
+		vibeSQL, _, _ := RewriteCreateTableForStorage(m.SQL, cfg.StorageMode)
+		vibeRes, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, vibeSQL)
 		if err != nil {
 			return false
 		}

@@ -272,3 +272,13 @@ func TestCLIDivergenceExit1AndReproducer(t *testing.T) {
 		t.Fatalf("expected non-empty history and SQL in mismatch: %+v", m)
 	}
 }
+
+func TestCLIInvalidStorageModeExit2(t *testing.T) {
+	if code := run([]string{
+		"--postgres-dsn", "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable",
+		"--vibedb-dsn", "postgres://postgres@127.0.0.1:5433/postgres?sslmode=disable",
+		"--storage-mode", "invalid",
+	}); code != 2 {
+		t.Fatalf("expected exit code 2 for invalid --storage-mode, got %d", code)
+	}
+}
