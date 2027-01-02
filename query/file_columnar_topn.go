@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 // runFileColumnarProjection executes a direct projected scan (SELECT a, b FROM t WHERE ... [LIMIT n])
@@ -592,13 +593,7 @@ func (tc *vcsdTopKTieCtx) ensureExec(k int, minMode, nullsFirst bool) *exprjit.D
 	return ex
 }
 
-var vcsdTopKTiePool = sync.Pool{
-	New: func() any {
-		tc := &vcsdTopKTieCtx{}
-		tc.tieBreakFn = tc.compareTie
-		return tc
-	},
-}
+var vcsdTopKTiePool scratchlease.Pool[vcsdTopKTieCtx]
 
 func sortVCSDTopKWinnersFull[T cmp.Ordered](idxs []int32, scores []T, nulls []bool, desc, nullsFirst bool, tieBreak func(int32, int32) int) {
 	better := func(ai int32, as T, an bool, bi int32, bs T, bn bool) bool {
@@ -857,10 +852,17 @@ func (p *plan) tryRunFileColumnarTopNJIT(
 	hasTie := len(p.order) > 1
 	var tc *vcsdTopKTieCtx
 	if hasTie {
-		tc = vcsdTopKTiePool.Get().(*vcsdTopKTieCtx)
+		tc = vcsdTopKTiePool.Get()
+		if tc == nil {
+			tc = &vcsdTopKTieCtx{}
+			tc.tieBreakFn = tc.compareTie
+		}
 		defer func() {
 			clear(tc.cols[:tc.nKeys])
 			tc.nKeys = 0
+			if cap(tc.winNull) > 4096 {
+				tc.winNull = nil
+			}
 			vcsdTopKTiePool.Put(tc)
 		}()
 		nTie := len(p.order) - 1

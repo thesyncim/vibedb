@@ -7,15 +7,15 @@ import (
 	"hash"
 	"io"
 	"os"
-	"sync"
 
 	"github.com/thesyncim/vibecodec/backupimage"
 	"github.com/thesyncim/vibedb/pkg/imageblock"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 var (
-	bki1WriterPool sync.Pool
-	bki1ReaderPool sync.Pool
+	bki1WriterPool scratchlease.Pool[backupimage.StreamWriter]
+	bki1ReaderPool scratchlease.Pool[backupimage.StreamReader]
 )
 
 type hashWriter struct {
@@ -33,7 +33,7 @@ func (hw hashWriter) Write(p []byte) (int, error) {
 
 func borrowBKI1Writer(w io.Writer, opts backupimage.Options) (*backupimage.StreamWriter, bool, error) {
 	if opts.ChunkBytes == 0 && !opts.DisableCompression {
-		if sw, ok := bki1WriterPool.Get().(*backupimage.StreamWriter); ok {
+		if sw := bki1WriterPool.Get(); sw != nil {
 			sw.Reset(w)
 			return sw, true, nil
 		}
@@ -52,7 +52,7 @@ func releaseBKI1Writer(sw *backupimage.StreamWriter, pooled bool) {
 }
 
 func borrowBKI1Reader(r io.Reader) (*backupimage.StreamReader, error) {
-	if sr, ok := bki1ReaderPool.Get().(*backupimage.StreamReader); ok {
+	if sr := bki1ReaderPool.Get(); sr != nil {
 		sr.Reset(r)
 		return sr, nil
 	}

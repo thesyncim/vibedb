@@ -48,6 +48,8 @@ github.com/thesyncim/vibejson v0.12.1 h1:q+koDrVdh94zc1q0eN8B4KR0v/Sy57yA9cLbD5M
 github.com/thesyncim/vibejson v0.12.1/go.mod h1:G4TBr+6QraiYUM7Uk/yGu+G37rCM3lvqemndeNWQO6o=
 github.com/thesyncim/vibekit v0.11.1 h1:/31+50iLC5OgAObnsW0gMz6sE3EM9Nbx6a6yFRrMyHI=
 github.com/thesyncim/vibekit v0.11.1/go.mod h1:cbNr7lM4NZyQiASe4iuHVTgdmNffSlAm4eJ2NtABBlU=
+github.com/thesyncim/vibemem v0.6.4 h1:twnEOQ1PkIC0d5rm+jj0L3jan1tyPZZPQE56VrH9UvE=
+github.com/thesyncim/vibemem v0.6.4/go.mod h1:UmZpOgWiYerIJfkLBl9paGnATdhNBrQTjDYcbBCYA2k=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 golang.org/x/net v0.53.0 h1:d+qAbo5L0orcWAr0a9JweQpjXF19LMXJE8Ey7hwOdUA=
