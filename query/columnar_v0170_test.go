@@ -674,3 +674,222 @@ func TestV0170RunBytesHashJoinParallel(t *testing.T) {
 		})
 	}
 }
+
+func TestPredBytesInMatchTextEqFallback(t *testing.T) {
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	b.ResetSchema(
+		columnbatch.ColSpec{Name: "grp", Type: columnbatch.TypeInt64},
+		columnbatch.ColSpec{Name: "uuid", Type: columnbatch.TypeBytes},
+		columnbatch.ColSpec{Name: "tpl", Type: columnbatch.TypeBytes},
+		columnbatch.ColSpec{Name: "fsst", Type: columnbatch.TypeBytes},
+	)
+	const rows = 512
+	uuidVals := make([]string, rows)
+	tplVals := make([]string, rows)
+	fsstVals := make([]string, rows)
+	nullRow := make([]bool, rows)
+
+	for i := range rows {
+		b.Cols[0].AppendInt64(int64(i % 4))
+		if i%17 == 0 {
+			nullRow[i] = true
+			b.Cols[1].AppendNull()
+			b.Cols[2].AppendNull()
+			b.Cols[3].AppendNull()
+			continue
+		}
+		u := makeTestRFUUID(int64(i % 300))
+		tp := fmt.Sprintf("https://api.example.com/v2/items/%d/detail?tab=overview", i%300)
+		// Assemble 10 pseudo-random 3-byte symbols: LZ4 needs >=4-byte matches
+		// and EncTemplate sees unbounded shapes, so EncodeBatch picks EncFSST.
+		const syms = "ab:cd/ef=gh-ij_kl.mn;op,qr+st#uv!wx?yz&01~23^45*67(89)AB|CD<EF>GH"
+		var fbuf [30]byte
+		h := uint64(i)*0x9e3779b97f4a7c15 + 0xbf58476d1ce4e5b9
+		for k := range 10 {
+			si := int((h >> (k * 5)) % 21)
+			copy(fbuf[k*3:k*3+3], syms[si*3:si*3+3])
+		}
+		fs := string(fbuf[:])
+		uuidVals[i] = u
+		tplVals[i] = tp
+		fsstVals[i] = fs
+		b.Cols[1].AppendString(u)
+		b.Cols[2].AppendString(tp)
+		b.Cols[3].AppendString(fs)
+	}
+	b.Rows = rows
+
+	stripe, err := columnbatch.EncodeBatch(nil, b)
+	if err != nil {
+		t.Fatalf("EncodeBatch: %v", err)
+	}
+	var sc CompressedExecScratch
+	if err := openStripeOnce(&sc, stripe); err != nil {
+		t.Fatalf("openStripeOnce: %v", err)
+	}
+	defer sc.releaseStripe()
+	vs := &sc.verified
+
+	wantEnc := [4]columnbatch.Encoding{1: columnbatch.EncUUID, 2: columnbatch.EncTemplate, 3: columnbatch.EncFSST}
+	for col := 1; col <= 3; col++ {
+		if got := vs.ColEncoding(col); got != wantEnc[col] {
+			t.Fatalf("col %d enc=%s, want %s", col, got, wantEnc[col])
+		}
+	}
+
+	colsData := [4][]string{1: uuidVals, 2: tplVals, 3: fsstVals}
+	expectRows := func(col int, needles [][]byte, grpEq int64, filterGrp bool) []uint32 {
+		var want []uint32
+		for r := range rows {
+			if nullRow[r] {
+				continue
+			}
+			if filterGrp && int64(r%4) != grpEq {
+				continue
+			}
+			for _, n := range needles {
+				if bytes.Equal([]byte(colsData[col][r]), n) {
+					want = append(want, uint32(r))
+					break
+				}
+			}
+		}
+		return want
+	}
+	assertMatches := func(name string, got, want []uint32) {
+		t.Helper()
+		for i := 1; i < len(got); i++ {
+			if got[i] <= got[i-1] {
+				t.Fatalf("%s: selection not strictly ascending at %d: %v", name, i, got)
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %d rows %v, want %d rows %v", name, len(got), got, len(want), want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: mismatch at %d: got %v want %v", name, i, got, want)
+			}
+		}
+	}
+
+	for _, col := range []int{1, 2, 3} {
+		data := colsData[col]
+		v1 := []byte(data[5])
+		v2 := []byte(data[19])
+		v3 := []byte(data[305])
+		missing := []byte("00000000-0000-0000-0000-nonexistent0")
+		cases := []struct {
+			name      string
+			needles   [][]byte
+			filterGrp bool
+			grpEq     int64
+			wantRes   int
+		}{
+			{name: "single", needles: [][]byte{v1}},
+			{name: "multi_with_dups_and_missing", needles: [][]byte{v3, v1, missing, v2, v1, v3}},
+			{name: "empty_matches", needles: [][]byte{missing, []byte("also-missing")}},
+			{name: "empty_list", needles: nil},
+			{name: "conjunction_after_int_pred", needles: [][]byte{v1, v2, v3, v2}, filterGrp: true, grpEq: 1},
+		}
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/%s", vs.ColEncoding(col), tc.name), func(t *testing.T) {
+				preds := []CompressedPredicate{{Kind: PredBytesIn, Col: col, BytesIn: tc.needles}}
+				if tc.filterGrp {
+					preds = append(preds, CompressedPredicate{Kind: PredInt64Range, Col: 0, LoI64: tc.grpEq, HiI64: tc.grpEq, HasLo: true, HasHi: true})
+				}
+				sel, hasSel, residual, err := evalCompressedPreds(vs, rows, preds, &sc)
+				if err != nil {
+					t.Fatalf("evalCompressedPreds: %v", err)
+				}
+				if !hasSel {
+					t.Fatalf("expected hasSel=true")
+				}
+				if len(residual) != tc.wantRes {
+					t.Fatalf("residual len=%d, want %d", len(residual), tc.wantRes)
+				}
+				assertMatches(tc.name, sel, expectRows(col, tc.needles, tc.grpEq, tc.filterGrp))
+			})
+		}
+
+		// Oversized IN list (> maxCompressedInList) must decline cleanly to residual.
+		big := make([][]byte, maxCompressedInList+1)
+		for i := range big {
+			big[i] = v1
+		}
+		_, _, residual, err := evalCompressedPreds(vs, rows, []CompressedPredicate{{Kind: PredBytesIn, Col: col, BytesIn: big}}, &sc)
+		if err != nil {
+			t.Fatalf("oversized err=%v", err)
+		}
+		if len(residual) != 1 || residual[0].Kind != PredBytesIn {
+			t.Fatalf("oversized expected PredBytesIn residual, got %+v", residual)
+		}
+	}
+
+	// Warm allocation check on multi-literal EncTemplate/EncUUID/EncFSST IN.
+	for _, col := range []int{1, 2, 3} {
+		data := colsData[col]
+		needles := [][]byte{[]byte(data[5]), []byte(data[19]), []byte("missing"), []byte(data[5])}
+		preds := []CompressedPredicate{
+			{Kind: PredInt64Range, Col: 0, LoI64: 1, HiI64: 1, HasLo: true, HasHi: true},
+			{Kind: PredBytesIn, Col: col, BytesIn: needles},
+		}
+		if _, _, res, err := evalCompressedPreds(vs, rows, preds, &sc); err != nil || len(res) != 0 {
+			t.Fatalf("warmup col %d: res=%d err=%v", col, len(res), err)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			_, _, _, _ = evalCompressedPreds(vs, rows, preds, &sc)
+		})
+		if allocs != 0 {
+			t.Fatalf("col %d (%s): expected 0 allocs/op warm, got %.1f", col, vs.ColEncoding(col), allocs)
+		}
+	}
+}
+
+func TestFoldASTSameColOrPredRollback(t *testing.T) {
+	colIdx := func(p *sqlast.PathExpr) (int, columnbatch.ColType, bool) {
+		if p == nil || len(p.Segments) != 1 {
+			return -1, columnbatch.TypeDynamic, false
+		}
+		switch p.Segments[0].Key {
+		case "s":
+			return 0, columnbatch.TypeBytes, true
+		case "n":
+			return 1, columnbatch.TypeInt64, true
+		default:
+			return -1, columnbatch.TypeDynamic, false
+		}
+	}
+	var arenas compressedPredArenas
+	arenas.bytesIn = append(arenas.bytesIn, []byte("keep"))
+	arenas.i64In = append(arenas.i64In, 99)
+
+	mixed := &sqlast.Expr{
+		Kind: sqlast.ExprOr,
+		Kids: []*sqlast.Expr{
+			{Kind: sqlast.ExprCompare, Op: sqlast.OpEq, Path: &sqlast.PathExpr{Segments: []sqlast.Segment{{Key: "s"}}}, Value: sqlast.Operand{Kind: sqlast.OperandString, Text: "a"}},
+			{Kind: sqlast.ExprCompare, Op: sqlast.OpEq, Path: &sqlast.PathExpr{Segments: []sqlast.Segment{{Key: "n"}}}, Value: sqlast.Operand{Kind: sqlast.OperandNumber, Text: "1"}},
+		},
+	}
+	if _, ok := tryFoldASTSameColOrPred(mixed, colIdx, nil, &arenas); ok {
+		t.Fatal("expected mixed-column OR fold to fail")
+	}
+	if len(arenas.bytesIn) != 1 || len(arenas.i64In) != 1 {
+		t.Fatalf("arenas leaked after failed fold: bytes=%d i64=%d", len(arenas.bytesIn), len(arenas.i64In))
+	}
+
+	single := &sqlast.Expr{
+		Kind: sqlast.ExprOr,
+		Kids: []*sqlast.Expr{
+			{Kind: sqlast.ExprCompare, Op: sqlast.OpEq, Path: &sqlast.PathExpr{Segments: []sqlast.Segment{{Key: "s"}}}, Value: sqlast.Operand{Kind: sqlast.OperandString, Text: "only"}},
+		},
+	}
+	got, ok := tryFoldASTSameColOrPred(single, colIdx, nil, &arenas)
+	if !ok || got.Kind != PredBytesEq || string(got.BytesVal) != "only" {
+		t.Fatalf("single OR fold got (%+v, %v), want PredBytesEq('only')", got, ok)
+	}
+	if len(arenas.bytesIn) != 1 {
+		t.Fatalf("single OR fold retained arena entry: bytes=%d", len(arenas.bytesIn))
+	}
+}

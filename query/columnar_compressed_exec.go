@@ -809,13 +809,22 @@ func scanWideSnapshotsParallel(
 		return totalStats, nil
 	}
 
-	var statsBuf [64]CompressedExecStats
-	perWorkerStats := stackOrAlloc(statsBuf[:], workers)
-	firstErr := runWideWorkers(workers, len(snaps), func(wIdx, i int) error {
+	coord := workerScratches[0]
+	if cap(coord.parStats) < workers {
+		coord.parStats = make([]CompressedExecStats, workers)
+	}
+	perWorkerStats := coord.parStats[:workers]
+	clear(perWorkerStats)
+	if cap(coord.parErrs) < workers {
+		coord.parErrs = make([]error, workers)
+	}
+	perWorkerErr := coord.parErrs[:workers]
+	firstErr := runWideWorkersWithBuffers(&coord.parWG, perWorkerErr, workers, len(snaps), func(wIdx, i int) error {
 		st, err := scanOneWideSnapshot(wIdx, workerScratches[wIdx], snaps[i], preds, fn)
 		perWorkerStats[wIdx].add(st)
 		return err
 	})
+	clear(perWorkerErr)
 	for w := 0; w < workers; w++ {
 		totalStats.add(perWorkerStats[w])
 		totalStats.StripeValidations += workerScratches[w].stripeValidations
