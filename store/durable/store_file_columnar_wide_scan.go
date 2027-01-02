@@ -326,7 +326,7 @@ func (c *Table) visitColumnarRawRefCtx(
 	return err
 }
 
-const columnarRawScanPoolSpinIters = 4096
+const columnarRawScanPoolSpinIters = 1024
 
 type columnarRawScanWorkerState struct {
 	epoch  atomic.Uint64
@@ -345,7 +345,6 @@ type columnarRawScanJob struct {
 	residentRoutes []storeio.ResidentPrimaryRoute
 	catalogRoutes  []storeio.SegmentedTabletRouterRoute
 	totalRoutes    int
-	chunkSize      int
 	ctx            any
 	fn             func(ctx any, worker int, v *ColumnarRawBlockView) error
 	nextIdx        atomic.Int64
@@ -440,46 +439,36 @@ func runColumnarRawScanWorker(job *columnarRawScanJob, workerID int, blockView *
 	router := job.router
 	useRouter := job.useRouter
 	totalRoutes := job.totalRoutes
-	chunkSize := int64(job.chunkSize)
-	if chunkSize <= 0 {
-		chunkSize = 1
-	}
 	ctx := job.ctx
 	fn := job.fn
 	blockView.setScanContext(c, job.state, readWin, durableGen)
 	defer func() { *blockView = ColumnarRawBlockView{} }()
 	for !job.stopFlag.Load() {
-		start := int(job.nextIdx.Add(chunkSize) - chunkSize)
-		if start >= totalRoutes {
+		idx := int(job.nextIdx.Add(1) - 1)
+		if idx >= totalRoutes {
 			return
 		}
-		end := min(start+int(chunkSize), totalRoutes)
-		for i := start; i < end; i++ {
-			if job.stopFlag.Load() {
-				return
-			}
-			var (
-				ref           storeio.PageRef
-				bucket        storeio.BucketID
-				residentRoute storeio.ResidentPrimaryRoute
-			)
-			if useRouter {
-				residentRoute = job.residentRoutes[i]
-				ref = residentRoute.Ref
-				bucket = residentRoute.Bucket
-			} else {
-				route := job.catalogRoutes[i]
-				ref = route.Ref
-				bucket = route.Bucket
-			}
-			if err := c.visitColumnarRawRefCtx(
-				ref, bucket, router, residentRoute, useRouter,
-				readWin, durableGen, blockView, ctx, workerID, fn,
-			); err != nil {
-				job.errs[workerID] = err
-				job.stopFlag.Store(true)
-				return
-			}
+		var (
+			ref           storeio.PageRef
+			bucket        storeio.BucketID
+			residentRoute storeio.ResidentPrimaryRoute
+		)
+		if useRouter {
+			residentRoute = job.residentRoutes[idx]
+			ref = residentRoute.Ref
+			bucket = residentRoute.Bucket
+		} else {
+			route := job.catalogRoutes[idx]
+			ref = route.Ref
+			bucket = route.Bucket
+		}
+		if err := c.visitColumnarRawRefCtx(
+			ref, bucket, router, residentRoute, useRouter,
+			readWin, durableGen, blockView, ctx, workerID, fn,
+		); err != nil {
+			job.errs[workerID] = err
+			job.stopFlag.Store(true)
+			return
 		}
 	}
 }
@@ -665,13 +654,6 @@ func (c *Table) visitColumnarRawSingleRoute(
 	)
 }
 
-func columnarRawScanChunkSize(totalRoutes, workers int) int {
-	if totalRoutes >= workers*8 {
-		return 4
-	}
-	return 1
-}
-
 func (c *Table) dispatchColumnarRawWorkers(
 	scratch *ColumnarRawParallelScanScratch,
 	state *fileStoreState,
@@ -684,7 +666,6 @@ func (c *Table) dispatchColumnarRawWorkers(
 	ctx any,
 	fn func(ctx any, worker int, v *ColumnarRawBlockView) error,
 ) error {
-	chunkSize := columnarRawScanChunkSize(totalRoutes, workers)
 	job := &scratch.job
 	if cap(job.errs) < workers {
 		job.errs = make([]error, workers)
@@ -700,7 +681,6 @@ func (c *Table) dispatchColumnarRawWorkers(
 	job.residentRoutes = scratch.residentRoutes
 	job.catalogRoutes = scratch.catalogRoutes
 	job.totalRoutes = totalRoutes
-	job.chunkSize = chunkSize
 	job.ctx = ctx
 	job.fn = fn
 	job.nextIdx.Store(0)
@@ -737,7 +717,6 @@ func (c *Table) dispatchColumnarRawWorkers(
 	job.router = nil
 	job.residentRoutes = nil
 	job.catalogRoutes = nil
-	job.chunkSize = 0
 	job.ctx = nil
 	job.fn = nil
 	return firstErr

@@ -331,9 +331,7 @@ func TestColumnarMmapDetectsCorruptionFailClosed(t *testing.T) {
 	}
 }
 
-func TestColumnarRawParallelChunkSizeAndPoolNoLeak(t *testing.T) {
-	// 16 blocks with 2 workers triggers chunkSize=4 (16 >= 2*8);
-	// 16 blocks with 4 workers triggers chunkSize=1 (16 < 4*8).
+func TestColumnarRawParallelPoolReuseAndNoLeak(t *testing.T) {
 	const blocks = 16
 	const rowsPerBlock = 256
 	tbl, _, _ := createWideMmapTestTable(t, blocks, rowsPerBlock, 32<<20)
@@ -367,17 +365,9 @@ func TestColumnarRawParallelChunkSizeAndPoolNoLeak(t *testing.T) {
 			psc.Release()
 			t.Fatalf("workers=%d got (%d rows, %d blocks), want (%d, %d)", workers, gotRows, gotBlocks, blocks*rowsPerBlock, blocks)
 		}
-		wantChunk := 1
-		if blocks >= workers*8 {
-			wantChunk = 4
-		}
-		if gotChunk := columnarRawScanChunkSize(blocks, workers); gotChunk != wantChunk {
-			psc.Release()
-			t.Fatalf("workers=%d chunkSize=%d, want %d", workers, gotChunk, wantChunk)
-		}
 	}
 
-	// Verify warm 0-allocs for chunkSize=4 (workers=2, 16 blocks).
+	// Verify warm 0-allocs across reused pool workers.
 	var count atomic.Int64
 	zeroVisit := func(_ any, _ int, v *ColumnarRawBlockView) error {
 		count.Add(int64(v.Rows()))
@@ -390,7 +380,7 @@ func TestColumnarRawParallelChunkSizeAndPoolNoLeak(t *testing.T) {
 	})
 	if allocs != 0 {
 		psc.Release()
-		t.Fatalf("warm parallel chunk=4 allocs=%.1f, want 0", allocs)
+		t.Fatalf("warm parallel pool allocs=%.1f, want 0", allocs)
 	}
 
 	// Verify Release stops all pool goroutines cleanly and is idempotent.
