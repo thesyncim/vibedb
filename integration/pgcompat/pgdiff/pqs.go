@@ -81,11 +81,11 @@ const (
 )
 
 type pqsVal struct {
-	kind   pqsScalarKind
-	i      int64
-	f      float64
-	b      bool
-	s      string
+	kind pqsScalarKind
+	i    int64
+	f    float64
+	b    bool
+	s    string
 }
 
 func (v pqsVal) isNull() bool { return v.kind == sNull }
