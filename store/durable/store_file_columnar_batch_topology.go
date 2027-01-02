@@ -350,22 +350,20 @@ var errColumnarGraphRangeStop = errors.New("columnar range stop")
 type columnarGraphRangeState struct {
 	table       *Table
 	state       *fileStoreState
-	effLower    []byte
-	effUpper    []byte
-	prefix      []byte
 	scratch     []byte
 	batch       *columnbatch.Batch
 	wideScratch *columnbatch.CompressedOpScratch
 	keys        [][]byte
 	keyArena    []byte
 	ordinalKeys ColumnarKeys
-	fn          func(key, value []byte) error
 }
 
 func (g *columnarGraphRangeState) visitWideLeaf(
 	view *storeio.ColumnarPrimaryLeafView,
 	lease *storeio.PageLease,
 	hasLease bool,
+	effLower, effUpper, prefix []byte,
+	fn func(key, value []byte) error,
 ) error {
 	totalRows := view.Len()
 	hasStripeOv := view.HasStripeOverflow()
@@ -415,7 +413,7 @@ func (g *columnarGraphRangeState) visitWideLeaf(
 		g.wideScratch = columnarWidePointScratch.Get()
 	}
 	if ordinal {
-		start, end, done := ordinalRange(base, totalRows, g.effLower, g.effUpper, false)
+		start, end, done := ordinalRange(base, totalRows, effLower, effUpper, false)
 		for off := start; off < end; off += columnbatch.MaxBatchRows {
 			n := min(columnbatch.MaxBatchRows, end-off)
 			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(g.batch, stripe, off, n, nil, g.wideScratch); err != nil {
@@ -423,7 +421,7 @@ func (g *columnarGraphRangeState) visitWideLeaf(
 			}
 			g.ordinalKeys.fillOrdinals(base+uint64(off), n)
 			var err error
-			g.scratch, err = emitColumnarBatchRows(g.ordinalKeys.Keys, 0, g.batch, 0, n, g.effUpper, g.prefix, g.scratch, errColumnarGraphRangeStop, g.fn)
+			g.scratch, err = emitColumnarBatchRows(g.ordinalKeys.Keys, 0, g.batch, 0, n, effUpper, prefix, g.scratch, errColumnarGraphRangeStop, fn)
 			if err != nil {
 				return err
 			}
@@ -445,11 +443,11 @@ func (g *columnarGraphRangeState) visitWideLeaf(
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
 	}
-	start := lowerBoundColumnarKeys(g.keys, g.effLower)
+	start := lowerBoundColumnarKeys(g.keys, effLower)
 	if start >= len(g.keys) {
 		return nil
 	}
-	if len(g.effUpper) != 0 && bytes.Compare(g.keys[start], g.effUpper) >= 0 {
+	if len(effUpper) != 0 && bytes.Compare(g.keys[start], effUpper) >= 0 {
 		return errColumnarGraphRangeStop
 	}
 	for off := start; off < totalRows; off += columnbatch.MaxBatchRows {
@@ -458,7 +456,7 @@ func (g *columnarGraphRangeState) visitWideLeaf(
 			return err
 		}
 		var eErr error
-		g.scratch, eErr = emitColumnarBatchRows(g.keys, off, g.batch, 0, chunkRows, g.effUpper, g.prefix, g.scratch, errColumnarGraphRangeStop, g.fn)
+		g.scratch, eErr = emitColumnarBatchRows(g.keys, off, g.batch, 0, chunkRows, effUpper, prefix, g.scratch, errColumnarGraphRangeStop, fn)
 		if eErr != nil {
 			return eErr
 		}
@@ -470,9 +468,11 @@ func (g *columnarGraphRangeState) visitLeaf(
 	view *storeio.ColumnarPrimaryLeafView,
 	lease *storeio.PageLease,
 	hasLease bool,
+	effLower, effUpper, prefix []byte,
+	fn func(key, value []byte) error,
 ) error {
 	if view.IsWide() {
-		return g.visitWideLeaf(view, lease, hasLease)
+		return g.visitWideLeaf(view, lease, hasLease, effLower, effUpper, prefix, fn)
 	}
 	if hasLease {
 		defer lease.Release()
@@ -482,18 +482,18 @@ func (g *columnarGraphRangeState) visitLeaf(
 	if !kOK {
 		return storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	start := lowerBoundColumnarKeys(g.keys, g.effLower)
+	start := lowerBoundColumnarKeys(g.keys, effLower)
 	if start >= len(g.keys) {
 		return nil
 	}
-	if len(g.effUpper) != 0 && bytes.Compare(g.keys[start], g.effUpper) >= 0 {
+	if len(effUpper) != 0 && bytes.Compare(g.keys[start], effUpper) >= 0 {
 		return errColumnarGraphRangeStop
 	}
 	if err := view.DecodeInto(g.batch); err != nil {
 		return err
 	}
 	var eErr error
-	g.scratch, eErr = emitColumnarBatchRows(g.keys, 0, g.batch, start, len(g.keys)-start, g.effUpper, g.prefix, g.scratch, errColumnarGraphRangeStop, g.fn)
+	g.scratch, eErr = emitColumnarBatchRows(g.keys, 0, g.batch, start, len(g.keys)-start, effUpper, prefix, g.scratch, errColumnarGraphRangeStop, fn)
 	return eErr
 }
 
@@ -529,14 +529,10 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
 	g := columnarGraphRangeState{
-		table:    c,
-		state:    state,
-		effLower: effLower,
-		effUpper: effUpper,
-		prefix:   prefix,
-		scratch:  scratch,
-		batch:    batch,
-		fn:       fn,
+		table:   c,
+		state:   state,
+		scratch: scratch,
+		batch:   batch,
 	}
 	defer func() {
 		if g.wideScratch != nil {
@@ -552,7 +548,7 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 	}
 
 	if router := c.primaryRouter.Load(); router != nil && router.Generation() == generation && router.Len() > 0 {
-		return g.scratch, g.scanRouter(router, generation, catBounds)
+		return g.scratch, g.scanRouter(router, generation, catBounds, effLower, effUpper, prefix, fn)
 	}
 
 	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
@@ -562,7 +558,7 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		if err != nil || empty {
 			return err
 		}
-		return g.visitLeaf(&view, &lease, true)
+		return g.visitLeaf(&view, &lease, true, effLower, effUpper, prefix, fn)
 	})
 	if errors.Is(err, errColumnarGraphRangeStop) {
 		return g.scratch, nil
@@ -574,11 +570,13 @@ func (g *columnarGraphRangeState) scanRouter(
 	router *storeio.ResidentPrimaryRouter,
 	generation uint64,
 	catBounds storeio.GlobalTabletCatalogBounds,
+	effLower, effUpper, prefix []byte,
+	fn func(key, value []byte) error,
 ) error {
 	n := router.Len()
 	startRank := 0
-	if len(g.effLower) != 0 {
-		startRoute, ok := router.Route(g.effLower)
+	if len(effLower) != 0 {
+		startRoute, ok := router.Route(effLower)
 		if !ok {
 			return storeio.ErrSegmentedTabletRouterCorrupt
 		}
@@ -594,10 +592,10 @@ func (g *columnarGraphRangeState) scanRouter(
 			floorOK       bool
 			floorResolved bool
 		)
-		if len(g.effUpper) != 0 {
+		if len(effUpper) != 0 {
 			_, floor, floorOK = router.ResolveBucketFloor(route.Bucket)
 			floorResolved = true
-			if floorOK && len(floor) > 0 && bytes.Compare(floor, g.effUpper) >= 0 {
+			if floorOK && len(floor) > 0 && bytes.Compare(floor, effUpper) >= 0 {
 				break
 			}
 		}
@@ -632,7 +630,7 @@ func (g *columnarGraphRangeState) scanRouter(
 		if empty {
 			continue
 		}
-		visitErr := g.visitLeaf(&view, &lease, true)
+		visitErr := g.visitLeaf(&view, &lease, true, effLower, effUpper, prefix, fn)
 		if errors.Is(visitErr, errColumnarGraphRangeStop) {
 			return nil
 		}
