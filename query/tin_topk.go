@@ -91,7 +91,7 @@ func (s *Statement) decideTinTopK(p *plan, r *statementScalar, match *compiledPr
 	forJoin := false
 	if len(p.joins) == 0 && p.fanOutJoin < 0 {
 		forJoin = false
-	} else if len(p.joins) == 1 && p.fanOutJoin == 0 && !p.joins[0].anti && o.desc {
+	} else if len(p.joins) == 1 && p.fanOutJoin == 0 && !p.joins[0].anti && o.dir.descending() {
 		forJoin = true
 	} else {
 		return tinTopKSpec{}
@@ -103,7 +103,7 @@ func (s *Statement) decideTinTopK(p *plan, r *statementScalar, match *compiledPr
 	if !foundMatch {
 		return tinTopKSpec{}
 	}
-	if hasResidual && !o.desc {
+	if hasResidual && !o.dir.descending() {
 		return tinTopKSpec{}
 	}
 	skipCol, skipVal := -1, -1
@@ -114,7 +114,7 @@ func (s *Statement) decideTinTopK(p *plan, r *statementScalar, match *compiledPr
 	return tinTopKSpec{
 		set:            true,
 		slot:           match.slot,
-		desc:           o.desc,
+		desc:           o.dir.descending(),
 		offset:         s.offset,
 		limit:          s.limit,
 		hasResidual:    hasResidual,

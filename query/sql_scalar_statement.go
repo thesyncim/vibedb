@@ -13,8 +13,7 @@ import (
 
 var (
 	scalarOrderRowBytes   = int64(reflect.TypeFor[statementScalarOrderRow]().Size())
-	scalarValueEntryBytes = int64(scalarStructBytes)
-	scalarOrderEntryBytes = int64(reflect.TypeFor[scalarOrderEntry]().Size())
+	scalarValueEntryBytes = int64(reflect.TypeFor[scalarOrderKey]().Size())
 	scalarCellBytes       = int64(reflect.TypeFor[Cell]().Size())
 	scalarStmtValueBytes  = int64(reflect.TypeFor[statementScalarValue]().Size())
 )
@@ -48,8 +47,7 @@ type statementScalarOrder struct {
 	start int32
 	end   int32
 	root  int32
-	desc  bool
-	nulls sqlast.WindowNullOrder
+	dir   Direction
 	sem   semanticOrder
 }
 
@@ -65,8 +63,7 @@ type statementScalarOrdered struct {
 	having        *havingProgram
 	rows          []statementScalarOrderRow
 	scratch       []statementScalarOrderRow
-	heap          []scalarOrderEntry
-	values        []scalar
+	values        []scalarOrderKey
 	arena         byteSlabArena
 	cells         []Cell
 	// columnarGroupOrderPlan is the plan whose columnar grouped execution
@@ -77,14 +74,6 @@ type statementScalarOrdered struct {
 	// columnarGroupPostOrder is the reusable post-order slice attached to
 	// plan.groupPostOrder during lowering so warmed re-lowers allocate nothing.
 	columnarGroupPostOrder []planGroupPostOrder
-}
-
-// scalarOrderEntry pairs a sort row with its pre-sort sequence so a
-// bounded heap reproduces the stable sort's order exactly: keys first,
-// original position on ties.
-type scalarOrderEntry struct {
-	row statementScalarOrderRow
-	seq int
 }
 
 // statementScalar is the cold prepared sidecar. It owns both the postorder
@@ -186,7 +175,7 @@ func (s *Statement) bindColumnarGroupPostOrder(p *plan) {
 		colIdx := int(r.state.Nodes[ord.root].Dependency)
 		postOrder = append(postOrder, planGroupPostOrder{
 			colIdx: colIdx,
-			dir:    sqlOrderDirection(ord.desc, ord.nulls),
+			dir:    ord.dir,
 		})
 	}
 	r.ordered.columnarGroupPostOrder = postOrder
@@ -412,7 +401,7 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 				end = root + 1
 			}
 			runtime.ordered.order = append(runtime.ordered.order, statementScalarOrder{
-				start: start, end: end, root: root, desc: term.Desc, nulls: term.Nulls,
+				start: start, end: end, root: root, dir: sqlOrderDirection(term.Desc, term.Nulls),
 				sem: runtime.nodeSemanticOrder(root),
 			})
 		}
