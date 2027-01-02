@@ -89,7 +89,7 @@ func (r *transitionJoinRows) observe(m *tableMeta, i int, doc, old []byte) error
 		return nil
 	}
 	if int64(len(r.docs))+int64(len(doc))+int64(len(old))+int64(len(r.rows)+1)*28 > query.DefaultIntermediateBytes {
-		return &wasmFuncError{"54000", "transition join exceeds intermediate memory limit"}
+		return &routineError{"54000", "transition join exceeds intermediate memory limit"}
 	}
 	start := len(r.docs)
 	r.docs = append(r.docs, old...)

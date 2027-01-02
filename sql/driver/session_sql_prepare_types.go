@@ -93,17 +93,17 @@ func readQuotedSQL(s string, start int, quote byte) (string, int, bool) {
 func readSQLIdentifier(s string, i int, noun string) (name string, next int, err error) {
 	i = skipSQLWSAndComments(s, i)
 	if i >= len(s) {
-		return "", i, &wasmFuncError{"42601", "expected " + noun}
+		return "", i, &routineError{"42601", "expected " + noun}
 	}
 	if s[i] == '"' {
 		val, end, closed := readQuotedSQL(s, i, '"')
 		if !closed || len(val) == 0 {
-			return "", end, &wasmFuncError{"42601", "malformed quoted " + noun}
+			return "", end, &routineError{"42601", "malformed quoted " + noun}
 		}
 		return val, end, nil
 	}
 	if !isSessionSQLIdentStart(s[i]) {
-		return "", i, &wasmFuncError{"42601", "invalid " + noun}
+		return "", i, &routineError{"42601", "invalid " + noun}
 	}
 	start := i
 	i++
@@ -132,7 +132,7 @@ func expectSQLEnd(s string, i int, stmtName string) error {
 		i = skipSQLWSAndComments(s, i+1)
 	}
 	if i < len(s) {
-		return &wasmFuncError{"42601", "unexpected trailing input in " + stmtName}
+		return &routineError{"42601", "unexpected trailing input in " + stmtName}
 	}
 	return nil
 }
@@ -237,13 +237,13 @@ func splitSQLCommaList(s string, openParen int) (items []string, closePos int, e
 			i++
 		}
 	}
-	return nil, i, &wasmFuncError{"42601", "unterminated parenthesized list"}
+	return nil, i, &routineError{"42601", "unterminated parenthesized list"}
 }
 
 func parseSQLParamTypeName(raw string) (ParamType, error) {
 	t := strings.TrimSpace(raw)
 	if t == "" {
-		return ParamTypeUnspecified, &wasmFuncError{"42601", "empty parameter type in PREPARE"}
+		return ParamTypeUnspecified, &routineError{"42601", "empty parameter type in PREPARE"}
 	}
 	// Strip optional array suffixes and type modifiers like varchar(32) / numeric(10,2).
 	base := t
@@ -253,7 +253,7 @@ func parseSQLParamTypeName(raw string) (ParamType, error) {
 	}
 	if idx := strings.IndexByte(base, '('); idx >= 0 {
 		if !strings.HasSuffix(base, ")") {
-			return ParamTypeUnspecified, &wasmFuncError{"42601", "malformed type modifier in PREPARE"}
+			return ParamTypeUnspecified, &routineError{"42601", "malformed type modifier in PREPARE"}
 		}
 		base = strings.TrimSpace(base[:idx])
 	}
@@ -308,7 +308,7 @@ func parseSQLParamTypeName(raw string) (ParamType, error) {
 		"int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange":
 		return ParamTypeOther, nil
 	default:
-		return ParamTypeUnspecified, &wasmFuncError{"42704", fmt.Sprintf("type %q does not exist", t)}
+		return ParamTypeUnspecified, &routineError{"42704", fmt.Sprintf("type %q does not exist", t)}
 	}
 }
 
@@ -318,7 +318,7 @@ func parseSQLParamTypeName(raw string) (ParamType, error) {
 func parseSQLExecuteLiteral(raw string) (any, bool, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return nil, false, &wasmFuncError{"42601", "empty argument in EXECUTE"}
+		return nil, false, &routineError{"42601", "empty argument in EXECUTE"}
 	}
 	// Strip a trailing simple ::type cast if present outside quotes.
 	var castType string
@@ -414,9 +414,9 @@ func parseSQLPrepareInt(raw string) (int64, error) {
 	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil {
 		if errors.Is(err, strconv.ErrRange) {
-			return 0, &wasmFuncError{"22003", "integer out of range"}
+			return 0, &routineError{"22003", "integer out of range"}
 		}
-		return 0, &wasmFuncError{"22P02", fmt.Sprintf("invalid input syntax for integer: %q", raw)}
+		return 0, &routineError{"22P02", fmt.Sprintf("invalid input syntax for integer: %q", raw)}
 	}
 	return n, nil
 }
@@ -437,10 +437,10 @@ func coerceSQLPrepareArg(val any, pt ParamType) (any, error) {
 			case "false", "f", "0", "no", "n", "off":
 				return false, nil
 			default:
-				return nil, &wasmFuncError{"22P02", fmt.Sprintf("invalid input syntax for type boolean: %q", v)}
+				return nil, &routineError{"22P02", fmt.Sprintf("invalid input syntax for type boolean: %q", v)}
 			}
 		default:
-			return nil, &wasmFuncError{"42804", fmt.Sprintf("parameter cannot be coerced to boolean: %T", val)}
+			return nil, &routineError{"42804", fmt.Sprintf("parameter cannot be coerced to boolean: %T", val)}
 		}
 	case ParamTypeInt2, ParamTypeInt4, ParamTypeInt8:
 		var (
@@ -455,16 +455,16 @@ func coerceSQLPrepareArg(val any, pt ParamType) (any, error) {
 		case string:
 			n, err = parseSQLPrepareInt(v)
 		default:
-			return nil, &wasmFuncError{"42804", fmt.Sprintf("parameter cannot be coerced to integer: %T", val)}
+			return nil, &routineError{"42804", fmt.Sprintf("parameter cannot be coerced to integer: %T", val)}
 		}
 		if err != nil {
 			return nil, err
 		}
 		if pt == ParamTypeInt2 && (n < math.MinInt16 || n > math.MaxInt16) {
-			return nil, &wasmFuncError{"22003", "smallint out of range"}
+			return nil, &routineError{"22003", "smallint out of range"}
 		}
 		if pt == ParamTypeInt4 && (n < math.MinInt32 || n > math.MaxInt32) {
-			return nil, &wasmFuncError{"22003", "integer out of range"}
+			return nil, &routineError{"22003", "integer out of range"}
 		}
 		return n, nil
 	case ParamTypeText, ParamTypeVarchar, ParamTypeName, ParamTypeBPChar:

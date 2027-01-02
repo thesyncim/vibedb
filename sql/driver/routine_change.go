@@ -19,10 +19,10 @@ func ChangeTriggerFunction(
 	if create != nil {
 		name = create.Name
 		if old != "" && !create.OrReplace {
-			return "", false, &wasmFuncError{"42723", "trigger function already exists: " + name}
+			return "", false, &routineError{"42723", "trigger function already exists: " + name}
 		}
 		if _, err := sqlfunc.CompileTrigger(create.Source); err != nil {
-			return "", false, &wasmFuncError{"0A000", err.Error()}
+			return "", false, &routineError{"0A000", err.Error()}
 		}
 		body = strings.Clone(create.Source)
 	} else {
@@ -38,14 +38,14 @@ func ChangeTriggerFunction(
 		if bound, err := used(name); err != nil {
 			return "", false, err
 		} else if bound {
-			return "", false, &wasmFuncError{"2BP01", "drop dependent triggers before changing function " + name}
+			return "", false, &routineError{"2BP01", "drop dependent triggers before changing function " + name}
 		}
 	}
 	return body, true, nil
 }
 
 func missingTriggerFunction(name string) error {
-	return &wasmFuncError{"42883", "trigger function does not exist: " + name}
+	return &routineError{"42883", "trigger function does not exist: " + name}
 }
 
 // TriggerTable is what CREATE TRIGGER and DROP TRIGGER read of their table.
@@ -74,20 +74,20 @@ func (t *TriggerTable) Change(
 	}
 	if drop := s.DropTrigger; drop != nil {
 		if old = find(drop.Name); old == nil && !drop.IfExists {
-			return nil, nil, &wasmFuncError{"42704", "trigger does not exist: " + drop.Name}
+			return nil, nil, &routineError{"42704", "trigger does not exist: " + drop.Name}
 		}
 		return old, nil, nil
 	}
 	create := s.CreateTrigger
 	if create == nil || !t.Declared {
-		return nil, nil, &wasmFuncError{"0A000", "trigger requires a declared row table"}
+		return nil, nil, &routineError{"0A000", "trigger requires a declared row table"}
 	}
 	old = find(create.Name)
 	if old != nil && !create.Replace {
-		return nil, nil, &wasmFuncError{"42710", "trigger already exists: " + create.Name}
+		return nil, nil, &routineError{"42710", "trigger already exists: " + create.Name}
 	}
 	if old == nil && len(t.Triggers) >= maxTableTriggers {
-		return nil, nil, &wasmFuncError{"54000", "too many triggers on table"}
+		return nil, nil, &routineError{"54000", "too many triggers on table"}
 	}
 	fn, err := function(create.Function)
 	if err != nil {
@@ -95,9 +95,9 @@ func (t *TriggerTable) Change(
 	}
 	for _, name := range fn.Columns {
 		if generated, found := t.Column(name); !found {
-			return nil, nil, &wasmFuncError{"42703", "NEW has no column " + name}
+			return nil, nil, &routineError{"42703", "NEW has no column " + name}
 		} else if generated {
-			return nil, nil, &wasmFuncError{"0A000", "BEFORE trigger cannot read a generated column"}
+			return nil, nil, &routineError{"0A000", "BEFORE trigger cannot read a generated column"}
 		}
 	}
 	tr, err := BindRowTrigger(create, fn, t.PrimaryKey, t.PrimaryKeys, t.Generated)

@@ -106,7 +106,7 @@ type ExecOptions struct {
 	// (uuid-ossp, pgcrypto, pg_trgm, citext, vector, pg_stat_statements).
 	Extensions *ext.Manager
 	// CustomFuncs evaluates dynamically registered runtime scalar and batch
-	// functions (such as TinyGo WASM UDFs).
+	// functions.
 	CustomFuncs CustomFuncProvider
 	// TrgmSimilarityThreshold overrides pg_trgm's default 0.3 similarity
 	// threshold for the string `%` operator when TrgmSimilarityThresholdSet is

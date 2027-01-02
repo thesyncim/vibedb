@@ -356,7 +356,7 @@ func (c *conn) beginUpdateRows(u *updateRows, statement *query.DMLStatement, arg
 	u.primary, u.primaries = table.primary, table.primaries
 	u.env = c.exprEnv()
 	if c.db != nil {
-		u.extensions, u.functions = c.db.extensions, c.db.wasmFuncs
+		u.extensions, u.functions = c.db.extensions, c.db.routines
 	}
 	u.triggers = table.meta.hasTriggerActions()
 	u.synthetic = isSyntheticRowID(table.meta.PrimaryKey)

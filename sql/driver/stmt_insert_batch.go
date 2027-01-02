@@ -194,7 +194,7 @@ func (p *Prepared) eligibleForDirectWrite(ctx context.Context) (*conn, *stmt, bo
 		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
 		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
 		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
-		c.db == nil || (c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		c.db == nil || (c.db.routines != nil && c.db.routines.Count() != 0) {
 		return nil, nil, false
 	}
 	return c, s, true

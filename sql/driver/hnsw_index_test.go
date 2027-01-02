@@ -562,7 +562,7 @@ func TestHNSWSQLZeroAlloc(t *testing.T) {
 	conn := &conn{db: db}
 	conn.exec.Options.Workers = 1
 	conn.exec.Options.Extensions = db.extensions
-	conn.exec.Options.CustomFuncs = db.wasmFuncs
+	conn.exec.Options.CustomFuncs = db.routines
 
 	ctx := context.Background()
 	execSQL := func(q string, args ...any) {
@@ -750,7 +750,7 @@ func BenchmarkSQLHNSW2000x128PushdownZeroAlloc(b *testing.B) {
 	conn := &conn{db: db}
 	conn.exec.Options.Workers = 1
 	conn.exec.Options.Extensions = db.extensions
-	conn.exec.Options.CustomFuncs = db.wasmFuncs
+	conn.exec.Options.CustomFuncs = db.routines
 
 	ctx := context.Background()
 	execSQL := func(q string, args ...any) {
@@ -831,7 +831,7 @@ func TestHNSWRebuildParallelPipeline(t *testing.T) {
 	conn := &conn{db: db}
 	conn.exec.Options.Workers = 1
 	conn.exec.Options.Extensions = db.extensions
-	conn.exec.Options.CustomFuncs = db.wasmFuncs
+	conn.exec.Options.CustomFuncs = db.routines
 	ctx := context.Background()
 	execSQL := func(q string, args ...any) error {
 		t.Helper()

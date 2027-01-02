@@ -66,7 +66,7 @@ func parseSQLDeclareCursor(src string, pos int) (*sqlCursorCommand, error) {
 	for {
 		w, after := readSQLBareWord(src, i)
 		if w == "" {
-			return nil, &wasmFuncError{"42601", "DECLARE requires CURSOR"}
+			return nil, &routineError{"42601", "DECLARE requires CURSOR"}
 		}
 		switch {
 		case eqFoldASCII(w, "binary"):
@@ -79,7 +79,7 @@ func parseSQLDeclareCursor(src string, pos int) (*sqlCursorCommand, error) {
 			i = after
 		case eqFoldASCII(w, "scroll"):
 			if sawNoScroll {
-				return nil, &wasmFuncError{"42601", "cannot specify both SCROLL and NO SCROLL"}
+				return nil, &routineError{"42601", "cannot specify both SCROLL and NO SCROLL"}
 			}
 			sawScroll = true
 			cmd.noScroll = false
@@ -87,10 +87,10 @@ func parseSQLDeclareCursor(src string, pos int) (*sqlCursorCommand, error) {
 		case eqFoldASCII(w, "no"):
 			w2, after2 := readSQLBareWord(src, after)
 			if !eqFoldASCII(w2, "scroll") {
-				return nil, &wasmFuncError{"42601", "NO must be followed by SCROLL in DECLARE CURSOR"}
+				return nil, &routineError{"42601", "NO must be followed by SCROLL in DECLARE CURSOR"}
 			}
 			if sawScroll {
-				return nil, &wasmFuncError{"42601", "cannot specify both SCROLL and NO SCROLL"}
+				return nil, &routineError{"42601", "cannot specify both SCROLL and NO SCROLL"}
 			}
 			sawNoScroll = true
 			cmd.noScroll = true
@@ -99,7 +99,7 @@ func parseSQLDeclareCursor(src string, pos int) (*sqlCursorCommand, error) {
 			sawCursor = true
 			i = after
 		default:
-			return nil, &wasmFuncError{"42601", fmt.Sprintf("unexpected option %q in DECLARE CURSOR", w)}
+			return nil, &routineError{"42601", fmt.Sprintf("unexpected option %q in DECLARE CURSOR", w)}
 		}
 		if sawCursor {
 			break
@@ -110,21 +110,21 @@ func parseSQLDeclareCursor(src string, pos int) (*sqlCursorCommand, error) {
 		isWith := eqFoldASCII(w, "with")
 		w2, after2 := readSQLBareWord(src, after)
 		if !eqFoldASCII(w2, "hold") {
-			return nil, &wasmFuncError{"42601", "expected HOLD after WITH/WITHOUT in DECLARE CURSOR"}
+			return nil, &routineError{"42601", "expected HOLD after WITH/WITHOUT in DECLARE CURSOR"}
 		}
 		cmd.withHold = isWith
 		i = after2
 		w, after = readSQLBareWord(src, i)
 	}
 	if !eqFoldASCII(w, "for") {
-		return nil, &wasmFuncError{"42601", "DECLARE CURSOR requires FOR <query>"}
+		return nil, &routineError{"42601", "DECLARE CURSOR requires FOR <query>"}
 	}
 	querySQL, err := trimTrailingSemicolon(src[after:])
 	if err != nil {
 		return nil, err
 	}
 	if querySQL == "" {
-		return nil, &wasmFuncError{"42601", "DECLARE CURSOR requires a query after FOR"}
+		return nil, &routineError{"42601", "DECLARE CURSOR requires a query after FOR"}
 	}
 	cmd.querySQL = strings.Clone(querySQL)
 	return cmd, nil
@@ -195,13 +195,13 @@ func cloneOutputSchema(src []query.OutputColumn) []query.OutputColumn {
 func (c *conn) execSQLDeclareCursor(ctx context.Context, cmd *sqlCursorCommand, args []any) (sqldriver.Result, error) {
 	inTx := c.inExplicitTransaction()
 	if !cmd.withHold && !inTx {
-		return nil, &wasmFuncError{"25P01", "DECLARE CURSOR can only be used in transaction blocks"}
+		return nil, &routineError{"25P01", "DECLARE CURSOR can only be used in transaction blocks"}
 	}
 	if c.portals.find(cmd.name) != nil {
-		return nil, &wasmFuncError{"42P03", fmt.Sprintf("cursor %q already exists", cmd.name)}
+		return nil, &routineError{"42P03", fmt.Sprintf("cursor %q already exists", cmd.name)}
 	}
 	if len(c.portals.entries) >= maxSQLCursors {
-		return nil, &wasmFuncError{"54000", "too many open cursors"}
+		return nil, &routineError{"54000", "too many open cursors"}
 	}
 	target, err := c.prepareContextMode(ctx, cmd.querySQL, false, nil)
 	if err != nil {
@@ -209,7 +209,7 @@ func (c *conn) execSQLDeclareCursor(ctx context.Context, cmd *sqlCursorCommand, 
 	}
 	defer target.Close()
 	if target.query == nil && !target.explain && !target.mutationCTE {
-		return nil, &wasmFuncError{"42601", "DECLARE CURSOR query must return rows"}
+		return nil, &routineError{"42601", "DECLARE CURSOR query must return rows"}
 	}
 	var cols []string
 	var schema []query.OutputColumn

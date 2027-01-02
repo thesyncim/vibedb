@@ -77,7 +77,7 @@ func eqPublicASCII(s string) bool { return eqFoldASCII(s, "public") }
 
 // Trigger functions share CREATE/DROP FUNCTION syntax but never enter the
 // scalar registry. A bound trigger owns its predicate until explicitly dropped.
-func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, error) {
+func (c *conn) changeTriggerFunctionLocked(stmt *preparedFunctionDDL) (bool, error) {
 	var name, schema string
 	if f := stmt.create; f != nil {
 		name, schema = f.Name, f.Schema
@@ -86,7 +86,7 @@ func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, err
 	}
 	if schema != "" && !eqPublicASCII(schema) {
 		if c.memory != nil || stmt.create != nil && stmt.create.ReturnType == "TRIGGER" {
-			return true, &wasmFuncError{"3F000", "trigger functions require the public schema"}
+			return true, &routineError{"3F000", "trigger functions require the public schema"}
 		}
 		return false, nil
 	}
@@ -98,14 +98,14 @@ func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, err
 	if f := stmt.create; f != nil {
 		if f.ReturnType != "TRIGGER" {
 			if old != "" {
-				return true, &wasmFuncError{"42723", "trigger function already exists: " + name}
+				return true, &routineError{"42723", "trigger function already exists: " + name}
 			}
 			return false, nil
 		}
-		if c.db != nil && c.db.wasmFuncs.HasFunc(name) {
-			return true, &wasmFuncError{"42723", "function already exists: " + name}
+		if c.functionRegistry().HasFunc(name) {
+			return true, &routineError{"42723", "function already exists: " + name}
 		}
-	} else if old == "" && c.memory == nil {
+	} else if old == "" && (c.memory == nil || c.functionRegistry().HasFunc(name)) {
 		return false, nil
 	}
 	body, changed, err := ChangeTriggerFunction(stmt.create, stmt.drop, old, func(name string) (bool, error) {

@@ -60,7 +60,7 @@ Optional tools keep their dependencies in separate nested manifests:
 - `integration/pgclient` (`pgx/v5`, `lib/pq`, `uptrace/bun`)
 - `integration/pgcompat` (fetches pinned PostgreSQL 18.6 corpus)
 - `x/vitessroute` (`vitess.io/vitess` v0.24.2, imported **only in tests** as a differential oracle).
-- External optional runtime: `github.com/thesyncim/vibedb-wasm` (`wazero`-backed WebAssembly UDF runtime for [guest functions](https://github.com/thesyncim/vibedb-wasm/tree/main/guest), registered via `sql/driver.RegisterWASMRuntime`).
+- Verified extension plans use `github.com/thesyncim/vibedb-ext/plan`, `vibeexpr` and `vibegraph`.
 
 ## Derived algorithms
 

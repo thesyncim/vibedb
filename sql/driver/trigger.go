@@ -17,7 +17,7 @@ import (
 // validation never depend on an external function registry or its lifetime.
 type triggerMeta = TriggerInfo
 
-var errTriggerDependency = &wasmFuncError{"2BP01", "drop dependent triggers before altering the table"}
+var errTriggerDependency = &routineError{"2BP01", "drop dependent triggers before altering the table"}
 
 func (c *conn) visitSessionTriggerMetas(includeTempBase bool, visit func(*tableMeta) bool) bool {
 	if c.temps != nil {

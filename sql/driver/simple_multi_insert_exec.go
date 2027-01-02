@@ -97,7 +97,7 @@ func (c *conn) prepareSimpleMultiInsert(ctx context.Context, sc *simpleMultiInse
 		return plan, true, err
 	}
 	if d.closed || d.catalogNeedsSettleLocked() ||
-		(d.wasmFuncs != nil && d.wasmFuncs.Count() != 0) ||
+		(d.routines != nil && d.routines.Count() != 0) ||
 		d.stageHasNonPGFTSDerivedIndexesLocked(tableName) {
 		d.mu.RUnlock()
 		return plan, false, nil

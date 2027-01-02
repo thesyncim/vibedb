@@ -195,7 +195,45 @@ Call `db.Tables(ctx)` to list tables, and use [jobs](jobs.md) to monitor progres
 
 ## Extending SQL
 
-Consult the [extension registry](https://github.com/thesyncim/vibedb-ext/blob/main/registry.go) before invoking `CREATE EXTENSION`. For stored functions, see the [SQL reference](../reference/sql.md) and the [TinyGo WebAssembly guest SDK](https://github.com/thesyncim/vibedb-wasm/tree/main/guest). For full-text ranking, see [full-text search](search.md).
+Run [the extension demo](../../examples/extensions/main.go) with
+`go run ./examples/extensions`. It changes the ranking of two stories by
+replacing a typed expression while keeping the same prepared query. The
+demo also queries shared followers before, during and after a rollback.
+
+The [extension registry](https://github.com/thesyncim/vibedb-ext/blob/main/registry.go)
+lists linked Go extensions. Register trusted Go kernels before opening the
+database and enable them with `CREATE EXTENSION`. Linked code runs with
+host privileges. Adding new Go implementations requires a rebuild.
+
+`LANGUAGE plan` accepts a verified numeric expression or a named graph
+operation. Generate numeric DDL with the
+[typed builder](https://github.com/thesyncim/vibedb-ext/blob/main/docs/plans.md).
+A graph operation can be declared directly.
+
+```sql
+CREATE FUNCTION shared_readers(BIGINT, BIGINT)
+RETURNS BIGINT LANGUAGE plan STRICT AS 'in.count:social';
+
+SELECT shared_readers(1, 2);
+DROP FUNCTION shared_readers(BIGINT, BIGINT);
+```
+
+The example requires a [live property graph](sql-graph.md) named `social`
+and an exact index on the edge destination for file-backed tables.
+`in.count` counts shared incoming sources once per distinct ID.
+`in.any` returns BOOLEAN. Live operations follow the same standalone
+scalar SELECT, permissions, transaction snapshot and memory limits as
+other live graph reads. The resolver looks up the graph at execution.
+
+Plan functions are strict and live in the public schema. Their names
+cannot shadow built-in scalar functions. A replacement must keep its
+argument and result types. Integer calculations use wrapping 64-bit
+arithmetic. Each database may hold up to 1,024 plans. File databases
+restore the checksummed sources and bind to the current engine on open.
+Memory databases keep them for the connector lifetime.
+
+See the [SQL reference](../reference/sql.md) for other stored functions
+and [full-text search](search.md) for ranking text.
 
 ## Distributed RF3 differences
 

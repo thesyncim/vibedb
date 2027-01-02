@@ -752,7 +752,7 @@ func (p *Prepared) checkDurableColumnarIdleSelect(
 	if !s.directIdleEligible || c.db == nil || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
 		c.pointExecution() != nil || s.outputProcedure() != nil ||
 		c.exec.Options.Graph != nil ||
-		(c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		(c.db.routines != nil && c.db.routines.Count() != 0) {
 		return false, false, nil
 	}
 	if (s.computed != nil && !computedAllTemporalFoldable(s.computed)) || nArgs != s.NumInput() {

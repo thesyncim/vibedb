@@ -65,15 +65,15 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 	}
 	slots := p.sql[index].order
 	if len(slots) == 0 || slots[0] <= 0 || slots[0] > len(locals) {
-		return &wasmFuncError{"42P02", "missing EXECUTE command argument"}
+		return &routineError{"42P02", "missing EXECUTE command argument"}
 	}
 	command := locals[slots[0]-1]
 	switch command.Kind {
 	case sqlfunc.KindNull:
-		return &wasmFuncError{"22004", "query string argument of EXECUTE is null"}
+		return &routineError{"22004", "query string argument of EXECUTE is null"}
 	case sqlfunc.KindText:
 	default:
-		return &wasmFuncError{"42804", "EXECUTE command must be text"}
+		return &routineError{"42804", "EXECUTE command must be text"}
 	}
 	if d.source == "" || d.index != index || d.source != string(command.Bytes) {
 		if err := d.Close(); err != nil {
@@ -81,7 +81,7 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 		}
 		source := string(command.Bytes)
 		if strings.IndexByte(source, 0) >= 0 {
-			return &wasmFuncError{"22021", "zero byte in EXECUTE command"}
+			return &routineError{"22021", "zero byte in EXECUTE command"}
 		}
 		rewritten, order, maxArg, err := rewriteNumberedSlots(source, false)
 		if err != nil {
@@ -92,11 +92,11 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 			return err
 		}
 		if len(parts) != 1 {
-			return &wasmFuncError{"0A000", "EXECUTE requires a single statement"}
+			return &routineError{"0A000", "EXECUTE requires a single statement"}
 		}
 		text := parts[0]
 		if maxArg >= len(slots) {
-			return &wasmFuncError{"42P02", "missing EXECUTE USING argument"}
+			return &routineError{"42P02", "missing EXECUTE USING argument"}
 		}
 		tree, err := ast.ParseStatement(text)
 		if err != nil {
@@ -113,7 +113,7 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 		}
 		ddl := canDDL && isDynamicDDL(tree.Kind) && into.Count == 0 && into.Cursor == 0
 		if tree.Explain || write && into.Cursor != 0 || !write && !ddl && tree.Kind != ast.KindSelect || tree.ReturnsRows() != (into.Count > 0 || into.Cursor != 0) || tree.Params() != len(order) {
-			return &wasmFuncError{"0A000", "EXECUTE requires a single mutation or a result-producing statement with INTO and numbered parameters"}
+			return &routineError{"0A000", "EXECUTE requires a single mutation or a result-producing statement with INTO and numbered parameters"}
 		}
 		for i, n := range order {
 			order[i] = slots[n]
@@ -172,13 +172,13 @@ func fetchProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, colum
 	}()
 	found := rows.Next()
 	if !found && target.Strict {
-		return &wasmFuncError{"P0002", "query returned no rows"}
+		return &routineError{"P0002", "query returned no rows"}
 	}
 	if err = assignProcedureRow(target, locals, columns, rows, found); err != nil {
 		return err
 	}
 	if found && (target.Strict || target.Single) && rows.Next() {
-		return &wasmFuncError{"P0003", "query returned more than one row"}
+		return &routineError{"P0003", "query returned more than one row"}
 	}
 	return nil
 }
@@ -236,11 +236,11 @@ func cellToSQLFuncValue(cell query.Cell, clone bool, label string) (sqlfunc.Valu
 		if v, ok := cell.Float64(); ok {
 			return sqlfunc.Float64Value(v), nil
 		}
-		return sqlfunc.NullValue(), &wasmFuncError{"22003", label + " numeric value out of range"}
+		return sqlfunc.NullValue(), &routineError{"22003", label + " numeric value out of range"}
 	default:
 		if label == "" {
 			return sqlfunc.NullValue(), errors.New("trigger variables must be scalar")
 		}
-		return sqlfunc.NullValue(), &wasmFuncError{"42804", label + " requires scalar fields"}
+		return sqlfunc.NullValue(), &routineError{"42804", label + " requires scalar fields"}
 	}
 }

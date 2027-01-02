@@ -127,7 +127,7 @@ func (sp *SharedPointPlan) buildColumnarMeta(cSchema *query.ColumnarSchema, wher
 
 // PublishedCatalogEpoch returns the database's published layout epoch version
 // only when the session has no temp-table state, no active transaction DDL, no
-// custom WASM functions, and no memory-backed catalog. Returning 0 instructs
+// custom functions, and no memory-backed catalog. Returning 0 instructs
 // callers (such as pgwire's server-wide wireMetaCache) to bypass shared caches.
 func (s *Session) PublishedCatalogEpoch() uint64 {
 	if s == nil || s.live() != nil || s.conn == nil {
@@ -140,7 +140,7 @@ func (s *Session) PublishedCatalogEpoch() uint64 {
 	if c.tx != nil && c.tx.ddl != nil {
 		return 0
 	}
-	if c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0 {
+	if c.db.routines != nil && c.db.routines.Count() != 0 {
 		return 0
 	}
 	epoch := c.db.layoutEpoch.Load()
@@ -166,7 +166,7 @@ func (p *Prepared) SharedPointPlan() *SharedPointPlan {
 	if !s.directIdleEligible || c.db == nil || c.db.closedAtomic.Load() ||
 		c.memory != nil || c.tempEpoch() != 0 || s.computed != nil ||
 		s.outputProcedure() != nil ||
-		(c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		(c.db.routines != nil && c.db.routines.Count() != 0) {
 		return nil
 	}
 	epoch := c.db.layoutEpoch.Load()
@@ -271,7 +271,7 @@ func (s *Session) checkSharedPointPreflight(
 		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
 		c.tempEpoch() != 0 || c.open || c.pointExecution() != nil ||
 		c.exec.Options.Graph != nil ||
-		(db.wasmFuncs != nil && db.wasmFuncs.Count() != 0) {
+		(db.routines != nil && db.routines.Count() != 0) {
 		return nil, false, nil
 	}
 	if db.layoutEpoch.Load() != sp.epoch {

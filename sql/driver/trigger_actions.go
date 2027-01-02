@@ -32,42 +32,42 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 				other = s.NewTable
 			}
 			if s.Events != ast.TriggerUpdate || right != other {
-				return TriggerInfo{}, &wasmFuncError{"0A000", "transition join requires both OLD TABLE and NEW TABLE for UPDATE"}
+				return TriggerInfo{}, &routineError{"0A000", "transition join requires both OLD TABLE and NEW TABLE for UPDATE"}
 			}
 		}
 		if (!old && fn.Transition != s.NewTable) || !s.Statement || !s.After || !fn.ReturnNull || !transitionEvent(uint8(s.Events), old) {
-			return TriggerInfo{}, &wasmFuncError{"0A000", "transition projection requires a matching AFTER statement binding and RETURN NULL"}
+			return TriggerInfo{}, &routineError{"0A000", "transition projection requires a matching AFTER statement binding and RETURN NULL"}
 		}
 		t.Transition = true
 		t.Body = fn.BindTransition(old)
 	} else if s.Statement && !validStatementProgram(fn) {
-		return TriggerInfo{}, &wasmFuncError{"0A000", "statement triggers require RETURN NULL and cannot reference OLD or NEW"}
+		return TriggerInfo{}, &routineError{"0A000", "statement triggers require RETURN NULL and cannot reference OLD or NEW"}
 	}
 	if !s.Statement && !s.After && (fn.ReturnOld && s.Events != ast.TriggerDelete || !fn.ReturnOld && s.Events&ast.TriggerDelete != 0) {
-		return TriggerInfo{}, &wasmFuncError{"0A000", "BEFORE DELETE requires RETURN OLD and a separate binding"}
+		return TriggerInfo{}, &routineError{"0A000", "BEFORE DELETE requires RETURN OLD and a separate binding"}
 	}
 	if !s.Statement && !s.After && fn.ReturnNull {
-		return TriggerInfo{}, &wasmFuncError{"0A000", "RETURN NULL requires AFTER"}
+		return TriggerInfo{}, &routineError{"0A000", "RETURN NULL requires AFTER"}
 	}
 	for _, step := range fn.Steps {
 		if a := step.Action; a != nil {
 			if a.InsertTable != "" && a.InsertTable == s.Table {
-				return TriggerInfo{}, &wasmFuncError{"0A000", "trigger INSERT requires a different target table"}
+				return TriggerInfo{}, &routineError{"0A000", "trigger INSERT requires a different target table"}
 			}
 			if a.RewriteColumn != "" && triggerRewritesKey(a.RewriteColumn, pk, keys) {
-				return TriggerInfo{}, &wasmFuncError{"0A000", "trigger cannot rewrite primary key"}
+				return TriggerInfo{}, &routineError{"0A000", "trigger cannot rewrite primary key"}
 			}
 		}
 	}
 	if fn.InsertTable != "" && (!s.Statement && !s.After || fn.InsertTable == s.Table) {
-		return TriggerInfo{}, &wasmFuncError{"0A000", "trigger INSERT requires AFTER and a different target table"}
+		return TriggerInfo{}, &routineError{"0A000", "trigger INSERT requires AFTER and a different target table"}
 	}
 	if fn.RewriteColumn != "" {
 		if s.After || generated || s.Events&ast.TriggerDelete != 0 {
-			return TriggerInfo{}, &wasmFuncError{"0A000", "rewrite requires BEFORE on a table without generated columns"}
+			return TriggerInfo{}, &routineError{"0A000", "rewrite requires BEFORE on a table without generated columns"}
 		}
 		if triggerRewritesKey(fn.RewriteColumn, pk, keys) {
-			return TriggerInfo{}, &wasmFuncError{"0A000", "trigger cannot rewrite primary key"}
+			return TriggerInfo{}, &routineError{"0A000", "trigger cannot rewrite primary key"}
 		}
 	}
 	if t.Body != "" && fn.InsertTable != "" && fn.VM == nil {
@@ -342,7 +342,7 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 	}
 	if c.action == nil || c.action.fn.Predicate != "" {
 		if cur.Next() {
-			return nil, &wasmFuncError{"P0001", t.Message}
+			return nil, &routineError{"P0001", t.Message}
 		}
 		return doc, nil
 	}
@@ -417,7 +417,7 @@ func fillTriggerArgs(cur query.Cursor, args []any, slots []triggerSlot, images [
 		case query.TypeNull:
 			args[i] = nil
 		default:
-			return images, &wasmFuncError{"0A000", errMsg}
+			return images, &routineError{"0A000", errMsg}
 		}
 	}
 	return images, nil

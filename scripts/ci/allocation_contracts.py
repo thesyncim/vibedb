@@ -66,6 +66,7 @@ CONTRACTS = (
     ("vibecodec/columnbatch", "TestColumnBatchZeroAllocs"),
     ("vibecodec/columnbatch", "TestDirectorySparseReads"),
     ("vibedb-corpus/rangeidx", "TestZeroAllocParseAndFormat"),
+    ("vibedb-ext/plan", "TestWarmZeroAlloc"),
     ("vibedb-ext/sql", "TestParserOLTPZeroAllocs"),
     ("vibeexpr/pginput", "TestPGInputHotPathsZeroAllocs"),
     ("vibegraph/graphwalk", "TestGraphWalkZeroAllocs"),

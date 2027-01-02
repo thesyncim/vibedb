@@ -642,7 +642,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		result = errors.Join(result, f.Close())
 	}
 	result = errors.Join(result, d.flushHNSWIndexesLocked(), d.flushSidecarIndexesLocked())
-	d.closeWASMFuncsLocked()
+	d.routines.CloseAll()
 	d.releaseFileChangeLocked()
 	if cs := d.colSlabs.Swap(nil); cs != nil {
 		cs.clear()

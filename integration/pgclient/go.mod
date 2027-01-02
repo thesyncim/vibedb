@@ -19,8 +19,8 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/puzpuzpuz/xsync/v3 v3.5.1 // indirect
 	github.com/thesyncim/vibecodec v0.17.0 // indirect
-	github.com/thesyncim/vibedb-corpus v0.3.4 // indirect
-	github.com/thesyncim/vibedb-ext v0.12.18 // indirect
+	github.com/thesyncim/vibedb-corpus v0.3.6 // indirect
+	github.com/thesyncim/vibedb-ext v0.13.0 // indirect
 	github.com/thesyncim/vibeexpr v0.11.1 // indirect
 	github.com/thesyncim/vibegraph v0.4.2 // indirect
 	github.com/thesyncim/vibejson v0.12.1 // indirect

@@ -13,7 +13,7 @@ grouping, and zero-decompression packed-column scans.
 | `darwin/arm64`, `linux/arm64` | `arm64_*.go` | NEON 2×`int64`/2×`float64`, 16×`uint8`/8×`uint16`, `FSQRT`, `FCVTZS` | `mmap(RW)` → verify → `mprotect(RX)` + icache flush |
 | `linux/amd64`, `darwin/amd64` | `amd64_*.go` | AVX2 4×`int64`/4×`float64`, 32×`uint8`/16×`uint16` (`VZEROUPPER`), `VSQRTSD`, `VCVTTSD2SI` | `mmap(RW)` → verify → `mprotect(RX)` |
 | `windows/amd64`, `windows/arm64` | `exec_windows.go` | Same emitters as Unix | `VirtualAlloc(RW)` → `RtlMoveMemory` → `VirtualProtect(RX)` → `FlushInstructionCache` |
-| `ppc64le`, `s390x`, `loong64`, `wasm`, `386`, `arm`, `-tags nojit` | `exec_fallback.go` + `exec_fallback_fast.go` | 4×-unrolled pure Go NOT-NULL fast path + full 3VL `EvalInterpreted` | No executable memory |
+| `ppc64le`, `s390x`, `loong64`, `386`, `arm`, `-tags nojit` | `exec_fallback.go` + `exec_fallback_fast.go` | 4×-unrolled pure Go NOT-NULL fast path + full 3VL `EvalInterpreted` | No executable memory |
 
 ## 2. SSA IR & Declarative Metadata (`opMeta`, `sinkMeta`)
 

@@ -20,8 +20,8 @@ type preparedDo struct {
 
 func (c *conn) prepareDo(ctx context.Context, src string, block *sqlast.DoStmt) (*preparedDo, error) {
 	var reg *sqlfunc.Registry
-	if c.db != nil && c.db.wasmFuncs != nil {
-		r := c.db.wasmFuncs
+	if c.db != nil && c.db.routines != nil {
+		r := c.db.routines
 		r.mu.Lock()
 		reg = r.sqlReg
 		r.mu.Unlock()
@@ -45,7 +45,7 @@ func (c *conn) prepareDo(ctx context.Context, src string, block *sqlast.DoStmt) 
 	proc.block = fn
 	for i, q := range proc.sql {
 		if q.sql != "" && q.into != (proc.block.IntoTargets(i).Count > 0 || proc.cursorID(i) != 0) {
-			return nil, &wasmFuncError{"0A000", "DO query requires INTO"}
+			return nil, &routineError{"0A000", "DO query requires INTO"}
 		}
 	}
 	if len(proc.sql) == 0 {

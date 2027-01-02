@@ -77,7 +77,7 @@ func (s *stmt) prepareCallForArgs(ctx context.Context, args []any) error {
 	}
 	if old := s.funcDDL.call; old != nil {
 		if !overloaded && !old.overloaded && !slices.Equal(old.Def.spec.Params, def.spec.Params) {
-			return &wasmFuncError{"0A000", "cached CALL signature changed"}
+			return &routineError{"0A000", "cached CALL signature changed"}
 		}
 		if old.Def == def {
 			old.generation = generation
@@ -334,7 +334,7 @@ func bindProcedureSlots(order []int, locals []sqlfunc.Value, inputs, bound []any
 	for i, slot := range order {
 		if slot <= 0 || slot > len(locals) {
 			clear(bound)
-			return nil, &wasmFuncError{"42P02", "invalid procedure parameter slot"}
+			return nil, &routineError{"42P02", "invalid procedure parameter slot"}
 		}
 		v := locals[slot-1]
 		// VM slots may be reassigned, and USING expressions can occupy
@@ -356,7 +356,7 @@ func bindProcedureSlots(order []int, locals []sqlfunc.Value, inputs, bound []any
 			bound[i] = string(v.Bytes)
 		default:
 			clear(bound)
-			return nil, &wasmFuncError{"42804", "unsupported procedure binding type"}
+			return nil, &routineError{"42804", "unsupported procedure binding type"}
 		}
 	}
 	return bound, nil

@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
+
+	"github.com/thesyncim/vibedb-ext/plan"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -28,6 +31,7 @@ type graphWalk struct {
 	vertices, edges *tempTable
 	indexes         graphIndexes
 	incoming        bool
+	common          []uint32
 	export          []uint32
 	exporting       bool
 	exportBatch     func([]uint32) error
@@ -386,4 +390,43 @@ func (w *graphWalk) checkIndexBudget() error {
 		w.Limit -= w.txAdjBytes
 	}
 	return nil
+}
+
+// CommonIncoming uses the same indexed traversal and transaction overlay as
+// graph_distance. Both adjacency lists share one statement memory budget.
+func (w *graphWalk) CommonIncoming(ctx context.Context, a, b uint32, first bool) (int64, error) {
+	w.ctx, w.incoming = ctx, true
+	if err := w.checkIndexBudget(); err != nil {
+		return 0, err
+	}
+	rows := GraphRows{walk: w}
+	dst, err := rows.neighbors(w.common[:0], a, true, nil)
+	if err != nil {
+		return 0, err
+	}
+	n := len(dst)
+	if a != b {
+		if w.Limit >= 0 {
+			w.Limit -= int64(n) * 4
+		}
+		dst, err = rows.neighbors(dst, b, true, nil)
+		if err != nil {
+			return 0, err
+		}
+	}
+	w.common = dst
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	x, y := dst[:n], dst[n:]
+	slices.Sort(x)
+	if a == b {
+		y = x
+	} else {
+		slices.Sort(y)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return plan.CommonSorted(x, y, first), nil
 }

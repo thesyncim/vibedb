@@ -37,7 +37,7 @@ type stmt struct {
 	views          *preparedViewState
 	seqDDL         *preparedSequenceDDL
 	extDDL         *preparedExtensionDDL
-	funcDDL        *preparedWASMFuncDDL
+	funcDDL        *preparedFunctionDDL
 	hnswDDL        *preparedHNSWIndexDDL
 	hnswPlan       *hnswQueryPlan
 	sidecar        *stmtSidecarState
@@ -624,7 +624,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		return s.conn.execExtensionDDL(ctx, s.extDDL)
 	}
 	if s.funcDDL != nil {
-		return s.conn.execWASMFuncDDL(ctx, s.funcDDL)
+		return s.conn.execFunctionDDL(ctx, s.funcDDL)
 	}
 	if s.hnswDDL != nil {
 		return s.conn.execHNSWIndexDDL(ctx, s.hnswDDL)

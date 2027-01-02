@@ -177,7 +177,7 @@ func (g *transitionGroups) observe(cur *query.Cursor, fn *sqlfunc.Trigger, used 
 			g.arena = append(g.arena, text...)
 		case query.TypeNull:
 		default:
-			return nil, &wasmFuncError{"0A000", "transition GROUP BY projection requires scalar fields"}
+			return nil, &routineError{"0A000", "transition GROUP BY projection requires scalar fields"}
 		}
 		*used += int64(len(g.arena)) - int64(key.start)
 		if *used > query.DefaultIntermediateBytes {
@@ -199,7 +199,7 @@ func (g *transitionGroups) observe(cur *query.Cursor, fn *sqlfunc.Trigger, used 
 	return g.values[base:], nil
 }
 
-var errGroupBudget = &wasmFuncError{"54000", "transition GROUP BY exceeds intermediate memory limit"}
+var errGroupBudget = &routineError{"54000", "transition GROUP BY exceeds intermediate memory limit"}
 
 func (k *transitionKey) argument(slot *triggerSlot, arena []byte) any {
 	switch k.kind {

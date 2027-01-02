@@ -34,7 +34,7 @@ type updateRows struct {
 	limits      durable.Options
 	env         ExprEnv
 	extensions  *ext.Manager
-	functions   *wasmFuncRegistry
+	functions   *functionRegistry
 	triggers    bool
 	synthetic   bool
 	oneRow      bool // file statement with exactly one selected key

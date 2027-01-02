@@ -670,7 +670,7 @@ type database struct {
 	colSlabs          atomic.Pointer[columnarSlabStore]
 	planCache         atomic.Pointer[sharedPlanCache]
 	extensions        *ext.Manager
-	wasmFuncs         *wasmFuncRegistry
+	routines          *functionRegistry
 	hnsw              *hnswRegistry
 	rangeIdx          *rangeRegistry
 	trgmIdx           *trgmRegistry

@@ -14,6 +14,30 @@ an exact vector scan, and weighted graph traversals. Its
 [expected output](../README.md#try-it-in-a-minute) shows the shortest
 path inside a transaction, after `ROLLBACK`, and after `COMMIT`.
 
+## Change a recommendation policy live
+
+```sh
+go run ./examples/extensions
+```
+
+[The example](extensions/main.go) combines vector similarity, time decay,
+redaction and a typed SQL scoring rule. It keeps the query prepared,
+replaces the rule and runs it again. The final query counts distinct
+followers of two accounts while a new edge is pending.
+
+```text
+Discovery feed   80% similarity
+  Atlas  0.850  a***@example.com
+  Nova   0.680  n***@example.com
+Breaking news    80% freshness
+  Nova   0.920  n***@example.com
+  Atlas  0.400  a***@example.com
+Shared readers   1 committed  →  2 in transaction  →  1 after rollback
+```
+
+See [Extending SQL](../docs/api/sql.md#extending-sql) for registration,
+execution limits and graph visibility.
+
 ## Sessions and transactions
 
 | Command and source | Operation | Guide |

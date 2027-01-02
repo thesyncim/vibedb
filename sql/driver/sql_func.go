@@ -63,7 +63,7 @@ func (f *compiledSQLFunc) ReturnKind() ext.Kind { return f.retKind }
 // where each overload's own STRICT / CALLED ON NULL INPUT attribute is enforced.
 func (f *compiledSQLFunc) Strict() bool { return false }
 
-func (f *compiledSQLFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, ext.Kind, bool, error) {
+func (f *compiledSQLFunc) EvalInto(dst []byte, args []ext.Arg) ([]byte, ext.Kind, bool, error) {
 	sc := sqlFuncScratchPool.Get()
 	defer sqlFuncScratchPool.Put(sc)
 
@@ -334,7 +334,7 @@ func rebuildSQLFuncSlice(sqlReg *sqlfunc.Registry) []compiledSQLFunc {
 	return out
 }
 
-func (d *database) execCreateSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncSnapshot, stmt *sqlast.CreateFunctionStmt, rawSource string) error {
+func (d *database) execCreateSQLFuncLocked(reg *functionRegistry, cur *functionSnapshot, stmt *sqlast.CreateFunctionStmt, rawSource string) error {
 	if reg.sqlReg == nil {
 		reg.sqlReg = sqlfunc.NewRegistry()
 		reg.sqlReg.SetExtLookup(makeSQLFuncExtLookup(d.extensions))
@@ -345,7 +345,7 @@ func (d *database) execCreateSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncS
 	}
 	if _, err := reg.sqlReg.RegisterDDL(ddl); err != nil {
 		if errors.Is(err, sqlfunc.ErrFunctionExists) {
-			return &wasmFuncError{
+			return &routineError{
 				code: "42723",
 				msg:  err.Error(),
 			}
@@ -357,11 +357,11 @@ func (d *database) execCreateSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncS
 			return fmt.Errorf("vibedb: persist SQL functions catalog: %w", err)
 		}
 	}
-	reg.snap.Store(buildWASMFuncSnapshot(cur.wasm, rebuildSQLFuncSlice(reg.sqlReg)))
+	reg.snap.Store(buildFunctionSnapshot(cur.plans, rebuildSQLFuncSlice(reg.sqlReg)))
 	return nil
 }
 
-func (d *database) tryDropSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncSnapshot, stmt *sqlast.DropFunctionStmt) (bool, error) {
+func (d *database) tryDropSQLFuncLocked(reg *functionRegistry, cur *functionSnapshot, stmt *sqlast.DropFunctionStmt) (bool, error) {
 	if reg.sqlReg == nil || reg.sqlReg.Count() == 0 {
 		return false, nil
 	}
@@ -382,11 +382,11 @@ func (d *database) tryDropSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncSnap
 			return true, fmt.Errorf("vibedb: persist SQL functions catalog: %w", err)
 		}
 	}
-	reg.snap.Store(buildWASMFuncSnapshot(cur.wasm, rebuildSQLFuncSlice(reg.sqlReg)))
+	reg.snap.Store(buildFunctionSnapshot(cur.plans, rebuildSQLFuncSlice(reg.sqlReg)))
 	return true, nil
 }
 
-func (d *database) loadSQLFuncsIntoLocked(reg *wasmFuncRegistry) error {
+func (d *database) loadSQLFuncsIntoLocked(reg *functionRegistry) error {
 	reg.sqlReg = sqlfunc.NewRegistry()
 	reg.sqlReg.SetExtLookup(makeSQLFuncExtLookup(d.extensions))
 	path := d.sqlFuncsFilePath()

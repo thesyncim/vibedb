@@ -247,14 +247,14 @@ func (c *conn) conflictUpdateRow(
 	}
 	if meta != nil {
 		var extensions *ext.Manager
-		var wasmFuncs *wasmFuncRegistry
+		var routines *functionRegistry
 		if c.db != nil {
 			extensions = c.db.extensions
-			wasmFuncs = c.db.wasmFuncs
+			routines = c.db.routines
 		}
 		finalDoc, err = applyGeneratedColumnsWithRuntimeAt(
 			finalDoc, meta, maxBytes, false,
-			extensions, wasmFuncs, env.transactionNow(),
+			extensions, routines, env.transactionNow(),
 		)
 		if err != nil {
 			return nil, false, err

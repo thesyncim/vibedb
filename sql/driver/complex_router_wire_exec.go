@@ -176,7 +176,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		s.mutation != nil || s.mutationCTE || s.explain || s.views != nil ||
 		s.tempOp || s.hasTempDep || s.portal != nil || s.outputProcedure() != nil ||
 		s.referencesGraph || s.conn.exec.Options.Graph != nil ||
-		(s.conn.db.wasmFuncs != nil && s.conn.db.wasmFuncs.Count() != 0) {
+		(s.conn.db.routines != nil && s.conn.db.routines.Count() != 0) {
 		return nil, false, nil
 	}
 	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil {

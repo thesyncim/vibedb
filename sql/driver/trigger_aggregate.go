@@ -190,7 +190,7 @@ func (a *TransitionAggregates) observeProjection(start int, c *compiledCheckCons
 	return nil
 }
 
-var errAggregateOverflow = &wasmFuncError{"22003", "transition aggregate exceeds numeric range"}
+var errAggregateOverflow = &routineError{"22003", "transition aggregate exceeds numeric range"}
 
 func (v *transitionValue) add(op string, cell query.Cell) error {
 	v.count++
@@ -198,7 +198,7 @@ func (v *transitionValue) add(op string, cell query.Cell) error {
 		return nil
 	}
 	if cell.Kind() != query.TypeNumber {
-		return &wasmFuncError{"42804", "transition aggregate requires numeric values"}
+		return &routineError{"42804", "transition aggregate requires numeric values"}
 	}
 	if !v.decimal {
 		n, ok := cell.Int64()

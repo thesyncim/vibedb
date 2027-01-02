@@ -367,9 +367,9 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 1160 before SELECT scalar subqueries (#679): the program gains one
 		// cold *statementScalarSubqueries pointer (+8B), allocated lazily only
 		// when a statement compiles a scalar subquery.
-		// 1168 before live ext/WASM evaluation (#675): the program gains one
+		// 1168 before live extension evaluation (#675): the program gains one
 		// cold *extEvalState pointer (+8B) plus a 1-byte flag packed into
-		// existing bool padding, allocated lazily only for ext/WASM/vector ops.
+		// existing bool padding, allocated lazily only for extension/vector ops.
 		// 1176 before PostgreSQL numeric scale: the retained decimal unit
 		// multiplies by table powers of ten and drops its exponent (-32B).
 		// 1144 before transaction-stable now() (#982): the program gains the

@@ -160,7 +160,7 @@ func (c *conn) procedureRegistry() (*procedureCatalog, string) {
 // ProcedureName returns the canonical catalog key.
 func ProcedureName(schema, name string) (string, error) {
 	if schema != "" && !eqFoldASCII(schema, "public") {
-		return "", &wasmFuncError{"3F000", "only public procedures are supported"}
+		return "", &routineError{"3F000", "only public procedures are supported"}
 	}
 	return lowerASCIIOwned(name), nil
 }
@@ -174,11 +174,11 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 		switch x.Type {
 		case "INTEGER", "BIGINT", "TEXT", "REFCURSOR", "BOOLEAN", "DOUBLE", "REAL":
 		default:
-			return nil, &wasmFuncError{"0A000", "unsupported procedure input type " + x.Type}
+			return nil, &routineError{"0A000", "unsupported procedure input type " + x.Type}
 		}
 		for _, prev := range spec.Params[:i] {
 			if x.Name != "" && eqFoldASCII(x.Name, prev.Name) {
-				return nil, &wasmFuncError{"42P13", "duplicate procedure argument"}
+				return nil, &routineError{"42P13", "duplicate procedure argument"}
 			}
 		}
 	}
@@ -189,7 +189,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 			continue
 		}
 		if spec.Language != "plpgsql" || (param.Mode != "OUT" && param.Mode != "INOUT") {
-			return nil, &wasmFuncError{"0A000", "invalid procedure output mode or language"}
+			return nil, &routineError{"0A000", "invalid procedure output mode or language"}
 		}
 		name := param.Name
 		if name == "" {
@@ -206,7 +206,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 		}
 		for i, q := range p.sql {
 			if q.sql != "" && q.into != (p.block.IntoTargets(i).Count > 0 || p.cursorID(i) != 0) {
-				return nil, &wasmFuncError{"0A000", "procedure query requires INTO"}
+				return nil, &routineError{"0A000", "procedure query requires INTO"}
 			}
 		}
 	case "sql":
@@ -227,21 +227,21 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 				return nil, err
 			}
 			if maxArg > len(spec.Params) || st.Params() > len(order) {
-				return nil, &wasmFuncError{"42P02", "SQL procedure bodies require declared $n parameters"}
+				return nil, &routineError{"42P02", "SQL procedure bodies require declared $n parameters"}
 			}
 			p.sql = append(p.sql, procedureStep{sql: src, order: order[:st.Params()]})
 			order = order[st.Params():]
 			switch st.Kind {
 			case ast.KindInsert, ast.KindUpdate, ast.KindDelete:
 			default:
-				return nil, &wasmFuncError{"0A000", "SQL procedures support INSERT, UPDATE and DELETE"}
+				return nil, &routineError{"0A000", "SQL procedures support INSERT, UPDATE and DELETE"}
 			}
 		}
 		if len(order) != 0 {
 			return nil, errors.New("mismatched procedure body parameters")
 		}
 	default:
-		return nil, &wasmFuncError{"0A000", "unsupported procedure language"}
+		return nil, &routineError{"0A000", "unsupported procedure language"}
 	}
 	return p, nil
 }
@@ -256,10 +256,10 @@ func (p *Procedure) addMutation(src string, order []int) error {
 		return err
 	}
 	if st.Explain || st.Kind != ast.KindInsert && st.Kind != ast.KindUpdate && st.Kind != ast.KindDelete && st.Kind != ast.KindSelect {
-		return &wasmFuncError{"0A000", "unsupported procedure statement"}
+		return &routineError{"0A000", "unsupported procedure statement"}
 	}
 	if st.Params() != len(order) {
-		return &wasmFuncError{"42P02", "invalid procedure parameter mapping"}
+		return &routineError{"42P02", "invalid procedure parameter mapping"}
 	}
 	p.sql = append(p.sql, procedureStep{sql: src, order: order, into: st.ReturnsRows()})
 	return nil
@@ -356,7 +356,7 @@ func procedureDDLSignature(tree *ast.Statement, name string) (string, bool) {
 }
 
 func procedureNotUnique(name string) error {
-	return &wasmFuncError{"42725", "procedure name " + name + " is not unique"}
+	return &routineError{"42725", "procedure name " + name + " is not unique"}
 }
 
 func (cur *procedureSnap) findForDDL(tree *ast.Statement, name string) (int, *sqlfunc.FuncSpec, error) {
@@ -454,7 +454,7 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 }
 
 func missingProcedure(name string) error {
-	return &wasmFuncError{"42883", "procedure " + name + " does not exist"}
+	return &routineError{"42883", "procedure " + name + " does not exist"}
 }
 
 func procedureDDLName(tree *ast.Statement) (string, error) {
@@ -546,10 +546,10 @@ func applyProcedureDDL(tree *ast.Statement, name string, old *sqlfunc.FuncSpec) 
 		}
 		if old != nil {
 			if !create.OrReplace {
-				return nil, false, &wasmFuncError{"42723", "procedure already exists"}
+				return nil, false, &routineError{"42723", "procedure already exists"}
 			}
 			if !slices.Equal(old.Params, spec.Params) {
-				return nil, false, &wasmFuncError{"42P13", "cannot change procedure signature"}
+				return nil, false, &routineError{"42P13", "cannot change procedure signature"}
 			}
 		}
 		def, err := CompileProcedure(spec)
