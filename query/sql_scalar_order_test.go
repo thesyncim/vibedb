@@ -14,11 +14,11 @@ func TestStatementScalarOrderedStableMergeAllLengths(t *testing.T) {
 			ordered := statementScalarOrdered{
 				order:  []statementScalarOrder{{}},
 				rows:   make([]statementScalarOrderRow, rows),
-				values: make([]scalar, rows),
+				values: make([]scalarOrderKey, rows),
 			}
 			for row := range rows {
 				ordered.rows[row] = statementScalarOrderRow{input: row, keyBase: row}
-				ordered.values[row] = scalar{
+				ordered.values[row] = scalarOrderKey{
 					kind: kindNumber, isInt: true, ival: int64((row * 17) % 11),
 				}
 			}
@@ -41,7 +41,7 @@ func TestStatementScalarOrderedStableMergeAllLengths(t *testing.T) {
 	ordered := statementScalarOrdered{
 		order:  []statementScalarOrder{{}},
 		rows:   []statementScalarOrderRow{{input: 1, keyBase: 0}, {input: 0, keyBase: 1}},
-		values: []scalar{{kind: kindNumber, isInt: true, ival: 2}, {kind: kindNumber, isInt: true, ival: 1}},
+		values: []scalarOrderKey{{kind: kindNumber, isInt: true, ival: 2}, {kind: kindNumber, isInt: true, ival: 1}},
 	}
 	if err := ordered.sort(&cancel); !errors.Is(err, ErrCanceled) {
 		t.Fatalf("canceled stable sort = %v, want ErrCanceled", err)

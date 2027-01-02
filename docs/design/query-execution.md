@@ -99,6 +99,19 @@ query involves at least 16 fields and 16 references, it constructs a reusable
 integer lookup table (4 KiB for a 512-column schema); schemas exceeding 65,535
 columns fall back to linear lookup.
 
+### Ordering by a computed value
+
+For `ORDER BY lower(name), id LIMIT 20 OFFSET 5`, the
+[scalar executor](../../query/sql_scalar_order.go) keeps up to 25 rows of sort
+keys. The worst retained row sits at the root of a heap. A better row reuses
+that slot, including storage for variable-length keys. Input order breaks
+ties. Every qualifying row still evaluates each sort expression, so a later
+expression can raise an error even when the first key rules out that row.
+
+The bound applies to the ordering step. Earlier operators can still
+materialize all input columns needed by the expressions. Unbounded sorts
+and `FETCH … WITH TIES` use a stable full sort.
+
 ## Access paths
 
 | Path | Work saved | Work that remains |

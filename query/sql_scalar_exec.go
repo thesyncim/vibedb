@@ -289,12 +289,6 @@ func (r *statementScalar) executeOrdered(
 	if s.hasLimit && s.limit == 0 {
 		return r.publishEmptyOrdered(s, result, options, intermediateResource, frame)
 	}
-	ordered.rows = ordered.rows[:0]
-	ordered.values = ordered.values[:0]
-	ordered.arena.enableOffHeap()
-	ordered.arena.reset()
-	orderCharge := int64(0)
-	defer func() { frame.intermediate.release(orderCharge) }()
 	// Ranked input arrives in exactly the sort's order (score direction
 	// with scan-order ties, the full sort's prefix contract), so key
 	// evaluation and the sort itself are skipped: rows keep input order
@@ -303,125 +297,9 @@ func (r *statementScalar) executeOrdered(
 	// own plan; any foreign or unrestricted scan sorts normally.
 	ranked := !s.tree.FetchWithTies() && r.tinTopKPlan != nil && exec.Workspace.tinTopKPlan == r.tinTopKPlan
 
-	perRow := saturatedBytes(
-		scalarOrderRowBytes,
-		saturatedProduct(int64(len(ordered.order)), scalarValueEntryBytes),
-	)
-	for row := 0; row < inputRows; row++ {
-		if err := options.Cancel.checkpoint(row); err != nil {
-			return Cursor{}, err
-		}
-		r.resetEvalArena()
-		predicateCharge := int64(0)
-		if err := r.evalNodes(
-			result, row, 0, r.predicateNodes, &r.state.EvalArena,
-			&exec.Workspace.aggregateBudget, &frame.intermediate, &predicateCharge,
-			options.Cancel,
-		); err != nil {
-			frame.intermediate.release(predicateCharge)
-			return Cursor{}, err
-		}
-		keep := r.keep()
-		frame.intermediate.release(predicateCharge)
-		if !keep {
-			continue
-		}
-		if ordered.havingEnd > ordered.projectionEnd {
-			r.resetEvalArena()
-			havingCharge := int64(0)
-			if err := r.evalNodes(
-				result, row, ordered.projectionEnd, ordered.havingEnd,
-				&r.state.EvalArena, &exec.Workspace.aggregateBudget, &frame.intermediate,
-				&havingCharge, options.Cancel,
-			); err != nil {
-				frame.intermediate.release(havingCharge)
-				return Cursor{}, err
-			}
-			keep = r.keepHaving()
-			frame.intermediate.release(havingCharge)
-			if !keep {
-				continue
-			}
-		}
-		// HAVING reads the already-reduced dependency result. It must reject
-		// groups before any deferred sort key is evaluated and before
-		// OFFSET/LIMIT select a tail; applying it from Cursor afterwards can
-		// otherwise discard the chosen row instead of admitting the next group.
-		if ordered.having != nil && !ordered.having.keep(result, row) {
-			continue
-		}
-		if err := frame.intermediate.reserve("scalar ORDER BY rows", perRow); err != nil {
-			return Cursor{}, err
-		}
-		orderCharge = saturatedBytes(orderCharge, perRow)
-		keyBase := len(ordered.values)
-		if !ranked {
-			for key := range ordered.order {
-				term := &ordered.order[key]
-				r.resetEvalArena()
-				temporaryCharge := int64(0)
-				if err := r.evalNodes(
-					result, row, int(term.start), int(term.end), &r.state.EvalArena,
-					&exec.Workspace.aggregateBudget, &frame.intermediate, &temporaryCharge,
-					options.Cancel,
-				); err != nil {
-					frame.intermediate.release(temporaryCharge)
-					return Cursor{}, err
-				}
-				value := fromSScalar(r.state.Values[term.root].Value)
-				ownedBytes := scalarOwnedBytes(value)
-				if err := frame.intermediate.reserve("scalar ORDER BY values", ownedBytes); err != nil {
-					frame.intermediate.release(temporaryCharge)
-					return Cursor{}, err
-				}
-				orderCharge = saturatedBytes(orderCharge, ownedBytes)
-				ordered.values = append(ordered.values, ownScalar(value, &ordered.arena))
-				frame.intermediate.release(temporaryCharge)
-			}
-		}
-		ordered.rows = append(ordered.rows, statementScalarOrderRow{
-			input: row, keyBase: keyBase,
-		})
-	}
-
-	if err := options.Cancel.checkpoint(len(ordered.rows)); err != nil {
-		return Cursor{}, err
-	}
-	if len(ordered.order) != 0 && !ranked {
-		// OFFSET+LIMIT bounds the survivors the output reads, so a
-		// bounded selection replaces the full sort whenever it covers
-		// fewer rows. Stability carries over exactly (sequence
-		// tiebreak), and downstream slices rows[first:last] unchanged.
-		k := 0
-		if s.hasLimit && !s.tree.FetchWithTies() {
-			if k = s.offset + s.limit; k < 0 || k >= len(ordered.rows) {
-				k = 0
-			}
-		}
-		if k > 0 {
-			heapBytes := saturatedProduct(int64(k), scalarOrderEntryBytes)
-			if err := frame.intermediate.reserve("scalar ORDER BY top-K heap", heapBytes); err != nil {
-				return Cursor{}, err
-			}
-			orderCharge = saturatedBytes(orderCharge, heapBytes)
-			if err := ordered.topK(options.Cancel, k); err != nil {
-				return Cursor{}, err
-			}
-		} else {
-			sortScratchBytes := saturatedProduct(
-				int64(len(ordered.rows)), scalarOrderRowBytes,
-			)
-			if err := frame.intermediate.reserve("scalar ORDER BY sort workspace", sortScratchBytes); err != nil {
-				return Cursor{}, err
-			}
-			if err := ordered.sort(options.Cancel); err != nil {
-				frame.intermediate.release(sortScratchBytes)
-				return Cursor{}, err
-			}
-			frame.intermediate.release(sortScratchBytes)
-		}
-	}
-	if err := options.Cancel.checkpoint(len(ordered.rows) + 1); err != nil {
+	scan := scalarOrderScan{plan: r, exec: exec, budget: &frame.intermediate, cancel: options.Cancel}
+	defer func() { frame.intermediate.release(scan.charge) }()
+	if err := scan.collect(s, inputRows, ranked); err != nil {
 		return Cursor{}, err
 	}
 
@@ -457,7 +335,7 @@ func (r *statementScalar) executeOrdered(
 	if err := frame.intermediate.reserve("scalar ordered output staging", cellBytes); err != nil {
 		return Cursor{}, err
 	}
-	orderCharge = saturatedBytes(orderCharge, cellBytes)
+	scan.charge = saturatedBytes(scan.charge, cellBytes)
 	ordered.cells = resize(ordered.cells, cellCount)
 
 	if err := r.prepareResultBudget(result, options, intermediateResource, frame, rows); err != nil {
@@ -590,21 +468,6 @@ func (r *statementScalar) publishEmptyOrdered(
 	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
 }
 
-func (o *statementScalarOrdered) compare(left, right statementScalarOrderRow) int {
-	for key := range o.order {
-		cmp := compareOrderedScalarSemantic(
-			o.order[key].sem,
-			o.values[left.keyBase+key],
-			o.values[right.keyBase+key],
-			sqlOrderDirection(o.order[key].desc, o.order[key].nulls),
-		)
-		if cmp != 0 {
-			return cmp
-		}
-	}
-	return 0
-}
-
 // sortOrderRows is a stable bottom-up merge sort with cancellation checks in
 // both the comparison and copy portions of every pass. The standard-library
 // stable sorter has no error/cancellation channel, which could otherwise make
@@ -670,94 +533,6 @@ func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 		}
 	}
 	return nil
-}
-
-// orderLess is the stable sort's total order: keys first, original
-// position on ties (positions are unique, so the order is total).
-func (o *statementScalarOrdered) orderLess(a, b scalarOrderEntry) bool {
-	if c := o.compare(a.row, b.row); c != 0 {
-		return c < 0
-	}
-	return a.seq < b.seq
-}
-
-// topK leaves the k best rows ordered in o.rows[:k]: a worst-first heap
-// over (keys, sequence) selects them at O(n log k) comparisons, then
-// heapsort orders the winners. The result equals the stable sort's
-// length-k prefix exactly. Requires 0 < k < len(o.rows); the heap
-// staging persists for reuse like the sort scratch.
-func (o *statementScalarOrdered) topK(cancel *CancelFlag, k int) error {
-	h := o.heap[:0]
-	for i, row := range o.rows {
-		if err := cancel.checkpoint(i); err != nil {
-			return err
-		}
-		e := scalarOrderEntry{row: row, seq: i}
-		if len(h) < k {
-			h = append(h, e)
-			up := len(h) - 1
-			for up > 0 {
-				parent := (up - 1) / 2
-				if !o.orderLess(h[parent], h[up]) {
-					break
-				}
-				h[up], h[parent] = h[parent], h[up]
-				up = parent
-			}
-			continue
-		}
-		if o.orderLess(e, h[0]) {
-			h[0] = e
-			o.siftDown(h, 0)
-		}
-	}
-	o.heap = h
-	for end := len(h) - 1; end > 0; end-- {
-		if err := cancel.checkpoint(end); err != nil {
-			return err
-		}
-		h[0], h[end] = h[end], h[0]
-		o.siftDown(h[:end], 0)
-	}
-	for i, e := range h {
-		o.rows[i] = e.row
-	}
-	return nil
-}
-
-// siftDown restores the worst-first heap below down.
-func (o *statementScalarOrdered) siftDown(h []scalarOrderEntry, down int) {
-	for {
-		left := 2*down + 1
-		if left >= len(h) {
-			break
-		}
-		worst := left
-		if right := left + 1; right < len(h) && o.orderLess(h[left], h[right]) {
-			worst = right
-		}
-		if !o.orderLess(h[down], h[worst]) {
-			break
-		}
-		h[down], h[worst] = h[worst], h[down]
-		down = worst
-	}
-}
-
-func scalarOwnedBytes(value scalar) int64 {
-	switch value.kind {
-	case kindNumber:
-		if len(value.num) == 0 && value.isInt {
-			return 0
-		}
-		return int64(len(value.num))
-	case kindString:
-		return int64(len(value.sval))
-	case kindContainer:
-		return int64(len(value.raw))
-	default:
-		return 0
-	}
 }
 
 func ownScalar(value scalar, arena *byteSlabArena) scalar {
