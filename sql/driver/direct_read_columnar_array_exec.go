@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (sc *directColumnarScan) evalWhereExt(args []any) ([]uint32, bool) {
@@ -167,7 +168,7 @@ func resolveArrayScalarQueryCode(ab *durableArrayBind, sidecar *arrayColSidecar,
 				if !okS {
 					return nil, false, false
 				}
-				s = string(b)
+				s = byteview.String(b)
 			}
 		} else {
 			if ab.litIsInt {
@@ -321,35 +322,68 @@ func bindArrayBitmapInput(ab *durableArrayBind, sidecar *arrayColSidecar, rows i
 	in.Cols[ab.exprSlot] = getSharedArrayRowIdx(rows)
 	setArrayColNulls(in, ab.exprSlot, sidecar.rowNulls)
 	words := sidecar.words
-	if cap(ab.bitsBuf) < words {
-		ab.bitsBuf = make([]uint64, words)
-	}
-	bits := ab.bitsBuf[:words]
+	in.BitsetSlotsBits[ab.bitsetSlot] = uint64(rows)
 	if ab.op == arrPredContains {
-		if hasNullElem || hasAbsent {
+		switch {
+		case hasNullElem || hasAbsent:
+			if cap(ab.bitsBuf) < words {
+				ab.bitsBuf = make([]uint64, words)
+			}
+			bits := ab.bitsBuf[:words]
 			clear(bits)
-		} else if len(codes) == 0 {
-			copy(bits, getSharedArrayAllOnes(words))
-		} else {
+			in.Bitsets[ab.bitsetSlot] = bits
+		case len(codes) == 0:
+			in.Bitsets[ab.bitsetSlot] = getSharedArrayAllOnes(words)
+		case len(codes) == 1:
+			in.Bitsets[ab.bitsetSlot] = sidecar.bitmaps[codes[0]]
+		default:
+			if cap(ab.bitsBuf) < words {
+				ab.bitsBuf = make([]uint64, words)
+			}
+			bits := ab.bitsBuf[:words]
 			copy(bits, sidecar.bitmaps[codes[0]])
 			for _, c := range codes[1:] {
 				bm := sidecar.bitmaps[c]
+				if words > 0 {
+					_ = bits[words-1]
+					_ = bm[words-1]
+				}
 				for w := range words {
 					bits[w] &= bm[w]
 				}
 			}
+			in.Bitsets[ab.bitsetSlot] = bits
 		}
-	} else {
+		return
+	}
+	switch len(codes) {
+	case 0:
+		if cap(ab.bitsBuf) < words {
+			ab.bitsBuf = make([]uint64, words)
+		}
+		bits := ab.bitsBuf[:words]
 		clear(bits)
-		for _, c := range codes {
+		in.Bitsets[ab.bitsetSlot] = bits
+	case 1:
+		in.Bitsets[ab.bitsetSlot] = sidecar.bitmaps[codes[0]]
+	default:
+		if cap(ab.bitsBuf) < words {
+			ab.bitsBuf = make([]uint64, words)
+		}
+		bits := ab.bitsBuf[:words]
+		copy(bits, sidecar.bitmaps[codes[0]])
+		for _, c := range codes[1:] {
 			bm := sidecar.bitmaps[c]
+			if words > 0 {
+				_ = bits[words-1]
+				_ = bm[words-1]
+			}
 			for w := range words {
 				bits[w] |= bm[w]
 			}
 		}
+		in.Bitsets[ab.bitsetSlot] = bits
 	}
-	in.Bitsets[ab.bitsetSlot] = bits
-	in.BitsetSlotsBits[ab.bitsetSlot] = uint64(rows)
 }
 
 func bindDurableArrayWhere(table *durable.Table, arrays []durableArrayBind, cc *directColumnarCache, args []any, in *exprjit.EvalInput, needsReplan *bool) bool {

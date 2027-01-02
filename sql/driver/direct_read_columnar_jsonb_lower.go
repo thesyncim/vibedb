@@ -180,52 +180,48 @@ func (b *durableWhereBuilder) lowerJSONBContains(ex *sqlast.Expr) (int32, bool) 
 		return -1, false
 	}
 	needle := jsonb.Value(encoded)
-	// Fast decomposition for flat JSON object containment (strings, bools, nulls, exact numbers).
-	if needle.Kind() == jsonb.Object && needle.Len() > 0 && needle.Len() <= 6 {
-		if idx, decomposed := b.tryDecomposeJSONBObjectContains(phys, needle); decomposed {
-			return b.negateIf(idx, true, ex.Negated)
+	// Decompose only single-key null/bool containment: pure int64 tag(+bool) checks
+	// beat the cached bitmap, while string/number/multi-key needles are 2x-4x faster
+	// on the cached exact jsonb.Contains bitmap.
+	if needle.Kind() == jsonb.Object && needle.Len() == 1 {
+		if kb, v, okP := needle.Pair(0); okP && (v.Kind() == jsonb.Null || v.Kind() == jsonb.Bool) {
+			if idx, okC := b.emitJSONBFlatNeedleCond(phys, string(kb), v); okC {
+				return b.negateIf(idx, true, ex.Negated)
+			}
 		}
 	}
-	// Fallback for empty object, array containment (e.g. '{"k": [scalar]}'),
-	// nested objects, or high-precision numbers: exact jsonb.Contains bitmap.
 	meta := &jsonbBindMeta{mode: jsonbModeBitmap, needleRaw: encoded, argIdx: -1}
 	idx, okE := b.emitJSONBBitmapPred(phys, meta)
 	return b.negateIf(idx, okE, ex.Negated)
 }
 
-func jsonbNeedleAllFlat(needle jsonb.Value) bool {
-	n := needle.Len()
-	for i := range n {
-		_, v, ok := needle.Pair(i)
-		if !ok {
-			return false
-		}
-		switch v.Kind() {
-		case jsonb.Null, jsonb.Bool, jsonb.String:
-		case jsonb.Number:
-			if _, _, _, exact := jsonbNumberExactFloat64(v); !exact {
-				return false
-			}
-		default:
-			// Nested object or array (e.g. '{"tags": ["x"]}'): use exact jsonb.Contains bitmap.
-			return false
-		}
-	}
-	return true
-}
-
 func (b *durableWhereBuilder) emitJSONBFlatNeedleCond(phys int, key string, v jsonb.Value) (int32, bool) {
+	savedNodes := len(b.nodes)
+	savedExprPhys := len(b.exprPhys)
+	savedExprKinds := len(b.exprKinds)
+	savedBounds := len(b.bounds)
+	rollback := func() (int32, bool) {
+		b.nodes = b.nodes[:savedNodes]
+		b.exprPhys = b.exprPhys[:savedExprPhys]
+		b.exprKinds = b.exprKinds[:savedExprKinds]
+		b.bounds = b.bounds[:savedBounds]
+		return -1, false
+	}
 	tagNode, okT := b.jsonbNode(phys, jsonbModeTag, key)
 	if !okT {
-		return -1, false
+		return rollback()
 	}
 	switch v.Kind() {
 	case jsonb.Null:
 		cTag, ok := b.push(exprjit.ConstI64(exprjit.JSONBTypeNull))
 		if !ok {
-			return -1, false
+			return rollback()
 		}
-		return b.push(exprjit.Binary(exprjit.OpEq, tagNode, cTag))
+		idx, okE := b.push(exprjit.Binary(exprjit.OpEq, tagNode, cTag))
+		if !okE {
+			return rollback()
+		}
+		return idx, true
 	case jsonb.Bool:
 		var want int64
 		if bv, _ := v.Bool(); bv {
@@ -235,85 +231,21 @@ func (b *durableWhereBuilder) emitJSONBFlatNeedleCond(phys int, key string, v js
 		cTag, ok2 := b.push(exprjit.ConstI64(exprjit.JSONBTypeBool))
 		cWant, ok3 := b.push(exprjit.ConstI64(want))
 		if !ok1 || !ok2 || !ok3 {
-			return -1, false
+			return rollback()
 		}
 		tEq, ok4 := b.push(exprjit.Binary(exprjit.OpEq, tagNode, cTag))
 		vEq, ok5 := b.push(exprjit.Binary(exprjit.OpEq, bNode, cWant))
 		if !ok4 || !ok5 {
-			return -1, false
+			return rollback()
 		}
-		return b.push(exprjit.Binary(exprjit.OpAnd, tEq, vEq))
-	case jsonb.String:
-		s, _ := v.Str()
-		colSlot, ok1 := b.bindJSONBStrCol(phys, key, true)
-		tgtSlot, ok2 := b.bindStrLit(s)
-		cTag, ok3 := b.push(exprjit.ConstI64(exprjit.JSONBTypeString))
-		if !ok1 || !ok2 || !ok3 {
-			return -1, false
+		idx, okE := b.push(exprjit.Binary(exprjit.OpAnd, tEq, vEq))
+		if !okE {
+			return rollback()
 		}
-		tEq, ok4 := b.push(exprjit.Binary(exprjit.OpEq, tagNode, cTag))
-		sEq, ok5 := b.push(exprjit.StrView16Cmp(colSlot, exprjit.StrOpEq, int(tgtSlot)))
-		if !ok4 || !ok5 {
-			return -1, false
-		}
-		return b.push(exprjit.Binary(exprjit.OpAnd, tEq, sEq))
-	case jsonb.Number:
-		f, _, _, _ := jsonbNumberExactFloat64(v)
-		// Compare via float64 so {"k": 1.0} @> '{"k": 1}' and {"k": 1} @> '{"k": 1.0}' both match PG.
-		fNode, ok1 := b.jsonbNode(phys, jsonbModeF64, key)
-		cTag, ok2 := b.push(exprjit.ConstI64(exprjit.JSONBTypeNumber))
-		cWant, ok3 := b.push(exprjit.F64Const(f))
-		if !ok1 || !ok2 || !ok3 {
-			return -1, false
-		}
-		tEq, ok4 := b.push(exprjit.Binary(exprjit.OpEq, tagNode, cTag))
-		vEq, ok5 := b.push(exprjit.Binary(exprjit.OpF64Eq, fNode, cWant))
-		if !ok4 || !ok5 {
-			return -1, false
-		}
-		return b.push(exprjit.Binary(exprjit.OpAnd, tEq, vEq))
+		return idx, true
 	default:
-		return -1, false
+		return rollback()
 	}
-}
-
-func (b *durableWhereBuilder) tryDecomposeJSONBObjectContains(phys int, needle jsonb.Value) (int32, bool) {
-	if !jsonbNeedleAllFlat(needle) {
-		return -1, false
-	}
-	savedNodes := len(b.nodes)
-	savedExprPhys := len(b.exprPhys)
-	savedExprKinds := len(b.exprKinds)
-	savedStrPhys := len(b.strPhys)
-	savedStrTgts := len(b.strTgts)
-	savedBounds := len(b.bounds)
-	savedUsesFloat := b.usesFloat
-	rollback := func() (int32, bool) {
-		b.nodes = b.nodes[:savedNodes]
-		b.exprPhys = b.exprPhys[:savedExprPhys]
-		b.exprKinds = b.exprKinds[:savedExprKinds]
-		b.strPhys = b.strPhys[:savedStrPhys]
-		b.strTgts = b.strTgts[:savedStrTgts]
-		b.bounds = b.bounds[:savedBounds]
-		b.usesFloat = savedUsesFloat
-		return -1, false
-	}
-	n := needle.Len()
-	acc := int32(-1)
-	for i := range n {
-		kb, v, ok := needle.Pair(i)
-		if !ok {
-			return rollback()
-		}
-		cond, ok := b.emitJSONBFlatNeedleCond(phys, string(kb), v)
-		if !ok {
-			return rollback()
-		}
-		if acc, ok = b.combineBoolNode(exprjit.OpAnd, acc, cond); !ok {
-			return rollback()
-		}
-	}
-	return acc, true
 }
 
 func jsonbTypeCodeFromName(name string) (int64, bool) {
