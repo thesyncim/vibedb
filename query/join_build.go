@@ -234,9 +234,10 @@ func hashStringJoinDigest(seed maphash.Seed, s string) int64 {
 }
 
 func hashCompositeJoinKey(seed maphash.Seed, id int64, tag string) uint64 {
-	h1 := hashExactJoinInt64(seed, id)
+	// maphash.String keys tag with the random build seed; mixing id with it
+	// avoids a second maphash.Comparable call while remaining seed-keyed.
 	h2 := maphash.String(seed, tag)
-	return exprjit.HashMix64(h1 ^ exprjit.HashMix64(h2+0x9e3779b97f4a7c15))
+	return exprjit.HashMix64(uint64(id) ^ exprjit.HashMix64(h2+0x9e3779b97f4a7c15))
 }
 
 func (aux *joinBuildAux) initNativeBuffers(n int) (slotMask uint64, bloomMask uint32) {
@@ -265,24 +266,23 @@ func (aux *joinBuildAux) initNativeBuffers(n int) (slotMask uint64, bloomMask ui
 func (aux *joinBuildAux) insertNativeKey(k int64, slotMask uint64, bloomMask uint32) {
 	h := exprjit.HashMix64(uint64(k))
 	s := h & slotMask
-	dup := false
-	for (aux.nativeOcc[s>>6]>>(s&63))&1 != 0 {
-		if aux.nativeKeys[s] == k {
-			dup = true
-			break
+	keys, occ := aux.nativeKeys, aux.nativeOcc
+	for (occ[s>>6]>>(s&63))&1 != 0 {
+		if keys[s] == k {
+			// Duplicate key: its Bloom bits were already set on first insert.
+			return
 		}
 		s = (s + 1) & slotMask
 	}
-	if !dup {
-		aux.nativeKeys[s] = k
-		aux.nativeOcc[s>>6] |= uint64(1) << (s & 63)
-	}
+	keys[s] = k
+	occ[s>>6] |= uint64(1) << (s & 63)
 	base := uint64(uint32(h)&bloomMask) << 3
 	h2 := uint32(h >> 32)
+	bloom := aux.nativeBloom[base : base+8 : base+8]
 	for p := range uint(4) {
-		w := uint64((h2 >> (p * 3)) & 7)
+		w := (h2 >> (p * 3)) & 7
 		bit := (h2 >> (12 + p*5)) & 31
-		aux.nativeBloom[base+w] |= uint32(1) << bit
+		bloom[w] |= uint32(1) << bit
 	}
 }
 
@@ -354,25 +354,29 @@ func (b *joinBuild) addComposite(id int64, tag string, row store.Location) error
 			maxJoinBuildEntries,
 		)
 	}
-	oldCap := cap(aux.compText)
-	if oldCap < len(aux.compText)+len(tag) {
-		newCap := max(oldCap*2, 64)
-		for newCap < len(aux.compText)+len(tag) {
-			newCap *= 2
+	var copied string
+	if len(tag) > 0 {
+		oldCap := cap(aux.compText)
+		if oldCap < len(aux.compText)+len(tag) {
+			newCap := max(oldCap*2, 64)
+			for newCap < len(aux.compText)+len(tag) {
+				newCap *= 2
+			}
+			grown := make([]byte, len(aux.compText), newCap)
+			copy(grown, aux.compText)
+			aux.compText = grown
+			entries := aux.compEntries
+			cursor := 0
+			for i := range entries {
+				ln := len(entries[i].tag)
+				entries[i].tag = byteview.String(grown[cursor : cursor+ln : cursor+ln])
+				cursor += ln
+			}
 		}
-		grown := make([]byte, len(aux.compText), newCap)
-		copy(grown, aux.compText)
-		aux.compText = grown
-		cursor := 0
-		for i := range aux.compEntries {
-			ln := len(aux.compEntries[i].tag)
-			aux.compEntries[i].tag = byteview.String(aux.compText[cursor : cursor+ln : cursor+ln])
-			cursor += ln
-		}
+		mark := len(aux.compText)
+		aux.compText = append(aux.compText, tag...)
+		copied = byteview.String(aux.compText[mark:len(aux.compText):len(aux.compText)])
 	}
-	mark := len(aux.compText)
-	aux.compText = append(aux.compText, tag...)
-	copied := byteview.String(aux.compText[mark:len(aux.compText):len(aux.compText)])
 	aux.compEntries = append(aux.compEntries, joinCompositeEntry{
 		id:   id,
 		tag:  copied,
@@ -407,15 +411,19 @@ func (b *joinBuild) indexComposite() error {
 		aux.bloomHashes = aux.bloomHashes[:0]
 		b.bloom.disable()
 	}
+	compEntries := aux.compEntries
+	compBuckets := aux.compBuckets
+	compMask := aux.compMask
+	seed := b.seed
 	for i := n - 1; i >= 0; i-- {
-		e := &aux.compEntries[i]
-		h := hashCompositeJoinKey(b.seed, e.id, e.tag)
+		e := &compEntries[i]
+		h := hashCompositeJoinKey(seed, e.id, e.tag)
 		if useBloom {
 			bloomHashes[i] = h
 		}
-		slot := uint32(h) & aux.compMask
-		e.next = aux.compBuckets[slot]
-		aux.compBuckets[slot] = int32(i)
+		slot := uint32(h) & compMask
+		e.next = compBuckets[slot]
+		compBuckets[slot] = int32(i)
 	}
 	if useBloom {
 		b.bloom.reset(n)
@@ -521,44 +529,58 @@ func (b *joinBuild) index() error {
 		n := len(b.values)
 		b.int64Keys = resize(b.int64Keys, n)
 		b.int64Entries = resize(b.int64Entries, n)
+		values := b.values
+		rows := b.rows
+		next := b.next
+		int64Keys := b.int64Keys
+		int64Entries := b.int64Entries
+		bucketDir := b.buckets
+		mask := b.mask
+		seed := b.seed
 		packed := true
 		for i := n - 1; i >= 0; i-- {
-			k := b.values[i].ival
-			b.int64Keys[i] = k
-			h := hashExactJoinInt64(b.seed, k)
+			k := values[i].ival
+			int64Keys[i] = k
+			h := hashExactJoinInt64(seed, k)
 			if useBloom {
 				bloomHashes[i] = h
 			}
-			slot := uint32(h) & b.mask
-			prev := b.buckets[slot]
-			b.next[i] = prev
-			row := b.rows[i]
+			slot := uint32(h) & mask
+			prev := bucketDir[slot]
+			next[i] = prev
+			row := rows[i]
 			var loc uint32
 			if row.Chunk < 1<<24 {
 				loc = (row.Chunk << 8) | uint32(row.Slot)
 			} else {
 				packed = false
 			}
-			b.int64Entries[i] = joinBuildInt64Entry{
+			int64Entries[i] = joinBuildInt64Entry{
 				key:      k,
 				next:     prev,
 				buildLoc: loc,
 			}
-			b.buckets[slot] = int32(i)
+			bucketDir[slot] = int32(i)
 		}
 		b.packedLocs = packed
 	} else {
 		b.int64Keys = b.int64Keys[:0]
 		b.int64Entries = b.int64Entries[:0]
 		b.packedLocs = false
-		for i := len(b.values) - 1; i >= 0; i-- {
-			h := hashSemanticValue(b.seed, b.sem, b.values[i])
+		values := b.values
+		next := b.next
+		bucketDir := b.buckets
+		mask := b.mask
+		seed := b.seed
+		sem := b.sem
+		for i := len(values) - 1; i >= 0; i-- {
+			h := hashSemanticValue(seed, sem, values[i])
 			if useBloom {
 				bloomHashes[i] = h
 			}
-			slot := uint32(h) & b.mask
-			b.next[i] = b.buckets[slot]
-			b.buckets[slot] = int32(i)
+			slot := uint32(h) & mask
+			next[i] = bucketDir[slot]
+			bucketDir[slot] = int32(i)
 		}
 	}
 	if useBloom {
@@ -647,13 +669,19 @@ func (b *joinBuild) appendMatches(dst []store.Location, cell scalar, limit int) 
 	if b.allInt64 && b.sem == semanticDefault && cell.kind == kindNumber && cell.isInt {
 		want := cell.ival
 		entries := b.int64Entries
+		packed := b.packedLocs
+		rows := b.rows
 		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; {
 			ent := entries[i]
 			if ent.key == want {
 				if limit >= 0 && len(dst) >= limit {
 					return dst, found, true
 				}
-				dst = append(dst, b.rows[i])
+				if packed {
+					dst = append(dst, store.Location{Chunk: ent.buildLoc >> 8, Slot: uint8(ent.buildLoc)})
+				} else {
+					dst = append(dst, rows[i])
+				}
 				found++
 			}
 			i = ent.next

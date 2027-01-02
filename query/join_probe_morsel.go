@@ -172,13 +172,46 @@ func (b *joinBuild) probeInt64SemiNative(
 	return b.probeInt64RowsNative(dst, keys, nil, start, end, joinProbeSemi, sc)
 }
 
-func appendComplementRows(dst []uint32, base, n int, hits []uint32) []uint32 {
-	cursor := 0
-	for j := range n {
-		if cursor < len(hits) && hits[cursor] == uint32(j) {
-			cursor++
-			continue
+func copyShiftedNullBits(dst, src []uint64, start, n int) {
+	words := (n + 63) >> 6
+	baseWord := start >> 6
+	shift := uint(start) & 63
+	inv := 64 - shift
+	srcLen := len(src)
+	for w := range words {
+		idx := baseWord + w
+		var lo, hi uint64
+		if idx < srcLen {
+			lo = src[idx] >> shift
 		}
+		if idx+1 < srcLen {
+			hi = src[idx+1] << inv
+		}
+		dst[w] = lo | hi
+	}
+}
+
+func appendComplementRows(dst []uint32, base, n int, hits []uint32) []uint32 {
+	need := n - len(hits)
+	if need > 0 && cap(dst)-len(dst) < need {
+		grown := make([]uint32, len(dst), len(dst)+need)
+		copy(grown, dst)
+		dst = grown
+	}
+	pos := 0
+	for _, h := range hits {
+		hi := int(h)
+		if hi >= n {
+			break
+		}
+		for j := pos; j < hi; j++ {
+			dst = append(dst, uint32(base+j))
+		}
+		if hi >= pos {
+			pos = hi + 1
+		}
+	}
+	for j := pos; j < n; j++ {
 		dst = append(dst, uint32(base+j))
 	}
 	return dst
@@ -249,25 +282,25 @@ func (b *joinBuild) probeInt64RowsNative(
 		return dst, true
 	}
 	outBuf := sc.admittedIdx[:]
+	var ps *nativeProbeScratch
+	var tested, admitted, matched uint64
 	for base := start; base < end; base += joinProbeChunkSize {
 		hi := min(base+joinProbeChunkSize, end)
 		n := hi - base
 		in.RowCount = n
 		in.Cols[0] = keys[base:hi]
 		if len(nulls) > 0 {
-			// Shift bitset into aligned scratch only when base is unaligned.
+			// Shift bitset into pooled scratch only when base is unaligned.
 			if base&63 == 0 {
 				in.ColNulls[0] = nulls[base>>6:]
 				in.ColNoNullMask = 0
 			} else {
-				var chunkNulls [joinProbeChunkSize / 64]uint64
-				for j := range n {
-					idx := base + j
-					if (nulls[idx>>6]>>(uint(idx)&63))&1 != 0 {
-						chunkNulls[j>>6] |= uint64(1) << (uint(j) & 63)
-					}
+				if ps == nil {
+					ps = nativeProbeBufPool.Get()
 				}
-				in.ColNulls[0] = chunkNulls[:]
+				chunkNulls := ps.ensureNullBits(0, n)
+				copyShiftedNullBits(chunkNulls, nulls, base, n)
+				in.ColNulls[0] = chunkNulls
 				in.ColNoNullMask = 0
 			}
 		} else {
@@ -277,22 +310,31 @@ func (b *joinBuild) probeInt64RowsNative(
 		in.OutIndices = outBuf[:n]
 		var res exprjit.EvalResult
 		if err := cp.Eval(in, &res); err != nil {
+			if ps != nil {
+				nativeProbeBufPool.Put(ps)
+			}
 			return dst, false
 		}
 		hits := outBuf[:res.Count]
 		if isAnti {
 			dst = appendComplementRows(dst, base, n, hits)
-			sc.stats.Matched += uint64(n) - uint64(res.Count)
+			matched += uint64(n) - uint64(res.Count)
 		} else {
 			for _, h := range hits {
 				dst = append(dst, uint32(base)+h)
 			}
-			sc.stats.Matched += uint64(res.Count)
+			matched += uint64(res.Count)
 		}
-		sc.stats.Tested += uint64(n)
-		sc.stats.Admitted += uint64(res.Count)
-		sc.stats.Probed += uint64(res.Count)
+		tested += uint64(n)
+		admitted += uint64(res.Count)
 	}
+	if ps != nil {
+		nativeProbeBufPool.Put(ps)
+	}
+	sc.stats.Tested += tested
+	sc.stats.Admitted += admitted
+	sc.stats.Probed += admitted
+	sc.stats.Matched += matched
 	return dst, true
 }
 
@@ -318,8 +360,8 @@ func (b *joinBuild) probeStringRowsNative(
 	nullBits := ps.ensureNullBits(0, n)
 	hasNull := false
 	seed := b.seed
-	for j := range n {
-		cell := keys[start+j]
+	subKeys := keys[start:end]
+	for j, cell := range subKeys {
 		if cell.kind != kindString {
 			nullBits[j>>6] |= uint64(1) << (uint(j) & 63)
 			hasNull = true
@@ -350,28 +392,31 @@ func (b *joinBuild) probeStringRowsNative(
 	hits := cands[:res.Count]
 	sc.stats.Tested += uint64(n)
 	sc.stats.Admitted += uint64(len(hits))
+	sc.stats.Probed += uint64(len(hits))
 	if kind == joinProbeSemi {
+		var matchedCount uint64
 		for _, localIdx := range hits {
-			probeIdx := uint32(start) + localIdx
-			cell := keys[probeIdx]
-			sc.stats.Probed++
-			if b.hasHash(cell, uint64(digests[localIdx])) {
-				dst = append(dst, probeIdx)
-				sc.stats.Matched++
+			if b.hasHash(subKeys[localIdx], uint64(digests[localIdx])) {
+				dst = append(dst, uint32(start)+localIdx)
+				matchedCount++
 			}
 		}
+		sc.stats.Matched += matchedCount
+		return dst, true
+	}
+	if len(hits) == 0 {
+		dst = appendComplementRows(dst, start, n, nil)
 		return dst, true
 	}
 	matched := ps.ensureMatched(n)
+	var matchedCount uint64
 	for _, localIdx := range hits {
-		probeIdx := uint32(start) + localIdx
-		cell := keys[probeIdx]
-		sc.stats.Probed++
-		if b.hasHash(cell, uint64(digests[localIdx])) {
+		if b.hasHash(subKeys[localIdx], uint64(digests[localIdx])) {
 			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
-			sc.stats.Matched++
+			matchedCount++
 		}
 	}
+	sc.stats.Matched += matchedCount
 	for j := range n {
 		if (matched[j>>6]>>(uint(j)&63))&1 == 0 {
 			dst = append(dst, uint32(start+j))
@@ -436,23 +481,24 @@ func (b *joinBuild) probeCompositeRowsNative(
 			nullSlice = nulls[start>>6:]
 		} else {
 			nb := ps.ensureNullBits(0, n)
-			for j := range n {
-				idx := start + j
-				if (nulls[idx>>6]>>(uint(idx)&63))&1 != 0 {
-					nb[j>>6] |= uint64(1) << (uint(j) & 63)
-				}
-			}
+			copyShiftedNullBits(nb, nulls, start, n)
 			nullSlice = nb
 		}
 	}
 	seed := b.seed
-	for j := range n {
-		if hasNull && (nullSlice[j>>6]>>(uint(j)&63))&1 != 0 {
-			digests[j] = 0
-			continue
+	subKeys := keys[start:end]
+	if hasNull {
+		for j, k := range subKeys {
+			if (nullSlice[j>>6]>>(uint(j)&63))&1 != 0 {
+				digests[j] = 0
+				continue
+			}
+			digests[j] = int64(hashCompositeJoinKey(seed, k.id, k.tag))
 		}
-		k := keys[start+j]
-		digests[j] = int64(hashCompositeJoinKey(seed, k.id, k.tag))
+	} else {
+		for j, k := range subKeys {
+			digests[j] = int64(hashCompositeJoinKey(seed, k.id, k.tag))
+		}
 	}
 	cands := ps.ensureCandidates(n)
 	in := nativeSemiJoinPool.Get()
@@ -476,28 +522,33 @@ func (b *joinBuild) probeCompositeRowsNative(
 	hits := cands[:res.Count]
 	sc.stats.Tested += uint64(n)
 	sc.stats.Admitted += uint64(len(hits))
+	sc.stats.Probed += uint64(len(hits))
 	if kind == joinProbeSemi {
+		var matchedCount uint64
 		for _, localIdx := range hits {
-			probeIdx := uint32(start) + localIdx
-			k := keys[probeIdx]
-			sc.stats.Probed++
+			k := subKeys[localIdx]
 			if b.hasCompositeHash(k.id, k.tag, uint64(digests[localIdx])) {
-				dst = append(dst, probeIdx)
-				sc.stats.Matched++
+				dst = append(dst, uint32(start)+localIdx)
+				matchedCount++
 			}
 		}
+		sc.stats.Matched += matchedCount
+		return dst, true
+	}
+	if len(hits) == 0 {
+		dst = appendComplementRows(dst, start, n, nil)
 		return dst, true
 	}
 	matched := ps.ensureMatched(n)
+	var matchedCount uint64
 	for _, localIdx := range hits {
-		probeIdx := uint32(start) + localIdx
-		k := keys[probeIdx]
-		sc.stats.Probed++
+		k := subKeys[localIdx]
 		if b.hasCompositeHash(k.id, k.tag, uint64(digests[localIdx])) {
 			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
-			sc.stats.Matched++
+			matchedCount++
 		}
 	}
+	sc.stats.Matched += matchedCount
 	for j := range n {
 		if (matched[j>>6]>>(uint(j)&63))&1 == 0 {
 			dst = append(dst, uint32(start+j))
@@ -533,16 +584,18 @@ func (b *joinBuild) probeCompositeRowsGo(
 			nn++
 		}
 		admitted := b.admitChunk(bloomOn, &bloomSkipLeft, nn, sc, &pr)
+		var matchedCount uint64
 		if kind == joinProbeSemi {
 			for _, ai := range admitted {
 				probeIdx := uint32(base) + sc.nonNullIdx[ai]
 				k := keys[probeIdx]
-				sc.stats.Probed++
 				if b.hasCompositeHash(k.id, k.tag, sc.hashes[ai]) {
 					dst = append(dst, probeIdx)
-					sc.stats.Matched++
+					matchedCount++
 				}
 			}
+			sc.stats.Probed += uint64(len(admitted))
+			sc.stats.Matched += matchedCount
 			continue
 		}
 		var matched [4]uint64
@@ -550,12 +603,13 @@ func (b *joinBuild) probeCompositeRowsGo(
 			localIdx := sc.nonNullIdx[ai]
 			probeIdx := uint32(base) + localIdx
 			k := keys[probeIdx]
-			sc.stats.Probed++
 			if b.hasCompositeHash(k.id, k.tag, sc.hashes[ai]) {
 				matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
-				sc.stats.Matched++
+				matchedCount++
 			}
 		}
+		sc.stats.Probed += uint64(len(admitted))
+		sc.stats.Matched += matchedCount
 		dst = appendUnmatchedRows(dst, base, chunkLen, &matched)
 	}
 	sc.stats.Tested += pr.tested
@@ -643,6 +697,21 @@ func probeFusedNative(
 	if len(specs) == 0 || len(specs) > exprjit.MaxProbeTables || rowCount <= 0 {
 		return dst, len(specs) > 0 && rowCount == 0
 	}
+	if !exprjit.NativeJITSupported() {
+		return probeFusedGo(dst, specs, rowCount, sc), false
+	}
+	var auxes [exprjit.MaxProbeTables]*joinBuildAux
+	for i := range specs {
+		b := specs[i].build
+		if b == nil || !b.active || b.sem != semanticDefault {
+			return probeFusedGo(dst, specs, rowCount, sc), false
+		}
+		aux := b.ensureNativeSemiTables()
+		if aux == nil {
+			return probeFusedGo(dst, specs, rowCount, sc), false
+		}
+		auxes[i] = aux
+	}
 	ps := nativeProbeBufPool.Get()
 	defer nativeProbeBufPool.Put(ps)
 	in := nativeSemiJoinPool.Get()
@@ -655,14 +724,7 @@ func probeFusedNative(
 
 	for i := range specs {
 		sp := &specs[i]
-		b := sp.build
-		if b == nil || !b.active || b.sem != semanticDefault || !exprjit.NativeJITSupported() {
-			return probeFusedGo(dst, specs, rowCount, sc), false
-		}
-		aux := b.ensureNativeSemiTables()
-		if aux == nil {
-			return probeFusedGo(dst, specs, rowCount, sc), false
-		}
+		aux := auxes[i]
 		isExact := aux.nativeKind == joinNativeInt64 && len(sp.intKeys) >= rowCount
 		if !isExact && sp.anti {
 			// Digest-keyed anti-joins cannot reject on a digest hit (hash collision
@@ -766,11 +828,13 @@ func probeFusedNative(
 }
 
 func probeFusedGo(dst []uint32, specs []joinFusedProbeSpec, rowCount int, sc *joinProbeScratch) []uint32 {
+	startLen := len(dst)
+	var probed, matched uint64
 	for r := range rowCount {
 		keep := true
 		for i := range specs {
 			sp := &specs[i]
-			sc.stats.Probed++
+			probed++
 			hit := sp.matchExact(r)
 			if sp.anti {
 				if hit {
@@ -784,11 +848,13 @@ func probeFusedGo(dst []uint32, specs []joinFusedProbeSpec, rowCount int, sc *jo
 		}
 		if keep {
 			dst = append(dst, uint32(r))
-			sc.stats.Matched++
+			matched++
 		}
 	}
 	sc.stats.Tested += uint64(rowCount)
-	sc.stats.Admitted += uint64(len(dst))
+	sc.stats.Admitted += uint64(len(dst) - startLen)
+	sc.stats.Probed += probed
+	sc.stats.Matched += matched
 	return dst
 }
 
@@ -856,17 +922,20 @@ func (b *joinBuild) finishScalarPairsChunk(
 	admitted []uint32,
 	sc *joinProbeScratch,
 ) []joinProbePair {
+	var matched uint64
 	if kind == joinProbeInner {
 		for _, ai := range admitted {
 			probeIdx := uint32(base) + sc.nonNullIdx[ai]
 			var found int
 			dst, found = b.appendMatchesPairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
-			sc.stats.Probed++
-			sc.stats.Matched += uint64(found)
+			matched += uint64(found)
 		}
+		sc.stats.Probed += uint64(len(admitted))
+		sc.stats.Matched += matched
 		return dst
 	}
 	cursor := 0
+	var probed uint64
 	for j := range chunkLen {
 		probeIdx := uint32(base + j)
 		if cursor < len(admitted) {
@@ -875,15 +944,17 @@ func (b *joinBuild) finishScalarPairsChunk(
 				cursor++
 				var found int
 				dst, found = b.appendMatchesPairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
-				sc.stats.Probed++
+				probed++
 				if found > 0 {
-					sc.stats.Matched += uint64(found)
+					matched += uint64(found)
 					continue
 				}
 			}
 		}
 		dst = append(dst, makeJoinProbeUnmatched(probeIdx))
 	}
+	sc.stats.Probed += probed
+	sc.stats.Matched += matched
 	return dst
 }
 
@@ -936,27 +1007,30 @@ func (b *joinBuild) finishScalarRowsChunk(
 	admitted []uint32,
 	sc *joinProbeScratch,
 ) []uint32 {
+	var matchedCount uint64
 	if kind == joinProbeSemi {
 		for _, idx := range admitted {
 			probeIdx := uint32(base) + sc.nonNullIdx[idx]
-			sc.stats.Probed++
 			if b.hasHash(keys[probeIdx], sc.hashes[idx]) {
 				dst = append(dst, probeIdx)
-				sc.stats.Matched++
+				matchedCount++
 			}
 		}
+		sc.stats.Probed += uint64(len(admitted))
+		sc.stats.Matched += matchedCount
 		return dst
 	}
 	var matched [4]uint64
 	for _, idx := range admitted {
 		localIdx := sc.nonNullIdx[idx]
 		probeIdx := uint32(base) + localIdx
-		sc.stats.Probed++
 		if b.hasHash(keys[probeIdx], sc.hashes[idx]) {
 			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
-			sc.stats.Matched++
+			matchedCount++
 		}
 	}
+	sc.stats.Probed += uint64(len(admitted))
+	sc.stats.Matched += matchedCount
 	return appendUnmatchedRows(dst, base, chunkLen, &matched)
 }
 
@@ -1042,31 +1116,36 @@ func (b *joinBuild) finishInt64PairsChunk(
 	admitted []uint32,
 	sc *joinProbeScratch,
 ) []joinProbePair {
+	var matched uint64
 	if kind == joinProbeInner {
 		for _, ai := range admitted {
 			probeIdx := uint32(base) + ai
 			var found int
 			dst, found = b.appendMatchesInt64PairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
-			sc.stats.Probed++
-			sc.stats.Matched += uint64(found)
+			matched += uint64(found)
 		}
+		sc.stats.Probed += uint64(len(admitted))
+		sc.stats.Matched += matched
 		return dst
 	}
 	cursor := 0
+	var probed uint64
 	for j := range chunkLen {
 		probeIdx := uint32(base + j)
 		if cursor < len(admitted) && admitted[cursor] == uint32(j) {
 			cursor++
 			var found int
 			dst, found = b.appendMatchesInt64PairHash(dst, probeIdx, keys[probeIdx], sc.hashes[j])
-			sc.stats.Probed++
+			probed++
 			if found > 0 {
-				sc.stats.Matched += uint64(found)
+				matched += uint64(found)
 				continue
 			}
 		}
 		dst = append(dst, makeJoinProbeUnmatched(probeIdx))
 	}
+	sc.stats.Probed += probed
+	sc.stats.Matched += matched
 	return dst
 }
 
@@ -1077,26 +1156,38 @@ func (b *joinBuild) appendAllInt64Matches(
 	admitted []uint32,
 	sc *joinProbeScratch,
 ) []joinProbePair {
-	buckets, entries, rows, mask, packed := b.buckets, b.int64Entries, b.rows, b.mask, b.packedLocs
-	for _, localIdx := range admitted {
-		probeIdx := uint32(base) + localIdx
-		want := keys[probeIdx]
-		var found int
-		for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
-			ent := entries[i]
-			if ent.key == want {
-				if packed {
+	buckets, entries, mask, packed := b.buckets, b.int64Entries, b.mask, b.packedLocs
+	var matched uint64
+	if packed {
+		for _, localIdx := range admitted {
+			probeIdx := uint32(base) + localIdx
+			want := keys[probeIdx]
+			for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
+				ent := entries[i]
+				if ent.key == want {
 					dst = append(dst, joinProbePair{probeIdx: probeIdx, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
-				} else {
-					dst = append(dst, makeJoinProbePair(probeIdx, rows[i]))
+					matched++
 				}
-				found++
+				i = ent.next
 			}
-			i = ent.next
 		}
-		sc.stats.Probed++
-		sc.stats.Matched += uint64(found)
+	} else {
+		rows := b.rows
+		for _, localIdx := range admitted {
+			probeIdx := uint32(base) + localIdx
+			want := keys[probeIdx]
+			for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
+				ent := entries[i]
+				if ent.key == want {
+					dst = append(dst, makeJoinProbePair(probeIdx, rows[i]))
+					matched++
+				}
+				i = ent.next
+			}
+		}
 	}
+	sc.stats.Probed += uint64(len(admitted))
+	sc.stats.Matched += matched
 	return dst
 }
 
@@ -1108,26 +1199,29 @@ func (b *joinBuild) finishInt64RowsChunk(
 	admitted []uint32,
 	sc *joinProbeScratch,
 ) []uint32 {
+	var matchedCount uint64
 	if kind == joinProbeSemi {
 		for _, localIdx := range admitted {
 			probeIdx := uint32(base) + localIdx
-			sc.stats.Probed++
 			if b.hasInt64Hash(keys[probeIdx], sc.hashes[localIdx]) {
 				dst = append(dst, probeIdx)
-				sc.stats.Matched++
+				matchedCount++
 			}
 		}
+		sc.stats.Probed += uint64(len(admitted))
+		sc.stats.Matched += matchedCount
 		return dst
 	}
 	var matched [4]uint64
 	for _, localIdx := range admitted {
 		probeIdx := uint32(base) + localIdx
-		sc.stats.Probed++
 		if b.hasInt64Hash(keys[probeIdx], sc.hashes[localIdx]) {
 			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
-			sc.stats.Matched++
+			matchedCount++
 		}
 	}
+	sc.stats.Probed += uint64(len(admitted))
+	sc.stats.Matched += matchedCount
 	return appendUnmatchedRows(dst, base, chunkLen, &matched)
 }
 

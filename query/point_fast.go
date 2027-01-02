@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"math"
+	"math/bits"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
@@ -13,6 +14,7 @@ import (
 const (
 	maxDirectPointColumns = 32
 	maxDirectPointWhere   = 8
+	directPointHashSlots  = 64
 )
 
 // directPointProgram is an immutable prepare-time plan for a single-table
@@ -29,16 +31,66 @@ const (
 // nested value on a referenced key, duplicate referenced key, type mismatch,
 // missing key, or non-equality falls back to the full Statement engine.
 type directPointProgram struct {
-	whereKey    string
-	whereParam  int
-	paramType   ParameterType
-	whereCount  int
-	whereKeys   [maxDirectPointWhere]string
-	whereParams [maxDirectPointWhere]int
-	whereTypes  [maxDirectPointWhere]ParameterType
-	colCount    int
-	projKeys    [maxDirectPointColumns]string
-	projHeaders [maxDirectPointColumns]string
+	whereKey     string
+	whereParam   int
+	paramType    ParameterType
+	whereCount   int
+	whereKeys    [maxDirectPointWhere]string
+	whereParams  [maxDirectPointWhere]int
+	whereTypes   [maxDirectPointWhere]ParameterType
+	colCount     int
+	projKeys     [maxDirectPointColumns]string
+	projHeaders  [maxDirectPointColumns]string
+	hasProjIndex bool
+	projIndex    [directPointHashSlots]int8
+}
+
+func directPointKeyHash(s string) uint32 {
+	h := uint32(2166136261)
+	for i := range len(s) {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return (h ^ (h >> 16)) & (directPointHashSlots - 1)
+}
+
+func (prog *directPointProgram) buildProjIndex() {
+	n := prog.colCount
+	if n <= 4 || n > maxDirectPointColumns {
+		prog.hasProjIndex = false
+		return
+	}
+	for i := range prog.projIndex {
+		prog.projIndex[i] = -1
+	}
+	for i := range n {
+		k := prog.projKeys[i]
+		slot := directPointKeyHash(k)
+		for prog.projIndex[slot] >= 0 {
+			if prog.projKeys[prog.projIndex[slot]] == k {
+				// Duplicate projected column: fall back to bitmask scan.
+				prog.hasProjIndex = false
+				return
+			}
+			slot = (slot + 1) & (directPointHashSlots - 1)
+		}
+		prog.projIndex[slot] = int8(i)
+	}
+	prog.hasProjIndex = true
+}
+
+func (prog *directPointProgram) lookupProjIndex(key string) int {
+	slot := directPointKeyHash(key)
+	for {
+		idx := prog.projIndex[slot]
+		if idx < 0 {
+			return -1
+		}
+		if prog.projKeys[idx] == key {
+			return int(idx)
+		}
+		slot = (slot + 1) & (directPointHashSlots - 1)
+	}
 }
 
 func collectDirectPointWhere(s *Statement, expr *sqlast.Expr, dst *directPointProgram) bool {
@@ -145,6 +197,7 @@ func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
 		prog.projKeys[i] = c.Path.Segments[0].Key
 		prog.projHeaders[i] = s.names[i]
 	}
+	prog.buildProjIndex()
 	*dst = prog
 	return true
 }
@@ -457,6 +510,72 @@ func (s *Statement) FillDirectMultiPointColumnar(
 	return s.cursor(res), true, nil
 }
 
+func validateDirectPointColumnarBudget(batch *columnbatch.Batch, projPos []int, nCols int, resultBytes int64) bool {
+	var used int64
+	for i := range nCols {
+		pIdx := projPos[i]
+		if pIdx < 0 || pIdx >= len(batch.Cols) {
+			return false
+		}
+		col := &batch.Cols[pIdx]
+		switch col.Type {
+		case columnbatch.TypeInt64:
+			used += 20
+		case columnbatch.TypeFloat64:
+			if !col.IsNull(0) {
+				f := col.F64[0]
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return false
+				}
+			}
+			used += 24
+		case columnbatch.TypeDecimal:
+			used += 24
+		case columnbatch.TypeBool:
+			used += int64(len(nullBytes))
+		case columnbatch.TypeBytes:
+			if col.IsNull(0) {
+				used += int64(len(nullBytes))
+			} else {
+				used += int64(len(col.Bytes(0)))
+			}
+		default:
+			return false
+		}
+	}
+	return resultBytes < 0 || used <= resultBytes
+}
+
+func fillDirectPointColumnarResult(
+	s *Statement,
+	e *Exec,
+	batch *columnbatch.Batch,
+	projPos []int,
+	headers []string,
+	resultRows int,
+	resultBytes int64,
+) Cursor {
+	e.clearBorrowedViews()
+	res := &e.Result
+	res.borrowed = resultBorrow{}
+	res.fileData.reset()
+	res.beginResultBudget(resultRows, resultBytes)
+	prepareSingleRowColumns(res, headers)
+	for i := range len(headers) {
+		res.Columns[i].Cells[0] = columnarCellAt(&batch.Cols[projPos[i]], 0, res)
+	}
+	res.RowCount = 1
+	e.Stats = ExecStats{
+		Workers:       1,
+		RowsTotal:     1,
+		RowsScanned:   1,
+		CandidateRows: 1,
+		PeakBatchRows: 1,
+	}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
+	return s.cursor(res)
+}
+
 // FillDirectPointColumnar populates Exec.Result directly from a 1-row projected
 // columnbatch.Batch without JSON encoding or vibejson re-parsing.
 func (s *Statement) FillDirectPointColumnar(
@@ -488,51 +607,76 @@ func (s *Statement) FillDirectPointColumnar(
 	if resultRows >= 0 && resultRows < 1 {
 		return Cursor{}, false, nil
 	}
-	// Pre-validate column types (and optional byte budget) before mutating e.Result.
-	var used int64
-	for i := 0; i < nCols; i++ {
-		pIdx := projPos[i]
-		if pIdx < 0 || pIdx >= len(batch.Cols) {
-			return Cursor{}, false, nil
-		}
-		col := &batch.Cols[pIdx]
-		switch col.Type {
-		case columnbatch.TypeInt64:
-			used += 20
-		case columnbatch.TypeFloat64:
-			if !col.IsNull(0) {
-				f := col.F64[0]
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					return Cursor{}, false, nil
-				}
-			}
-			used += 24
-		case columnbatch.TypeDecimal:
-			used += 24
-		case columnbatch.TypeBool:
-			used += int64(len(nullBytes))
-		case columnbatch.TypeBytes:
-			if col.IsNull(0) {
-				used += int64(len(nullBytes))
-			} else {
-				used += int64(len(col.Bytes(0)))
-			}
-		default:
-			return Cursor{}, false, nil
-		}
-	}
-	if resultBytes >= 0 && used > resultBytes {
+	if !validateDirectPointColumnarBudget(batch, projPos, nCols, resultBytes) {
 		return Cursor{}, false, nil
 	}
+	return fillDirectPointColumnarResult(s, e, batch, projPos, prog.projHeaders[:nCols], resultRows, resultBytes), true, nil
+}
 
+func validateDirectPointValuesBudget(vals []durable.PointFieldValue, nCols int, resultBytes int64) bool {
+	if resultBytes >= 0 {
+		var used int64
+		for i := range nCols {
+			switch vals[i].Kind {
+			case durable.PointFieldString:
+				used += int64(len(vals[i].Raw)) + int64(len(vals[i].Text))
+			case durable.PointFieldInt64:
+				if len(vals[i].Raw) != 0 {
+					used += int64(len(vals[i].Raw))
+				} else {
+					used += 20
+				}
+			case durable.PointFieldBool, durable.PointFieldNull, durable.PointFieldMissing:
+				used += int64(len(nullBytes))
+			default:
+				return false
+			}
+		}
+		return used <= resultBytes
+	}
+	for i := range nCols {
+		switch vals[i].Kind {
+		case durable.PointFieldInt64, durable.PointFieldString, durable.PointFieldBool,
+			durable.PointFieldNull, durable.PointFieldMissing:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func fillDirectPointValuesResult(
+	s *Statement,
+	e *Exec,
+	vals []durable.PointFieldValue,
+	headers []string,
+	resultRows int,
+	resultBytes int64,
+) Cursor {
 	e.clearBorrowedViews()
 	res := &e.Result
 	res.borrowed = resultBorrow{}
-	res.fileData.reset()
 	res.beginResultBudget(resultRows, resultBytes)
-	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
-	for i := 0; i < nCols; i++ {
-		res.Columns[i].Cells[0] = columnarCellAt(&batch.Cols[projPos[i]], 0, res)
+	prepareSingleRowColumns(res, headers)
+	for i := range len(headers) {
+		col := &res.Columns[i]
+		val := vals[i]
+		switch val.Kind {
+		case durable.PointFieldInt64:
+			col.Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(val.IntVal), raw: val.Raw}
+		case durable.PointFieldString:
+			col.Cells[0] = Cell{kind: TypeString, text: byteview.String(val.Text), raw: val.Raw}
+		case durable.PointFieldBool:
+			if val.BoolVal {
+				col.Cells[0] = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
+			} else {
+				col.Cells[0] = Cell{kind: TypeBool, raw: falseBytes}
+			}
+		case durable.PointFieldNull:
+			col.Cells[0] = Cell{kind: TypeNull, raw: nullBytes}
+		case durable.PointFieldMissing:
+			col.Cells[0] = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
+		}
 	}
 	res.RowCount = 1
 	e.Stats = ExecStats{
@@ -543,7 +687,7 @@ func (s *Statement) FillDirectPointColumnar(
 		PeakBatchRows: 1,
 	}
 	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
-	return s.cursor(res), true, nil
+	return s.cursor(res)
 }
 
 // FillDirectPointValues populates Exec.Result directly from typed scalar values
@@ -574,12 +718,10 @@ func (s *Statement) FillDirectPointValues(
 		argOK = v != nil && prog.paramType == ParameterTypeUnspecified &&
 			whereVal.Kind == durable.PointFieldInt64 && whereVal.IntVal == *v
 	case string:
-		argOK = (prog.paramType == ParameterTypeUnspecified || prog.paramType == ParameterTypeText ||
-			prog.paramType == ParameterTypeVarchar || prog.paramType == ParameterTypeName || prog.paramType == ParameterTypeBPChar) &&
+		argOK = (prog.paramType == ParameterTypeUnspecified || parameterTypeIsString(prog.paramType)) &&
 			whereVal.Kind == durable.PointFieldString && byteview.String(whereVal.Text) == v
 	case *string:
-		argOK = v != nil && (prog.paramType == ParameterTypeUnspecified || prog.paramType == ParameterTypeText ||
-			prog.paramType == ParameterTypeVarchar || prog.paramType == ParameterTypeName || prog.paramType == ParameterTypeBPChar) &&
+		argOK = v != nil && (prog.paramType == ParameterTypeUnspecified || parameterTypeIsString(prog.paramType)) &&
 			whereVal.Kind == durable.PointFieldString && byteview.String(whereVal.Text) == *v
 	case bool:
 		argOK = (prog.paramType == ParameterTypeUnspecified || prog.paramType == ParameterTypeBool) &&
@@ -602,75 +744,10 @@ func (s *Statement) FillDirectPointValues(
 		return Cursor{}, false, nil
 	}
 	nCols := prog.colCount
-	if resultBytes >= 0 {
-		var used int64
-		for i := 0; i < nCols; i++ {
-			switch vals[i].Kind {
-			case durable.PointFieldString:
-				used += int64(len(vals[i].Raw)) + int64(len(vals[i].Text))
-			case durable.PointFieldInt64:
-				if len(vals[i].Raw) != 0 {
-					used += int64(len(vals[i].Raw))
-				} else {
-					used += 20
-				}
-			case durable.PointFieldBool, durable.PointFieldNull, durable.PointFieldMissing:
-				used += int64(len(nullBytes))
-			default:
-				return Cursor{}, false, nil
-			}
-		}
-		if used > resultBytes {
-			return Cursor{}, false, nil
-		}
-	} else {
-		for i := 0; i < nCols; i++ {
-			switch vals[i].Kind {
-			case durable.PointFieldInt64, durable.PointFieldString, durable.PointFieldBool,
-				durable.PointFieldNull, durable.PointFieldMissing:
-			default:
-				return Cursor{}, false, nil
-			}
-		}
+	if !validateDirectPointValuesBudget(vals, nCols, resultBytes) {
+		return Cursor{}, false, nil
 	}
-
-	e.clearBorrowedViews()
-	res := &e.Result
-	res.borrowed = resultBorrow{}
-	res.beginResultBudget(resultRows, resultBytes)
-	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
-	for i := 0; i < nCols; i++ {
-		col := &res.Columns[i]
-		val := vals[i]
-		switch val.Kind {
-		case durable.PointFieldInt64:
-			col.Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(val.IntVal), raw: val.Raw}
-		case durable.PointFieldString:
-			col.Cells[0] = Cell{kind: TypeString, text: byteview.String(val.Text), raw: val.Raw}
-		case durable.PointFieldBool:
-			if val.BoolVal {
-				col.Cells[0] = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
-			} else {
-				col.Cells[0] = Cell{kind: TypeBool, raw: falseBytes}
-			}
-		case durable.PointFieldNull:
-			col.Cells[0] = Cell{kind: TypeNull, raw: nullBytes}
-		case durable.PointFieldMissing:
-			col.Cells[0] = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
-		default:
-			return Cursor{}, false, nil
-		}
-	}
-	res.RowCount = 1
-	e.Stats = ExecStats{
-		Workers:       1,
-		RowsTotal:     1,
-		RowsScanned:   1,
-		CandidateRows: 1,
-		PeakBatchRows: 1,
-	}
-	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
-	return s.cursor(res), true, nil
+	return fillDirectPointValuesResult(s, e, vals, prog.projHeaders[:nCols], resultRows, resultBytes), true, nil
 }
 
 // FillDirectPointColumnarDirect populates Exec.Result directly from a 1-row
@@ -703,60 +780,10 @@ func (s *Statement) FillDirectPointColumnarDirect(
 	if resultRows >= 0 && resultRows < 1 {
 		return Cursor{}, false, nil
 	}
-	var used int64
-	for i := 0; i < nCols; i++ {
-		pIdx := projPos[i]
-		if pIdx < 0 || pIdx >= len(batch.Cols) {
-			return Cursor{}, false, nil
-		}
-		col := &batch.Cols[pIdx]
-		switch col.Type {
-		case columnbatch.TypeInt64:
-			used += 20
-		case columnbatch.TypeFloat64:
-			if !col.IsNull(0) {
-				f := col.F64[0]
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					return Cursor{}, false, nil
-				}
-			}
-			used += 24
-		case columnbatch.TypeDecimal:
-			used += 24
-		case columnbatch.TypeBool:
-			used += int64(len(nullBytes))
-		case columnbatch.TypeBytes:
-			if col.IsNull(0) {
-				used += int64(len(nullBytes))
-			} else {
-				used += int64(len(col.Bytes(0)))
-			}
-		default:
-			return Cursor{}, false, nil
-		}
-	}
-	if resultBytes >= 0 && used > resultBytes {
+	if !validateDirectPointColumnarBudget(batch, projPos, nCols, resultBytes) {
 		return Cursor{}, false, nil
 	}
-	e.clearBorrowedViews()
-	res := &e.Result
-	res.borrowed = resultBorrow{}
-	res.fileData.reset()
-	res.beginResultBudget(resultRows, resultBytes)
-	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
-	for i := 0; i < nCols; i++ {
-		res.Columns[i].Cells[0] = columnarCellAt(&batch.Cols[projPos[i]], 0, res)
-	}
-	res.RowCount = 1
-	e.Stats = ExecStats{
-		Workers:       1,
-		RowsTotal:     1,
-		RowsScanned:   1,
-		CandidateRows: 1,
-		PeakBatchRows: 1,
-	}
-	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
-	return s.cursor(res), true, nil
+	return fillDirectPointColumnarResult(s, e, batch, projPos, prog.projHeaders[:nCols], resultRows, resultBytes), true, nil
 }
 
 // FillDirectPointValuesDirect populates Exec.Result directly from typed scalar
@@ -785,74 +812,10 @@ func (s *Statement) FillDirectPointValuesDirect(
 	if resultRows >= 0 && resultRows < 1 {
 		return Cursor{}, false, nil
 	}
-	if resultBytes >= 0 {
-		var used int64
-		for i := 0; i < nCols; i++ {
-			switch vals[i].Kind {
-			case durable.PointFieldString:
-				used += int64(len(vals[i].Raw)) + int64(len(vals[i].Text))
-			case durable.PointFieldInt64:
-				if len(vals[i].Raw) != 0 {
-					used += int64(len(vals[i].Raw))
-				} else {
-					used += 20
-				}
-			case durable.PointFieldBool, durable.PointFieldNull, durable.PointFieldMissing:
-				used += int64(len(nullBytes))
-			default:
-				return Cursor{}, false, nil
-			}
-		}
-		if used > resultBytes {
-			return Cursor{}, false, nil
-		}
-	} else {
-		for i := 0; i < nCols; i++ {
-			switch vals[i].Kind {
-			case durable.PointFieldInt64, durable.PointFieldString, durable.PointFieldBool,
-				durable.PointFieldNull, durable.PointFieldMissing:
-			default:
-				return Cursor{}, false, nil
-			}
-		}
+	if !validateDirectPointValuesBudget(vals, nCols, resultBytes) {
+		return Cursor{}, false, nil
 	}
-	e.clearBorrowedViews()
-	res := &e.Result
-	res.borrowed = resultBorrow{}
-	res.beginResultBudget(resultRows, resultBytes)
-	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
-	for i := 0; i < nCols; i++ {
-		col := &res.Columns[i]
-		val := vals[i]
-		switch val.Kind {
-		case durable.PointFieldInt64:
-			col.Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(val.IntVal), raw: val.Raw}
-		case durable.PointFieldString:
-			col.Cells[0] = Cell{kind: TypeString, text: byteview.String(val.Text), raw: val.Raw}
-		case durable.PointFieldBool:
-			if val.BoolVal {
-				col.Cells[0] = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
-			} else {
-				col.Cells[0] = Cell{kind: TypeBool, raw: falseBytes}
-			}
-		case durable.PointFieldNull:
-			col.Cells[0] = Cell{kind: TypeNull, raw: nullBytes}
-		case durable.PointFieldMissing:
-			col.Cells[0] = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
-		default:
-			return Cursor{}, false, nil
-		}
-	}
-	res.RowCount = 1
-	e.Stats = ExecStats{
-		Workers:       1,
-		RowsTotal:     1,
-		RowsScanned:   1,
-		CandidateRows: 1,
-		PeakBatchRows: 1,
-	}
-	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
-	return s.cursor(res), true, nil
+	return fillDirectPointValuesResult(s, e, vals, prog.projHeaders[:nCols], resultRows, resultBytes), true, nil
 }
 
 // RunDirectPointRaw executes a compiled direct point SELECT directly against
@@ -942,13 +905,15 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 	pos = skipJSONWS(raw, pos+1)
 
 	var (
-		whereSeen bool
-		whereOK   bool
-		projSeen  [maxDirectPointColumns]bool
-		projCells [maxDirectPointColumns]Cell
-		nCols     = prog.colCount
-		matched   int
+		whereSeen    bool
+		whereOK      bool
+		projSeenMask uint32
+		projCells    [maxDirectPointColumns]Cell
+		nCols        = prog.colCount
+		matched      int
 	)
+	whereKey := prog.whereKey
+	useIndex := prog.hasProjIndex
 	for pos < len(raw) {
 		if raw[pos] == '}' {
 			pos = skipJSONWS(raw, pos+1)
@@ -977,21 +942,41 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 			return Cursor{}, false, nil
 		}
 
-		isWhere := byteview.String(key) == prog.whereKey
-		projMask := uint32(0)
-		for i := 0; i < nCols; i++ {
-			if byteview.String(key) == prog.projKeys[i] {
-				if projSeen[i] {
+		keyStr := byteview.String(key)
+		isWhere := keyStr == whereKey
+		var projMask uint32
+		projIdx := -1
+		switch {
+		case nCols == 1:
+			if keyStr == prog.projKeys[0] {
+				if projSeenMask&1 != 0 {
 					return Cursor{}, false, nil
 				}
-				projMask |= uint32(1) << i
+				projIdx = 0
+			}
+		case useIndex:
+			if idx := prog.lookupProjIndex(keyStr); idx >= 0 {
+				if projSeenMask&(uint32(1)<<uint(idx)) != 0 {
+					return Cursor{}, false, nil
+				}
+				projIdx = idx
+			}
+		default:
+			for i := 0; i < nCols; i++ {
+				if keyStr == prog.projKeys[i] {
+					bit := uint32(1) << uint(i)
+					if projSeenMask&bit != 0 {
+						return Cursor{}, false, nil
+					}
+					projMask |= bit
+				}
 			}
 		}
 		if isWhere && whereSeen {
 			return Cursor{}, false, nil
 		}
 
-		if !isWhere && projMask == 0 {
+		if !isWhere && projIdx < 0 && projMask == 0 {
 			end, ok := skipJSONValue(raw, pos)
 			if !ok {
 				return Cursor{}, false, nil
@@ -1018,12 +1003,13 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 				whereOK = valKind == argBool && bVal == argB
 			}
 		}
-		if projMask != 0 {
-			for i := 0; i < nCols; i++ {
-				if projMask&(uint32(1)<<i) != 0 {
-					projSeen[i] = true
-					projCells[i] = cell
-				}
+		if projIdx >= 0 {
+			projSeenMask |= uint32(1) << uint(projIdx)
+			projCells[projIdx] = cell
+		} else if projMask != 0 {
+			projSeenMask |= projMask
+			for m := projMask; m != 0; m &= m - 1 {
+				projCells[bits.TrailingZeros32(m)] = cell
 			}
 		}
 	}
@@ -1040,7 +1026,7 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 	if resultBytes >= 0 {
 		var used int64
 		for i := 0; i < nCols; i++ {
-			if projSeen[i] {
+			if projSeenMask&(uint32(1)<<uint(i)) != 0 {
 				used += int64(len(projCells[i].raw)) + int64(len(projCells[i].text))
 			} else {
 				used += int64(len(nullBytes))
@@ -1056,7 +1042,7 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 	prepareSingleRowColumns(res, prog.projHeaders[:nCols])
 	for i := 0; i < nCols; i++ {
 		col := &res.Columns[i]
-		if projSeen[i] {
+		if projSeenMask&(uint32(1)<<uint(i)) != 0 {
 			col.Cells[0] = projCells[i]
 		} else {
 			col.Cells[0] = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
@@ -1180,13 +1166,17 @@ func scanDirectPointValue(b []byte, i int) (cell Cell, end int, kind uint8, iv i
 			}
 		}
 		var mag uint64
-		const maxNeg = uint64(1) << 63
+		const (
+			maxNeg      = uint64(1) << 63
+			maxNegDiv10 = maxNeg / 10
+			maxNegMod10 = maxNeg % 10
+		)
 		digitsStart := j
 		for j < len(b) {
 			c := b[j]
 			if c >= '0' && c <= '9' {
 				d := uint64(c - '0')
-				if mag > (maxNeg-d)/10 {
+				if mag > maxNegDiv10 || (mag == maxNegDiv10 && d > maxNegMod10) {
 					return Cell{}, 0, 0, 0, "", false, false
 				}
 				mag = mag*10 + d

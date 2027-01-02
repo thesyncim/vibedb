@@ -223,3 +223,72 @@ func TestDirectPoint32ColsAndMultiInZeroAlloc(t *testing.T) {
 		t.Fatalf("FillDirectMultiPointColumnar allocated %.2f allocs/run", allocs)
 	}
 }
+
+func TestScanDirectPointValueBoundaries(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int64
+		ok   bool
+	}{
+		{"0", 0, true},
+		{"-0", 0, false},
+		{"1", 1, true},
+		{"-1", -1, true},
+		{"9223372036854775807", math.MaxInt64, true},
+		{"9223372036854775808", 0, false},
+		{"-9223372036854775808", math.MinInt64, true},
+		{"-9223372036854775809", 0, false},
+		{"92233720368547758070", 0, false},
+		{"01", 0, false},
+	}
+	for _, tc := range cases {
+		_, _, kind, iv, _, _, ok := scanDirectPointValue([]byte(tc.raw), 0)
+		if ok != tc.ok {
+			t.Fatalf("scanDirectPointValue(%q) ok=%v, want %v", tc.raw, ok, tc.ok)
+		}
+		if ok && (kind != 1 || iv != tc.want) {
+			t.Fatalf("scanDirectPointValue(%q) = (kind=%d, iv=%d), want (1, %d)", tc.raw, kind, iv, tc.want)
+		}
+	}
+}
+
+func BenchmarkDirectPointRaw(b *testing.B) {
+	makeCase := func(nCols int) (*Statement, []byte, []any) {
+		names := make([]string, nCols)
+		fields := make([]string, nCols)
+		names[0] = "id"
+		fields[0] = `"id":123456789012345`
+		for i := 1; i < nCols; i++ {
+			names[i] = fmt.Sprintf("c%d", i)
+			fields[i] = fmt.Sprintf(`"c%d":%d`, i, 10000000+i*97)
+		}
+		// Add extra unprojected fields to exercise field scanning.
+		fields = append(fields, `"extra1":"payload-value-alpha"`, `"extra2":987654321`)
+		sql := fmt.Sprintf("SELECT %s FROM wide WHERE id = ?", strings.Join(names, ", "))
+		st, err := PrepareStatement(sql)
+		if err != nil {
+			b.Fatal(err)
+		}
+		return st, []byte("{" + strings.Join(fields, ",") + "}"), []any{int64(123456789012345)}
+	}
+	for _, nCols := range []int{1, 8, 32} {
+		b.Run(fmt.Sprintf("cols=%d", nCols), func(b *testing.B) {
+			st, raw, args := makeCase(nCols)
+			defer st.Release()
+			var src ValidatedRawSource
+			src.Bind(raw)
+			vsrc := FromValidatedRaw(&src)
+			var e Exec
+			if _, ok, err := st.RunDirectPointRaw(&e, raw, args, vsrc); !ok || err != nil {
+				b.Fatalf("warmup ok=%v err=%v", ok, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, ok, err := st.RunDirectPointRaw(&e, raw, args, vsrc); !ok || err != nil {
+					b.Fatalf("ok=%v err=%v", ok, err)
+				}
+			}
+		})
+	}
+}
