@@ -12,11 +12,8 @@ import (
 // TableStorageMode selects the VibeDB storage layout under test.
 type TableStorageMode string
 
-const (
-	StorageDocument       TableStorageMode = "document"
-	StorageColumnar       TableStorageMode = "columnar"
-	StorageColumnarSealed TableStorageMode = "columnar_sealed"
-)
+// StorageColumnarSealed exercises the stress table after sealing its stripes.
+const StorageColumnarSealed TableStorageMode = "columnar_sealed"
 
 // AllStorageModes returns the three VibeDB storage modes exercised by NoREC/PQS.
 func AllStorageModes() []TableStorageMode {
