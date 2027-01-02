@@ -115,7 +115,7 @@ func (f *FileStore) restore() error {
 		}
 		var h [header]byte
 		if _, err := f.file.ReadAt(h[:], off); err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				continue
 			}
 			return err
@@ -145,31 +145,7 @@ func (f *FileStore) restore() error {
 	if best > 0 {
 		return nil
 	}
-	// Pre-slot files consist of one checksum followed by the directory.
-	// Write the first upgrade into slot one, preserving that image.
-	legacy := make([]byte, min(st.Size(), slotSize))
-	if _, err := f.file.ReadAt(legacy, 0); err != nil {
-		return err
-	}
-	if len(legacy) <= 32 {
-		return ErrJobDirectory
-	}
-	raw := legacy[32:]
-	if st.Size() > slotSize {
-		// A torn first upgrade may have extended the old image with a sparse gap.
-		raw = raw[:min(len(raw), MaxBytes)]
-		var trailing int
-		if err := parseImage(raw, &directory{}, nil, &trailing); err != nil {
-			return err
-		}
-		raw = raw[:len(raw)-trailing]
-	}
-	sum := sha256.Sum256(raw)
-	if !bytes.Equal(legacy[:32], sum[:]) || decode(raw, &directory{}) != nil {
-		return ErrJobDirectory
-	}
-	f.current = raw
-	return nil
+	return ErrJobDirectory
 }
 func (f *FileStore) SwapJobs(ctx context.Context, old, next []byte) (bool, error) {
 	f.mu.Lock()

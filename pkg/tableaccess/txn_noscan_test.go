@@ -236,3 +236,142 @@ func TestLocalTxnMultiTableOrderAndRollback(t *testing.T) {
 		}
 	}
 }
+
+type nonLendingBase struct {
+	rows [][2]string
+}
+
+func (b *nonLendingBase) Ordered() bool { return true }
+
+func (b *nonLendingBase) Get(_ context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
+	for i, k := range keys {
+		for _, r := range b.rows {
+			if r[0] == string(k) {
+				found[i] = true
+				dst.Append(k, []byte(r[1]))
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (b *nonLendingBase) Scan(_ context.Context, span Span, _ *Pushdown, batchRows int, sink Sink) error {
+	if batchRows <= 0 {
+		batchRows = DefaultBatchRows
+	}
+	var batch RowBatch
+	for _, r := range b.rows {
+		if !span.Contains([]byte(r[0])) {
+			continue
+		}
+		batch.Append([]byte(r[0]), []byte(r[1]))
+		if batch.Len() >= batchRows {
+			err := sink(&batch)
+			batch.Reset()
+			if err == ErrStop {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if batch.Len() > 0 {
+		err := sink(&batch)
+		if err == ErrStop {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+type emptyStaged struct{}
+
+func (emptyStaged) Lookup([]byte) ([]byte, bool, bool)             { return nil, false, false }
+func (emptyStaged) RangePresent(func(key, doc []byte) error) error { return nil }
+
+func TestOverlayReaderGetChecksLendsResult(t *testing.T) {
+	// MergeReader implements lends() bool and returns false when wrapping a
+	// non-lending base. overlayReader.Get must call lends() instead of only
+	// checking method presence; otherwise it mixes views and owned rows.
+	base := &nonLendingBase{
+		rows: [][2]string{{"a", `{"v":1}`}, {"c", `{"v":3}`}},
+	}
+	merged := &MergeReader{base: base, staged: emptyStaged{}}
+	txn := NewLocalTxn(map[string]LocalTable{
+		"t": {Reader: merged},
+	}, false)
+	ctx := context.Background()
+	w, err := txn.Writer("t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeRow(ctx, w, []byte("b"), []byte(`{"v":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := txn.Reader("t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+	found := make([]bool, len(keys))
+	var batch RowBatch
+	if err := r.Get(ctx, keys, &batch, found); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(found, []bool{true, true, true}) {
+		t.Fatalf("found = %v, want [true true true]", found)
+	}
+	if batch.Len() != 3 {
+		t.Fatalf("batch.Len() = %d, want 3 (views=%d off=%d)", batch.Len(), len(batch.views), len(batch.off))
+	}
+	if len(batch.views) != 0 {
+		t.Fatalf("overlayReader mixed borrowed views into owned batch: views=%d off=%d", len(batch.views), len(batch.off))
+	}
+	got := make([]string, batch.Len())
+	for i := range batch.Len() {
+		got[i] = string(batch.Key(i)) + "=" + string(batch.Doc(i))
+	}
+	want := []string{`a={"v":1}`, `b={"v":2}`, `c={"v":3}`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got = %v, want %v", got, want)
+	}
+}
+
+func TestOverlayReaderScanStopsOnErrStop(t *testing.T) {
+	base := &nonLendingBase{
+		rows: [][2]string{{"a", `{"v":1}`}, {"b", `{"v":2}`}},
+	}
+	txn := NewLocalTxn(map[string]LocalTable{
+		"t": {Reader: base},
+	}, false)
+	ctx := context.Background()
+	w, err := txn.Writer("t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeRow(ctx, w, []byte("z"), []byte(`{"v":26}`)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := txn.Reader("t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	var calls int
+	err = r.Scan(ctx, Span{}, nil, 1, func(b *RowBatch) error {
+		calls++
+		for i := range b.Len() {
+			seen = append(seen, string(b.Key(i)))
+		}
+		return ErrStop
+	})
+	if err != nil {
+		t.Fatalf("Scan returned %v, want nil on ErrStop", err)
+	}
+	if calls != 1 || !slices.Equal(seen, []string{"a"}) {
+		t.Fatalf("Scan after ErrStop called sink %d times with %v, want 1 call with [a]", calls, seen)
+	}
+}

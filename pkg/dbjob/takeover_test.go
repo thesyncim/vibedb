@@ -2,6 +2,7 @@ package dbjob
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"sync"
@@ -43,7 +44,6 @@ func TestFileJournalReopenAndTornWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	f = &FileStore{Path: path}
-	defer f.Close()
 	r.Store = f
 	if err = r.Recover(ctx); err != nil {
 		t.Fatal(err)
@@ -51,6 +51,45 @@ func TestFileJournalReopenAndTornWrite(t *testing.T) {
 	got, err := r.Inspect(ctx, "alice")
 	if err != nil || len(got) != 1 || got[0].State != "unknown" || before[0].State != "committing" {
 		t.Fatal(got, before, err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Torn write truncated inside the second slot's header (io.ErrUnexpectedEOF)
+	// must still fall back to the valid previous slot.
+	if err = os.Truncate(path, slotSize+10); err != nil {
+		t.Fatal(err)
+	}
+	f = &FileStore{Path: path}
+	defer f.Close()
+	r.Store = f
+	got, err = r.Inspect(ctx, "alice")
+	if err != nil || len(got) != 1 || got[0].State != "committing" {
+		t.Fatalf("expected recovery from slot 0 after truncated slot 1 header, got %+v, err=%v", got, err)
+	}
+}
+
+func TestFileStoreRejectsPreSlotLegacyFile(t *testing.T) {
+	d := directory{
+		Revision: 1,
+		Active: []Record{{
+			Info: Info{ID: 1, Kind: Schema, Table: "t", Operation: "ALTER TABLE", State: "running"},
+		}},
+	}
+	raw, err := encode(&d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	legacy := append(sum[:], raw...)
+	path := t.TempDir() + "/legacy.jobs"
+	if err := os.WriteFile(path, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := &FileStore{Path: path}
+	defer f.Close()
+	if _, err := f.LoadJobs(t.Context()); !errors.Is(err, ErrJobDirectory) {
+		t.Fatalf("LoadJobs on pre-slot legacy file = %v, want %v", err, ErrJobDirectory)
 	}
 }
 
