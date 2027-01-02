@@ -376,24 +376,40 @@ func (r *RawStreamView) DecodeSelectedDictionaryCodesInto(dst []int64, idxs []in
 	return dst, nil
 }
 
-// UUIDBytes returns row's raw 16-byte UUID directly without ASCII formatting.
+// UUIDBytes returns row's raw 16-byte UUID directly without ASCII formatting
+// for StructuralUUID streams, or decodes and strictly parses the row for
+// StructuralTemplate streams.
 func (r *RawStreamView) UUIDBytes(row int) ([16]byte, bool) {
 	var out [16]byte
-	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralUUID || row < 0 || row >= r.rows {
+	if r == nil || r.kind != RawStreamStructural || row < 0 || row >= r.rows {
 		return out, false
 	}
-	copy(out[:], r.st.uuidData[row*16:row*16+16])
-	return out, true
+	if r.st.kind == StructuralUUID {
+		copy(out[:], r.st.uuidData[row*16:row*16+16])
+		return out, true
+	}
+	if r.st.kind == StructuralTemplate {
+		return r.templateUUIDBytes(row)
+	}
+	return out, false
 }
 
-// IPv4Bytes returns row's raw 4-byte IPv4 address directly without ASCII formatting.
+// IPv4Bytes returns row's raw 4-byte IPv4 address directly without ASCII
+// formatting for StructuralIP streams, or decodes and strictly parses the row
+// for StructuralTemplate streams.
 func (r *RawStreamView) IPv4Bytes(row int) ([4]byte, bool) {
 	var out [4]byte
-	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralIP || r.st.ipSize != 4 || row < 0 || row >= r.rows {
+	if r == nil || r.kind != RawStreamStructural || row < 0 || row >= r.rows {
 		return out, false
 	}
-	copy(out[:], r.st.ipData[row*4:row*4+4])
-	return out, true
+	if r.st.kind == StructuralIP && r.st.ipSize == 4 {
+		copy(out[:], r.st.ipData[row*4:row*4+4])
+		return out, true
+	}
+	if r.st.kind == StructuralTemplate {
+		return r.templateIPv4Bytes(row)
+	}
+	return out, false
 }
 
 // DecodeTimestampMicros batch-unpacks a StructuralTimestamp column into PG-epoch

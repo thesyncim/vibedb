@@ -631,7 +631,13 @@ func (r *RawStreamView) FilterDictInInto(dst []uint32, needles [][]byte, scratch
 }
 
 func (r *RawStreamView) evalIPEq(dst []uint32, addr [16]byte, size uint8, collect bool) ([]uint32, int, error) {
-	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralIP || (size != 4 && size != 16) {
+	if r == nil || r.kind != RawStreamStructural || (size != 4 && size != 16) {
+		return dst[:0], 0, ErrRawStreamInvalid
+	}
+	if r.st.kind == StructuralTemplate {
+		return r.evalTemplateIPEq(dst, addr, size, collect)
+	}
+	if r.st.kind != StructuralIP {
 		return dst[:0], 0, ErrRawStreamInvalid
 	}
 	dst = dst[:0]
@@ -690,9 +696,17 @@ func (r *RawStreamView) FilterIPEqInto(dst []uint32, addr [16]byte, size uint8) 
 }
 
 // CountUUIDEq counts rows whose raw 16-byte UUID value equals uuid
-// (case-insensitive per RFC 4122) with zero ASCII formatting.
+// (case-insensitive per RFC 4122, rejecting mixed case within one UUID for
+// StructuralTemplate streams) with zero ASCII formatting on StructuralUUID.
 func (r *RawStreamView) CountUUIDEq(uuid [16]byte) (int, error) {
-	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralUUID {
+	if r == nil || r.kind != RawStreamStructural {
+		return 0, ErrRawStreamInvalid
+	}
+	if r.st.kind == StructuralTemplate {
+		_, n, err := r.evalTemplateUUIDEq(nil, uuid, false)
+		return n, err
+	}
+	if r.st.kind != StructuralUUID {
 		return 0, ErrRawStreamInvalid
 	}
 	_, n, err := evalEq16(nil, r.st.uuidData, r.rows, uuid, false)
@@ -700,10 +714,18 @@ func (r *RawStreamView) CountUUIDEq(uuid [16]byte) (int, error) {
 }
 
 // FilterUUIDEqInto appends ascending row indices whose raw 16-byte UUID value
-// equals uuid (case-insensitive per RFC 4122) directly into dst[:0], with zero
-// ASCII formatting.
+// equals uuid (case-insensitive per RFC 4122, rejecting mixed case within one
+// UUID for StructuralTemplate streams) directly into dst[:0], with zero ASCII
+// formatting on StructuralUUID.
 func (r *RawStreamView) FilterUUIDEqInto(dst []uint32, uuid [16]byte) ([]uint32, error) {
-	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralUUID {
+	if r == nil || r.kind != RawStreamStructural {
+		return dst[:0], ErrRawStreamInvalid
+	}
+	if r.st.kind == StructuralTemplate {
+		out, _, err := r.evalTemplateUUIDEq(dst, uuid, true)
+		return out, err
+	}
+	if r.st.kind != StructuralUUID {
 		return dst[:0], ErrRawStreamInvalid
 	}
 	out, _, err := evalEq16(dst[:0], r.st.uuidData, r.rows, uuid, true)
