@@ -54,6 +54,36 @@ func TestLoadKeyspaceRejectsOversizedJSONBeforeParsing(t *testing.T) {
 	}
 }
 
+func TestSaturatedExponentOverflowSafe(t *testing.T) {
+	cases := []struct {
+		digits string
+		neg    bool
+		want   int
+	}{
+		{"0", false, 0},
+		{"1073741823", false, expCap - 1},
+		{"1073741824", false, expCap},
+		{"1073741825", false, expCap},
+		{"2147483648", false, expCap},
+		{"4294967296", false, expCap},
+		{"4294967296", true, -expCap},
+		{"99999999999999999999999999", false, expCap},
+		{"99999999999999999999999999", true, -expCap},
+	}
+	for _, tc := range cases {
+		if got := saturatedExponent(tc.digits, tc.neg); got != tc.want {
+			t.Fatalf("saturatedExponent(%q, %v) = %d, want %d", tc.digits, tc.neg, got, tc.want)
+		}
+	}
+	var scratch [maxDecimalASCIIBytes]byte
+	if _, err := integerDecimalASCIIInto(scratch[:0], "1e4294967296"); err == nil {
+		t.Fatal("expected rejection for 1e4294967296")
+	}
+	if _, err := resolveColumnBytes(2, "9223372036854775807,9223372036854775807", true); err == nil {
+		t.Fatal("expected rejection for overflowing column_bytes")
+	}
+}
+
 func BenchmarkLoadKeyspaceStrictJSON(b *testing.B) {
 	data := []byte(`{"sharded":true,"vindexes":{"xx":{"type":"xxhash"}},"tables":{"messages":{"column_vindexes":[{"column":"tenant_id","name":"xx"}]}}}`)
 	b.Run("vibejson-canonical", func(b *testing.B) {

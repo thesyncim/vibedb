@@ -544,7 +544,7 @@ func validateVSchemaNode(node vibejson.Node) error {
 				for i := range seenLen {
 					if seenBuf[i].hash == hash {
 						found = true
-						if duplicateVSchemaKey(node, key, seenBuf[i].node) {
+						if duplicateVSchemaKey(node, key, seenBuf[i].node, hash) {
 							return fmt.Errorf("duplicate object member %s", key.Raw().Bytes())
 						}
 						break
@@ -581,7 +581,7 @@ func validateVSchemaNode(node vibejson.Node) error {
 					break
 				}
 				if entry.hash == hash {
-					if duplicateVSchemaKey(node, key, entry.node) {
+					if duplicateVSchemaKey(node, key, entry.node, hash) {
 						return fmt.Errorf("duplicate object member %s", key.Raw().Bytes())
 					}
 					break
@@ -596,7 +596,7 @@ func validateVSchemaNode(node vibejson.Node) error {
 	return nil
 }
 
-func duplicateVSchemaKey(object, current, first vibejson.Node) bool {
+func duplicateVSchemaKey(object, current, first vibejson.Node, hash uint32) bool {
 	currentRaw := current.Raw().Bytes()
 	if jsoncmp.RawStringEqual(currentRaw, current.Entry.Flags(), first.Raw().Bytes(), first.Entry.Flags()) {
 		return true
@@ -605,7 +605,7 @@ func duplicateVSchemaKey(object, current, first vibejson.Node) bool {
 	// checked so a later duplicate of either colliding spelling is still closed.
 	iter, _ := object.ObjectIter()
 	for key, _, ok := iter.Next(); ok && key.Entry != current.Entry; key, _, ok = iter.Next() {
-		if hashDecodedJSONString(key) == hashDecodedJSONString(current) &&
+		if hashDecodedJSONString(key) == hash &&
 			jsoncmp.RawStringEqual(currentRaw, current.Entry.Flags(), key.Raw().Bytes(), key.Entry.Flags()) {
 			return true
 		}

@@ -42,6 +42,9 @@ func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]in
 				if w < 0 {
 					return nil, &ConfigError{Reason: "column_bytes entry is negative"}
 				}
+				if w > KeyspaceWidth {
+					return nil, &ConfigError{Reason: "a multicol column cannot exceed the 8-byte keyspace width"}
+				}
 				widths[idx] = w
 				defined[idx] = true
 				bytesUsed += w
@@ -74,9 +77,6 @@ func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]in
 	for _, w := range widths {
 		if w < 1 {
 			return nil, &ConfigError{Reason: "every multicol column must map to at least one byte"}
-		}
-		if w > KeyspaceWidth {
-			return nil, &ConfigError{Reason: "a multicol column cannot exceed the 8-byte keyspace width"}
 		}
 		total += w
 	}

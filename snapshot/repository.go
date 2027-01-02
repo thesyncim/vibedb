@@ -111,6 +111,7 @@ func (f *manifestFiles) UnmarshalJSON(data []byte) error {
 		return errors.New("invalid manifest files object")
 	}
 	out := make(manifestFiles, 0, 4)
+	var raw []uint16
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -120,9 +121,19 @@ func (f *manifestFiles) UnmarshalJSON(data []byte) error {
 		if !ok {
 			return errors.New("invalid manifest file name")
 		}
-		var sum [32]byte
-		if err := dec.Decode(&sum); err != nil {
+		raw = raw[:0]
+		if err := dec.Decode(&raw); err != nil {
 			return err
+		}
+		if len(raw) != 32 {
+			return errors.New("invalid manifest file hash length")
+		}
+		var sum [32]byte
+		for i, v := range raw {
+			if v > 255 {
+				return errors.New("invalid manifest file hash byte")
+			}
+			sum[i] = byte(v)
 		}
 		out = append(out, manifestFile{Name: name, Hash: sum})
 	}

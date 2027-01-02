@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"hash"
 	"io"
 	"os"
@@ -184,6 +185,9 @@ func (l *walLog) restoreGroup(f *os.File, size int, inflater *storeio.ImageInfla
 		}
 		if d != nil {
 			if err = inflater.Apply(&d, patch); err != nil {
+				if errors.Is(err, storeio.ErrJournalGap) {
+					return errWAL
+				}
 				return err
 			}
 		}
