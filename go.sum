@@ -4,6 +4,8 @@ github.com/pierrec/lz4/v4 v4.1.35 h1:gb6cKNrUwWd1R9W3Vo5o+ahQ61JgPMQmNJQqPkmrW7I
 github.com/pierrec/lz4/v4 v4.1.35/go.mod h1:R7aiqKav9M7+k1JW19D7y7rcavDvw9Te/YTdFJyNXBs=
 github.com/thesyncim/vibecodec v0.16.5 h1:Nu9fsMJqa/HXWytbUdcle0el5myP6CnJU818NHrxzz4=
 github.com/thesyncim/vibecodec v0.16.5/go.mod h1:K1Gn5zAaLLko9oDEknDyUYhNTVH17BtJAehWvHJkXcA=
+github.com/thesyncim/vibecodec v0.17.0 h1:U4bA58nARvymYmSzuJmjnQSsQ6iNIBrLyrPxeH8c55U=
+github.com/thesyncim/vibecodec v0.17.0/go.mod h1:K1Gn5zAaLLko9oDEknDyUYhNTVH17BtJAehWvHJkXcA=
 github.com/thesyncim/vibedb-corpus v0.3.4 h1:SJoC5KWbbUhLxrN1HKXCZ+UEbL3LG9S5OWa9qLoGSxY=
 github.com/thesyncim/vibedb-corpus v0.3.4/go.mod h1:PWllvlAMN8yMQEuTB9y5TmWHN4EDIzRSpjfYB9/GBKo=
 github.com/thesyncim/vibedb-ext v0.12.18 h1:u6LKZNDLQfNBmqNIUeZGmmSBNE/PTGlJWQtBKjgw1MY=
