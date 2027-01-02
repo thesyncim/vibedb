@@ -342,6 +342,7 @@ func (r *statementScalar) executeOrdered(
 		return Cursor{}, err
 	}
 
+	numOutputs := len(r.outputs)
 	for outRow := range selected {
 		if err := options.Cancel.checkpoint(outRow); err != nil {
 			return Cursor{}, err
@@ -349,31 +350,26 @@ func (r *statementScalar) executeOrdered(
 		if err := r.evalOutputRow(result, selected[outRow].input, ordered.projectionEnd, &exec.Workspace.aggregateBudget, &frame.intermediate, options.Cancel); err != nil {
 			return Cursor{}, err
 		}
-		base := outRow * len(r.outputs)
-		for column := range r.outputs {
+		base := outRow * numOutputs
+		for column := range numOutputs {
 			ordered.cells[base+column] = fromQCell(r.state.OutputValues[column].Cell)
 		}
 	}
 
-	columns := max(len(r.outputs), len(result.Columns))
-	if cap(result.Columns) < columns {
-		result.Columns = append(result.Columns, make([]ResultColumn, columns-len(result.Columns))...)
-	} else {
-		result.Columns = result.Columns[:columns]
-	}
+	result.Columns = resize(result.Columns, max(numOutputs, len(result.Columns)))
 	operations := 0
-	for column := range r.outputs {
+	for column := range numOutputs {
 		cells := result.Columns[column].Cells
 		if rows < len(cells) {
 			clear(cells[rows:])
 		}
 		cells = resize(cells, rows)
-		for row := 0; row < rows; row++ {
+		for row, idx := 0, column; row < rows; row, idx = row+1, idx+numOutputs {
 			if err := options.Cancel.checkpoint(operations); err != nil {
 				return Cursor{}, err
 			}
 			operations++
-			cells[row] = ordered.cells[row*len(r.outputs)+column]
+			cells[row] = ordered.cells[idx]
 		}
 		result.Columns[column].Cells = cells
 		result.Columns[column].Header = s.names[column]
@@ -384,7 +380,7 @@ func (r *statementScalar) executeOrdered(
 	if err := r.clearHiddenColumns(result, options.Cancel, operations); err != nil {
 		return Cursor{}, err
 	}
-	result.Columns = result.Columns[:len(r.outputs)]
+	result.Columns = result.Columns[:numOutputs]
 	result.RowCount = rows
 	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
 }
@@ -415,15 +411,24 @@ func (r *statementScalar) prepareResultBudget(
 	return nil
 }
 
+func clearColumnCells(cells []Cell, cancel *CancelFlag, operations int) (int, error) {
+	for row := range cells {
+		if err := cancel.checkpoint(operations); err != nil {
+			return operations, err
+		}
+		operations++
+		cells[row] = Cell{}
+	}
+	return operations, nil
+}
+
 func (r *statementScalar) clearHiddenColumns(result *Result, cancel *CancelFlag, operations int) error {
 	for column := len(r.outputs); column < len(result.Columns); column++ {
 		cells := result.Columns[column].Cells
-		for row := range cells {
-			if err := cancel.checkpoint(operations); err != nil {
-				return err
-			}
-			operations++
-			cells[row] = Cell{}
+		var err error
+		operations, err = clearColumnCells(cells, cancel, operations)
+		if err != nil {
+			return err
 		}
 		result.Columns[column] = ResultColumn{Cells: cells[:0]}
 	}
@@ -448,12 +453,10 @@ func (r *statementScalar) publishEmptyOrdered(
 	operations := 0
 	for column := range result.Columns {
 		cells := result.Columns[column].Cells
-		for row := range cells {
-			if err := options.Cancel.checkpoint(operations); err != nil {
-				return Cursor{}, err
-			}
-			operations++
-			cells[row] = Cell{}
+		var err error
+		operations, err = clearColumnCells(cells, options.Cancel, operations)
+		if err != nil {
+			return Cursor{}, err
 		}
 		result.Columns[column] = ResultColumn{Cells: cells[:0]}
 		if column < len(r.outputs) {

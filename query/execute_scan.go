@@ -250,10 +250,7 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 	return p.runSnapshotRowsWithStats(dst, snapshot, catalog, w, workers, planner.TableStatistic{})
 }
 
-func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, catalog heapCatalog, w *Workspace, workers int, tableStats planner.TableStatistic) error {
-	if err := w.cancel.err(); err != nil {
-		return err
-	}
+func resetSnapshotScanWorkspace(w *Workspace) {
 	w.candidateUsed = 0
 	w.storeMaskUsed = 0
 	w.tinTopKPlan = nil
@@ -269,116 +266,81 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 	w.pairInner = w.pairInner[:0]
 	w.pairInnerPair = w.pairInnerPair[:0]
 	w.interner.Reset()
-	if p.fanOutJoin < 0 && len(p.marks) == 0 {
-		if handled, err := p.runDirectSnapshotAggregate(dst, snapshot, w); err != nil {
-			return err
-		} else if handled {
-			return nil
-		}
-	}
-	if p.fanOutJoin < 0 && len(p.marks) == 0 {
-		if handled, err := p.runDirectSnapshotStringCountGroups(dst, snapshot, w); err != nil {
-			return err
-		} else if handled {
-			return nil
-		}
-	}
-	chunks := snapshot.Chunks()
-	if err := w.activeHeapWorkBudget().admitPlanner(
-		p, snapshot.Len(), heapWorkSnapshot, false, chunks,
-	); err != nil {
-		return err
-	}
-	if p.fanOutJoin < 0 && len(p.marks) == 0 {
-		// The direct-answer lanes count and reduce the driving table's
-		// rows. A fan-out plan's row count is its pairs, which those lanes have
-		// no way to reach, so they decline rather than answer confidently about
-		// the wrong cardinality.
-		if handled, err := p.runDirectSnapshotIndexedCountWithStats(dst, snapshot, w, tableStats); err != nil {
-			return err
-		} else if handled {
-			return nil
-		}
-	}
-	if p.fanOutJoin < 0 && len(p.marks) == 0 {
-		if handled, err := p.runDirectSnapshotScalarCount(dst, snapshot, w); err != nil {
-			return err
-		} else if handled {
-			return nil
-		}
-	}
+}
+
+func (p *plan) prepareSnapshotCandidates(
+	snapshot store.Snapshot,
+	w *Workspace,
+	workers int,
+	tableStats planner.TableStatistic,
+) (topK, compact, maskExact bool, masks []store.Mask, err error) {
 	// An index-driven top-K restriction replaces the mask probe outright:
 	// the ranked survivors arrive in score order, so no candidate
 	// enumeration runs at all. Any decline falls through to the ordinary
 	// mask scan below, which resets the row list first.
-	topK := p.tinTopK.set && w.applyTinTopK(p.tinTopK)
+	topK = p.tinTopK.set && w.applyTinTopK(p.tinTopK)
 	if topK {
 		w.tinTopKPlan = p
+		if err := w.activeHeapWorkBudget().admitRows(
+			p, len(w.storeRows), heapWorkSnapshot, workers,
+		); err != nil {
+			return false, false, false, nil, err
+		}
+		return true, true, false, nil, nil
 	}
-	compact := topK
-	scanRows := len(w.storeRows)
-	var masks []store.Mask
-	var maskExact bool
-	if !topK {
-		var err error
-		masks, maskExact, err = p.storeCandidateMasksModeWithStats(snapshot, w, false, tableStats)
-		if err != nil {
-			return err
+	masks, maskExact, err = p.storeCandidateMasksModeWithStats(snapshot, w, false, tableStats)
+	if err != nil {
+		return false, false, false, nil, err
+	}
+	if err := w.cancel.err(); err != nil {
+		return false, false, false, nil, err
+	}
+	candidateCount := 0
+	for i, mask := range masks {
+		if err := w.cancel.checkpoint(i); err != nil {
+			return false, false, false, nil, err
 		}
-		if err := w.cancel.err(); err != nil {
-			return err
-		}
-		candidateCount := 0
+		candidateCount += bits.OnesCount64(mask.Bits)
+	}
+	// A lone ==> over an exact mask compacts at any selectivity: the row list
+	// costs nanoseconds per row while the recheck it replaces costs a
+	// retokenize, so enumerating the verdict set wins even when it names
+	// nearly every row. Downstream paths keep their selective tuning.
+	loneMatch := p.where != nil && p.where.kind == predMatch && len(p.where.kids) == 0
+	compact = masks != nil && (candidateCount <= snapshot.Len()/2 || (loneMatch && maskExact))
+	scanRows := snapshot.Len()
+	if compact {
+		scanRows = candidateCount
+	}
+	if err := w.activeHeapWorkBudget().admitRows(p, scanRows, heapWorkSnapshot, workers); err != nil {
+		return false, false, false, nil, err
+	}
+	w.storeRows = w.storeRows[:0]
+	if compact {
 		for i, mask := range masks {
 			if err := w.cancel.checkpoint(i); err != nil {
-				return err
+				return false, false, false, nil, err
 			}
-			candidateCount += bits.OnesCount64(mask.Bits)
-		}
-		// A lone ==> over an exact mask compacts at any selectivity:
-		// the row list costs nanoseconds per row while the recheck it
-		// replaces costs a retokenize, so enumerating the verdict set
-		// wins even when it names nearly every row. Downstream paths
-		// keep their selective tuning, which stays correct (only
-		// cheaper than the scan it replaces), and the identity
-		// selection below stays valid because storeRows still
-		// enumerates exactly the verdict set.
-		loneMatch := p.where != nil && p.where.kind == predMatch && len(p.where.kids) == 0
-		compact = masks != nil && (candidateCount <= snapshot.Len()/2 ||
-			(loneMatch && maskExact))
-		scanRows = snapshot.Len()
-		if compact {
-			scanRows = candidateCount
-		}
-	}
-	if err := w.activeHeapWorkBudget().admitRows(
-		p, scanRows, heapWorkSnapshot, workers,
-	); err != nil {
-		return err
-	}
-	if !topK {
-		w.storeRows = w.storeRows[:0]
-		if compact {
-			for i, mask := range masks {
-				if err := w.cancel.checkpoint(i); err != nil {
-					return err
-				}
-				for word := mask.Bits; word != 0; word &= word - 1 {
-					w.storeRows = append(w.storeRows, store.Location{
-						Chunk: mask.Chunk,
-						Slot:  uint8(bits.TrailingZeros64(word)),
-					})
-				}
+			for word := mask.Bits; word != 0; word &= word - 1 {
+				w.storeRows = append(w.storeRows, store.Location{
+					Chunk: mask.Chunk,
+					Slot:  uint8(bits.TrailingZeros64(word)),
+				})
 			}
 		}
 	}
+	return false, compact, maskExact, masks, nil
+}
 
-	ctx := &w.ctx
-	ctx.s, ctx.rows = nil, snapshot.Len()
-	if compact {
-		ctx.rows = len(w.storeRows)
-	}
-	if p.where == nil && p.fanOutJoin < 0 {
+func (p *plan) runSnapshotUnfiltered(
+	dst *Result,
+	ctx *execCtx,
+	snapshot store.Snapshot,
+	catalog heapCatalog,
+	w *Workspace,
+	compact bool,
+) error {
+	if p.fanOutJoin < 0 {
 		if err := ctx.extractSnapshotValues(p, snapshot, p.lateCols, w.storeRows, compact, &w.lateText, w); err != nil {
 			return err
 		}
@@ -399,88 +361,124 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 		}
 		return p.emit(dst, ctx, selected, w)
 	}
-	if p.where == nil {
-		if err := ctx.extractSnapshotValues(
-			p, snapshot, p.filterCols, w.storeRows, compact, &w.text, w,
-		); err != nil {
-			return err
-		}
-		selected, err := p.selectRows(ctx, nil, compact, w)
-		if err != nil {
-			return err
-		}
-		selected, err = ctx.materializeFanOut(
-			p, snapshot, catalog, selected, compact, w,
-		)
-		if err != nil {
-			return err
-		}
-		return p.emit(dst, ctx, selected, w)
+	if err := ctx.extractSnapshotValues(p, snapshot, p.filterCols, w.storeRows, compact, &w.text, w); err != nil {
+		return err
 	}
-	var selected []int
-	var err error
+	selected, err := p.selectRows(ctx, nil, compact, w)
+	if err != nil {
+		return err
+	}
+	selected, err = ctx.materializeFanOut(p, snapshot, catalog, selected, compact, w)
+	if err != nil {
+		return err
+	}
+	return p.emit(dst, ctx, selected, w)
+}
+
+func (p *plan) selectSnapshotFiltered(
+	dst *Result,
+	ctx *execCtx,
+	snapshot store.Snapshot,
+	w *Workspace,
+	topK, compact, maskExact bool,
+	masks []store.Mask,
+	workers int,
+) (selected []int, countHandled bool, err error) {
 	// A lone ==> over an exact mask is verdict-proven twice: the top-K
-	// restriction ranked exactly the admitted rows, and an exact
-	// candidate mask enumerates exactly them (state-keyed index,
-	// injective slot addresses, Match/transient differential). Either
-	// way every scanned row keeps, so the identity selection skips the
-	// per-row re-tokenize. Compact is load-bearing for the mask half:
-	// only compact mode enumerates the verdict set in storeRows; a
-	// non-compact scan leaves storeRows empty and filters by mask probe
-	// plus recheck, so it stays on the rechecked path.
+	// restriction ranked exactly the admitted rows, and an exact candidate
+	// mask enumerates exactly them. Compact is load-bearing for the mask
+	// half: only compact mode enumerates the verdict set in storeRows.
 	proven := topK || (compact && maskExact && masks != nil)
 	if proven && !p.hasSQLJoinComparison() && !p.runtimeSQLPaths && len(p.joins) == 0 &&
-		p.where != nil && p.where.kind == predMatch && len(p.where.kids) == 0 {
-		// Extract the filter columns the later stages still read and
-		// take the identity selection. The shape guards re-prove the
-		// pushdown contract locally (no joins, no runtime path domains,
-		// a bare match predicate), so a plan that ever diverges from
-		// its spec falls back to the rechecked scan.
+		p.where.kind == predMatch && len(p.where.kids) == 0 {
 		if err := ctx.extractSnapshotValues(p, snapshot, p.filterCols, w.storeRows, compact, &w.text, w); err != nil {
-			return err
+			return nil, false, err
 		}
 		if err := w.cancel.checkpoint(ctx.rows); err != nil {
-			return err
+			return nil, false, err
 		}
 		selected = resize(w.selected[:0], ctx.rows)
 		for row := range selected {
 			selected[row] = row
 		}
 		w.selected = selected
-		if err := w.eval.firstError(); err != nil {
-			return err
-		}
-	} else {
-		if p.isFilteredCountStar() {
-			if n := scanWorkerCount(ctx.rows, workers); n > 1 && len(p.filterCols) > 0 {
-				if count, ok, cerr := p.countSnapshotParallel(ctx, w, snapshot, compact, n); cerr != nil {
-					return cerr
-				} else if ok {
-					return p.emitCountStarResult(dst, count)
-				}
-			} else {
-				if err := ctx.extractSnapshotValues(p, snapshot, p.filterCols, w.storeRows, compact, &w.text, w); err != nil {
-					return err
-				}
-				if count, ok, cerr := p.where.countSpanColumnBatch(ctx, 0, ctx.rows, w.cancel); cerr != nil {
-					return cerr
-				} else if ok {
-					return p.emitCountStarResult(dst, count)
-				}
-				selected, err = p.selectRows(ctx, nil, compact, w)
-				if err != nil {
-					return err
-				}
-				if err := w.eval.firstError(); err != nil {
-					return err
-				}
-				return p.emitCountStarResult(dst, len(selected))
+		return selected, false, w.eval.firstError()
+	}
+	if p.isFilteredCountStar() {
+		if n := scanWorkerCount(ctx.rows, workers); n > 1 && len(p.filterCols) > 0 {
+			if count, ok, cerr := p.countSnapshotParallel(ctx, w, snapshot, compact, n); cerr != nil {
+				return nil, false, cerr
+			} else if ok {
+				return nil, true, p.emitCountStarResult(dst, count)
 			}
+		} else {
+			if err := ctx.extractSnapshotValues(p, snapshot, p.filterCols, w.storeRows, compact, &w.text, w); err != nil {
+				return nil, false, err
+			}
+			if count, ok, cerr := p.where.countSpanColumnBatch(ctx, 0, ctx.rows, w.cancel); cerr != nil {
+				return nil, false, cerr
+			} else if ok {
+				return nil, true, p.emitCountStarResult(dst, count)
+			}
+			selected, err = p.selectRows(ctx, nil, compact, w)
+			if err != nil {
+				return nil, false, err
+			}
+			if err := w.eval.firstError(); err != nil {
+				return nil, false, err
+			}
+			return nil, true, p.emitCountStarResult(dst, len(selected))
 		}
-		selected, err = p.filterSnapshotRows(ctx, w, snapshot, compact, workers)
-		if err != nil {
+	}
+	selected, err = p.filterSnapshotRows(ctx, w, snapshot, compact, workers)
+	return selected, false, err
+}
+
+func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, catalog heapCatalog, w *Workspace, workers int, tableStats planner.TableStatistic) error {
+	if err := w.cancel.err(); err != nil {
+		return err
+	}
+	resetSnapshotScanWorkspace(w)
+	directEligible := p.fanOutJoin < 0 && len(p.marks) == 0
+	if directEligible {
+		if handled, err := p.runDirectSnapshotAggregate(dst, snapshot, w); err != nil || handled {
 			return err
 		}
+		if handled, err := p.runDirectSnapshotStringCountGroups(dst, snapshot, w); err != nil || handled {
+			return err
+		}
+	}
+	if err := w.activeHeapWorkBudget().admitPlanner(
+		p, snapshot.Len(), heapWorkSnapshot, false, snapshot.Chunks(),
+	); err != nil {
+		return err
+	}
+	if directEligible {
+		// The direct-answer lanes count and reduce the driving table's rows.
+		// A fan-out plan's row count is its pairs, which those lanes cannot
+		// reach, so they decline rather than answer the wrong cardinality.
+		if handled, err := p.runDirectSnapshotIndexedCountWithStats(dst, snapshot, w, tableStats); err != nil || handled {
+			return err
+		}
+		if handled, err := p.runDirectSnapshotScalarCount(dst, snapshot, w); err != nil || handled {
+			return err
+		}
+	}
+	topK, compact, maskExact, masks, err := p.prepareSnapshotCandidates(snapshot, w, workers, tableStats)
+	if err != nil {
+		return err
+	}
+	ctx := &w.ctx
+	ctx.s, ctx.rows = nil, snapshot.Len()
+	if compact {
+		ctx.rows = len(w.storeRows)
+	}
+	if p.where == nil {
+		return p.runSnapshotUnfiltered(dst, ctx, snapshot, catalog, w, compact)
+	}
+	selected, countHandled, err := p.selectSnapshotFiltered(dst, ctx, snapshot, w, topK, compact, maskExact, masks, workers)
+	if err != nil || countHandled {
+		return err
 	}
 	if p.fanOutJoin >= 0 {
 		selected, err = ctx.materializeFanOut(p, snapshot, catalog, selected, compact, w)

@@ -123,13 +123,59 @@ func (s *Statement) prepareWindow(
 ) error {
 	w := new(statementWindow)
 	s.ensureNested().window = w
+	w.collectWindowInputs(s)
+
+	w.inputTree = *s.tree
+	w.inputTree.Columns = w.inputColumns
+	w.inputTree.Distinct = false
+	w.inputTree.OrderBy = nil
+	w.inputTree.Limit = nil
+	w.inputTree.Offset = nil
+	if s.tree.Having != nil {
+		var err error
+		w.inputTree.Having, err = cloneWindowHaving(s.tree.Having, w.originalInput)
+		if err != nil {
+			return err
+		}
+	}
+	input, err := prepareTreeInCorrelationContext(
+		s.text, &w.inputTree, s.subqueryLimit, ctes, argBase, correlation,
+		s.parameterTypeHints,
+		s.childPrepareMode(s.preserveDocumentUnknown, false),
+	)
+	if err != nil {
+		return err
+	}
+	w.input = input
+
+	starts, err := input.windowInputStarts(&w.inputTree)
+	if err != nil {
+		return err
+	}
+	for i := range w.inputs {
+		w.inputs[i].ordinal = starts[w.inputs[i].column]
+	}
+	for i, column := range w.orderInput {
+		if column >= 0 {
+			w.orderInput[i] = starts[column]
+		}
+	}
+	next, err := w.prepareWindowStages(s, len(input.Columns()))
+	if err != nil {
+		return err
+	}
+	w.buildOrdinalSpecs(next)
+	return w.buildWindowOutputs(s, input, starts)
+}
+
+func (w *statementWindow) collectWindowInputs(s *Statement) {
 	w.originalInput = make([]int, len(s.tree.Columns))
 	w.outputStart = make([]int, len(s.tree.Columns))
+	w.inputColumns = make([]sqlast.ResultColumn, 0, len(s.tree.Columns))
 	for i := range w.originalInput {
 		w.originalInput[i] = -1
 		w.outputStart[i] = -1
 	}
-
 	for i := range s.tree.Columns {
 		column := &s.tree.Columns[i]
 		if column.Window != nil {
@@ -177,43 +223,9 @@ func (s *Statement) prepareWindow(
 			Pos:  s.tree.Columns[0].Pos,
 		})
 	}
+}
 
-	w.inputTree = *s.tree
-	w.inputTree.Columns = w.inputColumns
-	w.inputTree.Distinct = false
-	w.inputTree.OrderBy = nil
-	w.inputTree.Limit = nil
-	w.inputTree.Offset = nil
-	if s.tree.Having != nil {
-		var err error
-		w.inputTree.Having, err = cloneWindowHaving(s.tree.Having, w.originalInput)
-		if err != nil {
-			return err
-		}
-	}
-	input, err := prepareTreeInCorrelationContext(
-		s.text, &w.inputTree, s.subqueryLimit, ctes, argBase, correlation,
-		s.parameterTypeHints,
-		s.childPrepareMode(s.preserveDocumentUnknown, false),
-	)
-	if err != nil {
-		return err
-	}
-	w.input = input
-
-	starts, err := input.windowInputStarts(&w.inputTree)
-	if err != nil {
-		return err
-	}
-	for i := range w.inputs {
-		w.inputs[i].ordinal = starts[w.inputs[i].column]
-	}
-	for i, column := range w.orderInput {
-		if column >= 0 {
-			w.orderInput[i] = starts[column]
-		}
-	}
-	inputColumns := len(input.Columns())
+func (w *statementWindow) prepareWindowStages(s *Statement, next int) (int, error) {
 	for i := range s.tree.Columns {
 		window := s.tree.Columns[i].Window
 		if window == nil {
@@ -222,8 +234,6 @@ func (s *Statement) prepareWindow(
 		stage := w.stageFor(window)
 		stage.exprs = append(stage.exprs, window)
 	}
-
-	next := inputColumns
 	for i := range w.stages {
 		stage := &w.stages[i]
 		stage.base = next
@@ -251,12 +261,11 @@ func (s *Statement) prepareWindow(
 		for j, expr := range stage.exprs {
 			kind, err := lowerWindowFunctionKind(expr.Kind)
 			if err != nil {
-				return err
+				return 0, err
 			}
-			argCol := w.exprOrdinal(expr.Argument, expr.ArgumentScalar)
 			spec := windowFunctionSpec{
 				kind:     kind,
-				column:   argCol,
+				column:   w.exprOrdinal(expr.Argument, expr.ArgumentScalar),
 				fromLast: expr.FromLast,
 				distinct: expr.Distinct,
 				float:    expr.Argument != nil && expr.Argument.Type.IsFloat(),
@@ -276,8 +285,14 @@ func (s *Statement) prepareWindow(
 		}
 		next += len(stage.exprs)
 	}
+	return next, nil
+}
 
-	w.buildOrdinalSpecs(next)
+func (w *statementWindow) buildWindowOutputs(
+	s *Statement,
+	input *Statement,
+	starts []int,
+) error {
 	visible := 0
 	inputNames := input.Columns()
 	inputSchema := input.AppendSchema(nil)
@@ -287,6 +302,7 @@ func (s *Statement) prepareWindow(
 			len(inputSchema), len(inputNames),
 		)
 	}
+	w.outputs = make([]statementWindowOutput, 0, len(s.tree.Columns))
 	for i := range s.tree.Columns {
 		w.outputStart[i] = visible
 		column := &s.tree.Columns[i]
@@ -296,13 +312,15 @@ func (s *Statement) prepareWindow(
 			if name == "" {
 				name = windowOutputName(column.Window.Kind)
 			}
-			w.outputs = append(w.outputs, statementWindowOutput{
-				ordinal: w.stages[stage].base + function,
-				name:    name,
-			})
-			w.outputs[len(w.outputs)-1].reduction,
-				w.outputs[len(w.outputs)-1].valueType = windowOutputSchema(column.Window.Kind)
-			if kind := column.Window.Kind; kind == sqlast.WindowSum || kind == sqlast.WindowAvg {
+			reduction, valueType := windowOutputSchema(column.Window.Kind)
+			out := statementWindowOutput{
+				ordinal:   w.stages[stage].base + function,
+				name:      name,
+				reduction: reduction,
+				valueType: valueType,
+			}
+			switch kind := column.Window.Kind; kind {
+			case sqlast.WindowSum, sqlast.WindowAvg:
 				// Window SUM and AVG publish PostgreSQL's result type for the
 				// argument: numeric, int8 for an integer SUM, float8 over a
 				// float.
@@ -310,12 +328,11 @@ func (s *Statement) prepareWindow(
 				if column.Window.Argument != nil {
 					argType = column.Window.Argument.Type
 				}
-				w.outputs[len(w.outputs)-1].representation =
-					aggregateRepresentation(kind == sqlast.WindowAvg, argType)
-			}
-			if kind := column.Window.Kind; (kind == sqlast.WindowMin || kind == sqlast.WindowMax) &&
-				column.Window.Argument != nil {
-				w.outputs[len(w.outputs)-1].representation = extremeRepresentation(column.Window.Argument.Type)
+				out.representation = aggregateRepresentation(kind == sqlast.WindowAvg, argType)
+			case sqlast.WindowMin, sqlast.WindowMax:
+				if column.Window.Argument != nil {
+					out.representation = extremeRepresentation(column.Window.Argument.Type)
+				}
 			}
 			if windowFunctionPreservesInputSchema(column.Window.Kind) {
 				ordinal := w.exprOrdinal(column.Window.Argument, column.Window.ArgumentScalar)
@@ -325,10 +342,11 @@ func (s *Statement) prepareWindow(
 						ordinal, len(inputSchema),
 					)
 				}
-				w.outputs[len(w.outputs)-1].reduction = inputSchema[ordinal].Reduction
-				w.outputs[len(w.outputs)-1].valueType = inputSchema[ordinal].Type
-				w.outputs[len(w.outputs)-1].representation = inputSchema[ordinal].Representation
+				out.reduction = inputSchema[ordinal].Reduction
+				out.valueType = inputSchema[ordinal].Type
+				out.representation = inputSchema[ordinal].Representation
 			}
+			w.outputs = append(w.outputs, out)
 			visible++
 			continue
 		}
@@ -561,11 +579,8 @@ func sameWindowExpr(left, right *sqlast.Expr) bool {
 		len(left.List) != len(right.List) || len(left.Kids) != len(right.Kids) {
 		return false
 	}
-	if !slices.EqualFunc(left.List, right.List, sameWindowOperand) ||
-		!slices.EqualFunc(left.Kids, right.Kids, sameWindowExpr) {
-		return false
-	}
-	return true
+	return slices.EqualFunc(left.List, right.List, sameWindowOperand) &&
+		slices.EqualFunc(left.Kids, right.Kids, sameWindowExpr)
 }
 
 func sameWindowScalar(left, right *sqlast.ScalarExpr) bool {
@@ -714,8 +729,30 @@ func cloneWindowHaving(
 	return &clone, nil
 }
 
+func ordinalSpecBytes(columns int) int {
+	if columns <= 0 {
+		return 0
+	}
+	total, count, limit, width := 0, 10, columns, 2
+	for limit > 0 {
+		take := min(limit, count)
+		total += take * width
+		limit -= take
+		width++
+		if count == 10 {
+			count = 90
+		} else {
+			count *= 10
+		}
+	}
+	return total
+}
+
 func (w *statementWindow) buildOrdinalSpecs(columns int) {
 	w.ordinalSpec = make([]string, columns)
+	if columns > 0 {
+		w.specData = make([]byte, 0, ordinalSpecBytes(columns))
+	}
 	for i := range w.ordinalSpec {
 		start := len(w.specData)
 		w.specData = append(w.specData, '/')
