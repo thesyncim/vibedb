@@ -390,18 +390,8 @@ func writeMemoryDirectMultiAgg(dst []byte, baseLen int, tbl *tempTable, d *memor
 	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	in.RowCount = tbl.rows.count
-	in.ParamsI64 = exec.wireParams
-	in.ParamsF64 = b.f64Params
-	for s := range b.nBitsets {
-		in.Bitsets[s], in.BitsetSlotsBits[s] = exec.wireBitsets[s][:], exec.wireBitsetBits[s]
-	}
-	for c := range b.numCols {
-		buf, okD := tbl.rows.decodeInt64ColumnInto(b.colMap[c], exec.cols[c])
-		if !okD {
-			return dst[:baseLen], 0, false, nil
-		}
-		exec.cols[c], in.Cols[c] = buf, buf
+	if !b.fillEvalInput(tbl, exec, in) {
+		return dst[:baseLen], 0, false, nil
 	}
 	if b.usesStrKeys {
 		ms := memoryF64ScratchPool.Get()
@@ -595,17 +585,48 @@ func buildMemoryGroupMultiAggProg(
 	return grpExpr0, grpExpr1, filtNode, nAggs, true
 }
 
+func evalMemoryHashGroupAgg(
+	d *memoryColumns, tbl *tempTable, b *memoryExprBuilder, exec *MemoryFastExecutor,
+	in *exprjit.EvalInput, gs *durableGroupScratch, nAggs int, is2Col bool,
+) (res exprjit.EvalResult, capN int, ok bool) {
+	for capN = durableHashInitCap; capN <= durableHashMaxCap; capN <<= 1 {
+		gs.ensureHash(capN, exec.wireAggs[:nAggs], is2Col)
+		gs.dirtyCap, gs.dirtyAggs = capN, nAggs
+		in.HashKeys = gs.keys[:capN]
+		if is2Col {
+			in.HashKeys2 = gs.keys2[:capN]
+		}
+		in.HashCounts = gs.counts[:capN]
+		in.HashTouched = gs.touched[:capN]
+		for ai := range nAggs {
+			in.HashAggCounts[ai] = gs.aggCounts[ai][:capN]
+			if exec.wireAggs[ai].Op != exprjit.AggCount {
+				in.HashAggVals[ai] = gs.aggVals[ai][:capN]
+			}
+		}
+		res = exprjit.EvalResult{}
+		applyMemoryColRanges(&exec.wireProg, d, tbl.rows.first, tbl.rows.count, b.colMap[:b.numCols], &exec.wireColRanges)
+		if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
+			gs.clearFull(capN, nAggs, true, is2Col)
+			return res, capN, false
+		}
+		if !res.HashOverflow {
+			return res, capN, true
+		}
+		gs.clearFull(capN, nAggs, true, is2Col)
+	}
+	return res, capN, false
+}
+
 func writeMemoryDirectHashGroupMultiAgg(
 	dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt,
 	colOIDs []int32, formats []int16, args []any, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error,
 ) ([]byte, int64, bool, error) {
 	is2Col := len(sel.GroupBy) == 2
-	var grpSlots [2]int
-	grpSlots[0] = d.colSlot(sel.GroupBy[0])
+	grpSlots := [2]int{d.colSlot(sel.GroupBy[0]), -1}
 	if !d.isCodeCol(grpSlots[0]) {
 		return dst[:baseLen], 0, false, nil
 	}
-	grpSlots[1] = -1
 	if is2Col {
 		grpSlots[1] = d.colSlot(sel.GroupBy[1])
 		if !d.isCodeCol(grpSlots[1]) {
@@ -637,18 +658,8 @@ func writeMemoryDirectHashGroupMultiAgg(
 	}
 	in := durableWhereInputPool.Get()
 	defer durableWhereInputPool.Put(in)
-	in.RowCount = tbl.rows.count
-	in.ParamsI64 = exec.wireParams
-	in.ParamsF64 = b.f64Params
-	for s := range b.nBitsets {
-		in.Bitsets[s], in.BitsetSlotsBits[s] = exec.wireBitsets[s][:], exec.wireBitsetBits[s]
-	}
-	for c := range b.numCols {
-		buf, okD := tbl.rows.decodeInt64ColumnInto(b.colMap[c], exec.cols[c])
-		if !okD {
-			return dst[:baseLen], 0, false, nil
-		}
-		exec.cols[c], in.Cols[c] = buf, buf
+	if !b.fillEvalInput(tbl, exec, in) {
+		return dst[:baseLen], 0, false, nil
 	}
 	if b.usesStrKeys {
 		ms := memoryF64ScratchPool.Get()
@@ -659,36 +670,7 @@ func writeMemoryDirectHashGroupMultiAgg(
 	}
 	gs := durableGroupScratchPool.Get()
 	defer durableGroupScratchPool.Put(gs)
-	var capN int
-	var res exprjit.EvalResult
-	okH := false
-	for capN = durableHashInitCap; capN <= durableHashMaxCap; capN <<= 1 {
-		gs.ensureHash(capN, exec.wireAggs[:nAggs], is2Col)
-		gs.dirtyCap, gs.dirtyAggs = capN, nAggs
-		in.HashKeys = gs.keys[:capN]
-		if is2Col {
-			in.HashKeys2 = gs.keys2[:capN]
-		}
-		in.HashCounts = gs.counts[:capN]
-		in.HashTouched = gs.touched[:capN]
-		for ai := range nAggs {
-			in.HashAggCounts[ai] = gs.aggCounts[ai][:capN]
-			if exec.wireAggs[ai].Op != exprjit.AggCount {
-				in.HashAggVals[ai] = gs.aggVals[ai][:capN]
-			}
-		}
-		res = exprjit.EvalResult{}
-		applyMemoryColRanges(&exec.wireProg, d, tbl.rows.first, tbl.rows.count, b.colMap[:b.numCols], &exec.wireColRanges)
-		if err := exec.ensureJIT().Eval(&exec.wireProg, in, &res); err != nil {
-			gs.clearFull(capN, nAggs, true, is2Col)
-			return dst[:baseLen], 0, false, nil
-		}
-		if !res.HashOverflow {
-			okH = true
-			break
-		}
-		gs.clearFull(capN, nAggs, true, is2Col)
-	}
+	res, capN, okH := evalMemoryHashGroupAgg(d, tbl, &b, exec, in, gs, nAggs, is2Col)
 	if !okH {
 		return dst[:baseLen], 0, false, nil
 	}
