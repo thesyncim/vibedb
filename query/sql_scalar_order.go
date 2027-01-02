@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"cmp"
 
+	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibedb-ext/sqlscalar"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // A sort key needs only one representation. data holds the decoded text,
-// exact numeric spelling or container bytes. Plain integers need no payload.
+// exact numeric spelling or container bytes. Native integers can omit data.
 // Only keys in ordered.values own their data, in the statement's order arena.
 type scalarOrderKey struct {
 	data  []byte
@@ -20,13 +21,13 @@ type scalarOrderKey struct {
 }
 
 // The returned key borrows the evaluation frame until the next term.
-func (t *statementScalarOrder) key(v *sqlscalar.Scalar) scalarOrderKey {
+func borrowOrderKey(v *sqlscalar.Scalar) scalarOrderKey {
 	k := scalarOrderKey{kind: v.Kind, isInt: v.IsInt, ival: v.IVal, bval: v.BVal}
 	switch v.Kind {
 	case kindNumber:
-		if !v.IsInt || t.sem != semanticDefault {
-			k.data = v.Num
-		}
+		// Mixed integer/decimal comparisons need the original spelling.
+		// Keep it once instead of formatting on every heap comparison.
+		k.data = v.Num
 	case kindString:
 		k.data = byteview.Bytes(v.SVal)
 	case kindContainer:
@@ -55,6 +56,8 @@ func (t *statementScalarOrder) compare(a, b scalarOrderKey) int {
 		switch {
 		case a.kind == kindNumber && a.isInt && b.isInt:
 			c = cmp.Compare(a.ival, b.ival)
+		case a.kind == kindNumber && len(a.data) > 0 && len(b.data) > 0:
+			c = filterterm.CompareValidatedJSONNumbers(a.data, b.data)
 		case a.kind == kindString:
 			c = bytes.Compare(a.data, b.data)
 		default:
@@ -230,7 +233,7 @@ func (s *scalarOrderScan) evalKey(row int, term *statementScalarOrder, slot *sca
 	err := r.evalNodes(&s.exec.Result, row, int(term.start), int(term.end), &r.state.EvalArena,
 		&s.exec.Workspace.aggregateBudget, s.budget, &temporary, s.cancel)
 	if err == nil && (comparison == nil || *comparison <= 0) {
-		key := term.key(&r.state.Values[term.root].Value)
+		key := borrowOrderKey(&r.state.Values[term.root].Value)
 		if comparison != nil && *comparison == 0 {
 			*comparison = term.compare(key, *slot)
 		}

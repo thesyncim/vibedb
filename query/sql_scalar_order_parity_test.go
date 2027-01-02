@@ -6,7 +6,50 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
+
+func TestSQLScalarOrderMixedDecimalZeroAlloc(t *testing.T) {
+	// Dropping the integer's original spelling makes each mixed comparison
+	// format it again. The fractional part here is smaller than a float64 ULP.
+	src := FromSegment(mustSegment(t,
+		`{"id":1,"n":9007199254740993}`,
+		`{"id":2,"n":9007199254740992.95}`,
+		`{"id":3,"n":9007199254740992}`,
+		`{"id":4,"n":9007199254740993.01}`,
+	))
+	for _, limit := range []string{" LIMIT 2", ""} {
+		stmt, err := PrepareStatement("SELECT id FROM docs ORDER BY n, id + 0" + limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Release()
+		var e Exec
+		defer e.Release()
+		run := func() {
+			if _, err := stmt.RunInto(&e, src, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run()
+		if got := alloctest.PerRun(20, run); got != 0 {
+			t.Fatalf("mixed decimal sort %q allocated %v times", limit, got)
+		}
+		want := []int64{3, 2, 1, 4}
+		if limit != "" {
+			want = want[:2]
+		}
+		if e.Result.RowCount != len(want) {
+			t.Fatalf("got %d rows, want %d", e.Result.RowCount, len(want))
+		}
+		for i, v := range want {
+			if got, ok := e.Result.Columns[0].Cells[i].Int64(); !ok || got != v {
+				t.Fatalf("row %d: got %d, want %d", i, got, v)
+			}
+		}
+	}
+}
 
 func TestSQLScalarOrderByTopKMatchesFullSort(t *testing.T) {
 	// Repeated sort keys straddle page boundaries. The projected ID makes
@@ -95,7 +138,7 @@ func TestSQLScalarOrderKeyParity(t *testing.T) {
 			for _, a := range values {
 				for _, b := range values {
 					left, right := toSScalar(a), toSScalar(b)
-					got := term.compare(term.key(&left), term.key(&right))
+					got := term.compare(borrowOrderKey(&left), borrowOrderKey(&right))
 					arena.reset()
 					want := compareOrderedScalarSemantic(sem, ownScalar(a, &arena), ownScalar(b, &arena), dir)
 					if (got < 0) != (want < 0) || (got > 0) != (want > 0) {

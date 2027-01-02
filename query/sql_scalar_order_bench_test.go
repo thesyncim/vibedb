@@ -19,7 +19,7 @@ func newScalarOrderBench(t testing.TB, data string, rows int, tail string) (*Sta
 		t.Fatalf("expected scalar ORDER BY for %q", tail)
 	}
 	var perm []int
-	if data == "random" {
+	if data != "ascending" {
 		perm = rand.New(rand.NewPCG(19, 71)).Perm(rows)
 	}
 	var seg store.Segment
@@ -29,7 +29,11 @@ func newScalarOrderBench(t testing.TB, data string, rows int, tail string) (*Sta
 		if perm != nil {
 			n = perm[i]
 		}
-		doc = fmt.Appendf(doc[:0], `{"id":%d,"n":%d,"bucket":%d,"label":"Item-%08d"}`, n, n, n/32, n)
+		fraction := ""
+		if data == "decimals" && n%2 != 0 {
+			fraction = ".123456789"
+		}
+		doc = fmt.Appendf(doc[:0], `{"id":%d,"n":%d%s,"bucket":%d,"label":"Item-%08d"}`, n, n, fraction, n/32, n)
 		if _, err := seg.Append(doc); err != nil {
 			t.Fatal(err)
 		}
@@ -54,6 +58,9 @@ func BenchmarkSQLScalarOrder(b *testing.B) {
 		{"top1", "random", n, "ORDER BY n * 2 DESC LIMIT 1", 1, n - 1, -1},
 		{"top20", "random", n, "ORDER BY n * 2 DESC LIMIT 20", 20, n - 1, -1},
 		{"top512", "random", n, "ORDER BY n * 2 DESC LIMIT 512", 512, n - 1, -1},
+		{"nearFull", "random", n, "ORDER BY n * 2 DESC LIMIT 16383", n - 1, n - 1, -1},
+		{"decimalTop", "decimals", n, "ORDER BY n DESC, id + 0 LIMIT 20", 20, n - 1, -1},
+		{"decimalFull", "decimals", n, "ORDER BY n DESC, id + 0", n, n - 1, -1},
 		{"ascending", "ascending", n, "ORDER BY n * 2 DESC LIMIT 20", 20, n - 1, -1},
 		{"twoKeys", "random", n, "ORDER BY bucket * 2 DESC, n DESC LIMIT 20", 20, n - 1, -1},
 		{"mixed", "random", n, "ORDER BY bucket * 2 DESC, lower(label) DESC LIMIT 20", 20, n - 1, -1},
