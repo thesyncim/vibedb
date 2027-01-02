@@ -345,6 +345,158 @@ func appendColumnarPrefixUpperBound(dst, prefix []byte) ([]byte, bool) {
 	return nil, false
 }
 
+var errColumnarGraphRangeStop = errors.New("columnar range stop")
+
+type columnarGraphRangeState struct {
+	table       *Table
+	state       *fileStoreState
+	scratch     []byte
+	batch       *columnbatch.Batch
+	wideScratch *columnbatch.CompressedOpScratch
+	keys        [][]byte
+	keyArena    []byte
+	ordinalKeys ColumnarKeys
+}
+
+func (g *columnarGraphRangeState) visitWideLeaf(
+	view *storeio.ColumnarPrimaryLeafView,
+	lease *storeio.PageLease,
+	hasLease bool,
+	effLower, effUpper, prefix []byte,
+	fn func(key, value []byte) error,
+) error {
+	totalRows := view.Len()
+	hasStripeOv := view.HasStripeOverflow()
+	stripeOvHead := view.StripeOverflowHead()
+	stripeTotalBytes := view.StripeTotalBytes()
+	base, ordinal := view.OrdinalBase()
+	hasKeysOv := view.HasKeysOverflow()
+	keyOvHead := view.KeyOverflowHead()
+	keyTotalBytes := view.KeyBlockTotalBytes()
+
+	if !ordinal && !hasKeysOv {
+		var kOK bool
+		g.keys, g.keyArena, kOK = view.DecodeKeysInto(g.keys[:0], g.keyArena[:0])
+		if !kOK {
+			if hasLease {
+				lease.Release()
+			}
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+	}
+	var stripe []byte
+	if !hasStripeOv {
+		stripe = view.InlineStripe()
+	}
+	if hasLease && (hasStripeOv || hasKeysOv) {
+		if !hasStripeOv {
+			inlineStripeBuf := columnarInlineStripePool.Get(len(stripe))
+			defer columnarInlineStripePool.Put(inlineStripeBuf)
+			stripe = append((*inlineStripeBuf)[:0], stripe...)
+			*inlineStripeBuf = stripe
+		}
+		// Release the primary leaf lease before reading overflow pages
+		// to avoid self-contention (ErrPageCachePinned) on small caches.
+		lease.Release()
+	} else if hasLease {
+		defer lease.Release()
+	}
+	if hasStripeOv {
+		stripeOv, sErr := g.table.readColumnarOverflowStripe(stripeOvHead, stripeTotalBytes, g.state)
+		if sErr != nil {
+			return sErr
+		}
+		defer stripeOv.release()
+		stripe = stripeOv.data
+	}
+	if g.wideScratch == nil {
+		g.wideScratch = columnarWidePointScratch.Get()
+	}
+	if ordinal {
+		start, end, done := ordinalRange(base, totalRows, effLower, effUpper, false)
+		for off := start; off < end; off += columnbatch.MaxBatchRows {
+			n := min(columnbatch.MaxBatchRows, end-off)
+			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(g.batch, stripe, off, n, nil, g.wideScratch); err != nil {
+				return err
+			}
+			g.ordinalKeys.fillOrdinals(base+uint64(off), n)
+			var err error
+			g.scratch, err = emitColumnarBatchRows(g.ordinalKeys.Keys, 0, g.batch, 0, n, effUpper, prefix, g.scratch, errColumnarGraphRangeStop, fn)
+			if err != nil {
+				return err
+			}
+		}
+		if done {
+			return errColumnarGraphRangeStop
+		}
+		return nil
+	}
+	if hasKeysOv {
+		keyOv, kErr := g.table.readColumnarOverflowKeys(keyOvHead, keyTotalBytes, totalRows, g.state)
+		if kErr != nil {
+			return kErr
+		}
+		defer keyOv.release()
+		var kOK bool
+		g.keys, g.keyArena, kOK = columnbatch.DecodeKeyBlockInto(keyOv.data, totalRows, g.keys[:0], g.keyArena[:0])
+		if !kOK {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+	}
+	start := lowerBoundColumnarKeys(g.keys, effLower)
+	if start >= len(g.keys) {
+		return nil
+	}
+	if len(effUpper) != 0 && bytes.Compare(g.keys[start], effUpper) >= 0 {
+		return errColumnarGraphRangeStop
+	}
+	for off := start; off < totalRows; off += columnbatch.MaxBatchRows {
+		chunkRows := min(columnbatch.MaxBatchRows, totalRows-off)
+		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(g.batch, stripe, off, chunkRows, nil, g.wideScratch); err != nil {
+			return err
+		}
+		var eErr error
+		g.scratch, eErr = emitColumnarBatchRows(g.keys, off, g.batch, 0, chunkRows, effUpper, prefix, g.scratch, errColumnarGraphRangeStop, fn)
+		if eErr != nil {
+			return eErr
+		}
+	}
+	return nil
+}
+
+func (g *columnarGraphRangeState) visitLeaf(
+	view *storeio.ColumnarPrimaryLeafView,
+	lease *storeio.PageLease,
+	hasLease bool,
+	effLower, effUpper, prefix []byte,
+	fn func(key, value []byte) error,
+) error {
+	if view.IsWide() {
+		return g.visitWideLeaf(view, lease, hasLease, effLower, effUpper, prefix, fn)
+	}
+	if hasLease {
+		defer lease.Release()
+	}
+	var kOK bool
+	g.keys, g.keyArena, kOK = view.DecodeKeysInto(g.keys[:0], g.keyArena[:0])
+	if !kOK {
+		return storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	start := lowerBoundColumnarKeys(g.keys, effLower)
+	if start >= len(g.keys) {
+		return nil
+	}
+	if len(effUpper) != 0 && bytes.Compare(g.keys[start], effUpper) >= 0 {
+		return errColumnarGraphRangeStop
+	}
+	if err := view.DecodeInto(g.batch); err != nil {
+		return err
+	}
+	var eErr error
+	g.scratch, eErr = emitColumnarBatchRows(g.keys, 0, g.batch, start, len(g.keys)-start, effUpper, prefix, g.scratch, errColumnarGraphRangeStop, fn)
+	return eErr
+}
+
 func (c *Table) rangeColumnarPrimaryGraphBuffer(
 	state *fileStoreState,
 	generation uint64,
@@ -376,128 +528,17 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
-	var (
-		keys        [][]byte
-		keyArena    []byte
-		ordinalKeys ColumnarKeys
-	)
-	stopErr := errors.New("columnar range stop")
-
-	visitLeafLease := func(lease *storeio.PageLease, bucket storeio.BucketID) error {
-		view, empty, err := admitColumnarPrimaryLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
-		if err != nil || empty {
-			return err
-		}
-		if view.IsWide() {
-			totalRows := view.Len()
-			hasStripeOv := view.HasStripeOverflow()
-			stripeOvHead := view.StripeOverflowHead()
-			stripeTotalBytes := view.StripeTotalBytes()
-			base, ordinal := view.OrdinalBase()
-			hasKeysOv := view.HasKeysOverflow()
-			keyOvHead := view.KeyOverflowHead()
-			keyTotalBytes := view.KeyBlockTotalBytes()
-
-			if !ordinal && !hasKeysOv {
-				var kOK bool
-				keys, keyArena, kOK = view.DecodeKeysInto(keys[:0], keyArena[:0])
-				if !kOK {
-					return storeio.ErrCommonPrimaryLeafCorrupt
-				}
-			}
-			var stripe []byte
-			if !hasStripeOv {
-				stripe = view.InlineStripe()
-			}
-			if hasStripeOv || hasKeysOv {
-				if !hasStripeOv {
-					inlineStripeBuf := columnarInlineStripePool.Get(len(stripe))
-					defer columnarInlineStripePool.Put(inlineStripeBuf)
-					stripe = append((*inlineStripeBuf)[:0], stripe...)
-					*inlineStripeBuf = stripe
-				}
-				// Release the primary leaf lease before reading overflow pages
-				// to avoid self-contention (ErrPageCachePinned) on small caches.
-				lease.Release()
-			}
-			if hasStripeOv {
-				stripeOv, sErr := c.readColumnarOverflowStripe(stripeOvHead, stripeTotalBytes, state)
-				if sErr != nil {
-					return sErr
-				}
-				defer stripeOv.release()
-				stripe = stripeOv.data
-			}
-			if ordinal {
-				start, end, done := ordinalRange(base, totalRows, effLower, effUpper, false)
-				for off := start; off < end; off += columnbatch.MaxBatchRows {
-					n := min(columnbatch.MaxBatchRows, end-off)
-					if err := columnbatch.DecodeWideStripeChunkInto(batch, stripe, off, n, nil); err != nil {
-						return err
-					}
-					ordinalKeys.fillOrdinals(base+uint64(off), n)
-					var err error
-					scratch, err = emitColumnarBatchRows(ordinalKeys.Keys, 0, batch, 0, n, effUpper, prefix, scratch, stopErr, fn)
-					if err != nil {
-						return err
-					}
-				}
-				if done {
-					return stopErr
-				}
-				return nil
-			}
-			if hasKeysOv {
-				keyOv, kErr := c.readColumnarOverflowKeys(keyOvHead, keyTotalBytes, totalRows, state)
-				if kErr != nil {
-					return kErr
-				}
-				defer keyOv.release()
-				var kOK bool
-				keys, keyArena, kOK = columnbatch.DecodeKeyBlockInto(keyOv.data, totalRows, keys[:0], keyArena[:0])
-				if !kOK {
-					return storeio.ErrCommonPrimaryLeafCorrupt
-				}
-			}
-			start := lowerBoundColumnarKeys(keys, effLower)
-			if start >= len(keys) {
-				return nil
-			}
-			if len(effUpper) != 0 && bytes.Compare(keys[start], effUpper) >= 0 {
-				return stopErr
-			}
-			for off := start; off < totalRows; off += columnbatch.MaxBatchRows {
-				chunkRows := min(columnbatch.MaxBatchRows, totalRows-off)
-				if err := columnbatch.DecodeWideStripeChunkInto(batch, stripe, off, chunkRows, nil); err != nil {
-					return err
-				}
-				var eErr error
-				scratch, eErr = emitColumnarBatchRows(keys, off, batch, 0, chunkRows, effUpper, prefix, scratch, stopErr, fn)
-				if eErr != nil {
-					return eErr
-				}
-			}
-			return nil
-		}
-		var kOK bool
-		keys, keyArena, kOK = view.DecodeKeysInto(keys[:0], keyArena[:0])
-		if !kOK {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		start := lowerBoundColumnarKeys(keys, effLower)
-		if start >= len(keys) {
-			return nil
-		}
-		if len(effUpper) != 0 && bytes.Compare(keys[start], effUpper) >= 0 {
-			return stopErr
-		}
-		if err := view.DecodeInto(batch); err != nil {
-			return err
-		}
-		var eErr error
-		scratch, eErr = emitColumnarBatchRows(keys, 0, batch, start, len(keys)-start, effUpper, prefix, scratch, stopErr, fn)
-		return eErr
+	g := columnarGraphRangeState{
+		table:   c,
+		state:   state,
+		scratch: scratch,
+		batch:   batch,
 	}
+	defer func() {
+		if g.wideScratch != nil {
+			columnarWidePointScratch.Put(g.wideScratch)
+		}
+	}()
 
 	catBounds := storeio.GlobalTabletCatalogBounds{
 		StoreID:                c.storeID,
@@ -507,78 +548,97 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 	}
 
 	if router := c.primaryRouter.Load(); router != nil && router.Generation() == generation && router.Len() > 0 {
-		n := router.Len()
-		startRank := 0
-		if len(effLower) != 0 {
-			startRoute, ok := router.Route(effLower)
-			if !ok {
-				return scratch, storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			startRank = startRoute.Rank()
-		}
-		for rank := startRank; rank < n; rank++ {
-			route, ok := router.RouteAtRank(rank)
-			if !ok {
-				return scratch, storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			if len(effUpper) != 0 {
-				_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
-				if floorOK && len(floor) > 0 && bytes.Compare(floor, effUpper) >= 0 {
-					break
-				}
-			}
-			if route.Ref.Generation <= generation {
-				lease, err := router.AcquireLeaf(c.cache, route)
-				if err != nil {
-					return scratch, err
-				}
-				visitErr := visitLeafLease(&lease, route.Bucket)
-				lease.Release()
-				if errors.Is(visitErr, stopErr) {
-					return scratch, nil
-				}
-				if visitErr != nil {
-					return scratch, visitErr
-				}
-				continue
-			}
-			_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
-			if !floorOK {
-				return scratch, storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			rootedRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
-			if err != nil {
-				return scratch, err
-			}
-			lease, err := c.cache.Acquire(rootedRoute.Ref)
-			if err != nil {
-				return scratch, err
-			}
-			visitErr := visitLeafLease(&lease, rootedRoute.Bucket)
-			lease.Release()
-			if errors.Is(visitErr, stopErr) {
-				return scratch, nil
-			}
-			if visitErr != nil {
-				return scratch, visitErr
-			}
-		}
-		return scratch, nil
+		return g.scratch, g.scanRouter(router, generation, catBounds, effLower, effUpper, prefix, fn)
 	}
 
 	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-		lease, err := c.cache.Acquire(route.Ref)
+		view, lease, empty, err := c.openColumnarRangeRef(
+			route.Ref, route.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+		)
+		if err != nil || empty {
+			return err
+		}
+		return g.visitLeaf(&view, &lease, true, effLower, effUpper, prefix, fn)
+	})
+	if errors.Is(err, errColumnarGraphRangeStop) {
+		return g.scratch, nil
+	}
+	return g.scratch, err
+}
+
+func (g *columnarGraphRangeState) scanRouter(
+	router *storeio.ResidentPrimaryRouter,
+	generation uint64,
+	catBounds storeio.GlobalTabletCatalogBounds,
+	effLower, effUpper, prefix []byte,
+	fn func(key, value []byte) error,
+) error {
+	n := router.Len()
+	startRank := 0
+	if len(effLower) != 0 {
+		startRoute, ok := router.Route(effLower)
+		if !ok {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		startRank = startRoute.Rank()
+	}
+	for rank := startRank; rank < n; rank++ {
+		route, ok := router.RouteAtRank(rank)
+		if !ok {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		var (
+			floor         []byte
+			floorOK       bool
+			floorResolved bool
+		)
+		if len(effUpper) != 0 {
+			_, floor, floorOK = router.ResolveBucketFloor(route.Bucket)
+			floorResolved = true
+			if floorOK && len(floor) > 0 && bytes.Compare(floor, effUpper) >= 0 {
+				break
+			}
+		}
+		var (
+			view  storeio.ColumnarPrimaryLeafView
+			lease storeio.PageLease
+			empty bool
+			err   error
+		)
+		if route.Ref.Generation <= generation {
+			view, lease, empty, err = g.table.openColumnarRangeRef(
+				route.Ref, route.Bucket, router, route, true,
+			)
+		} else {
+			if !floorResolved {
+				_, floor, floorOK = router.ResolveBucketFloor(route.Bucket)
+			}
+			if !floorOK {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			rootedRoute, rErr := g.table.routeKeyInPrimaryRoot(g.state.root.PrimaryRoot, catBounds, floor)
+			if rErr != nil {
+				return rErr
+			}
+			view, lease, empty, err = g.table.openColumnarRangeRef(
+				rootedRoute.Ref, rootedRoute.Bucket, nil, storeio.ResidentPrimaryRoute{}, false,
+			)
+		}
 		if err != nil {
 			return err
 		}
-		visitErr := visitLeafLease(&lease, route.Bucket)
-		lease.Release()
-		return visitErr
-	})
-	if errors.Is(err, stopErr) {
-		return scratch, nil
+		if empty {
+			continue
+		}
+		visitErr := g.visitLeaf(&view, &lease, true, effLower, effUpper, prefix, fn)
+		if errors.Is(visitErr, errColumnarGraphRangeStop) {
+			return nil
+		}
+		if visitErr != nil {
+			return visitErr
+		}
 	}
-	return scratch, err
+	return nil
 }
 
 func canExtendColumnarBatch(b *columnbatch.Batch, cols []columnbatch.ColSpec, rows int) bool {

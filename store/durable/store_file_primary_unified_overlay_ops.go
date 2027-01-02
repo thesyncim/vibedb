@@ -51,7 +51,7 @@ func (c *Table) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
 
 func (c *Table) canonicalPrimaryMutationValueSlow(src []byte) ([]byte, error) {
 	estimate := max(64, len(src)/8+8)
-	for cap(c.primaryUnifiedIndexScratch) < estimate {
+	if cap(c.primaryUnifiedIndexScratch) < estimate {
 		c.primaryUnifiedIndexScratch = make([]vibejson.IndexEntry, 0, estimate)
 	}
 	var index vibejson.Index
@@ -133,6 +133,169 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	return c.tryPrimaryUnifiedOverlayMutation(state, route, lease, key, nil, false, true)
 }
 
+func (c *Table) resolvePrimaryOverlayTarget(
+	overlay *primaryUnifiedOverlay,
+	stripe *storeio.CompactPrimaryStripeView,
+	stripeLen int,
+	route storeio.ResidentPrimaryRoute,
+	bInfo *primaryUnifiedOverlayBucketInfo,
+	key []byte,
+	isDelete, largeUnindexed bool,
+	baseRank int,
+	baseFound bool,
+	baseSlot uint8,
+) (
+	disposition primaryUnifiedOverlayDisposition,
+	previousWide bool,
+	found bool,
+	stableSlot uint8,
+	oldLen int,
+	oldRaw []byte,
+	shortCircuit, pressure bool,
+	err error,
+) {
+	current, disp, overlaySlot, prevWide := overlay.lookupPending(
+		route.Bucket, route.Hash, key,
+	)
+	*bInfo = overlay.pendingBucketInfo(route.Bucket)
+	disposition = disp
+	previousWide = prevWide
+	found = baseFound
+	stableSlot = baseSlot
+	switch disposition {
+	case primaryUnifiedOverlayValue:
+		found = true
+		stableSlot = overlaySlot
+		oldLen = len(current)
+		oldRaw = current
+	case primaryUnifiedOverlayDeleted:
+		if isDelete {
+			return disposition, previousWide, found, stableSlot, 0, nil, true, false, nil
+		}
+		found = false
+		stableSlot = overlaySlot
+	case primaryUnifiedOverlayMissing:
+		if baseFound {
+			if !largeUnindexed &&
+				stripeLen == storeio.CommonPrimaryLeafWideSlots &&
+				bInfo.active &&
+				bInfo.insertSlots[baseSlot>>6]&(uint64(1)<<uint(baseSlot&63)) != 0 {
+				return disposition, previousWide, found, stableSlot, 0, nil, false, true, nil
+			}
+			if _, overflow := stripe.OverflowRef(baseRank); overflow {
+				return disposition, previousWide, found, stableSlot, 0, nil, false, false, nil
+			}
+			if c.primaryEpoch != nil ||
+				(!isDelete && route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes) {
+				var decoded bool
+				c.overflowValueScratch, decoded = stripe.AppendValue(
+					c.overflowValueScratch[:0], baseRank,
+				)
+				if !decoded {
+					return disposition, previousWide, found, stableSlot, 0, nil, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+				oldLen = len(c.overflowValueScratch)
+				oldRaw = c.overflowValueScratch
+			} else {
+				var lenOK bool
+				oldLen, lenOK = stripe.ValueLength(baseRank)
+				if !lenOK {
+					return disposition, previousWide, found, stableSlot, 0, nil, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+			}
+		} else if isDelete {
+			return disposition, previousWide, found, stableSlot, 0, nil, true, false, nil
+		}
+	default:
+		return disposition, previousWide, found, stableSlot, 0, nil, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if largeUnindexed && disposition == primaryUnifiedOverlayMissing {
+		var slotOK bool
+		stableSlot, slotOK = overlay.chooseLargeUnindexedSlot(route.Bucket, route.Hash)
+		if !slotOK {
+			return disposition, previousWide, found, stableSlot, 0, nil, false, true, nil
+		}
+	}
+	return disposition, previousWide, found, stableSlot, oldLen, oldRaw, false, false, nil
+}
+
+func (c *Table) planPrimaryOverlayDelta(
+	overlay *primaryUnifiedOverlay,
+	stripe *storeio.CompactPrimaryStripeView,
+	stripeLen, stripePayload int,
+	route storeio.ResidentPrimaryRoute,
+	bInfo *primaryUnifiedOverlayBucketInfo,
+	disposition primaryUnifiedOverlayDisposition,
+	key, src, oldRaw []byte,
+	oldLen int,
+	found, baseFound, largeUnindexed, canonicalReady, isDelete, run bool,
+	stableSlot uint8,
+) (
+	canonical []byte,
+	rawDelta, countDelta int,
+	kind uint8,
+	nextSlot uint8,
+	leafWasEmpty, becomesEmpty, ok, pressure bool,
+	err error,
+) {
+	pendingRaw, pendingRows := bInfo.rawBytes, bInfo.rows
+	nextSlot = stableSlot
+	if isDelete {
+		rawDelta = -storeio.CommonPrimaryUnifiedInsertedTrivialBytes(key, oldLen)
+		if rawDelta == 0 ||
+			stripeLen+pendingRows-1 < 0 ||
+			stripePayload+pendingRaw+rawDelta < 0 {
+			return nil, 0, 0, 0, nextSlot, false, false, false, false, nil
+		}
+		return nil, rawDelta, -1, primaryUnifiedOverlayDelete, nextSlot, false, stripeLen+pendingRows-1 == 0, true, false, nil
+	}
+	var eligible bool
+	canonical, eligible, err = c.canonicalPrimaryUnifiedOverlayValue(src, canonicalReady)
+	if err != nil || !eligible {
+		return nil, 0, 0, 0, nextSlot, false, false, false, false, err
+	}
+	full := route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
+		(!baseFound || disposition != primaryUnifiedOverlayMissing ||
+			!bytes.Equal(canonical, oldRaw))
+	if full && !run {
+		return nil, 0, 0, 0, nextSlot, false, false, false, false, nil
+	}
+	leafWasEmpty = stripeLen+pendingRows == 0
+	rawDelta = len(canonical) - oldLen
+	if !found {
+		countDelta = 1
+		rawDelta = storeio.CommonPrimaryUnifiedInsertedTrivialBytes(key, len(canonical))
+		if rawDelta == 0 {
+			return nil, 0, 0, 0, nextSlot, false, false, false, false, storeio.ErrInvalidWrite
+		}
+		if disposition == primaryUnifiedOverlayMissing && !largeUnindexed {
+			var slotOK bool
+			nextSlot, slotOK = stripe.ChooseInsertSlotHashed(route.Hash, bInfo.insertSlots)
+			if !slotOK {
+				return nil, 0, 0, 0, nextSlot, false, false, false, false, nil
+			}
+		}
+	}
+	rowLimit := storeio.CommonPrimaryLeafWideSlots
+	if largeUnindexed {
+		rowLimit = storeio.CompactPrimaryStripeMaxRows
+	}
+	rows, payload := stripeLen+pendingRows+countDelta, stripePayload+pendingRaw+rawDelta
+	if rows > rowLimit && !(run && largeUnindexed) {
+		return nil, 0, 0, 0, nextSlot, false, false, false, false, nil
+	}
+	if full || rows > rowLimit || payload > runPayload {
+		if !run || len(key)+len(canonical) > runPayload/2 {
+			return nil, 0, 0, 0, nextSlot, false, false, false, false, nil
+		}
+		if !c.admitRunLocked(&overlay.runs, c.primaryRouter.Load(), route.Bucket, stripe,
+			payload, pendingRows+countDelta, len(key)) {
+			return nil, 0, 0, 0, nextSlot, false, false, false, overlay.hasPending(), nil
+		}
+	}
+	return canonical, rawDelta, countDelta, primaryUnifiedOverlayPut, nextSlot, leafWasEmpty, false, true, false, nil
+}
+
 func (c *Table) tryPrimaryUnifiedOverlayMutation(
 	state *fileStoreState,
 	route storeio.ResidentPrimaryRoute,
@@ -153,11 +316,12 @@ func (c *Table) tryPrimaryUnifiedOverlayMutation(
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+	stripeLen, stripePayload := stripe.Len(), stripe.EncodedPayloadBytes()
 	baseRank, baseFound := stripe.FindKey(key)
-	largeUnindexed := stripe.Len() > storeio.CommonPrimaryLeafWideSlots ||
-		(!isDelete && !baseFound && stripe.Len() == storeio.CommonPrimaryLeafWideSlots &&
-			!primarySlotGeometryMaintained(state.root))
-	if largeUnindexed && primarySlotGeometryMaintained(state.root) {
+	slotGeom := primarySlotGeometryMaintained(state.root)
+	largeUnindexed := stripeLen > storeio.CommonPrimaryLeafWideSlots ||
+		(!isDelete && !baseFound && stripeLen == storeio.CommonPrimaryLeafWideSlots && !slotGeom)
+	if largeUnindexed && slotGeom {
 		return false, false, false, nil
 	}
 	baseSlot, slotOK := uint8(0), largeUnindexed
@@ -167,136 +331,19 @@ func (c *Table) tryPrimaryUnifiedOverlayMutation(
 	if baseFound && !slotOK {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot, previousWide := overlay.lookupPending(
-		route.Bucket, route.Hash, key,
+	var bInfo primaryUnifiedOverlayBucketInfo
+	disposition, previousWide, found, stableSlot, oldLen, oldRaw, shortCircuit, targetPressure, err := c.resolvePrimaryOverlayTarget(
+		overlay, &stripe, stripeLen, route, &bInfo, key, isDelete, largeUnindexed, baseRank, baseFound, baseSlot,
 	)
-	bInfo := overlay.pendingBucketInfo(route.Bucket)
-	found := baseFound
-	stableSlot := baseSlot
-	oldLen := 0
-	var oldRaw []byte
-	switch disposition {
-	case primaryUnifiedOverlayValue:
-		found = true
-		stableSlot = overlaySlot
-		oldLen = len(current)
-		oldRaw = current
-	case primaryUnifiedOverlayDeleted:
-		if isDelete {
-			return true, false, false, nil
-		}
-		found = false
-		stableSlot = overlaySlot
-	case primaryUnifiedOverlayMissing:
-		if baseFound {
-			if !largeUnindexed &&
-				stripe.Len() == storeio.CommonPrimaryLeafWideSlots &&
-				bInfo.active &&
-				bInfo.insertSlots[baseSlot>>6]&(uint64(1)<<uint(baseSlot&63)) != 0 {
-				return false, false, true, nil
-			}
-			if _, overflow := stripe.OverflowRef(baseRank); overflow {
-				return false, false, false, nil
-			}
-			if c.primaryEpoch != nil ||
-				(!isDelete && route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes) {
-				var decoded bool
-				c.overflowValueScratch, decoded = stripe.AppendValue(
-					c.overflowValueScratch[:0], baseRank,
-				)
-				if !decoded {
-					return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
-				}
-				oldLen = len(c.overflowValueScratch)
-				oldRaw = c.overflowValueScratch
-			} else {
-				var lenOK bool
-				oldLen, lenOK = stripe.ValueLength(baseRank)
-				if !lenOK {
-					return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
-				}
-			}
-		} else if isDelete {
-			return true, false, false, nil
-		}
-	default:
-		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	if err != nil || targetPressure || shortCircuit {
+		return shortCircuit, false, targetPressure, err
 	}
-	if largeUnindexed && disposition == primaryUnifiedOverlayMissing {
-		stableSlot, slotOK = overlay.chooseLargeUnindexedSlot(
-			route.Bucket, route.Hash,
-		)
-		if !slotOK {
-			return false, false, true, nil
-		}
-	}
-	pendingRaw, pendingRows := bInfo.rawBytes, bInfo.rows
-	var (
-		canonical    []byte
-		rawDelta     int
-		countDelta   int
-		leafWasEmpty bool
-		becomesEmpty bool
-		kind         uint8 = primaryUnifiedOverlayPut
+	canonical, rawDelta, countDelta, kind, stableSlot, leafWasEmpty, becomesEmpty, planOK, planPressure, err := c.planPrimaryOverlayDelta(
+		overlay, &stripe, stripeLen, stripePayload, route, &bInfo, disposition,
+		key, src, oldRaw, oldLen, found, baseFound, largeUnindexed, canonicalReady, isDelete, run, stableSlot,
 	)
-	if isDelete {
-		kind = primaryUnifiedOverlayDelete
-		countDelta = -1
-		rawDelta = -storeio.CommonPrimaryUnifiedInsertedTrivialBytes(key, oldLen)
-		if rawDelta == 0 ||
-			stripe.Len()+pendingRows-1 < 0 ||
-			stripe.EncodedPayloadBytes()+pendingRaw+rawDelta < 0 {
-			return false, false, false, nil
-		}
-		becomesEmpty = stripe.Len()+pendingRows-1 == 0
-	} else {
-		var eligible bool
-		canonical, eligible, err = c.canonicalPrimaryUnifiedOverlayValue(src, canonicalReady)
-		if err != nil || !eligible {
-			return false, false, false, err
-		}
-		full := route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
-			(!baseFound || disposition != primaryUnifiedOverlayMissing ||
-				!bytes.Equal(canonical, oldRaw))
-		if full && !run {
-			return false, false, false, nil
-		}
-		leafWasEmpty = stripe.Len()+pendingRows == 0
-		rawDelta = len(canonical) - oldLen
-		if !found {
-			countDelta = 1
-			rawDelta = storeio.CommonPrimaryUnifiedInsertedTrivialBytes(
-				key, len(canonical),
-			)
-			if rawDelta == 0 {
-				return false, false, false, storeio.ErrInvalidWrite
-			}
-			if disposition == primaryUnifiedOverlayMissing && !largeUnindexed {
-				stableSlot, slotOK = stripe.ChooseInsertSlotHashed(
-					route.Hash, bInfo.insertSlots,
-				)
-				if !slotOK {
-					return false, false, false, nil
-				}
-			}
-		}
-		rowLimit := storeio.CommonPrimaryLeafWideSlots
-		if largeUnindexed {
-			rowLimit = storeio.CompactPrimaryStripeMaxRows
-		}
-		rows, payload := stripe.Len()+pendingRows+countDelta, stripe.EncodedPayloadBytes()+pendingRaw+rawDelta
-		if rows > rowLimit && !(run && largeUnindexed) {
-			return false, false, false, nil
-		}
-		if full || rows > rowLimit || payload > runPayload {
-			if !run || len(key)+len(canonical) > runPayload/2 {
-				return false, false, false, nil
-			}
-			if !c.admitRunLocked(&overlay.runs, c.primaryRouter.Load(), route.Bucket, &stripe,
-				payload, pendingRows+countDelta, len(key)) {
-				return false, false, overlay.hasPending(), nil
-			}
-		}
+	if err != nil || planPressure || !planOK {
+		return false, false, planPressure, err
 	}
 	if state.root.Generation >= fileLogicalCutGenerationMask {
 		return false, false, false, storeio.ErrGenerationOrder
@@ -313,28 +360,18 @@ func (c *Table) tryPrimaryUnifiedOverlayMutation(
 	prepared, err := overlay.prepareWithResolvedBucket(
 		route.Bucket, route.Hash, generation, key, canonical,
 		rawDelta, countDelta, kind, stableSlot,
-		overlay.foldedLeafBytes(
-			stripe.EncodedPayloadBytes(), bInfo.waiting+int64(len(key)+len(canonical)),
-		), false,
-		storeio.CommonPrimaryUnifiedScalarPatch{},
-		true, previousWide,
-		true, bInfo.slot, bInfo.found,
+		overlay.foldedLeafBytes(stripePayload, bInfo.waiting+int64(len(key)+len(canonical))),
+		false, storeio.CommonPrimaryUnifiedScalarPatch{},
+		true, previousWide, true, bInfo.slot, bInfo.found,
 	)
 	if err != nil {
-		if !overlay.hasPending() {
-			return false, false, false, nil
-		}
-		return false, false, true, nil
+		return false, false, overlay.hasPending(), nil
 	}
 	preparedExact, exactPressure, err := c.preparePrimaryExactUnifiedMutation(
-		route, oldRaw, canonical, isDelete, found,
-		stableSlot, stableSlot, generation,
+		route, oldRaw, canonical, isDelete, found, stableSlot, stableSlot, generation,
 	)
-	if err != nil {
-		return false, false, false, err
-	}
-	if exactPressure {
-		return false, false, true, nil
+	if err != nil || exactPressure {
+		return false, false, exactPressure, err
 	}
 	if isDelete && state.root.DocumentCount == 0 {
 		c.unwindPrimaryExactPrepared(&preparedExact)
@@ -352,7 +389,23 @@ func (c *Table) tryPrimaryUnifiedOverlayMutation(
 		c.unwindPrimaryExactPrepared(&preparedExact)
 		return false, false, false, err
 	}
+	c.commitPrimaryUnifiedOverlayMutationLocked(
+		overlay, prepared, preparedExact, route, state, nextRoot, held,
+		isDelete, found, leafWasEmpty, becomesEmpty,
+	)
+	return true, isDelete || !found, false, nil
+}
 
+func (c *Table) commitPrimaryUnifiedOverlayMutationLocked(
+	overlay *primaryUnifiedOverlay,
+	prepared primaryUnifiedOverlayPrepared,
+	preparedExact primaryExactPrepared,
+	route storeio.ResidentPrimaryRoute,
+	state *fileStoreState,
+	nextRoot storeio.StateRoot,
+	held heldWrite,
+	isDelete, found, leafWasEmpty, becomesEmpty bool,
+) {
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
@@ -368,7 +421,6 @@ func (c *Table) tryPrimaryUnifiedOverlayMutation(
 	c.publishOverlayMutationLocked(held, 1, state, nextRoot)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
-	return true, isDelete || !found, false, nil
 }
 
 // preparePrimaryUnifiedOverlayParentsLocked converts the overlay's dirty

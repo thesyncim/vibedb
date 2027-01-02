@@ -85,15 +85,9 @@ func (c *Table) preparePrimaryOverflowPieces(value []byte) (totalBytes uint64, e
 		)
 	}
 	pieces := 1 + (len(value)-1)/perPage
-	var maxScratch int
-	for offset := 0; offset < len(value); {
-		n := min(perPage, len(value)-offset)
-		bound := storeio.OverflowCompressBlockBound(n)
-		if bound <= 0 || maxScratch > math.MaxInt-bound {
-			return 0, storeio.ErrInvalidWrite
-		}
-		maxScratch += bound
-		offset += n
+	maxScratch, ok := c.primaryOverflowCompressBound(len(value))
+	if !ok {
+		return 0, storeio.ErrInvalidWrite
 	}
 	var scratch []byte
 	if maxScratch <= maxRetainedOverflowCompressScratch {
@@ -119,7 +113,7 @@ func (c *Table) preparePrimaryOverflowPieces(value []byte) (totalBytes uint64, e
 		n := min(perPage, len(value)-offset)
 		bound := storeio.OverflowCompressBlockBound(n)
 		prep, prepErr := storeio.PrepareOverflowPiece(
-			scratch[used:used+bound], value[offset:offset+n], quantum,
+			scratch[used:used+bound:used+bound], value[offset:offset+n], quantum,
 		)
 		if prepErr != nil {
 			return 0, prepErr
@@ -817,7 +811,9 @@ func (c *Table) collectPrimaryOverflowExtents(
 		if err != nil {
 			return dst, err
 		}
-		view, err := storeio.AdmittedCachedOverflowPage(
+		// Peek validates framing, identity, snapshot bounds, and link metadata
+		// without decompressing LZ4 payloads that retirement never consumes.
+		view, err := storeio.PeekAdmittedCachedOverflowPage(
 			lease.Header(), lease.Payload(), bounds.FileEnd, bounds.NextLogicalID,
 			bounds.AllocationQuantum,
 		)
