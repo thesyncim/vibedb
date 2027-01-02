@@ -185,6 +185,10 @@ func (c *Table) scanRecoveryJournalPreflight(
 			} else {
 				pf.verifyPrefix(c, rec)
 			}
+			if pf.conditionalOutcomes == nil {
+				pf.conditionalOutcomes = make(map[uint64]bool)
+				pf.recycleOutcomes = make(map[recoveryConditionalOutcomeIdentity]bool)
+			}
 			pf.conditionalOutcomes[rec.Sequence] = committed
 			pf.recycleOutcomes[recoveryConditionalOutcomeIdentity{
 				markerID:   rec.Conditional.MarkerID,
@@ -522,10 +526,8 @@ func (c *Table) replayRecoveryJournalResolvedKeepLocked(
 		}
 	}
 	pf := recoveryJournalPreflightState{
-		rootGeneration:      rootGeneration,
-		keep:                keep,
-		conditionalOutcomes: make(map[uint64]bool),
-		recycleOutcomes:     make(map[recoveryConditionalOutcomeIdentity]bool),
+		rootGeneration: rootGeneration,
+		keep:           keep,
 	}
 	defer pf.differences.release()
 	logicalGeneration, err := c.scanRecoveryJournalPreflight(replayAfter, resolve, markerEpoch, &pf)

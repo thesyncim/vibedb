@@ -2,7 +2,6 @@ package durable
 
 import (
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
@@ -56,6 +55,7 @@ type preparedBufferedJournalDelta struct {
 
 func (c *Table) prepareBufferedJournalDeltaLocked(
 	after, target uint64,
+	stackBuf []storeio.RecoveryBatchEntry,
 ) (
 	prepared preparedBufferedJournalDelta,
 	plan storeio.RecoveryBatchPlan,
@@ -79,8 +79,9 @@ func (c *Table) prepareBufferedJournalDeltaLocked(
 		// a logical delta never materialize it.
 		c.journalDeltaDescs = newBufferedJournalDeltaDescScratch(c.options)
 	}
+	overlay := c.overlay()
 	descs, covered, entryErr :=
-		c.overlay().checkpointDescs(
+		overlay.checkpointDescs(
 			c.journalDeltaDescs[:0], after, target,
 		)
 	if entryErr != nil {
@@ -91,23 +92,28 @@ func (c *Table) prepareBufferedJournalDeltaLocked(
 	}
 	var entries []storeio.RecoveryBatchEntry
 	var overflowEntries *[]storeio.RecoveryBatchEntry
-	if len(descs) <= journalDeltaStackBatchCap {
-		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
+	if len(descs) <= len(stackBuf) {
 		entries = materializeJournalDeltaEntries(
-			stackEntries[:0], c.overlay().arena, descs,
+			stackBuf[:0], overlay.arena, descs,
 		)
 	} else {
 		overflowEntries = journalDeltaOverflowPool.Get()
-		*overflowEntries = materializeJournalDeltaEntries(slices.Grow(*overflowEntries, len(descs)), c.overlay().arena, descs)
+		*overflowEntries = materializeJournalDeltaEntries(
+			(*overflowEntries)[:0], overlay.arena, descs,
+		)
 		entries = *overflowEntries
 	}
 	plan, planErr := c.journal.PrepareDeltaBatch(entries)
 	if planErr != nil {
-		journalDeltaOverflowPool.Put(overflowEntries)
+		if overflowEntries != nil {
+			journalDeltaOverflowPool.Put(overflowEntries)
+		}
 		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, planErr
 	}
 	if !c.journal.PreparedBatchFits(plan) {
-		journalDeltaOverflowPool.Put(overflowEntries)
+		if overflowEntries != nil {
+			journalDeltaOverflowPool.Put(overflowEntries)
+		}
 		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, nil
 	}
 	return preparedBufferedJournalDelta{
@@ -119,16 +125,14 @@ func (c *Table) prepareBufferedJournalDeltaLocked(
 func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 	target uint64, prepared preparedBufferedJournalDelta,
 	plan storeio.RecoveryBatchPlan,
+	stackBuf []storeio.RecoveryBatchEntry,
 ) (complete bool, err error) {
 	var entries []storeio.RecoveryBatchEntry
 	if prepared.overflowEntries != nil {
 		defer journalDeltaOverflowPool.Put(prepared.overflowEntries)
 		entries = *prepared.overflowEntries
 	} else {
-		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
-		entries = materializeJournalDeltaEntries(
-			stackEntries[:0], c.overlay().arena, prepared.descs,
-		)
+		entries = stackBuf[:len(prepared.descs)]
 	}
 	before := c.journal.Cursor()
 	if _, appendErr := c.journal.AppendPreparedDeltaBatch(
@@ -156,13 +160,14 @@ func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 func (c *Table) appendBufferedJournalDeltaLocked(
 	after, target uint64,
 ) (complete bool, err error) {
+	var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
 	entries, plan, complete, prepareErr :=
-		c.prepareBufferedJournalDeltaLocked(after, target)
+		c.prepareBufferedJournalDeltaLocked(after, target, stackEntries[:])
 	if prepareErr != nil || !complete || target == after {
 		return complete, prepareErr
 	}
 	return c.appendPreparedBufferedJournalDeltaLocked(
-		target, entries, plan,
+		target, entries, plan, stackEntries[:],
 	)
 }
 
@@ -380,8 +385,9 @@ restart:
 	// represented by checkpointEntries and must take the ordinary full
 	// checkpoint.
 	if target > appendedAfter {
+		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
 		entries, plan, complete, prepareErr :=
-			c.prepareBufferedJournalDeltaLocked(appendedAfter, target)
+			c.prepareBufferedJournalDeltaLocked(appendedAfter, target, stackEntries[:])
 		if prepareErr != nil {
 			return true, prepareErr
 		}
@@ -393,7 +399,9 @@ restart:
 		)
 		if reason != 0 {
 			// A drain discards the plan and may recycle the overlay it borrows.
-			journalDeltaOverflowPool.Put(entries.overflowEntries)
+			if entries.overflowEntries != nil {
+				journalDeltaOverflowPool.Put(entries.overflowEntries)
+			}
 			drained, drainErr := c.drainBufferedJournalDeltaResourcesLocked(
 				reason, resourceDrained,
 			)
@@ -407,7 +415,7 @@ restart:
 			return true, c.drainBufferedJournalDeltaPhysicalLocked(target)
 		}
 		complete, appendErr := c.appendPreparedBufferedJournalDeltaLocked(
-			target, entries, plan,
+			target, entries, plan, stackEntries[:],
 		)
 		if appendErr != nil {
 			return true, appendErr
