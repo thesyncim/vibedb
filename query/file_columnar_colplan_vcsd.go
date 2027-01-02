@@ -66,13 +66,6 @@ func vcsdPartCount(nRows, workers int) int {
 	}
 }
 
-func vcsdNextPow2(n int) int {
-	if n <= 64 {
-		return 64
-	}
-	return 1 << uint(bits.Len(uint(n-1)))
-}
-
 func vcsdViewBytes(sv exprjit.StringView16, arena []byte, buf *[exprjit.StringView16MaxInline]byte) []byte {
 	n := int(sv.Len)
 	if n > exprjit.StringView16MaxInline {
@@ -242,7 +235,7 @@ func vcsdDistinctDedupFn(cp *colPlanScratch, wIdx int) {
 			st.distinct[p] = 0
 			continue
 		}
-		tblCap := vcsdNextPow2(cnt * 2)
+		tblCap := colNextPow2(max(cnt*2, 64))
 		slots := st.slots[p]
 		if cap(slots) < tblCap {
 			slots = make([]vcsdDistinctSlot, tblCap)
@@ -310,7 +303,7 @@ func tryColumnarCountDistinctBytesVCSD(
 	defer st.clearRefs()
 
 	if workers == 1 {
-		tblCap := vcsdNextPow2(n * 2)
+		tblCap := colNextPow2(max(n*2, 64))
 		slots := st.slots[0]
 		if cap(slots) < tblCap {
 			slots = make([]vcsdDistinctSlot, tblCap)
@@ -421,42 +414,11 @@ type colPlanVCSDTextAggState struct {
 	rowBuf    [colPlanMaxParts][exprjit.StringView16MaxInline]byte
 }
 
-func vcsdCmpBytesFrom(a, b []byte, off int) int {
-	la, lb := len(a), len(b)
-	if off >= la || off >= lb {
-		return cmp.Compare(la, lb)
-	}
-	n := min(la, lb)
-	i := off
-	for i+8 <= n {
-		wa := binary.BigEndian.Uint64(a[i:])
-		wb := binary.BigEndian.Uint64(b[i:])
-		if wa != wb {
-			if wa < wb {
-				return -1
-			}
-			return 1
-		}
-		i += 8
-	}
-	return bytes.Compare(a[i:], b[i:])
-}
-
-func vcsdCmpBytesAtWord(a, b []byte, off int) int {
-	if len(a) >= off+8 && len(b) >= off+8 {
-		return vcsdCmpBytesFrom(a, b, off+8)
-	}
-	if off >= len(a) || off >= len(b) {
-		return cmp.Compare(len(a), len(b))
-	}
-	return bytes.Compare(a[off:], b[off:])
-}
-
 func vcsdTextDiffWord(minB, maxB []byte) (diffOff int, minW, maxW uint64) {
 	n := max(len(minB), len(maxB))
 	for off := 8; off < n; off += 8 {
-		wm := colPlanLoadBE64(minB, off)
-		wx := colPlanLoadBE64(maxB, off)
+		wm := colLoadBE64(minB, off)
+		wx := colLoadBE64(maxB, off)
 		if wm != wx {
 			return off, wm, wx
 		}
@@ -470,13 +432,6 @@ func vcsdCopyMinMax(dst *[exprjit.StringView16MaxInline]byte, sv exprjit.StringV
 		return dst[:n]
 	}
 	return b
-}
-
-func vcsdLoadBE64Inline(b []byte, off int) uint64 {
-	if off+8 <= len(b) {
-		return binary.BigEndian.Uint64(b[off:])
-	}
-	return colPlanLoadBE64(b, off)
 }
 
 const vcsdTextAggChunkRows = 16384
@@ -540,7 +495,7 @@ func vcsdTextAggScanMinMax(
 			} else {
 				b = vcsdViewBytes(sv, arena, rowBuf)
 			}
-			w0 := vcsdLoadBE64Inline(b, 0)
+			w0 := colLoadBE64(b, 0)
 			mIdx, xIdx = int32(r), int32(r)
 			mPfx, xPfx = sv.Prefix, sv.Prefix
 			mW0, xW0 = w0, w0
@@ -570,7 +525,7 @@ func vcsdTextAggScanMinMax(
 				w0 = binary.BigEndian.Uint64(b)
 			} else {
 				b = vcsdViewBytes(sv, arena, rowBuf)
-				w0 = colPlanLoadBE64(b, 0)
+				w0 = colLoadBE64(b, 0)
 			}
 			if pfx < mPfx {
 				mIdx, mPfx, mW0 = int32(r), pfx, w0
@@ -605,12 +560,12 @@ func vcsdTextAggScanMinMax(
 					xB = vcsdCopyMinMax(maxBuf, sv, b)
 					dOff = -1
 				} else if w0 == mW0 {
-					if vcsdCmpBytesAtWord(b, mB, 0) < 0 {
+					if colCmpBytesAtWord(b, mB, 0) < 0 {
 						mIdx, mPfx, mW0 = int32(r), pfx, w0
 						mB = vcsdCopyMinMax(minBuf, sv, b)
 						dOff = -1
 					}
-				} else if vcsdCmpBytesAtWord(b, xB, 0) > 0 {
+				} else if colCmpBytesAtWord(b, xB, 0) > 0 {
 					xIdx, xPfx, xW0 = int32(r), pfx, w0
 					xB = vcsdCopyMinMax(maxBuf, sv, b)
 					dOff = -1
@@ -633,8 +588,8 @@ func vcsdTextAggScanMinMax(
 				if dOff > 8 {
 					matched := true
 					for off := 8; off < dOff; off += 8 {
-						wb := vcsdLoadBE64Inline(b, off)
-						wm := vcsdLoadBE64Inline(mB, off)
+						wb := colLoadBE64(b, off)
+						wm := colLoadBE64(mB, off)
 						if wb < wm {
 							mIdx, mPfx, mW0 = int32(r), pfx, w0
 							mB = vcsdCopyMinMax(minBuf, sv, b)
@@ -654,7 +609,7 @@ func vcsdTextAggScanMinMax(
 						continue
 					}
 				}
-				wd := vcsdLoadBE64Inline(b, dOff)
+				wd := colLoadBE64(b, dOff)
 				if wd > mW && wd < xW {
 					continue
 				}
@@ -675,7 +630,7 @@ func vcsdTextAggScanMinMax(
 					if dOff+8 <= len(b) && dOff+8 <= len(mB) {
 						cmpRes = vcsdTextAggCmpLE(b, mB, dOff+8)
 					} else {
-						cmpRes = vcsdCmpBytesAtWord(b, mB, dOff)
+						cmpRes = colCmpBytesAtWord(b, mB, dOff)
 					}
 					if cmpRes < 0 {
 						mIdx, mPfx, mW0 = int32(r), pfx, w0
@@ -689,7 +644,7 @@ func vcsdTextAggScanMinMax(
 					if dOff+8 <= len(b) && dOff+8 <= len(xB) {
 						cmpRes = vcsdTextAggCmpLE(b, xB, dOff+8)
 					} else {
-						cmpRes = vcsdCmpBytesAtWord(b, xB, dOff)
+						cmpRes = colCmpBytesAtWord(b, xB, dOff)
 					}
 					if cmpRes > 0 {
 						xIdx, xPfx, xW0 = int32(r), pfx, w0
@@ -699,7 +654,7 @@ func vcsdTextAggScanMinMax(
 					continue
 				}
 			}
-			if vcsdCmpBytesAtWord(b, mB, 0) < 0 {
+			if colCmpBytesAtWord(b, mB, 0) < 0 {
 				mIdx, mPfx, mW0 = int32(r), pfx, w0
 				mB = vcsdCopyMinMax(minBuf, sv, b)
 				if mW0 == xW0 {
@@ -707,7 +662,7 @@ func vcsdTextAggScanMinMax(
 				} else {
 					dOff = -1
 				}
-			} else if vcsdCmpBytesAtWord(b, xB, 0) > 0 {
+			} else if colCmpBytesAtWord(b, xB, 0) > 0 {
 				xIdx, xPfx, xW0 = int32(r), pfx, w0
 				xB = vcsdCopyMinMax(maxBuf, sv, b)
 				if mW0 == xW0 {
@@ -724,7 +679,7 @@ func vcsdTextAggScanMinMax(
 			}
 			b := vcsdViewBytes(sv, arena, rowBuf)
 			if pfx < mPfx || vcsdTextAggCmpLE(b, mB, 0) < 0 {
-				mIdx, mPfx, mW0 = int32(r), pfx, vcsdLoadBE64Inline(b, 0)
+				mIdx, mPfx, mW0 = int32(r), pfx, colLoadBE64(b, 0)
 				mB = vcsdCopyMinMax(minBuf, sv, b)
 			}
 			continue
@@ -734,7 +689,7 @@ func vcsdTextAggScanMinMax(
 		}
 		b := vcsdViewBytes(sv, arena, rowBuf)
 		if pfx > xPfx || vcsdTextAggCmpLE(b, xB, 0) > 0 {
-			xIdx, xPfx, xW0 = int32(r), pfx, vcsdLoadBE64Inline(b, 0)
+			xIdx, xPfx, xW0 = int32(r), pfx, colLoadBE64(b, 0)
 			xB = vcsdCopyMinMax(maxBuf, sv, b)
 		}
 	}
@@ -1677,7 +1632,7 @@ func vcsdGroupBuildPartFn(cp *colPlanScratch, wIdx int) {
 			st.partInlBytes[p] = 0
 			continue
 		}
-		tblCap := vcsdNextPow2(cnt * 2)
+		tblCap := colNextPow2(max(cnt*2, 64))
 		slots := st.slots[p]
 		if cap(slots) < tblCap {
 			slots = make([]vcsdGroupSlot, tblCap)
@@ -2470,7 +2425,7 @@ func vcsdOrderSplitVerifyLcpFn(cp *colPlanScratch, wIdx int) {
 			continue
 		}
 		if cand == st.splitLcp {
-			w := colPlanLoadBE64(b, cand) ^ descMask
+			w := colLoadBE64(b, cand) ^ descMask
 			items[i].key = w
 			orDiff |= w ^ firstWord
 			if len(b) <= shortLim {
@@ -2509,13 +2464,13 @@ func vcsdOrderSplitLoadFn(cp *colPlanScratch, wIdx int) {
 	arena := st.primCol.strArena
 	items := st.splitSrc
 	var buf [exprjit.StringView16MaxInline]byte
-	first := colPlanLoadBE64(vcsdViewBytes(views[items[st.splitLo].row], arena, &buf), lcp) ^ descMask
+	first := colLoadBE64(vcsdViewBytes(views[items[st.splitLo].row], arena, &buf), lcp) ^ descMask
 	var orDiff uint64
 	hasShort := false
 	shortLim := lcp + 8
 	for i := start; i < end; i++ {
 		b := vcsdViewBytes(views[items[i].row], arena, &buf)
-		w := colPlanLoadBE64(b, lcp) ^ descMask
+		w := colLoadBE64(b, lcp) ^ descMask
 		items[i].key = w
 		orDiff |= w ^ first
 		if len(b) <= shortLim {
@@ -2617,7 +2572,7 @@ func vcsdSortTextRun(st *colPlanVCSDOrderState, finalOut, spare []colPlanKeyedRo
 				cand = colPlanCommonPrefixLen(ref[:cand], vcsdViewBytes(views[src[mid].row], arena, &buf), lcp)
 			}
 			origCand := cand
-			firstWord := colPlanLoadBE64(ref, origCand) ^ descMask
+			firstWord := colLoadBE64(ref, origCand) ^ descMask
 			src[lo].key = firstWord
 			var orDiff uint64
 			shortLim := origCand + 8
@@ -2631,7 +2586,7 @@ func vcsdSortTextRun(st *colPlanVCSDOrderState, finalOut, spare []colPlanKeyedRo
 					}
 				}
 				if cand == origCand {
-					w := colPlanLoadBE64(t, origCand) ^ descMask
+					w := colLoadBE64(t, origCand) ^ descMask
 					src[i].key = w
 					orDiff |= w ^ firstWord
 					if len(t) <= shortLim {
@@ -2641,14 +2596,14 @@ func vcsdSortTextRun(st *colPlanVCSDOrderState, finalOut, spare []colPlanKeyedRo
 			}
 			if cand != origCand {
 				lcp = cand
-				firstWord = colPlanLoadBE64(ref, lcp) ^ descMask
+				firstWord = colLoadBE64(ref, lcp) ^ descMask
 				src[lo].key = firstWord
 				orDiff = 0
 				shortLim = lcp + 8
 				hasShort = len(ref) <= shortLim
 				for i := lo + 1; i < hi; i++ {
 					t := vcsdViewBytes(views[src[i].row], arena, &buf)
-					w := colPlanLoadBE64(t, lcp) ^ descMask
+					w := colLoadBE64(t, lcp) ^ descMask
 					src[i].key = w
 					orDiff |= w ^ firstWord
 					if len(t) <= shortLim {
@@ -2875,7 +2830,7 @@ func (cp *colPlanScratch) vcsdSplitOrderTask(t colPlanOrderTask) (lcp int, first
 			st.splitLo, st.splitHi = lo, hi
 			st.splitOrigL, st.splitLcp = lcp, cand
 			st.splitRef = ref[:cand]
-			st.splitFirstWord = colPlanLoadBE64(ref, cand) ^ st.primDescMsk
+			st.splitFirstWord = colLoadBE64(ref, cand) ^ st.primDescMsk
 			st.splitVerLcp.Store(int32(cand))
 			st.splitDiff.Store(0)
 			st.splitHasShort.Store(false)

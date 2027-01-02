@@ -3,7 +3,6 @@ package query
 import (
 	"bytes"
 	"hash/maphash"
-	"math/bits"
 
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
@@ -117,11 +116,7 @@ func (t *colTexts) bytes() int64 {
 
 func (t *colTexts) growFor(want int) {
 	t.ensureSeed()
-	need := 2 * want
-	if need < 256 {
-		need = 256
-	}
-	size := 1 << bits.Len(uint(need-1))
+	size := colNextPow2(max(2*want, 256))
 	if size <= len(t.slots) {
 		return
 	}
