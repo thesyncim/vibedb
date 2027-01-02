@@ -39,6 +39,9 @@ type columnarRewrite struct {
 const (
 	// A leaf is full when a payload this large fits.
 	columnarLeafFull = storeio.ColumnarPrimaryLeafMaxPayload * 31 / 32
+	// columnarLeafTarget aims just below the hard ceiling so the first probe
+	// both fits and clears columnarLeafFull without overshooting into retries.
+	columnarLeafTarget = storeio.ColumnarPrimaryLeafMaxPayload * 63 / 64
 	// columnarLeafTries is how often to try for a fuller one.
 	columnarLeafTries = 4
 	// columnarFenceArenaBytes bounds the reusable fence byte arena per rewrite.
@@ -57,7 +60,7 @@ func (f columnarFit) fill(n int) int {
 	if f.bytes <= 0 || f.rows <= 0 || n <= 0 {
 		return n
 	}
-	est := int64(f.rows) * int64(storeio.ColumnarPrimaryLeafMaxPayload) / int64(f.bytes)
+	est := int64(f.rows) * int64(columnarLeafTarget) / int64(f.bytes)
 	if est+est/16 >= int64(n) {
 		return n
 	}
@@ -332,10 +335,7 @@ func mergeAndEncodeColumnarLeaf(
 			if err := chunkBatch.SliceRowsInto(splitBatch, consumed, consumed+rem); err != nil {
 				return err
 			}
-			// Swap remainder from splitBatch back into chunkBatch.
-			if err := splitBatch.SliceRowsInto(chunkBatch, 0, rem); err != nil {
-				return err
-			}
+			chunkBatch, splitBatch = splitBatch, chunkBatch
 			return nil
 		}
 		encoded, err := encodeColumnarLeavesFitting(
@@ -424,8 +424,11 @@ func encodeOneColumnarLeafFitting(
 	}
 	// The size of each attempt says how many rows the next one takes, so that
 	// a leaf after another one usually takes one. count rows fit, over do not.
+	// BuildColumnarWideLeafInline leaves w.page untouched when !inlined, and
+	// we reject size > ColumnarPrimaryLeafMaxPayload before calling it, so
+	// w.page[:pageLen] always preserves the last fitting leaf across overflows.
 	count, over := 0, len(keys)+1
-	var page []byte // of count rows, unless a later attempt took its place
+	pageLen := 0
 	encode := func(rows int) (int, error) {
 		view := batch
 		if rows < len(keys) {
@@ -454,8 +457,7 @@ func encodeOneColumnarLeafFitting(
 		if size > storeio.ColumnarPrimaryLeafMaxPayload {
 			return size, storeio.ErrCommonPrimaryLeafFull
 		}
-		var inlined bool
-		page, inlined, err = storeio.BuildColumnarWideLeafInline(
+		built, inlined, err := storeio.BuildColumnarWideLeafInline(
 			w.page[:], hdr, storeio.WideKeys{Data: keyBlock}, stripeData, skipMeta,
 			rows, len(view.Cols), &w.wideBuilder,
 		)
@@ -465,6 +467,7 @@ func encodeOneColumnarLeafFitting(
 		if !inlined {
 			return size, storeio.ErrCommonPrimaryLeafFull
 		}
+		pageLen = len(built)
 		return size, nil
 	}
 	for try, rows := 1, w.fit.fill(len(keys)); ; try++ {
@@ -472,9 +475,17 @@ func encodeOneColumnarLeafFitting(
 		switch {
 		case err == nil:
 			count = rows
-			w.fit = columnarFit{rows, size}
+			// Avoid poisoning w.fit with small runt leaves whose fixed header
+			// overhead inflates bytes-per-row.
+			if size >= columnarLeafFull/2 || w.fit.bytes == 0 || rows >= w.fit.rows {
+				w.fit = columnarFit{rows, size}
+			}
 		case errors.Is(err, storeio.ErrCommonPrimaryLeafFull):
-			over, page = rows, nil
+			over = rows
+			if rows > 1 && size > storeio.ColumnarPrimaryLeafMaxPayload &&
+				(w.fit.bytes == 0 || size <= storeio.ColumnarPrimaryLeafMaxPayload*2) {
+				w.fit = columnarFit{rows, size}
+			}
 		default:
 			return columnarEncodedLeaf{}, 0, err
 		}
@@ -491,12 +502,7 @@ func encodeOneColumnarLeafFitting(
 	if count == 0 {
 		return columnarEncodedLeaf{}, 0, storeio.ErrCommonPrimaryLeafFull
 	}
-	if page == nil {
-		if _, err := encode(count); err != nil {
-			return columnarEncodedLeaf{}, 0, err
-		}
-	}
-	img := w.stage(page)
+	img := w.stage(w.page[:pageLen])
 	return columnarEncodedLeaf{
 		bucket:  bucket,
 		localID: localID,

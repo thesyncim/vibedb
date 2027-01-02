@@ -173,28 +173,50 @@ func (e *FlatInsertEncoder) encodePreparedFlat(
 func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableMeta, schema *store.Schema) {
 	plan.compiled = true
 	plan.ok = false
-	if meta == nil || e.insert == nil || e.insert.Source != nil {
+	cc, total, ok := e.validateDirectPlanEligibility(meta, schema)
+	if !ok {
 		return
 	}
-	if len(e.insert.Columns) == 0 || meta.hasArrayColumns() || meta.hasGeneratedColumns() {
+	if total <= maxInlineFlatInsertFields {
+		plan.fields = plan.inline[:0]
+	} else {
+		plan.fields = make([]flatInsertField, 0, total)
+	}
+	if !e.appendDirectExplicitFields(plan, meta, cc) {
 		return
+	}
+	if !e.appendDirectDefaultFields(plan, meta, cc) {
+		return
+	}
+	if !attachDirectSchemaAndPrefixes(plan, meta, schema) {
+		return
+	}
+	plan.ok = true
+}
+
+func (e *FlatInsertEncoder) validateDirectPlanEligibility(meta *tableMeta, schema *store.Schema) (*compiledTableConstraints, int, bool) {
+	if meta == nil || e.insert == nil || e.insert.Source != nil {
+		return nil, 0, false
+	}
+	if len(e.insert.Columns) == 0 || meta.hasArrayColumns() || meta.hasGeneratedColumns() {
+		return nil, 0, false
 	}
 	if schema != nil {
 		if root := schema.RootType(); root != 0 && root&store.SchemaObject == 0 {
-			return
+			return nil, 0, false
 		}
 	} else if meta.Schema != nil && meta.Schema.Root != 0 && store.SchemaType(meta.Schema.Root)&store.SchemaObject == 0 {
-		return
+		return nil, 0, false
 	}
 	cc := meta.compiledConstraintsFor()
 	if cc == nil || cc.triggers {
-		return
+		return nil, 0, false
 	}
 	// Reject typed columns other than integers, timestamps, UUIDs, text, bool, and numeric.
 	for i := range cc.typed {
 		k := cc.typed[i].kind
 		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ && k != typedUUID && k != typedVarchar && k != typedText && k != typedBool && k != typedNumeric {
-			return
+			return nil, 0, false
 		}
 	}
 	nCols := len(e.insert.Columns)
@@ -205,7 +227,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 		for j := range nCols {
 			col := e.insert.Columns[j]
 			if col == nil || len(col.Segments) != 1 || col.Segments[0].IsIndex {
-				return
+				return nil, 0, false
 			}
 			if col.Segments[0].Key == df.key {
 				present = true
@@ -215,30 +237,29 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 		if present {
 			if df.identity != "" {
 				// Identity columns require OVERRIDING checks in the full path.
-				return
+				return nil, 0, false
 			}
 			continue
 		}
 		if df.staticJSON == nil || df.identity != "" || df.isIdentitySeqDefault {
-			return
+			return nil, 0, false
 		}
 		total++
 	}
-	if total <= maxInlineFlatInsertFields {
-		plan.fields = plan.inline[:0]
-	} else {
-		plan.fields = make([]flatInsertField, 0, total)
-	}
-	// Add explicit columns, rejecting duplicates.
+	return cc, total, true
+}
+
+func (e *FlatInsertEncoder) appendDirectExplicitFields(plan *FlatInsertPlan, meta *tableMeta, cc *compiledTableConstraints) bool {
+	nCols := len(e.insert.Columns)
 	for i := range nCols {
 		col := e.insert.Columns[i]
 		if col == nil || len(col.Segments) != 1 || col.Segments[0].IsIndex {
-			return
+			return false
 		}
 		key := col.Segments[0].Key
 		for j := range plan.fields {
 			if plan.fields[j].key == key {
-				return
+				return false
 			}
 		}
 		var tk typedColumnKind
@@ -292,7 +313,11 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			keyClean:  isCleanJSONText(key),
 		})
 	}
-	// Merge omitted static defaults.
+	return true
+}
+
+func (e *FlatInsertEncoder) appendDirectDefaultFields(plan *FlatInsertPlan, meta *tableMeta, cc *compiledTableConstraints) bool {
+	nCols := len(e.insert.Columns)
 	for i := range cc.defaults {
 		df := &cc.defaults[i]
 		present := false
@@ -306,12 +331,12 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			continue
 		}
 		if meta.isJSONColumn(df.key) {
-			return
+			return false
 		}
 		for j := range cc.typed {
 			if cc.typed[j].key == df.key && cc.typed[j].kind != typedText && cc.typed[j].kind != typedBool {
 				// Verify static default fits the typed integer column via fallback.
-				return
+				return false
 			}
 		}
 		plan.fields = append(plan.fields, flatInsertField{
@@ -321,9 +346,14 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			keyClean:   isCleanJSONText(df.key),
 		})
 	}
-	// Attach top-level schema constraints from the authoritative compiled
-	// store.Schema when present, else from meta.Schema entries that carry a
-	// non-zero type mask (CompileClusterTableConstraints stores Types=0).
+	return true
+}
+
+// attachDirectSchemaAndPrefixes attaches top-level schema constraints from the
+// authoritative compiled store.Schema when present, else from meta.Schema
+// entries carrying a non-zero type mask, then sorts fields in canonical UTF-8
+// key order and pre-encodes their JSON key prefixes.
+func attachDirectSchemaAndPrefixes(plan *FlatInsertPlan, meta *tableMeta, schema *store.Schema) bool {
 	attach := func(path string, types store.SchemaType, required bool) bool {
 		key, ok := unescapeTopLevelPointerKey(path)
 		if !ok {
@@ -358,7 +388,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 				break
 			}
 			if !attach(sf.Path, sf.Types, sf.Required) {
-				return
+				return false
 			}
 		}
 	} else if meta.Schema != nil {
@@ -368,7 +398,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 				continue
 			}
 			if !attach(sf.Path, store.SchemaType(sf.Types), sf.Required) {
-				return
+				return false
 			}
 		}
 	}
@@ -400,7 +430,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 		}
 		f.keyPrefix = pbuf[start:len(pbuf):len(pbuf)]
 	}
-	plan.ok = true
+	return true
 }
 
 // isCleanJSONText reports whether s holds only bytes safe to embed verbatim

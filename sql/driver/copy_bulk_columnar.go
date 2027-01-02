@@ -163,7 +163,6 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		db.mu.Unlock()
 		return nil, false, nil
 	}
-	// If the table already has writes or spilled/copy state in this tx, fall back.
 	if existing := t.tables.get(layout.name); existing != nil &&
 		(existing.writes.Spill() != nil || existing.writes.count() > 0 ||
 			existing.copySlab != nil || existing.bulkStream != nil || existing.copyWide != nil) {
@@ -174,18 +173,37 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		db.mu.Unlock()
 		return nil, false, err
 	}
-	current := db.tables.get(layout.name)
-	if current == nil || current != layout.incarnation {
+	if current := db.tables.get(layout.name); current == nil || current != layout.incarnation {
 		db.mu.Unlock()
 		return nil, false, nil
 	}
+	colMeta, pkPos, ok := buildCopyBulkColMeta(meta, layout, cols)
+	if !ok {
+		db.mu.Unlock()
+		return nil, false, nil
+	}
+	state, err := t.copyTableLocked(layout, true)
+	if err != nil {
+		db.mu.Unlock()
+		return nil, false, err
+	}
+	initCopyHoleSegLens(state, colMeta)
+	checkDisk := state.snapshot != nil && !state.snapshot.IsEmpty()
+	canDirectSlab := copyBulkCanDirectSlab(t, layout, state, colMeta, pkPos, checkDisk)
+	db.mu.Unlock()
 
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, false, err
+	}
+	return newCopyBulkWriter(s, t, layout, state, colMeta, pkPos, checkDisk, canDirectSlab), true, nil
+}
+
+func buildCopyBulkColMeta(meta *tableMeta, layout transactionTableLayout, cols []string) ([]copyBulkColMeta, int, bool) {
 	fields := meta.Schema.Fields
 	colMeta := make([]copyBulkColMeta, 0, len(fields))
 	var input copyInputColumns
 	if !input.init(cols) {
-		db.mu.Unlock()
-		return nil, false, nil
+		return nil, -1, false
 	}
 	pkName := layout.copyPrimaryName()
 	matched := 0
@@ -193,34 +211,29 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		f := &fields[i]
 		fName, okPath := unescapeTopLevelPointerKey(f.Path)
 		if !okPath {
-			db.mu.Unlock()
-			return nil, false, nil
+			return nil, -1, false
 		}
 		tk, dim := classifyTypedSQLType(f.SQLType)
 		if f.ExactNumeric || tk == typedNumeric {
-			db.mu.Unlock()
-			return nil, false, nil
+			return nil, -1, false
 		}
 		switch tk {
 		case typedNone, typedInt2, typedInt4, typedInt8, typedFloat4, typedFloat8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ,
 			typedVarchar, typedBPChar:
 		default:
-			db.mu.Unlock()
-			return nil, false, nil
+			return nil, -1, false
 		}
 		st := store.SchemaType(f.Types)
 		base := st &^ store.SchemaNull
 		switch base {
 		case store.SchemaInteger, store.SchemaNumber, store.SchemaInteger | store.SchemaNumber, store.SchemaBool, store.SchemaString:
 		default:
-			db.mu.Unlock()
-			return nil, false, nil
+			return nil, -1, false
 		}
 		inIdx := input.position(fName)
 		if inIdx < 0 {
 			if fName == pkName || f.DefaultSQL != "" || f.Required || (st&store.SchemaNull) == 0 {
-				db.mu.Unlock()
-				return nil, false, nil
+				return nil, -1, false
 			}
 		} else {
 			matched++
@@ -238,71 +251,72 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		})
 	}
 	if matched != len(cols) {
-		db.mu.Unlock()
-		return nil, false, nil
+		return nil, -1, false
 	}
-
 	// Sort columns strictly ascending by JSON key name for canonical JSON emission.
 	slices.SortFunc(colMeta, func(a, b copyBulkColMeta) int {
 		return strings.Compare(a.jsonKey, b.jsonKey)
 	})
-	pkPos := -1
 	for i := range colMeta {
 		if colMeta[i].isPK {
-			pkPos = i
+			if colMeta[i].inputIdx < 0 {
+				return nil, -1, false
+			}
+			return colMeta, i, true
+		}
+	}
+	return nil, -1, false
+}
+
+func initCopyHoleSegLens(state *txTable, colMeta []copyBulkColMeta) {
+	if state.copyHoleCount != 0 {
+		return
+	}
+	var segLens []uint16
+	segOK := true
+	for i := range colMeta {
+		if colMeta[i].inputIdx < 0 {
+			continue
+		}
+		// Leading '{' for first emitted field or ',' for subsequent fields, plus quotedKey.
+		sl := 1 + len(colMeta[i].quotedKey)
+		if sl > 0xFFFF {
+			segOK = false
 			break
 		}
+		segLens = append(segLens, uint16(sl))
 	}
-	if pkPos < 0 || colMeta[pkPos].inputIdx < 0 {
-		db.mu.Unlock()
-		return nil, false, nil
+	if segOK && len(segLens) > 0 {
+		segLens = append(segLens, 1) // trailing '}'
+		state.copySegLens = segLens
+		state.copyHoleCount = len(segLens) - 1
+		state.copyHoleLensOK = true
 	}
+}
 
-	// Ensure txTable state is registered identically to refreshStatementCut.
-	state, err := t.copyTableLocked(layout, true)
-	if err != nil {
-		db.mu.Unlock()
-		return nil, false, err
-	}
-	if state.copyHoleCount == 0 {
-		var segLens []uint16
-		segOK := true
-		for i := range colMeta {
-			if colMeta[i].inputIdx < 0 {
-				continue
-			}
-			// Leading '{' for first emitted field or ',' for subsequent fields, plus quotedKey.
-			sl := 1 + len(colMeta[i].quotedKey)
-			if sl > 0xFFFF {
-				segOK = false
-				break
-			}
-			segLens = append(segLens, uint16(sl))
-		}
-		if segOK && len(segLens) > 0 {
-			segLens = append(segLens, 1) // trailing '}'
-			state.copySegLens = segLens
-			state.copyHoleCount = len(segLens) - 1
-			state.copyHoleLensOK = true
-		}
-	}
-	checkDisk := state.snapshot != nil && !state.snapshot.IsEmpty()
+func copyBulkCanDirectSlab(t *tx, layout transactionTableLayout, state *txTable, colMeta []copyBulkColMeta, pkPos int, checkDisk bool) bool {
 	pk := &colMeta[pkPos]
 	kind := pk.typed.kind
-	canDirectSlab := !checkDisk && t.distributedTarget == nil &&
+	return !checkDisk && t.distributedTarget == nil &&
 		state.writes.Spill() == nil && state.writes.count() == 0 && state.copySlab == nil &&
 		pk.schemaTyp == store.SchemaInteger &&
 		(kind == typedNone || kind == typedInt2 || kind == typedInt4 || kind == typedInt8) &&
 		(layout.incarnation.collection == nil || layout.incarnation.collection.IsEmpty()) &&
 		!slices.ContainsFunc(colMeta, func(cm copyBulkColMeta) bool { return cm.typed.kind == typedFloat4 })
-	db.mu.Unlock()
+}
 
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, false, err
-	}
-	pkKind := copyColumnKindForSchema(pk.schemaTyp)
+func newCopyBulkWriter(
+	s *Session,
+	t *tx,
+	layout transactionTableLayout,
+	state *txTable,
+	colMeta []copyBulkColMeta,
+	pkPos int,
+	checkDisk, canDirectSlab bool,
+) *CopyBulkWriter {
+	pk := &colMeta[pkPos]
 	nowTime := time.Now().UTC()
-	if clk := c.exprEnv().Clock; clk.Statement != 0 {
+	if clk := s.conn.exprEnv().Clock; clk.Statement != 0 {
 		nowTime = time.UnixMicro(clk.Statement).UTC()
 	} else if clk.Transaction != 0 {
 		nowTime = time.UnixMicro(clk.Transaction).UTC()
@@ -324,7 +338,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		now:          nowTime,
 		cols:         colMeta,
 		pkPos:        pkPos,
-		pkKind:       pkKind,
+		pkKind:       copyColumnKindForSchema(pk.schemaTyp),
 		pkTyped:      pk.typed,
 		checkDisk:    checkDisk,
 		firstBatch:   true,
@@ -340,7 +354,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		w.keyArena = make([]byte, 0, 4096*16)
 		w.docArena = make([]byte, 0, 4096*96)
 	}
-	return w, true, nil
+	return w
 }
 
 func copyColumnKindForSchema(st store.SchemaType) CopyColumnKind {
