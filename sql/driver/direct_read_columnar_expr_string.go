@@ -71,123 +71,22 @@ func (b *durableWhereBuilder) bindStrParam(argIdx int, isLikeParam, insensitive,
 	return sl, true
 }
 
-func bytesAllASCII(b []byte) bool {
-	for _, ch := range b {
-		if ch >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
-func hasASCIIUpper(b []byte) bool {
-	for _, ch := range b {
-		if ch >= 'A' && ch <= 'Z' {
-			return true
-		}
-	}
-	return false
-}
-
-func exprStrCompareOp(op sqlast.CmpOp) (exprjit.StrView16Op, bool) {
-	switch op {
-	case sqlast.OpEq:
-		return exprjit.StrOpEq, true
-	case sqlast.OpNe:
-		return exprjit.StrOpNe, true
-	case sqlast.OpLt:
-		return exprjit.StrOpLt, true
-	case sqlast.OpLe:
-		return exprjit.StrOpLe, true
-	case sqlast.OpGt:
-		return exprjit.StrOpGt, true
-	case sqlast.OpGe:
-		return exprjit.StrOpGe, true
-	default:
-		return exprjit.StrOpNone, false
-	}
-}
-
-func parsePurePrefixLikeBytes(pat []byte) (prefix []byte, isExact bool, ok bool) {
-	needle, kind, ok := parseLikePatternBytes(pat)
-	if !ok || kind == dStrContains {
-		return nil, false, false
-	}
-	return needle, kind == dStrExact, true
-}
-
-func parseLikePatternBytes(pat []byte) (needle []byte, kind uint8, ok bool) {
-	for _, ch := range pat {
-		if ch == '\\' || ch == '_' {
-			return nil, 0, false
-		}
-	}
-	lead := 0
-	for lead < len(pat) && pat[lead] == '%' {
-		lead++
-	}
-	if lead == len(pat) {
-		if lead == 0 {
-			return pat, dStrExact, true
-		}
-		return nil, dStrPrefix, true
-	}
-	trail := len(pat)
-	for trail > lead && pat[trail-1] == '%' {
-		trail--
-	}
-	mid := pat[lead:trail]
-	for _, ch := range mid {
-		if ch == '%' {
-			return nil, 0, false
-		}
-	}
-	if lead == 0 && trail == len(pat) {
-		return mid, dStrExact, true
-	}
-	if lead == 0 {
-		return mid, dStrPrefix, true
-	}
-	if trail < len(pat) {
-		return mid, dStrContains, true
-	}
-	return nil, 0, false
-}
-
-func strOpForLike(kind uint8, insensitive bool) exprjit.StrView16Op {
-	switch kind {
-	case dStrExact:
-		if insensitive {
-			return exprjit.StrOpIEq
-		}
-		return exprjit.StrOpEq
-	case dStrPrefix:
-		if insensitive {
-			return exprjit.StrOpIPrefix
-		}
-		return exprjit.StrOpPrefix
-	default:
-		if insensitive {
-			return exprjit.StrOpIContains
-		}
-		return exprjit.StrOpContains
-	}
-}
-
-func (b *durableWhereBuilder) bindStrOperand(op *sqlast.Operand, isLike, insensitive, lowerOnly bool) (tgtSlot uint8, likeKind uint8, ok bool) {
+func (b *durableWhereBuilder) bindStrOperand(op *sqlast.Operand, isLike, insensitive, lowerOnly bool) (tgtSlot uint8, likeKind directLikeKind, ok bool) {
 	if op.Kind == sqlast.OperandString {
 		needle := []byte(op.Text)
-		likeKind = dStrExact
+		likeKind = dLikeExact
 		if isLike {
-			needle, likeKind, ok = parseLikePatternBytes(needle)
-			if !ok {
+			var start, end int
+			start, end, likeKind = parseLikePatternSpan(needle)
+			if likeKind == dLikeInvalid {
 				return 0, 0, false
 			}
+			needle = needle[start:end]
 		}
-		if insensitive && !bytesAllASCII(needle) {
+		if insensitive && !isASCIIBytes(needle) {
 			return 0, 0, false
 		}
-		if lowerOnly && hasASCIIUpper(needle) {
+		if lowerOnly && hasASCIIUpperBytes(needle) {
 			return 0, 0, false
 		}
 		tgtSlot, ok = b.bindStrLit(needle)
@@ -201,7 +100,7 @@ func (b *durableWhereBuilder) bindStrOperand(op *sqlast.Operand, isLike, insensi
 		return 0, 0, false
 	}
 	tgtSlot, ok = b.bindStrParam(argIdx, isLike, insensitive, lowerOnly)
-	return tgtSlot, dStrPrefix, ok
+	return tgtSlot, dLikePrefix, ok
 }
 
 func (b *durableWhereBuilder) lowerStrEq(phys int, op *sqlast.Operand, insensitive, lowerOnly bool) (int32, bool) {
@@ -255,16 +154,6 @@ func (b *durableWhereBuilder) lowerStrIsNull(phys int, negated bool) (int32, boo
 	return b.push(exprjit.StrView16Cmp(colSlot, sop, 0))
 }
 
-func scalarLowerBytesCol(se *sqlast.ScalarExpr) (*sqlast.PathExpr, bool) {
-	if se == nil || se.Kind != sqlast.ScalarFunc || se.Value.Kind != sqlast.OperandString || se.Value.Text != "lower" {
-		return nil, false
-	}
-	if len(se.Whens) != 1 || se.Whens[0].Result == nil || se.Whens[0].Result.Kind != sqlast.ScalarPath {
-		return nil, false
-	}
-	return se.Whens[0].Result.Path, true
-}
-
 func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
 	if ex.RightPath != nil || ex.ScalarRight != nil {
 		return -1, false
@@ -280,7 +169,7 @@ func (b *durableWhereBuilder) lowerStrLike(ex *sqlast.Expr) (int32, bool) {
 	insensitive := ex.Insensitive
 	lowerOnly := false
 	if path == nil && ex.ScalarLeft != nil {
-		lp, okL := scalarLowerBytesCol(ex.ScalarLeft)
+		lp, okL := unwrapLowerCol(ex.ScalarLeft)
 		if !okL {
 			return -1, false
 		}
@@ -312,7 +201,7 @@ func (b *durableWhereBuilder) lowerLowerStrCompare(ex *sqlast.Expr) (int32, bool
 	if ex.Op != sqlast.OpEq && ex.Op != sqlast.OpNe {
 		return -1, false
 	}
-	lp, okL := scalarLowerBytesCol(ex.ScalarLeft)
+	lp, okL := unwrapLowerCol(ex.ScalarLeft)
 	if !okL || ex.ScalarRight == nil || ex.ScalarRight.Kind != sqlast.ScalarLiteral {
 		return -1, false
 	}
@@ -322,26 +211,6 @@ func (b *durableWhereBuilder) lowerLowerStrCompare(ex *sqlast.Expr) (int32, bool
 	}
 	idx, ok := b.lowerStrEq(phys, &ex.ScalarRight.Value, true, true)
 	return b.negateIf(idx, ok, (ex.Op == sqlast.OpNe) != ex.Negated)
-}
-
-func coerceDurableStringArg(raw any, dst []byte) ([]byte, bool) {
-	switch x := raw.(type) {
-	case string:
-		return append(dst[:0], x...), true
-	case []byte:
-		if x != nil {
-			return append(dst[:0], x...), true
-		}
-	case *string:
-		if x != nil {
-			return append(dst[:0], *x...), true
-		}
-	case *[]byte:
-		if x != nil && *x != nil {
-			return append(dst[:0], *x...), true
-		}
-	}
-	return dst[:0], false
 }
 
 func bindDurableStrViews(
@@ -411,16 +280,16 @@ func bindDurableStrViewsWithJSONB(
 			return false
 		}
 		if tb.isLikeParam {
-			pfx, kind, okP := parseLikePatternBytes(val)
-			if !okP || kind != dStrPrefix {
+			start, end, kind := parseLikePatternSpan(val)
+			if kind != dLikePrefix && kind != dLikeAny {
 				return false
 			}
-			val = pfx
+			val = val[start:end]
 		}
-		if tb.insensitive && !bytesAllASCII(val) {
+		if tb.insensitive && !isASCIIBytes(val) {
 			return false
 		}
-		if tb.lowerOnly && hasASCIIUpper(val) {
+		if tb.lowerOnly && hasASCIIUpperBytes(val) {
 			return false
 		}
 		in.StrViewTargets[tb.slot] = val

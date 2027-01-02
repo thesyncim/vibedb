@@ -15,37 +15,10 @@ type memoryProbeScratch struct {
 }
 
 func (ps *memoryProbeScratch) build(keys []int64) bool {
-	if len(keys) == 0 {
+	if len(keys) == 0 || len(keys) > 1<<20 {
 		return false
 	}
-	want := len(keys) * 2
-	capPow2 := 1
-	for capPow2 < want {
-		if capPow2 > 1<<20 {
-			return false
-		}
-		capPow2 <<= 1
-	}
-	mask := uint64(capPow2 - 1)
-	ps.keys = growSlice(ps.keys, capPow2)
-	ps.occ = growSlice(ps.occ, (capPow2+63)>>6)
-	clear(ps.occ)
-	for _, k := range keys {
-		slot := exprjit.HashMix64(uint64(k)) & mask
-		for {
-			w := slot >> 6
-			bit := uint64(1) << (slot & 63)
-			if (ps.occ[w] & bit) == 0 {
-				ps.occ[w] |= bit
-				ps.keys[slot] = k
-				break
-			}
-			if ps.keys[slot] == k {
-				break
-			}
-			slot = (slot + 1) & mask
-		}
-	}
+	fillHashProbeTable(&ps.keys, &ps.occ, keys)
 	return true
 }
 
@@ -106,19 +79,6 @@ type memoryExprVal struct {
 	constF  float64
 	loI     int64
 	hiI     int64
-}
-
-var exprCompareOpTable = [...]exprjit.Op{
-	sqlast.OpEq: exprjit.OpEq, sqlast.OpNe: exprjit.OpNe,
-	sqlast.OpLt: exprjit.OpLt, sqlast.OpLe: exprjit.OpLe,
-	sqlast.OpGt: exprjit.OpGt, sqlast.OpGe: exprjit.OpGe,
-}
-
-func exprCompareOp(op sqlast.CmpOp) (exprjit.Op, bool) {
-	if op < sqlast.OpEq || op > sqlast.OpGe {
-		return 0, false
-	}
-	return exprCompareOpTable[op], true
 }
 
 func (d *memoryColumns) intColBounds(slot int, first int64, count int) (lo, hi int64, ok bool) {

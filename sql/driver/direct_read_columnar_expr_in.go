@@ -8,40 +8,6 @@ import (
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 
-func fillHashProbeTable(keysDst *[]int64, occDst *[]uint64, vals []int64) {
-	capN := 16
-	for capN < len(vals)*2 {
-		capN <<= 1
-	}
-	if cap(*keysDst) < capN {
-		*keysDst = make([]int64, capN)
-	}
-	keys := (*keysDst)[:capN]
-	clear(keys)
-	occWords := columnbatch.NullWords(capN)
-	if cap(*occDst) < occWords {
-		*occDst = make([]uint64, occWords)
-	}
-	occ := (*occDst)[:occWords]
-	clear(occ)
-	mask := uint64(capN - 1)
-	for _, k := range vals {
-		slot := exprjit.HashMix64(uint64(k)) & mask
-		for {
-			w, bit := slot>>6, uint64(1)<<(slot&63)
-			if occ[w]&bit == 0 {
-				occ[w] |= bit
-				keys[slot] = k
-				break
-			}
-			if keys[slot] == k {
-				break
-			}
-			slot = (slot + 1) & mask
-		}
-	}
-}
-
 func (b *durableWhereBuilder) lowerIntIn(lhs int32, list []sqlast.Operand, negated bool) (int32, bool) {
 	vals := make([]int64, 0, len(list))
 	for i := range list {
@@ -234,48 +200,10 @@ func (b *durableWhereBuilder) lowerArrayQuantParam(ex *sqlast.Expr) (int32, bool
 }
 
 func parseIntArrayString(s string, dst *[]int64) bool {
-	if len(s) < 2 {
-		return false
-	}
-	openB, closeB := s[0], s[len(s)-1]
-	if !((openB == '[' && closeB == ']') || (openB == '{' && closeB == '}')) {
-		return false
-	}
-	body := s[1 : len(s)-1]
-	out := (*dst)[:0]
-	for len(body) > 0 {
-		for len(body) > 0 && (body[0] == ' ' || body[0] == '\t') {
-			body = body[1:]
-		}
-		if len(body) == 0 {
-			return false
-		}
-		comma := len(body)
-		for i := range len(body) {
-			if body[i] == ',' {
-				comma = i
-				break
-			}
-		}
-		tok := body[:comma]
-		for len(tok) > 0 && (tok[len(tok)-1] == ' ' || tok[len(tok)-1] == '\t') {
-			tok = tok[:len(tok)-1]
-		}
+	return parseBracketArrayString(s, false, func(tok string) (int64, bool) {
 		v, err := strconv.ParseInt(tok, 10, 64)
-		if err != nil {
-			return false
-		}
-		out = append(out, v)
-		if comma == len(body) {
-			break
-		}
-		body = body[comma+1:]
-	}
-	if len(out) == 0 {
-		return false
-	}
-	*dst = out
-	return true
+		return v, err == nil
+	}, dst)
 }
 
 func coerceDurableIntSliceArg(raw any, dst *[]int64) bool {
