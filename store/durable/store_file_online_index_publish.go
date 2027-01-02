@@ -8,6 +8,209 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
+func validateOnlineIndexCatalogChange(
+	current, candidate normalizedFileStoreOptions,
+	drop *onlineIndexDrop,
+) error {
+	if drop != nil {
+		if !drop.removes(current, candidate) {
+			return store.ErrIndexNotFound
+		}
+		return nil
+	}
+	if candidate.indexNameIDs != nil {
+		added := false
+		candidate.indexNameIDs.Iterate(func(name []byte, _ uint32) bool {
+			if current.indexNameIDs == nil || !current.indexNameIDs.Has(name) {
+				added = true
+				return false
+			}
+			return true
+		})
+		if added {
+			return nil
+		}
+	}
+	// A tin declaration adds no exact alias; a new tin name is still a
+	// catalog addition.
+	for _, tin := range candidate.tinIndexes {
+		if !hasTinIndexName(current.tinIndexes, tin.Name) {
+			return nil
+		}
+	}
+	return store.ErrIndexExists
+}
+
+func validateOnlineIndexTarget(
+	candidate normalizedFileStoreOptions,
+	prepared *primaryExactPrepared,
+	targetID uint32,
+) error {
+	if prepared != nil {
+		if prepared.epoch == nil {
+			return storeio.ErrInvalidWrite
+		}
+		return nil
+	}
+	// Alias-only publication can reuse the current physical residents and
+	// liveness; canonical physical IDs are unchanged when no new path vector
+	// is introduced. A tin declaration names no exact target and the exact
+	// set may be empty, so the target bound only applies when exact
+	// indexes exist.
+	if len(candidate.indexes) != 0 && int(targetID) >= len(candidate.indexes) {
+		return storeio.ErrInvalidWrite
+	}
+	return nil
+}
+
+func (c *Table) stageOnlineIndexCommitStateLocked(
+	tx *storeio.WriteTransaction,
+	state *fileStoreState,
+	generation uint64,
+	candidate normalizedFileStoreOptions,
+	exactRoot, catalogHead storeio.PageRef,
+	prepared *primaryExactPrepared,
+	targetID uint32,
+	drop *onlineIndexDrop,
+	staging *onlineIndexStaging,
+) (*fileStoreState, storeio.InlineFreeDelta, freeLogCommit, error) {
+	// The published index references the staged packs the closing fold kept;
+	// the rest of the region, or a region no build owns, retires now.
+	var targetLeaves []primaryExactLeaf
+	if prepared != nil && drop == nil && int(targetID) < len(prepared.epoch.exact) {
+		targetLeaves = prepared.epoch.exact[targetID].leaves
+	}
+	if err := c.retireStagingLeftoversLocked(state, staging, targetLeaves); err != nil {
+		return nil, storeio.InlineFreeDelta{}, freeLogCommit{}, err
+	}
+	// stageOnlineCatalogLocked has already retired the outgoing catalog run
+	// into c.retireScratch and staged the replacement run at catalogHead.
+	// Evaluate free-log fold protection and tail-trim floors against the
+	// incoming catalog run while keeping the outgoing Generation/FileEnd/
+	// NextLogicalID so retirement fences and on-disk segment bounds remain
+	// anchored to the pre-commit state.
+	catalogBytes := uint32(candidate.pageCatalog.CanonicalSize())
+	catalogDigest := candidate.pageCatalog.Digest()
+	freeLogState := *state
+	freeLogState.root.PageCatalogHead = catalogHead
+	freeLogState.root.PageCatalogBytes = catalogBytes
+	freeLogState.root.PageCatalogDigest = catalogDigest
+	freeLog, err := c.syncFreeLogFor(
+		tx, &freeLogState, c.options.freeFoldLimit,
+	)
+	if err != nil {
+		return nil, storeio.InlineFreeDelta{}, freeLogCommit{}, err
+	}
+	nextState, nextInline, err := c.stagePrimaryState(
+		tx, state, generation, state.root.PrimaryRoot,
+		freeLog.head, freeLog.inline,
+		state.root.DocumentCount,
+	)
+	if err != nil {
+		return nil, storeio.InlineFreeDelta{}, freeLogCommit{}, err
+	}
+	nextState.root.ExactIndexRoot = exactRoot
+	nextState.root.PageCatalogHead = catalogHead
+	nextState.root.PageCatalogBytes = catalogBytes
+	nextState.root.PageCatalogDigest = catalogDigest
+	nextState.root.IndexCount = uint32(len(candidate.indexes))
+	nextState.root.IndexCatalogHash = candidate.indexCatalogHash
+	nextState.root.StagingRegion = storeio.FreeExtent{}
+	// The published catalog binds declared tin indexes. The root flag
+	// must agree with the catalog or reopen rejects the generation as
+	// corrupt, so dropping the last tin declaration clears it.
+	if len(candidate.tinIndexes) != 0 {
+		nextState.root.Options |= storeio.StateOptionTinIndexes
+	} else {
+		nextState.root.Options &^= storeio.StateOptionTinIndexes
+	}
+	return nextState, nextInline, freeLog, nil
+}
+
+func (c *Table) prepareOnlineIndexPublicationEpochLocked(
+	candidate normalizedFileStoreOptions,
+	prepared *primaryExactPrepared,
+	drop *onlineIndexDrop,
+) (clearsEpoch bool) {
+	clearsEpoch = drop != nil && drop.physical >= 0 && len(candidate.indexes) == 0
+	if clearsEpoch && c.primaryEpoch != nil {
+		c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
+	}
+	if prepared != nil {
+		if c.primaryEpoch == nil && c.primaryEpochRetired == nil {
+			// Match Open's warm epoch lifecycle shape for a table whose
+			// first physical index is appearing now.
+			c.primaryEpochRetired = make([]retiredPrimaryExactEpoch, 0, 8)
+			c.primaryEpochPool = make([]*primaryExactEpoch, 0, primaryEpochPoolMaxSlabRetained)
+		}
+		if c.primaryEpoch != nil {
+			// Keep the publish-gate epoch swap allocation-free even when a
+			// long-lived snapshot delays recycling several DDL epochs.
+			c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
+		}
+	}
+	return clearsEpoch
+}
+
+func (c *Table) applyOnlineIndexCatalogUpdateLocked(
+	candidate normalizedFileStoreOptions,
+	prepared *primaryExactPrepared,
+	generation uint64,
+	clearsEpoch bool,
+) {
+	if prepared != nil {
+		prepared.gen = generation
+		prepared.epoch.baseGen = generation
+	}
+	// Only catalog-dependent fields change. Assigning the whole normalized
+	// struct would needlessly race lock-free readers of frozen admission limits
+	// such as MaxDocumentBytes; those fields are intentionally untouched.
+	c.options.Options.Indexes = candidate.Options.Indexes
+	c.options.tinIndexes = candidate.tinIndexes
+	c.options.snapshotDefinitions = candidate.snapshotDefinitions
+	c.options.maxTransactionBytes = candidate.maxTransactionBytes
+	c.options.maxTransactionPhysicalBytes = candidate.maxTransactionPhysicalBytes
+	c.options.singleDocumentTransactionPages = candidate.singleDocumentTransactionPages
+	c.options.singleDocumentTransactionBytes = candidate.singleDocumentTransactionBytes
+	c.options.pageCatalog = candidate.pageCatalog
+	c.options.indexes = candidate.indexes
+	c.options.indexNameIDs = candidate.indexNameIDs
+	c.options.uniqueIndexIDs = candidate.uniqueIndexIDs
+	c.options.indexCatalogHash = candidate.indexCatalogHash
+	c.invalidateExactIndexPlanLocked()
+	if clearsEpoch {
+		// The last physical index is gone. A snapshot pinned below this
+		// generation still resolves through the old epoch until the reclaim
+		// floor passes it.
+		if old := c.primaryEpoch; old != nil {
+			c.primaryEpoch = nil
+			c.primaryEpochRetired = append(c.primaryEpochRetired,
+				retiredPrimaryExactEpoch{epoch: old, gen: generation})
+		}
+		c.primaryExactReady.Store(false)
+	}
+	if prepared != nil {
+		c.installPrimaryExactResidentLocked(*prepared)
+		c.primaryExactReady.Store(true)
+		// Ownership moved to the installed/retired epoch graph. Leaving nil is
+		// also how the caller distinguishes an early publication failure from a
+		// post-commit durability error.
+		prepared.epoch = nil
+	}
+}
+
+func (c *Table) ensureTinSidecarPath() {
+	if len(c.options.tinIndexes) == 0 || c.file == nil || c.file.Name() == "" {
+		return
+	}
+	c.tinMu.Lock()
+	needsPath := c.tinSidecarPath == ""
+	c.tinMu.Unlock()
+	if needsPath {
+		c.setTinSidecarPath(tinSidecarPath(c.file.Name()))
+	}
+}
+
 func (c *Table) publishOnlineIndexLocked(
 	owner indexDDLOwner,
 	candidate normalizedFileStoreOptions,
@@ -22,36 +225,9 @@ func (c *Table) publishOnlineIndexLocked(
 	if c.closed {
 		return ErrClosed
 	}
-	if drop != nil {
-		if !drop.removes(c.options, candidate) {
-			return store.ErrIndexNotFound
-		}
-		goto catalogChanges
+	if err := validateOnlineIndexCatalogChange(c.options, candidate, drop); err != nil {
+		return err
 	}
-	if candidate.indexNameIDs != nil {
-		added := false
-		candidate.indexNameIDs.Iterate(func(name []byte, _ uint32) bool {
-			if c.options.indexNameIDs == nil || !c.options.indexNameIDs.Has(name) {
-				added = true
-				return false
-			}
-			return true
-		})
-		if added {
-			goto catalogAddsName
-		}
-	}
-	// A tin declaration adds no exact alias; a new tin name is still a
-	// catalog addition.
-	for _, tin := range candidate.tinIndexes {
-		if !hasTinIndexName(c.options.tinIndexes, tin.Name) {
-			goto catalogAddsName
-		}
-	}
-	return store.ErrIndexExists
-
-catalogAddsName:
-catalogChanges:
 	if err := owner.flushPendingForStructural(c); err != nil {
 		return err
 	}
@@ -74,9 +250,7 @@ catalogChanges:
 	defer func() {
 		if abort {
 			if retirementReserved {
-				_ = c.reclaimer.CancelRetiredGeneration(
-					state.root.Generation,
-				)
+				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
 			}
 			err = errors.Join(err, tx.Abort())
 		}
@@ -84,153 +258,31 @@ catalogChanges:
 	c.retireScratch = c.retireScratch[:0]
 	c.retireRefScratch = c.retireRefScratch[:0]
 
-	if prepared != nil {
-		if prepared.epoch == nil {
-			return storeio.ErrInvalidWrite
-		}
-	} else {
-		// Alias-only publication can reuse the current physical residents and
-		// liveness; canonical physical IDs are unchanged when no new path vector
-		// is introduced. A tin declaration names no exact target and the exact
-		// set may be empty, so the target bound only applies when exact
-		// indexes exist.
-		if len(candidate.indexes) != 0 &&
-			int(targetID) >= len(candidate.indexes) {
-			return storeio.ErrInvalidWrite
-		}
+	if err := validateOnlineIndexTarget(candidate, prepared, targetID); err != nil {
+		return err
 	}
 	var exactRoot storeio.PageRef
 	if drop != nil {
-		exactRoot, err = c.stageDroppedExactRootLocked(
-			tx, state, generation, candidate, drop,
-		)
+		exactRoot, err = c.stageDroppedExactRootLocked(tx, state, generation, candidate, drop)
 	} else {
-		exactRoot, err = c.stageOnlineExactRootLocked(
-			tx, state, generation, candidate, prepared, targetID,
-		)
+		exactRoot, err = c.stageOnlineExactRootLocked(tx, state, generation, candidate, prepared, targetID)
 	}
 	if err != nil {
 		return err
 	}
-	catalogHead, err := c.stageOnlineCatalogLocked(
-		tx, state, generation, candidate.pageCatalog,
+	catalogHead, err := c.stageOnlineCatalogLocked(tx, state, generation, candidate.pageCatalog)
+	if err != nil {
+		return err
+	}
+	nextState, nextInline, freeLog, err := c.stageOnlineIndexCommitStateLocked(
+		tx, state, generation, candidate, exactRoot, catalogHead, prepared, targetID, drop, staging,
 	)
 	if err != nil {
 		return err
 	}
-	// The published index references the staged packs the closing fold kept;
-	// the rest of the region, or a region no build owns, retires now.
-	var targetLeaves []primaryExactLeaf
-	if prepared != nil && drop == nil && int(targetID) < len(prepared.epoch.exact) {
-		targetLeaves = prepared.epoch.exact[targetID].leaves
-	}
-	if err := c.retireStagingLeftoversLocked(state, staging, targetLeaves); err != nil {
-		return err
-	}
-	// stageOnlineCatalogLocked has already retired the outgoing catalog run
-	// into c.retireScratch and staged the replacement run at catalogHead.
-	// Evaluate free-log fold protection and tail-trim floors against the
-	// incoming catalog run while keeping the outgoing Generation/FileEnd/
-	// NextLogicalID so retirement fences and on-disk segment bounds remain
-	// anchored to the pre-commit state.
-	freeLogState := *state
-	freeLogState.root.PageCatalogHead = catalogHead
-	freeLogState.root.PageCatalogBytes =
-		uint32(candidate.pageCatalog.CanonicalSize())
-	freeLogState.root.PageCatalogDigest = candidate.pageCatalog.Digest()
-	freeLog, err := c.syncFreeLogFor(
-		tx, &freeLogState, c.options.freeFoldLimit,
-	)
-	if err != nil {
-		return err
-	}
-	nextState, nextInline, err := c.stagePrimaryState(
-		tx, state, generation, state.root.PrimaryRoot,
-		freeLog.head, freeLog.inline,
-		state.root.DocumentCount,
-	)
-	if err != nil {
-		return err
-	}
-	nextState.root.ExactIndexRoot = exactRoot
-	nextState.root.PageCatalogHead = catalogHead
-	nextState.root.PageCatalogBytes =
-		uint32(candidate.pageCatalog.CanonicalSize())
-	nextState.root.PageCatalogDigest = candidate.pageCatalog.Digest()
-	nextState.root.IndexCount = uint32(len(candidate.indexes))
-	nextState.root.IndexCatalogHash = candidate.indexCatalogHash
-	nextState.root.StagingRegion = storeio.FreeExtent{}
-	// The published catalog binds declared tin indexes. The root flag
-	// must agree with the catalog or reopen rejects the generation as
-	// corrupt, so dropping the last tin declaration clears it.
-	if len(candidate.tinIndexes) != 0 {
-		nextState.root.Options |= storeio.StateOptionTinIndexes
-	} else {
-		nextState.root.Options &^= storeio.StateOptionTinIndexes
-	}
-	clearsEpoch := drop != nil && drop.physical >= 0 && len(candidate.indexes) == 0
-	if clearsEpoch && c.primaryEpoch != nil {
-		c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
-	}
-
-	if prepared != nil {
-		if c.primaryEpoch == nil && c.primaryEpochRetired == nil {
-			// Match Open's warm epoch lifecycle shape for a table whose
-			// first physical index is appearing now.
-			c.primaryEpochRetired = make(
-				[]retiredPrimaryExactEpoch, 0, 8,
-			)
-			c.primaryEpochPool = make([]*primaryExactEpoch, 0, primaryEpochPoolMaxSlabRetained)
-		}
-		if c.primaryEpoch != nil {
-			// Keep the publish-gate epoch swap allocation-free even when a
-			// long-lived snapshot delays recycling several DDL epochs.
-			c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
-		}
-	}
+	clearsEpoch := c.prepareOnlineIndexPublicationEpochLocked(candidate, prepared, drop)
 	retirementReserved, err = c.commitInlineRootLocked(tx, generation, nextState, nextInline, freeLog, func() {
-		if prepared != nil {
-			prepared.gen = generation
-			prepared.epoch.baseGen = generation
-		}
-		// Only catalog-dependent fields change. Assigning the whole normalized
-		// struct would needlessly race lock-free readers of frozen admission limits
-		// such as MaxDocumentBytes; those fields are intentionally untouched.
-		c.options.Options.Indexes = candidate.Options.Indexes
-		c.options.tinIndexes = candidate.tinIndexes
-		c.options.snapshotDefinitions = candidate.snapshotDefinitions
-		c.options.maxTransactionBytes = candidate.maxTransactionBytes
-		c.options.maxTransactionPhysicalBytes =
-			candidate.maxTransactionPhysicalBytes
-		c.options.singleDocumentTransactionPages =
-			candidate.singleDocumentTransactionPages
-		c.options.singleDocumentTransactionBytes =
-			candidate.singleDocumentTransactionBytes
-		c.options.pageCatalog = candidate.pageCatalog
-		c.options.indexes = candidate.indexes
-		c.options.indexNameIDs = candidate.indexNameIDs
-		c.options.uniqueIndexIDs = candidate.uniqueIndexIDs
-		c.options.indexCatalogHash = candidate.indexCatalogHash
-		c.invalidateExactIndexPlanLocked()
-		if clearsEpoch {
-			// The last physical index is gone. A snapshot pinned below this
-			// generation still resolves through the old epoch until the reclaim
-			// floor passes it.
-			if old := c.primaryEpoch; old != nil {
-				c.primaryEpoch = nil
-				c.primaryEpochRetired = append(c.primaryEpochRetired,
-					retiredPrimaryExactEpoch{epoch: old, gen: generation})
-			}
-			c.primaryExactReady.Store(false)
-		}
-		if prepared != nil {
-			c.installPrimaryExactResidentLocked(*prepared)
-			c.primaryExactReady.Store(true)
-			// Ownership moved to the installed/retired epoch graph. Leaving nil is
-			// also how the caller distinguishes an early publication failure from a
-			// post-commit durability error.
-			prepared.epoch = nil
-		}
+		c.applyOnlineIndexCatalogUpdateLocked(candidate, prepared, generation, clearsEpoch)
 	})
 	if err != nil {
 		return err
@@ -241,14 +293,7 @@ catalogChanges:
 	// indexes, so close it before a post-commit Flush can report an error. A
 	// synchronous table keeps its cuts, and with them shared syncs.
 	c.packedLogicalCutDisabled.Store(!c.syncPointCuts)
-	if len(c.options.tinIndexes) != 0 && c.file != nil && c.file.Name() != "" {
-		c.tinMu.Lock()
-		needsPath := c.tinSidecarPath == ""
-		c.tinMu.Unlock()
-		if needsPath {
-			c.setTinSidecarPath(tinSidecarPath(c.file.Name()))
-		}
-	}
+	c.ensureTinSidecarPath()
 	return c.finishStructuralPublicationLocked(owner, nextState)
 }
 

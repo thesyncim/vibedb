@@ -84,6 +84,20 @@ func nextPrimaryExactTermMatch(
 	return len(leaves), storeio.IndexTermLeafMatch{}, false
 }
 
+func routePrimaryExactLeaf(leaves []primaryExactLeaf, key []byte) int {
+	if len(leaves) == 0 {
+		return 0
+	}
+	leafAt := primaryExactLeafAt(leaves, key, 0)
+	if leafAt < 0 && !bytes.Equal(leaves[0].firstKey, key) {
+		return len(leaves) // sorts before every leaf: absent
+	}
+	if leafAt < 0 {
+		return 0
+	}
+	return leafAt
+}
+
 // appendPrimaryExactMasksKey is the canonical-term core shared by equality
 // and ordered range probes. key is already a validated single- or compound-
 // index term owned by the caller for this call.
@@ -118,107 +132,138 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		)
 	}
 	overlayTiles := epoch.tileRecordCount.Load() != 0
-	resident := &epoch.exact[indexID]
-	leaves := resident.leaves
+	leaves := epoch.exact[indexID].leaves
 	// Route to the first leaf that can hold the term. The predecessor search
 	// on (term, 0) lands one leaf early when the term's own first leaf starts
 	// at a non-zero tile — a stripe piece, or a packed leaf whose first term
 	// is the needle — so a miss on the routed leaf falls through to the next
 	// leaf exactly when that leaf's first term IS the needle.
-	leafAt := -1
-	if len(leaves) != 0 {
-		leafAt = primaryExactLeafAt(leaves, key, 0)
-		if leafAt < 0 && !bytes.Equal(leaves[0].firstKey, key) {
-			leafAt = len(leaves) // sorts before every leaf: absent
-		}
-		if leafAt < 0 {
-			leafAt = 0
-		}
-	} else {
-		leafAt = 0
-	}
+	leafAt := routePrimaryExactLeaf(leaves, key)
 
 	if entryIdx == primaryExactNilIdx && !overlayTiles {
 		// Post-fold fast path: no record can affect this probe, so the base
 		// is the whole answer and the only overlay cost was the two counter
 		// loads and one empty table probe above.
-		pages := 0
-		for at := leafAt; ; {
-			var match storeio.IndexTermLeafMatch
-			var found bool
-			at, match, found = nextPrimaryExactTermMatch(leaves, leafAt, key, keyRecord, at)
-			if !found {
-				break
-			}
-			pages++
-			iterator := match.MaskIterator()
-			for {
-				tileID, mask, next := iterator.Next()
-				if !next {
-					break
-				}
-				if mask.Chunk != 0 || mask.Bits == 0 ||
-					mask.Bits&^epoch.live.word(tileID) != 0 {
-					return dst, storeio.ErrPrimaryExactIndexCorrupt
-				}
-				dst = append(dst, store.Mask{Chunk: tileID, Bits: mask.Bits})
-				if workspace != nil {
-					rows := uint64(bits.OnesCount64(mask.Bits))
-					workspace.lastProbe.CandidateRows += rows
-					workspace.lastProbe.CertificateRows += rows
-					workspace.lastProbe.MatchedRows += rows
-					workspace.lastProbe.CandidateChunks++
-				}
-			}
-		}
-		if workspace != nil {
-			workspace.lastProbe.PostingPages = pages
-		}
-		return dst, nil
+		return appendPrimaryExactBaseMasks(dst, workspace, epoch, leaves, leafAt, key, keyRecord)
 	}
 
 	// Stable-slot writes update liveness without invalidating older
 	// postings. Avoid walking every tile chain twice in that case.
 	checkRebase := overlayTiles && epoch.mayHaveRebase.Load()
-	// Mid-window merged path. Overlay contributions collect into workspace
-	// scratch, one for each posting of the term: the newest record ≤ G wins, and
-	// a record older than the tile's newest rebase ≤ G contributes "no bits". The
-	// sorted set then merges with the
-	// base's ascending mask stream so the output tile order matches the
-	// post-fold path exactly.
-	var overlay []primaryExactProbeTile
+	var overlay, base []primaryExactProbeTile
 	if workspace != nil {
 		overlay = workspace.overlayTiles[:0]
-	}
-	if entryIdx != primaryExactNilIdx {
-		for id := epoch.termEntries.at(entryIdx).newest.Load(); id != primaryExactNilIdx; {
-			posting := epoch.postings.at(id)
-			id = posting.next
-			record := epoch.recordAt(posting.head.Load(), atGen)
-			if record == nil {
-				continue
-			}
-			recordBits := record.bits
-			if checkRebase &&
-				record.gen < epoch.rebaseFloor(posting.tileID, atGen) {
-				recordBits = 0 // pre-rebase record: superseded slot assignment
-			}
-			overlay = append(overlay, primaryExactProbeTile{
-				tileID: posting.tileID, bits: recordBits,
-			})
-		}
-		sortProbeTiles(overlay)
-	}
-	// Decode the base postings into the second workspace scratch, applying
-	// the rebase-void rule, so the emission below is one fused two-array
-	// merge with a single inlined emission site and register-local stats —
-	// the shape that keeps the 64-mutation worst case inside the mid-window
-	// gate. The spanned base streams pieces in leaf order, so tiles stay
-	// ascending.
-	var base []primaryExactProbeTile
-	if workspace != nil {
 		base = workspace.baseTiles[:0]
 	}
+	overlay = collectPrimaryExactOverlayTiles(overlay, epoch, entryIdx, atGen, checkRebase)
+	base, err := collectPrimaryExactBaseTiles(base, epoch, leaves, leafAt, key, keyRecord, atGen, checkRebase)
+	if err != nil {
+		return dst, err
+	}
+	// Sentinel-terminated two-array merge: both sides end on an impossible
+	// tile id, so the hot loop carries no bounds checks, and the flat-table
+	// liveness probe is inlined (hoisted slot array + mask). The scratch
+	// write-back happens after the sentinels so their grown capacity is what the
+	// workspace retains. BenchmarkPrimaryExactProbe owns the measured gate.
+	overlay = append(overlay, primaryExactProbeTile{tileID: ^uint32(0)})
+	base = append(base, primaryExactProbeTile{tileID: ^uint32(0)})
+	if workspace != nil {
+		workspace.overlayTiles = overlay
+		workspace.baseTiles = base
+	}
+	return mergePrimaryExactProbeTiles(dst, workspace, epoch, overlay, base, atGen, overlayTiles)
+}
+
+func appendPrimaryExactBaseMasks(
+	dst []store.Mask,
+	workspace *IndexWorkspace,
+	epoch *primaryExactEpoch,
+	leaves []primaryExactLeaf,
+	leafAt int,
+	key []byte,
+	keyRecord storeio.IndexTermKeyRecord,
+) ([]store.Mask, error) {
+	pages := 0
+	for at := leafAt; ; {
+		var match storeio.IndexTermLeafMatch
+		var found bool
+		at, match, found = nextPrimaryExactTermMatch(leaves, leafAt, key, keyRecord, at)
+		if !found {
+			break
+		}
+		pages++
+		iterator := match.MaskIterator()
+		for {
+			tileID, mask, next := iterator.Next()
+			if !next {
+				break
+			}
+			if mask.Chunk != 0 || mask.Bits == 0 ||
+				mask.Bits&^epoch.live.word(tileID) != 0 {
+				return dst, storeio.ErrPrimaryExactIndexCorrupt
+			}
+			dst = append(dst, store.Mask{Chunk: tileID, Bits: mask.Bits})
+			if workspace != nil {
+				rows := uint64(bits.OnesCount64(mask.Bits))
+				workspace.lastProbe.CandidateRows += rows
+				workspace.lastProbe.CertificateRows += rows
+				workspace.lastProbe.MatchedRows += rows
+				workspace.lastProbe.CandidateChunks++
+			}
+		}
+	}
+	if workspace != nil {
+		workspace.lastProbe.PostingPages = pages
+	}
+	return dst, nil
+}
+
+// collectPrimaryExactOverlayTiles gathers overlay contributions into scratch,
+// one for each posting of the term: the newest record <= G wins, and a record
+// older than the tile's newest rebase <= G contributes no bits.
+func collectPrimaryExactOverlayTiles(
+	overlay []primaryExactProbeTile,
+	epoch *primaryExactEpoch,
+	entryIdx uint32,
+	atGen uint64,
+	checkRebase bool,
+) []primaryExactProbeTile {
+	if entryIdx == primaryExactNilIdx {
+		return overlay
+	}
+	for id := epoch.termEntries.at(entryIdx).newest.Load(); id != primaryExactNilIdx; {
+		posting := epoch.postings.at(id)
+		id = posting.next
+		record := epoch.recordAt(posting.head.Load(), atGen)
+		if record == nil {
+			continue
+		}
+		recordBits := record.bits
+		if checkRebase &&
+			record.gen < epoch.rebaseFloor(posting.tileID, atGen) {
+			recordBits = 0 // pre-rebase record: superseded slot assignment
+		}
+		overlay = append(overlay, primaryExactProbeTile{
+			tileID: posting.tileID, bits: recordBits,
+		})
+	}
+	sortProbeTiles(overlay)
+	return overlay
+}
+
+// collectPrimaryExactBaseTiles decodes the base postings into scratch,
+// applying the rebase-void rule. The spanned base streams pieces in leaf
+// order, so tiles stay ascending.
+func collectPrimaryExactBaseTiles(
+	base []primaryExactProbeTile,
+	epoch *primaryExactEpoch,
+	leaves []primaryExactLeaf,
+	leafAt int,
+	key []byte,
+	keyRecord storeio.IndexTermKeyRecord,
+	atGen uint64,
+	checkRebase bool,
+) ([]primaryExactProbeTile, error) {
 	for at := leafAt; ; {
 		var match storeio.IndexTermLeafMatch
 		var found bool
@@ -233,7 +278,7 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 				break
 			}
 			if mask.Chunk != 0 || mask.Bits == 0 {
-				return dst, storeio.ErrPrimaryExactIndexCorrupt
+				return base, storeio.ErrPrimaryExactIndexCorrupt
 			}
 			if checkRebase && epoch.rebaseFloor(tileID, atGen) != 0 {
 				// Rebased bucket: base postings void; the rebase group's
@@ -245,17 +290,17 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 			})
 		}
 	}
-	// Sentinel-terminated two-array merge: both sides end on an impossible
-	// tile id, so the hot loop carries no bounds checks, and the flat-table
-	// liveness probe is inlined (hoisted slot array + mask). The scratch
-	// write-back happens after the sentinels so their grown capacity is what the
-	// workspace retains. BenchmarkPrimaryExactProbe owns the measured gate.
-	overlay = append(overlay, primaryExactProbeTile{tileID: ^uint32(0)})
-	base = append(base, primaryExactProbeTile{tileID: ^uint32(0)})
-	if workspace != nil {
-		workspace.overlayTiles = overlay
-		workspace.baseTiles = base
-	}
+	return base, nil
+}
+
+func mergePrimaryExactProbeTiles(
+	dst []store.Mask,
+	workspace *IndexWorkspace,
+	epoch *primaryExactEpoch,
+	overlay, base []primaryExactProbeTile,
+	atGen uint64,
+	overlayTiles bool,
+) ([]store.Mask, error) {
 	liveSlots := epoch.live.slots
 	liveMask := uint32(len(liveSlots) - 1)
 	var candidateRows uint64
@@ -268,7 +313,7 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 			if tileID == ^uint32(0) {
 				break
 			}
-			// An overlay record ≤ G owns its tile absolutely; a base posting
+			// An overlay record <= G owns its tile absolutely; a base posting
 			// for the same tile is superseded whether the record adds,
 			// moves, or clears bits.
 			maskBits = overlay[at].bits
